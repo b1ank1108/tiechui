@@ -90,21 +90,38 @@ fn cache_retention_requests_preserve_default_and_completions_payloads() {
 fn prompt_cache_ttl_follows_the_declared_retention_on_messages_only() {
     let mut config = config("http://fixture.invalid");
     let model = ModelId("fixture/fixture-model".into());
-    for (retention, ttl) in [
-        (CacheRetention::None, None),
-        (CacheRetention::Short, Some(300)),
-        (CacheRetention::Long, Some(3600)),
+    let unknown = ModelId("unknown".into());
+    for (retention, normal, short) in [
+        (CacheRetention::None, None, None),
+        (CacheRetention::Short, Some(300), Some(300)),
+        (CacheRetention::Long, Some(3600), Some(300)),
     ] {
         config.models[0].cache_retention = retention;
-        let ttl = ttl.map(std::time::Duration::from_secs);
-        assert_eq!(adapter(&config).prompt_cache_ttl(&model), ttl);
-        assert_eq!(
-            adapter(&config).prompt_cache_ttl(&ModelId("unknown".into())),
-            None
-        );
+        let anthropic = adapter(&config);
         config.wire = Wire::OpenaiCompletions;
-        assert_eq!(adapter(&config).prompt_cache_ttl(&model), None);
+        let completions = adapter(&config);
+        config.wire = Wire::OpenaiResponses;
+        let responses = adapter(&config);
         config.wire = Wire::AnthropicMessages;
+        for (short_cache, ttl) in [(false, normal), (true, short)] {
+            let ttl = ttl.map(std::time::Duration::from_secs);
+            assert_eq!(anthropic.prompt_cache_ttl(&model, short_cache), ttl);
+            assert_eq!(anthropic.prompt_cache_ttl(&unknown, short_cache), None);
+            assert_eq!(completions.prompt_cache_ttl(&model, short_cache), None);
+            assert_eq!(responses.prompt_cache_ttl(&model, short_cache), None);
+        }
+        let redacted = crate::RedactedProvider {
+            inner: anthropic,
+            network: Default::default(),
+        };
+        assert_eq!(
+            redacted.prompt_cache_ttl(&model, false),
+            normal.map(std::time::Duration::from_secs)
+        );
+        assert_eq!(
+            redacted.prompt_cache_ttl(&model, true),
+            short.map(std::time::Duration::from_secs)
+        );
     }
 }
 

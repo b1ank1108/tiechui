@@ -57,7 +57,12 @@ pub trait ModelProvider: Send + Sync {
     }
 
     /// How long an unused prompt-cache entry for this model stays reusable, when the wire defines it.
-    fn prompt_cache_ttl(&self, _model: &ModelId) -> Option<std::time::Duration> {
+    /// `short_cache` requests use the message-breakpoint TTL instead of a longer prefix TTL.
+    fn prompt_cache_ttl(
+        &self,
+        _model: &ModelId,
+        _short_cache: bool,
+    ) -> Option<std::time::Duration> {
         None
     }
 
@@ -129,8 +134,8 @@ impl ModelProvider for RedactedProvider {
     fn error_tool_images(&self) -> bool {
         self.inner.error_tool_images()
     }
-    fn prompt_cache_ttl(&self, model: &ModelId) -> Option<std::time::Duration> {
-        self.inner.prompt_cache_ttl(model)
+    fn prompt_cache_ttl(&self, model: &ModelId, short_cache: bool) -> Option<std::time::Duration> {
+        self.inner.prompt_cache_ttl(model, short_cache)
     }
     async fn stream(
         &self,

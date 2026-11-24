@@ -107,7 +107,8 @@ last user-role block of the durable messages, and the user-role block before the
 last assistant message, where the previous request ended. Messages a request marks
 as its temporary tail follow the breakpoints uncached. Requests marked
 `short_cache`, such as subagent turns, send `long` as `short` on the two message
-breakpoints only. The OpenAI wires send no cache controls or cache keys, so this
+breakpoints only. For those `short_cache` requests, `prompt_cache_ttl` reports
+the five-minute message-breakpoint TTL even on `long` models. The OpenAI wires send no cache controls or cache keys, so this
 setting leaves its payload unchanged and cannot disable server-managed caching.
 
 Optional model `prices = { input = 2.0, output = 10.0, cache_read = 0.2,

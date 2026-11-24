@@ -738,6 +738,109 @@ async fn projection_entries_are_persisted_before_the_view_is_sent() {
     h.stop().await;
 }
 
+struct CacheColdProbe(Mutex<Vec<bool>>);
+
+#[async_trait::async_trait]
+impl tiechui_plugin_api::RequestProjection for CacheColdProbe {
+    fn fold(&self, _: &str, _: &serde_json::Value) -> Option<tiechui_plugin_api::ContextFold> {
+        None
+    }
+
+    async fn project(
+        &self,
+        context: tiechui_plugin_api::ProjectionContext,
+        cancel: CancellationToken,
+    ) -> Result<Option<tiechui_plugin_api::ProjectedRequest>, tiechui_plugin_api::ToolError> {
+        self.0.lock().unwrap().push(context.cache_cold);
+        cancel.cancel();
+        Ok(None)
+    }
+}
+
+#[tokio::test]
+async fn short_cache_session_on_long_anthropic_model_cools_after_five_minutes() {
+    let cfg: tiechui_config::ProviderConfig = serde_json::from_value(json!({
+        "wire": "anthropic-messages",
+        "base_url": "http://fixture.invalid",
+        "models": [{
+            "id": "sonnet",
+            "context_window": 200_000,
+            "max_output": 4096,
+            "cache_retention": "long"
+        }]
+    }))
+    .unwrap();
+    let provider: Arc<dyn ModelProvider> = tiechui_providers::testing::provider("anth", &cfg)
+        .unwrap()
+        .into();
+    let model = ModelRef {
+        provider: "anth".into(),
+        model: ModelId("anth/sonnet".into()),
+    };
+
+    for (short_cache, elapsed_secs, expected) in [
+        (true, 299, false),
+        (true, 301, true),
+        (false, 301, false),
+        (false, 3601, true),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let cwd = root.path().join("cwd");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        let mut store = SessionStore::create(&home, &cwd, &CancellationToken::new()).unwrap();
+        store
+            .append(
+                EntryKind::Message {
+                    reasoning: None,
+                    message: Message {
+                        role: Role::User,
+                        content: vec![text_content("hello".into())],
+                        opaque: None,
+                    },
+                    model: None,
+                    stop_reason: None,
+                    usage: None,
+                    details: None,
+                },
+                &CancellationToken::new(),
+            )
+            .unwrap();
+        let probe = Arc::new(CacheColdProbe(Mutex::new(vec![])));
+        let mut registry = Registry::default();
+        registry.register_projection(probe.clone());
+        let config = SessionConfig {
+            compaction: CompactionConfig::default(),
+            model: model.clone(),
+            thinking: None,
+            providers: BTreeMap::from([("anth".into(), provider.clone())]),
+            registry,
+            retry: Arc::new(BoundedRetry::default()),
+            interactions: None,
+            epoch: SessionEpoch(0),
+            short_cache,
+        };
+        let (mut actor, _submissions, _events) = SessionActor::new(
+            store,
+            config,
+            actors::ActorOverrides::default(),
+            CancellationToken::new(),
+        );
+        let touched = Instant::now();
+        actor.cache_touch = Some((model.clone(), touched));
+        let _ = actor
+            .request(touched + Duration::from_secs(elapsed_secs))
+            .await
+            .unwrap();
+        assert_eq!(
+            *probe.0.lock().unwrap(),
+            [expected],
+            "short_cache={short_cache} elapsed_secs={elapsed_secs}"
+        );
+    }
+}
+
 /// An opening request, three tool rounds and an answer, then a short recent turn.
 fn tool_round_scripts() -> Vec<Script> {
     let mut scripts: Vec<_> = ["CALL_A", "CALL_B", "CALL_C"]

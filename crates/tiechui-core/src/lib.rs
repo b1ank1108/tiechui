@@ -144,10 +144,25 @@ impl SessionActor {
 
     pub(crate) fn spawn_with_overrides(
         store: SessionStore,
-        mut config: SessionConfig,
+        config: SessionConfig,
         overrides: actors::ActorOverrides,
         shutdown: CancellationToken,
     ) -> SessionHandle {
+        let (actor, submissions, receiver) = Self::new(store, config, overrides, shutdown);
+        let task = tokio::spawn(actor.run());
+        SessionHandle {
+            submissions,
+            events: receiver,
+            task,
+        }
+    }
+
+    fn new(
+        store: SessionStore,
+        mut config: SessionConfig,
+        overrides: actors::ActorOverrides,
+        shutdown: CancellationToken,
+    ) -> (Self, mpsc::Sender<Submission>, broadcast::Receiver<Event>) {
         let (submissions, ops) = mpsc::channel(64);
         let (events, receiver) = broadcast::channel(1024);
         let (updates_tx, updates) = mpsc::unbounded_channel();
@@ -215,12 +230,7 @@ impl SessionActor {
             last_wire_request: None,
             overrides,
         };
-        let task = tokio::spawn(actor.run());
-        SessionHandle {
-            submissions,
-            events: receiver,
-            task,
-        }
+        (actor, submissions, receiver)
     }
 
     fn store(&self) -> Result<&SessionStore, String> {
@@ -1286,7 +1296,8 @@ impl SessionActor {
                     self.complete(TurnStatus::Interrupted);
                     return Ok(());
                 }
-                let (message, mut outcome, origin, usage, reasoning) = self.request().await?;
+                let (message, mut outcome, origin, usage, reasoning) =
+                    self.request(std::time::Instant::now()).await?;
                 if self.config.compaction.enabled
                     && origin == self.model
                     && matches!(outcome, Ok(StopReason::Length))
@@ -1533,6 +1544,7 @@ impl SessionActor {
 
     async fn request(
         &mut self,
+        now: std::time::Instant,
     ) -> Result<
         (
             Message,
@@ -1627,8 +1639,8 @@ impl SessionActor {
                 cache_cold: self.cache_touch.as_ref().is_some_and(|(model, at)| {
                     model == &self.model
                         && provider
-                            .prompt_cache_ttl(&self.model.model)
-                            .is_some_and(|ttl| at.elapsed() > ttl)
+                            .prompt_cache_ttl(&self.model.model, self.config.short_cache)
+                            .is_some_and(|ttl| now.saturating_duration_since(*at) > ttl)
                 }),
             };
             let projection = projection.clone();

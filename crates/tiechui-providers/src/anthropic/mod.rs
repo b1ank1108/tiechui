@@ -50,11 +50,16 @@ impl ModelProvider for Anthropic {
     }
 
     /// Ephemeral cache entries last five minutes, or one hour with `ttl: 1h`, refreshed on each hit.
-    fn prompt_cache_ttl(&self, model: &ModelId) -> Option<std::time::Duration> {
+    /// `short_cache` requests write message breakpoints at five minutes even on `long` models.
+    fn prompt_cache_ttl(&self, model: &ModelId, short_cache: bool) -> Option<std::time::Duration> {
         match self.0.cache_retention(model)? {
             tiechui_config::CacheRetention::None => None,
-            tiechui_config::CacheRetention::Short => Some(std::time::Duration::from_secs(300)),
-            tiechui_config::CacheRetention::Long => Some(std::time::Duration::from_secs(3600)),
+            tiechui_config::CacheRetention::Long if !short_cache => {
+                Some(std::time::Duration::from_secs(3600))
+            }
+            tiechui_config::CacheRetention::Short | tiechui_config::CacheRetention::Long => {
+                Some(std::time::Duration::from_secs(300))
+            }
         }
     }
 
