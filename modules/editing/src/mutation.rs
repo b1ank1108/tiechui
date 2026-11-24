@@ -1,4 +1,4 @@
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -349,7 +349,7 @@ fn writable(path: &Path) -> Result<(), ToolError> {
     Ok(())
 }
 #[cfg(unix)]
-fn restore_owner(file: &File, identity: &[i128]) -> Result<(), ToolError> {
+fn restore_owner(file: &fs::File, identity: &[i128]) -> Result<(), ToolError> {
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let owner = file.metadata()?;
@@ -373,7 +373,7 @@ fn hard_link_unsupported(error: &std::io::Error) -> bool {
 }
 #[cfg(unix)]
 fn sync_directory(path: &Path) -> std::io::Result<()> {
-    File::open(path)?.sync_all()
+    fs::File::open(path)?.sync_all()
 }
 /// Windows cannot open a directory as a file; NTFS journals the rename itself.
 #[cfg(windows)]
