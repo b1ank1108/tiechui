@@ -12,8 +12,8 @@ use tempfile::TempDir;
 use tiechui_protocol::app::{SessionEvent, Snapshot};
 use tiechui_protocol::{
     ApprovalRequest, CommandInfo, CommandKind, DerivedReason, DerivedTurnMarker, EventKind, Item,
-    KnownItem, ModelInfo, PERMISSION_MODE_EVENT, SubagentItem, SubagentState, SubagentStatus,
-    ThinkingLevel, TokenUsage, TurnId, TurnStatus,
+    KnownItem, ModelInfo, PERMISSION_MODE_EVENT, Question, QuestionOption, SubagentItem,
+    SubagentState, SubagentStatus, ThinkingLevel, TokenUsage, TurnId, TurnStatus,
 };
 
 const THREAD: &str = "thr-root";
@@ -563,6 +563,407 @@ async fn requests_without_a_mapping_are_declined_explicitly() {
     let opened = open(&mut client, &fixture, None).await;
     submit(&mut client, &opened.thread_id.0, "go", "follow_up").await;
     client.until(is_completed).await;
+    assert!(
+        fixture.mismatches().is_empty(),
+        "{:?}",
+        fixture.mismatches()
+    );
+}
+
+fn user_input_request(id: u64, questions: Value) -> Value {
+    emit(json!({
+        "id": id,
+        "method": "item/tool/requestUserInput",
+        "params": {
+            "threadId": THREAD,
+            "turnId": TURN,
+            "itemId": format!("ask-{id}"),
+            "isBlocking": true,
+            "questions": questions,
+        }
+    }))
+}
+
+fn sample_question(id: &str) -> Value {
+    json!([{
+        "id": id,
+        "header": "Mode",
+        "question": "Which mode?",
+        "isOther": true,
+        "isSecret": false,
+        "options": [
+            {"label": "Fast", "description": "Quick run"},
+            {"label": "Full", "description": "Deep run"}
+        ]
+    }])
+}
+
+#[tokio::test]
+async fn user_input_request_maps_questions_writes_answers_and_ignores_duplicate_reply() {
+    let fixture = Fixture::new();
+    let questions = json!([
+        {
+            "id": "scope",
+            "header": "Scope",
+            "question": "Which target?",
+            "isOther": true,
+            "isSecret": false,
+            "options": [
+                {"label": "Local", "description": "This machine"},
+                {"label": "Remote", "description": "Over SSH"}
+            ]
+        },
+        {
+            "id": "notes",
+            "header": "Notes",
+            "question": "Any extra details?",
+            "isOther": false,
+            "isSecret": false,
+            "options": null
+        },
+        {
+            "id": "token",
+            "header": "API Token",
+            "question": "Paste token",
+            "isOther": false,
+            "isSecret": true,
+            "options": []
+        }
+    ]);
+    let expected_answers = json!({
+        "scope": {"answers": ["Local"]},
+        "notes": {"answers": ["none"]},
+        "token": {"answers": ["tok_123"]}
+    });
+    let mut steps = handshake(("untrusted", "read-only"));
+    steps.extend(turn_start("go", TURN));
+    steps.extend([
+        user_input_request(21, questions),
+        expect(json!({"id": 21, "result": {"answers": expected_answers}})),
+        notify(
+            "serverRequest/resolved",
+            json!({"threadId": THREAD, "requestId": 21}),
+        ),
+        turn_done(TURN, "completed"),
+    ]);
+    fixture.script(steps);
+
+    let mut client = fixture.client();
+    let opened = open(&mut client, &fixture, None).await;
+    let thread = opened.thread_id.0.clone();
+    submit(&mut client, &thread, "go", "follow_up").await;
+    let (approval, request) = wait_for_approval(&mut client).await;
+    assert_eq!(approval, "codex-21");
+    let ApprovalRequest::Questions { questions } = request else {
+        panic!("{request:?}");
+    };
+    assert_eq!(
+        questions,
+        vec![
+            Question {
+                id: "scope".into(),
+                header: "Scope".into(),
+                question: "Which target?".into(),
+                options: Some(vec![
+                    QuestionOption {
+                        label: "Local".into(),
+                        description: "This machine".into(),
+                    },
+                    QuestionOption {
+                        label: "Remote".into(),
+                        description: "Over SSH".into(),
+                    },
+                ]),
+                secret: false,
+            },
+            Question {
+                id: "notes".into(),
+                header: "Notes".into(),
+                question: "Any extra details?".into(),
+                options: None,
+                secret: false,
+            },
+            Question {
+                id: "token".into(),
+                header: "API Token".into(),
+                question: "Paste token".into(),
+                options: None,
+                secret: true,
+            },
+        ]
+    );
+
+    let first = client
+        .send(
+            "session/submit",
+            approval_response(
+                &thread,
+                &approval,
+                json!({"kind": "accept", "content": {"answers": expected_answers}}),
+            ),
+        )
+        .await;
+    let second = client
+        .send(
+            "session/submit",
+            approval_response(&thread, &approval, json!({"kind": "cancel"})),
+        )
+        .await;
+    client.reply(first).await.unwrap();
+    client.reply(second).await.unwrap();
+    let events = client.until(is_completed).await;
+    assert_eq!(completed_status(&events), TurnStatus::Completed);
+    let resolved_count = events
+        .iter()
+        .filter(|e| matches!(e.event.event, EventKind::ApprovalResolved { .. }))
+        .count();
+    assert_eq!(resolved_count, 1, "{events:?}");
+    let sent = responses(&fixture, 21);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0]["result"], json!({"answers": expected_answers}));
+    assert!(
+        fixture.mismatches().is_empty(),
+        "{:?}",
+        fixture.mismatches()
+    );
+}
+
+#[tokio::test]
+async fn user_input_cancel_decline_and_deny_write_empty_answers() {
+    let fixture = Fixture::new();
+    let mut steps = handshake(("untrusted", "read-only"));
+    steps.extend(turn_start("go", TURN));
+    for id in [31, 32, 33] {
+        steps.push(user_input_request(id, sample_question("q")));
+        steps.push(expect(json!({"id": id, "result": {"answers": {}}})));
+    }
+    steps.push(turn_done(TURN, "completed"));
+    fixture.script(steps);
+
+    let mut client = fixture.client();
+    let opened = open(&mut client, &fixture, None).await;
+    let thread = opened.thread_id.0.clone();
+    submit(&mut client, &thread, "go", "follow_up").await;
+    let decisions = [
+        (31u64, json!({"kind": "cancel"})),
+        (32u64, json!({"kind": "decline"})),
+        (33u64, json!({"kind": "deny", "reason": "skip"})),
+    ];
+    for (id, decision) in decisions {
+        let (approval, request) = wait_for_approval(&mut client).await;
+        assert_eq!(approval, format!("codex-{id}"));
+        assert!(matches!(request, ApprovalRequest::Questions { .. }));
+        client
+            .ok(
+                "session/submit",
+                approval_response(&thread, &approval, decision),
+            )
+            .await;
+        client
+            .until(|kind| matches!(kind, EventKind::ApprovalResolved { .. }))
+            .await;
+    }
+    let events = client.until(is_completed).await;
+    assert_eq!(completed_status(&events), TurnStatus::Completed);
+    for id in [31, 32, 33] {
+        let sent = responses(&fixture, id);
+        assert_eq!(sent.len(), 1, "id {id}: {sent:?}");
+        assert_eq!(sent[0]["result"], json!({"answers": {}}));
+    }
+    assert!(
+        fixture.mismatches().is_empty(),
+        "{:?}",
+        fixture.mismatches()
+    );
+}
+
+#[tokio::test]
+async fn user_input_resolved_by_codex_withdraws_card_without_writing_back() {
+    let fixture = Fixture::new();
+    let mut steps = handshake(("untrusted", "read-only"));
+    steps.extend(turn_start("go", TURN));
+    steps.extend([
+        user_input_request(41, sample_question("q")),
+        notify(
+            "serverRequest/resolved",
+            json!({"threadId": THREAD, "requestId": 41}),
+        ),
+        turn_done(TURN, "completed"),
+    ]);
+    steps.extend(turn_start("sync", "turn-2"));
+    steps.push(turn_done("turn-2", "completed"));
+    fixture.script(steps);
+
+    let mut client = fixture.client();
+    let opened = open(&mut client, &fixture, None).await;
+    let thread = opened.thread_id.0.clone();
+    submit(&mut client, &thread, "go", "follow_up").await;
+    let events = client.until(is_completed).await;
+    let approval_events: Vec<_> = events
+        .iter()
+        .filter(|e| {
+            matches!(
+                e.event.event,
+                EventKind::ApprovalRequested { .. } | EventKind::ApprovalResolved { .. }
+            )
+        })
+        .collect();
+    assert_eq!(approval_events.len(), 2, "{approval_events:?}");
+    client
+        .ok(
+            "session/submit",
+            approval_response(
+                &thread,
+                "codex-41",
+                json!({"kind": "accept", "content": {"answers": {"q": {"answers": ["Fast"]}}}}),
+            ),
+        )
+        .await;
+    submit(&mut client, &thread, "sync", "follow_up").await;
+    client.until(is_completed).await;
+    assert!(responses(&fixture, 41).is_empty(), "nothing written back");
+    assert!(
+        fixture.mismatches().is_empty(),
+        "{:?}",
+        fixture.mismatches()
+    );
+}
+
+#[tokio::test]
+async fn user_input_pending_at_turn_end_writes_empty_answers_and_resolves_card() {
+    let fixture = Fixture::new();
+    let mut steps = handshake(("untrusted", "read-only"));
+    steps.extend(turn_start("go", TURN));
+    steps.extend([
+        user_input_request(51, sample_question("q")),
+        turn_done(TURN, "completed"),
+        expect(json!({"id": 51, "result": {"answers": {}}})),
+    ]);
+    steps.extend(turn_start("sync", "turn-2"));
+    steps.push(turn_done("turn-2", "completed"));
+    fixture.script(steps);
+
+    let mut client = fixture.client();
+    let opened = open(&mut client, &fixture, None).await;
+    let thread = opened.thread_id.0.clone();
+    submit(&mut client, &thread, "go", "follow_up").await;
+    let events = client.until(is_completed).await;
+    assert_eq!(completed_status(&events), TurnStatus::Completed);
+    assert!(events.iter().any(|e| matches!(
+        &e.event.event,
+        EventKind::ApprovalRequested { approval_id, .. } if approval_id.0 == "codex-51"
+    )));
+    assert!(events.iter().any(|e| matches!(
+        &e.event.event,
+        EventKind::ApprovalResolved { approval_id } if approval_id.0 == "codex-51"
+    )));
+    submit(&mut client, &thread, "sync", "follow_up").await;
+    client.until(is_completed).await;
+    let sent = responses(&fixture, 51);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0]["result"], json!({"answers": {}}));
+    assert!(
+        fixture.mismatches().is_empty(),
+        "{:?}",
+        fixture.mismatches()
+    );
+}
+
+async fn assert_user_input_interrupted(id: u64, codex_confirms: bool) {
+    let fixture = Fixture::new();
+    let mut steps = handshake(("untrusted", "read-only"));
+    steps.extend(turn_start("go", TURN));
+    steps.extend([
+        user_input_request(id, sample_question("q")),
+        expect(json!({"method": "turn/interrupt", "params": {
+            "threadId": THREAD, "turnId": TURN}})),
+        answer(json!({})),
+    ]);
+    if codex_confirms {
+        steps.push(turn_done(TURN, "interrupted"));
+    }
+    steps.push(expect(json!({"id": id, "result": {"answers": {}}})));
+    steps.extend(turn_start("sync", "turn-2"));
+    steps.push(turn_done("turn-2", "completed"));
+    fixture.script(steps);
+
+    let mut client = fixture.client();
+    let opened = open(&mut client, &fixture, None).await;
+    let thread = opened.thread_id.0.clone();
+    submit(&mut client, &thread, "go", "follow_up").await;
+    let seen = client
+        .until(|kind| matches!(kind, EventKind::ApprovalRequested { .. }))
+        .await;
+    let EventKind::ApprovalRequested {
+        turn_id,
+        approval_id,
+        ..
+    } = seen.last().unwrap().event.event.clone()
+    else {
+        unreachable!()
+    };
+    let expected_approval = format!("codex-{id}");
+    assert_eq!(approval_id.0, expected_approval);
+    client
+        .ok("session/submit", interrupt(&thread, &turn_id.unwrap()))
+        .await;
+    let events = client.until(is_completed).await;
+    assert_eq!(completed_status(&events), TurnStatus::Interrupted);
+    assert!(events.iter().any(|e| matches!(
+        &e.event.event,
+        EventKind::ApprovalResolved { approval_id } if approval_id.0 == expected_approval
+    )));
+    submit(&mut client, &thread, "sync", "follow_up").await;
+    client.until(is_completed).await;
+    let sent = responses(&fixture, id);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0]["result"], json!({"answers": {}}));
+    assert!(
+        fixture.mismatches().is_empty(),
+        "{:?}",
+        fixture.mismatches()
+    );
+}
+
+#[tokio::test]
+async fn user_input_interrupted_when_codex_confirms_writes_empty_answers_and_resolves_card() {
+    assert_user_input_interrupted(61, true).await;
+}
+
+#[tokio::test]
+async fn user_input_interrupted_on_timeout_writes_empty_answers_and_resolves_card() {
+    assert_user_input_interrupted(71, false).await;
+}
+
+#[tokio::test]
+async fn malformed_user_input_request_replies_empty_answers_without_asking() {
+    let fixture = Fixture::new();
+    let mut steps = handshake(("untrusted", "read-only"));
+    steps.extend(turn_start("go", TURN));
+    steps.extend([
+        emit(json!({
+            "id": 81,
+            "method": "item/tool/requestUserInput",
+            "params": {"threadId": THREAD}
+        })),
+        expect(json!({"id": 81, "result": {"answers": {}}})),
+        turn_done(TURN, "completed"),
+    ]);
+    fixture.script(steps);
+
+    let mut client = fixture.client();
+    let opened = open(&mut client, &fixture, None).await;
+    submit(&mut client, &opened.thread_id.0, "go", "follow_up").await;
+    let events = client.until(is_completed).await;
+    assert_eq!(completed_status(&events), TurnStatus::Completed);
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e.event.event, EventKind::ApprovalRequested { .. }))
+    );
+    let sent = responses(&fixture, 81);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0]["result"], json!({"answers": {}}));
     assert!(
         fixture.mismatches().is_empty(),
         "{:?}",

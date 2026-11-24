@@ -19,7 +19,7 @@ use super::wire::{
     AgentMessageItem, Breakdown, CommandApproval, CommandItem, DeltaNotification, Elicitation,
     FileApproval, FileChangeItem, ItemNotification, McpItem, OtherItem, PermissionsApproval,
     ReasoningItem, ResolvedNotification, StatusNotification, TurnBody, TurnError, TurnNotification,
-    UsageNotification,
+    UsageNotification, UserInputRequest,
 };
 use crate::backend::{BackendEvent, BackendItem};
 use crate::process::{Outbox, StderrTail};
@@ -50,6 +50,7 @@ enum Kind {
     Review,
     Permissions(Value),
     Elicitation,
+    UserInput,
 }
 
 impl Pending {
@@ -62,6 +63,7 @@ impl Pending {
             Kind::Review => json!({"decision": items::review_decision(decision)}),
             Kind::Permissions(requested) => items::permissions_response(requested, decision),
             Kind::Elicitation => items::elicitation_response(decision),
+            Kind::UserInput => items::user_input_response(decision),
         }
     }
 }
@@ -386,19 +388,28 @@ impl Translator {
     }
 
     pub(super) async fn withdraw_approvals_of(&mut self, thread: Option<&str>) -> bool {
-        let withdrawn: Vec<String> = {
+        let withdrawn: Vec<(String, Pending)> = {
             let mut approvals = self.shared.approvals();
             let ids: Vec<String> = approvals
                 .iter()
                 .filter(|(_, pending)| Some(pending.thread.as_str()) == thread)
                 .map(|(id, _)| id.clone())
                 .collect();
-            for id in &ids {
-                approvals.remove(id);
-            }
-            ids
+            ids.into_iter()
+                .filter_map(|id| approvals.remove(&id).map(|pending| (id, pending)))
+                .collect()
         };
-        for id in withdrawn {
+        for (id, pending) in withdrawn {
+            if matches!(pending.kind, Kind::UserInput)
+                && !self
+                    .answer(
+                        pending.rpc_id(),
+                        pending.response(&ApprovalDecision::Cancel),
+                    )
+                    .await
+            {
+                return false;
+            }
             if !self
                 .out
                 .emit_after_flush(BackendEvent::ApprovalWithdrawn { id })
@@ -674,7 +685,7 @@ impl Translator {
                 return self.permissions_approval(id, params).await;
             }
             "mcpServer/elicitation/request" => return self.elicitation(id, params).await,
-            "item/tool/requestUserInput" => self.rpc.respond(&id, json!({"answers": {}})).await,
+            "item/tool/requestUserInput" => return self.user_input(id, params).await,
             "item/tool/call" => {
                 self.rpc
                     .respond(
@@ -788,6 +799,21 @@ impl Translator {
             request: params,
         };
         self.ask(id, &thread, Kind::Elicitation, request).await
+    }
+
+    async fn user_input(&mut self, id: Value, params: Value) -> bool {
+        let Some(request) = Self::parse::<UserInputRequest>(params, "item/tool/requestUserInput")
+        else {
+            return self.answer(&id, json!({"answers": {}})).await;
+        };
+        let questions = items::user_input_questions(request.questions);
+        if questions.is_empty() {
+            return self.answer(&id, json!({"answers": {}})).await;
+        }
+        self.note_derived();
+        let thread = request.thread_id;
+        let request = ApprovalRequest::Questions { questions };
+        self.ask(id, &thread, Kind::UserInput, request).await
     }
 
     #[allow(clippy::too_many_arguments)]

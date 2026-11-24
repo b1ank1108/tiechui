@@ -5,12 +5,13 @@
 
 use serde_json::{Value, json};
 use tiechui_protocol::{
-    ApprovalDecision, CommandInfo, CommandKind, ModelInfo, ThinkingLevel, TokenUsage,
+    ApprovalDecision, CommandInfo, CommandKind, ModelInfo, Question, QuestionOption, ThinkingLevel,
+    TokenUsage,
 };
 
 use super::wire::{
     Breakdown, ChangeKind, CommandAction, CommandItem, FileChange, McpItem, Model, OtherItem,
-    SkillRoot,
+    SkillRoot, UserInputQuestion,
 };
 use crate::tool_output;
 
@@ -442,6 +443,44 @@ pub fn elicitation_response(decision: &ApprovalDecision) -> Value {
     }
 }
 
+pub fn user_input_questions(questions: Vec<UserInputQuestion>) -> Vec<Question> {
+    questions
+        .into_iter()
+        .map(|question| {
+            let options = question
+                .options
+                .filter(|opts| !opts.is_empty())
+                .map(|opts| {
+                    opts.into_iter()
+                        .map(|opt| QuestionOption {
+                            label: opt.label,
+                            description: opt.description,
+                        })
+                        .collect()
+                });
+            Question {
+                id: question.id,
+                header: question.header,
+                question: question.question,
+                options,
+                secret: question.is_secret,
+            }
+        })
+        .collect()
+}
+
+pub fn user_input_response(decision: &ApprovalDecision) -> Value {
+    match decision {
+        ApprovalDecision::Accept {
+            content: Some(content),
+        } => match content.get("answers") {
+            Some(answers) if answers.is_object() => json!({"answers": answers}),
+            _ => json!({"answers": {}}),
+        },
+        _ => json!({"answers": {}}),
+    }
+}
+
 pub fn requested_paths(permissions: &Value) -> Vec<String> {
     let files = &permissions["fileSystem"];
     let mut paths: Vec<String> = ["read", "write"]
@@ -698,5 +737,114 @@ mod tests {
             json!({"action": "accept", "content": {"a": 1}})
         );
         assert_eq!(requested_paths(&requested), ["network"]);
+    }
+
+    #[test]
+    fn user_input_questions_preserve_fields_and_treat_empty_options_as_text() {
+        let request: super::super::wire::UserInputRequest = serde_json::from_value(json!({
+            "threadId": "thr-1",
+            "turnId": "turn-1",
+            "itemId": "ask-1",
+            "isBlocking": true,
+            "questions": [
+                {
+                    "id": "choice",
+                    "header": "Target",
+                    "question": "Pick one",
+                    "isOther": true,
+                    "isSecret": false,
+                    "options": [
+                        {"label": "A", "description": "First"},
+                        {"label": "B", "description": "Second"}
+                    ]
+                },
+                {
+                    "id": "secret_text",
+                    "header": "Secret",
+                    "question": "Paste token",
+                    "isOther": false,
+                    "isSecret": true,
+                    "options": null
+                },
+                {
+                    "id": "empty_opts",
+                    "header": "Note",
+                    "question": "Anything else?",
+                    "options": []
+                }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            user_input_questions(request.questions),
+            vec![
+                Question {
+                    id: "choice".into(),
+                    header: "Target".into(),
+                    question: "Pick one".into(),
+                    options: Some(vec![
+                        QuestionOption {
+                            label: "A".into(),
+                            description: "First".into(),
+                        },
+                        QuestionOption {
+                            label: "B".into(),
+                            description: "Second".into(),
+                        },
+                    ]),
+                    secret: false,
+                },
+                Question {
+                    id: "secret_text".into(),
+                    header: "Secret".into(),
+                    question: "Paste token".into(),
+                    options: None,
+                    secret: true,
+                },
+                Question {
+                    id: "empty_opts".into(),
+                    header: "Note".into(),
+                    question: "Anything else?".into(),
+                    options: None,
+                    secret: false,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn user_input_response_forwards_answers_object_and_falls_back_to_empty() {
+        let answers = json!({
+            "choice": {"answers": ["A"]},
+            "secret_text": {"answers": ["tok_1"]}
+        });
+        assert_eq!(
+            user_input_response(&ApprovalDecision::Accept {
+                content: Some(json!({"answers": answers, "ignored": true})),
+            }),
+            json!({"answers": answers})
+        );
+        let empty = json!({"answers": {}});
+        for decision in [
+            ApprovalDecision::Accept { content: None },
+            ApprovalDecision::Accept {
+                content: Some(json!({})),
+            },
+            ApprovalDecision::Accept {
+                content: Some(json!({"answers": "bad"})),
+            },
+            ApprovalDecision::Cancel,
+            ApprovalDecision::Decline,
+            ApprovalDecision::Deny { reason: None },
+            ApprovalDecision::Deny {
+                reason: Some("no".into()),
+            },
+            ApprovalDecision::AllowOnce,
+            ApprovalDecision::AllowSession {
+                both_directions: false,
+            },
+        ] {
+            assert_eq!(user_input_response(&decision), empty, "{decision:?}");
+        }
     }
 }
