@@ -3701,3 +3701,140 @@ async fn reopening_and_a_restart_after_an_error_keep_the_switched_model_and_thin
         }
     }
 }
+
+#[tokio::test]
+async fn reopening_restores_multiple_failed_errors_interrupted_and_completed_turns() {
+    let fixture = Fixture::new();
+    let mut launch0 = handshake();
+    launch0.extend([
+        user_message("fail one"),
+        system("init", json!({})),
+        message_start("msg_1"),
+        result_error("error_during_execution", &["API Error: 529 overloaded"]),
+    ]);
+    fixture.script_for_launch(0, launch0);
+
+    let mut launch1 = handshake();
+    launch1.extend([
+        user_message("stop me"),
+        message_start("msg_2"),
+        expect(json!({"type": "control_request", "request": {"subtype": "interrupt"}})),
+        emit(json!({"type": "control_response", "response": {
+            "subtype": "success", "request_id": "$id", "response": {"still_queued": []}}})),
+        frame(
+            "result",
+            json!({"subtype": "error_during_execution", "is_error": true, "result": null,
+                "errors": ["[ede_diagnostic]"], "terminal_reason": "aborted_streaming"}),
+        ),
+        user_message("fail two"),
+        message_start("msg_3"),
+        result_error("error_during_execution", &["quota exceeded for model"]),
+    ]);
+    fixture.script_for_launch(1, launch1);
+
+    let mut launch2 = handshake();
+    launch2.push(user_message("succeed"));
+    launch2.extend(simple_turn("msg_4", "all good", usage_json(1, 1, 0, 0)));
+    fixture.script_for_launch(2, launch2);
+    fixture.script_for_launch(3, handshake());
+
+    let expected = vec![
+        (TurnStatus::Failed, Some("API Error: 529 overloaded".into())),
+        (TurnStatus::Interrupted, None),
+        (TurnStatus::Failed, Some("quota exceeded for model".into())),
+        (TurnStatus::Completed, None),
+    ];
+
+    let path = {
+        let mut client = fixture.client();
+        let opened = open(&mut client, &fixture, None).await;
+        let thread = opened.thread_id.0.clone();
+
+        submit(&mut client, &thread, "fail one", "follow_up").await;
+        let t1 = turns_completed(&client.until(is_completed).await)
+            .pop()
+            .unwrap();
+        assert_eq!(
+            (t1.status, t1.error.as_deref()),
+            (TurnStatus::Failed, Some("API Error: 529 overloaded"))
+        );
+
+        submit(&mut client, &thread, "stop me", "follow_up").await;
+        let started = client
+            .until(|kind| matches!(kind, EventKind::TurnStarted { .. }))
+            .await;
+        let EventKind::TurnStarted { turn } = &started.last().unwrap().event.event else {
+            unreachable!()
+        };
+        client
+            .ok("session/submit", interrupt(&thread, &turn.id))
+            .await;
+        let t2 = turns_completed(&client.until(is_completed).await)
+            .pop()
+            .unwrap();
+        assert_eq!(
+            (t2.status, t2.error.as_deref()),
+            (TurnStatus::Interrupted, None)
+        );
+
+        submit(&mut client, &thread, "fail two", "follow_up").await;
+        let t3 = turns_completed(&client.until(is_completed).await)
+            .pop()
+            .unwrap();
+        assert_eq!(
+            (t3.status, t3.error.as_deref()),
+            (TurnStatus::Failed, Some("quota exceeded for model"))
+        );
+
+        submit(&mut client, &thread, "succeed", "follow_up").await;
+        let t4 = turns_completed(&client.until(is_completed).await)
+            .pop()
+            .unwrap();
+        assert_eq!(
+            (t4.status, t4.error.as_deref()),
+            (TurnStatus::Completed, None)
+        );
+
+        let snap = snapshot(
+            client
+                .ok("session/snapshot", json!({"thread_id": thread}))
+                .await,
+        );
+        let EventKind::ThreadStarted { thread: live, .. } = &snap.events[0].event else {
+            panic!("expected ThreadStarted first: {:?}", snap.events[0].event);
+        };
+        assert_eq!(
+            live.turns
+                .iter()
+                .map(|t| (t.status, t.error.clone()))
+                .collect::<Vec<_>>(),
+            expected
+        );
+
+        client
+            .ok("session/close", json!({"thread_id": thread}))
+            .await;
+        opened.path
+    };
+
+    let mut client = fixture.client();
+    let reopened = snapshot(client.ok("session/open", json!({"path": path})).await);
+    let EventKind::ThreadStarted {
+        thread: restored, ..
+    } = &reopened.events[0].event
+    else {
+        panic!(
+            "expected ThreadStarted first: {:?}",
+            reopened.events[0].event
+        );
+    };
+    assert_eq!(
+        restored
+            .turns
+            .iter()
+            .map(|t| (t.status, t.error.clone()))
+            .collect::<Vec<_>>(),
+        expected
+    );
+    assert_script_followed(&fixture);
+}

@@ -3,11 +3,14 @@
 //!
 //! - header `runtime`: the runtime that runs the session, fixed when the file is created, so a
 //!   listing and a reopen know it without reading entries;
-//! - `runtime.thread` entry: the external thread id. It is an entry, not a header field, because
-//!   it can change (a resume the runtime refuses starts a new thread) and the file is
-//!   append-only; the latest one on the branch wins;
+//! - `runtime.thread` entry: the external thread id (with `turn_end: true` when turn-end tracking
+//!   is enabled). It is an entry, not a header field, because it can change (a resume the runtime
+//!   refuses starts a new thread) and the file is append-only; the latest one on the branch wins;
 //! - `runtime.item` entry: an item messages cannot express (a sub-agent's item or status);
-//! - `runtime.derived_turn` entry: opens a derived turn.
+//! - `runtime.derived_turn` entry: opens a derived turn;
+//! - `runtime.turn_end` entry: records a turn's terminal status and optional failure message.
+
+use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -21,10 +24,13 @@ use tiechui_session::{Entry, EntryKind, SessionStore};
 pub const THREAD_ENTRY: &str = "runtime.thread";
 pub const ITEM_ENTRY: &str = "runtime.item";
 pub const DERIVED_ENTRY: &str = "runtime.derived_turn";
+pub const TURN_END_ENTRY: &str = "runtime.turn_end";
 
 #[derive(Serialize, Deserialize)]
 struct ThreadData {
     id: String,
+    #[serde(default)]
+    turn_end: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -33,10 +39,44 @@ struct DerivedData {
     reason: DerivedReason,
 }
 
+#[derive(Serialize, Deserialize)]
+struct TurnEndData {
+    turn: TurnId,
+    status: TurnStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+struct TurnEndRecord {
+    status: TurnStatus,
+    error: Option<String>,
+    ended_at: u64,
+}
+
+pub fn turn_error(status: TurnStatus, error: Option<&str>) -> Option<String> {
+    (status == TurnStatus::Failed)
+        .then_some(error)
+        .flatten()
+        .filter(|message| !message.is_empty())
+        .map(str::to_owned)
+}
+
 pub fn thread_entry(external_id: &str) -> EntryKind {
     EntryKind::Custom {
         kind: THREAD_ENTRY.into(),
-        data: json!({ "id": external_id }),
+        data: json!({ "id": external_id, "turn_end": true }),
+    }
+}
+
+pub fn turn_end_entry(turn: &TurnId, status: TurnStatus, error: Option<&str>) -> EntryKind {
+    EntryKind::Custom {
+        kind: TURN_END_ENTRY.into(),
+        data: serde_json::to_value(TurnEndData {
+            turn: turn.clone(),
+            status,
+            error: turn_error(status, error),
+        })
+        .unwrap_or(Value::Null),
     }
 }
 
@@ -296,28 +336,116 @@ pub fn user_item_id(entry: &str) -> ItemId {
     ItemId(format!("{entry}-0"))
 }
 
+fn thread_tracks_turn_end(data: &Value) -> bool {
+    serde_json::from_value::<ThreadData>(data.clone()).is_ok_and(|thread| thread.turn_end)
+}
+
+pub fn tracks_turn_end(store: &SessionStore) -> bool {
+    on_branch(store)
+        .iter()
+        .any(|entry| entry_enables_turn_end(entry))
+}
+
+fn entry_enables_turn_end(entry: &Entry) -> bool {
+    let EntryKind::Custom { kind, data } = &entry.kind else {
+        return false;
+    };
+    match kind.as_str() {
+        THREAD_ENTRY => thread_tracks_turn_end(data),
+        TURN_END_ENTRY => serde_json::from_value::<TurnEndData>(data.clone()).is_ok(),
+        _ => false,
+    }
+}
+
 pub fn turns(store: &SessionStore) -> Vec<Turn> {
-    let mut turns: Vec<Turn> = Vec::new();
+    let mut builder = TurnBuilder::new();
     for entry in on_branch(store) {
+        builder.push_entry(entry);
+    }
+    builder.finish()
+}
+
+struct TurnBuilder {
+    turns: Vec<Turn>,
+    turn_ends: HashMap<TurnId, TurnEndRecord>,
+    tracks_turn_end: bool,
+    unclosed_last_turn: bool,
+}
+
+impl TurnBuilder {
+    fn new() -> Self {
+        Self {
+            turns: Vec::new(),
+            turn_ends: HashMap::new(),
+            tracks_turn_end: false,
+            unclosed_last_turn: false,
+        }
+    }
+
+    fn push_entry(&mut self, entry: &Entry) {
         match &entry.kind {
-            EntryKind::Custom { kind, data } if kind == DERIVED_ENTRY => {
-                push_derived(&mut turns, entry, data);
-            }
-            EntryKind::Custom { kind, data } if kind == ITEM_ENTRY => {
-                push_runtime_item(&mut turns, entry, data);
-            }
+            EntryKind::Custom { kind, data } => self.push_custom(entry, kind, data),
             EntryKind::Message {
                 message, details, ..
-            } => push_message(&mut turns, entry, message, details.as_ref()),
+            } if push_message(&mut self.turns, entry, message, details.as_ref()) => {
+                self.unclosed_last_turn = self.tracks_turn_end;
+            }
             _ => {}
         }
     }
-    turns
+
+    fn push_custom(&mut self, entry: &Entry, kind: &str, data: &Value) {
+        match kind {
+            THREAD_ENTRY if thread_tracks_turn_end(data) => {
+                self.tracks_turn_end = true;
+            }
+            TURN_END_ENTRY => self.record_turn_end(entry, data),
+            DERIVED_ENTRY if push_derived(&mut self.turns, entry, data) => {
+                self.unclosed_last_turn = self.tracks_turn_end;
+            }
+            ITEM_ENTRY => push_runtime_item(&mut self.turns, entry, data),
+            _ => {}
+        }
+    }
+
+    fn record_turn_end(&mut self, entry: &Entry, data: &Value) {
+        let Ok(end) = serde_json::from_value::<TurnEndData>(data.clone()) else {
+            return;
+        };
+        let error = turn_error(end.status, end.error.as_deref());
+        self.turn_ends.insert(
+            end.turn,
+            TurnEndRecord {
+                status: end.status,
+                error,
+                ended_at: entry.timestamp,
+            },
+        );
+        self.tracks_turn_end = true;
+        self.unclosed_last_turn = false;
+    }
+
+    fn finish(mut self) -> Vec<Turn> {
+        for turn in &mut self.turns {
+            if let Some(end) = self.turn_ends.get(&turn.id) {
+                turn.status = end.status;
+                turn.error = end.error.clone();
+                turn.ended_at = Some(end.ended_at);
+            }
+        }
+        if self.unclosed_last_turn
+            && let Some(last) = self.turns.last_mut()
+            && !self.turn_ends.contains_key(&last.id)
+        {
+            last.status = TurnStatus::Interrupted;
+        }
+        self.turns
+    }
 }
 
-fn push_derived(turns: &mut Vec<Turn>, entry: &Entry, data: &Value) {
+fn push_derived(turns: &mut Vec<Turn>, entry: &Entry, data: &Value) -> bool {
     let Ok(derived) = serde_json::from_value::<DerivedData>(data.clone()) else {
-        return;
+        return false;
     };
     turns.push(new_turn(
         &entry.id,
@@ -328,6 +456,7 @@ fn push_derived(turns: &mut Vec<Turn>, entry: &Entry, data: &Value) {
             derived.reason,
         )],
     ));
+    true
 }
 
 fn push_runtime_item(turns: &mut [Turn], entry: &Entry, data: &Value) {
@@ -340,10 +469,17 @@ fn push_runtime_item(turns: &mut [Turn], entry: &Entry, data: &Value) {
     }
 }
 
-fn push_message(turns: &mut Vec<Turn>, entry: &Entry, message: &Message, details: Option<&Value>) {
+fn push_message(
+    turns: &mut Vec<Turn>,
+    entry: &Entry,
+    message: &Message,
+    details: Option<&Value>,
+) -> bool {
+    let mut opened = false;
     let mut items = Vec::new();
     if message.role == Role::User {
         turns.push(new_turn(&entry.id, entry.timestamp, vec![]));
+        opened = true;
         items.push(Item::Known(KnownItem::UserMessage {
             id: user_item_id(&entry.id),
             content: input_content(&message.content),
@@ -356,11 +492,13 @@ fn push_message(turns: &mut Vec<Turn>, entry: &Entry, message: &Message, details
     }
     if turns.is_empty() {
         turns.push(new_turn(&entry.id, entry.timestamp, vec![]));
+        opened = true;
     }
     if let Some(turn) = turns.last_mut() {
         turn.items.extend(items);
         turn.ended_at = Some(entry.timestamp);
     }
+    opened
 }
 
 fn input_content(parts: &[Content]) -> Vec<InputContent> {
@@ -448,4 +586,238 @@ fn content_item(
         _ => return None,
     };
     Some(Item::Known(known))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use serde_json::json;
+    use tokio_util::sync::CancellationToken;
+
+    use super::*;
+
+    fn new_store() -> (tempfile::TempDir, SessionStore) {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let cwd = dir.path().join("work");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let store =
+            SessionStore::create_for_runtime(&home, &cwd, "mock", &CancellationToken::new())
+                .unwrap();
+        (dir, store)
+    }
+
+    fn append(store: &mut SessionStore, kind: EntryKind) -> (String, u64) {
+        let entry = store.append(kind, &CancellationToken::new()).unwrap();
+        (entry.id.clone(), entry.timestamp)
+    }
+
+    fn text_user(text: &str) -> EntryKind {
+        user_entry(&[InputContent::Text { text: text.into() }])
+    }
+
+    fn assistant_text(text: &str) -> EntryKind {
+        let model = tiechui_session::ModelRef {
+            provider: "mock".into(),
+            model: tiechui_model::ModelId("m".into()),
+        };
+        item_message(
+            &KnownItem::AssistantMessage {
+                id: ItemId("a".into()),
+                text: text.into(),
+            },
+            &model,
+        )
+        .unwrap()
+    }
+
+    fn legacy_thread_entry(id: &str) -> EntryKind {
+        EntryKind::Custom {
+            kind: THREAD_ENTRY.into(),
+            data: json!({ "id": id }),
+        }
+    }
+
+    fn raw_turn_end(turn: &str, status: &str, error: Option<&str>) -> EntryKind {
+        let data = match error {
+            Some(error) => json!({ "turn": turn, "status": status, "error": error }),
+            None => json!({ "turn": turn, "status": status }),
+        };
+        EntryKind::Custom {
+            kind: "runtime.turn_end".into(),
+            data,
+        }
+    }
+
+    #[test]
+    fn thread_entry_sets_turn_end_flag_and_external_id_reads_legacy_entries() {
+        let EntryKind::Custom { kind, data } = thread_entry("ext-new") else {
+            panic!("expected custom thread entry");
+        };
+        assert_eq!(kind, THREAD_ENTRY);
+        assert_eq!(data, json!({ "id": "ext-new", "turn_end": true }));
+
+        let (_dir, mut store) = new_store();
+        append(&mut store, legacy_thread_entry("ext-legacy"));
+        assert_eq!(external_id(&store).as_deref(), Some("ext-legacy"));
+        assert!(!tracks_turn_end(&store));
+
+        let EntryKind::Custom { kind, data } =
+            turn_end_entry(&TurnId("t1".into()), TurnStatus::Failed, Some("boom"))
+        else {
+            panic!("expected custom turn_end entry");
+        };
+        assert_eq!(kind, TURN_END_ENTRY);
+        assert_eq!(
+            data,
+            json!({ "turn": "t1", "status": "failed", "error": "boom" })
+        );
+
+        let EntryKind::Custom { data, .. } =
+            turn_end_entry(&TurnId("t2".into()), TurnStatus::Failed, Some(""))
+        else {
+            panic!("expected custom turn_end entry");
+        };
+        assert_eq!(data, json!({ "turn": "t2", "status": "failed" }));
+
+        let EntryKind::Custom { data, .. } = turn_end_entry(
+            &TurnId("t3".into()),
+            TurnStatus::Interrupted,
+            Some("ignored"),
+        ) else {
+            panic!("expected custom turn_end entry");
+        };
+        assert_eq!(data, json!({ "turn": "t3", "status": "interrupted" }));
+    }
+
+    #[test]
+    fn turns_restores_status_and_distinct_errors_for_root_and_derived_turns() {
+        let (_dir, mut store) = new_store();
+        append(&mut store, thread_entry("ext-1"));
+
+        let (t1, _) = append(&mut store, text_user("first"));
+        append(&mut store, raw_turn_end(&t1, "failed", Some("err one")));
+
+        let (t2, _) = append(&mut store, text_user("second"));
+        append(&mut store, raw_turn_end(&t2, "interrupted", None));
+
+        let (t3, _) = append(&mut store, text_user("third"));
+        append(&mut store, raw_turn_end(&t3, "failed", Some("stale error")));
+        let (_, t3_end_at) = append(&mut store, raw_turn_end(&t3, "failed", Some("err two")));
+
+        let (t4, _) = append(&mut store, text_user("fourth"));
+        append(&mut store, assistant_text("done"));
+        append(&mut store, raw_turn_end(&t4, "completed", None));
+
+        let (t5, _) = append(
+            &mut store,
+            derived_entry(&TurnId(t4.clone()), DerivedReason::Subagent),
+        );
+        append(&mut store, raw_turn_end(&t5, "interrupted", None));
+
+        let restored = turns(&store);
+        assert_eq!(restored.len(), 5);
+        assert_eq!(
+            (restored[0].status, restored[0].error.as_deref()),
+            (TurnStatus::Failed, Some("err one"))
+        );
+        assert_eq!(
+            (restored[1].status, restored[1].error.as_deref()),
+            (TurnStatus::Interrupted, None)
+        );
+        assert_eq!(
+            (
+                restored[2].status,
+                restored[2].error.as_deref(),
+                restored[2].ended_at
+            ),
+            (TurnStatus::Failed, Some("err two"), Some(t3_end_at))
+        );
+        assert_eq!(
+            (restored[3].status, restored[3].error.as_deref()),
+            (TurnStatus::Completed, None)
+        );
+        assert_eq!(
+            (restored[4].status, restored[4].error.as_deref()),
+            (TurnStatus::Interrupted, None)
+        );
+    }
+
+    #[test]
+    fn turns_marks_unclosed_final_turn_interrupted_on_tracked_sessions_only() {
+        let (_dir, mut tracked_new) = new_store();
+        append(&mut tracked_new, thread_entry("ext-1"));
+        append(&mut tracked_new, text_user("crashed first turn"));
+        let restored = turns(&tracked_new);
+        assert_eq!(restored.len(), 1);
+        assert_eq!(
+            (restored[0].status, restored[0].error.as_deref()),
+            (TurnStatus::Interrupted, None)
+        );
+
+        let (_dir, mut tracked_by_end) = new_store();
+        append(&mut tracked_by_end, legacy_thread_entry("ext-2"));
+        let (t1, _) = append(&mut tracked_by_end, text_user("failed turn"));
+        append(
+            &mut tracked_by_end,
+            raw_turn_end(&t1, "failed", Some("upstream 529")),
+        );
+        append(&mut tracked_by_end, text_user("crashed second turn"));
+        let restored = turns(&tracked_by_end);
+        assert_eq!(restored.len(), 2);
+        assert_eq!(
+            (restored[0].status, restored[0].error.as_deref()),
+            (TurnStatus::Failed, Some("upstream 529"))
+        );
+        assert_eq!(
+            (restored[1].status, restored[1].error.as_deref()),
+            (TurnStatus::Interrupted, None)
+        );
+
+        let (_dir, mut legacy) = new_store();
+        append(&mut legacy, legacy_thread_entry("ext-legacy"));
+        append(&mut legacy, text_user("old turn 1"));
+        append(&mut legacy, assistant_text("old reply 1"));
+        append(&mut legacy, text_user("old turn 2"));
+        append(&mut legacy, assistant_text("old reply 2"));
+        let restored = turns(&legacy);
+        assert_eq!(restored.len(), 2);
+        assert!(
+            restored
+                .iter()
+                .all(|turn| turn.status == TurnStatus::Completed && turn.error.is_none())
+        );
+    }
+
+    #[test]
+    fn turns_keeps_legacy_turns_completed_after_upgrade_and_does_not_interrupt_steered_turn() {
+        let (_dir, mut reopened_legacy) = new_store();
+        append(&mut reopened_legacy, legacy_thread_entry("ext-old"));
+        append(&mut reopened_legacy, text_user("legacy turn"));
+        append(&mut reopened_legacy, assistant_text("legacy answer"));
+        append(&mut reopened_legacy, thread_entry("ext-new"));
+        let before_new_turn = turns(&reopened_legacy);
+        assert_eq!(before_new_turn.len(), 1);
+        assert_eq!(before_new_turn[0].status, TurnStatus::Completed);
+
+        append(&mut reopened_legacy, text_user("new crashed turn"));
+        let after_crash = turns(&reopened_legacy);
+        assert_eq!(after_crash.len(), 2);
+        assert_eq!(after_crash[0].status, TurnStatus::Completed);
+        assert_eq!(after_crash[1].status, TurnStatus::Interrupted);
+
+        let (_dir, mut steered) = new_store();
+        append(&mut steered, thread_entry("ext-steer"));
+        let (t1, _) = append(&mut steered, text_user("first"));
+        append(&mut steered, text_user("steered"));
+        append(&mut steered, assistant_text("both"));
+        append(&mut steered, raw_turn_end(&t1, "completed", None));
+        let restored = turns(&steered);
+        assert_eq!(restored.len(), 2);
+        assert!(
+            restored
+                .iter()
+                .all(|turn| turn.status == TurnStatus::Completed && turn.error.is_none())
+        );
+    }
 }

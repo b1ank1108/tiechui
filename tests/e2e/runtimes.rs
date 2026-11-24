@@ -885,3 +885,272 @@ async fn a_scratch_session_may_run_on_an_external_runtime_in_the_shared_scratch_
         "{error}"
     );
 }
+
+fn thread_turns(events: &[tiechui_protocol::Event]) -> Vec<(TurnStatus, Option<String>)> {
+    let EventKind::ThreadStarted { thread, .. } = &events[0].event else {
+        panic!("expected ThreadStarted first: {:?}", events[0].event);
+    };
+    thread
+        .turns
+        .iter()
+        .map(|turn| (turn.status, turn.error.clone()))
+        .collect()
+}
+
+fn jsonl_entries(path: &str) -> Vec<Value> {
+    std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect()
+}
+
+fn write_jsonl(path: &str, entries: &[Value]) {
+    let body = entries
+        .iter()
+        .map(|entry| serde_json::to_string(entry).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(path, format!("{body}\n")).unwrap();
+}
+
+#[tokio::test]
+async fn reopening_restores_distinct_failed_errors_interrupted_and_completed_turns() {
+    let fixture = Fixture::new();
+    fixture.script(json!({"turns": [
+        {"steps": [{"op": "text", "text": "ok"}]},
+    ]}));
+    let path = {
+        let mut client = fixture.client().await;
+        let opened = open_fake(&mut client, &fixture).await;
+        let thread = opened.thread_id.0.clone();
+
+        let mut completed = Vec::new();
+        for prompt in ["turn 1", "turn 2"] {
+            client
+                .ok(
+                    "session/submit",
+                    json!({"thread_id": thread, "op": user_input(prompt)}),
+                )
+                .await;
+            let seen = client.until(is_completed).await;
+            let EventKind::TurnCompleted { turn } = &seen.last().unwrap().event.event else {
+                unreachable!()
+            };
+            completed.push((turn.status, turn.error.clone()));
+        }
+        assert_eq!(
+            completed,
+            vec![
+                (TurnStatus::Completed, None),
+                (TurnStatus::Failed, Some("the script has no turn 1".into())),
+            ]
+        );
+        client
+            .ok("session/close", json!({"thread_id": thread}))
+            .await;
+        opened.path
+    };
+
+    fixture.script(json!({"turns": [
+        {"steps": [{"op": "turn_end", "status": "interrupted"}]},
+        {"steps": [{"op": "text", "text": "ok again"}]},
+    ]}));
+    let expected = vec![
+        (TurnStatus::Completed, None),
+        (TurnStatus::Failed, Some("the script has no turn 1".into())),
+        (TurnStatus::Interrupted, None),
+        (TurnStatus::Completed, None),
+        (TurnStatus::Failed, Some("the script has no turn 2".into())),
+    ];
+    {
+        let mut client = fixture.client().await;
+        let reopened = snapshot(client.ok("session/open", json!({"path": path})).await);
+        let thread = reopened.thread_id.0.clone();
+        assert_eq!(thread_turns(&reopened.events), expected[..2]);
+
+        for prompt in ["turn 3", "turn 4", "turn 5"] {
+            client
+                .ok(
+                    "session/submit",
+                    json!({"thread_id": thread, "op": user_input(prompt)}),
+                )
+                .await;
+            client.until(is_completed).await;
+        }
+        let snap = snapshot(
+            client
+                .ok("session/snapshot", json!({"thread_id": thread}))
+                .await,
+        );
+        assert_eq!(thread_turns(&snap.events), expected);
+        client
+            .ok("session/close", json!({"thread_id": thread}))
+            .await;
+    }
+
+    let mut client = fixture.client().await;
+    let reopened = snapshot(client.ok("session/open", json!({"path": path})).await);
+    assert_eq!(thread_turns(&reopened.events), expected);
+}
+
+#[tokio::test]
+async fn derived_turn_persists_turn_end_and_crash_truncated_derived_turn_reopens_interrupted() {
+    let fixture = Fixture::new();
+    fixture.script(late_script());
+    let path = {
+        let mut client = fixture.client().await;
+        let opened = open_fake(&mut client, &fixture).await;
+        let thread = opened.thread_id.0.clone();
+        client
+            .ok(
+                "session/submit",
+                json!({"thread_id": thread, "op": user_input("go")}),
+            )
+            .await;
+        client.until(is_completed).await;
+        let seen = client
+            .until(|kind| matches!(kind, EventKind::ApprovalRequested { .. }))
+            .await;
+        let EventKind::ApprovalRequested { approval_id, .. } = &seen.last().unwrap().event.event
+        else {
+            unreachable!()
+        };
+        client
+            .ok(
+                "session/submit",
+                json!({"thread_id": thread, "op": {"kind": "approval_response",
+                    "approval_id": approval_id, "decision": {"kind": "allow_once"}}}),
+            )
+            .await;
+        client.until(is_completed).await;
+        client
+            .ok("session/close", json!({"thread_id": thread}))
+            .await;
+        opened.path
+    };
+
+    let entries = jsonl_entries(&path);
+    let turn_ends: Vec<_> = entries
+        .iter()
+        .filter(|entry| {
+            entry.get("custom_kind").and_then(Value::as_str) == Some("runtime.turn_end")
+        })
+        .collect();
+    assert_eq!(
+        turn_ends.len(),
+        2,
+        "both root and derived turns persist runtime.turn_end: {turn_ends:?}"
+    );
+
+    let mut client = fixture.client().await;
+    let reopened = snapshot(client.ok("session/open", json!({"path": path})).await);
+    assert_eq!(
+        thread_turns(&reopened.events),
+        vec![(TurnStatus::Completed, None), (TurnStatus::Completed, None)]
+    );
+    client
+        .ok("session/close", json!({"thread_id": reopened.thread_id}))
+        .await;
+
+    let truncated = entries[..entries.len() - 1].to_vec();
+    write_jsonl(&path, &truncated);
+    let crashed = snapshot(client.ok("session/open", json!({"path": path})).await);
+    assert_eq!(
+        thread_turns(&crashed.events),
+        vec![
+            (TurnStatus::Completed, None),
+            (TurnStatus::Interrupted, None),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn crash_truncated_new_session_and_legacy_session_reopen_with_expected_statuses() {
+    let fixture = Fixture::new();
+    fixture.script(json!({"turns": [
+        {"steps": [{"op": "text", "text": "hello"}]},
+    ]}));
+    let path = {
+        let mut client = fixture.client().await;
+        let opened = open_fake(&mut client, &fixture).await;
+        client
+            .ok(
+                "session/submit",
+                json!({"thread_id": opened.thread_id, "op": user_input("first")}),
+            )
+            .await;
+        client.until(is_completed).await;
+        client
+            .ok("session/close", json!({"thread_id": opened.thread_id}))
+            .await;
+        opened.path
+    };
+
+    let entries = jsonl_entries(&path);
+    assert_eq!(
+        entries
+            .last()
+            .and_then(|e| e.get("custom_kind"))
+            .and_then(Value::as_str),
+        Some("runtime.turn_end")
+    );
+
+    let crashed_entries = entries[..entries.len() - 1].to_vec();
+    write_jsonl(&path, &crashed_entries);
+    let mut client = fixture.client().await;
+    let crashed = snapshot(client.ok("session/open", json!({"path": path})).await);
+    assert_eq!(
+        thread_turns(&crashed.events),
+        vec![(TurnStatus::Interrupted, None)]
+    );
+    client
+        .ok("session/close", json!({"thread_id": crashed.thread_id}))
+        .await;
+
+    let mut legacy_entries = crashed_entries;
+    for entry in &mut legacy_entries {
+        if entry.get("custom_kind").and_then(Value::as_str) == Some("runtime.thread")
+            && let Some(data) = entry.get_mut("data").and_then(Value::as_object_mut)
+        {
+            data.remove("turn_end");
+        }
+    }
+    write_jsonl(&path, &legacy_entries);
+
+    let legacy = snapshot(client.ok("session/open", json!({"path": path})).await);
+    assert_eq!(
+        thread_turns(&legacy.events),
+        vec![(TurnStatus::Completed, None)]
+    );
+    client
+        .ok(
+            "session/submit",
+            json!({"thread_id": legacy.thread_id, "op": user_input("second")}),
+        )
+        .await;
+    client.until(is_completed).await;
+    client
+        .ok("session/close", json!({"thread_id": legacy.thread_id}))
+        .await;
+
+    let upgraded = jsonl_entries(&path);
+    let reopened = snapshot(client.ok("session/open", json!({"path": path})).await);
+    assert_eq!(
+        thread_turns(&reopened.events),
+        vec![(TurnStatus::Completed, None), (TurnStatus::Completed, None)]
+    );
+    client
+        .ok("session/close", json!({"thread_id": reopened.thread_id}))
+        .await;
+
+    write_jsonl(&path, &upgraded[..upgraded.len() - 1]);
+    let legacy_then_crashed = snapshot(client.ok("session/open", json!({"path": path})).await);
+    assert_eq!(
+        thread_turns(&legacy_then_crashed.events),
+        vec![
+            (TurnStatus::Completed, None),
+            (TurnStatus::Interrupted, None),
+        ]
+    );
+}

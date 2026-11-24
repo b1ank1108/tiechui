@@ -682,4 +682,57 @@ mod tests {
         }));
         assert!(p.btw_view().is_none());
     }
+
+    #[test]
+    fn snapshot_preserves_distinct_error_per_failed_turn() {
+        let mut p = Projection::default();
+        p.apply(&event(EventKind::ThreadStarted {
+            thread: Thread {
+                id: ThreadId("t".into()),
+                epoch: SessionEpoch(1),
+                turns: vec![],
+            },
+            replay: false,
+        }));
+        for (id, message) in [("t1", "first failure"), ("t2", "second failure")] {
+            p.apply(&event(EventKind::TurnStarted {
+                turn: Turn {
+                    id: TurnId(id.into()),
+                    status: TurnStatus::InProgress,
+                    items: vec![],
+                    started_at: 1,
+                    ended_at: None,
+                    error: None,
+                },
+            }));
+            p.apply(&event(EventKind::Error {
+                message: message.into(),
+            }));
+            p.apply(&event(EventKind::TurnCompleted {
+                turn: Turn {
+                    id: TurnId(id.into()),
+                    status: TurnStatus::Failed,
+                    items: vec![],
+                    started_at: 1,
+                    ended_at: Some(2),
+                    error: Some(message.into()),
+                },
+            }));
+        }
+        let snapshot = p.snapshot();
+        let EventKind::ThreadStarted { thread, .. } = &snapshot[0].event else {
+            panic!("expected ThreadStarted first: {snapshot:?}");
+        };
+        assert_eq!(
+            thread
+                .turns
+                .iter()
+                .map(|t| (t.id.0.as_str(), t.status, t.error.as_deref()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("t1", TurnStatus::Failed, Some("first failure")),
+                ("t2", TurnStatus::Failed, Some("second failure")),
+            ]
+        );
+    }
 }

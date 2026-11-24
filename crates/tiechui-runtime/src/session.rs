@@ -140,6 +140,7 @@ pub async fn open_session(
         model: ModelId(started.model.id.clone()),
     };
     let (context, total) = history::usage(&store);
+    let tracks_turn_end = history::tracks_turn_end(&store);
     let initial_models = vec![started.model.clone()];
     let persist_initial_model = requested_model.is_some_and(|m| is_new || m != started.model.id);
     let session = Session {
@@ -157,6 +158,7 @@ pub async fn open_session(
         commands: Vec::new(),
         model_ref,
         persist_initial_model,
+        tracks_turn_end,
         events,
         turn: None,
         last_turn: None,
@@ -230,6 +232,7 @@ struct Session {
     commands: Vec<CommandInfo>,
     model_ref: ModelRef,
     persist_initial_model: bool,
+    tracks_turn_end: bool,
     events: broadcast::Sender<Event>,
     turn: Option<OpenTurn>,
     last_turn: Option<TurnId>,
@@ -306,7 +309,7 @@ impl Session {
 
     async fn close(&mut self) {
         self.cancel_approvals(ApprovalDecision::Cancel).await;
-        self.complete(TurnStatus::Interrupted).await;
+        self.complete(TurnStatus::Interrupted, None).await;
         self.backend.shutdown().await;
     }
 
@@ -347,6 +350,7 @@ impl Session {
         if self.resume.as_deref() != Some(self.started.external_id.as_str()) {
             let kind = history::thread_entry(&self.started.external_id);
             self.append(kind).await?;
+            self.tracks_turn_end = true;
         }
         if std::mem::take(&mut self.persist_initial_model) {
             self.append(EntryKind::ModelChange {
@@ -434,12 +438,22 @@ impl Session {
         self.complete_item(item);
     }
 
+    async fn ensure_turn_end_tracking(&mut self) -> Result<(), String> {
+        if !self.tracks_turn_end {
+            let kind = history::thread_entry(&self.started.external_id);
+            self.append(kind).await?;
+            self.tracks_turn_end = true;
+        }
+        Ok(())
+    }
+
     async fn start_root_turn(
         &mut self,
         submission: SubmissionId,
         content: Vec<InputContent>,
     ) -> Result<(), String> {
         self.submission = Some(submission);
+        self.ensure_turn_end_tracking().await?;
         let entry = self.append(history::user_entry(&content)).await?;
         let turn = Turn {
             id: TurnId(entry.clone()),
@@ -460,8 +474,10 @@ impl Session {
         }));
         let _ = self.capture_snapshot(&entry).await;
         if let Err(error) = self.backend.start_turn(&content).await {
-            self.emit(EventKind::Error { message: error });
-            self.complete(TurnStatus::Failed).await;
+            self.emit(EventKind::Error {
+                message: error.clone(),
+            });
+            self.complete(TurnStatus::Failed, Some(error)).await;
         }
         Ok(())
     }
@@ -507,6 +523,7 @@ impl Session {
             .last_turn
             .clone()
             .unwrap_or_else(|| TurnId(self.thread.0.clone()));
+        self.ensure_turn_end_tracking().await?;
         let entry = self.append(history::derived_entry(&from, reason)).await?;
         let marker = history::marker_item(&entry, &from, reason);
         let turn = Turn {
@@ -528,17 +545,24 @@ impl Session {
 
     async fn close_derived(&mut self, status: TurnStatus) {
         if self.turn.as_ref().is_some_and(|open| open.derived) {
-            self.complete(status).await;
+            self.complete(status, None).await;
         }
     }
 
-    async fn complete(&mut self, status: TurnStatus) {
+    async fn complete(&mut self, status: TurnStatus, error: Option<String>) {
         self.interrupt_at = None;
         if let Some(open) = self.turn.take() {
             let mut turn = open.turn;
             turn.status = status;
             turn.ended_at = Some(tiechui_session::now_ms());
+            turn.error = history::turn_error(status, error.as_deref());
             self.last_turn = Some(turn.id.clone());
+            let entry = history::turn_end_entry(&turn.id, turn.status, turn.error.as_deref());
+            if let Err(message) = self.append(entry).await {
+                self.emit(EventKind::Error { message });
+            } else {
+                self.tracks_turn_end = true;
+            }
             if !open.derived {
                 let _ = self
                     .capture_snapshot(&tiechui_module_rewind::end_anchor(&turn.id.0))
@@ -769,7 +793,7 @@ impl Session {
                 ),
             });
             self.cancel_approvals(ApprovalDecision::Cancel).await;
-            self.complete(TurnStatus::Interrupted).await;
+            self.complete(TurnStatus::Interrupted, None).await;
             self.drain_queue().await?;
         }
         Ok(())
@@ -830,10 +854,12 @@ impl Session {
                 Ok(())
             }
             BackendEvent::TurnCompleted { status, error } => {
-                if let Some(message) = error {
-                    self.emit(EventKind::Error { message });
+                if let Some(message) = &error {
+                    self.emit(EventKind::Error {
+                        message: message.clone(),
+                    });
                 }
-                self.complete(status).await;
+                self.complete(status, error).await;
                 self.drain_queue().await
             }
             BackendEvent::Idle => {
@@ -1045,18 +1071,20 @@ mod tests {
         calls: Arc<Mutex<Vec<String>>>,
         events: Option<mpsc::Receiver<BackendEvent>>,
         steer: Steered,
+        start_errors: Arc<Mutex<VecDeque<Result<(), String>>>>,
     }
 
     #[async_trait]
     impl Backend for Mock {
         async fn start(
             &mut self,
-            _: StartParams,
+            params: StartParams,
         ) -> Result<(Started, mpsc::Receiver<BackendEvent>), String> {
+            let external_id = params.resume.clone().unwrap_or_else(|| "ext-1".into());
             Ok((
                 Started {
-                    external_id: "ext-1".into(),
-                    resumed: false,
+                    external_id,
+                    resumed: params.resume.is_some(),
                     model: ModelInfo {
                         provider: "mock".into(),
                         id: "m".into(),
@@ -1074,6 +1102,9 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(format!("turn {}", text(input)));
+            if let Some(result) = self.start_errors.lock().unwrap().pop_front() {
+                return result;
+            }
             Ok(())
         }
         async fn steer(&mut self, input: &[InputContent]) -> Result<Steered, String> {
@@ -1108,10 +1139,12 @@ mod tests {
 
     struct Harness {
         _home: tempfile::TempDir,
+        path: PathBuf,
         submissions: mpsc::Sender<Submission>,
         events: broadcast::Receiver<Event>,
         backend: mpsc::Sender<BackendEvent>,
         calls: Arc<Mutex<Vec<String>>>,
+        start_errors: Arc<Mutex<VecDeque<Result<(), String>>>>,
         task: tokio::task::JoinHandle<Result<(), String>>,
         shutdown: CancellationToken,
         next: u64,
@@ -1127,6 +1160,7 @@ mod tests {
         std::fs::create_dir_all(&cwd).unwrap();
         let (backend, rx) = mpsc::channel(64);
         let calls = Arc::new(Mutex::new(Vec::new()));
+        let start_errors = Arc::new(Mutex::new(VecDeque::new()));
         let mut config = SessionConfig::new(home.path().join("home"), Open::New { cwd });
         config.interrupt_window = window;
         let shutdown = CancellationToken::new();
@@ -1137,6 +1171,7 @@ mod tests {
                 calls: calls.clone(),
                 events: Some(rx),
                 steer,
+                start_errors: start_errors.clone(),
             }),
             config,
             shutdown.clone(),
@@ -1145,10 +1180,12 @@ mod tests {
         .unwrap();
         Harness {
             _home: home,
+            path: opened.path,
             submissions: opened.handle.submissions,
             events: opened.handle.events,
             backend,
             calls,
+            start_errors,
             task: opened.handle.task,
             shutdown,
             next: 0,
@@ -1554,5 +1591,199 @@ mod tests {
         let turns = history::turns(&store);
         assert_eq!(turns.len(), 1);
         assert_eq!(turns[0].items.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn live_and_reopened_turns_preserve_failed_errors_interrupted_and_derived_status() {
+        let mut h = harness(Steered::Accepted, RuntimeCapabilities::minimal(), WINDOW).await;
+
+        h.input("fail backend", InputDelivery::FollowUp).await;
+        h.until(started).await;
+        h.backend
+            .send(BackendEvent::TurnCompleted {
+                status: TurnStatus::Failed,
+                error: Some("backend 503".into()),
+            })
+            .await
+            .unwrap();
+        let seen = h.until(is_turn_completed).await;
+        assert!(
+            seen.iter()
+                .any(|e| matches!(e, EventKind::Error { message } if message == "backend 503"))
+        );
+        let EventKind::TurnCompleted { turn } = seen.last().unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(
+            (turn.status, turn.error.as_deref()),
+            (TurnStatus::Failed, Some("backend 503"))
+        );
+
+        h.start_errors
+            .lock()
+            .unwrap()
+            .push_back(Err("start_turn rejected".into()));
+        h.input("fail start", InputDelivery::FollowUp).await;
+        let seen = h.until(is_turn_completed).await;
+        let EventKind::TurnCompleted { turn } = seen.last().unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(
+            (turn.status, turn.error.as_deref()),
+            (TurnStatus::Failed, Some("start_turn rejected"))
+        );
+
+        h.input("interrupt me", InputDelivery::FollowUp).await;
+        h.until(started).await;
+        h.backend
+            .send(BackendEvent::TurnCompleted {
+                status: TurnStatus::Interrupted,
+                error: Some("ignored non-failure error".into()),
+            })
+            .await
+            .unwrap();
+        let seen = h.until(is_turn_completed).await;
+        let EventKind::TurnCompleted { turn } = seen.last().unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(
+            (turn.status, turn.error.as_deref()),
+            (TurnStatus::Interrupted, None)
+        );
+
+        h.backend
+            .send(BackendEvent::ItemCompleted(BackendItem::root(
+                KnownItem::AssistantMessage {
+                    id: ItemId("late".into()),
+                    text: "derived text".into(),
+                },
+            )))
+            .await
+            .unwrap();
+        h.until(started).await;
+        h.backend.send(BackendEvent::Idle).await.unwrap();
+        let seen = h.until(is_turn_completed).await;
+        let EventKind::TurnCompleted { turn } = seen.last().unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(
+            (turn.status, turn.error.as_deref()),
+            (TurnStatus::Completed, None)
+        );
+
+        let path = h.path.clone();
+        h.shutdown.cancel();
+        let _ = h.task.await;
+
+        let store = SessionStore::open_read_only(&path, &CancellationToken::new()).unwrap();
+        let summary: Vec<_> = history::turns(&store)
+            .into_iter()
+            .map(|t| (t.status, t.error))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (TurnStatus::Failed, Some("backend 503".into())),
+                (TurnStatus::Failed, Some("start_turn rejected".into())),
+                (TurnStatus::Interrupted, None),
+                (TurnStatus::Completed, None),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn reopened_legacy_session_tracks_new_turns_without_reclassifying_old_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let cwd = dir.path().join("work");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let mut store =
+            SessionStore::create_for_runtime(&home, &cwd, "mock", &CancellationToken::new())
+                .unwrap();
+        store
+            .append(
+                EntryKind::Custom {
+                    kind: history::THREAD_ENTRY.into(),
+                    data: serde_json::json!({ "id": "ext-legacy" }),
+                },
+                &CancellationToken::new(),
+            )
+            .unwrap();
+        store
+            .append(
+                history::user_entry(&[InputContent::Text {
+                    text: "old turn".into(),
+                }]),
+                &CancellationToken::new(),
+            )
+            .unwrap();
+        let path = store.path().to_path_buf();
+        drop(store);
+
+        let (backend, rx) = mpsc::channel(64);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let shutdown = CancellationToken::new();
+        let opened = open_session(
+            "mock",
+            RuntimeCapabilities::minimal(),
+            Box::new(Mock {
+                calls,
+                events: Some(rx),
+                steer: Steered::Accepted,
+                start_errors: Arc::new(Mutex::new(VecDeque::new())),
+            }),
+            SessionConfig::new(home, Open::Path(path.clone())),
+            shutdown.clone(),
+        )
+        .await
+        .unwrap();
+        let mut h = Harness {
+            _home: dir,
+            path: opened.path,
+            submissions: opened.handle.submissions,
+            events: opened.handle.events,
+            backend,
+            calls: Arc::new(Mutex::new(Vec::new())),
+            start_errors: Arc::new(Mutex::new(VecDeque::new())),
+            task: opened.handle.task,
+            shutdown,
+            next: 0,
+        };
+        let initial = h
+            .until(|kind| matches!(kind, EventKind::ThreadStarted { .. }))
+            .await;
+        let EventKind::ThreadStarted { thread, .. } = initial.last().unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(thread.turns.len(), 1);
+        assert_eq!(thread.turns[0].status, TurnStatus::Completed);
+
+        h.input("new turn", InputDelivery::FollowUp).await;
+        h.until(started).await;
+        let crashed_copy = h._home.path().join("crashed.jsonl");
+        std::fs::copy(&path, &crashed_copy).unwrap();
+        let crashed_store =
+            SessionStore::open_read_only(&crashed_copy, &CancellationToken::new()).unwrap();
+        assert_eq!(
+            history::turns(&crashed_store)
+                .into_iter()
+                .map(|t| t.status)
+                .collect::<Vec<_>>(),
+            vec![TurnStatus::Completed, TurnStatus::Interrupted]
+        );
+
+        h.backend.send(completed()).await.unwrap();
+        h.until(is_turn_completed).await;
+        h.shutdown.cancel();
+        let _ = h.task.await;
+        let completed_store =
+            SessionStore::open_read_only(&path, &CancellationToken::new()).unwrap();
+        assert_eq!(
+            history::turns(&completed_store)
+                .into_iter()
+                .map(|t| t.status)
+                .collect::<Vec<_>>(),
+            vec![TurnStatus::Completed, TurnStatus::Completed]
+        );
     }
 }
