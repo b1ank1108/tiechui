@@ -370,18 +370,18 @@ pub fn turns(store: &SessionStore) -> Vec<Turn> {
 
 struct TurnBuilder {
     turns: Vec<Turn>,
+    unclosed_tracked: Vec<bool>,
     turn_ends: HashMap<TurnId, TurnEndRecord>,
     tracks_turn_end: bool,
-    unclosed_last_turn: bool,
 }
 
 impl TurnBuilder {
     fn new() -> Self {
         Self {
             turns: Vec::new(),
+            unclosed_tracked: Vec::new(),
             turn_ends: HashMap::new(),
             tracks_turn_end: false,
-            unclosed_last_turn: false,
         }
     }
 
@@ -391,7 +391,7 @@ impl TurnBuilder {
             EntryKind::Message {
                 message, details, ..
             } if push_message(&mut self.turns, entry, message, details.as_ref()) => {
-                self.unclosed_last_turn = self.tracks_turn_end;
+                self.unclosed_tracked.push(self.tracks_turn_end);
             }
             _ => {}
         }
@@ -404,7 +404,7 @@ impl TurnBuilder {
             }
             TURN_END_ENTRY => self.record_turn_end(entry, data),
             DERIVED_ENTRY if push_derived(&mut self.turns, entry, data) => {
-                self.unclosed_last_turn = self.tracks_turn_end;
+                self.unclosed_tracked.push(self.tracks_turn_end);
             }
             ITEM_ENTRY => push_runtime_item(&mut self.turns, entry, data),
             _ => {}
@@ -416,6 +416,11 @@ impl TurnBuilder {
             return;
         };
         let error = turn_error(end.status, end.error.as_deref());
+        if let Some(pos) = self.turns.iter().rposition(|turn| turn.id == end.turn) {
+            for slot in &mut self.unclosed_tracked[pos..] {
+                *slot = false;
+            }
+        }
         self.turn_ends.insert(
             end.turn,
             TurnEndRecord {
@@ -425,22 +430,17 @@ impl TurnBuilder {
             },
         );
         self.tracks_turn_end = true;
-        self.unclosed_last_turn = false;
     }
 
     fn finish(mut self) -> Vec<Turn> {
-        for turn in &mut self.turns {
+        for (turn, unclosed) in self.turns.iter_mut().zip(self.unclosed_tracked) {
             if let Some(end) = self.turn_ends.get(&turn.id) {
                 turn.status = end.status;
                 turn.error = end.error.clone();
                 turn.ended_at = Some(end.ended_at);
+            } else if unclosed {
+                turn.status = TurnStatus::Interrupted;
             }
-        }
-        if self.unclosed_last_turn
-            && let Some(last) = self.turns.last_mut()
-            && !self.turn_ends.contains_key(&last.id)
-        {
-            last.status = TurnStatus::Interrupted;
         }
         self.turns
     }
@@ -821,6 +821,29 @@ mod tests {
             restored
                 .iter()
                 .all(|turn| turn.status == TurnStatus::Completed && turn.error.is_none())
+        );
+    }
+
+    #[test]
+    fn turns_keeps_earlier_crashed_turn_interrupted_after_later_turn_completes() {
+        let (_dir, mut store) = new_store();
+        append(&mut store, thread_entry("ext-crash-continue"));
+        append(&mut store, text_user("crashed turn"));
+        append(&mut store, assistant_text("partial"));
+        let (t2, _) = append(&mut store, text_user("later completed turn"));
+        append(&mut store, assistant_text("done"));
+        append(&mut store, raw_turn_end(&t2, "completed", None));
+
+        let restored = turns(&store);
+        assert_eq!(
+            restored
+                .iter()
+                .map(|turn| (turn.status, turn.error.as_deref()))
+                .collect::<Vec<_>>(),
+            vec![
+                (TurnStatus::Interrupted, None),
+                (TurnStatus::Completed, None)
+            ]
         );
     }
 }
