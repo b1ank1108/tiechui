@@ -58,6 +58,9 @@ fn main() {
             let version = std::env::var("FAKE_CLAUDE_VERSION").unwrap_or("2.1.322".into());
             println!("{version} (Claude Code)");
         }
+        #[cfg(unix)]
+        Some("--sleeper") => sleep_while_server_lives(args[1].parse().unwrap()),
+        #[cfg(not(unix))]
         Some("--sleeper") => std::thread::sleep(Duration::from_secs(600)),
         _ => serve(&args),
     }
@@ -91,7 +94,14 @@ fn replace_id(value: &mut Value, id: &Value) {
 }
 
 fn serve(args: &[String]) {
-    watch_parent();
+    let mut sleeper = Command::new(std::env::current_exe().unwrap());
+    sleeper
+        .arg("--sleeper")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    sleeper.arg(watch_parent().to_string());
     let base = std::env::var("FAKE_CLAUDE_SCRIPT").unwrap();
     let numbered = format!("{base}.{}", launch_index());
     let script = std::fs::read_to_string(&numbered)
@@ -120,7 +130,7 @@ fn serve(args: &[String]) {
             writeln!(stdout, "{frame}").unwrap();
             stdout.flush().unwrap();
         } else {
-            act(&step);
+            act(&step, &mut sleeper);
         }
     }
     for text in inbound.map_while(Result::ok) {
@@ -147,7 +157,7 @@ fn expect(
     actual
 }
 
-fn act(step: &Value) {
+fn act(step: &Value, sleeper: &mut Command) {
     if let Some(ms) = step.get("sleep_ms").and_then(Value::as_u64) {
         std::thread::sleep(Duration::from_millis(ms));
     } else if step.get("hang").is_some() {
@@ -167,13 +177,7 @@ fn act(step: &Value) {
         )
         .unwrap();
     } else if let Some(file) = step.get("grandchild").and_then(Value::as_str) {
-        let child = Command::new(std::env::current_exe().unwrap())
-            .arg("--sleeper")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+        let child = sleeper.spawn().unwrap();
         std::fs::write(file, child.id().to_string()).unwrap();
     } else if step.get("close_stdin").is_some() {
         close_stdin();
@@ -196,7 +200,7 @@ fn close_stdin() {
 }
 
 #[cfg(unix)]
-fn watch_parent() {
+fn watch_parent() -> libc::pid_t {
     let parent = unsafe { libc::getppid() };
     if parent <= 1 {
         kill_self_group();
@@ -209,6 +213,7 @@ fn watch_parent() {
             }
         }
     });
+    parent
 }
 
 #[cfg(unix)]
@@ -222,5 +227,12 @@ fn kill_self_group() -> ! {
     std::process::exit(1);
 }
 
-#[cfg(not(unix))]
-fn watch_parent() {}
+// EOF can make the fake exit before its watchdog runs. Watching the app-server also leaves
+// group cleanup to session/close while the server is alive.
+#[cfg(unix)]
+fn sleep_while_server_lives(server: libc::pid_t) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(600);
+    while std::time::Instant::now() < deadline && unsafe { libc::kill(server, 0) } == 0 {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}

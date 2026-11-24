@@ -2808,6 +2808,29 @@ async fn closing_the_session_leaves_no_claude_or_grandchild_behind() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn dropping_the_client_reaps_fake_and_grandchild_even_when_stdin_reaches_eof() {
+    for tail in [
+        None,
+        Some(user_message("never sent")),
+        Some(json!({"hang": true})),
+    ] {
+        let fixture = Fixture::new();
+        let (pid, child) = (fixture.path("fake.pid"), fixture.path("child.pid"));
+        let mut steps = vec![json!({"self_pid": pid}), json!({"grandchild": child})];
+        steps.extend(handshake());
+        steps.extend(tail);
+        fixture.script(steps);
+        let mut client = fixture.client();
+        open(&mut client, &fixture, None).await;
+        let (fake, grandchild) = (pid_in(&pid), pid_in(&child));
+        drop(client);
+        assert!(gone_within(fake, Duration::from_secs(3)).await);
+        assert!(gone_within(grandchild, Duration::from_secs(3)).await);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn a_claude_that_never_answers_initialize_times_out_and_is_killed() {
     let fixture = Fixture::new();
     let pid = fixture.path("fake.pid");
