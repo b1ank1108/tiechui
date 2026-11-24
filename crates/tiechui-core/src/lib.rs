@@ -408,9 +408,15 @@ impl SessionActor {
 
     fn publish_session(&self) {
         self.bind_actors();
+        let model = self.model_info(&self.model);
+        let thinking = if model.thinking_levels.is_empty() {
+            self.requested
+        } else {
+            self.thinking
+        };
         self.emit(EventKind::SessionUpdated {
-            model: self.model_info(&self.model),
-            thinking: protocol_thinking(self.thinking),
+            model,
+            thinking: protocol_thinking(thinking),
             context: self.context.map(tokens),
             total: tokens(self.total),
         });

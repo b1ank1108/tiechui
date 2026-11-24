@@ -63,7 +63,9 @@ impl ModelProvider for FakeProvider {
     }
 
     fn thinking_levels(&self, model: &ModelId) -> Vec<Option<ReasoningLevel>> {
-        if model.0 == "plain" {
+        if model.0 == "empty" {
+            vec![]
+        } else if model.0 == "plain" {
             vec![None]
         } else {
             std::iter::once(None)
@@ -1626,7 +1628,7 @@ async fn thinking_is_clamped_per_model_and_the_requested_level_returns() {
         level: ThinkingLevel::High,
     })
     .await;
-    for model in ["plain", "b"] {
+    for model in ["plain", "empty", "b"] {
         h.send(Op::SetModel {
             provider: "fake".into(),
             model: model.into(),
@@ -1634,7 +1636,7 @@ async fn thinking_is_clamped_per_model_and_the_requested_level_returns() {
         .await;
     }
     let mut levels = Vec::new();
-    for _ in 0..4 {
+    for _ in 0..5 {
         let event = h
             .until(|event| matches!(event, EventKind::SessionUpdated { .. }))
             .await;
@@ -1650,6 +1652,7 @@ async fn thinking_is_clamped_per_model_and_the_requested_level_returns() {
         [
             ("a".into(), ThinkingLevel::High, 7),
             ("plain".into(), ThinkingLevel::Off, 1),
+            ("empty".into(), ThinkingLevel::High, 0),
             ("b".into(), ThinkingLevel::High, 7),
         ]
     );
