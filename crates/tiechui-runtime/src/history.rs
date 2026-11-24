@@ -3,12 +3,11 @@
 //!
 //! - header `runtime`: the runtime that runs the session, fixed when the file is created, so a
 //!   listing and a reopen know it without reading entries;
-//! - `runtime.thread` entry: the external thread id (with `turn_end: true` when turn-end tracking
-//!   is enabled). It is an entry, not a header field, because it can change (a resume the runtime
-//!   refuses starts a new thread) and the file is append-only; the latest one on the branch wins;
+//! - `runtime.thread` entry: the external thread id. It is an entry, not a header field, because
+//!   it can change (a resume the runtime refuses starts a new thread) and the file is
+//!   append-only; the latest one on the branch wins;
 //! - `runtime.item` entry: an item messages cannot express (a sub-agent's item or status);
-//! - `runtime.derived_turn` entry: opens a derived turn;
-//! - `runtime.turn_end` entry: records a turn's terminal status and optional failure message.
+//! - `runtime.derived_turn` entry: opens a derived turn.
 
 use std::collections::HashMap;
 
@@ -29,8 +28,8 @@ pub const TURN_END_ENTRY: &str = "runtime.turn_end";
 #[derive(Serialize, Deserialize)]
 struct ThreadData {
     id: String,
-    #[serde(default)]
-    turn_end: bool,
+    #[serde(default, rename = "turn_end")]
+    tracks_turn_end: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -64,7 +63,11 @@ pub fn turn_error(status: TurnStatus, error: Option<&str>) -> Option<String> {
 pub fn thread_entry(external_id: &str) -> EntryKind {
     EntryKind::Custom {
         kind: THREAD_ENTRY.into(),
-        data: json!({ "id": external_id, "turn_end": true }),
+        data: serde_json::to_value(ThreadData {
+            id: external_id.into(),
+            tracks_turn_end: true,
+        })
+        .unwrap_or(Value::Null),
     }
 }
 
@@ -337,7 +340,7 @@ pub fn user_item_id(entry: &str) -> ItemId {
 }
 
 fn thread_tracks_turn_end(data: &Value) -> bool {
-    serde_json::from_value::<ThreadData>(data.clone()).is_ok_and(|thread| thread.turn_end)
+    serde_json::from_value::<ThreadData>(data.clone()).is_ok_and(|thread| thread.tracks_turn_end)
 }
 
 pub fn tracks_turn_end(store: &SessionStore) -> bool {
