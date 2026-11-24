@@ -9,14 +9,12 @@
 //! - `runtime.item` entry: an item messages cannot express (a sub-agent's item or status);
 //! - `runtime.derived_turn` entry: opens a derived turn.
 
-use std::collections::HashMap;
-
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tiechui_model::{Content, Message, ReasoningLevel, Role, Usage};
 use tiechui_protocol::{
-    DerivedReason, DerivedTurnMarker, InputContent, Item, ItemId, KnownItem, ThinkingLevel,
-    TokenUsage, Turn, TurnId, TurnStatus,
+    DerivedReason, DerivedTurnMarker, InputContent, InputDelivery, Item, ItemId, KnownItem,
+    ThinkingLevel, TokenUsage, Turn, TurnId, TurnStatus,
 };
 use tiechui_session::{Entry, EntryKind, SessionStore};
 
@@ -44,12 +42,6 @@ struct TurnEndData {
     status: TurnStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     error: Option<String>,
-}
-
-struct TurnEndRecord {
-    status: TurnStatus,
-    error: Option<String>,
-    ended_at: u64,
 }
 
 pub fn turn_error(status: TurnStatus, error: Option<&str>) -> Option<String> {
@@ -97,7 +89,7 @@ pub fn derived_entry(derived_from: &TurnId, reason: DerivedReason) -> EntryKind 
     }
 }
 
-pub fn user_entry(content: &[InputContent]) -> EntryKind {
+pub fn user_entry(content: &[InputContent], delivery: InputDelivery) -> EntryKind {
     EntryKind::Message {
         message: Message {
             role: Role::User,
@@ -120,7 +112,7 @@ pub fn user_entry(content: &[InputContent]) -> EntryKind {
         model: None,
         stop_reason: None,
         reasoning: None,
-        details: None,
+        details: (delivery == InputDelivery::Steer).then(|| json!({ "runtime.steer": true })),
     }
 }
 
@@ -365,13 +357,12 @@ pub fn turns(store: &SessionStore) -> Vec<Turn> {
     for entry in on_branch(store) {
         builder.push_entry(entry);
     }
-    builder.finish()
+    builder.turns
 }
 
 struct TurnBuilder {
     turns: Vec<Turn>,
-    unclosed_tracked: Vec<bool>,
-    turn_ends: HashMap<TurnId, TurnEndRecord>,
+    last_closed: Option<usize>,
     tracks_turn_end: bool,
 }
 
@@ -379,8 +370,7 @@ impl TurnBuilder {
     fn new() -> Self {
         Self {
             turns: Vec::new(),
-            unclosed_tracked: Vec::new(),
-            turn_ends: HashMap::new(),
+            last_closed: None,
             tracks_turn_end: false,
         }
     }
@@ -391,7 +381,7 @@ impl TurnBuilder {
             EntryKind::Message {
                 message, details, ..
             } if push_message(&mut self.turns, entry, message, details.as_ref()) => {
-                self.unclosed_tracked.push(self.tracks_turn_end);
+                self.mark_open();
             }
             _ => {}
         }
@@ -404,10 +394,18 @@ impl TurnBuilder {
             }
             TURN_END_ENTRY => self.record_turn_end(entry, data),
             DERIVED_ENTRY if push_derived(&mut self.turns, entry, data) => {
-                self.unclosed_tracked.push(self.tracks_turn_end);
+                self.mark_open();
             }
             ITEM_ENTRY => push_runtime_item(&mut self.turns, entry, data),
             _ => {}
+        }
+    }
+
+    fn mark_open(&mut self) {
+        if self.tracks_turn_end
+            && let Some(turn) = self.turns.last_mut()
+        {
+            turn.status = TurnStatus::Interrupted;
         }
     }
 
@@ -415,34 +413,22 @@ impl TurnBuilder {
         let Ok(end) = serde_json::from_value::<TurnEndData>(data.clone()) else {
             return;
         };
-        let error = turn_error(end.status, end.error.as_deref());
-        if let Some(pos) = self.turns.iter().rposition(|turn| turn.id == end.turn) {
-            for slot in &mut self.unclosed_tracked[pos..] {
-                *slot = false;
-            }
-        }
-        self.turn_ends.insert(
-            end.turn,
-            TurnEndRecord {
-                status: end.status,
-                error,
-                ended_at: entry.timestamp,
-            },
-        );
         self.tracks_turn_end = true;
-    }
-
-    fn finish(mut self) -> Vec<Turn> {
-        for (turn, unclosed) in self.turns.iter_mut().zip(self.unclosed_tracked) {
-            if let Some(end) = self.turn_ends.get(&turn.id) {
-                turn.status = end.status;
-                turn.error = end.error.clone();
-                turn.ended_at = Some(end.ended_at);
-            } else if unclosed {
-                turn.status = TurnStatus::Interrupted;
-            }
+        let Some(pos) = self.turns.iter().rposition(|turn| turn.id == end.turn) else {
+            return;
+        };
+        if self.last_closed.is_none_or(|closed| pos > closed) {
+            // Older writers did not mark steers. The end record identifies their opening turn.
+            let steers = self.turns.split_off(pos + 1);
+            self.turns[pos]
+                .items
+                .extend(steers.into_iter().flat_map(|t| t.items));
+            self.last_closed = Some(pos);
         }
-        self.turns
+        let turn = &mut self.turns[pos];
+        turn.status = end.status;
+        turn.error = turn_error(end.status, end.error.as_deref());
+        turn.ended_at = Some(entry.timestamp);
     }
 }
 
@@ -478,11 +464,13 @@ fn push_message(
     message: &Message,
     details: Option<&Value>,
 ) -> bool {
-    let mut opened = false;
+    let steer = details.and_then(|d| d.get("runtime.steer")) == Some(&Value::Bool(true));
+    let opened = turns.is_empty() || (message.role == Role::User && !steer);
+    if opened {
+        turns.push(new_turn(&entry.id, entry.timestamp, vec![]));
+    }
     let mut items = Vec::new();
     if message.role == Role::User {
-        turns.push(new_turn(&entry.id, entry.timestamp, vec![]));
-        opened = true;
         items.push(Item::Known(KnownItem::UserMessage {
             id: user_item_id(&entry.id),
             content: input_content(&message.content),
@@ -492,10 +480,6 @@ fn push_message(
             let id = ItemId(format!("{}-{index}", entry.id));
             items.extend(content_item(message.role, content, id, details));
         }
-    }
-    if turns.is_empty() {
-        turns.push(new_turn(&entry.id, entry.timestamp, vec![]));
-        opened = true;
     }
     if let Some(turn) = turns.last_mut() {
         turn.items.extend(items);
@@ -616,7 +600,10 @@ mod tests {
     }
 
     fn text_user(text: &str) -> EntryKind {
-        user_entry(&[InputContent::Text { text: text.into() }])
+        user_entry(
+            &[InputContent::Text { text: text.into() }],
+            InputDelivery::FollowUp,
+        )
     }
 
     fn assistant_text(text: &str) -> EntryKind {
@@ -816,12 +803,31 @@ mod tests {
         append(&mut steered, assistant_text("both"));
         append(&mut steered, raw_turn_end(&t1, "completed", None));
         let restored = turns(&steered);
-        assert_eq!(restored.len(), 2);
-        assert!(
-            restored
-                .iter()
-                .all(|turn| turn.status == TurnStatus::Completed && turn.error.is_none())
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].items.len(), 3);
+        assert_eq!(restored[0].status, TurnStatus::Completed);
+    }
+
+    #[test]
+    fn crash_after_a_steer_keeps_both_messages_in_one_interrupted_turn() {
+        let (_dir, mut store) = new_store();
+        append(&mut store, thread_entry("ext"));
+        let (root, _) = append(&mut store, text_user("first"));
+        append(
+            &mut store,
+            user_entry(
+                &[InputContent::Text {
+                    text: "more".into(),
+                }],
+                InputDelivery::Steer,
+            ),
         );
+        append(&mut store, assistant_text("partial output"));
+        let turns = turns(&store);
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].id.0, root);
+        assert_eq!(turns[0].status, TurnStatus::Interrupted);
+        assert_eq!(turns[0].items.len(), 3);
     }
 
     #[test]

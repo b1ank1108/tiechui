@@ -180,7 +180,7 @@ impl Translator {
         self.out.flush().await;
         let detail = self.stderr.detail();
         self.out
-            .send_now(BackendEvent::Error(format!(
+            .send_now(BackendEvent::Exited(format!(
                 "codex app-server exited{detail}"
             )))
             .await;

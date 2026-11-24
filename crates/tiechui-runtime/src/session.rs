@@ -257,7 +257,7 @@ impl Session {
         shutdown: CancellationToken,
     ) -> Result<(), String> {
         let result = self.drive(&mut ops, &shutdown).await;
-        self.close().await;
+        self.close(result.as_ref().err().map(String::as_str)).await;
         result
     }
 
@@ -293,13 +293,7 @@ impl Session {
                 self.handle_backend(event).await?;
                 Ok(true)
             }
-            DriveStep::Backend(None) => {
-                let message = format!("{} exited", self.runtime);
-                self.emit(EventKind::Error {
-                    message: message.clone(),
-                });
-                Err(message)
-            }
+            DriveStep::Backend(None) => Err(format!("{} exited", self.runtime)),
             DriveStep::Expired => {
                 self.interrupt_expired().await?;
                 Ok(true)
@@ -307,9 +301,17 @@ impl Session {
         }
     }
 
-    async fn close(&mut self) {
+    async fn close(&mut self, error: Option<&str>) {
         self.cancel_approvals(ApprovalDecision::Cancel).await;
-        self.complete(TurnStatus::Interrupted, None).await;
+        if let Some(message) = error.filter(|_| self.interrupt_at.is_none()) {
+            self.emit(EventKind::Error {
+                message: message.to_owned(),
+            });
+            self.complete(TurnStatus::Failed, Some(message.to_owned()))
+                .await;
+        } else {
+            self.complete(TurnStatus::Interrupted, None).await;
+        }
         self.backend.shutdown().await;
     }
 
@@ -454,7 +456,9 @@ impl Session {
     ) -> Result<(), String> {
         self.submission = Some(submission);
         self.ensure_turn_end_tracking().await?;
-        let entry = self.append(history::user_entry(&content)).await?;
+        let entry = self
+            .append(history::user_entry(&content, InputDelivery::FollowUp))
+            .await?;
         let turn = Turn {
             id: TurnId(entry.clone()),
             status: TurnStatus::InProgress,
@@ -739,7 +743,9 @@ impl Session {
         if steer {
             match self.backend.steer(&content).await {
                 Ok(Steered::Accepted) => {
-                    let entry = self.append(history::user_entry(&content)).await?;
+                    let entry = self
+                        .append(history::user_entry(&content, InputDelivery::Steer))
+                        .await?;
                     self.show_item(Item::Known(KnownItem::UserMessage {
                         id: history::user_item_id(&entry),
                         content,
@@ -866,6 +872,7 @@ impl Session {
                 self.close_derived(TurnStatus::Completed).await;
                 self.drain_queue().await
             }
+            BackendEvent::Exited(message) => Err(message),
             BackendEvent::Error(message) => {
                 self.emit(EventKind::Error { message });
                 Ok(())
@@ -895,6 +902,7 @@ impl Session {
             | BackendEvent::Subagent(_)
             | BackendEvent::TurnCompleted { .. }
             | BackendEvent::Idle
+            | BackendEvent::Exited(_)
             | BackendEvent::Error(_) => Ok(()),
         }
     }
@@ -1711,9 +1719,12 @@ mod tests {
             .unwrap();
         store
             .append(
-                history::user_entry(&[InputContent::Text {
-                    text: "old turn".into(),
-                }]),
+                history::user_entry(
+                    &[InputContent::Text {
+                        text: "old turn".into(),
+                    }],
+                    InputDelivery::FollowUp,
+                ),
                 &CancellationToken::new(),
             )
             .unwrap();

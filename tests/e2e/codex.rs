@@ -1011,14 +1011,14 @@ async fn a_steer_codex_rejects_runs_as_the_next_turn() {
 }
 
 #[tokio::test]
-async fn a_steer_codex_accepts_joins_the_running_turn() {
+async fn accepted_steer_and_backend_exit_reopen_as_one_failed_turn() {
     let fixture = Fixture::new();
     let mut steps = handshake(("untrusted", "read-only"));
     steps.extend(turn_start("first", TURN));
     steps.extend([
         expect(json!({"method": "turn/steer", "params": {"expectedTurnId": TURN}})),
         answer(json!({"turnId": TURN})),
-        turn_done(TURN, "completed"),
+        json!({"exit": 2}),
     ]);
     fixture.script(steps);
     let mut client = fixture.client();
@@ -1041,6 +1041,25 @@ async fn a_steer_codex_accepts_joins_the_running_turn() {
         .filter(|frame| frame["method"] == "turn/start")
         .count();
     assert_eq!(turn_starts, 1);
+    let EventKind::TurnCompleted { turn: finished } = &events.last().unwrap().event.event else {
+        panic!("missing turn end");
+    };
+    assert_eq!(finished.status, TurnStatus::Failed);
+    assert_eq!(finished.error.as_deref(), Some("codex app-server exited"));
+    drop(client);
+    fixture.script(resumed());
+    let mut again = fixture.client();
+    let reopened = snapshot(again.ok("session/open", json!({"path": opened.path})).await);
+    let EventKind::ThreadStarted { thread, .. } = &reopened.events[0].event else {
+        panic!("missing thread");
+    };
+    let [restored] = thread.turns.as_slice() else {
+        panic!("expected a single turn after reopening: {:?}", thread.turns);
+    };
+    assert_eq!(restored.id, finished.id);
+    assert_eq!(restored.items, finished.items);
+    assert_eq!(restored.status, finished.status);
+    assert_eq!(restored.error, finished.error);
 }
 
 async fn running_turn(fixture: &Fixture) -> (Client, String, TurnId) {

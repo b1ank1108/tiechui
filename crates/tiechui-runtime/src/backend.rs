@@ -119,6 +119,7 @@ pub enum BackendEvent {
     /// Nothing runs any more, neither the root thread nor sub-agents.
     Idle,
     Error(String),
+    Exited(String),
 }
 
 /// A driver's connection to one external thread. Calls may wait on the runtime but must carry
