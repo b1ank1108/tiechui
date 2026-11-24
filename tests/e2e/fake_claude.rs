@@ -197,7 +197,6 @@ fn close_stdin() {
 
 #[cfg(unix)]
 fn watch_parent() {
-    // SAFETY: getppid has no preconditions.
     let parent = unsafe { libc::getppid() };
     if parent <= 1 {
         kill_self_group();
@@ -205,7 +204,6 @@ fn watch_parent() {
     std::thread::spawn(move || {
         loop {
             std::thread::sleep(Duration::from_millis(50));
-            // SAFETY: getppid has no preconditions.
             if unsafe { libc::getppid() } != parent {
                 kill_self_group();
             }
@@ -215,8 +213,6 @@ fn watch_parent() {
 
 #[cfg(unix)]
 fn kill_self_group() -> ! {
-    // SAFETY: getpid, getpgrp, and kill on our own process group have no memory-safety
-    // preconditions.
     unsafe {
         let pid = libc::getpid();
         if libc::getpgrp() == pid {
