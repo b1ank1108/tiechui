@@ -329,6 +329,376 @@ fn doctor_checks_scratch_root_and_entries_while_ignoring_interior_user_files() {
     );
 }
 
+fn make_dir_0700(path: &Path) {
+    fs::create_dir_all(path).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+fn setup_deploy_profile(root: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
+    let debug = root.join("d");
+    fs::create_dir_all(&debug).unwrap();
+    let binary = debug.join("chui");
+    fs::hard_link(env!("CARGO_BIN_EXE_chui"), &binary).unwrap();
+
+    let profile = root.join("p");
+    for rel in [
+        "",
+        "releases",
+        "releases/v1.0.0-abc123",
+        "releases/v0.9.0-prev",
+        "bin",
+        "libexec",
+        "libexec/tiechui",
+        "run",
+    ] {
+        make_dir_0700(&profile.join(rel));
+    }
+
+    for slot in ["v1.0.0-abc123", "v0.9.0-prev"] {
+        let slot_dir = profile.join("releases").join(slot);
+        for bin in ["chui", "rg"] {
+            let file = slot_dir.join(bin);
+            fs::write(&file, bin.as_bytes()).unwrap();
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let complete = slot_dir.join(".complete");
+        fs::write(&complete, b"").unwrap();
+        fs::set_permissions(&complete, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let activation = profile.join("activation.json");
+    fs::write(&activation, r#"{"active":"v1.0.0-abc123"}"#).unwrap();
+    fs::set_permissions(&activation, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let pid = profile.join("run/app-server.pid");
+    fs::write(&pid, "12345\n").unwrap();
+    fs::set_permissions(&pid, fs::Permissions::from_mode(0o600)).unwrap();
+
+    (binary, profile)
+}
+
+fn run_doctor_profile(binary: &Path, profile: &Path) -> (Option<i32>, String) {
+    let out = Command::new(binary)
+        .env_clear()
+        .current_dir(binary.parent().unwrap())
+        .args(["doctor", "--profile"])
+        .arg(profile)
+        .output()
+        .unwrap();
+    (out.status.code(), String::from_utf8(out.stdout).unwrap())
+}
+
+#[test]
+fn doctor_accepts_desktop_ssh_deploy_layout() {
+    use std::os::unix::fs::symlink;
+    use std::os::unix::net::UnixListener;
+
+    let root = tempfile::Builder::new().prefix("tc-").tempdir().unwrap();
+    let (binary, profile) = setup_deploy_profile(root.path());
+
+    symlink("../releases/v1.0.0-abc123/chui", profile.join("bin/chui")).unwrap();
+    symlink(
+        "../../releases/v1.0.0-abc123/rg",
+        profile.join("libexec/tiechui/rg"),
+    )
+    .unwrap();
+
+    let sock_path = profile.join("run/app-server.sock");
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let (code, output) = run_doctor_profile(&binary, &profile);
+    assert_eq!(code, Some(0), "{output}");
+    assert!(output.contains("Doctor: OK"), "{output}");
+    assert!(!output.contains("FAIL"), "{output}");
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock,
+        "doctor must not connect to run/app-server.sock"
+    );
+
+    drop(listener);
+    let (code, stale_output) = run_doctor_profile(&binary, &profile);
+    assert_eq!(code, Some(0), "{stale_output}");
+    assert!(stale_output.contains("Doctor: OK"), "{stale_output}");
+    assert!(!stale_output.contains("FAIL"), "{stale_output}");
+}
+
+#[test]
+fn doctor_rejects_anomalous_deploy_symlinks() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::Builder::new().prefix("tc-").tempdir().unwrap();
+    let (binary, profile) = setup_deploy_profile(root.path());
+
+    let outside = root.path().join("outside-chui");
+    fs::write(&outside, b"outside").unwrap();
+
+    let dot_slot = profile.join("releases/.staging-1");
+    make_dir_0700(&dot_slot);
+    fs::write(dot_slot.join("chui"), b"chui").unwrap();
+    fs::write(dot_slot.join("rg"), b"rg").unwrap();
+
+    let nested_slot = profile.join("releases/nested/sub");
+    make_dir_0700(&profile.join("releases/nested"));
+    make_dir_0700(&nested_slot);
+    fs::write(nested_slot.join("chui"), b"chui").unwrap();
+
+    let dir_slot = profile.join("releases/dir-target");
+    make_dir_0700(&dir_slot);
+    make_dir_0700(&dir_slot.join("chui"));
+
+    let sym_slot = profile.join("releases/sym-target");
+    make_dir_0700(&sym_slot);
+    symlink("../v1.0.0-abc123/chui", sym_slot.join("chui")).unwrap();
+
+    let abs_target = profile
+        .join("releases/v1.0.0-abc123/chui")
+        .display()
+        .to_string();
+
+    let cases: Vec<(&str, &str, &str, &str)> = vec![
+        (
+            "extra symlink path",
+            "bin/extra-link",
+            "../releases/v1.0.0-abc123/chui",
+            "symlink is not checked",
+        ),
+        (
+            "absolute target",
+            "bin/chui",
+            &abs_target,
+            "invalid deployment symlink",
+        ),
+        (
+            "escape releases via ..",
+            "bin/chui",
+            "../releases/../etc/passwd",
+            "invalid deployment symlink",
+        ),
+        (
+            "escape profile root",
+            "bin/chui",
+            "../../outside-chui",
+            "invalid deployment symlink",
+        ),
+        (
+            "nested escape via slot",
+            "bin/chui",
+            "../releases/v1.0.0-abc123/../../outside-chui",
+            "invalid deployment symlink",
+        ),
+        (
+            "dangling chui",
+            "bin/chui",
+            "../releases/missing-slot/chui",
+            "invalid deployment symlink",
+        ),
+        (
+            "dangling rg",
+            "libexec/tiechui/rg",
+            "../../releases/missing-slot/rg",
+            "invalid deployment symlink",
+        ),
+        (
+            "dot-prefixed slot chui",
+            "bin/chui",
+            "../releases/.staging-1/chui",
+            "invalid deployment symlink",
+        ),
+        (
+            "dot-prefixed slot rg",
+            "libexec/tiechui/rg",
+            "../../releases/.staging-1/rg",
+            "invalid deployment symlink",
+        ),
+        (
+            "dot slot",
+            "bin/chui",
+            "../releases/./chui",
+            "invalid deployment symlink",
+        ),
+        (
+            "dotdot slot",
+            "bin/chui",
+            "../releases/../chui",
+            "invalid deployment symlink",
+        ),
+        (
+            "nested slash slot",
+            "bin/chui",
+            "../releases/nested/sub/chui",
+            "invalid deployment symlink",
+        ),
+        (
+            "double slash slot",
+            "bin/chui",
+            "../releases//v1.0.0-abc123/chui",
+            "invalid deployment symlink",
+        ),
+        (
+            "target is symlink",
+            "bin/chui",
+            "../releases/sym-target/chui",
+            "invalid deployment symlink",
+        ),
+        (
+            "target is directory",
+            "bin/chui",
+            "../releases/dir-target/chui",
+            "invalid deployment symlink",
+        ),
+        (
+            "wrong depth chui shallow",
+            "bin/chui",
+            "releases/v1.0.0-abc123/chui",
+            "invalid deployment symlink",
+        ),
+        (
+            "wrong depth chui deep",
+            "bin/chui",
+            "../../releases/v1.0.0-abc123/chui",
+            "invalid deployment symlink",
+        ),
+        (
+            "wrong depth rg shallow",
+            "libexec/tiechui/rg",
+            "../releases/v1.0.0-abc123/rg",
+            "invalid deployment symlink",
+        ),
+        (
+            "wrong depth rg deep",
+            "libexec/tiechui/rg",
+            "../../../releases/v1.0.0-abc123/rg",
+            "invalid deployment symlink",
+        ),
+        (
+            "wrong binary for chui",
+            "bin/chui",
+            "../releases/v1.0.0-abc123/rg",
+            "invalid deployment symlink",
+        ),
+        (
+            "wrong binary for rg",
+            "libexec/tiechui/rg",
+            "../../releases/v1.0.0-abc123/chui",
+            "invalid deployment symlink",
+        ),
+    ];
+
+    for (label, rel_link, target, expected_reason) in cases {
+        let link_path = profile.join(rel_link);
+        symlink(target, &link_path).unwrap();
+
+        let (code, output) = run_doctor_profile(&binary, &profile);
+        fs::remove_file(&link_path).unwrap();
+
+        assert_eq!(code, Some(2), "case `{label}` should fail: {output}");
+        let expected_line = format!("FAIL {}: {expected_reason}", link_path.display());
+        assert!(
+            output.lines().any(|line| line == expected_line),
+            "case `{label}` missing `{expected_line}`: {output}"
+        );
+    }
+
+    let link_slot = profile.join("releases/link-slot");
+    symlink("v1.0.0-abc123", &link_slot).unwrap();
+    let bin_chui = profile.join("bin/chui");
+    symlink("../releases/link-slot/chui", &bin_chui).unwrap();
+    let (code, output) = run_doctor_profile(&binary, &profile);
+    assert_eq!(code, Some(2), "symlinked slot dir should fail: {output}");
+    let expected_line = format!("FAIL {}: invalid deployment symlink", bin_chui.display());
+    assert!(
+        output.lines().any(|line| line == expected_line),
+        "symlinked slot dir should fail bin/chui directly: {output}"
+    );
+
+    let sym_releases_profile = root.path().join("p-sym-rel");
+    make_dir_0700(&sym_releases_profile);
+    make_dir_0700(&sym_releases_profile.join("bin"));
+    let external_releases = root.path().join("ext-releases/v1");
+    make_dir_0700(&external_releases);
+    fs::write(external_releases.join("chui"), b"chui").unwrap();
+    symlink(
+        root.path().join("ext-releases"),
+        sym_releases_profile.join("releases"),
+    )
+    .unwrap();
+    let sym_rel_chui = sym_releases_profile.join("bin/chui");
+    symlink("../releases/v1/chui", &sym_rel_chui).unwrap();
+    let (code, output) = run_doctor_profile(&binary, &sym_releases_profile);
+    assert_eq!(
+        code,
+        Some(2),
+        "symlinked releases dir should fail: {output}"
+    );
+    let expected_line = format!(
+        "FAIL {}: invalid deployment symlink",
+        sym_rel_chui.display()
+    );
+    assert!(
+        output.lines().any(|line| line == expected_line),
+        "symlinked releases dir should fail bin/chui directly: {output}"
+    );
+}
+
+#[test]
+fn doctor_rejects_bad_socket_permissions_and_other_socket_paths() {
+    use std::os::unix::fs::symlink;
+    use std::os::unix::net::UnixListener;
+
+    let root = tempfile::Builder::new().prefix("tc-").tempdir().unwrap();
+    let (binary, profile) = setup_deploy_profile(root.path());
+
+    let sock_path = profile.join("run/app-server.sock");
+    let _listener = UnixListener::bind(&sock_path).unwrap();
+    for bad_mode in [0o644, 0o700, 0o660] {
+        fs::set_permissions(&sock_path, fs::Permissions::from_mode(bad_mode)).unwrap();
+        let (code, output) = run_doctor_profile(&binary, &profile);
+        assert_eq!(code, Some(2), "mode {bad_mode:04o} should fail: {output}");
+        assert!(
+            output.contains(&format!(
+                "FAIL {}: expected permissions 0600",
+                sock_path.display()
+            )),
+            "mode {bad_mode:04o} output: {output}"
+        );
+    }
+    fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    for rel_other in ["run/other.sock", "app-server.sock"] {
+        let other_sock = profile.join(rel_other);
+        let _other_listener = UnixListener::bind(&other_sock).unwrap();
+        fs::set_permissions(&other_sock, fs::Permissions::from_mode(0o600)).unwrap();
+        let (code, output) = run_doctor_profile(&binary, &profile);
+        fs::remove_file(&other_sock).unwrap();
+        assert_eq!(code, Some(2), "{rel_other} should fail: {output}");
+        assert!(
+            output.contains(&format!(
+                "FAIL {}: expected a regular profile file",
+                other_sock.display()
+            )),
+            "{rel_other} output: {output}"
+        );
+    }
+
+    let external_sock = root.path().join("ext.sock");
+    let _ext_listener = UnixListener::bind(&external_sock).unwrap();
+    fs::set_permissions(&external_sock, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::remove_file(&sock_path).unwrap();
+    symlink(&external_sock, &sock_path).unwrap();
+    let (code, output) = run_doctor_profile(&binary, &profile);
+    assert_eq!(code, Some(2), "symlinked socket should fail: {output}");
+    assert!(
+        output.contains(&format!(
+            "FAIL {}: symlink is not checked",
+            sock_path.display()
+        )),
+        "symlinked socket output: {output}"
+    );
+}
+
 fn walk(path: &Path) -> Vec<(std::path::PathBuf, Vec<u8>, u32)> {
     let mut result = vec![];
     for entry in fs::read_dir(path).unwrap() {
