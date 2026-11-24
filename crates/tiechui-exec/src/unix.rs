@@ -6,7 +6,6 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
-use std::time::Duration;
 
 use tokio::process::{Child, Command};
 
@@ -110,7 +109,7 @@ impl Tree {
     /// Interrupt, a grace period, then kill.
     pub async fn terminate(&self, child: &mut Child) -> io::Result<()> {
         self.interrupt()?;
-        tokio::time::sleep(Duration::from_millis(250)).await;
+        tokio::time::sleep(crate::TERMINATE_GRACE).await;
         // Reap a terminated root before signaling again; zombie-only groups may reject signals.
         child.try_wait()?;
         self.kill()

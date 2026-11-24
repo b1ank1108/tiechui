@@ -9,6 +9,12 @@ mod sys;
 #[path = "windows.rs"]
 mod sys;
 
+use std::time::Duration;
+
+/// Grace period `Tree::terminate` waits between `SIGTERM` and `SIGKILL` on Unix; Windows
+/// terminates immediately.
+pub const TERMINATE_GRACE: Duration = Duration::from_millis(250);
+
 pub use execute::*;
 pub use git_bash::{
     GIT_BASH_ENV, find_env_case_insensitive, is_wsl_launcher, resolve_git_bash,

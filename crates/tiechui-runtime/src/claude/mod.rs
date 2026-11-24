@@ -40,6 +40,11 @@ const CLAUDE_DEFAULT_EFFORT: ThinkingLevel = ThinkingLevel::High;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
 const ERROR_RESULT_EXIT_GRACE: Duration = Duration::from_secs(9);
+const _: () = assert!(
+    ERROR_RESULT_EXIT_GRACE.as_nanos() + tiechui_exec::TERMINATE_GRACE.as_nanos()
+        <= Duration::from_secs(10).as_nanos(),
+    "ERROR_RESULT_EXIT_GRACE + tiechui_exec::TERMINATE_GRACE must not exceed 10 s",
+);
 
 const HANDSHAKE_TIMEOUT_ENV: &str = "CHUI_CLAUDE_HANDSHAKE_TIMEOUT_MS";
 const REAP_TIMEOUT_ENV: &str = "CHUI_CLAUDE_REAP_TIMEOUT_MS";
