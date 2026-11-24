@@ -39,6 +39,7 @@ fn turn(status: TurnStatus) -> Turn {
     Turn {
         started_at: 0,
         ended_at: None,
+        error: None,
         id: TurnId("turn".into()),
         status,
         items: vec![],
@@ -157,6 +158,7 @@ fn native_compaction_status_summary_and_resume() {
             turns: vec![Turn {
                 started_at: 0,
                 ended_at: None,
+                error: None,
                 id: TurnId("saved".into()),
                 status: TurnStatus::Completed,
                 items: vec![Item::Known(item)],

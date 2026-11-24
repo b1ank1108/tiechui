@@ -2443,6 +2443,7 @@ pub(super) mod tests {
                     items: vec![],
                     started_at: 1,
                     ended_at: None,
+                    error: None,
                 },
             },
         });
@@ -2465,6 +2466,7 @@ pub(super) mod tests {
                     items: vec![],
                     started_at: 1,
                     ended_at: Some(2),
+                    error: None,
                 },
             },
         });

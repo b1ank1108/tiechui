@@ -384,6 +384,7 @@ fn new_turn(id: &str, at: u64, items: Vec<Item>) -> Turn {
         items,
         started_at: at,
         ended_at: Some(at),
+        error: None,
     }
 }
 

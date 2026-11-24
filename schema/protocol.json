@@ -2360,6 +2360,10 @@
         },
         "question": {
           "type": "string"
+        },
+        "secret": {
+          "description": "Whether the answer may be sensitive, such as a token or secret.",
+          "type": "boolean"
         }
       },
       "additionalProperties": false
@@ -2713,6 +2717,13 @@
           ],
           "format": "uint64",
           "minimum": 0.0
+        },
+        "error": {
+          "description": "Failure message when `status` is `Failed`.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "id": {
           "type": "string"

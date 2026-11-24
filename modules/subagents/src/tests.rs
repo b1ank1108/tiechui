@@ -200,6 +200,7 @@ impl ChildRunner for Runner {
             turn: Turn {
                 started_at: 0,
                 ended_at: None,
+                error: None,
                 id: turn_id,
                 status,
                 items: vec![],

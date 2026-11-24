@@ -328,6 +328,7 @@ mod tests {
             items,
             started_at: 1,
             ended_at: None,
+            error: None,
         }
     }
 

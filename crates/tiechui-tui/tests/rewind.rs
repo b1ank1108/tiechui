@@ -151,6 +151,7 @@ fn double_escape_timing_input_focus_interruptions_and_draft_payloads() {
     let turn = Turn {
         started_at: 0,
         ended_at: None,
+        error: None,
         id: TurnId("turn".into()),
         status: TurnStatus::InProgress,
         items: vec![],
@@ -356,6 +357,7 @@ fn reload_does_not_replay_or_resurrect_command_text_and_branch_navigation_replay
     let turns = vec![Turn {
         started_at: 0,
         ended_at: None,
+        error: None,
         id: TurnId("old".into()),
         status: TurnStatus::Completed,
         items: vec![Item::Known(KnownItem::AssistantMessage {

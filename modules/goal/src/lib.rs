@@ -431,6 +431,7 @@ impl Command for GoalRuntime {
             let answer = session.host.ask(ApprovalRequest::Questions { questions: vec![Question {
                 id: "replace".into(), header: "Replace goal".into(), question: "Replace existing goal? The new goal starts with fresh usage statistics.".into(),
                 options: Some(vec![QuestionOption { label: "Replace".into(), description: "Start the new goal with fresh usage statistics.".into() }, QuestionOption { label: "Keep".into(), description: "Keep the existing goal.".into() }]),
+                secret: false,
             }] }, cancel.clone()).await?;
             if !matches!(answer, ApprovalDecision::Accept { content: Some(ref v) } if v["answers"]["replace"]["answers"].as_array().is_some_and(|a| a.iter().any(|v| v == "Replace")))
             {

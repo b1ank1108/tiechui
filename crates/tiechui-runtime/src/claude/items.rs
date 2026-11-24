@@ -168,6 +168,7 @@ fn questions(input: &Value) -> (Vec<AskedQuestion>, Vec<Question>) {
                 header: text(question, "header"),
                 question: text(question, "question"),
                 options: (!options.is_empty()).then_some(options),
+                secret: false,
             };
             let asked = AskedQuestion {
                 card_id: id,

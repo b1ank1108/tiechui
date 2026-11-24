@@ -102,6 +102,7 @@ impl tiechui_module_subagents::ProjectConfirmation for super::approvals::Prompts
                         description: "Do not run project agents.".into(),
                     },
                 ]),
+                secret: false,
             }],
         };
         Ok(

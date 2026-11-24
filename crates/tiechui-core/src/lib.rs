@@ -442,6 +442,7 @@ impl SessionActor {
                     })],
                     started_at: entry.timestamp,
                     ended_at: Some(entry.timestamp),
+                    error: None,
                 });
                 continue;
             }
@@ -494,6 +495,7 @@ impl SessionActor {
                     items: vec![],
                     started_at: entry.timestamp,
                     ended_at: None,
+                    error: None,
                 });
             }
             if let Some(turn) = turns.last_mut() {
@@ -2242,6 +2244,7 @@ impl SessionActor {
             items: vec![],
             started_at: tiechui_session::now_ms(),
             ended_at: None,
+            error: None,
         };
         self.emit(EventKind::TurnStarted { turn: turn.clone() });
         self.turn = Some(turn);

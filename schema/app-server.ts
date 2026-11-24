@@ -574,7 +574,11 @@ export type PullRequest = { number: number, state: PullRequestState, url: string
 
 export type PullRequestState = "open" | "draft" | "merged" | "closed";
 
-export type Question = { id: string, header: string, question: string, options?: Array<QuestionOption> | null, };
+export type Question = { id: string, header: string, question: string, options?: Array<QuestionOption> | null, 
+/**
+ * Whether the answer may be sensitive, such as a token or secret.
+ */
+secret?: boolean, };
 
 export type QuestionOption = { label: string, description: string, };
 
@@ -975,7 +979,11 @@ started_at: number,
 /**
  * Unix milliseconds of the turn's last entry, once it has ended.
  */
-ended_at?: number | null, };
+ended_at?: number | null, 
+/**
+ * Failure message when `status` is `Failed`.
+ */
+error?: string, };
 
 export type TurnChanges = { changes: Array<FileChange>, 
 /**

@@ -236,6 +236,7 @@ fn main_approval_waits_behind_panel_and_switch_preserves_draft() {
                 header: "Question".into(),
                 question: "MAIN_QUESTION".into(),
                 options: None,
+                secret: false,
             }],
         },
     }));

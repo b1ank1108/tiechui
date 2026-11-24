@@ -347,6 +347,7 @@ mod tests {
                     header: "Target".into(),
                     question: "Which env?".into(),
                     options: None,
+                    secret: false,
                 }],
                 q_cancel,
             )

@@ -34,6 +34,7 @@ fn turn() -> Turn {
     Turn {
         started_at: 0,
         ended_at: None,
+        error: None,
         id: TurnId("turn-1".into()),
         status: TurnStatus::InProgress,
         items: vec![item()],
@@ -102,9 +103,42 @@ fn questions_and_retry_round_trip() {
             header: "Detail".into(),
             question: "What should change?".into(),
             options: None,
+            secret: false,
         }],
     };
-    assert_eq!(round_trip(&request)["kind"], "questions");
+    let serialized = round_trip(&request);
+    assert_eq!(serialized["kind"], "questions");
+    assert!(serialized["questions"][0].get("secret").is_none());
+
+    let legacy: Question = serde_json::from_value(json!({
+        "id": "detail",
+        "header": "Detail",
+        "question": "What should change?",
+    }))
+    .expect("legacy question deserializes");
+    assert!(!legacy.secret);
+
+    let secret_question = Question {
+        secret: true,
+        ..legacy
+    };
+    assert_eq!(round_trip(&secret_question)["secret"], true);
+
+    let failed = Turn {
+        status: TurnStatus::Failed,
+        error: Some("request failed".into()),
+        ..turn()
+    };
+    assert_eq!(round_trip(&failed)["error"], "request failed");
+    assert!(round_trip(&turn()).get("error").is_none());
+    let legacy_turn: Turn = serde_json::from_value(json!({
+        "id": "turn-1",
+        "status": "completed",
+        "items": [],
+    }))
+    .expect("legacy turn deserializes");
+    assert_eq!(legacy_turn.error, None);
+
     assert_eq!(round_trip(&Op::Retry), json!({"kind":"retry"}));
     assert_eq!(
         round_trip(&EventKind::RetryAvailable { available: true }),

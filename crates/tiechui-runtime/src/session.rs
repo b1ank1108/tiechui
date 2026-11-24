@@ -447,6 +447,7 @@ impl Session {
             items: vec![],
             started_at: tiechui_session::now_ms(),
             ended_at: None,
+            error: None,
         };
         self.emit(EventKind::TurnStarted { turn: turn.clone() });
         self.turn = Some(OpenTurn {
@@ -514,6 +515,7 @@ impl Session {
             items: vec![],
             started_at: tiechui_session::now_ms(),
             ended_at: None,
+            error: None,
         };
         self.emit(EventKind::TurnStarted { turn: turn.clone() });
         self.turn = Some(OpenTurn {

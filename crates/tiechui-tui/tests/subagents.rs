@@ -766,6 +766,7 @@ fn viewer_defers_parent_approval_and_empty_composer_shortcut_respects_drafts() {
                 header: "Parent".into(),
                 question: "QUEUED_APPROVAL".into(),
                 options: None,
+                secret: false,
             }],
         },
     }));
