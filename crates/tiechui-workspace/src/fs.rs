@@ -24,7 +24,7 @@ pub(crate) fn resolve(root: &Path, path: &str) -> Result<PathBuf> {
 
 fn relative(root: &Path, path: &Path) -> Option<String> {
     let relative = path.strip_prefix(root).ok()?.to_str()?;
-    (!relative.is_empty()).then(|| relative.replace('\\', "/"))
+    (!relative.is_empty()).then(|| relative.replace(std::path::MAIN_SEPARATOR, "/"))
 }
 
 pub(crate) fn hash(bytes: &[u8]) -> String {

@@ -89,6 +89,30 @@ fn tree_marks_ignored_entries_without_descending() {
 }
 
 #[test]
+#[cfg(unix)]
+fn tree_and_list_preserve_backslashes_in_filenames() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for path in [r"a\b.txt", "a/b.txt"] {
+        write(root, path, path);
+    }
+    for entries in [ws::tree(root).unwrap().entries, ws::list(root, "").unwrap()] {
+        let literal = entries
+            .iter()
+            .find(|entry| entry.path == r"a\b.txt")
+            .unwrap();
+        assert_eq!(
+            ws::read(root, &literal.path).unwrap().text.as_deref(),
+            Some(r"a\b.txt")
+        );
+    }
+    assert_eq!(
+        ws::read(root, "a/b.txt").unwrap().text.as_deref(),
+        Some("a/b.txt")
+    );
+}
+
+#[test]
 fn writes_refuse_stale_hashes() {
     let dir = repo();
     let root = dir.path();
