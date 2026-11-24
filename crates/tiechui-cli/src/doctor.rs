@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -156,6 +156,89 @@ fn is_scratch_workspace_dir(relative: &Path) -> bool {
     relative.starts_with("scratch") && relative.components().count() == 2
 }
 
+fn deploy_symlink_spec(relative: &Path) -> Option<(&'static str, &'static str)> {
+    if relative == Path::new("bin/chui") {
+        Some(("../releases/", "chui"))
+    } else if relative == Path::new("libexec/tiechui/rg") {
+        Some(("../../releases/", "rg"))
+    } else {
+        None
+    }
+}
+
+fn is_valid_deploy_slot(slot: &str) -> bool {
+    let mut components = Path::new(slot).components();
+    !slot.is_empty()
+        && !slot.starts_with('.')
+        && !slot.contains('\\')
+        && matches!(components.next(), Some(Component::Normal(_)))
+        && components.next().is_none()
+}
+
+fn parse_deploy_slot<'a>(target: &'a Path, prefix: &str, binary: &str) -> Option<&'a str> {
+    let rest = target.to_str()?.strip_prefix(prefix)?;
+    let (slot, name) = rest.split_once('/')?;
+    if name != binary || !is_valid_deploy_slot(slot) {
+        return None;
+    }
+    Some(slot)
+}
+
+fn deploy_target_exists(profile: &Path, slot: &str, binary: &str) -> bool {
+    let releases = profile.join("releases");
+    let slot_dir = releases.join(slot);
+    let target = slot_dir.join(binary);
+    fs::symlink_metadata(&releases).is_ok_and(|meta| meta.is_dir())
+        && fs::symlink_metadata(&slot_dir).is_ok_and(|meta| meta.is_dir())
+        && fs::symlink_metadata(&target).is_ok_and(|meta| meta.is_file())
+}
+
+fn check_symlink(
+    path: &Path,
+    relative: &Path,
+    profile: &Path,
+    findings: &mut Vec<String>,
+) -> Result<()> {
+    let Some((prefix, binary)) = deploy_symlink_spec(relative) else {
+        findings.push(format!("{}: symlink is not checked", path.display()));
+        return Ok(());
+    };
+    let target = fs::read_link(path)?;
+    let valid = parse_deploy_slot(&target, prefix, binary)
+        .is_some_and(|slot| deploy_target_exists(profile, slot, binary));
+    if !valid {
+        findings.push(format!("{}: invalid deployment symlink", path.display()));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn check_non_regular(
+    path: &Path,
+    relative: &Path,
+    meta: &fs::Metadata,
+    findings: &mut Vec<String>,
+) -> Result<()> {
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    if relative == Path::new("run/app-server.sock") && meta.file_type().is_socket() {
+        if meta.permissions().mode() & 0o7777 != 0o600 {
+            findings.push(format!("{}: expected permissions 0600", path.display()));
+        }
+        return Ok(());
+    }
+    Err("expected a regular profile file".into())
+}
+
+#[cfg(not(unix))]
+fn check_non_regular(
+    _path: &Path,
+    _relative: &Path,
+    _meta: &fs::Metadata,
+    _findings: &mut Vec<String>,
+) -> Result<()> {
+    Err("expected a regular profile file".into())
+}
+
 fn check_worktree_registry(path: &Path, findings: &mut Vec<String>) -> Result<()> {
     mode(path, 0o600, findings)?;
     let value = json(path)?;
@@ -194,16 +277,15 @@ fn walk(
 ) -> Result<()> {
     check(cancel)?;
     let meta = fs::symlink_metadata(path)?;
-    if meta.file_type().is_symlink() {
-        findings.push(format!("{}: symlink is not checked", path.display()));
-        return Ok(());
-    }
     let relative = path.strip_prefix(profile)?;
+    if meta.file_type().is_symlink() {
+        return check_symlink(path, relative, profile, findings);
+    }
     if meta.is_dir() {
         return walk_dir(path, relative, profile, findings, cancel);
     }
     if !meta.is_file() {
-        return Err("expected a regular profile file".into());
+        return check_non_regular(path, relative, &meta, findings);
     }
     if relative == Path::new("worktrees/registry.json") {
         return check_worktree_registry(path, findings);
