@@ -91,6 +91,7 @@ fn replace_id(value: &mut Value, id: &Value) {
 }
 
 fn serve(args: &[String]) {
+    watch_parent();
     let base = std::env::var("FAKE_CLAUDE_SCRIPT").unwrap();
     let numbered = format!("{base}.{}", launch_index());
     let script = std::fs::read_to_string(&numbered)
@@ -193,3 +194,37 @@ fn close_stdin() {
 fn close_stdin() {
     unimplemented!("close_stdin is unix-only");
 }
+
+#[cfg(unix)]
+fn watch_parent() {
+    // SAFETY: getppid has no preconditions.
+    let parent = unsafe { libc::getppid() };
+    if parent <= 1 {
+        kill_self_group();
+    }
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(Duration::from_millis(50));
+            // SAFETY: getppid has no preconditions.
+            if unsafe { libc::getppid() } != parent {
+                kill_self_group();
+            }
+        }
+    });
+}
+
+#[cfg(unix)]
+fn kill_self_group() -> ! {
+    // SAFETY: getpid, getpgrp, and kill on our own process group have no memory-safety
+    // preconditions.
+    unsafe {
+        let pid = libc::getpid();
+        if libc::getpgrp() == pid {
+            libc::kill(-pid, libc::SIGKILL);
+        }
+    }
+    std::process::exit(1);
+}
+
+#[cfg(not(unix))]
+fn watch_parent() {}
