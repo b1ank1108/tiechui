@@ -27,7 +27,7 @@ use crate::process::{self, Process, StderrTail, overridable, seconds};
 use crate::registry::{
     Driver, Launch, Probe, parse_version, probe_at_least, resolve_in_path, too_old,
 };
-use crate::rpc::{CallError, Rpc};
+use crate::rpc::{CallError, Rpc, RpcError};
 use items::Policy;
 use translate::{Shared, Translator, TurnState};
 
@@ -381,9 +381,11 @@ impl CodexBackend {
                 .await
             {
                 Ok(value) => return Ok((value, true)),
-                // Codex no longer has the thread: the session continues on a new one.
-                Err(CallError::Rpc(error)) => {
-                    debug(&format!("thread/resume failed: {}", error.message));
+                Err(CallError::Rpc(error)) if is_rollout_not_found(&error) => {
+                    debug(&format!(
+                        "thread/resume found no rollout: {}",
+                        error.message
+                    ));
                 }
                 Err(error) => return Err(error.describe("codex", "thread/resume")),
             }
@@ -605,5 +607,56 @@ impl Backend for CodexBackend {
                 process.close().await;
             }
         }
+    }
+}
+
+/// `codex app-server` (0.171.0) reports missing rollouts with `-32600` and
+/// `"no rollout found for thread id …"`, and reuses `-32600` for other invalid requests.
+fn is_rollout_not_found(error: &RpcError) -> bool {
+    error.code == -32600
+        && error
+            .message
+            .to_ascii_lowercase()
+            .contains("no rollout found")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rpc_error(code: i64, message: &str) -> RpcError {
+        RpcError {
+            code,
+            message: message.into(),
+            data: None,
+        }
+    }
+
+    #[test]
+    fn rollout_not_found_matches_only_codex_missing_rollout_error() {
+        assert!(is_rollout_not_found(&rpc_error(
+            -32600,
+            "no rollout found for thread id 01999999-9999-7999-8999-999999999999",
+        )));
+        assert!(is_rollout_not_found(&rpc_error(
+            -32600,
+            "No Rollout Found for thread id thr-1",
+        )));
+        assert!(!is_rollout_not_found(&rpc_error(
+            -32600,
+            "invalid session id: not-a-uuid",
+        )));
+        assert!(!is_rollout_not_found(&rpc_error(
+            -32001,
+            "authentication required",
+        )));
+        assert!(!is_rollout_not_found(&rpc_error(
+            -32603,
+            "internal server error",
+        )));
+        assert!(!is_rollout_not_found(&rpc_error(
+            -32603,
+            "no rollout found for thread id 01999999-9999-7999-8999-999999999999",
+        )));
     }
 }

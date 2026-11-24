@@ -1253,29 +1253,38 @@ async fn reopening_by_path_resumes_the_saved_thread() {
     );
 }
 
-#[tokio::test]
-async fn a_failed_resume_starts_a_new_thread_and_says_so() {
-    let fixture = Fixture::new();
+async fn saved_session_path(fixture: &Fixture) -> String {
     let mut steps = handshake(("untrusted", "read-only"));
     steps.extend(turn_start("hello", TURN));
     steps.push(turn_done(TURN, "completed"));
     fixture.script(steps);
-    let path = {
-        let mut client = fixture.client();
-        let opened = open(&mut client, &fixture, None).await;
-        submit(&mut client, &opened.thread_id.0, "hello", "follow_up").await;
-        client.until(is_completed).await;
-        client
-            .ok("session/close", json!({"thread_id": opened.thread_id}))
-            .await;
-        opened.path
-    };
+    let mut client = fixture.client();
+    let opened = open(&mut client, fixture, None).await;
+    submit(&mut client, &opened.thread_id.0, "hello", "follow_up").await;
+    client.until(is_completed).await;
+    client
+        .ok("session/close", json!({"thread_id": opened.thread_id}))
+        .await;
+    client.finish().await;
+    opened.path
+}
+
+#[tokio::test]
+async fn a_failed_resume_starts_a_new_thread_and_says_so() {
+    let fixture = Fixture::new();
+    let path = saved_session_path(&fixture).await;
     let mut steps = vec![
         expect(json!({"method": "initialize"})),
         answer(json!({"userAgent": "fake/0.171.0 (test)"})),
         expect(json!({"method": "initialized"})),
         expect(json!({"method": "thread/resume", "params": {"threadId": THREAD}})),
-        emit(json!({"id": "$id", "error": {"code": -32600, "message": "no rollout found"}})),
+        emit(json!({
+            "id": "$id",
+            "error": {
+                "code": -32600,
+                "message": format!("no rollout found for thread id {THREAD}")
+            }
+        })),
         expect(json!({"method": "thread/start"})),
     ];
     steps.push(answer(
@@ -1306,6 +1315,56 @@ async fn a_failed_resume_starts_a_new_thread_and_says_so() {
         "{:?}",
         fixture.mismatches()
     );
+}
+
+#[tokio::test]
+async fn non_rollout_resume_rpc_errors_fail_open_without_starting_a_new_thread() {
+    let fixture = Fixture::new();
+    let path = saved_session_path(&fixture).await;
+    let cases = [
+        (-32001, "authentication required"),
+        (-32603, "internal server error"),
+        (-32600, "invalid session id: not-a-uuid"),
+    ];
+    for (code, reason) in cases {
+        let _ = std::fs::remove_file(fixture.path("fake.log"));
+        fixture.script(vec![
+            expect(json!({"method": "initialize"})),
+            answer(json!({"userAgent": "fake/0.171.0 (test)"})),
+            expect(json!({"method": "initialized"})),
+            expect(json!({"method": "thread/resume", "params": {"threadId": THREAD}})),
+            emit(json!({"id": "$id", "error": {"code": code, "message": reason}})),
+        ]);
+        let mut client = fixture.client_with(&[("CHUI_CODEX_HANDSHAKE_TIMEOUT_MS", "2000")]);
+        let error = client
+            .call("session/open", json!({"path": path}))
+            .await
+            .unwrap_err();
+        let message = error["message"].as_str().unwrap();
+        assert!(
+            message.contains(reason),
+            "case ({code}, {reason:?}) lost original error: {message}"
+        );
+        let methods: Vec<String> = fixture
+            .received()
+            .into_iter()
+            .filter_map(|frame| frame["method"].as_str().map(str::to_owned))
+            .collect();
+        assert!(
+            methods.iter().any(|method| method == "thread/resume"),
+            "case ({code}, {reason:?}): {methods:?}"
+        );
+        assert!(
+            !methods.iter().any(|method| method == "thread/start"),
+            "case ({code}, {reason:?}) fell back to thread/start: {methods:?}"
+        );
+        assert!(
+            fixture.mismatches().is_empty(),
+            "case ({code}, {reason:?}): {:?}",
+            fixture.mismatches()
+        );
+        client.finish().await;
+    }
 }
 
 #[tokio::test]
