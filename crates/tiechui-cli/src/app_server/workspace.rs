@@ -276,7 +276,7 @@ fn handle_transfer(workspace: &Workspace, client_id: u64, method: &str, params: 
             workspace.upload_abort(client_id, &p.transfer_id)
         }),
         "fs/download_start" => call(params, |p: DownloadStartParams| {
-            workspace.download_start(client_id, &p.root, &p.path)
+            workspace.download_start_with_id(client_id, &p.root, &p.path, p.transfer_id.as_deref())
         }),
         "fs/download_read" => call(params, |p: DownloadReadParams| {
             workspace.download_read(client_id, &p)

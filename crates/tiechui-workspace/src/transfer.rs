@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
@@ -24,6 +24,8 @@ const DEFAULT_DOWNLOAD_CHUNK_BYTES: usize = 256 * 1024;
 const MAX_DOWNLOAD_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 const STREAM_BUF_BYTES: usize = 64 * 1024;
 const UTF8_FILENAME_FLAG: u16 = 0x0800;
+const MAX_TRANSFER_ID_LEN: usize = 128;
+const MAX_PRE_ABORTED: usize = 128;
 
 pub fn stat_many(root: &Path, paths: &[String]) -> Result<Vec<FileStat>> {
     let canonical_root = canonical_root_dir(root)?;
@@ -147,12 +149,52 @@ struct ActiveDownload {
 /// Download name, the stream to read from, and the temp archive backing it, if any.
 type DownloadSource = (String, File, Option<NamedTempFile>);
 
+#[derive(Default)]
+struct DownloadState {
+    active: HashMap<String, ActiveDownload>,
+    inflight: HashMap<String, (u64, Arc<AtomicBool>)>,
+    pre_aborted: VecDeque<(u64, String)>,
+}
+
+impl DownloadState {
+    fn take_pre_aborted(&mut self, client_id: u64, transfer_id: &str) -> bool {
+        let pos = self
+            .pre_aborted
+            .iter()
+            .position(|(owner, id)| id == transfer_id && (*owner == 0 || *owner == client_id));
+        pos.map(|idx| self.pre_aborted.remove(idx)).is_some()
+    }
+
+    fn record_pre_abort(&mut self, client_id: u64, transfer_id: &str) {
+        let key = (client_id, transfer_id.to_owned());
+        if self.pre_aborted.contains(&key) {
+            return;
+        }
+        if self.pre_aborted.len() >= MAX_PRE_ABORTED {
+            self.pre_aborted.pop_front();
+        }
+        self.pre_aborted.push_back(key);
+    }
+}
+
+struct InflightDownloadGuard<'a> {
+    downloads: &'a Mutex<DownloadState>,
+    transfer_id: Option<String>,
+}
+
+impl Drop for InflightDownloadGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.transfer_id.take() {
+            lock(self.downloads).inflight.remove(&id);
+        }
+    }
+}
+
 pub(crate) struct TransferManager {
     home: Option<PathBuf>,
     next_id: AtomicU64,
     uploads: Mutex<HashMap<String, ActiveUpload>>,
-    downloads: Mutex<HashMap<String, ActiveDownload>>,
-    inflight_zips: Mutex<HashMap<String, (u64, Arc<AtomicBool>)>>,
+    downloads: Mutex<DownloadState>,
 }
 
 impl TransferManager {
@@ -162,7 +204,6 @@ impl TransferManager {
             next_id: AtomicU64::new(1),
             uploads: Mutex::default(),
             downloads: Mutex::default(),
-            inflight_zips: Mutex::default(),
         }
     }
 
@@ -273,27 +314,24 @@ impl TransferManager {
         client_id: u64,
         root: &Path,
         path: &str,
+        requested_id: Option<&str>,
     ) -> Result<DownloadStartResult> {
-        let canonical_root = canonical_root_dir(root)?;
-        let (target, meta) = resolve_download_target(&canonical_root, path)?;
-        let transfer_id = self.alloc_id("dl");
-        let (name, file, temp_archive) = if meta.is_file() {
-            open_file_download(&target)?
-        } else if meta.is_dir() {
-            self.zip_for_download(client_id, &transfer_id, &canonical_root, &target)?
-        } else {
-            return fail(format!("{path} is not a regular file or directory"));
+        let (transfer_id, cancelled) = self.register_download(client_id, requested_id)?;
+        let mut guard = InflightDownloadGuard {
+            downloads: &self.downloads,
+            transfer_id: Some(transfer_id.clone()),
         };
+        let (name, file, temp_archive) = self.open_download_source(root, path, &cancelled)?;
         let total_bytes = file.metadata()?.len();
         let archive = temp_archive.is_some();
-        lock(&self.downloads).insert(
-            transfer_id.clone(),
-            ActiveDownload {
-                client_id,
-                reader: BufReader::with_capacity(STREAM_BUF_BYTES, file),
-                _temp_archive: temp_archive,
-            },
-        );
+        self.commit_download(
+            client_id,
+            &transfer_id,
+            &cancelled,
+            file,
+            temp_archive,
+            &mut guard,
+        )?;
         Ok(DownloadStartResult {
             transfer_id,
             name,
@@ -302,20 +340,86 @@ impl TransferManager {
         })
     }
 
-    /// Builds the archive while `download_abort` can still cancel it through `inflight_zips`.
-    fn zip_for_download(
+    fn open_download_source(
+        &self,
+        root: &Path,
+        path: &str,
+        cancelled: &AtomicBool,
+    ) -> Result<DownloadSource> {
+        let canonical_root = canonical_root_dir(root)?;
+        let (target, meta) = resolve_download_target(&canonical_root, path)?;
+        if meta.is_file() {
+            ensure_not_cancelled(cancelled)?;
+            open_file_download(&target)
+        } else if meta.is_dir() {
+            self.zip_for_download(&canonical_root, &target, cancelled)
+        } else {
+            fail(format!("{path} is not a regular file or directory"))
+        }
+    }
+
+    fn register_download(
+        &self,
+        client_id: u64,
+        requested_id: Option<&str>,
+    ) -> Result<(String, Arc<AtomicBool>)> {
+        let transfer_id = match requested_id {
+            Some(id) => validate_transfer_id(id)?,
+            None => self.alloc_id("dl"),
+        };
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let mut downloads = lock(&self.downloads);
+        if downloads.active.contains_key(&transfer_id)
+            || downloads.inflight.contains_key(&transfer_id)
+        {
+            return fail(format!("download transfer {transfer_id} is already in use"));
+        }
+        if downloads.take_pre_aborted(client_id, &transfer_id) {
+            return fail("download cancelled");
+        }
+        downloads
+            .inflight
+            .insert(transfer_id.clone(), (client_id, cancelled.clone()));
+        Ok((transfer_id, cancelled))
+    }
+
+    fn commit_download(
         &self,
         client_id: u64,
         transfer_id: &str,
+        cancelled: &AtomicBool,
+        file: File,
+        temp_archive: Option<NamedTempFile>,
+        guard: &mut InflightDownloadGuard<'_>,
+    ) -> Result<()> {
+        let mut downloads = lock(&self.downloads);
+        downloads.inflight.remove(transfer_id);
+        guard.transfer_id = None;
+        if cancelled.load(Ordering::Acquire) {
+            drop(file);
+            drop(temp_archive);
+            return fail("download cancelled");
+        }
+        downloads.active.insert(
+            transfer_id.to_owned(),
+            ActiveDownload {
+                client_id,
+                reader: BufReader::with_capacity(STREAM_BUF_BYTES, file),
+                _temp_archive: temp_archive,
+            },
+        );
+        Ok(())
+    }
+
+    fn zip_for_download(
+        &self,
         canonical_root: &Path,
         target: &Path,
+        cancelled: &AtomicBool,
     ) -> Result<DownloadSource> {
-        let cancelled = Arc::new(AtomicBool::new(false));
-        lock(&self.inflight_zips).insert(transfer_id.to_owned(), (client_id, cancelled.clone()));
-        let built = build_directory_zip(self.home.as_deref(), canonical_root, target, &cancelled);
-        lock(&self.inflight_zips).remove(transfer_id);
-        let temp_archive = built?;
-        ensure_not_cancelled(&cancelled)?;
+        let temp_archive =
+            build_directory_zip(self.home.as_deref(), canonical_root, target, cancelled)?;
+        ensure_not_cancelled(cancelled)?;
         let mut file = temp_archive.as_file().try_clone()?;
         file.seek(SeekFrom::Start(0))?;
         let label = target
@@ -336,13 +440,13 @@ impl TransferManager {
             .map(|n| (n as usize).clamp(1, MAX_DOWNLOAD_CHUNK_BYTES))
             .unwrap_or(DEFAULT_DOWNLOAD_CHUNK_BYTES);
         let mut downloads = lock(&self.downloads);
-        let Some(entry) = downloads.get_mut(&params.transfer_id) else {
+        let Some(entry) = downloads.active.get_mut(&params.transfer_id) else {
             return fail(format!("unknown download transfer {}", params.transfer_id));
         };
         check_owner(entry.client_id, client_id)?;
         let read = read_chunk(&mut entry.reader, chunk_cap);
         if !matches!(read, Ok((_, false))) {
-            downloads.remove(&params.transfer_id);
+            downloads.active.remove(&params.transfer_id);
         }
         let (data, eof) = read?;
         Ok(DownloadReadResult {
@@ -353,15 +457,19 @@ impl TransferManager {
     }
 
     pub(crate) fn download_abort(&self, client_id: u64, transfer_id: &str) -> Result<()> {
-        if let Some((owner, flag)) = lock(&self.inflight_zips).get(transfer_id)
-            && (client_id == 0 || *owner == client_id)
-        {
-            flag.store(true, Ordering::Relaxed);
-        }
         let mut downloads = lock(&self.downloads);
-        if let Some(entry) = downloads.get(transfer_id) {
+        if let Some((owner, flag)) = downloads.inflight.get(transfer_id) {
+            check_owner(*owner, client_id)?;
+            flag.store(true, Ordering::Release);
+            return Ok(());
+        }
+        if let Some(entry) = downloads.active.get(transfer_id) {
             check_owner(entry.client_id, client_id)?;
-            downloads.remove(transfer_id);
+            downloads.active.remove(transfer_id);
+            return Ok(());
+        }
+        if is_valid_transfer_id(transfer_id) {
+            downloads.record_pre_abort(client_id, transfer_id);
         }
         Ok(())
     }
@@ -370,22 +478,45 @@ impl TransferManager {
         if client_id == 0 {
             return;
         }
-        for (owner, flag) in lock(&self.inflight_zips).values() {
+        let mut downloads = lock(&self.downloads);
+        for (owner, flag) in downloads.inflight.values() {
             if *owner == client_id {
-                flag.store(true, Ordering::Relaxed);
+                flag.store(true, Ordering::Release);
             }
         }
+        downloads.active.retain(|_, v| v.client_id != client_id);
+        downloads
+            .pre_aborted
+            .retain(|(owner, _)| *owner != client_id);
+        drop(downloads);
         lock(&self.uploads).retain(|_, v| v.client_id != client_id);
-        lock(&self.downloads).retain(|_, v| v.client_id != client_id);
     }
 
     pub(crate) fn close(&self) {
-        for (_, (_, flag)) in lock(&self.inflight_zips).drain() {
-            flag.store(true, Ordering::Relaxed);
+        let mut downloads = lock(&self.downloads);
+        for (_, (_, flag)) in downloads.inflight.drain() {
+            flag.store(true, Ordering::Release);
         }
+        downloads.active.clear();
+        downloads.pre_aborted.clear();
+        drop(downloads);
         lock(&self.uploads).clear();
-        lock(&self.downloads).clear();
     }
+}
+
+fn is_valid_transfer_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_TRANSFER_ID_LEN
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'))
+}
+
+fn validate_transfer_id(id: &str) -> Result<String> {
+    if !is_valid_transfer_id(id) {
+        return fail("invalid transfer_id");
+    }
+    Ok(id.to_owned())
 }
 
 fn check_owner(owner: u64, client_id: u64) -> Result<()> {
@@ -396,7 +527,7 @@ fn check_owner(owner: u64, client_id: u64) -> Result<()> {
 }
 
 fn ensure_not_cancelled(cancelled: &AtomicBool) -> Result<()> {
-    if cancelled.load(Ordering::Relaxed) {
+    if cancelled.load(Ordering::Acquire) {
         return fail("download cancelled");
     }
     Ok(())
@@ -608,7 +739,9 @@ fn build_directory_zip(
         entries: Vec::new(),
     };
     zip.add_dir(target_dir)?;
+    ensure_not_cancelled(cancelled)?;
     write_central_directory(zip.out, &zip.entries)?;
+    ensure_not_cancelled(cancelled)?;
     temp.as_file_mut().flush()?;
     Ok(temp)
 }

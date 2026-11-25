@@ -136,6 +136,10 @@ pub struct UploadFinishResult {
 pub struct DownloadStartParams {
     pub root: String,
     pub path: String,
+    /// Client-preallocated id so `fs/download_abort` can cancel packing before start returns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub transfer_id: Option<String>,
 }
 
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]

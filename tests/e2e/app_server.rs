@@ -3960,3 +3960,105 @@ async fn socket_daemon_shared_session_close_refcount_and_multi_client_input_stat
     disconnect_bridge(client_c).await;
     let _ = daemon.kill().await;
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn fs_download_preallocated_transfer_id_aborts_before_and_during_zip_packing_without_temp_leaks()
+ {
+    let fixture = Fixture::new().await;
+    let iso_tmp = fixture.root.path().join("iso-tmp");
+    std::fs::create_dir_all(&iso_tmp).unwrap();
+    let big_dir = fixture.cwd.join("archive-src");
+    std::fs::create_dir_all(&big_dir).unwrap();
+
+    let mut payload = vec![0u8; 4 * 1024 * 1024];
+    let mut state: u64 = 0x1234_5678_9abc_def0;
+    for chunk in payload.chunks_exact_mut(8) {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        chunk.copy_from_slice(&state.to_le_bytes());
+    }
+    for i in 0..16 {
+        std::fs::write(big_dir.join(format!("part-{i:02}.bin")), &payload).unwrap();
+    }
+
+    let tmp_str = iso_tmp.display().to_string();
+    let mut client = fixture.client_with_env(&[("TMPDIR", &tmp_str)]).await;
+    let cwd = fixture.cwd.display().to_string();
+
+    let count_temp_zips = || {
+        std::fs::read_dir(&iso_tmp)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.starts_with(".tiechui-zip-") && name.ends_with(".zip"))
+            })
+            .count()
+    };
+
+    client
+        .ok("fs/download_abort", json!({"transfer_id": "pre-rpc-1"}))
+        .await;
+    let pre_err = client
+        .call(
+            "fs/download_start",
+            json!({"root": cwd, "path": "archive-src", "transfer_id": "pre-rpc-1"}),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        pre_err["message"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("cancelled")),
+        "expected cancelled error: {pre_err}"
+    );
+    assert_eq!(count_temp_zips(), 0);
+
+    let start_id = client
+        .send(
+            "fs/download_start",
+            json!({"root": cwd, "path": "archive-src", "transfer_id": "mid-rpc-1"}),
+        )
+        .await;
+
+    let appear_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while count_temp_zips() == 0 {
+        assert!(
+            tokio::time::Instant::now() < appear_deadline,
+            "temp zip never appeared in isolated TMPDIR during packing"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    let abort_id = client
+        .send("fs/download_abort", json!({"transfer_id": "mid-rpc-1"}))
+        .await;
+
+    let mut abort_reply = None;
+    let mut start_reply = None;
+    while abort_reply.is_none() || start_reply.is_none() {
+        let msg = client.read().await;
+        if msg["id"] == abort_id {
+            abort_reply = Some(msg);
+        } else if msg["id"] == start_id {
+            start_reply = Some(msg);
+        } else {
+            client.buffer(msg);
+        }
+    }
+    assert!(abort_reply.unwrap().get("error").is_none());
+    let start_err = start_reply.unwrap()["error"].clone();
+    assert!(
+        start_err["message"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("cancelled")),
+        "expected cancelled error during mid-pack abort: {start_err}"
+    );
+    assert_eq!(
+        count_temp_zips(),
+        0,
+        "temp zip file must be removed immediately after mid-pack abort"
+    );
+}
