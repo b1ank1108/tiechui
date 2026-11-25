@@ -136,6 +136,7 @@ struct Live {
     stale: AtomicBool,
     clients: Mutex<SessionClients>,
     input_sync: tokio::sync::Mutex<()>,
+    end_snapshots: Option<tiechui_runtime::SnapshotWaiter>,
 }
 
 #[cfg(test)]
@@ -162,6 +163,7 @@ impl Live {
             stale: AtomicBool::new(false),
             clients: Mutex::default(),
             input_sync: tokio::sync::Mutex::new(()),
+            end_snapshots: None,
         })
     }
 }
@@ -173,6 +175,7 @@ struct Attached {
     path: PathBuf,
     runtime: String,
     capabilities: RuntimeCapabilities,
+    end_snapshots: Option<tiechui_runtime::SnapshotWaiter>,
 }
 
 struct SessionConfigParams {
@@ -1493,6 +1496,7 @@ impl Server {
             path,
             runtime: tiechui_protocol::DEFAULT_RUNTIME.into(),
             capabilities: RuntimeCapabilities::native(),
+            end_snapshots: None,
         };
         self.attach(session, shutdown, epoch, projection).await
     }
@@ -1529,6 +1533,7 @@ impl Server {
             path: opened.path,
             runtime: runtime.to_owned(),
             capabilities,
+            end_snapshots: Some(opened.end_snapshots),
         };
         self.attach(session, shutdown, epoch, projection).await
     }
@@ -1547,6 +1552,7 @@ impl Server {
             path,
             runtime,
             capabilities,
+            end_snapshots,
         } = session;
         let thread = ThreadId(id);
         let projection = projection.unwrap_or_default();
@@ -1567,6 +1573,7 @@ impl Server {
             stale: AtomicBool::new(false),
             clients: Mutex::default(),
             input_sync: tokio::sync::Mutex::new(()),
+            end_snapshots,
         });
         lock(&self.sessions).insert(thread.clone(), live.clone());
         let pump = tokio::spawn(self.clone().pump(
@@ -1822,6 +1829,9 @@ impl Server {
             }
         };
         if let Some(live) = closing {
+            if let Some(waiter) = &live.end_snapshots {
+                waiter.wait().await;
+            }
             shutdown_live(live).await;
         } else if let Some(live) = sync_target {
             let _ = self.sync_input_state(thread, &live).await;
@@ -1851,6 +1861,9 @@ impl Server {
         let carried = lock(&live.clients).carry_over();
         let options = Options::default();
         let epoch = SessionEpoch(lock(&live.projection).epoch().0 + 1);
+        if let Some(waiter) = &live.end_snapshots {
+            waiter.wait().await;
+        }
         self.force_close(thread).await;
         let reloaded = self
             .start(
@@ -2258,7 +2271,13 @@ impl Server {
 
     async fn turn(&self, method: &str, params: Value) -> Reply {
         let params: TurnParams = parse(params)?;
-        let path = self.live(&params.thread_id)?.path.clone();
+        let live = self.live(&params.thread_id)?;
+        if turns::waits_for_end_snapshot(method)
+            && let Some(waiter) = &live.end_snapshots
+        {
+            waiter.wait().await;
+        }
+        let path = live.path.clone();
         let home = self.home.clone();
         let method = method.to_owned();
         let live_sessions = self.live_session_cwds();
@@ -2808,6 +2827,7 @@ pub(super) mod tests {
             stale: AtomicBool::new(false),
             clients: Mutex::default(),
             input_sync: tokio::sync::Mutex::new(()),
+            end_snapshots: None,
         })
     }
 

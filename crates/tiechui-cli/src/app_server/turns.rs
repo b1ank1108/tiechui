@@ -32,6 +32,10 @@ pub(super) fn handles(method: &str) -> bool {
     )
 }
 
+pub(super) fn waits_for_end_snapshot(method: &str) -> bool {
+    matches!(method, "turn/changes" | "turn/check" | "turn/undo")
+}
+
 /// The session's rewind storage, if it has any.
 pub(super) fn storage_of(
     home: &Path,

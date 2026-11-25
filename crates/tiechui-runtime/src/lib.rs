@@ -30,7 +30,7 @@ pub use registry::{
     Driver, Launch, PROBE_TIMEOUT, Probe, Registry, at_least, capabilities_of, parse_version,
     probe_binary, resolve_in_path,
 };
-pub use session::{INTERRUPT_WINDOW, Open, Opened, SessionConfig, open_session};
+pub use session::{INTERRUPT_WINDOW, Open, Opened, SessionConfig, SnapshotWaiter, open_session};
 
 /// A tool result's `output` in the shape native tools use, so every client renders it alike.
 pub fn tool_output(text: &str, is_error: bool, details: serde_json::Value) -> serde_json::Value {

@@ -1565,6 +1565,7 @@ async fn turns_record_git_snapshots_and_commands_and_set_model_flow_through_sess
         "export const v = 'after';\n"
     );
 
+    session.opened.end_snapshots.wait().await;
     let rewind =
         RewindStore::new(&rig.home.join("state/rewind"), &rig.cwd, &session.opened.id).unwrap();
     let start_snap = rewind.snapshot(&turn.id.0).unwrap();
