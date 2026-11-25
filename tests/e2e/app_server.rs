@@ -4062,3 +4062,97 @@ async fn fs_download_preallocated_transfer_id_aborts_before_and_during_zip_packi
         "temp zip file must be removed immediately after mid-pack abort"
     );
 }
+
+#[tokio::test]
+async fn initialize_negotiates_compatibility_window_and_capabilities() {
+    use tiechui_protocol::app::{
+        APP_MIN_COMPATIBLE_VERSION, APP_PROTOCOL_VERSION, InitializeResult,
+        PROTOCOL_INCOMPATIBLE_CODE, ProtocolIncompatible, ProtocolIncompatibleReason,
+    };
+
+    let fixture = Fixture::new().await;
+    let mut client = fixture.client().await;
+
+    let legacy: InitializeResult = serde_json::from_value(
+        client
+            .ok("initialize", json!({ "protocol_version": 1 }))
+            .await,
+    )
+    .unwrap();
+    assert_eq!(legacy.protocol_version, APP_PROTOCOL_VERSION);
+    assert_eq!(legacy.min_compatible_version, APP_MIN_COMPATIBLE_VERSION);
+    assert_eq!(legacy.server_version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(legacy.home, fixture.home.display().to_string());
+    assert!(legacy.capabilities.contains(&"workspace".to_string()));
+
+    let in_window: InitializeResult = serde_json::from_value(
+        client
+            .ok(
+                "initialize",
+                json!({
+                    "protocol_version": 2,
+                    "min_compatible_version": 1,
+                    "client_name": "tiechui-desktop",
+                    "capabilities": ["workspace"],
+                }),
+            )
+            .await,
+    )
+    .unwrap();
+    assert_eq!(in_window.protocol_version, APP_PROTOCOL_VERSION);
+    assert_eq!(in_window.min_compatible_version, APP_MIN_COMPATIBLE_VERSION);
+    assert_eq!(in_window.capabilities, legacy.capabilities);
+
+    let client_too_old = client
+        .call(
+            "initialize",
+            json!({ "protocol_version": 0, "min_compatible_version": 0 }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(client_too_old["code"], PROTOCOL_INCOMPATIBLE_CODE);
+    let data: ProtocolIncompatible =
+        serde_json::from_value(client_too_old["data"].clone()).unwrap();
+    assert_eq!(data.reason, ProtocolIncompatibleReason::ClientTooOld);
+    assert_eq!(data.server_protocol_version, APP_PROTOCOL_VERSION);
+    assert_eq!(
+        data.server_min_compatible_version,
+        APP_MIN_COMPATIBLE_VERSION
+    );
+    assert_eq!(data.server_version, env!("CARGO_PKG_VERSION"));
+
+    let server_too_old = client
+        .call(
+            "initialize",
+            json!({ "protocol_version": 2, "min_compatible_version": 2 }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(server_too_old["code"], PROTOCOL_INCOMPATIBLE_CODE);
+    let data: ProtocolIncompatible =
+        serde_json::from_value(server_too_old["data"].clone()).unwrap();
+    assert_eq!(data.reason, ProtocolIncompatibleReason::ServerTooOld);
+    assert_eq!(data.server_protocol_version, APP_PROTOCOL_VERSION);
+    assert_eq!(
+        data.server_min_compatible_version,
+        APP_MIN_COMPATIBLE_VERSION
+    );
+
+    let legacy_server_too_old = client
+        .call("initialize", json!({ "protocol_version": 2 }))
+        .await
+        .unwrap_err();
+    assert_eq!(legacy_server_too_old["code"], PROTOCOL_INCOMPATIBLE_CODE);
+    let data: ProtocolIncompatible =
+        serde_json::from_value(legacy_server_too_old["data"].clone()).unwrap();
+    assert_eq!(data.reason, ProtocolIncompatibleReason::ServerTooOld);
+
+    let invalid_window = client
+        .call(
+            "initialize",
+            json!({ "protocol_version": 1, "min_compatible_version": 2 }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(invalid_window["code"], -32602);
+}
