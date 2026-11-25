@@ -11,12 +11,14 @@ mod notification_history;
 mod replay;
 mod retry;
 mod runtime;
+mod state;
 mod stream;
 pub mod textgen;
 mod validation;
 
 pub use interactions::{Inbox, Interactions};
 pub use retry::{BoundedRetry, RetryPolicy};
+pub use state::{EventBus, SessionProjection, SessionState, is_btw_settled};
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::future::Future;
@@ -63,6 +65,7 @@ pub struct SessionConfig {
 pub struct SessionHandle {
     pub submissions: mpsc::Sender<Submission>,
     pub events: broadcast::Receiver<Event>,
+    pub state: Arc<SessionState>,
     /// Dropping all submission senders or cancelling shutdown settles the active turn.
     pub task: JoinHandle<Result<(), String>>,
 }
@@ -111,7 +114,7 @@ pub struct SessionActor {
     shutdown: CancellationToken,
     closing: bool,
     ops: mpsc::Receiver<Submission>,
-    events: broadcast::Sender<Event>,
+    events: EventBus,
     updates_tx: mpsc::UnboundedSender<ToolUpdate>,
     updates: mpsc::UnboundedReceiver<ToolUpdate>,
     inbox: Option<Inbox>,
@@ -151,11 +154,12 @@ impl SessionActor {
         overrides: actors::ActorOverrides,
         shutdown: CancellationToken,
     ) -> SessionHandle {
-        let (actor, submissions, receiver) = Self::new(store, config, overrides, shutdown);
+        let (actor, submissions, receiver, state) = Self::new(store, config, overrides, shutdown);
         let task = tokio::spawn(actor.run());
         SessionHandle {
             submissions,
             events: receiver,
+            state,
             task,
         }
     }
@@ -165,9 +169,14 @@ impl SessionActor {
         mut config: SessionConfig,
         overrides: actors::ActorOverrides,
         shutdown: CancellationToken,
-    ) -> (Self, mpsc::Sender<Submission>, broadcast::Receiver<Event>) {
+    ) -> (
+        Self,
+        mpsc::Sender<Submission>,
+        broadcast::Receiver<Event>,
+        Arc<SessionState>,
+    ) {
         let (submissions, ops) = mpsc::channel(64);
-        let (events, receiver) = broadcast::channel(1024);
+        let (events, receiver, state) = EventBus::new(1024);
         let (updates_tx, updates) = mpsc::unbounded_channel();
         let (commands_tx, commands_rx) = mpsc::unbounded_channel();
         let registry = Arc::new(std::mem::take(&mut config.registry));
@@ -235,7 +244,7 @@ impl SessionActor {
             last_wire_request: None,
             overrides,
         };
-        (actor, submissions, receiver)
+        (actor, submissions, receiver, state)
     }
 
     fn store(&self) -> Result<&SessionStore, String> {
@@ -290,7 +299,7 @@ impl SessionActor {
                 observer.observe(&event);
             }
         }
-        let _ = self.events.send(event);
+        self.events.emit(event);
     }
 
     fn publish_thread(&self, replay: bool) {

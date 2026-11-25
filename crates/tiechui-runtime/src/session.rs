@@ -6,7 +6,7 @@ use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use tiechui_core::SessionHandle;
+use tiechui_core::{EventBus, SessionHandle};
 use tiechui_model::ModelId;
 use tiechui_protocol::{
     ApprovalDecision, ApprovalId, ApprovalRequest, CommandInfo, DerivedReason, Event, EventKind,
@@ -16,7 +16,9 @@ use tiechui_protocol::{
     TurnStatus,
 };
 use tiechui_session::{EntryKind, ModelRef, SessionStore};
-use tokio::sync::{broadcast, mpsc};
+#[cfg(test)]
+use tokio::sync::broadcast;
+use tokio::sync::mpsc;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -141,7 +143,7 @@ pub async fn open_session(
         }
     };
     let id = store.header().id.clone();
-    let (events, receiver) = broadcast::channel(EVENT_CAPACITY);
+    let (events, receiver, state) = EventBus::new(EVENT_CAPACITY);
     let (submissions, ops) = mpsc::channel(64);
     let model_ref = ModelRef {
         provider: runtime.to_owned(),
@@ -189,6 +191,7 @@ pub async fn open_session(
         handle: SessionHandle {
             submissions,
             events: receiver,
+            state,
             task,
         },
         id,
@@ -243,7 +246,7 @@ struct Session {
     model_ref: ModelRef,
     persist_initial_model: bool,
     tracks_turn_end: bool,
-    events: broadcast::Sender<Event>,
+    events: EventBus,
     turn: Option<OpenTurn>,
     last_turn: Option<TurnId>,
     submission: Option<SubmissionId>,
@@ -346,7 +349,7 @@ impl Session {
     }
 
     fn emit(&self, event: EventKind) {
-        let _ = self.events.send(Event {
+        self.events.emit(Event {
             submission_id: self.submission.clone(),
             thread_id: self.thread.clone(),
             epoch: self.epoch,
@@ -1180,6 +1183,7 @@ mod tests {
         path: PathBuf,
         submissions: mpsc::Sender<Submission>,
         events: broadcast::Receiver<Event>,
+        state: Arc<tiechui_core::SessionState>,
         backend: mpsc::Sender<BackendEvent>,
         calls: Arc<Mutex<Vec<String>>>,
         start_errors: Arc<Mutex<VecDeque<Result<(), String>>>>,
@@ -1221,6 +1225,7 @@ mod tests {
             path: opened.path,
             submissions: opened.handle.submissions,
             events: opened.handle.events,
+            state: opened.handle.state,
             backend,
             calls,
             start_errors,
@@ -1783,6 +1788,7 @@ mod tests {
             path: opened.path,
             submissions: opened.handle.submissions,
             events: opened.handle.events,
+            state: opened.handle.state,
             backend,
             calls: Arc::new(Mutex::new(Vec::new())),
             start_errors: Arc::new(Mutex::new(VecDeque::new())),
@@ -2192,5 +2198,120 @@ mod tests {
                 Some("yolo".into()),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn external_session_state_recovers_approval_and_completion_after_broadcast_lag() {
+        let mut h = harness(
+            Steered::Rejected("not supported".into()),
+            RuntimeCapabilities::minimal(),
+            Duration::from_secs(5),
+        )
+        .await;
+        let state = h.state.clone();
+        let mut lagged_rx = h.events.resubscribe();
+
+        h.submit(Op::UserInput {
+            content: vec![InputContent::Text { text: "go".into() }],
+            delivery: InputDelivery::FollowUp,
+        })
+        .await;
+        h.backend
+            .send(BackendEvent::ItemStarted(BackendItem {
+                item: KnownItem::AssistantMessage {
+                    id: ItemId("a1".into()),
+                    text: String::new(),
+                },
+                child_of: None,
+            }))
+            .await
+            .unwrap();
+        for _ in 0..(EVENT_CAPACITY + 128) {
+            h.backend
+                .send(BackendEvent::ItemDelta {
+                    item_id: ItemId("a1".into()),
+                    delta: ".".into(),
+                })
+                .await
+                .unwrap();
+        }
+        h.backend
+            .send(BackendEvent::Approval {
+                id: "ext-appr-1".into(),
+                request: ApprovalRequest::Information {
+                    title: "confirm".into(),
+                    text: "continue".into(),
+                },
+            })
+            .await
+            .unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let (proj, _) = state.resync();
+            if proj.snapshot().iter().any(|ev| {
+                matches!(
+                    &ev.event,
+                    EventKind::ApprovalRequested { approval_id, .. } if approval_id.0 == "ext-appr-1"
+                )
+            }) {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for external approval in authoritative state"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        assert!(matches!(
+            lagged_rx.recv().await,
+            Err(broadcast::error::RecvError::Lagged(_))
+        ));
+
+        let (rebuilt, next_rx) = state.resync();
+        let mut live_rx = next_rx.expect("external session should still be open");
+        assert!(rebuilt.snapshot().iter().any(|ev| matches!(
+            &ev.event,
+            EventKind::ApprovalRequested { approval_id, .. } if approval_id.0 == "ext-appr-1"
+        )));
+
+        h.submit(Op::ApprovalResponse {
+            approval_id: ApprovalId("ext-appr-1".into()),
+            decision: ApprovalDecision::AllowOnce,
+        })
+        .await;
+        h.backend
+            .send(BackendEvent::TurnCompleted {
+                status: TurnStatus::Completed,
+                error: None,
+            })
+            .await
+            .unwrap();
+
+        let mut saw_completed = false;
+        while let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_secs(5), live_rx.recv()).await {
+            if matches!(
+                ev.event,
+                EventKind::TurnCompleted {
+                    turn: Turn {
+                        status: TurnStatus::Completed,
+                        ..
+                    }
+                }
+            ) {
+                saw_completed = true;
+                break;
+            }
+        }
+        assert!(saw_completed);
+        let (final_proj, _) = state.resync();
+        assert!(final_proj.snapshot().iter().any(|ev| matches!(
+            &ev.event,
+            EventKind::ThreadStarted { thread, .. } if thread.turns.len() == 1
+        )));
+
+        h.shutdown.cancel();
+        let _ = h.task.await;
     }
 }

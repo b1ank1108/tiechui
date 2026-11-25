@@ -394,6 +394,25 @@ pub enum Item {
     },
 }
 
+impl Item {
+    pub fn id(&self) -> Option<ItemId> {
+        match self {
+            Self::Known(
+                KnownItem::Compaction { id, .. }
+                | KnownItem::UserMessage { id, .. }
+                | KnownItem::AssistantMessage { id, .. }
+                | KnownItem::Thinking { id, .. }
+                | KnownItem::ToolCall { id, .. }
+                | KnownItem::ToolResult { id, .. },
+            ) => Some(id.clone()),
+            Self::Custom { payload, .. } => payload
+                .get("id")
+                .and_then(Value::as_str)
+                .map(|id| ItemId(id.into())),
+        }
+    }
+}
+
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]

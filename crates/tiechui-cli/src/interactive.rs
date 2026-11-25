@@ -64,6 +64,7 @@ async fn open(
                 submissions,
                 events,
                 task,
+                ..
             },
         tui,
         cwd,

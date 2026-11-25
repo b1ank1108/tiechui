@@ -574,20 +574,7 @@ pub fn upsert(turn: &mut Turn, item: Item) {
 }
 
 pub fn item_id(item: &Item) -> Option<ItemId> {
-    match item {
-        Item::Known(
-            KnownItem::Compaction { id, .. }
-            | KnownItem::UserMessage { id, .. }
-            | KnownItem::AssistantMessage { id, .. }
-            | KnownItem::Thinking { id, .. }
-            | KnownItem::ToolCall { id, .. }
-            | KnownItem::ToolResult { id, .. },
-        ) => Some(id.clone()),
-        Item::Custom { payload, .. } => payload
-            .get("id")
-            .and_then(Value::as_str)
-            .map(|id| ItemId(id.into())),
-    }
+    item.id()
 }
 
 fn content_item(
