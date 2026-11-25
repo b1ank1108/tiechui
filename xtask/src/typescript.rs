@@ -122,6 +122,7 @@ pub fn run(root: &Path, check: bool) -> Result<()> {
                 d.visit::<app::HookApproveParams>();
                 d.visit::<app::SessionEvent>();
                 d.visit::<app::SessionClosed>();
+                d.visit::<app::SessionResync>();
                 d.visit::<app::BtwOpenParams>();
                 d.visit::<app::BtwAskParams>();
                 d.visit::<app::BtwModelParams>();

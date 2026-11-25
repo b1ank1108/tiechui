@@ -184,7 +184,11 @@ export type DownloadReadResult = {
  */
 data: string, bytes_read: number, eof: boolean, };
 
-export type DownloadStartParams = { root: string, path: string, };
+export type DownloadStartParams = { root: string, path: string, 
+/**
+ * Client-preallocated id so `fs/download_abort` can cancel packing before start returns.
+ */
+transfer_id?: string, };
 
 export type DownloadStartResult = { transfer_id: string, name: string, archive: boolean, total_bytes: number, };
 
@@ -758,6 +762,16 @@ mode: string | null,
  * by `path` uses the runtime the session was created with.
  */
 runtime?: string, };
+
+export type SessionResync = { thread_id: ThreadId, 
+/**
+ * Snapshot sequence number after rebuilding server projection.
+ */
+seq: number, 
+/**
+ * Number of dropped broadcast events that triggered resync.
+ */
+dropped: number, };
 
 export type SessionRewindParams = { thread_id: ThreadId, item_id: string, mode: RewindMode, };
 

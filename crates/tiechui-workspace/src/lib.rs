@@ -245,8 +245,18 @@ impl Workspace {
         root_str: &str,
         path: &str,
     ) -> Result<DownloadStartResult> {
+        self.download_start_with_id(client_id, root_str, path, None)
+    }
+
+    pub fn download_start_with_id(
+        &self,
+        client_id: u64,
+        root_str: &str,
+        path: &str,
+        transfer_id: Option<&str>,
+    ) -> Result<DownloadStartResult> {
         self.transfers
-            .download_start(client_id, &root(root_str)?, path)
+            .download_start(client_id, &root(root_str)?, path, transfer_id)
     }
 
     pub fn download_read(

@@ -781,6 +781,18 @@ pub struct SessionClosed {
     pub error: Option<String>,
 }
 
+/// The `session/resync` notification, sent when buffered session events were dropped and
+/// subscribers should re-fetch `session/snapshot`.
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SessionResync {
+    pub thread_id: ThreadId,
+    /// Snapshot sequence number after rebuilding server projection.
+    pub seq: u64,
+    /// Number of dropped broadcast events that triggered resync.
+    pub dropped: u64,
+}
+
 fn default_true() -> bool {
     true
 }

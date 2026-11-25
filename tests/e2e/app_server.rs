@@ -3607,3 +3607,458 @@ mod parity {
 async fn parity_trace_matches_across_live_snapshot_reload_and_reopen() {
     parity::run_test().await;
 }
+
+#[cfg(unix)]
+fn process_rss_kib(pid: u32) -> u64 {
+    let out = std::process::Command::new("ps")
+        .args(["-o", "rss=", "-p", &pid.to_string()])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "ps failed for pid {pid}");
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse::<u64>()
+        .unwrap()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn socket_daemon_backpressure_disconnects_stalled_reader_without_blocking_healthy_client() {
+    use tiechui_protocol::app::DaemonStatus;
+
+    let fixture = Fixture::new().await;
+    let short_dir = tempfile::Builder::new()
+        .prefix("tc-bp-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let sock = short_dir.path().join("app.sock");
+    let mut daemon = fixture.spawn_daemon(&sock, None);
+    let daemon_pid = daemon.id().unwrap();
+    wait_for_socket(&sock).await;
+
+    let mut healthy = fixture.connect_client(&sock);
+    healthy
+        .ok("initialize", json!({"protocol_version": 1}))
+        .await;
+    let initial_rss_kib = process_rss_kib(daemon_pid);
+
+    let stalled_stream = tokio::net::UnixStream::connect(&sock).await.unwrap();
+    let (mut stalled_read, mut stalled_write) = stalled_stream.into_split();
+
+    let wait_two_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let status: DaemonStatus =
+            serde_json::from_value(healthy.ok("daemon/status", json!({})).await).unwrap();
+        if status.connected_clients == 2 {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < wait_two_deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let pad = "a".repeat(3960);
+    let mut peak_rss_kib = initial_rss_kib;
+    let mut requests_written: usize = 0;
+    let mut write_stopped_reason = String::from("completed_all");
+    let mut max_healthy_latency_ms: u128 = 0;
+
+    for i in 1..=10_000usize {
+        let frame = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":{i},\"method\":\"pressure/{pad}\",\"params\":{{}}}}\n"
+        );
+        match tokio::time::timeout(
+            Duration::from_secs(2),
+            stalled_write.write_all(frame.as_bytes()),
+        )
+        .await
+        {
+            Ok(Ok(())) => {
+                requests_written = i;
+            }
+            Ok(Err(error)) => {
+                write_stopped_reason = format!("io_error: {}", error.kind());
+                break;
+            }
+            Err(_) => {
+                write_stopped_reason = "write_timeout".into();
+                break;
+            }
+        }
+        if i % 200 == 0 {
+            peak_rss_kib = peak_rss_kib.max(process_rss_kib(daemon_pid));
+            let t0 = std::time::Instant::now();
+            let _ = healthy.ok("daemon/status", json!({})).await;
+            max_healthy_latency_ms = max_healthy_latency_ms.max(t0.elapsed().as_millis());
+        }
+    }
+
+    let disconnect_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut final_clients = 2usize;
+    while tokio::time::Instant::now() < disconnect_deadline {
+        let t0 = std::time::Instant::now();
+        let status: DaemonStatus =
+            serde_json::from_value(healthy.ok("daemon/status", json!({})).await).unwrap();
+        max_healthy_latency_ms = max_healthy_latency_ms.max(t0.elapsed().as_millis());
+        final_clients = status.connected_clients;
+        peak_rss_kib = peak_rss_kib.max(process_rss_kib(daemon_pid));
+        if final_clients == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        final_clients, 1,
+        "stalled reader was not disconnected cleanly (written={requests_written}, reason={write_stopped_reason})"
+    );
+
+    let mut drain_buf = [0u8; 4096];
+    let mut saw_eof_or_err = false;
+    let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < drain_deadline {
+        match tokio::time::timeout(
+            Duration::from_millis(200),
+            tokio::io::AsyncReadExt::read(&mut stalled_read, &mut drain_buf),
+        )
+        .await
+        {
+            Ok(Ok(0)) | Ok(Err(_)) => {
+                saw_eof_or_err = true;
+                break;
+            }
+            Ok(Ok(_)) => continue,
+            Err(_) => break,
+        }
+    }
+    assert!(saw_eof_or_err, "stalled client socket was not closed");
+
+    let after_disconnect_rss_kib = process_rss_kib(daemon_pid);
+    peak_rss_kib = peak_rss_kib.max(after_disconnect_rss_kib);
+    let rss_delta_kib = peak_rss_kib.saturating_sub(initial_rss_kib);
+    assert!(
+        rss_delta_kib < 48_000,
+        "daemon RSS grew unboundedly under stalled reader: initial={initial_rss_kib} KiB peak={peak_rss_kib} KiB delta={rss_delta_kib} KiB"
+    );
+
+    let cwd = fixture.cwd.display().to_string();
+    let opened = snapshot(
+        healthy
+            .ok("session/open", json!({"cwd": cwd, "mode": "rules"}))
+            .await,
+    );
+    healthy
+        .ok("session/close", json!({"thread_id": opened.thread_id}))
+        .await;
+
+    if let Ok(report_path) = std::env::var("TIECHUI_BACKPRESSURE_REPORT") {
+        let report_path = PathBuf::from(report_path);
+        if let Some(parent) = report_path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let report = json!({
+            "scenario": "10000x4KiB_stalled_reader_unix_socket",
+            "requests_attempted": 10_000,
+            "frame_bytes": 4096,
+            "requests_written_before_stop": requests_written,
+            "write_stopped_reason": write_stopped_reason,
+            "stalled_disconnected": final_clients == 1 && saw_eof_or_err,
+            "healthy_client_ok": true,
+            "max_healthy_latency_ms": max_healthy_latency_ms,
+            "initial_rss_kib": initial_rss_kib,
+            "peak_rss_kib": peak_rss_kib,
+            "after_disconnect_rss_kib": after_disconnect_rss_kib,
+            "rss_delta_kib": rss_delta_kib,
+            "previous_unbounded_baseline_rss_delta_kib": 107_632,
+        });
+        std::fs::write(
+            &report_path,
+            format!("{}\n", serde_json::to_string_pretty(&report).unwrap()),
+        )
+        .unwrap();
+    }
+
+    disconnect_bridge(healthy).await;
+    let _ = daemon.kill().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn socket_daemon_shared_session_close_refcount_and_multi_client_input_state() {
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let fixture = Fixture::new().await;
+    let mock = MockServer::start().await;
+    let sse = |content: &str| {
+        format!(
+            "data: {}\n\ndata: [DONE]\n\n",
+            json!({
+                "choices": [{
+                    "index": 0,
+                    "delta": { "content": content },
+                    "finish_reason": "stop"
+                }]
+            })
+        )
+    };
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(sse("goal-continued"), "text/event-stream"),
+        )
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    std::fs::write(
+        fixture.home.join("providers.toml"),
+        format!(
+            "[fixture]\nwire = \"openai-completions\"\nbase_url = \"{}\"\napi_key_env = \"TC_E2E_FAKE_KEY\"\nmodels = [{{ id = \"model\", context_window = 200000, max_output = 4096 }}]\n",
+            mock.uri()
+        ),
+    )
+    .unwrap();
+
+    let short_dir = tempfile::Builder::new()
+        .prefix("tc-mc-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let sock = short_dir.path().join("app.sock");
+    let mut daemon = fixture.spawn_daemon(&sock, None);
+    wait_for_socket(&sock).await;
+
+    let mut client_a = fixture.connect_client(&sock);
+    let mut client_b = fixture.connect_client(&sock);
+    let cwd = fixture.cwd.display().to_string();
+
+    let snap_a = snapshot(
+        client_a
+            .ok("session/open", json!({"cwd": cwd, "mode": "yolo"}))
+            .await,
+    );
+    let snap_b = snapshot(
+        client_b
+            .ok("session/open", json!({"path": snap_a.path}))
+            .await,
+    );
+    assert_eq!(snap_a.thread_id, snap_b.thread_id);
+    let thread = json!(snap_a.thread_id);
+
+    client_a
+        .ok(
+            "session/submit",
+            json!({"thread_id": thread, "op": {"kind": "input_state", "blocked": true}}),
+        )
+        .await;
+    client_a
+        .ok(
+            "session/submit",
+            json!({
+                "thread_id": thread,
+                "op": {"kind": "run_command", "name": "goal", "arguments": "verify continuation"}
+            }),
+        )
+        .await;
+    client_b
+        .ok(
+            "session/submit",
+            json!({"thread_id": thread, "op": {"kind": "input_state", "blocked": false}}),
+        )
+        .await;
+
+    let blocked_turn = tokio::time::timeout(
+        Duration::from_millis(250),
+        client_b.until(|e| matches!(e, EventKind::TurnStarted { .. })),
+    )
+    .await;
+    assert!(
+        blocked_turn.is_err(),
+        "client B clearing input_state must not unblock client A's active draft"
+    );
+
+    client_a
+        .ok("session/close", json!({"thread_id": thread}))
+        .await;
+    let continued = tokio::time::timeout(
+        Duration::from_secs(5),
+        client_b.until(|e| matches!(e, EventKind::TurnCompleted { .. })),
+    )
+    .await
+    .expect("closing client A should keep shared session alive and release A's input block");
+    assert!(matches!(
+        continued.last().unwrap().event.event,
+        EventKind::TurnCompleted {
+            turn: tiechui_protocol::Turn {
+                status: TurnStatus::Completed,
+                ..
+            }
+        }
+    ));
+
+    let snap_still_live = snapshot(
+        client_b
+            .ok("session/snapshot", json!({"thread_id": thread}))
+            .await,
+    );
+    assert_eq!(snap_still_live.thread_id, snap_a.thread_id);
+
+    client_b
+        .ok(
+            "session/submit",
+            json!({"thread_id": thread, "op": {"kind": "input_state", "blocked": true}}),
+        )
+        .await;
+    client_b
+        .ok(
+            "session/submit",
+            json!({
+                "thread_id": thread,
+                "op": {"kind": "run_command", "name": "goal", "arguments": "second goal"}
+            }),
+        )
+        .await;
+    client_b
+        .ok(
+            "session/submit",
+            json!({"thread_id": thread, "op": {"kind": "interrupt_idle"}}),
+        )
+        .await;
+    client_b
+        .ok(
+            "session/submit",
+            json!({"thread_id": thread, "op": {"kind": "input_state", "blocked": false}}),
+        )
+        .await;
+    let interrupted_goal = tokio::time::timeout(
+        Duration::from_millis(250),
+        client_b.until(|e| matches!(e, EventKind::TurnStarted { .. })),
+    )
+    .await;
+    assert!(
+        interrupted_goal.is_err(),
+        "interrupt_idle must cancel pending idle goal continuation"
+    );
+
+    disconnect_bridge(client_b).await;
+    let mut client_c = fixture.connect_client(&sock);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if client_c
+            .call("session/snapshot", json!({"thread_id": thread}))
+            .await
+            .is_err()
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "session must stop once the last holder disconnects after close_pending"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    mock.verify().await;
+    disconnect_bridge(client_a).await;
+    disconnect_bridge(client_c).await;
+    let _ = daemon.kill().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn fs_download_preallocated_transfer_id_aborts_before_and_during_zip_packing_without_temp_leaks()
+ {
+    let fixture = Fixture::new().await;
+    let iso_tmp = fixture.root.path().join("iso-tmp");
+    std::fs::create_dir_all(&iso_tmp).unwrap();
+    let big_dir = fixture.cwd.join("archive-src");
+    std::fs::create_dir_all(&big_dir).unwrap();
+
+    let mut payload = vec![0u8; 4 * 1024 * 1024];
+    let mut state: u64 = 0x1234_5678_9abc_def0;
+    for chunk in payload.chunks_exact_mut(8) {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        chunk.copy_from_slice(&state.to_le_bytes());
+    }
+    for i in 0..16 {
+        std::fs::write(big_dir.join(format!("part-{i:02}.bin")), &payload).unwrap();
+    }
+
+    let tmp_str = iso_tmp.display().to_string();
+    let mut client = fixture.client_with_env(&[("TMPDIR", &tmp_str)]).await;
+    let cwd = fixture.cwd.display().to_string();
+
+    let count_temp_zips = || {
+        std::fs::read_dir(&iso_tmp)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.starts_with(".tiechui-zip-") && name.ends_with(".zip"))
+            })
+            .count()
+    };
+
+    client
+        .ok("fs/download_abort", json!({"transfer_id": "pre-rpc-1"}))
+        .await;
+    let pre_err = client
+        .call(
+            "fs/download_start",
+            json!({"root": cwd, "path": "archive-src", "transfer_id": "pre-rpc-1"}),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        pre_err["message"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("cancelled")),
+        "expected cancelled error: {pre_err}"
+    );
+    assert_eq!(count_temp_zips(), 0);
+
+    let start_id = client
+        .send(
+            "fs/download_start",
+            json!({"root": cwd, "path": "archive-src", "transfer_id": "mid-rpc-1"}),
+        )
+        .await;
+
+    let appear_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while count_temp_zips() == 0 {
+        assert!(
+            tokio::time::Instant::now() < appear_deadline,
+            "temp zip never appeared in isolated TMPDIR during packing"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    let abort_id = client
+        .send("fs/download_abort", json!({"transfer_id": "mid-rpc-1"}))
+        .await;
+
+    let mut abort_reply = None;
+    let mut start_reply = None;
+    while abort_reply.is_none() || start_reply.is_none() {
+        let msg = client.read().await;
+        if msg["id"] == abort_id {
+            abort_reply = Some(msg);
+        } else if msg["id"] == start_id {
+            start_reply = Some(msg);
+        } else {
+            client.buffer(msg);
+        }
+    }
+    assert!(abort_reply.unwrap().get("error").is_none());
+    let start_err = start_reply.unwrap()["error"].clone();
+    assert!(
+        start_err["message"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("cancelled")),
+        "expected cancelled error during mid-pack abort: {start_err}"
+    );
+    assert_eq!(
+        count_temp_zips(),
+        0,
+        "temp zip file must be removed immediately after mid-pack abort"
+    );
+}

@@ -824,7 +824,7 @@ async fn short_cache_session_on_long_anthropic_model_cools_after_five_minutes() 
             epoch: SessionEpoch(0),
             short_cache,
         };
-        let (mut actor, _submissions, _events) = SessionActor::new(
+        let (mut actor, _submissions, _events, _state) = SessionActor::new(
             store,
             config,
             actors::ActorOverrides::default(),

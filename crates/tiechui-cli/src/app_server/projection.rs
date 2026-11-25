@@ -1,102 +1,52 @@
 //! One session's state as its events leave it, so a client that connects late, or again,
 //! starts from a snapshot instead of the session's whole history.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
-use serde_json::Value;
+use tiechui_core::SessionProjection;
+pub(super) use tiechui_core::is_btw_settled;
 use tiechui_protocol::app::LiveState;
-use tiechui_protocol::{
-    ApprovalId, ApprovalRequest, BTW_EVENT, BtwEvent, BtwView, Event, EventKind, Item, ItemId,
-    KnownItem, SessionEpoch, SubmissionId, TurnId,
-};
-
-use tiechui_runtime::item_id;
+use tiechui_protocol::{BtwView, Event, EventKind, SessionEpoch, SubmissionId};
 
 use super::textgen::InitialTitleTrigger;
 
 #[derive(Default)]
 pub(super) struct Projection {
     pub seq: u64,
-    pub epoch: SessionEpoch,
-    /// The latest `ThreadStarted`, extended by each completed turn.
-    thread: Option<Event>,
-    usage: Vec<Event>,
-    /// Events of the turn in progress; streamed text is merged, completed items replace
-    /// their partial events, and tool progress keeps only the latest update.
-    turn: Vec<Event>,
-    turn_usage_newer: bool,
+    core: SessionProjection,
     pending_ready: Option<SessionEpoch>,
-    /// Kinds whose latest event is the state, by kind name or extension name.
-    latest: BTreeMap<String, Event>,
-    approvals: Vec<(ApprovalId, Event)>,
-    /// The latest error since a turn started; it explains the open or last failed turn.
-    error: Option<Event>,
-    retry: bool,
-    side_busy_id: Option<String>,
     tracked_submissions: HashMap<SubmissionId, u32>,
     initial_title: InitialTitleTrigger,
 }
 
 impl Projection {
-    pub fn state(&self) -> LiveState {
-        if self.has_main_approval() {
-            LiveState::Waiting
-        } else if !self.turn.is_empty() {
-            LiveState::Running
-        } else if self.retry {
-            LiveState::Failed
-        } else {
-            LiveState::Idle
-        }
+    pub fn epoch(&self) -> SessionEpoch {
+        self.core.epoch
     }
 
-    fn has_main_approval(&self) -> bool {
-        self.approvals.iter().any(|(_, event)| {
-            !matches!(
-                &event.event,
-                EventKind::ApprovalRequested {
-                    turn_id: Some(turn_id),
-                    ..
-                } if turn_id.0.starts_with("side-")
-            )
-        })
+    pub fn set_epoch(&mut self, epoch: SessionEpoch) {
+        self.core.epoch = epoch;
+    }
+
+    pub fn state(&self) -> LiveState {
+        self.core.state()
     }
 
     /// Whether a turn, a side reply, an approval, a compaction or queued input is under way.
     pub fn busy(&self) -> bool {
-        let queued = matches!(
-            self.latest.get("queue").map(|e| &e.event),
-            Some(EventKind::QueueUpdated { steering, follow_up })
-                if !steering.is_empty() || !follow_up.is_empty()
-        );
-        queued
-            || !self.turn.is_empty()
-            || !self.approvals.is_empty()
-            || self.side_busy()
-            || self.latest.contains_key("compaction")
+        self.core.busy()
     }
 
     pub(super) fn side_busy(&self) -> bool {
-        self.side_busy_id.is_some()
+        self.core.side_busy()
     }
 
     pub(super) fn btw_view(&self) -> Option<BtwView> {
-        let EventKind::Extension { data, .. } = &self.latest.get("extension:btw")?.event else {
-            return None;
-        };
-        match serde_json::from_value::<BtwEvent>(data.clone()).ok()? {
-            BtwEvent::Update { view, .. } => Some(view),
-            _ => None,
-        }
+        self.core.btw_view()
     }
 
     pub(super) fn has_command(&self, name: &str) -> bool {
-        match self.latest.get("commands").map(|e| &e.event) {
-            Some(EventKind::CommandsUpdated { commands }) => {
-                commands.iter().any(|cmd| cmd.name == name)
-            }
-            _ => true,
-        }
+        self.core.has_command(name)
     }
 
     pub(super) fn track_submission(&mut self, id: SubmissionId) {
@@ -112,26 +62,7 @@ impl Projection {
     }
 
     pub(super) fn normalize_event(&self, event: &mut Event) {
-        let EventKind::ApprovalRequested {
-            turn_id, request, ..
-        } = &mut event.event
-        else {
-            return;
-        };
-        if let ApprovalRequest::Permission { call_id, .. } = request
-            && let Some(side_turn) = side_turn_from_call_id(call_id)
-        {
-            *turn_id = Some(side_turn);
-        } else if turn_id.is_none()
-            && self.turn.is_empty()
-            && matches!(
-                request,
-                ApprovalRequest::Questions { .. } | ApprovalRequest::Elicitation { .. }
-            )
-            && let Some(side_id) = &self.side_busy_id
-        {
-            *turn_id = Some(TurnId(side_id.clone()));
-        }
+        self.core.normalize_event(event);
     }
 
     fn bump_tracked(&mut self, event: &Event) {
@@ -145,71 +76,23 @@ impl Projection {
     /// Numbers the event and folds it in.
     pub fn apply(&mut self, event: &Event) -> u64 {
         self.seq += 1;
-        self.epoch = event.epoch;
         self.bump_tracked(event);
-        match &event.event {
-            EventKind::ThreadStarted { .. } => {
-                self.thread = Some(event.clone());
-                self.usage.clear();
-                self.turn.clear();
-                self.turn_usage_newer = false;
-                self.pending_ready = Some(event.epoch);
-                self.approvals.clear();
-                self.error = None;
-                self.side_busy_id = None;
-                self.latest.remove("extension:btw");
-            }
-            EventKind::TurnStarted { .. } => {
-                self.turn = vec![event.clone()];
-                self.turn_usage_newer = false;
-                self.error = None;
-            }
-            EventKind::Error { .. } => self.error = Some(event.clone()),
-            EventKind::ItemStarted { .. } => self.turn.push(event.clone()),
-            EventKind::ItemDelta { item_id, delta, .. } => self.delta(event, item_id, delta),
-            EventKind::ItemCompleted { item, .. } => {
-                let id = item_id(item);
-                self.turn.retain(|e| match &e.event {
-                    EventKind::ItemStarted { item, .. } => item_id(item) != id,
-                    EventKind::ItemDelta { item_id, .. } => Some(item_id) != id.as_ref(),
-                    _ => true,
-                });
-                self.turn.push(event.clone());
-            }
-            EventKind::TurnCompleted { turn } => self.apply_turn_completed(turn),
-            EventKind::ApprovalRequested { approval_id, .. } => {
-                self.approvals.push((approval_id.clone(), event.clone()));
-            }
-            EventKind::ApprovalResolved { approval_id } => {
-                self.approvals.retain(|(id, _)| id != approval_id);
-            }
-            EventKind::RetryAvailable { available } => {
-                self.retry = *available;
-                self.keep("retry", event);
-            }
-            EventKind::CompactionStarted { .. } | EventKind::CompactionProgress { .. } => {
-                self.keep("compaction", event);
-            }
-            EventKind::CompactionEnded { .. } => {
-                self.latest.remove("compaction");
-            }
-            EventKind::SessionUpdated { .. } => {
-                self.turn_usage_newer = false;
-                self.keep("session", event);
-            }
-            EventKind::TokenUsageUpdated {
-                turn_id,
-                last,
-                total,
-            } => self.apply_token_usage(event, turn_id, *last, *total),
-            EventKind::ModelsUpdated { .. } => self.keep("models", event),
-            EventKind::CommandsUpdated { .. } => self.keep("commands", event),
-            EventKind::ResourcesUpdated { .. } => self.keep("resources", event),
-            EventKind::QueueUpdated { .. } => self.keep("queue", event),
-            EventKind::Extension { name, data } => self.apply_extension(name, data, event),
-            _ => {}
+        if matches!(&event.event, EventKind::ThreadStarted { .. }) {
+            self.pending_ready = Some(event.epoch);
         }
+        self.core.apply(event);
         self.seq
+    }
+
+    /// Replaces the folded state with an authoritative snapshot after broadcast lag.
+    pub fn rebuild_from(&mut self, core: SessionProjection) -> (u64, Option<SessionEpoch>) {
+        self.seq += 1;
+        self.core = core;
+        let ready = (self.core.has_started() && self.core.has_retry_event()).then(|| {
+            self.pending_ready = None;
+            self.core.epoch
+        });
+        (self.seq, ready)
     }
 
     pub(super) fn take_ready(&mut self, event: &Event) -> Option<SessionEpoch> {
@@ -218,171 +101,14 @@ impl Projection {
             .flatten()
     }
 
-    fn apply_turn_completed(&mut self, turn: &tiechui_protocol::Turn) {
-        let turn_events = std::mem::take(&mut self.turn);
-        let sync_session = std::mem::take(&mut self.turn_usage_newer);
-        for turn_event in turn_events {
-            if let EventKind::TokenUsageUpdated {
-                turn_id,
-                last,
-                total,
-            } = &turn_event.event
-            {
-                let (turn_id, last, total) = (turn_id.clone(), *last, *total);
-                upsert_usage_event(&mut self.usage, &turn_id, turn_event);
-                if sync_session {
-                    self.update_session_usage(last, total);
-                }
-            }
-        }
-        if let Some(Event {
-            event: EventKind::ThreadStarted { thread, .. },
-            ..
-        }) = &mut self.thread
-        {
-            thread.turns.push(turn.clone());
-        }
-    }
-
-    fn apply_token_usage(
-        &mut self,
-        event: &Event,
-        turn_id: &TurnId,
-        last: tiechui_protocol::TokenUsage,
-        total: tiechui_protocol::TokenUsage,
-    ) {
-        if self.active_turn_id() == Some(turn_id) {
-            upsert_usage_event(&mut self.turn, turn_id, event.clone());
-            self.turn_usage_newer = true;
-        } else {
-            upsert_usage_event(&mut self.usage, turn_id, event.clone());
-            self.update_session_usage(last, total);
-        }
-    }
-
-    fn active_turn_id(&self) -> Option<&TurnId> {
-        self.turn.first().and_then(|event| match &event.event {
-            EventKind::TurnStarted { turn } => Some(&turn.id),
-            _ => None,
-        })
-    }
-
-    fn update_session_usage(
-        &mut self,
-        last: tiechui_protocol::TokenUsage,
-        total: tiechui_protocol::TokenUsage,
-    ) {
-        if let Some(Event {
-            event:
-                EventKind::SessionUpdated {
-                    context,
-                    total: kept,
-                    ..
-                },
-            ..
-        }) = self.latest.get_mut("session")
-        {
-            *context = Some(last);
-            *kept = total;
-        }
-    }
-
-    fn apply_extension(&mut self, name: &str, data: &Value, event: &Event) {
-        if name != BTW_EVENT {
-            self.keep(&format!("extension:{name}"), event);
-            return;
-        }
-        match serde_json::from_value::<BtwEvent>(data.clone()) {
-            Ok(BtwEvent::Update { view, .. }) => {
-                self.side_busy_id = view.busy.then_some(view.id);
-                self.keep("extension:btw", event);
-            }
-            Ok(BtwEvent::Closed) => {
-                self.side_busy_id = None;
-                self.latest.remove("extension:btw");
-            }
-            Ok(BtwEvent::Models { .. }) => {}
-            Err(_) => self.keep("extension:btw", event),
-        }
-    }
-
     /// Events that rebuild the current state, in an order a client can apply.
     pub fn snapshot(&self) -> Vec<Event> {
-        self.thread
-            .iter()
-            .chain(&self.usage)
-            .chain(self.latest.values())
-            .chain(&self.turn)
-            .chain(&self.error)
-            .chain(self.approvals.iter().map(|(_, event)| event))
-            .cloned()
-            .collect()
+        self.core.snapshot()
     }
 
     pub(super) fn take_initial_title_trigger(&mut self, event: &Event) -> Option<(String, String)> {
         self.initial_title.take(event)
     }
-
-    fn keep(&mut self, key: &str, event: &Event) {
-        self.latest.insert(key.into(), event.clone());
-    }
-
-    /// Text and tool-call arguments stream as appended pieces; tool progress replaces.
-    fn delta(&mut self, event: &Event, id: &ItemId, delta: &str) {
-        let appends = self.turn.iter().any(|e| {
-            matches!(&e.event, EventKind::ItemStarted { item: Item::Known(
-                KnownItem::AssistantMessage { id: started, .. }
-                | KnownItem::Thinking { id: started, .. }
-                | KnownItem::ToolCall { id: started, .. },
-            ), .. } if started == id)
-        });
-        let previous = self.turn.iter_mut().rev().find_map(|e| match &mut e.event {
-            EventKind::ItemDelta { item_id, delta, .. } if item_id == id => Some(delta),
-            _ => None,
-        });
-        match previous {
-            Some(previous) if appends => previous.push_str(delta),
-            Some(previous) => *previous = delta.into(),
-            None => self.turn.push(event.clone()),
-        }
-    }
-}
-
-fn upsert_usage_event(events: &mut Vec<Event>, turn_id: &TurnId, event: Event) {
-    if let Some(existing) = events.iter_mut().find(|existing| {
-        matches!(
-            &existing.event,
-            EventKind::TokenUsageUpdated { turn_id: id, .. } if id == turn_id
-        )
-    }) {
-        *existing = event;
-    } else {
-        events.push(event);
-    }
-}
-
-fn side_turn_from_call_id(call_id: &str) -> Option<TurnId> {
-    let rest = call_id.strip_prefix("command-side-")?;
-    let digits_len = rest.bytes().take_while(u8::is_ascii_digit).count();
-    if digits_len == 0 || rest.as_bytes().get(digits_len) != Some(&b'-') {
-        return None;
-    }
-    Some(TurnId(format!("side-{}", &rest[..digits_len])))
-}
-
-pub(super) fn is_btw_settled(kind: &EventKind) -> bool {
-    let EventKind::Extension { name, data } = kind else {
-        return false;
-    };
-    name == BTW_EVENT
-        && matches!(
-            serde_json::from_value::<BtwEvent>(data.clone()),
-            Ok(BtwEvent::Closed)
-                | Ok(BtwEvent::Update {
-                    view: BtwView { busy: false, .. },
-                    ..
-                })
-        )
 }
 
 #[cfg(test)]
@@ -390,7 +116,10 @@ pub(super) fn is_btw_settled(kind: &EventKind) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
-    use tiechui_protocol::{ApprovalRequest, Thread, ThreadId, Turn, TurnId, TurnStatus};
+    use tiechui_protocol::{
+        ApprovalId, ApprovalRequest, BTW_EVENT, BtwEvent, Item, ItemId, KnownItem, Thread,
+        ThreadId, Turn, TurnId, TurnStatus,
+    };
 
     fn event(kind: EventKind) -> Event {
         Event {

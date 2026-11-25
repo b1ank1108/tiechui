@@ -1333,3 +1333,95 @@ fn chunked_binary_upload_download_zip_archive_conflicts_and_cleanup() {
 
     workspace.close();
 }
+
+#[test]
+fn download_preallocated_transfer_id_validates_dedupes_and_supports_pre_and_mid_pack_abort() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("project");
+    std::fs::create_dir_all(root.join("big")).unwrap();
+    let root_str = root.display().to_string();
+
+    let mut payload = vec![0u8; 4 * 1024 * 1024];
+    let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+    for chunk in payload.chunks_exact_mut(8) {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        chunk.copy_from_slice(&state.to_le_bytes());
+    }
+    for i in 0..10 {
+        std::fs::write(root.join(format!("big/blob-{i:02}.bin")), &payload).unwrap();
+    }
+
+    let workspace = std::sync::Arc::new(tiechui_workspace::Workspace::new(std::sync::Arc::new(
+        |_, _| {},
+    )));
+
+    for bad in ["", "bad id", "../bad", "bad/id", &"a".repeat(129)] {
+        assert!(
+            workspace
+                .download_start_with_id(1, &root_str, "big/blob-00.bin", Some(bad))
+                .is_err(),
+            "expected invalid transfer_id error for {bad:?}"
+        );
+    }
+
+    let started = workspace
+        .download_start_with_id(1, &root_str, "big/blob-00.bin", Some("client-dl-1"))
+        .unwrap();
+    assert_eq!(started.transfer_id, "client-dl-1");
+    assert!(
+        workspace
+            .download_start_with_id(1, &root_str, "big/blob-00.bin", Some("client-dl-1"))
+            .is_err(),
+        "duplicate active transfer_id must be rejected"
+    );
+    assert!(
+        workspace.download_abort(2, "client-dl-1").is_err(),
+        "another client must not abort client 1's active download"
+    );
+    workspace.download_abort(1, "client-dl-1").unwrap();
+
+    workspace.download_abort(2, "pre-abort-1").unwrap();
+    let isolated = workspace
+        .download_start_with_id(1, &root_str, "big/blob-00.bin", Some("pre-abort-1"))
+        .unwrap();
+    assert_eq!(isolated.transfer_id, "pre-abort-1");
+    workspace.download_abort(1, "pre-abort-1").unwrap();
+
+    workspace.download_abort(1, "pre-abort-2").unwrap();
+    let pre_err = workspace
+        .download_start_with_id(1, &root_str, "big", Some("pre-abort-2"))
+        .unwrap_err();
+    assert!(
+        pre_err.0.contains("cancelled"),
+        "expected cancelled error on pre-abort, got {}",
+        pre_err.0
+    );
+
+    let ws_pack = workspace.clone();
+    let pack_root = root_str.clone();
+    let pack_handle = std::thread::spawn(move || {
+        ws_pack.download_start_with_id(1, &pack_root, "big", Some("mid-pack-1"))
+    });
+    std::thread::sleep(std::time::Duration::from_millis(15));
+    let _ = workspace.download_abort(2, "mid-pack-1");
+    workspace.download_abort(1, "mid-pack-1").unwrap();
+    let pack_err = pack_handle.join().unwrap().unwrap_err();
+    assert!(
+        pack_err.0.contains("cancelled"),
+        "expected cancelled error on mid-pack abort, got {}",
+        pack_err.0
+    );
+    assert!(
+        workspace
+            .download_read(
+                1,
+                &tiechui_protocol::workspace::DownloadReadParams {
+                    transfer_id: "mid-pack-1".into(),
+                    chunk_size: None,
+                },
+            )
+            .is_err()
+    );
+
+    workspace.close();
+}
