@@ -2594,7 +2594,7 @@ async fn background_subagent_releases_turn_survives_parent_esc_and_wakes_idle_co
     assert!(!last_user.contains(LEGACY_NOTIFICATION_TAG), "{last_user}");
     assert!(!last_user.contains("BG_AUDIT_RESULT"), "{last_user}");
     assert!(last_user.contains("ag1"), "{last_user}");
-    assert!(last_user.contains("auditor"), "{last_user}");
+    assert!(!last_user.contains("auditor"), "{last_user}");
     assert!(last_user.contains("subagent_result"), "{last_user}");
     h.end(TurnStatus::Completed).await;
 

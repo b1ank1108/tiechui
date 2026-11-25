@@ -10,7 +10,8 @@ use crate::{
     Service,
     dispatch::wait_done,
     output,
-    params::{dispatch_spec, list_spec, parse_result_id, result_spec, send_spec, stop_spec},
+    params::{ResultLookup, dispatch_spec, list_spec, result_spec, send_spec, stop_spec},
+    result_id,
     state::{StopCause, Target, add_token_usage},
 };
 
@@ -72,12 +73,17 @@ impl ManageTool {
     }
 
     fn run_result(&self, call: &ToolCall, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
-        let id = parse_result_id(&call.arguments)?;
+        let query = serde_json::from_value(call.arguments.clone())
+            .map_err(|err| ToolError(format!("Expected one id or result_id: {err}")))?;
         let state = self.service.lock_state()?;
         if state.session != ctx.scope.thread_id.0 {
             return Err(ToolError("Subagents belong to another session".into()));
         }
-        resolve_result_output(&state, &id)
+        match query {
+            ResultLookup::Id(id) => resolve_result_output(&state, &id),
+            ResultLookup::ResultId(id) => exact_result(&state, &id)
+                .ok_or_else(|| ToolError(format!("Unknown subagent result_id: {id}"))),
+        }
     }
 
     fn run_list(&self, call: &ToolCall, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
@@ -235,6 +241,15 @@ fn list_item_json(dispatch_id: &str, task: &AgentTask) -> Value {
         "summary": one_line_summary(&task.task),
         "output_path": task.output_path,
     })
+}
+
+fn exact_result(state: &crate::state::State, id: &str) -> Option<ToolOutput> {
+    let (dispatch_id, index) = result_id::decode(id)?;
+    let record = state.records.get(&dispatch_id)?;
+    match index {
+        Some(index) => Some(format_task_result(&dispatch_id, record.tasks.get(index)?)),
+        None => Some(format_dispatch_result(record)),
+    }
 }
 
 fn resolve_result_output(state: &crate::state::State, id: &str) -> Result<ToolOutput, ToolError> {

@@ -3401,6 +3401,7 @@ dependencies = [
 name = "tiechui-module-subagents"
 version = "0.6.0"
 dependencies = [
+ "base64 0.22.1",
  "saphyr",
  "serde",
  "tempfile",

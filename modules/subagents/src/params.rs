@@ -41,7 +41,7 @@ pub(crate) fn dispatch_spec() -> ToolSpec {
     ToolSpec {
         name: "subagent".into(),
         description: format!(
-            "Delegate isolated tasks to the default general-purpose subagent, a named user/project agent, or a context-sharing fork (`fork: true`, which reuses the parent prompt cache prefix and cannot invoke subagent tools). Use exactly one of task, tasks (at most {MAX_PARALLEL_TASKS}), or chain (supports {{previous}}). Set background to true (default for `fork: true`) to launch asynchronously: you will receive an automatic completion notification when finished (do not poll), then call `subagent_result` with the agent_id or chain dispatch_id to read its output. Use `subagent_send` to steer a running subagent or resume a finished one by agent_id or name. Up to {MAX_CONCURRENT_TASKS} child tasks run concurrently across the session; extras queue. Project definitions require user trust or interactive confirmation."
+            "Delegate isolated tasks to the default general-purpose subagent, a named user/project agent, or a context-sharing fork (`fork: true`, which reuses the parent prompt cache prefix and cannot invoke subagent tools). Use exactly one of task, tasks (at most {MAX_PARALLEL_TASKS}), or chain (supports {{previous}}). Set background to true (default for `fork: true`) to launch asynchronously: you will receive an automatic completion notification when finished (do not poll), then call `subagent_result` with the result_id in that notification to read that execution's output. Use `subagent_send` to steer a running subagent or resume a finished one by agent_id or name. Up to {MAX_CONCURRENT_TASKS} child tasks run concurrently across the session; extras queue. Project definitions require user trust or interactive confirmation."
         ),
         input_schema: json!({
             "type": "object",
@@ -82,12 +82,15 @@ pub(crate) fn send_spec() -> ToolSpec {
 pub(crate) fn result_spec() -> ToolSpec {
     ToolSpec {
         name: "subagent_result".into(),
-        description: "Read-only lookup of a subagent task or chain dispatch result by agent_id (e.g. ag1), subagent name, or chain dispatch_id. Returns status, output preview (up to 50 KiB), diagnostic, turns, token usage, and archive path if output overflowed. Works after --resume. Do not poll subagent_result in a loop while a background subagent is running; wait for the automatic completion notification.".into(),
+        description: "Read-only lookup of a subagent task or chain dispatch result by result_id from its completion notification. Alternatively use id to read the latest result by agent_id or name, or a dispatch by dispatch_id. Pass exactly one identifier. Returns status, output preview (up to 50 KiB), diagnostic, turns, token usage, and archive path if output overflowed. Works after --resume. Do not poll subagent_result in a loop while a background subagent is running; wait for the automatic completion notification.".into(),
         input_schema: json!({
             "type": "object",
             "additionalProperties": false,
-            "required": ["id"],
             "properties": {
+                "result_id": {
+                    "type": "string",
+                    "description": "The exact execution identifier from a completion notification."
+                },
                 "id": {
                     "type": "string",
                     "description": "The agent_id (e.g. ag1), subagent name, or chain dispatch_id to read."
@@ -125,19 +128,10 @@ pub(crate) fn list_spec() -> ToolSpec {
 }
 
 #[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawIdParams {
-    id: String,
-}
-
-pub(crate) fn parse_result_id(value: &Value) -> Result<String, ToolError> {
-    let raw: RawIdParams =
-        serde_json::from_value(value.clone()).map_err(|e| ToolError(e.to_string()))?;
-    let id = raw.id.trim().to_owned();
-    if id.is_empty() {
-        return Err(ToolError("`id` must not be empty".into()));
-    }
-    Ok(id)
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ResultLookup {
+    Id(String),
+    ResultId(String),
 }
 
 #[derive(serde::Deserialize)]

@@ -6,6 +6,7 @@ mod dispatch;
 mod manage;
 mod output;
 mod params;
+mod result_id;
 mod state;
 
 use std::{

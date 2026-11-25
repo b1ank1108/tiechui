@@ -1330,7 +1330,7 @@ async fn background_lifecycle_promotion_interrupt_isolation_notifications_and_to
     );
     assert!(!block.contains("bg-done"), "{block}");
     assert!(block.contains("ag1"), "{block}");
-    assert!(block.contains("alpha"), "{block}");
+    assert!(!block.contains("alpha"), "{block}");
     assert!(block.contains("completed"), "{block}");
     assert!(block.contains("subagent_result"), "{block}");
     assert_eq!(cont.notifications.len(), 1);
@@ -1842,12 +1842,18 @@ async fn hostile_output_and_diagnostic_never_leak_into_pointer_blocks_and_parall
     assert_eq!(cont.blocks.len(), 2, "{:?}", cont.blocks);
     assert_eq!(cont.notifications.len(), 2);
 
-    let forbidden = ["</result>", "INJECTED", "Child provider failed"];
+    let forbidden = [
+        "</result>",
+        "INJECTED",
+        "Child provider failed",
+        "hostile-worker",
+        "failing-worker",
+    ];
     for block in &cont.blocks {
         assert_pointer_block_isolated(block, &forbidden);
     }
-    assert_has_pointer_block(&cont.blocks, &["ag1", "hostile-worker", "completed"]);
-    assert_has_pointer_block(&cont.blocks, &["ag2", "failing-worker", "failed"]);
+    assert_has_pointer_block(&cont.blocks, &["ag1", "completed"]);
+    assert_has_pointer_block(&cont.blocks, &["ag2", "failed"]);
 
     let ok_item = cont
         .notifications
@@ -1922,7 +1928,8 @@ async fn background_chain_queues_single_pointer_block_and_notification_item() {
     assert_eq!(cont.notifications.len(), 1);
 
     let block = &cont.blocks[0];
-    assert!(block.contains("bg-chain-1"), "{block}");
+    assert!(!block.contains("bg-chain-1"), "{block}");
+    assert!(block.contains(&result_id::encode("bg-chain-1", None)));
     assert!(block.contains("subagent_result"), "{block}");
     assert!(block.contains("completed"), "{block}");
     assert!(
@@ -2163,6 +2170,25 @@ async fn subagent_result_resolves_id_name_chain_overflow_resume_and_rejects_unkn
         after_restore.structured_content.as_ref().unwrap()["output"],
         "followup-output"
     );
+    for (dispatch, index, expected) in [
+        ("call-big", Some(0), &big[..output::PREVIEW_BYTES]),
+        ("send-res", Some(0), "followup-output"),
+        ("call-chain", None, "alpha-step + beta-step"),
+    ] {
+        let exact = result_tool
+            .run(
+                ToolCall {
+                    id: "res-exact".into(),
+                    name: "subagent_result".into(),
+                    arguments: json!({"result_id": result_id::encode(dispatch, index)}),
+                    opaque: None,
+                },
+                ctx.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(exact.structured_content.unwrap()["output"], expected);
+    }
     let chain_restored = result_tool
         .run(
             ToolCall {
