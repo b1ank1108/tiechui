@@ -411,7 +411,6 @@ impl SessionActor {
         let mut system = self.system.clone();
         if system.is_empty() {
             let mut fragments = self.session_context.clone();
-            fragments.extend(self.turn_context.clone());
             let turn = TurnInput {
                 cwd: branch.cwd.clone(),
                 content: vec![],

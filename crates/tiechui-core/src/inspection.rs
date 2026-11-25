@@ -234,7 +234,6 @@ impl SessionActor {
         let mut blocks: Vec<_> = self
             .session_context
             .iter()
-            .chain(&self.turn_context)
             .map(|text| PromptFragment {
                 label: "Appended prompt".into(),
                 category: "Appended prompt".into(),
@@ -310,7 +309,6 @@ impl SessionActor {
         let mut blocks: Vec<_> = self
             .session_context
             .iter()
-            .chain(&self.turn_context)
             .map(|text| PromptFragment {
                 label: "Appended prompt".into(),
                 category: "Appended prompt".into(),
@@ -350,6 +348,7 @@ impl SessionActor {
             );
         }
         let durable = input.len();
+        input.extend(self.turn_context_message());
         for extension in self.registry.runtime_extensions() {
             input.extend(extension.messages());
         }

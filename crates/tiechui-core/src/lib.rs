@@ -2084,6 +2084,7 @@ impl SessionActor {
         messages.splice(0..0, system);
         let durable = messages.len();
         messages.extend(temporary);
+        messages.extend(self.turn_context_message());
         for extension in self.registry.runtime_extensions() {
             messages.extend(extension.messages());
         }
@@ -2587,7 +2588,6 @@ impl SessionActor {
             &self
                 .session_context
                 .iter()
-                .chain(&self.turn_context)
                 .cloned()
                 .chain(std::iter::once(self.system.clone()))
                 .collect::<Vec<_>>(),
@@ -2595,6 +2595,21 @@ impl SessionActor {
         (!system.is_empty()).then(|| Message {
             role: Role::System,
             content: vec![text_content(system)],
+            opaque: None,
+        })
+    }
+
+    fn turn_context_message(&self) -> Option<Message> {
+        let fragments: Vec<_> = self
+            .turn_context
+            .iter()
+            .filter(|text| !text.is_empty())
+            .cloned()
+            .collect();
+        let text = assemble_system_prompt(&fragments);
+        (!text.is_empty()).then(|| Message {
+            role: Role::User,
+            content: vec![text_content(text)],
             opaque: None,
         })
     }
