@@ -203,6 +203,8 @@ struct Server {
     #[cfg(feature = "workspace")]
     cleanup_lock: tokio::sync::Mutex<()>,
     #[cfg(feature = "workspace")]
+    cleanup_gen: AtomicU64,
+    #[cfg(feature = "workspace")]
     cleanup_status: Mutex<Option<tiechui_protocol::workspace::WorktreeCleanupStatus>>,
     #[cfg(feature = "workspace")]
     cleanup_task: Mutex<Option<JoinHandle<()>>>,
@@ -690,6 +692,8 @@ impl Server {
                 title_tasks: Mutex::default(),
                 #[cfg(feature = "workspace")]
                 cleanup_lock: tokio::sync::Mutex::new(()),
+                #[cfg(feature = "workspace")]
+                cleanup_gen: AtomicU64::new(0),
                 #[cfg(feature = "workspace")]
                 cleanup_status: Mutex::default(),
                 #[cfg(feature = "workspace")]
@@ -1979,10 +1983,12 @@ impl Server {
         let params: TurnParams = parse(params)?;
         let live = self.live(&params.thread_id)?;
         let path = live.path.clone();
+        let home = self.home.clone();
         let forked = blocking(move |cancel| {
             let store = SessionStore::open_read_only(&path, cancel).map_err(|e| e.to_string())?;
             let end = turn_end(&store, &params.item_id)?;
             let fork = store.fork(&end, cancel).map_err(|e| e.to_string())?;
+            turns::inherit_fork_rewind(&home, &fork, cancel)?;
             Ok(fork.path().to_owned())
         })
         .await?;
@@ -2166,6 +2172,7 @@ impl Server {
     fn invalidate_and_wake_worktree_cleanup(&self) {
         #[cfg(feature = "workspace")]
         {
+            self.cleanup_gen.fetch_add(1, Ordering::AcqRel);
             *lock(&self.cleanup_status) = None;
         }
         self.worktree_sweep.notify_one();
@@ -2208,14 +2215,19 @@ impl Server {
         force: bool,
     ) -> Result<tiechui_protocol::workspace::WorktreeCleanupStatus, rpc::Error> {
         let _guard = self.cleanup_lock.lock().await;
-        if !force && let Some(cached) = lock(&self.cleanup_status).clone() {
-            return Ok(cached);
+        loop {
+            let gen_before = self.cleanup_gen.load(Ordering::Acquire);
+            if !force && let Some(cached) = lock(&self.cleanup_status).clone() {
+                return Ok(cached);
+            }
+            let home = self.home.clone();
+            let live = self.live_worktree_sessions();
+            let status = blocking(move |_| workspace::sweep_worktrees(&home, &live)).await?;
+            if self.cleanup_gen.load(Ordering::Acquire) == gen_before {
+                *lock(&self.cleanup_status) = Some(status.clone());
+                return Ok(status);
+            }
         }
-        let home = self.home.clone();
-        let live = self.live_worktree_sessions();
-        let status = blocking(move |_| workspace::sweep_worktrees(&home, &live)).await?;
-        *lock(&self.cleanup_status) = Some(status.clone());
-        Ok(status)
     }
 
     #[cfg(feature = "workspace")]
@@ -2223,8 +2235,11 @@ impl Server {
         &self,
     ) -> Result<tiechui_protocol::workspace::WorktreeCleanupStatus, rpc::Error> {
         let mut status = self.run_worktree_cleanup(false).await?;
+        let gen_now = self.cleanup_gen.load(Ordering::Acquire);
         tiechui_workspace::prune_cleanup_status(&self.home, &mut status);
-        *lock(&self.cleanup_status) = Some(status.clone());
+        if self.cleanup_gen.load(Ordering::Acquire) == gen_now {
+            *lock(&self.cleanup_status) = Some(status.clone());
+        }
         Ok(status)
     }
 
@@ -2386,10 +2401,24 @@ fn move_session_to_trash(
     cancel: &CancellationToken,
 ) -> Result<PathBuf, String> {
     let rewind = turns::storage_of(home, path, cancel);
+    #[cfg(feature = "workspace")]
+    let checkpoint_target = turns::session_identity(path, cancel).and_then(|(session_id, cwd)| {
+        let repo_root = if cwd.is_dir() {
+            Some(cwd)
+        } else {
+            tiechui_workspace::worktree_project_root(home, &cwd)
+        };
+        repo_root.map(|root| (session_id, root))
+    });
     let moved = tiechui_session::trash(home, path).map_err(|e| e.to_string())?;
     if let Some(rewind) = rewind {
         std::fs::rename(&rewind, moved.with_extension("rewind"))
             .map_err(|e| format!("{}: {e}", rewind.display()))?;
+    }
+    #[cfg(feature = "workspace")]
+    if let Some((session_id, repo_root)) = checkpoint_target {
+        let env = workspace::git_env(home);
+        let _ = tiechui_workspace::delete_session_checkpoint_refs(&repo_root, &session_id, &env);
     }
     Ok(moved)
 }

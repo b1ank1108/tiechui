@@ -1883,6 +1883,105 @@ fn in_project_worktree_isolates_main_tree_search_watch_carry_and_preserves_legac
     workspace.close();
 }
 
+#[test]
+fn checkpoint_ref_pin_delete_and_orphan_sweep_preserve_active_and_pass_fsck() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let repo = temp.path().join("checkpoint-cleanup-repo");
+    init_repo(&repo);
+    let env = BTreeMap::new();
+    let wt = ws::create_worktree_with_env(&home, &repo, None, &env).unwrap();
+    let wt_path = PathBuf::from(&wt.path);
+
+    std::fs::write(wt_path.join("state.txt"), "v1\n").unwrap();
+    let active_snap = ws::capture_worktree_snapshot(&wt_path, "sess-active", "turn-1").unwrap();
+    std::fs::write(wt_path.join("state.txt"), "v2\n").unwrap();
+    let parent_snap_1 = ws::capture_worktree_snapshot(&wt_path, "sess-parent", "turn-1").unwrap();
+    std::fs::write(wt_path.join("state.txt"), "v3\n").unwrap();
+    let parent_snap_2 = ws::capture_worktree_snapshot(&wt_path, "sess-parent", "turn-2").unwrap();
+    let orphan_snap = ws::capture_worktree_snapshot(&wt_path, "sess-orphan", "turn-9").unwrap();
+
+    let fork_snap =
+        ws::pin_worktree_snapshot_ref(&wt_path, "sess-fork", "turn-1", &parent_snap_1.tree, &env)
+            .unwrap();
+    assert_eq!(fork_snap.tree, parent_snap_1.tree);
+    assert_eq!(
+        fork_snap.reference,
+        ws::checkpoint_ref_name("sess-fork", "turn-1")
+    );
+    assert_ne!(fork_snap.reference, parent_snap_1.reference);
+
+    let deleted_parent = ws::delete_session_checkpoint_refs(&wt_path, "sess-parent", &env).unwrap();
+    assert_eq!(deleted_parent, 2);
+
+    let ignored_non_checkpoint = ws::delete_worktree_snapshot_refs(
+        &wt_path,
+        &["refs/heads/main".into(), parent_snap_2.reference.clone()],
+        &env,
+    )
+    .unwrap();
+    assert_eq!(ignored_non_checkpoint, 0);
+
+    let sess_dir = home.join("sessions/group");
+    std::fs::create_dir_all(&sess_dir).unwrap();
+    std::fs::write(
+        sess_dir.join("sess-active.jsonl"),
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "format_version": 1,
+                "id": "sess-active",
+                "cwd": wt_path,
+                "created_at": 1_000
+            })
+        ),
+    )
+    .unwrap();
+
+    let live = vec![ws::LiveWorktreeSession {
+        session_id: "sess-fork".into(),
+        cwd: wt_path.clone(),
+        path: None,
+        title: None,
+    }];
+    let status = ws::cleanup_worktrees_with_env(
+        &home,
+        ws::WorktreeCleanupPolicy::default(),
+        &live,
+        2_000,
+        &env,
+    )
+    .unwrap();
+    assert!(status.removed.is_empty());
+
+    git(&repo, &["gc", "--prune=now", "-q"]);
+    git(&repo, &["fsck", "--full"]);
+
+    let remaining: BTreeSet<String> = git(
+        &repo,
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/tiechui/checkpoints/",
+        ],
+    )
+    .lines()
+    .map(str::to_owned)
+    .collect();
+    assert_eq!(
+        remaining,
+        BTreeSet::from([active_snap.reference.clone(), fork_snap.reference.clone()])
+    );
+    assert!(!remaining.contains(&orphan_snap.reference));
+    assert_eq!(
+        git(
+            &wt_path,
+            &["show", &format!("{}:state.txt", fork_snap.tree)]
+        ),
+        "v2\n"
+    );
+}
+
 fn outside_dir(temp: &tempfile::TempDir) -> PathBuf {
     let dir = temp.path().join("outside-legacy-port");
     std::fs::create_dir_all(&dir).unwrap();

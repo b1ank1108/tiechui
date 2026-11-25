@@ -10,6 +10,7 @@ use crate::{Result, fail, git, worktree_carry};
 
 pub const DEFAULT_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(10);
 const PIPE_RECV_GRACE: Duration = Duration::from_millis(200);
+const CHECKPOINT_REF_PREFIX: &str = "refs/tiechui/checkpoints/";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorktreeSnapshot {
@@ -17,10 +18,17 @@ pub struct WorktreeSnapshot {
     pub tree: String,
 }
 
+pub fn checkpoint_session_ref_prefix(session_id: &str) -> String {
+    format!(
+        "{CHECKPOINT_REF_PREFIX}{}/",
+        sanitize_ref_component(session_id)
+    )
+}
+
 pub fn checkpoint_ref_name(session_id: &str, anchor_id: &str) -> String {
     format!(
-        "refs/tiechui/checkpoints/{}/{}",
-        sanitize_ref_component(session_id),
+        "{}{}",
+        checkpoint_session_ref_prefix(session_id),
         sanitize_ref_component(anchor_id)
     )
 }
@@ -79,6 +87,160 @@ pub fn capture_worktree_snapshot_cancellable(
     let reference = checkpoint_ref_name(session_id, anchor_id);
     runner.run(&toplevel, &["update-ref", &reference, &tree], None, env)?;
     Ok(WorktreeSnapshot { reference, tree })
+}
+
+pub fn is_git_worktree(path: &Path) -> bool {
+    let runner = BoundedGit::new(DEFAULT_SNAPSHOT_TIMEOUT, None);
+    let env = env_without_index(&BTreeMap::new());
+    try_resolve_toplevel(&runner, path, &env).is_some()
+}
+
+pub fn pin_worktree_snapshot_ref(
+    worktree_root: &Path,
+    session_id: &str,
+    anchor_id: &str,
+    tree: &str,
+    env: &BTreeMap<String, String>,
+) -> Result<WorktreeSnapshot> {
+    let runner = BoundedGit::new(DEFAULT_SNAPSHOT_TIMEOUT, None);
+    let real_env = env_without_index(env);
+    let toplevel = resolve_toplevel(&runner, worktree_root, &real_env)?;
+    verify_snapshot_tree(&runner, &toplevel, tree, &real_env)?;
+    let reference = checkpoint_ref_name(session_id, anchor_id);
+    runner.run(
+        &toplevel,
+        &["update-ref", &reference, tree],
+        None,
+        &real_env,
+    )?;
+    Ok(WorktreeSnapshot {
+        reference,
+        tree: tree.to_owned(),
+    })
+}
+
+pub fn delete_worktree_snapshot_refs(
+    worktree_root: &Path,
+    refs: &[String],
+    env: &BTreeMap<String, String>,
+) -> Result<usize> {
+    let requested: BTreeSet<&str> = refs
+        .iter()
+        .map(String::as_str)
+        .filter(|r| r.starts_with(CHECKPOINT_REF_PREFIX))
+        .collect();
+    if requested.is_empty() {
+        return Ok(0);
+    }
+    let runner = BoundedGit::new(DEFAULT_SNAPSHOT_TIMEOUT, None);
+    let real_env = env_without_index(env);
+    let Some(toplevel) = try_resolve_toplevel(&runner, worktree_root, &real_env) else {
+        return Ok(0);
+    };
+    let existing = list_checkpoint_refs(&runner, &toplevel, CHECKPOINT_REF_PREFIX, &real_env)?;
+    let to_delete: Vec<String> = existing
+        .into_iter()
+        .filter(|r| requested.contains(r.as_str()))
+        .collect();
+    delete_existing_refs(&runner, &toplevel, &to_delete, &real_env)
+}
+
+pub fn delete_session_checkpoint_refs(
+    worktree_root: &Path,
+    session_id: &str,
+    env: &BTreeMap<String, String>,
+) -> Result<usize> {
+    let runner = BoundedGit::new(DEFAULT_SNAPSHOT_TIMEOUT, None);
+    let real_env = env_without_index(env);
+    let Some(toplevel) = try_resolve_toplevel(&runner, worktree_root, &real_env) else {
+        return Ok(0);
+    };
+    let prefix = checkpoint_session_ref_prefix(session_id);
+    let refs = list_checkpoint_refs(&runner, &toplevel, &prefix, &real_env)?;
+    delete_existing_refs(&runner, &toplevel, &refs, &real_env)
+}
+
+pub fn prune_orphan_checkpoint_refs(
+    repo_root: &Path,
+    active_session_ids: &BTreeSet<String>,
+    env: &BTreeMap<String, String>,
+) -> Result<usize> {
+    let runner = BoundedGit::new(DEFAULT_SNAPSHOT_TIMEOUT, None);
+    let real_env = env_without_index(env);
+    let Some(toplevel) = try_resolve_toplevel(&runner, repo_root, &real_env) else {
+        return Ok(0);
+    };
+    let active_sanitized: BTreeSet<String> = active_session_ids
+        .iter()
+        .map(|id| sanitize_ref_component(id))
+        .collect();
+    let existing = list_checkpoint_refs(&runner, &toplevel, CHECKPOINT_REF_PREFIX, &real_env)?;
+    let orphans: Vec<String> = existing
+        .into_iter()
+        .filter(|reference| {
+            let session_part = reference
+                .strip_prefix(CHECKPOINT_REF_PREFIX)
+                .and_then(|rest| rest.split('/').next())
+                .unwrap_or("");
+            !active_sanitized.contains(session_part)
+        })
+        .collect();
+    delete_existing_refs(&runner, &toplevel, &orphans, &real_env)
+}
+
+fn try_resolve_toplevel(
+    runner: &BoundedGit<'_>,
+    path: &Path,
+    env: &BTreeMap<String, String>,
+) -> Option<PathBuf> {
+    path.is_dir()
+        .then(|| resolve_toplevel(runner, path, env).ok())
+        .flatten()
+}
+
+fn list_checkpoint_refs(
+    runner: &BoundedGit<'_>,
+    toplevel: &Path,
+    prefix: &str,
+    env: &BTreeMap<String, String>,
+) -> Result<Vec<String>> {
+    let out = runner.run(
+        toplevel,
+        &["for-each-ref", "--format=%(refname)", prefix],
+        None,
+        env,
+    )?;
+    Ok(out
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with(CHECKPOINT_REF_PREFIX))
+        .map(str::to_owned)
+        .collect())
+}
+
+fn delete_existing_refs(
+    runner: &BoundedGit<'_>,
+    toplevel: &Path,
+    refs: &[String],
+    env: &BTreeMap<String, String>,
+) -> Result<usize> {
+    if refs.is_empty() {
+        return Ok(0);
+    }
+    let mut stdin = Vec::new();
+    for reference in refs {
+        stdin.extend_from_slice(b"delete ");
+        stdin.extend_from_slice(reference.as_bytes());
+        stdin.push(0);
+        stdin.push(0);
+    }
+    runner.run(
+        toplevel,
+        &["update-ref", "--stdin", "-z"],
+        Some(&stdin),
+        env,
+    )?;
+    Ok(refs.len())
 }
 
 pub fn has_worktree_snapshot_tree(

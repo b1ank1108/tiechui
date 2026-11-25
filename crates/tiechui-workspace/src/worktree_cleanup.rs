@@ -60,6 +60,7 @@ pub fn cleanup_worktrees_with_env(
     now_millis: u64,
     env: &BTreeMap<String, String>,
 ) -> Result<WorktreeCleanupStatus> {
+    let _ = prune_orphan_checkpoint_refs_for_home(home, live_sessions, env);
     let mut status = WorktreeCleanupStatus {
         removed: Vec::new(),
         skipped: Vec::new(),
@@ -84,6 +85,59 @@ pub fn cleanup_worktrees_with_env(
         }
     }
     Ok(status)
+}
+
+pub fn prune_orphan_checkpoint_refs_for_home(
+    home: &Path,
+    live_sessions: &[LiveWorktreeSession],
+    env: &BTreeMap<String, String>,
+) -> Result<usize> {
+    let (active_sessions, candidate_dirs) = collect_checkpoint_sweep_targets(home, live_sessions)?;
+    let mut seen_common = BTreeSet::new();
+    let mut deleted = 0;
+    for dir in candidate_dirs {
+        if let Some(count) =
+            sweep_repo_orphan_checkpoints(&dir, &active_sessions, env, &mut seen_common)
+        {
+            deleted += count;
+        }
+    }
+    Ok(deleted)
+}
+
+fn collect_checkpoint_sweep_targets(
+    home: &Path,
+    live_sessions: &[LiveWorktreeSession],
+) -> Result<(BTreeSet<String>, Vec<PathBuf>)> {
+    let headers = list_disk_session_headers(home)?;
+    let mut active_sessions: BTreeSet<String> =
+        headers.iter().map(|h| h.session_id.clone()).collect();
+    let mut candidate_dirs: Vec<PathBuf> = headers.into_iter().map(|h| h.cwd).collect();
+    for live in live_sessions {
+        active_sessions.insert(live.session_id.clone());
+        candidate_dirs.push(live.cwd.clone());
+    }
+    for record in read_registry_unlocked(home) {
+        candidate_dirs.push(PathBuf::from(record.project_root));
+        candidate_dirs.push(PathBuf::from(record.path));
+    }
+    Ok((active_sessions, candidate_dirs))
+}
+
+fn sweep_repo_orphan_checkpoints(
+    dir: &Path,
+    active_sessions: &BTreeSet<String>,
+    env: &BTreeMap<String, String>,
+    seen_common: &mut BTreeSet<PathBuf>,
+) -> Option<usize> {
+    if !dir.is_dir() {
+        return None;
+    }
+    let common_dir = crate::worktree::git_common_dir(dir, env).ok()?;
+    if !seen_common.insert(crate::win_path::path_key(&common_dir)) {
+        return None;
+    }
+    crate::worktree_snapshot::prune_orphan_checkpoint_refs(dir, active_sessions, env).ok()
 }
 
 pub fn prune_cleanup_status(home: &Path, status: &mut WorktreeCleanupStatus) {

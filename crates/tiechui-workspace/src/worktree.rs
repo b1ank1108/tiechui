@@ -553,7 +553,7 @@ fn validate_project_dir(project_root: &Path) -> Result<PathBuf> {
     Ok(clean_path(project_root))
 }
 
-fn git_common_dir(root: &Path, env: &BTreeMap<String, String>) -> Result<PathBuf> {
+pub(crate) fn git_common_dir(root: &Path, env: &BTreeMap<String, String>) -> Result<PathBuf> {
     let out = git::git(
         root,
         &["rev-parse", "--is-inside-work-tree", "--git-common-dir"],

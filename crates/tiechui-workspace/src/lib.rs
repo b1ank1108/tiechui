@@ -43,7 +43,7 @@ pub use worktree::{
 };
 pub use worktree_cleanup::{
     LiveWorktreeSession, WorktreeCleanupPolicy, cleanup_worktrees, cleanup_worktrees_with_env,
-    prune_cleanup_status,
+    prune_cleanup_status, prune_orphan_checkpoint_refs_for_home,
 };
 pub use worktree_isolation::{
     LiveSessionCwd, PathOverlap, WorktreeIsolationConflict, check_worktree_isolation,
@@ -51,7 +51,9 @@ pub use worktree_isolation::{
 pub use worktree_snapshot::{
     DEFAULT_SNAPSHOT_TIMEOUT, WorktreeSnapshot, capture_worktree_snapshot,
     capture_worktree_snapshot_cancellable, capture_worktree_snapshot_with_env, checkout_tree_paths,
-    checkpoint_ref_name, diff_worktree_snapshot_with_env, has_worktree_snapshot_tree,
+    checkpoint_ref_name, checkpoint_session_ref_prefix, delete_session_checkpoint_refs,
+    delete_worktree_snapshot_refs, diff_worktree_snapshot_with_env, has_worktree_snapshot_tree,
+    is_git_worktree, pin_worktree_snapshot_ref, prune_orphan_checkpoint_refs,
     restore_worktree_snapshot, restore_worktree_snapshot_cancellable,
     restore_worktree_snapshot_with_env,
 };

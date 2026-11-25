@@ -62,6 +62,7 @@ pub struct Turn {
 pub struct Store {
     pub root: PathBuf,
     pub directory: PathBuf,
+    session_id: String,
 }
 
 pub fn check(cancel: &CancellationToken) -> Result<()> {
@@ -194,7 +195,11 @@ impl Store {
         let directory = base
             .join(&hash(root.as_os_str().as_encoded_bytes())[..24])
             .join(&hash(session.as_bytes())[..24]);
-        Ok(Self { root, directory })
+        Ok(Self {
+            root,
+            directory,
+            session_id: session.to_owned(),
+        })
     }
     fn workspace(&self) -> &Path {
         self.directory.parent().unwrap_or(&self.directory)
@@ -330,6 +335,14 @@ impl Store {
         discarded: &[String],
         cancel: &CancellationToken,
     ) -> Result<()> {
+        self.settle_snapshot_restore_with_prune(discarded, true, cancel)
+    }
+    pub fn settle_snapshot_restore_with_prune(
+        &self,
+        discarded: &[String],
+        prune_snapshots: bool,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
         let _lock = self.ensure_ready_locked(cancel)?;
         if !self.directory.join("manifest.json").try_exists()? {
             return Ok(());
@@ -337,7 +350,68 @@ impl Store {
         let mut data = self.load()?;
         self.refresh_head_after_snapshot(&mut data, discarded, cancel)?;
         reconcile_undone_after_snapshot(&mut data, discarded);
-        self.atomic("manifest.json", &data)
+        let removed_refs = if prune_snapshots {
+            self.take_discarded_snapshot_refs(&mut data, discarded)
+        } else {
+            Vec::new()
+        };
+        self.atomic("manifest.json", &data)?;
+        if !removed_refs.is_empty() {
+            let _ = tiechui_workspace::delete_worktree_snapshot_refs(
+                &self.root,
+                &removed_refs,
+                &BTreeMap::new(),
+            );
+        }
+        Ok(())
+    }
+    pub fn prune_discarded_snapshots(
+        &self,
+        discarded: &[String],
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        if discarded.is_empty() {
+            return Ok(());
+        }
+        let _lock = self.lock(cancel)?;
+        if !self.directory.join("manifest.json").try_exists()? {
+            return Ok(());
+        }
+        let mut data = self.load()?;
+        let before = data.snapshots.len();
+        let before_reverted = data.reverted_snapshots.len();
+        let removed_refs = self.take_discarded_snapshot_refs(&mut data, discarded);
+        if data.snapshots.len() != before || data.reverted_snapshots.len() != before_reverted {
+            self.atomic("manifest.json", &data)?;
+        }
+        if !removed_refs.is_empty() {
+            let _ = tiechui_workspace::delete_worktree_snapshot_refs(
+                &self.root,
+                &removed_refs,
+                &BTreeMap::new(),
+            );
+        }
+        Ok(())
+    }
+    fn take_discarded_snapshot_refs(
+        &self,
+        data: &mut Manifest,
+        discarded: &[String],
+    ) -> Vec<String> {
+        let own_prefix = tiechui_workspace::checkpoint_session_ref_prefix(&self.session_id);
+        let mut removed = Vec::new();
+        for id in discarded {
+            data.reverted_snapshots.remove(id);
+            for anchor in [id.clone(), crate::end_anchor(id)] {
+                if let Some(SnapshotRecord::Ready { reference, .. }) =
+                    data.snapshots.remove(&anchor)
+                    && reference.starts_with(&own_prefix)
+                {
+                    removed.push(reference);
+                }
+            }
+        }
+        removed
     }
     fn refresh_head_after_snapshot(
         &self,
@@ -726,14 +800,49 @@ impl Store {
         data: &mut Manifest,
         id: &str,
     ) -> Result<()> {
-        if let Some(snapshot) = parent.snapshots.get(id) {
-            data.snapshots.insert(id.to_owned(), snapshot.clone());
+        for anchor in [id.to_owned(), crate::end_anchor(id)] {
+            self.inherit_snapshot(parent, data, &anchor);
+        }
+        if parent.reverted_snapshots.contains(id) {
+            data.reverted_snapshots.insert(id.to_owned());
         }
         if let Some(checkpoint) = parent.checkpoints.get(id) {
             self.inherit_checkpoint(source, parent, data, checkpoint)?;
             data.checkpoints.insert(id.to_owned(), checkpoint.clone());
         }
         Ok(())
+    }
+    fn inherit_snapshot(&self, parent: &Manifest, data: &mut Manifest, anchor: &str) {
+        let Some(snapshot) = parent.snapshots.get(anchor) else {
+            return;
+        };
+        let inherited = match snapshot {
+            SnapshotRecord::Ready { tree, .. } => {
+                match tiechui_workspace::pin_worktree_snapshot_ref(
+                    &self.root,
+                    &self.session_id,
+                    anchor,
+                    tree,
+                    &BTreeMap::new(),
+                ) {
+                    Ok(pinned) => SnapshotRecord::Ready {
+                        reference: pinned.reference,
+                        tree: pinned.tree,
+                    },
+                    Err(err) if tiechui_workspace::is_git_worktree(&self.root) => {
+                        SnapshotRecord::Missing { reason: err.0 }
+                    }
+                    Err(_) => SnapshotRecord::Ready {
+                        reference: tiechui_workspace::checkpoint_ref_name(&self.session_id, anchor),
+                        tree: tree.clone(),
+                    },
+                }
+            }
+            SnapshotRecord::Missing { reason } => SnapshotRecord::Missing {
+                reason: reason.clone(),
+            },
+        };
+        data.snapshots.insert(anchor.to_owned(), inherited);
     }
     fn inherit_checkpoint(
         &self,

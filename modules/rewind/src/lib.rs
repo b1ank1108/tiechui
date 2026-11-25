@@ -901,7 +901,8 @@ async fn apply_code_restore(
                 Some(&is_cancelled),
             )
             .map_err(|e| ToolError(e.0))?;
-            env.store.settle_snapshot_restore(&discarded, c)
+            env.store
+                .settle_snapshot_restore_with_prune(&discarded, conversation_moved, c)
         }
         TargetRestore::Patch { plan, .. } => {
             let plan = plan.as_ref().map_err(|e| ToolError(e.0.clone()))?;

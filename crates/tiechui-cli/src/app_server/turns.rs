@@ -44,6 +44,38 @@ pub(super) fn storage_of(
     store.directory.exists().then_some(store.directory)
 }
 
+#[cfg(feature = "workspace")]
+pub(super) fn session_identity(
+    session: &Path,
+    cancel: &CancellationToken,
+) -> Option<(String, PathBuf)> {
+    let store = SessionStore::open_read_only(session, cancel).ok()?;
+    let header = store.header();
+    Some((header.id.clone(), header.cwd.clone()))
+}
+
+pub(super) fn inherit_fork_rewind(
+    home: &Path,
+    fork: &SessionStore,
+    cancel: &CancellationToken,
+) -> Result<(), String> {
+    let header = fork.header();
+    let branch = fork
+        .path_to_root(fork.current_leaf().unwrap_or(&header.id))
+        .map_err(|e| e.to_string())?;
+    let entries = branch_entries(&branch);
+    storage(
+        &home.join("state/rewind"),
+        &header.cwd,
+        &header.id,
+        header.parent_session.as_deref(),
+        &entries,
+        cancel,
+    )
+    .map(|_| ())
+    .map_err(|e| e.0)
+}
+
 pub(super) struct Located {
     pub(super) store: Store,
     #[cfg(feature = "workspace")]
@@ -346,8 +378,19 @@ pub(super) fn apply_session_rewind_files(
     cancel: &CancellationToken,
 ) -> Result<Vec<String>, String> {
     match mode {
-        RewindMode::ChatOnly => Ok(vec![]),
-        RewindMode::Patch => at.store.rewind(discarded, cancel).map_err(|e| e.0),
+        RewindMode::ChatOnly => {
+            at.store
+                .prune_discarded_snapshots(discarded, cancel)
+                .map_err(|e| e.0)?;
+            Ok(vec![])
+        }
+        RewindMode::Patch => {
+            let conflicts = at.store.rewind(discarded, cancel).map_err(|e| e.0)?;
+            at.store
+                .prune_discarded_snapshots(discarded, cancel)
+                .map_err(|e| e.0)?;
+            Ok(conflicts)
+        }
         RewindMode::Snapshot => apply_snapshot_restore(at, discarded, snapshot_tree, cancel),
     }
 }
@@ -410,19 +453,7 @@ fn locate(
         .iter()
         .position(|entry| starts_turn(entry))
         .map_or(branch.len(), |n| index + 1 + n);
-    let entries: Vec<_> = branch
-        .iter()
-        .map(|entry| BranchEntry {
-            id: entry.id.clone(),
-            parent_id: entry.parent_id.clone(),
-            timestamp: entry.timestamp,
-            content: starts_turn(entry).then(Vec::new),
-            custom: match &entry.kind {
-                EntryKind::Custom { kind, data } => Some((kind.clone(), data.clone())),
-                _ => None,
-            },
-        })
-        .collect();
+    let entries = branch_entries(&branch);
     let turn_commands = extract_bash_commands(&branch[index..end]);
     let rewind_commands = extract_bash_commands(&branch[index..]);
     let rewind_store = storage(
@@ -450,6 +481,22 @@ fn locate(
         turn_commands,
         rewind_commands,
     })
+}
+
+fn branch_entries(branch: &[&Entry]) -> Vec<BranchEntry> {
+    branch
+        .iter()
+        .map(|entry| BranchEntry {
+            id: entry.id.clone(),
+            parent_id: entry.parent_id.clone(),
+            timestamp: entry.timestamp,
+            content: starts_turn(entry).then(Vec::new),
+            custom: match &entry.kind {
+                EntryKind::Custom { kind, data } => Some((kind.clone(), data.clone())),
+                _ => None,
+            },
+        })
+        .collect()
 }
 
 fn anchor_ids(entries: &[BranchEntry]) -> Vec<String> {
