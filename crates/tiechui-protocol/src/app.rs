@@ -13,23 +13,83 @@ use crate::{
 };
 
 pub const APP_PROTOCOL_VERSION: u32 = 1;
+pub const APP_MIN_COMPATIBLE_VERSION: u32 = 1;
+
+/// The JSON-RPC error code of `ProtocolIncompatible`.
+pub const PROTOCOL_INCOMPATIBLE_CODE: i64 = -32011;
+
+fn default_min_compatible_version() -> u32 {
+    APP_MIN_COMPATIBLE_VERSION
+}
 
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct InitializeParams {
     pub protocol_version: u32,
+    /// Oldest protocol version this client supports. Defaults to `protocol_version` when omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub min_compatible_version: Option<u32>,
+    /// Optional client identifier (for example `tiechui-desktop`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub client_name: Option<String>,
+    /// Optional capability names supported or requested by the client.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub capabilities: Option<Vec<String>>,
 }
 
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct InitializeResult {
     pub protocol_version: u32,
+    /// Oldest protocol version this server supports.
+    #[serde(default = "default_min_compatible_version")]
+    pub min_compatible_version: u32,
     pub server_version: String,
     /// The Tiechui home, `$TIECHUI_HOME` or `~/.tiechui`.
     pub home: String,
     /// Optional method groups: `workspace` for `fs/*`, `git/*`, `worktree/*`, `terminal/*` and
     /// `ports/*`.
     pub capabilities: Vec<String>,
+}
+
+/// Why `initialize` protocol window negotiation failed.
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ProtocolIncompatibleReason {
+    ClientTooOld,
+    ServerTooOld,
+}
+
+/// The `data` of the JSON-RPC error with code `PROTOCOL_INCOMPATIBLE_CODE`.
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProtocolIncompatible {
+    pub reason: ProtocolIncompatibleReason,
+    pub client_protocol_version: u32,
+    pub client_min_compatible_version: u32,
+    pub server_protocol_version: u32,
+    pub server_min_compatible_version: u32,
+    pub server_version: String,
+}
+
+/// Evaluates whether a client protocol window overlaps a server protocol window.
+pub fn check_protocol_compatibility(
+    client_protocol_version: u32,
+    client_min_compatible_version: u32,
+    server_protocol_version: u32,
+    server_min_compatible_version: u32,
+) -> Result<(), ProtocolIncompatibleReason> {
+    if client_protocol_version < server_min_compatible_version {
+        return Err(ProtocolIncompatibleReason::ClientTooOld);
+    }
+    if server_protocol_version < client_min_compatible_version {
+        return Err(ProtocolIncompatibleReason::ServerTooOld);
+    }
+    Ok(())
 }
 
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]

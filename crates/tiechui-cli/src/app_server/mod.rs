@@ -578,6 +578,32 @@ fn unsupported(runtime: &str, feature: &str) -> rpc::Error {
     }
 }
 
+fn server_capabilities() -> Vec<String> {
+    if cfg!(feature = "workspace") {
+        vec!["workspace".into()]
+    } else {
+        vec![]
+    }
+}
+
+fn protocol_incompatible(info: ProtocolIncompatible) -> rpc::Error {
+    let message = match info.reason {
+        ProtocolIncompatibleReason::ClientTooOld => format!(
+            "client protocol version {} is older than server minimum compatible version {}",
+            info.client_protocol_version, info.server_min_compatible_version
+        ),
+        ProtocolIncompatibleReason::ServerTooOld => format!(
+            "server protocol version {} is older than client minimum compatible version {}",
+            info.server_protocol_version, info.client_min_compatible_version
+        ),
+    };
+    rpc::Error {
+        code: PROTOCOL_INCOMPATIBLE_CODE,
+        message,
+        data: serde_json::to_value(info).ok(),
+    }
+}
+
 fn invalid(message: impl ToString) -> rpc::Error {
     failure(-32602, message)
 }
@@ -1124,22 +1150,46 @@ impl Server {
     }
 
     fn initialize(&self, params: Value) -> Reply {
+        self.initialize_with_window(params, APP_PROTOCOL_VERSION, APP_MIN_COMPATIBLE_VERSION)
+    }
+
+    fn initialize_with_window(
+        &self,
+        params: Value,
+        server_protocol_version: u32,
+        server_min_compatible_version: u32,
+    ) -> Reply {
         let params: InitializeParams = parse(params)?;
-        if params.protocol_version != APP_PROTOCOL_VERSION {
+        let client_min = params
+            .min_compatible_version
+            .unwrap_or(params.protocol_version);
+        if client_min > params.protocol_version {
             return Err(invalid(format!(
-                "protocol version {} is not {APP_PROTOCOL_VERSION}",
+                "min_compatible_version ({client_min}) exceeds protocol_version ({})",
                 params.protocol_version
             )));
         }
+        if let Err(reason) = check_protocol_compatibility(
+            params.protocol_version,
+            client_min,
+            server_protocol_version,
+            server_min_compatible_version,
+        ) {
+            return Err(protocol_incompatible(ProtocolIncompatible {
+                reason,
+                client_protocol_version: params.protocol_version,
+                client_min_compatible_version: client_min,
+                server_protocol_version,
+                server_min_compatible_version,
+                server_version: env!("CARGO_PKG_VERSION").into(),
+            }));
+        }
         value(InitializeResult {
-            protocol_version: APP_PROTOCOL_VERSION,
+            protocol_version: server_protocol_version,
+            min_compatible_version: server_min_compatible_version,
             server_version: env!("CARGO_PKG_VERSION").into(),
             home: self.home.display().to_string(),
-            capabilities: if cfg!(feature = "workspace") {
-                vec!["workspace".into()]
-            } else {
-                vec![]
-            },
+            capabilities: server_capabilities(),
         })
     }
 
@@ -2769,6 +2819,133 @@ pub(super) mod tests {
             error.data,
             Some(json!({"runtime": "stub", "feature": "run_command"}))
         );
+    }
+
+    #[tokio::test]
+    async fn initialize_negotiates_protocol_window_and_reports_capabilities() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let server = Server::new(home.clone());
+        let mut client = TestClient::new(server.clone());
+        let expected_caps = server_capabilities();
+
+        let legacy: InitializeResult = client
+            .call_ok("initialize", json!({ "protocol_version": 1 }))
+            .await;
+        assert_eq!(legacy.protocol_version, APP_PROTOCOL_VERSION);
+        assert_eq!(legacy.min_compatible_version, APP_MIN_COMPATIBLE_VERSION);
+        assert_eq!(legacy.server_version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(legacy.home, home.display().to_string());
+        assert_eq!(legacy.capabilities, expected_caps);
+
+        let in_window: InitializeResult = client
+            .call_ok(
+                "initialize",
+                json!({
+                    "protocol_version": 2,
+                    "min_compatible_version": 1,
+                    "client_name": "tiechui-desktop",
+                    "capabilities": ["workspace", "unknown-future-cap"],
+                }),
+            )
+            .await;
+        assert_eq!(in_window.protocol_version, APP_PROTOCOL_VERSION);
+        assert_eq!(in_window.min_compatible_version, APP_MIN_COMPATIBLE_VERSION);
+        assert_eq!(in_window.capabilities, expected_caps);
+
+        for params in [
+            json!({ "protocol_version": 0 }),
+            json!({ "protocol_version": 0, "min_compatible_version": 0 }),
+        ] {
+            let err = client.call("initialize", params).await.unwrap_err();
+            assert_eq!(err["code"], PROTOCOL_INCOMPATIBLE_CODE);
+            let data: ProtocolIncompatible = serde_json::from_value(err["data"].clone()).unwrap();
+            assert_eq!(data.reason, ProtocolIncompatibleReason::ClientTooOld);
+            assert_eq!(data.client_protocol_version, 0);
+            assert_eq!(data.client_min_compatible_version, 0);
+            assert_eq!(data.server_protocol_version, APP_PROTOCOL_VERSION);
+            assert_eq!(
+                data.server_min_compatible_version,
+                APP_MIN_COMPATIBLE_VERSION
+            );
+            assert_eq!(data.server_version, env!("CARGO_PKG_VERSION"));
+        }
+
+        for params in [
+            json!({ "protocol_version": 2 }),
+            json!({ "protocol_version": 2, "min_compatible_version": 2 }),
+        ] {
+            let err = client.call("initialize", params).await.unwrap_err();
+            assert_eq!(err["code"], PROTOCOL_INCOMPATIBLE_CODE);
+            let data: ProtocolIncompatible = serde_json::from_value(err["data"].clone()).unwrap();
+            assert_eq!(data.reason, ProtocolIncompatibleReason::ServerTooOld);
+            assert_eq!(data.client_protocol_version, 2);
+            assert_eq!(data.client_min_compatible_version, 2);
+            assert_eq!(data.server_protocol_version, APP_PROTOCOL_VERSION);
+            assert_eq!(
+                data.server_min_compatible_version,
+                APP_MIN_COMPATIBLE_VERSION
+            );
+        }
+
+        let inverted = client
+            .call(
+                "initialize",
+                json!({ "protocol_version": 1, "min_compatible_version": 2 }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(inverted["code"], -32602);
+
+        let multi_legacy: InitializeResult = serde_json::from_value(
+            server
+                .initialize_with_window(json!({ "protocol_version": 2 }), 3, 2)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(multi_legacy.protocol_version, 3);
+        assert_eq!(multi_legacy.min_compatible_version, 2);
+
+        for params in [
+            json!({ "protocol_version": 2, "min_compatible_version": 1 }),
+            json!({ "protocol_version": 4, "min_compatible_version": 3 }),
+        ] {
+            let ok: InitializeResult =
+                serde_json::from_value(server.initialize_with_window(params, 3, 2).unwrap())
+                    .unwrap();
+            assert_eq!(ok.protocol_version, 3);
+            assert_eq!(ok.min_compatible_version, 2);
+        }
+
+        let multi_client_old = server
+            .initialize_with_window(
+                json!({ "protocol_version": 1, "min_compatible_version": 1 }),
+                3,
+                2,
+            )
+            .unwrap_err();
+        assert_eq!(multi_client_old.code, PROTOCOL_INCOMPATIBLE_CODE);
+        let data: ProtocolIncompatible =
+            serde_json::from_value(multi_client_old.data.unwrap()).unwrap();
+        assert_eq!(data.reason, ProtocolIncompatibleReason::ClientTooOld);
+        assert_eq!(data.server_protocol_version, 3);
+        assert_eq!(data.server_min_compatible_version, 2);
+
+        let multi_server_old = server
+            .initialize_with_window(
+                json!({ "protocol_version": 5, "min_compatible_version": 4 }),
+                3,
+                2,
+            )
+            .unwrap_err();
+        assert_eq!(multi_server_old.code, PROTOCOL_INCOMPATIBLE_CODE);
+        let data: ProtocolIncompatible =
+            serde_json::from_value(multi_server_old.data.unwrap()).unwrap();
+        assert_eq!(data.reason, ProtocolIncompatibleReason::ServerTooOld);
+        assert_eq!(data.server_protocol_version, 3);
+        assert_eq!(data.server_min_compatible_version, 2);
+
+        client.close().await;
     }
 
     #[tokio::test]

@@ -370,9 +370,25 @@ cwd: string | null, };
 
 export type Id = string | number | null;
 
-export type InitializeParams = { protocol_version: number, };
+export type InitializeParams = { protocol_version: number, 
+/**
+ * Oldest protocol version this client supports. Defaults to `protocol_version` when omitted.
+ */
+min_compatible_version?: number, 
+/**
+ * Optional client identifier (for example `tiechui-desktop`).
+ */
+client_name?: string, 
+/**
+ * Optional capability names supported or requested by the client.
+ */
+capabilities?: Array<string>, };
 
-export type InitializeResult = { protocol_version: number, server_version: string, 
+export type InitializeResult = { protocol_version: number, 
+/**
+ * Oldest protocol version this server supports.
+ */
+min_compatible_version: number, server_version: string, 
 /**
  * The Tiechui home, `$TIECHUI_HOME` or `~/.tiechui`.
  */
@@ -561,6 +577,10 @@ export type PromptsListParams = {
  * The project whose prompts a session there adds; without one, the user's alone.
  */
 cwd: string | null, };
+
+export type ProtocolIncompatible = { reason: ProtocolIncompatibleReason, client_protocol_version: number, client_min_compatible_version: number, server_protocol_version: number, server_min_compatible_version: number, server_version: string, };
+
+export type ProtocolIncompatibleReason = "client_too_old" | "server_too_old";
 
 export type ProtocolMessage = Submission | Event | JsonRpcMessage;
 

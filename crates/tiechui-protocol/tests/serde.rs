@@ -805,3 +805,91 @@ fn background_notification_items_round_trip() {
     let empty_detail: NotificationDetail = serde_json::from_value(json!({})).unwrap();
     assert_eq!(empty_detail, NotificationDetail::default());
 }
+
+#[test]
+fn initialize_protocol_window_types_round_trip_and_preserve_legacy_defaults() {
+    use tiechui_protocol::app::{
+        APP_MIN_COMPATIBLE_VERSION, APP_PROTOCOL_VERSION, InitializeParams, InitializeResult,
+        ProtocolIncompatible, ProtocolIncompatibleReason, check_protocol_compatibility,
+    };
+
+    let legacy_params: InitializeParams =
+        serde_json::from_value(json!({"protocol_version": 1})).unwrap();
+    assert_eq!(
+        legacy_params,
+        InitializeParams {
+            protocol_version: 1,
+            min_compatible_version: None,
+            client_name: None,
+            capabilities: None,
+        }
+    );
+    assert_eq!(round_trip(&legacy_params), json!({"protocol_version": 1}));
+
+    let full_params = InitializeParams {
+        protocol_version: 2,
+        min_compatible_version: Some(1),
+        client_name: Some("tiechui-desktop".into()),
+        capabilities: Some(vec!["workspace".into()]),
+    };
+    assert_eq!(
+        round_trip(&full_params),
+        json!({
+            "protocol_version": 2,
+            "min_compatible_version": 1,
+            "client_name": "tiechui-desktop",
+            "capabilities": ["workspace"],
+        })
+    );
+
+    let legacy_result: InitializeResult = serde_json::from_value(json!({
+        "protocol_version": 1,
+        "server_version": "0.5.0",
+        "home": "/home/u/.tiechui",
+        "capabilities": ["workspace"],
+    }))
+    .unwrap();
+    assert_eq!(
+        legacy_result.min_compatible_version,
+        APP_MIN_COMPATIBLE_VERSION
+    );
+    assert_eq!(
+        round_trip(&legacy_result),
+        json!({
+            "protocol_version": APP_PROTOCOL_VERSION,
+            "min_compatible_version": APP_MIN_COMPATIBLE_VERSION,
+            "server_version": "0.5.0",
+            "home": "/home/u/.tiechui",
+            "capabilities": ["workspace"],
+        })
+    );
+
+    for (reason, expected) in [
+        (ProtocolIncompatibleReason::ClientTooOld, "client_too_old"),
+        (ProtocolIncompatibleReason::ServerTooOld, "server_too_old"),
+    ] {
+        let payload = ProtocolIncompatible {
+            reason,
+            client_protocol_version: 2,
+            client_min_compatible_version: 2,
+            server_protocol_version: 1,
+            server_min_compatible_version: 1,
+            server_version: "0.7.0".into(),
+        };
+        let wire = round_trip(&payload);
+        assert_eq!(wire["reason"], expected);
+    }
+
+    assert_eq!(check_protocol_compatibility(1, 1, 1, 1), Ok(()));
+    assert_eq!(check_protocol_compatibility(2, 1, 1, 1), Ok(()));
+    assert_eq!(check_protocol_compatibility(2, 1, 3, 2), Ok(()));
+    assert_eq!(check_protocol_compatibility(4, 3, 3, 2), Ok(()));
+    assert_eq!(
+        check_protocol_compatibility(1, 1, 3, 2),
+        Err(ProtocolIncompatibleReason::ClientTooOld)
+    );
+    assert_eq!(
+        check_protocol_compatibility(4, 4, 3, 2),
+        Err(ProtocolIncompatibleReason::ServerTooOld)
+    );
+}
