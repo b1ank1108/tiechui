@@ -799,14 +799,29 @@ fn stage_changes(
     Ok(())
 }
 
+struct WorkingPaths<'a> {
+    regular: Vec<(&'static str, &'a str)>,
+    symlinks: Vec<&'a str>,
+}
+
 fn hash_working_paths(
     runner: &BoundedGit<'_>,
     toplevel: &Path,
     idx_env: &BTreeMap<String, String>,
     non_deleted: &[String],
 ) -> Result<Vec<(&'static str, String, String)>> {
-    let mut regular: Vec<(&'static str, &str)> = Vec::new();
-    let mut symlinks: Vec<&str> = Vec::new();
+    let paths = partition_working_paths(toplevel, non_deleted)?;
+    let mut out = hash_regular_files(runner, toplevel, idx_env, &paths.regular)?;
+    hash_symlink_paths(runner, toplevel, idx_env, &paths.symlinks, &mut out)?;
+    Ok(out)
+}
+
+fn partition_working_paths<'a>(
+    toplevel: &Path,
+    non_deleted: &'a [String],
+) -> Result<WorkingPaths<'a>> {
+    let mut regular = Vec::new();
+    let mut symlinks = Vec::new();
     for rel in non_deleted {
         let full = worktree_carry::safe_join_rel(toplevel, rel)?;
         let Ok(meta) = fs::symlink_metadata(&full) else {
@@ -818,8 +833,17 @@ fn hash_working_paths(
             regular.push((file_git_mode(&meta), rel.as_str()));
         }
     }
-    let mut out = hash_regular_files(runner, toplevel, idx_env, &regular)?;
-    for rel in symlinks {
+    Ok(WorkingPaths { regular, symlinks })
+}
+
+fn hash_symlink_paths(
+    runner: &BoundedGit<'_>,
+    toplevel: &Path,
+    idx_env: &BTreeMap<String, String>,
+    symlinks: &[&str],
+    out: &mut Vec<(&'static str, String, String)>,
+) -> Result<()> {
+    for &rel in symlinks {
         let full = worktree_carry::safe_join_rel(toplevel, rel)?;
         let link_bytes = fs::read_link(&full)?.into_os_string().into_encoded_bytes();
         let oid = runner
@@ -833,7 +857,7 @@ fn hash_working_paths(
             .to_owned();
         out.push(("120000", oid, rel.to_owned()));
     }
-    Ok(out)
+    Ok(())
 }
 
 fn hash_regular_files(

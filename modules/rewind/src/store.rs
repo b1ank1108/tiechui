@@ -356,13 +356,7 @@ impl Store {
             Vec::new()
         };
         self.atomic("manifest.json", &data)?;
-        if !removed_refs.is_empty() {
-            let _ = tiechui_workspace::delete_worktree_snapshot_refs(
-                &self.root,
-                &removed_refs,
-                &BTreeMap::new(),
-            );
-        }
+        self.delete_snapshot_refs(&removed_refs);
         Ok(())
     }
     pub fn prune_discarded_snapshots(
@@ -378,20 +372,22 @@ impl Store {
             return Ok(());
         }
         let mut data = self.load()?;
-        let before = data.snapshots.len();
-        let before_reverted = data.reverted_snapshots.len();
+        let before = (data.snapshots.len(), data.reverted_snapshots.len());
         let removed_refs = self.take_discarded_snapshot_refs(&mut data, discarded);
-        if data.snapshots.len() != before || data.reverted_snapshots.len() != before_reverted {
+        if (data.snapshots.len(), data.reverted_snapshots.len()) != before {
             self.atomic("manifest.json", &data)?;
         }
-        if !removed_refs.is_empty() {
+        self.delete_snapshot_refs(&removed_refs);
+        Ok(())
+    }
+    fn delete_snapshot_refs(&self, refs: &[String]) {
+        if !refs.is_empty() {
             let _ = tiechui_workspace::delete_worktree_snapshot_refs(
                 &self.root,
-                &removed_refs,
+                refs,
                 &BTreeMap::new(),
             );
         }
-        Ok(())
     }
     fn take_discarded_snapshot_refs(
         &self,
