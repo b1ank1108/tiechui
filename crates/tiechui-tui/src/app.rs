@@ -1059,7 +1059,7 @@ impl App {
                 self.notice = data.as_str().map(str::to_owned);
             }
             EventKind::Extension { name, data } if name == tiechui_protocol::SUBAGENTS_EVENT => {
-                self.on_subagents_event(data);
+                self.on_subagents_event(data, now);
             }
             EventKind::Extension { name, data } if name == tiechui_protocol::SHELLS_EVENT => {
                 if let Ok(view) = serde_json::from_value::<tiechui_protocol::ShellsView>(data) {
@@ -1136,12 +1136,16 @@ impl App {
         }
     }
 
-    fn on_subagents_event(&mut self, data: serde_json::Value) {
+    fn on_subagents_event(&mut self, data: serde_json::Value, now: Instant) {
         let Ok(view) = serde_json::from_value::<tiechui_protocol::SubagentsView>(data) else {
             return;
         };
         self.agent_indicator = crate::subagents::indicator(&view);
         self.agent_pending = view.has_pending_work();
+        if self.transcript.update_subagents(&view.records) {
+            self.expanded = (0, 0, Vec::new());
+            self.transcript.schedule_reflow(now);
+        }
         if let Some(panel) = &mut self.agents {
             panel.update(view.records);
         } else {
