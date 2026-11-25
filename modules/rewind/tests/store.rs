@@ -439,8 +439,139 @@ fn snapshot_records_persist_and_inherit_across_forked_sessions_without_file_chec
     child
         .inherit(&reloaded, &["turn-1".into()], &cancel)
         .unwrap();
-    assert_eq!(child.snapshot("turn-1").unwrap(), Some(ready));
+    assert_eq!(
+        child.snapshot("turn-1").unwrap(),
+        Some(SnapshotRecord::Ready {
+            reference: tiechui_workspace::checkpoint_ref_name("forked", "turn-1"),
+            tree: "0123456789abcdef0123456789abcdef01234567".into(),
+        })
+    );
     assert_eq!(child.snapshot("turn-2").unwrap(), None);
+}
+
+#[test]
+fn fork_creates_independent_git_checkpoint_refs_surviving_parent_deletion_and_gc() {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::process::Command;
+    use tiechui_module_rewind::store::SnapshotRecord;
+
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let repo = temp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    let git = |dir: &std::path::Path, args: &[&str]| -> String {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    git(&repo, &["init", "-b", "main"]);
+    git(&repo, &["config", "user.name", "Tiechui"]);
+    git(&repo, &["config", "user.email", "tiechui@example.com"]);
+    fs::write(repo.join("doc.txt"), "base\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-m", "init"]);
+
+    let wt =
+        tiechui_workspace::create_worktree_with_env(&home, &repo, None, &BTreeMap::new()).unwrap();
+    let wt_path = std::path::PathBuf::from(&wt.path);
+    let cancel = CancellationToken::new();
+    let rewind_dir = home.join("state/rewind");
+    let parent = Store::new(&rewind_dir, &wt_path, "parent-sess").unwrap();
+
+    fs::write(wt_path.join("doc.txt"), "before-turn-1\n").unwrap();
+    let snap1 =
+        tiechui_workspace::capture_worktree_snapshot(&wt_path, "parent-sess", "turn-1").unwrap();
+    parent
+        .record_snapshot(
+            "turn-1",
+            SnapshotRecord::Ready {
+                reference: snap1.reference.clone(),
+                tree: snap1.tree.clone(),
+            },
+            &cancel,
+        )
+        .unwrap();
+
+    fs::write(wt_path.join("doc.txt"), "before-turn-2\n").unwrap();
+    let snap2 =
+        tiechui_workspace::capture_worktree_snapshot(&wt_path, "parent-sess", "turn-2").unwrap();
+    parent
+        .record_snapshot(
+            "turn-2",
+            SnapshotRecord::Ready {
+                reference: snap2.reference.clone(),
+                tree: snap2.tree.clone(),
+            },
+            &cancel,
+        )
+        .unwrap();
+
+    let child = Store::new(&rewind_dir, &wt_path, "child-sess").unwrap();
+    child.inherit(&parent, &["turn-1".into()], &cancel).unwrap();
+    let expected_child_ref = tiechui_workspace::checkpoint_ref_name("child-sess", "turn-1");
+    assert_eq!(
+        child.snapshot("turn-1").unwrap(),
+        Some(SnapshotRecord::Ready {
+            reference: expected_child_ref.clone(),
+            tree: snap1.tree.clone(),
+        })
+    );
+    assert_eq!(child.snapshot("turn-2").unwrap(), None);
+
+    assert_eq!(
+        tiechui_workspace::delete_session_checkpoint_refs(
+            &wt_path,
+            "parent-sess",
+            &BTreeMap::new()
+        )
+        .unwrap(),
+        2
+    );
+    git(&repo, &["gc", "--prune=now", "-q"]);
+    git(&repo, &["fsck", "--full"]);
+
+    let refs: BTreeSet<String> = git(
+        &repo,
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/tiechui/checkpoints/",
+        ],
+    )
+    .lines()
+    .map(str::to_owned)
+    .collect();
+    assert_eq!(refs, BTreeSet::from([expected_child_ref]));
+
+    fs::write(wt_path.join("doc.txt"), "after-child-edit\n").unwrap();
+    tiechui_workspace::restore_worktree_snapshot(&wt_path, &snap1.tree).unwrap();
+    child
+        .settle_snapshot_restore(&["turn-1".into()], &cancel)
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(wt_path.join("doc.txt")).unwrap(),
+        "before-turn-1\n"
+    );
+    assert_eq!(child.snapshot("turn-1").unwrap(), None);
+    let after_refs = git(
+        &repo,
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/tiechui/checkpoints/",
+        ],
+    );
+    assert!(after_refs.trim().is_empty(), "{after_refs}");
+    git(&repo, &["gc", "--prune=now", "-q"]);
+    git(&repo, &["fsck", "--full"]);
 }
 
 #[test]

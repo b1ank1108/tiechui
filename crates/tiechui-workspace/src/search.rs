@@ -94,7 +94,9 @@ pub fn search_with_home(
                 }
                 if let Ok(path) = entry.path().strip_prefix(root) {
                     lock(&groups).push(SearchGroup {
-                        path: path.to_string_lossy().replace('\\', "/"),
+                        path: path
+                            .to_string_lossy()
+                            .replace(std::path::MAIN_SEPARATOR, "/"),
                         hits,
                     });
                 }

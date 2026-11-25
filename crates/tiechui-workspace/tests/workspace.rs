@@ -196,6 +196,35 @@ fn search_reports_utf16_ranges_and_filters_paths() {
 }
 
 #[test]
+#[cfg(unix)]
+fn search_preserves_backslashes_in_filenames() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(root, r"a\b.txt", "needle backslash\n");
+    write(root, "a/b.txt", "needle slash\n");
+    let result = ws::search(
+        root,
+        &SearchParams {
+            query: "needle".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let found: Vec<(String, String)> = result
+        .groups
+        .into_iter()
+        .map(|g| (g.path, g.hits[0].text.clone()))
+        .collect();
+    assert_eq!(
+        found,
+        vec![
+            ("a/b.txt".to_owned(), "needle slash".to_owned()),
+            (r"a\b.txt".to_owned(), "needle backslash".to_owned()),
+        ]
+    );
+}
+
+#[test]
 fn search_caps_hits_within_a_single_file() {
     let dir = repo();
     let root = dir.path();
@@ -540,6 +569,84 @@ fn watches_report_files_and_git_state() {
                         && !p.as_str().unwrap().starts_with(".git")
                 }))
     }));
+    workspace.unwatch(&root);
+}
+
+#[test]
+#[cfg(unix)]
+fn watch_preserves_backslashes_in_filenames() {
+    let dir = repo();
+    let root = dir.path().canonicalize().unwrap();
+    write(&root, r"a\b.txt", "initial backslash\n");
+    write(&root, "a/b.txt", "initial slash\n");
+    let notices = Arc::new(Mutex::new(Vec::<(&str, Value)>::new()));
+    let sink = notices.clone();
+    let workspace = ws::Workspace::new(Arc::new(move |method, params| {
+        sink.lock().unwrap().push((method, params));
+    }));
+    workspace.watch(&root).unwrap();
+    let wait_changed = |expected: &str| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let matched = notices.lock().unwrap().iter().any(|(method, params)| {
+                *method == "fs/changed"
+                    && params["paths"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|p| p.as_str() == Some(expected))
+            });
+            if matched {
+                return;
+            }
+            assert!(Instant::now() < deadline, "no fs/changed for {expected}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let changed_paths = || -> Vec<String> {
+        notices
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(method, _)| *method == "fs/changed")
+            .flat_map(|(_, params)| {
+                params["paths"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|p| p.as_str().map(str::to_owned))
+            })
+            .collect()
+    };
+
+    write(&root, "watch-ready.txt", "ready\n");
+    wait_changed("watch-ready.txt");
+    notices.lock().unwrap().clear();
+
+    write(&root, r"a\b.txt", "updated backslash\n");
+    wait_changed(r"a\b.txt");
+    let after_backslash = changed_paths();
+    assert!(after_backslash.contains(&r"a\b.txt".to_owned()));
+    assert!(!after_backslash.contains(&"a/b.txt".to_owned()));
+    assert_eq!(
+        ws::read(&root, r"a\b.txt").unwrap().text.as_deref(),
+        Some("updated backslash\n")
+    );
+    assert_eq!(
+        ws::read(&root, "a/b.txt").unwrap().text.as_deref(),
+        Some("initial slash\n")
+    );
+
+    notices.lock().unwrap().clear();
+    write(&root, "a/b.txt", "updated slash\n");
+    wait_changed("a/b.txt");
+    let after_slash = changed_paths();
+    assert!(after_slash.contains(&"a/b.txt".to_owned()));
+    assert!(!after_slash.contains(&r"a\b.txt".to_owned()));
+    assert_eq!(
+        ws::read(&root, "a/b.txt").unwrap().text.as_deref(),
+        Some("updated slash\n")
+    );
     workspace.unwatch(&root);
 }
 

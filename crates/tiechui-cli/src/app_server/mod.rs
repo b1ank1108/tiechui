@@ -136,6 +136,7 @@ struct Live {
     stale: AtomicBool,
     clients: Mutex<SessionClients>,
     input_sync: tokio::sync::Mutex<()>,
+    end_snapshots: Option<tiechui_runtime::SnapshotWaiter>,
 }
 
 #[cfg(test)]
@@ -162,6 +163,7 @@ impl Live {
             stale: AtomicBool::new(false),
             clients: Mutex::default(),
             input_sync: tokio::sync::Mutex::new(()),
+            end_snapshots: None,
         })
     }
 }
@@ -173,6 +175,7 @@ struct Attached {
     path: PathBuf,
     runtime: String,
     capabilities: RuntimeCapabilities,
+    end_snapshots: Option<tiechui_runtime::SnapshotWaiter>,
 }
 
 struct SessionConfigParams {
@@ -202,6 +205,8 @@ struct Server {
     title_tasks: Mutex<Vec<JoinHandle<()>>>,
     #[cfg(feature = "workspace")]
     cleanup_lock: tokio::sync::Mutex<()>,
+    #[cfg(feature = "workspace")]
+    cleanup_gen: AtomicU64,
     #[cfg(feature = "workspace")]
     cleanup_status: Mutex<Option<tiechui_protocol::workspace::WorktreeCleanupStatus>>,
     #[cfg(feature = "workspace")]
@@ -690,6 +695,8 @@ impl Server {
                 title_tasks: Mutex::default(),
                 #[cfg(feature = "workspace")]
                 cleanup_lock: tokio::sync::Mutex::new(()),
+                #[cfg(feature = "workspace")]
+                cleanup_gen: AtomicU64::new(0),
                 #[cfg(feature = "workspace")]
                 cleanup_status: Mutex::default(),
                 #[cfg(feature = "workspace")]
@@ -1489,6 +1496,7 @@ impl Server {
             path,
             runtime: tiechui_protocol::DEFAULT_RUNTIME.into(),
             capabilities: RuntimeCapabilities::native(),
+            end_snapshots: None,
         };
         self.attach(session, shutdown, epoch, projection).await
     }
@@ -1525,6 +1533,7 @@ impl Server {
             path: opened.path,
             runtime: runtime.to_owned(),
             capabilities,
+            end_snapshots: Some(opened.end_snapshots),
         };
         self.attach(session, shutdown, epoch, projection).await
     }
@@ -1543,6 +1552,7 @@ impl Server {
             path,
             runtime,
             capabilities,
+            end_snapshots,
         } = session;
         let thread = ThreadId(id);
         let projection = projection.unwrap_or_default();
@@ -1563,6 +1573,7 @@ impl Server {
             stale: AtomicBool::new(false),
             clients: Mutex::default(),
             input_sync: tokio::sync::Mutex::new(()),
+            end_snapshots,
         });
         lock(&self.sessions).insert(thread.clone(), live.clone());
         let pump = tokio::spawn(self.clone().pump(
@@ -1818,6 +1829,9 @@ impl Server {
             }
         };
         if let Some(live) = closing {
+            if let Some(waiter) = &live.end_snapshots {
+                waiter.wait().await;
+            }
             shutdown_live(live).await;
         } else if let Some(live) = sync_target {
             let _ = self.sync_input_state(thread, &live).await;
@@ -1847,6 +1861,9 @@ impl Server {
         let carried = lock(&live.clients).carry_over();
         let options = Options::default();
         let epoch = SessionEpoch(lock(&live.projection).epoch().0 + 1);
+        if let Some(waiter) = &live.end_snapshots {
+            waiter.wait().await;
+        }
         self.force_close(thread).await;
         let reloaded = self
             .start(
@@ -1979,10 +1996,12 @@ impl Server {
         let params: TurnParams = parse(params)?;
         let live = self.live(&params.thread_id)?;
         let path = live.path.clone();
+        let home = self.home.clone();
         let forked = blocking(move |cancel| {
             let store = SessionStore::open_read_only(&path, cancel).map_err(|e| e.to_string())?;
             let end = turn_end(&store, &params.item_id)?;
             let fork = store.fork(&end, cancel).map_err(|e| e.to_string())?;
+            turns::inherit_fork_rewind(&home, &fork, cancel)?;
             Ok(fork.path().to_owned())
         })
         .await?;
@@ -2166,6 +2185,7 @@ impl Server {
     fn invalidate_and_wake_worktree_cleanup(&self) {
         #[cfg(feature = "workspace")]
         {
+            self.cleanup_gen.fetch_add(1, Ordering::AcqRel);
             *lock(&self.cleanup_status) = None;
         }
         self.worktree_sweep.notify_one();
@@ -2191,7 +2211,7 @@ impl Server {
     async fn clean_worktrees_loop(self: Arc<Self>) {
         let mut force = false;
         loop {
-            if let Err(error) = self.run_worktree_cleanup(force).await {
+            if let Err(error) = self.run_worktree_cleanup_inner(force, false).await {
                 eprintln!("chui app-server: worktree cleanup: {}", error.message);
             }
             tokio::select! {
@@ -2207,15 +2227,32 @@ impl Server {
         &self,
         force: bool,
     ) -> Result<tiechui_protocol::workspace::WorktreeCleanupStatus, rpc::Error> {
+        self.run_worktree_cleanup_inner(force, true).await
+    }
+
+    #[cfg(feature = "workspace")]
+    async fn run_worktree_cleanup_inner(
+        &self,
+        force: bool,
+        retry_on_stale: bool,
+    ) -> Result<tiechui_protocol::workspace::WorktreeCleanupStatus, rpc::Error> {
         let _guard = self.cleanup_lock.lock().await;
-        if !force && let Some(cached) = lock(&self.cleanup_status).clone() {
-            return Ok(cached);
+        loop {
+            let gen_before = self.cleanup_gen.load(Ordering::Acquire);
+            if !force && let Some(cached) = lock(&self.cleanup_status).clone() {
+                return Ok(cached);
+            }
+            let home = self.home.clone();
+            let live = self.live_worktree_sessions();
+            let status = blocking(move |_| workspace::sweep_worktrees(&home, &live)).await?;
+            if self.cleanup_gen.load(Ordering::Acquire) == gen_before {
+                *lock(&self.cleanup_status) = Some(status.clone());
+                return Ok(status);
+            }
+            if !retry_on_stale {
+                return Ok(status);
+            }
         }
-        let home = self.home.clone();
-        let live = self.live_worktree_sessions();
-        let status = blocking(move |_| workspace::sweep_worktrees(&home, &live)).await?;
-        *lock(&self.cleanup_status) = Some(status.clone());
-        Ok(status)
     }
 
     #[cfg(feature = "workspace")]
@@ -2223,8 +2260,11 @@ impl Server {
         &self,
     ) -> Result<tiechui_protocol::workspace::WorktreeCleanupStatus, rpc::Error> {
         let mut status = self.run_worktree_cleanup(false).await?;
+        let gen_now = self.cleanup_gen.load(Ordering::Acquire);
         tiechui_workspace::prune_cleanup_status(&self.home, &mut status);
-        *lock(&self.cleanup_status) = Some(status.clone());
+        if self.cleanup_gen.load(Ordering::Acquire) == gen_now {
+            *lock(&self.cleanup_status) = Some(status.clone());
+        }
         Ok(status)
     }
 
@@ -2243,7 +2283,13 @@ impl Server {
 
     async fn turn(&self, method: &str, params: Value) -> Reply {
         let params: TurnParams = parse(params)?;
-        let path = self.live(&params.thread_id)?.path.clone();
+        let live = self.live(&params.thread_id)?;
+        if turns::waits_for_end_snapshot(method)
+            && let Some(waiter) = &live.end_snapshots
+        {
+            waiter.wait().await;
+        }
+        let path = live.path.clone();
         let home = self.home.clone();
         let method = method.to_owned();
         let live_sessions = self.live_session_cwds();
@@ -2386,10 +2432,24 @@ fn move_session_to_trash(
     cancel: &CancellationToken,
 ) -> Result<PathBuf, String> {
     let rewind = turns::storage_of(home, path, cancel);
+    #[cfg(feature = "workspace")]
+    let checkpoint_target = turns::session_identity(path, cancel).and_then(|(session_id, cwd)| {
+        let repo_root = if cwd.is_dir() {
+            Some(cwd)
+        } else {
+            tiechui_workspace::worktree_project_root(home, &cwd)
+        };
+        repo_root.map(|root| (session_id, root))
+    });
     let moved = tiechui_session::trash(home, path).map_err(|e| e.to_string())?;
     if let Some(rewind) = rewind {
         std::fs::rename(&rewind, moved.with_extension("rewind"))
             .map_err(|e| format!("{}: {e}", rewind.display()))?;
+    }
+    #[cfg(feature = "workspace")]
+    if let Some((session_id, repo_root)) = checkpoint_target {
+        let env = workspace::git_env(home);
+        let _ = tiechui_workspace::delete_session_checkpoint_refs(&repo_root, &session_id, &env);
     }
     Ok(moved)
 }
@@ -2779,6 +2839,7 @@ pub(super) mod tests {
             stale: AtomicBool::new(false),
             clients: Mutex::default(),
             input_sync: tokio::sync::Mutex::new(()),
+            end_snapshots: None,
         })
     }
 

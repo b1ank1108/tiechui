@@ -3459,3 +3459,243 @@ async fn hung_turn_steer_does_not_block_interrupt() {
         fixture.mismatches()
     );
 }
+
+#[tokio::test]
+async fn delayed_end_snapshot_does_not_block_turn_completed_while_changes_and_next_turn_wait() {
+    let fixture = Fixture::new();
+    git(&fixture.cwd, &["init", "-q"]);
+    std::fs::create_dir_all(fixture.cwd.join("src")).unwrap();
+    std::fs::write(fixture.cwd.join("src/hello.ts"), "original\n").unwrap();
+    git(&fixture.cwd, &["add", "."]);
+    git(&fixture.cwd, &["commit", "-q", "-m", "init"]);
+
+    let mut steps = handshake(("never", "danger-full-access"));
+    steps.extend(turn_start("turn 1", "turn-1"));
+    steps.push(write_step("src/hello.ts", "turn1\n"));
+    steps.extend(agent_text("msg-1", "turn-1", &["turn 1 ok"]));
+    steps.push(turn_done("turn-1", "completed"));
+    steps.extend(turn_start("turn 2", "turn-2"));
+    steps.push(write_step("src/hello.ts", "turn2\n"));
+    steps.extend(agent_text("msg-2", "turn-2", &["turn 2 ok"]));
+    steps.push(turn_done("turn-2", "completed"));
+    fixture.script(steps);
+
+    let mut client = fixture.client_with(&[("CHUI_EXTERNAL_END_SNAPSHOT_DELAY_MS", "500")]);
+    let opened = open(&mut client, &fixture, Some("yolo")).await;
+    let thread = opened.thread_id.0.clone();
+
+    submit(&mut client, &thread, "turn 1", "follow_up").await;
+    let before_done = client
+        .until(|kind| {
+            matches!(
+                kind,
+                EventKind::ItemCompleted {
+                    item: Item::Known(KnownItem::AssistantMessage { .. }),
+                    ..
+                }
+            )
+        })
+        .await;
+    let msg_done_at = std::time::Instant::now();
+    let item1 = before_done
+        .iter()
+        .find_map(|e| match &e.event.event {
+            EventKind::ItemCompleted {
+                item: Item::Known(KnownItem::UserMessage { id, .. }),
+                ..
+            } => Some(id.0.clone()),
+            _ => None,
+        })
+        .unwrap();
+
+    client.until(is_completed).await;
+    let completed_latency = msg_done_at.elapsed();
+    assert!(
+        completed_latency < Duration::from_millis(50),
+        "TurnCompleted blocked on delayed end snapshot: {completed_latency:?}"
+    );
+
+    let after_completed = std::time::Instant::now();
+    let changes_id = client.send("turn/changes", at(&thread, &item1)).await;
+    let submit_id = client
+        .send(
+            "session/submit",
+            json!({
+                "thread_id": thread,
+                "op": {
+                    "kind": "user_input",
+                    "delivery": "follow_up",
+                    "content": [{"kind": "text", "text": "turn 2"}]
+                }
+            }),
+        )
+        .await;
+
+    let mut changes_reply: Option<(Value, Duration)> = None;
+    let mut submit_ack = false;
+    let mut turn2_started_at: Option<Duration> = None;
+    let mut item2: Option<String> = None;
+    let mut turn2_completed = false;
+
+    while changes_reply.is_none() || !submit_ack || !turn2_completed {
+        let message = client.read().await;
+        if message["id"] == changes_id {
+            assert!(
+                message.get("error").is_none(),
+                "turn/changes failed while awaiting delayed end snapshot: {message}"
+            );
+            changes_reply = Some((message["result"].clone(), after_completed.elapsed()));
+            continue;
+        }
+        if message["id"] == submit_id {
+            assert!(message.get("error").is_none(), "submit failed: {message}");
+            submit_ack = true;
+            continue;
+        }
+        if message["method"] == "session/event" {
+            let ev: SessionEvent = serde_json::from_value(message["params"].clone()).unwrap();
+            match ev.event.event {
+                EventKind::TurnStarted { .. } if turn2_started_at.is_none() => {
+                    turn2_started_at = Some(after_completed.elapsed());
+                }
+                EventKind::ItemCompleted {
+                    item: Item::Known(KnownItem::UserMessage { id, .. }),
+                    ..
+                } => {
+                    item2 = Some(id.0);
+                }
+                EventKind::TurnCompleted { .. } => {
+                    turn2_completed = true;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let (changes1, changes1_elapsed) = changes_reply.unwrap();
+    assert!(
+        changes1_elapsed >= Duration::from_millis(400),
+        "turn/changes returned before end snapshot delay elapsed: {changes1_elapsed:?}"
+    );
+    assert_eq!(
+        changes1,
+        json!({
+            "changes": [{
+                "path": "src/hello.ts",
+                "before": "original\n",
+                "after": "turn1\n"
+            }],
+            "reverted": false
+        })
+    );
+    let turn2_started_elapsed = turn2_started_at.expect("missing TurnStarted for turn 2");
+    assert!(
+        turn2_started_elapsed >= Duration::from_millis(400),
+        "turn 2 started before turn 1 end snapshot completed: {turn2_started_elapsed:?}"
+    );
+
+    let item2 = item2.expect("missing user item for turn 2");
+    let changes2 = client.ok("turn/changes", at(&thread, &item2)).await;
+    assert_eq!(
+        changes2,
+        json!({
+            "changes": [{
+                "path": "src/hello.ts",
+                "before": "turn1\n",
+                "after": "turn2\n"
+            }],
+            "reverted": false
+        })
+    );
+    let check2 = client.ok("turn/check", at(&thread, &item2)).await;
+    assert_eq!(
+        check2,
+        json!({"safe": ["src/hello.ts"], "unsafe": [], "ignored": []})
+    );
+    client.ok("turn/undo", at(&thread, &item2)).await;
+    assert_eq!(read_file(&fixture, "src/hello.ts"), "turn1\n");
+    client.ok("turn/undo", at(&thread, &item1)).await;
+    assert_eq!(read_file(&fixture, "src/hello.ts"), "original\n");
+    assert!(
+        fixture.mismatches().is_empty(),
+        "{:?}",
+        fixture.mismatches()
+    );
+}
+
+#[tokio::test]
+async fn external_turn_undo_preserves_exact_lf_bytes_under_autocrlf_true_and_gitattributes() {
+    let fixture = Fixture::new();
+    git(&fixture.cwd, &["init", "-q"]);
+    git(&fixture.cwd, &["config", "core.autocrlf", "true"]);
+    std::fs::create_dir_all(fixture.cwd.join("src")).unwrap();
+    let orig_ts = b"export const a = 1;\nexport const b = 2;\n";
+    let orig_crlf = b"key=one\nval=two\n";
+    let edited_ts = b"export const a = 10;\nexport const b = 20;\n";
+    let edited_crlf = b"key=ten\nval=twenty\n";
+    std::fs::write(
+        fixture.cwd.join(".gitattributes"),
+        b"* text=auto\n*.crlf text eol=crlf\n",
+    )
+    .unwrap();
+    std::fs::write(fixture.cwd.join("src/hello.ts"), orig_ts).unwrap();
+    std::fs::write(fixture.cwd.join("config.crlf"), orig_crlf).unwrap();
+    git(
+        &fixture.cwd,
+        &["-c", "core.autocrlf=false", "-c", "core.eol=lf", "add", "."],
+    );
+    git(&fixture.cwd, &["commit", "-q", "-m", "init lf"]);
+    std::fs::write(fixture.cwd.join("src/hello.ts"), orig_ts).unwrap();
+    std::fs::write(fixture.cwd.join("config.crlf"), orig_crlf).unwrap();
+
+    let mut steps = handshake(("never", "danger-full-access"));
+    steps.extend(turn_start("edit lf files", TURN));
+    steps.push(write_step(
+        "src/hello.ts",
+        std::str::from_utf8(edited_ts).unwrap(),
+    ));
+    steps.push(write_step(
+        "config.crlf",
+        std::str::from_utf8(edited_crlf).unwrap(),
+    ));
+    steps.push(turn_done(TURN, "completed"));
+    fixture.script(steps);
+
+    let mut client = fixture.client();
+    let opened = open(&mut client, &fixture, Some("yolo")).await;
+    let thread = opened.thread_id.0.clone();
+    let item = run_turn(&mut client, &thread, "edit lf files").await;
+
+    let check = client.ok("turn/check", at(&thread, &item)).await;
+    assert_eq!(
+        check,
+        json!({"safe": ["config.crlf", "src/hello.ts"], "unsafe": [], "ignored": []})
+    );
+
+    let undone = client.ok("turn/undo", at(&thread, &item)).await;
+    assert_eq!(undone["reverted"], true, "{undone}");
+    assert_eq!(
+        std::fs::read(fixture.cwd.join("src/hello.ts")).unwrap(),
+        orig_ts
+    );
+    assert_eq!(
+        std::fs::read(fixture.cwd.join("config.crlf")).unwrap(),
+        orig_crlf
+    );
+
+    let redone = client.ok("turn/undo", at(&thread, &item)).await;
+    assert_eq!(redone["reverted"], false, "{redone}");
+    assert_eq!(
+        std::fs::read(fixture.cwd.join("src/hello.ts")).unwrap(),
+        edited_ts
+    );
+    assert_eq!(
+        std::fs::read(fixture.cwd.join("config.crlf")).unwrap(),
+        edited_crlf
+    );
+    assert!(
+        fixture.mismatches().is_empty(),
+        "{:?}",
+        fixture.mismatches()
+    );
+}

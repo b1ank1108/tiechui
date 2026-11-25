@@ -187,18 +187,16 @@ fn checkout_and_register(
 ) -> Result<()> {
     let clean_project = Path::new(&record.project_root);
     let wt_path = Path::new(&record.path);
-    git::git(
-        clean_project,
-        &[
-            "worktree",
-            "add",
-            "-b",
-            &record.branch,
-            &record.path,
-            start_point,
-        ],
-        env,
-    )?;
+    let add_args = crate::worktree_snapshot::with_no_eol_args(&[
+        "worktree",
+        "add",
+        "--no-checkout",
+        "-b",
+        &record.branch,
+        &record.path,
+        start_point,
+    ]);
+    git::git(clean_project, &add_args, env)?;
     let result =
         finish_checkout(wt_path, carried, env).and_then(|()| register_record(home, record.clone()));
     if result.is_err() {
@@ -213,6 +211,7 @@ fn finish_checkout(
     carried: Option<&worktree_carry::CarriedSnapshot>,
     env: &BTreeMap<String, String>,
 ) -> Result<()> {
+    crate::worktree_snapshot::checkout_full_tree_with_env(wt_path, "HEAD", env)?;
     if let Some(snapshot) = carried {
         snapshot.replay(wt_path, env)?;
     }
@@ -438,11 +437,15 @@ fn recheckout_locked(
         ensure_private_dirs(home, bucket)?;
     }
     let _ = git::git(project_root, &["worktree", "prune"], env);
-    git::git(
-        project_root,
-        &["worktree", "add", &record.path, &record.branch],
-        env,
-    )?;
+    let add_args = crate::worktree_snapshot::with_no_eol_args(&[
+        "worktree",
+        "add",
+        "--no-checkout",
+        &record.path,
+        &record.branch,
+    ]);
+    git::git(project_root, &add_args, env)?;
+    crate::worktree_snapshot::checkout_full_tree_with_env(wt_path, "HEAD", env)?;
     tighten_dirs_recursive(wt_path)?;
     Ok(Some(resolve_restored_subdir(wt_path, requested)))
 }
@@ -553,7 +556,7 @@ fn validate_project_dir(project_root: &Path) -> Result<PathBuf> {
     Ok(clean_path(project_root))
 }
 
-fn git_common_dir(root: &Path, env: &BTreeMap<String, String>) -> Result<PathBuf> {
+pub(crate) fn git_common_dir(root: &Path, env: &BTreeMap<String, String>) -> Result<PathBuf> {
     let out = git::git(
         root,
         &["rev-parse", "--is-inside-work-tree", "--git-common-dir"],

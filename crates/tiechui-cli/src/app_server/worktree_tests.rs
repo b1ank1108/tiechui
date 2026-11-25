@@ -2110,3 +2110,343 @@ async fn legacy_worktree_registry_session_and_streaming_fs_rpc_round_trip_and_di
 
     client.close().await;
 }
+
+#[tokio::test]
+async fn checkpoint_refs_isolate_forks_clean_on_trash_rewind_and_orphan_sweep() {
+    use std::collections::BTreeSet;
+
+    let Some(home) = isolated_home_child(
+        "TC_WT_CKPT_CLEANUP_HOME",
+        "app_server::worktree_tests::checkpoint_refs_isolate_forks_clean_on_trash_rewind_and_orphan_sweep",
+    ) else {
+        return;
+    };
+    tiechui_config::private::create_dir_all(&home).unwrap();
+    let workspace_dir = tempfile::tempdir().unwrap();
+    let repo = init_repo_with_a_txt(workspace_dir.path(), "ckpt-cleanup-repo");
+
+    let (_mock, mut client) = setup_mock_server_and_client(
+        &home,
+        vec![
+            sse_tool_calls(&[(
+                "call-p1",
+                "write",
+                json!({ "path": "a.txt", "content": "parent-t1\n" }),
+            )]),
+            sse_chat("parent turn 1"),
+            sse_tool_calls(&[(
+                "call-p2",
+                "bash",
+                json!({ "command": "printf 'parent-t2\\n' > b.txt" }),
+            )]),
+            sse_chat("parent turn 2"),
+            sse_tool_calls(&[(
+                "call-s1",
+                "write",
+                json!({ "path": "a.txt", "content": "second-t1\n" }),
+            )]),
+            sse_chat("second turn 1"),
+            sse_tool_calls(&[(
+                "call-s2",
+                "bash",
+                json!({ "command": "printf 'second-t2\\n' > c.txt" }),
+            )]),
+            sse_chat("second turn 2"),
+            sse_tool_calls(&[(
+                "call-s3",
+                "bash",
+                json!({ "command": "printf 'second-t3\\n' > d.txt" }),
+            )]),
+            sse_chat("second turn 3"),
+        ],
+    )
+    .await;
+
+    let list_refs = |root: &Path| -> BTreeSet<String> {
+        git(
+            root,
+            &[
+                "for-each-ref",
+                "--format=%(refname)",
+                "refs/tiechui/checkpoints/",
+            ],
+        )
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(str::to_owned)
+        .collect()
+    };
+
+    let wt1: WorktreeEntry = client
+        .call_ok("worktree/create", json!({ "root": repo }))
+        .await;
+    let wt1_path = Path::new(&wt1.path);
+    let (parent, p_t1, _p_t2) = open_yolo_two_turns(&mut client, wt1_path).await;
+    let parent_prefix = tiechui_workspace::checkpoint_session_ref_prefix(&parent.thread_id.0);
+    let refs_after_parent = list_refs(&repo);
+    assert_eq!(
+        refs_after_parent
+            .iter()
+            .filter(|r| r.starts_with(&parent_prefix))
+            .count(),
+        2,
+        "{refs_after_parent:?}"
+    );
+
+    let forked: Snapshot = client
+        .call_ok(
+            "session/fork",
+            json!({ "thread_id": parent.thread_id, "item_id": p_t1 }),
+        )
+        .await;
+    let child_prefix = tiechui_workspace::checkpoint_session_ref_prefix(&forked.thread_id.0);
+    assert_ne!(child_prefix, parent_prefix);
+    let child_items = snapshot_user_item_ids(&forked);
+    assert_eq!(child_items.len(), 1, "{child_items:?}");
+
+    let refs_after_fork = list_refs(&repo);
+    let child_refs: Vec<String> = refs_after_fork
+        .iter()
+        .filter(|r| r.starts_with(&child_prefix))
+        .cloned()
+        .collect();
+    assert_eq!(child_refs.len(), 1, "{refs_after_fork:?}");
+
+    let trashed: TrashResult = client
+        .call_ok(
+            "session/trash",
+            json!({ "path": parent.path, "worktree_policy": "keep" }),
+        )
+        .await;
+    assert!(trashed.trashed);
+
+    git(&repo, &["gc", "--prune=now", "-q"]);
+    git(&repo, &["fsck", "--full"]);
+
+    let refs_after_trash = list_refs(&repo);
+    assert!(
+        refs_after_trash
+            .iter()
+            .all(|r| !r.starts_with(&parent_prefix)),
+        "parent checkpoint refs leaked: {refs_after_trash:?}"
+    );
+    assert_eq!(
+        refs_after_trash,
+        child_refs.iter().cloned().collect::<BTreeSet<_>>()
+    );
+
+    let child_check: RewindCheck = client
+        .call_ok(
+            "turn/rewind_check",
+            json!({ "thread_id": forked.thread_id, "item_id": child_items[0] }),
+        )
+        .await;
+    assert_eq!(child_check.mode, RewindMode::Snapshot);
+    assert_eq!(
+        child_check.snapshot_ref.as_deref(),
+        Some(child_refs[0].as_str())
+    );
+
+    let child_rewound: SessionRewindResult = client
+        .call_ok(
+            "session/rewind",
+            json!({
+                "thread_id": forked.thread_id,
+                "item_id": child_items[0],
+                "mode": "snapshot"
+            }),
+        )
+        .await;
+    assert_eq!(child_rewound.mode, RewindMode::Snapshot);
+    assert_eq!(
+        std::fs::read_to_string(wt1_path.join("a.txt")).unwrap(),
+        "initial-a\n"
+    );
+    assert!(!wt1_path.join("b.txt").exists());
+    assert!(list_refs(&repo).is_empty(), "{:?}", list_refs(&repo));
+
+    let wt2: WorktreeEntry = client
+        .call_ok("worktree/create", json!({ "root": repo }))
+        .await;
+    let wt2_path = Path::new(&wt2.path);
+    let second: Snapshot = client
+        .call_ok(
+            "session/open",
+            json!({ "cwd": wt2_path, "model": "fixture/m1", "mode": "yolo" }),
+        )
+        .await;
+    let _s_t1 = run_user_turn(&mut client, &second.thread_id, "second turn 1").await;
+    let s_t2 = run_user_turn(&mut client, &second.thread_id, "second turn 2").await;
+    let _s_t3 = run_user_turn(&mut client, &second.thread_id, "second turn 3").await;
+    let second_prefix = tiechui_workspace::checkpoint_session_ref_prefix(&second.thread_id.0);
+    assert_eq!(
+        list_refs(&repo)
+            .iter()
+            .filter(|r| r.starts_with(&second_prefix))
+            .count(),
+        3
+    );
+
+    let rewound_second: SessionRewindResult = client
+        .call_ok(
+            "session/rewind",
+            json!({
+                "thread_id": second.thread_id,
+                "item_id": s_t2,
+                "mode": "snapshot"
+            }),
+        )
+        .await;
+    assert_eq!(rewound_second.mode, RewindMode::Snapshot);
+    let remaining_second: Vec<String> = list_refs(&repo)
+        .into_iter()
+        .filter(|r| r.starts_with(&second_prefix))
+        .collect();
+    assert_eq!(remaining_second.len(), 1, "{remaining_second:?}");
+    assert!(!wt2_path.join("c.txt").exists());
+    assert!(!wt2_path.join("d.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(wt2_path.join("a.txt")).unwrap(),
+        "second-t1\n"
+    );
+
+    let head_tree = git(&repo, &["rev-parse", "HEAD^{tree}"]).trim().to_owned();
+    let orphan_ref = "refs/tiechui/checkpoints/orphan-dead-session/turn-99";
+    git(&repo, &["update-ref", orphan_ref, &head_tree]);
+    assert!(list_refs(&repo).contains(orphan_ref));
+
+    let _cleanup: WorktreeCleanupStatus = client.call_ok("worktree/cleanup", json!({})).await;
+    let final_refs = list_refs(&repo);
+    assert!(!final_refs.contains(orphan_ref), "{final_refs:?}");
+    assert_eq!(
+        final_refs,
+        remaining_second.into_iter().collect::<BTreeSet<_>>()
+    );
+
+    git(&repo, &["gc", "--prune=now", "-q"]);
+    git(&repo, &["fsck", "--full"]);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            home.join("providers.toml"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+    }
+    assert_doctor_ok(&home).await;
+    client.close().await;
+}
+
+#[tokio::test]
+async fn autocrlf_true_app_server_carry_snapshot_rewind_and_turn_undo_keep_exact_lf_bytes() {
+    use sha2::{Digest, Sha256};
+
+    let sha256 =
+        |path: &Path| -> String { format!("{:x}", Sha256::digest(std::fs::read(path).unwrap())) };
+
+    let Some(home) = isolated_home_child(
+        "TC_WT_AUTOCRLF_HOME",
+        "app_server::worktree_tests::autocrlf_true_app_server_carry_snapshot_rewind_and_turn_undo_keep_exact_lf_bytes",
+    ) else {
+        return;
+    };
+    tiechui_config::private::create_dir_all(&home).unwrap();
+    let workspace_dir = tempfile::tempdir().unwrap();
+    let repo = workspace_dir.path().join("autocrlf-app-repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-b", "main"]);
+    git(&repo, &["config", "core.autocrlf", "true"]);
+
+    let committed_lf = b"line-a\nline-b\n";
+    let force_crlf_lf = b"cfg-1\ncfg-2\n";
+    let carried_lf = b"carry-1\ncarry-2\n";
+    std::fs::write(
+        repo.join(".gitattributes"),
+        b"* text=auto\n*.crlf text eol=crlf\n",
+    )
+    .unwrap();
+    std::fs::write(repo.join("keep.txt"), committed_lf).unwrap();
+    std::fs::write(repo.join("force.crlf"), force_crlf_lf).unwrap();
+    git(
+        &repo,
+        &["-c", "core.autocrlf=false", "-c", "core.eol=lf", "add", "."],
+    );
+    git(&repo, &["commit", "-m", "init lf"]);
+    std::fs::write(repo.join("keep.txt"), committed_lf).unwrap();
+    std::fs::write(repo.join("force.crlf"), force_crlf_lf).unwrap();
+    std::fs::write(repo.join("carried.txt"), carried_lf).unwrap();
+
+    let expected_keep = sha256(&repo.join("keep.txt"));
+    let expected_force = sha256(&repo.join("force.crlf"));
+    let expected_carried = sha256(&repo.join("carried.txt"));
+
+    let (_mock, mut client) = setup_mock_server_and_client(
+        &home,
+        vec![
+            sse_tool_calls(&[(
+                "call-eol-1",
+                "write",
+                json!({ "path": "keep.txt", "content": "turn1-a\nturn1-b\n" }),
+            )]),
+            sse_chat("turn 1 ok"),
+            sse_tool_calls(&[(
+                "call-eol-2",
+                "bash",
+                json!({ "command": "printf 'mutated\\r\\n' > force.crlf && printf 'mutated\\r\\n' > carried.txt" }),
+            )]),
+            sse_chat("turn 2 ok"),
+        ],
+    )
+    .await;
+
+    let wt: WorktreeEntry = client
+        .call_ok(
+            "worktree/create",
+            json!({ "root": repo, "carry_changes": true }),
+        )
+        .await;
+    let wt_path = Path::new(&wt.path);
+    assert_eq!(sha256(&wt_path.join("keep.txt")), expected_keep);
+    assert_eq!(sha256(&wt_path.join("force.crlf")), expected_force);
+    assert_eq!(sha256(&wt_path.join("carried.txt")), expected_carried);
+
+    let (opened, turn1_item, turn2_item) = open_yolo_two_turns(&mut client, wt_path).await;
+    let turn1_keep_hash = sha256(&wt_path.join("keep.txt"));
+
+    let rewound: SessionRewindResult = client
+        .call_ok(
+            "session/rewind",
+            json!({
+                "thread_id": opened.thread_id,
+                "item_id": turn2_item,
+                "mode": "snapshot"
+            }),
+        )
+        .await;
+    assert_eq!(rewound.mode, RewindMode::Snapshot);
+    assert_eq!(sha256(&wt_path.join("keep.txt")), turn1_keep_hash);
+    assert_eq!(sha256(&wt_path.join("force.crlf")), expected_force);
+    assert_eq!(sha256(&wt_path.join("carried.txt")), expected_carried);
+
+    let after_snap: Snapshot = client
+        .call_ok("session/snapshot", json!({ "thread_id": opened.thread_id }))
+        .await;
+    let remaining_items = snapshot_user_item_ids(&after_snap);
+    assert!(remaining_items[0].starts_with(&turn1_item));
+
+    let undone: TurnChanges = client
+        .call_ok(
+            "turn/undo",
+            json!({ "thread_id": opened.thread_id, "item_id": remaining_items[0] }),
+        )
+        .await;
+    assert!(undone.reverted);
+    assert_eq!(sha256(&wt_path.join("keep.txt")), expected_keep);
+    assert_eq!(
+        std::fs::read(wt_path.join("keep.txt")).unwrap(),
+        committed_lf
+    );
+
+    client.close().await;
+}

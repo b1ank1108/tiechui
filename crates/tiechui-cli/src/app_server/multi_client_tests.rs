@@ -76,6 +76,7 @@ fn make_live(
         stale: std::sync::atomic::AtomicBool::new(false),
         clients: Mutex::default(),
         input_sync: tokio::sync::Mutex::new(()),
+        end_snapshots: None,
     })
 }
 

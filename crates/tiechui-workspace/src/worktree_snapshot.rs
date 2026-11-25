@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
@@ -10,6 +11,31 @@ use crate::{Result, fail, git, worktree_carry};
 
 pub const DEFAULT_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(10);
 const PIPE_RECV_GRACE: Duration = Duration::from_millis(200);
+const CHECKPOINT_REF_PREFIX: &str = "refs/tiechui/checkpoints/";
+const HASH_OBJECT_CHUNK: usize = 128;
+
+pub(crate) const NO_EOL_ARGS: [&str; 6] = [
+    "-c",
+    "core.autocrlf=false",
+    "-c",
+    "core.eol=lf",
+    "-c",
+    "core.safecrlf=false",
+];
+
+pub(crate) fn with_no_eol_args<'a>(args: &[&'a str]) -> Vec<&'a str> {
+    let mut out = Vec::with_capacity(NO_EOL_ARGS.len() + args.len());
+    out.extend_from_slice(&NO_EOL_ARGS);
+    out.extend_from_slice(args);
+    out
+}
+
+#[derive(Debug, Clone)]
+struct TreeEntry {
+    mode: String,
+    oid: String,
+    path: String,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorktreeSnapshot {
@@ -17,10 +43,17 @@ pub struct WorktreeSnapshot {
     pub tree: String,
 }
 
+pub fn checkpoint_session_ref_prefix(session_id: &str) -> String {
+    format!(
+        "{CHECKPOINT_REF_PREFIX}{}/",
+        sanitize_ref_component(session_id)
+    )
+}
+
 pub fn checkpoint_ref_name(session_id: &str, anchor_id: &str) -> String {
     format!(
-        "refs/tiechui/checkpoints/{}/{}",
-        sanitize_ref_component(session_id),
+        "{}{}",
+        checkpoint_session_ref_prefix(session_id),
         sanitize_ref_component(anchor_id)
     )
 }
@@ -81,6 +114,160 @@ pub fn capture_worktree_snapshot_cancellable(
     Ok(WorktreeSnapshot { reference, tree })
 }
 
+pub fn is_git_worktree(path: &Path) -> bool {
+    let runner = BoundedGit::new(DEFAULT_SNAPSHOT_TIMEOUT, None);
+    let env = env_without_index(&BTreeMap::new());
+    try_resolve_toplevel(&runner, path, &env).is_some()
+}
+
+pub fn pin_worktree_snapshot_ref(
+    worktree_root: &Path,
+    session_id: &str,
+    anchor_id: &str,
+    tree: &str,
+    env: &BTreeMap<String, String>,
+) -> Result<WorktreeSnapshot> {
+    let runner = BoundedGit::new(DEFAULT_SNAPSHOT_TIMEOUT, None);
+    let real_env = env_without_index(env);
+    let toplevel = resolve_toplevel(&runner, worktree_root, &real_env)?;
+    verify_snapshot_tree(&runner, &toplevel, tree, &real_env)?;
+    let reference = checkpoint_ref_name(session_id, anchor_id);
+    runner.run(
+        &toplevel,
+        &["update-ref", &reference, tree],
+        None,
+        &real_env,
+    )?;
+    Ok(WorktreeSnapshot {
+        reference,
+        tree: tree.to_owned(),
+    })
+}
+
+pub fn delete_worktree_snapshot_refs(
+    worktree_root: &Path,
+    refs: &[String],
+    env: &BTreeMap<String, String>,
+) -> Result<usize> {
+    let requested: BTreeSet<&str> = refs
+        .iter()
+        .map(String::as_str)
+        .filter(|r| r.starts_with(CHECKPOINT_REF_PREFIX))
+        .collect();
+    if requested.is_empty() {
+        return Ok(0);
+    }
+    let runner = BoundedGit::new(DEFAULT_SNAPSHOT_TIMEOUT, None);
+    let real_env = env_without_index(env);
+    let Some(toplevel) = try_resolve_toplevel(&runner, worktree_root, &real_env) else {
+        return Ok(0);
+    };
+    let existing = list_checkpoint_refs(&runner, &toplevel, CHECKPOINT_REF_PREFIX, &real_env)?;
+    let to_delete: Vec<String> = existing
+        .into_iter()
+        .filter(|r| requested.contains(r.as_str()))
+        .collect();
+    delete_existing_refs(&runner, &toplevel, &to_delete, &real_env)
+}
+
+pub fn delete_session_checkpoint_refs(
+    worktree_root: &Path,
+    session_id: &str,
+    env: &BTreeMap<String, String>,
+) -> Result<usize> {
+    let runner = BoundedGit::new(DEFAULT_SNAPSHOT_TIMEOUT, None);
+    let real_env = env_without_index(env);
+    let Some(toplevel) = try_resolve_toplevel(&runner, worktree_root, &real_env) else {
+        return Ok(0);
+    };
+    let prefix = checkpoint_session_ref_prefix(session_id);
+    let refs = list_checkpoint_refs(&runner, &toplevel, &prefix, &real_env)?;
+    delete_existing_refs(&runner, &toplevel, &refs, &real_env)
+}
+
+pub fn prune_orphan_checkpoint_refs(
+    repo_root: &Path,
+    active_session_ids: &BTreeSet<String>,
+    env: &BTreeMap<String, String>,
+) -> Result<usize> {
+    let runner = BoundedGit::new(DEFAULT_SNAPSHOT_TIMEOUT, None);
+    let real_env = env_without_index(env);
+    let Some(toplevel) = try_resolve_toplevel(&runner, repo_root, &real_env) else {
+        return Ok(0);
+    };
+    let active_sanitized: BTreeSet<String> = active_session_ids
+        .iter()
+        .map(|id| sanitize_ref_component(id))
+        .collect();
+    let existing = list_checkpoint_refs(&runner, &toplevel, CHECKPOINT_REF_PREFIX, &real_env)?;
+    let orphans: Vec<String> = existing
+        .into_iter()
+        .filter(|reference| {
+            let session_part = reference
+                .strip_prefix(CHECKPOINT_REF_PREFIX)
+                .and_then(|rest| rest.split('/').next())
+                .unwrap_or("");
+            !active_sanitized.contains(session_part)
+        })
+        .collect();
+    delete_existing_refs(&runner, &toplevel, &orphans, &real_env)
+}
+
+fn try_resolve_toplevel(
+    runner: &BoundedGit<'_>,
+    path: &Path,
+    env: &BTreeMap<String, String>,
+) -> Option<PathBuf> {
+    path.is_dir()
+        .then(|| resolve_toplevel(runner, path, env).ok())
+        .flatten()
+}
+
+fn list_checkpoint_refs(
+    runner: &BoundedGit<'_>,
+    toplevel: &Path,
+    prefix: &str,
+    env: &BTreeMap<String, String>,
+) -> Result<Vec<String>> {
+    let out = runner.run(
+        toplevel,
+        &["for-each-ref", "--format=%(refname)", prefix],
+        None,
+        env,
+    )?;
+    Ok(out
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with(CHECKPOINT_REF_PREFIX))
+        .map(str::to_owned)
+        .collect())
+}
+
+fn delete_existing_refs(
+    runner: &BoundedGit<'_>,
+    toplevel: &Path,
+    refs: &[String],
+    env: &BTreeMap<String, String>,
+) -> Result<usize> {
+    if refs.is_empty() {
+        return Ok(0);
+    }
+    let mut stdin = Vec::new();
+    for reference in refs {
+        stdin.extend_from_slice(b"delete ");
+        stdin.extend_from_slice(reference.as_bytes());
+        stdin.push(0);
+        stdin.push(0);
+    }
+    runner.run(
+        toplevel,
+        &["update-ref", "--stdin", "-z"],
+        Some(&stdin),
+        env,
+    )?;
+    Ok(refs.len())
+}
+
 pub fn has_worktree_snapshot_tree(
     worktree_root: &Path,
     tree: &str,
@@ -126,28 +313,83 @@ pub fn restore_worktree_snapshot_cancellable(
     let toplevel = resolve_toplevel(&runner, worktree_root, &real_env)?;
     verify_snapshot_tree(&runner, &toplevel, tree, &real_env)?;
     let stale_candidates = collect_tracked_and_cached_paths(&runner, &toplevel, &real_env)?;
-    let (all_tree_paths, checkout_paths) =
+    let (all_tree_paths, checkout_entries, _) =
         list_snapshot_tree_entries(&runner, &toplevel, tree, &real_env)?;
-    checkout_snapshot_files(&runner, &toplevel, tree, &checkout_paths, &real_env)?;
+    materialize_tree_entries(&runner, &toplevel, &checkout_entries, &real_env)?;
     seed_index(&runner, &toplevel, &real_env)?;
     remove_paths_absent_from_tree(&toplevel, &stale_candidates, &all_tree_paths)?;
     prune_untracked_non_ignored(&runner, &toplevel, &all_tree_paths, &real_env)?;
-    let _ = runner.run(
-        &toplevel,
-        &["update-index", "-q", "--refresh"],
-        None,
-        &real_env,
-    );
+    let refresh_args = with_no_eol_args(&["update-index", "-q", "--refresh"]);
+    let _ = runner.run(&toplevel, &refresh_args, None, &real_env);
     Ok(())
 }
 
 /// Writes `paths` from `tree` with their Git modes, symlinks included, leaving the index and
 /// every other file alone. Each path must be a file or symlink in `tree`.
 pub fn checkout_tree_paths(worktree_root: &Path, tree: &str, paths: &[String]) -> Result<()> {
+    checkout_tree_paths_with_env(worktree_root, tree, paths, &BTreeMap::new())
+}
+
+pub(crate) fn checkout_tree_paths_with_env(
+    worktree_root: &Path,
+    tree: &str,
+    paths: &[String],
+    env: &BTreeMap<String, String>,
+) -> Result<()> {
+    if paths.is_empty() {
+        return Ok(());
+    }
     let runner = BoundedGit::new(DEFAULT_SNAPSHOT_TIMEOUT, None);
-    let env = env_without_index(&BTreeMap::new());
-    let toplevel = resolve_toplevel(&runner, worktree_root, &env)?;
-    checkout_snapshot_files(&runner, &toplevel, tree, paths, &env)
+    let real_env = env_without_index(env);
+    let toplevel = resolve_toplevel(&runner, worktree_root, &real_env)?;
+    let (_, all_entries, _) = list_snapshot_tree_entries(&runner, &toplevel, tree, &real_env)?;
+    let wanted: BTreeSet<&str> = paths.iter().map(String::as_str).collect();
+    let selected: Vec<TreeEntry> = all_entries
+        .into_iter()
+        .filter(|entry| wanted.contains(entry.path.as_str()))
+        .collect();
+    materialize_tree_entries(&runner, &toplevel, &selected, &real_env)
+}
+
+pub(crate) fn checkout_full_tree_with_env(
+    worktree_root: &Path,
+    rev: &str,
+    env: &BTreeMap<String, String>,
+) -> Result<()> {
+    let runner = BoundedGit::new(DEFAULT_SNAPSHOT_TIMEOUT, None);
+    let real_env = env_without_index(env);
+    let toplevel = resolve_toplevel(&runner, worktree_root, &real_env)?;
+    let spec = format!("{rev}^{{tree}}");
+    let tree = runner
+        .run(
+            &toplevel,
+            &["rev-parse", "--verify", "-q", &spec],
+            None,
+            &real_env,
+        )?
+        .trim()
+        .to_owned();
+    let (_, checkout_entries, gitlink_paths) =
+        list_snapshot_tree_entries(&runner, &toplevel, &tree, &real_env)?;
+    materialize_tree_entries(&runner, &toplevel, &checkout_entries, &real_env)?;
+    for rel in gitlink_paths {
+        fs::create_dir_all(worktree_carry::safe_join_rel(&toplevel, &rel)?)?;
+    }
+    let read_args = with_no_eol_args(&["read-tree", &tree]);
+    runner.run(&toplevel, &read_args, None, &real_env)?;
+    let refresh_args = with_no_eol_args(&["update-index", "-q", "--refresh"]);
+    let _ = runner.run(&toplevel, &refresh_args, None, &real_env);
+    Ok(())
+}
+
+pub(crate) fn stage_raw_changes_with_env(
+    toplevel: &Path,
+    idx_env: &BTreeMap<String, String>,
+    deleted: &[String],
+    non_deleted: &[String],
+) -> Result<()> {
+    let runner = BoundedGit::new(DEFAULT_SNAPSHOT_TIMEOUT, None);
+    stage_changes(&runner, toplevel, idx_env, deleted, non_deleted)
 }
 
 pub fn diff_worktree_snapshot_with_env(
@@ -163,7 +405,8 @@ pub fn diff_worktree_snapshot_with_env(
     verify_snapshot_tree(&runner, &toplevel, tree, &real_env)?;
     let temp_dir = worktree_carry::TempIndexDir::create()?;
     let idx_env = worktree_carry::env_with_index(&real_env, &temp_dir.path.join("diff.index"))?;
-    runner.run(&toplevel, &["read-tree", tree], None, &idx_env)?;
+    let read_args = with_no_eol_args(&["read-tree", tree]);
+    runner.run(&toplevel, &read_args, None, &idx_env)?;
     let porcelain = read_porcelain_status(&runner, &toplevel, &idx_env)?;
     let paths: BTreeSet<String> = porcelain
         .split('\0')
@@ -239,45 +482,161 @@ fn list_snapshot_tree_entries(
     toplevel: &Path,
     tree: &str,
     env: &BTreeMap<String, String>,
-) -> Result<(BTreeSet<String>, Vec<String>)> {
+) -> Result<(BTreeSet<String>, Vec<TreeEntry>, Vec<String>)> {
     let raw = runner.run(toplevel, &["ls-tree", "-r", "-z", tree], None, env)?;
     let mut all_paths = BTreeSet::new();
-    let mut checkout_paths = Vec::new();
+    let mut checkout_entries = Vec::new();
+    let mut gitlinks = Vec::new();
     for record in raw.split('\0').filter(|entry| !entry.is_empty()) {
         let Some((meta, path)) = record.split_once('\t') else {
             continue;
         };
+        let mut parts = meta.split_whitespace();
+        let (Some(mode), Some(_kind), Some(oid)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
         all_paths.insert(path.to_owned());
-        if meta.split_whitespace().next() != Some("160000") {
-            checkout_paths.push(path.to_owned());
+        if mode == "160000" {
+            gitlinks.push(path.to_owned());
+        } else {
+            checkout_entries.push(TreeEntry {
+                mode: mode.to_owned(),
+                oid: oid.to_owned(),
+                path: path.to_owned(),
+            });
         }
     }
-    Ok((all_paths, checkout_paths))
+    Ok((all_paths, checkout_entries, gitlinks))
 }
 
-fn checkout_snapshot_files(
+fn materialize_tree_entries(
     runner: &BoundedGit<'_>,
     toplevel: &Path,
-    tree: &str,
-    checkout_paths: &[String],
+    entries: &[TreeEntry],
     env: &BTreeMap<String, String>,
 ) -> Result<()> {
-    if checkout_paths.is_empty() {
+    if entries.is_empty() {
         return Ok(());
     }
-    let temp_dir = worktree_carry::TempIndexDir::create()?;
-    let idx_env = worktree_carry::env_with_index(env, &temp_dir.path.join("restore.index"))?;
-    runner.run(toplevel, &["read-tree", tree], None, &idx_env)?;
-    for rel in checkout_paths {
-        worktree_carry::prepare_checkout_target(toplevel, rel)?;
+    for entry in entries {
+        worktree_carry::prepare_checkout_target(toplevel, &entry.path)?;
     }
-    let stdin_bytes = worktree_carry::encode_nul_paths(&[], checkout_paths);
-    runner.run(
-        toplevel,
-        &["checkout-index", "-f", "-z", "--stdin"],
-        Some(&stdin_bytes),
-        &idx_env,
-    )?;
+    let unique_oids: Vec<&str> = entries
+        .iter()
+        .map(|entry| entry.oid.as_str())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let batch = fetch_blob_batch(runner, toplevel, &unique_oids, env)?;
+    let blobs = parse_cat_file_batch(&batch, &unique_oids)?;
+    for entry in entries {
+        let bytes = blobs
+            .get(entry.oid.as_str())
+            .ok_or_else(|| crate::Error(format!("missing blob {}", entry.oid)))?;
+        write_materialized_entry(toplevel, entry, bytes)?;
+    }
+    Ok(())
+}
+
+fn fetch_blob_batch(
+    runner: &BoundedGit<'_>,
+    toplevel: &Path,
+    oids: &[&str],
+    env: &BTreeMap<String, String>,
+) -> Result<Vec<u8>> {
+    let mut stdin_bytes = Vec::with_capacity(oids.len() * 42);
+    for oid in oids {
+        stdin_bytes.extend_from_slice(oid.as_bytes());
+        stdin_bytes.push(b'\n');
+    }
+    runner.run_bytes(toplevel, &["cat-file", "--batch"], Some(&stdin_bytes), env)
+}
+
+fn parse_cat_file_batch<'a>(
+    batch: &'a [u8],
+    oids: &[&'a str],
+) -> Result<HashMap<&'a str, &'a [u8]>> {
+    let mut pos = 0;
+    let mut out = HashMap::with_capacity(oids.len());
+    for &expected_oid in oids {
+        let rel_nl = batch[pos..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .ok_or_else(|| crate::Error(format!("truncated cat-file header for {expected_oid}")))?;
+        let header = std::str::from_utf8(&batch[pos..pos + rel_nl])
+            .map_err(|_| crate::Error("invalid UTF-8 in cat-file header".into()))?;
+        pos += rel_nl + 1;
+        let parts: Vec<&str> = header.split_whitespace().collect();
+        if parts.len() != 3 || parts[1] != "blob" {
+            return fail(format!("unexpected cat-file response: {header}"));
+        }
+        let size: usize = parts[2]
+            .parse()
+            .map_err(|_| crate::Error(format!("invalid blob size in {header}")))?;
+        if pos + size > batch.len() {
+            return fail(format!("truncated blob body for {expected_oid}"));
+        }
+        out.insert(expected_oid, &batch[pos..pos + size]);
+        pos += size;
+        if batch.get(pos) == Some(&b'\n') {
+            pos += 1;
+        }
+    }
+    Ok(out)
+}
+
+fn write_materialized_entry(toplevel: &Path, entry: &TreeEntry, bytes: &[u8]) -> Result<()> {
+    let target = worktree_carry::safe_join_rel(toplevel, &entry.path)?;
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    clear_existing_file(&target)?;
+    if entry.mode == "120000" {
+        return write_symlink_target(&target, bytes);
+    }
+    fs::write(&target, bytes)?;
+    set_materialized_mode(&target, &entry.mode)
+}
+
+fn clear_existing_file(target: &Path) -> Result<()> {
+    match fs::symlink_metadata(target) {
+        Ok(meta) => {
+            #[cfg(windows)]
+            if !meta.file_type().is_symlink() && meta.permissions().readonly() {
+                let mut perms = meta.permissions();
+                perms.set_readonly(false);
+                let _ = fs::set_permissions(target, perms);
+            }
+            let _ = meta;
+            fs::remove_file(target).map_err(Into::into)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err.into()),
+    }
+}
+
+#[cfg(unix)]
+fn write_symlink_target(target: &Path, bytes: &[u8]) -> Result<()> {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    std::os::unix::fs::symlink(OsStr::from_bytes(bytes), target).map_err(Into::into)
+}
+
+#[cfg(not(unix))]
+fn write_symlink_target(target: &Path, bytes: &[u8]) -> Result<()> {
+    fs::write(target, bytes).map_err(Into::into)
+}
+
+#[cfg(unix)]
+fn set_materialized_mode(target: &Path, mode: &str) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let unix_mode = if mode == "100755" { 0o755 } else { 0o644 };
+    fs::set_permissions(target, fs::Permissions::from_mode(unix_mode)).map_err(Into::into)
+}
+
+#[cfg(not(unix))]
+fn set_materialized_mode(_target: &Path, _mode: &str) -> Result<()> {
     Ok(())
 }
 
@@ -356,19 +715,15 @@ fn read_porcelain_status(
     toplevel: &Path,
     idx_env: &BTreeMap<String, String>,
 ) -> Result<String> {
-    runner.run(
-        toplevel,
-        &[
-            "status",
-            "--porcelain=v1",
-            "-z",
-            "--no-renames",
-            "--untracked-files=all",
-            "--ignore-submodules=all",
-        ],
-        None,
-        idx_env,
-    )
+    let args = with_no_eol_args(&[
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--no-renames",
+        "--untracked-files=all",
+        "--ignore-submodules=all",
+    ]);
+    runner.run(toplevel, &args, None, idx_env)
 }
 
 fn resolve_toplevel(
@@ -399,10 +754,13 @@ fn seed_index(
         idx_env,
     ) {
         Ok(head_tree) => {
-            runner.run(toplevel, &["read-tree", head_tree.trim()], None, idx_env)?;
+            let trimmed = head_tree.trim();
+            let args = with_no_eol_args(&["read-tree", trimmed]);
+            runner.run(toplevel, &args, None, idx_env)?;
         }
         Err(_) => {
-            runner.run(toplevel, &["read-tree", "--empty"], None, idx_env)?;
+            let args = with_no_eol_args(&["read-tree", "--empty"]);
+            runner.run(toplevel, &args, None, idx_env)?;
         }
     }
     Ok(())
@@ -415,17 +773,136 @@ fn stage_changes(
     deleted: &[String],
     non_deleted: &[String],
 ) -> Result<()> {
-    if deleted.is_empty() && non_deleted.is_empty() {
+    if !deleted.is_empty() {
+        let stdin_bytes = worktree_carry::encode_nul_paths(deleted, &[]);
+        let args = with_no_eol_args(&["update-index", "--force-remove", "-z", "--stdin"]);
+        runner.run(toplevel, &args, Some(&stdin_bytes), idx_env)?;
+    }
+    if non_deleted.is_empty() {
         return Ok(());
     }
-    let stdin_bytes = worktree_carry::encode_nul_paths(deleted, non_deleted);
-    runner.run(
-        toplevel,
-        &["update-index", "--add", "--remove", "-z", "--stdin"],
-        Some(&stdin_bytes),
-        idx_env,
-    )?;
+    let staged = hash_working_paths(runner, toplevel, idx_env, non_deleted)?;
+    if staged.is_empty() {
+        return Ok(());
+    }
+    let mut index_info = Vec::new();
+    for (mode, oid, rel) in staged {
+        index_info.extend_from_slice(mode.as_bytes());
+        index_info.push(b' ');
+        index_info.extend_from_slice(oid.as_bytes());
+        index_info.push(b'\t');
+        index_info.extend_from_slice(rel.as_bytes());
+        index_info.push(0);
+    }
+    let args = with_no_eol_args(&["update-index", "-z", "--index-info"]);
+    runner.run(toplevel, &args, Some(&index_info), idx_env)?;
     Ok(())
+}
+
+struct WorkingPaths<'a> {
+    regular: Vec<(&'static str, &'a str)>,
+    symlinks: Vec<&'a str>,
+}
+
+fn hash_working_paths(
+    runner: &BoundedGit<'_>,
+    toplevel: &Path,
+    idx_env: &BTreeMap<String, String>,
+    non_deleted: &[String],
+) -> Result<Vec<(&'static str, String, String)>> {
+    let paths = partition_working_paths(toplevel, non_deleted)?;
+    let mut out = hash_regular_files(runner, toplevel, idx_env, &paths.regular)?;
+    hash_symlink_paths(runner, toplevel, idx_env, &paths.symlinks, &mut out)?;
+    Ok(out)
+}
+
+fn partition_working_paths<'a>(
+    toplevel: &Path,
+    non_deleted: &'a [String],
+) -> Result<WorkingPaths<'a>> {
+    let mut regular = Vec::new();
+    let mut symlinks = Vec::new();
+    for rel in non_deleted {
+        let full = worktree_carry::safe_join_rel(toplevel, rel)?;
+        let Ok(meta) = fs::symlink_metadata(&full) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            symlinks.push(rel.as_str());
+        } else if meta.is_file() {
+            regular.push((file_git_mode(&meta), rel.as_str()));
+        }
+    }
+    Ok(WorkingPaths { regular, symlinks })
+}
+
+fn hash_symlink_paths(
+    runner: &BoundedGit<'_>,
+    toplevel: &Path,
+    idx_env: &BTreeMap<String, String>,
+    symlinks: &[&str],
+    out: &mut Vec<(&'static str, String, String)>,
+) -> Result<()> {
+    for &rel in symlinks {
+        let full = worktree_carry::safe_join_rel(toplevel, rel)?;
+        let link_bytes = fs::read_link(&full)?.into_os_string().into_encoded_bytes();
+        let oid = runner
+            .run(
+                toplevel,
+                &["hash-object", "-w", "--stdin"],
+                Some(&link_bytes),
+                idx_env,
+            )?
+            .trim()
+            .to_owned();
+        out.push(("120000", oid, rel.to_owned()));
+    }
+    Ok(())
+}
+
+fn hash_regular_files(
+    runner: &BoundedGit<'_>,
+    toplevel: &Path,
+    idx_env: &BTreeMap<String, String>,
+    files: &[(&'static str, &str)],
+) -> Result<Vec<(&'static str, String, String)>> {
+    let mut out = Vec::with_capacity(files.len());
+    for chunk in files.chunks(HASH_OBJECT_CHUNK) {
+        let mut args = vec!["hash-object", "-w", "--no-filters", "--"];
+        args.extend(chunk.iter().map(|(_, rel)| *rel));
+        let raw = runner.run(toplevel, &args, None, idx_env)?;
+        let oids: Vec<&str> = raw
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if oids.len() != chunk.len() {
+            return fail(format!(
+                "git hash-object returned {} oids for {} files",
+                oids.len(),
+                chunk.len()
+            ));
+        }
+        for ((mode, rel), oid) in chunk.iter().zip(oids) {
+            out.push((*mode, oid.to_owned(), (*rel).to_owned()));
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(unix)]
+fn file_git_mode(meta: &fs::Metadata) -> &'static str {
+    use std::os::unix::fs::PermissionsExt;
+    if meta.permissions().mode() & 0o111 != 0 {
+        "100755"
+    } else {
+        "100644"
+    }
+}
+
+#[cfg(not(unix))]
+fn file_git_mode(_meta: &fs::Metadata) -> &'static str {
+    "100644"
 }
 
 struct BoundedGit<'a> {
@@ -450,6 +927,17 @@ impl<'a> BoundedGit<'a> {
         stdin_bytes: Option<&[u8]>,
         env: &BTreeMap<String, String>,
     ) -> Result<String> {
+        let bytes = self.run_bytes(root, args, stdin_bytes, env)?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    fn run_bytes(
+        &self,
+        root: &Path,
+        args: &[&str],
+        stdin_bytes: Option<&[u8]>,
+        env: &BTreeMap<String, String>,
+    ) -> Result<Vec<u8>> {
         if self.is_cancelled.is_some_and(|cancelled| cancelled()) {
             return fail("git snapshot cancelled");
         }
@@ -465,7 +953,7 @@ impl<'a> BoundedGit<'a> {
             WaitOutcome::Exited(status) => {
                 let stdout = recv_pipe(stdout_rx);
                 let stderr = recv_pipe(stderr_rx);
-                Ok(git::decode_status_output(status, &stdout, &stderr)?.0)
+                git::decode_status_bytes(status, &stdout, &stderr)
             }
             WaitOutcome::TimedOut => fail(format!(
                 "git snapshot timed out after {}ms",

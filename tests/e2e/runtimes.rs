@@ -61,6 +61,10 @@ impl Fixture {
     }
 
     async fn client_on_path(&self, path: &str) -> Client {
+        self.client_with_env(path, &[]).await
+    }
+
+    async fn client_with_env(&self, path: &str, extra_env: &[(&str, &str)]) -> Client {
         let mut command = support::command();
         command
             .env("PATH", path)
@@ -74,6 +78,9 @@ impl Fixture {
             .env("CHUI_FAKE_RUNTIME_LOG", &self.log)
             .current_dir(&self.cwd)
             .arg("app-server");
+        for (key, value) in extra_env {
+            command.env(key, value);
+        }
         Client::spawn(command)
     }
 }
@@ -1252,4 +1259,88 @@ async fn async_steer_does_not_block_approval_and_rejected_steer_runs_as_follow_u
         )),
         "rejected async steer did not run as follow-up: {second:?}"
     );
+}
+
+#[tokio::test]
+async fn delayed_end_snapshot_emits_turn_completed_immediately_while_turn_changes_waits() {
+    let fixture = Fixture::new();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(&fixture.cwd)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Tiechui")
+            .env("GIT_AUTHOR_EMAIL", "tiechui@example.com")
+            .env("GIT_COMMITTER_NAME", "Tiechui")
+            .env("GIT_COMMITTER_EMAIL", "tiechui@example.com")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    };
+    git(&["init", "-q"]);
+    std::fs::write(fixture.cwd.join("note.txt"), "before\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "init"]);
+
+    fixture.script(json!({"turns": [
+        {"steps": [{"op": "text", "text": "done 1"}]},
+        {"steps": [{"op": "text", "text": "done 2"}]}
+    ]}));
+    let mut client = fixture
+        .client_with_env(
+            "/usr/bin:/bin",
+            &[("CHUI_EXTERNAL_END_SNAPSHOT_DELAY_MS", "500")],
+        )
+        .await;
+    let opened = open_fake(&mut client, &fixture).await;
+    let thread = opened.thread_id.0.clone();
+
+    client
+        .ok(
+            "session/submit",
+            json!({"thread_id": thread, "op": user_input("turn 1")}),
+        )
+        .await;
+    let before_done = client
+        .until(|kind| {
+            matches!(
+                kind,
+                EventKind::ItemCompleted {
+                    item: Item::Known(KnownItem::AssistantMessage { .. }),
+                    ..
+                }
+            )
+        })
+        .await;
+    let after_msg = std::time::Instant::now();
+    let item1 = before_done
+        .iter()
+        .find_map(|e| match &e.event.event {
+            EventKind::ItemCompleted {
+                item: Item::Known(KnownItem::UserMessage { id, .. }),
+                ..
+            } => Some(id.0.clone()),
+            _ => None,
+        })
+        .unwrap();
+
+    client.until(is_completed).await;
+    let completed_latency = after_msg.elapsed();
+    assert!(
+        completed_latency < std::time::Duration::from_millis(50),
+        "TurnCompleted waited on end snapshot: {completed_latency:?}"
+    );
+
+    let after_done = std::time::Instant::now();
+    let changes = client
+        .ok(
+            "turn/changes",
+            json!({"thread_id": thread, "item_id": item1}),
+        )
+        .await;
+    assert!(
+        after_done.elapsed() >= std::time::Duration::from_millis(400),
+        "turn/changes did not wait for delayed end snapshot: {:?}",
+        after_done.elapsed()
+    );
+    assert_eq!(changes, json!({"changes": [], "reverted": false}));
 }

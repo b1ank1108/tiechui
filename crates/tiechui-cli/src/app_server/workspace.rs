@@ -166,7 +166,7 @@ fn call<P: DeserializeOwned, R: Serialize>(
         .and_then(value)
 }
 
-fn git_env(home: &Path) -> BTreeMap<String, String> {
+pub(super) fn git_env(home: &Path) -> BTreeMap<String, String> {
     crate::setup::user_config(&home.join("config.toml"))
         .map(|config| config.network.subprocess_env())
         .unwrap_or_default()

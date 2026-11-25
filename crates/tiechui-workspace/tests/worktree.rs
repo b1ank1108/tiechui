@@ -1883,6 +1883,241 @@ fn in_project_worktree_isolates_main_tree_search_watch_carry_and_preserves_legac
     workspace.close();
 }
 
+#[test]
+fn checkpoint_ref_pin_delete_and_orphan_sweep_preserve_active_and_pass_fsck() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let repo = temp.path().join("checkpoint-cleanup-repo");
+    init_repo(&repo);
+    let env = BTreeMap::new();
+    let wt = ws::create_worktree_with_env(&home, &repo, None, &env).unwrap();
+    let wt_path = PathBuf::from(&wt.path);
+
+    std::fs::write(wt_path.join("state.txt"), "v1\n").unwrap();
+    let active_snap = ws::capture_worktree_snapshot(&wt_path, "sess-active", "turn-1").unwrap();
+    std::fs::write(wt_path.join("state.txt"), "v2\n").unwrap();
+    let parent_snap_1 = ws::capture_worktree_snapshot(&wt_path, "sess-parent", "turn-1").unwrap();
+    std::fs::write(wt_path.join("state.txt"), "v3\n").unwrap();
+    let parent_snap_2 = ws::capture_worktree_snapshot(&wt_path, "sess-parent", "turn-2").unwrap();
+    let orphan_snap = ws::capture_worktree_snapshot(&wt_path, "sess-orphan", "turn-9").unwrap();
+
+    let fork_snap =
+        ws::pin_worktree_snapshot_ref(&wt_path, "sess-fork", "turn-1", &parent_snap_1.tree, &env)
+            .unwrap();
+    assert_eq!(fork_snap.tree, parent_snap_1.tree);
+    assert_eq!(
+        fork_snap.reference,
+        ws::checkpoint_ref_name("sess-fork", "turn-1")
+    );
+    assert_ne!(fork_snap.reference, parent_snap_1.reference);
+
+    let deleted_parent = ws::delete_session_checkpoint_refs(&wt_path, "sess-parent", &env).unwrap();
+    assert_eq!(deleted_parent, 2);
+
+    let ignored_non_checkpoint = ws::delete_worktree_snapshot_refs(
+        &wt_path,
+        &["refs/heads/main".into(), parent_snap_2.reference.clone()],
+        &env,
+    )
+    .unwrap();
+    assert_eq!(ignored_non_checkpoint, 0);
+
+    let sess_dir = home.join("sessions/group");
+    std::fs::create_dir_all(&sess_dir).unwrap();
+    std::fs::write(
+        sess_dir.join("sess-active.jsonl"),
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "format_version": 1,
+                "id": "sess-active",
+                "cwd": wt_path,
+                "created_at": 1_000
+            })
+        ),
+    )
+    .unwrap();
+
+    let live = vec![ws::LiveWorktreeSession {
+        session_id: "sess-fork".into(),
+        cwd: wt_path.clone(),
+        path: None,
+        title: None,
+    }];
+    let status = ws::cleanup_worktrees_with_env(
+        &home,
+        ws::WorktreeCleanupPolicy::default(),
+        &live,
+        2_000,
+        &env,
+    )
+    .unwrap();
+    assert!(status.removed.is_empty());
+
+    git(&repo, &["gc", "--prune=now", "-q"]);
+    git(&repo, &["fsck", "--full"]);
+
+    let remaining: BTreeSet<String> = git(
+        &repo,
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/tiechui/checkpoints/",
+        ],
+    )
+    .lines()
+    .map(str::to_owned)
+    .collect();
+    assert_eq!(
+        remaining,
+        BTreeSet::from([active_snap.reference.clone(), fork_snap.reference.clone()])
+    );
+    assert!(!remaining.contains(&orphan_snap.reference));
+    assert_eq!(
+        git(
+            &wt_path,
+            &["show", &format!("{}:state.txt", fork_snap.tree)]
+        ),
+        "v2\n"
+    );
+}
+
+#[test]
+fn autocrlf_true_and_gitattributes_preserve_exact_lf_bytes_across_carry_snapshot_and_checkout() {
+    use sha2::{Digest, Sha256};
+
+    let sha256 =
+        |path: &Path| -> String { format!("{:x}", Sha256::digest(std::fs::read(path).unwrap())) };
+
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let repo = temp.path().join("autocrlf-repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-b", "main"]);
+    git(&repo, &["config", "core.autocrlf", "true"]);
+
+    let gitattributes = b"* text=auto\n*.crlf text eol=crlf\n";
+    let committed_lf = b"alpha\nbeta\ngamma\n";
+    let force_crlf_lf = b"line1\nline2\n";
+    let modified_before = b"orig-1\norig-2\n";
+    let modified_after = b"carried-1\ncarried-2\n";
+    let untracked_lf = b"new-1\nnew-2\n";
+    let binary_bytes = b"\x00\xff\xfehello\nworld\r\n\x01";
+
+    std::fs::write(repo.join(".gitattributes"), gitattributes).unwrap();
+    std::fs::write(repo.join("committed.txt"), committed_lf).unwrap();
+    std::fs::write(repo.join("force.crlf"), force_crlf_lf).unwrap();
+    std::fs::write(repo.join("modified.txt"), modified_before).unwrap();
+    std::fs::write(repo.join("raw.bin"), binary_bytes).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let sh = repo.join("run.sh");
+        std::fs::write(&sh, b"#!/bin/sh\necho ok\n").unwrap();
+        std::fs::set_permissions(&sh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    git(
+        &repo,
+        &["-c", "core.autocrlf=false", "-c", "core.eol=lf", "add", "."],
+    );
+    git(&repo, &["commit", "-m", "init lf"]);
+
+    std::fs::write(repo.join("committed.txt"), committed_lf).unwrap();
+    std::fs::write(repo.join("force.crlf"), force_crlf_lf).unwrap();
+    std::fs::write(repo.join("modified.txt"), modified_after).unwrap();
+    std::fs::write(repo.join("untracked.txt"), untracked_lf).unwrap();
+
+    let expected_hashes = BTreeMap::from([
+        ("committed.txt", sha256(&repo.join("committed.txt"))),
+        ("force.crlf", sha256(&repo.join("force.crlf"))),
+        ("modified.txt", sha256(&repo.join("modified.txt"))),
+        ("untracked.txt", sha256(&repo.join("untracked.txt"))),
+        ("raw.bin", sha256(&repo.join("raw.bin"))),
+    ]);
+
+    let env = BTreeMap::new();
+    let wt = ws::create_worktree_with_options(
+        &home,
+        &repo,
+        ws::CreateWorktreeOptions {
+            base_branch: None,
+            carry_changes: true,
+            post_create_timeout: None,
+        },
+        &env,
+    )
+    .unwrap();
+    let wt_path = PathBuf::from(&wt.path);
+
+    for (name, expected_hash) in &expected_hashes {
+        let actual_path = wt_path.join(name);
+        assert_eq!(
+            &sha256(&actual_path),
+            expected_hash,
+            "carry mismatch for {name}"
+        );
+    }
+    assert_eq!(
+        std::fs::read(wt_path.join("force.crlf")).unwrap(),
+        force_crlf_lf
+    );
+    assert_eq!(
+        std::fs::read(wt_path.join("modified.txt")).unwrap(),
+        modified_after
+    );
+    assert_eq!(
+        std::fs::read(wt_path.join("untracked.txt")).unwrap(),
+        untracked_lf
+    );
+    assert_eq!(
+        std::fs::read(wt_path.join("raw.bin")).unwrap(),
+        binary_bytes
+    );
+
+    let snap = ws::capture_worktree_snapshot(&wt_path, "sess-eol", "turn-1").unwrap();
+
+    std::fs::write(wt_path.join("committed.txt"), b"dirty\r\ncrlf\r\n").unwrap();
+    std::fs::write(wt_path.join("force.crlf"), b"dirty\r\ncrlf\r\n").unwrap();
+    std::fs::write(wt_path.join("modified.txt"), b"mutated\r\n").unwrap();
+    std::fs::write(wt_path.join("untracked.txt"), b"mutated-untracked\r\n").unwrap();
+    std::fs::write(wt_path.join("raw.bin"), b"corrupted").unwrap();
+
+    ws::restore_worktree_snapshot(&wt_path, &snap.tree).unwrap();
+    for (name, expected_hash) in &expected_hashes {
+        let actual_path = wt_path.join(name);
+        assert_eq!(
+            &sha256(&actual_path),
+            expected_hash,
+            "restore mismatch for {name}"
+        );
+    }
+
+    std::fs::write(wt_path.join("force.crlf"), b"after-edit\r\n").unwrap();
+    std::fs::write(wt_path.join("modified.txt"), b"after-edit\r\n").unwrap();
+    ws::checkout_tree_paths(
+        &wt_path,
+        &snap.tree,
+        &["force.crlf".into(), "modified.txt".into()],
+    )
+    .unwrap();
+    assert_eq!(
+        sha256(&wt_path.join("force.crlf")),
+        expected_hashes["force.crlf"]
+    );
+    assert_eq!(
+        sha256(&wt_path.join("modified.txt")),
+        expected_hashes["modified.txt"]
+    );
+    assert_eq!(
+        std::fs::read(wt_path.join("force.crlf")).unwrap(),
+        force_crlf_lf
+    );
+    assert_eq!(
+        std::fs::read(wt_path.join("modified.txt")).unwrap(),
+        modified_after
+    );
+}
+
 fn outside_dir(temp: &tempfile::TempDir) -> PathBuf {
     let dir = temp.path().join("outside-legacy-port");
     std::fs::create_dir_all(&dir).unwrap();

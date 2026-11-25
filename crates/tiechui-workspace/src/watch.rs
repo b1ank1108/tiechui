@@ -58,7 +58,11 @@ fn reported_path(
         || ignores
             .matched_path_or_any_parents(relative, path.is_dir())
             .is_ignore();
-    (!hidden).then(|| relative.to_string_lossy().replace('\\', "/"))
+    (!hidden).then(|| {
+        relative
+            .to_string_lossy()
+            .replace(std::path::MAIN_SEPARATOR, "/")
+    })
 }
 
 pub(crate) struct Watch {
