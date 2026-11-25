@@ -176,7 +176,7 @@ fn wrap_fork_directive(task: &str) -> String {
         "<fork_boilerplate>\n\
 You are a forked subagent worker. You are NOT the main session agent.\n\
 Rules:\n\
-1. Do NOT call subagent, subagent_send, subagent_stop, or subagent_list. Execute your task directly using workspace tools.\n\
+1. Do NOT call subagent, subagent_send, subagent_result, subagent_stop, or subagent_list. Execute your task directly using workspace tools.\n\
 2. Do NOT ask the user questions or converse; stay strictly within the assigned directive scope.\n\
 3. Report concise factual findings and any files modified, then finish.\n\
 </fork_boilerplate>\n\n\
@@ -456,7 +456,7 @@ fn async_output(record: &AgentDispatch, output_dir: &Path, promoted: bool) -> To
         format!("Subagent launched in the background: {agents_list}.")
     };
     let text = format!(
-        "{lead}\nOutput archive directory: {}\nYou will be notified automatically via <task-notification> when complete. Do not poll or sleep waiting for it.",
+        "{lead}\nOutput archive directory: {}\nYou will receive an automatic completion notification when finished. Call `subagent_result` once notified to read the output; do not poll or sleep waiting for it.",
         output_dir.display()
     );
     ToolOutput {

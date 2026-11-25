@@ -9,8 +9,9 @@ use tiechui_plugin_api::{
 use crate::{
     Service,
     dispatch::wait_done,
-    params::{dispatch_spec, list_spec, send_spec, stop_spec},
-    state::{StopCause, Target},
+    output,
+    params::{dispatch_spec, list_spec, parse_result_id, result_spec, send_spec, stop_spec},
+    state::{StopCause, Target, add_token_usage},
 };
 
 const USAGE: &str = "Usage: /subagents [background|stop <id>]";
@@ -18,6 +19,7 @@ const USAGE: &str = "Usage: /subagents [background|stop <id>]";
 enum ManageKind {
     Dispatch,
     Send,
+    Result,
     List,
     Stop,
 }
@@ -45,6 +47,14 @@ impl ManageTool {
         }
     }
 
+    pub fn result(service: Arc<Service>) -> Self {
+        Self {
+            service,
+            kind: ManageKind::Result,
+            spec: result_spec(),
+        }
+    }
+
     pub fn list(service: Arc<Service>) -> Self {
         Self {
             service,
@@ -59,6 +69,15 @@ impl ManageTool {
             kind: ManageKind::Stop,
             spec: stop_spec(),
         }
+    }
+
+    fn run_result(&self, call: &ToolCall, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        let id = parse_result_id(&call.arguments)?;
+        let state = self.service.lock_state()?;
+        if state.session != ctx.scope.thread_id.0 {
+            return Err(ToolError("Subagents belong to another session".into()));
+        }
+        resolve_result_output(&state, &id)
     }
 
     fn run_list(&self, call: &ToolCall, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
@@ -126,6 +145,7 @@ impl Tool for ManageTool {
         match self.kind {
             ManageKind::Dispatch => self.service.dispatch(call, ctx).await,
             ManageKind::Send => self.service.send(call, ctx).await,
+            ManageKind::Result => self.run_result(&call, &ctx),
             ManageKind::List => self.run_list(&call, &ctx),
             ManageKind::Stop => self.run_stop(&call, &ctx).await,
         }
@@ -215,6 +235,292 @@ fn list_item_json(dispatch_id: &str, task: &AgentTask) -> Value {
         "summary": one_line_summary(&task.task),
         "output_path": task.output_path,
     })
+}
+
+fn resolve_result_output(state: &crate::state::State, id: &str) -> Result<ToolOutput, ToolError> {
+    let target = state
+        .resolve_target(id)
+        .map_err(|_| unknown_result_error(state, id))?;
+    match target {
+        Target::Task {
+            dispatch_id, index, ..
+        } => {
+            let task = aggregate_task(state, &dispatch_id, index)
+                .ok_or_else(|| unknown_result_error(state, id))?;
+            Ok(format_task_result(&dispatch_id, &task))
+        }
+        Target::Dispatch(dispatch_id) => format_dispatch_target(state, &dispatch_id, id),
+    }
+}
+
+fn format_dispatch_target(
+    state: &crate::state::State,
+    dispatch_id: &str,
+    requested: &str,
+) -> Result<ToolOutput, ToolError> {
+    let record = state
+        .records
+        .get(dispatch_id)
+        .ok_or_else(|| unknown_result_error(state, requested))?;
+    if record.mode == "single" && record.tasks.len() == 1 {
+        let task = aggregate_task(state, dispatch_id, 0)
+            .ok_or_else(|| unknown_result_error(state, requested))?;
+        return Ok(format_task_result(dispatch_id, &task));
+    }
+    Ok(format_dispatch_result(record))
+}
+
+fn unknown_result_error(state: &crate::state::State, id: &str) -> ToolError {
+    let mut available: Vec<String> = collect_unique_tasks(state)
+        .into_iter()
+        .map(|(_, task)| match task.name {
+            Some(name) => format!("{} ({name})", task.id),
+            None => task.id,
+        })
+        .collect();
+    for record in state.ordered_records() {
+        if record.mode == "chain" {
+            available.push(format!("{} (chain)", record.id));
+        }
+    }
+    if available.is_empty() {
+        return ToolError(format!(
+            "No subagent or dispatch '{id}' in this session; no subagents exist yet."
+        ));
+    }
+    ToolError(format!(
+        "No subagent or dispatch '{id}' in this session. Available: {}.",
+        available.join(", ")
+    ))
+}
+
+fn aggregate_task(
+    state: &crate::state::State,
+    dispatch_id: &str,
+    index: usize,
+) -> Option<AgentTask> {
+    let latest = state.records.get(dispatch_id)?.tasks.get(index)?;
+    if latest.id.is_empty() {
+        return Some(latest.clone());
+    }
+    let mut turns = 0u64;
+    let mut usage = TokenUsage::default();
+    let mut model = String::new();
+    for task in state
+        .ordered_records()
+        .flat_map(|record| &record.tasks)
+        .filter(|task| task.id == latest.id)
+    {
+        turns = turns.saturating_add(task.turns);
+        usage = add_token_usage(usage, task.usage);
+        if !task.model.is_empty() {
+            model = task.model.clone();
+        }
+    }
+    let mut merged = latest.clone();
+    merged.turns = turns;
+    merged.usage = usage;
+    if merged.model.is_empty() {
+        merged.model = model;
+    }
+    Some(merged)
+}
+
+fn append_output_body(lines: &mut Vec<String>, preview: &str, output_path: Option<&str>) {
+    lines.push(String::new());
+    if preview.is_empty() {
+        lines.push("(no output)".into());
+    } else {
+        lines.push(preview.to_owned());
+    }
+    if let Some(path) = output_path {
+        lines.push(String::new());
+        lines.push(format!(
+            "Full output archived at: {path} — use read to inspect the rest."
+        ));
+    }
+}
+
+fn format_task_result(dispatch_id: &str, task: &AgentTask) -> ToolOutput {
+    let preview = output::prefix(&task.output, output::PREVIEW_BYTES);
+    let truncated = task.output_path.is_some() || task.output.len() > preview.len();
+    let model = if task.model.is_empty() {
+        "-"
+    } else {
+        task.model.as_str()
+    };
+    let mut lines = vec![format!("agent_id: {}", task.id)];
+    if let Some(name) = &task.name {
+        lines.push(format!("name: {name}"));
+    }
+    lines.push(format!("agent: {}", task.agent));
+    lines.push(format!("model: {model}"));
+    lines.push(format!("state: {:?}", task.state));
+    lines.push(format!("turns: {}", task.turns));
+    lines.push(format!(
+        "usage: {} input / {} output tokens",
+        task.usage.input, task.usage.output
+    ));
+    if task.state.active() {
+        lines.push(
+            "note: Subagent is still active; wait for its automatic completion notification rather than polling."
+                .into(),
+        );
+    }
+    if let Some(diag) = &task.diagnostic {
+        lines.push(format!("diagnostic: {diag}"));
+    }
+    append_output_body(&mut lines, &preview, task.output_path.as_deref());
+    ToolOutput {
+        structured_content: Some(json!({
+            "kind": "task",
+            "agent_id": task.id,
+            "dispatch_id": dispatch_id,
+            "name": task.name,
+            "agent": task.agent,
+            "model": task.model,
+            "state": task.state,
+            "turns": task.turns,
+            "usage": task.usage,
+            "diagnostic": task.diagnostic,
+            "output": preview,
+            "truncated": truncated,
+            "output_path": task.output_path,
+        })),
+        ..ToolOutput::text(lines.join("\n"))
+    }
+}
+
+fn dispatch_state(record: &AgentDispatch) -> AgentState {
+    if record.tasks.iter().any(|t| t.state == AgentState::Running) {
+        AgentState::Running
+    } else if record.tasks.iter().any(|t| t.state == AgentState::Waiting) {
+        AgentState::Waiting
+    } else if !record.tasks.is_empty()
+        && record
+            .tasks
+            .iter()
+            .all(|t| t.state == AgentState::Completed)
+    {
+        AgentState::Completed
+    } else if record.tasks.iter().any(|t| t.state == AgentState::Failed) {
+        AgentState::Failed
+    } else {
+        AgentState::Cancelled
+    }
+}
+
+fn format_step_summary(index: usize, task: &AgentTask) -> String {
+    let mut line = if task.model.is_empty() {
+        format!(
+            "- step {}: {} ({}) {:?}",
+            index + 1,
+            task.id,
+            task.agent,
+            task.state
+        )
+    } else {
+        format!(
+            "- step {}: {} ({}, {}) {:?}",
+            index + 1,
+            task.id,
+            task.agent,
+            task.model,
+            task.state
+        )
+    };
+    if let Some(diag) = &task.diagnostic {
+        line.push_str(&format!(" — diagnostic: {diag}"));
+    }
+    if let Some(path) = &task.output_path {
+        line.push_str(&format!(" — archive: {path}"));
+    }
+    line
+}
+
+fn select_final_step(record: &AgentDispatch) -> Option<&AgentTask> {
+    record
+        .tasks
+        .iter()
+        .rev()
+        .find(|t| t.state == AgentState::Completed && !t.output.is_empty())
+        .or_else(|| record.tasks.iter().rev().find(|t| !t.output.is_empty()))
+        .or_else(|| record.tasks.last())
+}
+
+fn format_dispatch_result(record: &AgentDispatch) -> ToolOutput {
+    let state = dispatch_state(record);
+    let completed = record
+        .tasks
+        .iter()
+        .filter(|t| t.state == AgentState::Completed)
+        .count();
+    let turns: u64 = record.tasks.iter().map(|t| t.turns).sum();
+    let usage = record.tasks.iter().fold(TokenUsage::default(), |acc, t| {
+        add_token_usage(acc, t.usage)
+    });
+    let mut lines = vec![
+        format!("dispatch_id: {}", record.id),
+        format!("mode: {}", record.mode),
+        format!("state: {state:?}"),
+        format!("steps: {completed}/{}", record.tasks.len()),
+        format!("turns: {turns}"),
+        format!(
+            "usage: {} input / {} output tokens",
+            usage.input, usage.output
+        ),
+    ];
+    if state.active() {
+        lines.push(
+            "note: Dispatch is still active; wait for its automatic completion notification rather than polling."
+                .into(),
+        );
+    }
+    lines.push("Steps:".into());
+    for (index, task) in record.tasks.iter().enumerate() {
+        lines.push(format_step_summary(index, task));
+    }
+    let final_step = select_final_step(record);
+    let preview = final_step
+        .map(|task| output::prefix(&task.output, output::PREVIEW_BYTES))
+        .unwrap_or_default();
+    let output_path = final_step.and_then(|task| task.output_path.clone());
+    let truncated =
+        output_path.is_some() || final_step.is_some_and(|task| task.output.len() > preview.len());
+    append_output_body(&mut lines, &preview, output_path.as_deref());
+    let steps_json: Vec<Value> = record
+        .tasks
+        .iter()
+        .map(|task| {
+            json!({
+                "agent_id": task.id,
+                "name": task.name,
+                "agent": task.agent,
+                "model": task.model,
+                "state": task.state,
+                "turns": task.turns,
+                "diagnostic": task.diagnostic,
+                "output_path": task.output_path,
+            })
+        })
+        .collect();
+    ToolOutput {
+        structured_content: Some(json!({
+            "kind": "dispatch",
+            "dispatch_id": record.id,
+            "mode": record.mode,
+            "state": state,
+            "completed_steps": completed,
+            "total_steps": record.tasks.len(),
+            "turns": turns,
+            "usage": usage,
+            "steps": steps_json,
+            "output": preview,
+            "truncated": truncated,
+            "output_path": output_path,
+        })),
+        ..ToolOutput::text(lines.join("\n"))
+    }
 }
 
 fn stop_report(state: &crate::state::State, requested: &str, target: &Target) -> ToolOutput {
