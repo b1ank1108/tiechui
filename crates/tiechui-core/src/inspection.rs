@@ -162,6 +162,14 @@ fn fingerprint(message: &Message) -> u64 {
     writer.0.finish()
 }
 
+pub(super) fn messages_hash(messages: &[Message]) -> u64 {
+    let mut writer = Fingerprint(DefaultHasher::new());
+    for message in messages {
+        let _ = serde_json::to_writer(&mut writer, message);
+    }
+    writer.0.finish()
+}
+
 pub(super) fn tools_fingerprint(tools: &[tiechui_model::ToolSpec]) -> u64 {
     let mut writer = Fingerprint(DefaultHasher::new());
     let _ = serde_json::to_writer(&mut writer, tools);

@@ -703,86 +703,20 @@ async fn budget_harness(
     scripts: Vec<Script>,
     session: tiechui_plugin_api::SessionBudgetConfig,
 ) -> Harness {
-    let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
-    let home = root.path().join("home");
-    let cwd = root.path().to_path_buf();
-    let store = tokio::task::spawn_blocking(move || {
-        SessionStore::create(&home, &cwd, &CancellationToken::new()).unwrap()
-    })
+    Harness::with_session_budget(
+        scripts,
+        Arc::new(BoundedRetry {
+            max_retries: 0,
+            ..Default::default()
+        }),
+        |r| {
+            tiechui_module_goal::GoalModule
+                .register(r, &ModuleConfig::default())
+                .unwrap();
+        },
+        session,
+    )
     .await
-    .unwrap();
-    let path = store.path().to_owned();
-    let thread = ThreadId(store.header().id.clone());
-    let (requests_tx, requests) = mpsc::unbounded_channel();
-    let provider = Arc::new(FakeProvider {
-        scripts: Mutex::new(scripts.into()),
-        requests: requests_tx,
-    });
-    let (started_tx, started) = mpsc::unbounded_channel();
-    let (finished_tx, finished) = mpsc::unbounded_channel();
-    let (late_tx, late_sent) = mpsc::unbounded_channel();
-    let tool = Arc::new(TestTool {
-        spec: ToolSpec {
-            name: "probe".into(),
-            description: "Offline test tool".into(),
-            input_schema: json!({"type":"object"}),
-        },
-        gates: Mutex::new(HashMap::new()),
-        started: started_tx,
-        finished: finished_tx,
-        runs: AtomicUsize::new(0),
-        arguments: Mutex::new(vec![]),
-        late: Mutex::new(None),
-        late_sent: late_tx,
-    });
-    let mut registry = Registry::default();
-    registry.register_tool(tool.clone()).unwrap();
-    tiechui_module_goal::GoalModule
-        .register(&mut registry, &ModuleConfig::default())
-        .unwrap();
-    let (interactions, inbox) = Interactions::new();
-    let shutdown = CancellationToken::new();
-    let handle = SessionActor::spawn(
-        store,
-        SessionConfig {
-            compaction: tiechui_plugin_api::CompactionConfig {
-                enabled: false,
-                ..Default::default()
-            },
-            session,
-            model: origin("a"),
-            thinking: None,
-            providers: BTreeMap::from([("fake".into(), provider as Arc<dyn ModelProvider>)]),
-            registry,
-            retry: Arc::new(BoundedRetry {
-                max_retries: 0,
-                ..Default::default()
-            }),
-            interactions: Some(inbox),
-            epoch: SessionEpoch(0),
-            short_cache: false,
-        },
-        shutdown.clone(),
-    );
-    let mut h = Harness {
-        _root: root,
-        handle,
-        requests,
-        tool,
-        started,
-        finished,
-        late_sent,
-        thread,
-        epoch: SessionEpoch(0),
-        path,
-        seen: vec![],
-        shutdown,
-        next: 0,
-        interactions,
-    };
-    h.until(|e| matches!(e, EventKind::CommandsUpdated { .. }))
-        .await;
-    h
 }
 
 #[tokio::test]

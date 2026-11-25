@@ -249,7 +249,41 @@ impl Harness {
         let home = root.path().join("home");
         let cwd = root.path().to_path_buf();
         Self::with_workspace_inner(
-            root, home, cwd, scripts, retry, schema, configure, compaction,
+            root,
+            home,
+            cwd,
+            scripts,
+            retry,
+            schema,
+            configure,
+            compaction,
+            Default::default(),
+        )
+        .await
+    }
+
+    async fn with_session_budget(
+        scripts: Vec<Script>,
+        retry: Arc<dyn RetryPolicy>,
+        configure: impl FnOnce(&mut Registry),
+        session: tiechui_plugin_api::SessionBudgetConfig,
+    ) -> Self {
+        let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let home = root.path().join("home");
+        let cwd = root.path().to_path_buf();
+        Self::with_workspace_inner(
+            root,
+            home,
+            cwd,
+            scripts,
+            retry,
+            json!({"type":"object"}),
+            configure,
+            tiechui_plugin_api::CompactionConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            session,
         )
         .await
     }
@@ -273,6 +307,7 @@ impl Harness {
                 enabled: false,
                 ..Default::default()
             },
+            Default::default(),
         )
         .await
     }
@@ -287,6 +322,7 @@ impl Harness {
         schema: serde_json::Value,
         configure: impl FnOnce(&mut Registry),
         compaction: tiechui_plugin_api::CompactionConfig,
+        session: tiechui_plugin_api::SessionBudgetConfig,
     ) -> Self {
         let store = tokio::task::spawn_blocking(move || {
             SessionStore::create(&home, &cwd, &CancellationToken::new()).unwrap()
@@ -327,7 +363,7 @@ impl Harness {
         let (interactions, inbox) = Interactions::new();
         let config = SessionConfig {
             compaction,
-            session: Default::default(),
+            session,
             model: origin("a"),
             thinking: None,
             providers: BTreeMap::from([("fake".into(), provider as Arc<dyn ModelProvider>)]),

@@ -1,7 +1,4 @@
-use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashSet, VecDeque};
-use std::hash::Hasher;
-use std::io::Write;
 use std::sync::Arc;
 
 use tiechui_model::{Message, Role, StopReason, ToolSpec, Usage};
@@ -29,23 +26,8 @@ pub(super) struct AnchorContext<'a> {
     pub projections: &'a [Arc<dyn RequestProjection>],
 }
 
-struct HashWriter(DefaultHasher);
-impl Write for HashWriter {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.write(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 pub(super) fn messages_hash(messages: &[Message]) -> u64 {
-    let mut writer = HashWriter(DefaultHasher::new());
-    for message in messages {
-        let _ = serde_json::to_writer(&mut writer, message);
-    }
-    writer.0.finish()
+    crate::inspection::messages_hash(messages)
 }
 
 pub(super) fn input(
