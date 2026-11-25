@@ -3,28 +3,46 @@ use tiechui_session::Entry;
 
 pub(super) const END: &str = "runtime.notification_end";
 pub(super) const RETRY: &str = "runtime.notification_retry";
+pub(super) const TURN_END: &str = "runtime.turn_end";
+pub(super) const TURN_RETRY: &str = "runtime.turn_retry";
 
-pub(super) fn replay(turns: &mut Vec<Turn>, entry: &Entry) -> bool {
+pub(super) struct TurnUsage {
+    pub(super) turn_id: TurnId,
+    pub(super) last: TokenUsage,
+    pub(super) total: TokenUsage,
+}
+
+pub(super) fn replay(turns: &mut Vec<Turn>, usage: &mut Vec<TurnUsage>, entry: &Entry) -> bool {
     match &entry.kind {
         EntryKind::CustomMessage { details, .. } => {
             let Some(turn) = notification_turn(entry, details) else {
                 return false;
             };
             turns.push(turn);
+            true
         }
-        EntryKind::Custom { kind, .. } if kind == RETRY => {
-            turns.push(new_turn(entry, TurnStatus::Interrupted, Vec::new()));
-        }
-        EntryKind::Custom { kind, data } if kind == END => {
-            settle(turns, data, entry.timestamp);
-        }
+        EntryKind::Custom { kind, data } => replay_custom(turns, usage, entry, kind, data),
         EntryKind::Message {
             message,
             details: Some(details),
             ..
         } if message.role == Role::User => {
-            return append_steer(turns, details["notification_turn"].as_str(), entry, message);
+            append_steer(turns, details["notification_turn"].as_str(), entry, message)
         }
+        _ => false,
+    }
+}
+
+fn replay_custom(
+    turns: &mut Vec<Turn>,
+    usage: &mut Vec<TurnUsage>,
+    entry: &Entry,
+    kind: &str,
+    data: &serde_json::Value,
+) -> bool {
+    match kind {
+        RETRY | TURN_RETRY => turns.push(new_turn(entry, TurnStatus::Interrupted, Vec::new())),
+        END | TURN_END => settle(turns, usage, data, entry.timestamp),
         _ => return false,
     }
     true
@@ -47,7 +65,12 @@ fn notification_turn(entry: &Entry, details: &serde_json::Value) -> Option<Turn>
     Some(new_turn(entry, status, vec![notice.into_item()]))
 }
 
-fn settle(turns: &mut Vec<Turn>, data: &serde_json::Value, timestamp: u64) {
+fn settle(
+    turns: &mut Vec<Turn>,
+    usage: &mut Vec<TurnUsage>,
+    data: &serde_json::Value,
+    timestamp: u64,
+) {
     let Some(pos) = turns
         .iter()
         .rposition(|t| data["turn"].as_str() == Some(&t.id.0))
@@ -57,13 +80,57 @@ fn settle(turns: &mut Vec<Turn>, data: &serde_json::Value, timestamp: u64) {
     let Ok(status) = serde_json::from_value(data["status"].clone()) else {
         return;
     };
-    // Automatic compaction can add entries inside the notification turn.
     let nested = turns.split_off(pos + 1);
+    let target_id = turns[pos].id.clone();
+    if !nested.is_empty() {
+        let nested_ids: Vec<TurnId> = nested.iter().map(|t| t.id.clone()).collect();
+        fold_turn_usage(usage, &target_id, &nested_ids);
+    }
     let turn = &mut turns[pos];
     turn.items.extend(nested.into_iter().flat_map(|t| t.items));
     turn.status = status;
-    turn.error = data["error"].as_str().map(str::to_owned);
+    turn.error = (status == TurnStatus::Failed)
+        .then(|| {
+            data["error"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+        .flatten();
     turn.ended_at = Some(timestamp);
+}
+
+fn fold_turn_usage(usage: &mut Vec<TurnUsage>, target: &TurnId, nested: &[TurnId]) {
+    let mut latest = None;
+    usage.retain(|item| {
+        if nested.contains(&item.turn_id) {
+            latest = Some((item.last, item.total));
+            false
+        } else {
+            true
+        }
+    });
+    if let Some((last, total)) = latest {
+        upsert_turn_usage(usage, target.clone(), last, total);
+    }
+}
+
+pub(super) fn upsert_turn_usage(
+    usage: &mut Vec<TurnUsage>,
+    turn_id: TurnId,
+    last: TokenUsage,
+    total: TokenUsage,
+) {
+    if let Some(existing) = usage.iter_mut().find(|item| item.turn_id == turn_id) {
+        existing.last = last;
+        existing.total = total;
+    } else {
+        usage.push(TurnUsage {
+            turn_id,
+            last,
+            total,
+        });
+    }
 }
 
 fn append_steer(

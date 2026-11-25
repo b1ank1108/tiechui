@@ -166,10 +166,11 @@ pub async fn generate_session_title(
     assistant_text: &str,
     cancel: CancellationToken,
 ) -> Option<String> {
-    if user_text.trim().is_empty() {
+    let cleaned_user = tiechui_session::strip_pasted_text_envelopes(user_text);
+    if cleaned_user.trim().is_empty() {
         return None;
     }
-    let user_part = truncate_snippet(user_text, TITLE_USER_MAX_BYTES);
+    let user_part = truncate_snippet(&cleaned_user, TITLE_USER_MAX_BYTES);
     let assistant_part = truncate_snippet(assistant_text, TITLE_ASSISTANT_MAX_BYTES);
     let prompt = format!(
         "<user_message>\n{user_part}\n</user_message>\n\n<assistant_reply>\n{assistant_part}\n</assistant_reply>"
@@ -364,6 +365,88 @@ mod tests {
         );
         assert!(prompt_text.contains("修复登录超时🚀"));
         assert!(prompt_text.contains("已经定位到连接池配置问题🔧"));
+    }
+
+    #[tokio::test]
+    async fn title_generation_strips_pasted_text_envelopes() {
+        let mock = MockServer::start().await;
+        let sse = format!(
+            "data: {}\n\ndata: [DONE]\n\n",
+            json!({
+                "choices": [{
+                    "index": 0,
+                    "delta": { "content": "修复连接池泄漏" },
+                    "finish_reason": "stop"
+                }]
+            })
+        );
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(sse, "text/event-stream"))
+            .expect(2)
+            .mount(&mock)
+            .await;
+
+        let provider = openai_provider(&mock.uri());
+        let huge_paste = "TRACE connection pool noise line\n".repeat(1_200);
+        assert!(huge_paste.len() >= 32 * 1024);
+
+        let with_body = format!(
+            "<pasted-text label=\"粘贴文本 #1\">\n{huge_paste}\n</pasted-text>\n\n请帮我修复数据库连接池泄漏"
+        );
+        let title_body = generate_session_title(
+            provider.as_ref(),
+            ModelId("oai/gpt-5.4-mini".into()),
+            &with_body,
+            "已定位到未释放连接。",
+            CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(title_body.as_deref(), Some("修复连接池泄漏"));
+
+        let paste_only = format!(
+            "<pasted-text-2 label=\"粘贴文本 #1\">\nFATAL: connection refused </pasted-text> on db\n{huge_paste}\n</pasted-text-2>"
+        );
+        let title_only = generate_session_title(
+            provider.as_ref(),
+            ModelId("oai/gpt-5.4-mini".into()),
+            &paste_only,
+            "正在排查数据库连接失败。",
+            CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(title_only.as_deref(), Some("修复连接池泄漏"));
+
+        let blank_paste = "<pasted-text label=\"粘贴文本 #1\">\n   \n</pasted-text>";
+        let title_blank = generate_session_title(
+            provider.as_ref(),
+            ModelId("oai/gpt-5.4-mini".into()),
+            blank_paste,
+            "已收到。",
+            CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(title_blank, None);
+
+        let requests = mock.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2);
+
+        let body1: Value = serde_json::from_slice(&requests[0].body).unwrap();
+        let prompt1 = body1["messages"][1]["content"][0]["text"].as_str().unwrap();
+        assert!(prompt1.contains("请帮我修复数据库连接池泄漏"), "{prompt1}");
+        assert!(!prompt1.contains("<pasted-text"), "{prompt1}");
+        assert!(
+            !prompt1.contains("TRACE connection pool noise"),
+            "{prompt1}"
+        );
+
+        let body2: Value = serde_json::from_slice(&requests[1].body).unwrap();
+        let prompt2 = body2["messages"][1]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            prompt2.contains("FATAL: connection refused </pasted-text> on db"),
+            "{prompt2}"
+        );
+        assert!(!prompt2.contains("<pasted-text-2"), "{prompt2}");
+        assert!(!prompt2.contains("label=\""), "{prompt2}");
     }
 
     #[tokio::test]

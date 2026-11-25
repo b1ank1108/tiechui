@@ -89,19 +89,21 @@ fn summary(path: &Path, cancel: &CancellationToken) -> Result<Option<Summary>, S
     let mut first_message = None;
     let mut texts = Vec::new();
     for entry in store.entries() {
-        if let EntryKind::Message { message, .. } = &entry.kind
-            && matches!(message.role, Role::User | Role::Assistant)
-        {
-            modified = modified.max(Some(entry.timestamp));
-            let text = text(message);
-            if text.is_empty() {
-                continue;
-            }
-            if message.role == Role::User && first_message.is_none() {
-                first_message = Some(text.clone());
-            }
-            texts.push(text);
+        let EntryKind::Message { message, .. } = &entry.kind else {
+            continue;
+        };
+        if !matches!(message.role, Role::User | Role::Assistant) {
+            continue;
         }
+        modified = modified.max(Some(entry.timestamp));
+        let text = text(message);
+        if text.is_empty() {
+            continue;
+        }
+        if message.role == Role::User {
+            first_message = first_message.or_else(|| first_message_text(message));
+        }
+        texts.push(text);
     }
     // Sessions that were opened and left are not worth resuming.
     let Some(modified) = modified else {
@@ -127,6 +129,85 @@ fn text(message: &Message) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+fn valid_pasted_tag(tag: &str) -> bool {
+    match tag.strip_prefix("pasted-text") {
+        Some("") => true,
+        Some(rest) => rest
+            .strip_prefix('-')
+            .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())),
+        None => false,
+    }
+}
+
+fn parse_leading_pasted_envelope(input: &str) -> Option<(&str, &str)> {
+    let after_lt = input.strip_prefix('<')?;
+    let (tag, after_tag) = after_lt.split_once(" label=\"")?;
+    if !valid_pasted_tag(tag) {
+        return None;
+    }
+    let (label, after_open) = after_tag.split_once("\">\n")?;
+    if label.contains('"') {
+        return None;
+    }
+    let close = format!("\n</{tag}>");
+    let end = after_open.find(&close)?;
+    let inner = &after_open[..end];
+    let after_close = &after_open[end + close.len()..];
+    let rest = if after_close.is_empty() {
+        ""
+    } else {
+        after_close.strip_prefix("\n\n")?
+    };
+    Some((inner, rest))
+}
+
+/// Strip leading `<pasted-text(-\d+)? label="...">...</pasted-text...>` envelopes when
+/// computing summaries and title inputs, preferring body text or inner text without XML tags.
+pub fn strip_pasted_text_envelopes(raw: &str) -> String {
+    if !raw.starts_with("<pasted-text") {
+        return raw.to_owned();
+    }
+    let mut rest = raw;
+    let mut inners = Vec::new();
+    while let Some((inner, next)) = parse_leading_pasted_envelope(rest) {
+        inners.push(inner);
+        rest = next;
+    }
+    if inners.is_empty() {
+        return raw.to_owned();
+    }
+    let body = rest.trim();
+    if !body.is_empty() {
+        return body.to_owned();
+    }
+    inners
+        .into_iter()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+fn first_message_text(message: &Message) -> Option<String> {
+    let parts: Vec<&str> = message
+        .content
+        .iter()
+        .filter_map(|content| match content {
+            Content::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    let candidate = if parts
+        .first()
+        .is_some_and(|first| first.starts_with("<pasted-text"))
+    {
+        strip_pasted_text_envelopes(&parts.join("\n\n"))
+    } else {
+        parts.join(" ")
+    };
+    (!candidate.is_empty()).then_some(candidate)
 }
 
 /// The current branch from the root, including messages a compaction replaced and the

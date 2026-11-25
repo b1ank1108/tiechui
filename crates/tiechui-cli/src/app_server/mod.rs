@@ -37,8 +37,8 @@ use tiechui_model::Role;
 use tiechui_protocol::app::*;
 use tiechui_protocol::rpc::{self, Id, JsonRpcMessage};
 use tiechui_protocol::{
-    Event, EventKind, Op, PERMISSION_MODE_EVENT, RUNTIME_UNSUPPORTED_CODE, RuntimeCapabilities,
-    RuntimeUnsupported, SessionEpoch, Submission, SubmissionId, ThreadId,
+    Event, EventKind, Op, RUNTIME_UNSUPPORTED_CODE, RuntimeCapabilities, RuntimeUnsupported,
+    SessionEpoch, Submission, SubmissionId, ThreadId,
 };
 use tiechui_runtime::{Open as ExternalOpen, Registry, SessionConfig};
 use tiechui_session::{Entry, EntryKind, SessionStore};
@@ -1357,8 +1357,7 @@ impl Server {
                 );
             }
             let seq = projection.apply(&event);
-            let epoch =
-                matches!(event.event, EventKind::ThreadStarted { .. }).then_some(event.epoch);
+            let epoch = projection.take_ready(&event);
             self.notify("session/event", SessionEvent { seq, event });
             if epoch.is_some() {
                 ready.send_replace(epoch);
@@ -1436,10 +1435,7 @@ impl Server {
         let guard = self.reloading.lock().await;
         let generation = self.config_gen.load(Ordering::SeqCst);
         let live = self.live(thread)?;
-        let options = Options {
-            mode: mode(&live),
-            ..Default::default()
-        };
+        let options = Options::default();
         let epoch = SessionEpoch(lock(&live.projection).epoch.0 + 1);
         self.close(thread).await;
         let reloaded = self
@@ -1544,10 +1540,7 @@ impl Server {
             Ok(fork.path().to_owned())
         })
         .await?;
-        let options = Options {
-            mode: mode(&live),
-            ..Default::default()
-        };
+        let options = Options::default();
         Ok(self
             .start(options, Open::Path(forked), SessionEpoch(0), None)
             .await?
@@ -1976,19 +1969,6 @@ fn runtime_config_key(params: &Value) -> bool {
         .is_some_and(|key| KEYS.contains(&key))
 }
 
-/// The permission mode the session last reported.
-fn mode(live: &Live) -> Option<String> {
-    lock(&live.projection)
-        .snapshot()
-        .into_iter()
-        .find_map(|event| match event.event {
-            EventKind::Extension { name, data } if name == PERMISSION_MODE_EVENT => {
-                data.as_str().map(str::to_owned)
-            }
-            _ => None,
-        })
-}
-
 /// The sessions it archived.
 fn archive_before(
     home: &Path,
@@ -2066,7 +2046,12 @@ fn turn_end(store: &SessionStore, item: &str) -> Result<String, String> {
 
 /// As replayed threads divide turns.
 fn starts_turn(entry: &Entry) -> bool {
-    matches!(&entry.kind, EntryKind::Message { message, .. } if message.role == Role::User)
+    matches!(
+        &entry.kind,
+        EntryKind::Message { message, details, .. }
+            if message.role == Role::User
+                && details.as_ref().and_then(|d| d.get("runtime.steer")) != Some(&Value::Bool(true))
+    )
 }
 
 fn requested_runtime(runtime: Option<&str>) -> Option<&str> {

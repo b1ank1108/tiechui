@@ -116,12 +116,20 @@ pub async fn open_session(
         .map(str::to_owned)
         .or_else(|| history::stored_model(&store, runtime));
     let requested_thinking = config.thinking.or_else(|| history::stored_thinking(&store));
+    let stored_mode = tiechui_session::stored_permission_mode(&store);
+    let explicit_mode = config
+        .mode
+        .as_deref()
+        .map(|mode| tiechui_session::normalize_permission_mode(mode).unwrap_or("rules"));
+    let requested_mode = explicit_mode.or(stored_mode);
+    let effective_mode = requested_mode.unwrap_or("rules").to_owned();
+    let persist_initial_mode = explicit_mode.is_some() && explicit_mode != stored_mode;
     let (started, backend_events) = match backend
         .start(StartParams {
             cwd: cwd.clone(),
             model: requested_model.clone(),
             thinking: requested_thinking,
-            mode: config.mode.clone(),
+            mode: requested_mode.map(str::to_owned),
             resume: resume.clone(),
         })
         .await
@@ -151,7 +159,8 @@ pub async fn open_session(
         store: Some(store),
         thread: ThreadId(id.clone()),
         epoch: config.epoch,
-        mode: config.mode.clone(),
+        mode: effective_mode,
+        persist_initial_mode,
         requested_thinking: requested_thinking.unwrap_or(started.thinking),
         started,
         models: initial_models,
@@ -225,7 +234,8 @@ struct Session {
     store: Option<SessionStore>,
     thread: ThreadId,
     epoch: SessionEpoch,
-    mode: Option<String>,
+    mode: String,
+    persist_initial_mode: bool,
     requested_thinking: ThinkingLevel,
     started: Started,
     models: Vec<ModelInfo>,
@@ -348,7 +358,7 @@ impl Session {
         self.started.model.clone()
     }
 
-    async fn publish_thread(&mut self) -> Result<(), String> {
+    async fn persist_initial_entries(&mut self) -> Result<(), String> {
         if self.resume.as_deref() != Some(self.started.external_id.as_str()) {
             let kind = history::thread_entry(&self.started.external_id);
             self.append(kind).await?;
@@ -360,7 +370,18 @@ impl Session {
             })
             .await?;
         }
-        let turns = history::turns(self.store()?);
+        if std::mem::take(&mut self.persist_initial_mode)
+            && let Some(entry) = tiechui_session::permission_mode_entry(&self.mode)
+        {
+            self.append(entry).await?;
+        }
+        Ok(())
+    }
+
+    async fn publish_thread(&mut self) -> Result<(), String> {
+        self.persist_initial_entries().await?;
+        let (turns, turn_usage) = history::turns_with_usage(self.store()?);
+        self.last_turn = turns.last().map(|turn| turn.id.clone());
         self.emit(EventKind::ThreadStarted {
             thread: Thread {
                 id: self.thread.clone(),
@@ -369,12 +390,17 @@ impl Session {
             },
             replay: false,
         });
-        if let Some(mode) = &self.mode {
-            self.emit(EventKind::Extension {
-                name: PERMISSION_MODE_EVENT.into(),
-                data: mode.clone().into(),
+        for entry in turn_usage {
+            self.emit(EventKind::TokenUsageUpdated {
+                turn_id: entry.turn_id,
+                last: entry.last,
+                total: entry.total,
             });
         }
+        self.emit(EventKind::Extension {
+            name: PERMISSION_MODE_EVENT.into(),
+            data: self.mode.clone().into(),
+        });
         self.emit(EventKind::SessionUpdated {
             model: self.model_info(),
             thinking: self.started.thinking,
@@ -387,7 +413,6 @@ impl Session {
         self.emit(EventKind::CommandsUpdated {
             commands: self.commands.clone(),
         });
-        self.emit(EventKind::RetryAvailable { available: false });
         self.publish_queue();
         if self.resume.is_some() && !self.started.resumed {
             self.emit(EventKind::Error {
@@ -397,6 +422,7 @@ impl Session {
                 ),
             });
         }
+        self.emit(EventKind::RetryAvailable { available: false });
         Ok(())
     }
 
@@ -647,10 +673,7 @@ impl Session {
                 self.user_input(submission, content, InputDelivery::FollowUp)
                     .await
             }
-            Ok(CommandAction::PermissionMode(mode)) => {
-                self.set_permission_mode(mode);
-                Ok(())
-            }
+            Ok(CommandAction::PermissionMode(mode)) => self.set_permission_mode(mode).await,
             Err(message) => {
                 self.emit(EventKind::Error { message });
                 Ok(())
@@ -720,12 +743,19 @@ impl Session {
         });
     }
 
-    fn set_permission_mode(&mut self, mode: String) {
-        self.mode = Some(mode.clone());
+    async fn set_permission_mode(&mut self, mode: String) -> Result<(), String> {
+        let mode = tiechui_session::normalize_permission_mode(&mode)
+            .map(str::to_owned)
+            .unwrap_or(mode);
+        if let Some(entry) = tiechui_session::permission_mode_entry(&mode) {
+            self.append(entry).await?;
+        }
+        self.mode = mode.clone();
         self.emit(EventKind::Extension {
             name: PERMISSION_MODE_EVENT.into(),
             data: mode.into(),
         });
+        Ok(())
     }
 
     async fn user_input(
@@ -1795,6 +1825,372 @@ mod tests {
                 .map(|t| t.status)
                 .collect::<Vec<_>>(),
             vec![TurnStatus::Completed, TurnStatus::Completed]
+        );
+    }
+
+    #[tokio::test]
+    async fn reopening_replays_per_turn_token_usage_after_thread_started() {
+        let mut h = harness(Steered::Accepted, RuntimeCapabilities::minimal(), WINDOW).await;
+        let u1 = TokenUsage {
+            input: 100,
+            output: 20,
+            cache_read: 10,
+            ..Default::default()
+        };
+        let u2 = TokenUsage {
+            input: 150,
+            output: 30,
+            cache_read: 40,
+            ..Default::default()
+        };
+        let u3 = TokenUsage {
+            input: 200,
+            output: 50,
+            cache_read: 60,
+            ..Default::default()
+        };
+
+        h.input("turn one", InputDelivery::FollowUp).await;
+        h.until(started).await;
+        h.backend.send(BackendEvent::Usage(u1)).await.unwrap();
+        h.backend.send(BackendEvent::Usage(u2)).await.unwrap();
+        h.backend.send(completed()).await.unwrap();
+        h.until(is_turn_completed).await;
+
+        h.input("turn two", InputDelivery::FollowUp).await;
+        h.until(started).await;
+        h.backend.send(BackendEvent::Usage(u3)).await.unwrap();
+        h.backend.send(completed()).await.unwrap();
+        h.until(is_turn_completed).await;
+
+        let path = h.path.clone();
+        let home = h._home.path().join("home");
+        h.shutdown.cancel();
+        let _ = h.task.await;
+
+        let (_backend_tx, rx) = mpsc::channel(64);
+        let shutdown = CancellationToken::new();
+        let opened = open_session(
+            "mock",
+            RuntimeCapabilities::minimal(),
+            Box::new(Mock {
+                calls: Arc::new(Mutex::new(Vec::new())),
+                events: Some(rx),
+                steer: Steered::Accepted,
+                start_errors: Arc::new(Mutex::new(VecDeque::new())),
+            }),
+            SessionConfig::new(home, Open::Path(path)),
+            shutdown.clone(),
+        )
+        .await
+        .unwrap();
+        let mut events = opened.handle.events;
+        let mut startup = Vec::new();
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(5), events.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .event;
+            let done = matches!(ev, EventKind::RetryAvailable { .. });
+            startup.push(ev);
+            if done {
+                break;
+            }
+        }
+        let EventKind::ThreadStarted { thread, .. } = &startup[0] else {
+            panic!("expected ThreadStarted first: {startup:?}");
+        };
+        assert_eq!(thread.turns.len(), 2);
+        let session_idx = startup
+            .iter()
+            .position(|e| matches!(e, EventKind::SessionUpdated { .. }))
+            .expect("missing SessionUpdated");
+        let replayed: Vec<_> = startup[..session_idx]
+            .iter()
+            .filter_map(|e| match e {
+                EventKind::TokenUsageUpdated {
+                    turn_id,
+                    last,
+                    total,
+                } => Some((turn_id.clone(), *last, *total)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            replayed,
+            vec![
+                (
+                    thread.turns[0].id.clone(),
+                    u2,
+                    TokenUsage {
+                        input: 250,
+                        output: 50,
+                        cache_read: 50,
+                        ..Default::default()
+                    },
+                ),
+                (
+                    thread.turns[1].id.clone(),
+                    u3,
+                    TokenUsage {
+                        input: 450,
+                        output: 100,
+                        cache_read: 110,
+                        ..Default::default()
+                    },
+                ),
+            ]
+        );
+        shutdown.cancel();
+        let _ = opened.handle.task.await;
+    }
+
+    #[tokio::test]
+    async fn permission_mode_persists_restores_and_emits_effective_default_on_startup() {
+        struct ModeMock {
+            started_modes: Arc<Mutex<Vec<Option<String>>>>,
+            events: Option<mpsc::Receiver<BackendEvent>>,
+        }
+
+        #[async_trait]
+        impl Backend for ModeMock {
+            async fn start(
+                &mut self,
+                params: StartParams,
+            ) -> Result<(Started, mpsc::Receiver<BackendEvent>), String> {
+                self.started_modes.lock().unwrap().push(params.mode);
+                let external_id = params.resume.clone().unwrap_or_else(|| "ext-mode".into());
+                Ok((
+                    Started {
+                        external_id,
+                        resumed: params.resume.is_some(),
+                        model: ModelInfo {
+                            provider: "mock".into(),
+                            id: "m".into(),
+                            context_window: 0,
+                            reasoning: false,
+                            thinking_levels: vec![ThinkingLevel::Off],
+                        },
+                        thinking: ThinkingLevel::Off,
+                    },
+                    self.events.take().unwrap(),
+                ))
+            }
+            async fn start_turn(&mut self, _: &[InputContent]) -> Result<(), String> {
+                Ok(())
+            }
+            async fn steer(&mut self, _: &[InputContent]) -> Result<Steered, String> {
+                Ok(Steered::Accepted)
+            }
+            async fn interrupt(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+            async fn answer_approval(
+                &mut self,
+                _: &str,
+                _: ApprovalDecision,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+            async fn run_command(
+                &mut self,
+                name: &str,
+                arguments: &str,
+            ) -> Result<CommandAction, String> {
+                assert_eq!(name, tiechui_protocol::PERMISSIONS_COMMAND);
+                Ok(CommandAction::PermissionMode(arguments.trim().to_owned()))
+            }
+            async fn shutdown(&mut self) {}
+        }
+
+        async fn collect_startup_mode(events: &mut broadcast::Receiver<Event>) -> Option<String> {
+            let mut mode = None;
+            loop {
+                let ev = tokio::time::timeout(Duration::from_secs(5), events.recv())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .event;
+                if let EventKind::Extension { name, data } = &ev
+                    && name == PERMISSION_MODE_EVENT
+                {
+                    mode = data.as_str().map(str::to_owned);
+                }
+                if matches!(ev, EventKind::RetryAvailable { .. }) {
+                    return mode;
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let cwd = dir.path().join("work");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let caps = RuntimeCapabilities {
+            permissions: true,
+            ..RuntimeCapabilities::minimal()
+        };
+        let started_modes = Arc::new(Mutex::new(Vec::new()));
+
+        let (_tx1, rx1) = mpsc::channel(16);
+        let shutdown1 = CancellationToken::new();
+        let mut opened1 = open_session(
+            "mock",
+            caps,
+            Box::new(ModeMock {
+                started_modes: started_modes.clone(),
+                events: Some(rx1),
+            }),
+            SessionConfig::new(home.clone(), Open::New { cwd: cwd.clone() }),
+            shutdown1.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            collect_startup_mode(&mut opened1.handle.events)
+                .await
+                .as_deref(),
+            Some("rules")
+        );
+        let legacy_path = opened1.path.clone();
+        shutdown1.cancel();
+        let _ = opened1.handle.task.await;
+        let legacy_store =
+            SessionStore::open_read_only(&legacy_path, &CancellationToken::new()).unwrap();
+        assert_eq!(tiechui_session::stored_permission_mode(&legacy_store), None);
+
+        let (_tx2, rx2) = mpsc::channel(16);
+        let shutdown2 = CancellationToken::new();
+        let mut config2 = SessionConfig::new(home.clone(), Open::Path(legacy_path.clone()));
+        config2.mode = None;
+        let mut opened2 = open_session(
+            "mock",
+            caps,
+            Box::new(ModeMock {
+                started_modes: started_modes.clone(),
+                events: Some(rx2),
+            }),
+            config2,
+            shutdown2.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            collect_startup_mode(&mut opened2.handle.events)
+                .await
+                .as_deref(),
+            Some("rules")
+        );
+        opened2
+            .handle
+            .submissions
+            .send(Submission {
+                id: SubmissionId("s-perm".into()),
+                thread_id: ThreadId(opened2.id.clone()),
+                epoch: SessionEpoch(0),
+                op: Op::RunCommand {
+                    name: tiechui_protocol::PERMISSIONS_COMMAND.into(),
+                    arguments: "auto".into(),
+                },
+            })
+            .await
+            .unwrap();
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(5), opened2.handle.events.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .event;
+            if matches!(ev, EventKind::Extension { ref name, ref data } if name == PERMISSION_MODE_EVENT && data == "auto")
+            {
+                break;
+            }
+        }
+        shutdown2.cancel();
+        let _ = opened2.handle.task.await;
+
+        let (_tx3, rx3) = mpsc::channel(16);
+        let shutdown3 = CancellationToken::new();
+        let mut opened3 = open_session(
+            "mock",
+            caps,
+            Box::new(ModeMock {
+                started_modes: started_modes.clone(),
+                events: Some(rx3),
+            }),
+            SessionConfig::new(home.clone(), Open::Path(legacy_path.clone())),
+            shutdown3.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            collect_startup_mode(&mut opened3.handle.events)
+                .await
+                .as_deref(),
+            Some("auto")
+        );
+        shutdown3.cancel();
+        let _ = opened3.handle.task.await;
+
+        let (_tx4, rx4) = mpsc::channel(16);
+        let shutdown4 = CancellationToken::new();
+        let mut config4 = SessionConfig::new(home.clone(), Open::New { cwd });
+        config4.mode = Some("yolo".into());
+        let mut opened4 = open_session(
+            "mock",
+            caps,
+            Box::new(ModeMock {
+                started_modes: started_modes.clone(),
+                events: Some(rx4),
+            }),
+            config4,
+            shutdown4.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            collect_startup_mode(&mut opened4.handle.events)
+                .await
+                .as_deref(),
+            Some("yolo")
+        );
+        let yolo_path = opened4.path.clone();
+        shutdown4.cancel();
+        let _ = opened4.handle.task.await;
+
+        let (_tx5, rx5) = mpsc::channel(16);
+        let shutdown5 = CancellationToken::new();
+        let mut opened5 = open_session(
+            "mock",
+            caps,
+            Box::new(ModeMock {
+                started_modes: started_modes.clone(),
+                events: Some(rx5),
+            }),
+            SessionConfig::new(home, Open::Path(yolo_path)),
+            shutdown5.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            collect_startup_mode(&mut opened5.handle.events)
+                .await
+                .as_deref(),
+            Some("yolo")
+        );
+        shutdown5.cancel();
+        let _ = opened5.handle.task.await;
+
+        assert_eq!(
+            *started_modes.lock().unwrap(),
+            vec![
+                None,
+                None,
+                Some("auto".into()),
+                Some("yolo".into()),
+                Some("yolo".into()),
+            ]
         );
     }
 }

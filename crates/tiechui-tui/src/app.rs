@@ -751,7 +751,9 @@ impl App {
         if self.transcript.header_pending()
             && !matches!(
                 event.event,
-                EventKind::SessionUpdated { .. } | EventKind::ComposerRestored { .. }
+                EventKind::SessionUpdated { .. }
+                    | EventKind::ComposerRestored { .. }
+                    | EventKind::TokenUsageUpdated { .. }
             )
         {
             self.print_header();

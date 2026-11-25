@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use clap::ArgMatches;
@@ -29,6 +29,83 @@ fn config_error(error: impl ToString) -> Failure {
 }
 fn runtime_error(error: impl ToString) -> Failure {
     (1, error.to_string())
+}
+
+fn explicit_permission_mode(mode: Option<&str>, approval: Option<&str>) -> Option<PermissionMode> {
+    match mode {
+        Some("auto") => Some(PermissionMode::Auto),
+        Some("yolo") => Some(PermissionMode::Yolo),
+        Some(_) => Some(PermissionMode::Rules),
+        None => (approval == Some("yolo")).then_some(PermissionMode::Yolo),
+    }
+}
+
+fn permission_mode_from_str(mode: &str) -> PermissionMode {
+    match mode {
+        "auto" => PermissionMode::Auto,
+        "yolo" => PermissionMode::Yolo,
+        _ => PermissionMode::Rules,
+    }
+}
+
+fn permission_mode_str(mode: PermissionMode) -> &'static str {
+    match mode {
+        PermissionMode::Rules => "rules",
+        PermissionMode::Auto => "auto",
+        PermissionMode::Yolo => "yolo",
+    }
+}
+
+fn load_session_store(
+    home: &Path,
+    cwd: &Path,
+    session_cwd: &Path,
+    session: Option<&Path>,
+    resume: Option<&str>,
+    cancel: &CancellationToken,
+) -> Result<SessionStore, Failure> {
+    if let Some(path) = session {
+        return SessionStore::open(path, cancel).map_err(runtime_error);
+    }
+    if let Some(id) = resume {
+        let sessions = tiechui_session::list(home, cwd, cancel).map_err(runtime_error)?;
+        let session = sessions
+            .sessions
+            .into_iter()
+            .find(|session| session.header.id == id)
+            .ok_or_else(|| config_error(format!("unknown session {id} for {}", cwd.display())))?;
+        return SessionStore::open(&session.path, cancel).map_err(runtime_error);
+    }
+    SessionStore::create(home, session_cwd, cancel).map_err(runtime_error)
+}
+
+fn sync_permission_mode(
+    store: &mut SessionStore,
+    explicit_mode: Option<PermissionMode>,
+    cancel: &CancellationToken,
+) -> Result<Option<PermissionMode>, Failure> {
+    let stored_mode = tiechui_session::stored_permission_mode(store).map(permission_mode_from_str);
+    if let Some(mode) = explicit_mode
+        && stored_mode != Some(mode)
+        && let Some(entry) = tiechui_session::permission_mode_entry(permission_mode_str(mode))
+    {
+        store.append(entry, cancel).map_err(runtime_error)?;
+    }
+    Ok(stored_mode)
+}
+
+fn open_session_store(
+    home: &Path,
+    cwd: &Path,
+    session_cwd: &Path,
+    session: Option<&Path>,
+    resume: Option<&str>,
+    explicit_mode: Option<PermissionMode>,
+    cancel: &CancellationToken,
+) -> Result<(SessionStore, Option<PermissionMode>), Failure> {
+    let mut store = load_session_store(home, cwd, session_cwd, session, resume, cancel)?;
+    let stored_mode = sync_permission_mode(&mut store, explicit_mode, cancel)?;
+    Ok((store, stored_mode))
 }
 
 pub(crate) async fn run(args: &ArgMatches) -> i32 {
@@ -276,15 +353,11 @@ pub(crate) async fn prepare(
     }
     let loaded = tiechui_config::load_with_mandatory_modules(&paths, trusted, &cli, &mandatory)
         .map_err(config_error)?;
+    let explicit_mode = explicit_permission_mode(options.mode.as_deref(), approval);
     permissions.mode().set(
-        match options.mode.as_deref() {
-            Some("auto") => Some(PermissionMode::Auto),
-            Some("yolo") => Some(PermissionMode::Yolo),
-            Some(_) => Some(PermissionMode::Rules),
-            None => (approval == Some("yolo")).then_some(PermissionMode::Yolo),
-        }
-        .or(loaded.config.permissions.mode)
-        .unwrap_or_default(),
+        explicit_mode
+            .or(loaded.config.permissions.mode)
+            .unwrap_or_default(),
     );
     for diagnostic in loaded.diagnostics {
         if diagnostic.reason == IgnoredReason::UntrustedProject {
@@ -388,26 +461,25 @@ pub(crate) async fn prepare(
     let context_home = home.clone();
     let context_cwd = cwd.clone();
     let session_cwd = given.clone();
-    let store = tokio::task::spawn_blocking(move || {
-        let cancel = storage_cancel;
-        if let Some(path) = session {
-            SessionStore::open(&path, &cancel).map_err(runtime_error)
-        } else if let Some(id) = resume {
-            let sessions = tiechui_session::list(&home, &cwd, &cancel).map_err(runtime_error)?;
-            let session = sessions
-                .sessions
-                .into_iter()
-                .find(|session| session.header.id == id)
-                .ok_or_else(|| {
-                    config_error(format!("unknown session {id} for {}", cwd.display()))
-                })?;
-            SessionStore::open(&session.path, &cancel).map_err(runtime_error)
-        } else {
-            SessionStore::create(&home, &session_cwd, &cancel).map_err(runtime_error)
-        }
+    let (store, stored_mode) = tokio::task::spawn_blocking(move || {
+        open_session_store(
+            &home,
+            &cwd,
+            &session_cwd,
+            session.as_deref(),
+            resume.as_deref(),
+            explicit_mode,
+            &storage_cancel,
+        )
     })
     .await
     .map_err(runtime_error)??;
+    permissions.mode().set(
+        explicit_mode
+            .or(stored_mode)
+            .or(loaded.config.permissions.mode)
+            .unwrap_or_default(),
+    );
     let given = store.header().cwd.clone();
     for diagnostic in store.diagnostics() {
         warnings.push(format!(

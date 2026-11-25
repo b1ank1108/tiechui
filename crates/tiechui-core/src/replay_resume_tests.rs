@@ -676,8 +676,14 @@ async fn context_clamping_uses_successful_usage_and_only_estimates_trailing_mess
             );
             assert!(body.get("input_tokens").is_none());
             let saved = SessionStore::open_read_only(&path, &CancellationToken::new()).unwrap();
+            let last_message = saved
+                .entries()
+                .iter()
+                .rev()
+                .find(|entry| matches!(entry.kind, EntryKind::Message { .. }))
+                .unwrap();
             assert!(matches!(
-                &saved.entries().last().unwrap().kind,
+                &last_message.kind,
                 EntryKind::Message {
                     usage: Some(Usage {
                         input: 7,
@@ -1563,4 +1569,306 @@ async fn range_projection_without_state_preserves_http_request_bodies_on_both_wi
         assert_eq!(requests[0].body, requests[2].body);
         assert_eq!(requests[1].body, requests[3].body);
     }
+}
+
+#[tokio::test]
+async fn native_steer_folds_into_current_turn_on_reopen_while_legacy_stays_split() {
+    let mut h = Harness::new(vec![reply(vec![call("wait")]), answer("steered reply")]).await;
+    let release = h.gate_tool("wait");
+    h.input("first question", InputDelivery::FollowUp).await;
+    recv(&mut h.started).await;
+    h.input("mid-turn steer", InputDelivery::Steer).await;
+    release.send(()).unwrap();
+    h.end(TurnStatus::Completed).await;
+
+    let saved = h.snapshot().await;
+    let user_entries: Vec<_> = saved
+        .entries()
+        .iter()
+        .filter_map(|entry| match &entry.kind {
+            EntryKind::Message {
+                message, details, ..
+            } if message.role == Role::User => Some(details.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(user_entries, [None, Some(json!({ "runtime.steer": true }))]);
+
+    let (mut resumed, shutdown, _rx) = h.resume(vec![], origin("a"), SessionEpoch(1)).await;
+    let initial = tokio::time::timeout(Duration::from_secs(5), resumed.events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let EventKind::ThreadStarted { thread, .. } = initial.event else {
+        panic!("expected ThreadStarted, got {:?}", initial.event);
+    };
+    assert_eq!(thread.turns.len(), 1, "{:?}", thread.turns);
+    assert_eq!(thread.turns[0].status, TurnStatus::Completed);
+    let user_texts: Vec<_> = thread.turns[0]
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Known(KnownItem::UserMessage { content, .. }) => match content.as_slice() {
+                [InputContent::Text { text }] => Some(text.as_str()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(user_texts, ["first question", "mid-turn steer"]);
+    shutdown.cancel();
+    resumed.task.await.unwrap().unwrap();
+
+    let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let cancel = CancellationToken::new();
+    let mut legacy = SessionStore::create(&root.path().join("home"), root.path(), &cancel).unwrap();
+    for text in ["legacy first", "legacy second"] {
+        legacy
+            .append(
+                EntryKind::Message {
+                    message: Message {
+                        role: Role::User,
+                        content: vec![text_content(text.into())],
+                        opaque: None,
+                    },
+                    usage: None,
+                    model: None,
+                    stop_reason: None,
+                    reasoning: None,
+                    details: None,
+                },
+                &cancel,
+            )
+            .unwrap();
+    }
+    let legacy_path = legacy.path().to_owned();
+    drop(legacy);
+    let legacy_store = SessionStore::open(&legacy_path, &cancel).unwrap();
+    let (requests_tx, _rx) = mpsc::unbounded_channel();
+    let mut handle = SessionActor::spawn(
+        legacy_store,
+        SessionConfig {
+            compaction: Default::default(),
+            model: origin("a"),
+            thinking: None,
+            providers: BTreeMap::from([(
+                "fake".into(),
+                Arc::new(FakeProvider {
+                    scripts: Mutex::new(VecDeque::new()),
+                    requests: requests_tx,
+                }) as Arc<dyn ModelProvider>,
+            )]),
+            registry: Registry::default(),
+            retry: Arc::new(BoundedRetry::default()),
+            interactions: None,
+            epoch: SessionEpoch(0),
+            short_cache: false,
+        },
+        cancel.clone(),
+    );
+    let EventKind::ThreadStarted { thread, .. } = event(&mut handle).await else {
+        panic!("expected ThreadStarted");
+    };
+    assert_eq!(thread.turns.len(), 2, "{:?}", thread.turns);
+    cancel.cancel();
+    handle.task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn native_failed_turn_and_manual_retry_preserve_structure_and_error_on_reopen() {
+    let mut h = Harness::with_retry(
+        vec![
+            reply(vec![call("work")]),
+            Script {
+                error: Some(provider_error(
+                    ErrorKind::InvalidRequest,
+                    "upstream rejected request",
+                )),
+                steps: VecDeque::new(),
+            },
+            answer("recovered answer"),
+        ],
+        Arc::new(BoundedRetry {
+            max_retries: 0,
+            ..Default::default()
+        }),
+    )
+    .await;
+    h.input("run tool then fail", InputDelivery::FollowUp).await;
+    h.request().await;
+    h.request().await;
+    h.end(TurnStatus::Failed).await;
+    let live_failed = h
+        .seen
+        .iter()
+        .rev()
+        .find_map(|event| match &event.event {
+            EventKind::TurnCompleted { turn } => Some(turn.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(live_failed.status, TurnStatus::Failed);
+    assert!(
+        live_failed
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("upstream rejected request")),
+        "{:?}",
+        live_failed.error
+    );
+
+    h.send(Op::Retry).await;
+    h.request().await;
+    h.end(TurnStatus::Completed).await;
+
+    let (mut resumed, shutdown, _rx) = h.resume(vec![], origin("a"), SessionEpoch(1)).await;
+    let initial = tokio::time::timeout(Duration::from_secs(5), resumed.events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let EventKind::ThreadStarted { thread, .. } = initial.event else {
+        panic!("expected ThreadStarted, got {:?}", initial.event);
+    };
+    assert_eq!(thread.turns.len(), 2, "{:?}", thread.turns);
+    assert_eq!(thread.turns[0].status, TurnStatus::Failed);
+    assert!(
+        thread.turns[0]
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("upstream rejected request")),
+        "{:?}",
+        thread.turns[0].error
+    );
+    assert!(thread.turns[0].items.iter().any(|item| matches!(
+        item,
+        Item::Known(KnownItem::ToolResult { call_id, .. }) if call_id.0 == "work"
+    )));
+    assert_eq!(thread.turns[1].status, TurnStatus::Completed);
+    assert_eq!(thread.turns[1].error, None);
+    assert!(matches!(
+        &thread.turns[1].items[..],
+        [Item::Known(KnownItem::AssistantMessage { text, .. })] if text == "recovered answer"
+    ));
+    shutdown.cancel();
+    resumed.task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn native_reopen_replays_per_turn_token_usage_in_chronological_order() {
+    let u1_partial = Usage {
+        input: 10,
+        output: 0,
+        ..Default::default()
+    };
+    let u1_final = Usage {
+        input: 10,
+        output: 5,
+        cache_read: 2,
+        ..Default::default()
+    };
+    let u2 = Usage {
+        input: 20,
+        output: 8,
+        cache_read: 4,
+        ..Default::default()
+    };
+    let u3 = Usage {
+        input: 40,
+        output: 12,
+        cache_read: 6,
+        ..Default::default()
+    };
+    let mut h = Harness::new(vec![
+        Script::events(vec![
+            StreamEvent::Usage { usage: u1_partial },
+            StreamEvent::ContentComplete {
+                index: 0,
+                content: call("step"),
+            },
+            StreamEvent::Finish {
+                reason: StopReason::ToolUse,
+                usage: u1_final,
+            },
+        ]),
+        Script::events(vec![
+            StreamEvent::ContentComplete {
+                index: 0,
+                content: text_content("turn 1 done".into()),
+            },
+            StreamEvent::Finish {
+                reason: StopReason::EndTurn,
+                usage: u2,
+            },
+        ]),
+        Script::events(vec![
+            StreamEvent::ContentComplete {
+                index: 0,
+                content: text_content("turn 2 done".into()),
+            },
+            StreamEvent::Finish {
+                reason: StopReason::EndTurn,
+                usage: u3,
+            },
+        ]),
+    ])
+    .await;
+    h.input("first", InputDelivery::FollowUp).await;
+    h.end(TurnStatus::Completed).await;
+    h.input("second", InputDelivery::FollowUp).await;
+    h.end(TurnStatus::Completed).await;
+
+    let (mut resumed, shutdown, _rx) = h.resume(vec![], origin("a"), SessionEpoch(1)).await;
+    let mut startup = Vec::new();
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(5), resumed.events.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .event;
+        let done = matches!(ev, EventKind::RetryAvailable { .. });
+        startup.push(ev);
+        if done {
+            break;
+        }
+    }
+    let EventKind::ThreadStarted { thread, .. } = &startup[0] else {
+        panic!("expected ThreadStarted first: {startup:?}");
+    };
+    assert_eq!(thread.turns.len(), 2);
+    let session_idx = startup
+        .iter()
+        .position(|e| matches!(e, EventKind::SessionUpdated { .. }))
+        .expect("missing SessionUpdated");
+    let usage_events: Vec<_> = startup[..session_idx]
+        .iter()
+        .filter_map(|e| match e {
+            EventKind::TokenUsageUpdated {
+                turn_id,
+                last,
+                total,
+            } => Some((turn_id.clone(), *last, *total)),
+            _ => None,
+        })
+        .collect();
+    let expected_t1_total = TokenUsage {
+        input: 30,
+        output: 13,
+        cache_read: 6,
+        ..Default::default()
+    };
+    let expected_t2_total = TokenUsage {
+        input: 70,
+        output: 25,
+        cache_read: 12,
+        ..Default::default()
+    };
+    assert_eq!(
+        usage_events,
+        vec![
+            (thread.turns[0].id.clone(), tokens(u2), expected_t1_total),
+            (thread.turns[1].id.clone(), tokens(u3), expected_t2_total),
+        ]
+    );
+    shutdown.cancel();
+    resumed.task.await.unwrap().unwrap();
 }

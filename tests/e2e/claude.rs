@@ -2368,6 +2368,16 @@ async fn reopening_resumes_the_same_session_and_usage_is_not_counted_twice() {
         "{:?}",
         event_errors(reopened.events.iter())
     );
+    let reopened_usage: Vec<TokenUsage> = reopened
+        .events
+        .iter()
+        .filter_map(|e| match &e.event {
+            EventKind::TokenUsageUpdated { last, .. } => Some(*last),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reopened_usage.len(), 1, "{reopened_usage:?}");
+    assert_eq!(reopened_usage[0].output, 7);
     submit(
         &mut client,
         &reopened.thread_id.0,
@@ -2376,7 +2386,12 @@ async fn reopening_resumes_the_same_session_and_usage_is_not_counted_twice() {
     )
     .await;
     let events = client.until(is_completed).await;
-    let used = usages(&events);
+    let post_open: Vec<_> = events
+        .iter()
+        .filter(|e| e.seq > reopened.seq)
+        .cloned()
+        .collect();
+    let used = usages(&post_open);
     assert_eq!(used.len(), 1, "msg_1 was already counted: {used:?}");
     assert_eq!(used[0].output, 3);
     let EventKind::TokenUsageUpdated { total, .. } = events
@@ -3837,4 +3852,74 @@ async fn reopening_restores_multiple_failed_errors_interrupted_and_completed_tur
         expected
     );
     assert_script_followed(&fixture);
+}
+
+#[tokio::test]
+async fn permission_mode_persists_on_reopen_and_legacy_reports_default_rules() {
+    let mode_of = |snap: &Snapshot| -> Option<String> {
+        snap.events
+            .iter()
+            .rev()
+            .find_map(|event| match &event.event {
+                EventKind::Extension { name, data } if name == PERMISSION_MODE_EVENT => {
+                    data.as_str().map(str::to_owned)
+                }
+                _ => None,
+            })
+    };
+
+    let fixture = Fixture::new();
+    fixture.script_for_launch(0, listing_handshake());
+    fixture.script_for_launch(1, listing_handshake());
+    fixture.script_for_launch(2, listing_handshake());
+    fixture.script_for_launch(3, listing_handshake());
+
+    let path = {
+        let mut client = fixture.client();
+        let opened = open(&mut client, &fixture, None).await;
+        assert_eq!(mode_of(&opened).as_deref(), Some("rules"));
+        client
+            .ok("session/close", json!({"thread_id": opened.thread_id}))
+            .await;
+        opened.path
+    };
+    let legacy_store = tiechui_session::SessionStore::open_read_only(
+        Path::new(&path),
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .unwrap();
+    assert_eq!(tiechui_session::stored_permission_mode(&legacy_store), None);
+
+    {
+        let mut client = fixture.client();
+        let legacy = snapshot(client.ok("session/open", json!({"path": path})).await);
+        assert_eq!(mode_of(&legacy).as_deref(), Some("rules"));
+        submit_op(
+            &mut client,
+            &legacy.thread_id.0,
+            run_command_op("permissions", "auto"),
+        )
+        .await;
+        client.until(switched_to("auto")).await;
+        client
+            .ok("session/close", json!({"thread_id": legacy.thread_id}))
+            .await;
+    }
+
+    {
+        let mut client = fixture.client();
+        let reopened = snapshot(client.ok("session/open", json!({"path": path})).await);
+        assert_eq!(mode_of(&reopened).as_deref(), Some("auto"));
+        client
+            .ok("session/close", json!({"thread_id": reopened.thread_id}))
+            .await;
+    }
+
+    assert_script_followed(&fixture);
+    let launches = fixture.launches();
+    assert_eq!(launches.len(), 4, "{launches:?}");
+    assert_eq!(arg_after(&launches[0], "--permission-mode"), Some("manual"));
+    assert_eq!(arg_after(&launches[1], "--permission-mode"), Some("manual"));
+    assert_eq!(arg_after(&launches[2], "--permission-mode"), Some("auto"));
+    assert_eq!(arg_after(&launches[3], "--permission-mode"), Some("auto"));
 }

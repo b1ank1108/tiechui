@@ -1895,6 +1895,125 @@ fn the_main_session_reports_its_mode_on_restore_and_change_but_children_stay_qui
 }
 
 #[tokio::test]
+async fn permissions_command_persists_and_emits_mode_and_navigation_restores_branch_mode() {
+    use tiechui_plugin_api::{
+        BranchView, CommandHost, CommandSession, RuntimeEvent, SessionEffect, async_trait,
+        protocol::{ApprovalDecision, ApprovalRequest, BranchEntry, PERMISSION_MODE_EVENT},
+    };
+
+    struct RecordingHost(Arc<Mutex<Vec<SessionEffect>>>);
+
+    #[async_trait]
+    impl CommandHost for RecordingHost {
+        async fn ask(
+            &self,
+            _: ApprovalRequest,
+            _: CancellationToken,
+        ) -> Result<ApprovalDecision, ToolError> {
+            Ok(ApprovalDecision::Cancel)
+        }
+        async fn update(&self, _: ApprovalRequest) -> Result<(), ToolError> {
+            Ok(())
+        }
+        async fn apply(&self, effect: SessionEffect) -> Result<(), ToolError> {
+            self.0.lock().unwrap().push(effect);
+            Ok(())
+        }
+    }
+
+    let f = Fixture::new(permissive());
+    let module =
+        PermissionsModule::with_requester(f.cwd.clone(), f.home.clone(), f.prompter.clone())
+            .with_mode(PermissionMode::Rules);
+    let registry = Registry::from_modules(&[&module], &ModuleConfig::default()).unwrap();
+    let [feed] = registry.runtime_extensions() else {
+        panic!("one runtime extension");
+    };
+    let command = registry
+        .commands()
+        .iter()
+        .find(|c| c.info().name == "permissions")
+        .unwrap()
+        .clone();
+
+    let effects = Arc::new(Mutex::new(Vec::new()));
+    let branch = BranchView {
+        session_id: "s".into(),
+        leaf: "l".into(),
+        cwd: f.cwd.clone(),
+        parent_session: None,
+        entries: vec![],
+    };
+    let output = command
+        .session_run(
+            "auto",
+            CommandSession {
+                branch: branch.clone(),
+                host: Arc::new(RecordingHost(effects.clone())),
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(output, "Permission mode: auto.");
+    assert_eq!(module.mode().get(), PermissionMode::Auto);
+    let recorded: Vec<_> = effects
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|effect| match effect {
+            SessionEffect::Custom { kind, data } => ("custom", kind.clone(), data.clone()),
+            SessionEffect::Emit { kind, data } => ("emit", kind.clone(), data.clone()),
+            other => panic!("unexpected effect: {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        recorded,
+        vec![
+            (
+                "custom",
+                tiechui_module_permissions::PERMISSION_MODE_ENTRY.into(),
+                json!("auto"),
+            ),
+            ("emit", PERMISSION_MODE_EVENT.into(), json!("auto")),
+        ]
+    );
+
+    let ext = RuntimeEvent::Extension {
+        name: PERMISSION_MODE_EVENT.into(),
+        data: json!("auto"),
+    };
+    assert!(feed.event(&ext, &branch).unwrap().events.is_empty());
+    assert!(
+        feed.event(&RuntimeEvent::Tick, &branch)
+            .unwrap()
+            .events
+            .is_empty()
+    );
+
+    let nav_branch = BranchView {
+        entries: vec![BranchEntry {
+            id: "e1".into(),
+            parent_id: None,
+            timestamp: 1,
+            content: None,
+            custom: Some((
+                tiechui_module_permissions::PERMISSION_MODE_ENTRY.into(),
+                json!("yolo"),
+            )),
+        }],
+        ..branch
+    };
+    assert_eq!(
+        feed.event(&RuntimeEvent::Restore { navigation: true }, &nav_branch)
+            .unwrap()
+            .events,
+        [(PERMISSION_MODE_EVENT.into(), json!("yolo"))]
+    );
+    assert_eq!(module.mode().get(), PermissionMode::Yolo);
+}
+
+#[tokio::test]
 async fn auto_reviews_on_the_configured_classifier_model_with_recent_actions_but_no_outputs() {
     let mut f = Fixture::new(None);
     let mut config = ModuleConfig::default();
