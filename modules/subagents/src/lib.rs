@@ -29,7 +29,7 @@ use dispatch::agent_model_label;
 use dispatch::result;
 #[cfg(test)]
 use state::ENTRY;
-use state::{CONTINUATION, State, StopCause};
+use state::{CONTINUATION, State};
 
 pub(crate) const MAX_PARALLEL_TASKS: usize = 8;
 pub(crate) const MAX_CONCURRENT_TASKS: usize = 8;
@@ -132,7 +132,7 @@ fn apply_runtime_event(
         RuntimeEvent::Fork { entries } => state.restore(&branch.session_id, entries),
         RuntimeEvent::BeforeNavigate | RuntimeEvent::Shutdown => {
             let pre_stop = std::mem::take(&mut state.pending_entries);
-            let _ = state.stop_all(StopCause::Session);
+            let _ = state.stop_all();
             return pre_stop;
         }
         RuntimeEvent::Interrupt => state.interrupt_foreground_all(),
