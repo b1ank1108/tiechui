@@ -318,6 +318,25 @@
         }
       ]
     },
+    "BackgroundNotification": {
+      "description": "Typed `Item::Custom` payload (`kind: \"runtime.notification\"`) for background completion wakeups.",
+      "type": "object",
+      "required": [
+        "id",
+        "notifications"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "notifications": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/NotificationItem"
+          }
+        }
+      }
+    },
     "CacheDiagnostics": {
       "type": "object",
       "required": [
@@ -1707,6 +1726,151 @@
         }
       },
       "additionalProperties": false
+    },
+    "NotificationDetail": {
+      "description": "Optional metadata shown when expanding a background notification in a client.",
+      "type": "object",
+      "properties": {
+        "agent": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "command": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "diagnostic": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "dispatch_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "duration_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "exit_code": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int32"
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "output_path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "output_preview": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "turns": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "usage": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/TokenUsage"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "NotificationItem": {
+      "description": "One settled background subagent or shell entry within a `BackgroundNotification`.",
+      "type": "object",
+      "required": [
+        "outcome",
+        "source",
+        "summary",
+        "task_id",
+        "timestamp"
+      ],
+      "properties": {
+        "detail": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/NotificationDetail"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "outcome": {
+          "$ref": "#/definitions/NotificationOutcome"
+        },
+        "source": {
+          "$ref": "#/definitions/NotificationSource"
+        },
+        "summary": {
+          "type": "string"
+        },
+        "task_id": {
+          "type": "string"
+        },
+        "timestamp": {
+          "description": "Unix milliseconds.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        }
+      }
+    },
+    "NotificationOutcome": {
+      "description": "Terminal outcome of a background subagent or shell task.",
+      "type": "string",
+      "enum": [
+        "completed",
+        "failed",
+        "stopped"
+      ]
+    },
+    "NotificationSource": {
+      "description": "Which subsystem produced a background completion notification.",
+      "type": "string",
+      "enum": [
+        "subagent",
+        "shell"
+      ]
     },
     "Op": {
       "oneOf": [

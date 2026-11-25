@@ -599,6 +599,8 @@ impl tiechui_plugin_api::RuntimeExtension for Scheduled {
                 generation,
                 identity: "job".into(),
                 text: "check $probe-skill now".into(),
+                blocks: Vec::new(),
+                notifications: Vec::new(),
                 visible: true,
             })
     }

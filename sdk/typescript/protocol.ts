@@ -2,17 +2,33 @@
 
 export type ApprovalDecision = { "kind": "allow_once" } | { "kind": "allow_session", both_directions: boolean, } | { "kind": "deny", reason: string | null, } | { "kind": "accept", content: JsonValue | null, } | { "kind": "decline" } | { "kind": "cancel" };
 
+export type BackgroundNotification = { id: ItemId, notifications: Array<NotificationItem>, };
+
 export type Error = { code: number, message: string, data?: JsonValue | null, };
 
 export type Failure = { jsonrpc: Version, id: Id, error: Error, };
 
 export type Id = string | number | null;
 
+export type ItemId = string;
+
 export type JsonRpcMessage = Request | Notification | Success | Failure;
 
 export type JsonValue = number | string | boolean | Array<JsonValue> | { [key in string]: JsonValue } | null;
 
 export type Notification = { jsonrpc: Version, method: string, params?: Params, };
+
+export type NotificationDetail = { agent?: string, model?: string, dispatch_id?: string, command?: string, exit_code?: number, duration_ms?: number, turns?: number, usage?: TokenUsage, output_preview?: string, output_path?: string, diagnostic?: string, };
+
+export type NotificationItem = { source: NotificationSource, task_id: string, name?: string, outcome: NotificationOutcome, summary: string, detail?: NotificationDetail, 
+/**
+ * Unix milliseconds.
+ */
+timestamp: number, };
+
+export type NotificationOutcome = "completed" | "failed" | "stopped";
+
+export type NotificationSource = "subagent" | "shell";
 
 export type PanelField = { id: string, label: string, required: boolean, };
 
@@ -61,5 +77,19 @@ export type ProgramRun = { calls: Array<ProgramCall>, };
 export type Request = { jsonrpc: Version, id: Id, method: string, params?: Params, };
 
 export type Success = { jsonrpc: Version, id: Id, result: JsonValue, };
+
+export type TokenUsage = { 
+/**
+ * Uncached input tokens; cache reads and writes are counted separately.
+ */
+input: number, output: number, cache_read: number, cache_write: number, 
+/**
+ * Reasoning is a subset of output tokens.
+ */
+reasoning?: number, cache_write_1h?: number, 
+/**
+ * Estimated USD in billionths; absent when no prices were configured.
+ */
+cost_nano_usd?: number | null, };
 
 export type Version = "2.0";

@@ -580,6 +580,8 @@ impl Shells {
                 .collect::<Vec<_>>()
                 .join(","),
             text,
+            blocks: Vec::new(),
+            notifications: Vec::new(),
             visible: false,
         })
     }

@@ -46,6 +46,7 @@ pub fn run(root: &Path, check: bool) -> Result<()> {
                 d.visit::<tiechui_protocol::PluginProtocol>();
                 d.visit::<tiechui_protocol::ApprovalDecision>();
                 d.visit::<tiechui_protocol::ProgramRun>();
+                d.visit::<tiechui_protocol::BackgroundNotification>();
             }),
         ),
         (
@@ -132,6 +133,7 @@ pub fn run(root: &Path, check: bool) -> Result<()> {
                 d.visit::<tiechui_protocol::SubagentStatus>();
                 d.visit::<tiechui_protocol::DerivedReason>();
                 d.visit::<tiechui_protocol::DerivedTurnMarker>();
+                d.visit::<tiechui_protocol::BackgroundNotification>();
                 d.visit::<workspace::RootParams>();
                 d.visit::<workspace::FileParams>();
                 d.visit::<workspace::FileTree>();

@@ -88,6 +88,8 @@ preview?: FilePreview | null, } | { "kind": "elicitation", server: string, reque
 
 export type ArchiveParams = { path: string, archived: boolean, };
 
+export type BackgroundNotification = { id: ItemId, notifications: Array<NotificationItem>, };
+
 export type Branches = { local: Array<string>, remote: Array<string>, };
 
 export type BtwAction = { "Send": { content: Array<InputContent>, } } | "Stop" | "Close" | "Share";
@@ -467,6 +469,18 @@ previous: string | null, model: ModelEntry, };
 export type MoveParams = { root: string, from: string, to: string, };
 
 export type Notification = { jsonrpc: Version, method: string, params?: Params, };
+
+export type NotificationDetail = { agent?: string, model?: string, dispatch_id?: string, command?: string, exit_code?: number, duration_ms?: number, turns?: number, usage?: TokenUsage, output_preview?: string, output_path?: string, diagnostic?: string, };
+
+export type NotificationItem = { source: NotificationSource, task_id: string, name?: string, outcome: NotificationOutcome, summary: string, detail?: NotificationDetail, 
+/**
+ * Unix milliseconds.
+ */
+timestamp: number, };
+
+export type NotificationOutcome = "completed" | "failed" | "stopped";
+
+export type NotificationSource = "subagent" | "shell";
 
 export type Op = { "kind": "compact", instructions: string | null, } | { "kind": "input_state", blocked: boolean, } | { "kind": "interrupt_idle" } | { "kind": "command_input", name: string, data: JsonValue, } | { "kind": "clear_draft" } | { "kind": "retry" } | { "kind": "user_input", content: Array<InputContent>, delivery: InputDelivery, } | { "kind": "interrupt", turn_id: TurnId, } | { "kind": "set_model", provider: string, model: string, } | { "kind": "set_thinking", level: ThinkingLevel, } | { "kind": "branch", entry_id: string, } | { "kind": "reload" } | { "kind": "approval_response", approval_id: ApprovalId, decision: ApprovalDecision, } | { "kind": "retract", submission_ids: Array<SubmissionId>, } | { "kind": "run_command", name: string, arguments: string, } | { "kind": "run_shell", command: string, };
 

@@ -723,3 +723,85 @@ fn subagent_task_dispatch_and_view_defaults_and_pending_work() {
     assert!(settled_with_notice.has_pending_work());
     round_trip(&settled_with_notice);
 }
+
+#[test]
+fn background_notification_items_round_trip() {
+    let subagent = NotificationItem {
+        source: NotificationSource::Subagent,
+        task_id: "ag1".into(),
+        name: Some("auditor".into()),
+        outcome: NotificationOutcome::Completed,
+        summary: "Audited parser".into(),
+        detail: Some(NotificationDetail {
+            agent: Some("default".into()),
+            model: Some("alpha/fast".into()),
+            dispatch_id: Some("call-1".into()),
+            duration_ms: Some(1250),
+            turns: Some(3),
+            usage: Some(TokenUsage {
+                input: 120,
+                output: 45,
+                cache_read: 10,
+                cache_write: 5,
+                ..Default::default()
+            }),
+            output_preview: Some("All checks passed".into()),
+            output_path: Some("/tmp/ag1.txt".into()),
+            ..Default::default()
+        }),
+        timestamp: 1_700_000_000_123,
+    };
+    let shell = NotificationItem {
+        source: NotificationSource::Shell,
+        task_id: "sh1".into(),
+        name: None,
+        outcome: NotificationOutcome::Failed,
+        summary: "cargo test failed".into(),
+        detail: Some(NotificationDetail {
+            command: Some("cargo test".into()),
+            exit_code: Some(101),
+            diagnostic: Some("process exited with status 101".into()),
+            ..Default::default()
+        }),
+        timestamp: 1_700_000_000_456,
+    };
+    let stopped = NotificationItem {
+        source: NotificationSource::Subagent,
+        task_id: "ag2".into(),
+        name: None,
+        outcome: NotificationOutcome::Stopped,
+        summary: "Stopped by user".into(),
+        detail: None,
+        timestamp: 1_700_000_000_789,
+    };
+    let notification = BackgroundNotification {
+        id: ItemId("notif-1".into()),
+        notifications: vec![subagent, shell, stopped],
+    };
+
+    let wire = round_trip(&notification);
+    assert_eq!(wire["notifications"][0]["source"], "subagent");
+    assert_eq!(wire["notifications"][0]["outcome"], "completed");
+    assert!(wire["notifications"][0]["detail"].get("command").is_none());
+    assert_eq!(wire["notifications"][1]["source"], "shell");
+    assert_eq!(wire["notifications"][1]["outcome"], "failed");
+    assert!(wire["notifications"][1].get("name").is_none());
+    assert!(wire["notifications"][1]["detail"].get("agent").is_none());
+    assert_eq!(wire["notifications"][2]["outcome"], "stopped");
+    assert!(wire["notifications"][2].get("detail").is_none());
+
+    let item = notification.clone().into_item();
+    let item_wire = round_trip(&item);
+    assert_eq!(item_wire["kind"], NOTIFICATION_KIND);
+    assert_eq!(item_wire["id"], "notif-1");
+    assert_eq!(BackgroundNotification::from_item(&item), Some(notification));
+    assert_eq!(
+        BackgroundNotification::from_item(&Item::Known(KnownItem::AssistantMessage {
+            id: ItemId("a1".into()),
+            text: "hi".into(),
+        })),
+        None
+    );
+    let empty_detail: NotificationDetail = serde_json::from_value(json!({})).unwrap();
+    assert_eq!(empty_detail, NotificationDetail::default());
+}

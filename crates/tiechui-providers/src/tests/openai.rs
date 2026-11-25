@@ -1314,3 +1314,24 @@ fn invalid_thought_signature_opaque_is_rejected() {
         );
     }
 }
+
+#[test]
+fn openai_encodes_multi_block_user_text_as_distinct_blocks() {
+    let mut req = request();
+    req.messages = vec![message(
+        Role::User,
+        vec![text("first block"), text("second block")],
+    )];
+    let config = config("http://fixture.invalid");
+    let body = crate::openai::request::encode(&req, &config.models[0], &config.compat).unwrap();
+    assert_eq!(
+        body["messages"][0],
+        json!({
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "first block"},
+                {"type": "text", "text": "second block"},
+            ]
+        })
+    );
+}

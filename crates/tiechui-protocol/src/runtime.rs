@@ -20,6 +20,8 @@ pub const SUBAGENT_ITEM_KIND: &str = "runtime.subagent_item";
 pub const SUBAGENT_STATUS_KIND: &str = "runtime.subagent_status";
 /// `Item::Custom` kind of the first item of a derived turn; payload `DerivedTurnMarker`.
 pub const DERIVED_TURN_KIND: &str = "runtime.derived_turn";
+/// `Item::Custom` kind of a batched background completion notification; payload `BackgroundNotification`.
+pub const NOTIFICATION_KIND: &str = "runtime.notification";
 
 /// The `Op::RunCommand` name that switches the permission mode.
 pub const PERMISSIONS_COMMAND: &str = "permissions";
@@ -289,6 +291,90 @@ pub struct DerivedTurnMarker {
     pub reason: DerivedReason,
 }
 
+/// Which subsystem produced a background completion notification.
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum NotificationSource {
+    Subagent,
+    Shell,
+}
+
+/// Terminal outcome of a background subagent or shell task.
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum NotificationOutcome {
+    Completed,
+    Failed,
+    Stopped,
+}
+
+/// Optional metadata shown when expanding a background notification in a client.
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct NotificationDetail {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub dispatch_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub turns: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub usage: Option<crate::TokenUsage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub output_preview: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub output_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub diagnostic: Option<String>,
+}
+
+/// One settled background subagent or shell entry within a `BackgroundNotification`.
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct NotificationItem {
+    pub source: NotificationSource,
+    pub task_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub name: Option<String>,
+    pub outcome: NotificationOutcome,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub detail: Option<NotificationDetail>,
+    /// Unix milliseconds.
+    pub timestamp: u64,
+}
+
+/// Typed `Item::Custom` payload (`kind: "runtime.notification"`) for background completion wakeups.
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BackgroundNotification {
+    pub id: ItemId,
+    pub notifications: Vec<NotificationItem>,
+}
+
 fn custom<T: Serialize>(kind: &str, payload: &T) -> crate::Item {
     let mut map = match serde_json::to_value(payload) {
         Ok(Value::Object(map)) => map,
@@ -337,5 +423,15 @@ impl DerivedTurnMarker {
 
     pub fn from_item(item: &crate::Item) -> Option<Self> {
         payload_of(item, DERIVED_TURN_KIND)
+    }
+}
+
+impl BackgroundNotification {
+    pub fn into_item(self) -> crate::Item {
+        custom(NOTIFICATION_KIND, &self)
+    }
+
+    pub fn from_item(item: &crate::Item) -> Option<Self> {
+        payload_of(item, NOTIFICATION_KIND)
     }
 }

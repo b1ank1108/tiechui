@@ -185,6 +185,8 @@ impl State {
             generation: self.generation,
             identity,
             text,
+            blocks: Vec::new(),
+            notifications: Vec::new(),
             visible,
         })
     }

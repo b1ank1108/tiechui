@@ -453,3 +453,274 @@ async fn context_order_bytes_input_and_observers_survive_repeated_turns() {
         3
     );
 }
+
+struct QueuedContinuation(Mutex<Option<tiechui_plugin_api::Continuation>>);
+
+impl tiechui_plugin_api::RuntimeExtension for QueuedContinuation {
+    fn event(
+        &self,
+        event: &tiechui_plugin_api::RuntimeEvent,
+        _: &tiechui_plugin_api::BranchView,
+    ) -> Result<tiechui_plugin_api::RuntimeOutput, ToolError> {
+        if let tiechui_plugin_api::RuntimeEvent::Input {
+            continuation: Some(next),
+            ..
+        } = event
+        {
+            let mut slot = self.0.lock().unwrap();
+            if slot
+                .as_ref()
+                .is_some_and(|c| c.generation == next.generation)
+            {
+                *slot = None;
+            }
+        }
+        Ok(Default::default())
+    }
+
+    fn continuation(&self) -> Option<tiechui_plugin_api::Continuation> {
+        self.0.lock().unwrap().clone()
+    }
+
+    fn accepts(&self, next: &tiechui_plugin_api::Continuation) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|c| c.generation == next.generation && c.identity == next.identity)
+    }
+}
+
+fn sample_notifications() -> Vec<NotificationItem> {
+    vec![
+        NotificationItem {
+            source: NotificationSource::Subagent,
+            task_id: "ag1".into(),
+            name: Some("worker".into()),
+            outcome: NotificationOutcome::Completed,
+            summary: "Finished audit".into(),
+            detail: Some(NotificationDetail {
+                agent: Some("default".into()),
+                model: Some("fake/a".into()),
+                turns: Some(2),
+                output_preview: Some("PREVIEW_MUST_NOT_LEAK_TO_MODEL".into()),
+                output_path: Some("/tmp/ag1.log".into()),
+                ..Default::default()
+            }),
+            timestamp: 1_700_000_000_001,
+        },
+        NotificationItem {
+            source: NotificationSource::Shell,
+            task_id: "sh1".into(),
+            name: None,
+            outcome: NotificationOutcome::Failed,
+            summary: "cargo check exited 1".into(),
+            detail: Some(NotificationDetail {
+                command: Some("cargo check".into()),
+                exit_code: Some(1),
+                diagnostic: Some("DIAGNOSTIC_MUST_NOT_LEAK_TO_MODEL".into()),
+                ..Default::default()
+            }),
+            timestamp: 1_700_000_000_002,
+        },
+    ]
+}
+
+async fn next_turn_completed(h: &mut Harness) -> Turn {
+    let event = h
+        .until(|event| matches!(event, EventKind::TurnCompleted { .. }))
+        .await;
+    let EventKind::TurnCompleted { turn } = event.event else {
+        unreachable!()
+    };
+    turn
+}
+
+async fn reopened_turns(h: &mut Harness) -> Vec<Turn> {
+    let (mut handle, shutdown, _) = h.resume(vec![], origin("a"), SessionEpoch(1)).await;
+    let thread = loop {
+        let event = tokio::time::timeout(Duration::from_secs(5), handle.events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if let EventKind::ThreadStarted { thread, .. } = event.event {
+            break thread;
+        }
+    };
+    shutdown.cancel();
+    handle.task.await.unwrap().unwrap();
+    thread.turns
+}
+
+#[tokio::test]
+async fn multi_block_hidden_continuation_emits_structured_notification_live_and_on_resume() {
+    let ext = Arc::new(QueuedContinuation(Mutex::new(None)));
+    let registered = ext.clone();
+    let mut h = Harness::with_contributions(
+        vec![answer("initial reply"), answer("handled notifications")],
+        Arc::new(BoundedRetry {
+            max_retries: 0,
+            ..Default::default()
+        }),
+        json!({"type":"object"}),
+        move |registry| registry.register_runtime(registered),
+    )
+    .await;
+
+    h.input("start work", InputDelivery::FollowUp).await;
+    h.request().await;
+    h.end(TurnStatus::Completed).await;
+
+    let notifications = sample_notifications();
+    *ext.0.lock().unwrap() = Some(tiechui_plugin_api::Continuation {
+        kind: "test.notification".into(),
+        generation: 1,
+        identity: "ag1,sh1".into(),
+        text: String::new(),
+        blocks: vec![
+            "Background subagent ag1 finished. Call subagent_result.".into(),
+            "Background shell sh1 finished. Call shell_output.".into(),
+        ],
+        notifications: notifications.clone(),
+        visible: false,
+    });
+
+    let request = h.request().await;
+    let wakeup = request
+        .messages
+        .iter()
+        .rev()
+        .find(|message| message.role == Role::User)
+        .unwrap();
+    assert_eq!(
+        wakeup.content,
+        vec![
+            text_content("Background subagent ag1 finished. Call subagent_result.".into()),
+            text_content("Background shell sh1 finished. Call shell_output.".into()),
+        ]
+    );
+    let wire = serde_json::to_string(&request.messages).unwrap();
+    assert!(!wire.contains("PREVIEW_MUST_NOT_LEAK_TO_MODEL"));
+    assert!(!wire.contains("DIAGNOSTIC_MUST_NOT_LEAK_TO_MODEL"));
+
+    let live_turn = next_turn_completed(&mut h).await;
+    assert_eq!(live_turn.status, TurnStatus::Completed);
+    assert_eq!(live_turn.items.len(), 2);
+    assert!(
+        !live_turn
+            .items
+            .iter()
+            .any(|item| matches!(item, Item::Known(KnownItem::UserMessage { .. })))
+    );
+    let live_notification = BackgroundNotification::from_item(&live_turn.items[0]).unwrap();
+    assert_eq!(live_notification.notifications, notifications);
+    assert!(h.seen.iter().any(|event| matches!(
+        &event.event,
+        EventKind::ItemStarted { turn_id, item }
+            if turn_id == &live_turn.id && item == &live_turn.items[0]
+    )));
+    assert!(h.seen.iter().any(|event| matches!(
+        &event.event,
+        EventKind::ItemCompleted { turn_id, item }
+            if turn_id == &live_turn.id && item == &live_turn.items[0]
+    )));
+    assert!(matches!(
+        &live_turn.items[1],
+        Item::Known(KnownItem::AssistantMessage { text, .. }) if text == "handled notifications"
+    ));
+
+    let resumed = reopened_turns(&mut h).await;
+    assert_eq!(resumed.len(), 2);
+    assert_eq!(resumed[1].status, TurnStatus::Completed);
+    assert_eq!(resumed[1].items.len(), 2);
+    assert_eq!(resumed[1].items[0], live_turn.items[0]);
+    assert!(matches!(
+        &resumed[1].items[1],
+        Item::Known(KnownItem::AssistantMessage { text, .. }) if text == "handled notifications"
+    ));
+}
+
+#[tokio::test]
+async fn plain_text_continuation_preserves_legacy_behavior() {
+    let ext = Arc::new(QueuedContinuation(Mutex::new(None)));
+    let registered = ext.clone();
+    let mut h = Harness::with_contributions(
+        vec![
+            answer("initial"),
+            answer("hidden reply"),
+            answer("visible reply"),
+        ],
+        Arc::new(BoundedRetry {
+            max_retries: 0,
+            ..Default::default()
+        }),
+        json!({"type":"object"}),
+        move |registry| registry.register_runtime(registered),
+    )
+    .await;
+
+    h.input("hello", InputDelivery::FollowUp).await;
+    h.request().await;
+    h.end(TurnStatus::Completed).await;
+
+    *ext.0.lock().unwrap() = Some(tiechui_plugin_api::Continuation {
+        kind: "test.plain".into(),
+        generation: 1,
+        identity: "plain-1".into(),
+        text: "hidden plain prompt".into(),
+        blocks: Vec::new(),
+        notifications: Vec::new(),
+        visible: false,
+    });
+    let hidden_req = h.request().await;
+    let last_user = hidden_req
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.role == Role::User)
+        .unwrap();
+    assert_eq!(
+        last_user.content,
+        vec![text_content("hidden plain prompt".into())]
+    );
+    let hidden_turn = next_turn_completed(&mut h).await;
+    assert_eq!(hidden_turn.items.len(), 1);
+    assert!(BackgroundNotification::from_item(&hidden_turn.items[0]).is_none());
+
+    *ext.0.lock().unwrap() = Some(tiechui_plugin_api::Continuation {
+        kind: "test.plain".into(),
+        generation: 2,
+        identity: "plain-2".into(),
+        text: "visible plain prompt".into(),
+        blocks: Vec::new(),
+        notifications: Vec::new(),
+        visible: true,
+    });
+    h.request().await;
+    let visible_turn = next_turn_completed(&mut h).await;
+    assert!(matches!(
+        &visible_turn.items[0],
+        Item::Known(KnownItem::UserMessage { content, .. })
+            if content == &vec![InputContent::Text { text: "visible plain prompt".into() }]
+    ));
+
+    let saved = h.snapshot().await;
+    assert!(saved.entries().iter().any(|entry| matches!(
+        &entry.kind,
+        EntryKind::CustomMessage {
+            kind,
+            blocks,
+            details,
+            ..
+        } if kind == "test.plain" && blocks.is_empty() && details.get("notifications").is_none()
+    )));
+
+    let resumed = reopened_turns(&mut h).await;
+    assert_eq!(resumed.len(), 1);
+    assert!(
+        !resumed[0]
+            .items
+            .iter()
+            .any(|item| BackgroundNotification::from_item(item).is_some())
+    );
+}

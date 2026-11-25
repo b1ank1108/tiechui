@@ -44,7 +44,11 @@ pub struct Continuation {
     pub generation: u64,
     pub identity: String,
     pub text: String,
-    /// Shown in the transcript as the turn's input; the model sees `text` either way.
+    /// Distinct text blocks sent to the model when non-empty; falls back to `text` when empty.
+    pub blocks: Vec<String>,
+    /// Structured background notifications attached to this continuation turn.
+    pub notifications: Vec<crate::protocol::NotificationItem>,
+    /// Shown in the transcript as the turn's input; the model sees `blocks` or `text` either way.
     pub visible: bool,
 }
 

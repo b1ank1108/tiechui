@@ -413,3 +413,25 @@ fn levels_compat_fields_and_roles_shape_the_request() {
         ErrorKind::InvalidRequest
     );
 }
+
+#[test]
+fn responses_encodes_multi_block_user_text_as_distinct_blocks() {
+    let mut req = request();
+    req.messages = vec![message(
+        Role::User,
+        vec![text("first block"), text("second block")],
+    )];
+    let config = config("http://fixture.invalid");
+    let body = crate::responses::request::encode(&req, &config.models[0], &config.compat).unwrap();
+    assert_eq!(
+        body["input"][0],
+        json!({
+            "type": "message",
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": "first block"},
+                {"type": "input_text", "text": "second block"},
+            ]
+        })
+    );
+}

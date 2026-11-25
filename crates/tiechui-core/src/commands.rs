@@ -342,6 +342,7 @@ impl SessionActor {
                     hidden: false,
                     kind: kind.clone(),
                     text: text.clone(),
+                    blocks: Vec::new(),
                     details,
                 })
                 .await?;

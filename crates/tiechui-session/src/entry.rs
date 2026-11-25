@@ -96,7 +96,10 @@ pub enum EntryKind {
         hidden: bool,
         #[serde(rename = "custom_kind")]
         kind: String,
+        #[serde(default)]
         text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        blocks: Vec<String>,
         details: Value,
     },
     Custom {
@@ -122,18 +125,32 @@ impl EntryKind {
                 stop_reason,
                 ..
             } => Some((message.clone(), model.clone(), *stop_reason)),
-            Self::CustomMessage { text, .. } => Some((
-                Message {
-                    role: tiechui_model::Role::User,
-                    content: vec![tiechui_model::Content::Text {
+            Self::CustomMessage { text, blocks, .. } => {
+                let content = if blocks.is_empty() {
+                    vec![tiechui_model::Content::Text {
                         text: text.clone(),
                         opaque: None,
-                    }],
-                    opaque: None,
-                },
-                None,
-                None,
-            )),
+                    }]
+                } else {
+                    blocks
+                        .iter()
+                        .filter(|block| !block.is_empty())
+                        .map(|block| tiechui_model::Content::Text {
+                            text: block.clone(),
+                            opaque: None,
+                        })
+                        .collect()
+                };
+                Some((
+                    Message {
+                        role: tiechui_model::Role::User,
+                        content,
+                        opaque: None,
+                    },
+                    None,
+                    None,
+                ))
+            }
             _ => None,
         }
     }

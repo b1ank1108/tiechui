@@ -6,6 +6,7 @@ use crate::Result;
 pub fn run(root: &Path, check: bool) -> Result<()> {
     let mut generator = schemars::r#gen::SchemaGenerator::default();
     generator.subschema_for::<tiechui_protocol::ProgramRun>();
+    generator.subschema_for::<tiechui_protocol::BackgroundNotification>();
     let protocol = generator.into_root_schema_for::<tiechui_protocol::ProtocolMessage>();
     for (relative, schema) in [
         ("schema/protocol.json", protocol),

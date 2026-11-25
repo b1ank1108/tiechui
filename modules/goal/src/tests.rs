@@ -362,6 +362,8 @@ fn other_modules_automatic_turns_never_bind_defer_or_pause_the_goal() {
         generation: 1,
         identity: "job".into(),
         text: "scheduled".into(),
+        blocks: Vec::new(),
+        notifications: Vec::new(),
         visible: true,
     };
     for status in [

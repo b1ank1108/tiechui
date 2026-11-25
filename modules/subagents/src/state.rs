@@ -580,6 +580,8 @@ impl State {
             generation: self.notification_seq,
             identity,
             text,
+            blocks: Vec::new(),
+            notifications: Vec::new(),
             visible: false,
         })
     }

@@ -573,3 +573,25 @@ async fn factory_environment_child() {
         200_000
     );
 }
+
+#[test]
+fn anthropic_encodes_multi_block_user_text_as_distinct_blocks() {
+    let mut req = request();
+    req.disable_cache = true;
+    req.messages = vec![message(
+        Role::User,
+        vec![text("first block"), text("second block")],
+    )];
+    let config = config("http://fixture.invalid");
+    let body = crate::anthropic::request::encode(&req, &config.models[0]).unwrap();
+    assert_eq!(
+        body["messages"][0],
+        json!({
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "first block"},
+                {"type": "text", "text": "second block"},
+            ]
+        })
+    );
+}

@@ -1293,3 +1293,123 @@ fn explicit_path_store_creates_private_parents_resumes_and_rejects_symlinks() {
         );
     }
 }
+
+#[test]
+fn custom_message_multi_block_round_trip_and_context_projection() {
+    let fixture = Fixture::new();
+    let mut store = fixture.create();
+    store
+        .append(
+            EntryKind::CustomMessage {
+                hidden: true,
+                kind: "subagents.notification".into(),
+                text: "fallback text".into(),
+                blocks: vec![
+                    "first pointer block".into(),
+                    String::new(),
+                    "second pointer block".into(),
+                ],
+                details: json!({"notifications": [{"task_id": "ag1", "secret": "NEVER_IN_CONTEXT"}]}),
+            },
+            &fixture.cancel,
+        )
+        .unwrap();
+
+    let expected = Message {
+        role: Role::User,
+        content: vec![
+            Content::Text {
+                text: "first pointer block".into(),
+                opaque: None,
+            },
+            Content::Text {
+                text: "second pointer block".into(),
+                opaque: None,
+            },
+        ],
+        opaque: None,
+    };
+    assert_eq!(store.header().format_version, FORMAT_VERSION);
+    assert_eq!(FORMAT_VERSION, 1);
+    assert_eq!(store.build_context(), vec![expected.clone()]);
+
+    let path = store.path().to_owned();
+    drop(store);
+    let reopened = SessionStore::open(&path, &fixture.cancel).unwrap();
+    assert_eq!(reopened.build_context(), vec![expected]);
+    let EntryKind::CustomMessage {
+        hidden,
+        blocks,
+        details,
+        ..
+    } = &reopened.entries()[0].kind
+    else {
+        panic!("expected CustomMessage");
+    };
+    assert!(*hidden);
+    assert_eq!(blocks.len(), 3);
+    assert_eq!(details["notifications"][0]["task_id"], "ag1");
+}
+
+#[test]
+fn custom_message_legacy_v1_jsonl_loads_and_empty_blocks_omitted_on_write() {
+    let fixture = Fixture::new();
+    let mut store = fixture.create();
+    store
+        .append(
+            EntryKind::CustomMessage {
+                hidden: false,
+                kind: "test.plain".into(),
+                text: "single block".into(),
+                blocks: Vec::new(),
+                details: json!({"source": "plain"}),
+            },
+            &fixture.cancel,
+        )
+        .unwrap();
+    let raw = fs::read_to_string(store.path()).unwrap();
+    let written_line: serde_json::Value =
+        serde_json::from_str(raw.lines().nth(1).unwrap()).unwrap();
+    assert!(written_line.get("blocks").is_none());
+
+    let parent = store.entries()[0].id.clone();
+    let path = store.path().to_owned();
+    drop(store);
+
+    let legacy_line = format!(
+        "{}\n",
+        json!({
+            "id": "legacy-cm-1",
+            "parent_id": parent,
+            "timestamp": 1_700_000_000_000u64,
+            "kind": "custom_message",
+            "hidden": true,
+            "custom_kind": "subagents.notification",
+            "text": "legacy single text",
+            "details": {"sessionId": "s1"}
+        })
+    );
+    raw_append(&path, legacy_line.as_bytes());
+
+    let reopened = SessionStore::open(&path, &fixture.cancel).unwrap();
+    assert_eq!(reopened.entries().len(), 2);
+    let EntryKind::CustomMessage {
+        text,
+        blocks,
+        hidden,
+        ..
+    } = &reopened.entries()[1].kind
+    else {
+        panic!("expected legacy CustomMessage");
+    };
+    assert!(*hidden);
+    assert_eq!(text, "legacy single text");
+    assert!(blocks.is_empty());
+    assert_eq!(
+        reopened.build_context(),
+        vec![
+            message(Role::User, "single block"),
+            message(Role::User, "legacy single text"),
+        ]
+    );
+}

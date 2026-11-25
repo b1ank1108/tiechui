@@ -246,6 +246,8 @@ impl RuntimeExtension for GoalRuntime {
             generation: s.revision,
             identity: s.state.goal.as_ref()?.id.clone(),
             text: presentation::context(&s.snapshot()),
+            blocks: Vec::new(),
+            notifications: Vec::new(),
             visible: false,
         })
     }

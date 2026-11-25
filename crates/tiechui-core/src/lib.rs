@@ -452,6 +452,10 @@ impl SessionActor {
                 });
                 continue;
             }
+            if let Some(turn) = notification_turn(entry) {
+                turns.push(turn);
+                continue;
+            }
             if matches!(entry.kind, EntryKind::CustomMessage { hidden: true, .. }) {
                 continue;
             }
@@ -1169,6 +1173,61 @@ impl SessionActor {
         }
     }
 
+    fn custom_item(&mut self, item: Item) {
+        if let Some(turn) = &self.turn {
+            self.emit(EventKind::ItemStarted {
+                turn_id: turn.id.clone(),
+                item: item.clone(),
+            });
+        }
+        if let Some(turn) = &mut self.turn {
+            let turn_id = turn.id.clone();
+            turn.items.push(item.clone());
+            self.emit(EventKind::ItemCompleted { turn_id, item });
+        }
+    }
+
+    async fn automatic_user(
+        &mut self,
+        input: tiechui_plugin_api::Continuation,
+        content: Vec<InputContent>,
+    ) -> Result<(), String> {
+        let mut details = serde_json::json!({
+            "sessionId": self.thread.0,
+            "identity": input.identity,
+            "generation": input.generation,
+        });
+        if !input.notifications.is_empty() {
+            details["notifications"] =
+                serde_json::to_value(&input.notifications).map_err(|error| error.to_string())?;
+        }
+        let id = self
+            .append(EntryKind::CustomMessage {
+                kind: input.kind,
+                text: input.text,
+                blocks: input.blocks,
+                hidden: !input.visible,
+                details,
+            })
+            .await?;
+        if !input.notifications.is_empty() {
+            self.custom_item(
+                BackgroundNotification {
+                    id: ItemId(id.clone()),
+                    notifications: input.notifications,
+                }
+                .into_item(),
+            );
+        }
+        if input.visible {
+            self.item(KnownItem::UserMessage {
+                id: ItemId(id),
+                content,
+            });
+        }
+        Ok(())
+    }
+
     async fn user(&mut self, submission: Submission) -> Result<bool, String> {
         if let Op::UserInput { content, .. } = submission.op {
             let outcome = if self.automatic_input.is_some() {
@@ -1214,15 +1273,7 @@ impl SessionActor {
                 (self.system, self.system_fragments) = system?;
             }
             if let Some(input) = self.automatic_input.clone() {
-                let id = self.append(EntryKind::CustomMessage { kind: input.kind, text: input.text, hidden: !input.visible,
-                    details: serde_json::json!({"sessionId": self.thread.0, "identity": input.identity, "generation": input.generation}),
-                }).await?;
-                if input.visible {
-                    self.item(KnownItem::UserMessage {
-                        id: ItemId(id),
-                        content,
-                    });
-                }
+                self.automatic_user(input, content).await?;
                 return Ok(true);
             }
             let message = Message {
@@ -2561,6 +2612,30 @@ fn tokens(usage: Usage) -> TokenUsage {
         cost_nano_usd: usage.cost_nano_usd,
     }
 }
+fn notification_turn(entry: &tiechui_session::Entry) -> Option<Turn> {
+    let EntryKind::CustomMessage { details, .. } = &entry.kind else {
+        return None;
+    };
+    let notifications = details
+        .get("notifications")
+        .and_then(|value| serde_json::from_value::<Vec<NotificationItem>>(value.clone()).ok())
+        .filter(|items| !items.is_empty())?;
+    Some(Turn {
+        id: TurnId(entry.id.clone()),
+        status: TurnStatus::Completed,
+        items: vec![
+            BackgroundNotification {
+                id: ItemId(entry.id.clone()),
+                notifications,
+            }
+            .into_item(),
+        ],
+        started_at: entry.timestamp,
+        ended_at: Some(entry.timestamp),
+        error: None,
+    })
+}
+
 fn content_item(content: Content, id: ItemId) -> Option<KnownItem> {
     match content {
         Content::Text { text, .. } => Some(KnownItem::AssistantMessage { id, text }),
