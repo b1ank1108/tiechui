@@ -1045,6 +1045,10 @@ export type TurnParams = { thread_id: ThreadId, item_id: string, };
 
 export type TurnStatus = "in_progress" | "completed" | "interrupted" | "failed";
 
+export type TurnsChangesParams = { thread_id: ThreadId, item_ids: Array<string>, };
+
+export type TurnsChangesResult = { turns: { [key in string]: TurnChanges }, };
+
 export type UndoCheck = { safe: Array<string>, unsafe: Array<string>, ignored: Array<string>, };
 
 export type UploadFinishResult = { path: string, size: number, sha256: string, };

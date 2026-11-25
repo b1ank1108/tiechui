@@ -1572,3 +1572,57 @@ fn stored_permission_mode_tracks_active_branch_and_keeps_format_version() {
     assert_eq!(reopened.header().format_version, 1);
     assert_eq!(stored_permission_mode(&reopened), Some("rules"));
 }
+
+#[test]
+fn summaries_cache_invalidates_on_append_rewrite_and_meta_updates() {
+    let fixture = Fixture::new();
+    let mut store = fixture.create();
+    add(&mut store, "alpha prompt", &fixture.cancel);
+    let path = store.path().to_owned();
+    let cwds = vec![fixture.cwd.clone()];
+
+    let (first, diags) = summaries_in(&fixture.home, &cwds, &fixture.cancel).unwrap();
+    assert!(diags.is_empty());
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].first_message, "alpha prompt");
+    assert_eq!(first[0].text, "alpha prompt");
+    assert_eq!(first[0].meta, Meta::default());
+
+    let (warm, diags) = summaries_in(&fixture.home, &cwds, &fixture.cancel).unwrap();
+    assert!(diags.is_empty());
+    assert_eq!(warm, first);
+
+    add(&mut store, "beta followup", &fixture.cancel);
+    let (after_append, diags) = summaries_in(&fixture.home, &cwds, &fixture.cancel).unwrap();
+    assert!(diags.is_empty());
+    assert_eq!(after_append[0].text, "alpha prompt beta followup");
+    assert!(after_append[0].modified >= first[0].modified);
+
+    save_meta(
+        &path,
+        &Meta {
+            title: Some("Updated Title".into()),
+            archived_at: Some(99),
+        },
+    )
+    .unwrap();
+    let (after_meta, diags) = summaries_in(&fixture.home, &cwds, &fixture.cancel).unwrap();
+    assert!(diags.is_empty());
+    assert_eq!(after_meta[0].meta.title.as_deref(), Some("Updated Title"));
+    assert_eq!(after_meta[0].meta.archived_at, Some(99));
+
+    drop(store);
+    let raw = fs::read_to_string(&path).unwrap();
+    let replaced = raw.replace("beta followup", "BETA FOLLOWUP");
+    assert_eq!(raw.len(), replaced.len());
+    fs::write(&path, replaced).unwrap();
+    let (after_rewrite, diags) = summaries_in(&fixture.home, &cwds, &fixture.cancel).unwrap();
+    assert!(diags.is_empty());
+    assert_eq!(after_rewrite[0].text, "alpha prompt BETA FOLLOWUP");
+
+    raw_append(&path, b"not-valid-json\n");
+    let (after_corrupt, diags) = summaries_in(&fixture.home, &cwds, &fixture.cancel).unwrap();
+    assert!(after_corrupt.is_empty());
+    assert_eq!(diags.len(), 1);
+    assert_eq!(diags[0].path, path);
+}

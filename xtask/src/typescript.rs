@@ -68,6 +68,7 @@ pub fn run(root: &Path, check: bool) -> Result<()> {
                 d.visit::<app::SubmitParams>();
                 d.visit::<app::SubmitResult>();
                 d.visit::<app::TurnParams>();
+                d.visit::<app::TurnsChangesParams>();
                 d.visit::<app::RenameParams>();
                 d.visit::<app::ArchiveParams>();
                 d.visit::<app::PathParams>();
@@ -78,6 +79,7 @@ pub fn run(root: &Path, check: bool) -> Result<()> {
                 d.visit::<app::TrustResult>();
                 d.visit::<app::FileChange>();
                 d.visit::<app::TurnChanges>();
+                d.visit::<app::TurnsChangesResult>();
                 d.visit::<app::UndoCheck>();
                 d.visit::<app::RewindResult>();
                 d.visit::<app::RewindMode>();

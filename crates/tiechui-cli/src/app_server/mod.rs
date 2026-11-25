@@ -2282,6 +2282,19 @@ impl Server {
     }
 
     async fn turn(&self, method: &str, params: Value) -> Reply {
+        if method == "turns/changes" {
+            let params: TurnsChangesParams = parse(params)?;
+            let live = self.live(&params.thread_id)?;
+            if let Some(waiter) = &live.end_snapshots {
+                waiter.wait().await;
+            }
+            let path = live.path.clone();
+            let home = self.home.clone();
+            return blocking(move |cancel| {
+                turns::handle_batch(&home, &path, &params.item_ids, cancel)
+            })
+            .await;
+        }
         let params: TurnParams = parse(params)?;
         let live = self.live(&params.thread_id)?;
         if turns::waits_for_end_snapshot(method)
@@ -3611,5 +3624,178 @@ pub(super) mod tests {
         })
         .await
         .expect("turn did not complete on newly reloaded provider");
+    }
+
+    #[tokio::test]
+    async fn turns_changes_batch_matches_single_and_invalidates_on_undo_and_append() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        let cancel = CancellationToken::new();
+
+        let mut store = SessionStore::create(&home, &work, &cancel).unwrap();
+        let thread = ThreadId(store.header().id.clone());
+        let rewind =
+            tiechui_module_rewind::store::Store::new(&home.join("state/rewind"), &work, &thread.0)
+                .unwrap();
+
+        let mut item_ids = Vec::new();
+        for idx in 0..3 {
+            let entry = store
+                .append(
+                    EntryKind::Message {
+                        message: tiechui_model::Message {
+                            role: Role::User,
+                            content: vec![tiechui_model::Content::Text {
+                                text: format!("turn {idx}"),
+                                opaque: None,
+                            }],
+                            opaque: None,
+                        },
+                        usage: None,
+                        model: None,
+                        stop_reason: None,
+                        reasoning: None,
+                        details: None,
+                    },
+                    &cancel,
+                )
+                .unwrap();
+            let id = entry.id.clone();
+            let rel = format!("f{idx}.txt");
+            let full = work.join(&rel);
+            std::fs::write(&full, format!("before-{idx}\n")).unwrap();
+            rewind.before(&id, &rel, &cancel).unwrap();
+            std::fs::write(&full, format!("after-{idx}\n")).unwrap();
+            rewind.after(&rel, &cancel).unwrap();
+            item_ids.push(id);
+        }
+        let session_path = store.path().to_owned();
+        drop(store);
+
+        let server = Server::new(home.clone());
+        let (submissions, _rx) = mpsc::channel(1);
+        let (_ready_tx, started) = watch::channel(Some(SessionEpoch(1)));
+        lock(&server.sessions).insert(
+            thread.clone(),
+            Live::native_for_test(
+                session_path.clone(),
+                work.clone(),
+                submissions,
+                Arc::new(Mutex::new(Projection::default())),
+                started,
+            ),
+        );
+        let mut client = TestClient::new(server.clone());
+
+        let empty: TurnsChangesResult = client
+            .call_ok(
+                "turns/changes",
+                json!({ "thread_id": thread, "item_ids": [] }),
+            )
+            .await;
+        assert!(empty.turns.is_empty());
+
+        let replayed = format!("{}-0", item_ids[1]);
+        let query = vec![
+            item_ids[0].clone(),
+            replayed.clone(),
+            item_ids[0].clone(),
+            "missing-item".into(),
+            item_ids[2].clone(),
+        ];
+        let batch: TurnsChangesResult = client
+            .call_ok(
+                "turns/changes",
+                json!({ "thread_id": thread, "item_ids": query }),
+            )
+            .await;
+        assert_eq!(batch.turns.len(), 3);
+        assert!(!batch.turns.contains_key("missing-item"));
+        for (idx, key) in [
+            (0, item_ids[0].as_str()),
+            (1, replayed.as_str()),
+            (2, item_ids[2].as_str()),
+        ] {
+            let single: TurnChanges = client
+                .call_ok(
+                    "turn/changes",
+                    json!({ "thread_id": thread, "item_id": key }),
+                )
+                .await;
+            assert_eq!(batch.turns[key], single);
+            assert!(!single.reverted);
+            assert_eq!(single.changes.len(), 1);
+            assert_eq!(single.changes[0].path, format!("f{idx}.txt"));
+            assert_eq!(
+                single.changes[0].before.as_deref(),
+                Some(format!("before-{idx}\n").as_str())
+            );
+            assert_eq!(
+                single.changes[0].after.as_deref(),
+                Some(format!("after-{idx}\n").as_str())
+            );
+        }
+
+        let undone: TurnChanges = client
+            .call_ok(
+                "turn/undo",
+                json!({ "thread_id": thread, "item_id": item_ids[1] }),
+            )
+            .await;
+        assert!(undone.reverted);
+        let after_undo: TurnChanges = client
+            .call_ok(
+                "turn/changes",
+                json!({ "thread_id": thread, "item_id": item_ids[1] }),
+            )
+            .await;
+        assert!(after_undo.reverted);
+        let batch_after_undo: TurnsChangesResult = client
+            .call_ok(
+                "turns/changes",
+                json!({ "thread_id": thread, "item_ids": item_ids }),
+            )
+            .await;
+        assert!(batch_after_undo.turns[&item_ids[1]].reverted);
+        assert!(!batch_after_undo.turns[&item_ids[0]].reverted);
+
+        let mut reopened = SessionStore::open(&session_path, &cancel).unwrap();
+        let extra = reopened
+            .append(
+                EntryKind::Message {
+                    message: tiechui_model::Message {
+                        role: Role::User,
+                        content: vec![tiechui_model::Content::Text {
+                            text: "turn 3".into(),
+                            opaque: None,
+                        }],
+                        opaque: None,
+                    },
+                    usage: None,
+                    model: None,
+                    stop_reason: None,
+                    reasoning: None,
+                    details: None,
+                },
+                &cancel,
+            )
+            .unwrap()
+            .id
+            .clone();
+        drop(reopened);
+
+        let extra_changes: TurnChanges = client
+            .call_ok(
+                "turn/changes",
+                json!({ "thread_id": thread, "item_id": extra }),
+            )
+            .await;
+        assert!(extra_changes.changes.is_empty());
+        assert!(!extra_changes.reverted);
+
+        client.close().await;
     }
 }
