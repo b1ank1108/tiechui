@@ -1,7 +1,11 @@
+#![allow(dead_code)]
+
 use tokio::process::Command;
 
-#[path = "../support/env.rs"]
+#[path = "../../support/env.rs"]
 mod env;
+
+pub mod fake_runtime;
 
 pub fn command() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_chui"));

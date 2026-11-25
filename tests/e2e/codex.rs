@@ -1,15 +1,26 @@
 #![allow(clippy::unwrap_used)]
 
 mod client;
+#[path = "support/runtime_e2e.rs"]
+mod runtime_e2e;
 mod support;
 
-use std::path::{Path, PathBuf};
+use std::ops::Deref;
+use std::path::Path;
 use std::time::Duration;
 
 use client::Client;
+use runtime_e2e::{
+    RuntimeFixture, RuntimeSpec, assert_script_followed, completed_status, emit, entries, expect,
+    git, init_git_repo_with_file, is_completed, known, listed, next_approval, open,
+    permission_mode_of, runtime_entry, session_state, snapshot, submit, submit_op, until_error,
+    until_model, until_thinking, until_turn_started, user_message_item_id,
+};
+#[cfg(unix)]
+use runtime_e2e::{alive, gone_within, pid_in};
 use serde_json::{Value, json};
-use tempfile::TempDir;
-use tiechui_protocol::app::{SessionEvent, Snapshot};
+use support::fake_runtime::{FAKE_CODEX_LOG, FAKE_CODEX_SCRIPT, FAKE_CODEX_VERSION};
+use tiechui_protocol::app::SessionEvent;
 use tiechui_protocol::{
     ApprovalRequest, CommandInfo, CommandKind, DerivedReason, DerivedTurnMarker, EventKind, Item,
     KnownItem, ModelInfo, PERMISSION_MODE_EVENT, Question, QuestionOption, SubagentItem,
@@ -19,13 +30,13 @@ use tiechui_protocol::{
 const THREAD: &str = "thr-root";
 const TURN: &str = "turn-1";
 
-fn expect(frame: Value) -> Value {
-    json!({ "expect": frame })
-}
-
-fn emit(frame: Value) -> Value {
-    json!({ "emit": frame })
-}
+const SPEC: RuntimeSpec = RuntimeSpec {
+    runtime_id: "codex",
+    bin_name: if cfg!(windows) { "codex.exe" } else { "codex" },
+    fake_exe: env!("CARGO_BIN_EXE_fake-codex"),
+    script_env: FAKE_CODEX_SCRIPT,
+    log_env: FAKE_CODEX_LOG,
+};
 
 fn notify(method: &str, params: Value) -> Value {
     emit(json!({ "method": method, "params": params }))
@@ -153,168 +164,34 @@ fn agent_text(id: &str, turn: &str, deltas: &[&str]) -> Vec<Value> {
     steps
 }
 
-struct Fixture {
-    root: TempDir,
-    cwd: PathBuf,
+struct Fixture(RuntimeFixture);
+
+impl Deref for Fixture {
+    type Target = RuntimeFixture;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
 }
 
 impl Fixture {
     fn new() -> Self {
-        let root = tempfile::tempdir().unwrap();
-        let cwd = root.path().join("work");
-        std::fs::create_dir_all(&cwd).unwrap();
-        std::fs::create_dir_all(root.path().join("home")).unwrap();
-        std::fs::create_dir_all(root.path().join("bin")).unwrap();
-        let name = if cfg!(windows) { "codex.exe" } else { "codex" };
-        let fake = root.path().join("bin").join(name);
-        std::fs::copy(env!("CARGO_BIN_EXE_fake-codex"), &fake).unwrap();
-        // The first run of a new binary can be slow (the OS scans it); keep that out of the
-        // tests' short timeouts.
-        std::process::Command::new(&fake)
-            .arg("--version")
-            .output()
-            .unwrap();
-        Self { root, cwd }
+        Self(RuntimeFixture::new(SPEC))
     }
-
-    fn path(&self, name: &str) -> PathBuf {
-        self.root.path().join(name)
-    }
-
-    fn script(&self, steps: Vec<Value>) {
-        let text: Vec<String> = steps.iter().map(Value::to_string).collect();
-        std::fs::write(self.path("script.ndjson"), text.join("\n")).unwrap();
-    }
-
-    fn received(&self) -> Vec<Value> {
-        std::fs::read_to_string(self.path("fake.log"))
-            .unwrap_or_default()
-            .lines()
-            .filter_map(|line| serde_json::from_str(line).ok())
-            .collect()
-    }
-
-    fn mismatches(&self) -> Vec<String> {
-        std::fs::read_to_string(self.path("fake.log"))
-            .unwrap_or_default()
-            .lines()
-            .filter(|line| line.starts_with("MISMATCH") || line.starts_with("EOF"))
-            .map(str::to_owned)
-            .collect()
-    }
-
-    fn client(&self) -> Client {
-        self.client_with(&[])
-    }
-
-    fn client_with(&self, env: &[(&str, &str)]) -> Client {
-        let bin = self.path("bin");
-        let search =
-            std::env::join_paths([bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")])
-                .unwrap();
-        let mut command = support::command();
-        command
-            .env("PATH", search)
-            .env("TIECHUI_HOME", self.path("home"))
-            .env("HOME", self.root.path())
-            .env("FAKE_CODEX_SCRIPT", self.path("script.ndjson"))
-            .env("FAKE_CODEX_LOG", self.path("fake.log"))
-            .current_dir(&self.cwd)
-            .arg("app-server");
-        for (key, value) in env {
-            command.env(key, value);
-        }
-        Client::spawn(command)
-    }
-}
-
-fn snapshot(value: Value) -> Snapshot {
-    serde_json::from_value(value).unwrap()
-}
-
-async fn open(client: &mut Client, fixture: &Fixture, mode: Option<&str>) -> Snapshot {
-    snapshot(
-        client
-            .ok(
-                "session/open",
-                json!({"cwd": fixture.cwd, "runtime": "codex", "mode": mode}),
-            )
-            .await,
-    )
-}
-
-async fn submit(client: &mut Client, thread: &str, text: &str, delivery: &str) {
-    client
-        .ok(
-            "session/submit",
-            json!({"thread_id": thread, "op": {"kind": "user_input", "delivery": delivery,
-                "content": [{"kind": "text", "text": text}]}}),
-        )
-        .await;
-}
-
-fn is_completed(kind: &EventKind) -> bool {
-    matches!(kind, EventKind::TurnCompleted { .. })
-}
-
-fn completed_status(events: &[SessionEvent]) -> TurnStatus {
-    match &events.last().unwrap().event.event {
-        EventKind::TurnCompleted { turn } => turn.status,
-        other => panic!("{other:?}"),
-    }
-}
-
-fn known(events: &[SessionEvent]) -> Vec<KnownItem> {
-    events
-        .iter()
-        .filter_map(|e| match &e.event.event {
-            EventKind::ItemCompleted {
-                item: Item::Known(item),
-                ..
-            } => Some(item.clone()),
-            _ => None,
-        })
-        .collect()
-}
-
-#[cfg(unix)]
-fn alive(pid: i32) -> bool {
-    // SAFETY: signal 0 only checks that the process exists.
-    unsafe { libc::kill(pid, 0) == 0 }
 }
 
 #[cfg(unix)]
 async fn gone(pid: i32) -> bool {
-    for _ in 0..60 {
-        if !alive(pid) {
-            return true;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    false
-}
-
-#[cfg(unix)]
-fn pid_in(path: &Path) -> i32 {
-    std::fs::read_to_string(path)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap()
+    gone_within(pid, Duration::from_secs(6)).await
 }
 
 #[tokio::test]
 async fn codex_older_than_the_minimum_is_unavailable_and_the_reason_names_both_versions() {
     let fixture = Fixture::new();
     fixture.script(vec![]);
-    let mut client = fixture.client_with(&[("FAKE_CODEX_VERSION", "0.100.2")]);
+    let mut client = fixture.client_with(&[(FAKE_CODEX_VERSION, "0.100.2")]);
     let list = client.ok("runtimes/list", json!({})).await;
-    let codex = list
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|entry| entry["id"] == "codex")
-        .unwrap();
+    let codex = runtime_entry(&list, "codex");
     assert_eq!(codex["available"], false, "{codex}");
     assert_eq!(codex["version"], "0.100.2");
     let reason = codex["reason"].as_str().unwrap();
@@ -402,17 +279,8 @@ fn approval_turn() -> Vec<Value> {
 }
 
 async fn wait_for_approval(client: &mut Client) -> (String, ApprovalRequest) {
-    let seen = client
-        .until(|kind| matches!(kind, EventKind::ApprovalRequested { .. }))
-        .await;
-    match seen.last().unwrap().event.event.clone() {
-        EventKind::ApprovalRequested {
-            approval_id,
-            request,
-            ..
-        } => (approval_id.0, request),
-        _ => unreachable!(),
-    }
+    let (_, id, request) = next_approval(client).await;
+    (id, request)
 }
 
 fn approval_response(thread: &str, id: &str, decision: Value) -> Value {
@@ -1434,46 +1302,6 @@ async fn permission_modes_map_to_codex_approval_policy_and_sandbox() {
     }
 }
 
-async fn submit_op(client: &mut Client, thread: &str, op: Value) {
-    client
-        .ok("session/submit", json!({"thread_id": thread, "op": op}))
-        .await;
-}
-
-async fn until_error(client: &mut Client, needle: &str) -> String {
-    let events = client
-        .until(|kind| matches!(kind, EventKind::Error { message } if message.contains(needle)))
-        .await;
-    match &events.last().unwrap().event.event {
-        EventKind::Error { message } => message.clone(),
-        other => panic!("{other:?}"),
-    }
-}
-
-async fn until_model(client: &mut Client, id: &str) -> ThinkingLevel {
-    let events = client
-        .until(|kind| matches!(kind, EventKind::SessionUpdated { model, .. } if model.id == id))
-        .await;
-    match &events.last().unwrap().event.event {
-        EventKind::SessionUpdated { thinking, .. } => *thinking,
-        other => panic!("{other:?}"),
-    }
-}
-
-async fn until_thinking(client: &mut Client, level: ThinkingLevel) {
-    client
-        .until(
-            |kind| matches!(kind, EventKind::SessionUpdated { thinking, .. } if *thinking == level),
-        )
-        .await;
-}
-
-async fn until_turn_started(client: &mut Client) {
-    client
-        .until(|kind| matches!(kind, EventKind::TurnStarted { .. }))
-        .await;
-}
-
 fn steered(turn: &str, text: &str) -> Vec<Value> {
     vec![
         expect(
@@ -1491,68 +1319,6 @@ fn turn_starts(fixture: &Fixture) -> Vec<Value> {
         .filter(|frame| frame["method"] == "turn/start")
         .map(|frame| frame["params"].clone())
         .collect()
-}
-
-fn entries(path: &str, kind: &str) -> Vec<Value> {
-    std::fs::read_to_string(path)
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str::<Value>(line).unwrap())
-        .filter(|entry| entry["kind"] == kind)
-        .collect()
-}
-
-fn session_state(events: &[tiechui_protocol::Event]) -> (ModelInfo, ThinkingLevel) {
-    events
-        .iter()
-        .rev()
-        .find_map(|e| match &e.event {
-            EventKind::SessionUpdated {
-                model, thinking, ..
-            } => Some((model.clone(), *thinking)),
-            _ => None,
-        })
-        .unwrap()
-}
-
-/// The catalogue and the commands the driver listed, from the snapshot when they arrived before
-/// it and from the events after it otherwise.
-async fn listed(client: &mut Client, opened: &Snapshot) -> (Vec<ModelInfo>, Vec<CommandInfo>) {
-    fn note(
-        kind: &EventKind,
-        models: &mut Option<Vec<ModelInfo>>,
-        commands: &mut Option<Vec<CommandInfo>>,
-    ) {
-        match kind {
-            EventKind::ModelsUpdated { models: listed } if listed.len() > 1 => {
-                *models = Some(listed.clone());
-            }
-            EventKind::CommandsUpdated { commands: listed } if !listed.is_empty() => {
-                *commands = Some(listed.clone());
-            }
-            _ => {}
-        }
-    }
-    let (mut models, mut commands) = (None, None);
-    for event in &opened.events {
-        note(&event.event, &mut models, &mut commands);
-    }
-    while models.is_none() || commands.is_none() {
-        let events = client
-            .until(|kind| {
-                matches!(
-                    kind,
-                    EventKind::ModelsUpdated { .. } | EventKind::CommandsUpdated { .. }
-                )
-            })
-            .await;
-        note(
-            &events.last().unwrap().event.event,
-            &mut models,
-            &mut commands,
-        );
-    }
-    (models.unwrap(), commands.unwrap())
 }
 
 fn codex_model(id: &str, levels: &[ThinkingLevel]) -> ModelInfo {
@@ -2766,32 +2532,10 @@ async fn a_subagent_spawned_by_a_subagent_folds_under_the_nested_spawn_call() {
     );
 }
 
-fn git(dir: &Path, args: &[&str]) -> String {
-    let output = std::process::Command::new("git")
-        .args([
-            "-c",
-            "user.name=t",
-            "-c",
-            "user.email=t@t",
-            "-c",
-            "commit.gpgsign=false",
-        ])
-        .args(args)
-        .current_dir(dir)
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "git {args:?}: {output:?}");
-    String::from_utf8_lossy(&output.stdout).into_owned()
-}
-
 #[tokio::test]
 async fn a_turn_that_edits_files_can_be_undone_from_its_start_of_turn_snapshot() {
     let fixture = Fixture::new();
-    git(&fixture.cwd, &["init", "-q"]);
-    std::fs::create_dir_all(fixture.cwd.join("src")).unwrap();
-    std::fs::write(fixture.cwd.join("src/hello.ts"), "original\n").unwrap();
-    git(&fixture.cwd, &["add", "."]);
-    git(&fixture.cwd, &["commit", "-q", "-m", "init"]);
+    init_git_repo_with_file(&fixture.cwd, "src/hello.ts", "original\n");
     let mut steps = handshake(("never", "danger-full-access"));
     steps.extend(turn_start("edit", TURN));
     steps.push(json!({"write": {"path": "src/hello.ts", "content": "changed by codex\n"}}));
@@ -2803,16 +2547,7 @@ async fn a_turn_that_edits_files_can_be_undone_from_its_start_of_turn_snapshot()
     let thread = opened.thread_id.0.clone();
     submit(&mut client, &thread, "edit", "follow_up").await;
     let events = client.until(is_completed).await;
-    let item = events
-        .iter()
-        .find_map(|e| match &e.event.event {
-            EventKind::ItemCompleted {
-                item: Item::Known(KnownItem::UserMessage { id, .. }),
-                ..
-            } => Some(id.0.clone()),
-            _ => None,
-        })
-        .unwrap();
+    let item = user_message_item_id(&events);
     end_snapshot_is_ready(&mut client, &thread, &item).await;
     assert_eq!(
         std::fs::read_to_string(fixture.cwd.join("src/hello.ts")).unwrap(),
@@ -3130,24 +2865,12 @@ async fn undo_twice_reapplies_the_turn_and_the_reverted_state_survives_reopening
 
 #[tokio::test]
 async fn permission_mode_persists_on_reopen_and_legacy_reports_default_rules() {
-    let mode_of = |snap: &Snapshot| -> Option<String> {
-        snap.events
-            .iter()
-            .rev()
-            .find_map(|event| match &event.event {
-                EventKind::Extension { name, data } if name == PERMISSION_MODE_EVENT => {
-                    data.as_str().map(str::to_owned)
-                }
-                _ => None,
-            })
-    };
-
     let fixture = Fixture::new();
     fixture.script(handshake(("untrusted", "read-only")));
     let legacy_path = {
         let mut client = fixture.client();
         let opened = open(&mut client, &fixture, None).await;
-        assert_eq!(mode_of(&opened).as_deref(), Some("rules"));
+        assert_eq!(permission_mode_of(&opened).as_deref(), Some("rules"));
         client
             .ok("session/close", json!({"thread_id": opened.thread_id}))
             .await;
@@ -3175,7 +2898,7 @@ async fn permission_mode_persists_on_reopen_and_legacy_reports_default_rules() {
                 .ok("session/open", json!({"path": legacy_path}))
                 .await,
         );
-        assert_eq!(mode_of(&reopened).as_deref(), Some("rules"));
+        assert_eq!(permission_mode_of(&reopened).as_deref(), Some("rules"));
         submit_op(
             &mut client,
             &reopened.thread_id.0,
@@ -3209,7 +2932,7 @@ async fn permission_mode_persists_on_reopen_and_legacy_reports_default_rules() {
                 .ok("session/open", json!({"path": legacy_path}))
                 .await,
         );
-        assert_eq!(mode_of(&reopened_auto).as_deref(), Some("auto"));
+        assert_eq!(permission_mode_of(&reopened_auto).as_deref(), Some("auto"));
         client
             .ok(
                 "session/close",
@@ -3222,7 +2945,7 @@ async fn permission_mode_persists_on_reopen_and_legacy_reports_default_rules() {
     let yolo_path = {
         let mut client = fixture.client();
         let opened = open(&mut client, &fixture, Some("yolo")).await;
-        assert_eq!(mode_of(&opened).as_deref(), Some("yolo"));
+        assert_eq!(permission_mode_of(&opened).as_deref(), Some("yolo"));
         client
             .ok("session/close", json!({"thread_id": opened.thread_id}))
             .await;
@@ -3238,12 +2961,8 @@ async fn permission_mode_persists_on_reopen_and_legacy_reports_default_rules() {
     ));
     let mut client = fixture.client();
     let reopened_yolo = snapshot(client.ok("session/open", json!({"path": yolo_path})).await);
-    assert_eq!(mode_of(&reopened_yolo).as_deref(), Some("yolo"));
-    assert!(
-        fixture.mismatches().is_empty(),
-        "{:?}",
-        fixture.mismatches()
-    );
+    assert_eq!(permission_mode_of(&reopened_yolo).as_deref(), Some("yolo"));
+    assert_script_followed(&fixture);
 }
 
 #[tokio::test]
@@ -3693,9 +3412,69 @@ async fn external_turn_undo_preserves_exact_lf_bytes_under_autocrlf_true_and_git
         std::fs::read(fixture.cwd.join("config.crlf")).unwrap(),
         edited_crlf
     );
-    assert!(
-        fixture.mismatches().is_empty(),
-        "{:?}",
-        fixture.mismatches()
-    );
+    assert_script_followed(&fixture);
+}
+
+#[tokio::test]
+async fn fake_codex_wildcard_expect_matches_any_value_and_still_rejects_mismatches() {
+    let fixture = Fixture::new();
+    let mut steps = handshake(("untrusted", "read-only"));
+    steps.extend([
+        expect(json!({
+            "id": "*",
+            "method": "turn/start",
+            "params": {
+                "threadId": "*",
+                "input": [{"type": "text", "text": "*"}]
+            }
+        })),
+        answer(json!({"turn": {"id": TURN, "items": [], "status": "inProgress"}})),
+        notify(
+            "turn/started",
+            json!({"threadId": THREAD, "turn": {"id": TURN, "items": [], "status": "inProgress"}}),
+        ),
+    ]);
+    steps.extend(agent_text("msg-wild", TURN, &["matched wildcard"]));
+    steps.push(turn_done(TURN, "completed"));
+    fixture.script(steps);
+
+    let mut client = fixture.client();
+    let opened = open(&mut client, &fixture, None).await;
+    submit(
+        &mut client,
+        &opened.thread_id.0,
+        "arbitrary prompt",
+        "follow_up",
+    )
+    .await;
+    let events = client.until(is_completed).await;
+    assert_eq!(completed_status(&events), TurnStatus::Completed);
+    assert_script_followed(&fixture);
+
+    // Also verify a mismatched sibling field alongside `"*"` still fails with exit code 3.
+    let bad = Fixture::new();
+    bad.script(vec![expect(
+        json!({"id": "*", "method": "expected/method"}),
+    )]);
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_fake-codex"))
+        .arg("app-server")
+        .env(FAKE_CODEX_SCRIPT, bad.path("script.ndjson"))
+        .env(FAKE_CODEX_LOG, bad.path("fake.log"))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        writeln!(
+            child.stdin.as_mut().unwrap(),
+            "{}",
+            json!({"id": 99, "method": "wrong/method"})
+        )
+        .unwrap();
+    }
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(3));
+    assert!(!bad.mismatches().is_empty());
 }

@@ -15,11 +15,96 @@ pub(crate) const ENTRY: &str = "tiechui.subagents.record";
 pub(crate) const CONTINUATION: &str = "tiechui.subagents.completed";
 const NOTIFICATION_PREVIEW_BYTES: usize = 4096;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum StopCause {
-    Turn,
-    Request,
-    Session,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum DispatchMode {
+    Single,
+    Parallel,
+    Chain,
+}
+
+impl DispatchMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Single => "single",
+            Self::Parallel => "parallel",
+            Self::Chain => "chain",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "single" => Some(Self::Single),
+            "parallel" => Some(Self::Parallel),
+            "chain" => Some(Self::Chain),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TaskSettlement {
+    Pending,
+    Notified,
+    Stopped,
+}
+
+impl TaskSettlement {
+    pub fn can_notify(self) -> bool {
+        self == Self::Pending
+    }
+
+    pub fn mark_notified(&mut self) {
+        if *self == Self::Pending {
+            *self = Self::Notified;
+        }
+    }
+
+    pub fn mark_stopped(&mut self) {
+        *self = Self::Stopped;
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DispatchState {
+    Foreground,
+    Detached,
+    Notified,
+    Stopped,
+}
+
+impl DispatchState {
+    pub fn initial(all_background: bool) -> Self {
+        if all_background {
+            Self::Detached
+        } else {
+            Self::Foreground
+        }
+    }
+
+    pub fn is_detached(self) -> bool {
+        matches!(self, Self::Detached | Self::Notified)
+    }
+
+    pub fn detach(&mut self) {
+        if *self == Self::Foreground {
+            *self = Self::Detached;
+        }
+    }
+
+    pub fn can_notify(self) -> bool {
+        matches!(self, Self::Foreground | Self::Detached)
+    }
+
+    pub fn mark_notified(&mut self) {
+        if self.can_notify() {
+            *self = Self::Notified;
+        }
+    }
+
+    pub fn mark_stopped(&mut self) {
+        *self = Self::Stopped;
+    }
 }
 
 pub(crate) struct ActiveTask {
@@ -27,17 +112,14 @@ pub(crate) struct ActiveTask {
     pub cancel: CancellationToken,
     pub steer: tokio::sync::mpsc::UnboundedSender<String>,
     pub done: watch::Receiver<bool>,
-    pub stop: Option<StopCause>,
-    pub notified: bool,
+    pub settlement: TaskSettlement,
 }
 
 pub(crate) struct ActiveDispatch {
-    pub mode: String,
+    pub mode: DispatchMode,
     pub cancel: CancellationToken,
     pub done: watch::Receiver<bool>,
-    pub detached: bool,
-    pub stop: Option<StopCause>,
-    pub notified: bool,
+    pub state: DispatchState,
 }
 
 #[derive(Clone)]
@@ -160,7 +242,7 @@ impl State {
     }
 
     pub fn restore(&mut self, session_id: &str, entries: &[BranchEntry]) {
-        let _ = self.stop_all(StopCause::Session);
+        let _ = self.stop_all();
         self.dispatches.clear();
         self.tasks.clear();
         self.records.clear();
@@ -290,7 +372,7 @@ impl State {
         index: usize,
         label: &str,
     ) -> Result<bool, ToolError> {
-        if record.mode != "parallel" {
+        if DispatchMode::parse(&record.mode) != Some(DispatchMode::Parallel) {
             if !record.tasks.iter().any(|t| t.state.active()) {
                 return Err(ToolError(format!(
                     "{label} is already settled; only an active subagent can move to the background"
@@ -383,47 +465,30 @@ impl State {
         }
     }
 
-    fn stop_task_entry(
-        &mut self,
-        task_id: &str,
-        cause: StopCause,
-    ) -> Option<watch::Receiver<bool>> {
+    fn stop_task_entry(&mut self, task_id: &str) -> Option<watch::Receiver<bool>> {
         let owned = task_id.to_owned();
         self.suppress_notifications_for(|n| n.task_id == owned);
         let entry = self.tasks.get_mut(task_id)?;
-        entry.notified = true;
-        if entry.stop.is_none() {
-            entry.stop = Some(cause);
-        }
+        entry.settlement.mark_stopped();
         entry.cancel.cancel();
         let dispatch_id = entry.dispatch_id.clone();
         let done = entry.done.clone();
         if let Some(disp) = self.dispatches.get_mut(&dispatch_id)
-            && disp.mode == "chain"
+            && disp.mode == DispatchMode::Chain
         {
-            disp.notified = true;
-            if disp.stop.is_none() {
-                disp.stop = Some(cause);
-            }
+            disp.state.mark_stopped();
             disp.cancel.cancel();
             return Some(disp.done.clone());
         }
         Some(done)
     }
 
-    fn stop_dispatch_entry(
-        &mut self,
-        dispatch_id: &str,
-        cause: StopCause,
-    ) -> Vec<watch::Receiver<bool>> {
+    fn stop_dispatch_entry(&mut self, dispatch_id: &str) -> Vec<watch::Receiver<bool>> {
         let owned = dispatch_id.to_owned();
         self.suppress_notifications_for(|n| n.dispatch_id == owned);
         let mut waiters = Vec::new();
         if let Some(disp) = self.dispatches.get_mut(dispatch_id) {
-            disp.notified = true;
-            if disp.stop.is_none() {
-                disp.stop = Some(cause);
-            }
+            disp.state.mark_stopped();
             disp.cancel.cancel();
             waiters.push(disp.done.clone());
         }
@@ -434,7 +499,7 @@ impl State {
             .map(|(id, _)| id.clone())
             .collect();
         for task_id in task_ids {
-            if let Some(done) = self.stop_task_entry(&task_id, cause) {
+            if let Some(done) = self.stop_task_entry(&task_id) {
                 waiters.push(done);
             }
         }
@@ -444,14 +509,11 @@ impl State {
     pub fn stop_target(
         &mut self,
         raw: &str,
-        cause: StopCause,
     ) -> Result<(Target, Vec<watch::Receiver<bool>>), ToolError> {
         let target = self.resolve_target(raw)?;
         let waiters = match &target {
-            Target::Task { task_id, .. } => {
-                self.stop_task_entry(task_id, cause).into_iter().collect()
-            }
-            Target::Dispatch(id) => self.stop_dispatch_entry(id, cause),
+            Target::Task { task_id, .. } => self.stop_task_entry(task_id).into_iter().collect(),
+            Target::Dispatch(id) => self.stop_dispatch_entry(id),
         };
         if !waiters.is_empty() {
             self.revision = self.revision.wrapping_add(1);
@@ -475,11 +537,11 @@ impl State {
         if fg_ids.is_empty() {
             return;
         }
-        if record.mode == "chain" {
-            let _ = self.stop_dispatch_entry(dispatch_id, StopCause::Turn);
+        if DispatchMode::parse(&record.mode) == Some(DispatchMode::Chain) {
+            let _ = self.stop_dispatch_entry(dispatch_id);
         } else {
             for id in fg_ids {
-                let _ = self.stop_task_entry(&id, StopCause::Turn);
+                let _ = self.stop_task_entry(&id);
             }
         }
         self.revision = self.revision.wrapping_add(1);
@@ -497,14 +559,12 @@ impl State {
         }
     }
 
-    pub fn stop_all(&mut self, cause: StopCause) -> Vec<watch::Receiver<bool>> {
-        if cause == StopCause::Session {
-            self.notifications.clear();
-        }
+    pub fn stop_all(&mut self) -> Vec<watch::Receiver<bool>> {
+        self.notifications.clear();
         let ids: Vec<String> = self.dispatches.keys().cloned().collect();
         let mut waiters = Vec::new();
         for id in ids {
-            waiters.extend(self.stop_dispatch_entry(&id, cause));
+            waiters.extend(self.stop_dispatch_entry(&id));
         }
         if !waiters.is_empty() {
             self.revision = self.revision.wrapping_add(1);
@@ -524,7 +584,7 @@ impl State {
             .collect();
         for id in &settled_ids {
             if let Some(entry) = self.tasks.get_mut(id) {
-                entry.notified = true;
+                entry.settlement.mark_notified();
             }
         }
         self.suppress_notifications_for(|n| settled_ids.contains(&n.task_id));
@@ -534,7 +594,7 @@ impl State {
         let Some(record) = self.records.get(dispatch_id) else {
             return;
         };
-        if record.mode == "chain" {
+        if DispatchMode::parse(&record.mode) == Some(DispatchMode::Chain) {
             return;
         }
         let task = &record.tasks[index];
@@ -544,10 +604,10 @@ impl State {
         let Some(entry) = self.tasks.get_mut(&task.id) else {
             return;
         };
-        if entry.notified || entry.stop.is_some() {
+        if !entry.settlement.can_notify() {
             return;
         }
-        entry.notified = true;
+        entry.settlement.mark_notified();
         let (pointer, item) = build_task_notification(&record.id, index, task);
         self.push_notification(task.id.clone(), record.id.clone(), pointer, item);
     }
@@ -556,16 +616,16 @@ impl State {
         let Some(record) = self.records.get(dispatch_id) else {
             return;
         };
-        if record.mode != "chain" || !record.background {
+        if DispatchMode::parse(&record.mode) != Some(DispatchMode::Chain) || !record.background {
             return;
         }
         let Some(disp) = self.dispatches.get_mut(dispatch_id) else {
             return;
         };
-        if disp.notified || disp.stop.is_some() {
+        if !disp.state.can_notify() {
             return;
         }
-        disp.notified = true;
+        disp.state.mark_notified();
         if let Some((pointer, item)) = build_chain_notification(record) {
             let record_id = record.id.clone();
             self.push_notification(record_id.clone(), record_id, pointer, item);

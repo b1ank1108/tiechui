@@ -63,6 +63,8 @@ pub enum Steered {
     Pending(u64),
 }
 
+use crate::agents::ScopedItemId;
+
 /// An item produced inside a sub-agent rather than by the root thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChildOf {
@@ -71,21 +73,91 @@ pub struct ChildOf {
     pub agent_id: String,
 }
 
+/// A sub-agent item whose item id(s) are guaranteed by construction to be scoped.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ScopedKnownItem {
+    AssistantMessage {
+        id: ScopedItemId,
+        text: String,
+    },
+    Thinking {
+        id: ScopedItemId,
+        text: String,
+    },
+    ToolCall {
+        id: ScopedItemId,
+        name: String,
+        arguments: serde_json::Value,
+    },
+    ToolResult {
+        id: ScopedItemId,
+        call_id: ScopedItemId,
+        output: serde_json::Value,
+        is_error: bool,
+    },
+}
+
+impl ScopedKnownItem {
+    pub fn id(&self) -> &ScopedItemId {
+        match self {
+            Self::AssistantMessage { id, .. }
+            | Self::Thinking { id, .. }
+            | Self::ToolCall { id, .. }
+            | Self::ToolResult { id, .. } => id,
+        }
+    }
+
+    pub fn into_known(self) -> KnownItem {
+        match self {
+            Self::AssistantMessage { id, text } => KnownItem::AssistantMessage {
+                id: id.into_item_id(),
+                text,
+            },
+            Self::Thinking { id, text } => KnownItem::Thinking {
+                id: id.into_item_id(),
+                text,
+            },
+            Self::ToolCall {
+                id,
+                name,
+                arguments,
+            } => KnownItem::ToolCall {
+                id: id.into_item_id(),
+                name,
+                arguments,
+            },
+            Self::ToolResult {
+                id,
+                call_id,
+                output,
+                is_error,
+            } => KnownItem::ToolResult {
+                id: id.into_item_id(),
+                call_id: call_id.into_item_id(),
+                output,
+                is_error,
+            },
+        }
+    }
+}
+
 /// An item and where it was produced.
 #[derive(Debug, Clone, PartialEq)]
-pub struct BackendItem {
-    pub item: KnownItem,
-    /// `Some` for an item of a sub-agent. Its id must differ from every root item's and every
-    /// other sub-agent's, such as `<agent id>:<item id>`.
-    pub child_of: Option<ChildOf>,
+pub enum BackendItem {
+    Root(KnownItem),
+    Child {
+        item: ScopedKnownItem,
+        child_of: ChildOf,
+    },
 }
 
 impl BackendItem {
     pub fn root(item: KnownItem) -> Self {
-        Self {
-            item,
-            child_of: None,
-        }
+        Self::Root(item)
+    }
+
+    pub fn child(child_of: ChildOf, item: ScopedKnownItem) -> Self {
+        Self::Child { item, child_of }
     }
 }
 

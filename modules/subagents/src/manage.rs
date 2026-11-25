@@ -12,7 +12,7 @@ use crate::{
     output,
     params::{ResultLookup, dispatch_spec, list_spec, result_spec, send_spec, stop_spec},
     result_id,
-    state::{StopCause, Target, add_token_usage},
+    state::{DispatchMode, Target, add_token_usage},
 };
 
 const USAGE: &str = "Usage: /subagents [background|stop <id>]";
@@ -126,7 +126,7 @@ impl ManageTool {
             if state.session != ctx.scope.thread_id.0 {
                 return Err(ToolError("Subagents belong to another session".into()));
             }
-            state.stop_target(id, StopCause::Request)?
+            state.stop_target(id)?
         };
         self.service.changed();
         wait_done(waiters, Duration::from_secs(5)).await;
@@ -277,7 +277,7 @@ fn format_dispatch_target(
         .records
         .get(dispatch_id)
         .ok_or_else(|| unknown_result_error(state, requested))?;
-    if record.mode == "single" && record.tasks.len() == 1 {
+    if DispatchMode::parse(&record.mode) == Some(DispatchMode::Single) && record.tasks.len() == 1 {
         let task = aggregate_task(state, dispatch_id, 0)
             .ok_or_else(|| unknown_result_error(state, requested))?;
         return Ok(format_task_result(dispatch_id, &task));
@@ -294,7 +294,7 @@ fn unknown_result_error(state: &crate::state::State, id: &str) -> ToolError {
         })
         .collect();
     for record in state.ordered_records() {
-        if record.mode == "chain" {
+        if DispatchMode::parse(&record.mode) == Some(DispatchMode::Chain) {
             available.push(format!("{} (chain)", record.id));
         }
     }
@@ -587,7 +587,7 @@ impl Service {
             }
             (Some("stop"), Some(id)) => {
                 let mut state = self.lock_state()?;
-                let (_, waiters) = state.stop_target(id, StopCause::Request)?;
+                let (_, waiters) = state.stop_target(id)?;
                 drop(state);
                 self.changed();
                 Ok(if waiters.is_empty() {
@@ -607,7 +607,7 @@ impl Service {
         } else if let Some(target) = data["background"].as_str() {
             state.promote_target(target)?;
         } else if let Some(target) = data["stop"].as_str().or_else(|| data["cancel"].as_str()) {
-            state.stop_target(target, StopCause::Request)?;
+            state.stop_target(target)?;
         }
         drop(state);
         self.changed();

@@ -3,15 +3,11 @@
 //! lifecycle as `Subagent` updates. A sub-agent's turn never ends the root turn.
 
 use serde_json::{Value, json};
-use tiechui_protocol::{ItemId, KnownItem, SubagentState};
+use tiechui_protocol::{ItemId, SubagentState};
 
 use super::{ToolStub, Translator, TurnBody, debug, items, tool_dones, tool_starts};
-use crate::backend::{BackendEvent, BackendItem, ChildOf, SubagentUpdate};
-
-/// A sub-agent's item id: Codex's item ids are only unique within a thread.
-pub fn scoped(thread: &str, item: &str) -> String {
-    format!("{thread}:{item}")
-}
+use crate::agents::{self, ScopedItemId};
+use crate::backend::{BackendEvent, BackendItem, ChildOf, ScopedKnownItem, SubagentUpdate};
 
 pub struct Agent {
     parent_call_id: ItemId,
@@ -128,11 +124,11 @@ impl Translator {
         if self.is_root(sender) {
             ItemId(call_id.to_owned())
         } else {
-            ItemId(scoped(sender, call_id))
+            agents::scoped(sender, call_id).into_item_id()
         }
     }
 
-    async fn child_event(&mut self, thread: &str, item: KnownItem) -> bool {
+    async fn child_event(&mut self, thread: &str, item: ScopedKnownItem) -> bool {
         let Some(agent) = self.agents.get(thread) else {
             return true;
         };
@@ -142,36 +138,34 @@ impl Translator {
         };
         self.note_derived();
         self.out
-            .emit_after_flush(BackendEvent::ItemCompleted(BackendItem {
-                item,
-                child_of: Some(child_of),
-            }))
+            .emit_after_flush(BackendEvent::ItemCompleted(BackendItem::child(
+                child_of, item,
+            )))
             .await
     }
 
     async fn child_call(
         &mut self,
         thread: &str,
-        stub: &ToolStub,
-        result: Option<(Value, bool)>,
+        stub: &ToolStub<ScopedItemId>,
+        result: Option<(ScopedItemId, Value, bool)>,
     ) -> bool {
-        let call = ItemId(stub.id.clone());
-        let announced = KnownItem::ToolCall {
-            id: call.clone(),
+        let announced = ScopedKnownItem::ToolCall {
+            id: stub.id.clone(),
             name: stub.name.clone(),
             arguments: stub.arguments.clone(),
         };
         if !self.child_event(thread, announced).await {
             return false;
         }
-        let Some((output, is_error)) = result else {
+        let Some((result_id, output, is_error)) = result else {
             return true;
         };
         self.child_event(
             thread,
-            KnownItem::ToolResult {
-                id: ItemId(format!("{}:result", stub.id)),
-                call_id: call,
+            ScopedKnownItem::ToolResult {
+                id: result_id,
+                call_id: stub.id.clone(),
                 output,
                 is_error,
             },
@@ -185,11 +179,13 @@ impl Translator {
             self.complete_call(&stub.id, &stub.name, stub.arguments, output, false)
                 .await
         } else {
+            let result_id = agents::scoped(thread, &format!("{}:result", stub.id));
             let scoped_stub = ToolStub {
-                id: scoped(thread, &stub.id),
-                ..stub
+                id: agents::scoped(thread, &stub.id),
+                name: stub.name,
+                arguments: stub.arguments,
             };
-            self.child_call(thread, &scoped_stub, Some((output, false)))
+            self.child_call(thread, &scoped_stub, Some((result_id, output, false)))
                 .await
         }
     }
@@ -216,7 +212,7 @@ impl Translator {
         let Some(id) = item["id"].as_str() else {
             return true;
         };
-        let id = ItemId(scoped(thread, id));
+        let id = agents::scoped(thread, id);
         let text = if kind == "agentMessage" {
             item["text"].as_str().unwrap_or_default().to_owned()
         } else {
@@ -240,9 +236,9 @@ impl Translator {
             return true;
         }
         let known = if kind == "agentMessage" {
-            KnownItem::AssistantMessage { id, text }
+            ScopedKnownItem::AssistantMessage { id, text }
         } else {
-            KnownItem::Thinking { id, text }
+            ScopedKnownItem::Thinking { id, text }
         };
         self.child_event(thread, known).await
     }
@@ -251,10 +247,10 @@ impl Translator {
         let Some((id, calls)) = tool_starts(kind, item) else {
             return true;
         };
-        let stubs: Vec<ToolStub> = calls
+        let stubs: Vec<ToolStub<ScopedItemId>> = calls
             .into_iter()
             .map(|(name, arguments, call_id)| ToolStub {
-                id: scoped(thread, &call_id),
+                id: agents::scoped(thread, &call_id),
                 name,
                 arguments,
             })
@@ -264,7 +260,7 @@ impl Translator {
                 return false;
             }
         }
-        self.child_tools.insert(scoped(thread, &id), stubs);
+        self.child_tools.insert(agents::scoped(thread, &id), stubs);
         true
     }
 
@@ -272,26 +268,31 @@ impl Translator {
         let Some((id, dones)) = tool_dones(kind, item) else {
             return true;
         };
-        let announced = self.child_tools.remove(&scoped(thread, &id)).is_some();
+        let announced = self
+            .child_tools
+            .remove(&agents::scoped(thread, &id))
+            .is_some();
         for done in dones {
-            let stub = ToolStub {
-                id: scoped(thread, &done.id),
-                name: done.name,
-                arguments: done.arguments,
-            };
+            let call_id = agents::scoped(thread, &done.id);
+            let result_id = agents::scoped(thread, &format!("{}:result", done.id));
             let sent = if announced {
                 self.child_event(
                     thread,
-                    KnownItem::ToolResult {
-                        id: ItemId(format!("{}:result", stub.id)),
-                        call_id: ItemId(stub.id.clone()),
+                    ScopedKnownItem::ToolResult {
+                        id: result_id,
+                        call_id,
                         output: done.output,
                         is_error: done.is_error,
                     },
                 )
                 .await
             } else {
-                self.child_call(thread, &stub, Some((done.output, done.is_error)))
+                let stub = ToolStub {
+                    id: call_id,
+                    name: done.name,
+                    arguments: done.arguments,
+                };
+                self.child_call(thread, &stub, Some((result_id, done.output, done.is_error)))
                     .await
             };
             if !sent {
@@ -440,8 +441,7 @@ impl Translator {
         if !self.withdraw_approvals_of(Some(thread)).await {
             return false;
         }
-        let prefix = scoped(thread, "");
-        self.child_tools.retain(|id, _| !id.starts_with(&prefix));
+        self.child_tools.retain(|id, _| !id.belongs_to(thread));
         self.set_state(thread, state, message).await
     }
 

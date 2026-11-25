@@ -5,6 +5,7 @@
 //! already consumes for native sessions.
 
 pub mod acp;
+pub mod agents;
 pub mod agy;
 mod backend;
 mod claude;
@@ -17,10 +18,11 @@ mod registry;
 mod rpc;
 mod session;
 
+pub use agents::ScopedItemId;
 pub use agy::AgyDriver;
 pub use backend::{
-    Backend, BackendEvent, BackendItem, ChildOf, CommandAction, StartParams, Started, Steered,
-    SubagentUpdate,
+    Backend, BackendEvent, BackendItem, ChildOf, CommandAction, ScopedKnownItem, StartParams,
+    Started, Steered, SubagentUpdate,
 };
 pub use claude::ClaudeDriver;
 pub use codex::CodexDriver;

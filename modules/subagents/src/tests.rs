@@ -2310,3 +2310,64 @@ async fn reserved_default_name_is_rejected_in_discovery_and_dispatch_without_aff
     assert_eq!(requests[0].system, "");
     assert_eq!(requests[1].system, "");
 }
+
+#[test]
+fn dispatch_mode_preserves_wire_strings_and_roundtrips_json() {
+    use crate::state::DispatchMode;
+
+    for (mode, wire) in [
+        (DispatchMode::Single, "single"),
+        (DispatchMode::Parallel, "parallel"),
+        (DispatchMode::Chain, "chain"),
+    ] {
+        assert_eq!(mode.as_str(), wire);
+        assert_eq!(DispatchMode::parse(wire), Some(mode));
+        let encoded = serde_json::to_value(mode).unwrap();
+        assert_eq!(encoded, json!(wire));
+        let decoded: DispatchMode = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, mode);
+    }
+    assert_eq!(DispatchMode::parse("unknown"), None);
+}
+
+#[test]
+fn settlement_and_dispatch_state_prevent_duplicate_or_stopped_notifications() {
+    use crate::state::{DispatchState, TaskSettlement};
+
+    let mut task = TaskSettlement::Pending;
+    assert!(task.can_notify());
+    task.mark_notified();
+    assert!(!task.can_notify());
+    assert_eq!(task, TaskSettlement::Notified);
+    task.mark_stopped();
+    assert!(!task.can_notify());
+    assert_eq!(task, TaskSettlement::Stopped);
+    task.mark_notified();
+    assert_eq!(task, TaskSettlement::Stopped);
+
+    let mut fg = DispatchState::initial(false);
+    assert_eq!(fg, DispatchState::Foreground);
+    assert!(!fg.is_detached());
+    assert!(fg.can_notify());
+    fg.detach();
+    assert_eq!(fg, DispatchState::Detached);
+    assert!(fg.is_detached());
+    assert!(fg.can_notify());
+    fg.mark_notified();
+    assert_eq!(fg, DispatchState::Notified);
+    assert!(fg.is_detached());
+    assert!(!fg.can_notify());
+
+    let mut stopped_fg = DispatchState::initial(false);
+    stopped_fg.mark_stopped();
+    assert!(!stopped_fg.can_notify());
+    stopped_fg.detach();
+    assert_eq!(stopped_fg, DispatchState::Stopped);
+    stopped_fg.mark_notified();
+    assert_eq!(stopped_fg, DispatchState::Stopped);
+
+    let bg = DispatchState::initial(true);
+    assert_eq!(bg, DispatchState::Detached);
+    assert!(bg.is_detached());
+    assert!(bg.can_notify());
+}

@@ -9,7 +9,7 @@ use tiechui_plugin_api::{
     *,
 };
 
-use crate::{MAX_CONCURRENT_TASKS, MAX_PARALLEL_TASKS, definitions};
+use crate::{MAX_CONCURRENT_TASKS, MAX_PARALLEL_TASKS, definitions, state::DispatchMode};
 
 fn task_item_schema(thinking: &Value, allow_fork: bool) -> Value {
     let mut props = serde_json::Map::from_iter([
@@ -244,7 +244,7 @@ fn reject_chain_fork_flag(value: &Value) -> Result<(), ToolError> {
     Ok(())
 }
 
-fn parse_mode(value: &Value) -> Result<(&'static str, Option<bool>, Vec<RawTask>), ToolError> {
+fn parse_mode(value: &Value) -> Result<(DispatchMode, Option<bool>, Vec<RawTask>), ToolError> {
     let top_bg = parse_top_background(value)?;
     reject_chain_fork_flag(value)?;
     let single = ["task", "agent", "name", "fork", "cwd", "model", "thinking"]
@@ -257,14 +257,14 @@ fn parse_mode(value: &Value) -> Result<(&'static str, Option<bool>, Vec<RawTask>
         return Err(ToolError("Use exactly one of task, tasks, or chain".into()));
     }
     if let Some(parsed) = parse_task_array(value, "tasks")? {
-        return Ok(("parallel", top_bg, parsed));
+        return Ok((DispatchMode::Parallel, top_bg, parsed));
     }
     if let Some(parsed) = parse_task_array(value, "chain")? {
-        return Ok(("chain", top_bg, parsed));
+        return Ok((DispatchMode::Chain, top_bg, parsed));
     }
     let parsed: RawTask =
         serde_json::from_value(value.clone()).map_err(|e| ToolError(e.to_string()))?;
-    Ok(("single", top_bg, vec![parsed]))
+    Ok((DispatchMode::Single, top_bg, vec![parsed]))
 }
 
 fn validate_name(raw: Option<String>) -> Result<Option<String>, ToolError> {
@@ -343,12 +343,12 @@ fn ensure_unique_batch_names(tasks: &[ValidatedTask]) -> Result<(), ToolError> {
 
 pub(crate) fn parameters(
     value: &Value,
-) -> Result<(&'static str, Option<bool>, Vec<ValidatedTask>), ToolError> {
+) -> Result<(DispatchMode, Option<bool>, Vec<ValidatedTask>), ToolError> {
     let (mode, top_bg, raw_tasks) = parse_mode(value)?;
     if raw_tasks.is_empty() {
         return Err(ToolError("Tasks must not be empty".into()));
     }
-    if mode == "parallel" && raw_tasks.len() > MAX_PARALLEL_TASKS {
+    if mode == DispatchMode::Parallel && raw_tasks.len() > MAX_PARALLEL_TASKS {
         return Err(ToolError(format!(
             "At most {MAX_PARALLEL_TASKS} parallel tasks are allowed"
         )));
@@ -357,7 +357,7 @@ pub(crate) fn parameters(
         .into_iter()
         .map(validate_raw_task)
         .collect::<Result<Vec<_>, _>>()?;
-    if mode == "chain" && tasks.iter().any(|task| task.fork) {
+    if mode == DispatchMode::Chain && tasks.iter().any(|task| task.fork) {
         return Err(ToolError(
             "`fork: true` is not supported in `chain` mode".into(),
         ));
@@ -469,7 +469,7 @@ fn prepare_task(
 }
 
 pub(crate) fn prepare_tasks(
-    mode: &str,
+    mode: DispatchMode,
     top_bg: Option<bool>,
     tasks: Vec<ValidatedTask>,
     catalog: &definitions::Catalog,
@@ -479,7 +479,7 @@ pub(crate) fn prepare_tasks(
         .into_iter()
         .map(|task| prepare_task(task, top_bg, catalog, runner))
         .collect::<Result<Vec<_>, _>>()?;
-    if mode == "chain"
+    if mode == DispatchMode::Chain
         && prepared
             .windows(2)
             .any(|pair| pair[0].background != pair[1].background)

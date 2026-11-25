@@ -5,7 +5,7 @@
 //! `NAME=value` lines. A launch with index N (0-based, counted in the log) plays
 //! `<script>.<N>` when that file exists, else `<script>`.
 //!
-//! Script steps, one JSON object per line:
+//! Script steps, one JSON object per line (strictly deserialized into `ClaudeStep`):
 //! - `{"expect": {..}}`: read one inbound line; it must contain every key of the object
 //!   (objects match by subset). A mismatch is logged and exits with 3.
 //! - `{"emit": {..}}`: write the frame; any string `"$id"` takes the `request_id` of the last
@@ -20,42 +20,24 @@
 
 #![allow(clippy::unwrap_used, clippy::print_stdout, clippy::zombie_processes)]
 
+#[path = "support/fake_runtime.rs"]
+mod fake_runtime;
+
 use std::io::{BufRead, Write};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+use fake_runtime::{
+    ClaudeStep, FAKE_CLAUDE_ENV_LOG, FAKE_CLAUDE_LOG, FAKE_CLAUDE_SCRIPT, FAKE_CLAUDE_VERSION,
+};
 use serde_json::Value;
-
-fn matches(expected: &Value, actual: &Value) -> bool {
-    match (expected, actual) {
-        (Value::Object(expected), Value::Object(actual)) => expected
-            .iter()
-            .all(|(key, value)| actual.get(key).is_some_and(|found| matches(value, found))),
-        (Value::Array(expected), Value::Array(actual)) => {
-            expected.len() == actual.len()
-                && expected.iter().zip(actual).all(|(e, a)| matches(e, a))
-        }
-        _ => expected == actual,
-    }
-}
-
-fn log(path: &Option<String>, line: &str) {
-    if let Some(path) = path
-        && let Ok(mut file) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-    {
-        let _ = writeln!(file, "{line}");
-    }
-}
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("--version") => {
             log_argv(&args);
-            let version = std::env::var("FAKE_CLAUDE_VERSION").unwrap_or("2.1.322".into());
+            let version = std::env::var(FAKE_CLAUDE_VERSION).unwrap_or("2.1.322".into());
             println!("{version} (Claude Code)");
         }
         #[cfg(unix)]
@@ -67,14 +49,14 @@ fn main() {
 }
 
 fn log_argv(args: &[String]) {
-    log(
-        &std::env::var("FAKE_CLAUDE_LOG").ok(),
+    fake_runtime::log(
+        &std::env::var(FAKE_CLAUDE_LOG).ok(),
         &serde_json::json!({ "argv": args }).to_string(),
     );
 }
 
 fn launch_index() -> usize {
-    let Ok(path) = std::env::var("FAKE_CLAUDE_LOG") else {
+    let Ok(path) = std::env::var(FAKE_CLAUDE_LOG) else {
         return 0;
     };
     std::fs::read_to_string(path)
@@ -102,14 +84,14 @@ fn serve(args: &[String]) {
         .stderr(Stdio::null());
     #[cfg(unix)]
     sleeper.arg(watch_parent().to_string());
-    let base = std::env::var("FAKE_CLAUDE_SCRIPT").unwrap();
+    let base = std::env::var(FAKE_CLAUDE_SCRIPT).unwrap();
     let numbered = format!("{base}.{}", launch_index());
     let script = std::fs::read_to_string(&numbered)
         .or_else(|_| std::fs::read_to_string(&base))
         .unwrap();
-    let log_path = std::env::var("FAKE_CLAUDE_LOG").ok();
+    let log_path = std::env::var(FAKE_CLAUDE_LOG).ok();
     log_argv(args);
-    if let Ok(path) = std::env::var("FAKE_CLAUDE_ENV_LOG") {
+    if let Ok(path) = std::env::var(FAKE_CLAUDE_ENV_LOG) {
         let lines: Vec<String> = std::env::vars().map(|(k, v)| format!("{k}={v}")).collect();
         std::fs::write(path, lines.join("\n")).unwrap();
     }
@@ -117,71 +99,53 @@ fn serve(args: &[String]) {
     let mut inbound = stdin.lock().lines();
     let mut stdout = std::io::stdout();
     let mut last_id = Value::Null;
-    for line in script.lines().filter(|line| !line.trim().is_empty()) {
-        let step: Value = serde_json::from_str(line).unwrap();
-        if let Some(expected) = step.get("expect") {
-            let actual = expect(&mut inbound, &log_path, expected);
-            if let Some(id) = actual.get("request_id") {
-                last_id = id.clone();
+    for (index, line) in script.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let step: ClaudeStep = match serde_json::from_str(line) {
+            Ok(step) => step,
+            Err(error) => {
+                let message = format!(
+                    "fake claude: invalid script step on line {}: {error}",
+                    index + 1
+                );
+                fake_runtime::log(&log_path, &message);
+                eprintln!("{message}");
+                std::process::exit(2);
             }
-        } else if let Some(frame) = step.get("emit") {
-            let mut frame = frame.clone();
-            replace_id(&mut frame, &last_id);
-            writeln!(stdout, "{frame}").unwrap();
-            stdout.flush().unwrap();
-        } else {
-            act(&step, &mut sleeper);
+        };
+        match step {
+            ClaudeStep::Expect(expected) => {
+                let actual = fake_runtime::expect_frame(
+                    &mut inbound,
+                    &log_path,
+                    &expected,
+                    false,
+                    "fake claude",
+                );
+                if let Some(id) = actual.get("request_id") {
+                    last_id = id.clone();
+                }
+            }
+            ClaudeStep::Emit(mut frame) => {
+                replace_id(&mut frame, &last_id);
+                writeln!(stdout, "{frame}").unwrap();
+                stdout.flush().unwrap();
+            }
+            ClaudeStep::SleepMs(ms) => fake_runtime::sleep_ms(ms),
+            ClaudeStep::Hang(true) => fake_runtime::hang(),
+            ClaudeStep::Hang(false) => {}
+            ClaudeStep::Stderr(text) => eprintln!("{text}"),
+            ClaudeStep::Exit(code) => std::process::exit(code),
+            ClaudeStep::SelfPid(file) => fake_runtime::write_self_pid(&file),
+            ClaudeStep::Write(write) => fake_runtime::write_file(&write),
+            ClaudeStep::Grandchild(file) => fake_runtime::spawn_grandchild(&mut sleeper, &file),
+            ClaudeStep::CloseStdin(true) => close_stdin(),
+            ClaudeStep::CloseStdin(false) => {}
         }
     }
-    for text in inbound.map_while(Result::ok) {
-        log(&log_path, &text);
-    }
-}
-
-fn expect(
-    inbound: &mut impl Iterator<Item = std::io::Result<String>>,
-    log_path: &Option<String>,
-    expected: &Value,
-) -> Value {
-    let Some(Ok(text)) = inbound.next() else {
-        log(log_path, "EOF while expecting");
-        std::process::exit(4);
-    };
-    log(log_path, &text);
-    let actual: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-    if !matches(expected, &actual) {
-        log(log_path, &format!("MISMATCH expected {expected}"));
-        eprintln!("fake claude: expected {expected}, got {text}");
-        std::process::exit(3);
-    }
-    actual
-}
-
-fn act(step: &Value, sleeper: &mut Command) {
-    if let Some(ms) = step.get("sleep_ms").and_then(Value::as_u64) {
-        std::thread::sleep(Duration::from_millis(ms));
-    } else if step.get("hang").is_some() {
-        loop {
-            std::thread::sleep(Duration::from_secs(3600));
-        }
-    } else if let Some(text) = step.get("stderr").and_then(Value::as_str) {
-        eprintln!("{text}");
-    } else if let Some(code) = step.get("exit").and_then(Value::as_i64) {
-        std::process::exit(code as i32);
-    } else if let Some(file) = step.get("self_pid").and_then(Value::as_str) {
-        std::fs::write(file, std::process::id().to_string()).unwrap();
-    } else if let Some(write) = step.get("write") {
-        std::fs::write(
-            write["path"].as_str().unwrap(),
-            write["content"].as_str().unwrap(),
-        )
-        .unwrap();
-    } else if let Some(file) = step.get("grandchild").and_then(Value::as_str) {
-        let child = sleeper.spawn().unwrap();
-        std::fs::write(file, child.id().to_string()).unwrap();
-    } else if step.get("close_stdin").is_some() {
-        close_stdin();
-    }
+    fake_runtime::drain_inbound(inbound, &log_path);
 }
 
 /// Replaces stdin with `/dev/null`, which closes this end of the pipe while descriptor 0 stays

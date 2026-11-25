@@ -20,7 +20,7 @@ use crate::{
     params::{
         PreparedTask, SendParams, parameters, parse_send_params, prepare_tasks, resolve_thinking,
     },
-    state::{ActiveDispatch, ActiveTask, StopCause, now_ms},
+    state::{ActiveDispatch, ActiveTask, DispatchMode, DispatchState, TaskSettlement, now_ms},
 };
 
 struct DoneSignal(watch::Sender<bool>);
@@ -60,7 +60,7 @@ struct TaskRun {
 struct BatchSpec {
     dispatch_id: String,
     call_id: String,
-    mode: String,
+    mode: DispatchMode,
     session_gen: u64,
     ctx: ToolContext,
     cancel: CancellationToken,
@@ -394,7 +394,7 @@ pub(crate) fn task_json(task: &AgentTask) -> Value {
 }
 
 pub(crate) fn result(record: &AgentDispatch) -> ToolOutput {
-    let text = if record.mode != "parallel"
+    let text = if DispatchMode::parse(&record.mode) != Some(DispatchMode::Parallel)
         && record
             .tasks
             .iter()
@@ -504,7 +504,7 @@ fn detach_mixed_background(state: &mut crate::state::State, id: &str) {
         state.revision = state.revision.wrapping_add(1);
     }
     if let Some(disp) = state.dispatches.get_mut(id) {
-        disp.detached = true;
+        disp.state.detach();
     }
 }
 
@@ -519,7 +519,7 @@ fn classify_record_progress(
     let bg_active = has_active_tasks(&record, true);
     if bg_active && record.tasks.iter().all(|t| t.background) {
         if let Some(disp) = state.dispatches.get_mut(id) {
-            disp.detached = true;
+            disp.state.detach();
         }
         return WaitStep::Promoted(record);
     }
@@ -596,7 +596,7 @@ impl Service {
             let detached = state
                 .dispatches
                 .get(dispatch_id)
-                .is_some_and(|d| d.detached);
+                .is_some_and(|d| d.state.is_detached());
             let record = state.records.get(dispatch_id)?;
             (!detached && !record.background).then(|| result(record))
         });
@@ -661,7 +661,7 @@ impl Service {
     fn start_dispatch(
         self: &Arc<Self>,
         id: &str,
-        mode: &str,
+        mode: DispatchMode,
         mut tasks: Vec<PreparedTask>,
         runner: Arc<dyn ChildRunner>,
         ctx: &ToolContext,
@@ -691,7 +691,7 @@ impl Service {
         let record = AgentDispatch {
             id: dispatch_id.clone(),
             session_id: ctx.scope.thread_id.0.clone(),
-            mode: mode.into(),
+            mode: mode.as_str().into(),
             background: all_background,
             started_at,
             tasks: tasks
@@ -708,12 +708,10 @@ impl Service {
         state.dispatches.insert(
             dispatch_id.clone(),
             ActiveDispatch {
-                mode: mode.into(),
+                mode,
                 cancel: dispatch_cancel.clone(),
                 done: disp_done_rx.clone(),
-                detached: all_background,
-                stop: None,
-                notified: false,
+                state: DispatchState::initial(all_background),
             },
         );
         let runs = register_task_runs(
@@ -732,7 +730,7 @@ impl Service {
         let batch = BatchSpec {
             dispatch_id: dispatch_id.clone(),
             call_id: id.to_owned(),
-            mode: mode.to_owned(),
+            mode,
             session_gen,
             ctx: ctx.clone(),
             cancel: dispatch_cancel,
@@ -773,7 +771,7 @@ impl Service {
         &self,
         arguments: &Value,
         ctx: &ToolContext,
-    ) -> Result<(&'static str, Vec<PreparedTask>, Arc<dyn ChildRunner>), ToolError> {
+    ) -> Result<(DispatchMode, Vec<PreparedTask>, Arc<dyn ChildRunner>), ToolError> {
         if !ctx.scope.thread_id.0.is_empty() {
             validate_safe_segment(&ctx.scope.thread_id.0, "session identifier")?;
         }
@@ -789,7 +787,7 @@ impl Service {
     async fn launch_and_finish(
         self: &Arc<Self>,
         call_id: &str,
-        mode: &str,
+        mode: DispatchMode,
         tasks: Vec<PreparedTask>,
         runner: Arc<dyn ChildRunner>,
         ctx: &ToolContext,
@@ -952,7 +950,7 @@ impl Service {
             }
         };
         let (prepared, runner) = self.prepare_resume(prev, params, &ctx).await?;
-        self.launch_and_finish(&call.id, "single", vec![prepared], runner, &ctx)
+        self.launch_and_finish(&call.id, DispatchMode::Single, vec![prepared], runner, &ctx)
             .await
     }
 
@@ -1012,7 +1010,7 @@ impl Service {
         runs: Vec<TaskRun>,
         runner: Arc<dyn ChildRunner>,
     ) {
-        if batch.mode == "parallel" {
+        if batch.mode == DispatchMode::Parallel {
             let mut jobs = futures::stream::iter(
                 runs.into_iter()
                     .map(|run| self.run_task(run, runner.clone())),
@@ -1289,7 +1287,7 @@ impl Service {
 
     pub(crate) async fn quiesce_all(&self) {
         let waiters = match self.lock_state() {
-            Ok(mut state) => state.stop_all(StopCause::Session),
+            Ok(mut state) => state.stop_all(),
             Err(_) => return,
         };
         self.changed();
@@ -1300,7 +1298,7 @@ impl Service {
 fn register_task_runs(
     state: &mut crate::state::State,
     (dispatch_id, call_id): (&str, &str),
-    mode: &str,
+    mode: DispatchMode,
     session_gen: u64,
     tasks: Vec<PreparedTask>,
     ctx: &ToolContext,
@@ -1310,7 +1308,7 @@ fn register_task_runs(
         .into_iter()
         .enumerate()
         .map(|(index, task)| {
-            let cancel = if mode == "chain" {
+            let cancel = if mode == DispatchMode::Chain {
                 dispatch_cancel.child_token()
             } else {
                 CancellationToken::new()
@@ -1324,8 +1322,7 @@ fn register_task_runs(
                     cancel: cancel.clone(),
                     steer: steer_tx,
                     done: done_rx,
-                    stop: None,
-                    notified: false,
+                    settlement: TaskSettlement::Pending,
                 },
             );
             TaskRun {
