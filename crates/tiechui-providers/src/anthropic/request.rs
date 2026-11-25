@@ -272,8 +272,10 @@ pub(crate) fn encode(request: &ModelRequest, model: &ModelConfig) -> Result<Valu
         ));
     }
     // The anchor hits even when the last step added more blocks than the lookback covers.
-    if let (Some(cache), Some(tail)) = (&message_cache, tail) {
-        for (message, block) in anchor.into_iter().chain([tail]) {
+    if let Some(cache) = &message_cache
+        && (tail.is_some() || request.temporary_tail > 0)
+    {
+        for (message, block) in anchor.into_iter().chain(tail) {
             messages[message]["content"][block]["cache_control"] = cache.clone();
         }
     }
@@ -312,6 +314,9 @@ pub(crate) fn encode(request: &ModelRequest, model: &ModelConfig) -> Result<Valu
             last["cache_control"] = cache.clone();
         }
         body["tools"] = Value::Array(tools);
+        if request.forbid_tools {
+            body["tool_choice"] = json!({"type": "none"});
+        }
     }
     if let Some((thinking, effort)) = thinking {
         body["thinking"] = thinking;

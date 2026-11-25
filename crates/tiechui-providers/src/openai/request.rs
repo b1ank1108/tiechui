@@ -287,6 +287,9 @@ pub(crate) fn encode(
             tools.push(json!({"type":"function", "function":function}));
         }
         body["tools"] = json!(tools);
+        if request.forbid_tools && !request.tools.is_empty() {
+            body["tool_choice"] = json!("none");
+        }
     }
     if model.reasoning {
         if compat.thinking_format == ThinkingFormat::Deepseek {

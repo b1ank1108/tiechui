@@ -202,6 +202,9 @@ pub(crate) fn encode(
             tools.push(json!({"type":"function", "name":tool.name, "description":tool.description, "parameters":tool.input_schema, "strict":false}));
         }
         body["tools"] = json!(tools);
+        if request.forbid_tools && !request.tools.is_empty() {
+            body["tool_choice"] = json!("none");
+        }
     }
     if model.reasoning {
         let mut reasoning = json!({"summary":"auto"});

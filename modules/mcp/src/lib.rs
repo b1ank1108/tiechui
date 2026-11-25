@@ -1,5 +1,6 @@
 //! Session-owned MCP clients and live tool contributions.
 
+mod cache;
 mod client;
 mod http;
 pub mod oauth;
@@ -7,7 +8,7 @@ mod output;
 mod resources;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -47,10 +48,19 @@ pub struct ServerStatus {
     pub oauth: Option<String>,
 }
 
+pub(crate) struct LazyServer {
+    pub definition: McpServerDefinition,
+    pub cwd: PathBuf,
+    pub elicitation: Arc<dyn ElicitationHandler>,
+    pub fingerprint: String,
+    pub connect_lock: Arc<tokio::sync::Mutex<()>>,
+}
+
 struct Server {
     oauth: Option<oauth::OAuthStore>,
     status: ServerStatus,
     peer: Option<Peer<RoleClient>>,
+    lazy: Option<Arc<LazyServer>>,
     tools: Vec<rmcp::model::Tool>,
     resources: bool,
     timeout: Duration,
@@ -60,6 +70,7 @@ struct Inner {
     servers: RwLock<BTreeMap<String, Server>>,
     cancel: CancellationToken,
     network: NetworkConfig,
+    home: Option<PathBuf>,
 }
 
 struct Lifetime(CancellationToken);
@@ -137,90 +148,55 @@ impl McpModule {
         home: Option<&Path>,
         network: NetworkConfig,
     ) -> Self {
+        Self::start_inner(
+            definitions,
+            cwd,
+            project_trusted,
+            cancel,
+            elicitation,
+            home,
+            network,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_inner(
+        definitions: Vec<McpServerDefinition>,
+        cwd: &Path,
+        project_trusted: bool,
+        cancel: CancellationToken,
+        elicitation: Arc<dyn ElicitationHandler>,
+        home: Option<&Path>,
+        network: NetworkConfig,
+        use_cache: bool,
+    ) -> Self {
         let cancel = cancel.child_token();
         let inner = Arc::new(Inner {
             servers: RwLock::default(),
             cancel: cancel.clone(),
             network,
+            home: home.map(Path::to_owned),
         });
         let module = Self {
             inner: inner.clone(),
             _lifetime: Arc::new(Lifetime(cancel)),
         };
+        let tool_cache = if use_cache {
+            home.map(cache::load).unwrap_or_default()
+        } else {
+            cache::ToolCache::default()
+        };
         for definition in definitions {
-            let name = definition.name.clone();
-            let trusted = project_trusted
-                || !matches!(
-                    definition.origin,
-                    McpOrigin::Project(_) | McpOrigin::Plugin { project: true, .. }
-                );
-            let disabled = definition.config.enabled == Some(false) || !trusted;
-            let oauth = home
-                .zip(definition.config.url.as_deref())
-                .filter(|_| {
-                    definition.config.bearer_token_env_var.is_none()
-                        && !definition
-                            .config
-                            .http_headers
-                            .keys()
-                            .any(|key| key.eq_ignore_ascii_case("authorization"))
-                })
-                .map(|(home, url)| oauth::OAuthStore::new(home, &name, url, inner.network.clone()));
-            let origin = match &definition.origin {
-                McpOrigin::User(path) | McpOrigin::Project(path) => path.display().to_string(),
-                McpOrigin::Extension(id) => id.clone(),
-                McpOrigin::Plugin { name, root, .. } => format!("plugin:{name}:{}", root.display()),
-            };
-            let mut servers = inner.servers.write().unwrap_or_else(|e| e.into_inner());
-            if let Some(existing) = servers.get_mut(&name) {
-                existing
-                    .status
-                    .diagnostics
-                    .push(format!("Duplicate server from {origin} ignored"));
-                continue;
-            }
-            servers.insert(
-                name.clone(),
-                Server {
-                    oauth: oauth.clone(),
-                    status: ServerStatus {
-                        name: name.clone(),
-                        origin,
-                        state: if disabled {
-                            ServerState::Disabled
-                        } else {
-                            ServerState::Starting
-                        },
-                        tools: vec![],
-                        error: None,
-                        oauth: None,
-                        diagnostics: if !trusted {
-                            vec!["Untrusted project server ignored".into()]
-                        } else {
-                            definition
-                                .config
-                                .unknown
-                                .keys()
-                                .map(|key| format!("Unknown MCP key: {key}"))
-                                .collect()
-                        },
-                    },
-                    peer: None,
-                    tools: vec![],
-                    resources: false,
-                    timeout: Duration::from_secs(60),
-                },
+            register_server(
+                &inner,
+                definition,
+                cwd,
+                project_trusted,
+                &elicitation,
+                home,
+                &tool_cache,
             );
-            drop(servers);
-            if !disabled {
-                tokio::spawn(client::run_server(
-                    inner.clone(),
-                    definition,
-                    cwd.to_owned(),
-                    elicitation.clone(),
-                    oauth,
-                ));
-            }
         }
         module
     }
@@ -235,6 +211,55 @@ impl McpModule {
         cancel: CancellationToken,
         elicitation: Arc<dyn ElicitationHandler>,
         home: Option<&Path>,
+    ) -> Self {
+        Self::from_config_inner(
+            config,
+            sources,
+            cwd,
+            project,
+            trusted,
+            cancel,
+            elicitation,
+            home,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_config_live(
+        config: &ModuleConfig,
+        sources: &[Arc<dyn McpSource>],
+        cwd: &Path,
+        project: Option<&Path>,
+        trusted: bool,
+        cancel: CancellationToken,
+        elicitation: Arc<dyn ElicitationHandler>,
+        home: Option<&Path>,
+    ) -> Self {
+        Self::from_config_inner(
+            config,
+            sources,
+            cwd,
+            project,
+            trusted,
+            cancel,
+            elicitation,
+            home,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_config_inner(
+        config: &ModuleConfig,
+        sources: &[Arc<dyn McpSource>],
+        cwd: &Path,
+        project: Option<&Path>,
+        trusted: bool,
+        cancel: CancellationToken,
+        elicitation: Arc<dyn ElicitationHandler>,
+        home: Option<&Path>,
+        use_cache: bool,
     ) -> Self {
         let mut definitions: Vec<_> = config
             .mcp_servers
@@ -258,7 +283,7 @@ impl McpModule {
                 definition.config.enabled = Some(false);
             }
         }
-        Self::start_with_profile(
+        Self::start_inner(
             definitions,
             cwd,
             trusted,
@@ -266,7 +291,15 @@ impl McpModule {
             elicitation,
             home,
             config.network.clone(),
+            use_cache,
         )
+    }
+
+    pub fn has_starting(&self) -> bool {
+        let servers = self.inner.servers.read().unwrap_or_else(|e| e.into_inner());
+        servers
+            .values()
+            .any(|server| server.status.state == ServerState::Starting)
     }
 
     pub fn statuses(&self) -> Vec<ServerStatus> {
@@ -382,9 +415,9 @@ impl ToolSource for McpModule {
         }
         let mut tools: Vec<Arc<dyn Tool>> = Vec::new();
         for (name, server) in servers.iter() {
-            let Some(peer) = &server.peer else {
+            if server.peer.is_none() && server.lazy.is_none() {
                 continue;
-            };
+            }
             for tool in &server.tools {
                 let base = tool_name(name, &tool.name, false);
                 let mut schema = Value::Object((*tool.input_schema).clone());
@@ -410,20 +443,154 @@ impl ToolSource for McpModule {
                     },
                     server: name.clone(),
                     tool: tool.name.to_string(),
-                    peer: peer.clone(),
-                    timeout: server.timeout,
+                    cached_tool: tool.clone(),
+                    inner: Arc::downgrade(&self.inner),
                     session: self.inner.cancel.clone(),
-                    readable_resources: server.resources,
                 }));
             }
         }
         if servers
             .values()
-            .any(|server| server.peer.is_some() && server.resources)
+            .any(|server| (server.peer.is_some() || server.lazy.is_some()) && server.resources)
         {
             tools.extend(resources::tools(Arc::downgrade(&self.inner)));
         }
         tools
+    }
+}
+
+fn origin_label(origin: &McpOrigin) -> String {
+    match origin {
+        McpOrigin::User(path) | McpOrigin::Project(path) => path.display().to_string(),
+        McpOrigin::Extension(id) => id.clone(),
+        McpOrigin::Plugin { name, root, .. } => format!("plugin:{name}:{}", root.display()),
+    }
+}
+
+fn server_oauth(
+    home: Option<&Path>,
+    definition: &McpServerDefinition,
+    network: &NetworkConfig,
+) -> Option<oauth::OAuthStore> {
+    home.zip(definition.config.url.as_deref())
+        .filter(|_| {
+            definition.config.bearer_token_env_var.is_none()
+                && !definition
+                    .config
+                    .http_headers
+                    .keys()
+                    .any(|key| key.eq_ignore_ascii_case("authorization"))
+        })
+        .map(|(home, url)| oauth::OAuthStore::new(home, &definition.name, url, network.clone()))
+}
+
+type InitialServerState = (
+    ServerState,
+    Vec<rmcp::model::Tool>,
+    bool,
+    Option<Arc<LazyServer>>,
+);
+
+fn initial_server_state(
+    definition: &McpServerDefinition,
+    cwd: &Path,
+    disabled: bool,
+    elicitation: &Arc<dyn ElicitationHandler>,
+    tool_cache: &cache::ToolCache,
+) -> InitialServerState {
+    if disabled {
+        return (ServerState::Disabled, vec![], false, None);
+    }
+    if cache::is_stdio(&definition.config) {
+        let fp = cache::fingerprint(definition, cwd);
+        if let Some(entry) = tool_cache.servers.get(&fp) {
+            return (
+                ServerState::Ready,
+                entry.tools.clone(),
+                entry.resources,
+                Some(Arc::new(LazyServer {
+                    definition: definition.clone(),
+                    cwd: cwd.to_owned(),
+                    elicitation: elicitation.clone(),
+                    fingerprint: fp,
+                    connect_lock: Arc::new(tokio::sync::Mutex::new(())),
+                })),
+            );
+        }
+    }
+    (ServerState::Starting, vec![], false, None)
+}
+
+fn register_server(
+    inner: &Arc<Inner>,
+    definition: McpServerDefinition,
+    cwd: &Path,
+    project_trusted: bool,
+    elicitation: &Arc<dyn ElicitationHandler>,
+    home: Option<&Path>,
+    tool_cache: &cache::ToolCache,
+) {
+    let name = definition.name.clone();
+    let trusted = project_trusted
+        || !matches!(
+            definition.origin,
+            McpOrigin::Project(_) | McpOrigin::Plugin { project: true, .. }
+        );
+    let disabled = definition.config.enabled == Some(false) || !trusted;
+    let oauth = server_oauth(home, &definition, &inner.network);
+    let origin = origin_label(&definition.origin);
+    let mut servers = inner.servers.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = servers.get_mut(&name) {
+        existing
+            .status
+            .diagnostics
+            .push(format!("Duplicate server from {origin} ignored"));
+        return;
+    }
+    let diagnostics = if !trusted {
+        vec!["Untrusted project server ignored".into()]
+    } else {
+        definition
+            .config
+            .unknown
+            .keys()
+            .map(|key| format!("Unknown MCP key: {key}"))
+            .collect()
+    };
+    let timeout = tiechui_plugin_api::process::seconds(definition.config.tool_timeout_sec, 60.0)
+        .unwrap_or(Duration::from_secs(60));
+    let (state, tools, resources, lazy) =
+        initial_server_state(&definition, cwd, disabled, elicitation, tool_cache);
+    let spawn_eager = !disabled && lazy.is_none();
+    servers.insert(
+        name.clone(),
+        Server {
+            oauth: oauth.clone(),
+            status: ServerStatus {
+                name,
+                origin,
+                state,
+                tools: vec![],
+                error: None,
+                oauth: None,
+                diagnostics,
+            },
+            peer: None,
+            lazy,
+            tools,
+            resources,
+            timeout,
+        },
+    );
+    drop(servers);
+    if spawn_eager {
+        tokio::spawn(client::run_server(
+            inner.clone(),
+            definition,
+            cwd.to_owned(),
+            elicitation.clone(),
+            oauth,
+        ));
     }
 }
 

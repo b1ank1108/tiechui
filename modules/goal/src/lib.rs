@@ -174,7 +174,7 @@ impl RuntimeExtension for GoalRuntime {
                         s.revision = s.revision.wrapping_add(1);
                     }
                     "rewind.closed" => s.rewind = false,
-                    "rewind.committed" => {
+                    "rewind.committed" | "session.budget_exceeded" => {
                         s.wanted = false;
                         if s.active() {
                             s.status(Status::Paused)?;

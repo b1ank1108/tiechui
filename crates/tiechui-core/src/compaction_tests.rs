@@ -104,8 +104,19 @@ async fn manual_compaction_updates_summary_resumes_and_invalidates_usage_and_rec
     let compacted = store.build_context();
     assert!(format!("{compacted:?}").contains("SUMMARY_ONE"));
     assert!(!format!("{compacted:?}").contains("old history"));
+    let anchor_ctx = estimate::AnchorContext {
+        store: &store,
+        excluded: &HashSet::new(),
+        model: &origin("a"),
+        prefix: inspection::prefix(&compacted, &[]),
+        projected: false,
+        durable_messages: &compacted,
+        ephemeral_tail: &[],
+        usage_prefixes: &VecDeque::new(),
+        projections: &[],
+    };
     assert_eq!(
-        estimate::input(&store, &HashSet::new(), &compacted, &[]).unwrap(),
+        estimate::input(&anchor_ctx, &compacted, &[]).unwrap(),
         tiechui_providers::estimate::messages(&compacted)
     );
     assert!(
@@ -815,6 +826,7 @@ async fn short_cache_session_on_long_anthropic_model_cools_after_five_minutes() 
         registry.register_projection(probe.clone());
         let config = SessionConfig {
             compaction: CompactionConfig::default(),
+            session: Default::default(),
             model: model.clone(),
             thinking: None,
             providers: BTreeMap::from([("anth".into(), provider.clone())]),
@@ -1414,4 +1426,922 @@ async fn restored_context_is_budgeted_deduplicated_persisted_and_replayed_once()
             .collect::<Vec<_>>(),
         ["alpha", "beta"]
     );
+}
+
+fn script_stream(
+    scripts: &Mutex<VecDeque<Script>>,
+    requests: &mpsc::UnboundedSender<ModelRequest>,
+    request: ModelRequest,
+) -> Result<BoxStream<'static, Result<StreamEvent, ProviderError>>, ProviderError> {
+    requests.send(request).unwrap();
+    let script = scripts
+        .lock()
+        .unwrap()
+        .pop_front()
+        .expect("unexpected model request");
+    if let Some(error) = script.error {
+        return Err(error);
+    }
+    Ok(Box::pin(futures::stream::unfold(
+        script.steps,
+        |mut steps| async {
+            loop {
+                match steps.pop_front()? {
+                    Step::Panic => panic!("isolated provider fixture"),
+                    Step::Wait(wait) => {
+                        let _ = wait.await;
+                    }
+                    Step::Event(event) => return Some((Ok(event), steps)),
+                    Step::Error(error) => return Some((Err(error), steps)),
+                }
+            }
+        },
+    )))
+}
+
+struct MultiModelProvider {
+    scripts: Mutex<VecDeque<Script>>,
+    requests: mpsc::UnboundedSender<ModelRequest>,
+}
+
+#[async_trait]
+impl ModelProvider for MultiModelProvider {
+    fn capabilities(&self, model: &ModelId) -> ModelCapabilities {
+        if model.0.ends_with("plain") {
+            ModelCapabilities {
+                context_window: 10_000,
+                max_output: 1000,
+                reasoning: false,
+                images: false,
+            }
+        } else {
+            ModelCapabilities {
+                context_window: 10_000,
+                max_output: 1000,
+                reasoning: true,
+                images: true,
+            }
+        }
+    }
+
+    fn thinking_levels(&self, model: &ModelId) -> Vec<Option<ReasoningLevel>> {
+        if model.0.ends_with("plain") {
+            vec![None]
+        } else {
+            vec![None, Some(ReasoningLevel::Medium)]
+        }
+    }
+
+    async fn stream(
+        &self,
+        request: ModelRequest,
+        _: CancellationToken,
+    ) -> Result<BoxStream<'static, Result<StreamEvent, ProviderError>>, ProviderError> {
+        script_stream(&self.scripts, &self.requests, request)
+    }
+}
+
+fn multi_model_actor(
+    scripts: Vec<Script>,
+    model_id: &str,
+    thinking: Option<ReasoningLevel>,
+    registry: Registry,
+) -> (
+    tempfile::TempDir,
+    SessionActor,
+    mpsc::Sender<Submission>,
+    mpsc::UnboundedReceiver<ModelRequest>,
+) {
+    let root = tempfile::tempdir().unwrap();
+    let store = SessionStore::create(
+        &root.path().join("h"),
+        root.path(),
+        &CancellationToken::new(),
+    )
+    .unwrap();
+    let (tx, rx) = mpsc::unbounded_channel();
+    let provider = Arc::new(MultiModelProvider {
+        scripts: Mutex::new(scripts.into()),
+        requests: tx,
+    });
+    let config = SessionConfig {
+        compaction: CompactionConfig {
+            enabled: true,
+            reserve_tokens: 1000,
+            keep_recent_tokens: 10,
+            ..Default::default()
+        },
+        session: Default::default(),
+        model: ModelRef {
+            provider: "m".into(),
+            model: ModelId(model_id.into()),
+        },
+        thinking,
+        providers: BTreeMap::from([("m".into(), provider as Arc<dyn ModelProvider>)]),
+        registry,
+        retry: Arc::new(BoundedRetry::default()),
+        interactions: None,
+        epoch: SessionEpoch(0),
+        short_cache: false,
+    };
+    let (actor, submissions, _events, _state) = SessionActor::new(
+        store,
+        config,
+        actors::ActorOverrides::default(),
+        CancellationToken::new(),
+    );
+    (root, actor, submissions, rx)
+}
+
+async fn append_user_parts(actor: &mut SessionActor, content: Vec<Content>) {
+    actor
+        .append(EntryKind::Message {
+            message: Message {
+                role: Role::User,
+                content,
+                opaque: None,
+            },
+            model: None,
+            usage: None,
+            stop_reason: None,
+            reasoning: None,
+            details: None,
+        })
+        .await
+        .unwrap();
+}
+
+async fn assert_auto_matches_actual(
+    actor: &mut SessionActor,
+    rx: &mut mpsc::UnboundedReceiver<ModelRequest>,
+) {
+    let auto_est = actor.context_tokens(true).await.unwrap();
+    let _ = actor.request(Instant::now()).await.unwrap();
+    let req = rx.recv().await.unwrap();
+    let actual = tiechui_providers::estimate::input(&req.messages, &req.tools);
+    assert_eq!(auto_est, actual);
+    assert_eq!(req.input_tokens.unwrap(), actual);
+}
+
+struct DynamicToolSource(Mutex<Vec<Arc<dyn Tool>>>);
+impl tiechui_tools::ToolSource for DynamicToolSource {
+    fn tools(&self) -> Vec<Arc<dyn Tool>> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+struct DummyTool(ToolSpec);
+#[async_trait]
+impl Tool for DummyTool {
+    fn spec(&self) -> &ToolSpec {
+        &self.0
+    }
+    fn concurrency(&self, _: &serde_json::Value) -> Concurrency {
+        Concurrency::Shared
+    }
+    async fn run(&self, _: ToolCall, _: ToolContext) -> Result<ToolOutput, ToolError> {
+        Ok(ToolOutput::text("ok"))
+    }
+}
+
+struct FoldingProjector {
+    active: Arc<std::sync::atomic::AtomicBool>,
+    tail: Mutex<Vec<Message>>,
+}
+
+#[async_trait]
+impl tiechui_plugin_api::RequestProjection for FoldingProjector {
+    fn fold(
+        &self,
+        kind: &str,
+        data: &serde_json::Value,
+    ) -> Option<tiechui_plugin_api::ContextFold> {
+        (kind == "range.fold").then(|| tiechui_plugin_api::ContextFold {
+            before: data["before"].as_u64().unwrap_or(0),
+            after: data["after"].as_u64().unwrap_or(0),
+            prefix: 0,
+            forced: false,
+        })
+    }
+
+    async fn project(
+        &self,
+        context: tiechui_plugin_api::ProjectionContext,
+        _: CancellationToken,
+    ) -> Result<Option<tiechui_plugin_api::ProjectedRequest>, ToolError> {
+        if !self.active.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        let mut messages = vec![tiechui_plugin_api::ProjectedMessage {
+            source: None,
+            message: Message {
+                role: Role::User,
+                content: vec![text_content(
+                    "Folded range summary of earlier turns.".into(),
+                )],
+                opaque: None,
+            },
+        }];
+        if let Some((idx, last)) = context.messages.iter().enumerate().next_back() {
+            messages.push(tiechui_plugin_api::ProjectedMessage {
+                source: Some(idx),
+                message: last.clone(),
+            });
+        }
+        Ok(Some(tiechui_plugin_api::ProjectedRequest {
+            messages,
+            tail: self.tail.lock().unwrap().clone(),
+            entries: vec![],
+        }))
+    }
+}
+
+struct EphemeralTailExt(Mutex<Vec<Message>>);
+impl tiechui_plugin_api::RuntimeExtension for EphemeralTailExt {
+    fn event(
+        &self,
+        _: &tiechui_plugin_api::RuntimeEvent,
+        _: &tiechui_plugin_api::BranchView,
+    ) -> Result<tiechui_plugin_api::RuntimeOutput, ToolError> {
+        Ok(Default::default())
+    }
+    fn messages(&self) -> Vec<Message> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+#[tokio::test]
+async fn estimation_unifies_auto_compact_and_request_across_model_tool_and_fold_changes() {
+    {
+        let (_root, mut actor, _sub, mut rx) = multi_model_actor(
+            vec![
+                Script::events(vec![
+                    StreamEvent::ContentComplete {
+                        index: 0,
+                        content: Content::Thinking {
+                            text: "deep reasoning ".repeat(600),
+                            redacted: false,
+                            opaque: Some(OpaqueData("sig".into())),
+                        },
+                    },
+                    StreamEvent::ContentComplete {
+                        index: 1,
+                        content: text_content("answer from model a".into()),
+                    },
+                    StreamEvent::Finish {
+                        reason: StopReason::EndTurn,
+                        usage: Usage {
+                            input: 8500,
+                            output: 600,
+                            ..Default::default()
+                        },
+                    },
+                ]),
+                answer("answer from plain"),
+            ],
+            "m/vision",
+            Some(ReasoningLevel::Medium),
+            Registry::default(),
+        );
+        append_user_parts(
+            &mut actor,
+            vec![
+                Content::Image {
+                    mime_type: "image/png".into(),
+                    data: "AA==".into(),
+                },
+                text_content("inspect image".into()),
+            ],
+        )
+        .await;
+        let _ = run_main_step(&mut actor, &mut rx).await;
+
+        let next_model = ModelRef {
+            provider: "m".into(),
+            model: ModelId("m/plain".into()),
+        };
+        actor
+            .append(EntryKind::ModelChange {
+                model: next_model.clone(),
+            })
+            .await
+            .unwrap();
+        actor.model = next_model;
+        actor.thinking = None;
+        append_user_turn(&mut actor, "short follow-up").await;
+        assert_auto_matches_actual(&mut actor, &mut rx).await;
+    }
+
+    {
+        let dyn_tools = Arc::new(DynamicToolSource(Mutex::new(vec![])));
+        let mut registry = Registry::default();
+        registry.register_tool_source(dyn_tools.clone());
+        let (_root, mut actor, _sub, mut rx) = multi_model_actor(
+            vec![usage_answer("turn1", 500), answer("turn2")],
+            "m/plain",
+            None,
+            registry,
+        );
+        append_user_turn(&mut actor, "hello").await;
+        let _ = run_main_step(&mut actor, &mut rx).await;
+
+        let large_tools: Vec<Arc<dyn Tool>> = (0..35)
+            .map(|i| {
+                Arc::new(DummyTool(ToolSpec {
+                    name: format!("mcp__big__tool_{i:02}"),
+                    description:
+                        "Detailed tool documentation explaining parameters and constraints. "
+                            .repeat(8),
+                    input_schema: json!({"type":"object","properties":{"payload":{"type":"string","description":"Large parameter description text for schema estimation. ".repeat(4)}}}),
+                })) as Arc<dyn Tool>
+            })
+            .collect();
+        *dyn_tools.0.lock().unwrap() = large_tools;
+        append_user_turn(&mut actor, "now use tools").await;
+        assert_auto_matches_actual(&mut actor, &mut rx).await;
+    }
+
+    for anchored_turn in [true, false] {
+        let fold_active = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let projector = Arc::new(FoldingProjector {
+            active: fold_active.clone(),
+            tail: Mutex::new(vec![Message {
+                role: Role::User,
+                content: vec![text_content("Context maintenance hint tail. ".repeat(30))],
+                opaque: None,
+            }]),
+        });
+        let mut registry = Registry::default();
+        registry.register_projection(projector);
+        let first = if anchored_turn {
+            usage_answer("big response", 7200)
+        } else {
+            unmetered(text_content("big response".into()))
+        };
+        let (_root, mut actor, _sub, mut rx) =
+            multi_model_actor(vec![first, answer("after fold")], "m/plain", None, registry);
+        append_user_turn(&mut actor, &"large log output ".repeat(1400)).await;
+        let _ = run_main_step(&mut actor, &mut rx).await;
+
+        fold_active.store(true, Ordering::SeqCst);
+        actor
+            .append(EntryKind::Custom {
+                kind: "range.fold".into(),
+                data: json!({"before": 7200, "after": 400}),
+            })
+            .await
+            .unwrap();
+        append_user_turn(&mut actor, "next step").await;
+        assert_auto_matches_actual(&mut actor, &mut rx).await;
+    }
+
+    {
+        let ext = Arc::new(EphemeralTailExt(Mutex::new(vec![])));
+        let mut registry = Registry::default();
+        registry.register_runtime(ext.clone());
+        let (_root, mut actor, _sub, mut rx) = multi_model_actor(
+            vec![usage_answer("turn1", 800), answer("turn2")],
+            "m/plain",
+            None,
+            registry,
+        );
+        append_user_turn(&mut actor, "hello").await;
+        let _ = run_main_step(&mut actor, &mut rx).await;
+
+        let tail_msg = Message {
+            role: Role::User,
+            content: vec![text_content("<active_goal> ".repeat(300))],
+            opaque: None,
+        };
+        let tail_toks = tiechui_providers::estimate::messages([&tail_msg]);
+        *ext.0.lock().unwrap() = vec![tail_msg];
+        append_user_turn(&mut actor, "go").await;
+
+        let auto_est = actor.context_tokens(true).await.unwrap();
+        let _ = actor.request(Instant::now()).await.unwrap();
+        let req = rx.recv().await.unwrap();
+        let expected_anchored =
+            800 + tiechui_providers::estimate::messages([&Message {
+                role: Role::User,
+                content: vec![text_content("go".into())],
+                opaque: None,
+            }]) + tail_toks;
+        assert_eq!(auto_est, expected_anchored);
+        assert_eq!(req.input_tokens.unwrap(), expected_anchored);
+    }
+}
+
+struct CountingProjector(Arc<AtomicUsize>);
+#[async_trait]
+impl tiechui_plugin_api::RequestProjection for CountingProjector {
+    async fn project(
+        &self,
+        _: tiechui_plugin_api::ProjectionContext,
+        _: CancellationToken,
+    ) -> Result<Option<tiechui_plugin_api::ProjectedRequest>, ToolError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(None)
+    }
+}
+
+#[tokio::test]
+async fn auto_compact_reuses_projection_with_request_and_skips_stale_model_anchor() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let registered = calls.clone();
+    let mut h = harness(
+        vec![usage_answer("high on model a", 8950), answer("on plain")],
+        true,
+        move |registry| registry.register_projection(Arc::new(CountingProjector(registered))),
+    )
+    .await;
+    h.input("first", InputDelivery::FollowUp).await;
+    h.request().await;
+    h.end(TurnStatus::Completed).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(compactions(&h.seen), 0);
+
+    h.send(Op::SetModel {
+        provider: "fake".into(),
+        model: "plain".into(),
+    })
+    .await;
+    h.until(|e| matches!(e, EventKind::SessionUpdated { .. }))
+        .await;
+    h.input(&"short follow-up ".repeat(30), InputDelivery::FollowUp)
+        .await;
+    let req = h.request().await;
+    h.end(TurnStatus::Completed).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(compactions(&h.seen), 0);
+    assert_eq!(
+        req.input_tokens,
+        Some(tiechui_providers::estimate::input(
+            &req.messages,
+            &req.tools
+        ))
+    );
+    h.stop().await;
+}
+
+struct WarmCacheProvider {
+    scripts: Mutex<VecDeque<Script>>,
+    requests: mpsc::UnboundedSender<ModelRequest>,
+    ttl: Duration,
+    window: u64,
+}
+
+#[async_trait]
+impl ModelProvider for WarmCacheProvider {
+    fn prompt_cache_ttl(&self, _: &ModelId, _: bool) -> Option<Duration> {
+        Some(self.ttl)
+    }
+
+    fn capabilities(&self, _: &ModelId) -> ModelCapabilities {
+        ModelCapabilities {
+            context_window: self.window,
+            max_output: 1000,
+            reasoning: true,
+            images: true,
+        }
+    }
+
+    async fn stream(
+        &self,
+        request: ModelRequest,
+        _: CancellationToken,
+    ) -> Result<BoxStream<'static, Result<StreamEvent, ProviderError>>, ProviderError> {
+        script_stream(&self.scripts, &self.requests, request)
+    }
+}
+
+fn cached_answer(text: &str, input: u64, cache_write: u64) -> Script {
+    Script::events(vec![
+        StreamEvent::ContentComplete {
+            index: 0,
+            content: text_content(text.into()),
+        },
+        StreamEvent::Finish {
+            reason: StopReason::EndTurn,
+            usage: Usage {
+                input,
+                output: 12,
+                cache_read: 0,
+                cache_write,
+                ..Default::default()
+            },
+        },
+    ])
+}
+
+async fn warm_actor(
+    scripts: Vec<Script>,
+    compaction: CompactionConfig,
+    thinking: Option<ReasoningLevel>,
+    ttl: Duration,
+    window: u64,
+    configure: impl FnOnce(&mut Registry),
+) -> (
+    tempfile::TempDir,
+    SessionActor,
+    mpsc::Sender<Submission>,
+    mpsc::UnboundedReceiver<ModelRequest>,
+) {
+    let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let home = root.path().join("home");
+    let cwd = root.path().join("work");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let store = SessionStore::create(&home, &cwd, &CancellationToken::new()).unwrap();
+    let (tx, rx) = mpsc::unbounded_channel();
+    let provider = Arc::new(WarmCacheProvider {
+        scripts: Mutex::new(scripts.into()),
+        requests: tx,
+        ttl,
+        window,
+    });
+    let mut registry = Registry::default();
+    registry
+        .register_context_provider(Arc::new(StaticContext(vec!["stable system prompt".into()])));
+    let (s_tx, _) = mpsc::unbounded_channel();
+    let (f_tx, _) = mpsc::unbounded_channel();
+    let (l_tx, _) = mpsc::unbounded_channel();
+    registry
+        .register_tool(Arc::new(TestTool {
+            spec: ToolSpec {
+                name: "probe".into(),
+                description: "test probe tool".into(),
+                input_schema: json!({"type":"object"}),
+            },
+            gates: Mutex::new(HashMap::new()),
+            started: s_tx,
+            finished: f_tx,
+            runs: AtomicUsize::new(0),
+            arguments: Mutex::new(vec![]),
+            late: Mutex::new(None),
+            late_sent: l_tx,
+        }))
+        .unwrap();
+    configure(&mut registry);
+    let config = SessionConfig {
+        compaction,
+        session: Default::default(),
+        model: ModelRef {
+            provider: "warm".into(),
+            model: ModelId("warm/claude".into()),
+        },
+        thinking,
+        providers: BTreeMap::from([("warm".into(), provider as Arc<dyn ModelProvider>)]),
+        registry,
+        retry: Arc::new(BoundedRetry {
+            max_retries: 0,
+            ..Default::default()
+        }),
+        interactions: None,
+        epoch: SessionEpoch(0),
+        short_cache: false,
+    };
+    let (mut actor, submissions, _events, _state) = SessionActor::new(
+        store,
+        config,
+        actors::ActorOverrides::default(),
+        CancellationToken::new(),
+    );
+    actor.system = "stable system prompt".into();
+    (root, actor, submissions, rx)
+}
+
+async fn append_user_turn(actor: &mut SessionActor, text: &str) {
+    actor
+        .append(EntryKind::Message {
+            message: Message {
+                role: Role::User,
+                content: vec![text_content(text.into())],
+                opaque: None,
+            },
+            model: None,
+            usage: None,
+            stop_reason: None,
+            reasoning: None,
+            details: None,
+        })
+        .await
+        .unwrap();
+}
+
+async fn run_main_step(
+    actor: &mut SessionActor,
+    rx: &mut mpsc::UnboundedReceiver<ModelRequest>,
+) -> ModelRequest {
+    let (msg, outcome, origin, usage, reasoning) = actor.request(Instant::now()).await.unwrap();
+    let req = rx.recv().await.unwrap();
+    if usage.cache_read > 0 || usage.cache_write > 0 {
+        actor.cache_touch = Some((origin.clone(), Instant::now()));
+    }
+    actor
+        .persist_assistant(msg, origin, outcome.unwrap(), usage, reasoning)
+        .await
+        .unwrap();
+    req
+}
+
+#[tokio::test]
+async fn warm_summary_reuses_prefix_forbids_tools_disables_thinking_and_falls_back_on_overflow() {
+    let compaction = CompactionConfig {
+        enabled: true,
+        reserve_tokens: 1000,
+        keep_recent_tokens: 10,
+        ..Default::default()
+    };
+    let (_root, mut actor, _sub, mut rx) = warm_actor(
+        vec![
+            cached_answer("first answer", 40, 200),
+            cached_answer("second answer", 40, 220),
+            answer("## Goal\nWarm summary"),
+            Script::error(ErrorKind::ContextOverflow),
+            answer("## Goal\nFallback serialized summary"),
+        ],
+        compaction,
+        Some(ReasoningLevel::High),
+        Duration::from_secs(300),
+        10_000,
+        |_| {},
+    )
+    .await;
+
+    append_user_turn(&mut actor, &"first task detail ".repeat(20)).await;
+    let _ = run_main_step(&mut actor, &mut rx).await;
+    append_user_turn(&mut actor, &"second task detail ".repeat(20)).await;
+    let main_req = run_main_step(&mut actor, &mut rx).await;
+
+    assert!(
+        actor
+            .compact(CompactionReason::Manual, Some("keep paths".into()), false)
+            .await
+            .unwrap()
+    );
+    let warm_req = rx.recv().await.unwrap();
+    assert!(!warm_req.disable_cache);
+    assert!(warm_req.forbid_tools);
+    assert_eq!(warm_req.reasoning, None);
+    assert_eq!(warm_req.temporary_tail, 1);
+    assert_eq!(warm_req.tools, main_req.tools);
+    assert_eq!(warm_req.cache_key, main_req.cache_key);
+    assert_eq!(warm_req.messages[0], main_req.messages[0]);
+    assert_eq!(
+        warm_req.messages[..main_req.messages.len()],
+        main_req.messages[..]
+    );
+
+    append_user_turn(&mut actor, &"third task detail ".repeat(20)).await;
+    actor.cache_touch = Some((actor.model.clone(), Instant::now()));
+    assert!(
+        actor
+            .compact(CompactionReason::Manual, None, false)
+            .await
+            .unwrap()
+    );
+    let overflow_warm = rx.recv().await.unwrap();
+    assert!(overflow_warm.forbid_tools && !overflow_warm.disable_cache);
+    let fallback = rx.recv().await.unwrap();
+    assert!(fallback.disable_cache);
+    assert!(!fallback.forbid_tools);
+    assert!(fallback.tools.is_empty());
+}
+
+struct PrefixRewriteProjector;
+#[async_trait]
+impl tiechui_plugin_api::RequestProjection for PrefixRewriteProjector {
+    async fn project(
+        &self,
+        ctx: tiechui_plugin_api::ProjectionContext,
+        _: CancellationToken,
+    ) -> Result<Option<tiechui_plugin_api::ProjectedRequest>, ToolError> {
+        let messages = ctx
+            .messages
+            .into_iter()
+            .enumerate()
+            .map(|(idx, mut message)| {
+                if idx == 0 {
+                    message.content = vec![text_content("[range-folded prefix]".into())];
+                }
+                tiechui_plugin_api::ProjectedMessage {
+                    message,
+                    source: Some(idx),
+                }
+            })
+            .collect();
+        Ok(Some(tiechui_plugin_api::ProjectedRequest {
+            messages,
+            tail: vec![],
+            entries: vec![],
+        }))
+    }
+}
+
+#[tokio::test]
+async fn warm_summary_falls_back_when_projection_rewrites_prefix() {
+    let compaction = CompactionConfig {
+        enabled: true,
+        reserve_tokens: 1000,
+        keep_recent_tokens: 10,
+        ..Default::default()
+    };
+    let (_root, mut actor, _sub, mut rx) = warm_actor(
+        vec![
+            cached_answer("first answer", 40, 200),
+            cached_answer("second answer", 40, 220),
+            answer("## Goal\nLegacy after projection"),
+        ],
+        compaction,
+        Some(ReasoningLevel::Medium),
+        Duration::from_secs(300),
+        10_000,
+        |r| r.register_projection(Arc::new(PrefixRewriteProjector)),
+    )
+    .await;
+
+    append_user_turn(&mut actor, &"first task detail ".repeat(20)).await;
+    let _ = run_main_step(&mut actor, &mut rx).await;
+    append_user_turn(&mut actor, &"second task detail ".repeat(20)).await;
+    let _ = run_main_step(&mut actor, &mut rx).await;
+
+    assert!(
+        actor
+            .compact(CompactionReason::Manual, None, false)
+            .await
+            .unwrap()
+    );
+    let summary_req = rx.recv().await.unwrap();
+    assert!(summary_req.disable_cache);
+    assert!(summary_req.tools.is_empty());
+    assert!(!summary_req.forbid_tools);
+}
+
+#[tokio::test]
+async fn cold_threshold_ratio_defaults_off_and_triggers_early_when_idle_or_reopened_cold() {
+    let default_cfg = CompactionConfig {
+        enabled: true,
+        reserve_tokens: 1000,
+        keep_recent_tokens: 1,
+        cold_threshold_ratio: None,
+        ..Default::default()
+    };
+    let (_r1, mut actor_off, _s1, mut rx_off) = warm_actor(
+        vec![cached_answer("a1", 5500, 500)],
+        default_cfg,
+        None,
+        Duration::from_secs(300),
+        10_000,
+        |_| {},
+    )
+    .await;
+    append_user_turn(&mut actor_off, &"history ".repeat(40)).await;
+    let _ = run_main_step(&mut actor_off, &mut rx_off).await;
+    actor_off.cache_touch = Some((
+        actor_off.model.clone(),
+        Instant::now() - Duration::from_secs(600),
+    ));
+    append_user_turn(&mut actor_off, "next").await;
+    actor_off.auto_compact(false).await.unwrap();
+    assert!(rx_off.try_recv().is_err());
+
+    let cold_cfg = CompactionConfig {
+        enabled: true,
+        reserve_tokens: 1000,
+        keep_recent_tokens: 1,
+        cold_threshold_ratio: Some(0.5),
+        ..Default::default()
+    };
+    let (_r2, mut actor_on, _s2, mut rx_on) = warm_actor(
+        vec![
+            cached_answer("a1", 5500, 500),
+            answer("## Goal\nEarly cold checkpoint"),
+        ],
+        cold_cfg.clone(),
+        None,
+        Duration::from_secs(300),
+        10_000,
+        |_| {},
+    )
+    .await;
+    append_user_turn(&mut actor_on, &"history ".repeat(40)).await;
+    let _ = run_main_step(&mut actor_on, &mut rx_on).await;
+    append_user_turn(&mut actor_on, "warm next").await;
+    actor_on.auto_compact(false).await.unwrap();
+    assert!(rx_on.try_recv().is_err());
+
+    actor_on.cache_touch = Some((
+        actor_on.model.clone(),
+        Instant::now() - Duration::from_secs(600),
+    ));
+    actor_on.auto_compact(false).await.unwrap();
+    let cold_req = rx_on.try_recv().expect("expected cold compaction request");
+    assert!(cold_req.disable_cache);
+
+    let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let home = root.path().join("home");
+    let cwd = root.path().join("work");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let mut store = SessionStore::create(&home, &cwd, &CancellationToken::new()).unwrap();
+    let path = store.path().to_owned();
+    store
+        .append(
+            EntryKind::Message {
+                message: Message {
+                    role: Role::User,
+                    content: vec![text_content("reopen history ".repeat(40))],
+                    opaque: None,
+                },
+                model: None,
+                usage: None,
+                stop_reason: None,
+                reasoning: None,
+                details: None,
+            },
+            &CancellationToken::new(),
+        )
+        .unwrap();
+    store
+        .append(
+            EntryKind::Message {
+                message: Message {
+                    role: Role::Assistant,
+                    content: vec![text_content("old cached reply".into())],
+                    opaque: None,
+                },
+                model: Some(ModelRef {
+                    provider: "warm".into(),
+                    model: ModelId("warm/claude".into()),
+                }),
+                usage: Some(Usage {
+                    input: 5500,
+                    output: 20,
+                    cache_read: 0,
+                    cache_write: 500,
+                    ..Default::default()
+                }),
+                stop_reason: Some(StopReason::EndTurn),
+                reasoning: None,
+                details: None,
+            },
+            &CancellationToken::new(),
+        )
+        .unwrap();
+    drop(store);
+    let old_ts = tiechui_session::now_ms().saturating_sub(600_000);
+    let rewritten: String = std::fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .enumerate()
+        .map(|(i, line)| {
+            if i == 0 {
+                line.to_owned()
+            } else {
+                let mut v: serde_json::Value = serde_json::from_str(line).unwrap();
+                v["timestamp"] = json!(old_ts);
+                v.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    std::fs::write(&path, rewritten).unwrap();
+
+    let reopened = SessionStore::open(&path, &CancellationToken::new()).unwrap();
+    let (tx, mut rx_reopen) = mpsc::unbounded_channel();
+    let provider = Arc::new(WarmCacheProvider {
+        scripts: Mutex::new(vec![answer("## Goal\nReopened cold checkpoint")].into()),
+        requests: tx,
+        ttl: Duration::from_secs(300),
+        window: 10_000,
+    });
+    let (mut actor_reopen, _sub_r, _ev_r, _st_r) = SessionActor::new(
+        reopened,
+        SessionConfig {
+            compaction: cold_cfg,
+            session: Default::default(),
+            model: ModelRef {
+                provider: "warm".into(),
+                model: ModelId("warm/claude".into()),
+            },
+            thinking: None,
+            providers: BTreeMap::from([("warm".into(), provider as Arc<dyn ModelProvider>)]),
+            registry: Registry::default(),
+            retry: Arc::new(BoundedRetry {
+                max_retries: 0,
+                ..Default::default()
+            }),
+            interactions: None,
+            epoch: SessionEpoch(0),
+            short_cache: false,
+        },
+        actors::ActorOverrides::default(),
+        CancellationToken::new(),
+    );
+    assert!(actor_reopen.is_cache_cold(Instant::now()));
+    append_user_turn(&mut actor_reopen, "resumed prompt").await;
+    actor_reopen.auto_compact(false).await.unwrap();
+    let reopen_req = rx_reopen
+        .try_recv()
+        .expect("expected reopened cold compaction request");
+    assert!(reopen_req.disable_cache);
 }

@@ -277,6 +277,7 @@ pub(crate) async fn check(
         }],
         input_tokens: None,
         tools: Vec::new(),
+        forbid_tools: false,
         max_output: None,
         reasoning: Some(ReasoningLevel::Low)
             .filter(|low| tiechui_providers::offered(model).contains(&Some(*low))),

@@ -20,6 +20,21 @@ pub(super) fn should_compact(tokens: u64, window: u64, config: &CompactionConfig
         && (config.reserve_tokens > window || tokens > window.saturating_sub(config.reserve_tokens))
 }
 
+pub(super) fn cold_threshold(window: u64, config: &CompactionConfig) -> Option<u64> {
+    let ratio = config.cold_threshold_ratio?;
+    (config.enabled && window > 0 && ratio.is_finite() && ratio > 0.0 && ratio <= 1.0)
+        .then(|| ((window as f64) * ratio).floor() as u64)
+}
+
+pub(super) fn should_compact_cold(
+    tokens: u64,
+    window: u64,
+    config: &CompactionConfig,
+    cache_cold: bool,
+) -> bool {
+    cache_cold && cold_threshold(window, config).is_some_and(|limit| tokens > limit)
+}
+
 fn text_tokens(text: &str) -> u64 {
     tiechui_providers::estimate::messages([&Message {
         role: Role::User,
@@ -68,23 +83,11 @@ impl SessionActor {
         self.config.compaction.for_model(&self.model.model.0)
     }
 
-    fn context_tokens(&self) -> Result<u64, String> {
-        let store = self.store()?;
-        if let Some(tokens) = estimate::anchored(store, &self.excluded)? {
-            return Ok(tokens);
-        }
-        // Without usage, estimate the whole next request: system prompt and tools included.
-        let mut messages = store.build_context_excluding(&self.excluded);
-        messages.splice(0..0, self.system_message());
-        Ok(tiechui_providers::estimate::input(
-            &messages,
-            &self.visible_tools(),
-        ))
-    }
-
-    /// The system prompt and tools, which no checkpoint can shrink.
-    fn prefix_tokens(&self) -> u64 {
-        tiechui_providers::estimate::input(self.system_message().as_slice(), &self.visible_tools())
+    pub(super) async fn context_tokens(&mut self, allow_project: bool) -> Result<u64, String> {
+        let view = self
+            .prepare_request_view(std::time::Instant::now(), allow_project)
+            .await?;
+        Ok(view.input_tokens)
     }
 
     /// Maintenance entries such as usage, recovery and checkpoints leave the source unchanged.
@@ -110,17 +113,20 @@ impl SessionActor {
         });
     }
 
-    pub(super) async fn auto_compact(&mut self) -> Result<(), String> {
+    pub(super) async fn auto_compact(&mut self, allow_project: bool) -> Result<(), String> {
         if self.cancel.is_cancelled() || !self.config.compaction.enabled {
             return Ok(());
         }
         let window = self.model_info(&self.model).context_window;
         let settings = self.compaction_settings();
-        // When the prefix alone crosses the threshold every checkpoint would stall; only
-        // overflow recovery and `/compact` remain.
-        if should_compact(self.context_tokens()?, window, &settings)
-            && !should_compact(self.prefix_tokens(), window, &settings)
-        {
+        let now = std::time::Instant::now();
+        let cache_cold = self.is_cache_cold(now);
+        let view = self.prepare_request_view(now, allow_project).await?;
+        let normal = should_compact(view.input_tokens, window, &settings)
+            && !should_compact(view.prefix_tokens, window, &settings);
+        let cold = should_compact_cold(view.input_tokens, window, &settings, cache_cold)
+            && !should_compact_cold(view.prefix_tokens, window, &settings, cache_cold);
+        if normal || cold {
             self.compact(CompactionReason::Threshold, None, false)
                 .await?;
         }
@@ -139,11 +145,12 @@ impl SessionActor {
         } else if self.breaker.paused(&source) {
             return Ok(false);
         }
+        let tokens_before = self.context_tokens(false).await?;
         let prepared = prepare::prepare(
             self.store()?,
             &self.excluded,
             self.compaction_settings().keep_recent_tokens,
-            self.context_tokens()?,
+            tokens_before,
         );
         if prepared.is_none() && reason != CompactionReason::Manual {
             return Ok(false);
@@ -202,7 +209,7 @@ impl SessionActor {
         } else {
             let window = self.model_info(&self.model).context_window;
             let settings = self.compaction_settings();
-            let tokens = self.context_tokens()?;
+            let tokens = self.context_tokens(false).await?;
             if should_compact(tokens, window, &settings) {
                 self.breaker = Breaker {
                     source,
@@ -289,6 +296,7 @@ impl SessionActor {
             self.generate_summary(
                 &context.preparation,
                 &prepared.sources,
+                !prepared.retained.is_empty(),
                 context.instructions.as_deref(),
                 operation,
             )
@@ -360,6 +368,8 @@ impl SessionActor {
         }
         self.context = None;
         self.last_request = None;
+        self.cached_projection = None;
+        self.cache_touch = None;
         self.usage_prefixes.clear();
         self.retry_available = false;
         self.emit(EventKind::RetryAvailable { available: false });
@@ -437,27 +447,21 @@ impl SessionActor {
         &mut self,
         preparation: &CompactionPreparation,
         sources: &[String],
+        has_retained: bool,
         instructions: Option<&str>,
         operation: &mut Operation,
     ) -> Result<CompactionResult, String> {
         let (history_sources, prefix_sources) = sources.split_at(preparation.messages.len());
-        let history = if preparation.messages.is_empty() {
-            preparation
-                .previous_summary
-                .clone()
-                .unwrap_or_else(|| "No prior history.".into())
-        } else {
-            self.summarize(
-                &preparation.messages,
+        let history = self
+            .summarize_history(
+                preparation,
                 history_sources,
-                preparation.previous_summary.as_deref(),
+                has_retained,
                 instructions,
-                false,
                 operation,
             )
-            .await?
-        };
-        let mut summary = if preparation.turn_prefix.is_empty() {
+            .await?;
+        let summary = if preparation.turn_prefix.is_empty() {
             history
         } else {
             let text = self
@@ -472,34 +476,44 @@ impl SessionActor {
                 .await?;
             format!("{history}\n\n---\n\n**Turn Context (split turn):**\n\n{text}")
         };
-        let mut details = serde_json::json!({"read_files": preparation.read_files, "modified_files": preparation.modified_files});
-        if !operation.omitted.is_empty() {
-            let count: u64 = operation
-                .omitted
-                .iter()
-                .filter_map(|range| range["messages"].as_u64())
-                .sum();
-            summary = format!(
-                "Note: {count} earlier messages did not fit the summary request and are not covered by this summary; they remain in the session history and can be recovered with history tools.\n\n{summary}"
-            );
-            details["degraded"] = true.into();
-            details["omitted"] = serde_json::json!(operation.omitted);
+        Ok(finalize_summary(summary, preparation, operation))
+    }
+
+    async fn summarize_history(
+        &mut self,
+        preparation: &CompactionPreparation,
+        history_sources: &[String],
+        has_retained: bool,
+        instructions: Option<&str>,
+        operation: &mut Operation,
+    ) -> Result<String, String> {
+        if preparation.messages.is_empty() {
+            return Ok(preparation
+                .previous_summary
+                .clone()
+                .unwrap_or_else(|| "No prior history.".into()));
         }
-        for (tag, files) in [
-            ("read-files", &preparation.read_files),
-            ("modified-files", &preparation.modified_files),
-        ] {
-            if !files.is_empty() {
-                summary.push_str(&format!("\n\n<{tag}>\n{}\n</{tag}>", files.join("\n")));
-            }
+        if preparation.turn_prefix.is_empty()
+            && let Some(summary) = self
+                .try_warm_summary(
+                    preparation.previous_summary.as_deref(),
+                    instructions,
+                    has_retained,
+                    operation,
+                )
+                .await?
+        {
+            return Ok(summary);
         }
-        Ok(CompactionResult {
-            summary,
-            first_kept_entry_id: preparation.first_kept_entry_id.clone(),
-            tokens_before: preparation.tokens_before,
-            usage: Some(operation.usage),
-            details,
-        })
+        self.summarize(
+            &preparation.messages,
+            history_sources,
+            preparation.previous_summary.as_deref(),
+            instructions,
+            false,
+            operation,
+        )
+        .await
     }
 
     /// Omits the oldest whole rounds after the opening request until the input fits, at most
@@ -646,32 +660,180 @@ impl SessionActor {
                 operation.retries += 1;
                 continue;
             }
-            let delay = if matches!(
-                error.kind,
-                ErrorKind::RateLimit
-                    | ErrorKind::Overloaded
-                    | ErrorKind::TransientNetwork
-                    | ErrorKind::AmbiguousRequest
-            ) && !(ambiguous && error.kind == ErrorKind::AmbiguousRequest)
+            if !self
+                .wait_summary_retry(&error, &mut ambiguous, operation)
+                .await?
             {
-                self.config.retry.delay(&error, operation.retries)
-            } else {
-                None
-            };
-            let Some(delay) = delay else {
                 return Err(format!("{label} failed: {error}"));
-            };
-            ambiguous |= error.kind == ErrorKind::AmbiguousRequest;
-            operation.retries += 1;
-            self.retry_event(operation.retries, Some(delay), &error.message);
-            self.progress(operation, CompactionPhase::Summarize);
-            let cancel = self.cancel.clone();
-            self.drive(async move { tokio::select! { biased; _ = cancel.cancelled() => {}, _ = tokio::time::sleep(delay) => {} }}).await?;
+            }
+        }
+    }
+
+    fn summary_target(&self, provider: &dyn ModelProvider) -> u64 {
+        let capabilities = provider.capabilities(&self.model.model);
+        capabilities.context_window.saturating_sub(
+            self.compaction_settings()
+                .reserve_tokens
+                .min(capabilities.max_output),
+        )
+    }
+
+    async fn build_warm_summary_request(
+        &mut self,
+        previous: Option<&str>,
+        instructions: Option<&str>,
+        has_retained: bool,
+        target: u64,
+    ) -> Result<Option<ModelRequest>, String> {
+        let view = self
+            .prepare_request_view(std::time::Instant::now(), false)
+            .await?;
+        if view.projected {
+            return Ok(None);
+        }
+        let mut messages = view.messages[..view.durable].to_vec();
+        if !messages.iter().any(|m| m.role != Role::System) {
+            return Ok(None);
+        }
+        messages.push(Message {
+            role: Role::User,
+            content: vec![text_content(warm_summary_prompt(
+                previous,
+                instructions,
+                has_retained,
+            ))],
+            opaque: None,
+        });
+        let tokens = tiechui_providers::estimate::input(&messages, &view.tools);
+        if tokens > target {
+            return Ok(None);
+        }
+        let cache_key = self
+            .overrides
+            .cache_key
+            .clone()
+            .or_else(|| Some(self.thread.0.clone()));
+        Ok(Some(ModelRequest {
+            disable_cache: false,
+            short_cache: self.config.short_cache,
+            temporary_tail: 1,
+            cache_key,
+            model: self.model.model.clone(),
+            messages,
+            input_tokens: Some(tokens),
+            tools: view.tools,
+            forbid_tools: true,
+            max_output: None,
+            reasoning: None,
+        }))
+    }
+
+    async fn wait_summary_retry(
+        &mut self,
+        error: &ProviderError,
+        ambiguous: &mut bool,
+        operation: &mut Operation,
+    ) -> Result<bool, String> {
+        let retryable = matches!(
+            error.kind,
+            ErrorKind::RateLimit
+                | ErrorKind::Overloaded
+                | ErrorKind::TransientNetwork
+                | ErrorKind::AmbiguousRequest
+        ) && !(*ambiguous && error.kind == ErrorKind::AmbiguousRequest);
+        let delay = retryable
+            .then(|| self.config.retry.delay(error, operation.retries))
+            .flatten();
+        let Some(delay) = delay else {
+            return Ok(false);
+        };
+        *ambiguous |= error.kind == ErrorKind::AmbiguousRequest;
+        operation.retries += 1;
+        self.retry_event(operation.retries, Some(delay), &error.message);
+        self.progress(operation, CompactionPhase::Summarize);
+        let cancel = self.cancel.clone();
+        self.drive(async move {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {},
+                _ = tokio::time::sleep(delay) => {},
+            }
+        })
+        .await?;
+        if self.cancel.is_cancelled() {
+            return Err("Compaction cancelled".into());
+        }
+        self.retry_event(operation.retries, None, &error.message);
+        Ok(true)
+    }
+
+    async fn execute_warm_summary(
+        &mut self,
+        provider: Arc<dyn ModelProvider>,
+        request: ModelRequest,
+        operation: &mut Operation,
+    ) -> Result<Option<String>, String> {
+        let mut ambiguous = false;
+        loop {
             if self.cancel.is_cancelled() {
                 return Err("Compaction cancelled".into());
             }
-            self.retry_event(operation.retries, None, &error.message);
+            let cancel = self.cancel.clone();
+            let error = match self
+                .drive(complete(provider.clone(), request.clone(), cancel))
+                .await?
+            {
+                Ok((message, reason, usage)) => {
+                    add_usage(&mut operation.usage, usage);
+                    return Ok(valid_summary_text(&message, reason));
+                }
+                Err(error) => error,
+            };
+            if self.cancel.is_cancelled() || error.kind == ErrorKind::Cancelled {
+                return Err("Compaction cancelled".into());
+            }
+            if matches!(
+                error.kind,
+                ErrorKind::ContextOverflow | ErrorKind::InvalidRequest
+            ) {
+                return Ok(None);
+            }
+            if !self
+                .wait_summary_retry(&error, &mut ambiguous, operation)
+                .await?
+            {
+                return Err(format!("Summarization failed: {error}"));
+            }
         }
+    }
+
+    async fn try_warm_summary(
+        &mut self,
+        previous: Option<&str>,
+        instructions: Option<&str>,
+        has_retained: bool,
+        operation: &mut Operation,
+    ) -> Result<Option<String>, String> {
+        if operation.reason == CompactionReason::Overflow
+            || !self.is_cache_warm(std::time::Instant::now())
+        {
+            return Ok(None);
+        }
+        let provider = self
+            .config
+            .providers
+            .get(&self.model.provider)
+            .cloned()
+            .ok_or("unknown provider")?;
+        let target = self.summary_target(provider.as_ref());
+        let Some(request) = self
+            .build_warm_summary_request(previous, instructions, has_retained, target)
+            .await?
+        else {
+            return Ok(None);
+        };
+        self.execute_warm_summary(provider, request, operation)
+            .await
     }
 
     fn summary_request(&self, prompt: String) -> ModelRequest {
@@ -694,11 +856,88 @@ impl SessionActor {
                 },
             ],
             tools: vec![],
+            forbid_tools: false,
             input_tokens: None,
             max_output: None,
             reasoning: self.thinking,
         }
     }
+}
+
+fn finalize_summary(
+    mut summary: String,
+    preparation: &CompactionPreparation,
+    operation: &Operation,
+) -> CompactionResult {
+    let mut details = serde_json::json!({"read_files": preparation.read_files, "modified_files": preparation.modified_files});
+    if !operation.omitted.is_empty() {
+        let count: u64 = operation
+            .omitted
+            .iter()
+            .filter_map(|range| range["messages"].as_u64())
+            .sum();
+        summary = format!(
+            "Note: {count} earlier messages did not fit the summary request and are not covered by this summary; they remain in the session history and can be recovered with history tools.\n\n{summary}"
+        );
+        details["degraded"] = true.into();
+        details["omitted"] = serde_json::json!(operation.omitted);
+    }
+    for (tag, files) in [
+        ("read-files", &preparation.read_files),
+        ("modified-files", &preparation.modified_files),
+    ] {
+        if !files.is_empty() {
+            summary.push_str(&format!("\n\n<{tag}>\n{}\n</{tag}>", files.join("\n")));
+        }
+    }
+    CompactionResult {
+        summary,
+        first_kept_entry_id: preparation.first_kept_entry_id.clone(),
+        tokens_before: preparation.tokens_before,
+        usage: Some(operation.usage),
+        details,
+    }
+}
+
+fn warm_summary_prompt(
+    previous: Option<&str>,
+    instructions: Option<&str>,
+    has_retained: bool,
+) -> String {
+    let mut text = format!("{}\n\n", include_str!("system.txt"));
+    if previous.is_some() {
+        text.push_str(
+            "The conversation above starts with a previous checkpoint summary followed by new exchanges. Update that summary with the new exchanges.\n\n",
+        );
+        text.push_str(include_str!("update.txt"));
+    } else {
+        text.push_str(include_str!("summary.txt"));
+    }
+    if has_retained {
+        text.push_str(
+            "\n\nNote: the most recent exchange(s) will remain verbatim after this checkpoint; focus on preserving earlier context, decisions, and file state.",
+        );
+    }
+    if let Some(instructions) = instructions.filter(|s| !s.is_empty()) {
+        text.push_str(&format!("\n\nAdditional focus: {instructions}"));
+    }
+    text
+}
+
+fn valid_summary_text(message: &Message, reason: StopReason) -> Option<String> {
+    if reason == StopReason::Length || !tool_calls(message).is_empty() {
+        return None;
+    }
+    let text = message
+        .content
+        .iter()
+        .filter_map(|part| match part {
+            Content::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    (!text.trim().is_empty()).then_some(text)
 }
 
 async fn complete(

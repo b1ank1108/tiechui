@@ -44,6 +44,9 @@ pub struct ModelRequest {
     pub input_tokens: Option<u64>,
     #[serde(default)]
     pub tools: Vec<ToolSpec>,
+    /// Keep `tools` in the wire payload for prompt-cache prefix matching while forbidding tool calls.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub forbid_tools: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_output: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

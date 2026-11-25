@@ -25,7 +25,7 @@ impl tiechui_plugin_api::LifecycleInterceptor for ChangingPrompt {
 }
 
 #[tokio::test]
-async fn request_time_prompt_survives_turn_cleanup_and_resets_cache_attribution() {
+async fn request_time_context_stays_in_ephemeral_tail_and_preserves_prefix_cache() {
     let second = Script::events(vec![StreamEvent::Finish {
         reason: StopReason::EndTurn,
         usage: Usage {
@@ -50,15 +50,21 @@ async fn request_time_prompt_survives_turn_cleanup_and_resets_cache_attribution(
         harness.request().await;
         harness.end(TurnStatus::Completed).await;
     }
-    let snapshot = open(&mut harness, "system").await;
+    let snapshot = open(&mut harness, "injections").await;
     assert!(
-        snapshot
+        !snapshot
             .system
             .iter()
-            .any(|item| item.category == "Appended prompt" && item.text == "ephemeral-prefix-1")
+            .any(|item| item.text.contains("ephemeral-prefix"))
     );
-    assert_eq!(snapshot.cache.responses[1].fresh, 0);
-    assert_eq!(snapshot.cache.responses[1].unattributed, 200);
+    assert!(
+        snapshot
+            .injections
+            .iter()
+            .any(|item| item.category == "Request-only" && item.text == "ephemeral-prefix-1")
+    );
+    assert_eq!(snapshot.cache.responses[1].fresh, 192);
+    assert_eq!(snapshot.cache.responses[1].unattributed, 8);
     assert!(
         !std::fs::read_to_string(&harness.path)
             .unwrap()
@@ -80,6 +86,53 @@ async fn request_time_prompt_survives_turn_cleanup_and_resets_cache_attribution(
             .iter()
             .any(|line| line.contains("No request captured"))
     );
+    harness.stop().await;
+}
+
+struct ChangingSystem(AtomicUsize);
+#[async_trait]
+impl tiechui_plugin_api::ContextProvider for ChangingSystem {
+    async fn fragments(
+        &self,
+        _: &TurnInput,
+        _: CancellationToken,
+    ) -> Result<Vec<String>, ToolError> {
+        Ok(vec![format!(
+            "system-prefix-{}",
+            self.0.fetch_add(1, Ordering::SeqCst)
+        )])
+    }
+}
+
+#[tokio::test]
+async fn system_prefix_change_resets_cache_attribution() {
+    let second = Script::events(vec![StreamEvent::Finish {
+        reason: StopReason::EndTurn,
+        usage: Usage {
+            input: 200,
+            ..Default::default()
+        },
+    }]);
+    let mut harness = Harness::with_contributions(
+        vec![answer("one"), second],
+        Arc::new(BoundedRetry::default()),
+        serde_json::json!({"type":"object"}),
+        |registry| {
+            tiechui_module_context::ContextModule
+                .register(registry, &ModuleConfig::default())
+                .unwrap();
+            registry.register_context_provider(Arc::new(ChangingSystem(AtomicUsize::new(0))));
+        },
+    )
+    .await;
+    for prompt in ["first", "second"] {
+        harness.input(prompt, InputDelivery::FollowUp).await;
+        harness.request().await;
+        harness.end(TurnStatus::Completed).await;
+    }
+    let snapshot = open(&mut harness, "cache").await;
+    assert_eq!(snapshot.cache.responses[1].fresh, 0);
+    assert_eq!(snapshot.cache.responses[1].unattributed, 200);
     harness.stop().await;
 }
 

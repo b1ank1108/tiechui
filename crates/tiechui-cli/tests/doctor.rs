@@ -699,6 +699,43 @@ fn doctor_rejects_bad_socket_permissions_and_other_socket_paths() {
     );
 }
 
+#[test]
+fn doctor_allows_private_mcp_tools_cache_and_rejects_bad_mode_or_schema() {
+    let root = tempfile::tempdir().unwrap();
+    let debug = root.path().join("target/debug");
+    fs::create_dir_all(&debug).unwrap();
+    let binary = debug.join("chui");
+    fs::hard_link(env!("CARGO_BIN_EXE_chui"), &binary).unwrap();
+    let profile = root.path().join("profile");
+    let cache_dir = profile.join("cache");
+    make_dir_0700(&profile);
+    make_dir_0700(&cache_dir);
+    let cache_file = cache_dir.join("mcp-tools.json");
+    fs::write(&cache_file, r#"{"version":1,"servers":{}}"#).unwrap();
+    fs::set_permissions(&cache_file, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let (code, ok_out) = run_doctor_profile(&binary, &profile);
+    assert_eq!(code, Some(0), "{ok_out}");
+    assert!(ok_out.contains("Doctor: OK"), "{ok_out}");
+
+    fs::set_permissions(&cache_file, fs::Permissions::from_mode(0o644)).unwrap();
+    let (code, bad_mode_out) = run_doctor_profile(&binary, &profile);
+    assert_eq!(code, Some(2), "{bad_mode_out}");
+    assert!(
+        bad_mode_out.contains("mcp-tools.json: expected permissions 0600"),
+        "{bad_mode_out}"
+    );
+
+    fs::set_permissions(&cache_file, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(&cache_file, r#"{"version":999,"servers":[]}"#).unwrap();
+    let (code, bad_schema_out) = run_doctor_profile(&binary, &profile);
+    assert_eq!(code, Some(2), "{bad_schema_out}");
+    assert!(
+        bad_schema_out.contains("invalid MCP tools cache schema"),
+        "{bad_schema_out}"
+    );
+}
+
 fn walk(path: &Path) -> Vec<(std::path::PathBuf, Vec<u8>, u32)> {
     let mut result = vec![];
     for entry in fs::read_dir(path).unwrap() {

@@ -735,3 +735,140 @@ async fn stdio_mcp_injects_proxy_and_ca_env_and_preserves_unconfigured_env() {
     .await
     .expect("stdio MCP env injection test timed out");
 }
+
+#[tokio::test]
+async fn stdio_mcp_disk_cache_lazy_startup_and_drift_refresh() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/mcp-tests");
+    std::fs::create_dir_all(&root).unwrap();
+    let temp = tempfile::tempdir_in(root).unwrap();
+    let home = temp.path().join("home");
+    let pid_file = temp.path().join("server.pids");
+    let mut def = definition("cached", 1100);
+    def.config
+        .env
+        .insert("MCP_PID_FILE".into(), pid_file.display().to_string());
+    let cwd = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+
+    let cancel1 = CancellationToken::new();
+    let mod1 = McpModule::start_with_profile(
+        vec![def.clone()],
+        cwd,
+        false,
+        cancel1.clone(),
+        Arc::new(DeclineElicitation),
+        Some(&home),
+        tiechui_plugin_api::NetworkConfig::default(),
+    );
+    assert!(mod1.has_starting());
+    ready(&mod1).await;
+    assert_eq!(mod1.statuses()[0].state, ServerState::Ready);
+    assert!(pid_file.exists(), "cold start should spawn server");
+    let cache_file = home.join("cache/mcp-tools.json");
+    assert!(cache_file.exists(), "cold start should create cache file");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&cache_file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::metadata(home.join("cache"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+    }
+    drop(mod1);
+    cancel1.cancel();
+    std::fs::remove_file(&pid_file).unwrap();
+
+    let start_at = std::time::Instant::now();
+    let cancel2 = CancellationToken::new();
+    let mod2 = McpModule::start_with_profile(
+        vec![def.clone()],
+        cwd,
+        false,
+        cancel2.clone(),
+        Arc::new(DeclineElicitation),
+        Some(&home),
+        tiechui_plugin_api::NetworkConfig::default(),
+    );
+    assert!(!mod2.has_starting());
+    ready(&mod2).await;
+    assert!(
+        start_at.elapsed() < Duration::from_millis(500),
+        "cache hit should skip slow startup"
+    );
+    assert!(!pid_file.exists(), "cache hit must spawn 0 child processes");
+    let mut reg2 = Registry::default();
+    mod2.register(&mut reg2, &ModuleConfig::default()).unwrap();
+    assert!(reg2.tools().get("mcp__cached__echo").is_some());
+
+    let output = call(
+        &reg2,
+        "mcp__cached__echo",
+        json!({"value": "lazy-ok"}),
+        cancel2.clone(),
+    )
+    .await
+    .unwrap();
+    assert!(pid_file.exists(), "first tools/call must lazily spawn");
+    assert!(matches!(&output.content[0], Content::Text { text, .. } if text == "lazy-ok"));
+    drop(reg2);
+    drop(mod2);
+    cancel2.cancel();
+    let _ = std::fs::remove_file(&pid_file);
+
+    let mut cached_json: Value =
+        tiechui_plugin_api::serde_json::from_slice(&std::fs::read(&cache_file).unwrap()).unwrap();
+    let servers_map = cached_json["servers"].as_object_mut().unwrap();
+    let entry = servers_map.values_mut().next().unwrap();
+    entry["tools"] = json!([{
+        "name": "removed_tool",
+        "description": "stale cached tool",
+        "inputSchema": {"type": "object", "properties": {}}
+    }]);
+    std::fs::write(
+        &cache_file,
+        tiechui_plugin_api::serde_json::to_vec(&cached_json).unwrap(),
+    )
+    .unwrap();
+
+    let cancel3 = CancellationToken::new();
+    let mod3 = McpModule::start_with_profile(
+        vec![def],
+        cwd,
+        false,
+        cancel3.clone(),
+        Arc::new(DeclineElicitation),
+        Some(&home),
+        tiechui_plugin_api::NetworkConfig::default(),
+    );
+    let mut reg3 = Registry::default();
+    mod3.register(&mut reg3, &ModuleConfig::default()).unwrap();
+    assert!(reg3.tools().get("mcp__cached__removed_tool").is_some());
+    let err = call(
+        &reg3,
+        "mcp__cached__removed_tool",
+        json!({}),
+        cancel3.clone(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.0.contains("no longer available") && err.0.contains("refreshed tool cache"),
+        "{}",
+        err.0
+    );
+    let refreshed: Value =
+        tiechui_plugin_api::serde_json::from_slice(&std::fs::read(&cache_file).unwrap()).unwrap();
+    let refreshed_text = refreshed.to_string();
+    assert!(!refreshed_text.contains("removed_tool"));
+    assert!(refreshed_text.contains("\"echo\""));
+    drop(reg3);
+    drop(mod3);
+    cancel3.cancel();
+}

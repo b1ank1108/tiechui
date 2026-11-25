@@ -42,7 +42,7 @@ pub(super) async fn handle(
         "mcp/status" => {
             let config = user(home).await?;
             let cancel = CancellationToken::new();
-            let module = McpModule::from_config(
+            let module = McpModule::from_config_live(
                 &config,
                 &[],
                 home,

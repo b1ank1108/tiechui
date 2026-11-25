@@ -287,6 +287,7 @@ async fn fork_before_goal_creation_inherits_current_parent_and_defers() {
         fork,
         SessionConfig {
             compaction: Default::default(),
+            session: Default::default(),
             model: origin("a"),
             thinking: None,
             providers: BTreeMap::from([("fake".into(), provider as Arc<dyn ModelProvider>)]),
@@ -696,4 +697,137 @@ impl Inputs {
             .iter()
             .any(|content| content == &vec![InputContent::Text { text: text.into() }])
     }
+}
+
+async fn budget_harness(
+    scripts: Vec<Script>,
+    session: tiechui_plugin_api::SessionBudgetConfig,
+) -> Harness {
+    Harness::with_session_budget(
+        scripts,
+        Arc::new(BoundedRetry {
+            max_retries: 0,
+            ..Default::default()
+        }),
+        |r| {
+            tiechui_module_goal::GoalModule
+                .register(r, &ModuleConfig::default())
+                .unwrap();
+        },
+        session,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn default_session_budget_allows_unlimited_tool_steps() {
+    let mut h = budget_harness(
+        vec![
+            reply(vec![call("s1")]),
+            reply(vec![call("s2")]),
+            reply(vec![call("s3")]),
+            reply(vec![call("s4")]),
+            answer("all four steps done"),
+        ],
+        tiechui_plugin_api::SessionBudgetConfig::default(),
+    )
+    .await;
+    h.input("run four steps", InputDelivery::FollowUp).await;
+    for _ in 0..5 {
+        h.request().await;
+    }
+    h.end(TurnStatus::Completed).await;
+    assert_eq!(h.tool.runs.load(Ordering::SeqCst), 4);
+    assert!(!h.seen.iter().any(|e| matches!(
+        &e.event,
+        EventKind::Extension { name, .. } if name == "session.budget_exceeded"
+    )));
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn max_tool_steps_stops_gracefully_pauses_active_goal_and_allows_resume() {
+    let mut h = budget_harness(
+        vec![
+            reply(vec![call("s1")]),
+            reply(vec![call("s2")]),
+            answer("resumed and finished"),
+        ],
+        tiechui_plugin_api::SessionBudgetConfig {
+            max_tool_steps: Some(2),
+            max_turn_duration_sec: None,
+        },
+    )
+    .await;
+    command(&mut h, "finish multi-step work").await;
+    let initial = state(&h).await;
+    let goal_id = initial["goal"]["id"].as_str().unwrap().to_owned();
+    h.request().await;
+    h.request().await;
+    h.end(TurnStatus::Completed).await;
+    quiet(&mut h).await;
+
+    assert_eq!(h.tool.runs.load(Ordering::SeqCst), 2);
+    assert!(h.seen.iter().any(|e| matches!(
+        &e.event,
+        EventKind::Extension { name, data }
+            if name == "session.budget_exceeded"
+                && data["reason"]
+                    .as_str()
+                    .is_some_and(|r| r.contains("session.max_tool_steps (2/2)"))
+    )));
+    assert!(h.seen.iter().any(|e| matches!(
+        &e.event,
+        EventKind::ItemCompleted {
+            item: Item::Known(KnownItem::AssistantMessage { text, .. }),
+            ..
+        } if text.contains("session.max_tool_steps (2/2)")
+    )));
+
+    let paused = state(&h).await;
+    assert_eq!(paused["goal"]["id"], goal_id);
+    assert_eq!(paused["goal"]["objective"], "finish multi-step work");
+    assert_eq!(paused["goal"]["status"], "paused");
+
+    command(&mut h, "resume").await;
+    h.request().await;
+    h.end(TurnStatus::Completed).await;
+    assert_eq!(state(&h).await["goal"]["id"], goal_id);
+    assert_eq!(state(&h).await["goal"]["status"], "active");
+    h.valid_transcript().await;
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn max_turn_duration_sec_stops_tool_loop_gracefully_and_pauses_goal() {
+    let mut h = budget_harness(
+        vec![reply(vec![call("slow")]), answer("should not run")],
+        tiechui_plugin_api::SessionBudgetConfig {
+            max_tool_steps: None,
+            max_turn_duration_sec: Some(1),
+        },
+    )
+    .await;
+    let release = h.gate_tool("slow");
+    command(&mut h, "bounded duration task").await;
+    h.request().await;
+    let started = recv(&mut h.started).await;
+    assert_eq!(started, "slow");
+    tokio::time::sleep(Duration::from_millis(1050)).await;
+    release.send(()).unwrap();
+    h.end(TurnStatus::Completed).await;
+    quiet(&mut h).await;
+
+    assert_eq!(h.tool.runs.load(Ordering::SeqCst), 1);
+    assert!(h.seen.iter().any(|e| matches!(
+        &e.event,
+        EventKind::Extension { name, data }
+            if name == "session.budget_exceeded"
+                && data["reason"]
+                    .as_str()
+                    .is_some_and(|r| r.contains("session.max_turn_duration_sec"))
+    )));
+    assert_eq!(state(&h).await["goal"]["status"], "paused");
+    h.valid_transcript().await;
+    h.stop().await;
 }

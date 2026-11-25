@@ -187,4 +187,63 @@ impl SessionActor {
         }
         Ok(())
     }
+
+    pub(super) fn budget_exceeded(
+        &self,
+        tool_steps: u64,
+        turn_started: std::time::Instant,
+    ) -> Option<String> {
+        if let Some(limit) = self.config.session.max_tool_steps
+            && tool_steps >= limit
+        {
+            return Some(format!(
+                "Stopped tool loop after reaching session.max_tool_steps ({tool_steps}/{limit})."
+            ));
+        }
+        if let Some(limit_sec) = self.config.session.max_turn_duration_sec
+            && turn_started.elapsed() >= std::time::Duration::from_secs(limit_sec)
+        {
+            let elapsed = turn_started.elapsed().as_secs();
+            return Some(format!(
+                "Stopped tool loop after reaching session.max_turn_duration_sec ({elapsed}s/{limit_sec}s)."
+            ));
+        }
+        None
+    }
+
+    pub(super) async fn stop_for_budget(&mut self, reason: String) -> Result<(), String> {
+        let id = self
+            .append(EntryKind::Message {
+                reasoning: None,
+                usage: None,
+                stop_reason: Some(StopReason::EndTurn),
+                details: Some(serde_json::json!({ "session.budget_exceeded": true })),
+                message: Message {
+                    role: Role::Assistant,
+                    content: vec![text_content(reason.clone())],
+                    opaque: None,
+                },
+                model: Some(self.model.clone()),
+            })
+            .await?;
+        self.item(KnownItem::AssistantMessage {
+            id: ItemId(id),
+            text: reason.clone(),
+        });
+        let data = serde_json::json!({
+            "sessionId": self.thread.0,
+            "reason": reason,
+        });
+        self.emit(EventKind::Extension {
+            name: "session.budget_exceeded".into(),
+            data: data.clone(),
+        });
+        self.runtime(RuntimeEvent::Extension {
+            name: "session.budget_exceeded".into(),
+            data,
+        })
+        .await?;
+        self.complete(TurnStatus::Completed).await;
+        Ok(())
+    }
 }

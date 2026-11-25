@@ -88,6 +88,17 @@
         }
       ]
     },
+    "session": {
+      "default": {
+        "max_tool_steps": null,
+        "max_turn_duration_sec": null
+      },
+      "allOf": [
+        {
+          "$ref": "#/definitions/SessionLayer"
+        }
+      ]
+    },
     "sessions": {
       "default": null,
       "anyOf": [
@@ -189,6 +200,15 @@
     "CompactionConfig": {
       "type": "object",
       "properties": {
+        "cold_threshold_ratio": {
+          "description": "Optional context-window ratio in (0, 1] for early native compaction when prompt cache is cold; unset disables early cold-cache compaction.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "maximum": 1.0,
+          "exclusiveMinimum": 0.0
+        },
         "compress": {
           "default": {
             "max_summary_length": 20000,
@@ -796,6 +816,34 @@
           "type": "integer",
           "format": "uint32",
           "minimum": 0.0
+        }
+      },
+      "additionalProperties": false
+    },
+    "SessionLayer": {
+      "type": "object",
+      "properties": {
+        "max_tool_steps": {
+          "description": "Maximum tool-execution steps per turn before stopping gracefully; unset is unlimited.",
+          "default": null,
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "maximum": 9007199254740991.0,
+          "minimum": 1.0
+        },
+        "max_turn_duration_sec": {
+          "description": "Maximum wall-clock seconds per turn before stopping gracefully; unset is unlimited.",
+          "default": null,
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "maximum": 9007199254740991.0,
+          "minimum": 1.0
         }
       },
       "additionalProperties": false

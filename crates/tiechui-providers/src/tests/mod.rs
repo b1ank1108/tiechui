@@ -95,6 +95,7 @@ fn request() -> ModelRequest {
         model: ModelId("fixture/fixture-model".into()),
         messages: vec![message(Role::User, vec![text("Hello")])],
         tools: vec![],
+        forbid_tools: false,
         max_output: None,
         reasoning: None,
     }

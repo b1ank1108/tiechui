@@ -98,6 +98,7 @@ fn reasoning_levels_round_trip_in_neutral_requests() {
             model: ModelId("fixture/model".into()),
             messages: vec![],
             tools: vec![],
+            forbid_tools: false,
             max_output: None,
             reasoning: Some(level),
         };

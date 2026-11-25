@@ -123,6 +123,7 @@ pub struct Config {
     /// User configuration only.
     pub network: NetworkConfig,
     pub ask: AskConfig,
+    pub session: SessionBudgetConfig,
     /// User configuration only.
     pub sessions: SessionsConfig,
     /// User configuration only.
@@ -163,6 +164,10 @@ pub struct CompactionConfig {
     /// Recent history to retain at a safe message boundary (default: 20000).
     #[schemars(range(max = 9007199254740991u64))]
     pub keep_recent_tokens: u64,
+    /// Optional context-window ratio in (0, 1] for early native compaction when prompt cache is cold; unset disables early cold-cache compaction.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "range::optional_ratio_schema")]
+    pub cold_threshold_ratio: Option<f64>,
     /// Per-model token overrides keyed by `<provider>/<model>`; unspecified fields inherit.
     pub model_overrides: BTreeMap<String, CompactionTokenOverride>,
 }
@@ -195,6 +200,7 @@ impl Default for CompactionConfig {
             enabled: true,
             reserve_tokens: 16384,
             keep_recent_tokens: 20000,
+            cold_threshold_ratio: None,
             model_overrides: BTreeMap::new(),
             context_window_cap: 300000,
             fallback_context_window: 32768,
@@ -593,6 +599,19 @@ pub struct AskConfig {
     /// Seconds to wait for answers before the agent continues on its own judgment; unset waits.
     #[schemars(range(min = 1, max = 9007199254740991u64))]
     pub auto_continue_after_sec: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct SessionBudgetConfig {
+    /// Maximum tool-execution steps per turn before stopping gracefully; unset is unlimited.
+    #[schemars(range(min = 1, max = 9007199254740991u64))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_tool_steps: Option<u64>,
+    /// Maximum wall-clock seconds per turn before stopping gracefully; unset is unlimited.
+    #[schemars(range(min = 1, max = 9007199254740991u64))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_turn_duration_sec: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

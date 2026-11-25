@@ -122,7 +122,10 @@ async fn hooks_run_in_actor_lifecycle_and_stop_can_continue_the_turn() {
     let first = h.request().await;
     let system = format!("{:?}", first.messages[0]);
     assert!(system.contains("session context"), "{system}");
-    assert!(system.contains("prompt context"), "{system}");
+    assert!(!system.contains("prompt context"), "{system}");
+    assert_eq!(first.temporary_tail, 1);
+    let tail = format!("{:?}", first.messages.last().unwrap());
+    assert!(tail.contains("prompt context"), "{tail}");
     let second = h.request().await;
     assert!(format!("{:?}", second.messages).contains("keep going"));
     h.end(TurnStatus::Completed).await;
@@ -173,4 +176,278 @@ async fn rewritten_arguments_are_checked_by_mandatory_permissions() {
     h.end(TurnStatus::Completed).await;
     h.valid_transcript().await;
     h.stop().await;
+}
+
+struct SequentialSse(Mutex<VecDeque<String>>);
+impl wiremock::Respond for SequentialSse {
+    fn respond(&self, _: &wiremock::Request) -> wiremock::ResponseTemplate {
+        let body = self
+            .0
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("unexpected mock anthropic request");
+        wiremock::ResponseTemplate::new(200).set_body_raw(body, "text/event-stream")
+    }
+}
+
+fn anthropic_tool_sse(call_id: &str, value: &str) -> String {
+    let args = serde_json::to_string(&format!("{{\"value\":\"{value}\"}}")).unwrap();
+    format!(
+        "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":\"msg_{call_id}\",\"usage\":{{\"input_tokens\":10,\"output_tokens\":0,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":40}}}}}}\n\n\
+         event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"{call_id}\",\"name\":\"probe\",\"input\":{{}}}}}}\n\n\
+         event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{args}}}}}\n\n\
+         event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n\
+         event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\"}},\"usage\":{{\"output_tokens\":12}}}}\n\n\
+         event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
+    )
+}
+
+fn anthropic_text_sse(id: &str, text: &str) -> String {
+    let text = serde_json::to_string(text).unwrap();
+    format!(
+        "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":\"{id}\",\"usage\":{{\"input_tokens\":8,\"output_tokens\":0,\"cache_read_input_tokens\":40,\"cache_creation_input_tokens\":15}}}}}}\n\n\
+         event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\n\
+         event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":{text}}}}}\n\n\
+         event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n\
+         event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"end_turn\"}},\"usage\":{{\"output_tokens\":6}}}}\n\n\
+         event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
+    )
+}
+
+struct ProbeTool;
+#[async_trait]
+impl Tool for ProbeTool {
+    fn spec(&self) -> &ToolSpec {
+        static SPEC: std::sync::OnceLock<ToolSpec> = std::sync::OnceLock::new();
+        SPEC.get_or_init(|| ToolSpec {
+            name: "probe".into(),
+            description: "Probe test tool".into(),
+            input_schema: json!({"type":"object","properties":{"value":{"type":"string"}},"required":["value"]}),
+        })
+    }
+    fn concurrency(&self, _: &serde_json::Value) -> Concurrency {
+        Concurrency::Shared
+    }
+    async fn run(&self, call: ToolCall, _: ToolContext) -> Result<ToolOutput, ToolError> {
+        Ok(ToolOutput::text(format!(
+            "probed:{}",
+            call.arguments["value"].as_str().unwrap_or("")
+        )))
+    }
+}
+
+fn strip_cache_control(value: &serde_json::Value) -> serde_json::Value {
+    let mut cloned = value.clone();
+    for msg in cloned.as_array_mut().into_iter().flatten() {
+        for block in msg
+            .get_mut("content")
+            .and_then(serde_json::Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(obj) = block.as_object_mut() {
+                obj.remove("cache_control");
+            }
+        }
+    }
+    cloned
+}
+
+fn msg_prefix_bytes(body: &serde_json::Value, count: usize) -> Vec<u8> {
+    let slice = serde_json::Value::Array(body["messages"].as_array().unwrap()[..count].to_vec());
+    serde_json::to_vec(&strip_cache_control(&slice)).unwrap()
+}
+
+fn assert_hook_cache_bodies(bodies: &[serde_json::Value]) {
+    let system_identical = bodies.windows(2).all(|w| {
+        serde_json::to_vec(&w[0]["system"]).unwrap() == serde_json::to_vec(&w[1]["system"]).unwrap()
+    });
+    let tools_identical = bodies.windows(2).all(|w| {
+        serde_json::to_vec(&w[0]["tools"]).unwrap() == serde_json::to_vec(&w[1]["tools"]).unwrap()
+    });
+    let turn1_step1_vs_step2 = msg_prefix_bytes(&bodies[0], 1) == msg_prefix_bytes(&bodies[1], 1);
+    let turn1_vs_turn2_history = msg_prefix_bytes(&bodies[1], 2) == msg_prefix_bytes(&bodies[2], 2)
+        && serde_json::to_vec(&bodies[1]["messages"][2]["content"][0]).unwrap()
+            == serde_json::to_vec(&bodies[2]["messages"][2]["content"][0]).unwrap();
+    let turn2_step1_vs_step2 = msg_prefix_bytes(&bodies[2], 5) == msg_prefix_bytes(&bodies[3], 5)
+        && bodies[2]["messages"][4]["content"][0]["cache_control"] == json!({"type": "ephemeral"})
+        && bodies[3]["messages"][4]["content"][0]["cache_control"] == json!({"type": "ephemeral"});
+    if let Ok(path) = std::env::var("TIECHUI_CAPTURE_HOOK_CACHE_PATH") {
+        let capture = json!({
+            "requests": bodies,
+            "checks": {
+                "system_byte_identical_all_4": system_identical,
+                "tools_byte_identical_all_4": tools_identical,
+                "turn1_step1_vs_step2_prefix_identical": turn1_step1_vs_step2,
+                "turn1_vs_turn2_history_prefix_identical": turn1_vs_turn2_history,
+                "turn2_step1_vs_step2_prefix_identical": turn2_step1_vs_step2,
+            }
+        });
+        std::fs::write(path, serde_json::to_string_pretty(&capture).unwrap()).unwrap();
+    }
+    assert!(system_identical && tools_identical);
+    let system_text = bodies[0]["system"][0]["text"].as_str().unwrap();
+    assert!(system_text.contains("STATIC_SESSION_CONTEXT"));
+    assert!(system_text.contains("BASE_SYSTEM_PROMPT"));
+    assert!(!system_text.contains("DYNAMIC_PROMPT_CTX"));
+    assert!(!system_text.contains("DYNAMIC_PRETOOL_CTX"));
+    assert!(turn1_step1_vs_step2 && turn1_vs_turn2_history && turn2_step1_vs_step2);
+    let tail_block = |body: &serde_json::Value| {
+        let last_msg = body["messages"].as_array().unwrap().last().unwrap();
+        let block = last_msg["content"].as_array().unwrap().last().unwrap();
+        assert!(block.get("cache_control").is_none());
+        block["text"].as_str().unwrap().to_owned()
+    };
+    assert_eq!(tail_block(&bodies[0]), "DYNAMIC_PROMPT_CTX_1");
+    assert!(tail_block(&bodies[1]).contains("DYNAMIC_PROMPT_CTX_1"));
+    assert!(tail_block(&bodies[1]).contains("DYNAMIC_PRETOOL_CTX_1"));
+    assert_eq!(tail_block(&bodies[2]), "DYNAMIC_PROMPT_CTX_2");
+    assert!(tail_block(&bodies[3]).contains("DYNAMIC_PROMPT_CTX_2"));
+    assert!(tail_block(&bodies[3]).contains("DYNAMIC_PRETOOL_CTX_2"));
+}
+
+#[tokio::test]
+async fn dynamic_turn_context_stays_in_ephemeral_tail_and_preserves_anthropic_prefix_cache() {
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/v1/messages"))
+        .respond_with(SequentialSse(Mutex::new(VecDeque::from([
+            anthropic_tool_sse("call_1", "alpha"),
+            anthropic_text_sse("msg_a1", "reply one"),
+            anthropic_tool_sse("call_2", "beta"),
+            anthropic_text_sse("msg_a2", "reply two"),
+        ]))))
+        .mount(&server)
+        .await;
+
+    let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let cwd = root.path().canonicalize().unwrap();
+    let home = cwd.join("TIECHUI_HOME");
+    std::fs::create_dir(&home).unwrap();
+    let prompt_counter = cwd.join("prompt.count");
+    let tool_counter = cwd.join("tool.count");
+    let prompt_cmd = format!(
+        "cat >/dev/null; n=$(cat {p} 2>/dev/null || echo 0); n=$((n+1)); echo $n > {p}; printf 'DYNAMIC_PROMPT_CTX_%s' \"$n\"",
+        p = quote(&shell_support::path(&prompt_counter))
+    );
+    let pretool_cmd = format!(
+        "cat >/dev/null; n=$(cat {p} 2>/dev/null || echo 0); n=$((n+1)); echo $n > {p}; printf '{{\"hookSpecificOutput\":{{\"hookEventName\":\"PreToolUse\",\"additionalContext\":\"DYNAMIC_PRETOOL_CTX_%s\"}}}}' \"$n\"",
+        p = quote(&shell_support::path(&tool_counter))
+    );
+    std::fs::write(
+        home.join("hooks.json"),
+        json!({"hooks": {
+            "SessionStart": [{"hooks": [{"type":"command","command":"cat >/dev/null; printf '%s' 'STATIC_SESSION_CONTEXT'"}]}],
+            "UserPromptSubmit": [{"hooks": [{"type":"command","command":prompt_cmd}]}],
+            "PreToolUse": [{"hooks": [{"type":"command","command":pretool_cmd}]}]
+        }})
+        .to_string(),
+    )
+    .unwrap();
+
+    let hooks = HooksModule::load(
+        &cwd,
+        &home,
+        false,
+        Default::default(),
+        &CancellationToken::new(),
+    )
+    .unwrap();
+    let cfg: tiechui_config::ProviderConfig = serde_json::from_value(json!({
+        "wire": "anthropic-messages",
+        "base_url": server.uri(),
+        "models": [{
+            "id": "sonnet",
+            "context_window": 200_000,
+            "max_output": 4096,
+            "cache_retention": "short"
+        }]
+    }))
+    .unwrap();
+    let provider: Arc<dyn ModelProvider> = tiechui_providers::testing::provider("anth", &cfg)
+        .unwrap()
+        .into();
+    let model = ModelRef {
+        provider: "anth".into(),
+        model: ModelId("anth/sonnet".into()),
+    };
+    let mut registry = Registry::default();
+    registry.register_tool(Arc::new(ProbeTool)).unwrap();
+    registry.register_context_provider(Arc::new(StaticContext(vec!["BASE_SYSTEM_PROMPT".into()])));
+    hooks
+        .register(&mut registry, &ModuleConfig::default())
+        .unwrap();
+
+    let store = SessionStore::create(&home, &cwd, &CancellationToken::new()).unwrap();
+    let thread_id = ThreadId(store.header().id.clone());
+    let shutdown = CancellationToken::new();
+    let mut handle = SessionActor::spawn(
+        store,
+        SessionConfig {
+            compaction: tiechui_plugin_api::CompactionConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            session: Default::default(),
+            model,
+            thinking: None,
+            providers: BTreeMap::from([("anth".into(), provider)]),
+            registry,
+            retry: Arc::new(BoundedRetry::default()),
+            interactions: None,
+            epoch: SessionEpoch(0),
+            short_cache: false,
+        },
+        shutdown.clone(),
+    );
+    while !matches!(
+        tokio::time::timeout(Duration::from_secs(5), handle.events.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .event,
+        EventKind::CommandsUpdated { .. }
+    ) {}
+
+    for (idx, prompt) in ["turn one prompt", "turn two prompt"]
+        .into_iter()
+        .enumerate()
+    {
+        handle
+            .submissions
+            .send(Submission {
+                id: SubmissionId(format!("sub-{idx}")),
+                thread_id: thread_id.clone(),
+                epoch: SessionEpoch(0),
+                op: Op::UserInput {
+                    content: vec![InputContent::Text {
+                        text: prompt.into(),
+                    }],
+                    delivery: InputDelivery::FollowUp,
+                },
+            })
+            .await
+            .unwrap();
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(5), handle.events.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if let EventKind::TurnCompleted { turn } = ev.event {
+                assert_eq!(turn.status, TurnStatus::Completed);
+                break;
+            }
+        }
+    }
+    shutdown.cancel();
+    handle.task.await.unwrap().unwrap();
+
+    let received = server.received_requests().await.unwrap();
+    assert_eq!(received.len(), 4);
+    let bodies: Vec<serde_json::Value> = received
+        .iter()
+        .map(|req| serde_json::from_slice(&req.body).unwrap())
+        .collect();
+    assert_hook_cache_bodies(&bodies);
 }

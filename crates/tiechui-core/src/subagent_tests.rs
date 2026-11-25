@@ -277,6 +277,7 @@ async fn records_recover_after_actor_restart_and_follow_selected_branch() {
         store,
         SessionConfig {
             compaction: Default::default(),
+            session: Default::default(),
             model: origin("a"),
             thinking: None,
             providers: BTreeMap::from([(
@@ -673,6 +674,7 @@ impl MultiProviderFixture {
                     enabled: false,
                     ..Default::default()
                 },
+                session: Default::default(),
                 model: ModelRef {
                     provider: "alpha".into(),
                     model: ModelId("alpha/fast".into()),
@@ -1596,6 +1598,7 @@ async fn probe_parent(
         store,
         SessionConfig {
             compaction: Default::default(),
+            session: Default::default(),
             model: origin("a"),
             thinking: None,
             providers: BTreeMap::from([("fake".into(), provider as Arc<dyn ModelProvider>)]),
@@ -1922,6 +1925,7 @@ async fn spawn_anthropic_parent(
                 enabled: false,
                 ..Default::default()
             },
+            session: Default::default(),
             model: ModelRef {
                 provider: "anth".into(),
                 model: ModelId("anth/sonnet".into()),
@@ -2272,6 +2276,7 @@ async fn fork_child_shares_byte_identical_wire_prefix_and_1h_long_cache_breakpoi
         fresh_store,
         SessionConfig {
             compaction: Default::default(),
+            session: Default::default(),
             model: ModelRef {
                 provider: "anth".into(),
                 model: ModelId("anth/sonnet".into()),
@@ -2455,6 +2460,7 @@ async fn respawn_split_actor_with(
                 enabled: false,
                 ..Default::default()
             },
+            session: Default::default(),
             model: origin("a"),
             thinking: None,
             providers: BTreeMap::from([("fake".into(), provider as Arc<dyn ModelProvider>)]),
@@ -3711,6 +3717,7 @@ async fn fork_snapshot_uses_arc_sharing_and_skips_when_disabled_or_in_child() {
         };
         let config = SessionConfig {
             compaction: Default::default(),
+            session: Default::default(),
             model: model.clone(),
             thinking: None,
             providers,
