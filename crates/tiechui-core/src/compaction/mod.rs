@@ -68,23 +68,11 @@ impl SessionActor {
         self.config.compaction.for_model(&self.model.model.0)
     }
 
-    fn context_tokens(&self) -> Result<u64, String> {
-        let store = self.store()?;
-        if let Some(tokens) = estimate::anchored(store, &self.excluded)? {
-            return Ok(tokens);
-        }
-        // Without usage, estimate the whole next request: system prompt and tools included.
-        let mut messages = store.build_context_excluding(&self.excluded);
-        messages.splice(0..0, self.system_message());
-        Ok(tiechui_providers::estimate::input(
-            &messages,
-            &self.visible_tools(),
-        ))
-    }
-
-    /// The system prompt and tools, which no checkpoint can shrink.
-    fn prefix_tokens(&self) -> u64 {
-        tiechui_providers::estimate::input(self.system_message().as_slice(), &self.visible_tools())
+    pub(super) async fn context_tokens(&mut self, allow_project: bool) -> Result<u64, String> {
+        let view = self
+            .prepare_request_view(std::time::Instant::now(), allow_project)
+            .await?;
+        Ok(view.input_tokens)
     }
 
     /// Maintenance entries such as usage, recovery and checkpoints leave the source unchanged.
@@ -110,16 +98,19 @@ impl SessionActor {
         });
     }
 
-    pub(super) async fn auto_compact(&mut self) -> Result<(), String> {
+    pub(super) async fn auto_compact(&mut self, allow_project: bool) -> Result<(), String> {
         if self.cancel.is_cancelled() || !self.config.compaction.enabled {
             return Ok(());
         }
         let window = self.model_info(&self.model).context_window;
         let settings = self.compaction_settings();
+        let view = self
+            .prepare_request_view(std::time::Instant::now(), allow_project)
+            .await?;
         // When the prefix alone crosses the threshold every checkpoint would stall; only
         // overflow recovery and `/compact` remain.
-        if should_compact(self.context_tokens()?, window, &settings)
-            && !should_compact(self.prefix_tokens(), window, &settings)
+        if should_compact(view.input_tokens, window, &settings)
+            && !should_compact(view.prefix_tokens, window, &settings)
         {
             self.compact(CompactionReason::Threshold, None, false)
                 .await?;
@@ -139,11 +130,12 @@ impl SessionActor {
         } else if self.breaker.paused(&source) {
             return Ok(false);
         }
+        let tokens_before = self.context_tokens(false).await?;
         let prepared = prepare::prepare(
             self.store()?,
             &self.excluded,
             self.compaction_settings().keep_recent_tokens,
-            self.context_tokens()?,
+            tokens_before,
         );
         if prepared.is_none() && reason != CompactionReason::Manual {
             return Ok(false);
@@ -202,7 +194,7 @@ impl SessionActor {
         } else {
             let window = self.model_info(&self.model).context_window;
             let settings = self.compaction_settings();
-            let tokens = self.context_tokens()?;
+            let tokens = self.context_tokens(false).await?;
             if should_compact(tokens, window, &settings) {
                 self.breaker = Breaker {
                     source,
@@ -360,6 +352,7 @@ impl SessionActor {
         }
         self.context = None;
         self.last_request = None;
+        self.cached_projection = None;
         self.usage_prefixes.clear();
         self.retry_available = false;
         self.emit(EventKind::RetryAvailable { available: false });

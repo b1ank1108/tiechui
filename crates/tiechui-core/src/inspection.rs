@@ -162,7 +162,7 @@ fn fingerprint(message: &Message) -> u64 {
     writer.0.finish()
 }
 
-fn tools_fingerprint(tools: &[tiechui_model::ToolSpec]) -> u64 {
+pub(super) fn tools_fingerprint(tools: &[tiechui_model::ToolSpec]) -> u64 {
     let mut writer = Fingerprint(DefaultHasher::new());
     let _ = serde_json::to_writer(&mut writer, tools);
     writer.0.finish()
@@ -349,10 +349,26 @@ impl SessionActor {
                 },
             );
         }
+        let durable = input.len();
+        for extension in self.registry.runtime_extensions() {
+            input.extend(extension.messages());
+        }
+        let prefix = prefix(&input, &tools);
+        let anchor_ctx = super::estimate::AnchorContext {
+            store: self.store()?,
+            excluded: &self.excluded,
+            model: &self.model,
+            prefix,
+            projected: false,
+            durable_messages: &input[..durable],
+            ephemeral_tail: &input[durable..],
+            usage_prefixes: &self.usage_prefixes,
+            projections: self.registry.projections(),
+        };
         let mut view = SessionView {
             model: self.model.model.0.clone(),
             window: self.model_info(&self.model).context_window,
-            input_tokens: super::estimate::input(self.store()?, &self.excluded, &input, &tools)?,
+            input_tokens: super::estimate::input(&anchor_ctx, &input, &tools)?,
             request: self
                 .last_request
                 .as_ref()
@@ -423,7 +439,7 @@ impl SessionActor {
                         .usage_prefixes
                         .iter()
                         .find(|(key, _)| key == id)
-                        .map(|(_, prefix)| *prefix);
+                        .map(|(_, meta)| meta.prefix);
                 }
                 EntryKind::ModelChange { .. } | EntryKind::Compaction { .. } => {
                     reset = true;

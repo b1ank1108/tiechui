@@ -76,10 +76,43 @@ struct CachedBranchView {
     view: tiechui_plugin_api::BranchView,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct ProjectionCacheKey {
+    epoch: SessionEpoch,
+    leaf: String,
+    model: ModelRef,
+    tools_fingerprint: u64,
+    system_hash: u64,
+    cache_cold: bool,
+    excluded_len: usize,
+}
+
+type HistoryEntry = (Message, Option<ModelRef>, Option<StopReason>);
+type ProjectedHistory = (Vec<HistoryEntry>, Vec<Message>, bool);
+
+struct CachedProjection {
+    key: ProjectionCacheKey,
+    history: Vec<HistoryEntry>,
+    temporary: Vec<Message>,
+    projected: bool,
+}
+
+struct PreparedRequest {
+    pub messages: Vec<Message>,
+    pub tools: Vec<tiechui_model::ToolSpec>,
+    pub assembled_system: bool,
+    pub wire_system: Option<String>,
+    pub temporary_tail: usize,
+    pub input_tokens: u64,
+    pub prefix_tokens: u64,
+    pub meta: estimate::UsageAnchorMeta,
+}
+
 /// All mutable session and turn state lives in this task. Worker callbacks carry epochs.
 pub struct SessionActor {
     published_resources: std::sync::Mutex<Option<Vec<tiechui_protocol::Resource>>>,
     branch_view_cache: std::sync::Mutex<Option<CachedBranchView>>,
+    cached_projection: Option<CachedProjection>,
     store: Option<SessionStore>,
     config: SessionConfig,
     registry: Arc<Registry>,
@@ -97,8 +130,8 @@ pub struct SessionActor {
     system: String,
     system_fragments: Vec<tiechui_plugin_api::PromptFragment>,
     last_request: Option<tiechui_plugin_api::RequestObservation>,
-    request_prefix: u64,
-    usage_prefixes: VecDeque<(String, u64)>,
+    request_meta: estimate::UsageAnchorMeta,
+    usage_prefixes: VecDeque<(String, estimate::UsageAnchorMeta)>,
     /// The model and monotonic time of the latest response that read or wrote the prompt cache.
     cache_touch: Option<(ModelRef, std::time::Instant)>,
     session_context: Vec<String>,
@@ -193,6 +226,7 @@ impl SessionActor {
         let actor = Self {
             published_resources: std::sync::Mutex::new(None),
             branch_view_cache: std::sync::Mutex::new(None),
+            cached_projection: None,
             thread: ThreadId(store.header().id.clone()),
             model: config.model.clone(),
             requested: config.thinking,
@@ -200,7 +234,7 @@ impl SessionActor {
             system: String::new(),
             system_fragments: vec![],
             last_request: None,
-            request_prefix: 0,
+            request_meta: estimate::UsageAnchorMeta::default(),
             usage_prefixes: VecDeque::new(),
             cache_touch: None,
             session_context: vec![],
@@ -1014,6 +1048,7 @@ impl SessionActor {
         self.command_cancel = self.shutdown.child_token();
         self.last_request = None;
         self.last_wire_request = None;
+        self.cached_projection = None;
         *self.fork_snapshot.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.invalidate_branch_view();
         self.system_fragments.clear();
@@ -1424,7 +1459,7 @@ impl SessionActor {
             .await;
             return Ok(());
         }
-        self.auto_compact().await?;
+        self.auto_compact(true).await?;
         let mut continuation_active = false;
         let mut overflow_retried = false;
         loop {
@@ -1568,7 +1603,7 @@ impl SessionActor {
                             self.retry_event(retries, None, &error.message);
                         } else {
                             if error.kind != ErrorKind::ContextOverflow {
-                                self.auto_compact().await?;
+                                self.auto_compact(false).await?;
                             }
                             self.runtime(tiechui_plugin_api::RuntimeEvent::Failure(
                                 error.to_string(),
@@ -1605,7 +1640,8 @@ impl SessionActor {
                 self.complete(TurnStatus::Interrupted).await;
                 return Ok(());
             }
-            self.auto_compact().await?;
+            self.auto_compact(has_tools && self.steering.is_empty())
+                .await?;
             if self.cancel.is_cancelled() {
                 self.complete(TurnStatus::Interrupted).await;
                 return Ok(());
@@ -1704,6 +1740,387 @@ impl SessionActor {
         }
     }
 
+    fn is_cache_cold(&self, now: std::time::Instant) -> bool {
+        let Some(provider) = self.config.providers.get(&self.model.provider) else {
+            return false;
+        };
+        self.cache_touch.as_ref().is_some_and(|(model, at)| {
+            model == &self.model
+                && provider
+                    .prompt_cache_ttl(&self.model.model, self.config.short_cache)
+                    .is_some_and(|ttl| now.saturating_duration_since(*at) > ttl)
+        })
+    }
+
+    fn projection_key(
+        &self,
+        now: std::time::Instant,
+        tools: &[tiechui_model::ToolSpec],
+        system: Option<&Message>,
+    ) -> Result<ProjectionCacheKey, String> {
+        let store = self.store()?;
+        let leaf = store
+            .current_leaf()
+            .unwrap_or(&store.header().id)
+            .to_owned();
+        Ok(ProjectionCacheKey {
+            epoch: self.epoch,
+            leaf,
+            model: self.model.clone(),
+            tools_fingerprint: inspection::tools_fingerprint(tools),
+            system_hash: estimate::messages_hash(system.map(std::slice::from_ref).unwrap_or(&[])),
+            cache_cold: self.is_cache_cold(now),
+            excluded_len: self.excluded.len(),
+        })
+    }
+
+    fn same_projection_context(a: &ProjectionCacheKey, b: &ProjectionCacheKey) -> bool {
+        a.epoch == b.epoch
+            && a.model == b.model
+            && a.tools_fingerprint == b.tools_fingerprint
+            && a.system_hash == b.system_hash
+            && a.excluded_len == b.excluded_len
+    }
+
+    fn is_projection_barrier(&self, entry: &tiechui_session::Entry) -> bool {
+        match &entry.kind {
+            EntryKind::Compaction { .. } | EntryKind::ModelChange { .. } => true,
+            EntryKind::Custom { kind, data } => self
+                .registry
+                .projections()
+                .iter()
+                .any(|projection| projection.fold(kind, data).is_some()),
+            _ => false,
+        }
+    }
+
+    fn append_uncached_entries(
+        &self,
+        entries: &[&tiechui_session::Entry],
+        history: &mut Vec<HistoryEntry>,
+    ) -> bool {
+        for entry in entries {
+            if self.is_projection_barrier(entry) {
+                return false;
+            }
+            if let Some((message, model, reason)) = entry.kind.context_message()
+                && !self.excluded.contains(&entry.id)
+            {
+                history.push((message, model, reason));
+            }
+        }
+        true
+    }
+
+    fn extend_cached_projection(
+        &self,
+        cached: &CachedProjection,
+        key: &ProjectionCacheKey,
+    ) -> Result<Option<ProjectedHistory>, String> {
+        if cached.key == *key {
+            return Ok(Some((
+                cached.history.clone(),
+                cached.temporary.clone(),
+                cached.projected,
+            )));
+        }
+        if !Self::same_projection_context(&cached.key, key) {
+            return Ok(None);
+        }
+        let path = self
+            .store()?
+            .path_to_root(&key.leaf)
+            .map_err(|e| e.to_string())?;
+        let Some(pos) = path.iter().position(|entry| entry.id == cached.key.leaf) else {
+            return Ok(None);
+        };
+        let mut history = cached.history.clone();
+        let extended = self.append_uncached_entries(&path[pos + 1..], &mut history);
+        Ok(extended.then_some((history, Vec::new(), cached.projected)))
+    }
+
+    fn build_projection_context(
+        &self,
+        history: &[HistoryEntry],
+        tools: &[tiechui_model::ToolSpec],
+        system: String,
+        window: u64,
+        cache_cold: bool,
+    ) -> Result<tiechui_plugin_api::ProjectionContext, String> {
+        let branch = self.branch_view()?;
+        let path = self
+            .store()?
+            .path_to_root(&branch.leaf)
+            .map_err(|e| e.to_string())?;
+        let raw = path
+            .iter()
+            .filter_map(|entry| match &entry.kind {
+                EntryKind::Message { message, .. } => Some(message.clone()),
+                _ => None,
+            })
+            .collect();
+        let tool_details = path
+            .iter()
+            .flat_map(|entry| match &entry.kind {
+                EntryKind::Message {
+                    message,
+                    details: Some(details),
+                    ..
+                } => message
+                    .content
+                    .iter()
+                    .filter_map(|part| match part {
+                        Content::ToolResult(result) => {
+                            Some((result.call_id.clone(), details.clone()))
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>(),
+                _ => vec![],
+            })
+            .collect();
+        Ok(tiechui_plugin_api::ProjectionContext {
+            tool_details,
+            estimate_message: |message| tiechui_providers::estimate::messages([message]),
+            estimate_tools: |tools| tiechui_providers::estimate::input(&[], tools),
+            branch,
+            history: raw,
+            messages: history
+                .iter()
+                .map(|(message, _, _)| message.clone())
+                .collect(),
+            tools: tools.to_vec(),
+            system,
+            window,
+            cache_cold,
+        })
+    }
+
+    async fn persist_projection_entries(
+        &mut self,
+        entries: Vec<(String, serde_json::Value)>,
+    ) -> Result<bool, String> {
+        for (kind, data) in entries {
+            if let Err(error) = self
+                .append(EntryKind::Custom {
+                    kind: kind.clone(),
+                    data: data.clone(),
+                })
+                .await
+            {
+                self.emit(EventKind::Extension {
+                    name: "module.notice".into(),
+                    data: serde_json::json!(format!(
+                        "Request projection skipped: {error}. Original history remains visible."
+                    )),
+                });
+                return Ok(false);
+            }
+            self.runtime(tiechui_plugin_api::RuntimeEvent::Extension { name: kind, data })
+                .await?;
+        }
+        Ok(true)
+    }
+
+    fn map_projected_messages(
+        history: &[HistoryEntry],
+        projected: Vec<tiechui_plugin_api::ProjectedMessage>,
+    ) -> Vec<HistoryEntry> {
+        projected
+            .into_iter()
+            .map(|item| {
+                let origin = item.source.and_then(|index| history.get(index));
+                (
+                    item.message,
+                    origin.and_then(|(_, model, _)| model.clone()),
+                    origin.and_then(|(_, _, reason)| *reason),
+                )
+            })
+            .collect()
+    }
+
+    async fn apply_projection(
+        &mut self,
+        projection: Arc<dyn tiechui_plugin_api::RequestProjection>,
+        context: tiechui_plugin_api::ProjectionContext,
+        history: &mut Vec<HistoryEntry>,
+        temporary: &mut Vec<Message>,
+        projected: &mut bool,
+    ) -> Result<(), String> {
+        let cancel = self.cancel.clone();
+        match self
+            .drive(async move { projection.project(context, cancel).await })
+            .await?
+        {
+            Ok(Some(view)) => {
+                if self.persist_projection_entries(view.entries).await? {
+                    let next = Self::map_projected_messages(history, view.messages);
+                    *projected |= next != *history || !view.tail.is_empty();
+                    *history = next;
+                    temporary.extend(view.tail);
+                }
+            }
+            Ok(None) => {}
+            Err(error) => self.emit(EventKind::Extension {
+                name: "module.notice".into(),
+                data: serde_json::json!(format!(
+                    "Request projection skipped: {error}. Original history remains visible."
+                )),
+            }),
+        }
+        Ok(())
+    }
+
+    fn try_reuse_projection(
+        &self,
+        key: &ProjectionCacheKey,
+        allow_project: bool,
+    ) -> Result<Option<ProjectedHistory>, String> {
+        let Some(cached) = &self.cached_projection else {
+            return Ok(None);
+        };
+        if cached.key != *key && allow_project {
+            return Ok(None);
+        }
+        self.extend_cached_projection(cached, key)
+    }
+
+    async fn run_projections(
+        &mut self,
+        mut history: Vec<HistoryEntry>,
+        tools: &[tiechui_model::ToolSpec],
+        system_text: &str,
+        cache_cold: bool,
+    ) -> Result<ProjectedHistory, String> {
+        let window = self.model_info(&self.model).context_window;
+        let mut temporary = Vec::new();
+        let mut projected = false;
+        for projection in self.registry.clone().projections() {
+            let context = self.build_projection_context(
+                &history,
+                tools,
+                system_text.to_owned(),
+                window,
+                cache_cold,
+            )?;
+            self.apply_projection(
+                projection.clone(),
+                context,
+                &mut history,
+                &mut temporary,
+                &mut projected,
+            )
+            .await?;
+        }
+        Ok((history, temporary, projected))
+    }
+
+    async fn project_history(
+        &mut self,
+        now: std::time::Instant,
+        tools: &[tiechui_model::ToolSpec],
+        system: Option<&Message>,
+        system_text: &str,
+        allow_project: bool,
+    ) -> Result<ProjectedHistory, String> {
+        if self.registry.projections().is_empty() {
+            return Ok((
+                self.store()?.build_context_with_origins(&self.excluded),
+                Vec::new(),
+                false,
+            ));
+        }
+        let key = self.projection_key(now, tools, system)?;
+        if let Some(reused) = self.try_reuse_projection(&key, allow_project)? {
+            return Ok(reused);
+        }
+        let history = self.store()?.build_context_with_origins(&self.excluded);
+        if !allow_project {
+            return Ok((history, Vec::new(), false));
+        }
+        let (history, temporary, projected) = self
+            .run_projections(history, tools, system_text, key.cache_cold)
+            .await?;
+        let post_key = self.projection_key(now, tools, system)?;
+        self.cached_projection = Some(CachedProjection {
+            key: post_key,
+            history: history.clone(),
+            temporary: temporary.clone(),
+            projected,
+        });
+        Ok((history, temporary, projected))
+    }
+
+    async fn prepare_request_view(
+        &mut self,
+        now: std::time::Instant,
+        allow_project: bool,
+    ) -> Result<PreparedRequest, String> {
+        let tools = self.visible_tools();
+        let system = self.system_message();
+        let assembled_system = system.is_some();
+        let wire_system = system
+            .as_ref()
+            .and_then(|msg| match msg.content.as_slice() {
+                [Content::Text { text, .. }] => Some(text.clone()),
+                _ => None,
+            });
+        let system_text = wire_system.clone().unwrap_or_default();
+        let (history, temporary, projected) = self
+            .project_history(now, &tools, system.as_ref(), &system_text, allow_project)
+            .await?;
+        let mut messages = if let Some(provider) = self.config.providers.get(&self.model.provider) {
+            replay::prepare(
+                history,
+                &self.model,
+                provider.capabilities(&self.model.model).images,
+                provider.error_tool_images(),
+                |id| provider.normalize_tool_call_id(id),
+            )
+        } else {
+            history.into_iter().map(|(message, _, _)| message).collect()
+        };
+        let prefix_tokens = tiechui_providers::estimate::input(system.as_slice(), &tools);
+        messages.splice(0..0, system);
+        let durable = messages.len();
+        messages.extend(temporary);
+        for extension in self.registry.runtime_extensions() {
+            messages.extend(extension.messages());
+        }
+        let temporary_tail = messages.len() - durable;
+        let prefix = inspection::prefix(&messages, &tools);
+        let durable_hash = estimate::messages_hash(&messages[..durable]);
+        let tail_tokens = tiechui_providers::estimate::messages(&messages[durable..]);
+        let anchor_ctx = estimate::AnchorContext {
+            store: self.store()?,
+            excluded: &self.excluded,
+            model: &self.model,
+            prefix,
+            projected,
+            durable_messages: &messages[..durable],
+            ephemeral_tail: &messages[durable..],
+            usage_prefixes: &self.usage_prefixes,
+            projections: self.registry.projections(),
+        };
+        let input_tokens = estimate::input(&anchor_ctx, &messages, &tools)?;
+        let meta = estimate::UsageAnchorMeta {
+            prefix,
+            tail_tokens,
+            durable_len: durable,
+            durable_hash,
+        };
+        Ok(PreparedRequest {
+            messages,
+            tools,
+            assembled_system,
+            wire_system,
+            temporary_tail,
+            input_tokens,
+            prefix_tokens,
+            meta,
+        })
+    }
+
     async fn request(
         &mut self,
         now: std::time::Instant,
@@ -1738,164 +2155,12 @@ impl SessionActor {
                 reasoning,
             ));
         };
-        let tools = self.visible_tools();
-        let mut history = self.store()?.build_context_with_origins(&self.excluded);
-        let mut projected = false;
-        let mut temporary = Vec::new();
-        for projection in self.registry.clone().projections() {
-            let branch = self.branch_view()?;
-            let raw = self
-                .store()?
-                .path_to_root(&branch.leaf)
-                .map_err(|e| e.to_string())?
-                .into_iter()
-                .filter_map(|entry| match &entry.kind {
-                    EntryKind::Message { message, .. } => Some(message.clone()),
-                    _ => None,
-                })
-                .collect();
-            let tool_details = self
-                .store()?
-                .path_to_root(&branch.leaf)
-                .map_err(|e| e.to_string())?
-                .into_iter()
-                .flat_map(|entry| match &entry.kind {
-                    EntryKind::Message {
-                        message,
-                        details: Some(details),
-                        ..
-                    } => message
-                        .content
-                        .iter()
-                        .filter_map(|part| match part {
-                            Content::ToolResult(result) => {
-                                Some((result.call_id.clone(), details.clone()))
-                            }
-                            _ => None,
-                        })
-                        .collect::<Vec<_>>(),
-                    _ => vec![],
-                })
-                .collect();
-            let context = tiechui_plugin_api::ProjectionContext {
-                tool_details,
-                estimate_message: |message| tiechui_providers::estimate::messages([message]),
-                estimate_tools: |tools| tiechui_providers::estimate::input(&[], tools),
-                branch,
-                history: raw,
-                messages: history
-                    .iter()
-                    .map(|(message, _, _)| message.clone())
-                    .collect(),
-                tools: tools.clone(),
-                system: assemble_system_prompt(
-                    &self
-                        .session_context
-                        .iter()
-                        .chain(&self.turn_context)
-                        .cloned()
-                        .chain(std::iter::once(self.system.clone()))
-                        .collect::<Vec<_>>(),
-                ),
-                window: provider.capabilities(&self.model.model).context_window,
-                cache_cold: self.cache_touch.as_ref().is_some_and(|(model, at)| {
-                    model == &self.model
-                        && provider
-                            .prompt_cache_ttl(&self.model.model, self.config.short_cache)
-                            .is_some_and(|ttl| now.saturating_duration_since(*at) > ttl)
-                }),
-            };
-            let projection = projection.clone();
-            let cancel = self.cancel.clone();
-            match self
-                .drive(async move { projection.project(context, cancel).await })
-                .await?
-            {
-                Ok(Some(view)) => {
-                    let mut persisted = Ok(());
-                    for (kind, data) in view.entries {
-                        persisted = self
-                            .append(EntryKind::Custom {
-                                kind: kind.clone(),
-                                data: data.clone(),
-                            })
-                            .await
-                            .map(drop);
-                        if persisted.is_err() {
-                            break;
-                        }
-                        self.runtime(tiechui_plugin_api::RuntimeEvent::Extension {
-                            name: kind,
-                            data,
-                        })
-                        .await?;
-                    }
-                    if let Err(error) = persisted {
-                        self.emit(EventKind::Extension {
-                            name: "module.notice".into(),
-                            data: serde_json::json!(format!(
-                                "Request projection skipped: {error}. Original history remains visible."
-                            )),
-                        });
-                        continue;
-                    }
-                    let next: Vec<_> = view
-                        .messages
-                        .into_iter()
-                        .map(|item| {
-                            let origin = item.source.and_then(|index| history.get(index));
-                            (
-                                item.message,
-                                origin.and_then(|(_, model, _)| model.clone()),
-                                origin.and_then(|(_, _, reason)| *reason),
-                            )
-                        })
-                        .collect();
-                    projected |= next != history || !view.tail.is_empty();
-                    history = next;
-                    temporary.extend(view.tail);
-                }
-                Ok(None) => {}
-                Err(error) => self.emit(EventKind::Extension {
-                    name: "module.notice".into(),
-                    data: serde_json::json!(format!(
-                        "Request projection skipped: {error}. Original history remains visible."
-                    )),
-                }),
-            }
-        }
-        let mut messages = replay::prepare(
-            history,
-            &self.model,
-            provider.capabilities(&self.model.model).images,
-            provider.error_tool_images(),
-            |id| provider.normalize_tool_call_id(id),
-        );
-        let system = self.system_message();
-        let assembled_system = system.is_some();
-        let wire_system = system
-            .as_ref()
-            .and_then(|msg| match msg.content.as_slice() {
-                [Content::Text { text, .. }] => Some(text.clone()),
-                _ => None,
-            });
-        messages.splice(0..0, system);
-        let durable = messages.len();
-        messages.extend(temporary);
-        for extension in self.registry.runtime_extensions() {
-            messages.extend(extension.messages());
-        }
-        let temporary_tail = messages.len() - durable;
-        let input_tokens = if projected {
-            tiechui_providers::estimate::input(&messages, &tools)
-        } else {
-            estimate::input(self.store()?, &self.excluded, &messages, &tools)?
-        };
-        self.request_prefix = inspection::prefix(&messages, &tools);
+        let view = self.prepare_request_view(now, true).await?;
+        self.request_meta = view.meta;
         self.last_request = Some(self.observe_request(
-            &messages[usize::from(assembled_system)..],
-            assembled_system.then(|| &messages[0]),
-            &tools,
+            &view.messages[usize::from(view.assembled_system)..],
+            view.assembled_system.then(|| &view.messages[0]),
+            &view.tools,
         )?);
         let cache_key = self
             .overrides
@@ -1904,21 +2169,21 @@ impl SessionActor {
             .or_else(|| Some(self.thread.0.clone()));
         self.last_wire_request = self.can_capture_fork_snapshot().then(|| {
             Arc::new(actors::WireRequest {
-                system: wire_system,
-                tools: tools.clone(),
-                messages: messages[usize::from(assembled_system)..].to_vec(),
+                system: view.wire_system,
+                tools: view.tools.clone(),
+                messages: view.messages[usize::from(view.assembled_system)..].to_vec(),
                 cache_key: cache_key.clone(),
             })
         });
         let request = ModelRequest {
             disable_cache: false,
             short_cache: self.config.short_cache,
-            temporary_tail,
+            temporary_tail: view.temporary_tail,
             cache_key,
-            input_tokens: Some(input_tokens),
+            input_tokens: Some(view.input_tokens),
             model: self.model.model.clone(),
-            messages,
-            tools,
+            messages: view.messages,
+            tools: view.tools,
             max_output: None,
             reasoning,
         };
@@ -2046,7 +2311,7 @@ impl SessionActor {
             .await?;
         if accounted.is_none() {
             self.usage_prefixes
-                .push_back((id.clone(), self.request_prefix));
+                .push_back((id.clone(), self.request_meta));
             if self.usage_prefixes.len() > 129 {
                 self.usage_prefixes.pop_front();
             }

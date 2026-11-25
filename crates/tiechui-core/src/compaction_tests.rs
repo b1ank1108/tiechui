@@ -104,8 +104,19 @@ async fn manual_compaction_updates_summary_resumes_and_invalidates_usage_and_rec
     let compacted = store.build_context();
     assert!(format!("{compacted:?}").contains("SUMMARY_ONE"));
     assert!(!format!("{compacted:?}").contains("old history"));
+    let anchor_ctx = estimate::AnchorContext {
+        store: &store,
+        excluded: &HashSet::new(),
+        model: &origin("a"),
+        prefix: inspection::prefix(&compacted, &[]),
+        projected: false,
+        durable_messages: &compacted,
+        ephemeral_tail: &[],
+        usage_prefixes: &VecDeque::new(),
+        projections: &[],
+    };
     assert_eq!(
-        estimate::input(&store, &HashSet::new(), &compacted, &[]).unwrap(),
+        estimate::input(&anchor_ctx, &compacted, &[]).unwrap(),
         tiechui_providers::estimate::messages(&compacted)
     );
     assert!(
@@ -1414,4 +1425,660 @@ async fn restored_context_is_budgeted_deduplicated_persisted_and_replayed_once()
             .collect::<Vec<_>>(),
         ["alpha", "beta"]
     );
+}
+
+struct MultiModelProvider {
+    scripts: Mutex<VecDeque<Script>>,
+    requests: mpsc::UnboundedSender<ModelRequest>,
+}
+
+#[async_trait]
+impl ModelProvider for MultiModelProvider {
+    fn capabilities(&self, model: &ModelId) -> ModelCapabilities {
+        if model.0.ends_with("plain") {
+            ModelCapabilities {
+                context_window: 10_000,
+                max_output: 1000,
+                reasoning: false,
+                images: false,
+            }
+        } else {
+            ModelCapabilities {
+                context_window: 10_000,
+                max_output: 1000,
+                reasoning: true,
+                images: true,
+            }
+        }
+    }
+
+    fn thinking_levels(&self, model: &ModelId) -> Vec<Option<ReasoningLevel>> {
+        if model.0.ends_with("plain") {
+            vec![None]
+        } else {
+            vec![None, Some(ReasoningLevel::Medium)]
+        }
+    }
+
+    async fn stream(
+        &self,
+        request: ModelRequest,
+        _: CancellationToken,
+    ) -> Result<BoxStream<'static, Result<StreamEvent, ProviderError>>, ProviderError> {
+        self.requests.send(request).unwrap();
+        let script = self
+            .scripts
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("unexpected model request");
+        if let Some(error) = script.error {
+            return Err(error);
+        }
+        Ok(Box::pin(futures::stream::unfold(
+            script.steps,
+            |mut steps| async {
+                loop {
+                    match steps.pop_front()? {
+                        Step::Panic => panic!("isolated provider fixture"),
+                        Step::Wait(wait) => {
+                            let _ = wait.await;
+                        }
+                        Step::Event(event) => return Some((Ok(event), steps)),
+                        Step::Error(error) => return Some((Err(error), steps)),
+                    }
+                }
+            },
+        )))
+    }
+}
+
+struct DynamicToolSource(Mutex<Vec<Arc<dyn Tool>>>);
+impl tiechui_tools::ToolSource for DynamicToolSource {
+    fn tools(&self) -> Vec<Arc<dyn Tool>> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+struct DummyTool(ToolSpec);
+#[async_trait]
+impl Tool for DummyTool {
+    fn spec(&self) -> &ToolSpec {
+        &self.0
+    }
+    fn concurrency(&self, _: &serde_json::Value) -> Concurrency {
+        Concurrency::Shared
+    }
+    async fn run(&self, _: ToolCall, _: ToolContext) -> Result<ToolOutput, ToolError> {
+        Ok(ToolOutput::text("ok"))
+    }
+}
+
+struct FoldingProjector {
+    active: Arc<std::sync::atomic::AtomicBool>,
+    tail: Mutex<Vec<Message>>,
+}
+
+#[async_trait]
+impl tiechui_plugin_api::RequestProjection for FoldingProjector {
+    fn fold(
+        &self,
+        kind: &str,
+        data: &serde_json::Value,
+    ) -> Option<tiechui_plugin_api::ContextFold> {
+        (kind == "range.fold").then(|| tiechui_plugin_api::ContextFold {
+            before: data["before"].as_u64().unwrap_or(0),
+            after: data["after"].as_u64().unwrap_or(0),
+            prefix: 0,
+            forced: false,
+        })
+    }
+
+    async fn project(
+        &self,
+        context: tiechui_plugin_api::ProjectionContext,
+        _: CancellationToken,
+    ) -> Result<Option<tiechui_plugin_api::ProjectedRequest>, ToolError> {
+        if !self.active.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        let mut messages = vec![tiechui_plugin_api::ProjectedMessage {
+            source: None,
+            message: Message {
+                role: Role::User,
+                content: vec![text_content(
+                    "Folded range summary of earlier turns.".into(),
+                )],
+                opaque: None,
+            },
+        }];
+        if let Some((idx, last)) = context.messages.iter().enumerate().next_back() {
+            messages.push(tiechui_plugin_api::ProjectedMessage {
+                source: Some(idx),
+                message: last.clone(),
+            });
+        }
+        Ok(Some(tiechui_plugin_api::ProjectedRequest {
+            messages,
+            tail: self.tail.lock().unwrap().clone(),
+            entries: vec![],
+        }))
+    }
+}
+
+struct EphemeralTailExt(Mutex<Vec<Message>>);
+impl tiechui_plugin_api::RuntimeExtension for EphemeralTailExt {
+    fn event(
+        &self,
+        _: &tiechui_plugin_api::RuntimeEvent,
+        _: &tiechui_plugin_api::BranchView,
+    ) -> Result<tiechui_plugin_api::RuntimeOutput, ToolError> {
+        Ok(Default::default())
+    }
+    fn messages(&self) -> Vec<Message> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+#[tokio::test]
+async fn estimation_unifies_auto_compact_and_request_across_model_tool_and_fold_changes() {
+    // 1. Model switch (vision+reasoning -> plain): stale Model A usage anchor must invalidate.
+    {
+        let root = tempfile::tempdir().unwrap();
+        let store = SessionStore::create(
+            &root.path().join("h"),
+            root.path(),
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let provider = Arc::new(MultiModelProvider {
+            scripts: Mutex::new(VecDeque::from([
+                Script::events(vec![
+                    StreamEvent::ContentComplete {
+                        index: 0,
+                        content: Content::Thinking {
+                            text: "deep reasoning ".repeat(600),
+                            redacted: false,
+                            opaque: Some(OpaqueData("sig".into())),
+                        },
+                    },
+                    StreamEvent::ContentComplete {
+                        index: 1,
+                        content: text_content("answer from model a".into()),
+                    },
+                    StreamEvent::Finish {
+                        reason: StopReason::EndTurn,
+                        usage: Usage {
+                            input: 8500,
+                            output: 600,
+                            ..Default::default()
+                        },
+                    },
+                ]),
+                answer("answer from plain"),
+            ])),
+            requests: tx,
+        });
+        let config = SessionConfig {
+            compaction: CompactionConfig {
+                enabled: true,
+                reserve_tokens: 1000,
+                keep_recent_tokens: 10,
+                ..Default::default()
+            },
+            model: ModelRef {
+                provider: "m".into(),
+                model: ModelId("m/vision".into()),
+            },
+            thinking: Some(ReasoningLevel::Medium),
+            providers: BTreeMap::from([("m".into(), provider as Arc<dyn ModelProvider>)]),
+            registry: Registry::default(),
+            retry: Arc::new(BoundedRetry::default()),
+            interactions: None,
+            epoch: SessionEpoch(0),
+            short_cache: false,
+        };
+        let (mut actor, _submissions, _events, _state) = SessionActor::new(
+            store,
+            config,
+            actors::ActorOverrides::default(),
+            CancellationToken::new(),
+        );
+        actor
+            .append(EntryKind::Message {
+                message: Message {
+                    role: Role::User,
+                    content: vec![
+                        Content::Image {
+                            mime_type: "image/png".into(),
+                            data: "AA==".into(),
+                        },
+                        text_content("inspect image".into()),
+                    ],
+                    opaque: None,
+                },
+                model: None,
+                usage: None,
+                stop_reason: None,
+                reasoning: None,
+                details: None,
+            })
+            .await
+            .unwrap();
+        let (msg, outcome, origin, usage, reasoning) = actor.request(Instant::now()).await.unwrap();
+        let _ = rx.recv().await.unwrap();
+        actor
+            .persist_assistant(msg, origin, outcome.unwrap(), usage, reasoning)
+            .await
+            .unwrap();
+
+        let next_model = ModelRef {
+            provider: "m".into(),
+            model: ModelId("m/plain".into()),
+        };
+        actor
+            .append(EntryKind::ModelChange {
+                model: next_model.clone(),
+            })
+            .await
+            .unwrap();
+        actor.model = next_model;
+        actor.thinking = None;
+        actor
+            .append(EntryKind::Message {
+                message: Message {
+                    role: Role::User,
+                    content: vec![text_content("short follow-up".into())],
+                    opaque: None,
+                },
+                model: None,
+                usage: None,
+                stop_reason: None,
+                reasoning: None,
+                details: None,
+            })
+            .await
+            .unwrap();
+
+        let auto_est = actor.context_tokens(true).await.unwrap();
+        let _ = actor.request(Instant::now()).await.unwrap();
+        let req = rx.recv().await.unwrap();
+        let req_est = req.input_tokens.unwrap();
+        let actual = tiechui_providers::estimate::input(&req.messages, &req.tools);
+        assert_eq!(auto_est, actual);
+        assert_eq!(req_est, actual);
+    }
+
+    // 2. Long tool table added dynamically after anchored turn: stale anchor must invalidate.
+    {
+        let root = tempfile::tempdir().unwrap();
+        let store = SessionStore::create(
+            &root.path().join("h"),
+            root.path(),
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let provider = Arc::new(MultiModelProvider {
+            scripts: Mutex::new(VecDeque::from([
+                usage_answer("turn1", 500),
+                answer("turn2"),
+            ])),
+            requests: tx,
+        });
+        let dyn_tools = Arc::new(DynamicToolSource(Mutex::new(vec![])));
+        let mut registry = Registry::default();
+        registry.register_tool_source(dyn_tools.clone());
+        let config = SessionConfig {
+            compaction: CompactionConfig {
+                enabled: true,
+                reserve_tokens: 1000,
+                keep_recent_tokens: 10,
+                ..Default::default()
+            },
+            model: ModelRef {
+                provider: "m".into(),
+                model: ModelId("m/plain".into()),
+            },
+            thinking: None,
+            providers: BTreeMap::from([("m".into(), provider as Arc<dyn ModelProvider>)]),
+            registry,
+            retry: Arc::new(BoundedRetry::default()),
+            interactions: None,
+            epoch: SessionEpoch(0),
+            short_cache: false,
+        };
+        let (mut actor, _submissions, _events, _state) = SessionActor::new(
+            store,
+            config,
+            actors::ActorOverrides::default(),
+            CancellationToken::new(),
+        );
+        actor
+            .append(EntryKind::Message {
+                message: Message {
+                    role: Role::User,
+                    content: vec![text_content("hello".into())],
+                    opaque: None,
+                },
+                model: None,
+                usage: None,
+                stop_reason: None,
+                reasoning: None,
+                details: None,
+            })
+            .await
+            .unwrap();
+        let (msg, outcome, origin, usage, reasoning) = actor.request(Instant::now()).await.unwrap();
+        let _ = rx.recv().await.unwrap();
+        actor
+            .persist_assistant(msg, origin, outcome.unwrap(), usage, reasoning)
+            .await
+            .unwrap();
+
+        let large_tools: Vec<Arc<dyn Tool>> = (0..35)
+            .map(|i| {
+                Arc::new(DummyTool(ToolSpec {
+                    name: format!("mcp__big__tool_{i:02}"),
+                    description:
+                        "Detailed tool documentation explaining parameters and constraints. "
+                            .repeat(8),
+                    input_schema: json!({"type":"object","properties":{"payload":{"type":"string","description":"Large parameter description text for schema estimation. ".repeat(4)}}}),
+                })) as Arc<dyn Tool>
+            })
+            .collect();
+        *dyn_tools.0.lock().unwrap() = large_tools;
+        actor
+            .append(EntryKind::Message {
+                message: Message {
+                    role: Role::User,
+                    content: vec![text_content("now use tools".into())],
+                    opaque: None,
+                },
+                model: None,
+                usage: None,
+                stop_reason: None,
+                reasoning: None,
+                details: None,
+            })
+            .await
+            .unwrap();
+
+        let auto_est = actor.context_tokens(true).await.unwrap();
+        let _ = actor.request(Instant::now()).await.unwrap();
+        let req = rx.recv().await.unwrap();
+        let req_est = req.input_tokens.unwrap();
+        let actual = tiechui_providers::estimate::input(&req.messages, &req.tools);
+        assert_eq!(auto_est, actual);
+        assert_eq!(req_est, actual);
+    }
+
+    // 3. Range compaction fold (anchored before fold + unanchored): shared projection view, 0 divergence.
+    for anchored_turn in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let store = SessionStore::create(
+            &root.path().join("h"),
+            root.path(),
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let provider = Arc::new(MultiModelProvider {
+            scripts: Mutex::new(VecDeque::from([
+                if anchored_turn {
+                    usage_answer("big response", 7200)
+                } else {
+                    unmetered(text_content("big response".into()))
+                },
+                answer("after fold"),
+            ])),
+            requests: tx,
+        });
+        let fold_active = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let projector = Arc::new(FoldingProjector {
+            active: fold_active.clone(),
+            tail: Mutex::new(vec![Message {
+                role: Role::User,
+                content: vec![text_content("Context maintenance hint tail. ".repeat(30))],
+                opaque: None,
+            }]),
+        });
+        let mut registry = Registry::default();
+        registry.register_projection(projector);
+        let config = SessionConfig {
+            compaction: CompactionConfig {
+                enabled: true,
+                reserve_tokens: 1000,
+                keep_recent_tokens: 10,
+                ..Default::default()
+            },
+            model: ModelRef {
+                provider: "m".into(),
+                model: ModelId("m/plain".into()),
+            },
+            thinking: None,
+            providers: BTreeMap::from([("m".into(), provider as Arc<dyn ModelProvider>)]),
+            registry,
+            retry: Arc::new(BoundedRetry::default()),
+            interactions: None,
+            epoch: SessionEpoch(0),
+            short_cache: false,
+        };
+        let (mut actor, _submissions, _events, _state) = SessionActor::new(
+            store,
+            config,
+            actors::ActorOverrides::default(),
+            CancellationToken::new(),
+        );
+        actor
+            .append(EntryKind::Message {
+                message: Message {
+                    role: Role::User,
+                    content: vec![text_content("large log output ".repeat(1400))],
+                    opaque: None,
+                },
+                model: None,
+                usage: None,
+                stop_reason: None,
+                reasoning: None,
+                details: None,
+            })
+            .await
+            .unwrap();
+        let (msg, outcome, origin, usage, reasoning) = actor.request(Instant::now()).await.unwrap();
+        let _ = rx.recv().await.unwrap();
+        actor
+            .persist_assistant(msg, origin, outcome.unwrap(), usage, reasoning)
+            .await
+            .unwrap();
+
+        fold_active.store(true, Ordering::SeqCst);
+        actor
+            .append(EntryKind::Custom {
+                kind: "range.fold".into(),
+                data: json!({"before": 7200, "after": 400}),
+            })
+            .await
+            .unwrap();
+        actor
+            .append(EntryKind::Message {
+                message: Message {
+                    role: Role::User,
+                    content: vec![text_content("next step".into())],
+                    opaque: None,
+                },
+                model: None,
+                usage: None,
+                stop_reason: None,
+                reasoning: None,
+                details: None,
+            })
+            .await
+            .unwrap();
+
+        let auto_est = actor.context_tokens(true).await.unwrap();
+        let _ = actor.request(Instant::now()).await.unwrap();
+        let req = rx.recv().await.unwrap();
+        let req_est = req.input_tokens.unwrap();
+        let actual = tiechui_providers::estimate::input(&req.messages, &req.tools);
+        assert_eq!(auto_est, actual);
+        assert_eq!(req_est, actual);
+    }
+
+    // 4. Ephemeral runtime tail added after anchored turn: both auto_compact & request account for it.
+    {
+        let root = tempfile::tempdir().unwrap();
+        let store = SessionStore::create(
+            &root.path().join("h"),
+            root.path(),
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let provider = Arc::new(MultiModelProvider {
+            scripts: Mutex::new(VecDeque::from([
+                usage_answer("turn1", 800),
+                answer("turn2"),
+            ])),
+            requests: tx,
+        });
+        let ext = Arc::new(EphemeralTailExt(Mutex::new(vec![])));
+        let mut registry = Registry::default();
+        registry.register_runtime(ext.clone());
+        let config = SessionConfig {
+            compaction: CompactionConfig {
+                enabled: true,
+                reserve_tokens: 1000,
+                keep_recent_tokens: 10,
+                ..Default::default()
+            },
+            model: ModelRef {
+                provider: "m".into(),
+                model: ModelId("m/plain".into()),
+            },
+            thinking: None,
+            providers: BTreeMap::from([("m".into(), provider as Arc<dyn ModelProvider>)]),
+            registry,
+            retry: Arc::new(BoundedRetry::default()),
+            interactions: None,
+            epoch: SessionEpoch(0),
+            short_cache: false,
+        };
+        let (mut actor, _submissions, _events, _state) = SessionActor::new(
+            store,
+            config,
+            actors::ActorOverrides::default(),
+            CancellationToken::new(),
+        );
+        actor
+            .append(EntryKind::Message {
+                message: Message {
+                    role: Role::User,
+                    content: vec![text_content("hello".into())],
+                    opaque: None,
+                },
+                model: None,
+                usage: None,
+                stop_reason: None,
+                reasoning: None,
+                details: None,
+            })
+            .await
+            .unwrap();
+        let (msg, outcome, origin, usage, reasoning) = actor.request(Instant::now()).await.unwrap();
+        let _ = rx.recv().await.unwrap();
+        actor
+            .persist_assistant(msg, origin, outcome.unwrap(), usage, reasoning)
+            .await
+            .unwrap();
+
+        let tail_msg = Message {
+            role: Role::User,
+            content: vec![text_content("<active_goal> ".repeat(300))],
+            opaque: None,
+        };
+        let tail_toks = tiechui_providers::estimate::messages([&tail_msg]);
+        *ext.0.lock().unwrap() = vec![tail_msg];
+        actor
+            .append(EntryKind::Message {
+                message: Message {
+                    role: Role::User,
+                    content: vec![text_content("go".into())],
+                    opaque: None,
+                },
+                model: None,
+                usage: None,
+                stop_reason: None,
+                reasoning: None,
+                details: None,
+            })
+            .await
+            .unwrap();
+
+        let auto_est = actor.context_tokens(true).await.unwrap();
+        let _ = actor.request(Instant::now()).await.unwrap();
+        let req = rx.recv().await.unwrap();
+        let req_est = req.input_tokens.unwrap();
+        let expected_anchored =
+            800 + tiechui_providers::estimate::messages([&Message {
+                role: Role::User,
+                content: vec![text_content("go".into())],
+                opaque: None,
+            }]) + tail_toks;
+        assert_eq!(auto_est, expected_anchored);
+        assert_eq!(req_est, expected_anchored);
+    }
+}
+
+struct CountingProjector(Arc<AtomicUsize>);
+#[async_trait]
+impl tiechui_plugin_api::RequestProjection for CountingProjector {
+    async fn project(
+        &self,
+        _: tiechui_plugin_api::ProjectionContext,
+        _: CancellationToken,
+    ) -> Result<Option<tiechui_plugin_api::ProjectedRequest>, ToolError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(None)
+    }
+}
+
+#[tokio::test]
+async fn auto_compact_reuses_projection_with_request_and_skips_stale_model_anchor() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let registered = calls.clone();
+    let mut h = harness(
+        vec![usage_answer("high on model a", 8950), answer("on plain")],
+        true,
+        move |registry| registry.register_projection(Arc::new(CountingProjector(registered))),
+    )
+    .await;
+    h.input("first", InputDelivery::FollowUp).await;
+    h.request().await;
+    h.end(TurnStatus::Completed).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(compactions(&h.seen), 0);
+
+    h.send(Op::SetModel {
+        provider: "fake".into(),
+        model: "plain".into(),
+    })
+    .await;
+    h.until(|e| matches!(e, EventKind::SessionUpdated { .. }))
+        .await;
+    h.input(&"short follow-up ".repeat(30), InputDelivery::FollowUp)
+        .await;
+    let req = h.request().await;
+    h.end(TurnStatus::Completed).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(compactions(&h.seen), 0);
+    assert_eq!(
+        req.input_tokens,
+        Some(tiechui_providers::estimate::input(
+            &req.messages,
+            &req.tools
+        ))
+    );
+    h.stop().await;
 }
