@@ -209,13 +209,24 @@ fn first_user_text(items: &[Item]) -> Option<String> {
                 _ => None,
             })
             .collect();
-        (!parts.is_empty()).then(|| parts.join("\n"))
+        if parts.is_empty() {
+            return None;
+        }
+        let separator = if parts[0].starts_with("<pasted-text") {
+            "\n\n"
+        } else {
+            "\n"
+        };
+        Some(parts.join(separator))
     })
 }
 
 fn turn_title_texts(items: &[Item]) -> Option<(String, String)> {
     let user_text = first_user_text(items)?;
-    if user_text.trim().is_empty() {
+    if tiechui_session::strip_pasted_text_envelopes(&user_text)
+        .trim()
+        .is_empty()
+    {
         return None;
     }
     let assistant_parts: Vec<&str> = items

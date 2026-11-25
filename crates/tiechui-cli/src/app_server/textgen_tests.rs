@@ -826,3 +826,120 @@ async fn verify_commit_message_diffs(
     assert!(!staged_prompt.contains("unstaged edit"));
     assert!(!staged_prompt.contains("big_untracked.txt"));
 }
+
+#[tokio::test]
+async fn pasted_text_first_turn_generates_title_and_strips_summary() {
+    let Some(home) = isolated_home_child(
+        "TIECHUI_TEST_PASTED_TITLE_HOME",
+        "app_server::textgen_tests::pasted_text_first_turn_generates_title_and_strips_summary",
+    ) else {
+        return;
+    };
+    let work = home.parent().unwrap().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+
+    let main_mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(sse_chat("已分析完日志并定位根因。"), "text/event-stream"),
+        )
+        .mount(&main_mock)
+        .await;
+
+    let light_mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(sse_chat("排查数据库超时"), "text/event-stream"),
+        )
+        .mount(&light_mock)
+        .await;
+
+    std::fs::write(
+        home.join("config.toml"),
+        "model = \"alpha/main\"\nlightweight_model = \"beta/fast\"\n",
+    )
+    .unwrap();
+    write_test_providers(&home, &main_mock.uri(), &light_mock.uri());
+
+    let mut client = TestClient::new(Server::new(home.clone()));
+    let huge_log = "2026-11-25 INFO pool wait queue length=42\n".repeat(900);
+    assert!(huge_log.len() >= 32 * 1024);
+
+    let s_body: Snapshot = client.call_ok("session/open", json!({ "cwd": work })).await;
+    client.drain_notices();
+    let msg_body = format!(
+        "<pasted-text label=\"粘贴文本 #1\">\n{huge_log}\n</pasted-text>\n\n帮我排查数据库连接超时"
+    );
+    submit_text(&mut client, &s_body.thread_id, &msg_body).await;
+    client.wait_sessions_changed().await;
+    client.drain_title_tasks().await;
+
+    let (_, prompt_body) = single_lightweight_prompt(&light_mock).await;
+    assert!(
+        prompt_body.contains("帮我排查数据库连接超时"),
+        "{prompt_body}"
+    );
+    assert!(!prompt_body.contains("<pasted-text"), "{prompt_body}");
+
+    light_mock.reset().await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(sse_chat("连接池异常日志"), "text/event-stream"),
+        )
+        .mount(&light_mock)
+        .await;
+
+    let s_only: Snapshot = client.call_ok("session/open", json!({ "cwd": work })).await;
+    client.drain_notices();
+    let msg_only = format!(
+        "<pasted-text-2 label=\"粘贴文本 #1\">\nFATAL: ECONNREFUSED </pasted-text> db:5432\n{huge_log}\n</pasted-text-2>"
+    );
+    submit_text(&mut client, &s_only.thread_id, &msg_only).await;
+    client.wait_sessions_changed().await;
+    client.drain_title_tasks().await;
+
+    let (_, prompt_only) = single_lightweight_prompt(&light_mock).await;
+    assert!(
+        prompt_only.contains("FATAL: ECONNREFUSED </pasted-text> db:5432"),
+        "{prompt_only}"
+    );
+    assert!(!prompt_only.contains("<pasted-text-2"), "{prompt_only}");
+    assert!(!prompt_only.contains("label=\""), "{prompt_only}");
+
+    let listed: Vec<SessionSummary> = client.call_ok("session/list", json!({ "cwd": work })).await;
+    let body_item = listed.iter().find(|s| s.path == s_body.path).unwrap();
+    assert_eq!(body_item.title.as_deref(), Some("排查数据库超时"));
+    assert_eq!(body_item.first_message, "帮我排查数据库连接超时");
+    let only_item = listed.iter().find(|s| s.path == s_only.path).unwrap();
+    assert_eq!(only_item.title.as_deref(), Some("连接池异常日志"));
+    assert!(!only_item.first_message.contains("<pasted-text-2"));
+    assert!(only_item.first_message.starts_with("FATAL: ECONNREFUSED"));
+
+    light_mock.reset().await;
+    let _: Value = client
+        .call_ok(
+            "config/update",
+            json!({ "key": "lightweight_model", "value": null }),
+        )
+        .await;
+    let s_unset: Snapshot = client.call_ok("session/open", json!({ "cwd": work })).await;
+    client.drain_notices();
+    submit_text(&mut client, &s_unset.thread_id, &msg_only).await;
+    client.drain_title_tasks().await;
+    assert!(light_mock.received_requests().await.unwrap().is_empty());
+
+    let listed_unset: Vec<SessionSummary> =
+        client.call_ok("session/list", json!({ "cwd": work })).await;
+    let unset_item = listed_unset
+        .iter()
+        .find(|s| s.path == s_unset.path)
+        .unwrap();
+    assert_eq!(unset_item.title, None);
+    assert!(!unset_item.first_message.contains("<pasted-text"));
+    assert!(unset_item.first_message.starts_with("FATAL: ECONNREFUSED"));
+
+    client.close().await;
+}

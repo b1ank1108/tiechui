@@ -1429,3 +1429,100 @@ fn custom_message_legacy_v1_jsonl_loads_and_empty_blocks_omitted_on_write() {
         ]
     );
 }
+
+#[test]
+fn summaries_strip_pasted_text_envelopes_for_first_message() {
+    let fixture = Fixture::new();
+    let huge_log = "2026-11-25T10:00:00Z ERROR timeout on upstream pool\n".repeat(700);
+    assert!(huge_log.len() >= 32 * 1024);
+
+    let mut with_body = fixture.create();
+    let with_body_raw =
+        format!("<pasted-text label=\"粘贴文本 #1\">\n{huge_log}\n</pasted-text>\n\n排查鉴权超时");
+    add(&mut with_body, &with_body_raw, &fixture.cancel);
+    let with_body_path = with_body.path().to_owned();
+    drop(with_body);
+
+    let mut paste_only = fixture.create();
+    add(
+        &mut paste_only,
+        "<pasted-text label=\"粘贴文本 #1\">\n  Error: ECONNREFUSED\n  at connect\n</pasted-text>",
+        &fixture.cancel,
+    );
+    let paste_only_path = paste_only.path().to_owned();
+    drop(paste_only);
+
+    let mut multi_suffix = fixture.create();
+    add(
+        &mut multi_suffix,
+        "<pasted-text-2 label=\"粘贴文本 #1\">\ncontains </pasted-text> literal\n</pasted-text-2>\n\n<pasted-text label=\"粘贴文本 #2\">\nsecond chunk\n</pasted-text>",
+        &fixture.cancel,
+    );
+    let multi_suffix_path = multi_suffix.path().to_owned();
+    drop(multi_suffix);
+
+    let mut non_leading = fixture.create();
+    let non_leading_raw = "see <pasted-text label=\"x\">\nkeep\n</pasted-text>";
+    add(&mut non_leading, non_leading_raw, &fixture.cancel);
+    let non_leading_path = non_leading.path().to_owned();
+    drop(non_leading);
+
+    let mut split_blocks = fixture.create();
+    split_blocks
+        .append(
+            EntryKind::Message {
+                reasoning: None,
+                usage: None,
+                stop_reason: None,
+                details: None,
+                message: Message {
+                    role: Role::User,
+                    content: vec![
+                        Content::Text {
+                            text: "<pasted-text label=\"粘贴文本 #1\">\npaste\n</pasted-text>"
+                                .into(),
+                            opaque: None,
+                        },
+                        Content::Text {
+                            text: "follow body".into(),
+                            opaque: None,
+                        },
+                    ],
+                    opaque: None,
+                },
+                model: None,
+            },
+            &fixture.cancel,
+        )
+        .unwrap();
+    let split_blocks_path = split_blocks.path().to_owned();
+    drop(split_blocks);
+
+    let (listed, diagnostics) =
+        summaries(&fixture.home, Some(&fixture.cwd), &fixture.cancel).unwrap();
+    assert!(diagnostics.is_empty());
+    let find = |path: &Path| listed.iter().find(|s| s.path == path).unwrap();
+
+    let s_body = find(&with_body_path);
+    assert_eq!(s_body.first_message, "排查鉴权超时");
+    assert!(!s_body.first_message.contains("<pasted-text"));
+    assert!(s_body.text.contains("timeout on upstream pool"));
+
+    let s_only = find(&paste_only_path);
+    assert_eq!(s_only.first_message, "Error: ECONNREFUSED\n  at connect");
+    assert!(!s_only.first_message.contains("<pasted-text"));
+
+    let s_multi = find(&multi_suffix_path);
+    assert_eq!(
+        s_multi.first_message,
+        "contains </pasted-text> literal\n\nsecond chunk"
+    );
+    assert!(!s_multi.first_message.contains("<pasted-text-2"));
+    assert!(!s_multi.first_message.contains("label=\""));
+
+    let s_non_leading = find(&non_leading_path);
+    assert_eq!(s_non_leading.first_message, non_leading_raw);
+
+    let s_split = find(&split_blocks_path);
+    assert_eq!(s_split.first_message, "follow body");
+}
