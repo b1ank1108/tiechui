@@ -1,15 +1,12 @@
 use std::sync::atomic::Ordering;
 
-use tiechui_protocol::{ItemId, KnownItem, SubagentState};
+use tiechui_protocol::{ItemId, SubagentState};
 
 use super::super::items::{self, Pending};
 use super::super::wire::{Block, Incoming, Message};
-use super::{Translator, result_item, text_item};
-use crate::backend::{BackendEvent, BackendItem, ChildOf, SubagentUpdate};
-
-pub fn subagent_item_id(agent: &str, id: &str) -> String {
-    format!("{agent}:{id}")
-}
+use super::Translator;
+use crate::agents;
+use crate::backend::{BackendEvent, BackendItem, ChildOf, ScopedKnownItem, SubagentUpdate};
 
 pub struct Agent {
     parent_call_id: ItemId,
@@ -70,10 +67,10 @@ impl Translator {
     }
 
     fn spawning_call_id(&self, call: &str) -> ItemId {
-        ItemId(match self.child_calls.get(call) {
-            Some(spawner) => subagent_item_id(&spawner.agent, call),
-            None => call.to_owned(),
-        })
+        match self.child_calls.get(call) {
+            Some(spawner) => agents::scoped(&spawner.agent, call).into_item_id(),
+            None => ItemId(call.to_owned()),
+        }
     }
 
     async fn register(&mut self, agent: &str, call: &str, name: Option<String>) -> bool {
@@ -230,12 +227,22 @@ impl Translator {
         }
         let index = self
             .next_child_block_index
-            .entry(subagent_item_id(agent, msg))
+            .entry(agents::scoped(agent, msg))
             .or_default();
-        let id = ItemId(format!("{agent}:{msg}:{index}"));
+        let id = agents::scoped(agent, &format!("{msg}:{index}"));
         *index += 1;
-        self.child_event(agent, text_item(&id, thinking, text.clone()))
-            .await
+        let item = if thinking {
+            ScopedKnownItem::Thinking {
+                id,
+                text: text.clone(),
+            }
+        } else {
+            ScopedKnownItem::AssistantMessage {
+                id,
+                text: text.clone(),
+            }
+        };
+        self.child_event(agent, item).await
     }
 
     pub(super) async fn announce_child_once(
@@ -257,8 +264,8 @@ impl Translator {
                 open: true,
             },
         );
-        let call = KnownItem::ToolCall {
-            id: ItemId(subagent_item_id(agent, call)),
+        let call = ScopedKnownItem::ToolCall {
+            id: agents::scoped(agent, call),
             name,
             arguments,
         };
@@ -295,7 +302,12 @@ impl Translator {
         output: serde_json::Value,
         is_error: bool,
     ) -> bool {
-        let result = result_item(subagent_item_id(agent, call), output, is_error);
+        let result = ScopedKnownItem::ToolResult {
+            id: agents::scoped(agent, &format!("{call}:result")),
+            call_id: agents::scoped(agent, call),
+            output,
+            is_error,
+        };
         self.child_event(agent, result).await
     }
 
@@ -316,13 +328,12 @@ impl Translator {
             }
         }
         self.child_calls.retain(|_, call| call.agent != agent);
-        let prefix = subagent_item_id(agent, "");
         self.next_child_block_index
-            .retain(|id, _| !id.starts_with(&prefix));
+            .retain(|id, _| !id.belongs_to(agent));
         true
     }
 
-    async fn child_event(&mut self, agent: &str, item: KnownItem) -> bool {
+    async fn child_event(&mut self, agent: &str, item: ScopedKnownItem) -> bool {
         let Some(spawned) = self.agents.get(agent) else {
             return true;
         };
@@ -332,10 +343,9 @@ impl Translator {
         };
         self.note_outside_turn_output();
         self.out
-            .emit_after_flush(BackendEvent::ItemCompleted(BackendItem {
-                item,
-                child_of: Some(child_of),
-            }))
+            .emit_after_flush(BackendEvent::ItemCompleted(BackendItem::child(
+                child_of, item,
+            )))
             .await
     }
 

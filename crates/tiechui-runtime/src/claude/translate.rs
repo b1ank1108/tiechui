@@ -18,6 +18,7 @@ use super::wire::{
     Block, ControlResponse, Incoming, Initialized, Request, RequestIdOnly, StreamEvent,
     control_error,
 };
+use crate::agents::{self as runtime_agents, ScopedItemId};
 use crate::backend::{BackendEvent, BackendItem};
 use crate::process::{Outbox, StderrTail};
 use agents::{Agent, ChildCall};
@@ -58,7 +59,7 @@ pub struct Translator {
     stderr: StderrTail,
     agents: HashMap<String, Agent>,
     child_calls: HashMap<String, ChildCall>,
-    next_child_block_index: HashMap<String, u32>,
+    next_child_block_index: HashMap<ScopedItemId, u32>,
     outside_turn_output_seen: bool,
 }
 
@@ -293,7 +294,7 @@ impl Translator {
                 {
                     return false;
                 }
-                agents::subagent_item_id(agent, call)
+                runtime_agents::scoped(agent, call).into_string()
             }
             (Some(call), None) => {
                 if !self.announce_once(call, tool, &request.input).await {

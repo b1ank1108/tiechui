@@ -43,9 +43,10 @@ use tiechui_protocol::{
 };
 use tokio::sync::{Notify, mpsc, oneshot};
 
+use crate::agents;
 use crate::backend::{
-    Backend, BackendEvent, BackendItem, ChildOf, CommandAction, StartParams, Started, SteerOutcome,
-    Steered, SubagentUpdate, TurnStart,
+    Backend, BackendEvent, BackendItem, ChildOf, CommandAction, ScopedKnownItem, StartParams,
+    Started, SteerOutcome, Steered, SubagentUpdate, TurnStart,
 };
 use crate::registry::{Driver, Launch, Probe};
 use crate::tool_output;
@@ -378,19 +379,11 @@ impl Player {
         format!("{prefix}-{}", self.counter)
     }
 
-    fn child(parent: Parent<'_>) -> Option<ChildOf> {
-        parent.map(|(call, agent)| ChildOf {
+    fn child(call: &str, agent: &str) -> ChildOf {
+        ChildOf {
             parent_call_id: ItemId(call.into()),
             agent_id: agent.into(),
-        })
-    }
-
-    fn item_id(&mut self, prefix: &str, parent: Parent<'_>) -> ItemId {
-        let id = self.id(prefix);
-        ItemId(match parent {
-            Some((_, agent)) => format!("{agent}:{id}"),
-            None => id,
-        })
+        }
     }
 
     fn step<'a>(
@@ -461,7 +454,21 @@ impl Player {
 
     async fn play_text(&mut self, op: &str, step: &Value, parent: Parent<'_>) -> bool {
         let text = step["text"].as_str().unwrap_or_default().to_owned();
-        let id = self.item_id(op, parent);
+        let raw_id = self.id(op);
+        if let Some((call, agent)) = parent {
+            let id = agents::scoped(agent, &raw_id);
+            let item = match op {
+                "text" => ScopedKnownItem::AssistantMessage { id, text },
+                _ => ScopedKnownItem::Thinking { id, text },
+            };
+            return self
+                .send(BackendEvent::ItemCompleted(BackendItem::child(
+                    Self::child(call, agent),
+                    item,
+                )))
+                .await;
+        }
+        let id = ItemId(raw_id);
         let known = |text: String| match op {
             "text" => KnownItem::AssistantMessage {
                 id: id.clone(),
@@ -472,65 +479,87 @@ impl Player {
                 text,
             },
         };
-        if parent.is_none() {
-            let chunks = step["chunks"].as_u64().unwrap_or(1).max(1) as usize;
-            let chars: Vec<char> = text.chars().collect();
+        let chunks = step["chunks"].as_u64().unwrap_or(1).max(1) as usize;
+        let chars: Vec<char> = text.chars().collect();
+        if !self
+            .send(BackendEvent::ItemStarted(BackendItem::root(known(
+                String::new(),
+            ))))
+            .await
+        {
+            return false;
+        }
+        for part in chars.chunks(chars.len().div_ceil(chunks).max(1)) {
+            let delta = part.iter().collect();
             if !self
-                .send(BackendEvent::ItemStarted(BackendItem::root(known(
-                    String::new(),
-                ))))
+                .send(BackendEvent::ItemDelta {
+                    item_id: id.clone(),
+                    delta,
+                })
                 .await
             {
                 return false;
             }
-            for part in chars.chunks(chars.len().div_ceil(chunks).max(1)) {
-                let delta = part.iter().collect();
-                if !self
-                    .send(BackendEvent::ItemDelta {
-                        item_id: id.clone(),
-                        delta,
-                    })
-                    .await
-                {
-                    return false;
-                }
-            }
         }
-        self.send(BackendEvent::ItemCompleted(BackendItem {
-            item: known(text),
-            child_of: Self::child(parent),
-        }))
-        .await
+        self.send(BackendEvent::ItemCompleted(BackendItem::root(known(text))))
+            .await
     }
 
     async fn play_command(&mut self, step: &Value, parent: Parent<'_>) -> bool {
         let command = step["command"].as_str().unwrap_or_default();
-        let call = self.item_id("call", parent);
-        let result = self.item_id("result", parent);
+        let call_raw = self.id("call");
+        let result_raw = self.id("result");
         let is_error = step["is_error"].as_bool().unwrap_or(false);
-        self.send(BackendEvent::ItemCompleted(BackendItem {
-            item: KnownItem::ToolCall {
+        let output = tool_output(
+            step["output"].as_str().unwrap_or_default(),
+            is_error,
+            Value::Null,
+        );
+        if let Some((parent_call, agent)) = parent {
+            let call = agents::scoped(agent, &call_raw);
+            let result = agents::scoped(agent, &result_raw);
+            let child_of = Self::child(parent_call, agent);
+            return self
+                .send(BackendEvent::ItemCompleted(BackendItem::child(
+                    child_of.clone(),
+                    ScopedKnownItem::ToolCall {
+                        id: call.clone(),
+                        name: "bash".into(),
+                        arguments: json!({ "command": command }),
+                    },
+                )))
+                .await
+                && self
+                    .send(BackendEvent::ItemCompleted(BackendItem::child(
+                        child_of,
+                        ScopedKnownItem::ToolResult {
+                            id: result,
+                            call_id: call,
+                            output,
+                            is_error,
+                        },
+                    )))
+                    .await;
+        }
+        let call = ItemId(call_raw);
+        let result = ItemId(result_raw);
+        self.send(BackendEvent::ItemCompleted(BackendItem::root(
+            KnownItem::ToolCall {
                 id: call.clone(),
                 name: "bash".into(),
                 arguments: json!({ "command": command }),
             },
-            child_of: Self::child(parent),
-        }))
+        )))
         .await
             && self
-                .send(BackendEvent::ItemCompleted(BackendItem {
-                    item: KnownItem::ToolResult {
+                .send(BackendEvent::ItemCompleted(BackendItem::root(
+                    KnownItem::ToolResult {
                         id: result,
                         call_id: call,
-                        output: tool_output(
-                            step["output"].as_str().unwrap_or_default(),
-                            is_error,
-                            Value::Null,
-                        ),
+                        output,
                         is_error,
                     },
-                    child_of: Self::child(parent),
-                }))
+                )))
                 .await
     }
 

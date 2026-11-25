@@ -10,11 +10,10 @@ use std::time::Duration;
 use tiechui_core::{EventBus, SessionHandle};
 use tiechui_model::ModelId;
 use tiechui_protocol::{
-    ApprovalDecision, ApprovalId, ApprovalRequest, CommandInfo, DerivedReason, Event, EventKind,
-    InputContent, InputDelivery, Item, ItemId, KnownItem, ModelInfo, Op, PERMISSION_MODE_EVENT,
-    QueuedInput, RuntimeCapabilities, SessionEpoch, SteeringMode, SubagentItem, SubagentStatus,
-    Submission, SubmissionId, ThinkingLevel, Thread, ThreadId, TokenUsage, Turn, TurnId,
-    TurnStatus,
+    ApprovalDecision, ApprovalId, ApprovalRequest, CommandInfo, DerivedReason, InputContent,
+    InputDelivery, Item, ItemId, KnownItem, ModelInfo, Op, PERMISSION_MODE_EVENT, QueuedInput,
+    RuntimeCapabilities, SessionEpoch, SteeringMode, SubagentItem, SubagentStatus, Submission,
+    SubmissionId, ThinkingLevel, ThreadId, TokenUsage, TurnId, TurnStatus,
 };
 use tiechui_session::{EntryKind, ModelRef, SessionStore};
 #[cfg(test)]
@@ -207,8 +206,6 @@ pub async fn open_session(
         backend,
         backend_events,
         store: Some(store),
-        thread: ThreadId(id.clone()),
-        epoch: config.epoch,
         mode: effective_mode,
         persist_initial_mode,
         requested_thinking: requested_thinking.unwrap_or(started.thinking),
@@ -218,10 +215,8 @@ pub async fn open_session(
         model_ref,
         persist_initial_model,
         tracks_turn_end,
-        events,
-        turn: None,
+        turns: turn_state::TurnLog::new(ThreadId(id.clone()), config.epoch, events),
         last_turn: None,
-        submission: None,
         next_input_order: 0,
         follow_up: VecDeque::new(),
         pending_turn_start: None,
@@ -255,9 +250,249 @@ pub async fn open_session(
     })
 }
 
-struct OpenTurn {
-    turn: Turn,
-    derived: bool,
+mod turn_state {
+    use tiechui_core::EventBus;
+    use tiechui_protocol::{
+        ApprovalId, ApprovalRequest, CommandInfo, Event, EventKind, Item, ItemId, ModelInfo,
+        QueuedInput, SessionEpoch, SubmissionId, ThinkingLevel, Thread, ThreadId, TokenUsage, Turn,
+        TurnId, TurnStatus,
+    };
+
+    use crate::history;
+
+    struct OpenTurn {
+        turn: Turn,
+        derived: bool,
+    }
+
+    pub(super) struct ClosingTurn {
+        turn: Turn,
+        derived: bool,
+    }
+
+    impl ClosingTurn {
+        pub(super) fn turn_id(&self) -> &TurnId {
+            &self.turn.id
+        }
+
+        pub(super) fn status(&self) -> TurnStatus {
+            self.turn.status
+        }
+
+        pub(super) fn error(&self) -> Option<&str> {
+            self.turn.error.as_deref()
+        }
+
+        pub(super) fn is_derived(&self) -> bool {
+            self.derived
+        }
+    }
+
+    /// Owns the live `EventBus` and currently open `Turn` snapshot so item and turn lifecycle
+    /// mutations cannot diverge from the emitted event stream.
+    pub(super) struct TurnLog {
+        thread: ThreadId,
+        epoch: SessionEpoch,
+        events: EventBus,
+        turn: Option<OpenTurn>,
+        submission: Option<SubmissionId>,
+    }
+
+    impl TurnLog {
+        pub(super) fn new(thread: ThreadId, epoch: SessionEpoch, events: EventBus) -> Self {
+            Self {
+                thread,
+                epoch,
+                events,
+                turn: None,
+                submission: None,
+            }
+        }
+
+        pub(super) fn thread(&self) -> &ThreadId {
+            &self.thread
+        }
+
+        pub(super) fn set_submission(&mut self, submission: Option<SubmissionId>) {
+            self.submission = submission;
+        }
+
+        pub(super) fn turn_id(&self) -> Option<TurnId> {
+            self.turn.as_ref().map(|open| open.turn.id.clone())
+        }
+
+        pub(super) fn is_open(&self) -> bool {
+            self.turn.is_some()
+        }
+
+        pub(super) fn open_root(&self) -> bool {
+            self.turn.as_ref().is_some_and(|open| !open.derived)
+        }
+
+        pub(super) fn open_derived(&self) -> bool {
+            self.turn.as_ref().is_some_and(|open| open.derived)
+        }
+
+        fn emit(&self, event: EventKind) {
+            self.events.emit(Event {
+                submission_id: self.submission.clone(),
+                thread_id: self.thread.clone(),
+                epoch: self.epoch,
+                event,
+            });
+        }
+
+        pub(super) fn start_turn(&mut self, id: TurnId, derived: bool) {
+            let turn = Turn {
+                id,
+                status: TurnStatus::InProgress,
+                items: vec![],
+                started_at: tiechui_session::now_ms(),
+                ended_at: None,
+                error: None,
+            };
+            self.emit(EventKind::TurnStarted { turn: turn.clone() });
+            self.turn = Some(OpenTurn { turn, derived });
+        }
+
+        pub(super) fn start_item(&self, item: Item) {
+            if let Some(turn_id) = self.turn_id() {
+                self.emit(EventKind::ItemStarted { turn_id, item });
+            }
+        }
+
+        pub(super) fn item_delta(&self, item_id: ItemId, delta: String) {
+            if let Some(turn_id) = self.turn_id() {
+                self.emit(EventKind::ItemDelta {
+                    turn_id,
+                    item_id,
+                    delta,
+                });
+            }
+        }
+
+        /// Single write boundary for completed items: updates the open turn snapshot and emits
+        /// `EventKind::ItemCompleted` together so they cannot drift out of sync.
+        pub(super) fn complete_item(&mut self, item: Item) {
+            if let Some(open) = &mut self.turn {
+                let turn_id = open.turn.id.clone();
+                history::upsert(&mut open.turn, item.clone());
+                self.emit(EventKind::ItemCompleted { turn_id, item });
+            }
+        }
+
+        pub(super) fn show_item(&mut self, item: Item) {
+            self.start_item(item.clone());
+            self.complete_item(item);
+        }
+
+        pub(super) fn begin_close(
+            &mut self,
+            status: TurnStatus,
+            error: Option<String>,
+        ) -> Option<ClosingTurn> {
+            let open = self.turn.take()?;
+            let mut turn = open.turn;
+            turn.status = status;
+            turn.ended_at = Some(tiechui_session::now_ms());
+            turn.error = history::turn_error(status, error.as_deref());
+            Some(ClosingTurn {
+                turn,
+                derived: open.derived,
+            })
+        }
+
+        pub(super) fn finish_close(&mut self, closing: ClosingTurn) {
+            self.emit(EventKind::TurnCompleted { turn: closing.turn });
+            self.submission = None;
+        }
+
+        pub(super) fn emit_error(&self, message: String) {
+            self.emit(EventKind::Error { message });
+        }
+
+        pub(super) fn emit_thread_started(&self, turns: Vec<Turn>) {
+            self.emit(EventKind::ThreadStarted {
+                thread: Thread {
+                    id: self.thread.clone(),
+                    epoch: self.epoch,
+                    turns,
+                },
+                replay: false,
+            });
+        }
+
+        pub(super) fn emit_token_usage(
+            &self,
+            turn_id: TurnId,
+            last: TokenUsage,
+            total: TokenUsage,
+        ) {
+            self.emit(EventKind::TokenUsageUpdated {
+                turn_id,
+                last,
+                total,
+            });
+        }
+
+        pub(super) fn emit_extension(&self, name: String, data: serde_json::Value) {
+            self.emit(EventKind::Extension { name, data });
+        }
+
+        pub(super) fn emit_session_updated(
+            &self,
+            model: ModelInfo,
+            thinking: ThinkingLevel,
+            context: Option<TokenUsage>,
+            total: TokenUsage,
+        ) {
+            self.emit(EventKind::SessionUpdated {
+                model,
+                thinking,
+                context,
+                total,
+            });
+        }
+
+        pub(super) fn emit_models_updated(&self, models: Vec<ModelInfo>) {
+            self.emit(EventKind::ModelsUpdated { models });
+        }
+
+        pub(super) fn emit_commands_updated(&self, commands: Vec<CommandInfo>) {
+            self.emit(EventKind::CommandsUpdated { commands });
+        }
+
+        pub(super) fn emit_retry_available(&self, available: bool) {
+            self.emit(EventKind::RetryAvailable { available });
+        }
+
+        pub(super) fn emit_queue_updated(&self, follow_up: Vec<QueuedInput>) {
+            self.emit(EventKind::QueueUpdated {
+                steering: vec![],
+                follow_up,
+            });
+        }
+
+        pub(super) fn emit_input_retracted(&self, inputs: Vec<QueuedInput>) {
+            self.emit(EventKind::InputRetracted { inputs });
+        }
+
+        pub(super) fn emit_approval_requested(
+            &self,
+            approval_id: ApprovalId,
+            request: ApprovalRequest,
+        ) {
+            self.emit(EventKind::ApprovalRequested {
+                turn_id: self.turn_id(),
+                approval_id,
+                request,
+            });
+        }
+
+        pub(super) fn emit_approval_resolved(&self, approval_id: ApprovalId) {
+            self.emit(EventKind::ApprovalResolved { approval_id });
+        }
+    }
 }
 
 struct QueuedEntry {
@@ -348,8 +583,6 @@ struct Session {
     backend: Box<dyn Backend>,
     backend_events: mpsc::Receiver<BackendEvent>,
     store: Option<SessionStore>,
-    thread: ThreadId,
-    epoch: SessionEpoch,
     mode: String,
     persist_initial_mode: bool,
     requested_thinking: ThinkingLevel,
@@ -359,10 +592,8 @@ struct Session {
     model_ref: ModelRef,
     persist_initial_model: bool,
     tracks_turn_end: bool,
-    events: EventBus,
-    turn: Option<OpenTurn>,
+    turns: turn_state::TurnLog,
     last_turn: Option<TurnId>,
-    submission: Option<SubmissionId>,
     next_input_order: u64,
     follow_up: VecDeque<QueuedEntry>,
     pending_turn_start: Option<(u64, TurnId)>,
@@ -436,9 +667,7 @@ impl Session {
     async fn close(&mut self, error: Option<&str>) {
         self.cancel_approvals(ApprovalDecision::Cancel).await;
         if let Some(message) = error.filter(|_| self.interrupt_at.is_none()) {
-            self.emit(EventKind::Error {
-                message: message.to_owned(),
-            });
+            self.turns.emit_error(message.to_owned());
             self.complete(TurnStatus::Failed, Some(message.to_owned()))
                 .await;
         } else {
@@ -466,15 +695,6 @@ impl Session {
         self.store
             .as_ref()
             .ok_or_else(|| "session store unavailable".into())
-    }
-
-    fn emit(&self, event: EventKind) {
-        self.events.emit(Event {
-            submission_id: self.submission.clone(),
-            thread_id: self.thread.clone(),
-            epoch: self.epoch,
-            event,
-        });
     }
 
     fn model_info(&self) -> ModelInfo {
@@ -505,62 +725,37 @@ impl Session {
         self.persist_initial_entries().await?;
         let (turns, turn_usage) = history::turns_with_usage(self.store()?);
         self.last_turn = turns.last().map(|turn| turn.id.clone());
-        self.emit(EventKind::ThreadStarted {
-            thread: Thread {
-                id: self.thread.clone(),
-                epoch: self.epoch,
-                turns,
-            },
-            replay: false,
-        });
+        self.turns.emit_thread_started(turns);
         for entry in turn_usage {
-            self.emit(EventKind::TokenUsageUpdated {
-                turn_id: entry.turn_id,
-                last: entry.last,
-                total: entry.total,
-            });
+            self.turns
+                .emit_token_usage(entry.turn_id, entry.last, entry.total);
         }
-        self.emit(EventKind::Extension {
-            name: PERMISSION_MODE_EVENT.into(),
-            data: self.mode.clone().into(),
-        });
-        self.emit(EventKind::SessionUpdated {
-            model: self.model_info(),
-            thinking: self.started.thinking,
-            context: self.context,
-            total: self.total,
-        });
-        self.emit(EventKind::ModelsUpdated {
-            models: self.models.clone(),
-        });
-        self.emit(EventKind::CommandsUpdated {
-            commands: self.commands.clone(),
-        });
+        self.turns
+            .emit_extension(PERMISSION_MODE_EVENT.into(), self.mode.clone().into());
+        self.emit_session_updated();
+        self.turns.emit_models_updated(self.models.clone());
+        self.turns.emit_commands_updated(self.commands.clone());
         self.publish_queue();
         if self.resume.is_some() && !self.started.resumed {
-            self.emit(EventKind::Error {
-                message: format!(
-                    "{} could not resume its thread; this session continues on a new one",
-                    self.runtime
-                ),
-            });
+            self.turns.emit_error(format!(
+                "{} could not resume its thread; this session continues on a new one",
+                self.runtime
+            ));
         }
-        self.emit(EventKind::RetryAvailable { available: false });
+        self.turns.emit_retry_available(false);
         Ok(())
     }
 
     fn publish_queue(&self) {
-        self.emit(EventKind::QueueUpdated {
-            steering: vec![],
-            follow_up: self
-                .follow_up
+        self.turns.emit_queue_updated(
+            self.follow_up
                 .iter()
                 .map(|entry| QueuedInput {
                     submission_id: entry.submission.id.clone(),
                     content: entry.content.clone(),
                 })
                 .collect(),
-        });
+        );
     }
 
     fn queue_follow_up(&mut self, entry: QueuedEntry) {
@@ -571,32 +766,6 @@ impl Session {
             .unwrap_or(self.follow_up.len());
         self.follow_up.insert(index, entry);
         self.publish_queue();
-    }
-
-    fn turn_id(&self) -> Option<TurnId> {
-        self.turn.as_ref().map(|open| open.turn.id.clone())
-    }
-
-    fn open_root(&self) -> bool {
-        self.turn.as_ref().is_some_and(|open| !open.derived)
-    }
-
-    fn complete_item(&mut self, item: Item) {
-        if let Some(open) = &mut self.turn {
-            let turn_id = open.turn.id.clone();
-            history::upsert(&mut open.turn, item.clone());
-            self.emit(EventKind::ItemCompleted { turn_id, item });
-        }
-    }
-
-    fn show_item(&mut self, item: Item) {
-        if let Some(turn_id) = self.turn_id() {
-            self.emit(EventKind::ItemStarted {
-                turn_id,
-                item: item.clone(),
-            });
-        }
-        self.complete_item(item);
     }
 
     async fn ensure_turn_end_tracking(&mut self) -> Result<(), String> {
@@ -617,26 +786,14 @@ impl Session {
         if self.cancel.is_cancelled() {
             return Ok(());
         }
-        self.submission = Some(submission);
+        self.turns.set_submission(Some(submission));
         self.ensure_turn_end_tracking().await?;
         let entry = self
             .append(history::user_entry(&content, InputDelivery::FollowUp))
             .await?;
         let turn_id = TurnId(entry.clone());
-        let turn = Turn {
-            id: turn_id.clone(),
-            status: TurnStatus::InProgress,
-            items: vec![],
-            started_at: tiechui_session::now_ms(),
-            ended_at: None,
-            error: None,
-        };
-        self.emit(EventKind::TurnStarted { turn: turn.clone() });
-        self.turn = Some(OpenTurn {
-            turn,
-            derived: false,
-        });
-        self.show_item(Item::Known(KnownItem::UserMessage {
+        self.turns.start_turn(turn_id.clone(), false);
+        self.turns.show_item(Item::Known(KnownItem::UserMessage {
             id: history::user_item_id(&entry),
             content: content.clone(),
         }));
@@ -646,9 +803,7 @@ impl Session {
             Ok(TurnStart::Pending(id)) => self.pending_turn_start = Some((id, turn_id)),
             Err(error) => {
                 self.pending_turn_start = None;
-                self.emit(EventKind::Error {
-                    message: error.clone(),
-                });
+                self.turns.emit_error(error.clone());
                 self.complete(TurnStatus::Failed, Some(error)).await;
             }
         }
@@ -656,7 +811,7 @@ impl Session {
     }
 
     async fn flush_and_close_derived(&mut self) -> Result<(), String> {
-        if self.turn.as_ref().is_some_and(|open| open.derived) {
+        if self.turns.open_derived() {
             self.backend.finish_derived().await;
             while let Ok(event) = self.backend_events.try_recv() {
                 self.handle_backend(event).await?;
@@ -668,7 +823,7 @@ impl Session {
 
     fn capture_snapshot(&self, anchor: &str) -> tokio::task::JoinHandle<()> {
         let (home, cwd, anchor) = (self.home.clone(), self.cwd.clone(), anchor.to_owned());
-        let (session, cancel) = (self.thread.0.clone(), self.cancel.clone());
+        let (session, cancel) = (self.turns.thread().0.clone(), self.cancel.clone());
         tokio::task::spawn_blocking(move || {
             record_external_snapshot(&home, &cwd, &session, &anchor, &cancel);
         })
@@ -677,7 +832,7 @@ impl Session {
     fn spawn_end_snapshot(&self, anchor: String) {
         let guard = self.end_snapshots.enter();
         let (home, cwd) = (self.home.clone(), self.cwd.clone());
-        let (session, cancel) = (self.thread.0.clone(), self.cancel.clone());
+        let (session, cancel) = (self.turns.thread().0.clone(), self.cancel.clone());
         #[cfg(test)]
         let test_delay = self.end_snapshot_delay;
         #[cfg(all(not(test), feature = "fake-runtime"))]
@@ -691,35 +846,23 @@ impl Session {
     }
 
     async fn ensure_turn(&mut self, reason: DerivedReason) -> Result<(), String> {
-        if self.turn.is_some() {
+        if self.turns.is_open() {
             return Ok(());
         }
         let from = self
             .last_turn
             .clone()
-            .unwrap_or_else(|| TurnId(self.thread.0.clone()));
+            .unwrap_or_else(|| TurnId(self.turns.thread().0.clone()));
         self.ensure_turn_end_tracking().await?;
         let entry = self.append(history::derived_entry(&from, reason)).await?;
         let marker = history::marker_item(&entry, &from, reason);
-        let turn = Turn {
-            id: TurnId(entry),
-            status: TurnStatus::InProgress,
-            items: vec![],
-            started_at: tiechui_session::now_ms(),
-            ended_at: None,
-            error: None,
-        };
-        self.emit(EventKind::TurnStarted { turn: turn.clone() });
-        self.turn = Some(OpenTurn {
-            turn,
-            derived: true,
-        });
-        self.show_item(marker);
+        self.turns.start_turn(TurnId(entry), true);
+        self.turns.show_item(marker);
         Ok(())
     }
 
     async fn close_derived(&mut self, status: TurnStatus) {
-        if self.turn.as_ref().is_some_and(|open| open.derived) {
+        if self.turns.open_derived() {
             self.complete(status, None).await;
         }
     }
@@ -727,28 +870,26 @@ impl Session {
     async fn complete(&mut self, status: TurnStatus, error: Option<String>) {
         self.interrupt_at = None;
         self.pending_turn_start = None;
-        if let Some(open) = self.turn.take() {
-            let mut turn = open.turn;
-            turn.status = status;
-            turn.ended_at = Some(tiechui_session::now_ms());
-            turn.error = history::turn_error(status, error.as_deref());
-            self.last_turn = Some(turn.id.clone());
-            let entry = history::turn_end_entry(&turn.id, turn.status, turn.error.as_deref());
+        if let Some(closing) = self.turns.begin_close(status, error) {
+            self.last_turn = Some(closing.turn_id().clone());
+            let entry =
+                history::turn_end_entry(closing.turn_id(), closing.status(), closing.error());
             if let Err(message) = self.append(entry).await {
-                self.emit(EventKind::Error { message });
+                self.turns.emit_error(message);
             } else {
                 self.tracks_turn_end = true;
             }
-            if !open.derived {
-                self.spawn_end_snapshot(tiechui_module_rewind::end_anchor(&turn.id.0));
+            if !closing.is_derived() {
+                self.spawn_end_snapshot(tiechui_module_rewind::end_anchor(&closing.turn_id().0));
             }
-            self.emit(EventKind::TurnCompleted { turn });
+            self.turns.finish_close(closing);
+        } else {
+            self.turns.set_submission(None);
         }
-        self.submission = None;
     }
 
     async fn drain_queue(&mut self) -> Result<(), String> {
-        if self.turn.is_some() {
+        if self.turns.is_open() {
             return Ok(());
         }
         if let Some(entry) = self.follow_up.pop_front() {
@@ -761,9 +902,8 @@ impl Session {
 
     async fn handle_op(&mut self, submission: Submission) -> Result<(), String> {
         if let Some(entry) = self.capabilities.unsupported_op(&submission.op) {
-            self.emit(EventKind::Error {
-                message: format!("runtime {} does not support {entry}", self.runtime),
-            });
+            self.turns
+                .emit_error(format!("runtime {} does not support {entry}", self.runtime));
             return Ok(());
         }
         match submission.op.clone() {
@@ -791,16 +931,15 @@ impl Session {
             }
             Op::CommandInput { name, data } => {
                 if let Err(message) = self.backend.command_input(&name, data).await {
-                    self.emit(EventKind::Error { message });
+                    self.turns.emit_error(message);
                 }
                 Ok(())
             }
             Op::SetModel { provider, model } => self.set_model(&provider, &model).await,
             Op::SetThinking { level } => self.set_thinking(level).await,
             op => {
-                self.emit(EventKind::Error {
-                    message: format!("runtime {} cannot run {op:?}", self.runtime),
-                });
+                self.turns
+                    .emit_error(format!("runtime {} cannot run {op:?}", self.runtime));
                 Ok(())
             }
         }
@@ -820,7 +959,7 @@ impl Session {
             }
             Ok(CommandAction::PermissionMode(mode)) => self.set_permission_mode(mode).await,
             Err(message) => {
-                self.emit(EventKind::Error { message });
+                self.turns.emit_error(message);
                 Ok(())
             }
         }
@@ -836,7 +975,7 @@ impl Session {
         match self.backend.set_model(id).await {
             Ok(info) => self.apply_model_change(info).await,
             Err(message) => {
-                self.emit(EventKind::Error { message });
+                self.turns.emit_error(message);
                 Ok(())
             }
         }
@@ -850,7 +989,7 @@ impl Session {
                 self.append(history::thinking_entry(applied)).await?;
                 self.emit_session_updated();
             }
-            Err(message) => self.emit(EventKind::Error { message }),
+            Err(message) => self.turns.emit_error(message),
         }
         Ok(())
     }
@@ -873,19 +1012,17 @@ impl Session {
             Some(existing) => *existing = info,
             None => self.models.push(info),
         }
-        self.emit(EventKind::ModelsUpdated {
-            models: self.models.clone(),
-        });
+        self.turns.emit_models_updated(self.models.clone());
         Ok(())
     }
 
     fn emit_session_updated(&self) {
-        self.emit(EventKind::SessionUpdated {
-            model: self.model_info(),
-            thinking: self.started.thinking,
-            context: self.context,
-            total: self.total,
-        });
+        self.turns.emit_session_updated(
+            self.model_info(),
+            self.started.thinking,
+            self.context,
+            self.total,
+        );
     }
 
     async fn set_permission_mode(&mut self, mode: String) -> Result<(), String> {
@@ -896,10 +1033,8 @@ impl Session {
             self.append(entry).await?;
         }
         self.mode = mode.clone();
-        self.emit(EventKind::Extension {
-            name: PERMISSION_MODE_EVENT.into(),
-            data: mode.into(),
-        });
+        self.turns
+            .emit_extension(PERMISSION_MODE_EVENT.into(), mode.into());
         Ok(())
     }
 
@@ -907,7 +1042,7 @@ impl Session {
         let entry = self
             .append(history::user_entry(&content, InputDelivery::Steer))
             .await?;
-        self.show_item(Item::Known(KnownItem::UserMessage {
+        self.turns.show_item(Item::Known(KnownItem::UserMessage {
             id: history::user_item_id(&entry),
             content,
         }));
@@ -923,7 +1058,8 @@ impl Session {
         };
         match outcome {
             SteerOutcome::Accepted => {
-                if self.open_root() && self.turn_id().as_ref() == Some(&pending.turn_id) {
+                if self.turns.open_root() && self.turns.turn_id().as_ref() == Some(&pending.turn_id)
+                {
                     self.accept_steer(pending.content).await?;
                 }
             }
@@ -945,7 +1081,7 @@ impl Session {
         content: Vec<InputContent>,
         delivery: InputDelivery,
     ) -> Result<(), String> {
-        if !self.open_root() {
+        if !self.turns.open_root() {
             self.flush_and_close_derived().await?;
             return self.start_root_turn(submission.id, content).await;
         }
@@ -957,7 +1093,7 @@ impl Session {
             match self.backend.steer(&content).await {
                 Ok(Steered::Accepted) => return self.accept_steer(content).await,
                 Ok(Steered::Pending(id)) => {
-                    if let Some(turn_id) = self.turn_id() {
+                    if let Some(turn_id) = self.turns.turn_id() {
                         self.pending_steers.push_back(PendingSteer {
                             id,
                             order,
@@ -969,7 +1105,7 @@ impl Session {
                     }
                 }
                 Ok(Steered::Rejected(_)) => {}
-                Err(error) => self.emit(EventKind::Error { message: error }),
+                Err(error) => self.turns.emit_error(error),
             }
         }
         self.queue_follow_up(QueuedEntry {
@@ -1002,16 +1138,16 @@ impl Session {
             });
             false
         });
-        self.emit(EventKind::InputRetracted { inputs });
+        self.turns.emit_input_retracted(inputs);
         self.publish_queue();
     }
 
     async fn interrupt(&mut self) -> Result<(), String> {
-        if self.turn.is_none() {
+        if !self.turns.is_open() {
             return Ok(());
         }
         if let Err(error) = self.backend.interrupt().await {
-            self.emit(EventKind::Error { message: error });
+            self.turns.emit_error(error);
         }
         self.interrupt_at = Some(Instant::now() + self.interrupt_window);
         Ok(())
@@ -1019,14 +1155,12 @@ impl Session {
 
     async fn interrupt_expired(&mut self) -> Result<(), String> {
         self.interrupt_at = None;
-        if self.turn.is_some() {
-            self.emit(EventKind::Error {
-                message: format!(
-                    "{} did not confirm the interrupt within {} s",
-                    self.runtime,
-                    self.interrupt_window.as_secs()
-                ),
-            });
+        if self.turns.is_open() {
+            self.turns.emit_error(format!(
+                "{} did not confirm the interrupt within {} s",
+                self.runtime,
+                self.interrupt_window.as_secs()
+            ));
             self.cancel_approvals(ApprovalDecision::Cancel).await;
             self.complete(TurnStatus::Interrupted, None).await;
             self.drain_queue().await?;
@@ -1044,33 +1178,27 @@ impl Session {
         };
         self.approvals.remove(index);
         if let Err(error) = self.backend.answer_approval(&approval_id.0, decision).await {
-            self.emit(EventKind::Error { message: error });
+            self.turns.emit_error(error);
         }
-        self.emit(EventKind::ApprovalResolved { approval_id });
+        self.turns.emit_approval_resolved(approval_id);
         Ok(())
     }
 
     async fn cancel_approvals(&mut self, decision: ApprovalDecision) {
         for id in std::mem::take(&mut self.approvals) {
             let _ = self.backend.answer_approval(&id, decision.clone()).await;
-            self.emit(EventKind::ApprovalResolved {
-                approval_id: ApprovalId(id),
-            });
+            self.turns.emit_approval_resolved(ApprovalId(id));
         }
     }
 
     async fn handle_backend(&mut self, event: BackendEvent) -> Result<(), String> {
         match event {
-            BackendEvent::ItemStarted(BackendItem { item, child_of }) => {
-                self.item_started(item, child_of).await
-            }
+            BackendEvent::ItemStarted(item) => self.item_started(item).await,
             BackendEvent::ItemDelta { item_id, delta } => {
-                self.item_delta(item_id, delta);
+                self.turns.item_delta(item_id, delta);
                 Ok(())
             }
-            BackendEvent::ItemCompleted(BackendItem { item, child_of }) => {
-                self.item_completed(item, child_of).await
-            }
+            BackendEvent::ItemCompleted(item) => self.item_completed(item).await,
             BackendEvent::Usage(usage) => self.usage(usage).await,
             BackendEvent::ContextWindow(window) => {
                 self.context_window(window);
@@ -1098,7 +1226,7 @@ impl Session {
             BackendEvent::Idle => self.handle_idle().await,
             BackendEvent::Exited(message) => Err(message),
             BackendEvent::Error(message) => {
-                self.emit(EventKind::Error { message });
+                self.turns.emit_error(message);
                 Ok(())
             }
             other => self.handle_meta(other).await,
@@ -1111,9 +1239,7 @@ impl Session {
         error: Option<String>,
     ) -> Result<(), String> {
         if let Some(message) = &error {
-            self.emit(EventKind::Error {
-                message: message.clone(),
-            });
+            self.turns.emit_error(message.clone());
         }
         self.complete(status, error).await;
         self.drain_queue().await
@@ -1125,14 +1251,12 @@ impl Session {
             .as_ref()
             .is_some_and(|(pending_id, pending_turn)| {
                 *pending_id == id
-                    && self.open_root()
-                    && self.turn_id().as_ref() == Some(pending_turn)
+                    && self.turns.open_root()
+                    && self.turns.turn_id().as_ref() == Some(pending_turn)
             });
         if matches {
             self.pending_turn_start = None;
-            self.emit(EventKind::Error {
-                message: error.clone(),
-            });
+            self.turns.emit_error(error.clone());
             self.complete(TurnStatus::Failed, Some(error)).await;
             self.drain_queue().await?;
         }
@@ -1153,7 +1277,7 @@ impl Session {
         match event {
             BackendEvent::Commands(commands) => {
                 self.commands = commands.clone();
-                self.emit(EventKind::CommandsUpdated { commands });
+                self.turns.emit_commands_updated(commands);
                 Ok(())
             }
             BackendEvent::Models(models) => {
@@ -1187,34 +1311,15 @@ impl Session {
             self.emit_session_updated();
         }
         self.models = models.clone();
-        self.emit(EventKind::ModelsUpdated { models });
+        self.turns.emit_models_updated(models);
     }
 
-    fn item_delta(&mut self, item_id: ItemId, delta: String) {
-        if let Some(turn_id) = self.turn_id() {
-            self.emit(EventKind::ItemDelta {
-                turn_id,
-                item_id,
-                delta,
-            });
-        }
-    }
-
-    async fn item_started(
-        &mut self,
-        item: KnownItem,
-        child_of: Option<crate::backend::ChildOf>,
-    ) -> Result<(), String> {
-        if child_of.is_some() {
+    async fn item_started(&mut self, item: BackendItem) -> Result<(), String> {
+        let BackendItem::Root(item) = item else {
             return Ok(());
-        }
+        };
         self.ensure_turn(DerivedReason::Runtime).await?;
-        if let Some(turn_id) = self.turn_id() {
-            self.emit(EventKind::ItemStarted {
-                turn_id,
-                item: Item::Known(item),
-            });
-        }
+        self.turns.start_item(Item::Known(item));
         Ok(())
     }
 
@@ -1231,17 +1336,13 @@ impl Session {
             entry.context_window = window;
         }
         self.emit_session_updated();
-        self.emit(EventKind::ModelsUpdated {
-            models: self.models.clone(),
-        });
+        self.turns.emit_models_updated(self.models.clone());
     }
 
     fn withdraw_approval(&mut self, id: String) {
         if let Some(index) = self.approvals.iter().position(|pending| *pending == id) {
             self.approvals.remove(index);
-            self.emit(EventKind::ApprovalResolved {
-                approval_id: ApprovalId(id),
-            });
+            self.turns.emit_approval_resolved(ApprovalId(id));
         }
     }
 
@@ -1258,31 +1359,26 @@ impl Session {
         .into_item();
         let kind = history::item_entry(&status);
         self.append(kind).await?;
-        self.complete_item(status);
+        self.turns.complete_item(status);
         Ok(())
     }
 
-    async fn item_completed(
-        &mut self,
-        item: KnownItem,
-        child_of: Option<crate::backend::ChildOf>,
-    ) -> Result<(), String> {
-        let item = match child_of {
-            Some(child) => {
+    async fn item_completed(&mut self, item: BackendItem) -> Result<(), String> {
+        let item = match item {
+            BackendItem::Child { item, child_of } => {
                 self.ensure_turn(DerivedReason::Subagent).await?;
                 let item = SubagentItem {
-                    id: history::item_id(&Item::Known(item.clone()))
-                        .unwrap_or_else(|| ItemId(String::new())),
-                    parent_call_id: child.parent_call_id,
-                    agent_id: child.agent_id,
-                    item,
+                    id: item.id().to_item_id(),
+                    parent_call_id: child_of.parent_call_id,
+                    agent_id: child_of.agent_id,
+                    item: item.into_known(),
                 }
                 .into_item();
                 let kind = history::item_entry(&item);
                 self.append(kind).await?;
                 item
             }
-            None => {
+            BackendItem::Root(item) => {
                 self.ensure_turn(DerivedReason::Runtime).await?;
                 if let Some(id) = history::item_id(&Item::Known(item.clone()))
                     && self.persisted.insert(id)
@@ -1293,18 +1389,14 @@ impl Session {
                 Item::Known(item)
             }
         };
-        self.complete_item(item);
+        self.turns.complete_item(item);
         Ok(())
     }
 
     async fn approval(&mut self, id: String, request: ApprovalRequest) -> Result<(), String> {
         self.ensure_turn(DerivedReason::Approval).await?;
         self.approvals.push(id.clone());
-        self.emit(EventKind::ApprovalRequested {
-            turn_id: self.turn_id(),
-            approval_id: ApprovalId(id),
-            request,
-        });
+        self.turns.emit_approval_requested(ApprovalId(id), request);
         Ok(())
     }
 
@@ -1323,14 +1415,11 @@ impl Session {
             (a, b) => Some(a.unwrap_or(0) + b.unwrap_or(0)),
         };
         let turn_id = self
+            .turns
             .turn_id()
             .or_else(|| self.last_turn.clone())
-            .unwrap_or_else(|| TurnId(self.thread.0.clone()));
-        self.emit(EventKind::TokenUsageUpdated {
-            turn_id,
-            last: usage,
-            total: self.total,
-        });
+            .unwrap_or_else(|| TurnId(self.turns.thread().0.clone()));
+        self.turns.emit_token_usage(turn_id, usage, self.total);
         Ok(())
     }
 }
@@ -1341,7 +1430,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use async_trait::async_trait;
-    use tiechui_protocol::{DerivedTurnMarker, ModelInfo};
+    use tiechui_protocol::{DerivedTurnMarker, Event, EventKind, ModelInfo, Turn};
 
     use super::*;
 
@@ -2454,13 +2543,12 @@ mod tests {
         })
         .await;
         h.backend
-            .send(BackendEvent::ItemStarted(BackendItem {
-                item: KnownItem::AssistantMessage {
+            .send(BackendEvent::ItemStarted(BackendItem::root(
+                KnownItem::AssistantMessage {
                     id: ItemId("a1".into()),
                     text: String::new(),
                 },
-                child_of: None,
-            }))
+            )))
             .await
             .unwrap();
         for _ in 0..(EVENT_CAPACITY + 128) {
@@ -2850,5 +2938,55 @@ mod tests {
 
         shutdown.cancel();
         let _ = opened.handle.task.await;
+    }
+
+    #[test]
+    fn turn_log_complete_item_keeps_snapshot_and_events_in_lockstep() {
+        let (bus, mut rx, _state) = EventBus::new(32);
+        let mut log = turn_state::TurnLog::new(ThreadId("t1".into()), SessionEpoch(1), bus);
+
+        let orphan = Item::Known(KnownItem::AssistantMessage {
+            id: ItemId("orphan".into()),
+            text: "ignored".into(),
+        });
+        log.complete_item(orphan);
+        assert!(rx.try_recv().is_err());
+
+        log.start_turn(TurnId("turn-1".into()), false);
+        let first = Item::Known(KnownItem::AssistantMessage {
+            id: ItemId("m1".into()),
+            text: "draft".into(),
+        });
+        let updated = Item::Known(KnownItem::AssistantMessage {
+            id: ItemId("m1".into()),
+            text: "final".into(),
+        });
+        let second = Item::Known(KnownItem::AssistantMessage {
+            id: ItemId("m2".into()),
+            text: "second".into(),
+        });
+        log.complete_item(first);
+        log.complete_item(updated.clone());
+        log.complete_item(second.clone());
+
+        let closing = log.begin_close(TurnStatus::Completed, None).unwrap();
+        log.finish_close(closing);
+
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev.event);
+        }
+        let completed_items: Vec<Item> = events
+            .iter()
+            .filter_map(|ev| match ev {
+                EventKind::ItemCompleted { item, .. } => Some(item.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(completed_items.len(), 3);
+        let EventKind::TurnCompleted { turn } = events.last().unwrap() else {
+            panic!("expected TurnCompleted last: {events:?}");
+        };
+        assert_eq!(turn.items, vec![updated, second]);
     }
 }

@@ -21,6 +21,7 @@ use super::wire::{
     ReasoningItem, ResolvedNotification, StatusNotification, TurnBody, TurnError, TurnNotification,
     TurnResponse, UsageNotification, UserInputRequest,
 };
+use crate::agents::ScopedItemId;
 use crate::backend::{BackendEvent, BackendItem, SteerOutcome};
 use crate::process::{Outbox, StderrTail};
 use crate::rpc::{CallError, Incoming, Rpc, RpcError};
@@ -177,8 +178,8 @@ fn rpc_id_i64(id: &Value) -> Option<i64> {
     id.as_i64().or_else(|| id.as_str()?.parse().ok())
 }
 
-pub(super) struct ToolStub {
-    pub id: String,
+pub(super) struct ToolStub<Id = String> {
+    pub id: Id,
     pub name: String,
     pub arguments: Value,
 }
@@ -203,7 +204,7 @@ pub struct Translator {
     last_completed: Option<String>,
     outside_turn_output_seen: bool,
     agents: HashMap<String, Agent>,
-    child_tools: HashMap<String, Vec<ToolStub>>,
+    child_tools: HashMap<ScopedItemId, Vec<ToolStub<ScopedItemId>>>,
     stderr: StderrTail,
 }
 
@@ -970,7 +971,7 @@ impl Translator {
         ApprovalRequest::Permission {
             actor: child.then(|| thread.into()),
             call_id: if child {
-                agents::scoped(thread, item_id)
+                crate::agents::scoped(thread, item_id).into_string()
             } else {
                 item_id.to_owned()
             },
@@ -985,22 +986,27 @@ impl Translator {
         }
     }
 
+    fn first_subject<Id>(stubs: &[ToolStub<Id>]) -> Option<(String, Value, Vec<String>)> {
+        let first = stubs.first()?;
+        let paths = stubs
+            .iter()
+            .filter_map(|stub| stub.arguments["path"].as_str().map(str::to_owned))
+            .collect();
+        Some((first.name.clone(), first.arguments.clone(), paths))
+    }
+
     fn file_subject(&self, request: &FileApproval) -> (String, Value, Vec<String>) {
-        let child = self
+        if let Some(Live::Tool(stubs)) = self.live.get(&request.item_id)
+            && let Some(subject) = Self::first_subject(stubs)
+        {
+            return subject;
+        }
+        if let Some(stubs) = self
             .child_tools
-            .get(&agents::scoped(&request.thread_id, &request.item_id));
-        let stubs = match self.live.get(&request.item_id) {
-            Some(Live::Tool(stubs)) => Some(stubs),
-            _ => child,
-        };
-        if let Some(stubs) = stubs {
-            let paths = stubs
-                .iter()
-                .filter_map(|stub| stub.arguments["path"].as_str().map(str::to_owned))
-                .collect();
-            if let Some(first) = stubs.first() {
-                return (first.name.clone(), first.arguments.clone(), paths);
-            }
+            .get(&crate::agents::scoped(&request.thread_id, &request.item_id))
+            && let Some(subject) = Self::first_subject(stubs)
+        {
+            return subject;
         }
         let paths: Vec<String> = request.grant_root.iter().cloned().collect();
         ("edit".into(), json!({"path": request.grant_root}), paths)
