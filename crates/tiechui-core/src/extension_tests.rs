@@ -854,3 +854,80 @@ async fn failed_notification_retains_error_and_separate_retry_on_reopen() {
         matches!(&restored[2].items[..], [Item::Known(KnownItem::AssistantMessage { text, .. })] if text == "recovered")
     );
 }
+
+#[tokio::test]
+async fn branch_view_caches_by_epoch_and_leaf_and_invalidates_on_mutations() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let cwd = dir.path().join("work");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&cwd).unwrap();
+    let cancel = CancellationToken::new();
+    let store = SessionStore::create(&home, &cwd, &cancel).unwrap();
+    let config = SessionConfig {
+        compaction: Default::default(),
+        model: origin("a"),
+        thinking: None,
+        providers: BTreeMap::new(),
+        registry: Registry::default(),
+        retry: Arc::new(BoundedRetry::default()),
+        interactions: None,
+        epoch: SessionEpoch(0),
+        short_cache: false,
+    };
+    let (mut actor, _tx, _rx, _state) =
+        SessionActor::new(store, config, actors::ActorOverrides::default(), cancel);
+
+    let root_view1 = actor.branch_view().unwrap();
+    let root_view2 = actor.branch_view().unwrap();
+    assert!(Arc::ptr_eq(&root_view1.entries, &root_view2.entries));
+    assert!(root_view1.entries.is_empty());
+
+    let e1 = actor
+        .append(EntryKind::Custom {
+            kind: "test.first".into(),
+            data: json!(1),
+        })
+        .await
+        .unwrap();
+    let v1a = actor.branch_view().unwrap();
+    let v1b = actor.branch_view().unwrap();
+    assert!(Arc::ptr_eq(&v1a.entries, &v1b.entries));
+    assert!(!Arc::ptr_eq(&root_view1.entries, &v1a.entries));
+    assert_eq!(v1a.leaf, e1);
+    assert_eq!(v1a.entries.len(), 1);
+
+    let e2 = actor
+        .append(EntryKind::Compaction {
+            summary: "compacted".into(),
+            tokens_before: 100,
+            usage: None,
+            details: json!({}),
+            from_extension: false,
+            first_kept_entry_id: None,
+            system_message: None,
+        })
+        .await
+        .unwrap();
+    let v2 = actor.branch_view().unwrap();
+    assert!(!Arc::ptr_eq(&v1a.entries, &v2.entries));
+    assert_eq!(v2.leaf, e2);
+    assert_eq!(v2.entries.len(), 2);
+
+    let target = e1.clone();
+    actor
+        .storage(move |store| store.branch_to(&target))
+        .await
+        .unwrap();
+    let v_branched = actor.branch_view().unwrap();
+    assert!(!Arc::ptr_eq(&v2.entries, &v_branched.entries));
+    assert_eq!(v_branched.leaf, e1);
+    assert_eq!(v_branched.entries.len(), 1);
+
+    actor.epoch = SessionEpoch(actor.epoch.0 + 1);
+    let v_epoch = actor.branch_view().unwrap();
+    assert!(!Arc::ptr_eq(&v_branched.entries, &v_epoch.entries));
+    assert_eq!(v_epoch.leaf, e1);
+    let v_epoch_hit = actor.branch_view().unwrap();
+    assert!(Arc::ptr_eq(&v_epoch.entries, &v_epoch_hit.entries));
+}

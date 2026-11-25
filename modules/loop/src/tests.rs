@@ -352,7 +352,7 @@ fn branch(session: &str) -> BranchView {
         leaf: "leaf".into(),
         cwd: PathBuf::from("/test"),
         parent_session: None,
-        entries: vec![],
+        entries: std::sync::Arc::from([]),
     }
 }
 

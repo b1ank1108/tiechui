@@ -76,7 +76,7 @@ impl CommandHost for Host {
                 model: None,
                 providers: Default::default(),
             })),
-            branch: Arc::new(self.branch.entries.clone()),
+            branch: Arc::new(self.branch.entries.to_vec()),
             parent_session: self.branch.parent_session.clone(),
             cwd: self.branch.cwd.clone(),
             cancel: cancel.clone(),
@@ -234,15 +234,17 @@ impl SessionActor {
     }
 
     pub(super) fn saved_draft(&self) -> Option<Vec<InputContent>> {
-        self.branch_entries()
+        self.branch_view()
             .ok()?
-            .into_iter()
+            .entries
+            .iter()
             .rev()
             .find_map(|entry| {
                 entry
                     .custom
+                    .as_ref()
                     .filter(|(kind, _)| kind == DRAFT)
-                    .map(|(_, data)| serde_json::from_value::<Vec<InputContent>>(data).ok())
+                    .map(|(_, data)| serde_json::from_value::<Vec<InputContent>>(data.clone()).ok())
             })
             .flatten()
             .filter(|content| {
@@ -403,7 +405,7 @@ impl SessionActor {
             leaf: store.current_leaf().unwrap_or(&store.header().id).into(),
             cwd: store.header().cwd.clone(),
             parent_session: store.header().parent_session.clone(),
-            entries: vec![],
+            entries: Arc::from([]),
         };
         let messages = store.build_context_excluding(&self.excluded);
         let mut system = self.system.clone();
@@ -449,10 +451,7 @@ impl SessionActor {
             providers: self.config.providers.clone(),
             registry: self.registry.clone(),
             scheduler: self.scheduler.clone(),
-            branch: BranchView {
-                entries: self.branch_entries().map_err(ToolError)?,
-                ..branch.clone()
-            },
+            branch: self.branch_view().map_err(ToolError)?,
             lifetime: self.command_cancel.clone(),
         });
         let session = CommandSession {
@@ -499,14 +498,7 @@ impl SessionActor {
                     .into(),
             ));
         }
-        let store = self.store().map_err(ToolError)?;
-        let branch = BranchView {
-            session_id: self.thread.0.clone(),
-            leaf: store.current_leaf().unwrap_or(&store.header().id).into(),
-            cwd: store.header().cwd.clone(),
-            parent_session: store.header().parent_session.clone(),
-            entries: self.branch_entries().map_err(ToolError)?,
-        };
+        let branch = self.branch_view().map_err(ToolError)?;
         let (tx, mut rx) = mpsc::unbounded_channel();
         let session = CommandSession {
             branch: branch.clone(),

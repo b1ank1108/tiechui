@@ -872,7 +872,7 @@ async fn rewind_command_in_managed_worktree_restores_snapshot_conversation_first
         cwd: wt_path.clone(),
         parent_session: None,
         leaf: "u2".into(),
-        entries: vec![
+        entries: Arc::from([
             BranchEntry {
                 id: "u1".into(),
                 parent_id: None,
@@ -891,7 +891,7 @@ async fn rewind_command_in_managed_worktree_restores_snapshot_conversation_first
                 }]),
                 custom: None,
             },
-        ],
+        ]),
     };
 
     let failing_host = Arc::new(TestHost {

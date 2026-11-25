@@ -44,7 +44,7 @@ impl Host {
                 leaf: "leaf".into(),
                 cwd: "/fixture".into(),
                 parent_session: None,
-                entries: vec![],
+                entries: std::sync::Arc::from([]),
             },
             host: self.clone(),
         }

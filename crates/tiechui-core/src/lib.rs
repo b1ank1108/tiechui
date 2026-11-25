@@ -70,9 +70,16 @@ pub struct SessionHandle {
     pub task: JoinHandle<Result<(), String>>,
 }
 
+struct CachedBranchView {
+    epoch: SessionEpoch,
+    leaf: String,
+    view: tiechui_plugin_api::BranchView,
+}
+
 /// All mutable session and turn state lives in this task. Worker callbacks carry epochs.
 pub struct SessionActor {
     published_resources: std::sync::Mutex<Option<Vec<tiechui_protocol::Resource>>>,
+    branch_view_cache: std::sync::Mutex<Option<CachedBranchView>>,
     store: Option<SessionStore>,
     config: SessionConfig,
     registry: Arc<Registry>,
@@ -185,6 +192,7 @@ impl SessionActor {
         let sequence = store.entries().len() as u64;
         let actor = Self {
             published_resources: std::sync::Mutex::new(None),
+            branch_view_cache: std::sync::Mutex::new(None),
             thread: ThreadId(store.header().id.clone()),
             model: config.model.clone(),
             requested: config.thinking,
@@ -253,6 +261,13 @@ impl SessionActor {
             .ok_or_else(|| "session store unavailable".into())
     }
 
+    fn invalidate_branch_view(&self) {
+        *self
+            .branch_view_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
     async fn storage<T: Send + 'static>(
         &mut self,
         operation: impl FnOnce(&mut SessionStore) -> Result<T, SessionError> + Send + 'static,
@@ -265,6 +280,7 @@ impl SessionActor {
         .await
         .map_err(|error| error.to_string())?;
         self.store = Some(store);
+        self.invalidate_branch_view();
         result.map_err(|error| error.to_string())
     }
 
@@ -999,6 +1015,7 @@ impl SessionActor {
         self.last_request = None;
         self.last_wire_request = None;
         *self.fork_snapshot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.invalidate_branch_view();
         self.system_fragments.clear();
         let shown = self.shown();
         self.prompts.clear();
@@ -2357,7 +2374,7 @@ impl SessionActor {
                     .map(|provider| (self.model.model.clone(), provider.clone())),
                 providers: self.config.providers.clone(),
             })),
-            branch: Arc::new(self.branch_entries()?),
+            branch: Arc::new(self.branch_view()?.entries.to_vec()),
             parent_session: self.store()?.header().parent_session.clone(),
             cwd: PathBuf::from(&self.store()?.header().cwd),
             cancel: self.cancel.clone(),

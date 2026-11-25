@@ -371,7 +371,7 @@ impl HistoryTool {
                 "History context belongs to a previous session".into(),
             ));
         }
-        context.branch.entries = (*ctx.branch).clone();
+        let mut entries = (*ctx.branch).clone();
         let batch = format!(
             "{}:{}:{}",
             ctx.scope.thread_id.0,
@@ -383,7 +383,7 @@ impl HistoryTool {
             .as_ref()
             .is_some_and(|(identity, _)| identity == &batch);
         if let Some((_, state)) = queued.filter(|_| same_batch) {
-            context.branch.entries.push(protocol::BranchEntry {
+            entries.push(protocol::BranchEntry {
                 id: "queued-compaction".into(),
                 parent_id: None,
                 timestamp: 0,
@@ -391,6 +391,7 @@ impl HistoryTool {
                 custom: Some((state::ENTRY.into(), json!(state))),
             });
         }
+        context.branch.entries = Arc::from(entries);
         let prepared = engine::prepare(&context, &service.config, &ctx.cancel)?;
         let args = &call.arguments;
         let result = match call.name.as_str() {

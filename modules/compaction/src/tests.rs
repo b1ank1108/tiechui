@@ -90,7 +90,7 @@ fn context(messages: Vec<Message>) -> ProjectionContext {
             leaf: "leaf".into(),
             cwd: PathBuf::from("/fixture"),
             parent_session: None,
-            entries: vec![],
+            entries: Arc::from([]),
         },
         history: messages.clone(),
         messages,
@@ -141,13 +141,15 @@ fn fold(p: &engine::Prepared, candidate: &Candidate, text: &str, id: &str) -> St
     )
 }
 fn persist(ctx: &mut ProjectionContext, state: &State) {
-    ctx.branch.entries.push(protocol::BranchEntry {
-        id: format!("state-{}", ctx.branch.entries.len()),
+    let mut entries = ctx.branch.entries.to_vec();
+    entries.push(protocol::BranchEntry {
+        id: format!("state-{}", entries.len()),
         parent_id: None,
         timestamp: 0,
         content: None,
         custom: Some((ENTRY.into(), json!(state))),
     });
+    ctx.branch.entries = Arc::from(entries);
 }
 fn output(p: &engine::Prepared) -> Vec<Message> {
     view(&p.projection, &p.state, &CancellationToken::new())
@@ -170,7 +172,7 @@ type Append = Arc<dyn Fn(tools::CustomSessionEntry) -> Result<(), ToolError> + S
 fn tool_context(ctx: &ProjectionContext, append: Append) -> ToolContext {
     ToolContext {
         invoker: None,
-        branch: Arc::new(ctx.branch.entries.clone()),
+        branch: Arc::new(ctx.branch.entries.to_vec()),
         parent_session: None,
         cwd: ctx.branch.cwd.clone(),
         cancel: CancellationToken::new(),
@@ -279,7 +281,7 @@ fn compaction_preserves_parallel_pairs_raw_records_reload_rewind_and_fork() {
     assert_eq!(ctx.history, history());
     ctx.branch.session_id = "fork-remapped".into();
     assert_eq!(output(&prepare(&ctx, &config(), &cancel).unwrap()), result);
-    ctx.branch.entries.clear();
+    ctx.branch.entries = Arc::from([]);
     assert_eq!(
         output(&prepare(&ctx, &config(), &cancel).unwrap()),
         history()
@@ -585,7 +587,9 @@ async fn storage_failure_cancellation_corruption_and_read_pause_never_publish() 
             .unwrap()
             .is_some()
     );
-    ctx.branch.entries.last_mut().unwrap().custom = Some((ENTRY.into(), json!({"version":1})));
+    let mut entries = ctx.branch.entries.to_vec();
+    entries.last_mut().unwrap().custom = Some((ENTRY.into(), json!({"version":1})));
+    ctx.branch.entries = Arc::from(entries);
     assert!(
         service
             .project(ctx, CancellationToken::new())

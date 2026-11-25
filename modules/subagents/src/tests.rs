@@ -698,7 +698,7 @@ async fn panic_scope_and_stale_completion_are_isolated() {
                     leaf: "new".into(),
                     cwd: h.ctx.cwd.clone(),
                     parent_session: None,
-                    entries: vec![],
+                    entries: Arc::from([]),
                 },
             )
             .unwrap();
@@ -1172,13 +1172,13 @@ async fn agent_ids_names_restore_cursor_and_background_precedence() {
                 leaf: "leaf".into(),
                 cwd: h.ctx.cwd.clone(),
                 parent_session: None,
-                entries: vec![BranchEntry {
+                entries: Arc::from([BranchEntry {
                     id: "e1".into(),
                     parent_id: None,
                     timestamp: 0,
                     content: None,
                     custom: Some((ENTRY.into(), json!(historical))),
-                }],
+                }]),
             },
         )
         .unwrap();
@@ -1211,7 +1211,7 @@ fn setup_bound_module(
         leaf: "l1".into(),
         cwd: root.into(),
         parent_session: None,
-        entries: vec![],
+        entries: Arc::from([]),
     };
     registry.runtime_extensions()[0]
         .event(&RuntimeEvent::Restore { navigation: false }, &branch)
