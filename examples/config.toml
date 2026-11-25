@@ -59,6 +59,8 @@ max_delay_ms = 60000
 enabled = true
 reserve_tokens = 16384
 keep_recent_tokens = 20000
+# Optional context-window ratio in (0, 1] for early native compaction when prompt cache is cold; omission disables it.
+# cold_threshold_ratio = 0.5
 # Range-compaction limits below are separate from native compaction's recent tail.
 context_window_cap = 300000
 fallback_context_window = 32768

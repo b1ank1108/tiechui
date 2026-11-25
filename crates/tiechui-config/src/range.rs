@@ -136,6 +136,12 @@ pub struct RangeDecompress {
 impl crate::CompactionConfig {
     pub fn validate_range(&self) -> Result<(), String> {
         let n = &self.nudge;
+        if self
+            .cold_threshold_ratio
+            .is_some_and(|v| !v.is_finite() || v <= 0.0 || v > 1.0)
+        {
+            return Err("compaction cold_threshold_ratio must be finite and in (0, 1]".into());
+        }
         if [
             n.min_context_limit_pct,
             n.max_context_limit_pct,
@@ -216,6 +222,25 @@ fn ratio_schema(_: &mut schemars::r#gen::SchemaGenerator) -> schemars::schema::S
     use schemars::schema::{InstanceType, NumberValidation, SchemaObject};
     SchemaObject {
         instance_type: Some(InstanceType::Number.into()),
+        number: Some(Box::new(NumberValidation {
+            exclusive_minimum: Some(0.0),
+            maximum: Some(1.0),
+            ..Default::default()
+        })),
+        ..Default::default()
+    }
+    .into()
+}
+
+pub(crate) fn optional_ratio_schema(
+    _: &mut schemars::r#gen::SchemaGenerator,
+) -> schemars::schema::Schema {
+    use schemars::schema::{InstanceType, NumberValidation, SchemaObject, SingleOrVec};
+    SchemaObject {
+        instance_type: Some(SingleOrVec::Vec(vec![
+            InstanceType::Number,
+            InstanceType::Null,
+        ])),
         number: Some(Box::new(NumberValidation {
             exclusive_minimum: Some(0.0),
             maximum: Some(1.0),

@@ -226,6 +226,7 @@ async fn encode(wire: Wire, messages: Vec<Message>) -> serde_json::Value {
                 model: fixture_model().model,
                 messages,
                 tools: vec![],
+                forbid_tools: false,
                 reasoning: None,
                 max_output: None,
             },

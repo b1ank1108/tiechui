@@ -103,6 +103,8 @@ struct PreparedRequest {
     pub tools: Vec<tiechui_model::ToolSpec>,
     pub assembled_system: bool,
     pub wire_system: Option<String>,
+    pub durable: usize,
+    pub projected: bool,
     pub temporary_tail: usize,
     pub input_tokens: u64,
     pub prefix_tokens: u64,
@@ -1750,16 +1752,66 @@ impl SessionActor {
         }
     }
 
+    fn cached_usage_entry_ms(&self, entry: &tiechui_session::Entry) -> Option<u64> {
+        if self.excluded.contains(&entry.id) {
+            return None;
+        }
+        match &entry.kind {
+            EntryKind::Message {
+                usage: Some(usage),
+                model: Some(model),
+                stop_reason,
+                ..
+            } if model == &self.model
+                && !matches!(stop_reason, Some(StopReason::Error | StopReason::Cancelled))
+                && (usage.cache_read > 0 || usage.cache_write > 0) =>
+            {
+                Some(entry.timestamp)
+            }
+            _ => None,
+        }
+    }
+
+    fn last_cached_usage_timestamp_ms(&self) -> Option<u64> {
+        let store = self.store().ok()?;
+        let path = store
+            .path_to_root(store.current_leaf().unwrap_or(&store.header().id))
+            .ok()?;
+        for entry in path.into_iter().rev() {
+            if matches!(&entry.kind, EntryKind::Compaction { .. })
+                || matches!(&entry.kind, EntryKind::ModelChange { model } if model != &self.model)
+            {
+                return None;
+            }
+            if let Some(ts) = self.cached_usage_entry_ms(entry) {
+                return Some(ts);
+            }
+        }
+        None
+    }
+
+    fn cache_elapsed(
+        &self,
+        now: std::time::Instant,
+    ) -> Option<(std::time::Duration, std::time::Duration)> {
+        let provider = self.config.providers.get(&self.model.provider)?;
+        let ttl = provider.prompt_cache_ttl(&self.model.model, self.config.short_cache)?;
+        if let Some((model, at)) = &self.cache_touch {
+            return (model == &self.model).then(|| (now.saturating_duration_since(*at), ttl));
+        }
+        let last_ms = self.last_cached_usage_timestamp_ms()?;
+        let elapsed_ms = tiechui_session::now_ms().saturating_sub(last_ms);
+        Some((std::time::Duration::from_millis(elapsed_ms), ttl))
+    }
+
     fn is_cache_cold(&self, now: std::time::Instant) -> bool {
-        let Some(provider) = self.config.providers.get(&self.model.provider) else {
-            return false;
-        };
-        self.cache_touch.as_ref().is_some_and(|(model, at)| {
-            model == &self.model
-                && provider
-                    .prompt_cache_ttl(&self.model.model, self.config.short_cache)
-                    .is_some_and(|ttl| now.saturating_duration_since(*at) > ttl)
-        })
+        self.cache_elapsed(now)
+            .is_some_and(|(elapsed, ttl)| elapsed > ttl)
+    }
+
+    fn is_cache_warm(&self, now: std::time::Instant) -> bool {
+        self.cache_elapsed(now)
+            .is_some_and(|(elapsed, ttl)| elapsed <= ttl)
     }
 
     fn projection_key(
@@ -2125,6 +2177,8 @@ impl SessionActor {
             tools,
             assembled_system,
             wire_system,
+            durable,
+            projected,
             temporary_tail,
             input_tokens,
             prefix_tokens,
@@ -2195,6 +2249,7 @@ impl SessionActor {
             model: self.model.model.clone(),
             messages: view.messages,
             tools: view.tools,
+            forbid_tools: false,
             max_output: None,
             reasoning,
         };

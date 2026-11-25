@@ -297,3 +297,46 @@ async fn missing_required_usage_fields_are_partial_but_explicit_zero_is_complete
         }
     }
 }
+
+#[test]
+fn forbid_tools_sets_tool_choice_none_and_keeps_tools_and_anchor_breakpoint() {
+    let mut cfg = config("http://fixture.invalid");
+    let model = &mut cfg.models[0];
+    model.cache_retention = CacheRetention::Short;
+    let mut req = request();
+    req.messages = vec![
+        message(Role::System, vec![text("stable system")]),
+        message(Role::User, vec![text("turn 1")]),
+        message(Role::Assistant, vec![text("answer 1")]),
+        message(Role::User, vec![text("summarize now")]),
+    ];
+    req.temporary_tail = 1;
+    req.tools = vec![tool("read")];
+    req.forbid_tools = true;
+    req.reasoning = None;
+
+    let anth = crate::anthropic::request::encode(&req, model).unwrap();
+    assert_eq!(anth["tool_choice"], json!({"type": "none"}));
+    assert_eq!(anth["tools"][0]["name"], "read");
+    assert_eq!(
+        anth["tools"][0]["cache_control"],
+        json!({"type": "ephemeral"})
+    );
+    assert_eq!(
+        anth["messages"][0]["content"][0]["cache_control"],
+        json!({"type": "ephemeral"})
+    );
+    assert!(
+        anth["messages"][2]["content"][0]
+            .get("cache_control")
+            .is_none()
+    );
+
+    let oai = crate::openai::request::encode(&req, model, &Default::default()).unwrap();
+    assert_eq!(oai["tool_choice"], json!("none"));
+    assert_eq!(oai["tools"][0]["function"]["name"], "read");
+
+    let resp = crate::responses::request::encode(&req, model, &Default::default()).unwrap();
+    assert_eq!(resp["tool_choice"], json!("none"));
+    assert_eq!(resp["tools"][0]["name"], "read");
+}

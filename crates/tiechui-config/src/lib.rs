@@ -164,6 +164,10 @@ pub struct CompactionConfig {
     /// Recent history to retain at a safe message boundary (default: 20000).
     #[schemars(range(max = 9007199254740991u64))]
     pub keep_recent_tokens: u64,
+    /// Optional context-window ratio in (0, 1] for early native compaction when prompt cache is cold; unset disables early cold-cache compaction.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "range::optional_ratio_schema")]
+    pub cold_threshold_ratio: Option<f64>,
     /// Per-model token overrides keyed by `<provider>/<model>`; unspecified fields inherit.
     pub model_overrides: BTreeMap<String, CompactionTokenOverride>,
 }
@@ -196,6 +200,7 @@ impl Default for CompactionConfig {
             enabled: true,
             reserve_tokens: 16384,
             keep_recent_tokens: 20000,
+            cold_threshold_ratio: None,
             model_overrides: BTreeMap::new(),
             context_window_cap: 300000,
             fallback_context_window: 32768,

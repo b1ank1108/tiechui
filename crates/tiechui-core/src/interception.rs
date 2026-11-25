@@ -278,6 +278,7 @@ mod tests {
             }],
             input_tokens: None,
             tools: vec![],
+            forbid_tools: false,
             max_output: Some(16),
             reasoning: None,
         };

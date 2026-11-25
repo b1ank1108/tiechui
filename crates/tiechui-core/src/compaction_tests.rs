@@ -2087,3 +2087,485 @@ async fn auto_compact_reuses_projection_with_request_and_skips_stale_model_ancho
     );
     h.stop().await;
 }
+
+struct WarmCacheProvider {
+    scripts: Mutex<VecDeque<Script>>,
+    requests: mpsc::UnboundedSender<ModelRequest>,
+    ttl: Duration,
+    window: u64,
+}
+
+#[async_trait]
+impl ModelProvider for WarmCacheProvider {
+    fn prompt_cache_ttl(&self, _: &ModelId, _: bool) -> Option<Duration> {
+        Some(self.ttl)
+    }
+
+    fn capabilities(&self, _: &ModelId) -> ModelCapabilities {
+        ModelCapabilities {
+            context_window: self.window,
+            max_output: 1000,
+            reasoning: true,
+            images: true,
+        }
+    }
+
+    async fn stream(
+        &self,
+        request: ModelRequest,
+        _: CancellationToken,
+    ) -> Result<BoxStream<'static, Result<StreamEvent, ProviderError>>, ProviderError> {
+        self.requests.send(request).unwrap();
+        let script = self
+            .scripts
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("unexpected model request");
+        if let Some(error) = script.error {
+            return Err(error);
+        }
+        Ok(Box::pin(futures::stream::unfold(
+            script.steps,
+            |mut steps| async {
+                match steps.pop_front()? {
+                    Step::Event(event) => Some((Ok(event), steps)),
+                    Step::Error(error) => Some((Err(error), steps)),
+                    _ => None,
+                }
+            },
+        )))
+    }
+}
+
+fn cached_answer(text: &str, input: u64, cache_write: u64) -> Script {
+    Script::events(vec![
+        StreamEvent::ContentComplete {
+            index: 0,
+            content: text_content(text.into()),
+        },
+        StreamEvent::Finish {
+            reason: StopReason::EndTurn,
+            usage: Usage {
+                input,
+                output: 12,
+                cache_read: 0,
+                cache_write,
+                ..Default::default()
+            },
+        },
+    ])
+}
+
+async fn warm_actor(
+    scripts: Vec<Script>,
+    compaction: CompactionConfig,
+    thinking: Option<ReasoningLevel>,
+    ttl: Duration,
+    window: u64,
+    configure: impl FnOnce(&mut Registry),
+) -> (
+    tempfile::TempDir,
+    SessionActor,
+    mpsc::Sender<Submission>,
+    mpsc::UnboundedReceiver<ModelRequest>,
+) {
+    let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let home = root.path().join("home");
+    let cwd = root.path().join("work");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let store = SessionStore::create(&home, &cwd, &CancellationToken::new()).unwrap();
+    let (tx, rx) = mpsc::unbounded_channel();
+    let provider = Arc::new(WarmCacheProvider {
+        scripts: Mutex::new(scripts.into()),
+        requests: tx,
+        ttl,
+        window,
+    });
+    let mut registry = Registry::default();
+    registry
+        .register_context_provider(Arc::new(StaticContext(vec!["stable system prompt".into()])));
+    let (s_tx, _) = mpsc::unbounded_channel();
+    let (f_tx, _) = mpsc::unbounded_channel();
+    let (l_tx, _) = mpsc::unbounded_channel();
+    registry
+        .register_tool(Arc::new(TestTool {
+            spec: ToolSpec {
+                name: "probe".into(),
+                description: "test probe tool".into(),
+                input_schema: json!({"type":"object"}),
+            },
+            gates: Mutex::new(HashMap::new()),
+            started: s_tx,
+            finished: f_tx,
+            runs: AtomicUsize::new(0),
+            arguments: Mutex::new(vec![]),
+            late: Mutex::new(None),
+            late_sent: l_tx,
+        }))
+        .unwrap();
+    configure(&mut registry);
+    let config = SessionConfig {
+        compaction,
+        session: Default::default(),
+        model: ModelRef {
+            provider: "warm".into(),
+            model: ModelId("warm/claude".into()),
+        },
+        thinking,
+        providers: BTreeMap::from([("warm".into(), provider as Arc<dyn ModelProvider>)]),
+        registry,
+        retry: Arc::new(BoundedRetry {
+            max_retries: 0,
+            ..Default::default()
+        }),
+        interactions: None,
+        epoch: SessionEpoch(0),
+        short_cache: false,
+    };
+    let (mut actor, submissions, _events, _state) = SessionActor::new(
+        store,
+        config,
+        actors::ActorOverrides::default(),
+        CancellationToken::new(),
+    );
+    actor.system = "stable system prompt".into();
+    (root, actor, submissions, rx)
+}
+
+async fn append_user_turn(actor: &mut SessionActor, text: &str) {
+    actor
+        .append(EntryKind::Message {
+            message: Message {
+                role: Role::User,
+                content: vec![text_content(text.into())],
+                opaque: None,
+            },
+            model: None,
+            usage: None,
+            stop_reason: None,
+            reasoning: None,
+            details: None,
+        })
+        .await
+        .unwrap();
+}
+
+async fn run_main_step(
+    actor: &mut SessionActor,
+    rx: &mut mpsc::UnboundedReceiver<ModelRequest>,
+) -> ModelRequest {
+    let (msg, outcome, origin, usage, reasoning) = actor.request(Instant::now()).await.unwrap();
+    let req = rx.recv().await.unwrap();
+    if usage.cache_read > 0 || usage.cache_write > 0 {
+        actor.cache_touch = Some((origin.clone(), Instant::now()));
+    }
+    actor
+        .persist_assistant(msg, origin, outcome.unwrap(), usage, reasoning)
+        .await
+        .unwrap();
+    req
+}
+
+#[tokio::test]
+async fn warm_summary_reuses_prefix_forbids_tools_disables_thinking_and_falls_back_on_overflow() {
+    let compaction = CompactionConfig {
+        enabled: true,
+        reserve_tokens: 1000,
+        keep_recent_tokens: 10,
+        ..Default::default()
+    };
+    let (_root, mut actor, _sub, mut rx) = warm_actor(
+        vec![
+            cached_answer("first answer", 40, 200),
+            cached_answer("second answer", 40, 220),
+            answer("## Goal\nWarm summary"),
+            Script::error(ErrorKind::ContextOverflow),
+            answer("## Goal\nFallback serialized summary"),
+        ],
+        compaction,
+        Some(ReasoningLevel::High),
+        Duration::from_secs(300),
+        10_000,
+        |_| {},
+    )
+    .await;
+
+    append_user_turn(&mut actor, &"first task detail ".repeat(20)).await;
+    let _ = run_main_step(&mut actor, &mut rx).await;
+    append_user_turn(&mut actor, &"second task detail ".repeat(20)).await;
+    let main_req = run_main_step(&mut actor, &mut rx).await;
+
+    assert!(
+        actor
+            .compact(CompactionReason::Manual, Some("keep paths".into()), false)
+            .await
+            .unwrap()
+    );
+    let warm_req = rx.recv().await.unwrap();
+    assert!(!warm_req.disable_cache);
+    assert!(warm_req.forbid_tools);
+    assert_eq!(warm_req.reasoning, None);
+    assert_eq!(warm_req.temporary_tail, 1);
+    assert_eq!(warm_req.tools, main_req.tools);
+    assert_eq!(warm_req.cache_key, main_req.cache_key);
+    assert_eq!(warm_req.messages[0], main_req.messages[0]);
+    assert_eq!(
+        warm_req.messages[..main_req.messages.len()],
+        main_req.messages[..]
+    );
+
+    append_user_turn(&mut actor, &"third task detail ".repeat(20)).await;
+    actor.cache_touch = Some((actor.model.clone(), Instant::now()));
+    assert!(
+        actor
+            .compact(CompactionReason::Manual, None, false)
+            .await
+            .unwrap()
+    );
+    let overflow_warm = rx.recv().await.unwrap();
+    assert!(overflow_warm.forbid_tools && !overflow_warm.disable_cache);
+    let fallback = rx.recv().await.unwrap();
+    assert!(fallback.disable_cache);
+    assert!(!fallback.forbid_tools);
+    assert!(fallback.tools.is_empty());
+}
+
+struct PrefixRewriteProjector;
+#[async_trait]
+impl tiechui_plugin_api::RequestProjection for PrefixRewriteProjector {
+    async fn project(
+        &self,
+        ctx: tiechui_plugin_api::ProjectionContext,
+        _: CancellationToken,
+    ) -> Result<Option<tiechui_plugin_api::ProjectedRequest>, ToolError> {
+        let messages = ctx
+            .messages
+            .into_iter()
+            .enumerate()
+            .map(|(idx, mut message)| {
+                if idx == 0 {
+                    message.content = vec![text_content("[range-folded prefix]".into())];
+                }
+                tiechui_plugin_api::ProjectedMessage {
+                    message,
+                    source: Some(idx),
+                }
+            })
+            .collect();
+        Ok(Some(tiechui_plugin_api::ProjectedRequest {
+            messages,
+            tail: vec![],
+            entries: vec![],
+        }))
+    }
+}
+
+#[tokio::test]
+async fn warm_summary_falls_back_when_projection_rewrites_prefix() {
+    let compaction = CompactionConfig {
+        enabled: true,
+        reserve_tokens: 1000,
+        keep_recent_tokens: 10,
+        ..Default::default()
+    };
+    let (_root, mut actor, _sub, mut rx) = warm_actor(
+        vec![
+            cached_answer("first answer", 40, 200),
+            cached_answer("second answer", 40, 220),
+            answer("## Goal\nLegacy after projection"),
+        ],
+        compaction,
+        Some(ReasoningLevel::Medium),
+        Duration::from_secs(300),
+        10_000,
+        |r| r.register_projection(Arc::new(PrefixRewriteProjector)),
+    )
+    .await;
+
+    append_user_turn(&mut actor, &"first task detail ".repeat(20)).await;
+    let _ = run_main_step(&mut actor, &mut rx).await;
+    append_user_turn(&mut actor, &"second task detail ".repeat(20)).await;
+    let _ = run_main_step(&mut actor, &mut rx).await;
+
+    assert!(
+        actor
+            .compact(CompactionReason::Manual, None, false)
+            .await
+            .unwrap()
+    );
+    let summary_req = rx.recv().await.unwrap();
+    assert!(summary_req.disable_cache);
+    assert!(summary_req.tools.is_empty());
+    assert!(!summary_req.forbid_tools);
+}
+
+#[tokio::test]
+async fn cold_threshold_ratio_defaults_off_and_triggers_early_when_idle_or_reopened_cold() {
+    let default_cfg = CompactionConfig {
+        enabled: true,
+        reserve_tokens: 1000,
+        keep_recent_tokens: 1,
+        cold_threshold_ratio: None,
+        ..Default::default()
+    };
+    let (_r1, mut actor_off, _s1, mut rx_off) = warm_actor(
+        vec![cached_answer("a1", 5500, 500)],
+        default_cfg,
+        None,
+        Duration::from_secs(300),
+        10_000,
+        |_| {},
+    )
+    .await;
+    append_user_turn(&mut actor_off, &"history ".repeat(40)).await;
+    let _ = run_main_step(&mut actor_off, &mut rx_off).await;
+    actor_off.cache_touch = Some((
+        actor_off.model.clone(),
+        Instant::now() - Duration::from_secs(600),
+    ));
+    append_user_turn(&mut actor_off, "next").await;
+    actor_off.auto_compact(false).await.unwrap();
+    assert!(rx_off.try_recv().is_err());
+
+    let cold_cfg = CompactionConfig {
+        enabled: true,
+        reserve_tokens: 1000,
+        keep_recent_tokens: 1,
+        cold_threshold_ratio: Some(0.5),
+        ..Default::default()
+    };
+    let (_r2, mut actor_on, _s2, mut rx_on) = warm_actor(
+        vec![
+            cached_answer("a1", 5500, 500),
+            answer("## Goal\nEarly cold checkpoint"),
+        ],
+        cold_cfg.clone(),
+        None,
+        Duration::from_secs(300),
+        10_000,
+        |_| {},
+    )
+    .await;
+    append_user_turn(&mut actor_on, &"history ".repeat(40)).await;
+    let _ = run_main_step(&mut actor_on, &mut rx_on).await;
+    append_user_turn(&mut actor_on, "warm next").await;
+    actor_on.auto_compact(false).await.unwrap();
+    assert!(rx_on.try_recv().is_err());
+
+    actor_on.cache_touch = Some((
+        actor_on.model.clone(),
+        Instant::now() - Duration::from_secs(600),
+    ));
+    actor_on.auto_compact(false).await.unwrap();
+    let cold_req = rx_on.try_recv().expect("expected cold compaction request");
+    assert!(cold_req.disable_cache);
+
+    let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let home = root.path().join("home");
+    let cwd = root.path().join("work");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let mut store = SessionStore::create(&home, &cwd, &CancellationToken::new()).unwrap();
+    let path = store.path().to_owned();
+    store
+        .append(
+            EntryKind::Message {
+                message: Message {
+                    role: Role::User,
+                    content: vec![text_content("reopen history ".repeat(40))],
+                    opaque: None,
+                },
+                model: None,
+                usage: None,
+                stop_reason: None,
+                reasoning: None,
+                details: None,
+            },
+            &CancellationToken::new(),
+        )
+        .unwrap();
+    store
+        .append(
+            EntryKind::Message {
+                message: Message {
+                    role: Role::Assistant,
+                    content: vec![text_content("old cached reply".into())],
+                    opaque: None,
+                },
+                model: Some(ModelRef {
+                    provider: "warm".into(),
+                    model: ModelId("warm/claude".into()),
+                }),
+                usage: Some(Usage {
+                    input: 5500,
+                    output: 20,
+                    cache_read: 0,
+                    cache_write: 500,
+                    ..Default::default()
+                }),
+                stop_reason: Some(StopReason::EndTurn),
+                reasoning: None,
+                details: None,
+            },
+            &CancellationToken::new(),
+        )
+        .unwrap();
+    drop(store);
+    let old_ts = tiechui_session::now_ms().saturating_sub(600_000);
+    let rewritten: String = std::fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .enumerate()
+        .map(|(i, line)| {
+            if i == 0 {
+                line.to_owned()
+            } else {
+                let mut v: serde_json::Value = serde_json::from_str(line).unwrap();
+                v["timestamp"] = json!(old_ts);
+                v.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    std::fs::write(&path, rewritten).unwrap();
+
+    let reopened = SessionStore::open(&path, &CancellationToken::new()).unwrap();
+    let (tx, mut rx_reopen) = mpsc::unbounded_channel();
+    let provider = Arc::new(WarmCacheProvider {
+        scripts: Mutex::new(vec![answer("## Goal\nReopened cold checkpoint")].into()),
+        requests: tx,
+        ttl: Duration::from_secs(300),
+        window: 10_000,
+    });
+    let (mut actor_reopen, _sub_r, _ev_r, _st_r) = SessionActor::new(
+        reopened,
+        SessionConfig {
+            compaction: cold_cfg,
+            session: Default::default(),
+            model: ModelRef {
+                provider: "warm".into(),
+                model: ModelId("warm/claude".into()),
+            },
+            thinking: None,
+            providers: BTreeMap::from([("warm".into(), provider as Arc<dyn ModelProvider>)]),
+            registry: Registry::default(),
+            retry: Arc::new(BoundedRetry {
+                max_retries: 0,
+                ..Default::default()
+            }),
+            interactions: None,
+            epoch: SessionEpoch(0),
+            short_cache: false,
+        },
+        actors::ActorOverrides::default(),
+        CancellationToken::new(),
+    );
+    assert!(actor_reopen.is_cache_cold(Instant::now()));
+    append_user_turn(&mut actor_reopen, "resumed prompt").await;
+    actor_reopen.auto_compact(false).await.unwrap();
+    let reopen_req = rx_reopen
+        .try_recv()
+        .expect("expected reopened cold compaction request");
+    assert!(reopen_req.disable_cache);
+}

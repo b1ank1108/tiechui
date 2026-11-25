@@ -200,6 +200,15 @@
     "CompactionConfig": {
       "type": "object",
       "properties": {
+        "cold_threshold_ratio": {
+          "description": "Optional context-window ratio in (0, 1] for early native compaction when prompt cache is cold; unset disables early cold-cache compaction.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "maximum": 1.0,
+          "exclusiveMinimum": 0.0
+        },
         "compress": {
           "default": {
             "max_summary_length": 20000,

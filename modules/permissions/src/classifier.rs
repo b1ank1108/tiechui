@@ -144,6 +144,7 @@ async fn request(
         ],
         input_tokens: None,
         tools: vec![],
+        forbid_tools: false,
         max_output: Some(256),
         reasoning: None,
     };

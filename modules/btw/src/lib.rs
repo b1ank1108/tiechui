@@ -420,6 +420,7 @@ fn request(thread: &Thread) -> ModelRequest {
         messages,
         input_tokens: None,
         tools: vec![],
+        forbid_tools: false,
         max_output: None,
         reasoning: match thread.view.thinking {
             ThinkingLevel::Off => None,

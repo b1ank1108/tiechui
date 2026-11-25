@@ -92,6 +92,7 @@ fn build_request(
         ],
         input_tokens: None,
         tools: Vec::new(),
+        forbid_tools: false,
         max_output,
         reasoning: None,
     }

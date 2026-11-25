@@ -2734,6 +2734,7 @@ async fn interceptors_stream_one_off_requests_on_the_turn_model() {
                 messages: vec![],
                 input_tokens: None,
                 tools: vec![],
+                forbid_tools: false,
                 max_output: None,
                 reasoning: None,
             };

@@ -2175,3 +2175,27 @@ fn session_budgets_default_off_merge_across_layers_and_reject_zero() {
         assert!(err.key.starts_with("session"), "{invalid}: {err}");
     }
 }
+
+#[test]
+fn compaction_cold_threshold_ratio_defaults_off_and_validates_bounds() {
+    let temp = temp_dir();
+    assert_eq!(Config::default().compaction.cold_threshold_ratio, None);
+
+    let p = paths(
+        temp.path(),
+        "[compaction]\ncold_threshold_ratio = 0.5\n",
+        "",
+    );
+    let loaded = load(&p, false, &toml::Table::new()).unwrap();
+    assert_eq!(loaded.config.compaction.cold_threshold_ratio, Some(0.5));
+
+    for invalid in [
+        "[compaction]\ncold_threshold_ratio = 0.0\n",
+        "[compaction]\ncold_threshold_ratio = -0.1\n",
+        "[compaction]\ncold_threshold_ratio = 1.01\n",
+    ] {
+        let p = paths(temp.path(), invalid, "");
+        let err = load(&p, false, &toml::Table::new()).unwrap_err();
+        assert_eq!(err.key, "compaction", "{invalid}: {err}");
+    }
+}
