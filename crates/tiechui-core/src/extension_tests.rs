@@ -866,6 +866,7 @@ async fn branch_view_caches_by_epoch_and_leaf_and_invalidates_on_mutations() {
     let store = SessionStore::create(&home, &cwd, &cancel).unwrap();
     let config = SessionConfig {
         compaction: Default::default(),
+        session: Default::default(),
         model: origin("a"),
         thinking: None,
         providers: BTreeMap::new(),

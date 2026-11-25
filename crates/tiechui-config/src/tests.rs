@@ -2144,3 +2144,34 @@ fn terminal_shell_is_user_only_normalizes_blank_and_auto_and_round_trips_prefere
             .is_string()
     );
 }
+
+#[test]
+fn session_budgets_default_off_merge_across_layers_and_reject_zero() {
+    let temp = temp_dir();
+    assert_eq!(Config::default().session, SessionBudgetConfig::default());
+    assert_eq!(Config::default().session.max_tool_steps, None);
+    assert_eq!(Config::default().session.max_turn_duration_sec, None);
+
+    let p = paths(
+        temp.path(),
+        "[session]\nmax_tool_steps = 12\nmax_turn_duration_sec = 90\n",
+        "[session]\nmax_tool_steps = 5\n",
+    );
+    let loaded = load(&p, true, &toml::Table::new()).unwrap();
+    assert_eq!(loaded.config.session.max_tool_steps, Some(5));
+    assert_eq!(loaded.config.session.max_turn_duration_sec, Some(90));
+
+    let untrusted = load(&p, false, &toml::Table::new()).unwrap();
+    assert_eq!(untrusted.config.session.max_tool_steps, Some(12));
+    assert_eq!(untrusted.config.session.max_turn_duration_sec, Some(90));
+
+    for invalid in [
+        "[session]\nmax_tool_steps = 0\n",
+        "[session]\nmax_turn_duration_sec = 0\n",
+        "[session]\nunknown = 1\n",
+    ] {
+        let p = paths(temp.path(), invalid, "");
+        let err = load(&p, false, &toml::Table::new()).unwrap_err();
+        assert!(err.key.starts_with("session"), "{invalid}: {err}");
+    }
+}

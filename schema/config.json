@@ -88,6 +88,17 @@
         }
       ]
     },
+    "session": {
+      "default": {
+        "max_tool_steps": null,
+        "max_turn_duration_sec": null
+      },
+      "allOf": [
+        {
+          "$ref": "#/definitions/SessionLayer"
+        }
+      ]
+    },
     "sessions": {
       "default": null,
       "anyOf": [
@@ -796,6 +807,34 @@
           "type": "integer",
           "format": "uint32",
           "minimum": 0.0
+        }
+      },
+      "additionalProperties": false
+    },
+    "SessionLayer": {
+      "type": "object",
+      "properties": {
+        "max_tool_steps": {
+          "description": "Maximum tool-execution steps per turn before stopping gracefully; unset is unlimited.",
+          "default": null,
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "maximum": 9007199254740991.0,
+          "minimum": 1.0
+        },
+        "max_turn_duration_sec": {
+          "description": "Maximum wall-clock seconds per turn before stopping gracefully; unset is unlimited.",
+          "default": null,
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "maximum": 9007199254740991.0,
+          "minimum": 1.0
         }
       },
       "additionalProperties": false

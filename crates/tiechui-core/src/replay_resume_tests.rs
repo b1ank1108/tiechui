@@ -413,6 +413,7 @@ async fn error_images_follow_all_results_on_each_wire() {
 fn config(adapter: Arc<dyn ModelProvider>) -> SessionConfig {
     SessionConfig {
         compaction: Default::default(),
+        session: Default::default(),
         model: fixture_model(),
         thinking: None,
         providers: BTreeMap::from([("fixture".into(), adapter)]),
@@ -1649,6 +1650,7 @@ async fn native_steer_folds_into_current_turn_on_reopen_while_legacy_stays_split
         legacy_store,
         SessionConfig {
             compaction: Default::default(),
+            session: Default::default(),
             model: origin("a"),
             thinking: None,
             providers: BTreeMap::from([(

@@ -394,3 +394,29 @@ fn other_modules_automatic_turns_never_bind_defer_or_pause_the_goal() {
     drop(s);
     assert!(r.continuation().is_some());
 }
+
+#[test]
+fn budget_exceeded_pauses_active_goal_preserving_state_and_stops_continuation() {
+    let r = runtime();
+    r.lock().unwrap().create("long work", false, false).unwrap();
+    r.lock().unwrap().wanted = true;
+    let id = r.lock().unwrap().state.goal.as_ref().unwrap().id.clone();
+    let output = r
+        .event(
+            &RuntimeEvent::Extension {
+                name: "session.budget_exceeded".into(),
+                data: json!({"sessionId": "main", "reason": "max_tool_steps"}),
+            },
+            &branch(),
+        )
+        .unwrap();
+    assert!(output.entries.iter().any(|(kind, _)| kind == ENTRY));
+    let s = r.lock().unwrap();
+    let goal = s.state.goal.as_ref().unwrap();
+    assert_eq!(goal.id, id);
+    assert_eq!(goal.objective, "long work");
+    assert_eq!(goal.status, Status::Paused);
+    assert!(!s.wanted);
+    drop(s);
+    assert!(r.continuation().is_none());
+}

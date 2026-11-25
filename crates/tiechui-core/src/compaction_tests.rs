@@ -826,6 +826,7 @@ async fn short_cache_session_on_long_anthropic_model_cools_after_five_minutes() 
         registry.register_projection(probe.clone());
         let config = SessionConfig {
             compaction: CompactionConfig::default(),
+            session: Default::default(),
             model: model.clone(),
             thinking: None,
             providers: BTreeMap::from([("anth".into(), provider.clone())]),
@@ -1627,6 +1628,7 @@ async fn estimation_unifies_auto_compact_and_request_across_model_tool_and_fold_
                 keep_recent_tokens: 10,
                 ..Default::default()
             },
+            session: Default::default(),
             model: ModelRef {
                 provider: "m".into(),
                 model: ModelId("m/vision".into()),
@@ -1737,6 +1739,7 @@ async fn estimation_unifies_auto_compact_and_request_across_model_tool_and_fold_
                 keep_recent_tokens: 10,
                 ..Default::default()
             },
+            session: Default::default(),
             model: ModelRef {
                 provider: "m".into(),
                 model: ModelId("m/plain".into()),
@@ -1853,6 +1856,7 @@ async fn estimation_unifies_auto_compact_and_request_across_model_tool_and_fold_
                 keep_recent_tokens: 10,
                 ..Default::default()
             },
+            session: Default::default(),
             model: ModelRef {
                 provider: "m".into(),
                 model: ModelId("m/plain".into()),
@@ -1953,6 +1957,7 @@ async fn estimation_unifies_auto_compact_and_request_across_model_tool_and_fold_
                 keep_recent_tokens: 10,
                 ..Default::default()
             },
+            session: Default::default(),
             model: ModelRef {
                 provider: "m".into(),
                 model: ModelId("m/plain".into()),

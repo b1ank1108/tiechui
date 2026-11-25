@@ -123,6 +123,7 @@ pub struct Config {
     /// User configuration only.
     pub network: NetworkConfig,
     pub ask: AskConfig,
+    pub session: SessionBudgetConfig,
     /// User configuration only.
     pub sessions: SessionsConfig,
     /// User configuration only.
@@ -593,6 +594,19 @@ pub struct AskConfig {
     /// Seconds to wait for answers before the agent continues on its own judgment; unset waits.
     #[schemars(range(min = 1, max = 9007199254740991u64))]
     pub auto_continue_after_sec: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct SessionBudgetConfig {
+    /// Maximum tool-execution steps per turn before stopping gracefully; unset is unlimited.
+    #[schemars(range(min = 1, max = 9007199254740991u64))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_tool_steps: Option<u64>,
+    /// Maximum wall-clock seconds per turn before stopping gracefully; unset is unlimited.
+    #[schemars(range(min = 1, max = 9007199254740991u64))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_turn_duration_sec: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

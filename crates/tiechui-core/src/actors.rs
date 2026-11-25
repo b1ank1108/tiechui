@@ -749,6 +749,7 @@ impl ChildRunner for Runner {
             prepared.store,
             SessionConfig {
                 compaction: Default::default(),
+                session: Default::default(),
                 model: prepared.model,
                 thinking: prepared.thinking,
                 providers: self.providers.clone(),

@@ -237,6 +237,76 @@ impl Tool for ProbeTool {
     }
 }
 
+fn strip_cache_control(value: &serde_json::Value) -> serde_json::Value {
+    let mut cloned = value.clone();
+    for msg in cloned.as_array_mut().into_iter().flatten() {
+        for block in msg
+            .get_mut("content")
+            .and_then(serde_json::Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(obj) = block.as_object_mut() {
+                obj.remove("cache_control");
+            }
+        }
+    }
+    cloned
+}
+
+fn msg_prefix_bytes(body: &serde_json::Value, count: usize) -> Vec<u8> {
+    let slice = serde_json::Value::Array(body["messages"].as_array().unwrap()[..count].to_vec());
+    serde_json::to_vec(&strip_cache_control(&slice)).unwrap()
+}
+
+fn assert_hook_cache_bodies(bodies: &[serde_json::Value]) {
+    let system_identical = bodies.windows(2).all(|w| {
+        serde_json::to_vec(&w[0]["system"]).unwrap() == serde_json::to_vec(&w[1]["system"]).unwrap()
+    });
+    let tools_identical = bodies.windows(2).all(|w| {
+        serde_json::to_vec(&w[0]["tools"]).unwrap() == serde_json::to_vec(&w[1]["tools"]).unwrap()
+    });
+    let turn1_step1_vs_step2 = msg_prefix_bytes(&bodies[0], 1) == msg_prefix_bytes(&bodies[1], 1);
+    let turn1_vs_turn2_history = msg_prefix_bytes(&bodies[1], 2) == msg_prefix_bytes(&bodies[2], 2)
+        && serde_json::to_vec(&bodies[1]["messages"][2]["content"][0]).unwrap()
+            == serde_json::to_vec(&bodies[2]["messages"][2]["content"][0]).unwrap();
+    let turn2_step1_vs_step2 = msg_prefix_bytes(&bodies[2], 5) == msg_prefix_bytes(&bodies[3], 5)
+        && bodies[2]["messages"][4]["content"][0]["cache_control"] == json!({"type": "ephemeral"})
+        && bodies[3]["messages"][4]["content"][0]["cache_control"] == json!({"type": "ephemeral"});
+    if let Ok(path) = std::env::var("TIECHUI_CAPTURE_HOOK_CACHE_PATH") {
+        let capture = json!({
+            "requests": bodies,
+            "checks": {
+                "system_byte_identical_all_4": system_identical,
+                "tools_byte_identical_all_4": tools_identical,
+                "turn1_step1_vs_step2_prefix_identical": turn1_step1_vs_step2,
+                "turn1_vs_turn2_history_prefix_identical": turn1_vs_turn2_history,
+                "turn2_step1_vs_step2_prefix_identical": turn2_step1_vs_step2,
+            }
+        });
+        std::fs::write(path, serde_json::to_string_pretty(&capture).unwrap()).unwrap();
+    }
+    assert!(system_identical && tools_identical);
+    let system_text = bodies[0]["system"][0]["text"].as_str().unwrap();
+    assert!(system_text.contains("STATIC_SESSION_CONTEXT"));
+    assert!(system_text.contains("BASE_SYSTEM_PROMPT"));
+    assert!(!system_text.contains("DYNAMIC_PROMPT_CTX"));
+    assert!(!system_text.contains("DYNAMIC_PRETOOL_CTX"));
+    assert!(turn1_step1_vs_step2 && turn1_vs_turn2_history && turn2_step1_vs_step2);
+    let tail_block = |body: &serde_json::Value| {
+        let last_msg = body["messages"].as_array().unwrap().last().unwrap();
+        let block = last_msg["content"].as_array().unwrap().last().unwrap();
+        assert!(block.get("cache_control").is_none());
+        block["text"].as_str().unwrap().to_owned()
+    };
+    assert_eq!(tail_block(&bodies[0]), "DYNAMIC_PROMPT_CTX_1");
+    assert!(tail_block(&bodies[1]).contains("DYNAMIC_PROMPT_CTX_1"));
+    assert!(tail_block(&bodies[1]).contains("DYNAMIC_PRETOOL_CTX_1"));
+    assert_eq!(tail_block(&bodies[2]), "DYNAMIC_PROMPT_CTX_2");
+    assert!(tail_block(&bodies[3]).contains("DYNAMIC_PROMPT_CTX_2"));
+    assert!(tail_block(&bodies[3]).contains("DYNAMIC_PRETOOL_CTX_2"));
+}
+
 #[tokio::test]
 async fn dynamic_turn_context_stays_in_ephemeral_tail_and_preserves_anthropic_prefix_cache() {
     let server = wiremock::MockServer::start().await;
@@ -319,6 +389,7 @@ async fn dynamic_turn_context_stays_in_ephemeral_tail_and_preserves_anthropic_pr
                 enabled: false,
                 ..Default::default()
             },
+            session: Default::default(),
             model,
             thinking: None,
             providers: BTreeMap::from([("anth".into(), provider)]),
@@ -378,89 +449,5 @@ async fn dynamic_turn_context_stays_in_ephemeral_tail_and_preserves_anthropic_pr
         .iter()
         .map(|req| serde_json::from_slice(&req.body).unwrap())
         .collect();
-
-    let strip_cache_control = |value: &serde_json::Value| {
-        let mut cloned = value.clone();
-        if let Some(arr) = cloned.as_array_mut() {
-            for msg in arr {
-                if let Some(blocks) = msg
-                    .get_mut("content")
-                    .and_then(serde_json::Value::as_array_mut)
-                {
-                    for block in blocks {
-                        if let Some(obj) = block.as_object_mut() {
-                            obj.remove("cache_control");
-                        }
-                    }
-                }
-            }
-        }
-        cloned
-    };
-    let msg_prefix = |body: &serde_json::Value, n: usize| {
-        let slice = serde_json::Value::Array(body["messages"].as_array().unwrap()[..n].to_vec());
-        serde_json::to_vec(&strip_cache_control(&slice)).unwrap()
-    };
-
-    let system_identical = bodies.windows(2).all(|w| {
-        serde_json::to_vec(&w[0]["system"]).unwrap() == serde_json::to_vec(&w[1]["system"]).unwrap()
-    });
-    let tools_identical = bodies.windows(2).all(|w| {
-        serde_json::to_vec(&w[0]["tools"]).unwrap() == serde_json::to_vec(&w[1]["tools"]).unwrap()
-    });
-    let turn1_step1_vs_step2 = msg_prefix(&bodies[0], 1) == msg_prefix(&bodies[1], 1);
-    let turn1_vs_turn2_history = msg_prefix(&bodies[1], 2) == msg_prefix(&bodies[2], 2)
-        && serde_json::to_vec(&bodies[1]["messages"][2]["content"][0]).unwrap()
-            == serde_json::to_vec(&bodies[2]["messages"][2]["content"][0]).unwrap();
-    let turn2_step1_vs_step2 = msg_prefix(&bodies[2], 5) == msg_prefix(&bodies[3], 5)
-        && bodies[2]["messages"][4]["content"][0]["cache_control"] == json!({"type": "ephemeral"})
-        && bodies[3]["messages"][4]["content"][0]["cache_control"] == json!({"type": "ephemeral"});
-
-    if let Ok(path) = std::env::var("TIECHUI_CAPTURE_HOOK_CACHE_PATH") {
-        let capture = json!({
-            "requests": bodies,
-            "checks": {
-                "system_byte_identical_all_4": system_identical,
-                "tools_byte_identical_all_4": tools_identical,
-                "turn1_step1_vs_step2_prefix_identical": turn1_step1_vs_step2,
-                "turn1_vs_turn2_history_prefix_identical": turn1_vs_turn2_history,
-                "turn2_step1_vs_step2_prefix_identical": turn2_step1_vs_step2,
-            }
-        });
-        std::fs::write(path, serde_json::to_string_pretty(&capture).unwrap()).unwrap();
-    }
-
-    assert!(system_identical);
-    assert!(tools_identical);
-    let system_text = bodies[0]["system"][0]["text"].as_str().unwrap();
-    assert!(
-        system_text.contains("STATIC_SESSION_CONTEXT"),
-        "{system_text}"
-    );
-    assert!(system_text.contains("BASE_SYSTEM_PROMPT"), "{system_text}");
-    assert!(!system_text.contains("DYNAMIC_PROMPT_CTX"), "{system_text}");
-    assert!(
-        !system_text.contains("DYNAMIC_PRETOOL_CTX"),
-        "{system_text}"
-    );
-    assert!(turn1_step1_vs_step2);
-    assert!(turn1_vs_turn2_history);
-    assert!(turn2_step1_vs_step2);
-
-    // 3. Dynamic UserPromptSubmit & PreToolUse contexts appear ONLY in trailing non-cached blocks.
-    let tail_block = |body: &serde_json::Value| {
-        let last_msg = body["messages"].as_array().unwrap().last().unwrap();
-        let block = last_msg["content"].as_array().unwrap().last().unwrap();
-        assert!(
-            block.get("cache_control").is_none(),
-            "tail block must not carry cache_control: {block}"
-        );
-        block["text"].as_str().unwrap().to_owned()
-    };
-    assert_eq!(tail_block(&bodies[0]), "DYNAMIC_PROMPT_CTX_1");
-    assert!(tail_block(&bodies[1]).contains("DYNAMIC_PROMPT_CTX_1"));
-    assert!(tail_block(&bodies[1]).contains("DYNAMIC_PRETOOL_CTX_1"));
-    assert_eq!(tail_block(&bodies[2]), "DYNAMIC_PROMPT_CTX_2");
-    assert!(tail_block(&bodies[3]).contains("DYNAMIC_PROMPT_CTX_2"));
-    assert!(tail_block(&bodies[3]).contains("DYNAMIC_PRETOOL_CTX_2"));
+    assert_hook_cache_bodies(&bodies);
 }

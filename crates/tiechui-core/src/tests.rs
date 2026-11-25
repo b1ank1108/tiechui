@@ -327,6 +327,7 @@ impl Harness {
         let (interactions, inbox) = Interactions::new();
         let config = SessionConfig {
             compaction,
+            session: Default::default(),
             model: origin("a"),
             thinking: None,
             providers: BTreeMap::from([("fake".into(), provider as Arc<dyn ModelProvider>)]),
@@ -501,6 +502,7 @@ impl Harness {
         });
         let config = SessionConfig {
             compaction: Default::default(),
+            session: Default::default(),
             model,
             thinking: None,
             providers: BTreeMap::from([("fake".into(), provider as Arc<dyn ModelProvider>)]),

@@ -23,6 +23,7 @@ async fn restart(h: &mut Harness, directory: PathBuf) {
         store,
         SessionConfig {
             compaction: Default::default(),
+            session: Default::default(),
             model: origin("a"),
             thinking: None,
             providers: BTreeMap::from([("fake".into(), provider as Arc<dyn ModelProvider>)]),

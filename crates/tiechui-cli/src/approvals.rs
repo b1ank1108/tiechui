@@ -170,6 +170,7 @@ mod tests {
                 store,
                 SessionConfig {
                     compaction: Default::default(),
+                    session: Default::default(),
                     model: ModelRef {
                         provider: "fixture".into(),
                         model: ModelId("fixture/model".into()),

@@ -37,10 +37,22 @@ struct Layer {
     tui: TuiLayer,
     network: Option<crate::NetworkConfig>,
     ask: Option<crate::AskConfig>,
+    session: SessionLayer,
     sessions: Option<crate::SessionsConfig>,
     skills: Option<crate::SkillsConfig>,
     terminal: Option<crate::TerminalConfig>,
     worktrees: WorktreesLayer,
+}
+
+#[derive(Default, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+struct SessionLayer {
+    /// Maximum tool-execution steps per turn before stopping gracefully; unset is unlimited.
+    #[schemars(range(min = 1, max = 9007199254740991u64))]
+    max_tool_steps: Option<u64>,
+    /// Maximum wall-clock seconds per turn before stopping gracefully; unset is unlimited.
+    #[schemars(range(min = 1, max = 9007199254740991u64))]
+    max_turn_duration_sec: Option<u64>,
 }
 
 #[derive(Default, Serialize, Deserialize, JsonSchema)]
@@ -270,6 +282,10 @@ pub fn load_with_mandatory_modules(
         tui: tui(merged.tui),
         network: merged.network.unwrap_or_default(),
         ask: merged.ask.unwrap_or_default(),
+        session: crate::SessionBudgetConfig {
+            max_tool_steps: merged.session.max_tool_steps,
+            max_turn_duration_sec: merged.session.max_turn_duration_sec,
+        },
         sessions: merged.sessions.unwrap_or_default(),
         skills: merged.skills.unwrap_or_default(),
         terminal: crate::TerminalConfig {
@@ -460,6 +476,11 @@ fn parse_layer(path: &Path, table: Table) -> Result<Layer, ConfigError> {
                 .as_ref()
                 .and_then(|ask| ask.auto_continue_after_sec),
         ),
+        ("session.max_tool_steps", layer.session.max_tool_steps),
+        (
+            "session.max_turn_duration_sec",
+            layer.session.max_turn_duration_sec,
+        ),
         (
             "sessions.archive_after_days",
             layer.sessions.as_ref().and_then(|s| s.archive_after_days),
@@ -467,6 +488,13 @@ fn parse_layer(path: &Path, table: Table) -> Result<Layer, ConfigError> {
     ] {
         if value == Some(0) {
             return Err(ConfigError::new(path, key, "must be positive"));
+        }
+        if value.is_some_and(|v| v > 9007199254740991) {
+            return Err(ConfigError::new(
+                path,
+                key,
+                "must be a positive safe integer",
+            ));
         }
     }
     if let Some(compaction) = &layer.compaction {
@@ -577,6 +605,11 @@ fn merge(
     base.permissions = layer.permissions.or(base.permissions.take());
     base.network = layer.network.or(base.network.take());
     base.ask = layer.ask.or(base.ask.take());
+    base.session.max_tool_steps = layer.session.max_tool_steps.or(base.session.max_tool_steps);
+    base.session.max_turn_duration_sec = layer
+        .session
+        .max_turn_duration_sec
+        .or(base.session.max_turn_duration_sec);
     base.sessions = layer.sessions.or(base.sessions.take());
     base.skills = layer.skills.or(base.skills.take());
     base.terminal = layer.terminal.or(base.terminal.take());

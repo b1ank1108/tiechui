@@ -733,6 +733,7 @@ pub(crate) async fn prepare(
         store,
         SessionConfig {
             compaction: loaded.config.compaction.clone(),
+            session: loaded.config.session.clone(),
             model,
             thinking: loaded.config.thinking.and_then(reasoning),
             providers,

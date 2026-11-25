@@ -48,6 +48,7 @@ pub fn assemble_system_prompt(fragments: &[String]) -> String {
 
 pub struct SessionConfig {
     pub compaction: tiechui_plugin_api::CompactionConfig,
+    pub session: tiechui_plugin_api::SessionBudgetConfig,
     pub model: ModelRef,
     pub thinking: Option<ReasoningLevel>,
     pub providers: BTreeMap<String, Arc<dyn ModelProvider>>,
@@ -1462,6 +1463,8 @@ impl SessionActor {
         self.auto_compact(true).await?;
         let mut continuation_active = false;
         let mut overflow_retried = false;
+        let turn_started = std::time::Instant::now();
+        let mut tool_steps = 0u64;
         loop {
             self.drain_submissions().await?;
             if self.cancel.is_cancelled() {
@@ -1632,6 +1635,7 @@ impl SessionActor {
             if !calls.is_empty() {
                 self.capture_fork_snapshot(&message, &origin, reason, reasoning);
                 self.execute(calls, reason).await?;
+                tool_steps += 1;
             } else {
                 self.last_wire_request = None;
             }
@@ -1639,6 +1643,9 @@ impl SessionActor {
             if self.cancel.is_cancelled() {
                 self.complete(TurnStatus::Interrupted).await;
                 return Ok(());
+            }
+            if has_tools && let Some(reason) = self.budget_exceeded(tool_steps, turn_started) {
+                return self.stop_for_budget(reason).await;
             }
             self.auto_compact(has_tools && self.steering.is_empty())
                 .await?;
@@ -1679,6 +1686,9 @@ impl SessionActor {
                 if outcome.stop.is_none()
                     && let Some(reason) = outcome.block
                 {
+                    if let Some(budget_reason) = self.budget_exceeded(tool_steps, turn_started) {
+                        return self.stop_for_budget(budget_reason).await;
+                    }
                     self.append(EntryKind::Message {
                         reasoning: None,
                         usage: None,
