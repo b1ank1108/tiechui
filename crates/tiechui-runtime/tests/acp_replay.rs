@@ -9,8 +9,8 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use tiechui_module_rewind::store::{SnapshotRecord, Store as RewindStore};
 use tiechui_protocol::{
-    ApprovalDecision, ApprovalRequest, CommandInfo, DerivedReason, DerivedTurnMarker, Event,
-    EventKind, InputContent, InputDelivery, Item, KnownItem, Op, PERMISSION_MODE_EVENT,
+    ApprovalDecision, ApprovalRequest, CommandInfo, CommandKind, DerivedReason, DerivedTurnMarker,
+    Event, EventKind, InputContent, InputDelivery, Item, KnownItem, Op, PERMISSION_MODE_EVENT,
     RuntimeCapabilities, SessionEpoch, SteeringMode, SubagentState, SubagentStatus, Submission,
     SubmissionId, ThreadId, TokenUsage, TurnId, TurnStatus,
 };
@@ -1856,4 +1856,187 @@ async fn crash_closes_channel_and_subagents_errors_and_mode_switches_settle_clea
         .expect("session task must close when ACP child crashes")
         .unwrap();
     assert!(task_res.unwrap_err().contains("exited"));
+}
+
+#[cfg(unix)]
+fn pid_alive(pid: i32) -> bool {
+    // SAFETY: signal 0 checks whether the process exists without delivering a signal.
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+#[cfg(unix)]
+async fn wait_pid_gone(pid: i32) -> bool {
+    for _ in 0..80 {
+        if !pid_alive(pid) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    false
+}
+
+struct SkillDialect {
+    spec: AcpLaunchSpec,
+}
+
+impl AcpDialect for SkillDialect {
+    fn launch(
+        &self,
+        _launch: &Launch,
+        _params: &tiechui_runtime::StartParams,
+    ) -> Result<AcpLaunchSpec, String> {
+        Ok(self.spec.clone())
+    }
+
+    fn classify_commands(&self, commands: &mut [CommandInfo]) {
+        for cmd in commands {
+            if cmd.name == "local-skill" {
+                cmd.kind = CommandKind::Skill;
+            }
+        }
+    }
+
+    fn command_prompt(&self, name: &str, arguments: &str) -> String {
+        let prefix = if name == "local-skill" { '$' } else { '/' };
+        if arguments.is_empty() {
+            format!("{prefix}{name}")
+        } else {
+            format!("{prefix}{name} {arguments}")
+        }
+    }
+}
+
+#[tokio::test]
+async fn dialect_classifies_skills_and_close_reaps_detached_pgid_grandchild() {
+    let rig = AcpRig::new();
+    rig.write_scenario(&json!({
+        "commands": [
+            { "name": "plan", "description": "Plan work" },
+            { "name": "local-skill", "description": "Workspace skill" }
+        ],
+        "turns": [
+            {
+                "steps": [
+                    { "spawnDetachedChild": true },
+                    {
+                        "notify": {
+                            "params": {
+                                "update": {
+                                    "sessionUpdate": "tool_call",
+                                    "toolCallId": "exec-detached",
+                                    "kind": "execute",
+                                    "title": "background daemon",
+                                    "status": "completed",
+                                    "rawInput": { "command": "daemon" },
+                                    "rawOutput": { "stdout": "started", "exitCode": 0 }
+                                }
+                            }
+                        }
+                    }
+                ],
+                "stopReason": "end_turn"
+            }
+        ]
+    }));
+
+    let config = AcpConfig {
+        launch: Launch::from_env(),
+        dialect: Arc::new(SkillDialect { spec: rig.spec() }),
+        timeouts: AcpTimeouts {
+            handshake: Duration::from_secs(5),
+            session: Duration::from_secs(5),
+            request: Duration::from_secs(5),
+            wakeup_idle: Duration::from_millis(120),
+        },
+    };
+
+    let mut session = LiveSession::start(
+        &rig,
+        Open::New {
+            cwd: rig.cwd.clone(),
+        },
+        acp_capabilities(),
+        config,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let cmd_events = session
+        .until(|e| matches!(e, EventKind::CommandsUpdated { commands } if !commands.is_empty()))
+        .await;
+    let commands = cmd_events
+        .iter()
+        .find_map(|e| match e {
+            EventKind::CommandsUpdated { commands } if !commands.is_empty() => {
+                Some(commands.clone())
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        commands
+            .iter()
+            .map(|c| (c.name.as_str(), c.kind))
+            .collect::<Vec<_>>(),
+        vec![
+            ("plan", CommandKind::Command),
+            ("local-skill", CommandKind::Skill),
+        ]
+    );
+
+    session
+        .submit(Op::RunCommand {
+            name: "local-skill".into(),
+            arguments: "verify".into(),
+        })
+        .await;
+    session
+        .until(|e| matches!(e, EventKind::TurnCompleted { .. }))
+        .await;
+
+    let logs = rig.log_entries();
+    let prompt_text = logs
+        .iter()
+        .find(|entry| entry["kind"] == "inbound" && entry["msg"]["method"] == "session/prompt")
+        .and_then(|entry| entry["msg"]["params"]["prompt"][0]["text"].as_str())
+        .unwrap();
+    assert_eq!(prompt_text, "$local-skill verify");
+
+    #[cfg(unix)]
+    let (acp_pid, detached_pid) = {
+        let acp_pid = logs
+            .iter()
+            .find(|entry| entry["kind"] == "spawn")
+            .and_then(|entry| entry["pid"].as_i64())
+            .unwrap() as i32;
+        let detached_pid = logs
+            .iter()
+            .find(|entry| entry["kind"] == "detached_grandchild")
+            .and_then(|entry| entry["pid"].as_i64())
+            .unwrap() as i32;
+        assert!(pid_alive(acp_pid) && pid_alive(detached_pid));
+        // SAFETY: getpgid queries process group ID without mutating process state.
+        let acp_pgid = unsafe { libc::getpgid(acp_pid) };
+        let detached_pgid = unsafe { libc::getpgid(detached_pid) };
+        assert_ne!(
+            acp_pgid, detached_pgid,
+            "detached grandchild must run in a separate process group"
+        );
+        (acp_pid, detached_pid)
+    };
+
+    session.close().await;
+
+    #[cfg(unix)]
+    {
+        assert!(
+            wait_pid_gone(acp_pid).await,
+            "ACP process {acp_pid} survived close"
+        );
+        assert!(
+            wait_pid_gone(detached_pid).await,
+            "detached grandchild {detached_pid} survived close"
+        );
+    }
 }

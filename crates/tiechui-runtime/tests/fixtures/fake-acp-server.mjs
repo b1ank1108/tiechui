@@ -86,6 +86,15 @@ async function runSteps(steps, sessionId, promptId) {
       );
       logEntry({ kind: "grandchild", pid: child.pid });
     }
+    if (step.spawnDetachedChild) {
+      const child = childProcess.spawn(
+        process.execPath,
+        ["-e", "setInterval(() => {}, 1000)"],
+        { detached: true, stdio: "ignore" }
+      );
+      child.unref();
+      logEntry({ kind: "detached_grandchild", pid: child.pid });
+    }
     if (step.crashCode !== undefined) {
       if (step.crashStderr) {
         process.stderr.write(`${step.crashStderr}\n`);

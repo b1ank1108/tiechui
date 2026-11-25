@@ -5,7 +5,7 @@ mod agy_support;
 use agy_support::{AgyFixture, Client, runtime_entry, snapshot};
 use serde_json::json;
 use tiechui_protocol::{
-    ApprovalRequest, DerivedReason, DerivedTurnMarker, EventKind, Item, KnownItem,
+    ApprovalRequest, CommandKind, DerivedReason, DerivedTurnMarker, EventKind, Item, KnownItem,
     PERMISSION_MODE_EVENT, SteeringMode, SubagentState, SubagentStatus, Turn, TurnStatus,
 };
 
@@ -1693,4 +1693,228 @@ async fn interrupt_cancels_turn_reaps_grandchild_on_close_and_crash_emits_sessio
         "{closed_note}"
     );
     let _ = crash_client.finish().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn detached_background_run_command_is_reaped_on_session_close() {
+    let fixture = AgyFixture::new();
+    fixture.write_scenario(&json!({
+        "turns": [
+            {
+                "steps": [
+                    { "spawnDetachedChild": true },
+                    {
+                        "notify": {
+                            "params": {
+                                "update": {
+                                    "sessionUpdate": "tool_call",
+                                    "toolCallId": "call_bg_cmd",
+                                    "name": "run_command",
+                                    "kind": "execute",
+                                    "status": "completed",
+                                    "rawInput": { "CommandLine": "daemon", "IsDaemon": true },
+                                    "rawOutput": { "stdout": "running", "exitCode": 0 }
+                                }
+                            }
+                        }
+                    }
+                ],
+                "stopReason": "end_turn"
+            }
+        ]
+    }));
+
+    let mut client = fixture.client();
+    let opened = snapshot(
+        client
+            .ok(
+                "session/open",
+                json!({ "cwd": fixture.cwd, "runtime": "agy" }),
+            )
+            .await,
+    );
+    let thread_id = opened.thread_id.0;
+
+    submit_text(&mut client, &thread_id, "start detached daemon").await;
+    client
+        .until(|e| matches!(e, EventKind::TurnCompleted { .. }))
+        .await;
+
+    let logs = fixture.logs();
+    let agy_pid = logs
+        .iter()
+        .find(|e| e["kind"] == "spawn" && e["argv"][0] == "acp")
+        .and_then(|e| e["pid"].as_i64())
+        .unwrap() as i32;
+    let detached_pid = logs
+        .iter()
+        .find(|e| e["kind"] == "detached_grandchild")
+        .and_then(|e| e["pid"].as_i64())
+        .unwrap() as i32;
+    assert!(pid_alive(agy_pid) && pid_alive(detached_pid));
+    // SAFETY: getpgid queries process group ID without mutating process state.
+    let agy_pgid = unsafe { libc::getpgid(agy_pid) };
+    let detached_pgid = unsafe { libc::getpgid(detached_pid) };
+    assert_ne!(
+        agy_pgid, detached_pgid,
+        "detached run_command child must live in its own process group"
+    );
+
+    client
+        .ok("session/close", json!({ "thread_id": thread_id }))
+        .await;
+    let _ = client.finish().await;
+
+    assert!(
+        wait_pid_gone(agy_pid).await,
+        "agy acp process {agy_pid} survived session/close"
+    );
+    assert!(
+        wait_pid_gone(detached_pid).await,
+        "detached background command {detached_pid} survived session/close"
+    );
+}
+
+#[tokio::test]
+async fn local_skills_are_classified_as_skills_and_literal_dollar_submission_reaches_agy() {
+    let fixture = AgyFixture::new();
+    std::fs::create_dir_all(fixture.cwd.join(".agents/skills/my-local-skill")).unwrap();
+    std::fs::write(
+        fixture.cwd.join(".agents/skills/my-local-skill/SKILL.md"),
+        "---\nname: my-local-skill\ndescription: Local workspace skill\n---\nbody\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(fixture.cwd.join(".agent/skills/renamed_dir")).unwrap();
+    std::fs::write(
+        fixture.cwd.join(".agent/skills/renamed_dir/SKILL.md"),
+        "---\nname: frontmatter-skill\ndescription: Frontmatter renamed skill\n---\nbody\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(
+        fixture
+            .root
+            .path()
+            .join(".gemini/config/skills/global-skill"),
+    )
+    .unwrap();
+    std::fs::write(
+        fixture
+            .root
+            .path()
+            .join(".gemini/config/skills/global-skill/SKILL.md"),
+        "# global skill without frontmatter\n",
+    )
+    .unwrap();
+
+    fixture.write_scenario(&json!({
+        "commands": [
+            { "name": "plan", "description": "Plan mode" },
+            { "name": "goal", "description": "Run until done" },
+            { "name": "logout", "description": "Sign out" },
+            { "name": "my-local-skill", "description": "Local workspace skill" },
+            { "name": "frontmatter-skill", "description": "Frontmatter renamed skill" },
+            { "name": "global-skill", "description": "Global skill" }
+        ],
+        "turns": [
+            {
+                "steps": [{
+                    "notify": { "params": { "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": "skill ran 1" }
+                    }}}
+                }],
+                "stopReason": "end_turn"
+            },
+            {
+                "steps": [{
+                    "notify": { "params": { "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": "skill ran 2" }
+                    }}}
+                }],
+                "stopReason": "end_turn"
+            }
+        ]
+    }));
+
+    let mut client = fixture.client();
+    let opened = snapshot(
+        client
+            .ok(
+                "session/open",
+                json!({ "cwd": fixture.cwd, "runtime": "agy" }),
+            )
+            .await,
+    );
+    let thread_id = opened.thread_id.0;
+
+    let cmd_events = client
+        .until(|e| matches!(e, EventKind::CommandsUpdated { commands } if !commands.is_empty()))
+        .await;
+    let commands = cmd_events
+        .iter()
+        .filter_map(|e| match &e.event.event {
+            EventKind::CommandsUpdated { commands } if !commands.is_empty() => {
+                Some(commands.clone())
+            }
+            _ => None,
+        })
+        .next_back()
+        .unwrap();
+    let classified: Vec<(String, CommandKind)> = commands
+        .iter()
+        .map(|cmd| (cmd.name.clone(), cmd.kind))
+        .collect();
+    assert_eq!(
+        classified,
+        vec![
+            ("plan".into(), CommandKind::Command),
+            ("goal".into(), CommandKind::Command),
+            ("my-local-skill".into(), CommandKind::Skill),
+            ("frontmatter-skill".into(), CommandKind::Skill),
+            ("global-skill".into(), CommandKind::Skill),
+        ]
+    );
+
+    submit_text(&mut client, &thread_id, "$my-local-skill check src").await;
+    client
+        .until(|e| matches!(e, EventKind::TurnCompleted { .. }))
+        .await;
+
+    client
+        .ok(
+            "session/submit",
+            json!({
+                "thread_id": thread_id,
+                "op": { "kind": "run_command", "name": "frontmatter-skill", "arguments": "now" }
+            }),
+        )
+        .await;
+    client
+        .until(|e| matches!(e, EventKind::TurnCompleted { .. }))
+        .await;
+
+    let prompts: Vec<String> = fixture
+        .logs()
+        .into_iter()
+        .filter(|entry| entry["kind"] == "inbound" && entry["msg"]["method"] == "session/prompt")
+        .filter_map(|entry| {
+            entry["msg"]["params"]["prompt"][0]["text"]
+                .as_str()
+                .map(str::to_owned)
+        })
+        .collect();
+    assert_eq!(
+        prompts,
+        vec![
+            "$my-local-skill check src".to_owned(),
+            "$frontmatter-skill now".to_owned(),
+        ]
+    );
+
+    client
+        .ok("session/close", json!({ "thread_id": thread_id }))
+        .await;
+    let _ = client.finish().await;
 }

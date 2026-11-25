@@ -391,6 +391,7 @@ pub fn map_commands(raw: &[AvailableCommandWire], dialect: &dyn AcpDialect) -> V
             out.push(info);
         }
     }
+    dialect.classify_commands(&mut out);
     out
 }
 

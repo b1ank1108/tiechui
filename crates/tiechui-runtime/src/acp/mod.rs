@@ -7,6 +7,7 @@
 
 mod dialect;
 mod items;
+mod reap;
 mod requests;
 mod translate;
 mod wire;
@@ -32,6 +33,7 @@ pub use dialect::{
     AcpConfig, AcpDialect, AcpLaunchSpec, AcpSubagent, AcpTimeouts, CustomApproval,
     GenericAcpDialect, InitializeInfo, TextDisposition, ToolLocation, ToolState,
 };
+use reap::DescendantTracker;
 pub use requests::{form_elicitation_as_questions, interaction_permission_as_questions};
 use translate::{AcpTranslator, Control, Shared};
 use wire::{ACP_PROTOCOL_VERSION, InitializeWire, SessionSetupWire};
@@ -69,6 +71,7 @@ pub(crate) fn debug(message: &str) {
 
 struct AcpRun {
     process: Option<Process>,
+    descendants: Arc<DescendantTracker>,
     rpc: Arc<Rpc>,
     shared: Arc<Shared>,
     tail: StderrTail,
@@ -80,6 +83,9 @@ impl Drop for AcpRun {
     fn drop(&mut self) {
         for task in &self.tasks {
             task.abort();
+        }
+        if self.process.is_some() {
+            self.descendants.kill_now();
         }
     }
 }
@@ -152,6 +158,7 @@ impl AcpBackend {
         )
         .map_err(|error| format!("cannot start {}: {error}", binary.display()))?;
         let peer = self.config.dialect.provider_id();
+        let descendants = Arc::new(DescendantTracker::new(process.child.id()));
         let (stdin, stdout, stderr) = process.take_stdio(peer)?;
         let rpc = Arc::new(Rpc::new(stdin, peer, true));
         let shared = Arc::new(Shared::default());
@@ -162,6 +169,7 @@ impl AcpBackend {
             shared.clone(),
             rpc.clone(),
             self.config.dialect.clone(),
+            descendants.clone(),
             events,
             tail.clone(),
             self.config.timeouts.wakeup_idle,
@@ -173,6 +181,7 @@ impl AcpBackend {
         ];
         Ok(AcpRun {
             process: Some(process),
+            descendants,
             rpc,
             shared,
             tail,
@@ -577,9 +586,11 @@ impl AcpBackend {
             for task in run.tasks.drain(..) {
                 let _ = task.await;
             }
+            let targets = run.descendants.prepare_close().await;
             if let Some(process) = run.process.take() {
                 process.close().await;
             }
+            reap::finish_reap(targets).await;
         }
     }
 
@@ -792,11 +803,7 @@ impl Backend for AcpBackend {
             return Err(format!("command /{clean} is not available"));
         }
         let args = arguments.trim();
-        let prompt = if args.is_empty() {
-            format!("/{clean}")
-        } else {
-            format!("/{clean} {args}")
-        };
+        let prompt = self.config.dialect.command_prompt(clean, args);
         Ok(CommandAction::Prompt(prompt))
     }
 
