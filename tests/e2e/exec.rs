@@ -1533,8 +1533,20 @@ mod dual_subagents {
                     );
                 }
                 let user = last_user_text(body);
-                if user.contains("<task-notification>") {
-                    assert!(user.contains("BG_CHILD_RESULT"), "{user}");
+                if user.contains("Background subagent finished.") {
+                    assert!(!user.contains(concat!("<", "task-notification>")), "{user}");
+                    assert!(!user.contains("BG_CHILD_RESULT"), "{user}");
+                    assert!(user.contains("ag1"), "{user}");
+                    assert!(user.contains("subagent_result"), "{user}");
+                    if !has_tool_result(body) {
+                        return GatewayReply::Tools(vec![(
+                            "call-bg-result".into(),
+                            "subagent_result".into(),
+                            json!({"id": "ag1"}),
+                        )]);
+                    }
+                    let result_out = last_tool_text(body);
+                    assert!(result_out.contains("BG_CHILD_RESULT"), "{result_out}");
                     return GatewayReply::Text("TURN_2_SYNTHESIS".into());
                 }
                 if has_tool_result(body) {
@@ -1721,8 +1733,10 @@ mod dual_subagents {
                     };
                 }
                 let user = last_user_text(body);
-                if user.contains("<task-notification>") {
-                    assert!(user.contains("WORKER_STEERED_RESULT"), "{user}");
+                if user.contains("Background subagent finished.") {
+                    assert!(!user.contains(concat!("<", "task-notification>")), "{user}");
+                    assert!(!user.contains("WORKER_STEERED_RESULT"), "{user}");
+                    assert!(user.contains("ag1"), "{user}");
                     return GatewayReply::Text("PHASE_1_CONT_DONE".into());
                 }
                 if user == "phase-1-live-steer" {
@@ -1866,7 +1880,7 @@ mod dual_subagents {
                 .filter(|e| matches!(e.event, EventKind::TurnCompleted { .. }))
                 .count(),
             1,
-            "subagent_stop must suppress <task-notification> continuation wakeup"
+            "subagent_stop must suppress continuation wakeup"
         );
         assert!(phase2_events.iter().any(|e| matches!(
             &e.event,
@@ -1995,7 +2009,12 @@ mod dual_subagents {
                     None,
                     &[("call_nested_fork", "subagent", json!({"task": "nested"}))],
                 )
-            } else if last_msg.contains("<task-notification>") {
+            } else if last_msg.contains("Background subagent finished.") {
+                assert!(
+                    !last_msg.contains(concat!("<", "task-notification>")),
+                    "{last_msg}"
+                );
+                assert!(!last_msg.contains("FORK_A_COMPLETED"), "{last_msg}");
                 anthropic_text_sse("PARENT_FORK_SUMMARY")
             } else if last_msg.contains("Subagent launched in the background") {
                 anthropic_text_sse("PARENT_FORKS_LAUNCHED")

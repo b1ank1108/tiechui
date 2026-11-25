@@ -41,7 +41,7 @@ pub(crate) fn dispatch_spec() -> ToolSpec {
     ToolSpec {
         name: "subagent".into(),
         description: format!(
-            "Delegate isolated tasks to the default general-purpose subagent, a named user/project agent, or a context-sharing fork (`fork: true`, which reuses the parent prompt cache prefix and cannot invoke subagent tools). Use exactly one of task, tasks (at most {MAX_PARALLEL_TASKS}), or chain (supports {{previous}}). Set background to true (default for `fork: true`) to launch asynchronously and receive a <task-notification> when complete (do not poll); use `subagent_send` to steer a running subagent or resume a finished one by agent_id or name. Up to {MAX_CONCURRENT_TASKS} child tasks run concurrently across the session; extras queue. Project definitions require user trust or interactive confirmation."
+            "Delegate isolated tasks to the default general-purpose subagent, a named user/project agent, or a context-sharing fork (`fork: true`, which reuses the parent prompt cache prefix and cannot invoke subagent tools). Use exactly one of task, tasks (at most {MAX_PARALLEL_TASKS}), or chain (supports {{previous}}). Set background to true (default for `fork: true`) to launch asynchronously: you will receive an automatic completion notification when finished (do not poll), then call `subagent_result` with the agent_id or chain dispatch_id to read its output. Use `subagent_send` to steer a running subagent or resume a finished one by agent_id or name. Up to {MAX_CONCURRENT_TASKS} child tasks run concurrently across the session; extras queue. Project definitions require user trust or interactive confirmation."
         ),
         input_schema: json!({
             "type": "object",
@@ -65,7 +65,7 @@ pub(crate) fn dispatch_spec() -> ToolSpec {
 pub(crate) fn send_spec() -> ToolSpec {
     ToolSpec {
         name: "subagent_send".into(),
-        description: "Send a follow-up message to a running or queued subagent (injected at its next tool/turn boundary) or resume a finished subagent from its persisted session by agent_id or name. Defaults to background=true and notifies via <task-notification> when complete.".into(),
+        description: "Send a follow-up message to a running or queued subagent (injected at its next tool/turn boundary) or resume a finished subagent from its persisted session by agent_id or name. Defaults to background=true, sends an automatic completion notification when finished, and its output can be read via `subagent_result`.".into(),
         input_schema: json!({
             "type": "object",
             "additionalProperties": false,
@@ -74,6 +74,24 @@ pub(crate) fn send_spec() -> ToolSpec {
                 "to": {"type": "string"},
                 "message": {"type": "string"},
                 "background": {"type": "boolean"}
+            }
+        }),
+    }
+}
+
+pub(crate) fn result_spec() -> ToolSpec {
+    ToolSpec {
+        name: "subagent_result".into(),
+        description: "Read-only lookup of a subagent task or chain dispatch result by agent_id (e.g. ag1), subagent name, or chain dispatch_id. Returns status, output preview (up to 50 KiB), diagnostic, turns, token usage, and archive path if output overflowed. Works after --resume. Do not poll subagent_result in a loop while a background subagent is running; wait for the automatic completion notification.".into(),
+        input_schema: json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id"],
+            "properties": {
+                "id": {
+                    "type": "string",
+                    "description": "The agent_id (e.g. ag1), subagent name, or chain dispatch_id to read."
+                }
             }
         }),
     }
@@ -97,13 +115,29 @@ pub(crate) fn stop_spec() -> ToolSpec {
 pub(crate) fn list_spec() -> ToolSpec {
     ToolSpec {
         name: "subagent_list".into(),
-        description: "List all subagent tasks in the current session with their agent_id, name, agent, mode, state, model, turns, and task summary. Do not poll subagent_list in a loop waiting for background subagents; wait for <task-notification>.".into(),
+        description: "List all subagent tasks in the current session with their agent_id, name, agent, mode, state, model, turns, and task summary. Do not poll subagent_list in a loop waiting for background subagents; wait for the automatic completion notification and call `subagent_result` to read output.".into(),
         input_schema: json!({
             "type": "object",
             "additionalProperties": false,
             "properties": {}
         }),
     }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawIdParams {
+    id: String,
+}
+
+pub(crate) fn parse_result_id(value: &Value) -> Result<String, ToolError> {
+    let raw: RawIdParams =
+        serde_json::from_value(value.clone()).map_err(|e| ToolError(e.to_string()))?;
+    let id = raw.id.trim().to_owned();
+    if id.is_empty() {
+        return Err(ToolError("`id` must not be empty".into()));
+    }
+    Ok(id)
 }
 
 #[derive(serde::Deserialize)]
