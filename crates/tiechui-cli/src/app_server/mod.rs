@@ -79,6 +79,15 @@ impl SessionClients {
             close_pending: self.close_pending,
         }
     }
+
+    fn input_state_dirty(&self) -> bool {
+        self.input_blockers.is_empty() == self.effective_input_blocked
+    }
+}
+
+struct DetachedSessions {
+    to_shutdown: Vec<Arc<Live>>,
+    to_sync: Vec<(ThreadId, Arc<Live>)>,
 }
 
 struct Live {
@@ -659,7 +668,10 @@ impl Server {
         lock(&self.cancels).remove_client(id);
         #[cfg(feature = "workspace")]
         self.workspace.remove_client(id);
-        let (to_shutdown, to_sync) = self.detach_client_sessions(id);
+        let DetachedSessions {
+            to_shutdown,
+            to_sync,
+        } = self.detach_client_sessions(id);
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             for live in to_shutdown {
                 rt.spawn(shutdown_live(live));
@@ -674,7 +686,7 @@ impl Server {
         self.touch();
     }
 
-    fn detach_client_sessions(&self, id: u64) -> (Vec<Arc<Live>>, Vec<(ThreadId, Arc<Live>)>) {
+    fn detach_client_sessions(&self, id: u64) -> DetachedSessions {
         let mut sessions = lock(&self.sessions);
         let mut close_threads = Vec::new();
         let mut to_sync = Vec::new();
@@ -684,9 +696,7 @@ impl Server {
             let removed_blocker = clients.input_blockers.remove(&id);
             if removed_holder && clients.holders.is_empty() && clients.close_pending {
                 close_threads.push(thread.clone());
-            } else if removed_blocker
-                && !clients.input_blockers.is_empty() != clients.effective_input_blocked
-            {
+            } else if removed_blocker && clients.input_state_dirty() {
                 to_sync.push((thread.clone(), live.clone()));
             }
         }
@@ -698,7 +708,10 @@ impl Server {
                 to_shutdown.push(live);
             }
         }
-        (to_shutdown, to_sync)
+        DetachedSessions {
+            to_shutdown,
+            to_sync,
+        }
     }
 
     fn broadcast_line(self: &Arc<Self>, line: &str) {
@@ -1700,8 +1713,7 @@ impl Server {
                 (sessions.remove(thread), None)
             } else {
                 clients.close_pending = true;
-                let needs_sync = removed_blocker
-                    && !clients.input_blockers.is_empty() != clients.effective_input_blocked;
+                let needs_sync = removed_blocker && clients.input_state_dirty();
                 drop(clients);
                 (None, needs_sync.then_some(live))
             }
