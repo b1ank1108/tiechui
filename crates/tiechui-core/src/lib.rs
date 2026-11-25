@@ -133,8 +133,8 @@ pub struct SessionActor {
     pending_compaction: Option<Submission>,
     pending_shell: Option<Submission>,
     breaker: compaction::Breaker,
-    fork_snapshot: Arc<std::sync::Mutex<Option<actors::ForkSnapshot>>>,
-    last_wire_request: Option<actors::WireRequest>,
+    fork_snapshot: Arc<std::sync::Mutex<Option<Arc<actors::ForkSnapshot>>>>,
+    last_wire_request: Option<Arc<actors::WireRequest>>,
     overrides: actors::ActorOverrides,
 }
 
@@ -1580,6 +1580,8 @@ impl SessionActor {
             if !calls.is_empty() {
                 self.capture_fork_snapshot(&message, &origin, reason, reasoning);
                 self.execute(calls, reason).await?;
+            } else {
+                self.last_wire_request = None;
             }
             self.drain_submissions().await?;
             if self.cancel.is_cancelled() {
@@ -1883,11 +1885,13 @@ impl SessionActor {
             .cache_key
             .clone()
             .or_else(|| Some(self.thread.0.clone()));
-        self.last_wire_request = Some(actors::WireRequest {
-            system: wire_system,
-            tools: tools.clone(),
-            messages: messages[usize::from(assembled_system)..].to_vec(),
-            cache_key: cache_key.clone(),
+        self.last_wire_request = self.can_capture_fork_snapshot().then(|| {
+            Arc::new(actors::WireRequest {
+                system: wire_system,
+                tools: tools.clone(),
+                messages: messages[usize::from(assembled_system)..].to_vec(),
+                cache_key: cache_key.clone(),
+            })
         });
         let request = ModelRequest {
             disable_cache: false,
@@ -2255,6 +2259,10 @@ impl SessionActor {
         Ok(())
     }
 
+    fn can_capture_fork_snapshot(&self) -> bool {
+        !self.overrides.is_child && !self.registry.actor_clients().is_empty()
+    }
+
     fn capture_fork_snapshot(
         &self,
         message: &Message,
@@ -2262,12 +2270,13 @@ impl SessionActor {
         stop_reason: StopReason,
         reasoning: Option<ReasoningLevel>,
     ) {
+        if !self.can_capture_fork_snapshot() {
+            return;
+        }
         if let Some(wire) = &self.last_wire_request {
             *self.fork_snapshot.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some(actors::ForkSnapshot {
-                    system: wire.system.clone(),
-                    tools: wire.tools.clone(),
-                    messages: wire.messages.clone(),
+                Some(Arc::new(actors::ForkSnapshot {
+                    wire: Arc::clone(wire),
                     assistant: actors::ForkAssistant {
                         message: message.clone(),
                         model: origin.clone(),
@@ -2276,8 +2285,7 @@ impl SessionActor {
                     },
                     model: self.model.clone(),
                     thinking: self.thinking,
-                    cache_key: wire.cache_key.clone(),
-                });
+                }));
         }
     }
 

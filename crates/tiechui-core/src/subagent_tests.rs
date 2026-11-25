@@ -3652,3 +3652,107 @@ async fn subagent_result_is_approval_exempt_in_rules_mode_and_works_after_resume
     assert!(resumed_text.contains("BBBB"), "{resumed_text}");
     base.stop().await;
 }
+
+#[tokio::test]
+async fn fork_snapshot_uses_arc_sharing_and_skips_when_disabled_or_in_child() {
+    struct NoopClient;
+    impl tiechui_plugin_api::ActorClient for NoopClient {
+        fn bind(&self, _: Arc<dyn tiechui_plugin_api::ChildRunner>) {}
+    }
+
+    let make_actor = |with_client: bool, is_child: bool| {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let cwd = dir.path().join("work");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        let cancel = CancellationToken::new();
+        let mut store = SessionStore::create(&home, &cwd, &cancel).unwrap();
+        store
+            .append(
+                EntryKind::Message {
+                    message: Message {
+                        role: Role::User,
+                        content: vec![Content::Image {
+                            mime_type: "image/png".into(),
+                            data: "AAAA".repeat(1024),
+                        }],
+                        opaque: None,
+                    },
+                    usage: None,
+                    model: None,
+                    stop_reason: None,
+                    reasoning: None,
+                    details: None,
+                },
+                &cancel,
+            )
+            .unwrap();
+        let model = ModelRef {
+            provider: "fake".into(),
+            model: ModelId("fake/a".into()),
+        };
+        let (req_tx, _req_rx) = mpsc::unbounded_channel();
+        let mut providers: BTreeMap<String, Arc<dyn ModelProvider>> = BTreeMap::new();
+        providers.insert(
+            "fake".into(),
+            Arc::new(FakeProvider {
+                scripts: Mutex::new(VecDeque::from([answer("ok")])),
+                requests: req_tx,
+            }),
+        );
+        let mut registry = Registry::default();
+        if with_client {
+            registry.register_actor_client(Arc::new(NoopClient));
+        }
+        let overrides = actors::ActorOverrides {
+            is_child,
+            ..actors::ActorOverrides::default()
+        };
+        let config = SessionConfig {
+            compaction: Default::default(),
+            model: model.clone(),
+            thinking: None,
+            providers,
+            registry,
+            retry: Arc::new(BoundedRetry::default()),
+            interactions: None,
+            epoch: SessionEpoch(0),
+            short_cache: is_child,
+        };
+        let (actor, _tx, _rx, _state) = SessionActor::new(store, config, overrides, cancel);
+        (dir, actor, model)
+    };
+
+    let assistant_msg = Message {
+        role: Role::Assistant,
+        content: vec![Content::ToolCall(ToolCall {
+            id: "c-1".into(),
+            name: "subagent".into(),
+            arguments: json!({"task": "x", "fork": true}),
+            opaque: None,
+        })],
+        opaque: None,
+    };
+
+    let (_d_plain, mut plain, model) = make_actor(false, false);
+    let _ = plain.request(Instant::now()).await.unwrap();
+    assert!(plain.last_wire_request.is_none());
+    plain.capture_fork_snapshot(&assistant_msg, &model, StopReason::ToolUse, None);
+    assert!(plain.fork_snapshot.lock().unwrap().is_none());
+
+    let (_d_child, mut child, model) = make_actor(true, true);
+    let _ = child.request(Instant::now()).await.unwrap();
+    assert!(child.last_wire_request.is_none());
+    child.capture_fork_snapshot(&assistant_msg, &model, StopReason::ToolUse, None);
+    assert!(child.fork_snapshot.lock().unwrap().is_none());
+
+    let (_d_parent, mut parent, model) = make_actor(true, false);
+    let _ = parent.request(Instant::now()).await.unwrap();
+    let wire = parent.last_wire_request.as_ref().unwrap().clone();
+    parent.capture_fork_snapshot(&assistant_msg, &model, StopReason::ToolUse, None);
+    let snap1 = parent.fork_snapshot.lock().unwrap().clone().unwrap();
+    let snap2 = parent.fork_snapshot.lock().unwrap().clone().unwrap();
+    assert!(Arc::ptr_eq(&wire, &snap1.wire));
+    assert!(Arc::ptr_eq(&snap1, &snap2));
+}

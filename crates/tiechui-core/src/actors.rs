@@ -14,9 +14,9 @@ pub(super) struct ActorOverrides {
     pub system: Option<Option<String>>,
     pub tools: Option<Vec<tiechui_model::ToolSpec>>,
     pub cache_key: Option<String>,
+    pub is_child: bool,
 }
 
-#[derive(Clone)]
 pub(super) struct WireRequest {
     pub system: Option<String>,
     pub tools: Vec<tiechui_model::ToolSpec>,
@@ -32,15 +32,11 @@ pub(super) struct ForkAssistant {
     pub reasoning: Option<ReasoningLevel>,
 }
 
-#[derive(Clone)]
 pub(super) struct ForkSnapshot {
-    pub system: Option<String>,
-    pub tools: Vec<tiechui_model::ToolSpec>,
-    pub messages: Vec<Message>,
+    pub wire: Arc<WireRequest>,
     pub assistant: ForkAssistant,
     pub model: ModelRef,
     pub thinking: Option<ReasoningLevel>,
-    pub cache_key: Option<String>,
 }
 
 #[derive(Clone)]
@@ -136,7 +132,7 @@ pub(super) struct Runner {
     pub model: ModelRef,
     pub thinking: Option<ReasoningLevel>,
     pub retry: Arc<dyn RetryPolicy>,
-    pub fork_snapshot: Arc<std::sync::Mutex<Option<ForkSnapshot>>>,
+    pub fork_snapshot: Arc<std::sync::Mutex<Option<Arc<ForkSnapshot>>>>,
 }
 
 fn strip_provider<'a>(provider: &str, model: &'a tiechui_model::ModelId) -> &'a str {
@@ -255,7 +251,7 @@ fn placeholder_tool_entry(call_id: String) -> EntryKind {
 
 fn seed_fork_store(
     store: &mut SessionStore,
-    snapshot: ForkSnapshot,
+    snapshot: &ForkSnapshot,
     config: &PersistedForkConfig,
     cancel: &CancellationToken,
 ) -> Result<(), ToolError> {
@@ -284,8 +280,8 @@ fn seed_fork_store(
     seed_fork_messages(
         store,
         &snapshot.model,
-        snapshot.messages,
-        snapshot.assistant,
+        &snapshot.wire.messages,
+        &snapshot.assistant,
         cancel,
     )
 }
@@ -293,20 +289,20 @@ fn seed_fork_store(
 fn seed_fork_messages(
     store: &mut SessionStore,
     model: &ModelRef,
-    messages: Vec<Message>,
-    assistant: ForkAssistant,
+    messages: &[Message],
+    assistant: &ForkAssistant,
     cancel: &CancellationToken,
 ) -> Result<(), ToolError> {
     for msg in messages {
-        append_store_entry(store, seed_message_entry(msg, model), cancel)?;
+        append_store_entry(store, seed_message_entry(msg.clone(), model), cancel)?;
     }
     let calls = tool_calls(&assistant.message);
     append_store_entry(
         store,
         EntryKind::Message {
-            message: assistant.message,
+            message: assistant.message.clone(),
             usage: None,
-            model: Some(assistant.model),
+            model: Some(assistant.model.clone()),
             stop_reason: Some(assistant.stop_reason),
             reasoning: assistant.reasoning,
             details: None,
@@ -357,7 +353,7 @@ fn open_or_temp_store(
 fn load_or_seed_fork_store(
     store_path: Option<&std::path::Path>,
     cwd: &std::path::Path,
-    snapshot: Option<ForkSnapshot>,
+    snapshot: Option<Arc<ForkSnapshot>>,
     cancel: &CancellationToken,
 ) -> Result<(SessionStore, Option<tempfile::TempDir>, PersistedForkConfig), ToolError> {
     let (mut store, temp_dir) = open_or_temp_store(store_path, cwd, cancel)?;
@@ -368,13 +364,13 @@ fn load_or_seed_fork_store(
         ToolError("Fork snapshot is unavailable outside an active parent tool turn".into())
     })?;
     let config = PersistedForkConfig {
-        system: snap.system.clone(),
-        tools: snap.tools.clone(),
+        system: snap.wire.system.clone(),
+        tools: snap.wire.tools.clone(),
         model: snap.model.clone(),
         thinking: snap.thinking,
-        cache_key: snap.cache_key.clone(),
+        cache_key: snap.wire.cache_key.clone(),
     };
-    seed_fork_store(&mut store, snap, &config, cancel)?;
+    seed_fork_store(&mut store, &snap, &config, cancel)?;
     Ok((store, temp_dir, config))
 }
 
@@ -452,11 +448,12 @@ impl Runner {
         clamp(desired, &supported)
     }
 
-    fn active_fork_snapshot(&self) -> Result<ForkSnapshot, ToolError> {
+    fn active_fork_snapshot(&self) -> Result<Arc<ForkSnapshot>, ToolError> {
         self.fork_snapshot
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .clone()
+            .as_ref()
+            .map(Arc::clone)
             .ok_or_else(|| {
                 ToolError("Fork snapshot is unavailable outside an active parent tool turn".into())
             })
@@ -496,20 +493,24 @@ impl Runner {
             model,
             thinking,
             short_cache: true,
-            overrides: ActorOverrides::default(),
+            overrides: ActorOverrides {
+                is_child: true,
+                ..ActorOverrides::default()
+            },
         })
     }
 
     fn snapshot_for_fork(
         &self,
         store_path: Option<&std::path::Path>,
-    ) -> Result<Option<ForkSnapshot>, ToolError> {
+    ) -> Result<Option<Arc<ForkSnapshot>>, ToolError> {
         if store_path.is_some_and(|p| std::fs::symlink_metadata(p).is_ok()) {
             return Ok(self
                 .fork_snapshot
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .clone());
+                .as_ref()
+                .map(Arc::clone));
         }
         let snap = self.active_fork_snapshot()?;
         self.validate_model_ref(&snap.model)?;
@@ -544,6 +545,7 @@ impl Runner {
                 system: Some(config.system),
                 tools: Some(config.tools),
                 cache_key: config.cache_key,
+                is_child: true,
             },
         })
     }
