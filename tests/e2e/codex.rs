@@ -3245,3 +3245,217 @@ async fn permission_mode_persists_on_reopen_and_legacy_reports_default_rules() {
         fixture.mismatches()
     );
 }
+
+#[tokio::test]
+async fn hung_turn_start_does_not_block_approval_or_interrupt() {
+    let fixture = Fixture::new();
+    let mut steps = handshake(("untrusted", "read-only"));
+    steps.extend([
+        expect(json!({"method": "turn/start", "params": {
+            "threadId": THREAD, "input": [{"type": "text", "text": "go"}]}})),
+        notify(
+            "turn/started",
+            json!({"threadId": THREAD, "turn": {"id": TURN, "items": [], "status": "inProgress"}}),
+        ),
+        command_approval(7),
+        expect(json!({"id": 7, "result": {"decision": "accept"}})),
+        expect(json!({"method": "turn/interrupt", "params": {
+            "threadId": THREAD, "turnId": TURN}})),
+        turn_done(TURN, "interrupted"),
+    ]);
+    fixture.script(steps);
+
+    let mut client = fixture.client();
+    let opened = open(&mut client, &fixture, None).await;
+    let thread = opened.thread_id.0.clone();
+    let began = std::time::Instant::now();
+    submit(&mut client, &thread, "go", "follow_up").await;
+    let started = client
+        .until(|kind| matches!(kind, EventKind::TurnStarted { .. }))
+        .await;
+    let EventKind::TurnStarted { turn } = &started.last().unwrap().event.event else {
+        unreachable!()
+    };
+    let turn_id = turn.id.clone();
+
+    let (approval, _) = wait_for_approval(&mut client).await;
+    client
+        .ok(
+            "session/submit",
+            approval_response(&thread, &approval, json!({"kind": "allow_once"})),
+        )
+        .await;
+    client
+        .until(|kind| matches!(kind, EventKind::ApprovalResolved { .. }))
+        .await;
+    client
+        .ok("session/submit", interrupt(&thread, &turn_id))
+        .await;
+    let events = client.until(is_completed).await;
+    assert_eq!(completed_status(&events), TurnStatus::Interrupted);
+    assert!(
+        began.elapsed() < Duration::from_secs(5),
+        "approval and interrupt waited on hung turn/start: {:?}",
+        began.elapsed()
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(&e.event.event, EventKind::Error { .. })),
+        "{events:?}"
+    );
+    assert!(
+        fixture.mismatches().is_empty(),
+        "{:?}",
+        fixture.mismatches()
+    );
+}
+
+#[tokio::test]
+async fn hung_turn_start_delivers_interrupt_as_soon_as_turn_started_arrives() {
+    let fixture = Fixture::new();
+    let mut steps = handshake(("untrusted", "read-only"));
+    steps.extend([
+        expect(json!({"method": "turn/start", "params": {
+            "threadId": THREAD, "input": [{"type": "text", "text": "go"}]}})),
+        json!({"sleep_ms": 250}),
+        notify(
+            "turn/started",
+            json!({"threadId": THREAD, "turn": {"id": TURN, "items": [], "status": "inProgress"}}),
+        ),
+        expect(json!({"method": "turn/interrupt", "params": {
+            "threadId": THREAD, "turnId": TURN}})),
+        turn_done(TURN, "interrupted"),
+    ]);
+    fixture.script(steps);
+
+    let began = std::time::Instant::now();
+    let (mut client, thread, turn) = running_turn(&fixture).await;
+    client.ok("session/submit", interrupt(&thread, &turn)).await;
+    let events = client.until(is_completed).await;
+    assert_eq!(completed_status(&events), TurnStatus::Interrupted);
+    assert!(
+        began.elapsed() < Duration::from_secs(5),
+        "interrupt waited on hung turn/start: {:?}",
+        began.elapsed()
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(&e.event.event, EventKind::Error { .. })),
+        "{events:?}"
+    );
+    assert!(
+        fixture.mismatches().is_empty(),
+        "{:?}",
+        fixture.mismatches()
+    );
+}
+
+#[tokio::test]
+async fn hung_turn_steer_does_not_block_approval_and_rejected_steer_runs_as_follow_up() {
+    let fixture = Fixture::new();
+    let mut steps = handshake(("untrusted", "read-only"));
+    steps.extend(turn_start("first", TURN));
+    steps.extend([
+        json!({
+            "expect": {"method": "turn/steer", "params": {
+                "threadId": THREAD, "expectedTurnId": TURN,
+                "input": [{"type": "text", "text": "also this"}]}},
+            "save_id": "steer"
+        }),
+        command_approval(7),
+        expect(json!({"id": 7, "result": {"decision": "accept"}})),
+        emit(
+            json!({"id": "$steer", "error": {"code": -32600, "message": "turn is not steerable"}}),
+        ),
+        turn_done(TURN, "completed"),
+    ]);
+    steps.extend(turn_start("also this", "turn-2"));
+    steps.extend(agent_text("msg-2", "turn-2", &["queued ran"]));
+    steps.push(turn_done("turn-2", "completed"));
+    fixture.script(steps);
+
+    let mut client = fixture.client();
+    let opened = open(&mut client, &fixture, None).await;
+    let thread = opened.thread_id.0.clone();
+    let began = std::time::Instant::now();
+    submit(&mut client, &thread, "first", "follow_up").await;
+    until_turn_started(&mut client).await;
+    submit(&mut client, &thread, "also this", "steer").await;
+
+    let (approval, _) = wait_for_approval(&mut client).await;
+    client
+        .ok(
+            "session/submit",
+            approval_response(&thread, &approval, json!({"kind": "allow_once"})),
+        )
+        .await;
+    let first = client.until(is_completed).await;
+    assert_eq!(completed_status(&first), TurnStatus::Completed);
+    let second = client.until(is_completed).await;
+    assert_eq!(completed_status(&second), TurnStatus::Completed);
+    assert!(
+        known(&second).iter().any(|item| matches!(
+            item,
+            KnownItem::AssistantMessage { text, .. } if text == "queued ran"
+        )),
+        "rejected async steer did not run as follow-up: {:?}",
+        known(&second)
+    );
+    assert!(
+        began.elapsed() < Duration::from_secs(5),
+        "approval waited on hung turn/steer: {:?}",
+        began.elapsed()
+    );
+    assert!(
+        fixture.mismatches().is_empty(),
+        "{:?}",
+        fixture.mismatches()
+    );
+}
+
+#[tokio::test]
+async fn hung_turn_steer_does_not_block_interrupt() {
+    let fixture = Fixture::new();
+    let mut steps = handshake(("untrusted", "read-only"));
+    steps.extend(turn_start("go", TURN));
+    steps.extend([
+        notify(
+            "item/started",
+            json!({"threadId": THREAD, "turnId": TURN, "item": {
+                "type": "agentMessage", "id": "msg-hung", "text": ""}}),
+        ),
+        notify(
+            "item/agentMessage/delta",
+            json!({"threadId": THREAD, "turnId": TURN, "itemId": "msg-hung", "delta": "hi"}),
+        ),
+        expect(json!({"method": "turn/steer", "params": {
+            "threadId": THREAD, "expectedTurnId": TURN,
+            "input": [{"type": "text", "text": "steer while hung"}]}})),
+        expect(json!({"method": "turn/interrupt", "params": {
+            "threadId": THREAD, "turnId": TURN}})),
+        turn_done(TURN, "interrupted"),
+    ]);
+    fixture.script(steps);
+
+    let began = std::time::Instant::now();
+    let (mut client, thread, turn) = running_turn(&fixture).await;
+    client
+        .until(|kind| matches!(kind, EventKind::ItemStarted { item: Item::Known(KnownItem::AssistantMessage { id, .. }), .. } if id.0 == "msg-hung"))
+        .await;
+    submit(&mut client, &thread, "steer while hung", "steer").await;
+    client.ok("session/submit", interrupt(&thread, &turn)).await;
+    let events = client.until(is_completed).await;
+    assert_eq!(completed_status(&events), TurnStatus::Interrupted);
+    assert!(
+        began.elapsed() < Duration::from_secs(5),
+        "interrupt waited on hung turn/steer: {:?}",
+        began.elapsed()
+    );
+    assert!(
+        fixture.mismatches().is_empty(),
+        "{:?}",
+        fixture.mismatches()
+    );
+}

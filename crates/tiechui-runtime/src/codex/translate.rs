@@ -19,16 +19,19 @@ use super::wire::{
     AgentMessageItem, Breakdown, CommandApproval, CommandItem, DeltaNotification, Elicitation,
     FileApproval, FileChangeItem, ItemNotification, McpItem, OtherItem, PermissionsApproval,
     ReasoningItem, ResolvedNotification, StatusNotification, TurnBody, TurnError, TurnNotification,
-    UsageNotification, UserInputRequest,
+    TurnResponse, UsageNotification, UserInputRequest,
 };
-use crate::backend::{BackendEvent, BackendItem};
+use crate::backend::{BackendEvent, BackendItem, SteerOutcome};
 use crate::process::{Outbox, StderrTail};
-use crate::rpc::{Incoming, Rpc};
+use crate::rpc::{CallError, Incoming, Rpc, RpcError};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TurnState {
     pub active: Option<String>,
     pub awaiting_turn_started: bool,
+    pub generation: u64,
+    pub started_gen: u64,
+    pub completed_gen: u64,
 }
 
 impl TurnState {
@@ -73,6 +76,8 @@ pub struct Shared {
     pub turn: watch::Sender<TurnState>,
     pub approvals: Mutex<HashMap<String, Pending>>,
     pub first_frame: Notify,
+    pending_turn_starts: Mutex<HashMap<i64, u64>>,
+    pending_steers: Mutex<HashMap<i64, u64>>,
 }
 
 impl Default for Shared {
@@ -82,6 +87,8 @@ impl Default for Shared {
             turn: watch::channel(TurnState::default()).0,
             approvals: Mutex::default(),
             first_frame: Notify::new(),
+            pending_turn_starts: Mutex::default(),
+            pending_steers: Mutex::default(),
         }
     }
 }
@@ -101,6 +108,73 @@ impl Shared {
     pub fn approvals(&self) -> std::sync::MutexGuard<'_, HashMap<String, Pending>> {
         self.approvals.lock().unwrap_or_else(|e| e.into_inner())
     }
+
+    pub fn begin_turn_start(&self, rpc_id: i64) -> u64 {
+        let mut generation = 0;
+        self.turn.send_modify(|state| {
+            state.generation += 1;
+            state.awaiting_turn_started = true;
+            generation = state.generation;
+        });
+        self.pending_turn_starts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(rpc_id, generation);
+        generation
+    }
+
+    pub fn abort_turn_start(&self, rpc_id: i64, generation: u64) {
+        self.take_pending_turn_start(rpc_id);
+        self.fail_unstarted_turn(generation);
+    }
+
+    pub fn take_pending_turn_start(&self, rpc_id: i64) -> Option<u64> {
+        self.pending_turn_starts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&rpc_id)
+    }
+
+    pub fn record_turn_start_id(&self, generation: u64, id: String) {
+        self.turn.send_modify(|state| {
+            if state.generation == generation && state.completed_gen < generation {
+                state.record_turn_id_if_unset(id);
+                state.started_gen = state.started_gen.max(generation);
+            }
+        });
+    }
+
+    pub fn fail_unstarted_turn(&self, generation: u64) -> bool {
+        let mut failed = false;
+        self.turn.send_modify(|state| {
+            if state.generation == generation
+                && state.started_gen < generation
+                && state.completed_gen < generation
+            {
+                state.awaiting_turn_started = false;
+                failed = true;
+            }
+        });
+        failed
+    }
+
+    pub fn insert_pending_steer(&self, rpc_id: i64, steer_id: u64) {
+        self.pending_steers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(rpc_id, steer_id);
+    }
+
+    pub fn take_pending_steer(&self, rpc_id: i64) -> Option<u64> {
+        self.pending_steers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&rpc_id)
+    }
+}
+
+fn rpc_id_i64(id: &Value) -> Option<i64> {
+    id.as_i64().or_else(|| id.as_str()?.parse().ok())
 }
 
 pub(super) struct ToolStub {
@@ -213,12 +287,67 @@ impl Translator {
                     (Some(result), None) => Ok(result),
                     (None, None) => Ok(Value::Null),
                 };
+                if let Some(rpc_id) = rpc_id_i64(&id) {
+                    if let Some(generation) = self.shared.take_pending_turn_start(rpc_id) {
+                        return self.on_turn_start_response(generation, outcome).await;
+                    }
+                    if let Some(steer_id) = self.shared.take_pending_steer(rpc_id) {
+                        return self.on_steer_response(steer_id, outcome).await;
+                    }
+                }
                 self.rpc.resolve(&id, outcome);
                 true
             }
             (None, Some(method)) => self.notification(&method, incoming.params).await,
             (None, None) => true,
         }
+    }
+
+    async fn on_turn_start_response(
+        &mut self,
+        generation: u64,
+        outcome: Result<Value, RpcError>,
+    ) -> bool {
+        let parsed = outcome
+            .map_err(|error| CallError::Rpc(error).describe("codex", "turn/start"))
+            .and_then(|value| {
+                serde_json::from_value::<TurnResponse>(value)
+                    .map_err(|error| format!("codex turn/start response: {error}"))
+            });
+        match parsed {
+            Ok(response) => {
+                self.shared
+                    .record_turn_start_id(generation, response.turn.id);
+                true
+            }
+            Err(error) => {
+                if self.shared.fail_unstarted_turn(generation) {
+                    return self
+                        .out
+                        .emit_after_flush(BackendEvent::TurnStartFailed {
+                            id: generation,
+                            error,
+                        })
+                        .await;
+                }
+                true
+            }
+        }
+    }
+
+    async fn on_steer_response(&mut self, steer_id: u64, outcome: Result<Value, RpcError>) -> bool {
+        let outcome = match outcome {
+            Ok(_) => SteerOutcome::Accepted,
+            Err(error) => {
+                SteerOutcome::Rejected(CallError::Rpc(error).describe("codex", "turn/steer"))
+            }
+        };
+        self.out
+            .emit_after_flush(BackendEvent::SteerResolved {
+                id: steer_id,
+                outcome,
+            })
+            .await
     }
 
     pub(super) fn is_root(&self, thread: &str) -> bool {
@@ -249,6 +378,7 @@ impl Translator {
             self.shared.turn.send_modify(|state| {
                 state.active = Some(note.turn.id);
                 state.awaiting_turn_started = false;
+                state.started_gen = state.generation;
             });
             return true;
         }
@@ -364,6 +494,7 @@ impl Translator {
         self.shared.turn.send_modify(|state| {
             state.active = None;
             state.awaiting_turn_started = false;
+            state.completed_gen = state.generation;
         });
         self.last_completed = Some(turn.id);
         self.outside_turn_output_seen = false;

@@ -31,6 +31,25 @@ pub struct Started {
     pub thinking: ThinkingLevel,
 }
 
+/// The immediate outcome of `Backend::start_turn`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnStart {
+    /// The runtime accepted the turn synchronously.
+    Started,
+    /// The runtime received the start request and will report an async failure, if any, via
+    /// `BackendEvent::TurnStartFailed { id, .. }`.
+    Pending(u64),
+}
+
+/// The resolved outcome of an asynchronous `Backend::steer`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SteerOutcome {
+    /// The running turn took the input.
+    Accepted,
+    /// The runtime could not take it into the running turn; the session queues it to run next.
+    Rejected(String),
+}
+
 /// The outcome of `Backend::steer`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Steered {
@@ -39,6 +58,9 @@ pub enum Steered {
     /// The runtime cannot take it now (no active turn, a turn the input must not join); the
     /// session queues it to run after the turn.
     Rejected(String),
+    /// The runtime accepted the request for delivery and will report its outcome via
+    /// `BackendEvent::SteerResolved`.
+    Pending(u64),
 }
 
 /// An item produced inside a sub-agent rather than by the root thread.
@@ -116,6 +138,16 @@ pub enum BackendEvent {
         status: TurnStatus,
         error: Option<String>,
     },
+    /// An asynchronously started root turn failed before the runtime opened it.
+    TurnStartFailed {
+        id: u64,
+        error: String,
+    },
+    /// Outcome of an asynchronous steer identified by `Steered::Pending(id)`.
+    SteerResolved {
+        id: u64,
+        outcome: SteerOutcome,
+    },
     /// Nothing runs any more, neither the root thread nor sub-agents.
     Idle,
     Error(String),
@@ -134,7 +166,7 @@ pub trait Backend: Send {
     ) -> Result<(Started, mpsc::Receiver<BackendEvent>), String>;
 
     /// Starts a turn on the thread. The turn ends with `BackendEvent::TurnCompleted`.
-    async fn start_turn(&mut self, input: &[InputContent]) -> Result<(), String>;
+    async fn start_turn(&mut self, input: &[InputContent]) -> Result<TurnStart, String>;
 
     /// Adds input to the running turn.
     async fn steer(&mut self, input: &[InputContent]) -> Result<Steered, String>;

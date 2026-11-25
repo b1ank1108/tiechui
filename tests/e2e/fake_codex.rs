@@ -18,6 +18,7 @@
 
 #![allow(clippy::unwrap_used, clippy::print_stdout, clippy::zombie_processes)]
 
+use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -72,6 +73,7 @@ fn serve() {
     let mut inbound = stdin.lock().lines();
     let mut stdout = std::io::stdout();
     let mut last_id = Value::Null;
+    let mut saved_ids: HashMap<String, Value> = HashMap::new();
     for line in script.lines().filter(|line| !line.trim().is_empty()) {
         let step: Value = serde_json::from_str(line).unwrap();
         if let Some(expected) = step.get("expect") {
@@ -88,11 +90,20 @@ fn serve() {
             }
             if let Some(id) = actual.get("id") {
                 last_id = id.clone();
+                if let Some(alias) = step.get("save_id").and_then(Value::as_str) {
+                    saved_ids.insert(alias.to_owned(), id.clone());
+                }
             }
         } else if let Some(frame) = step.get("emit") {
             let mut frame = frame.clone();
-            if frame.get("id").and_then(Value::as_str) == Some("$id") {
-                frame["id"] = last_id.clone();
+            if let Some(raw_id) = frame.get("id").and_then(Value::as_str) {
+                if raw_id == "$id" {
+                    frame["id"] = last_id.clone();
+                } else if let Some(alias) = raw_id.strip_prefix('$')
+                    && let Some(saved) = saved_ids.get(alias)
+                {
+                    frame["id"] = saved.clone();
+                }
             }
             writeln!(stdout, "{frame}").unwrap();
             stdout.flush().unwrap();

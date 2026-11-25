@@ -21,7 +21,9 @@ use tiechui_protocol::{ApprovalDecision, CommandInfo, InputContent, ModelInfo, T
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
-use crate::backend::{Backend, BackendEvent, CommandAction, StartParams, Started, Steered};
+use crate::backend::{
+    Backend, BackendEvent, CommandAction, StartParams, Started, Steered, TurnStart,
+};
 use crate::process::{self, Process, StderrTail, seconds};
 use crate::registry::resolve_in_path;
 use crate::rpc::{CallError, Rpc, RpcError};
@@ -698,7 +700,7 @@ impl Backend for AcpBackend {
         }
     }
 
-    async fn start_turn(&mut self, input: &[InputContent]) -> Result<(), String> {
+    async fn start_turn(&mut self, input: &[InputContent]) -> Result<TurnStart, String> {
         let session_id = self.session_id()?;
         if let Some(InputContent::Text { text }) = input.first()
             && let Some(name) = text.trim_start().strip_prefix('/')
@@ -726,7 +728,7 @@ impl Backend for AcpBackend {
             run.shared.clear_prompt_if(rpc_id);
             return Err(error);
         }
-        Ok(())
+        Ok(TurnStart::Started)
     }
 
     async fn steer(&mut self, _input: &[InputContent]) -> Result<Steered, String> {

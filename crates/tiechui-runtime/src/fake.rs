@@ -44,8 +44,8 @@ use tiechui_protocol::{
 use tokio::sync::{Notify, mpsc, oneshot};
 
 use crate::backend::{
-    Backend, BackendEvent, BackendItem, ChildOf, CommandAction, StartParams, Started, Steered,
-    SubagentUpdate,
+    Backend, BackendEvent, BackendItem, ChildOf, CommandAction, StartParams, Started, SteerOutcome,
+    Steered, SubagentUpdate, TurnStart,
 };
 use crate::registry::{Driver, Launch, Probe};
 use crate::tool_output;
@@ -108,6 +108,7 @@ impl Driver for FakeDriver {
             log: std::env::var_os(LOG_ENV).map(PathBuf::from),
             events: None,
             next_turn: 0,
+            next_steer: 1,
             shared: Arc::default(),
             model: catalogue().remove(0),
         }))
@@ -125,6 +126,7 @@ struct FakeBackend {
     log: Option<PathBuf>,
     events: Option<mpsc::Sender<BackendEvent>>,
     next_turn: usize,
+    next_steer: u64,
     shared: Arc<Shared>,
     model: ModelInfo,
 }
@@ -221,7 +223,7 @@ impl Backend for FakeBackend {
         ))
     }
 
-    async fn start_turn(&mut self, _: &[InputContent]) -> Result<(), String> {
+    async fn start_turn(&mut self, _: &[InputContent]) -> Result<TurnStart, String> {
         let steps = self.script["turns"][self.next_turn]["steps"]
             .as_array()
             .cloned()
@@ -229,7 +231,7 @@ impl Backend for FakeBackend {
         self.next_turn += 1;
         let events = self.events.clone().ok_or("the backend is not started")?;
         tokio::spawn(play(steps, events, self.shared.clone()));
-        Ok(())
+        Ok(TurnStart::Started)
     }
 
     async fn steer(&mut self, input: &[InputContent]) -> Result<Steered, String> {
@@ -241,6 +243,24 @@ impl Backend for FakeBackend {
             })
             .collect();
         self.log(&format!("steer {text}"));
+        if let Some(delay) = self.script["steer_delay_ms"].as_u64() {
+            let id = self.next_steer;
+            self.next_steer += 1;
+            let events = self.events.clone().ok_or("the backend is not started")?;
+            let reject = self.script["steer"] == "reject";
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+                let outcome = if reject {
+                    SteerOutcome::Rejected("the script rejects steering".into())
+                } else {
+                    SteerOutcome::Accepted
+                };
+                let _ = events
+                    .send(BackendEvent::SteerResolved { id, outcome })
+                    .await;
+            });
+            return Ok(Steered::Pending(id));
+        }
         Ok(if self.script["steer"] == "reject" {
             Steered::Rejected("the script rejects steering".into())
         } else {

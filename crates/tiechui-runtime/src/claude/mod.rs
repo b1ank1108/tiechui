@@ -20,7 +20,9 @@ use tiechui_protocol::{
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
-use crate::backend::{Backend, BackendEvent, CommandAction, StartParams, Started, Steered};
+use crate::backend::{
+    Backend, BackendEvent, CommandAction, StartParams, Started, Steered, TurnStart,
+};
 use crate::process::{self, Process, StderrTail, overridable, seconds};
 use crate::registry::{Driver, Launch, Probe, probe_at_least, resolve_in_path};
 use catalogue::SharedCatalogue;
@@ -580,7 +582,7 @@ impl Backend for ClaudeBackend {
         Ok((started, received))
     }
 
-    async fn start_turn(&mut self, input: &[InputContent]) -> Result<(), String> {
+    async fn start_turn(&mut self, input: &[InputContent]) -> Result<TurnStart, String> {
         if self.running().is_err() {
             self.respawn_resuming().await?;
         }
@@ -598,7 +600,7 @@ impl Backend for ClaudeBackend {
                 .user_message_sent
                 .store(!first_message, Ordering::SeqCst);
         }
-        sent
+        sent.map(|()| TurnStart::Started)
     }
 
     async fn steer(&mut self, input: &[InputContent]) -> Result<Steered, String> {
