@@ -2673,6 +2673,174 @@ async fn interrupting_a_turn_claude_started_itself_sends_the_interrupt_and_ends_
     assert_script_followed(&fixture);
 }
 
+#[tokio::test]
+async fn interrupting_a_background_subagent_after_root_turn_ends_stops_it_promptly_without_timeout()
+{
+    let fixture = Fixture::new();
+    let input = json!({"command": "sleep 25"});
+    let mut steps = handshake();
+    steps.push(user_message("go"));
+    steps.extend(background_spawn("a1", "toolu_agent"));
+    steps.extend([
+        json!({"sleep_ms": 150}),
+        child_tool_use(
+            "a1",
+            "toolu_agent",
+            "msg_c1",
+            "toolu_bg_bash",
+            "Bash",
+            &input,
+        ),
+        expect(json!({"type": "control_request", "request": {"subtype": "interrupt"}})),
+        system(
+            "task_updated",
+            json!({"task_id": "a1", "patch": {"status": "killed"}}),
+        ),
+        system(
+            "task_notification",
+            json!({"task_id": "a1", "tool_use_id": "toolu_agent", "status": "stopped",
+                "summary": "Agent stopped"}),
+        ),
+        system("background_tasks_changed", json!({"tasks": []})),
+        emit(json!({"type": "control_response", "response": {
+            "subtype": "success", "request_id": "$id", "response": {"still_queued": []}}})),
+        from_subagent(
+            "a1",
+            "toolu_agent",
+            tool_result("toolu_bg_bash", json!("Interrupted"), true),
+        ),
+        from_subagent(
+            "a1",
+            "toolu_agent",
+            frame(
+                "user",
+                json!({"message": {"role": "user", "content": [
+                    {"type": "text", "text": "[Request interrupted by user for tool use]"}
+                ]}}),
+            ),
+        ),
+        user_message("after"),
+    ]);
+    steps.extend(simple_turn("msg_3", "after", usage_json(1, 1, 0, 0)));
+    fixture.script(steps);
+
+    let mut client = fixture.client();
+    let opened = open(&mut client, &fixture, None).await;
+    let thread = opened.thread_id.0.clone();
+    submit(&mut client, &thread, "go", "follow_up").await;
+    let root = client.until(is_completed).await;
+    assert_eq!(completed_status(&root), TurnStatus::Completed);
+
+    let child_started = client
+        .until(|kind| {
+            matches!(
+                kind,
+                EventKind::ItemCompleted { item, .. } if SubagentItem::from_item(item).is_some()
+            )
+        })
+        .await;
+    assert_eq!(
+        markers(&child_started)
+            .iter()
+            .map(|marker| marker.reason)
+            .collect::<Vec<_>>(),
+        vec![DerivedReason::Subagent]
+    );
+    let EventKind::ItemCompleted { turn_id, .. } = &child_started.last().unwrap().event.event
+    else {
+        unreachable!()
+    };
+    let derived = turn_id.clone();
+
+    let asked = std::time::Instant::now();
+    client
+        .ok("session/submit", interrupt(&thread, &derived))
+        .await;
+    let events = client.until(is_completed).await;
+    assert!(
+        asked.elapsed() < tiechui_runtime::INTERRUPT_WINDOW / 2,
+        "background subagent interrupt waited too long: {:?}",
+        asked.elapsed()
+    );
+    assert!(errors(&events).is_empty(), "{:?}", errors(&events));
+    let ended = turns_completed(&events);
+    assert_eq!(ended.len(), 1);
+    assert_eq!(ended[0].id, derived);
+    assert_eq!(ended[0].status, TurnStatus::Interrupted);
+    assert_eq!(
+        states_of(&subagent_states(&events), "a1"),
+        vec![(SubagentState::Interrupted, Some("Agent stopped".into()))]
+    );
+
+    submit(&mut client, &thread, "after", "follow_up").await;
+    let follow = client.until(is_completed).await;
+    assert_eq!(completed_status(&follow), TurnStatus::Completed);
+    assert!(errors(&follow).is_empty(), "{:?}", errors(&follow));
+    assert_eq!(fixture.launches().len(), 1);
+    assert_script_followed(&fixture);
+}
+
+#[tokio::test]
+async fn interrupting_a_background_subagent_waiting_on_approval_withdraws_it_promptly() {
+    let fixture = Fixture::new();
+    let input = json!({"command": "touch bg.txt"});
+    let mut steps = handshake();
+    steps.push(user_message("go"));
+    steps.extend(background_spawn("a1", "toolu_agent"));
+    steps.extend([
+        json!({"sleep_ms": 150}),
+        child_can_use_tool("req_bg_1", "a1", &input, "toolu_bg_ap"),
+        expect(json!({"type": "control_request", "request": {"subtype": "interrupt"}})),
+        frame("control_cancel_request", json!({"request_id": "req_bg_1"})),
+        emit(json!({"type": "control_response", "response": {
+            "subtype": "success", "request_id": "$id", "response": {"still_queued": []}}})),
+    ]);
+    steps.extend(task_ended("a1", "toolu_agent", "stopped", "Agent stopped"));
+    fixture.script(steps);
+
+    let mut client = fixture.client();
+    let opened = open(&mut client, &fixture, None).await;
+    let thread = opened.thread_id.0.clone();
+    submit(&mut client, &thread, "go", "follow_up").await;
+    client.until(is_completed).await;
+
+    let asked_approval = client
+        .until(|kind| matches!(kind, EventKind::ApprovalRequested { .. }))
+        .await;
+    let EventKind::ApprovalRequested {
+        turn_id: Some(derived),
+        ..
+    } = &asked_approval.last().unwrap().event.event
+    else {
+        unreachable!()
+    };
+    let derived = derived.clone();
+
+    let asked = std::time::Instant::now();
+    client
+        .ok("session/submit", interrupt(&thread, &derived))
+        .await;
+    let events = client.until(is_completed).await;
+    assert!(
+        asked.elapsed() < tiechui_runtime::INTERRUPT_WINDOW / 2,
+        "background approval interrupt waited too long: {:?}",
+        asked.elapsed()
+    );
+    assert!(errors(&events).is_empty(), "{:?}", errors(&events));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e.event.event, EventKind::ApprovalResolved { .. })),
+        "{events:?}"
+    );
+    assert_eq!(completed_status(&events), TurnStatus::Interrupted);
+    assert_eq!(
+        states_of(&subagent_states(&events), "a1").last(),
+        Some(&(SubagentState::Interrupted, Some("Agent stopped".into())))
+    );
+    assert_script_followed(&fixture);
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn an_error_result_fails_the_turn_and_the_process_group_is_reaped_within_the_grace() {

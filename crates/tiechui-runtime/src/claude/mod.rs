@@ -622,12 +622,14 @@ impl Backend for ClaudeBackend {
         let Ok(run) = self.running() else {
             return Ok(());
         };
-        // A turn Claude started by itself is interrupted the same way.
-        if !run.shared.turn_active() && !run.shared.claude_turn() {
+        let active = run.shared.turn_active()
+            || run.shared.claude_turn()
+            || run.shared.live_agents.load(Ordering::SeqCst) > 0
+            || !run.shared.approvals().is_empty();
+        if !active {
             return Ok(());
         }
         run.shared.interrupt_sent.store(true, Ordering::SeqCst);
-        // The response only says the request was taken; the turn ends with an aborted `result`.
         run.writer.send(&wire::interrupt_request(&id))
     }
 
