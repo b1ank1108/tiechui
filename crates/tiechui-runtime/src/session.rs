@@ -986,43 +986,13 @@ impl Session {
                 Ok(())
             }
             BackendEvent::TurnCompleted { status, error } => {
-                if let Some(message) = &error {
-                    self.emit(EventKind::Error {
-                        message: message.clone(),
-                    });
-                }
-                self.complete(status, error).await;
-                self.drain_queue().await
+                self.handle_turn_completed(status, error).await
             }
             BackendEvent::TurnStartFailed { id, error } => {
-                let matches =
-                    self.pending_turn_start
-                        .as_ref()
-                        .is_some_and(|(pending_id, pending_turn)| {
-                            *pending_id == id
-                                && self.open_root()
-                                && self.turn_id().as_ref() == Some(pending_turn)
-                        });
-                if matches {
-                    self.pending_turn_start = None;
-                    self.emit(EventKind::Error {
-                        message: error.clone(),
-                    });
-                    self.complete(TurnStatus::Failed, Some(error)).await;
-                    self.drain_queue().await?;
-                }
-                Ok(())
+                self.handle_turn_start_failed(id, error).await
             }
             BackendEvent::SteerResolved { id, outcome } => self.resolve_steer(id, outcome).await,
-            BackendEvent::Idle => {
-                let status = if self.interrupt_at.is_some() {
-                    TurnStatus::Interrupted
-                } else {
-                    TurnStatus::Completed
-                };
-                self.close_derived(status).await;
-                self.drain_queue().await
-            }
+            BackendEvent::Idle => self.handle_idle().await,
             BackendEvent::Exited(message) => Err(message),
             BackendEvent::Error(message) => {
                 self.emit(EventKind::Error { message });
@@ -1030,6 +1000,50 @@ impl Session {
             }
             other => self.handle_meta(other).await,
         }
+    }
+
+    async fn handle_turn_completed(
+        &mut self,
+        status: TurnStatus,
+        error: Option<String>,
+    ) -> Result<(), String> {
+        if let Some(message) = &error {
+            self.emit(EventKind::Error {
+                message: message.clone(),
+            });
+        }
+        self.complete(status, error).await;
+        self.drain_queue().await
+    }
+
+    async fn handle_turn_start_failed(&mut self, id: u64, error: String) -> Result<(), String> {
+        let matches = self
+            .pending_turn_start
+            .as_ref()
+            .is_some_and(|(pending_id, pending_turn)| {
+                *pending_id == id
+                    && self.open_root()
+                    && self.turn_id().as_ref() == Some(pending_turn)
+            });
+        if matches {
+            self.pending_turn_start = None;
+            self.emit(EventKind::Error {
+                message: error.clone(),
+            });
+            self.complete(TurnStatus::Failed, Some(error)).await;
+            self.drain_queue().await?;
+        }
+        Ok(())
+    }
+
+    async fn handle_idle(&mut self) -> Result<(), String> {
+        let status = if self.interrupt_at.is_some() {
+            TurnStatus::Interrupted
+        } else {
+            TurnStatus::Completed
+        };
+        self.close_derived(status).await;
+        self.drain_queue().await
     }
 
     async fn handle_meta(&mut self, event: BackendEvent) -> Result<(), String> {

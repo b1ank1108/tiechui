@@ -281,26 +281,33 @@ impl Translator {
         };
         match (incoming.id, incoming.method) {
             (Some(id), Some(method)) => self.server_request(id, &method, incoming.params).await,
-            (Some(id), None) => {
-                let outcome = match (incoming.result, incoming.error) {
-                    (_, Some(error)) => Err(error),
-                    (Some(result), None) => Ok(result),
-                    (None, None) => Ok(Value::Null),
-                };
-                if let Some(rpc_id) = rpc_id_i64(&id) {
-                    if let Some(generation) = self.shared.take_pending_turn_start(rpc_id) {
-                        return self.on_turn_start_response(generation, outcome).await;
-                    }
-                    if let Some(steer_id) = self.shared.take_pending_steer(rpc_id) {
-                        return self.on_steer_response(steer_id, outcome).await;
-                    }
-                }
-                self.rpc.resolve(&id, outcome);
-                true
-            }
+            (Some(id), None) => self.on_response(id, incoming.result, incoming.error).await,
             (None, Some(method)) => self.notification(&method, incoming.params).await,
             (None, None) => true,
         }
+    }
+
+    async fn on_response(
+        &mut self,
+        id: Value,
+        result: Option<Value>,
+        error: Option<RpcError>,
+    ) -> bool {
+        let outcome = match (result, error) {
+            (_, Some(error)) => Err(error),
+            (Some(result), None) => Ok(result),
+            (None, None) => Ok(Value::Null),
+        };
+        if let Some(rpc_id) = rpc_id_i64(&id) {
+            if let Some(generation) = self.shared.take_pending_turn_start(rpc_id) {
+                return self.on_turn_start_response(generation, outcome).await;
+            }
+            if let Some(steer_id) = self.shared.take_pending_steer(rpc_id) {
+                return self.on_steer_response(steer_id, outcome).await;
+            }
+        }
+        self.rpc.resolve(&id, outcome);
+        true
     }
 
     async fn on_turn_start_response(

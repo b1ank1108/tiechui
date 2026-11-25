@@ -108,23 +108,36 @@ impl DescendantTracker {
         let table = read_ps_table();
         let self_pgid = current_pgid();
         let root_pgid = root_pgid_in(&table, root_pid);
-        let mut live = collect_descendants(root_pid, self_pgid, &table);
+        let live = collect_descendants(root_pid, self_pgid, &table);
         let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
-        let mut pid_set: HashSet<i32> = live.pids.into_iter().collect();
-        let mut pgid_set: HashSet<i32> = live.pgids.into_iter().collect();
-        for pid in seen.pids.drain() {
-            if pid > 1 && pid != root_pid && pid != current_pid() && pid_alive(pid) {
-                pid_set.insert(pid);
-            }
-        }
-        for pgid in seen.pgids.drain() {
-            if is_killable_pgid(pgid, root_pgid, self_pgid) && pgid_alive(pgid) {
-                pgid_set.insert(pgid);
-            }
-        }
-        live.pids = pid_set.into_iter().collect();
-        live.pgids = pgid_set.into_iter().collect();
-        live
+        merge_seen_targets(live, &mut seen, root_pid, root_pgid, self_pgid)
+    }
+}
+
+#[cfg(unix)]
+fn merge_seen_targets(
+    live: DescendantTargets,
+    seen: &mut Tracked,
+    root_pid: i32,
+    root_pgid: i32,
+    self_pgid: i32,
+) -> DescendantTargets {
+    let self_pid = current_pid();
+    let mut pids: HashSet<i32> = live.pids.into_iter().collect();
+    let mut pgids: HashSet<i32> = live.pgids.into_iter().collect();
+    pids.extend(
+        seen.pids
+            .drain()
+            .filter(|&pid| pid > 1 && pid != root_pid && pid != self_pid && pid_alive(pid)),
+    );
+    pgids.extend(
+        seen.pgids
+            .drain()
+            .filter(|&pgid| is_killable_pgid(pgid, root_pgid, self_pgid) && pgid_alive(pgid)),
+    );
+    DescendantTargets {
+        pids: pids.into_iter().collect(),
+        pgids: pgids.into_iter().collect(),
     }
 }
 
