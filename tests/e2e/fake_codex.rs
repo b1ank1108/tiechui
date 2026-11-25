@@ -18,43 +18,51 @@
 
 #![allow(clippy::unwrap_used, clippy::print_stdout, clippy::zombie_processes)]
 
+#[path = "support/fake_runtime.rs"]
+mod fake_runtime;
+
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+use fake_runtime::{FAKE_CODEX_LOG, FAKE_CODEX_SCRIPT, FAKE_CODEX_VERSION, WriteFile};
+use serde::Deserialize;
 use serde_json::Value;
 
-fn matches(expected: &Value, actual: &Value) -> bool {
-    match (expected, actual) {
-        (Value::String(text), _) if text == "*" => true,
-        (Value::Object(expected), Value::Object(actual)) => expected
-            .iter()
-            .all(|(key, value)| actual.get(key).is_some_and(|found| matches(value, found))),
-        (Value::Array(expected), Value::Array(actual)) => {
-            expected.len() == actual.len()
-                && expected.iter().zip(actual).all(|(e, a)| matches(e, a))
-        }
-        _ => expected == actual,
-    }
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExpectStep {
+    expect: Value,
+    #[serde(default)]
+    save_id: Option<String>,
 }
 
-fn log(path: &Option<String>, line: &str) {
-    if let Some(path) = path
-        && let Ok(mut file) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-    {
-        let _ = writeln!(file, "{line}");
-    }
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+enum CodexAction {
+    Emit(Value),
+    SleepMs(u64),
+    Hang(bool),
+    Exit(i32),
+    SelfPid(String),
+    Write(WriteFile),
+    Remove(String),
+    Grandchild(String),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum CodexStep {
+    Expect(ExpectStep),
+    Action(CodexAction),
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("--version") => {
-            let version = std::env::var("FAKE_CODEX_VERSION").unwrap_or("0.171.0".into());
+            let version = std::env::var(FAKE_CODEX_VERSION).unwrap_or("0.171.0".into());
             println!("codex-cli {version}");
         }
         Some("--sleeper") => std::thread::sleep(Duration::from_secs(600)),
@@ -67,76 +75,75 @@ fn main() {
 }
 
 fn serve() {
-    let script = std::fs::read_to_string(std::env::var("FAKE_CODEX_SCRIPT").unwrap()).unwrap();
-    let log_path = std::env::var("FAKE_CODEX_LOG").ok();
+    let script = std::fs::read_to_string(std::env::var(FAKE_CODEX_SCRIPT).unwrap()).unwrap();
+    let log_path = std::env::var(FAKE_CODEX_LOG).ok();
+    let mut sleeper = Command::new(std::env::current_exe().unwrap());
+    sleeper
+        .arg("--sleeper")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
     let stdin = std::io::stdin();
     let mut inbound = stdin.lock().lines();
     let mut stdout = std::io::stdout();
     let mut last_id = Value::Null;
     let mut saved_ids: HashMap<String, Value> = HashMap::new();
-    for line in script.lines().filter(|line| !line.trim().is_empty()) {
-        let step: Value = serde_json::from_str(line).unwrap();
-        if let Some(expected) = step.get("expect") {
-            let Some(Ok(text)) = inbound.next() else {
-                log(&log_path, "EOF while expecting");
-                std::process::exit(4);
-            };
-            log(&log_path, &text);
-            let actual: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-            if !matches(expected, &actual) {
-                log(&log_path, &format!("MISMATCH expected {expected}"));
-                eprintln!("fake codex: expected {expected}, got {text}");
-                std::process::exit(3);
+    for (index, line) in script.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let step: CodexStep = match serde_json::from_str(line) {
+            Ok(step) => step,
+            Err(error) => {
+                let message = format!(
+                    "fake codex: invalid script step on line {}: {error}",
+                    index + 1
+                );
+                fake_runtime::log(&log_path, &message);
+                eprintln!("{message}");
+                std::process::exit(2);
             }
-            if let Some(id) = actual.get("id") {
-                last_id = id.clone();
-                if let Some(alias) = step.get("save_id").and_then(Value::as_str) {
-                    saved_ids.insert(alias.to_owned(), id.clone());
+        };
+        match step {
+            CodexStep::Expect(ExpectStep { expect, save_id }) => {
+                let actual = fake_runtime::expect_frame(
+                    &mut inbound,
+                    &log_path,
+                    &expect,
+                    true,
+                    "fake codex",
+                );
+                if let Some(id) = actual.get("id") {
+                    last_id = id.clone();
+                    if let Some(alias) = save_id {
+                        saved_ids.insert(alias, id.clone());
+                    }
                 }
             }
-        } else if let Some(frame) = step.get("emit") {
-            let mut frame = frame.clone();
-            if let Some(raw_id) = frame.get("id").and_then(Value::as_str) {
-                if raw_id == "$id" {
-                    frame["id"] = last_id.clone();
-                } else if let Some(alias) = raw_id.strip_prefix('$')
-                    && let Some(saved) = saved_ids.get(alias)
-                {
-                    frame["id"] = saved.clone();
+            CodexStep::Action(CodexAction::Emit(mut frame)) => {
+                if let Some(raw_id) = frame.get("id").and_then(Value::as_str) {
+                    if raw_id == "$id" {
+                        frame["id"] = last_id.clone();
+                    } else if let Some(alias) = raw_id.strip_prefix('$')
+                        && let Some(saved) = saved_ids.get(alias)
+                    {
+                        frame["id"] = saved.clone();
+                    }
                 }
+                writeln!(stdout, "{frame}").unwrap();
+                stdout.flush().unwrap();
             }
-            writeln!(stdout, "{frame}").unwrap();
-            stdout.flush().unwrap();
-        } else if let Some(ms) = step.get("sleep_ms").and_then(Value::as_u64) {
-            std::thread::sleep(Duration::from_millis(ms));
-        } else if step.get("hang").is_some() {
-            loop {
-                std::thread::sleep(Duration::from_secs(3600));
+            CodexStep::Action(CodexAction::SleepMs(ms)) => fake_runtime::sleep_ms(ms),
+            CodexStep::Action(CodexAction::Hang(true)) => fake_runtime::hang(),
+            CodexStep::Action(CodexAction::Hang(false)) => {}
+            CodexStep::Action(CodexAction::Exit(code)) => std::process::exit(code),
+            CodexStep::Action(CodexAction::SelfPid(file)) => fake_runtime::write_self_pid(&file),
+            CodexStep::Action(CodexAction::Write(write)) => fake_runtime::write_file(&write),
+            CodexStep::Action(CodexAction::Remove(path)) => std::fs::remove_file(path).unwrap(),
+            CodexStep::Action(CodexAction::Grandchild(file)) => {
+                fake_runtime::spawn_grandchild(&mut sleeper, &file);
             }
-        } else if let Some(code) = step.get("exit").and_then(Value::as_i64) {
-            std::process::exit(code as i32);
-        } else if let Some(file) = step.get("self_pid").and_then(Value::as_str) {
-            std::fs::write(file, std::process::id().to_string()).unwrap();
-        } else if let Some(write) = step.get("write") {
-            std::fs::write(
-                write["path"].as_str().unwrap(),
-                write["content"].as_str().unwrap(),
-            )
-            .unwrap();
-        } else if let Some(path) = step.get("remove").and_then(Value::as_str) {
-            std::fs::remove_file(path).unwrap();
-        } else if let Some(file) = step.get("grandchild").and_then(Value::as_str) {
-            let child = Command::new(std::env::current_exe().unwrap())
-                .arg("--sleeper")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .unwrap();
-            std::fs::write(file, child.id().to_string()).unwrap();
         }
     }
-    for text in inbound.map_while(Result::ok) {
-        log(&log_path, &text);
-    }
+    fake_runtime::drain_inbound(inbound, &log_path);
 }

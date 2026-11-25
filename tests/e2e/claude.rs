@@ -1,14 +1,27 @@
 #![allow(clippy::unwrap_used)]
 
 mod client;
+#[path = "support/runtime_e2e.rs"]
+mod runtime_e2e;
 mod support;
 
-use std::path::{Path, PathBuf};
+use std::ops::Deref;
+use std::path::Path;
 use std::time::Duration;
 
 use client::Client;
+use runtime_e2e::{
+    RuntimeFixture, RuntimeSpec, assert_script_followed, completed_status, emit, entries, errors,
+    event_errors, expect, init_git_repo_with_file, is_completed, known, listed, next_approval,
+    open, permission_mode_of, session_state, snapshot, submit, submit_op, until_error, until_model,
+    until_thinking, until_turn_started, user_message_item_id,
+};
+#[cfg(unix)]
+use runtime_e2e::{alive, gone_within, pid_in};
 use serde_json::{Value, json};
-use tempfile::TempDir;
+use support::fake_runtime::{
+    FAKE_CLAUDE_ENV_LOG, FAKE_CLAUDE_LOG, FAKE_CLAUDE_SCRIPT, FAKE_CLAUDE_VERSION,
+};
 use tiechui_protocol::app::{SessionEvent, Snapshot};
 use tiechui_protocol::{
     ApprovalRequest, CommandInfo, CommandKind, DerivedReason, DerivedTurnMarker, EventKind, Item,
@@ -18,13 +31,17 @@ use tiechui_protocol::{
 
 const SESSION: &str = "fake-session";
 
-fn expect(frame: Value) -> Value {
-    json!({ "expect": frame })
-}
-
-fn emit(frame: Value) -> Value {
-    json!({ "emit": frame })
-}
+const SPEC: RuntimeSpec = RuntimeSpec {
+    runtime_id: "claude",
+    bin_name: if cfg!(windows) {
+        "claude.exe"
+    } else {
+        "claude"
+    },
+    fake_exe: env!("CARGO_BIN_EXE_fake-claude"),
+    script_env: FAKE_CLAUDE_SCRIPT,
+    log_env: FAKE_CLAUDE_LOG,
+};
 
 fn handshake() -> Vec<Value> {
     vec![
@@ -184,57 +201,19 @@ fn simple_turn(msg: &str, text: &str, usage: Value) -> Vec<Value> {
     steps
 }
 
-struct Fixture {
-    root: TempDir,
-    cwd: PathBuf,
+struct Fixture(RuntimeFixture);
+
+impl Deref for Fixture {
+    type Target = RuntimeFixture;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
 }
 
 impl Fixture {
     fn new() -> Self {
-        let root = tempfile::tempdir().unwrap();
-        let cwd = root.path().join("work");
-        std::fs::create_dir_all(&cwd).unwrap();
-        std::fs::create_dir_all(root.path().join("home")).unwrap();
-        std::fs::create_dir_all(root.path().join("bin")).unwrap();
-        let name = if cfg!(windows) {
-            "claude.exe"
-        } else {
-            "claude"
-        };
-        let fake = root.path().join("bin").join(name);
-        std::fs::copy(env!("CARGO_BIN_EXE_fake-claude"), &fake).unwrap();
-        // The first run of a new binary can be slow (the OS scans it); keep that out of the
-        // tests' short timeouts.
-        std::process::Command::new(&fake)
-            .arg("--version")
-            .output()
-            .unwrap();
-        Self { root, cwd }
-    }
-
-    fn path(&self, name: &str) -> PathBuf {
-        self.root.path().join(name)
-    }
-
-    fn write_script(&self, name: &str, steps: &[Value]) {
-        let text: Vec<String> = steps.iter().map(Value::to_string).collect();
-        std::fs::write(self.path(name), text.join("\n")).unwrap();
-    }
-
-    fn script(&self, steps: Vec<Value>) {
-        self.write_script("script.ndjson", &steps);
-    }
-
-    fn script_for_launch(&self, zero_based_launch: usize, steps: Vec<Value>) {
-        self.write_script(&format!("script.ndjson.{zero_based_launch}"), &steps);
-    }
-
-    fn log(&self) -> Vec<Value> {
-        std::fs::read_to_string(self.path("fake.log"))
-            .unwrap_or_default()
-            .lines()
-            .filter_map(|line| serde_json::from_str(line).ok())
-            .collect()
+        Self(RuntimeFixture::new(SPEC))
     }
 
     fn launches(&self) -> Vec<Vec<String>> {
@@ -249,119 +228,6 @@ impl Fixture {
             .filter(|argv| argv != &["--version"])
             .collect()
     }
-
-    fn received(&self) -> Vec<Value> {
-        self.log()
-            .into_iter()
-            .filter(|line| line.get("argv").is_none())
-            .collect()
-    }
-
-    fn mismatches(&self) -> Vec<String> {
-        std::fs::read_to_string(self.path("fake.log"))
-            .unwrap_or_default()
-            .lines()
-            .filter(|line| line.starts_with("MISMATCH") || line.starts_with("EOF"))
-            .map(str::to_owned)
-            .collect()
-    }
-
-    fn client(&self) -> Client {
-        self.client_with(&[])
-    }
-
-    fn client_with(&self, env: &[(&str, &str)]) -> Client {
-        let mut command = self.app_server();
-        for (key, value) in env {
-            command.env(key, value);
-        }
-        Client::spawn(command)
-    }
-
-    fn app_server(&self) -> tokio::process::Command {
-        let bin = self.path("bin");
-        let search =
-            std::env::join_paths([bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")])
-                .unwrap();
-        let mut command = support::command();
-        command
-            .env("PATH", search)
-            .env("TIECHUI_HOME", self.path("home"))
-            .env("HOME", self.root.path())
-            .env("FAKE_CLAUDE_SCRIPT", self.path("script.ndjson"))
-            .env("FAKE_CLAUDE_LOG", self.path("fake.log"))
-            .current_dir(&self.cwd)
-            .arg("app-server");
-        command
-    }
-
-    #[cfg(unix)]
-    fn daemon(&self, socket: &Path) -> tokio::process::Child {
-        let mut command = self.app_server();
-        command
-            .arg("--socket")
-            .arg(socket)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .kill_on_drop(true);
-        command.spawn().unwrap()
-    }
-
-    #[cfg(unix)]
-    fn connect(&self, socket: &Path) -> Client {
-        let mut command = self.app_server();
-        command.arg("--connect").arg(socket);
-        Client::spawn(command)
-    }
-}
-
-fn snapshot(value: Value) -> Snapshot {
-    serde_json::from_value(value).unwrap()
-}
-
-async fn open(client: &mut Client, fixture: &Fixture, mode: Option<&str>) -> Snapshot {
-    snapshot(
-        client
-            .ok(
-                "session/open",
-                json!({"cwd": fixture.cwd, "runtime": "claude", "mode": mode}),
-            )
-            .await,
-    )
-}
-
-async fn submit(client: &mut Client, thread: &str, text: &str, delivery: &str) {
-    client
-        .ok(
-            "session/submit",
-            json!({"thread_id": thread, "op": {"kind": "user_input", "delivery": delivery,
-                "content": [{"kind": "text", "text": text}]}}),
-        )
-        .await;
-}
-
-fn is_completed(kind: &EventKind) -> bool {
-    matches!(kind, EventKind::TurnCompleted { .. })
-}
-
-fn completed_status(events: &[SessionEvent]) -> TurnStatus {
-    match &events.last().unwrap().event.event {
-        EventKind::TurnCompleted { turn } => turn.status,
-        other => panic!("{other:?}"),
-    }
-}
-
-fn known(events: &[SessionEvent]) -> Vec<KnownItem> {
-    events
-        .iter()
-        .filter_map(|e| match &e.event.event {
-            EventKind::ItemCompleted {
-                item: Item::Known(item),
-                ..
-            } => Some(item.clone()),
-            _ => None,
-        })
-        .collect()
 }
 
 fn usages(events: &[SessionEvent]) -> Vec<TokenUsage> {
@@ -369,19 +235,6 @@ fn usages(events: &[SessionEvent]) -> Vec<TokenUsage> {
         .iter()
         .filter_map(|e| match &e.event.event {
             EventKind::TokenUsageUpdated { last, .. } => Some(*last),
-            _ => None,
-        })
-        .collect()
-}
-
-fn errors(events: &[SessionEvent]) -> Vec<String> {
-    event_errors(events.iter().map(|e| &e.event))
-}
-
-fn event_errors<'a>(events: impl Iterator<Item = &'a tiechui_protocol::Event>) -> Vec<String> {
-    events
-        .filter_map(|e| match &e.event {
-            EventKind::Error { message } => Some(message.clone()),
             _ => None,
         })
         .collect()
@@ -416,39 +269,8 @@ fn saved_claude_session_id(path: &str) -> String {
         .unwrap()
 }
 
-#[cfg(unix)]
-fn alive(pid: i32) -> bool {
-    // SAFETY: signal 0 only checks that the process exists.
-    unsafe { libc::kill(pid, 0) == 0 }
-}
-
-#[cfg(unix)]
-async fn gone_within(pid: i32, limit: Duration) -> bool {
-    let deadline = std::time::Instant::now() + limit;
-    while std::time::Instant::now() < deadline {
-        if !alive(pid) {
-            return true;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    false
-}
-
-#[cfg(unix)]
-fn pid_in(path: &Path) -> i32 {
-    std::fs::read_to_string(path)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap()
-}
-
 fn runtime_entry(list: &Value) -> &Value {
-    list.as_array()
-        .unwrap()
-        .iter()
-        .find(|entry| entry["id"] == "claude")
-        .unwrap()
+    runtime_e2e::runtime_entry(list, "claude")
 }
 
 #[tokio::test]
@@ -492,7 +314,7 @@ async fn the_probe_runs_only_version_and_reports_the_version_and_path() {
 async fn claude_older_than_the_minimum_is_unavailable_and_the_reason_names_both_versions() {
     let fixture = Fixture::new();
     fixture.script(vec![]);
-    let mut client = fixture.client_with(&[("FAKE_CLAUDE_VERSION", "2.0.9")]);
+    let mut client = fixture.client_with(&[(FAKE_CLAUDE_VERSION, "2.0.9")]);
     let list = client.ok("runtimes/list", json!({})).await;
     let claude = runtime_entry(&list);
     assert_eq!(claude["available"], false, "{claude}");
@@ -840,22 +662,6 @@ fn tool_message(msg: &str, id: &str, name: &str, input: &Value) -> Vec<Value> {
     steps
 }
 
-async fn next_approval(client: &mut Client) -> (Vec<SessionEvent>, String, ApprovalRequest) {
-    let seen = client
-        .until(|kind| matches!(kind, EventKind::ApprovalRequested { .. }))
-        .await;
-    let EventKind::ApprovalRequested {
-        approval_id,
-        request,
-        ..
-    } = &seen.last().unwrap().event.event
-    else {
-        unreachable!()
-    };
-    let (id, request) = (approval_id.0.clone(), request.clone());
-    (seen, id, request)
-}
-
 async fn answer(client: &mut Client, thread: &str, approval: &str, decision: Value) {
     client
         .ok(
@@ -889,14 +695,6 @@ fn tool_calls_with_id(events: &[SessionEvent], id: &str) -> usize {
         .iter()
         .filter(|item| matches!(item, KnownItem::ToolCall { id: call, .. } if call.0 == id))
         .count()
-}
-
-fn assert_script_followed(fixture: &Fixture) {
-    assert!(
-        fixture.mismatches().is_empty(),
-        "{:?}",
-        fixture.mismatches()
-    );
 }
 
 #[tokio::test]
@@ -3041,7 +2839,7 @@ async fn host_environment_variables_do_not_reach_claude() {
     fixture.script(handshake());
     let log = fixture.path("env.log");
     let mut client = fixture.client_with(&[
-        ("FAKE_CLAUDE_ENV_LOG", log.to_str().unwrap()),
+        (FAKE_CLAUDE_ENV_LOG, log.to_str().unwrap()),
         ("CLAUDECODE", "1"),
         ("CLAUDE_CODE_ENTRYPOINT", "cli"),
         ("CLAUDE_CODE_SSE_PORT", "1234"),
@@ -3073,28 +2871,10 @@ async fn host_environment_variables_do_not_reach_claude() {
     );
 }
 
-fn git(cwd: &Path, args: &[&str]) -> String {
-    let output = std::process::Command::new("git")
-        .args(args)
-        .current_dir(cwd)
-        .env("GIT_AUTHOR_NAME", "t")
-        .env("GIT_AUTHOR_EMAIL", "t@t")
-        .env("GIT_COMMITTER_NAME", "t")
-        .env("GIT_COMMITTER_EMAIL", "t@t")
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "git {args:?}");
-    String::from_utf8(output.stdout).unwrap()
-}
-
 #[tokio::test]
 async fn a_claude_turn_gets_snapshots_and_can_be_undone() {
     let fixture = Fixture::new();
-    git(&fixture.cwd, &["init", "-q"]);
-    std::fs::create_dir_all(fixture.cwd.join("src")).unwrap();
-    std::fs::write(fixture.cwd.join("src/hello.ts"), "original\n").unwrap();
-    git(&fixture.cwd, &["add", "."]);
-    git(&fixture.cwd, &["commit", "-q", "-m", "init"]);
+    init_git_repo_with_file(&fixture.cwd, "src/hello.ts", "original\n");
     let mut steps = handshake();
     steps.push(user_message("edit"));
     steps.push(json!({"write": {"path": "src/hello.ts", "content": "changed by claude\n"}}));
@@ -3105,16 +2885,7 @@ async fn a_claude_turn_gets_snapshots_and_can_be_undone() {
     let thread = opened.thread_id.0.clone();
     submit(&mut client, &thread, "edit", "follow_up").await;
     let events = client.until(is_completed).await;
-    let item = events
-        .iter()
-        .find_map(|e| match &e.event.event {
-            EventKind::ItemCompleted {
-                item: Item::Known(KnownItem::UserMessage { id, .. }),
-                ..
-            } => Some(id.0.clone()),
-            _ => None,
-        })
-        .unwrap();
+    let item = user_message_item_id(&events);
     let at = json!({"thread_id": thread, "item_id": item});
     let rewind = client.ok("turn/rewind_check", at.clone()).await;
     assert_eq!(rewind["mode"], "snapshot", "{rewind}");
@@ -3241,12 +3012,6 @@ fn menu_entry(name: &str, description: &str, hint: Option<&str>, kind: CommandKi
     }
 }
 
-async fn submit_op(client: &mut Client, thread: &str, op: Value) {
-    client
-        .ok("session/submit", json!({"thread_id": thread, "op": op}))
-        .await;
-}
-
 fn set_model_op(model: &str) -> Value {
     json!({"kind": "set_model", "provider": "claude", "model": model})
 }
@@ -3259,62 +3024,6 @@ fn run_command_op(name: &str, arguments: &str) -> Value {
     json!({"kind": "run_command", "name": name, "arguments": arguments})
 }
 
-async fn until_error(client: &mut Client, needle: &str) -> String {
-    let events = client
-        .until(|kind| matches!(kind, EventKind::Error { message } if message.contains(needle)))
-        .await;
-    match &events.last().unwrap().event.event {
-        EventKind::Error { message } => message.clone(),
-        other => panic!("{other:?}"),
-    }
-}
-
-async fn until_model(client: &mut Client, id: &str) -> ThinkingLevel {
-    let events = client
-        .until(|kind| matches!(kind, EventKind::SessionUpdated { model, .. } if model.id == id))
-        .await;
-    match &events.last().unwrap().event.event {
-        EventKind::SessionUpdated { thinking, .. } => *thinking,
-        other => panic!("{other:?}"),
-    }
-}
-
-async fn until_thinking(client: &mut Client, level: ThinkingLevel) {
-    client
-        .until(
-            |kind| matches!(kind, EventKind::SessionUpdated { thinking, .. } if *thinking == level),
-        )
-        .await;
-}
-
-async fn until_turn_started(client: &mut Client) {
-    client
-        .until(|kind| matches!(kind, EventKind::TurnStarted { .. }))
-        .await;
-}
-
-fn entries(path: &str, kind: &str) -> Vec<Value> {
-    std::fs::read_to_string(path)
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str::<Value>(line).unwrap())
-        .filter(|entry| entry["kind"] == kind)
-        .collect()
-}
-
-fn session_state(events: &[tiechui_protocol::Event]) -> (ModelInfo, ThinkingLevel) {
-    events
-        .iter()
-        .rev()
-        .find_map(|e| match &e.event {
-            EventKind::SessionUpdated {
-                model, thinking, ..
-            } => Some((model.clone(), *thinking)),
-            _ => None,
-        })
-        .unwrap()
-}
-
 fn command_lists(events: &[SessionEvent]) -> Vec<Vec<CommandInfo>> {
     events
         .iter()
@@ -3323,46 +3032,6 @@ fn command_lists(events: &[SessionEvent]) -> Vec<Vec<CommandInfo>> {
             _ => None,
         })
         .collect()
-}
-
-/// The catalogue and the commands, from the snapshot when they arrived before it and from the
-/// events after it otherwise.
-async fn listed(client: &mut Client, opened: &Snapshot) -> (Vec<ModelInfo>, Vec<CommandInfo>) {
-    fn note(
-        kind: &EventKind,
-        models: &mut Option<Vec<ModelInfo>>,
-        commands: &mut Option<Vec<CommandInfo>>,
-    ) {
-        match kind {
-            EventKind::ModelsUpdated { models: listed } if listed.len() > 1 => {
-                *models = Some(listed.clone());
-            }
-            EventKind::CommandsUpdated { commands: listed } if !listed.is_empty() => {
-                *commands = Some(listed.clone());
-            }
-            _ => {}
-        }
-    }
-    let (mut models, mut commands) = (None, None);
-    for event in &opened.events {
-        note(&event.event, &mut models, &mut commands);
-    }
-    while models.is_none() || commands.is_none() {
-        let events = client
-            .until(|kind| {
-                matches!(
-                    kind,
-                    EventKind::ModelsUpdated { .. } | EventKind::CommandsUpdated { .. }
-                )
-            })
-            .await;
-        note(
-            &events.last().unwrap().event.event,
-            &mut models,
-            &mut commands,
-        );
-    }
-    (models.unwrap(), commands.unwrap())
 }
 
 async fn open_with(client: &mut Client, fixture: &Fixture, extra: Value) -> Snapshot {
@@ -4024,18 +3693,6 @@ async fn reopening_restores_multiple_failed_errors_interrupted_and_completed_tur
 
 #[tokio::test]
 async fn permission_mode_persists_on_reopen_and_legacy_reports_default_rules() {
-    let mode_of = |snap: &Snapshot| -> Option<String> {
-        snap.events
-            .iter()
-            .rev()
-            .find_map(|event| match &event.event {
-                EventKind::Extension { name, data } if name == PERMISSION_MODE_EVENT => {
-                    data.as_str().map(str::to_owned)
-                }
-                _ => None,
-            })
-    };
-
     let fixture = Fixture::new();
     fixture.script_for_launch(0, listing_handshake());
     fixture.script_for_launch(1, listing_handshake());
@@ -4045,7 +3702,7 @@ async fn permission_mode_persists_on_reopen_and_legacy_reports_default_rules() {
     let path = {
         let mut client = fixture.client();
         let opened = open(&mut client, &fixture, None).await;
-        assert_eq!(mode_of(&opened).as_deref(), Some("rules"));
+        assert_eq!(permission_mode_of(&opened).as_deref(), Some("rules"));
         client
             .ok("session/close", json!({"thread_id": opened.thread_id}))
             .await;
@@ -4061,7 +3718,7 @@ async fn permission_mode_persists_on_reopen_and_legacy_reports_default_rules() {
     {
         let mut client = fixture.client();
         let legacy = snapshot(client.ok("session/open", json!({"path": path})).await);
-        assert_eq!(mode_of(&legacy).as_deref(), Some("rules"));
+        assert_eq!(permission_mode_of(&legacy).as_deref(), Some("rules"));
         submit_op(
             &mut client,
             &legacy.thread_id.0,
@@ -4077,7 +3734,7 @@ async fn permission_mode_persists_on_reopen_and_legacy_reports_default_rules() {
     {
         let mut client = fixture.client();
         let reopened = snapshot(client.ok("session/open", json!({"path": path})).await);
-        assert_eq!(mode_of(&reopened).as_deref(), Some("auto"));
+        assert_eq!(permission_mode_of(&reopened).as_deref(), Some("auto"));
         client
             .ok("session/close", json!({"thread_id": reopened.thread_id}))
             .await;
@@ -4090,4 +3747,34 @@ async fn permission_mode_persists_on_reopen_and_legacy_reports_default_rules() {
     assert_eq!(arg_after(&launches[1], "--permission-mode"), Some("manual"));
     assert_eq!(arg_after(&launches[2], "--permission-mode"), Some("auto"));
     assert_eq!(arg_after(&launches[3], "--permission-mode"), Some("auto"));
+}
+
+#[test]
+fn unknown_script_step_key_causes_fake_claude_to_fail_with_clear_error() {
+    let cases = [
+        (json!({"expekt": {"type": "user"}}), "expekt"),
+        (
+            json!({"write": {"path": "a.txt", "content": "hi", "extra_key": true}}),
+            "extra_key",
+        ),
+    ];
+    for (bad_step, expected_needle) in cases {
+        let fixture = Fixture::new();
+        fixture.script(vec![bad_step]);
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_fake-claude"))
+            .env(FAKE_CLAUDE_SCRIPT, fixture.path("script.ndjson"))
+            .env(FAKE_CLAUDE_LOG, fixture.path("fake.log"))
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            !output.status.success(),
+            "fake-claude must exit non-zero on unknown key `{expected_needle}`"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("invalid script step") && stderr.contains(expected_needle),
+            "expected clear error mentioning `{expected_needle}`, got stderr:\n{stderr}"
+        );
+    }
 }
