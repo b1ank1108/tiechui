@@ -80,6 +80,35 @@ impl SessionClients {
         }
     }
 
+    fn merge_connected(
+        &mut self,
+        carried: Self,
+        connected: &HashMap<u64, ClientOut>,
+        initiator: Option<u64>,
+    ) {
+        let had_new_open = !self.holders.is_empty();
+        self.holders.extend(
+            carried
+                .holders
+                .into_iter()
+                .filter(|id| connected.contains_key(id)),
+        );
+        self.input_blockers.extend(
+            carried
+                .input_blockers
+                .into_iter()
+                .filter(|id| connected.contains_key(id)),
+        );
+        if let Some(id) = initiator
+            && connected.contains_key(&id)
+        {
+            self.holders.insert(id);
+            self.close_pending = false;
+        } else if !had_new_open && carried.close_pending {
+            self.close_pending = true;
+        }
+    }
+
     fn input_state_dirty(&self) -> bool {
         self.input_blockers.is_empty() == self.effective_input_blocked
     }
@@ -932,6 +961,16 @@ impl Server {
         }
     }
 
+    fn attach_holder(&self, live: &Live, client_id: u64) {
+        let connected = lock(&self.clients);
+        if !connected.contains_key(&client_id) {
+            return;
+        }
+        let mut clients = lock(&live.clients);
+        clients.holders.insert(client_id);
+        clients.close_pending = false;
+    }
+
     async fn open_snapshot(
         self: &Arc<Self>,
         client_id: u64,
@@ -947,10 +986,12 @@ impl Server {
             "session/fork" => self.fork(params).await.map(|live| (live, false)),
             _ => {
                 let p: ThreadParams = parse(params)?;
-                self.reload(&p.thread_id).await.map(|live| (live, false))
+                self.reload_for(&p.thread_id, Some(client_id))
+                    .await
+                    .map(|live| (live, false))
             }
         }?;
-        attach_holder(&opened.0, client_id);
+        self.attach_holder(&opened.0, client_id);
         Ok(opened)
     }
 
@@ -1619,8 +1660,9 @@ impl Server {
     ) -> Result<SubmitResult, rpc::Error> {
         let live = self.live(thread)?;
         {
+            let connected = lock(&self.clients);
             let mut clients = lock(&live.clients);
-            if blocked {
+            if blocked && connected.contains_key(&client_id) {
                 clients.input_blockers.insert(client_id);
             } else {
                 clients.input_blockers.remove(&client_id);
@@ -1741,11 +1783,18 @@ impl Server {
 
     /// Starts the session again from its file, so configuration and modules reload.
     async fn reload(self: &Arc<Self>, thread: &ThreadId) -> Result<Arc<Live>, rpc::Error> {
+        self.reload_for(thread, None).await
+    }
+
+    async fn reload_for(
+        self: &Arc<Self>,
+        thread: &ThreadId,
+        initiator: Option<u64>,
+    ) -> Result<Arc<Live>, rpc::Error> {
         let guard = self.reloading.lock().await;
         let generation = self.config_gen.load(Ordering::SeqCst);
         let live = self.live(thread)?;
         let carried = lock(&live.clients).carry_over();
-        let needs_block_sync = !carried.input_blockers.is_empty();
         let options = Options::default();
         let epoch = SessionEpoch(lock(&live.projection).epoch().0 + 1);
         self.force_close(thread).await;
@@ -1758,8 +1807,13 @@ impl Server {
             )
             .await?
             .1;
-        *lock(&reloaded.clients) = carried;
+        let (should_close, needs_block_sync) =
+            self.merge_reloaded_clients(thread, &reloaded, carried, initiator);
         drop(guard);
+        if should_close {
+            shutdown_live(reloaded).await;
+            return Err(internal("session ended"));
+        }
         if needs_block_sync {
             let _ = self.sync_input_state(thread, &reloaded).await;
         }
@@ -1768,6 +1822,33 @@ impl Server {
             self.settle(thread, &reloaded);
         }
         Ok(reloaded)
+    }
+
+    fn merge_reloaded_clients(
+        &self,
+        thread: &ThreadId,
+        reloaded: &Arc<Live>,
+        carried: SessionClients,
+        initiator: Option<u64>,
+    ) -> (bool, bool) {
+        let connected = lock(&self.clients);
+        let mut sessions = lock(&self.sessions);
+        if !sessions
+            .get(thread)
+            .is_some_and(|cur| Arc::ptr_eq(cur, reloaded))
+        {
+            return (false, false);
+        }
+        let mut clients = lock(&reloaded.clients);
+        clients.merge_connected(carried, &connected, initiator);
+        if clients.close_pending && clients.holders.is_empty() {
+            drop(clients);
+            sessions.remove(thread);
+            reloaded.shutdown.cancel();
+            reloaded.applied.notify_waiters();
+            return (true, false);
+        }
+        (false, clients.input_state_dirty())
     }
 
     async fn dispatch_providers(self: &Arc<Self>, method: &str, params: Value) -> Reply {
@@ -2367,12 +2448,6 @@ fn starts_turn(entry: &Entry) -> bool {
             if message.role == Role::User
                 && details.as_ref().and_then(|d| d.get("runtime.steer")) != Some(&Value::Bool(true))
     )
-}
-
-fn attach_holder(live: &Live, client_id: u64) {
-    let mut clients = lock(&live.clients);
-    clients.holders.insert(client_id);
-    clients.close_pending = false;
 }
 
 fn requested_runtime(runtime: Option<&str>) -> Option<&str> {

@@ -385,8 +385,8 @@ async fn multi_client_input_state_aggregates_and_releases_on_disconnect_and_clos
     let mut client_a = TestClient::new(server.clone());
     let mut client_b = TestClient::new(server.clone());
     let (thread, live, mut sub_rx) = insert_started_live(&server, dir.path(), "t-input");
-    super::attach_holder(&live, 1);
-    super::attach_holder(&live, 2);
+    server.attach_holder(&live, 1);
+    server.attach_holder(&live, 2);
 
     let set_state = |t: &ThreadId, blocked: bool| {
         json!({
@@ -573,5 +573,94 @@ async fn inflight_inbound_request_cap_blocks_excess_requests_and_unblocks_on_dis
 
     drop((p2, p3));
     server.remove_client(client_id);
+    server.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn late_attach_and_input_state_ignore_already_disconnected_client() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::new(dir.path().join("home"));
+    let (stale_id, _stale_out, _stale_rx) = server.add_client();
+    let mut live_client = TestClient::new(server.clone());
+    let (thread, live, mut sub_rx) = insert_started_live(&server, dir.path(), "t-late-race");
+
+    let _: Snapshot = live_client
+        .call_ok("session/open", json!({ "path": live.path }))
+        .await;
+    server.remove_client(stale_id);
+
+    server.attach_holder(&live, stale_id);
+    assert!(!lock(&live.clients).holders.contains(&stale_id));
+
+    let _ = server.set_client_input_state(stale_id, &thread, true).await;
+    assert!(!lock(&live.clients).input_blockers.contains(&stale_id));
+    assert!(sub_rx.try_recv().is_err());
+
+    let _: Value = live_client
+        .call_ok("session/close", json!({ "thread_id": thread }))
+        .await;
+    assert!(!lock(&server.sessions).contains_key(&thread));
+    assert!(live.shutdown.is_cancelled());
+
+    live_client.close().await;
+}
+
+#[tokio::test]
+async fn reload_carry_over_drops_disconnected_clients_preserves_live_updates_and_closes_when_unheld()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::new(dir.path().join("home"));
+    let (dead_id, _dead_out, _dead_rx) = server.add_client();
+    let (stay_id, _stay_out, _stay_rx) = server.add_client();
+    let (new_id, _new_out, _new_rx) = server.add_client();
+
+    let (thread, reloaded, mut sub_rx) = insert_started_live(&server, dir.path(), "t-reload-merge");
+    server.attach_holder(&reloaded, new_id);
+    let _ = server.set_client_input_state(new_id, &thread, true).await;
+    assert_eq!(
+        sub_rx.recv().await.unwrap().op,
+        Op::InputState { blocked: true }
+    );
+
+    let mut carried = super::SessionClients::default();
+    carried.holders.insert(dead_id);
+    carried.holders.insert(stay_id);
+    carried.input_blockers.insert(dead_id);
+    carried.input_blockers.insert(stay_id);
+    carried.close_pending = true;
+
+    server.remove_client(dead_id);
+
+    let (should_close, needs_sync) =
+        server.merge_reloaded_clients(&thread, &reloaded, carried, None);
+    assert!(!should_close);
+    assert!(!needs_sync);
+    {
+        let clients = lock(&reloaded.clients);
+        assert!(!clients.holders.contains(&dead_id));
+        assert!(clients.holders.contains(&stay_id));
+        assert!(clients.holders.contains(&new_id));
+        assert!(!clients.input_blockers.contains(&dead_id));
+        assert!(clients.input_blockers.contains(&stay_id));
+        assert!(clients.input_blockers.contains(&new_id));
+        assert!(!clients.close_pending);
+    }
+
+    let (thread_close, closing_reloaded, _rx2) =
+        insert_started_live(&server, dir.path(), "t-reload-close");
+    let mut closing_carried = super::SessionClients::default();
+    closing_carried.holders.insert(dead_id);
+    closing_carried.input_blockers.insert(dead_id);
+    closing_carried.close_pending = true;
+
+    let (should_close2, needs_sync2) =
+        server.merge_reloaded_clients(&thread_close, &closing_reloaded, closing_carried, None);
+    assert!(should_close2);
+    assert!(!needs_sync2);
+    assert!(!lock(&server.sessions).contains_key(&thread_close));
+    assert!(closing_reloaded.shutdown.is_cancelled());
+
+    server.remove_client(stay_id);
+    server.remove_client(new_id);
     server.shutdown_all().await;
 }
