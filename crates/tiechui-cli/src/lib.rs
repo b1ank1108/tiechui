@@ -9,6 +9,7 @@ mod hooks;
 mod interactive;
 mod mcp;
 mod plugins;
+mod prepare;
 mod setup;
 mod skills;
 mod subagents;
