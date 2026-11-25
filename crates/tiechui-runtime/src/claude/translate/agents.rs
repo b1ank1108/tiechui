@@ -379,6 +379,7 @@ impl Translator {
             return true;
         }
         self.outside_turn_output_seen = false;
+        self.shared.interrupt_sent.store(false, Ordering::SeqCst);
         self.out.emit_after_flush(BackendEvent::Idle).await
     }
 }

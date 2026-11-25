@@ -16,6 +16,14 @@ const MANAGED_KEYS: [&str; 6] = [
     "background",
 ];
 
+pub const RESERVED_DEFAULT_NAME: &str = "default";
+pub const RESERVED_DEFAULT_ERROR: &str =
+    "agent name `default` is reserved for the built-in general subagent";
+
+pub fn is_reserved_name(name: &str) -> bool {
+    name.trim().eq_ignore_ascii_case(RESERVED_DEFAULT_NAME)
+}
+
 #[derive(Clone)]
 pub struct Definition {
     pub name: String,
@@ -124,6 +132,12 @@ fn parse(text: &str, project: bool, path: PathBuf) -> Result<Definition, ParseFa
     let (doc, prompt) = extract_frontmatter(text)?;
     let name = parse_required_string(&doc, "name")
         .map_err(|reason| ParseFailure { name: None, reason })?;
+    if is_reserved_name(&name) {
+        return Err(ParseFailure {
+            name: Some(RESERVED_DEFAULT_NAME.into()),
+            reason: RESERVED_DEFAULT_ERROR.into(),
+        });
+    }
     let with_name = |reason: String| ParseFailure {
         name: Some(name.clone()),
         reason,

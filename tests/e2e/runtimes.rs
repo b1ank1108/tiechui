@@ -1176,3 +1176,80 @@ async fn crash_truncated_new_session_and_legacy_session_reopen_with_expected_sta
         ]
     );
 }
+
+#[tokio::test]
+async fn async_steer_does_not_block_approval_and_rejected_steer_runs_as_follow_up() {
+    let fixture = Fixture::new();
+    fixture.script(json!({
+        "steer": "reject",
+        "steer_delay_ms": 500,
+        "turns": [
+            {"steps": [
+                {"op": "approval", "tool": "bash", "values": ["touch x"]},
+                {"op": "text", "text": "turn 1 done"},
+            ]},
+            {"steps": [
+                {"op": "text", "text": "turn 2 ran"},
+            ]}
+        ]
+    }));
+    let mut client = fixture.client().await;
+    let opened = open_fake(&mut client, &fixture).await;
+    let thread = opened.thread_id.0.clone();
+
+    client
+        .ok(
+            "session/submit",
+            json!({"thread_id": thread, "op": user_input("first")}),
+        )
+        .await;
+    let seen = client
+        .until(|kind| matches!(kind, EventKind::ApprovalRequested { .. }))
+        .await;
+    let EventKind::ApprovalRequested { approval_id, .. } = &seen.last().unwrap().event.event else {
+        unreachable!()
+    };
+
+    let steer_sent = std::time::Instant::now();
+    client
+        .ok(
+            "session/submit",
+            json!({"thread_id": thread, "op": {
+                "kind": "user_input",
+                "delivery": "steer",
+                "content": [{"kind": "text", "text": "second"}]
+            }}),
+        )
+        .await;
+    client
+        .ok(
+            "session/submit",
+            json!({"thread_id": thread, "op": {
+                "kind": "approval_response",
+                "approval_id": approval_id,
+                "decision": {"kind": "allow_once"}
+            }}),
+        )
+        .await;
+    client
+        .until(|kind| matches!(kind, EventKind::ApprovalResolved { .. }))
+        .await;
+    assert!(
+        steer_sent.elapsed() < std::time::Duration::from_millis(400),
+        "approval response waited for pending steer: {:?}",
+        steer_sent.elapsed()
+    );
+
+    client.until(is_completed).await;
+    let second = client.until(is_completed).await;
+    assert!(
+        second.iter().any(|e| matches!(
+            &e.event.event,
+            EventKind::ItemCompleted {
+                item: Item::Known(KnownItem::AssistantMessage { text, .. }),
+                ..
+            } if text == "turn 2 ran"
+        )),
+        "rejected async steer did not run as follow-up: {second:?}"
+    );
+}

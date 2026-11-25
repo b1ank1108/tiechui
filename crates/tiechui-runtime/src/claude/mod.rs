@@ -20,7 +20,9 @@ use tiechui_protocol::{
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
-use crate::backend::{Backend, BackendEvent, CommandAction, StartParams, Started, Steered};
+use crate::backend::{
+    Backend, BackendEvent, CommandAction, StartParams, Started, Steered, TurnStart,
+};
 use crate::process::{self, Process, StderrTail, overridable, seconds};
 use crate::registry::{Driver, Launch, Probe, probe_at_least, resolve_in_path};
 use catalogue::SharedCatalogue;
@@ -580,7 +582,7 @@ impl Backend for ClaudeBackend {
         Ok((started, received))
     }
 
-    async fn start_turn(&mut self, input: &[InputContent]) -> Result<(), String> {
+    async fn start_turn(&mut self, input: &[InputContent]) -> Result<TurnStart, String> {
         if self.running().is_err() {
             self.respawn_resuming().await?;
         }
@@ -598,7 +600,7 @@ impl Backend for ClaudeBackend {
                 .user_message_sent
                 .store(!first_message, Ordering::SeqCst);
         }
-        sent
+        sent.map(|()| TurnStart::Started)
     }
 
     async fn steer(&mut self, input: &[InputContent]) -> Result<Steered, String> {
@@ -620,12 +622,14 @@ impl Backend for ClaudeBackend {
         let Ok(run) = self.running() else {
             return Ok(());
         };
-        // A turn Claude started by itself is interrupted the same way.
-        if !run.shared.turn_active() && !run.shared.claude_turn() {
+        let active = run.shared.turn_active()
+            || run.shared.claude_turn()
+            || run.shared.live_agents.load(Ordering::SeqCst) > 0
+            || !run.shared.approvals().is_empty();
+        if !active {
             return Ok(());
         }
         run.shared.interrupt_sent.store(true, Ordering::SeqCst);
-        // The response only says the request was taken; the turn ends with an aborted `result`.
         run.writer.send(&wire::interrupt_request(&id))
     }
 

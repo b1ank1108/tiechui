@@ -13,6 +13,7 @@ use tokio::time::Instant;
 use super::debug;
 use super::dialect::{AcpDialect, AcpSubagent, TextDisposition, ToolState};
 use super::items::{map_commands, map_usage, normalized_call, normalized_result, plan_summary};
+use super::reap::DescendantTracker;
 use super::requests::{
     PendingApproval, Responder, build_elicitation_approval, build_permission_approval,
 };
@@ -173,6 +174,7 @@ pub struct AcpTranslator {
     shared: Arc<Shared>,
     rpc: Arc<Rpc>,
     dialect: Arc<dyn AcpDialect>,
+    descendants: Arc<DescendantTracker>,
     out: Outbox,
     stderr: StderrTail,
     wakeup_idle: Duration,
@@ -210,6 +212,7 @@ impl AcpTranslator {
         shared: Arc<Shared>,
         rpc: Arc<Rpc>,
         dialect: Arc<dyn AcpDialect>,
+        descendants: Arc<DescendantTracker>,
         out: mpsc::Sender<BackendEvent>,
         stderr: StderrTail,
         wakeup_idle: Duration,
@@ -218,6 +221,7 @@ impl AcpTranslator {
             shared,
             rpc,
             dialect,
+            descendants,
             out: Outbox::new(out),
             stderr,
             wakeup_idle,
@@ -718,6 +722,9 @@ impl AcpTranslator {
         let mut state = self.tools.remove(call_id).unwrap_or_default();
         state.merge_from(update);
         self.dialect.normalize_tool(&mut state);
+        if state.kind.as_deref() == Some("execute") {
+            self.descendants.record_async();
+        }
         let subagent = self.dialect.tool_subagent(&state);
         let ok = self.emit_tool_state(call_id, state).await;
         if !ok {

@@ -429,6 +429,24 @@ impl Transcript {
         }
     }
 
+    pub fn update_subagents(&mut self, records: &[tiechui_protocol::AgentDispatch]) -> bool {
+        let mut changed = false;
+        for cell in &mut self.cells {
+            if let Cell::Tools(tools) = cell {
+                for tool in tools {
+                    changed |= crate::subagents::update_dispatch(tool, records);
+                }
+            }
+        }
+        for tool in &mut self.tools {
+            changed |= crate::subagents::update_dispatch(tool, records);
+        }
+        if changed {
+            self.retained = Default::default();
+        }
+        changed
+    }
+
     pub fn custom_completed(&mut self, item: &Item) {
         let Some(notification) = BackgroundNotification::from_item(item) else {
             return;

@@ -1102,3 +1102,184 @@ fn background_notification_truncates_long_and_escaped_names_to_single_line() {
         }
     }
 }
+
+#[test]
+fn settled_background_dispatch_updates_closed_cell_and_schedules_reflow() {
+    use std::time::{Duration, Instant};
+    use tiechui_tui::{App, Options};
+
+    let theme = Theme::fixture(ColorLevel::TrueColor, false);
+    let t0 = Instant::now();
+    let event = |event| Event {
+        submission_id: None,
+        thread_id: ThreadId("main".into()),
+        epoch: SessionEpoch(0),
+        event,
+    };
+    let make_dispatch = |state: AgentState, output: &str| AgentDispatch {
+        id: "d-bg-1".into(),
+        session_id: "main".into(),
+        mode: "single".into(),
+        background: true,
+        started_at: 0,
+        tasks: vec![AgentTask {
+            id: "ag3".into(),
+            name: None,
+            background: true,
+            fork: false,
+            started_at: 0,
+            agent: "default".into(),
+            task: "Background job".into(),
+            state,
+            output: output.into(),
+            thinking: String::new(),
+            diagnostic: None,
+            output_path: None,
+            thinking_path: None,
+            usage: TokenUsage::default(),
+            turns: usize::from(state == AgentState::Completed) as u64,
+            model: "alpha/fast".into(),
+        }],
+    };
+    let waiting = make_dispatch(AgentState::Waiting, "");
+    let completed = make_dispatch(AgentState::Completed, "BG_DONE_OUTPUT");
+
+    let call = KnownItem::ToolCall {
+        id: ItemId("call-bg".into()),
+        name: "subagent".into(),
+        arguments: json!({"task": "Background job", "background": true}),
+    };
+    let result = KnownItem::ToolResult {
+        id: ItemId("res-bg".into()),
+        call_id: ItemId("call-bg".into()),
+        output: json!({"details": waiting}),
+        is_error: false,
+    };
+
+    let plain = |lines: &[ratatui_core::text::Line<'_>]| {
+        lines
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let mut live = App::new(theme.clone(), 80, Options::default());
+    live.resize(80, 24);
+    live.event_at(
+        event(EventKind::ThreadStarted {
+            thread: Thread {
+                id: ThreadId("main".into()),
+                epoch: SessionEpoch(0),
+                turns: vec![],
+            },
+            replay: false,
+        }),
+        t0,
+    );
+    live.event_at(
+        event(EventKind::TurnStarted {
+            turn: Turn {
+                id: TurnId("t1".into()),
+                status: TurnStatus::InProgress,
+                items: vec![],
+                started_at: 0,
+                ended_at: None,
+                error: None,
+            },
+        }),
+        t0,
+    );
+    live.event_at(
+        event(EventKind::ItemCompleted {
+            turn_id: TurnId("t1".into()),
+            item: Item::Known(call.clone()),
+        }),
+        t0,
+    );
+    live.event_at(
+        event(EventKind::ItemCompleted {
+            turn_id: TurnId("t1".into()),
+            item: Item::Known(result.clone()),
+        }),
+        t0,
+    );
+    live.event_at(
+        event(EventKind::TurnCompleted {
+            turn: Turn {
+                id: TurnId("t1".into()),
+                status: TurnStatus::Completed,
+                items: vec![],
+                started_at: 0,
+                ended_at: Some(0),
+                error: None,
+            },
+        }),
+        t0,
+    );
+    let before = plain(&live.main_frame().0);
+    assert!(before.contains("Delegated in background"), "{before}");
+    assert!(before.contains("· waiting"), "{before}");
+    assert!(!before.contains("BG_DONE_OUTPUT"), "{before}");
+
+    let t1 = t0 + Duration::from_secs(1);
+    live.event_at(
+        event(EventKind::Extension {
+            name: SUBAGENTS_EVENT.into(),
+            data: json!(SubagentsView {
+                records: vec![completed.clone()],
+                open: false,
+                pending_notifications: 0,
+            }),
+        }),
+        t1,
+    );
+    assert!(live.reflow_pending());
+    let reflowed = plain(
+        &live
+            .reflow(t1 + Duration::from_millis(100), 200)
+            .expect("scheduled reflow should rebuild history"),
+    );
+    assert!(reflowed.contains("✓ ag3 · default"), "{reflowed}");
+    assert!(!reflowed.contains("· waiting"), "{reflowed}");
+    assert!(reflowed.contains("BG_DONE_OUTPUT"), "{reflowed}");
+
+    let after = plain(&live.main_frame().0);
+    assert!(after.contains("Delegated in background"), "{after}");
+    assert!(!after.contains("· waiting"), "{after}");
+    assert!(after.contains("✓ ag3 · default"), "{after}");
+    assert!(after.contains("BG_DONE_OUTPUT"), "{after}");
+
+    let mut resumed = App::new(theme, 80, Options::default());
+    resumed.resize(80, 24);
+    resumed.event_at(
+        event(EventKind::ThreadStarted {
+            thread: Thread {
+                id: ThreadId("main".into()),
+                epoch: SessionEpoch(0),
+                turns: vec![Turn {
+                    id: TurnId("t1".into()),
+                    status: TurnStatus::Completed,
+                    items: vec![Item::Known(call), Item::Known(result)],
+                    started_at: 0,
+                    ended_at: Some(0),
+                    error: None,
+                }],
+            },
+            replay: false,
+        }),
+        t1,
+    );
+    resumed.event_at(
+        event(EventKind::Extension {
+            name: SUBAGENTS_EVENT.into(),
+            data: json!(SubagentsView {
+                records: vec![completed],
+                open: false,
+                pending_notifications: 0,
+            }),
+        }),
+        t1,
+    );
+    assert_eq!(plain(&resumed.main_frame().0), after);
+}

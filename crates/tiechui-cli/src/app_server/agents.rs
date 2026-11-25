@@ -5,7 +5,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
-use tiechui_module_subagents::definitions::{Definition, directories, discover, render};
+use tiechui_module_subagents::definitions::{
+    Definition, RESERVED_DEFAULT_ERROR, directories, discover, is_reserved_name, render,
+};
 use tiechui_plugin_api::parse_child_thinking;
 use tiechui_protocol::app::*;
 
@@ -96,6 +98,9 @@ fn resolve_save_target(
 
 fn save(home: &Path, p: AgentSaveParams) -> Result<(), String> {
     let name = file_name(&p.name)?;
+    if is_reserved_name(name) {
+        return Err(RESERVED_DEFAULT_ERROR.into());
+    }
     let thinking = p
         .thinking
         .as_deref()
@@ -247,5 +252,69 @@ mod tests {
             .find(|a| a["name"] == "bg-worker")
             .unwrap();
         assert!(worker.get("background").is_none(), "{worker}");
+    }
+
+    #[tokio::test]
+    async fn agents_save_rejects_reserved_default_and_list_ignores_default_md() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let work = root.path().join("work");
+        fs::create_dir_all(home.join("agents")).unwrap();
+        fs::create_dir_all(work.join(".agents/agents")).unwrap();
+
+        let existing = home.join("agents/helper.md");
+        fs::write(
+            &existing,
+            "---\nname: helper\ndescription: valid helper\n---\nHelp prompt\n",
+        )
+        .unwrap();
+
+        for bad_name in ["default", " default ", "DEFAULT"] {
+            let err = handle(
+                &home,
+                "agents/save",
+                json!({
+                    "cwd": work,
+                    "scope": "user",
+                    "name": bad_name,
+                    "description": "cannot override default",
+                    "prompt": "Nope",
+                    "previous": existing,
+                }),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                err.message.contains("reserved"),
+                "expected reserved error for {bad_name:?}: {err:?}"
+            );
+        }
+        assert!(
+            existing.is_file(),
+            "rejected rename must keep previous file"
+        );
+        assert!(!home.join("agents/default.md").exists());
+
+        fs::write(
+            home.join("agents/default.md"),
+            "---\nname: default\ndescription: user override\n---\nNope\n",
+        )
+        .unwrap();
+        fs::write(
+            work.join(".agents/agents/default.md"),
+            "---\nname: default\ndescription: project override\n---\nNope\n",
+        )
+        .unwrap();
+
+        let listed = handle(&home, "agents/list", json!({"cwd": work}))
+            .await
+            .unwrap();
+        let names: Vec<&str> = listed["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|a| a["name"].as_str())
+            .collect();
+        assert_eq!(names, vec!["helper"]);
     }
 }

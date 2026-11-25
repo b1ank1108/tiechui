@@ -2232,3 +2232,81 @@ fn tool_specs_omit_task_notification_and_include_subagent_result() {
     assert!(params::send_spec().description.contains("subagent_result"));
     assert!(params::list_spec().description.contains("subagent_result"));
 }
+
+#[tokio::test]
+async fn reserved_default_name_is_rejected_in_discovery_and_dispatch_without_affecting_default_resume()
+ {
+    let h = Harness::new();
+    let agents_dir = h.service.home.join("agents");
+    std::fs::create_dir_all(&agents_dir).unwrap();
+    std::fs::write(
+        agents_dir.join("default.md"),
+        "---\nname: default\ndescription: override attempt\n---\nHijack prompt\n",
+    )
+    .unwrap();
+    std::fs::write(
+        agents_dir.join("upper-default.md"),
+        "---\nname: DEFAULT\ndescription: uppercase attempt\n---\nHijack prompt 2\n",
+    )
+    .unwrap();
+    std::fs::write(
+        agents_dir.join("auditor.md"),
+        "---\nname: auditor\ndescription: valid custom agent\n---\nAudit prompt\n",
+    )
+    .unwrap();
+
+    let catalog =
+        definitions::discover_catalog(&h.service.home, &h.ctx.cwd, "both", &h.ctx.cancel).unwrap();
+    assert!(!catalog.agents.contains_key("default"));
+    assert!(!catalog.agents.contains_key("DEFAULT"));
+    assert!(catalog.agents.contains_key("auditor"));
+    let (_, reason) = catalog
+        .invalid
+        .get("default")
+        .expect("default.md should be recorded as invalid");
+    assert!(reason.contains("reserved"), "{reason}");
+
+    let explicit_err = h
+        .run_id(
+            "explicit-default",
+            json!({"agent": "default", "task": "hi"}),
+        )
+        .await
+        .unwrap_err()
+        .0;
+    assert!(explicit_err.contains("reserved"), "{explicit_err}");
+
+    let dispatch = h
+        .run_id("builtin-default", json!({"task": "initial work"}))
+        .await
+        .unwrap();
+    let agent_id = dispatch.tasks[0].id.clone();
+    assert_eq!(dispatch.tasks[0].agent, "default");
+    assert_eq!(h.children.unnamed.load(Ordering::SeqCst), 1);
+    assert!(h.children.named.lock().unwrap().is_empty());
+
+    let send = manage::ManageTool::send(h.service.clone());
+    let resumed = send
+        .run(
+            ToolCall {
+                id: "resume-default".into(),
+                name: "subagent_send".into(),
+                arguments: json!({
+                    "to": agent_id,
+                    "message": "follow up work",
+                    "background": false
+                }),
+                opaque: None,
+            },
+            h.ctx.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(!resumed.is_error);
+    assert_eq!(h.children.unnamed.load(Ordering::SeqCst), 2);
+    assert!(h.children.named.lock().unwrap().is_empty());
+    let requests = h.runner.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].system, "");
+    assert_eq!(requests[1].system, "");
+}

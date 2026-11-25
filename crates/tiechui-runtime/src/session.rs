@@ -23,7 +23,8 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::backend::{
-    Backend, BackendEvent, BackendItem, CommandAction, StartParams, Started, Steered,
+    Backend, BackendEvent, BackendItem, CommandAction, StartParams, Started, SteerOutcome, Steered,
+    TurnStart,
 };
 use crate::history;
 
@@ -174,7 +175,10 @@ pub async fn open_session(
         turn: None,
         last_turn: None,
         submission: None,
+        next_input_order: 0,
         follow_up: VecDeque::new(),
+        pending_turn_start: None,
+        pending_steers: VecDeque::new(),
         approvals: Vec::new(),
         context,
         total,
@@ -203,6 +207,20 @@ pub async fn open_session(
 struct OpenTurn {
     turn: Turn,
     derived: bool,
+}
+
+struct QueuedEntry {
+    order: u64,
+    submission: Submission,
+    content: Vec<InputContent>,
+}
+
+struct PendingSteer {
+    id: u64,
+    order: u64,
+    turn_id: TurnId,
+    submission: Submission,
+    content: Vec<InputContent>,
 }
 
 enum DriveStep {
@@ -250,7 +268,10 @@ struct Session {
     turn: Option<OpenTurn>,
     last_turn: Option<TurnId>,
     submission: Option<SubmissionId>,
-    follow_up: VecDeque<(Submission, Vec<InputContent>)>,
+    next_input_order: u64,
+    follow_up: VecDeque<QueuedEntry>,
+    pending_turn_start: Option<(u64, TurnId)>,
+    pending_steers: VecDeque<PendingSteer>,
     approvals: Vec<String>,
     context: Option<TokenUsage>,
     total: TokenUsage,
@@ -435,12 +456,22 @@ impl Session {
             follow_up: self
                 .follow_up
                 .iter()
-                .map(|(submission, content)| QueuedInput {
-                    submission_id: submission.id.clone(),
-                    content: content.clone(),
+                .map(|entry| QueuedInput {
+                    submission_id: entry.submission.id.clone(),
+                    content: entry.content.clone(),
                 })
                 .collect(),
         });
+    }
+
+    fn queue_follow_up(&mut self, entry: QueuedEntry) {
+        let index = self
+            .follow_up
+            .iter()
+            .position(|queued| queued.order > entry.order)
+            .unwrap_or(self.follow_up.len());
+        self.follow_up.insert(index, entry);
+        self.publish_queue();
     }
 
     fn turn_id(&self) -> Option<TurnId> {
@@ -488,8 +519,9 @@ impl Session {
         let entry = self
             .append(history::user_entry(&content, InputDelivery::FollowUp))
             .await?;
+        let turn_id = TurnId(entry.clone());
         let turn = Turn {
-            id: TurnId(entry.clone()),
+            id: turn_id.clone(),
             status: TurnStatus::InProgress,
             items: vec![],
             started_at: tiechui_session::now_ms(),
@@ -506,11 +538,16 @@ impl Session {
             content: content.clone(),
         }));
         let _ = self.capture_snapshot(&entry).await;
-        if let Err(error) = self.backend.start_turn(&content).await {
-            self.emit(EventKind::Error {
-                message: error.clone(),
-            });
-            self.complete(TurnStatus::Failed, Some(error)).await;
+        match self.backend.start_turn(&content).await {
+            Ok(TurnStart::Started) => self.pending_turn_start = None,
+            Ok(TurnStart::Pending(id)) => self.pending_turn_start = Some((id, turn_id)),
+            Err(error) => {
+                self.pending_turn_start = None;
+                self.emit(EventKind::Error {
+                    message: error.clone(),
+                });
+                self.complete(TurnStatus::Failed, Some(error)).await;
+            }
         }
         Ok(())
     }
@@ -584,6 +621,7 @@ impl Session {
 
     async fn complete(&mut self, status: TurnStatus, error: Option<String>) {
         self.interrupt_at = None;
+        self.pending_turn_start = None;
         if let Some(open) = self.turn.take() {
             let mut turn = open.turn;
             turn.status = status;
@@ -610,9 +648,10 @@ impl Session {
         if self.turn.is_some() {
             return Ok(());
         }
-        if let Some((submission, content)) = self.follow_up.pop_front() {
+        if let Some(entry) = self.follow_up.pop_front() {
             self.publish_queue();
-            self.start_root_turn(submission.id, content).await?;
+            self.start_root_turn(entry.submission.id, entry.content)
+                .await?;
         }
         Ok(())
     }
@@ -761,6 +800,42 @@ impl Session {
         Ok(())
     }
 
+    async fn accept_steer(&mut self, content: Vec<InputContent>) -> Result<(), String> {
+        let entry = self
+            .append(history::user_entry(&content, InputDelivery::Steer))
+            .await?;
+        self.show_item(Item::Known(KnownItem::UserMessage {
+            id: history::user_item_id(&entry),
+            content,
+        }));
+        Ok(())
+    }
+
+    async fn resolve_steer(&mut self, id: u64, outcome: SteerOutcome) -> Result<(), String> {
+        let Some(pos) = self.pending_steers.iter().position(|entry| entry.id == id) else {
+            return Ok(());
+        };
+        let Some(pending) = self.pending_steers.remove(pos) else {
+            return Ok(());
+        };
+        match outcome {
+            SteerOutcome::Accepted => {
+                if self.open_root() && self.turn_id().as_ref() == Some(&pending.turn_id) {
+                    self.accept_steer(pending.content).await?;
+                }
+            }
+            SteerOutcome::Rejected(_) => {
+                self.queue_follow_up(QueuedEntry {
+                    order: pending.order,
+                    submission: pending.submission,
+                    content: pending.content,
+                });
+                self.drain_queue().await?;
+            }
+        }
+        Ok(())
+    }
+
     async fn user_input(
         &mut self,
         submission: Submission,
@@ -771,38 +846,56 @@ impl Session {
             self.flush_and_close_derived().await?;
             return self.start_root_turn(submission.id, content).await;
         }
+        let order = self.next_input_order;
+        self.next_input_order += 1;
         let steer =
             delivery == InputDelivery::Steer && self.capabilities.steering == SteeringMode::Inject;
         if steer {
             match self.backend.steer(&content).await {
-                Ok(Steered::Accepted) => {
-                    let entry = self
-                        .append(history::user_entry(&content, InputDelivery::Steer))
-                        .await?;
-                    self.show_item(Item::Known(KnownItem::UserMessage {
-                        id: history::user_item_id(&entry),
-                        content,
-                    }));
-                    return Ok(());
+                Ok(Steered::Accepted) => return self.accept_steer(content).await,
+                Ok(Steered::Pending(id)) => {
+                    if let Some(turn_id) = self.turn_id() {
+                        self.pending_steers.push_back(PendingSteer {
+                            id,
+                            order,
+                            turn_id,
+                            submission,
+                            content,
+                        });
+                        return Ok(());
+                    }
                 }
                 Ok(Steered::Rejected(_)) => {}
                 Err(error) => self.emit(EventKind::Error { message: error }),
             }
         }
-        self.follow_up.push_back((submission, content));
-        self.publish_queue();
+        self.queue_follow_up(QueuedEntry {
+            order,
+            submission,
+            content,
+        });
         Ok(())
     }
 
     fn retract(&mut self, ids: &[SubmissionId]) {
         let mut inputs = Vec::new();
-        self.follow_up.retain(|(submission, content)| {
-            if !ids.contains(&submission.id) {
+        self.pending_steers.retain(|pending| {
+            if !ids.contains(&pending.submission.id) {
                 return true;
             }
             inputs.push(QueuedInput {
-                submission_id: submission.id.clone(),
-                content: content.clone(),
+                submission_id: pending.submission.id.clone(),
+                content: pending.content.clone(),
+            });
+            false
+        });
+        self.follow_up.retain(|entry| {
+            if !ids.contains(&entry.submission.id) {
+                return true;
+            }
+            inputs.push(QueuedInput {
+                submission_id: entry.submission.id.clone(),
+                content: entry.content.clone(),
             });
             false
         });
@@ -893,18 +986,13 @@ impl Session {
                 Ok(())
             }
             BackendEvent::TurnCompleted { status, error } => {
-                if let Some(message) = &error {
-                    self.emit(EventKind::Error {
-                        message: message.clone(),
-                    });
-                }
-                self.complete(status, error).await;
-                self.drain_queue().await
+                self.handle_turn_completed(status, error).await
             }
-            BackendEvent::Idle => {
-                self.close_derived(TurnStatus::Completed).await;
-                self.drain_queue().await
+            BackendEvent::TurnStartFailed { id, error } => {
+                self.handle_turn_start_failed(id, error).await
             }
+            BackendEvent::SteerResolved { id, outcome } => self.resolve_steer(id, outcome).await,
+            BackendEvent::Idle => self.handle_idle().await,
             BackendEvent::Exited(message) => Err(message),
             BackendEvent::Error(message) => {
                 self.emit(EventKind::Error { message });
@@ -912,6 +1000,50 @@ impl Session {
             }
             other => self.handle_meta(other).await,
         }
+    }
+
+    async fn handle_turn_completed(
+        &mut self,
+        status: TurnStatus,
+        error: Option<String>,
+    ) -> Result<(), String> {
+        if let Some(message) = &error {
+            self.emit(EventKind::Error {
+                message: message.clone(),
+            });
+        }
+        self.complete(status, error).await;
+        self.drain_queue().await
+    }
+
+    async fn handle_turn_start_failed(&mut self, id: u64, error: String) -> Result<(), String> {
+        let matches = self
+            .pending_turn_start
+            .as_ref()
+            .is_some_and(|(pending_id, pending_turn)| {
+                *pending_id == id
+                    && self.open_root()
+                    && self.turn_id().as_ref() == Some(pending_turn)
+            });
+        if matches {
+            self.pending_turn_start = None;
+            self.emit(EventKind::Error {
+                message: error.clone(),
+            });
+            self.complete(TurnStatus::Failed, Some(error)).await;
+            self.drain_queue().await?;
+        }
+        Ok(())
+    }
+
+    async fn handle_idle(&mut self) -> Result<(), String> {
+        let status = if self.interrupt_at.is_some() {
+            TurnStatus::Interrupted
+        } else {
+            TurnStatus::Completed
+        };
+        self.close_derived(status).await;
+        self.drain_queue().await
     }
 
     async fn handle_meta(&mut self, event: BackendEvent) -> Result<(), String> {
@@ -934,6 +1066,8 @@ impl Session {
             | BackendEvent::ApprovalWithdrawn { .. }
             | BackendEvent::Subagent(_)
             | BackendEvent::TurnCompleted { .. }
+            | BackendEvent::TurnStartFailed { .. }
+            | BackendEvent::SteerResolved { .. }
             | BackendEvent::Idle
             | BackendEvent::Exited(_)
             | BackendEvent::Error(_) => Ok(()),
@@ -1138,15 +1272,15 @@ mod tests {
                 self.events.take().unwrap(),
             ))
         }
-        async fn start_turn(&mut self, input: &[InputContent]) -> Result<(), String> {
+        async fn start_turn(&mut self, input: &[InputContent]) -> Result<TurnStart, String> {
             self.calls
                 .lock()
                 .unwrap()
                 .push(format!("turn {}", text(input)));
             if let Some(result) = self.start_errors.lock().unwrap().pop_front() {
-                return result;
+                return result.map(|()| TurnStart::Started);
             }
-            Ok(())
+            Ok(TurnStart::Pending(self.calls.lock().unwrap().len() as u64))
         }
         async fn steer(&mut self, input: &[InputContent]) -> Result<Steered, String> {
             self.calls
@@ -1983,8 +2117,8 @@ mod tests {
                     self.events.take().unwrap(),
                 ))
             }
-            async fn start_turn(&mut self, _: &[InputContent]) -> Result<(), String> {
-                Ok(())
+            async fn start_turn(&mut self, _: &[InputContent]) -> Result<TurnStart, String> {
+                Ok(TurnStart::Started)
             }
             async fn steer(&mut self, _: &[InputContent]) -> Result<Steered, String> {
                 Ok(Steered::Accepted)
@@ -2313,5 +2447,159 @@ mod tests {
 
         h.shutdown.cancel();
         let _ = h.task.await;
+    }
+
+    #[tokio::test]
+    async fn async_pending_steer_allows_concurrent_approval_and_rejected_steer_runs_in_order() {
+        let mut h = harness(Steered::Pending(42), RuntimeCapabilities::minimal(), WINDOW).await;
+        h.input("first", InputDelivery::FollowUp).await;
+        h.until(started).await;
+
+        let steered = h.input("second", InputDelivery::Steer).await;
+        let follow = h.input("third", InputDelivery::FollowUp).await;
+        h.until(|kind| matches!(kind, EventKind::QueueUpdated { follow_up, .. } if follow_up.len() == 1))
+            .await;
+
+        h.backend
+            .send(BackendEvent::Approval {
+                id: "ap-pending".into(),
+                request: ApprovalRequest::Information {
+                    title: "ok".into(),
+                    text: "allow".into(),
+                },
+            })
+            .await
+            .unwrap();
+        h.until(|kind| matches!(kind, EventKind::ApprovalRequested { .. }))
+            .await;
+        h.submit(Op::ApprovalResponse {
+            approval_id: ApprovalId("ap-pending".into()),
+            decision: ApprovalDecision::AllowOnce,
+        })
+        .await;
+        h.until(|kind| matches!(kind, EventKind::ApprovalResolved { .. }))
+            .await;
+
+        h.backend
+            .send(BackendEvent::SteerResolved {
+                id: 42,
+                outcome: SteerOutcome::Rejected("busy".into()),
+            })
+            .await
+            .unwrap();
+        let queued = h
+            .until(|kind| matches!(kind, EventKind::QueueUpdated { follow_up, .. } if follow_up.len() == 2))
+            .await;
+        let EventKind::QueueUpdated { follow_up, .. } = queued.last().unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(follow_up[0].submission_id, steered);
+        assert_eq!(follow_up[1].submission_id, follow);
+
+        h.backend.send(completed()).await.unwrap();
+        h.until(is_turn_completed).await;
+        h.until(started).await;
+        assert_eq!(
+            h.calls_len(4).await,
+            [
+                "turn first",
+                "steer second",
+                "answer ap-pending",
+                "turn second"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn async_pending_steer_accepted_joins_turn_and_retract_cancels_pending_steer() {
+        let mut h = harness(Steered::Pending(7), RuntimeCapabilities::minimal(), WINDOW).await;
+        h.input("first", InputDelivery::FollowUp).await;
+        h.until(started).await;
+
+        h.input("joined", InputDelivery::Steer).await;
+        h.backend
+            .send(BackendEvent::SteerResolved {
+                id: 7,
+                outcome: SteerOutcome::Accepted,
+            })
+            .await
+            .unwrap();
+        let seen = h
+            .until(|kind| matches!(kind, EventKind::ItemCompleted { item: Item::Known(KnownItem::UserMessage { content, .. }), .. } if text(content) == "joined"))
+            .await;
+        assert!(
+            !seen
+                .iter()
+                .any(|kind| matches!(kind, EventKind::TurnStarted { .. }))
+        );
+
+        let retracted = h.input("drop me", InputDelivery::Steer).await;
+        h.submit(Op::Retract {
+            submission_ids: vec![retracted.clone()],
+        })
+        .await;
+        let seen = h
+            .until(|kind| matches!(kind, EventKind::InputRetracted { .. }))
+            .await;
+        assert!(seen.iter().any(|kind| matches!(
+            kind,
+            EventKind::InputRetracted { inputs } if inputs.len() == 1 && inputs[0].submission_id == retracted
+        )));
+
+        h.backend
+            .send(BackendEvent::SteerResolved {
+                id: 7,
+                outcome: SteerOutcome::Rejected("late".into()),
+            })
+            .await
+            .unwrap();
+        h.backend.send(completed()).await.unwrap();
+        h.until(is_turn_completed).await;
+        assert_eq!(h.calls(), ["turn first", "steer joined", "steer drop me"]);
+    }
+
+    #[tokio::test]
+    async fn async_turn_start_failure_fails_open_root_turn_and_ignores_late_failure() {
+        let mut h = harness(Steered::Accepted, RuntimeCapabilities::minimal(), WINDOW).await;
+        h.input("first", InputDelivery::FollowUp).await;
+        h.until(started).await;
+        h.input("second", InputDelivery::FollowUp).await;
+        h.until(|kind| matches!(kind, EventKind::QueueUpdated { follow_up, .. } if follow_up.len() == 1))
+            .await;
+
+        h.backend
+            .send(BackendEvent::TurnStartFailed {
+                id: 1,
+                error: "start failed".into(),
+            })
+            .await
+            .unwrap();
+        let failed = h.until(is_turn_completed).await;
+        let EventKind::TurnCompleted { turn } = failed.last().unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(turn.status, TurnStatus::Failed);
+        assert_eq!(turn.error.as_deref(), Some("start failed"));
+        h.until(started).await;
+        h.backend.send(completed()).await.unwrap();
+        h.until(is_turn_completed).await;
+
+        h.backend
+            .send(BackendEvent::TurnStartFailed {
+                id: 1,
+                error: "stale".into(),
+            })
+            .await
+            .unwrap();
+        h.input("third", InputDelivery::FollowUp).await;
+        h.until(started).await;
+        h.backend.send(completed()).await.unwrap();
+        let clean = h.until(is_turn_completed).await;
+        assert!(
+            !clean
+                .iter()
+                .any(|kind| matches!(kind, EventKind::Error { .. })),
+            "stale start failure must not emit error: {clean:?}"
+        );
     }
 }

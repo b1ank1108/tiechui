@@ -1,16 +1,19 @@
 //! Antigravity (`agy acp`) external runtime driver and ACP dialect.
 
 mod errors;
+mod skills;
 mod tools;
 
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::Value;
-use tiechui_protocol::{CommandInfo, ModelInfo, RuntimeCapabilities, SteeringMode, ThinkingLevel};
+use tiechui_protocol::{
+    CommandInfo, CommandKind, ModelInfo, RuntimeCapabilities, SteeringMode, ThinkingLevel,
+};
 use tokio::process::Command;
 
 use crate::acp::{
@@ -182,6 +185,8 @@ fn parse_model_line(line: &str) -> Option<String> {
 #[derive(Default)]
 pub struct AgyDialect {
     root: Mutex<Option<PathRoot>>,
+    cwd: Mutex<Option<PathBuf>>,
+    skills: Mutex<HashSet<String>>,
 }
 
 #[async_trait]
@@ -192,6 +197,9 @@ impl AcpDialect for AgyDialect {
 
     fn launch(&self, _launch: &Launch, params: &StartParams) -> Result<AcpLaunchSpec, String> {
         *self.root.lock().unwrap_or_else(|e| e.into_inner()) = Some(PathRoot::new(&params.cwd));
+        *self.cwd.lock().unwrap_or_else(|e| e.into_inner()) = Some(params.cwd.clone());
+        *self.skills.lock().unwrap_or_else(|e| e.into_inner()) =
+            skills::discover_skill_names(&params.cwd);
         let mut args = vec!["acp".to_owned()];
         if params.mode.as_deref() == Some("yolo") {
             args.push("--dangerously-skip-permissions".to_owned());
@@ -248,6 +256,41 @@ impl AcpDialect for AgyDialect {
             .trim()
             .trim_start_matches('/')
             .eq_ignore_ascii_case("logout")
+    }
+
+    fn classify_commands(&self, commands: &mut [CommandInfo]) {
+        let cwd = self.cwd.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let discovered = match cwd {
+            Some(cwd) => {
+                let fresh = skills::discover_skill_names(&cwd);
+                *self.skills.lock().unwrap_or_else(|e| e.into_inner()) = fresh.clone();
+                fresh
+            }
+            None => self
+                .skills
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+        };
+        for command in commands {
+            if discovered.contains(&command.name) {
+                command.kind = CommandKind::Skill;
+            }
+        }
+    }
+
+    fn command_prompt(&self, name: &str, arguments: &str) -> String {
+        let is_skill = self
+            .skills
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(name);
+        let prefix = if is_skill { '$' } else { '/' };
+        if arguments.is_empty() {
+            format!("{prefix}{name}")
+        } else {
+            format!("{prefix}{name} {arguments}")
+        }
     }
 
     fn on_text_chunk(&self, thinking: bool, text: &str) -> TextDisposition {

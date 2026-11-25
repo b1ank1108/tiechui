@@ -22,14 +22,16 @@ use tiechui_protocol::{
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use crate::backend::{Backend, BackendEvent, CommandAction, StartParams, Started, Steered};
+use crate::backend::{
+    Backend, BackendEvent, CommandAction, StartParams, Started, SteerOutcome, Steered, TurnStart,
+};
 use crate::process::{self, Process, StderrTail, overridable, seconds};
 use crate::registry::{
     Driver, Launch, Probe, parse_version, probe_at_least, resolve_in_path, too_old,
 };
 use crate::rpc::{CallError, Rpc, RpcError};
 use items::Policy;
-use translate::{Shared, Translator, TurnState};
+use translate::{Shared, Translator};
 
 /// The oldest Codex the driver supports: the oldest one whose frames were recorded for it
 /// (0.156.1, which has `turn/steer`, `thread/resume` without turns and sub-agent items). The
@@ -125,11 +127,168 @@ struct Run {
     tasks: Vec<JoinHandle<()>>,
 }
 
+impl Run {
+    fn spawn(&mut self, future: impl std::future::Future<Output = ()> + Send + 'static) {
+        self.tasks.retain(|task| !task.is_finished());
+        self.tasks.push(tokio::spawn(future));
+    }
+}
+
 impl Drop for Run {
     fn drop(&mut self) {
         for task in &self.tasks {
             task.abort();
         }
+    }
+}
+
+struct PendingSteerDispatch {
+    rpc: Arc<Rpc>,
+    shared: Arc<Shared>,
+    events: mpsc::WeakSender<BackendEvent>,
+    thread: String,
+    generation: u64,
+    rpc_id: i64,
+    steer_id: u64,
+    payload: Vec<Value>,
+    timeout: Duration,
+}
+
+enum TurnWait {
+    Active(String),
+    Ended,
+    Closed,
+    TimedOut,
+}
+
+async fn wait_for_turn_id(shared: &Shared, generation: u64, timeout: Duration) -> TurnWait {
+    let mut turns = shared.turn.subscribe();
+    let waited = tokio::time::timeout(
+        timeout,
+        turns.wait_for(|state| {
+            state.generation != generation || state.active.is_some() || !state.awaiting_turn_started
+        }),
+    )
+    .await;
+    match waited {
+        Ok(Ok(state)) if state.generation == generation => match state.active.clone() {
+            Some(turn) => TurnWait::Active(turn),
+            None => TurnWait::Ended,
+        },
+        Ok(Ok(_)) => TurnWait::Ended,
+        Ok(Err(_)) => TurnWait::Closed,
+        Err(_) => TurnWait::TimedOut,
+    }
+}
+
+impl PendingSteerDispatch {
+    async fn run(self) {
+        let turn = match wait_for_turn_id(&self.shared, self.generation, self.timeout).await {
+            TurnWait::Active(turn) => turn,
+            TurnWait::Ended => {
+                send_steer_rejected(&self.events, self.steer_id, "no turn is running".into()).await;
+                return;
+            }
+            TurnWait::Closed => return,
+            TurnWait::TimedOut => {
+                send_steer_rejected(
+                    &self.events,
+                    self.steer_id,
+                    CallError::Timeout.describe("codex", "turn/steer"),
+                )
+                .await;
+                return;
+            }
+        };
+        self.shared.insert_pending_steer(self.rpc_id, self.steer_id);
+        if let Err(error) = self
+            .rpc
+            .write_request(
+                self.rpc_id,
+                "turn/steer",
+                json!({
+                    "threadId": self.thread,
+                    "expectedTurnId": turn,
+                    "input": self.payload,
+                }),
+            )
+            .await
+        {
+            self.shared.take_pending_steer(self.rpc_id);
+            send_steer_rejected(
+                &self.events,
+                self.steer_id,
+                CallError::Closed(error).describe("codex", "turn/steer"),
+            )
+            .await;
+            return;
+        }
+        wait_steer_timeout(self.shared, self.events, self.rpc_id, self.timeout).await;
+    }
+}
+
+async fn send_steer_rejected(events: &mpsc::WeakSender<BackendEvent>, id: u64, reason: String) {
+    if let Some(events) = events.upgrade() {
+        let _ = events
+            .send(BackendEvent::SteerResolved {
+                id,
+                outcome: SteerOutcome::Rejected(reason),
+            })
+            .await;
+    }
+}
+
+async fn wait_steer_timeout(
+    shared: Arc<Shared>,
+    events: mpsc::WeakSender<BackendEvent>,
+    rpc_id: i64,
+    timeout: Duration,
+) {
+    tokio::time::sleep(timeout).await;
+    if let Some(steer_id) = shared.take_pending_steer(rpc_id) {
+        send_steer_rejected(
+            &events,
+            steer_id,
+            CallError::Timeout.describe("codex", "turn/steer"),
+        )
+        .await;
+    }
+}
+
+async fn await_turn_and_interrupt(
+    rpc: Arc<Rpc>,
+    shared: Arc<Shared>,
+    events: mpsc::WeakSender<BackendEvent>,
+    thread: String,
+    generation: u64,
+) {
+    let turn = match wait_for_turn_id(&shared, generation, TURN_ID_WAIT).await {
+        TurnWait::Active(turn) => turn,
+        TurnWait::Ended | TurnWait::Closed => return,
+        TurnWait::TimedOut => {
+            if let Some(events) = events.upgrade() {
+                let _ = events
+                    .send(BackendEvent::Error("the turn did not report its id".into()))
+                    .await;
+            }
+            return;
+        }
+    };
+    let rpc_id = rpc.next_id();
+    if let Err(error) = rpc
+        .write_request(
+            rpc_id,
+            "turn/interrupt",
+            json!({"threadId": thread, "turnId": turn}),
+        )
+        .await
+        && let Some(events) = events.upgrade()
+    {
+        let _ = events
+            .send(BackendEvent::Error(
+                CallError::Closed(error).describe("codex", "turn/interrupt"),
+            ))
+            .await;
     }
 }
 
@@ -150,6 +309,12 @@ impl CodexBackend {
     fn running(&self) -> Result<&Run, String> {
         self.run
             .as_ref()
+            .ok_or_else(|| "codex is not running".into())
+    }
+
+    fn running_mut(&mut self) -> Result<&mut Run, String> {
+        self.run
+            .as_mut()
             .ok_or_else(|| "codex is not running".into())
     }
 
@@ -455,97 +620,120 @@ impl Backend for CodexBackend {
         }
     }
 
-    async fn start_turn(&mut self, input: &[InputContent]) -> Result<(), String> {
+    async fn start_turn(&mut self, input: &[InputContent]) -> Result<TurnStart, String> {
         let thread = self.thread_id()?;
-        let run = self.running()?;
-        run.shared
-            .turn
-            .send_modify(|state| state.awaiting_turn_started = true);
-        let result = run
-            .rpc
-            .call(
-                "turn/start",
-                wire::TurnStartParams {
-                    thread_id: &thread,
-                    input: self.input(input),
-                    cwd: &self.cwd,
-                    model: self.model.as_deref(),
-                    approval_policy: self.policy.approval,
-                    approvals_reviewer: self.policy.reviewer,
-                    sandbox_policy: self.policy.sandbox_policy(),
-                    effort: items::level_effort(self.shown_thinking()),
-                    summary: "auto",
-                },
-                self.timeouts.request,
-            )
-            .await;
-        let started = result
-            .map_err(|error| error.describe("codex", "turn/start"))
-            .and_then(|value| {
-                serde_json::from_value::<wire::TurnResponse>(value)
-                    .map_err(|error| format!("codex turn/start response: {error}"))
-            });
-        match started {
-            Ok(response) => {
-                run.shared
-                    .turn
-                    .send_modify(|state| state.record_turn_id_if_unset(response.turn.id));
-                Ok(())
-            }
-            Err(error) => {
-                run.shared
-                    .turn
-                    .send_modify(|state| state.awaiting_turn_started = false);
-                Err(error)
-            }
+        let params = serde_json::to_value(wire::TurnStartParams {
+            thread_id: &thread,
+            input: self.input(input),
+            cwd: &self.cwd,
+            model: self.model.as_deref(),
+            approval_policy: self.policy.approval,
+            approvals_reviewer: self.policy.reviewer,
+            sandbox_policy: self.policy.sandbox_policy(),
+            effort: items::level_effort(self.shown_thinking()),
+            summary: "auto",
+        })
+        .map_err(|error| error.to_string())?;
+        let timeout = self.timeouts.request;
+        let run = self.running_mut()?;
+        let rpc_id = run.rpc.next_id();
+        let generation = run.shared.begin_turn_start(rpc_id);
+        if let Err(error) = run.rpc.write_request(rpc_id, "turn/start", params).await {
+            run.shared.abort_turn_start(rpc_id, generation);
+            return Err(CallError::Closed(error).describe("codex", "turn/start"));
         }
+        let (shared, events) = (run.shared.clone(), run.events.clone());
+        run.spawn(async move {
+            tokio::time::sleep(timeout).await;
+            if shared.take_pending_turn_start(rpc_id).is_some()
+                && shared.fail_unstarted_turn(generation)
+                && let Some(events) = events.upgrade()
+            {
+                let _ = events
+                    .send(BackendEvent::TurnStartFailed {
+                        id: generation,
+                        error: CallError::Timeout.describe("codex", "turn/start"),
+                    })
+                    .await;
+            }
+        });
+        Ok(TurnStart::Pending(generation))
     }
 
     async fn steer(&mut self, input: &[InputContent]) -> Result<Steered, String> {
         let thread = self.thread_id()?;
-        let run = self.running()?;
-        let Some(turn) = run.shared.turn.borrow().active.clone() else {
+        let payload = self.input(input);
+        let timeout = self.timeouts.request;
+        let run = self.running_mut()?;
+        let state = run.shared.turn.borrow().clone();
+        let rpc_id = run.rpc.next_id();
+        let steer_id = rpc_id as u64;
+        if let Some(turn) = state.active {
+            run.shared.insert_pending_steer(rpc_id, steer_id);
+            if let Err(error) = run
+                .rpc
+                .write_request(
+                    rpc_id,
+                    "turn/steer",
+                    json!({"threadId": thread, "expectedTurnId": turn, "input": payload}),
+                )
+                .await
+            {
+                run.shared.take_pending_steer(rpc_id);
+                return Ok(Steered::Rejected(
+                    CallError::Closed(error).describe("codex", "turn/steer"),
+                ));
+            }
+            let (shared, events) = (run.shared.clone(), run.events.clone());
+            run.spawn(wait_steer_timeout(shared, events, rpc_id, timeout));
+            return Ok(Steered::Pending(steer_id));
+        }
+        if !state.awaiting_turn_started {
             return Ok(Steered::Rejected("no turn is running".into()));
+        }
+        let dispatch = PendingSteerDispatch {
+            rpc: run.rpc.clone(),
+            shared: run.shared.clone(),
+            events: run.events.clone(),
+            thread,
+            generation: state.generation,
+            rpc_id,
+            steer_id,
+            payload,
+            timeout,
         };
-        let result = run
-            .rpc
-            .call(
-                "turn/steer",
-                json!({"threadId": thread, "expectedTurnId": turn, "input": self.input(input)}),
-                self.timeouts.request,
-            )
-            .await;
-        Ok(match result {
-            Ok(_) => Steered::Accepted,
-            Err(error) => Steered::Rejected(error.describe("codex", "turn/steer")),
-        })
+        run.spawn(dispatch.run());
+        Ok(Steered::Pending(steer_id))
     }
 
     async fn interrupt(&mut self) -> Result<(), String> {
         let thread = self.thread_id()?;
-        let run = self.running()?;
-        let mut turns = run.shared.turn.subscribe();
-        // A turn that was just started has no id yet.
-        let state: TurnState = tokio::time::timeout(
-            TURN_ID_WAIT,
-            turns.wait_for(|state| state.active.is_some() || !state.awaiting_turn_started),
-        )
-        .await
-        .map_err(|_| "the turn did not report its id".to_owned())?
-        .map_err(|_| "codex exited".to_owned())?
-        .clone();
-        let Some(turn) = state.active else {
+        let run = self.running_mut()?;
+        let state = run.shared.turn.borrow().clone();
+        if let Some(turn) = state.active {
+            let rpc_id = run.rpc.next_id();
+            return run
+                .rpc
+                .write_request(
+                    rpc_id,
+                    "turn/interrupt",
+                    json!({"threadId": thread, "turnId": turn}),
+                )
+                .await
+                .map_err(|error| CallError::Closed(error).describe("codex", "turn/interrupt"));
+        }
+        if !state.awaiting_turn_started {
             return Ok(());
-        };
-        // The response only says the request was taken; the turn ends with turn/completed.
-        run.rpc
-            .send(
-                "turn/interrupt",
-                json!({"threadId": thread, "turnId": turn}),
-            )
-            .await
-            .map(|_| ())
-            .map_err(|error| error.describe("codex", "turn/interrupt"))
+        }
+        let (rpc, shared, events) = (run.rpc.clone(), run.shared.clone(), run.events.clone());
+        run.spawn(await_turn_and_interrupt(
+            rpc,
+            shared,
+            events,
+            thread,
+            state.generation,
+        ));
+        Ok(())
     }
 
     async fn answer_approval(

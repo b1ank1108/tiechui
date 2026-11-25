@@ -23,7 +23,7 @@ tokio-util.workspace = true
 # `fake-runtime`: a scripted backend registered as runtime `fake`, for tests.
 fake-runtime = []
 
-[target.'cfg(unix)'.dev-dependencies]
+[target.'cfg(unix)'.dependencies]
 libc.workspace = true
 
 [dev-dependencies]

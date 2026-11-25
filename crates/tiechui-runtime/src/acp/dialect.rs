@@ -137,6 +137,16 @@ pub trait AcpDialect: Send + Sync {
         true
     }
 
+    fn classify_commands(&self, _commands: &mut [CommandInfo]) {}
+
+    fn command_prompt(&self, name: &str, arguments: &str) -> String {
+        if arguments.is_empty() {
+            format!("/{name}")
+        } else {
+            format!("/{name} {arguments}")
+        }
+    }
+
     fn on_text_chunk(&self, _thinking: bool, _text: &str) -> TextDisposition {
         TextDisposition::Keep
     }

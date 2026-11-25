@@ -50,6 +50,26 @@ pub(crate) fn has_dispatch(tool: &Tool) -> bool {
     dispatch(tool).is_some()
 }
 
+pub(crate) fn update_dispatch(tool: &mut Tool, records: &[AgentDispatch]) -> bool {
+    let Some(output) = tool.output.as_mut() else {
+        return false;
+    };
+    let Ok(existing) = serde_json::from_value::<AgentDispatch>(output["details"].clone()) else {
+        return false;
+    };
+    let Some(latest) = records.iter().find(|record| record.id == existing.id) else {
+        return false;
+    };
+    if (!existing.background && !latest.background) || existing == *latest {
+        return false;
+    }
+    let Ok(value) = serde_json::to_value(latest) else {
+        return false;
+    };
+    output["details"] = value;
+    true
+}
+
 fn preview(text: &str, width: usize) -> String {
     let text = plain(text).split_whitespace().collect::<Vec<_>>().join(" ");
     wrap::fit(vec![Span::raw(text)], width, true).to_string()
