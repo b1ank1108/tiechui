@@ -6,7 +6,9 @@ use std::time::{Duration, Instant};
 
 use ratatui_core::text::Line;
 use serde_json::Value;
-use tiechui_protocol::{InputContent, Item, ItemId, KnownItem, Turn, TurnStatus};
+use tiechui_protocol::{
+    BackgroundNotification, InputContent, Item, ItemId, KnownItem, Turn, TurnStatus,
+};
 
 use crate::activity;
 use crate::cells::Cell;
@@ -427,6 +429,19 @@ impl Transcript {
         }
     }
 
+    pub fn custom_completed(&mut self, item: &Item) {
+        let Some(notification) = BackgroundNotification::from_item(item) else {
+            return;
+        };
+        if notification.notifications.is_empty() {
+            return;
+        }
+        self.finish_stream(None);
+        self.flush(true);
+        self.after_tools = false;
+        self.push(Cell::Notifications(notification.notifications));
+    }
+
     /// Ends a turn; `worked` is the active time of a normally completed turn.
     pub fn turn_completed(&mut self, status: TurnStatus, worked: Option<Duration>) {
         self.finish_stream(None);
@@ -475,8 +490,9 @@ impl Transcript {
     pub fn replay(&mut self, turns: &[Turn], now: Instant) {
         for turn in turns {
             for item in &turn.items {
-                if let Item::Known(item) = item {
-                    self.completed(item.clone(), now);
+                match item {
+                    Item::Known(item) => self.completed(item.clone(), now),
+                    Item::Custom { .. } => self.custom_completed(item),
                 }
             }
             self.finish_stream(None);

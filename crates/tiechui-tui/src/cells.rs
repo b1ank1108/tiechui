@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use ratatui_core::style::{Modifier, Style};
 use ratatui_core::text::{Line, Span};
+use tiechui_protocol::{NotificationItem, NotificationOutcome};
 
 use crate::activity;
 use crate::markdown;
@@ -27,6 +28,8 @@ pub enum Cell {
     ThinkingSummary(String),
     /// One group from `tools::groups`.
     Tools(Vec<Tool>),
+    /// Compact single-line notifications for settled background subagents or shells.
+    Notifications(Vec<NotificationItem>),
     /// Between tool activity and the answer that follows it.
     Separator,
     Worked(Duration),
@@ -185,6 +188,10 @@ impl Cell {
                 }
             }
             Cell::Tools(tools) => tools::render(tools, width, theme, view),
+            Cell::Notifications(items) => items
+                .iter()
+                .map(|item| notification_line(item, width, theme))
+                .collect(),
             Cell::Separator => vec![Line::from(Span::styled("─".repeat(width), theme.dim))],
             Cell::Worked(duration) => {
                 let label = format!(" Worked for {} ", activity::elapsed(*duration));
@@ -417,4 +424,45 @@ fn checkpoint(
         }
     }
     lines
+}
+
+fn notification_line(item: &NotificationItem, width: usize, theme: &Theme) -> Line<'static> {
+    let (outcome_text, outcome_style) = match item.outcome {
+        NotificationOutcome::Completed => ("已完成", theme.success),
+        NotificationOutcome::Failed => ("失败", theme.error),
+        NotificationOutcome::Stopped => ("已停止", theme.dim),
+    };
+    let at = crate::rewind::time(item.timestamp);
+    let mut suffix = vec![
+        Span::styled(" · ", theme.dim),
+        Span::styled(outcome_text, outcome_style),
+    ];
+    if !at.is_empty() {
+        suffix.push(Span::styled(format!(" · {at}"), theme.dim));
+    }
+    let suffix_width: usize = suffix.iter().map(|span| wrap::width(&span.content)).sum();
+    let raw_label = item
+        .name
+        .as_deref()
+        .map(notification_label)
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| notification_label(&item.task_id));
+    let label = if width > 2 + suffix_width {
+        wrap::fit(vec![Span::raw(raw_label)], width - 2 - suffix_width, true).to_string()
+    } else {
+        raw_label
+    };
+    let mut spans = vec![
+        Span::styled("• ", theme.dim),
+        Span::styled(label, theme.secondary),
+    ];
+    spans.extend(suffix);
+    wrap::fit(spans, width, true)
+}
+
+fn notification_label(text: &str) -> String {
+    tools::plain(text)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }

@@ -370,7 +370,7 @@ pub(crate) fn clean(text: &str) -> String {
         })
         .collect()
 }
-fn time(timestamp: u64) -> String {
+pub(crate) fn time(timestamp: u64) -> String {
     if timestamp == 0 {
         return String::new();
     }

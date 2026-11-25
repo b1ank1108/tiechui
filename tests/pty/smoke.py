@@ -1734,10 +1734,24 @@ def subagents(f):
     f.mock.replies[6].release.set()
     s.wait("BG_CONTINUATION_SUMMARY", absent="1 agent")
     s.wait("BG_CONTINUATION_SUMMARY", absent="esc to interrupt")
-    s.check("<task-notification>" not in s.screen.text(), "Hidden continuation leaked user bubble to transcript")
-    s.check("<task-notification>" in json.dumps(f.mock.requests[8]), "Continuation request missed <task-notification>")
+    screen = s.screen.text()
+    wakeup = json.dumps(f.mock.requests[8])
+    s.check("<task-notification>" not in screen, "Legacy <task-notification> leaked to transcript")
+    s.check("<task-notification>" not in wakeup, "Continuation request still contains <task-notification>")
+    s.check("Background subagent finished." not in screen, "Hidden continuation pointer text leaked to transcript")
+    s.check("subagent_result" in wakeup and "ag3" in wakeup, "Continuation request missed pointer for ag3")
+    s.check("BG_PROMOTED_CHILD_OUT" not in wakeup, "Continuation request leaked raw child output")
+    s.check("• ag3 · 已完成 ·" in screen, "Compact notification line missing from transcript")
     s.check(len(f.mock.requests) == 9, "Unexpected provider request count after continuation")
     s.exit()
+    resumed = f.start("--resume")
+    resumed.send("\r")
+    resumed.wait("BG_CONTINUATION_SUMMARY", absent="── Resume ──")
+    resumed_screen = resumed.screen.text()
+    resumed.check("• ag3 · 已完成 ·" in resumed_screen, "Compact notification line missing after --resume")
+    resumed.check("Background subagent finished." not in resumed_screen, "Pointer text leaked after --resume")
+    resumed.check("<task-notification>" not in resumed_screen, "Legacy tag leaked after --resume")
+    resumed.exit()
 
 
 def shells(f):
@@ -1767,8 +1781,14 @@ def shells(f):
     (f.cwd / "release_sh").write_text("go")
     s.wait("SHELL_CONT_SUMMARY", absent="1 shell")
     s.wait("SHELL_CONT_SUMMARY", absent="esc to interrupt")
-    s.check("A background shell task finished:" in json.dumps(f.mock.requests[2]),
+    screen = s.screen.text()
+    wakeup = json.dumps(f.mock.requests[2])
+    s.check("<task-notification>" not in screen, "Legacy <task-notification> leaked to transcript")
+    s.check("A background shell task finished:" not in screen, "Shell pointer text leaked to transcript")
+    s.check("• sh run.sh · 已完成 ·" in screen, "Compact shell notification line missing from transcript")
+    s.check("A background shell task finished:" in wakeup,
             "Shell completion notification missing from continuation request")
+    s.check("SHELL_FINISHED" not in wakeup, "Continuation request leaked raw shell stdout")
     s.check(len(f.mock.requests) == 3, "Unexpected provider request count in shells case")
     s.exit()
 

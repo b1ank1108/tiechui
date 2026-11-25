@@ -807,15 +807,15 @@ impl App {
                 ..
             } => self.transcript.started(item, now),
             EventKind::ItemDelta { item_id, delta, .. } => self.transcript.delta(&item_id, &delta),
-            EventKind::ItemCompleted {
-                item: Item::Known(item),
-                ..
-            } => {
-                if matches!(item, KnownItem::Compaction { .. }) {
-                    self.session.compacted = true;
+            EventKind::ItemCompleted { item, .. } => match item {
+                Item::Known(item) => {
+                    if matches!(item, KnownItem::Compaction { .. }) {
+                        self.session.compacted = true;
+                    }
+                    self.transcript.completed(item, now);
                 }
-                self.transcript.completed(item, now);
-            }
+                Item::Custom { .. } => self.transcript.custom_completed(&item),
+            },
             EventKind::TurnCompleted { turn } => {
                 self.release_index();
                 self.retry_waiting = false;

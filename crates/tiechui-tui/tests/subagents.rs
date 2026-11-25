@@ -453,6 +453,11 @@ fn background_cells_two_second_hint_task_ids_and_subagent_tools_render() {
         ),
         ("subagent_stop", json!({"id": "ag1"}), "Stopped ag1."),
         ("subagent_list", json!({}), "ag1  background  running"),
+        (
+            "subagent_result",
+            json!({"id": "ag1"}),
+            "ag1 · Completed · result body",
+        ),
     ] {
         let mut plain_tool = Tool::new(name.into(), name.into(), args);
         plain_tool.output =
@@ -775,4 +780,325 @@ fn viewer_defers_parent_approval_and_empty_composer_shortcut_respects_drafts() {
     app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
     assert!(app.pager_frame(20).is_none());
     assert!(support::dump(&app.live().0).contains("QUEUED_APPROVAL"));
+}
+
+fn notification_item(
+    source: NotificationSource,
+    task_id: &str,
+    name: Option<&str>,
+    outcome: NotificationOutcome,
+    timestamp: u64,
+) -> NotificationItem {
+    NotificationItem {
+        source,
+        task_id: task_id.into(),
+        name: name.map(str::to_owned),
+        outcome,
+        summary: "summary".into(),
+        detail: None,
+        timestamp,
+    }
+}
+
+fn has_hh_mm_suffix(line: &str, prefix: &str) -> bool {
+    let Some(rest) = line.strip_prefix(prefix) else {
+        return false;
+    };
+    let bytes = rest.as_bytes();
+    bytes.len() == 5
+        && bytes[0].is_ascii_digit()
+        && bytes[1].is_ascii_digit()
+        && bytes[2] == b':'
+        && bytes[3].is_ascii_digit()
+        && bytes[4].is_ascii_digit()
+}
+
+#[test]
+fn background_notifications_render_compact_rows_once_live_and_on_resume() {
+    use tiechui_tui::{App, Options};
+
+    let theme = Theme::fixture(ColorLevel::TrueColor, false);
+    let event = |event| Event {
+        submission_id: None,
+        thread_id: ThreadId("main".into()),
+        epoch: SessionEpoch(0),
+        event,
+    };
+    let ts = 1_732_497_900_000_u64;
+    let single = BackgroundNotification {
+        id: ItemId("notif-1".into()),
+        notifications: vec![notification_item(
+            NotificationSource::Subagent,
+            "ag3",
+            None,
+            NotificationOutcome::Completed,
+            ts,
+        )],
+    }
+    .into_item();
+    let batched = BackgroundNotification {
+        id: ItemId("notif-2".into()),
+        notifications: vec![
+            notification_item(
+                NotificationSource::Subagent,
+                "ag4",
+                Some("reviewer"),
+                NotificationOutcome::Failed,
+                ts,
+            ),
+            notification_item(
+                NotificationSource::Shell,
+                "sh1",
+                Some("sh run.sh"),
+                NotificationOutcome::Stopped,
+                ts,
+            ),
+            notification_item(
+                NotificationSource::Subagent,
+                "ag5",
+                Some("   "),
+                NotificationOutcome::Completed,
+                0,
+            ),
+        ],
+    }
+    .into_item();
+    let empty = BackgroundNotification {
+        id: ItemId("notif-empty".into()),
+        notifications: vec![],
+    }
+    .into_item();
+    let other = Item::Custom {
+        kind: "other.event".into(),
+        payload: Default::default(),
+    };
+    let reply = Item::Known(KnownItem::AssistantMessage {
+        id: ItemId("asst-1".into()),
+        text: "SUMMARY_AFTER_WAKEUP".into(),
+    });
+
+    let mut live = App::new(theme.clone(), 80, Options::default());
+    live.resize(80, 24);
+    live.event(event(EventKind::ThreadStarted {
+        thread: Thread {
+            id: ThreadId("main".into()),
+            epoch: SessionEpoch(0),
+            turns: vec![],
+        },
+        replay: false,
+    }));
+    live.take_history();
+    live.event(event(EventKind::TurnStarted {
+        turn: Turn {
+            id: TurnId("t1".into()),
+            status: TurnStatus::InProgress,
+            items: vec![],
+            started_at: 0,
+            ended_at: None,
+            error: None,
+        },
+    }));
+    for item in [&single, &empty, &other, &batched] {
+        live.event(event(EventKind::ItemStarted {
+            turn_id: TurnId("t1".into()),
+            item: item.clone(),
+        }));
+        live.event(event(EventKind::ItemCompleted {
+            turn_id: TurnId("t1".into()),
+            item: item.clone(),
+        }));
+    }
+    live.event(event(EventKind::ItemCompleted {
+        turn_id: TurnId("t1".into()),
+        item: reply.clone(),
+    }));
+    live.event(event(EventKind::TurnCompleted {
+        turn: Turn {
+            id: TurnId("t1".into()),
+            status: TurnStatus::Completed,
+            items: vec![],
+            started_at: 0,
+            ended_at: None,
+            error: None,
+        },
+    }));
+
+    let history = live.take_history();
+    let lines: Vec<String> = history.iter().map(ToString::to_string).collect();
+    let joined = lines.join("\n");
+    assert_eq!(
+        lines.iter().filter(|l| l.contains("ag3")).count(),
+        1,
+        "live ItemStarted + ItemCompleted must render notification once:\n{joined}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| has_hh_mm_suffix(l, "• ag3 · 已完成 · ")),
+        "expected single subagent compact notification row:\n{joined}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| has_hh_mm_suffix(l, "• reviewer · 失败 · ")),
+        "expected named failed subagent row:\n{joined}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| has_hh_mm_suffix(l, "• sh run.sh · 已停止 · ")),
+        "expected stopped shell row:\n{joined}"
+    );
+    assert!(
+        lines.iter().any(|l| l == "• ag5 · 已完成"),
+        "expected blank-name fallback and zero-timestamp row without trailing separator:\n{joined}"
+    );
+    assert!(
+        !joined.contains("› "),
+        "notification turn must not render a user bubble:\n{joined}"
+    );
+    assert!(joined.contains("• SUMMARY_AFTER_WAKEUP"), "{joined}");
+
+    let span_style = |needle: &str| {
+        history
+            .iter()
+            .flat_map(|line| &line.spans)
+            .find(|span| span.content.contains(needle))
+            .map(|span| span.style)
+    };
+    assert_eq!(span_style("已完成"), Some(theme.success));
+    assert_eq!(span_style("失败"), Some(theme.error));
+    assert_eq!(span_style("已停止"), Some(theme.dim));
+
+    let plain_frame = |frame: &[ratatui_core::text::Line<'_>]| {
+        frame
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let live_frame = live.main_frame().0;
+    let fullscreen_live = plain_frame(&live_frame);
+    assert!(
+        fullscreen_live.contains("• ag3 · 已完成 · "),
+        "{fullscreen_live}"
+    );
+    assert!(
+        fullscreen_live.contains("• reviewer · 失败 · "),
+        "{fullscreen_live}"
+    );
+    assert!(
+        fullscreen_live.contains("• sh run.sh · 已停止 · "),
+        "{fullscreen_live}"
+    );
+
+    let mut resumed = App::new(theme, 80, Options::default());
+    resumed.resize(80, 24);
+    resumed.event(event(EventKind::ThreadStarted {
+        thread: Thread {
+            id: ThreadId("main".into()),
+            epoch: SessionEpoch(0),
+            turns: vec![Turn {
+                id: TurnId("t1".into()),
+                status: TurnStatus::Completed,
+                items: vec![single, empty, other, batched, reply],
+                started_at: 0,
+                ended_at: Some(0),
+                error: None,
+            }],
+        },
+        replay: false,
+    }));
+    let resumed_history: Vec<String> = resumed
+        .take_history()
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(resumed_history, lines);
+    let resumed_frame = resumed.main_frame().0;
+    assert_eq!(support::dump(&resumed_frame), support::dump(&live_frame));
+}
+
+#[test]
+fn background_notification_truncates_long_and_escaped_names_to_single_line() {
+    use tiechui_tui::{App, Options, wrap};
+
+    let theme = Theme::fixture(ColorLevel::TrueColor, false);
+    let ts = 1_732_497_900_000_u64;
+    let items = vec![
+        notification_item(
+            NotificationSource::Shell,
+            "sh1",
+            Some("cargo test --workspace --all-features --locked --verbose"),
+            NotificationOutcome::Completed,
+            ts,
+        ),
+        notification_item(
+            NotificationSource::Subagent,
+            "ag2",
+            Some("\x1b[31mbuild\x1b[0m\nsecond line"),
+            NotificationOutcome::Failed,
+            ts,
+        ),
+    ];
+    let custom = BackgroundNotification {
+        id: ItemId("notif-narrow".into()),
+        notifications: items,
+    }
+    .into_item();
+
+    for width in [80, 40, 12] {
+        let mut app = App::new(theme.clone(), width, Options::default());
+        app.event(Event {
+            submission_id: None,
+            thread_id: ThreadId("main".into()),
+            epoch: SessionEpoch(0),
+            event: EventKind::ThreadStarted {
+                thread: Thread {
+                    id: ThreadId("main".into()),
+                    epoch: SessionEpoch(0),
+                    turns: vec![Turn {
+                        id: TurnId("t1".into()),
+                        status: TurnStatus::Completed,
+                        items: vec![custom.clone()],
+                        started_at: 0,
+                        ended_at: Some(0),
+                        error: None,
+                    }],
+                },
+                replay: false,
+            },
+        });
+        let lines = app.take_history();
+        assert_eq!(
+            lines.len(),
+            2,
+            "each notification must render as a single line at width {width}: {lines:?}"
+        );
+        for line in &lines {
+            assert!(
+                wrap::line_width(line) <= width,
+                "line exceeded width {width}: {line}"
+            );
+            let rendered = line.to_string();
+            assert!(
+                !rendered.contains('\x1b'),
+                "ANSI escape leaked: {rendered:?}"
+            );
+            assert!(!rendered.contains('\n'), "newline leaked: {rendered:?}");
+        }
+        if width == 40 {
+            let first = lines[0].to_string();
+            assert!(first.contains('…'), "expected truncated command: {first}");
+            assert!(
+                first.contains(" · 已完成 · "),
+                "outcome and timestamp should remain visible when label truncates: {first}"
+            );
+            let second = lines[1].to_string();
+            assert!(
+                second.starts_with("• build second line · 失败 · "),
+                "expected sanitized single-line name: {second}"
+            );
+        }
+    }
 }
