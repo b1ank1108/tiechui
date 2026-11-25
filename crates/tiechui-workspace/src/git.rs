@@ -94,7 +94,25 @@ fn decode_output(output: std::process::Output) -> Result<(String, String)> {
     decode_status_output(output.status, &output.stdout, &output.stderr)
 }
 
-pub(crate) fn decode_status_output(
+pub(crate) fn decode_status_bytes(
+    status: std::process::ExitStatus,
+    stdout_bytes: &[u8],
+    stderr_bytes: &[u8],
+) -> Result<Vec<u8>> {
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(stderr_bytes);
+        let stdout = String::from_utf8_lossy(stdout_bytes);
+        let message = if stderr.trim().is_empty() {
+            stdout.trim()
+        } else {
+            stderr.trim()
+        };
+        return fail(message);
+    }
+    Ok(stdout_bytes.to_vec())
+}
+
+fn decode_status_output(
     status: std::process::ExitStatus,
     stdout_bytes: &[u8],
     stderr_bytes: &[u8],
@@ -114,30 +132,6 @@ pub(crate) fn decode_status_output(
 
 pub(crate) fn git(root: &Path, args: &[&str], env: &BTreeMap<String, String>) -> Result<String> {
     Ok(output(command("git", root, args, env))?.0)
-}
-
-pub(crate) fn git_with_stdin(
-    root: &Path,
-    args: &[&str],
-    stdin_bytes: &[u8],
-    env: &BTreeMap<String, String>,
-) -> Result<String> {
-    let mut cmd = command("git", root, args, env);
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd.spawn()?;
-    let child_stdin = child.stdin.take();
-    let out = std::thread::scope(|scope| {
-        if let Some(mut pipe) = child_stdin {
-            scope.spawn(move || {
-                use std::io::Write;
-                let _ = pipe.write_all(stdin_bytes);
-            });
-        }
-        child.wait_with_output()
-    })?;
-    Ok(decode_output(out)?.0)
 }
 
 fn git_with(

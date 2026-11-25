@@ -4,13 +4,13 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::{Result, fail, git};
+use crate::{Result, fail, git, worktree_snapshot};
 
 const MAX_CARRY_FILES: usize = 2_000;
 const MAX_CARRY_BYTES: u64 = 200 * 1024 * 1024;
 
 pub(crate) struct CarriedSnapshot {
-    temp_dir: TempIndexDir,
+    _temp_dir: TempIndexDir,
     tree_oid: Option<String>,
     deleted: Vec<String>,
     non_deleted: Vec<String>,
@@ -55,22 +55,20 @@ pub(crate) fn capture_uncommitted(
     let temp_dir = TempIndexDir::create()?;
     let capture_index = temp_dir.path.join("capture.index");
     let idx_env = env_with_index(env, &capture_index)?;
-    git::git(&toplevel, &["read-tree", "HEAD"], &idx_env)?;
-    let porcelain = git::git(
-        &toplevel,
-        &[
-            "status",
-            "--porcelain=v1",
-            "-z",
-            "--untracked-files=all",
-            "--ignore-submodules=all",
-        ],
-        &idx_env,
-    )?;
+    let read_args = worktree_snapshot::with_no_eol_args(&["read-tree", "HEAD"]);
+    git::git(&toplevel, &read_args, &idx_env)?;
+    let status_args = worktree_snapshot::with_no_eol_args(&[
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--untracked-files=all",
+        "--ignore-submodules=all",
+    ]);
+    let porcelain = git::git(&toplevel, &status_args, &idx_env)?;
     let (deleted, non_deleted) = collect_status_paths(&toplevel, &porcelain, true)?;
     let tree_oid = stage_carried_tree(&toplevel, &idx_env, &deleted, &non_deleted)?;
     Ok(CarriedSnapshot {
-        temp_dir,
+        _temp_dir: temp_dir,
         tree_oid,
         deleted,
         non_deleted,
@@ -86,13 +84,7 @@ fn stage_carried_tree(
     if non_deleted.is_empty() {
         return Ok(None);
     }
-    let stdin_bytes = encode_nul_paths(deleted, non_deleted);
-    git::git_with_stdin(
-        toplevel,
-        &["update-index", "--add", "--remove", "-z", "--stdin"],
-        &stdin_bytes,
-        idx_env,
-    )?;
+    worktree_snapshot::stage_raw_changes_with_env(toplevel, idx_env, deleted, non_deleted)?;
     let tree = git::git(toplevel, &["write-tree"], idx_env)?;
     Ok(Some(tree.trim().to_owned()))
 }
@@ -105,20 +97,7 @@ impl CarriedSnapshot {
         let Some(tree_oid) = &self.tree_oid else {
             return Ok(());
         };
-        for rel in &self.non_deleted {
-            prepare_checkout_target(wt_path, rel)?;
-        }
-        let replay_index = self.temp_dir.path.join("replay.index");
-        let idx_env = env_with_index(env, &replay_index)?;
-        git::git(wt_path, &["read-tree", tree_oid], &idx_env)?;
-        let stdin_bytes = encode_nul_paths(&[], &self.non_deleted);
-        git::git_with_stdin(
-            wt_path,
-            &["checkout-index", "-f", "-z", "--stdin"],
-            &stdin_bytes,
-            &idx_env,
-        )?;
-        Ok(())
+        worktree_snapshot::checkout_tree_paths_with_env(wt_path, tree_oid, &self.non_deleted, env)
     }
 }
 
@@ -261,7 +240,7 @@ pub(crate) fn encode_nul_paths(first: &[String], second: &[String]) -> Vec<u8> {
     out
 }
 
-fn safe_join_rel(wt_path: &Path, rel: &str) -> Result<PathBuf> {
+pub(crate) fn safe_join_rel(wt_path: &Path, rel: &str) -> Result<PathBuf> {
     let mut joined = wt_path.to_path_buf();
     for comp in Path::new(rel).components() {
         match comp {

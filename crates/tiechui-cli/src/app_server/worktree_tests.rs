@@ -2337,3 +2337,116 @@ async fn checkpoint_refs_isolate_forks_clean_on_trash_rewind_and_orphan_sweep() 
     assert_doctor_ok(&home).await;
     client.close().await;
 }
+
+#[tokio::test]
+async fn autocrlf_true_app_server_carry_snapshot_rewind_and_turn_undo_keep_exact_lf_bytes() {
+    use sha2::{Digest, Sha256};
+
+    let sha256 =
+        |path: &Path| -> String { format!("{:x}", Sha256::digest(std::fs::read(path).unwrap())) };
+
+    let Some(home) = isolated_home_child(
+        "TC_WT_AUTOCRLF_HOME",
+        "app_server::worktree_tests::autocrlf_true_app_server_carry_snapshot_rewind_and_turn_undo_keep_exact_lf_bytes",
+    ) else {
+        return;
+    };
+    tiechui_config::private::create_dir_all(&home).unwrap();
+    let workspace_dir = tempfile::tempdir().unwrap();
+    let repo = workspace_dir.path().join("autocrlf-app-repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-b", "main"]);
+    git(&repo, &["config", "core.autocrlf", "true"]);
+
+    let committed_lf = b"line-a\nline-b\n";
+    let force_crlf_lf = b"cfg-1\ncfg-2\n";
+    let carried_lf = b"carry-1\ncarry-2\n";
+    std::fs::write(
+        repo.join(".gitattributes"),
+        b"* text=auto\n*.crlf text eol=crlf\n",
+    )
+    .unwrap();
+    std::fs::write(repo.join("keep.txt"), committed_lf).unwrap();
+    std::fs::write(repo.join("force.crlf"), force_crlf_lf).unwrap();
+    git(
+        &repo,
+        &["-c", "core.autocrlf=false", "-c", "core.eol=lf", "add", "."],
+    );
+    git(&repo, &["commit", "-m", "init lf"]);
+    std::fs::write(repo.join("keep.txt"), committed_lf).unwrap();
+    std::fs::write(repo.join("force.crlf"), force_crlf_lf).unwrap();
+    std::fs::write(repo.join("carried.txt"), carried_lf).unwrap();
+
+    let expected_keep = sha256(&repo.join("keep.txt"));
+    let expected_force = sha256(&repo.join("force.crlf"));
+    let expected_carried = sha256(&repo.join("carried.txt"));
+
+    let (_mock, mut client) = setup_mock_server_and_client(
+        &home,
+        vec![
+            sse_tool_calls(&[(
+                "call-eol-1",
+                "write",
+                json!({ "path": "keep.txt", "content": "turn1-a\nturn1-b\n" }),
+            )]),
+            sse_chat("turn 1 ok"),
+            sse_tool_calls(&[(
+                "call-eol-2",
+                "bash",
+                json!({ "command": "printf 'mutated\\r\\n' > force.crlf && printf 'mutated\\r\\n' > carried.txt" }),
+            )]),
+            sse_chat("turn 2 ok"),
+        ],
+    )
+    .await;
+
+    let wt: WorktreeEntry = client
+        .call_ok(
+            "worktree/create",
+            json!({ "root": repo, "carry_changes": true }),
+        )
+        .await;
+    let wt_path = Path::new(&wt.path);
+    assert_eq!(sha256(&wt_path.join("keep.txt")), expected_keep);
+    assert_eq!(sha256(&wt_path.join("force.crlf")), expected_force);
+    assert_eq!(sha256(&wt_path.join("carried.txt")), expected_carried);
+
+    let (opened, turn1_item, turn2_item) = open_yolo_two_turns(&mut client, wt_path).await;
+    let turn1_keep_hash = sha256(&wt_path.join("keep.txt"));
+
+    let rewound: SessionRewindResult = client
+        .call_ok(
+            "session/rewind",
+            json!({
+                "thread_id": opened.thread_id,
+                "item_id": turn2_item,
+                "mode": "snapshot"
+            }),
+        )
+        .await;
+    assert_eq!(rewound.mode, RewindMode::Snapshot);
+    assert_eq!(sha256(&wt_path.join("keep.txt")), turn1_keep_hash);
+    assert_eq!(sha256(&wt_path.join("force.crlf")), expected_force);
+    assert_eq!(sha256(&wt_path.join("carried.txt")), expected_carried);
+
+    let after_snap: Snapshot = client
+        .call_ok("session/snapshot", json!({ "thread_id": opened.thread_id }))
+        .await;
+    let remaining_items = snapshot_user_item_ids(&after_snap);
+    assert!(remaining_items[0].starts_with(&turn1_item));
+
+    let undone: TurnChanges = client
+        .call_ok(
+            "turn/undo",
+            json!({ "thread_id": opened.thread_id, "item_id": remaining_items[0] }),
+        )
+        .await;
+    assert!(undone.reverted);
+    assert_eq!(sha256(&wt_path.join("keep.txt")), expected_keep);
+    assert_eq!(
+        std::fs::read(wt_path.join("keep.txt")).unwrap(),
+        committed_lf
+    );
+
+    client.close().await;
+}

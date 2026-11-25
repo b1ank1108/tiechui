@@ -3622,3 +3622,80 @@ async fn delayed_end_snapshot_does_not_block_turn_completed_while_changes_and_ne
         fixture.mismatches()
     );
 }
+
+#[tokio::test]
+async fn external_turn_undo_preserves_exact_lf_bytes_under_autocrlf_true_and_gitattributes() {
+    let fixture = Fixture::new();
+    git(&fixture.cwd, &["init", "-q"]);
+    git(&fixture.cwd, &["config", "core.autocrlf", "true"]);
+    std::fs::create_dir_all(fixture.cwd.join("src")).unwrap();
+    let orig_ts = b"export const a = 1;\nexport const b = 2;\n";
+    let orig_crlf = b"key=one\nval=two\n";
+    let edited_ts = b"export const a = 10;\nexport const b = 20;\n";
+    let edited_crlf = b"key=ten\nval=twenty\n";
+    std::fs::write(
+        fixture.cwd.join(".gitattributes"),
+        b"* text=auto\n*.crlf text eol=crlf\n",
+    )
+    .unwrap();
+    std::fs::write(fixture.cwd.join("src/hello.ts"), orig_ts).unwrap();
+    std::fs::write(fixture.cwd.join("config.crlf"), orig_crlf).unwrap();
+    git(
+        &fixture.cwd,
+        &["-c", "core.autocrlf=false", "-c", "core.eol=lf", "add", "."],
+    );
+    git(&fixture.cwd, &["commit", "-q", "-m", "init lf"]);
+    std::fs::write(fixture.cwd.join("src/hello.ts"), orig_ts).unwrap();
+    std::fs::write(fixture.cwd.join("config.crlf"), orig_crlf).unwrap();
+
+    let mut steps = handshake(("never", "danger-full-access"));
+    steps.extend(turn_start("edit lf files", TURN));
+    steps.push(write_step(
+        "src/hello.ts",
+        std::str::from_utf8(edited_ts).unwrap(),
+    ));
+    steps.push(write_step(
+        "config.crlf",
+        std::str::from_utf8(edited_crlf).unwrap(),
+    ));
+    steps.push(turn_done(TURN, "completed"));
+    fixture.script(steps);
+
+    let mut client = fixture.client();
+    let opened = open(&mut client, &fixture, Some("yolo")).await;
+    let thread = opened.thread_id.0.clone();
+    let item = run_turn(&mut client, &thread, "edit lf files").await;
+
+    let check = client.ok("turn/check", at(&thread, &item)).await;
+    assert_eq!(
+        check,
+        json!({"safe": ["config.crlf", "src/hello.ts"], "unsafe": [], "ignored": []})
+    );
+
+    let undone = client.ok("turn/undo", at(&thread, &item)).await;
+    assert_eq!(undone["reverted"], true, "{undone}");
+    assert_eq!(
+        std::fs::read(fixture.cwd.join("src/hello.ts")).unwrap(),
+        orig_ts
+    );
+    assert_eq!(
+        std::fs::read(fixture.cwd.join("config.crlf")).unwrap(),
+        orig_crlf
+    );
+
+    let redone = client.ok("turn/undo", at(&thread, &item)).await;
+    assert_eq!(redone["reverted"], false, "{redone}");
+    assert_eq!(
+        std::fs::read(fixture.cwd.join("src/hello.ts")).unwrap(),
+        edited_ts
+    );
+    assert_eq!(
+        std::fs::read(fixture.cwd.join("config.crlf")).unwrap(),
+        edited_crlf
+    );
+    assert!(
+        fixture.mismatches().is_empty(),
+        "{:?}",
+        fixture.mismatches()
+    );
+}

@@ -1982,6 +1982,142 @@ fn checkpoint_ref_pin_delete_and_orphan_sweep_preserve_active_and_pass_fsck() {
     );
 }
 
+#[test]
+fn autocrlf_true_and_gitattributes_preserve_exact_lf_bytes_across_carry_snapshot_and_checkout() {
+    use sha2::{Digest, Sha256};
+
+    let sha256 =
+        |path: &Path| -> String { format!("{:x}", Sha256::digest(std::fs::read(path).unwrap())) };
+
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let repo = temp.path().join("autocrlf-repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-b", "main"]);
+    git(&repo, &["config", "core.autocrlf", "true"]);
+
+    let gitattributes = b"* text=auto\n*.crlf text eol=crlf\n";
+    let committed_lf = b"alpha\nbeta\ngamma\n";
+    let force_crlf_lf = b"line1\nline2\n";
+    let modified_before = b"orig-1\norig-2\n";
+    let modified_after = b"carried-1\ncarried-2\n";
+    let untracked_lf = b"new-1\nnew-2\n";
+    let binary_bytes = b"\x00\xff\xfehello\nworld\r\n\x01";
+
+    std::fs::write(repo.join(".gitattributes"), gitattributes).unwrap();
+    std::fs::write(repo.join("committed.txt"), committed_lf).unwrap();
+    std::fs::write(repo.join("force.crlf"), force_crlf_lf).unwrap();
+    std::fs::write(repo.join("modified.txt"), modified_before).unwrap();
+    std::fs::write(repo.join("raw.bin"), binary_bytes).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let sh = repo.join("run.sh");
+        std::fs::write(&sh, b"#!/bin/sh\necho ok\n").unwrap();
+        std::fs::set_permissions(&sh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    git(
+        &repo,
+        &["-c", "core.autocrlf=false", "-c", "core.eol=lf", "add", "."],
+    );
+    git(&repo, &["commit", "-m", "init lf"]);
+
+    std::fs::write(repo.join("committed.txt"), committed_lf).unwrap();
+    std::fs::write(repo.join("force.crlf"), force_crlf_lf).unwrap();
+    std::fs::write(repo.join("modified.txt"), modified_after).unwrap();
+    std::fs::write(repo.join("untracked.txt"), untracked_lf).unwrap();
+
+    let expected_hashes = BTreeMap::from([
+        ("committed.txt", sha256(&repo.join("committed.txt"))),
+        ("force.crlf", sha256(&repo.join("force.crlf"))),
+        ("modified.txt", sha256(&repo.join("modified.txt"))),
+        ("untracked.txt", sha256(&repo.join("untracked.txt"))),
+        ("raw.bin", sha256(&repo.join("raw.bin"))),
+    ]);
+
+    let env = BTreeMap::new();
+    let wt = ws::create_worktree_with_options(
+        &home,
+        &repo,
+        ws::CreateWorktreeOptions {
+            base_branch: None,
+            carry_changes: true,
+            post_create_timeout: None,
+        },
+        &env,
+    )
+    .unwrap();
+    let wt_path = PathBuf::from(&wt.path);
+
+    for (name, expected_hash) in &expected_hashes {
+        let actual_path = wt_path.join(name);
+        assert_eq!(
+            &sha256(&actual_path),
+            expected_hash,
+            "carry mismatch for {name}"
+        );
+    }
+    assert_eq!(
+        std::fs::read(wt_path.join("force.crlf")).unwrap(),
+        force_crlf_lf
+    );
+    assert_eq!(
+        std::fs::read(wt_path.join("modified.txt")).unwrap(),
+        modified_after
+    );
+    assert_eq!(
+        std::fs::read(wt_path.join("untracked.txt")).unwrap(),
+        untracked_lf
+    );
+    assert_eq!(
+        std::fs::read(wt_path.join("raw.bin")).unwrap(),
+        binary_bytes
+    );
+
+    let snap = ws::capture_worktree_snapshot(&wt_path, "sess-eol", "turn-1").unwrap();
+
+    std::fs::write(wt_path.join("committed.txt"), b"dirty\r\ncrlf\r\n").unwrap();
+    std::fs::write(wt_path.join("force.crlf"), b"dirty\r\ncrlf\r\n").unwrap();
+    std::fs::write(wt_path.join("modified.txt"), b"mutated\r\n").unwrap();
+    std::fs::write(wt_path.join("untracked.txt"), b"mutated-untracked\r\n").unwrap();
+    std::fs::write(wt_path.join("raw.bin"), b"corrupted").unwrap();
+
+    ws::restore_worktree_snapshot(&wt_path, &snap.tree).unwrap();
+    for (name, expected_hash) in &expected_hashes {
+        let actual_path = wt_path.join(name);
+        assert_eq!(
+            &sha256(&actual_path),
+            expected_hash,
+            "restore mismatch for {name}"
+        );
+    }
+
+    std::fs::write(wt_path.join("force.crlf"), b"after-edit\r\n").unwrap();
+    std::fs::write(wt_path.join("modified.txt"), b"after-edit\r\n").unwrap();
+    ws::checkout_tree_paths(
+        &wt_path,
+        &snap.tree,
+        &["force.crlf".into(), "modified.txt".into()],
+    )
+    .unwrap();
+    assert_eq!(
+        sha256(&wt_path.join("force.crlf")),
+        expected_hashes["force.crlf"]
+    );
+    assert_eq!(
+        sha256(&wt_path.join("modified.txt")),
+        expected_hashes["modified.txt"]
+    );
+    assert_eq!(
+        std::fs::read(wt_path.join("force.crlf")).unwrap(),
+        force_crlf_lf
+    );
+    assert_eq!(
+        std::fs::read(wt_path.join("modified.txt")).unwrap(),
+        modified_after
+    );
+}
+
 fn outside_dir(temp: &tempfile::TempDir) -> PathBuf {
     let dir = temp.path().join("outside-legacy-port");
     std::fs::create_dir_all(&dir).unwrap();
