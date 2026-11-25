@@ -1862,7 +1862,7 @@ fn the_main_session_reports_its_mode_on_restore_and_change_but_children_stay_qui
         leaf: "l".into(),
         cwd: f.cwd.clone(),
         parent_session: None,
-        entries: vec![],
+        entries: std::sync::Arc::from([]),
     };
     let events = |event| feed.event(&event, &branch).unwrap().events;
     let restore = || RuntimeEvent::Restore { navigation: false };
@@ -1942,7 +1942,7 @@ async fn permissions_command_persists_and_emits_mode_and_navigation_restores_bra
         leaf: "l".into(),
         cwd: f.cwd.clone(),
         parent_session: None,
-        entries: vec![],
+        entries: std::sync::Arc::from([]),
     };
     let output = command
         .session_run(
@@ -1992,7 +1992,7 @@ async fn permissions_command_persists_and_emits_mode_and_navigation_restores_bra
     );
 
     let nav_branch = BranchView {
-        entries: vec![BranchEntry {
+        entries: std::sync::Arc::from([BranchEntry {
             id: "e1".into(),
             parent_id: None,
             timestamp: 1,
@@ -2001,7 +2001,7 @@ async fn permissions_command_persists_and_emits_mode_and_navigation_restores_bra
                 tiechui_module_permissions::PERMISSION_MODE_ENTRY.into(),
                 json!("yolo"),
             )),
-        }],
+        }]),
         ..branch
     };
     assert_eq!(

@@ -70,9 +70,16 @@ pub struct SessionHandle {
     pub task: JoinHandle<Result<(), String>>,
 }
 
+struct CachedBranchView {
+    epoch: SessionEpoch,
+    leaf: String,
+    view: tiechui_plugin_api::BranchView,
+}
+
 /// All mutable session and turn state lives in this task. Worker callbacks carry epochs.
 pub struct SessionActor {
     published_resources: std::sync::Mutex<Option<Vec<tiechui_protocol::Resource>>>,
+    branch_view_cache: std::sync::Mutex<Option<CachedBranchView>>,
     store: Option<SessionStore>,
     config: SessionConfig,
     registry: Arc<Registry>,
@@ -133,8 +140,8 @@ pub struct SessionActor {
     pending_compaction: Option<Submission>,
     pending_shell: Option<Submission>,
     breaker: compaction::Breaker,
-    fork_snapshot: Arc<std::sync::Mutex<Option<actors::ForkSnapshot>>>,
-    last_wire_request: Option<actors::WireRequest>,
+    fork_snapshot: Arc<std::sync::Mutex<Option<Arc<actors::ForkSnapshot>>>>,
+    last_wire_request: Option<Arc<actors::WireRequest>>,
     overrides: actors::ActorOverrides,
 }
 
@@ -185,6 +192,7 @@ impl SessionActor {
         let sequence = store.entries().len() as u64;
         let actor = Self {
             published_resources: std::sync::Mutex::new(None),
+            branch_view_cache: std::sync::Mutex::new(None),
             thread: ThreadId(store.header().id.clone()),
             model: config.model.clone(),
             requested: config.thinking,
@@ -253,6 +261,13 @@ impl SessionActor {
             .ok_or_else(|| "session store unavailable".into())
     }
 
+    fn invalidate_branch_view(&self) {
+        *self
+            .branch_view_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
     async fn storage<T: Send + 'static>(
         &mut self,
         operation: impl FnOnce(&mut SessionStore) -> Result<T, SessionError> + Send + 'static,
@@ -265,6 +280,7 @@ impl SessionActor {
         .await
         .map_err(|error| error.to_string())?;
         self.store = Some(store);
+        self.invalidate_branch_view();
         result.map_err(|error| error.to_string())
     }
 
@@ -999,6 +1015,7 @@ impl SessionActor {
         self.last_request = None;
         self.last_wire_request = None;
         *self.fork_snapshot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.invalidate_branch_view();
         self.system_fragments.clear();
         let shown = self.shown();
         self.prompts.clear();
@@ -1580,6 +1597,8 @@ impl SessionActor {
             if !calls.is_empty() {
                 self.capture_fork_snapshot(&message, &origin, reason, reasoning);
                 self.execute(calls, reason).await?;
+            } else {
+                self.last_wire_request = None;
             }
             self.drain_submissions().await?;
             if self.cancel.is_cancelled() {
@@ -1883,11 +1902,13 @@ impl SessionActor {
             .cache_key
             .clone()
             .or_else(|| Some(self.thread.0.clone()));
-        self.last_wire_request = Some(actors::WireRequest {
-            system: wire_system,
-            tools: tools.clone(),
-            messages: messages[usize::from(assembled_system)..].to_vec(),
-            cache_key: cache_key.clone(),
+        self.last_wire_request = self.can_capture_fork_snapshot().then(|| {
+            Arc::new(actors::WireRequest {
+                system: wire_system,
+                tools: tools.clone(),
+                messages: messages[usize::from(assembled_system)..].to_vec(),
+                cache_key: cache_key.clone(),
+            })
         });
         let request = ModelRequest {
             disable_cache: false,
@@ -2255,6 +2276,10 @@ impl SessionActor {
         Ok(())
     }
 
+    fn can_capture_fork_snapshot(&self) -> bool {
+        !self.overrides.is_child && !self.registry.actor_clients().is_empty()
+    }
+
     fn capture_fork_snapshot(
         &self,
         message: &Message,
@@ -2262,12 +2287,13 @@ impl SessionActor {
         stop_reason: StopReason,
         reasoning: Option<ReasoningLevel>,
     ) {
+        if !self.can_capture_fork_snapshot() {
+            return;
+        }
         if let Some(wire) = &self.last_wire_request {
             *self.fork_snapshot.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some(actors::ForkSnapshot {
-                    system: wire.system.clone(),
-                    tools: wire.tools.clone(),
-                    messages: wire.messages.clone(),
+                Some(Arc::new(actors::ForkSnapshot {
+                    wire: Arc::clone(wire),
                     assistant: actors::ForkAssistant {
                         message: message.clone(),
                         model: origin.clone(),
@@ -2276,8 +2302,7 @@ impl SessionActor {
                     },
                     model: self.model.clone(),
                     thinking: self.thinking,
-                    cache_key: wire.cache_key.clone(),
-                });
+                }));
         }
     }
 
@@ -2349,7 +2374,7 @@ impl SessionActor {
                     .map(|provider| (self.model.model.clone(), provider.clone())),
                 providers: self.config.providers.clone(),
             })),
-            branch: Arc::new(self.branch_entries()?),
+            branch: Arc::new(self.branch_view()?.entries.to_vec()),
             parent_session: self.store()?.header().parent_session.clone(),
             cwd: PathBuf::from(&self.store()?.header().cwd),
             cancel: self.cancel.clone(),

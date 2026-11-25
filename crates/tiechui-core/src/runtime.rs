@@ -56,13 +56,35 @@ impl SessionActor {
 
     pub(super) fn branch_view(&self) -> Result<BranchView, String> {
         let store = self.store()?;
-        Ok(BranchView {
+        let leaf = store.current_leaf().unwrap_or(&store.header().id);
+        {
+            let cache = self
+                .branch_view_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(cached) = cache.as_ref()
+                && cached.epoch == self.epoch
+                && cached.leaf == leaf
+            {
+                return Ok(cached.view.clone());
+            }
+        }
+        let view = BranchView {
             session_id: self.thread.0.clone(),
-            leaf: store.current_leaf().unwrap_or(&store.header().id).into(),
+            leaf: leaf.to_owned(),
             cwd: store.header().cwd.clone(),
             parent_session: store.header().parent_session.clone(),
-            entries: self.branch_entries()?,
-        })
+            entries: Arc::from(self.branch_entries()?),
+        };
+        *self
+            .branch_view_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(CachedBranchView {
+            epoch: self.epoch,
+            leaf: leaf.to_owned(),
+            view: view.clone(),
+        });
+        Ok(view)
     }
 
     pub(super) async fn runtime(&mut self, event: RuntimeEvent) -> Result<(), String> {
@@ -127,10 +149,14 @@ impl SessionActor {
             if let Some(next) = extension.continuation() {
                 let branch = self.branch_view()?;
                 let epoch = self.epoch;
+                let current_leaf = self
+                    .store()?
+                    .current_leaf()
+                    .unwrap_or(&self.store()?.header().id);
                 // Validate at consumption, after all higher-priority actor work.
                 if epoch != self.epoch
                     || branch.session_id != self.thread.0
-                    || branch.leaf != self.branch_view()?.leaf
+                    || branch.leaf != current_leaf
                     || !self.ops.is_empty()
                     || !extension.accepts(&next)
                 {

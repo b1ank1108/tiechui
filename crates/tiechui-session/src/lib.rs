@@ -13,7 +13,9 @@ use std::path::{Path, PathBuf};
 use tiechui_model::{Content, Message, Role, StopReason};
 use tokio_util::sync::CancellationToken;
 
-pub use browse::{Part, Summary, preview, strip_pasted_text_envelopes, summaries, summaries_in};
+pub use browse::{
+    Part, Summary, preview, read_header, strip_pasted_text_envelopes, summaries, summaries_in,
+};
 pub use entry::{
     Entry, EntryKind, FORMAT_VERSION, Header, ModelRef, PERMISSION_MODE_ENTRY,
     normalize_permission_mode, permission_mode_entry, stored_permission_mode,

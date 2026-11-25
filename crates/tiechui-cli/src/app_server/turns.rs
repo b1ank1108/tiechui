@@ -1,16 +1,22 @@
 //! `turn/*` and `session/rewind`: tracked file changes, single-turn patch undo, rewind preflight,
 //! and conversation-first session rewind.
 
-#[cfg(feature = "workspace")]
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::SystemTime;
 
+use serde::Deserialize;
+use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
-use tiechui_model::{Content, Role};
+use tiechui_model::Role;
 #[cfg(feature = "workspace")]
 use tiechui_module_rewind::store::SnapshotRecord;
 use tiechui_module_rewind::store::{Store, Turn, Version};
-use tiechui_module_rewind::{prompts, storage};
+use tiechui_module_rewind::{CONTROL_CHECKPOINT, storage};
 use tiechui_protocol::BranchEntry;
 #[cfg(feature = "workspace")]
 use tiechui_protocol::ThreadId;
@@ -20,6 +26,9 @@ use tokio_util::sync::CancellationToken;
 
 use super::{starts_turn, user_entry};
 
+const TURN_INDEX_CACHE_LIMIT: usize = 128;
+const NATIVE_CHANGES_CACHE_LIMIT: usize = 32;
+
 #[cfg(feature = "workspace")]
 pub(super) type LiveSessionList = Vec<tiechui_workspace::LiveSessionCwd>;
 #[cfg(not(feature = "workspace"))]
@@ -28,12 +37,20 @@ pub(super) type LiveSessionList = Vec<()>;
 pub(super) fn handles(method: &str) -> bool {
     matches!(
         method,
-        "turn/changes" | "turn/check" | "turn/undo" | "turn/rewind" | "turn/rewind_check"
+        "turn/changes"
+            | "turns/changes"
+            | "turn/check"
+            | "turn/undo"
+            | "turn/rewind"
+            | "turn/rewind_check"
     )
 }
 
 pub(super) fn waits_for_end_snapshot(method: &str) -> bool {
-    matches!(method, "turn/changes" | "turn/check" | "turn/undo")
+    matches!(
+        method,
+        "turn/changes" | "turns/changes" | "turn/check" | "turn/undo"
+    )
 }
 
 /// The session's rewind storage, if it has any.
@@ -42,8 +59,10 @@ pub(super) fn storage_of(
     session: &Path,
     cancel: &CancellationToken,
 ) -> Option<PathBuf> {
-    let store = SessionStore::open_read_only(session, cancel).ok()?;
-    let header = store.header();
+    if cancel.is_cancelled() {
+        return None;
+    }
+    let header = tiechui_session::read_header(session).ok()?;
     let store = Store::new(&home.join("state/rewind"), &header.cwd, &header.id).ok()?;
     store.directory.exists().then_some(store.directory)
 }
@@ -53,9 +72,11 @@ pub(super) fn session_identity(
     session: &Path,
     cancel: &CancellationToken,
 ) -> Option<(String, PathBuf)> {
-    let store = SessionStore::open_read_only(session, cancel).ok()?;
-    let header = store.header();
-    Some((header.id.clone(), header.cwd.clone()))
+    if cancel.is_cancelled() {
+        return None;
+    }
+    let header = tiechui_session::read_header(session).ok()?;
+    Some((header.id, header.cwd))
 }
 
 pub(super) fn inherit_fork_rewind(
@@ -78,6 +99,645 @@ pub(super) fn inherit_fork_rewind(
     )
     .map(|_| ())
     .map_err(|e| e.0)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+}
+
+impl FileStamp {
+    fn from_metadata(meta: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Self {
+                len: meta.len(),
+                modified: meta.modified().ok(),
+                dev: meta.dev(),
+                ino: meta.ino(),
+                ctime: meta.ctime(),
+                ctime_nsec: meta.ctime_nsec(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {
+                len: meta.len(),
+                modified: meta.modified().ok(),
+            }
+        }
+    }
+
+    fn of_path(path: &Path) -> Option<Self> {
+        fs::metadata(path).ok().map(|m| Self::from_metadata(&m))
+    }
+}
+
+struct IndexedTurn {
+    user_entry_id: String,
+    branch_target: String,
+    anchor_start: usize,
+    anchor_end: usize,
+    turn_commands: Vec<String>,
+}
+
+struct SessionTurnIndex {
+    stamp: FileStamp,
+    session_id: String,
+    cwd: PathBuf,
+    parent_session: Option<PathBuf>,
+    external: bool,
+    all_anchors: Vec<String>,
+    turns: Vec<IndexedTurn>,
+    turn_by_id: HashMap<String, usize>,
+}
+
+impl SessionTurnIndex {
+    fn resolve_turn_index(&self, item: &str) -> Option<usize> {
+        self.turn_by_id.get(item).copied().or_else(|| {
+            item.rsplit_once('-')
+                .and_then(|(id, _)| self.turn_by_id.get(id).copied())
+        })
+    }
+
+    fn own_anchors(&self, turn: &IndexedTurn) -> &[String] {
+        &self.all_anchors[turn.anchor_start..turn.anchor_end]
+    }
+
+    fn later_anchors(&self, turn: &IndexedTurn) -> &[String] {
+        &self.all_anchors[turn.anchor_end..]
+    }
+
+    fn rewind_commands(&self, turn_idx: usize) -> Vec<String> {
+        self.turns[turn_idx..]
+            .iter()
+            .flat_map(|turn| turn.turn_commands.iter().cloned())
+            .collect()
+    }
+}
+
+struct NativeChangesCache {
+    session_stamp: FileStamp,
+    manifest_stamp: Option<FileStamp>,
+    entries: HashMap<String, TurnChanges>,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct TurnCache {
+    clock: u64,
+    sessions: HashMap<PathBuf, (u64, Arc<SessionTurnIndex>)>,
+    native_changes: HashMap<PathBuf, NativeChangesCache>,
+}
+
+impl TurnCache {
+    fn next_tick(&mut self) -> u64 {
+        self.clock = self.clock.wrapping_add(1);
+        self.clock
+    }
+
+    fn get_index(&mut self, path: &Path, stamp: FileStamp) -> Option<Arc<SessionTurnIndex>> {
+        let tick = self.next_tick();
+        let (last_used, index) = self.sessions.get_mut(path)?;
+        if index.stamp != stamp {
+            return None;
+        }
+        *last_used = tick;
+        Some(Arc::clone(index))
+    }
+
+    fn put_index(&mut self, path: PathBuf, index: Arc<SessionTurnIndex>) {
+        let tick = self.next_tick();
+        self.sessions.insert(path, (tick, index));
+        if self.sessions.len() > TURN_INDEX_CACHE_LIMIT
+            && let Some(oldest) = self
+                .sessions
+                .iter()
+                .min_by_key(|(_, (used, _))| *used)
+                .map(|(k, _)| k.clone())
+        {
+            self.sessions.remove(&oldest);
+        }
+    }
+
+    fn get_changes(
+        &mut self,
+        path: &Path,
+        session_stamp: FileStamp,
+        manifest_stamp: Option<FileStamp>,
+        user_entry_id: &str,
+    ) -> Option<TurnChanges> {
+        let tick = self.next_tick();
+        let cache = self.native_changes.get_mut(path)?;
+        if cache.session_stamp != session_stamp || cache.manifest_stamp != manifest_stamp {
+            return None;
+        }
+        cache.last_used = tick;
+        cache.entries.get(user_entry_id).cloned()
+    }
+
+    fn put_changes(
+        &mut self,
+        path: PathBuf,
+        session_stamp: FileStamp,
+        manifest_stamp: Option<FileStamp>,
+        user_entry_id: String,
+        value: TurnChanges,
+    ) {
+        let tick = self.next_tick();
+        let entry = self
+            .native_changes
+            .entry(path)
+            .or_insert_with(|| NativeChangesCache {
+                session_stamp,
+                manifest_stamp,
+                entries: HashMap::new(),
+                last_used: tick,
+            });
+        if entry.session_stamp != session_stamp || entry.manifest_stamp != manifest_stamp {
+            entry.session_stamp = session_stamp;
+            entry.manifest_stamp = manifest_stamp;
+            entry.entries.clear();
+        }
+        entry.last_used = tick;
+        entry.entries.insert(user_entry_id, value);
+        if self.native_changes.len() > NATIVE_CHANGES_CACHE_LIMIT
+            && let Some(oldest) = self
+                .native_changes
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(k, _)| k.clone())
+        {
+            self.native_changes.remove(&oldest);
+        }
+    }
+}
+
+fn turn_cache() -> &'static Mutex<TurnCache> {
+    static CACHE: OnceLock<Mutex<TurnCache>> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+#[derive(Deserialize)]
+struct SteerDetails {
+    #[serde(rename = "runtime.steer", default)]
+    steer: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct BashArgs {
+    #[serde(default)]
+    command: Option<String>,
+}
+
+struct BashCallPart(Option<String>);
+
+#[derive(Default)]
+struct BashCallFields {
+    is_call: Option<bool>,
+    is_bash: Option<bool>,
+    command: Option<String>,
+}
+
+impl BashCallFields {
+    fn read_field<'de, A: MapAccess<'de>>(
+        &mut self,
+        key: &str,
+        map: &mut A,
+    ) -> Result<(), A::Error> {
+        match key {
+            "kind" => {
+                let kind: Cow<'de, str> = map.next_value()?;
+                self.is_call = Some(kind == "tool_call");
+            }
+            "name" => {
+                let name: Cow<'de, str> = map.next_value()?;
+                self.is_bash = Some(name == "bash");
+            }
+            "arguments" if self.is_call != Some(false) && self.is_bash != Some(false) => {
+                self.command = map.next_value::<BashArgs>().ok().and_then(|a| a.command);
+            }
+            _ => {
+                let _ = map.next_value::<IgnoredAny>()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn into_command(self) -> Option<String> {
+        (self.is_call == Some(true) && self.is_bash == Some(true))
+            .then_some(self.command)
+            .flatten()
+    }
+}
+
+impl<'de> Deserialize<'de> for BashCallPart {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct PartVisitor;
+        impl<'de> Visitor<'de> for PartVisitor {
+            type Value = BashCallPart;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a content part")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut fields = BashCallFields::default();
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    fields.read_field(key.as_ref(), &mut map)?;
+                }
+                Ok(BashCallPart(fields.into_command()))
+            }
+        }
+        deserializer.deserialize_map(PartVisitor)
+    }
+}
+
+struct BashCalls(Vec<String>);
+
+impl<'de> Deserialize<'de> for BashCalls {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct SeqVisitor;
+        impl<'de> Visitor<'de> for SeqVisitor {
+            type Value = Vec<String>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a content array")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut cmds = Vec::new();
+                while let Some(part) = seq.next_element::<BashCallPart>()? {
+                    if let Some(cmd) = part.0 {
+                        cmds.push(cmd);
+                    }
+                }
+                Ok(cmds)
+            }
+        }
+        deserializer.deserialize_seq(SeqVisitor).map(BashCalls)
+    }
+}
+
+struct TurnScanMessage {
+    role: Role,
+    bash_commands: Vec<String>,
+}
+
+fn read_turn_message_field<'de, A: MapAccess<'de>>(
+    key: &str,
+    map: &mut A,
+    role: &mut Option<Role>,
+    bash_commands: &mut Option<Vec<String>>,
+) -> Result<(), A::Error> {
+    match key {
+        "role" => *role = Some(map.next_value()?),
+        "content" if role.is_some_and(|r| r != Role::Assistant) => {
+            let _ = map.next_value::<IgnoredAny>()?;
+        }
+        "content" => *bash_commands = Some(map.next_value::<BashCalls>()?.0),
+        _ => {
+            let _ = map.next_value::<IgnoredAny>()?;
+        }
+    }
+    Ok(())
+}
+
+impl<'de> Deserialize<'de> for TurnScanMessage {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct MsgVisitor;
+        impl<'de> Visitor<'de> for MsgVisitor {
+            type Value = TurnScanMessage;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a message object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut role: Option<Role> = None;
+                let mut bash_commands: Option<Vec<String>> = None;
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    read_turn_message_field(key.as_ref(), &mut map, &mut role, &mut bash_commands)?;
+                }
+                let role = role.ok_or_else(|| de::Error::missing_field("role"))?;
+                let bash_commands = if role == Role::Assistant {
+                    bash_commands.unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                Ok(TurnScanMessage {
+                    role,
+                    bash_commands,
+                })
+            }
+        }
+        deserializer.deserialize_map(MsgVisitor)
+    }
+}
+
+#[derive(Deserialize)]
+struct TurnScanLine {
+    id: String,
+    #[serde(default)]
+    parent_id: Option<String>,
+    kind: String,
+    #[serde(default)]
+    custom_kind: Option<String>,
+    #[serde(default)]
+    data: Option<Value>,
+    #[serde(default)]
+    details: Option<SteerDetails>,
+    #[serde(default)]
+    message: Option<TurnScanMessage>,
+}
+
+struct RawTurnEntry {
+    id: String,
+    parent_id: Option<String>,
+    starts_turn: bool,
+    is_control_anchor: bool,
+    bash_commands: Vec<String>,
+}
+
+fn is_control_checkpoint(custom_kind: Option<&str>, data: Option<&Value>) -> bool {
+    let Some(kind) = custom_kind else {
+        return false;
+    };
+    let Some(data) = data else {
+        return false;
+    };
+    kind == CONTROL_CHECKPOINT
+        && data["version"] == 1
+        && data["text"]
+            .as_str()
+            .is_some_and(|text| !text.trim().is_empty())
+}
+
+struct ScannedTurns {
+    entries: Vec<RawTurnEntry>,
+    by_id: HashMap<String, usize>,
+    leaf: Option<String>,
+}
+
+fn parse_turn_line(
+    path: &Path,
+    number: usize,
+    line: &[u8],
+) -> Result<Option<TurnScanLine>, String> {
+    match serde_json::from_slice::<TurnScanLine>(line) {
+        Ok(parsed) => Ok(Some(parsed)),
+        Err(_) if !line.ends_with(b"\n") => Ok(None),
+        Err(error) => Err(format!("{}:{number}: {error}", path.display())),
+    }
+}
+
+fn raw_turn_entry(
+    path: &Path,
+    number: usize,
+    header_id: &str,
+    by_id: &HashMap<String, usize>,
+    parsed: TurnScanLine,
+) -> Result<RawTurnEntry, String> {
+    if parsed.id.is_empty() || parsed.id == header_id || by_id.contains_key(&parsed.id) {
+        return Err(format!(
+            "{}:{number}: empty or duplicate entry ID",
+            path.display()
+        ));
+    }
+    if parsed
+        .parent_id
+        .as_deref()
+        .is_some_and(|parent| !by_id.contains_key(parent))
+    {
+        return Err(format!(
+            "{}:{number}: parent must name an earlier entry",
+            path.display()
+        ));
+    }
+    let steered = parsed.details.as_ref().and_then(|d| d.steer) == Some(true);
+    let (starts_turn, bash_commands) = match (parsed.kind.as_str(), parsed.message) {
+        ("message", Some(msg)) => (msg.role == Role::User && !steered, msg.bash_commands),
+        _ => (false, Vec::new()),
+    };
+    let is_control_anchor = parsed.kind == "custom"
+        && is_control_checkpoint(parsed.custom_kind.as_deref(), parsed.data.as_ref());
+    Ok(RawTurnEntry {
+        id: parsed.id,
+        parent_id: parsed.parent_id,
+        starts_turn,
+        is_control_anchor,
+        bash_commands,
+    })
+}
+
+fn scan_turn_entries(
+    path: &Path,
+    header_id: &str,
+    reader: &mut BufReader<&File>,
+    cancel: &CancellationToken,
+) -> Result<ScannedTurns, String> {
+    let mut entries = Vec::new();
+    let mut by_id = HashMap::new();
+    let mut leaf = None;
+    let mut line = Vec::new();
+    let mut number = 1usize;
+    loop {
+        if cancel.is_cancelled() {
+            return Err("operation cancelled".into());
+        }
+        line.clear();
+        let count = reader
+            .read_until(b'\n', &mut line)
+            .map_err(|e| e.to_string())?;
+        if count == 0 {
+            break;
+        }
+        number += 1;
+        let Some(parsed) = parse_turn_line(path, number, &line)? else {
+            break;
+        };
+        let raw = raw_turn_entry(path, number, header_id, &by_id, parsed)?;
+        by_id.insert(raw.id.clone(), entries.len());
+        leaf = Some(raw.id.clone());
+        entries.push(raw);
+    }
+    Ok(ScannedTurns {
+        entries,
+        by_id,
+        leaf,
+    })
+}
+
+fn build_turn_index(
+    header: tiechui_session::Header,
+    stamp: FileStamp,
+    scanned: ScannedTurns,
+) -> SessionTurnIndex {
+    let ScannedTurns {
+        entries,
+        by_id,
+        leaf,
+    } = scanned;
+    let mut branch_indices = Vec::new();
+    let mut next = leaf.as_deref();
+    while let Some(id) = next {
+        let idx = by_id[id];
+        branch_indices.push(idx);
+        next = entries[idx].parent_id.as_deref();
+    }
+    branch_indices.reverse();
+
+    let mut all_anchors = Vec::new();
+    let mut turns: Vec<IndexedTurn> = Vec::new();
+    let mut turn_by_id = HashMap::new();
+    for idx in branch_indices {
+        let entry = &entries[idx];
+        if entry.starts_turn {
+            if let Some(prev) = turns.last_mut() {
+                prev.anchor_end = all_anchors.len();
+            }
+            let anchor_start = all_anchors.len();
+            all_anchors.push(entry.id.clone());
+            let branch_target = entry.parent_id.clone().unwrap_or_else(|| header.id.clone());
+            let turn_idx = turns.len();
+            turn_by_id.insert(entry.id.clone(), turn_idx);
+            turns.push(IndexedTurn {
+                user_entry_id: entry.id.clone(),
+                branch_target,
+                anchor_start,
+                anchor_end: all_anchors.len(),
+                turn_commands: Vec::new(),
+            });
+        } else {
+            if entry.is_control_anchor {
+                all_anchors.push(entry.id.clone());
+            }
+            if let Some(current) = turns.last_mut() {
+                current.anchor_end = all_anchors.len();
+                current
+                    .turn_commands
+                    .extend(entry.bash_commands.iter().cloned());
+            }
+        }
+    }
+    if let Some(last) = turns.last_mut() {
+        last.anchor_end = all_anchors.len();
+    }
+    let external = header
+        .runtime
+        .as_deref()
+        .is_some_and(|runtime| runtime != "chui");
+    SessionTurnIndex {
+        stamp,
+        session_id: header.id,
+        cwd: header.cwd,
+        parent_session: header.parent_session,
+        external,
+        all_anchors,
+        turns,
+        turn_by_id,
+    }
+}
+
+fn read_index_header(
+    canonical_path: &Path,
+    reader: &mut BufReader<&File>,
+) -> Result<tiechui_session::Header, String> {
+    let mut header_line = Vec::new();
+    reader
+        .read_until(b'\n', &mut header_line)
+        .map_err(|e| format!("{}: {e}", canonical_path.display()))?;
+    let header: tiechui_session::Header = serde_json::from_slice(&header_line)
+        .map_err(|e| format!("{}:1: {e}", canonical_path.display()))?;
+    if header.format_version != tiechui_session::FORMAT_VERSION
+        || header.id.is_empty()
+        || !header.cwd.is_absolute()
+    {
+        return Err(format!(
+            "{}:1: invalid header or unsupported format_version",
+            canonical_path.display()
+        ));
+    }
+    Ok(header)
+}
+
+fn load_turn_index(
+    canonical_path: &Path,
+    cancel: &CancellationToken,
+) -> Result<Arc<SessionTurnIndex>, String> {
+    if cancel.is_cancelled() {
+        return Err("operation cancelled".into());
+    }
+    let metadata =
+        fs::metadata(canonical_path).map_err(|e| format!("{}: {e}", canonical_path.display()))?;
+    let stamp = FileStamp::from_metadata(&metadata);
+    if let Some(cached) = turn_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_index(canonical_path, stamp)
+    {
+        return Ok(cached);
+    }
+    let file =
+        File::open(canonical_path).map_err(|e| format!("{}: {e}", canonical_path.display()))?;
+    let mut reader = BufReader::with_capacity(64 * 1024, &file);
+    let header = read_index_header(canonical_path, &mut reader)?;
+    let scanned = scan_turn_entries(canonical_path, &header.id, &mut reader, cancel)?;
+    let final_stamp = file.metadata().ok().map(|m| FileStamp::from_metadata(&m));
+    let index = Arc::new(build_turn_index(header, stamp, scanned));
+    if final_stamp == Some(stamp) {
+        turn_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .put_index(canonical_path.to_owned(), Arc::clone(&index));
+    }
+    Ok(index)
+}
+
+fn open_rewind_store(
+    home: &Path,
+    index: &SessionTurnIndex,
+    cancel: &CancellationToken,
+) -> Result<Store, String> {
+    let entries = if index.parent_session.is_some() {
+        index
+            .all_anchors
+            .iter()
+            .map(|id| BranchEntry {
+                id: id.clone(),
+                parent_id: None,
+                timestamp: 0,
+                content: Some(Vec::new()),
+                custom: None,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    storage(
+        &home.join("state/rewind"),
+        &index.cwd,
+        &index.session_id,
+        index.parent_session.as_deref(),
+        &entries,
+        cancel,
+    )
+    .map_err(|e| e.0)
+}
+
+fn locate_missing_error(session: &Path, item: &str, cancel: &CancellationToken) -> String {
+    let store = match SessionStore::open_read_only(session, cancel) {
+        Ok(store) => store,
+        Err(err) => return err.to_string(),
+    };
+    if let Err(err) = user_entry(&store, item) {
+        return err;
+    }
+    format!("{item} is not on the current branch")
 }
 
 pub(super) struct Located {
@@ -117,8 +777,170 @@ pub(super) fn handle(
     if method == "turn/rewind_check" {
         return rewind_check(home, session, item, live_sessions, cancel).and_then(to_json);
     }
+    if method == "turn/changes" {
+        return handle_single_changes(home, session, item, cancel).and_then(to_json);
+    }
     let at = locate(home, session, item, cancel)?;
     dispatch_turn_op(method, at, cancel)
+}
+
+fn resolve_indexed_changes(
+    canonical: &Path,
+    index: &SessionTurnIndex,
+    store: &Store,
+    manifest_path: &Path,
+    manifest_stamp: Option<FileStamp>,
+    turn_idx: usize,
+    cancel: &CancellationToken,
+) -> Result<TurnChanges, String> {
+    if index.external {
+        let at = located_from_index(index, turn_idx, store.clone());
+        snapshot_changes_only(&at)
+    } else {
+        native_turn_changes(
+            canonical,
+            index,
+            store,
+            manifest_path,
+            manifest_stamp,
+            &index.turns[turn_idx],
+            cancel,
+        )
+    }
+}
+
+fn resolve_batch_item(
+    canonical: &Path,
+    index: &SessionTurnIndex,
+    store: &Store,
+    manifest_path: &Path,
+    manifest_stamp: Option<FileStamp>,
+    item_id: &str,
+    cancel: &CancellationToken,
+) -> Option<TurnChanges> {
+    let turn_idx = index.resolve_turn_index(item_id)?;
+    resolve_indexed_changes(
+        canonical,
+        index,
+        store,
+        manifest_path,
+        manifest_stamp,
+        turn_idx,
+        cancel,
+    )
+    .ok()
+}
+
+pub(super) fn handle_batch(
+    home: &Path,
+    session: &Path,
+    item_ids: &[String],
+    cancel: &CancellationToken,
+) -> Result<Value, String> {
+    if item_ids.is_empty() {
+        return to_json(TurnsChangesResult {
+            turns: BTreeMap::new(),
+        });
+    }
+    let canonical = session
+        .canonicalize()
+        .map_err(|e| format!("{}: {e}", session.display()))?;
+    let index = load_turn_index(&canonical, cancel)?;
+    let store = open_rewind_store(home, &index, cancel)?;
+    let manifest_path = store.directory.join("manifest.json");
+    let manifest_stamp = FileStamp::of_path(&manifest_path);
+    let mut turns = BTreeMap::new();
+    for item_id in item_ids {
+        if cancel.is_cancelled() {
+            return Err("operation cancelled".into());
+        }
+        if turns.contains_key(item_id) {
+            continue;
+        }
+        if let Some(result) = resolve_batch_item(
+            &canonical,
+            &index,
+            &store,
+            &manifest_path,
+            manifest_stamp,
+            item_id,
+            cancel,
+        ) {
+            turns.insert(item_id.clone(), result);
+        }
+    }
+    to_json(TurnsChangesResult { turns })
+}
+
+fn handle_single_changes(
+    home: &Path,
+    session: &Path,
+    item: &str,
+    cancel: &CancellationToken,
+) -> Result<TurnChanges, String> {
+    let canonical = session
+        .canonicalize()
+        .map_err(|e| format!("{}: {e}", session.display()))?;
+    let index = load_turn_index(&canonical, cancel)?;
+    let turn_idx = index
+        .resolve_turn_index(item)
+        .ok_or_else(|| locate_missing_error(&canonical, item, cancel))?;
+    let store = open_rewind_store(home, &index, cancel)?;
+    if index.external {
+        let at = located_from_index(&index, turn_idx, store);
+        return snapshot_changes_only(&at);
+    }
+    let manifest_path = store.directory.join("manifest.json");
+    let manifest_stamp = FileStamp::of_path(&manifest_path);
+    native_turn_changes(
+        &canonical,
+        &index,
+        &store,
+        &manifest_path,
+        manifest_stamp,
+        &index.turns[turn_idx],
+        cancel,
+    )
+}
+
+fn native_turn_changes(
+    canonical_session: &Path,
+    index: &SessionTurnIndex,
+    store: &Store,
+    manifest_path: &Path,
+    manifest_stamp: Option<FileStamp>,
+    turn: &IndexedTurn,
+    cancel: &CancellationToken,
+) -> Result<TurnChanges, String> {
+    if let Some(cached) = turn_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_changes(
+            canonical_session,
+            index.stamp,
+            manifest_stamp,
+            &turn.user_entry_id,
+        )
+    {
+        return Ok(cached);
+    }
+    let computed = store
+        .turn(index.own_anchors(turn), index.later_anchors(turn), cancel)
+        .map_err(|e| e.0)?;
+    let result = changes(store, &computed)?;
+    if FileStamp::of_path(manifest_path) == manifest_stamp {
+        turn_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .put_changes(
+                canonical_session.to_owned(),
+                index.stamp,
+                manifest_stamp,
+                turn.user_entry_id.clone(),
+                result.clone(),
+            );
+    }
+    Ok(result)
 }
 
 fn dispatch_turn_op(
@@ -432,59 +1254,38 @@ fn apply_snapshot_restore(
     Err("workspace support is disabled".into())
 }
 
+fn located_from_index(index: &SessionTurnIndex, turn_idx: usize, store: Store) -> Located {
+    let turn = &index.turns[turn_idx];
+    Located {
+        external: index.external,
+        store,
+        #[cfg(feature = "workspace")]
+        session_id: index.session_id.clone(),
+        #[cfg(feature = "workspace")]
+        cwd: index.cwd.clone(),
+        branch_target: turn.branch_target.clone(),
+        own: index.own_anchors(turn).to_vec(),
+        later: index.later_anchors(turn).to_vec(),
+        turn_commands: turn.turn_commands.clone(),
+        rewind_commands: index.rewind_commands(turn_idx),
+    }
+}
+
 fn locate(
     home: &Path,
     session: &Path,
     item: &str,
     cancel: &CancellationToken,
 ) -> Result<Located, String> {
-    let store = SessionStore::open_read_only(session, cancel).map_err(|e| e.to_string())?;
-    let target_entry = user_entry(&store, item)?;
-    let start = target_entry.id.clone();
-    let header = store.header();
-    let branch_target = target_entry
-        .parent_id
-        .clone()
-        .unwrap_or_else(|| header.id.clone());
-    let branch = store
-        .path_to_root(store.current_leaf().unwrap_or(&header.id))
-        .map_err(|e| e.to_string())?;
-    let index = branch
-        .iter()
-        .position(|entry| entry.id == start)
-        .ok_or_else(|| format!("{item} is not on the current branch"))?;
-    let end = branch[index + 1..]
-        .iter()
-        .position(|entry| starts_turn(entry))
-        .map_or(branch.len(), |n| index + 1 + n);
-    let entries = branch_entries(&branch);
-    let turn_commands = extract_bash_commands(&branch[index..end]);
-    let rewind_commands = extract_bash_commands(&branch[index..]);
-    let rewind_store = storage(
-        &home.join("state/rewind"),
-        &header.cwd,
-        &header.id,
-        header.parent_session.as_deref(),
-        &entries,
-        cancel,
-    )
-    .map_err(|e| e.0)?;
-    Ok(Located {
-        external: header
-            .runtime
-            .as_deref()
-            .is_some_and(|runtime| runtime != "chui"),
-        store: rewind_store,
-        #[cfg(feature = "workspace")]
-        session_id: header.id.clone(),
-        #[cfg(feature = "workspace")]
-        cwd: header.cwd.clone(),
-        branch_target,
-        own: anchor_ids(&entries[index..end]),
-        later: anchor_ids(&entries[end..]),
-        turn_commands,
-        rewind_commands,
-    })
+    let canonical = session
+        .canonicalize()
+        .map_err(|e| format!("{}: {e}", session.display()))?;
+    let index = load_turn_index(&canonical, cancel)?;
+    let turn_idx = index
+        .resolve_turn_index(item)
+        .ok_or_else(|| locate_missing_error(&canonical, item, cancel))?;
+    let store = open_rewind_store(home, &index, cancel)?;
+    Ok(located_from_index(&index, turn_idx, store))
 }
 
 fn branch_entries(branch: &[&Entry]) -> Vec<BranchEntry> {
@@ -499,31 +1300,6 @@ fn branch_entries(branch: &[&Entry]) -> Vec<BranchEntry> {
                 EntryKind::Custom { kind, data } => Some((kind.clone(), data.clone())),
                 _ => None,
             },
-        })
-        .collect()
-}
-
-fn anchor_ids(entries: &[BranchEntry]) -> Vec<String> {
-    prompts(entries)
-        .into_iter()
-        .map(|(entry, _)| entry.id)
-        .collect()
-}
-
-fn extract_bash_commands(entries: &[&Entry]) -> Vec<String> {
-    entries
-        .iter()
-        .flat_map(|entry| match &entry.kind {
-            EntryKind::Message { message, .. } if message.role == Role::Assistant => {
-                message.content.as_slice()
-            }
-            _ => &[][..],
-        })
-        .filter_map(|part| match part {
-            Content::ToolCall(call) if call.name == "bash" => {
-                call.arguments["command"].as_str().map(str::to_owned)
-            }
-            _ => None,
         })
         .collect()
 }
@@ -685,6 +1461,18 @@ impl SnapshotDiff {
             .map_err(|e| e.0)?;
         to_json(self.changes(!self.reverted))
     }
+}
+
+#[cfg(feature = "workspace")]
+fn snapshot_changes_only(at: &Located) -> Result<TurnChanges, String> {
+    let anchor = at.own.first().ok_or("no checkpoint anchor for this turn")?;
+    let diff = SnapshotDiff::load(at, anchor)?;
+    Ok(diff.changes(diff.reverted))
+}
+
+#[cfg(not(feature = "workspace"))]
+fn snapshot_changes_only(_at: &Located) -> Result<TurnChanges, String> {
+    Err("workspace support is disabled".into())
 }
 
 #[cfg(feature = "workspace")]

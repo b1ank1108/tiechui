@@ -7,7 +7,7 @@ fn branch() -> BranchView {
         leaf: "leaf".into(),
         cwd: PathBuf::from("/test"),
         parent_session: None,
-        entries: vec![],
+        entries: std::sync::Arc::from([]),
     }
 }
 fn runtime() -> GoalRuntime {
@@ -111,7 +111,7 @@ fn corrupt_or_cleared_latest_entry_never_revives_previous_state_and_navigation_p
         custom: Some((ENTRY.into(), value)),
     };
     let mut b = branch();
-    b.entries.push(entry(data.clone()));
+    b.entries = std::sync::Arc::from([entry(data.clone())]);
     r.event(&RuntimeEvent::Restore { navigation: false }, &b)
         .unwrap();
     assert!(r.lock().unwrap().state.deferred);
@@ -123,7 +123,7 @@ fn corrupt_or_cleared_latest_entry_never_revives_previous_state_and_navigation_p
         Status::Paused
     );
     for value in [json!({"version":9}), json!(State::default())] {
-        b.entries = vec![entry(data.clone()), entry(value)];
+        b.entries = std::sync::Arc::from([entry(data.clone()), entry(value)]);
         r.event(&RuntimeEvent::Restore { navigation: false }, &b)
             .unwrap();
         assert!(r.lock().unwrap().state.goal.is_none());

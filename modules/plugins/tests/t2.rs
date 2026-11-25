@@ -112,7 +112,7 @@ impl Fixture {
             leaf: "test".into(),
             cwd: self.temp.path().into(),
             parent_session: None,
-            entries: vec![],
+            entries: std::sync::Arc::from([]),
         }
     }
     fn context(

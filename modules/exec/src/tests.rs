@@ -22,7 +22,7 @@ fn branch() -> BranchView {
         leaf: "leaf".into(),
         cwd: std::env::temp_dir(),
         parent_session: None,
-        entries: vec![],
+        entries: std::sync::Arc::from([]),
     }
 }
 

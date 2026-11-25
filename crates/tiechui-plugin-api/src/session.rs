@@ -21,7 +21,7 @@ pub struct BranchView {
     pub leaf: String,
     pub cwd: PathBuf,
     pub parent_session: Option<PathBuf>,
-    pub entries: Vec<BranchEntry>,
+    pub entries: Arc<[BranchEntry]>,
 }
 
 #[derive(Debug, Clone)]

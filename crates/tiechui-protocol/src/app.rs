@@ -250,6 +250,14 @@ pub struct TurnParams {
     pub item_id: String,
 }
 
+/// Names multiple turns by the ids of their user message items, live or replayed.
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TurnsChangesParams {
+    pub thread_id: ThreadId,
+    pub item_ids: Vec<String>,
+}
+
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RenameParams {
@@ -341,6 +349,14 @@ pub struct TurnChanges {
     pub changes: Vec<FileChange>,
     /// Whether the turn has been undone.
     pub reverted: bool,
+}
+
+/// The `turns/changes` result: per-turn file changes keyed by requested `item_id`.
+/// Items that cannot be resolved (for example an external turn without a snapshot) are omitted.
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TurnsChangesResult {
+    pub turns: BTreeMap<String, TurnChanges>,
 }
 
 /// The `turn/check` result: files still as the turn left them (as before it, once undone),

@@ -608,10 +608,7 @@ impl Transcript {
     pub fn retained_live(&self, phase: Duration, now: Instant) -> Vec<Line<'static>> {
         let mut lines = Vec::new();
         if let Some((_, stream)) = &self.stream {
-            push_block(
-                &mut lines,
-                crate::cells::assistant(stream.source(), self.width, &self.theme),
-            );
+            push_block(&mut lines, stream.lines(self.width, &self.theme));
         }
         for group in tools::groups(&self.tools) {
             push_block(
@@ -654,8 +651,7 @@ impl Transcript {
             push_block(&mut lines, rendered);
         }
         if let Some((_, stream)) = &self.stream {
-            let cell = Cell::Assistant(stream.source().to_owned());
-            push_block(&mut lines, cell.lines(width, &self.theme));
+            push_block(&mut lines, stream.lines(width, &self.theme));
         }
         lines
     }
