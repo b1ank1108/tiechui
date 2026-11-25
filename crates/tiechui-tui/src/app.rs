@@ -1,5 +1,7 @@
 //! TUI state driven by protocol events and keys; I/O lives in `lib.rs`.
 
+mod key_dispatch;
+
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -22,12 +24,12 @@ use crate::history::InputHistory;
 use crate::mentions::{self, Index, Match};
 use crate::pager::Pager;
 use crate::paste;
-use crate::prompt::{self, Prompt};
+use crate::prompt::Prompt;
 use crate::resume::{self, Loaded, Resume};
 use crate::select::{self, Select};
 use crate::sheet;
 use crate::status::{self, Git, GitFields, Phase, Snapshot, StatusLineConfig};
-use crate::status_picker::{Outcome, StatusPicker};
+use crate::status_picker::StatusPicker;
 use crate::theme::Theme;
 use crate::transcript::Transcript;
 use crate::wrap;
@@ -434,12 +436,7 @@ impl App {
         let Some((thread_id, epoch)) = self.thread.clone().filter(|_| !self.fresh) else {
             return Vec::new();
         };
-        let blocked = !self.composer.is_empty()
-            || self.resume.is_some()
-            || self.select.is_some()
-            || self.picker.is_some()
-            || self.theme_picker.is_some()
-            || self.prompt.is_some();
+        let blocked = self.blocks_background_turns();
         // Drafts hold back module work that starts turns on its own.
         if self.tracks_input_block() && blocked != self.input_blocked {
             self.input_blocked = blocked;
@@ -1069,7 +1066,7 @@ impl App {
                         Some(panel) => panel.update(view),
                         None => self.shells = Some(crate::shells::Panel::new(view)),
                     }
-                    if open && !self.context_open() && self.prompt.is_none() {
+                    if open && self.can_open_fullscreen_panel() {
                         self.shells_visible = true;
                     }
                     if self.shells_visible
@@ -1108,7 +1105,7 @@ impl App {
                                 self.side_epoch += 1;
                                 self.side = Some(crate::btw::Panel::new(view));
                             }
-                            if open && !self.context_open() && self.prompt.is_none() {
+                            if open && self.can_open_fullscreen_panel() {
                                 self.side_visible = true;
                             }
                         }
@@ -1151,7 +1148,7 @@ impl App {
         } else {
             self.agents = Some(crate::subagents::Panel::new(view.records));
         }
-        if view.open && !self.context_open() && self.prompt.is_none() {
+        if view.open && self.can_open_fullscreen_panel() {
             self.agents_visible = true;
         }
     }
@@ -1918,12 +1915,7 @@ impl App {
     }
 
     pub fn context_open(&self) -> bool {
-        self.context_panel.is_some()
-            || self.side_visible
-            || self.agents_visible
-            || self.shells_visible
-            || self.pager.is_some()
-            || self.resume.is_some()
+        self.has_fullscreen_panel()
     }
 
     pub fn take_copy(&mut self) -> Option<String> {
@@ -2371,50 +2363,18 @@ impl App {
         {
             return Exit::Running;
         }
-        let modal = self.agents_visible
-            || self.shells_visible
-            || self.side_visible
-            || self.context_panel.is_some()
-            || self.pager.is_some()
-            || self.resume.is_some()
-            || self.prompt.is_some()
-            || self.select.is_some()
-            || self.picker.is_some()
-            || self.theme_picker.is_some()
-            || self.help
-            || self.menu.is_some()
-            || self.mention.is_some();
+        let modal = self.has_modal_overlay();
         self.sync_selection_surface();
         let selecting = self.selection.active();
-        let ready = !modal
-            && !selecting
-            && (!self.fullscreen || self.main_view.following())
-            && !self.running()
-            && self.focused
-            && !self.composer.text().trim_start().starts_with('!');
+        let ready = self.escape_ready(modal, selecting);
         if key.code != KeyCode::Esc || !ready {
             self.composer.reset_escape();
         }
-        if !modal
-            && !selecting
-            && self.goal_status.is_some()
-            && (key.code == KeyCode::Esc
-                || key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
-        {
+        if self.should_interrupt_idle_goal(modal, selecting, key) {
             self.send(Op::InterruptIdle);
         }
         let images = self.composer.image_count();
-        let plain_escape = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
-        let exit = if key.code == KeyCode::Esc && key.modifiers == KeyModifiers::ALT {
-            let exit = self.key_inner(plain_escape, now);
-            if ready {
-                self.key_inner(plain_escape, now)
-            } else {
-                exit
-            }
-        } else {
-            self.key_inner(key, now)
-        };
+        let exit = self.dispatch_with_alt_escape(key, ready, now);
         if self.composer.image_count() < images {
             self.clear_saved_refill();
         }
@@ -2500,332 +2460,11 @@ impl App {
     }
 
     fn key_inner(&mut self, key: KeyEvent, now: Instant) -> Exit {
-        self.sync_selection_surface();
-        if self.handle_selection_key(key) {
-            return Exit::Running;
-        }
-        if let Some(picker) = &mut self.theme_picker {
-            use crate::theme_picker::Outcome;
-            match picker.key(key) {
-                Outcome::Preview(syntax) => self.theme.syntax = syntax,
-                Outcome::Cancel(syntax) => {
-                    self.theme.syntax = syntax;
-                    self.theme_picker = None;
-                }
-                Outcome::Save(name) => {
-                    self.theme_name = name.clone();
-                    self.save_theme = Some(name);
-                    self.theme_picker = None;
-                }
-            }
-            self.theme_changed();
-            return Exit::Running;
-        }
-        if self.agents_visible
-            && let Some(panel) = &mut self.agents
-        {
-            match panel.key(key) {
-                crate::subagents::Outcome::Open => {}
-                crate::subagents::Outcome::Close => self.agents_visible = false,
-                crate::subagents::Outcome::Send(data) => {
-                    self.send(Op::CommandInput {
-                        name: "subagents".into(),
-                        data,
-                    });
-                }
-            }
-            return Exit::Running;
-        }
-        if self.shells_visible
-            && let Some(panel) = &mut self.shells
-        {
-            match panel.key(key) {
-                crate::shells::Outcome::Open => {}
-                crate::shells::Outcome::Close => {
-                    self.shells_visible = false;
-                    self.send(Op::CommandInput {
-                        name: "shells".into(),
-                        data: serde_json::json!({ "close": true }),
-                    });
-                }
-                crate::shells::Outcome::Send(data) => {
-                    self.send(Op::CommandInput {
-                        name: "shells".into(),
-                        data,
-                    });
-                }
-            }
-            return Exit::Running;
-        }
-        if key.kind == KeyEventKind::Release {
-            return Exit::Running;
-        }
-        if self.side_visible
-            && let Some(side) = &mut self.side
-        {
-            match side.key(key, &self.status_line) {
-                crate::btw::Outcome::Open => {}
-                crate::btw::Outcome::Switch => self.side_visible = false,
-                crate::btw::Outcome::Save(config) => {
-                    self.status_line = config.clone();
-                    self.save = Some(config);
-                }
-                crate::btw::Outcome::Action(action) => {
-                    if let Ok(data) = serde_json::to_value(action) {
-                        self.send(Op::CommandInput {
-                            name: "btw".into(),
-                            data,
-                        });
-                    }
-                }
-            }
-            return Exit::Running;
-        }
-        if let Some(panel) = &mut self.context_panel {
-            if !panel.key(key) {
-                self.context_panel = None;
-            }
-            return Exit::Running;
-        }
-        if let Some(pager) = &mut self.pager {
-            if !pager.key(key) {
-                self.pager = None;
-            }
-            return Exit::Running;
-        }
-        if let Some(resume) = &mut self.resume {
-            let fresh = self.thread.is_none();
-            match resume.key(key) {
-                resume::Outcome::Open => {}
-                resume::Outcome::Quit => return Exit::Quit,
-                resume::Outcome::Pick(path) => {
-                    self.resume = None;
-                    self.switch = Some(Target::Resume(path));
-                }
-                resume::Outcome::Cancel => {
-                    self.resume = None;
-                    // Leaving the startup picker starts a new session.
-                    if fresh {
-                        self.switch = Some(Target::New);
-                    }
-                }
-            }
-            return Exit::Running;
-        }
-        if let Some((approval_id, prompt)) = &mut self.prompt {
-            let (decision, interrupt) = match prompt.key(key) {
-                prompt::Outcome::Open => return Exit::Running,
-                prompt::Outcome::Answer(decision) => (decision, false),
-                prompt::Outcome::Interrupt(decision) => (decision, true),
-            };
-            let approval_id = approval_id.clone();
-            self.close_prompt(now);
-            self.send(Op::ApprovalResponse {
-                approval_id,
-                decision,
-            });
-            if interrupt && let Some(turn_id) = self.turn.clone() {
-                self.send(Op::Interrupt { turn_id });
-            }
-            return Exit::Running;
-        }
-        if let Some(select) = &mut self.select {
-            match select.key(key) {
-                select::Outcome::Open => {}
-                select::Outcome::Cancel => self.select = None,
-                select::Outcome::Pick(ops) => {
-                    self.select = None;
-                    ops.into_iter().for_each(|op| self.pick(op));
-                }
-            }
-            return Exit::Running;
-        }
-        if let Some(picker) = &mut self.picker {
-            match picker.key(key) {
-                Outcome::Open => {}
-                Outcome::Cancel => self.picker = None,
-                Outcome::Save(config) => {
-                    self.picker = None;
-                    self.status_line = config.clone();
-                    self.save = Some(config);
-                }
-            }
-            return Exit::Running;
-        }
-        if self.fullscreen && self.menu.is_none() && self.mention.is_none() {
-            match key.code {
-                KeyCode::PageUp | KeyCode::PageDown => {
-                    self.main_view.key(key);
-                    return Exit::Running;
-                }
-                KeyCode::Home | KeyCode::End if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    self.main_view.key(key);
-                    return Exit::Running;
-                }
-                KeyCode::Esc if !self.main_view.following() => {
-                    self.main_view.follow();
-                    return Exit::Running;
-                }
-                _ => {}
-            }
-        }
-        if self.composer.is_empty()
-            && key.modifiers.contains(KeyModifiers::ALT)
-            && matches!(key.code, KeyCode::Left | KeyCode::Right)
-            && self.commands.iter().any(|c| c.info.name == "subagents")
-        {
-            self.send(Op::RunCommand {
-                name: "subagents".into(),
-                arguments: String::new(),
-            });
-            return Exit::Running;
-        }
-        if self.side.is_some() && crate::btw::switch_key(key) {
-            self.side_visible = true;
-            return Exit::Running;
-        }
-        let control = key.modifiers.contains(KeyModifiers::CONTROL);
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
-        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
-        let plain = !control && !alt;
-        let bursting = self
-            .burst
-            .is_some_and(|(last, count)| count >= 2 && now.duration_since(last) < BURST_GAP);
-        if plain && matches!(key.code, KeyCode::Char(_)) {
-            self.burst = Some(match self.burst {
-                Some((last, count)) if now.duration_since(last) < BURST_GAP => (now, count + 1),
-                _ => (now, 1),
-            });
-        } else if bursting && plain && matches!(key.code, KeyCode::Enter | KeyCode::Tab) {
-            // Inside an unbracketed paste these are text, never submission or queueing.
-            self.burst = self.burst.map(|(_, count)| (now, count));
-            if key.code == KeyCode::Enter {
-                self.composer.newline();
-            } else {
-                self.composer.insert("    ");
-            }
-            self.refresh_mention();
-            return Exit::Running;
-        } else {
-            self.burst = None;
-        }
-        let armed = self.armed.take();
-        self.notice = None;
-        if let Some(forward) = self.jump.take()
-            && let KeyCode::Char(target) = key.code
-        {
-            self.composer.jump(target, forward);
-            self.refresh_mention();
-            return Exit::Running;
-        }
-        if std::mem::take(&mut self.help) && matches!(key.code, KeyCode::Esc | KeyCode::Char('?')) {
-            return Exit::Running;
-        }
-        if let Some(exit) = self.menu_key(&key) {
-            self.refresh_menu();
-            return exit;
-        }
-        if self.mention_key(&key).is_some() {
-            return Exit::Running;
-        }
-        if key.code == KeyCode::Char('b') && control && !alt && self.background_foreground_work() {
-            return Exit::Running;
-        }
-        let running = self.running();
-        let c = &mut self.composer;
-        match key.code {
-            KeyCode::Char('c') if control => {
-                if !c.is_empty() {
-                    c.clear();
-                    self.browsing = None;
-                } else if running {
-                    self.interrupt();
-                } else if armed == Some(Armed::Quit) {
-                    return Exit::Quit;
-                } else {
-                    self.armed = Some(Armed::Quit);
-                    self.notice = Some("Press Ctrl+C again to quit".into());
-                }
-            }
-            KeyCode::Char('d') if control && c.is_empty() => return Exit::Quit,
-            KeyCode::Char('d') if control => c.delete_forward(),
-            KeyCode::Char('z') if control => return Exit::Suspend,
-            KeyCode::Char('a') if control => c.home(),
-            KeyCode::Char('e') if control => c.end(),
-            KeyCode::Char('b') if control => c.left(),
-            KeyCode::Char('f') if control => c.right(),
-            KeyCode::Char('w') if control => c.delete_word_backward(),
-            KeyCode::Char('u') if control => c.delete_to_line_start(),
-            KeyCode::Char('k') if control => c.delete_to_line_end(),
-            KeyCode::Char('y') if control => c.yank(),
-            KeyCode::Char('j') if control => c.newline(),
-            // Ctrl+- arrives as Ctrl+_ or Ctrl+7 without the kitty protocol.
-            KeyCode::Char('-' | '_' | '7') if control => c.undo(),
-            KeyCode::Char(']') if control => self.jump = Some(!alt),
-            KeyCode::Char('o') if control => self.pager = Some(Pager::default()),
-            KeyCode::Char('t') if control => {
-                let shown = self.transcript.toggle_thinking();
-                self.notice = Some(
-                    if shown {
-                        "Thinking shown"
-                    } else {
-                        "Thinking hidden"
-                    }
-                    .into(),
-                );
-            }
-            KeyCode::Char('b') if alt => c.word_backward(),
-            KeyCode::Char('f') if alt => c.word_forward(),
-            KeyCode::Char('d') if alt => c.delete_word_forward(),
-            KeyCode::Char('y') if alt => c.yank_pop(),
-            KeyCode::Char('s') if alt => self.stash(),
-            KeyCode::Esc => self.escape(armed, now),
-            KeyCode::Enter => self.enter_key(key),
-            // Shell drafts run on Enter only.
-            KeyCode::Tab if c.text().trim_start().starts_with('!') => {}
-            KeyCode::Tab => self.submit(InputDelivery::FollowUp),
-            KeyCode::Backspace if alt || control => c.delete_word_backward(),
-            KeyCode::Backspace => c.backspace(),
-            KeyCode::Delete if alt => c.delete_word_forward(),
-            KeyCode::Delete => c.delete_forward(),
-            KeyCode::Left if shift && plain => self.retract_newest(),
-            KeyCode::Left if alt || control => c.word_backward(),
-            KeyCode::Left => c.left(),
-            KeyCode::Right if alt || control => c.word_forward(),
-            KeyCode::Right => c.right(),
-            KeyCode::Up if alt => self.retract_newest(),
-            KeyCode::Up => self.up(),
-            KeyCode::Down => self.down(),
-            KeyCode::Home => c.home(),
-            KeyCode::End => c.end(),
-            KeyCode::PageUp | KeyCode::PageDown => {
-                let width = self.content_width();
-                for _ in 0..self.composer_rows() {
-                    self.composer.vertical(width, key.code == KeyCode::PageUp);
-                }
-            }
-            KeyCode::Char('?') if plain && c.is_empty() => self.help = true,
-            KeyCode::Char(ch) if plain => c.insert(ch.encode_utf8(&mut [0; 4])),
-            _ => {}
-        }
-        self.refresh_mention();
-        self.refresh_menu();
-        if std::mem::take(&mut self.quit) {
-            return Exit::Quit;
-        }
-        Exit::Running
+        self.dispatch_key_pipeline(key, now)
     }
 
     pub fn clipboard_ticket(&self) -> Option<PasteTicket> {
-        if !self.focused
-            || self.prompt.is_some()
-            || self.resume.is_some()
-            || self.pager.is_some()
-            || self.context_panel.is_some()
-            || self.agents_visible
-            || self.shells_visible
-            || self.theme_picker.is_some()
-        {
+        if self.blocks_clipboard_paste() {
             return None;
         }
         let composer = if self.side_visible {
@@ -3073,7 +2712,7 @@ impl App {
                 rows,
                 &self.theme,
                 &self.expanded.2,
-                self.prompt.is_some(),
+                self.waiting_prompt_behind(key_dispatch::PanelSlot::Agents),
             );
             self.expanded.2.truncate(committed);
             self.agents = Some(panel);
@@ -3108,8 +2747,9 @@ impl App {
             self.side = Some(side);
             return Some(lines);
         }
+        let context_needs_input = self.waiting_prompt_behind(key_dispatch::PanelSlot::Context);
         if let Some(panel) = &mut self.context_panel {
-            panel.needs_input(self.prompt.is_some());
+            panel.needs_input(context_needs_input);
             return Some(panel.render(self.width, rows, &self.theme));
         }
         if let Some(resume) = &mut self.resume {
