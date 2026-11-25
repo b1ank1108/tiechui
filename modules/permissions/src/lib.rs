@@ -233,16 +233,43 @@ impl Module for PermissionsModule {
 }
 
 /// Tells clients the live mode whenever it differs from what they last saw.
+pub const PERMISSION_MODE_ENTRY: &str = "permissions.mode";
+
+fn stored_branch_mode(branch: &BranchView) -> Option<PermissionMode> {
+    branch.entries.iter().rev().find_map(|entry| {
+        let (kind, data) = entry.custom.as_ref()?;
+        if kind != PERMISSION_MODE_ENTRY {
+            return None;
+        }
+        match data.as_str()? {
+            "rules" => Some(PermissionMode::Rules),
+            "auto" => Some(PermissionMode::Auto),
+            "yolo" => Some(PermissionMode::Yolo),
+            _ => None,
+        }
+    })
+}
+
 struct ModeFeed {
     mode: SharedPermissionMode,
     sent: Mutex<Option<PermissionMode>>,
 }
 
 impl RuntimeExtension for ModeFeed {
-    fn event(&self, event: &RuntimeEvent, _: &BranchView) -> Result<RuntimeOutput, ToolError> {
+    fn event(&self, event: &RuntimeEvent, branch: &BranchView) -> Result<RuntimeOutput, ToolError> {
         let mut sent = self.sent.lock().unwrap_or_else(|e| e.into_inner());
-        if matches!(event, RuntimeEvent::Restore { .. }) {
-            *sent = None;
+        match event {
+            RuntimeEvent::Restore { navigation } => {
+                *sent = None;
+                if *navigation && let Some(restored) = stored_branch_mode(branch) {
+                    self.mode.set(restored);
+                }
+            }
+            RuntimeEvent::Extension { name, .. } if name == PERMISSION_MODE_EVENT => {
+                *sent = Some(self.mode.get());
+                return Ok(RuntimeOutput::default());
+            }
+            _ => {}
         }
         let mode = self.mode.get();
         let mut events = Vec::new();

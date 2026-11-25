@@ -2,7 +2,42 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tiechui_model::{Message, ModelId, ReasoningLevel, StopReason, Usage};
 
+use crate::SessionStore;
+
 pub const FORMAT_VERSION: u32 = 1;
+pub const PERMISSION_MODE_ENTRY: &str = "permissions.mode";
+
+pub fn normalize_permission_mode(raw: &str) -> Option<&'static str> {
+    match raw.trim() {
+        "rules" => Some("rules"),
+        "auto" => Some("auto"),
+        "yolo" => Some("yolo"),
+        _ => None,
+    }
+}
+
+pub fn permission_mode_entry(mode: &str) -> Option<EntryKind> {
+    let normalized = normalize_permission_mode(mode)?;
+    Some(EntryKind::Custom {
+        kind: PERMISSION_MODE_ENTRY.into(),
+        data: Value::String(normalized.into()),
+    })
+}
+
+pub fn stored_permission_mode(store: &SessionStore) -> Option<&'static str> {
+    let leaf = store.current_leaf().unwrap_or(&store.header().id);
+    store
+        .path_to_root(leaf)
+        .ok()?
+        .into_iter()
+        .rev()
+        .find_map(|entry| match &entry.kind {
+            EntryKind::Custom { kind, data } if kind == PERMISSION_MODE_ENTRY => {
+                data.as_str().and_then(normalize_permission_mode)
+            }
+            _ => None,
+        })
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Header {

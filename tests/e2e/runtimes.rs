@@ -816,6 +816,13 @@ async fn the_permissions_command_switches_the_mode_and_other_commands_reach_the_
     fixture.script(json!({"turns": []}));
     let mut client = fixture.client().await;
     let opened = open_fake(&mut client, &fixture).await;
+    let initial_mode = opened.events.iter().find_map(|e| match &e.event {
+        EventKind::Extension { name, data } if name == PERMISSION_MODE_EVENT => {
+            data.as_str().map(str::to_owned)
+        }
+        _ => None,
+    });
+    assert_eq!(initial_mode.as_deref(), Some("rules"));
     let commands = opened
         .events
         .iter()
@@ -846,6 +853,21 @@ async fn the_permissions_command_switches_the_mode_and_other_commands_reach_the_
             .log_lines()
             .contains(&"run_command permissions auto".to_owned())
     );
+    client
+        .ok("session/close", json!({"thread_id": opened.thread_id}))
+        .await;
+    let reopened = snapshot(
+        client
+            .ok("session/open", json!({"path": opened.path}))
+            .await,
+    );
+    let restored_mode = reopened.events.iter().rev().find_map(|e| match &e.event {
+        EventKind::Extension { name, data } if name == PERMISSION_MODE_EVENT => {
+            data.as_str().map(str::to_owned)
+        }
+        _ => None,
+    });
+    assert_eq!(restored_mode.as_deref(), Some("auto"));
 }
 
 #[tokio::test]

@@ -37,8 +37,8 @@ use tiechui_model::Role;
 use tiechui_protocol::app::*;
 use tiechui_protocol::rpc::{self, Id, JsonRpcMessage};
 use tiechui_protocol::{
-    Event, EventKind, Op, PERMISSION_MODE_EVENT, RUNTIME_UNSUPPORTED_CODE, RuntimeCapabilities,
-    RuntimeUnsupported, SessionEpoch, Submission, SubmissionId, ThreadId,
+    Event, EventKind, Op, RUNTIME_UNSUPPORTED_CODE, RuntimeCapabilities, RuntimeUnsupported,
+    SessionEpoch, Submission, SubmissionId, ThreadId,
 };
 use tiechui_runtime::{Open as ExternalOpen, Registry, SessionConfig};
 use tiechui_session::{Entry, EntryKind, SessionStore};
@@ -1435,10 +1435,7 @@ impl Server {
         let guard = self.reloading.lock().await;
         let generation = self.config_gen.load(Ordering::SeqCst);
         let live = self.live(thread)?;
-        let options = Options {
-            mode: mode(&live),
-            ..Default::default()
-        };
+        let options = Options::default();
         let epoch = SessionEpoch(lock(&live.projection).epoch.0 + 1);
         self.close(thread).await;
         let reloaded = self
@@ -1543,10 +1540,7 @@ impl Server {
             Ok(fork.path().to_owned())
         })
         .await?;
-        let options = Options {
-            mode: mode(&live),
-            ..Default::default()
-        };
+        let options = Options::default();
         Ok(self
             .start(options, Open::Path(forked), SessionEpoch(0), None)
             .await?
@@ -1973,19 +1967,6 @@ fn runtime_config_key(params: &Value) -> bool {
     params["key"]
         .as_str()
         .is_some_and(|key| KEYS.contains(&key))
-}
-
-/// The permission mode the session last reported.
-fn mode(live: &Live) -> Option<String> {
-    lock(&live.projection)
-        .snapshot()
-        .into_iter()
-        .find_map(|event| match event.event {
-            EventKind::Extension { name, data } if name == PERMISSION_MODE_EVENT => {
-                data.as_str().map(str::to_owned)
-            }
-            _ => None,
-        })
 }
 
 /// The sessions it archived.

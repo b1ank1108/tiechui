@@ -61,15 +61,13 @@ impl Diagnostics {
         lines.join("\n")
     }
 
-    fn switch(&self, arguments: &str) -> Option<String> {
-        let mode = match arguments.trim() {
-            "rules" => PermissionMode::Rules,
-            "auto" => PermissionMode::Auto,
-            "yolo" => PermissionMode::Yolo,
-            _ => return None,
-        };
-        self.0.mode.set(mode);
-        Some(format!("Permission mode: {}.", label(mode)))
+    fn parse_mode(arguments: &str) -> Option<PermissionMode> {
+        match arguments.trim() {
+            "rules" => Some(PermissionMode::Rules),
+            "auto" => Some(PermissionMode::Auto),
+            "yolo" => Some(PermissionMode::Yolo),
+            _ => None,
+        }
     }
 }
 
@@ -104,7 +102,11 @@ impl Command for Diagnostics {
         if matches!(arguments.trim(), "" | "show") {
             return Ok(self.text());
         }
-        Ok(self.switch(arguments).unwrap_or_else(|| USAGE.into()))
+        let Some(mode) = Self::parse_mode(arguments) else {
+            return Ok(USAGE.into());
+        };
+        self.0.mode.set(mode);
+        Ok(format!("Permission mode: {}.", label(mode)))
     }
     async fn session_run(
         &self,
@@ -114,7 +116,26 @@ impl Command for Diagnostics {
     ) -> Result<String, ToolError> {
         check(&cancel)?;
         if !matches!(arguments.trim(), "" | "show") {
-            return Ok(self.switch(arguments).unwrap_or_else(|| USAGE.into()));
+            let Some(mode) = Self::parse_mode(arguments) else {
+                return Ok(USAGE.into());
+            };
+            let value = serde_json::json!(mode);
+            session
+                .host
+                .apply(tiechui_plugin_api::SessionEffect::Custom {
+                    kind: PERMISSION_MODE_ENTRY.into(),
+                    data: value.clone(),
+                })
+                .await?;
+            self.0.mode.set(mode);
+            session
+                .host
+                .apply(tiechui_plugin_api::SessionEffect::Emit {
+                    kind: PERMISSION_MODE_EVENT.into(),
+                    data: value,
+                })
+                .await?;
+            return Ok(format!("Permission mode: {}.", label(mode)));
         }
         session
             .host

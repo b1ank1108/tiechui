@@ -2722,3 +2722,123 @@ async fn socket_daemon_status_tracks_multiple_clients_busy_sessions_and_terminal
     disconnect_bridge(client_a).await;
     let _ = daemon.kill().await;
 }
+
+#[tokio::test]
+async fn native_permission_mode_persists_across_reopen_and_legacy_falls_back_to_config() {
+    let fixture = Fixture::new().await;
+    let mode_of = |snap: &Snapshot| -> Option<String> {
+        snap.events
+            .iter()
+            .rev()
+            .find_map(|event| match &event.event {
+                EventKind::Extension { name, data }
+                    if name == tiechui_protocol::PERMISSION_MODE_EVENT =>
+                {
+                    data.as_str().map(str::to_owned)
+                }
+                _ => None,
+            })
+    };
+
+    let (switched_path, explicit_path) = {
+        let mut client = fixture.client().await;
+        let opened = snapshot(
+            client
+                .ok("session/open", json!({"cwd": fixture.cwd, "mode": "rules"}))
+                .await,
+        );
+        assert_eq!(mode_of(&opened).as_deref(), Some("rules"));
+        client
+            .ok(
+                "session/submit",
+                json!({
+                    "thread_id": opened.thread_id,
+                    "op": {"kind": "run_command", "name": "permissions", "arguments": "auto"}
+                }),
+            )
+            .await;
+        client
+            .until(|kind| {
+                matches!(kind, EventKind::Extension { name, data }
+                    if name == tiechui_protocol::PERMISSION_MODE_EVENT && *data == "auto")
+            })
+            .await;
+        let snap = snapshot(
+            client
+                .ok("session/snapshot", json!({"thread_id": opened.thread_id}))
+                .await,
+        );
+        assert_eq!(mode_of(&snap).as_deref(), Some("auto"));
+
+        let explicit = snapshot(
+            client
+                .ok("session/open", json!({"cwd": fixture.cwd, "mode": "yolo"}))
+                .await,
+        );
+        assert_eq!(mode_of(&explicit).as_deref(), Some("yolo"));
+        client
+            .ok("session/close", json!({"thread_id": opened.thread_id}))
+            .await;
+        client
+            .ok("session/close", json!({"thread_id": explicit.thread_id}))
+            .await;
+        (opened.path, explicit.path)
+    };
+
+    let mut client = fixture.client().await;
+    let reopened_switched = snapshot(
+        client
+            .ok("session/open", json!({"path": switched_path}))
+            .await,
+    );
+    assert_eq!(mode_of(&reopened_switched).as_deref(), Some("auto"));
+
+    let reopened_explicit = snapshot(
+        client
+            .ok("session/open", json!({"path": explicit_path}))
+            .await,
+    );
+    assert_eq!(mode_of(&reopened_explicit).as_deref(), Some("yolo"));
+    client
+        .ok(
+            "session/close",
+            json!({"thread_id": reopened_switched.thread_id}),
+        )
+        .await;
+    client
+        .ok(
+            "session/close",
+            json!({"thread_id": reopened_explicit.thread_id}),
+        )
+        .await;
+
+    let legacy_path = {
+        let cancel = CancellationToken::new();
+        let store =
+            tiechui_session::SessionStore::create(&fixture.home, &fixture.cwd, &cancel).unwrap();
+        store.path().display().to_string()
+    };
+    let config_path = fixture.home.join("config.toml");
+    let config_text = std::fs::read_to_string(&config_path).unwrap();
+    std::fs::write(
+        &config_path,
+        format!("{config_text}\n[permissions]\nmode = \"auto\"\n"),
+    )
+    .unwrap();
+    let mut client2 = fixture.client().await;
+    let legacy = snapshot(
+        client2
+            .ok("session/open", json!({"path": legacy_path}))
+            .await,
+    );
+    assert_eq!(mode_of(&legacy).as_deref(), Some("auto"));
+    client2
+        .ok("session/close", json!({"thread_id": legacy.thread_id}))
+        .await;
+    let legacy_store = tiechui_session::SessionStore::open_read_only(
+        Path::new(&legacy_path),
+        &CancellationToken::new(),
+    )
+    .unwrap();
+    assert_eq!(tiechui_session::stored_permission_mode(&legacy_store), None);
+}

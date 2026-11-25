@@ -1526,3 +1526,49 @@ fn summaries_strip_pasted_text_envelopes_for_first_message() {
     let s_split = find(&split_blocks_path);
     assert_eq!(s_split.first_message, "follow body");
 }
+
+#[test]
+fn stored_permission_mode_tracks_active_branch_and_keeps_format_version() {
+    let fixture = Fixture::new();
+    let mut store = fixture.create();
+    assert_eq!(store.header().format_version, FORMAT_VERSION);
+    assert_eq!(FORMAT_VERSION, 1);
+    assert_eq!(stored_permission_mode(&store), None);
+    assert_eq!(permission_mode_entry("invalid"), None);
+
+    let auto_id = store
+        .append(permission_mode_entry("auto").unwrap(), &fixture.cancel)
+        .unwrap()
+        .id
+        .clone();
+    assert_eq!(stored_permission_mode(&store), Some("auto"));
+
+    store
+        .append(permission_mode_entry("yolo").unwrap(), &fixture.cancel)
+        .unwrap();
+    assert_eq!(stored_permission_mode(&store), Some("yolo"));
+
+    store
+        .append(
+            EntryKind::Custom {
+                kind: PERMISSION_MODE_ENTRY.into(),
+                data: json!("unknown"),
+            },
+            &fixture.cancel,
+        )
+        .unwrap();
+    assert_eq!(stored_permission_mode(&store), Some("yolo"));
+
+    store.branch_to(&auto_id).unwrap();
+    assert_eq!(stored_permission_mode(&store), Some("auto"));
+
+    store
+        .append(permission_mode_entry("rules").unwrap(), &fixture.cancel)
+        .unwrap();
+    let path = store.path().to_owned();
+    drop(store);
+
+    let reopened = SessionStore::open(&path, &fixture.cancel).unwrap();
+    assert_eq!(reopened.header().format_version, 1);
+    assert_eq!(stored_permission_mode(&reopened), Some("rules"));
+}

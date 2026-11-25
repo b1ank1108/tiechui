@@ -3127,3 +3127,121 @@ async fn undo_twice_reapplies_the_turn_and_the_reverted_state_survives_reopening
     assert!(error["message"].as_str().unwrap().contains("a.txt"));
     assert_eq!(read_file(&fixture, "a.txt"), "mine\n");
 }
+
+#[tokio::test]
+async fn permission_mode_persists_on_reopen_and_legacy_reports_default_rules() {
+    let mode_of = |snap: &Snapshot| -> Option<String> {
+        snap.events
+            .iter()
+            .rev()
+            .find_map(|event| match &event.event {
+                EventKind::Extension { name, data } if name == PERMISSION_MODE_EVENT => {
+                    data.as_str().map(str::to_owned)
+                }
+                _ => None,
+            })
+    };
+
+    let fixture = Fixture::new();
+    fixture.script(handshake(("untrusted", "read-only")));
+    let legacy_path = {
+        let mut client = fixture.client();
+        let opened = open(&mut client, &fixture, None).await;
+        assert_eq!(mode_of(&opened).as_deref(), Some("rules"));
+        client
+            .ok("session/close", json!({"thread_id": opened.thread_id}))
+            .await;
+        opened.path
+    };
+    let legacy_store = tiechui_session::SessionStore::open_read_only(
+        Path::new(&legacy_path),
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .unwrap();
+    assert_eq!(tiechui_session::stored_permission_mode(&legacy_store), None);
+
+    fixture.script(resume_handshake(
+        json!({
+            "threadId": THREAD,
+            "approvalPolicy": "untrusted",
+            "sandbox": "read-only"
+        }),
+        thread_response(),
+    ));
+    {
+        let mut client = fixture.client();
+        let reopened = snapshot(
+            client
+                .ok("session/open", json!({"path": legacy_path}))
+                .await,
+        );
+        assert_eq!(mode_of(&reopened).as_deref(), Some("rules"));
+        submit_op(
+            &mut client,
+            &reopened.thread_id.0,
+            json!({"kind": "run_command", "name": "permissions", "arguments": "auto"}),
+        )
+        .await;
+        client
+            .until(|kind| {
+                matches!(kind, EventKind::Extension { name, data }
+                    if name == PERMISSION_MODE_EVENT && *data == "auto")
+            })
+            .await;
+        client
+            .ok("session/close", json!({"thread_id": reopened.thread_id}))
+            .await;
+    }
+
+    fixture.script(resume_handshake(
+        json!({
+            "threadId": THREAD,
+            "approvalPolicy": "on-request",
+            "approvalsReviewer": "auto_review",
+            "sandbox": "workspace-write"
+        }),
+        thread_response(),
+    ));
+    {
+        let mut client = fixture.client();
+        let reopened_auto = snapshot(
+            client
+                .ok("session/open", json!({"path": legacy_path}))
+                .await,
+        );
+        assert_eq!(mode_of(&reopened_auto).as_deref(), Some("auto"));
+        client
+            .ok(
+                "session/close",
+                json!({"thread_id": reopened_auto.thread_id}),
+            )
+            .await;
+    }
+
+    fixture.script(handshake(("never", "danger-full-access")));
+    let yolo_path = {
+        let mut client = fixture.client();
+        let opened = open(&mut client, &fixture, Some("yolo")).await;
+        assert_eq!(mode_of(&opened).as_deref(), Some("yolo"));
+        client
+            .ok("session/close", json!({"thread_id": opened.thread_id}))
+            .await;
+        opened.path
+    };
+    fixture.script(resume_handshake(
+        json!({
+            "threadId": THREAD,
+            "approvalPolicy": "never",
+            "sandbox": "danger-full-access"
+        }),
+        thread_response(),
+    ));
+    let mut client = fixture.client();
+    let reopened_yolo = snapshot(client.ok("session/open", json!({"path": yolo_path})).await);
+    assert_eq!(mode_of(&reopened_yolo).as_deref(), Some("yolo"));
+    assert!(
+        fixture.mismatches().is_empty(),
+        "{:?}",
+        fixture.mismatches()
+    );
+}
