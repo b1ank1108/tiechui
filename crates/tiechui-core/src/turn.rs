@@ -1,0 +1,633 @@
+use std::ops::ControlFlow;
+use std::time::{Duration, Instant};
+
+use tiechui_model::{Content, Message, ReasoningLevel, Role, StopReason, Usage};
+use tiechui_plugin_api::{LifecycleEvent, RuntimeEvent};
+use tiechui_protocol::*;
+use tiechui_providers::{ErrorKind, ProviderError};
+use tiechui_session::{EntryKind, ModelRef};
+use tokio_util::sync::CancellationToken;
+
+use super::{
+    RetryPolicy, SessionActor, notification_history, provider_error, text_content, tool_calls,
+};
+
+pub(super) enum TurnSettlement {
+    Completed,
+    Interrupted,
+    Failed(String),
+    BudgetExceeded(String),
+}
+
+pub(super) struct TurnLoopState {
+    manual_retry: bool,
+    continuation_active: bool,
+    overflow_retried: bool,
+    turn_started: Instant,
+    tool_steps: u64,
+}
+
+struct RequestResponse {
+    message: Message,
+    reason: StopReason,
+    origin: ModelRef,
+    usage: Usage,
+    reasoning: Option<ReasoningLevel>,
+}
+
+struct RetryAttemptState {
+    retries: u32,
+    ambiguous_retried: bool,
+}
+
+enum RequestErrorFlow {
+    RetryNow,
+    Settle(TurnSettlement),
+}
+
+/// Pure retry-delay decision for a failed model request.
+pub(super) fn decide_retry_delay(
+    error: &ProviderError,
+    retries: u32,
+    manual_retry: bool,
+    ambiguous_retried: bool,
+    policy: &dyn RetryPolicy,
+) -> Option<Duration> {
+    if manual_retry || (error.kind == ErrorKind::AmbiguousRequest && ambiguous_retried) {
+        return None;
+    }
+    if !matches!(
+        error.kind,
+        ErrorKind::RateLimit
+            | ErrorKind::Overloaded
+            | ErrorKind::TransientNetwork
+            | ErrorKind::AmbiguousRequest
+    ) {
+        return None;
+    }
+    policy.delay(error, retries)
+}
+
+fn assistant_text(message: &Message) -> String {
+    message
+        .content
+        .iter()
+        .filter_map(|part| match part {
+            Content::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+impl SessionActor {
+    fn cancelled_or_completed(&self) -> TurnSettlement {
+        if self.cancel.is_cancelled() {
+            TurnSettlement::Interrupted
+        } else {
+            TurnSettlement::Completed
+        }
+    }
+
+    pub(super) async fn settle_turn(&mut self, settlement: TurnSettlement) -> Result<(), String> {
+        match settlement {
+            TurnSettlement::Completed => {
+                self.complete(TurnStatus::Completed).await;
+                Ok(())
+            }
+            TurnSettlement::Interrupted => {
+                self.complete(TurnStatus::Interrupted).await;
+                Ok(())
+            }
+            TurnSettlement::Failed(message) => {
+                self.fail_turn(message).await;
+                Ok(())
+            }
+            TurnSettlement::BudgetExceeded(reason) => self.stop_for_budget(reason).await,
+        }
+    }
+
+    pub(super) async fn begin_turn(
+        &mut self,
+        submission: Submission,
+    ) -> Result<ControlFlow<TurnSettlement, TurnLoopState>, String> {
+        let manual_retry = matches!(submission.op, Op::Retry);
+        let context = std::mem::take(&mut self.turn_context);
+        let previous_notification = self.notification_turn.take();
+        self.open_turn(&submission.id);
+        if manual_retry {
+            self.record_manual_retry_anchor(previous_notification)
+                .await?;
+            self.turn_context = context;
+        } else {
+            self.retry_available = false;
+            self.emit(EventKind::RetryAvailable { available: false });
+            if !self.user(submission, false).await? {
+                return Ok(ControlFlow::Break(self.cancelled_or_completed()));
+            }
+        }
+        self.auto_compact(true).await?;
+        Ok(ControlFlow::Continue(TurnLoopState {
+            manual_retry,
+            continuation_active: false,
+            overflow_retried: false,
+            turn_started: Instant::now(),
+            tool_steps: 0,
+        }))
+    }
+
+    async fn record_manual_retry_anchor(
+        &mut self,
+        previous_notification: Option<String>,
+    ) -> Result<(), String> {
+        if let Some(previous) = previous_notification {
+            let id = self
+                .append(EntryKind::Custom {
+                    kind: notification_history::RETRY.into(),
+                    data: serde_json::json!({ "previous": previous }),
+                })
+                .await?;
+            self.notification_turn = Some(id.clone());
+            self.turn_anchor = Some(id);
+        } else {
+            let id = self
+                .append(EntryKind::Custom {
+                    kind: notification_history::TURN_RETRY.into(),
+                    data: serde_json::json!({}),
+                })
+                .await?;
+            self.turn_anchor = Some(id);
+        }
+        Ok(())
+    }
+
+    pub(super) async fn run_turn_loop(
+        &mut self,
+        mut state: TurnLoopState,
+    ) -> Result<TurnSettlement, String> {
+        loop {
+            self.drain_submissions().await?;
+            if self.cancel.is_cancelled() {
+                return Ok(TurnSettlement::Interrupted);
+            }
+            let response = match self.request_with_recovery(&mut state).await? {
+                ControlFlow::Continue(response) => response,
+                ControlFlow::Break(settlement) => return Ok(settlement),
+            };
+            if let ControlFlow::Break(settlement) =
+                self.finish_turn_step(response, &mut state).await?
+            {
+                return Ok(settlement);
+            }
+        }
+    }
+
+    async fn request_with_recovery(
+        &mut self,
+        state: &mut TurnLoopState,
+    ) -> Result<ControlFlow<TurnSettlement, RequestResponse>, String> {
+        let mut attempt = RetryAttemptState {
+            retries: 0,
+            ambiguous_retried: false,
+        };
+        loop {
+            let context_len = self.turn_context.len();
+            if let Some(settlement) = self.run_before_request().await? {
+                return Ok(ControlFlow::Break(settlement));
+            }
+            let (message, outcome, origin, usage, reasoning) = self.execute_model_request().await?;
+            // Request-time context is refreshed on recovery, not accumulated.
+            self.turn_context.truncate(context_len);
+            match outcome {
+                Ok(reason) => {
+                    self.record_request_success(&origin, usage, state);
+                    return Ok(ControlFlow::Continue(RequestResponse {
+                        message,
+                        reason,
+                        origin,
+                        usage,
+                        reasoning,
+                    }));
+                }
+                Err(error) => {
+                    match self
+                        .handle_request_error(
+                            message,
+                            origin,
+                            usage,
+                            reasoning,
+                            error,
+                            state,
+                            &mut attempt,
+                        )
+                        .await?
+                    {
+                        RequestErrorFlow::RetryNow => {}
+                        RequestErrorFlow::Settle(settlement) => {
+                            return Ok(ControlFlow::Break(settlement));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn run_before_request(&mut self) -> Result<Option<TurnSettlement>, String> {
+        let outcome = self
+            .lifecycle(LifecycleEvent::BeforeRequest, self.cancel.clone())
+            .await?;
+        self.turn_context.extend(outcome.context);
+        if outcome.stop.is_some() {
+            return Ok(Some(TurnSettlement::Completed));
+        }
+        if self.cancel.is_cancelled() {
+            return Ok(Some(TurnSettlement::Interrupted));
+        }
+        Ok(None)
+    }
+
+    async fn execute_model_request(
+        &mut self,
+    ) -> Result<
+        (
+            Message,
+            Result<StopReason, ProviderError>,
+            ModelRef,
+            Usage,
+            Option<ReasoningLevel>,
+        ),
+        String,
+    > {
+        let (message, mut outcome, origin, usage, reasoning) = self.request(Instant::now()).await?;
+        if self.should_treat_length_as_overflow(&origin, &outcome, usage) {
+            outcome = Err(provider_error(
+                ErrorKind::ContextOverflow,
+                "Truncated response",
+            ));
+        }
+        self.runtime(RuntimeEvent::Assistant {
+            id: format!(
+                "{}-{}-request-{}",
+                self.thread.0, self.epoch.0, self.request_sequence
+            ),
+            usage: Some(usage),
+            tools: outcome.is_ok() && !tool_calls(&message).is_empty(),
+        })
+        .await?;
+        Ok((message, outcome, origin, usage, reasoning))
+    }
+
+    fn should_treat_length_as_overflow(
+        &self,
+        origin: &ModelRef,
+        outcome: &Result<StopReason, ProviderError>,
+        usage: Usage,
+    ) -> bool {
+        self.config.compaction.enabled
+            && *origin == self.model
+            && matches!(outcome, Ok(StopReason::Length))
+            && self
+                .config
+                .providers
+                .get(&origin.provider)
+                .is_some_and(|provider| {
+                    usage.output < provider.capabilities(&origin.model).max_output
+                })
+    }
+
+    fn record_request_success(
+        &mut self,
+        origin: &ModelRef,
+        usage: Usage,
+        state: &mut TurnLoopState,
+    ) {
+        if usage.cache_read > 0 || usage.cache_write > 0 {
+            self.cache_touch = Some((origin.clone(), Instant::now()));
+        }
+        self.retry_available = false;
+        self.emit(EventKind::RetryAvailable { available: false });
+        state.manual_retry = false;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_request_error(
+        &mut self,
+        message: Message,
+        origin: ModelRef,
+        usage: Usage,
+        reasoning: Option<ReasoningLevel>,
+        error: ProviderError,
+        state: &mut TurnLoopState,
+        attempt: &mut RetryAttemptState,
+    ) -> Result<RequestErrorFlow, String> {
+        let same_model = origin == self.model;
+        let cancelled = error.kind == ErrorKind::Cancelled || self.cancel.is_cancelled();
+        self.audit_partial(message, origin, usage, reasoning, cancelled)
+            .await?;
+        if self
+            .try_overflow_recovery(&error, same_model, state, attempt)
+            .await?
+        {
+            return Ok(RequestErrorFlow::RetryNow);
+        }
+        self.record_error_recovery_state(&error).await?;
+        self.resolve_retry_or_fail(&error, state, attempt).await
+    }
+
+    async fn resolve_retry_or_fail(
+        &mut self,
+        error: &ProviderError,
+        state: &TurnLoopState,
+        attempt: &mut RetryAttemptState,
+    ) -> Result<RequestErrorFlow, String> {
+        if self.cancel.is_cancelled() || error.kind == ErrorKind::Cancelled {
+            return Ok(RequestErrorFlow::Settle(TurnSettlement::Interrupted));
+        }
+        if let Some(delay) = decide_retry_delay(
+            error,
+            attempt.retries,
+            state.manual_retry,
+            attempt.ambiguous_retried,
+            self.config.retry.as_ref(),
+        ) {
+            return self.wait_retry_backoff(error, delay, attempt).await;
+        }
+        Ok(RequestErrorFlow::Settle(
+            self.fail_request_error(error).await?,
+        ))
+    }
+
+    async fn try_overflow_recovery(
+        &mut self,
+        error: &ProviderError,
+        same_model: bool,
+        state: &mut TurnLoopState,
+        attempt: &mut RetryAttemptState,
+    ) -> Result<bool, String> {
+        if error.kind != ErrorKind::ContextOverflow || !same_model {
+            return Ok(false);
+        }
+        if state.overflow_retried {
+            self.emit_overflow_recovery_failed(&error.message);
+            return Ok(false);
+        }
+        if !self.config.compaction.enabled || self.cancel.is_cancelled() {
+            return Ok(false);
+        }
+        state.overflow_retried = true;
+        if self.compact(CompactionReason::Overflow, None, true).await? {
+            attempt.retries = 0;
+            attempt.ambiguous_retried = false;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn emit_overflow_recovery_failed(&self, error_message: &str) {
+        let detail = if error_message == "Truncated response" {
+            "Truncated response recovery failed after one compact-and-retry attempt."
+        } else {
+            "Context overflow recovery failed after one compact-and-retry attempt. Try reducing context or switching to a larger-context model."
+        };
+        self.emit(EventKind::CompactionEnded {
+            reason: CompactionReason::Overflow,
+            aborted: false,
+            error: Some(detail.into()),
+            will_retry: false,
+            paused: None,
+        });
+    }
+
+    async fn record_error_recovery_state(&mut self, error: &ProviderError) -> Result<(), String> {
+        if !self.cancel.is_cancelled() && error.kind != ErrorKind::Cancelled {
+            self.retry_available = true;
+        }
+        if self.retry_available {
+            self.record_recovery(error).await?;
+            self.emit(EventKind::RetryAvailable { available: true });
+        }
+        Ok(())
+    }
+
+    async fn wait_retry_backoff(
+        &mut self,
+        error: &ProviderError,
+        delay: Duration,
+        attempt: &mut RetryAttemptState,
+    ) -> Result<RequestErrorFlow, String> {
+        attempt.ambiguous_retried |= error.kind == ErrorKind::AmbiguousRequest;
+        attempt.retries += 1;
+        self.retry_event(attempt.retries, Some(delay), &error.message);
+        let cancel = self.cancel.clone();
+        let wake = CancellationToken::new();
+        self.retry_wake = Some(wake.clone());
+        self.drive(async move {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {},
+                _ = wake.cancelled() => {},
+                _ = tokio::time::sleep(delay) => {},
+            }
+        })
+        .await?;
+        self.retry_wake = None;
+        if self.cancel.is_cancelled() {
+            return Ok(RequestErrorFlow::Settle(TurnSettlement::Interrupted));
+        }
+        self.retry_event(attempt.retries, None, &error.message);
+        Ok(RequestErrorFlow::RetryNow)
+    }
+
+    async fn fail_request_error(
+        &mut self,
+        error: &ProviderError,
+    ) -> Result<TurnSettlement, String> {
+        if error.kind != ErrorKind::ContextOverflow {
+            self.auto_compact(false).await?;
+        }
+        let message = error.to_string();
+        self.runtime(RuntimeEvent::Failure(message.clone())).await?;
+        Ok(TurnSettlement::Failed(message))
+    }
+
+    async fn finish_turn_step(
+        &mut self,
+        response: RequestResponse,
+        state: &mut TurnLoopState,
+    ) -> Result<ControlFlow<TurnSettlement, ()>, String> {
+        let last_message = assistant_text(&response.message);
+        let has_tools = self.execute_response_tools(response, state).await?;
+        if let Some(settlement) = self.post_tools_maintenance(has_tools, state).await? {
+            return Ok(ControlFlow::Break(settlement));
+        }
+        match self.apply_steering_submission(state).await? {
+            ControlFlow::Break(settlement) => Ok(ControlFlow::Break(settlement)),
+            ControlFlow::Continue(true) => Ok(ControlFlow::Continue(())),
+            ControlFlow::Continue(false) if has_tools => Ok(ControlFlow::Continue(())),
+            ControlFlow::Continue(false) => self.check_before_stop(last_message, state).await,
+        }
+    }
+
+    async fn post_tools_maintenance(
+        &mut self,
+        has_tools: bool,
+        state: &TurnLoopState,
+    ) -> Result<Option<TurnSettlement>, String> {
+        self.drain_submissions().await?;
+        if self.cancel.is_cancelled() {
+            return Ok(Some(TurnSettlement::Interrupted));
+        }
+        if has_tools
+            && let Some(reason) = self.budget_exceeded(state.tool_steps, state.turn_started)
+        {
+            return Ok(Some(TurnSettlement::BudgetExceeded(reason)));
+        }
+        self.auto_compact(has_tools && self.steering.is_empty())
+            .await?;
+        Ok(self
+            .cancel
+            .is_cancelled()
+            .then_some(TurnSettlement::Interrupted))
+    }
+
+    async fn execute_response_tools(
+        &mut self,
+        response: RequestResponse,
+        state: &mut TurnLoopState,
+    ) -> Result<bool, String> {
+        let calls = tool_calls(&response.message);
+        let has_tools = !calls.is_empty();
+        self.persist_assistant(
+            response.message.clone(),
+            response.origin.clone(),
+            response.reason,
+            response.usage,
+            response.reasoning,
+        )
+        .await?;
+        self.drain_submissions().await?;
+        if has_tools {
+            self.capture_fork_snapshot(
+                &response.message,
+                &response.origin,
+                response.reason,
+                response.reasoning,
+            );
+            self.execute(calls, response.reason).await?;
+            state.tool_steps += 1;
+        } else {
+            self.last_wire_request = None;
+        }
+        Ok(has_tools)
+    }
+
+    async fn apply_steering_submission(
+        &mut self,
+        state: &mut TurnLoopState,
+    ) -> Result<ControlFlow<TurnSettlement, bool>, String> {
+        let Some(steering) = self.steering.pop_front() else {
+            return Ok(ControlFlow::Continue(false));
+        };
+        self.publish_queue();
+        if !self.user(steering, true).await? {
+            return Ok(ControlFlow::Break(self.cancelled_or_completed()));
+        }
+        state.continuation_active = false;
+        Ok(ControlFlow::Continue(true))
+    }
+
+    async fn check_before_stop(
+        &mut self,
+        last_message: String,
+        state: &mut TurnLoopState,
+    ) -> Result<ControlFlow<TurnSettlement, ()>, String> {
+        let outcome = self
+            .lifecycle(
+                LifecycleEvent::BeforeStop {
+                    active: state.continuation_active,
+                    last_message: Some(last_message),
+                },
+                self.cancel.clone(),
+            )
+            .await?;
+        self.turn_context.extend(outcome.context);
+        if self.cancel.is_cancelled() {
+            return Ok(ControlFlow::Break(TurnSettlement::Interrupted));
+        }
+        if outcome.stop.is_none()
+            && let Some(reason) = outcome.block
+        {
+            if let Some(budget_reason) = self.budget_exceeded(state.tool_steps, state.turn_started)
+            {
+                return Ok(ControlFlow::Break(TurnSettlement::BudgetExceeded(
+                    budget_reason,
+                )));
+            }
+            self.append_continuation_message(reason).await?;
+            state.continuation_active = true;
+            return Ok(ControlFlow::Continue(()));
+        }
+        Ok(ControlFlow::Break(TurnSettlement::Completed))
+    }
+
+    async fn append_continuation_message(&mut self, reason: String) -> Result<(), String> {
+        self.append(EntryKind::Message {
+            reasoning: None,
+            usage: None,
+            stop_reason: None,
+            details: None,
+            message: Message {
+                role: Role::User,
+                content: vec![text_content(reason)],
+                opaque: None,
+            },
+            model: None,
+        })
+        .await?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct AlwaysRetry;
+    impl RetryPolicy for AlwaysRetry {
+        fn delay(&self, _: &ProviderError, _: u32) -> Option<Duration> {
+            Some(Duration::from_millis(50))
+        }
+    }
+
+    #[test]
+    fn decide_retry_delay_enforces_manual_ambiguous_and_kind_guards() {
+        let policy = AlwaysRetry;
+        let rate_limit = provider_error(ErrorKind::RateLimit, "slow down");
+        assert_eq!(
+            decide_retry_delay(&rate_limit, 0, false, false, &policy),
+            Some(Duration::from_millis(50))
+        );
+        assert_eq!(
+            decide_retry_delay(&rate_limit, 0, true, false, &policy),
+            None
+        );
+
+        let ambiguous = provider_error(ErrorKind::AmbiguousRequest, "unknown");
+        assert_eq!(
+            decide_retry_delay(&ambiguous, 0, false, false, &policy),
+            Some(Duration::from_millis(50))
+        );
+        assert_eq!(
+            decide_retry_delay(&ambiguous, 1, false, true, &policy),
+            None
+        );
+
+        let auth = provider_error(ErrorKind::Auth, "bad key");
+        assert_eq!(decide_retry_delay(&auth, 0, false, false, &policy), None);
+        let overflow = provider_error(ErrorKind::ContextOverflow, "too big");
+        assert_eq!(
+            decide_retry_delay(&overflow, 0, false, false, &policy),
+            None
+        );
+    }
+}
