@@ -44,12 +44,26 @@ pub struct Continuation {
     pub generation: u64,
     pub identity: String,
     pub text: String,
-    /// Distinct text blocks sent to the model when non-empty; falls back to `text` when empty.
     pub blocks: Vec<String>,
-    /// Structured background notifications attached to this continuation turn.
     pub notifications: Vec<crate::protocol::NotificationItem>,
     /// Shown in the transcript as the turn's input; the model sees `blocks` or `text` either way.
     pub visible: bool,
+}
+
+impl Continuation {
+    pub fn content_blocks(&self) -> Vec<String> {
+        let blocks: Vec<String> = self
+            .blocks
+            .iter()
+            .filter(|block| !block.is_empty())
+            .cloned()
+            .collect();
+        if blocks.is_empty() {
+            vec![self.text.clone()]
+        } else {
+            blocks
+        }
+    }
 }
 
 /// Called in actor order. No callback may block or perform host operations.

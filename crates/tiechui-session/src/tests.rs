@@ -1349,6 +1349,22 @@ fn custom_message_multi_block_round_trip_and_context_projection() {
     assert!(*hidden);
     assert_eq!(blocks.len(), 3);
     assert_eq!(details["notifications"][0]["task_id"], "ag1");
+
+    let empty_only = EntryKind::CustomMessage {
+        hidden: true,
+        kind: "subagents.notification".into(),
+        text: "fallback text".into(),
+        blocks: vec!["".into()],
+        details: json!({}),
+    };
+    let (fallback_msg, _, _) = empty_only.context_message().unwrap();
+    assert_eq!(
+        fallback_msg.content,
+        vec![Content::Text {
+            text: "fallback text".into(),
+            opaque: None,
+        }]
+    );
 }
 
 #[test]

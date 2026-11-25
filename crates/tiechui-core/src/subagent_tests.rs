@@ -2405,13 +2405,13 @@ impl ModelProvider for SplitProvider {
     }
 }
 
-async fn respawn_split_actor(
+async fn respawn_split_actor_with(
     h: &mut Harness,
     home: &std::path::Path,
     children: Arc<dyn ChildRegistry>,
-    include_goal: bool,
     with_interactions: bool,
     scripts: (Vec<Script>, Vec<Script>),
+    configure: impl FnOnce(&mut Registry),
 ) -> mpsc::UnboundedReceiver<ModelRequest> {
     let store = SessionStore::open(&h.path, &CancellationToken::new()).unwrap();
     let (parent_scripts, child_scripts) = scripts;
@@ -2428,6 +2428,7 @@ async fn respawn_split_actor(
         },
     });
     let mut registry = Registry::default();
+    configure(&mut registry);
     tiechui_module_subagents::SubagentsModule {
         home: home.into(),
         trusted: true,
@@ -2436,11 +2437,6 @@ async fn respawn_split_actor(
     }
     .register(&mut registry, &ModuleConfig::default())
     .unwrap();
-    if include_goal {
-        tiechui_module_goal::GoalModule
-            .register(&mut registry, &ModuleConfig::default())
-            .unwrap();
-    }
     let inbox = if with_interactions {
         let (interactions, inbox) = Interactions::new();
         h.interactions = interactions;
@@ -2476,6 +2472,24 @@ async fn respawn_split_actor(
     h.until(|event| matches!(event, EventKind::ThreadStarted { .. }))
         .await;
     child_rx
+}
+
+async fn respawn_split_actor(
+    h: &mut Harness,
+    home: &std::path::Path,
+    children: Arc<dyn ChildRegistry>,
+    include_goal: bool,
+    with_interactions: bool,
+    scripts: (Vec<Script>, Vec<Script>),
+) -> mpsc::UnboundedReceiver<ModelRequest> {
+    respawn_split_actor_with(h, home, children, with_interactions, scripts, |registry| {
+        if include_goal {
+            tiechui_module_goal::GoalModule
+                .register(registry, &ModuleConfig::default())
+                .unwrap();
+        }
+    })
+    .await
 }
 
 async fn split_harness(
@@ -3523,24 +3537,7 @@ async fn subagent_result_is_approval_exempt_in_rules_mode_and_works_after_resume
     base.shutdown.cancel();
     (&mut base.handle.task).await.unwrap().unwrap();
 
-    let spawn_with_rules = |store: SessionStore,
-                            parent_scripts: Vec<Script>,
-                            child_scripts: Vec<Script>,
-                            epoch: SessionEpoch,
-                            shutdown: CancellationToken| {
-        let (parent_tx, parent_rx) = mpsc::unbounded_channel();
-        let (child_tx, child_rx) = mpsc::unbounded_channel();
-        let provider = Arc::new(SplitProvider {
-            parent: FakeProvider {
-                scripts: Mutex::new(parent_scripts.into()),
-                requests: parent_tx,
-            },
-            child: FakeProvider {
-                scripts: Mutex::new(child_scripts.into()),
-                requests: child_tx,
-            },
-        });
-        let mut registry = Registry::default();
+    let register_rules = |registry: &mut Registry| {
         let mut perm_cfg = ModuleConfig::default();
         perm_cfg.permissions.project_rules = vec![tiechui_plugin_api::PermissionRule {
             surface: "subagent".into(),
@@ -3549,74 +3546,40 @@ async fn subagent_result_is_approval_exempt_in_rules_mode_and_works_after_resume
             reason: None,
         }];
         PermissionsModule::headless(cwd.clone(), cwd.clone(), HeadlessPolicy::Unavailable)
-            .register(&mut registry, &perm_cfg)
+            .register(registry, &perm_cfg)
             .unwrap();
-        tiechui_module_subagents::SubagentsModule {
-            home: root.path().into(),
-            trusted: true,
-            confirmation: None,
-            children: Arc::new(Children(root.path().join("rewind"))),
-        }
-        .register(&mut registry, &ModuleConfig::default())
-        .unwrap();
-        let handle = SessionActor::spawn(
-            store,
-            SessionConfig {
-                compaction: tiechui_plugin_api::CompactionConfig {
-                    enabled: false,
-                    ..Default::default()
-                },
-                model: origin("a"),
-                thinking: None,
-                providers: BTreeMap::from([("fake".into(), provider as Arc<dyn ModelProvider>)]),
-                registry,
-                retry: Arc::new(BoundedRetry {
-                    max_retries: 0,
-                    ..Default::default()
-                }),
-                interactions: None,
-                epoch,
-                short_cache: false,
-            },
-            shutdown,
-        );
-        (handle, parent_rx, child_rx)
     };
 
-    let store1 = SessionStore::open(&base.path, &CancellationToken::new()).unwrap();
-    let shutdown1 = CancellationToken::new();
-    let (handle1, rx1, _child_rx1) = spawn_with_rules(
-        store1,
-        vec![
-            invoke(
-                "subagent",
-                json!({"task": "produce big output", "name": "big-worker", "background": true}),
-            ),
-            answer("BG_LAUNCHED"),
-            invoke("subagent_result", json!({"id": "ag1"})),
-            answer("READ_LIVE_OK"),
-        ],
-        vec![Script {
-            error: None,
-            steps: VecDeque::from([
-                Step::Wait(wait_child),
-                Step::Event(StreamEvent::TextDelta {
-                    index: 0,
-                    delta: big_output.clone(),
-                }),
-                Step::Event(finish(StopReason::EndTurn)),
-            ]),
-        }],
-        SessionEpoch(1),
-        shutdown1.clone(),
-    );
-    base.handle = handle1;
-    base.requests = rx1;
-    base.shutdown = shutdown1;
-    base.epoch = SessionEpoch(1);
-    base.seen.clear();
-    base.until(|ev| matches!(ev, EventKind::ThreadStarted { .. }))
-        .await;
+    let _child_rx1 = respawn_split_actor_with(
+        &mut base,
+        root.path(),
+        Arc::new(Children(root.path().join("rewind"))),
+        false,
+        (
+            vec![
+                invoke(
+                    "subagent",
+                    json!({"task": "produce big output", "name": "big-worker", "background": true}),
+                ),
+                answer("BG_LAUNCHED"),
+                invoke("subagent_result", json!({"id": "ag1"})),
+                answer("READ_LIVE_OK"),
+            ],
+            vec![Script {
+                error: None,
+                steps: VecDeque::from([
+                    Step::Wait(wait_child),
+                    Step::Event(StreamEvent::TextDelta {
+                        index: 0,
+                        delta: big_output.clone(),
+                    }),
+                    Step::Event(finish(StopReason::EndTurn)),
+                ]),
+            }],
+        ),
+        register_rules,
+    )
+    .await;
 
     base.input("start big worker", InputDelivery::FollowUp)
         .await;
@@ -3651,25 +3614,21 @@ async fn subagent_result_is_approval_exempt_in_rules_mode_and_works_after_resume
     base.shutdown.cancel();
     (&mut base.handle.task).await.unwrap().unwrap();
 
-    let store2 = SessionStore::open(&base.path, &CancellationToken::new()).unwrap();
-    let shutdown2 = CancellationToken::new();
-    let (handle2, rx2, _child_rx2) = spawn_with_rules(
-        store2,
-        vec![
-            invoke("subagent_result", json!({"id": "big-worker"})),
-            answer("READ_RESUMED_OK"),
-        ],
-        vec![],
-        SessionEpoch(2),
-        shutdown2.clone(),
-    );
-    base.handle = handle2;
-    base.requests = rx2;
-    base.shutdown = shutdown2;
-    base.epoch = SessionEpoch(2);
-    base.seen.clear();
-    base.until(|ev| matches!(ev, EventKind::ThreadStarted { .. }))
-        .await;
+    let _child_rx2 = respawn_split_actor_with(
+        &mut base,
+        root.path(),
+        Arc::new(Children(root.path().join("rewind"))),
+        false,
+        (
+            vec![
+                invoke("subagent_result", json!({"id": "big-worker"})),
+                answer("READ_RESUMED_OK"),
+            ],
+            vec![],
+        ),
+        register_rules,
+    )
+    .await;
 
     base.input("re-read big worker after resume", InputDelivery::FollowUp)
         .await;

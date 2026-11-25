@@ -1758,6 +1758,42 @@ async fn subagent_send_validates_targets_steers_active_resumes_terminal_and_dedu
     assert_eq!(removed_rec.tasks[0].state, AgentState::Completed);
 }
 
+async fn wait_for_continuation_blocks(
+    ext: &Arc<dyn RuntimeExtension>,
+    expected: usize,
+) -> Continuation {
+    for _ in 0..200 {
+        if let Some(cont) = ext.continuation()
+            && cont.blocks.len() == expected
+        {
+            return cont;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("timed out waiting for continuation with {expected} blocks");
+}
+
+fn assert_pointer_block_isolated(block: &str, forbidden: &[&str]) {
+    assert!(
+        !block.contains(concat!("<", "task-notification>")),
+        "{block}"
+    );
+    assert!(!block.contains('<') && !block.contains('>'), "{block}");
+    assert!(block.contains("subagent_result"), "{block}");
+    for needle in forbidden {
+        assert!(!block.contains(needle), "{block}");
+    }
+}
+
+fn assert_has_pointer_block(blocks: &[String], terms: &[&str]) {
+    assert!(
+        blocks
+            .iter()
+            .any(|block| terms.iter().all(|term| block.contains(term))),
+        "missing block matching {terms:?} in {blocks:?}"
+    );
+}
+
 #[tokio::test]
 async fn hostile_output_and_diagnostic_never_leak_into_pointer_blocks_and_parallel_batches_isolate_blocks()
  {
@@ -1800,42 +1836,18 @@ async fn hostile_output_and_diagnostic_never_leak_into_pointer_blocks_and_parall
     );
     assert!(launch_text.contains("subagent_result"), "{launch_text}");
 
-    for _ in 0..200 {
-        if let Some(cont) = ext.continuation()
-            && cont.blocks.len() == 2
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-
-    let cont = ext.continuation().expect("expected batched continuation");
+    let cont = wait_for_continuation_blocks(ext, 2).await;
     assert!(cont.text.is_empty(), "{}", cont.text);
     assert!(!cont.visible);
     assert_eq!(cont.blocks.len(), 2, "{:?}", cont.blocks);
     assert_eq!(cont.notifications.len(), 2);
 
+    let forbidden = ["</result>", "INJECTED", "Child provider failed"];
     for block in &cont.blocks {
-        assert!(
-            !block.contains(concat!("<", "task-notification>")),
-            "{block}"
-        );
-        assert!(!block.contains("</result>"), "{block}");
-        assert!(!block.contains("INJECTED"), "{block}");
-        assert!(!block.contains("Child provider failed"), "{block}");
-        assert!(!block.contains('<') && !block.contains('>'), "{block}");
-        assert!(block.contains("subagent_result"), "{block}");
+        assert_pointer_block_isolated(block, &forbidden);
     }
-    assert!(
-        cont.blocks
-            .iter()
-            .any(|b| b.contains("ag1") && b.contains("hostile-worker") && b.contains("completed"))
-    );
-    assert!(
-        cont.blocks
-            .iter()
-            .any(|b| b.contains("ag2") && b.contains("failing-worker") && b.contains("failed"))
-    );
+    assert_has_pointer_block(&cont.blocks, &["ag1", "hostile-worker", "completed"]);
+    assert_has_pointer_block(&cont.blocks, &["ag2", "failing-worker", "failed"]);
 
     let ok_item = cont
         .notifications

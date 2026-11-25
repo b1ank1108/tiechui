@@ -137,17 +137,11 @@ impl SessionActor {
                     return Ok(());
                 }
                 self.next_extension = index + 1;
-                let content = if next.blocks.is_empty() {
-                    vec![InputContent::Text {
-                        text: next.text.clone(),
-                    }]
-                } else {
-                    next.blocks
-                        .iter()
-                        .filter(|text| !text.is_empty())
-                        .map(|text| InputContent::Text { text: text.clone() })
-                        .collect()
-                };
+                let content = next
+                    .content_blocks()
+                    .into_iter()
+                    .map(|text| InputContent::Text { text })
+                    .collect();
                 self.automatic_input = Some(next);
                 self.run_turn(Submission {
                     id: SubmissionId(format!("internal-{}", self.sequence + 1)),

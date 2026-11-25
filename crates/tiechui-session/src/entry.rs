@@ -126,21 +126,20 @@ impl EntryKind {
                 ..
             } => Some((message.clone(), model.clone(), *stop_reason)),
             Self::CustomMessage { text, blocks, .. } => {
-                let content = if blocks.is_empty() {
-                    vec![tiechui_model::Content::Text {
+                let mut content: Vec<_> = blocks
+                    .iter()
+                    .filter(|block| !block.is_empty())
+                    .map(|block| tiechui_model::Content::Text {
+                        text: block.clone(),
+                        opaque: None,
+                    })
+                    .collect();
+                if content.is_empty() {
+                    content.push(tiechui_model::Content::Text {
                         text: text.clone(),
                         opaque: None,
-                    }]
-                } else {
-                    blocks
-                        .iter()
-                        .filter(|block| !block.is_empty())
-                        .map(|block| tiechui_model::Content::Text {
-                            text: block.clone(),
-                            opaque: None,
-                        })
-                        .collect()
-                };
+                    });
+                }
                 Some((
                     Message {
                         role: tiechui_model::Role::User,

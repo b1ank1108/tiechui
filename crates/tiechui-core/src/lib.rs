@@ -1230,7 +1230,8 @@ impl SessionActor {
 
     async fn user(&mut self, submission: Submission) -> Result<bool, String> {
         if let Op::UserInput { content, .. } = submission.op {
-            let outcome = if self.automatic_input.is_some() {
+            let automatic = self.automatic_input.take();
+            let outcome = if automatic.is_some() {
                 LifecycleOutcome::default()
             } else {
                 self.lifecycle(
@@ -1272,7 +1273,7 @@ impl SessionActor {
                 }
                 (self.system, self.system_fragments) = system?;
             }
-            if let Some(input) = self.automatic_input.clone() {
+            if let Some(input) = automatic {
                 self.automatic_user(input, content).await?;
                 return Ok(true);
             }

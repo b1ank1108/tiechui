@@ -1728,7 +1728,6 @@
       "additionalProperties": false
     },
     "NotificationDetail": {
-      "description": "Optional metadata shown when expanding a background notification in a client.",
       "type": "object",
       "properties": {
         "agent": {
@@ -1809,7 +1808,6 @@
       }
     },
     "NotificationItem": {
-      "description": "One settled background subagent or shell entry within a `BackgroundNotification`.",
       "type": "object",
       "required": [
         "outcome",
@@ -1856,7 +1854,6 @@
       }
     },
     "NotificationOutcome": {
-      "description": "Terminal outcome of a background subagent or shell task.",
       "type": "string",
       "enum": [
         "completed",
@@ -1865,7 +1862,6 @@
       ]
     },
     "NotificationSource": {
-      "description": "Which subsystem produced a background completion notification.",
       "type": "string",
       "enum": [
         "subagent",

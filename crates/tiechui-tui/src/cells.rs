@@ -28,7 +28,6 @@ pub enum Cell {
     ThinkingSummary(String),
     /// One group from `tools::groups`.
     Tools(Vec<Tool>),
-    /// Compact single-line notifications for settled background subagents or shells.
     Notifications(Vec<NotificationItem>),
     /// Between tool activity and the answer that follows it.
     Separator,

@@ -552,12 +552,11 @@ async fn reopened_turns(h: &mut Harness) -> Vec<Turn> {
     thread.turns
 }
 
-#[tokio::test]
-async fn multi_block_hidden_continuation_emits_structured_notification_live_and_on_resume() {
+async fn notification_harness(scripts: Vec<Script>) -> (Harness, Arc<QueuedContinuation>) {
     let ext = Arc::new(QueuedContinuation(Mutex::new(None)));
     let registered = ext.clone();
-    let mut h = Harness::with_contributions(
-        vec![answer("initial reply"), answer("handled notifications")],
+    let h = Harness::with_contributions(
+        scripts,
         Arc::new(BoundedRetry {
             max_retries: 0,
             ..Default::default()
@@ -566,13 +565,13 @@ async fn multi_block_hidden_continuation_emits_structured_notification_live_and_
         move |registry| registry.register_runtime(registered),
     )
     .await;
+    (h, ext)
+}
 
-    h.input("start work", InputDelivery::FollowUp).await;
-    h.request().await;
-    h.end(TurnStatus::Completed).await;
-
-    let notifications = sample_notifications();
-    *ext.0.lock().unwrap() = Some(tiechui_plugin_api::Continuation {
+fn sample_notification_continuation(
+    notifications: Vec<NotificationItem>,
+) -> tiechui_plugin_api::Continuation {
+    tiechui_plugin_api::Continuation {
         kind: "test.notification".into(),
         generation: 1,
         identity: "ag1,sh1".into(),
@@ -581,9 +580,25 @@ async fn multi_block_hidden_continuation_emits_structured_notification_live_and_
             "Background subagent ag1 finished. Call subagent_result.".into(),
             "Background shell sh1 finished. Call shell_output.".into(),
         ],
-        notifications: notifications.clone(),
+        notifications,
         visible: false,
-    });
+    }
+}
+
+#[tokio::test]
+async fn multi_block_hidden_continuation_emits_structured_notification_live_and_on_resume() {
+    let (mut h, ext) = notification_harness(vec![
+        answer("initial reply"),
+        answer("handled notifications"),
+    ])
+    .await;
+
+    h.input("start work", InputDelivery::FollowUp).await;
+    h.request().await;
+    h.end(TurnStatus::Completed).await;
+
+    let notifications = sample_notifications();
+    *ext.0.lock().unwrap() = Some(sample_notification_continuation(notifications.clone()));
 
     let request = h.request().await;
     let wakeup = request
@@ -642,36 +657,29 @@ async fn multi_block_hidden_continuation_emits_structured_notification_live_and_
 
 #[tokio::test]
 async fn plain_text_continuation_preserves_legacy_behavior() {
-    let ext = Arc::new(QueuedContinuation(Mutex::new(None)));
-    let registered = ext.clone();
-    let mut h = Harness::with_contributions(
-        vec![
-            answer("initial"),
-            answer("hidden reply"),
-            answer("visible reply"),
-        ],
-        Arc::new(BoundedRetry {
-            max_retries: 0,
-            ..Default::default()
-        }),
-        json!({"type":"object"}),
-        move |registry| registry.register_runtime(registered),
-    )
+    let (mut h, ext) = notification_harness(vec![
+        answer("initial"),
+        answer("hidden reply"),
+        answer("visible reply"),
+    ])
     .await;
 
     h.input("hello", InputDelivery::FollowUp).await;
     h.request().await;
     h.end(TurnStatus::Completed).await;
 
-    *ext.0.lock().unwrap() = Some(tiechui_plugin_api::Continuation {
+    let mut plain = tiechui_plugin_api::Continuation {
         kind: "test.plain".into(),
         generation: 1,
         identity: "plain-1".into(),
         text: "hidden plain prompt".into(),
-        blocks: Vec::new(),
+        blocks: vec![String::new()],
         notifications: Vec::new(),
         visible: false,
-    });
+    };
+    assert_eq!(plain.content_blocks(), vec!["hidden plain prompt"]);
+    plain.blocks.clear();
+    *ext.0.lock().unwrap() = Some(plain);
     let hidden_req = h.request().await;
     let last_user = hidden_req
         .messages
@@ -723,4 +731,98 @@ async fn plain_text_continuation_preserves_legacy_behavior() {
             .iter()
             .any(|item| BackgroundNotification::from_item(item).is_some())
     );
+}
+
+#[tokio::test]
+async fn mid_turn_steer_during_notification_wakeup_delivers_user_input_without_duplicating_notification()
+ {
+    let (mut h, ext) = notification_harness(vec![
+        answer("initial reply"),
+        reply(vec![call("wait")]),
+        answer("steered reply"),
+    ])
+    .await;
+
+    h.input("start work", InputDelivery::FollowUp).await;
+    h.request().await;
+    h.end(TurnStatus::Completed).await;
+
+    let release = h.gate_tool("wait");
+    let notifications = sample_notifications();
+    *ext.0.lock().unwrap() = Some(sample_notification_continuation(notifications.clone()));
+
+    h.request().await;
+    recv(&mut h.started).await;
+    h.input("please also check tests", InputDelivery::Steer)
+        .await;
+    release.send(()).unwrap();
+
+    let steered_request = h.request().await;
+    let user_messages: Vec<&Message> = steered_request
+        .messages
+        .iter()
+        .filter(|message| message.role == Role::User)
+        .collect();
+    assert_eq!(user_messages.len(), 3, "{user_messages:?}");
+    assert_eq!(
+        user_messages[2].content,
+        vec![text_content("please also check tests".into())]
+    );
+
+    let live_turn = next_turn_completed(&mut h).await;
+    assert_eq!(live_turn.status, TurnStatus::Completed);
+    let live_notifications: Vec<_> = live_turn
+        .items
+        .iter()
+        .filter_map(BackgroundNotification::from_item)
+        .collect();
+    assert_eq!(live_notifications.len(), 1);
+    assert_eq!(live_notifications[0].notifications, notifications);
+    assert_eq!(
+        live_turn
+            .items
+            .iter()
+            .filter(|item| matches!(
+                item,
+                Item::Known(KnownItem::UserMessage { content, .. })
+                    if content == &vec![InputContent::Text { text: "please also check tests".into() }]
+            ))
+            .count(),
+        1
+    );
+
+    let saved = h.snapshot().await;
+    let saved_notification_entries = saved
+        .entries()
+        .iter()
+        .filter(|entry| {
+            matches!(
+                &entry.kind,
+                EntryKind::CustomMessage { details, .. } if details.get("notifications").is_some()
+            )
+        })
+        .count();
+    assert_eq!(saved_notification_entries, 1);
+
+    let resumed = reopened_turns(&mut h).await;
+    assert_eq!(resumed.len(), 3);
+    let resumed_notifications: Vec<_> = resumed
+        .iter()
+        .flat_map(|turn| &turn.items)
+        .filter_map(BackgroundNotification::from_item)
+        .collect();
+    assert_eq!(resumed_notifications, live_notifications);
+    assert_eq!(
+        resumed.iter().map(|turn| turn.items.len()).sum::<usize>(),
+        2 + live_turn.items.len()
+    );
+    assert!(matches!(
+        &resumed[2].items[0],
+        Item::Known(KnownItem::UserMessage { content, .. })
+            if content == &vec![InputContent::Text { text: "please also check tests".into() }]
+    ));
+    assert!(matches!(
+        &resumed[2].items[1],
+        Item::Known(KnownItem::AssistantMessage { text, .. }) if text == "steered reply"
+    ));
 }

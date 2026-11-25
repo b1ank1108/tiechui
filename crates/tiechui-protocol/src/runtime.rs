@@ -291,7 +291,6 @@ pub struct DerivedTurnMarker {
     pub reason: DerivedReason,
 }
 
-/// Which subsystem produced a background completion notification.
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -300,7 +299,6 @@ pub enum NotificationSource {
     Shell,
 }
 
-/// Terminal outcome of a background subagent or shell task.
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -310,7 +308,6 @@ pub enum NotificationOutcome {
     Stopped,
 }
 
-/// Optional metadata shown when expanding a background notification in a client.
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct NotificationDetail {
@@ -349,7 +346,6 @@ pub struct NotificationDetail {
     pub diagnostic: Option<String>,
 }
 
-/// One settled background subagent or shell entry within a `BackgroundNotification`.
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct NotificationItem {
