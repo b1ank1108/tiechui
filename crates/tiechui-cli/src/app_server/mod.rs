@@ -808,40 +808,47 @@ impl Server {
 
     async fn receive_line(self: &Arc<Self>, client_id: u64, out: &ClientOut, line: &[u8]) -> bool {
         self.touch();
-        match serde_json::from_slice::<JsonRpcMessage>(line) {
-            Ok(JsonRpcMessage::Request(request)) => {
-                let permit = tokio::select! {
-                    biased;
-                    () = out.cancelled() => return false,
-                    acquired = out.inflight().clone().acquire_owned() => match acquired {
-                        Ok(permit) => permit,
-                        Err(_) => return false,
-                    },
-                };
-                self.spawn_request(client_id, out, request, Some(permit));
-            }
-            Ok(JsonRpcMessage::Notification(note)) if note.method == "$/cancelRequest" => {
-                textgen::maybe_cancel_notification(self, client_id, note.params.map(|p| json!(p)));
-            }
-            Ok(_) => {}
-            Err(error) => self.respond(client_id, out, Id::Null, Err(failure(-32700, error))),
-        }
+        let Some(request) = self.parse_incoming_request(client_id, out, line) else {
+            return !out.is_disconnected();
+        };
+        let permit = tokio::select! {
+            biased;
+            () = out.cancelled() => return false,
+            acquired = out.inflight().clone().acquire_owned() => match acquired {
+                Ok(permit) => permit,
+                Err(_) => return false,
+            },
+        };
+        self.spawn_request(client_id, out, request, Some(permit));
         !out.is_disconnected()
     }
 
     #[cfg(test)]
     fn receive(self: &Arc<Self>, client_id: u64, out: &ClientOut, line: &[u8]) {
         self.touch();
+        if let Some(request) = self.parse_incoming_request(client_id, out, line) {
+            let permit = out.inflight().clone().try_acquire_owned().ok();
+            self.spawn_request(client_id, out, request, permit);
+        }
+    }
+
+    fn parse_incoming_request(
+        self: &Arc<Self>,
+        client_id: u64,
+        out: &ClientOut,
+        line: &[u8],
+    ) -> Option<rpc::Request> {
         match serde_json::from_slice::<JsonRpcMessage>(line) {
-            Ok(JsonRpcMessage::Request(request)) => {
-                let permit = out.inflight().clone().try_acquire_owned().ok();
-                self.spawn_request(client_id, out, request, permit);
-            }
+            Ok(JsonRpcMessage::Request(request)) => Some(request),
             Ok(JsonRpcMessage::Notification(note)) if note.method == "$/cancelRequest" => {
                 textgen::maybe_cancel_notification(self, client_id, note.params.map(|p| json!(p)));
+                None
             }
-            Ok(_) => {}
-            Err(error) => self.respond(client_id, out, Id::Null, Err(failure(-32700, error))),
+            Ok(_) => None,
+            Err(error) => {
+                self.respond(client_id, out, Id::Null, Err(failure(-32700, error)));
+                None
+            }
         }
     }
 

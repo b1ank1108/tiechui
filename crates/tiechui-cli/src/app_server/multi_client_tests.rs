@@ -1,17 +1,17 @@
 #![allow(clippy::unwrap_used)]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
 use tiechui_core::{EventBus, SessionState};
-use tiechui_protocol::app::{DaemonStatus, LiveState, SessionResync, Snapshot};
+use tiechui_protocol::app::{DaemonStatus, LiveState, SessionClosed, SessionResync, Snapshot};
 use tiechui_protocol::{
     ApprovalId, ApprovalRequest, Event, EventKind, Item, ItemId, KnownItem, Op, SessionEpoch,
-    Thread, ThreadId, Turn, TurnId, TurnStatus,
+    Submission, Thread, ThreadId, Turn, TurnId, TurnStatus,
 };
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 use super::client::ClientLimits;
@@ -28,6 +28,21 @@ fn make_event(thread_id: &ThreadId, epoch: u64, kind: EventKind) -> Event {
     }
 }
 
+fn thread_started_event(thread_id: &ThreadId, epoch: u64) -> Event {
+    make_event(
+        thread_id,
+        epoch,
+        EventKind::ThreadStarted {
+            thread: Thread {
+                id: thread_id.clone(),
+                epoch: SessionEpoch(epoch),
+                turns: vec![],
+            },
+            replay: false,
+        },
+    )
+}
+
 fn make_turn(id: &str, status: TurnStatus) -> Turn {
     Turn {
         id: TurnId(id.into()),
@@ -42,7 +57,7 @@ fn make_turn(id: &str, status: TurnStatus) -> Turn {
 fn make_live(
     path: PathBuf,
     cwd: PathBuf,
-    submissions: mpsc::Sender<tiechui_protocol::Submission>,
+    submissions: mpsc::Sender<Submission>,
     state: Arc<SessionState>,
     started: watch::Receiver<Option<SessionEpoch>>,
 ) -> Arc<Live> {
@@ -62,6 +77,77 @@ fn make_live(
         clients: Mutex::default(),
         input_sync: tokio::sync::Mutex::new(()),
     })
+}
+
+fn insert_started_live(
+    server: &Server,
+    dir: &Path,
+    name: &str,
+) -> (ThreadId, Arc<Live>, mpsc::Receiver<Submission>) {
+    let thread = ThreadId(name.into());
+    let (submissions, sub_rx) = mpsc::channel(16);
+    let (_ready_tx, started) = watch::channel(Some(SessionEpoch(1)));
+    let live = make_live(
+        dir.join(format!("{name}.jsonl")),
+        dir.to_path_buf(),
+        submissions,
+        SessionState::empty(),
+        started,
+    );
+    lock(&live.projection).apply(&thread_started_event(&thread, 1));
+    lock(&server.sessions).insert(thread.clone(), live.clone());
+    (thread, live, sub_rx)
+}
+
+fn setup_bus_session(
+    server: &Server,
+    dir: &Path,
+    name: &str,
+    capacity: usize,
+) -> (
+    ThreadId,
+    Arc<Live>,
+    EventBus,
+    broadcast::Receiver<Event>,
+    watch::Sender<Option<SessionEpoch>>,
+) {
+    let thread = ThreadId(name.into());
+    let (bus, rx, state) = EventBus::new(capacity);
+    let (submissions, _sub_rx) = mpsc::channel(8);
+    let (ready_tx, started) = watch::channel(None);
+    let live = make_live(
+        dir.join(format!("{name}.jsonl")),
+        dir.to_path_buf(),
+        submissions,
+        state,
+        started,
+    );
+    lock(&server.sessions).insert(thread.clone(), live.clone());
+    (thread, live, bus, rx, ready_tx)
+}
+
+async fn start_pump_and_wait_resync(
+    server: &Arc<Server>,
+    client: &mut TestClient,
+    thread: &ThreadId,
+    live: &Arc<Live>,
+    rx: broadcast::Receiver<Event>,
+    ready_tx: watch::Sender<Option<SessionEpoch>>,
+    actor_task: tokio::task::JoinHandle<Result<(), String>>,
+) -> SessionResync {
+    let pump =
+        tokio::spawn(
+            server
+                .clone()
+                .pump(thread.clone(), rx, actor_task, live.clone(), ready_tx),
+        );
+    *lock(&live.pump) = Some(pump);
+    client
+        .wait_matching("session/resync", |msg| {
+            (msg.get("method") == Some(&json!("session/resync")))
+                .then(|| serde_json::from_value(msg["params"].clone()).unwrap())
+        })
+        .await
 }
 
 #[tokio::test]
@@ -99,7 +185,7 @@ async fn bounded_client_output_disconnects_slow_client_on_message_and_byte_caps(
 
     let (byte_slow_id, byte_slow_out, mut byte_slow_rx) = server.add_client();
     let single_large = "x".repeat(1024);
-    assert!(byte_slow_out.try_send(single_large.clone()));
+    assert!(byte_slow_out.try_send(single_large));
     assert!(!byte_slow_out.is_disconnected());
     assert!(!byte_slow_out.try_send("second".into()));
     assert!(byte_slow_out.is_disconnected());
@@ -122,32 +208,9 @@ async fn lagged_broadcast_rebuilds_projection_and_emits_session_resync_without_l
     let dir = tempfile::tempdir().unwrap();
     let server = Server::new(dir.path().join("home"));
     let mut client = TestClient::new(server.clone());
+    let (thread, live, bus, rx, ready_tx) = setup_bus_session(&server, dir.path(), "t-lag", 4);
 
-    let thread = ThreadId("t-lag".into());
-    let (bus, rx, state) = EventBus::new(4);
-    let (submissions, _sub_rx) = mpsc::channel(8);
-    let (ready_tx, started) = watch::channel(None);
-    let live = make_live(
-        dir.path().join("t-lag.jsonl"),
-        dir.path().to_path_buf(),
-        submissions,
-        state,
-        started,
-    );
-    lock(&server.sessions).insert(thread.clone(), live.clone());
-
-    bus.emit(make_event(
-        &thread,
-        0,
-        EventKind::ThreadStarted {
-            thread: Thread {
-                id: thread.clone(),
-                epoch: SessionEpoch(0),
-                turns: vec![],
-            },
-            replay: false,
-        },
-    ));
+    bus.emit(thread_started_event(&thread, 0));
     bus.emit(make_event(
         &thread,
         0,
@@ -201,20 +264,16 @@ async fn lagged_broadcast_rebuilds_projection_and_emits_session_resync_without_l
         gate_task.notified().await;
         Ok::<(), String>(())
     });
-    let pump =
-        tokio::spawn(
-            server
-                .clone()
-                .pump(thread.clone(), rx, actor_task, live.clone(), ready_tx),
-        );
-    *lock(&live.pump) = Some(pump);
-
-    let resync: SessionResync = client
-        .wait_matching("session/resync", |msg| {
-            (msg.get("method") == Some(&json!("session/resync")))
-                .then(|| serde_json::from_value(msg["params"].clone()).unwrap())
-        })
-        .await;
+    let resync = start_pump_and_wait_resync(
+        &server,
+        &mut client,
+        &thread,
+        &live,
+        rx,
+        ready_tx,
+        actor_task,
+    )
+    .await;
     assert_eq!(resync.thread_id, thread);
     assert!(resync.dropped >= 10);
     assert!(resync.seq >= 1);
@@ -248,14 +307,11 @@ async fn lagged_broadcast_rebuilds_projection_and_emits_session_resync_without_l
         },
     ));
     let completed = client.next_event(&thread).await;
-    let saw_completed = if matches!(completed, EventKind::TurnCompleted { .. }) {
-        true
-    } else {
-        matches!(
+    let saw_completed = matches!(completed, EventKind::TurnCompleted { .. })
+        || matches!(
             client.next_event(&thread).await,
             EventKind::TurnCompleted { .. }
-        )
-    };
+        );
     assert!(saw_completed);
     assert_eq!(lock(&live.projection).state(), LiveState::Idle);
 
@@ -269,32 +325,9 @@ async fn lagged_actor_exit_still_rebuilds_final_turn_before_closing() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::new(dir.path().join("home"));
     let mut client = TestClient::new(server.clone());
+    let (thread, live, bus, rx, ready_tx) = setup_bus_session(&server, dir.path(), "t-lag-exit", 2);
 
-    let thread = ThreadId("t-lag-exit".into());
-    let (bus, rx, state) = EventBus::new(2);
-    let (submissions, _sub_rx) = mpsc::channel(4);
-    let (ready_tx, started) = watch::channel(None);
-    let live = make_live(
-        dir.path().join("t-lag-exit.jsonl"),
-        dir.path().to_path_buf(),
-        submissions,
-        state,
-        started,
-    );
-    lock(&server.sessions).insert(thread.clone(), live.clone());
-
-    bus.emit(make_event(
-        &thread,
-        0,
-        EventKind::ThreadStarted {
-            thread: Thread {
-                id: thread.clone(),
-                epoch: SessionEpoch(0),
-                turns: vec![],
-            },
-            replay: false,
-        },
-    ));
+    bus.emit(thread_started_event(&thread, 0));
     for _ in 0..8 {
         bus.emit(make_event(
             &thread,
@@ -312,31 +345,25 @@ async fn lagged_actor_exit_still_rebuilds_final_turn_before_closing() {
     drop(bus);
 
     let actor_task = tokio::spawn(async { Ok::<(), String>(()) });
-    let pump =
-        tokio::spawn(
-            server
-                .clone()
-                .pump(thread.clone(), rx, actor_task, live.clone(), ready_tx),
-        );
-    *lock(&live.pump) = Some(pump);
-
-    let resync: SessionResync = client
-        .wait_matching("session/resync", |msg| {
-            (msg.get("method") == Some(&json!("session/resync")))
-                .then(|| serde_json::from_value(msg["params"].clone()).unwrap())
-        })
-        .await;
+    let resync = start_pump_and_wait_resync(
+        &server,
+        &mut client,
+        &thread,
+        &live,
+        rx,
+        ready_tx,
+        actor_task,
+    )
+    .await;
     assert_eq!(resync.thread_id, thread);
     assert!(resync.dropped >= 6);
 
     let closed_thread: ThreadId = client
         .wait_matching("session/closed", |msg| {
             (msg.get("method") == Some(&json!("session/closed"))).then(|| {
-                serde_json::from_value::<tiechui_protocol::app::SessionClosed>(
-                    msg["params"].clone(),
-                )
-                .unwrap()
-                .thread_id
+                serde_json::from_value::<SessionClosed>(msg["params"].clone())
+                    .unwrap()
+                    .thread_id
             })
         })
         .await;
@@ -357,50 +384,33 @@ async fn multi_client_input_state_aggregates_and_releases_on_disconnect_and_clos
     let server = Server::new(dir.path().join("home"));
     let mut client_a = TestClient::new(server.clone());
     let mut client_b = TestClient::new(server.clone());
-
-    let thread = ThreadId("t-input".into());
-    let (submissions, mut sub_rx) = mpsc::channel(16);
-    let (_ready_tx, started) = watch::channel(Some(SessionEpoch(1)));
-    let live = make_live(
-        dir.path().join("t-input.jsonl"),
-        dir.path().to_path_buf(),
-        submissions,
-        SessionState::empty(),
-        started,
-    );
-    lock(&live.projection).apply(&make_event(
-        &thread,
-        1,
-        EventKind::ThreadStarted {
-            thread: Thread {
-                id: thread.clone(),
-                epoch: SessionEpoch(1),
-                turns: vec![],
-            },
-            replay: false,
-        },
-    ));
-    lock(&server.sessions).insert(thread.clone(), live.clone());
+    let (thread, live, mut sub_rx) = insert_started_live(&server, dir.path(), "t-input");
     super::attach_holder(&live, 1);
     super::attach_holder(&live, 2);
 
-    let set_state = |blocked: bool| {
+    let set_state = |t: &ThreadId, blocked: bool| {
         json!({
-            "thread_id": thread,
+            "thread_id": t,
             "op": { "kind": "input_state", "blocked": blocked }
         })
     };
 
-    let _: Value = client_a.call_ok("session/submit", set_state(true)).await;
+    let _: Value = client_a
+        .call_ok("session/submit", set_state(&thread, true))
+        .await;
     assert_eq!(
         sub_rx.recv().await.unwrap().op,
         Op::InputState { blocked: true }
     );
 
-    let _: Value = client_b.call_ok("session/submit", set_state(false)).await;
+    let _: Value = client_b
+        .call_ok("session/submit", set_state(&thread, false))
+        .await;
     assert!(sub_rx.try_recv().is_err());
 
-    let _: Value = client_b.call_ok("session/submit", set_state(true)).await;
+    let _: Value = client_b
+        .call_ok("session/submit", set_state(&thread, true))
+        .await;
     assert!(sub_rx.try_recv().is_err());
 
     let _: Value = client_a
@@ -413,47 +423,19 @@ async fn multi_client_input_state_aggregates_and_releases_on_disconnect_and_clos
     assert!(!lock(&server.sessions).contains_key(&thread));
     assert!(live.shutdown.is_cancelled());
 
-    let thread2 = ThreadId("t-input-disconnect".into());
-    let (submissions2, mut sub_rx2) = mpsc::channel(16);
-    let (_ready_tx2, started2) = watch::channel(Some(SessionEpoch(1)));
-    let live2 = make_live(
-        dir.path().join("t-input-2.jsonl"),
-        dir.path().to_path_buf(),
-        submissions2,
-        SessionState::empty(),
-        started2,
-    );
-    lock(&live2.projection).apply(&make_event(
-        &thread2,
-        1,
-        EventKind::ThreadStarted {
-            thread: Thread {
-                id: thread2.clone(),
-                epoch: SessionEpoch(1),
-                turns: vec![],
-            },
-            replay: false,
-        },
-    ));
-    lock(&server.sessions).insert(thread2.clone(), live2.clone());
-
+    let (thread2, _live2, mut sub_rx2) =
+        insert_started_live(&server, dir.path(), "t-input-disconnect");
     let mut c1 = TestClient::new(server.clone());
     let mut c2 = TestClient::new(server.clone());
     let _: Value = c1
-        .call_ok(
-            "session/submit",
-            json!({ "thread_id": thread2, "op": { "kind": "input_state", "blocked": true } }),
-        )
+        .call_ok("session/submit", set_state(&thread2, true))
         .await;
     assert_eq!(
         sub_rx2.recv().await.unwrap().op,
         Op::InputState { blocked: true }
     );
     let _: Value = c2
-        .call_ok(
-            "session/submit",
-            json!({ "thread_id": thread2, "op": { "kind": "input_state", "blocked": false } }),
-        )
+        .call_ok("session/submit", set_state(&thread2, false))
         .await;
     assert!(sub_rx2.try_recv().is_err());
 
@@ -474,30 +456,7 @@ async fn session_close_refcounts_per_client_and_stops_only_after_last_holder() {
     let server = Server::new(dir.path().join("home"));
     let mut client_a = TestClient::new(server.clone());
     let mut client_b = TestClient::new(server.clone());
-
-    let thread = ThreadId("t-shared".into());
-    let (submissions, _sub_rx) = mpsc::channel(8);
-    let (_ready_tx, started) = watch::channel(Some(SessionEpoch(1)));
-    let live = make_live(
-        dir.path().join("t-shared.jsonl"),
-        dir.path().to_path_buf(),
-        submissions,
-        SessionState::empty(),
-        started,
-    );
-    lock(&live.projection).apply(&make_event(
-        &thread,
-        1,
-        EventKind::ThreadStarted {
-            thread: Thread {
-                id: thread.clone(),
-                epoch: SessionEpoch(1),
-                turns: vec![],
-            },
-            replay: false,
-        },
-    ));
-    lock(&server.sessions).insert(thread.clone(), live.clone());
+    let (thread, live, _sub_rx) = insert_started_live(&server, dir.path(), "t-shared");
 
     let _: Snapshot = client_a
         .call_ok("session/open", json!({ "path": live.path }))
