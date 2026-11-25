@@ -57,21 +57,27 @@ impl Tool for ResourceTool {
             .upgrade()
             .ok_or_else(|| ToolError("MCP session ended".into()))?;
         let filter = call.arguments["server"].as_str();
-        let servers: Vec<ResourceServer> = {
+        let candidates: Vec<String> = {
             let servers = inner.servers.read().unwrap_or_else(|e| e.into_inner());
             servers
                 .iter()
                 .filter(|(name, server)| {
-                    server.resources && filter.is_none_or(|filter| filter == name.as_str())
+                    server.resources
+                        && (server.peer.is_some() || server.lazy.is_some())
+                        && filter.is_none_or(|filter| filter == name.as_str())
                 })
-                .filter_map(|(name, server)| {
-                    server
-                        .peer
-                        .as_ref()
-                        .map(|peer| (name.clone(), peer.clone(), server.timeout))
-                })
+                .map(|(name, _)| name.clone())
                 .collect()
         };
+        let mut servers: Vec<ResourceServer> = Vec::new();
+        for name in candidates {
+            match crate::client::ensure_connected(&inner, &name, None, &ctx.cancel).await {
+                Ok((peer, true, timeout)) => servers.push((name, peer, timeout)),
+                Ok((_, false, _)) => {}
+                Err(error) if filter.is_some() => return Err(error),
+                Err(_) => {}
+            }
+        }
         if let Some(name) = filter
             && servers.is_empty()
         {

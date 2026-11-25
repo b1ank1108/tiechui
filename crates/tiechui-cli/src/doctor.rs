@@ -248,6 +248,15 @@ fn check_worktree_registry(path: &Path, findings: &mut Vec<String>) -> Result<()
     Ok(())
 }
 
+fn check_mcp_tools_cache(path: &Path, findings: &mut Vec<String>) -> Result<()> {
+    mode(path, 0o600, findings)?;
+    let value = json(path)?;
+    if value["version"] != 1 || !value["servers"].is_object() {
+        return Err("invalid MCP tools cache schema".into());
+    }
+    Ok(())
+}
+
 fn walk_dir(
     path: &Path,
     relative: &Path,
@@ -289,6 +298,9 @@ fn walk(
     }
     if relative == Path::new("worktrees/registry.json") {
         return check_worktree_registry(path, findings);
+    }
+    if relative == Path::new("cache/mcp-tools.json") {
+        return check_mcp_tools_cache(path, findings);
     }
     if relative == Path::new("secrets.env")
         || relative.starts_with("mcp-oauth")

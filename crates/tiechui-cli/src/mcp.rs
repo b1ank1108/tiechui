@@ -75,7 +75,7 @@ pub(crate) async fn run(command: &str, args: &ArgMatches) -> Result<(), String> 
             _ = tokio::signal::ctrl_c() => { cancel.cancel(); Err("Operation aborted".into()) },
         };
     }
-    let module = McpModule::from_config(
+    let module = McpModule::from_config_live(
         &loaded.config,
         registry.mcp_sources(),
         &cwd,

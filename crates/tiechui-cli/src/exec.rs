@@ -539,7 +539,7 @@ pub(crate) async fn prepare(
         );
         mcp.register(&mut registry, &loaded.config)
             .map_err(runtime_error)?;
-        if !interactive {
+        if !interactive && mcp.has_starting() {
             // A prompt would otherwise reach the model before local servers finish their
             // handshake, so later requests carry a different tool set and miss the prefix cache.
             // The bound keeps a slow server from blocking the first turn.
