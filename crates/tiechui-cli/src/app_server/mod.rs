@@ -2211,7 +2211,7 @@ impl Server {
     async fn clean_worktrees_loop(self: Arc<Self>) {
         let mut force = false;
         loop {
-            if let Err(error) = self.run_worktree_cleanup(force).await {
+            if let Err(error) = self.run_worktree_cleanup_inner(force, false).await {
                 eprintln!("chui app-server: worktree cleanup: {}", error.message);
             }
             tokio::select! {
@@ -2227,6 +2227,15 @@ impl Server {
         &self,
         force: bool,
     ) -> Result<tiechui_protocol::workspace::WorktreeCleanupStatus, rpc::Error> {
+        self.run_worktree_cleanup_inner(force, true).await
+    }
+
+    #[cfg(feature = "workspace")]
+    async fn run_worktree_cleanup_inner(
+        &self,
+        force: bool,
+        retry_on_stale: bool,
+    ) -> Result<tiechui_protocol::workspace::WorktreeCleanupStatus, rpc::Error> {
         let _guard = self.cleanup_lock.lock().await;
         loop {
             let gen_before = self.cleanup_gen.load(Ordering::Acquire);
@@ -2238,6 +2247,9 @@ impl Server {
             let status = blocking(move |_| workspace::sweep_worktrees(&home, &live)).await?;
             if self.cleanup_gen.load(Ordering::Acquire) == gen_before {
                 *lock(&self.cleanup_status) = Some(status.clone());
+                return Ok(status);
+            }
+            if !retry_on_stale {
                 return Ok(status);
             }
         }
