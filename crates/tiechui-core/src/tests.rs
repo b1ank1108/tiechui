@@ -1936,6 +1936,23 @@ async fn model_and_thinking_changes_survive_reload_and_resume_without_changing_o
         cache_write: 4,
         ..Default::default()
     };
+    for (index, turn) in thread.turns.iter().enumerate() {
+        let count = (index + 1) as u64;
+        assert_eq!(
+            resumed.events.recv().await.unwrap().event,
+            EventKind::TokenUsageUpdated {
+                turn_id: turn.id.clone(),
+                last: usage,
+                total: TokenUsage {
+                    input: 3 * count,
+                    output: 2 * count,
+                    cache_read: count,
+                    cache_write: 4 * count,
+                    ..Default::default()
+                },
+            }
+        );
+    }
     assert_eq!(
         resumed.events.recv().await.unwrap().event,
         EventKind::SessionUpdated {

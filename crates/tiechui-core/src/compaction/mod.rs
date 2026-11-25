@@ -348,6 +348,15 @@ impl SessionActor {
             .await?;
         if let Some(usage) = result.usage {
             add_usage(&mut self.total, usage);
+            if is_non_zero_usage(usage)
+                && let Some(turn) = &self.turn
+            {
+                self.emit(EventKind::TokenUsageUpdated {
+                    turn_id: turn.id.clone(),
+                    last: tokens(usage),
+                    total: tokens(self.total),
+                });
+            }
         }
         self.context = None;
         self.last_request = None;

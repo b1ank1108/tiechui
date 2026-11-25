@@ -65,6 +65,7 @@ struct ChildProgress {
     thread_id: ThreadId,
     submitted_users: usize,
     seen_users: usize,
+    started_turn: bool,
     active_turn: bool,
     terminal: bool,
     failed_or_interrupted: bool,
@@ -77,6 +78,7 @@ impl ChildProgress {
             thread_id,
             submitted_users: 0,
             seen_users: 0,
+            started_turn: false,
             active_turn: false,
             terminal: false,
             failed_or_interrupted: false,
@@ -610,7 +612,10 @@ async fn next_steer(steer: &mut Option<mpsc::UnboundedReceiver<String>>) -> Stri
 
 fn observe_child_event(event: &EventKind, progress: &mut ChildProgress) {
     match event {
-        EventKind::TurnStarted { .. } => progress.active_turn = true,
+        EventKind::TurnStarted { .. } => {
+            progress.started_turn = true;
+            progress.active_turn = true;
+        }
         EventKind::ItemCompleted {
             item: Item::Known(KnownItem::UserMessage { .. }),
             ..
@@ -622,6 +627,10 @@ fn observe_child_event(event: &EventKind, progress: &mut ChildProgress) {
         }
         _ => {}
     }
+}
+
+fn should_deliver_child_event(event: &EventKind, progress: &ChildProgress) -> bool {
+    !matches!(event, EventKind::TokenUsageUpdated { .. }) || progress.started_turn
 }
 
 async fn handle_broadcast_event(
@@ -647,7 +656,9 @@ async fn handle_broadcast_event(
                     shutdown.cancel();
                 }
             }
-            deliver(events, event, shutdown, &mut progress.diagnostic);
+            if should_deliver_child_event(&event.event, progress) {
+                deliver(events, event, shutdown, &mut progress.diagnostic);
+            }
             true
         }
         Err(broadcast::error::RecvError::Lagged(_)) => {
@@ -673,7 +684,9 @@ fn finish_child_task(
     }
     while let Ok(event) = handle_events.try_recv() {
         observe_child_event(&event.event, progress);
-        deliver(events, event, shutdown, &mut progress.diagnostic);
+        if should_deliver_child_event(&event.event, progress) {
+            deliver(events, event, shutdown, &mut progress.diagnostic);
+        }
     }
     match progress.diagnostic.take() {
         Some(error) => Err(ToolError(error)),

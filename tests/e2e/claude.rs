@@ -2368,6 +2368,16 @@ async fn reopening_resumes_the_same_session_and_usage_is_not_counted_twice() {
         "{:?}",
         event_errors(reopened.events.iter())
     );
+    let reopened_usage: Vec<TokenUsage> = reopened
+        .events
+        .iter()
+        .filter_map(|e| match &e.event {
+            EventKind::TokenUsageUpdated { last, .. } => Some(*last),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reopened_usage.len(), 1, "{reopened_usage:?}");
+    assert_eq!(reopened_usage[0].output, 7);
     submit(
         &mut client,
         &reopened.thread_id.0,
@@ -2376,7 +2386,12 @@ async fn reopening_resumes_the_same_session_and_usage_is_not_counted_twice() {
     )
     .await;
     let events = client.until(is_completed).await;
-    let used = usages(&events);
+    let post_open: Vec<_> = events
+        .iter()
+        .filter(|e| e.seq > reopened.seq)
+        .cloned()
+        .collect();
+    let used = usages(&post_open);
     assert_eq!(used.len(), 1, "msg_1 was already counted: {used:?}");
     assert_eq!(used[0].output, 3);
     let EventKind::TokenUsageUpdated { total, .. } = events

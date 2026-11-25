@@ -1357,8 +1357,7 @@ impl Server {
                 );
             }
             let seq = projection.apply(&event);
-            let epoch =
-                matches!(event.event, EventKind::ThreadStarted { .. }).then_some(event.epoch);
+            let epoch = projection.take_ready(&event);
             self.notify("session/event", SessionEvent { seq, event });
             if epoch.is_some() {
                 ready.send_replace(epoch);
@@ -2066,7 +2065,12 @@ fn turn_end(store: &SessionStore, item: &str) -> Result<String, String> {
 
 /// As replayed threads divide turns.
 fn starts_turn(entry: &Entry) -> bool {
-    matches!(&entry.kind, EntryKind::Message { message, .. } if message.role == Role::User)
+    matches!(
+        &entry.kind,
+        EntryKind::Message { message, details, .. }
+            if message.role == Role::User
+                && details.as_ref().and_then(|d| d.get("runtime.steer")) != Some(&Value::Bool(true))
+    )
 }
 
 fn requested_runtime(runtime: Option<&str>) -> Option<&str> {

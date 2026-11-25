@@ -90,6 +90,7 @@ pub(super) fn prepare(
             break;
         }
     }
+    let message_cut = cut;
     while cut > start
         && entries[cut - 1].1.is_empty()
         && !matches!(entries[cut - 1].0.kind, EntryKind::Compaction { .. })
@@ -97,10 +98,10 @@ pub(super) fn prepare(
         cut -= 1;
     }
     let first_kept_entry_id = entries.get(cut)?.0.id.clone();
-    let turn_start = if entries[cut].1.iter().any(|m| m.role == Role::User) {
+    let turn_start = if entries[message_cut].1.iter().any(|m| m.role == Role::User) {
         None
     } else {
-        (start..=cut)
+        (start..=message_cut)
             .rev()
             .find(|index| entries[*index].1.iter().any(|m| m.role == Role::User))
     };

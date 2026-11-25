@@ -360,7 +360,8 @@ impl Session {
             })
             .await?;
         }
-        let turns = history::turns(self.store()?);
+        let (turns, turn_usage) = history::turns_with_usage(self.store()?);
+        self.last_turn = turns.last().map(|turn| turn.id.clone());
         self.emit(EventKind::ThreadStarted {
             thread: Thread {
                 id: self.thread.clone(),
@@ -369,6 +370,13 @@ impl Session {
             },
             replay: false,
         });
+        for entry in turn_usage {
+            self.emit(EventKind::TokenUsageUpdated {
+                turn_id: entry.turn_id,
+                last: entry.last,
+                total: entry.total,
+            });
+        }
         if let Some(mode) = &self.mode {
             self.emit(EventKind::Extension {
                 name: PERMISSION_MODE_EVENT.into(),
@@ -387,7 +395,6 @@ impl Session {
         self.emit(EventKind::CommandsUpdated {
             commands: self.commands.clone(),
         });
-        self.emit(EventKind::RetryAvailable { available: false });
         self.publish_queue();
         if self.resume.is_some() && !self.started.resumed {
             self.emit(EventKind::Error {
@@ -397,6 +404,7 @@ impl Session {
                 ),
             });
         }
+        self.emit(EventKind::RetryAvailable { available: false });
         Ok(())
     }
 
@@ -1796,5 +1804,123 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![TurnStatus::Completed, TurnStatus::Completed]
         );
+    }
+
+    #[tokio::test]
+    async fn reopening_replays_per_turn_token_usage_after_thread_started() {
+        let mut h = harness(Steered::Accepted, RuntimeCapabilities::minimal(), WINDOW).await;
+        let u1 = TokenUsage {
+            input: 100,
+            output: 20,
+            cache_read: 10,
+            ..Default::default()
+        };
+        let u2 = TokenUsage {
+            input: 150,
+            output: 30,
+            cache_read: 40,
+            ..Default::default()
+        };
+        let u3 = TokenUsage {
+            input: 200,
+            output: 50,
+            cache_read: 60,
+            ..Default::default()
+        };
+
+        h.input("turn one", InputDelivery::FollowUp).await;
+        h.until(started).await;
+        h.backend.send(BackendEvent::Usage(u1)).await.unwrap();
+        h.backend.send(BackendEvent::Usage(u2)).await.unwrap();
+        h.backend.send(completed()).await.unwrap();
+        h.until(is_turn_completed).await;
+
+        h.input("turn two", InputDelivery::FollowUp).await;
+        h.until(started).await;
+        h.backend.send(BackendEvent::Usage(u3)).await.unwrap();
+        h.backend.send(completed()).await.unwrap();
+        h.until(is_turn_completed).await;
+
+        let path = h.path.clone();
+        let home = h._home.path().join("home");
+        h.shutdown.cancel();
+        let _ = h.task.await;
+
+        let (_backend_tx, rx) = mpsc::channel(64);
+        let shutdown = CancellationToken::new();
+        let opened = open_session(
+            "mock",
+            RuntimeCapabilities::minimal(),
+            Box::new(Mock {
+                calls: Arc::new(Mutex::new(Vec::new())),
+                events: Some(rx),
+                steer: Steered::Accepted,
+                start_errors: Arc::new(Mutex::new(VecDeque::new())),
+            }),
+            SessionConfig::new(home, Open::Path(path)),
+            shutdown.clone(),
+        )
+        .await
+        .unwrap();
+        let mut events = opened.handle.events;
+        let mut startup = Vec::new();
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(5), events.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .event;
+            let done = matches!(ev, EventKind::RetryAvailable { .. });
+            startup.push(ev);
+            if done {
+                break;
+            }
+        }
+        let EventKind::ThreadStarted { thread, .. } = &startup[0] else {
+            panic!("expected ThreadStarted first: {startup:?}");
+        };
+        assert_eq!(thread.turns.len(), 2);
+        let session_idx = startup
+            .iter()
+            .position(|e| matches!(e, EventKind::SessionUpdated { .. }))
+            .expect("missing SessionUpdated");
+        let replayed: Vec<_> = startup[..session_idx]
+            .iter()
+            .filter_map(|e| match e {
+                EventKind::TokenUsageUpdated {
+                    turn_id,
+                    last,
+                    total,
+                } => Some((turn_id.clone(), *last, *total)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            replayed,
+            vec![
+                (
+                    thread.turns[0].id.clone(),
+                    u2,
+                    TokenUsage {
+                        input: 250,
+                        output: 50,
+                        cache_read: 50,
+                        ..Default::default()
+                    },
+                ),
+                (
+                    thread.turns[1].id.clone(),
+                    u3,
+                    TokenUsage {
+                        input: 450,
+                        output: 100,
+                        cache_read: 110,
+                        ..Default::default()
+                    },
+                ),
+            ]
+        );
+        shutdown.cancel();
+        let _ = opened.handle.task.await;
     }
 }

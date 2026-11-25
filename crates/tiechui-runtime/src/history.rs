@@ -352,16 +352,29 @@ fn entry_enables_turn_end(entry: &Entry) -> bool {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnUsage {
+    pub turn_id: TurnId,
+    pub last: TokenUsage,
+    pub total: TokenUsage,
+}
+
 pub fn turns(store: &SessionStore) -> Vec<Turn> {
+    turns_with_usage(store).0
+}
+
+pub fn turns_with_usage(store: &SessionStore) -> (Vec<Turn>, Vec<TurnUsage>) {
     let mut builder = TurnBuilder::new();
     for entry in on_branch(store) {
         builder.push_entry(entry);
     }
-    builder.turns
+    (builder.turns, builder.usage)
 }
 
 struct TurnBuilder {
     turns: Vec<Turn>,
+    usage: Vec<TurnUsage>,
+    total: TokenUsage,
     last_closed: Option<usize>,
     tracks_turn_end: bool,
 }
@@ -370,6 +383,8 @@ impl TurnBuilder {
     fn new() -> Self {
         Self {
             turns: Vec::new(),
+            usage: Vec::new(),
+            total: TokenUsage::default(),
             last_closed: None,
             tracks_turn_end: false,
         }
@@ -383,7 +398,38 @@ impl TurnBuilder {
             } if push_message(&mut self.turns, entry, message, details.as_ref()) => {
                 self.mark_open();
             }
+            EntryKind::Usage { usage, .. } => self.push_usage(usage),
             _ => {}
+        }
+    }
+
+    fn push_usage(&mut self, usage: &Usage) {
+        let last = tokens_of(usage);
+        self.total.input += last.input;
+        self.total.output += last.output;
+        self.total.cache_read += last.cache_read;
+        self.total.cache_write += last.cache_write;
+        self.total.reasoning += last.reasoning;
+        self.total.cache_write_1h += last.cache_write_1h;
+        self.total.cost_nano_usd = match (self.total.cost_nano_usd, last.cost_nano_usd) {
+            (None, None) => None,
+            (a, b) => Some(a.unwrap_or(0) + b.unwrap_or(0)),
+        };
+        if let Some(turn_id) = self.turns.last().map(|turn| turn.id.clone()) {
+            self.upsert_usage(turn_id, last, self.total);
+        }
+    }
+
+    fn upsert_usage(&mut self, turn_id: TurnId, last: TokenUsage, total: TokenUsage) {
+        if let Some(existing) = self.usage.iter_mut().find(|item| item.turn_id == turn_id) {
+            existing.last = last;
+            existing.total = total;
+        } else {
+            self.usage.push(TurnUsage {
+                turn_id,
+                last,
+                total,
+            });
         }
     }
 
@@ -420,6 +466,22 @@ impl TurnBuilder {
         if self.last_closed.is_none_or(|closed| pos > closed) {
             // Older writers did not mark steers. The end record identifies their opening turn.
             let steers = self.turns.split_off(pos + 1);
+            if !steers.is_empty() {
+                let target_id = self.turns[pos].id.clone();
+                let nested_ids: Vec<TurnId> = steers.iter().map(|t| t.id.clone()).collect();
+                let mut latest = None;
+                self.usage.retain(|item| {
+                    if nested_ids.contains(&item.turn_id) {
+                        latest = Some((item.last, item.total));
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if let Some((last, total)) = latest {
+                    self.upsert_usage(target_id, last, total);
+                }
+            }
             self.turns[pos]
                 .items
                 .extend(steers.into_iter().flat_map(|t| t.items));
@@ -835,6 +897,52 @@ mod tests {
             vec![
                 (TurnStatus::Interrupted, None),
                 (TurnStatus::Completed, None)
+            ]
+        );
+    }
+
+    #[test]
+    fn turns_with_usage_attributes_root_steered_and_derived_turns_chronologically() {
+        let (_dir, mut store) = new_store();
+        let model = tiechui_session::ModelRef {
+            provider: "mock".into(),
+            model: tiechui_model::ModelId("m".into()),
+        };
+        let u = |input, output| TokenUsage {
+            input,
+            output,
+            ..Default::default()
+        };
+        append(&mut store, thread_entry("ext-usage"));
+        let (t1, _) = append(&mut store, text_user("first"));
+        append(&mut store, usage_entry(&u(10, 2), model.clone()));
+        append(&mut store, text_user("legacy steer"));
+        append(&mut store, usage_entry(&u(20, 3), model.clone()));
+        append(&mut store, raw_turn_end(&t1, "completed", None));
+        append(&mut store, usage_entry(&u(5, 1), model.clone()));
+
+        let (t2, _) = append(
+            &mut store,
+            derived_entry(&TurnId(t1.clone()), DerivedReason::Subagent),
+        );
+        append(&mut store, usage_entry(&u(30, 4), model));
+        append(&mut store, raw_turn_end(&t2, "completed", None));
+
+        let (restored, usage) = turns_with_usage(&store);
+        assert_eq!(restored.len(), 2);
+        assert_eq!(
+            usage,
+            vec![
+                TurnUsage {
+                    turn_id: TurnId(t1),
+                    last: u(5, 1),
+                    total: u(35, 6),
+                },
+                TurnUsage {
+                    turn_id: TurnId(t2),
+                    last: u(30, 4),
+                    total: u(65, 10),
+                },
             ]
         );
     }

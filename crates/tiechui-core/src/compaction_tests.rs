@@ -729,9 +729,12 @@ async fn projection_entries_are_persisted_before_the_view_is_sent() {
                 EntryKind::Custom { kind, .. } => Some(kind.clone()),
                 _ => None,
             })
-            .take(3)
+            .take(4)
             .collect();
-        assert_eq!(kinds, ["Assistant", "test.projection", "User"]);
+        assert_eq!(
+            kinds,
+            ["runtime.turn_end", "Assistant", "test.projection", "User"]
+        );
     }
     // The fake provider reports cache usage but declares no retention, so the cache is never cold.
     assert_eq!(*projector.0.lock().unwrap(), [false, false]);

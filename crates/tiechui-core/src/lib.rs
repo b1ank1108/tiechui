@@ -94,6 +94,7 @@ pub struct SessionActor {
     session_context: Vec<String>,
     turn_context: Vec<String>,
     turn: Option<Turn>,
+    turn_anchor: Option<String>,
     notification_turn: Option<String>,
     submission: Option<SubmissionId>,
     sequence: u64,
@@ -196,6 +197,7 @@ impl SessionActor {
             context: None,
             excluded: HashSet::new(),
             turn: None,
+            turn_anchor: None,
             notification_turn: None,
             submission: None,
             sequence,
@@ -300,11 +302,11 @@ impl SessionActor {
             thread_id: self.thread.clone(),
             epoch: self.epoch,
         });
-        let turns = match self.history() {
-            Ok(turns) => turns,
+        let (turns, turn_usage) = match self.history_replay() {
+            Ok(replayed) => replayed,
             Err(message) => {
                 self.emit(EventKind::Error { message });
-                vec![]
+                (vec![], vec![])
             }
         };
         self.emit(EventKind::ThreadStarted {
@@ -315,6 +317,13 @@ impl SessionActor {
                 turns,
             },
         });
+        for entry in turn_usage {
+            self.emit(EventKind::TokenUsageUpdated {
+                turn_id: entry.turn_id,
+                last: entry.last,
+                total: entry.total,
+            });
+        }
         if let Some(content) = self.saved_draft() {
             self.emit(EventKind::ComposerRestored { content });
         }
@@ -426,25 +435,39 @@ impl SessionActor {
     }
 
     /// Clients render resumed sessions from the current branch.
-    fn history(&self) -> Result<Vec<Turn>, String> {
+    fn history_replay(&self) -> Result<(Vec<Turn>, Vec<notification_history::TurnUsage>), String> {
         let store = self.store()?;
         let path = store
             .path_to_root(store.current_leaf().unwrap_or(&store.header().id))
             .map_err(|error| error.to_string())?;
         let mut turns: Vec<Turn> = Vec::new();
+        let mut turn_usage: Vec<notification_history::TurnUsage> = Vec::new();
+        let mut requests = std::collections::HashMap::new();
+        let mut branch_total = Usage::default();
         for entry in path {
-            if notification_history::replay(&mut turns, entry) {
+            if record_history_usage(
+                entry,
+                turns.last().map(|t| &t.id),
+                &mut requests,
+                &mut branch_total,
+                &mut turn_usage,
+            ) {
+                continue;
+            }
+            if notification_history::replay(&mut turns, &mut turn_usage, entry) {
                 continue;
             }
             if let EntryKind::Compaction {
                 summary,
                 tokens_before,
+                usage,
                 details,
                 ..
             } = &entry.kind
             {
+                let turn_id = TurnId(entry.id.clone());
                 turns.push(Turn {
-                    id: TurnId(entry.id.clone()),
+                    id: turn_id.clone(),
                     status: TurnStatus::Completed,
                     items: vec![Item::Known(KnownItem::Compaction {
                         id: ItemId(entry.id.clone()),
@@ -456,6 +479,7 @@ impl SessionActor {
                     ended_at: Some(entry.timestamp),
                     error: None,
                 });
+                record_compaction_usage(*usage, turn_id, &mut branch_total, &mut turn_usage);
                 continue;
             }
             if matches!(entry.kind, EntryKind::CustomMessage { hidden: true, .. }) {
@@ -468,6 +492,10 @@ impl SessionActor {
                 EntryKind::Message { details, .. } => details.as_ref(),
                 _ => None,
             };
+            let steered = details
+                .and_then(|d| d.get("runtime.steer"))
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
             let mut items = Vec::new();
             for (index, content) in message.content.iter().cloned().enumerate() {
                 let id = ItemId(format!("{}-{index}", entry.id));
@@ -498,6 +526,7 @@ impl SessionActor {
                 }
             }
             if (message.role == Role::User
+                && !steered
                 && !matches!(entry.kind, EntryKind::CustomMessage { .. }))
                 || turns.is_empty()
             {
@@ -515,7 +544,7 @@ impl SessionActor {
                 turn.ended_at = Some(entry.timestamp);
             }
         }
-        Ok(turns)
+        Ok((turns, turn_usage))
     }
 
     fn restore(&mut self) -> Result<(), String> {
@@ -596,6 +625,7 @@ impl SessionActor {
         self.requested = thinking;
         self.model = model;
         self.excluded = excluded;
+        self.turn_anchor = None;
         self.notification_turn = retry_notification.filter(|_| retry_available);
         self.retry_available = retry_available;
         if retry_available {
@@ -1216,6 +1246,7 @@ impl SessionActor {
             .await?;
         if !input.notifications.is_empty() {
             self.notification_turn = Some(id.clone());
+            self.turn_anchor = Some(id.clone());
             self.custom_item(
                 BackgroundNotification {
                     id: ItemId(id.clone()),
@@ -1233,7 +1264,7 @@ impl SessionActor {
         Ok(())
     }
 
-    async fn user(&mut self, submission: Submission) -> Result<bool, String> {
+    async fn user(&mut self, submission: Submission, steered: bool) -> Result<bool, String> {
         if let Op::UserInput { content, .. } = submission.op {
             let automatic = self.automatic_input.take();
             let outcome = if automatic.is_some() {
@@ -1296,19 +1327,27 @@ impl SessionActor {
                     .collect(),
                 opaque: None,
             };
+            let mut details = serde_json::Map::new();
+            if steered {
+                details.insert("runtime.steer".into(), serde_json::Value::Bool(true));
+            }
+            if let Some(id) = &self.notification_turn {
+                details.insert("notification_turn".into(), id.clone().into());
+            }
+            let details = (!details.is_empty()).then_some(serde_json::Value::Object(details));
             let id = self
                 .append(EntryKind::Message {
                     reasoning: None,
                     usage: None,
                     stop_reason: None,
-                    details: self
-                        .notification_turn
-                        .as_ref()
-                        .map(|id| serde_json::json!({ "notification_turn": id })),
+                    details,
                     message,
                     model: None,
                 })
                 .await?;
+            if !steered {
+                self.turn_anchor = Some(id.clone());
+            }
             if self.saved_draft().is_some_and(|draft| !draft.is_empty()) {
                 self.save_draft(vec![]).await?;
             }
@@ -1333,7 +1372,16 @@ impl SessionActor {
                         data: serde_json::json!({ "previous": previous }),
                     })
                     .await?;
-                self.notification_turn = Some(id);
+                self.notification_turn = Some(id.clone());
+                self.turn_anchor = Some(id);
+            } else {
+                let id = self
+                    .append(EntryKind::Custom {
+                        kind: notification_history::TURN_RETRY.into(),
+                        data: serde_json::json!({}),
+                    })
+                    .await?;
+                self.turn_anchor = Some(id);
             }
             self.turn_context = context;
         }
@@ -1341,7 +1389,7 @@ impl SessionActor {
             self.retry_available = false;
             self.emit(EventKind::RetryAvailable { available: false });
         }
-        if !manual_retry && !self.user(submission).await? {
+        if !manual_retry && !self.user(submission, false).await? {
             self.complete(if self.cancel.is_cancelled() {
                 TurnStatus::Interrupted
             } else {
@@ -1538,7 +1586,7 @@ impl SessionActor {
             let has_steering = steering.is_some();
             if let Some(steering) = steering {
                 self.publish_queue();
-                if !self.user(steering).await? {
+                if !self.user(steering, true).await? {
                     self.complete(if self.cancel.is_cancelled() {
                         TurnStatus::Interrupted
                     } else {
@@ -2319,6 +2367,7 @@ impl SessionActor {
         self.submission = Some(submission.clone());
         self.cancel = CancellationToken::new();
         self.turn_context.clear();
+        self.turn_anchor = None;
         self.notification_turn = None;
         let turn = Turn {
             id: TurnId(format!(
@@ -2405,19 +2454,21 @@ impl SessionActor {
         if cancelled {
             transcript.push_str("\n\n(command cancelled)");
         }
-        self.append(EntryKind::Message {
-            reasoning: None,
-            usage: None,
-            stop_reason: None,
-            details: None,
-            message: Message {
-                role: Role::User,
-                content: vec![text_content(transcript)],
-                opaque: None,
-            },
-            model: None,
-        })
-        .await?;
+        let id = self
+            .append(EntryKind::Message {
+                reasoning: None,
+                usage: None,
+                stop_reason: None,
+                details: None,
+                message: Message {
+                    role: Role::User,
+                    content: vec![text_content(transcript)],
+                    opaque: None,
+                },
+                model: None,
+            })
+            .await?;
+        self.turn_anchor = Some(id);
         self.completed_item(KnownItem::ToolResult {
             id: result_id,
             call_id: ItemId(call.id),
@@ -2526,8 +2577,8 @@ impl SessionActor {
     }
 
     async fn fail_turn(&mut self, message: String) {
-        if self.notification_turn.is_some()
-            && let Some(turn) = self.turn.as_mut()
+        if let Some(turn) = self.turn.as_mut()
+            && !message.is_empty()
         {
             turn.error = Some(message.clone());
         }
@@ -2540,10 +2591,22 @@ impl SessionActor {
             self.settled = Some(status);
             turn.status = status;
             turn.ended_at = Some(tiechui_session::now_ms());
-            if let Some(anchor) = &self.notification_turn {
+            if status != TurnStatus::Failed {
+                turn.error = None;
+            }
+            if let Some(anchor) = self.turn_anchor.take() {
+                let kind = if self.notification_turn.as_deref() == Some(anchor.as_str()) {
+                    notification_history::END
+                } else {
+                    notification_history::TURN_END
+                };
+                let mut data = serde_json::json!({ "turn": anchor, "status": status });
+                if let Some(error) = &turn.error {
+                    data["error"] = error.clone().into();
+                }
                 let record = EntryKind::Custom {
-                    kind: notification_history::END.into(),
-                    data: serde_json::json!({ "turn": anchor, "status": status, "error": turn.error }),
+                    kind: kind.into(),
+                    data,
                 };
                 if let Err(message) = self.append(record).await {
                     self.emit(EventKind::Error { message });
@@ -2625,6 +2688,78 @@ fn tool_calls(message: &Message) -> Vec<ToolCall> {
         })
         .collect()
 }
+fn is_non_zero_usage(usage: Usage) -> bool {
+    usage
+        != (Usage {
+            partial: usage.partial,
+            ..Usage::default()
+        })
+}
+
+fn record_history_usage<'a>(
+    entry: &'a tiechui_session::Entry,
+    active_turn: Option<&TurnId>,
+    requests: &mut std::collections::HashMap<&'a str, Usage>,
+    branch_total: &mut Usage,
+    turn_usage: &mut Vec<notification_history::TurnUsage>,
+) -> bool {
+    match &entry.kind {
+        EntryKind::Usage {
+            usage, request_id, ..
+        } => {
+            let id = request_id.as_deref().unwrap_or(&entry.id);
+            let previous = requests.insert(id, *usage).unwrap_or_default();
+            replace_usage(branch_total, previous, *usage);
+            if let Some(turn_id) = active_turn {
+                notification_history::upsert_turn_usage(
+                    turn_usage,
+                    turn_id.clone(),
+                    tokens(*usage),
+                    tokens(*branch_total),
+                );
+            }
+            true
+        }
+        EntryKind::Custom { kind, data } if kind == compaction::FAILED_SUMMARY_USAGE => {
+            if let Ok(usage) = serde_json::from_value::<Usage>(data.clone()) {
+                add_usage(branch_total, usage);
+                if is_non_zero_usage(usage)
+                    && let Some(turn_id) = active_turn
+                {
+                    notification_history::upsert_turn_usage(
+                        turn_usage,
+                        turn_id.clone(),
+                        tokens(usage),
+                        tokens(*branch_total),
+                    );
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn record_compaction_usage(
+    usage: Option<Usage>,
+    turn_id: TurnId,
+    branch_total: &mut Usage,
+    turn_usage: &mut Vec<notification_history::TurnUsage>,
+) {
+    let Some(usage) = usage else {
+        return;
+    };
+    add_usage(branch_total, usage);
+    if is_non_zero_usage(usage) {
+        notification_history::upsert_turn_usage(
+            turn_usage,
+            turn_id,
+            tokens(usage),
+            tokens(*branch_total),
+        );
+    }
+}
+
 fn replace_usage(total: &mut Usage, previous: Usage, next: Usage) {
     total.input = total.input.saturating_sub(previous.input);
     total.output = total.output.saturating_sub(previous.output);

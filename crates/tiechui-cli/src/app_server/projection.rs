@@ -20,9 +20,12 @@ pub(super) struct Projection {
     pub epoch: SessionEpoch,
     /// The latest `ThreadStarted`, extended by each completed turn.
     thread: Option<Event>,
+    usage: Vec<Event>,
     /// Events of the turn in progress; streamed text is merged, completed items replace
     /// their partial events, and tool progress keeps only the latest update.
     turn: Vec<Event>,
+    turn_usage_newer: bool,
+    pending_ready: Option<SessionEpoch>,
     /// Kinds whose latest event is the state, by kind name or extension name.
     latest: BTreeMap<String, Event>,
     approvals: Vec<(ApprovalId, Event)>,
@@ -147,7 +150,10 @@ impl Projection {
         match &event.event {
             EventKind::ThreadStarted { .. } => {
                 self.thread = Some(event.clone());
+                self.usage.clear();
                 self.turn.clear();
+                self.turn_usage_newer = false;
+                self.pending_ready = Some(event.epoch);
                 self.approvals.clear();
                 self.error = None;
                 self.side_busy_id = None;
@@ -155,6 +161,7 @@ impl Projection {
             }
             EventKind::TurnStarted { .. } => {
                 self.turn = vec![event.clone()];
+                self.turn_usage_newer = false;
                 self.error = None;
             }
             EventKind::Error { .. } => self.error = Some(event.clone()),
@@ -169,16 +176,7 @@ impl Projection {
                 });
                 self.turn.push(event.clone());
             }
-            EventKind::TurnCompleted { turn } => {
-                self.turn.clear();
-                if let Some(Event {
-                    event: EventKind::ThreadStarted { thread, .. },
-                    ..
-                }) = &mut self.thread
-                {
-                    thread.turns.push(turn.clone());
-                }
-            }
+            EventKind::TurnCompleted { turn } => self.apply_turn_completed(turn),
             EventKind::ApprovalRequested { approval_id, .. } => {
                 self.approvals.push((approval_id.clone(), event.clone()));
             }
@@ -195,22 +193,15 @@ impl Projection {
             EventKind::CompactionEnded { .. } => {
                 self.latest.remove("compaction");
             }
-            EventKind::SessionUpdated { .. } => self.keep("session", event),
-            EventKind::TokenUsageUpdated { last, total, .. } => {
-                if let Some(Event {
-                    event:
-                        EventKind::SessionUpdated {
-                            context,
-                            total: kept,
-                            ..
-                        },
-                    ..
-                }) = self.latest.get_mut("session")
-                {
-                    *context = Some(*last);
-                    *kept = *total;
-                }
+            EventKind::SessionUpdated { .. } => {
+                self.turn_usage_newer = false;
+                self.keep("session", event);
             }
+            EventKind::TokenUsageUpdated {
+                turn_id,
+                last,
+                total,
+            } => self.apply_token_usage(event, turn_id, *last, *total),
             EventKind::ModelsUpdated { .. } => self.keep("models", event),
             EventKind::CommandsUpdated { .. } => self.keep("commands", event),
             EventKind::ResourcesUpdated { .. } => self.keep("resources", event),
@@ -219,6 +210,81 @@ impl Projection {
             _ => {}
         }
         self.seq
+    }
+
+    pub(super) fn take_ready(&mut self, event: &Event) -> Option<SessionEpoch> {
+        matches!(event.event, EventKind::RetryAvailable { .. })
+            .then(|| self.pending_ready.take_if(|epoch| *epoch == event.epoch))
+            .flatten()
+    }
+
+    fn apply_turn_completed(&mut self, turn: &tiechui_protocol::Turn) {
+        let turn_events = std::mem::take(&mut self.turn);
+        let sync_session = std::mem::take(&mut self.turn_usage_newer);
+        for turn_event in turn_events {
+            if let EventKind::TokenUsageUpdated {
+                turn_id,
+                last,
+                total,
+            } = &turn_event.event
+            {
+                let (turn_id, last, total) = (turn_id.clone(), *last, *total);
+                upsert_usage_event(&mut self.usage, &turn_id, turn_event);
+                if sync_session {
+                    self.update_session_usage(last, total);
+                }
+            }
+        }
+        if let Some(Event {
+            event: EventKind::ThreadStarted { thread, .. },
+            ..
+        }) = &mut self.thread
+        {
+            thread.turns.push(turn.clone());
+        }
+    }
+
+    fn apply_token_usage(
+        &mut self,
+        event: &Event,
+        turn_id: &TurnId,
+        last: tiechui_protocol::TokenUsage,
+        total: tiechui_protocol::TokenUsage,
+    ) {
+        if self.active_turn_id() == Some(turn_id) {
+            upsert_usage_event(&mut self.turn, turn_id, event.clone());
+            self.turn_usage_newer = true;
+        } else {
+            upsert_usage_event(&mut self.usage, turn_id, event.clone());
+            self.update_session_usage(last, total);
+        }
+    }
+
+    fn active_turn_id(&self) -> Option<&TurnId> {
+        self.turn.first().and_then(|event| match &event.event {
+            EventKind::TurnStarted { turn } => Some(&turn.id),
+            _ => None,
+        })
+    }
+
+    fn update_session_usage(
+        &mut self,
+        last: tiechui_protocol::TokenUsage,
+        total: tiechui_protocol::TokenUsage,
+    ) {
+        if let Some(Event {
+            event:
+                EventKind::SessionUpdated {
+                    context,
+                    total: kept,
+                    ..
+                },
+            ..
+        }) = self.latest.get_mut("session")
+        {
+            *context = Some(last);
+            *kept = total;
+        }
     }
 
     fn apply_extension(&mut self, name: &str, data: &Value, event: &Event) {
@@ -244,6 +310,7 @@ impl Projection {
     pub fn snapshot(&self) -> Vec<Event> {
         self.thread
             .iter()
+            .chain(&self.usage)
             .chain(self.latest.values())
             .chain(&self.turn)
             .chain(&self.error)
@@ -278,6 +345,19 @@ impl Projection {
             Some(previous) => *previous = delta.into(),
             None => self.turn.push(event.clone()),
         }
+    }
+}
+
+fn upsert_usage_event(events: &mut Vec<Event>, turn_id: &TurnId, event: Event) {
+    if let Some(existing) = events.iter_mut().find(|existing| {
+        matches!(
+            &existing.event,
+            EventKind::TokenUsageUpdated { turn_id: id, .. } if id == turn_id
+        )
+    }) {
+        *existing = event;
+    } else {
+        events.push(event);
     }
 }
 
@@ -452,8 +532,20 @@ mod tests {
         let snapshot = p.snapshot();
         assert!(matches!(
             &snapshot[..],
-            [Event { event: EventKind::SessionUpdated { context: Some(context), total, .. }, .. }]
-                if *context == usage(100) && *total == usage(200)
+            [
+                Event {
+                    event: EventKind::TokenUsageUpdated { turn_id, last, total: usage_total },
+                    ..
+                },
+                Event {
+                    event: EventKind::SessionUpdated { context: Some(context), total, .. },
+                    ..
+                },
+            ] if turn_id == &TurnId("turn".into())
+                && *last == usage(100)
+                && *usage_total == usage(200)
+                && *context == usage(100)
+                && *total == usage(200)
         ));
     }
 
@@ -734,5 +826,237 @@ mod tests {
                 ("t2", TurnStatus::Failed, Some("second failure")),
             ]
         );
+    }
+
+    #[test]
+    fn snapshot_replays_per_turn_usage_in_order_handles_active_turn_and_resets_on_thread_started() {
+        use tiechui_protocol::{ModelInfo, ThinkingLevel, TokenUsage};
+
+        let usage = |input, output| TokenUsage {
+            input,
+            output,
+            ..Default::default()
+        };
+        let make_turn = |id: &str, status: TurnStatus| Turn {
+            id: TurnId(id.into()),
+            status,
+            items: vec![],
+            started_at: 1,
+            ended_at: (status != TurnStatus::InProgress).then_some(2),
+            error: None,
+        };
+        let model = ModelInfo {
+            provider: "fixture".into(),
+            id: "model".into(),
+            context_window: 200000,
+            reasoning: false,
+            thinking_levels: vec![ThinkingLevel::Off],
+        };
+
+        let mut p = Projection::default();
+        p.apply(&event(EventKind::ThreadStarted {
+            thread: Thread {
+                id: ThreadId("t".into()),
+                epoch: SessionEpoch(1),
+                turns: vec![],
+            },
+            replay: false,
+        }));
+        p.apply(&event(EventKind::SessionUpdated {
+            model: model.clone(),
+            thinking: ThinkingLevel::Off,
+            context: None,
+            total: TokenUsage::default(),
+        }));
+
+        p.apply(&event(EventKind::TurnStarted {
+            turn: make_turn("t1", TurnStatus::InProgress),
+        }));
+        p.apply(&event(EventKind::TokenUsageUpdated {
+            turn_id: TurnId("t1".into()),
+            last: usage(100, 10),
+            total: usage(100, 10),
+        }));
+        p.apply(&event(EventKind::TokenUsageUpdated {
+            turn_id: TurnId("t1".into()),
+            last: usage(200, 20),
+            total: usage(300, 30),
+        }));
+        p.apply(&event(EventKind::TurnCompleted {
+            turn: make_turn("t1", TurnStatus::Completed),
+        }));
+
+        p.apply(&event(EventKind::TurnStarted {
+            turn: make_turn("t2", TurnStatus::InProgress),
+        }));
+        p.apply(&event(EventKind::TokenUsageUpdated {
+            turn_id: TurnId("t2".into()),
+            last: usage(400, 40),
+            total: usage(700, 70),
+        }));
+        p.apply(&event(EventKind::TurnCompleted {
+            turn: make_turn("t2", TurnStatus::Completed),
+        }));
+
+        p.apply(&event(EventKind::TurnStarted {
+            turn: make_turn("t3", TurnStatus::InProgress),
+        }));
+        p.apply(&event(EventKind::TokenUsageUpdated {
+            turn_id: TurnId("t3".into()),
+            last: usage(500, 50),
+            total: usage(1200, 120),
+        }));
+
+        let mid = p.snapshot();
+        let kinds: Vec<_> = mid
+            .iter()
+            .map(|e| match &e.event {
+                EventKind::ThreadStarted { .. } => "thread".to_owned(),
+                EventKind::TokenUsageUpdated {
+                    turn_id,
+                    last,
+                    total,
+                } => format!("usage:{}:{}:{}", turn_id.0, last.input, total.input),
+                EventKind::SessionUpdated { context, total, .. } => {
+                    format!("session:{}:{}", context.map_or(0, |u| u.input), total.input)
+                }
+                EventKind::TurnStarted { turn } => format!("start:{}", turn.id.0),
+                other => format!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                "thread",
+                "usage:t1:200:300",
+                "usage:t2:400:700",
+                "session:400:700",
+                "start:t3",
+                "usage:t3:500:1200",
+            ]
+        );
+
+        p.apply(&event(EventKind::TurnCompleted {
+            turn: make_turn("t3", TurnStatus::Completed),
+        }));
+        let after = p.snapshot();
+        let after_kinds: Vec<_> = after
+            .iter()
+            .map(|e| match &e.event {
+                EventKind::ThreadStarted { .. } => "thread".to_owned(),
+                EventKind::TokenUsageUpdated {
+                    turn_id,
+                    last,
+                    total,
+                } => format!("usage:{}:{}:{}", turn_id.0, last.input, total.input),
+                EventKind::SessionUpdated { context, total, .. } => {
+                    format!("session:{}:{}", context.map_or(0, |u| u.input), total.input)
+                }
+                other => format!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            after_kinds,
+            vec![
+                "thread",
+                "usage:t1:200:300",
+                "usage:t2:400:700",
+                "usage:t3:500:1200",
+                "session:500:1200",
+            ]
+        );
+
+        p.apply(&event(EventKind::ThreadStarted {
+            thread: Thread {
+                id: ThreadId("t".into()),
+                epoch: SessionEpoch(2),
+                turns: vec![],
+            },
+            replay: true,
+        }));
+        assert!(
+            !p.snapshot()
+                .iter()
+                .any(|e| matches!(e.event, EventKind::TokenUsageUpdated { .. }))
+        );
+    }
+
+    #[test]
+    fn snapshot_preserves_compaction_none_context_after_compaction_usage() {
+        use tiechui_protocol::{ModelInfo, ThinkingLevel, TokenUsage};
+
+        let usage = |input| TokenUsage {
+            input,
+            ..Default::default()
+        };
+        let make_turn = |id: &str, status: TurnStatus| Turn {
+            id: TurnId(id.into()),
+            status,
+            items: vec![],
+            started_at: 1,
+            ended_at: (status != TurnStatus::InProgress).then_some(2),
+            error: None,
+        };
+        let model = ModelInfo {
+            provider: "fixture".into(),
+            id: "model".into(),
+            context_window: 200000,
+            reasoning: false,
+            thinking_levels: vec![ThinkingLevel::Off],
+        };
+
+        let mut p = Projection::default();
+        p.apply(&event(EventKind::ThreadStarted {
+            thread: Thread {
+                id: ThreadId("t".into()),
+                epoch: SessionEpoch(1),
+                turns: vec![],
+            },
+            replay: false,
+        }));
+        p.apply(&event(EventKind::SessionUpdated {
+            model: model.clone(),
+            thinking: ThinkingLevel::Off,
+            context: None,
+            total: TokenUsage::default(),
+        }));
+        p.apply(&event(EventKind::TurnStarted {
+            turn: make_turn("t1", TurnStatus::InProgress),
+        }));
+        p.apply(&event(EventKind::TokenUsageUpdated {
+            turn_id: TurnId("t1".into()),
+            last: usage(100),
+            total: usage(100),
+        }));
+        p.apply(&event(EventKind::TurnCompleted {
+            turn: make_turn("t1", TurnStatus::Completed),
+        }));
+        p.apply(&event(EventKind::TurnStarted {
+            turn: make_turn("cmp", TurnStatus::InProgress),
+        }));
+        p.apply(&event(EventKind::TokenUsageUpdated {
+            turn_id: TurnId("cmp".into()),
+            last: usage(50),
+            total: usage(150),
+        }));
+        p.apply(&event(EventKind::SessionUpdated {
+            model,
+            thinking: ThinkingLevel::Off,
+            context: None,
+            total: usage(150),
+        }));
+        p.apply(&event(EventKind::TurnCompleted {
+            turn: make_turn("cmp", TurnStatus::Completed),
+        }));
+
+        let snap = p.snapshot();
+        let session = snap
+            .iter()
+            .find_map(|e| match &e.event {
+                EventKind::SessionUpdated { context, total, .. } => Some((*context, *total)),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(session, (None, usage(150)));
     }
 }
