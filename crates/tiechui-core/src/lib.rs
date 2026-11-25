@@ -7,6 +7,7 @@ mod estimate;
 mod inspection;
 mod interactions;
 mod interception;
+mod notification_history;
 mod replay;
 mod retry;
 mod runtime;
@@ -93,6 +94,7 @@ pub struct SessionActor {
     session_context: Vec<String>,
     turn_context: Vec<String>,
     turn: Option<Turn>,
+    notification_turn: Option<String>,
     submission: Option<SubmissionId>,
     sequence: u64,
     request_sequence: u64,
@@ -194,6 +196,7 @@ impl SessionActor {
             context: None,
             excluded: HashSet::new(),
             turn: None,
+            notification_turn: None,
             submission: None,
             sequence,
             request_sequence: 0,
@@ -422,7 +425,7 @@ impl SessionActor {
         });
     }
 
-    /// Clients render resumed sessions from the current branch; each user message opens a turn.
+    /// Clients render resumed sessions from the current branch.
     fn history(&self) -> Result<Vec<Turn>, String> {
         let store = self.store()?;
         let path = store
@@ -430,6 +433,9 @@ impl SessionActor {
             .map_err(|error| error.to_string())?;
         let mut turns: Vec<Turn> = Vec::new();
         for entry in path {
+            if notification_history::replay(&mut turns, entry) {
+                continue;
+            }
             if let EntryKind::Compaction {
                 summary,
                 tokens_before,
@@ -450,10 +456,6 @@ impl SessionActor {
                     ended_at: Some(entry.timestamp),
                     error: None,
                 });
-                continue;
-            }
-            if let Some(turn) = notification_turn(entry) {
-                turns.push(turn);
                 continue;
             }
             if matches!(entry.kind, EntryKind::CustomMessage { hidden: true, .. }) {
@@ -527,12 +529,14 @@ impl SessionActor {
         let mut explicit_model = false;
         let mut context = None;
         let mut retry_available = false;
+        let mut retry_notification = None;
         let mut retry_system = String::new();
         let mut retry_context = Vec::new();
         for entry in path {
             match &entry.kind {
                 EntryKind::Custom { kind, data } if kind == "request_recovery" => {
                     retry_available = data["system"].is_string();
+                    retry_notification = data["notification_turn"].as_str().map(str::to_owned);
                     retry_system = data["system"].as_str().unwrap_or_default().into();
                     retry_context = data["context"]
                         .as_array()
@@ -592,6 +596,7 @@ impl SessionActor {
         self.requested = thinking;
         self.model = model;
         self.excluded = excluded;
+        self.notification_turn = retry_notification.filter(|_| retry_available);
         self.retry_available = retry_available;
         if retry_available {
             self.system = retry_system;
@@ -605,10 +610,7 @@ impl SessionActor {
     async fn run(mut self) -> Result<(), String> {
         let result = self.run_inner().await;
         if let Err(error) = &result {
-            self.emit(EventKind::Error {
-                message: error.clone(),
-            });
-            self.complete(TurnStatus::Failed);
+            self.fail_turn(error.clone()).await;
         }
         self.quiesce().await;
         self.runtime(tiechui_plugin_api::RuntimeEvent::Shutdown)
@@ -732,7 +734,8 @@ impl SessionActor {
                         TurnStatus::Completed
                     } else {
                         TurnStatus::Failed
-                    });
+                    })
+                    .await;
                     if let Some(navigation) = self.navigation.take() {
                         self.control(navigation).await?;
                     }
@@ -1198,6 +1201,7 @@ impl SessionActor {
             "generation": input.generation,
         });
         if !input.notifications.is_empty() {
+            details["record_turn_end"] = true.into();
             details["notifications"] =
                 serde_json::to_value(&input.notifications).map_err(|error| error.to_string())?;
         }
@@ -1211,6 +1215,7 @@ impl SessionActor {
             })
             .await?;
         if !input.notifications.is_empty() {
+            self.notification_turn = Some(id.clone());
             self.custom_item(
                 BackgroundNotification {
                     id: ItemId(id.clone()),
@@ -1296,7 +1301,10 @@ impl SessionActor {
                     reasoning: None,
                     usage: None,
                     stop_reason: None,
-                    details: None,
+                    details: self
+                        .notification_turn
+                        .as_ref()
+                        .map(|id| serde_json::json!({ "notification_turn": id })),
                     message,
                     model: None,
                 })
@@ -1315,8 +1323,18 @@ impl SessionActor {
     async fn run_turn_inner(&mut self, submission: Submission) -> Result<(), String> {
         let mut manual_retry = matches!(submission.op, Op::Retry);
         let context = std::mem::take(&mut self.turn_context);
+        let previous_notification = self.notification_turn.take();
         self.open_turn(&submission.id);
         if manual_retry {
+            if let Some(previous) = previous_notification {
+                let id = self
+                    .append(EntryKind::Custom {
+                        kind: notification_history::RETRY.into(),
+                        data: serde_json::json!({ "previous": previous }),
+                    })
+                    .await?;
+                self.notification_turn = Some(id);
+            }
             self.turn_context = context;
         }
         if !manual_retry {
@@ -1328,7 +1346,8 @@ impl SessionActor {
                 TurnStatus::Interrupted
             } else {
                 TurnStatus::Completed
-            });
+            })
+            .await;
             return Ok(());
         }
         self.auto_compact().await?;
@@ -1337,7 +1356,7 @@ impl SessionActor {
         loop {
             self.drain_submissions().await?;
             if self.cancel.is_cancelled() {
-                self.complete(TurnStatus::Interrupted);
+                self.complete(TurnStatus::Interrupted).await;
                 return Ok(());
             }
             let mut retries = 0;
@@ -1349,11 +1368,11 @@ impl SessionActor {
                     .await?;
                 self.turn_context.extend(outcome.context);
                 if outcome.stop.is_some() {
-                    self.complete(TurnStatus::Completed);
+                    self.complete(TurnStatus::Completed).await;
                     return Ok(());
                 }
                 if self.cancel.is_cancelled() {
-                    self.complete(TurnStatus::Interrupted);
+                    self.complete(TurnStatus::Interrupted).await;
                     return Ok(());
                 }
                 let (message, mut outcome, origin, usage, reasoning) =
@@ -1438,19 +1457,11 @@ impl SessionActor {
                             self.retry_available = true;
                         }
                         if self.retry_available {
-                            self.append(EntryKind::Custom {
-                                kind: "request_recovery".into(),
-                                data: serde_json::json!({
-                                    "system": self.system,
-                                    "context": self.turn_context,
-                                    "message": error.to_string(),
-                                }),
-                            })
-                            .await?;
+                            self.record_recovery(&error).await?;
                             self.emit(EventKind::RetryAvailable { available: true });
                         }
                         if self.cancel.is_cancelled() || error.kind == ErrorKind::Cancelled {
-                            self.complete(TurnStatus::Interrupted);
+                            self.complete(TurnStatus::Interrupted).await;
                             return Ok(());
                         }
                         // This guard remains here even if a replacement policy is over-permissive.
@@ -1477,7 +1488,7 @@ impl SessionActor {
                             self.drive(async move { tokio::select! { biased; _ = cancel.cancelled() => {}, _ = wake.cancelled() => {}, _ = tokio::time::sleep(delay) => {} } }).await?;
                             self.retry_wake = None;
                             if self.cancel.is_cancelled() {
-                                self.complete(TurnStatus::Interrupted);
+                                self.complete(TurnStatus::Interrupted).await;
                                 return Ok(());
                             }
                             self.retry_event(retries, None, &error.message);
@@ -1489,10 +1500,7 @@ impl SessionActor {
                                 error.to_string(),
                             ))
                             .await?;
-                            self.emit(EventKind::Error {
-                                message: error.to_string(),
-                            });
-                            self.complete(TurnStatus::Failed);
+                            self.fail_turn(error.to_string()).await;
                             return Ok(());
                         }
                     }
@@ -1518,12 +1526,12 @@ impl SessionActor {
             }
             self.drain_submissions().await?;
             if self.cancel.is_cancelled() {
-                self.complete(TurnStatus::Interrupted);
+                self.complete(TurnStatus::Interrupted).await;
                 return Ok(());
             }
             self.auto_compact().await?;
             if self.cancel.is_cancelled() {
-                self.complete(TurnStatus::Interrupted);
+                self.complete(TurnStatus::Interrupted).await;
                 return Ok(());
             }
             let steering = self.steering.pop_front();
@@ -1535,7 +1543,8 @@ impl SessionActor {
                         TurnStatus::Interrupted
                     } else {
                         TurnStatus::Completed
-                    });
+                    })
+                    .await;
                     return Ok(());
                 }
                 continuation_active = false;
@@ -1552,7 +1561,7 @@ impl SessionActor {
                     .await?;
                 self.turn_context.extend(outcome.context);
                 if self.cancel.is_cancelled() {
-                    self.complete(TurnStatus::Interrupted);
+                    self.complete(TurnStatus::Interrupted).await;
                     return Ok(());
                 }
                 if outcome.stop.is_none()
@@ -1574,10 +1583,27 @@ impl SessionActor {
                     continuation_active = true;
                     continue;
                 }
-                self.complete(TurnStatus::Completed);
+                self.complete(TurnStatus::Completed).await;
                 return Ok(());
             }
         }
+    }
+
+    async fn record_recovery(&mut self, error: &ProviderError) -> Result<(), String> {
+        let mut data = serde_json::json!({
+            "system": self.system,
+            "context": self.turn_context,
+            "message": error.to_string(),
+        });
+        if let Some(anchor) = &self.notification_turn {
+            data["notification_turn"] = anchor.clone().into();
+        }
+        self.append(EntryKind::Custom {
+            kind: "request_recovery".into(),
+            data,
+        })
+        .await?;
+        Ok(())
     }
 
     fn retry_event(&self, attempt: u32, delay: Option<std::time::Duration>, message: &str) {
@@ -2293,6 +2319,7 @@ impl SessionActor {
         self.submission = Some(submission.clone());
         self.cancel = CancellationToken::new();
         self.turn_context.clear();
+        self.notification_turn = None;
         let turn = Turn {
             id: TurnId(format!(
                 "{}-{}-{}",
@@ -2401,7 +2428,8 @@ impl SessionActor {
             TurnStatus::Interrupted
         } else {
             TurnStatus::Completed
-        });
+        })
+        .await;
         Ok(())
     }
 
@@ -2497,11 +2525,30 @@ impl SessionActor {
         Ok(id)
     }
 
-    fn complete(&mut self, status: TurnStatus) {
+    async fn fail_turn(&mut self, message: String) {
+        if self.notification_turn.is_some()
+            && let Some(turn) = self.turn.as_mut()
+        {
+            turn.error = Some(message.clone());
+        }
+        self.emit(EventKind::Error { message });
+        self.complete(TurnStatus::Failed).await;
+    }
+
+    async fn complete(&mut self, status: TurnStatus) {
         if let Some(mut turn) = self.turn.take() {
             self.settled = Some(status);
             turn.status = status;
             turn.ended_at = Some(tiechui_session::now_ms());
+            if let Some(anchor) = &self.notification_turn {
+                let record = EntryKind::Custom {
+                    kind: notification_history::END.into(),
+                    data: serde_json::json!({ "turn": anchor, "status": status, "error": turn.error }),
+                };
+                if let Err(message) = self.append(record).await {
+                    self.emit(EventKind::Error { message });
+                }
+            }
             self.emit(EventKind::TurnCompleted { turn });
         }
         self.submission = None;
@@ -2613,28 +2660,19 @@ fn tokens(usage: Usage) -> TokenUsage {
         cost_nano_usd: usage.cost_nano_usd,
     }
 }
-fn notification_turn(entry: &tiechui_session::Entry) -> Option<Turn> {
-    let EntryKind::CustomMessage { details, .. } = &entry.kind else {
-        return None;
-    };
-    let notifications = details
-        .get("notifications")
-        .and_then(|value| serde_json::from_value::<Vec<NotificationItem>>(value.clone()).ok())
-        .filter(|items| !items.is_empty())?;
-    Some(Turn {
-        id: TurnId(entry.id.clone()),
-        status: TurnStatus::Completed,
-        items: vec![
-            BackgroundNotification {
-                id: ItemId(entry.id.clone()),
-                notifications,
-            }
-            .into_item(),
-        ],
-        started_at: entry.timestamp,
-        ended_at: Some(entry.timestamp),
-        error: None,
-    })
+/// Text and image inputs from a stored user message in protocol order.
+pub fn input_content(parts: &[Content]) -> Vec<InputContent> {
+    parts
+        .iter()
+        .filter_map(|part| match part {
+            Content::Text { text, .. } => Some(InputContent::Text { text: text.clone() }),
+            Content::Image { mime_type, data } => Some(InputContent::Image {
+                mime_type: mime_type.clone(),
+                data: data.clone(),
+            }),
+            _ => None,
+        })
+        .collect()
 }
 
 fn content_item(content: Content, id: ItemId) -> Option<KnownItem> {

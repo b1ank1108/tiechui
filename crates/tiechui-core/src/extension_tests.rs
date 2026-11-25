@@ -805,7 +805,7 @@ async fn mid_turn_steer_during_notification_wakeup_delivers_user_input_without_d
     assert_eq!(saved_notification_entries, 1);
 
     let resumed = reopened_turns(&mut h).await;
-    assert_eq!(resumed.len(), 3);
+    assert_eq!(resumed.len(), 2);
     let resumed_notifications: Vec<_> = resumed
         .iter()
         .flat_map(|turn| &turn.items)
@@ -817,12 +817,40 @@ async fn mid_turn_steer_during_notification_wakeup_delivers_user_input_without_d
         2 + live_turn.items.len()
     );
     assert!(matches!(
-        &resumed[2].items[0],
+        &resumed[1].items[live_turn.items.len() - 2],
         Item::Known(KnownItem::UserMessage { content, .. })
             if content == &vec![InputContent::Text { text: "please also check tests".into() }]
     ));
     assert!(matches!(
-        &resumed[2].items[1],
+        &resumed[1].items[live_turn.items.len() - 1],
         Item::Known(KnownItem::AssistantMessage { text, .. }) if text == "steered reply"
     ));
+}
+
+#[tokio::test]
+async fn failed_notification_retains_error_and_separate_retry_on_reopen() {
+    let (mut h, ext) = notification_harness(vec![
+        answer("initial reply"),
+        Script::error(ErrorKind::InvalidRequest),
+        answer("recovered"),
+    ])
+    .await;
+    h.input("start", InputDelivery::FollowUp).await;
+    h.end(TurnStatus::Completed).await;
+    *ext.0.lock().unwrap() = Some(sample_notification_continuation(sample_notifications()));
+    let failed = next_turn_completed(&mut h).await;
+    assert_eq!(failed.status, TurnStatus::Failed);
+    assert!(failed.error.as_ref().unwrap().contains("scripted failure"));
+    h.send(Op::Retry).await;
+    h.end(TurnStatus::Completed).await;
+
+    let restored = reopened_turns(&mut h).await;
+    assert_eq!(restored.len(), 3);
+    assert_eq!(restored[1].items, failed.items);
+    assert_eq!(restored[1].status, failed.status);
+    assert_eq!(restored[1].error, failed.error);
+    assert_eq!(restored[2].status, TurnStatus::Completed);
+    assert!(
+        matches!(&restored[2].items[..], [Item::Known(KnownItem::AssistantMessage { text, .. })] if text == "recovered")
+    );
 }

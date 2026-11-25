@@ -473,7 +473,7 @@ fn push_message(
     if message.role == Role::User {
         items.push(Item::Known(KnownItem::UserMessage {
             id: user_item_id(&entry.id),
-            content: input_content(&message.content),
+            content: tiechui_core::input_content(&message.content),
         }));
     } else {
         for (index, content) in message.content.iter().enumerate() {
@@ -486,20 +486,6 @@ fn push_message(
         turn.ended_at = Some(entry.timestamp);
     }
     opened
-}
-
-fn input_content(parts: &[Content]) -> Vec<InputContent> {
-    parts
-        .iter()
-        .filter_map(|part| match part {
-            Content::Text { text, .. } => Some(InputContent::Text { text: text.clone() }),
-            Content::Image { mime_type, data } => Some(InputContent::Image {
-                mime_type: mime_type.clone(),
-                data: data.clone(),
-            }),
-            _ => None,
-        })
-        .collect()
 }
 
 fn new_turn(id: &str, at: u64, items: Vec<Item>) -> Turn {
