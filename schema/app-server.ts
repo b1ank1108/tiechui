@@ -100,6 +100,66 @@ export type BotDeleteParams = { bot_id: string, delete_folder: boolean, };
 
 export type BotDeleteResult = { bot_id: string, deleted_folder: boolean, path: string, };
 
+export type BotGroupAuthor = { "kind": "user" } | { "kind": "bot", bot_id: string, bot_name: string, avatar?: string | null, };
+
+export type BotGroupCreateParams = { name: string, member_bot_ids: Array<string>, reply_mode?: BotGroupReplyMode | null, sidebar_order?: number | null, };
+
+export type BotGroupCreateThreadParams = { group_id: string, title?: string | null, };
+
+export type BotGroupCreateThreadResult = { group: BotGroupRecord, thread: BotGroupThread, };
+
+export type BotGroupDeleteParams = { group_id: string, };
+
+export type BotGroupDeleteResult = { group_id: string, path: string, };
+
+export type BotGroupDeleteThreadParams = { group_id: string, thread_id: string, };
+
+export type BotGroupEvent = { group_id: string, thread_id?: string | null, event: BotGroupEventKind, };
+
+export type BotGroupEventKind = { "kind": "message_upserted", group: BotGroupRecord, message: BotGroupMessage, } | { "kind": "group_updated", group: BotGroupRecord, } | { "kind": "group_deleted", group_id: string, };
+
+export type BotGroupHandoffSource = { bot_id: string, bot_name: string, target_bot_id: string, target_bot_name: string, };
+
+export type BotGroupLatest = { author_name?: string | null, text: string, at: number, };
+
+export type BotGroupListParams = Record<string, never>;
+
+export type BotGroupMember = { bot_id: string, session_id: ThreadId, session_path: string, stopped_through_seq: number, cursor_event_seq: number, };
+
+export type BotGroupMessage = { id: string, group_id: string, thread_id?: string | null, seq: number, event_seq: number, author: BotGroupAuthor, content: Array<InputContent>, text: string, created_at: number, root_message_id?: string | null, root_seq?: number | null, handoff_from?: BotGroupHandoffSource | null, turns: Array<BotGroupTurn>, };
+
+export type BotGroupReadParams = { group_id: string, thread_id?: string | null, before_seq?: number | null, limit?: number | null, };
+
+export type BotGroupReadResult = { group: BotGroupRecord, messages: Array<BotGroupMessage>, has_earlier: boolean, };
+
+export type BotGroupRecord = { id: string, name: string, slug: string, 
+/**
+ * Computed dynamically from `$TIECHUI_HOME/bot-groups/<slug>`.
+ */
+path: string, members: Array<BotGroupMember>, former_session_ids?: Array<ThreadId>, threads: Array<BotGroupThread>, reply_mode: BotGroupReplyMode, sidebar_order: number, revision: number, event_seq: number, latest?: BotGroupLatest | null, live_status?: LiveState | null, waiting_members?: Array<BotGroupWaitingMember>, created_at: number, updated_at: number, };
+
+export type BotGroupRenameThreadParams = { group_id: string, thread_id: string, title?: string | null, };
+
+export type BotGroupReplyMode = { "kind": "bot", bot_id: string, } | { "kind": "all" } | { "kind": "mentions" };
+
+export type BotGroupSendParams = { group_id: string, thread_id?: string | null, message_id?: string | null, content: Array<InputContent>, };
+
+export type BotGroupSendResult = { group: BotGroupRecord, message: BotGroupMessage, };
+
+export type BotGroupStopParams = { group_id: string, thread_id?: string | null, bot_id?: string | null, };
+
+export type BotGroupThread = { id: string, title?: string | null, members: Array<BotGroupMember>, former_session_ids?: Array<ThreadId>, latest?: BotGroupLatest | null, live_status?: LiveState | null, created_at: number, updated_at: number, };
+
+export type BotGroupTurn = { operation_id: string, bot_id: string, bot_name: string, avatar?: string | null, runtime: string, model?: string | null, session_id: ThreadId, session_path: string, session_turn_id?: TurnId | null, submission_id?: SubmissionId | null, status: BotGroupTurnStatus, reply?: string | null, error?: string | null, handed_off?: Array<string>, revoked?: boolean, snapshot_event_seq: number, completed_event_seq?: number | null, frozen_turn?: Turn | null, };
+
+export type BotGroupTurnStatus = "queued" | "running" | "waiting" | "completed" | "silent" | "interrupted" | "failed";
+
+export type BotGroupUpdateParams = { group_id: string, revision?: number | null, name?: string | null, member_bot_ids?: Array<string> | null, reply_mode?: BotGroupReplyMode | null, sidebar_order?: number | null, };
+
+export type BotGroupWaitingMember = { thread_id?: string | null, bot_id: string, bot_name: string, avatar?: string | null, session_id: ThreadId, session_path: string, };
+
+export type BotGroupsChanged = { groups: Array<BotGroupRecord>, };
+
 export type BotListParams = Record<string, never>;
 
 export type BotRecord = { id: string, name: string, slug: string, avatar: string | null, runtime: string, model: string | null, thinking: ThinkingLevel | null, permission_mode: string | null, chat_session_id: ThreadId | null, 

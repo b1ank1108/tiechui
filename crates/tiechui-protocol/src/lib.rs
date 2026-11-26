@@ -15,6 +15,7 @@ mod rewind;
 pub use btw::*;
 pub use rewind::*;
 pub mod app;
+mod bot_groups;
 mod context;
 pub mod rpc;
 mod runtime;

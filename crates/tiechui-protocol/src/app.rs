@@ -12,6 +12,7 @@ use crate::{
     ApprovalDecision, ApprovalId, Event, InputContent, Op, RuntimeCapabilities, SubmissionId,
     ThinkingLevel, ThreadId,
 };
+pub use crate::bot_groups::*;
 
 pub const APP_PROTOCOL_VERSION: u32 = 1;
 pub const APP_MIN_COMPATIBLE_VERSION: u32 = 1;
