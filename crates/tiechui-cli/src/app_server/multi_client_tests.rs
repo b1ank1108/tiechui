@@ -85,8 +85,17 @@ fn insert_started_live(
     dir: &Path,
     name: &str,
 ) -> (ThreadId, Arc<Live>, mpsc::Receiver<Submission>) {
+    insert_bounded_live(server, dir, name, 16)
+}
+
+fn insert_bounded_live(
+    server: &Server,
+    dir: &Path,
+    name: &str,
+    sub_cap: usize,
+) -> (ThreadId, Arc<Live>, mpsc::Receiver<Submission>) {
     let thread = ThreadId(name.into());
-    let (submissions, sub_rx) = mpsc::channel(16);
+    let (submissions, sub_rx) = mpsc::channel(sub_cap);
     let (_ready_tx, started) = watch::channel(Some(SessionEpoch(1)));
     let live = make_live(
         dir.join(format!("{name}.jsonl")),
@@ -593,7 +602,9 @@ async fn late_attach_and_input_state_ignore_already_disconnected_client() {
     server.attach_holder(&live, stale_id);
     assert!(!lock(&live.clients).holders.contains(&stale_id));
 
-    let _ = server.set_client_input_state(stale_id, &thread, true).await;
+    let _ = server
+        .set_client_input_state(stale_id, 1, &thread, true)
+        .await;
     assert!(!lock(&live.clients).input_blockers.contains(&stale_id));
     assert!(sub_rx.try_recv().is_err());
 
@@ -617,7 +628,9 @@ async fn reload_carry_over_drops_disconnected_clients_preserves_live_updates_and
 
     let (thread, reloaded, mut sub_rx) = insert_started_live(&server, dir.path(), "t-reload-merge");
     server.attach_holder(&reloaded, new_id);
-    let _ = server.set_client_input_state(new_id, &thread, true).await;
+    let _ = server
+        .set_client_input_state(new_id, 1, &thread, true)
+        .await;
     assert_eq!(
         sub_rx.recv().await.unwrap().op,
         Op::InputState { blocked: true }
@@ -664,4 +677,518 @@ async fn reload_carry_over_drops_disconnected_clients_preserves_live_updates_and
     server.remove_client(stay_id);
     server.remove_client(new_id);
     server.shutdown_all().await;
+}
+
+fn spawn_os_overflow_worker(
+    server: Arc<Server>,
+    thread: ThreadId,
+    live: Arc<Live>,
+    ready_tx: watch::Sender<Option<SessionEpoch>>,
+) -> std::thread::JoinHandle<()> {
+    let slow_limits = ClientLimits {
+        max_messages: 2,
+        max_bytes: 256,
+        max_inflight: 2,
+    };
+    std::thread::spawn(move || {
+        for step in 0..80u64 {
+            let (slow_id, slow_out, _slow_rx) = server.add_client_with_limits(slow_limits);
+            server.attach_holder(&live, slow_id);
+            for seq in 0..4 {
+                server.forward_event(
+                    &thread,
+                    &live.projection,
+                    &ready_tx,
+                    make_event(
+                        &thread,
+                        1,
+                        EventKind::ItemDelta {
+                            turn_id: TurnId("stress-turn".into()),
+                            item_id: ItemId("stress-item".into()),
+                            delta: format!("chunk-{step}-{seq}"),
+                        },
+                    ),
+                );
+            }
+            let (core, _) = live.state.resync();
+            server.apply_resync(&thread, &live, &ready_tx, core, 1);
+            server.snapshot(
+                slow_id,
+                &slow_out,
+                tiechui_protocol::rpc::Id::Number(1),
+                &live,
+            );
+        }
+    })
+}
+
+fn spawn_os_status_and_reload_worker(
+    server: Arc<Server>,
+    thread: ThreadId,
+    live: Arc<Live>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        for _ in 0..80 {
+            let _ = server.daemon_status();
+            let (temp_id, _out, _rx) = server.add_client();
+            let mut carried = super::SessionClients::default();
+            carried.holders.insert(temp_id);
+            carried.input_blockers.insert(temp_id);
+            let _ = server.merge_reloaded_clients(&thread, &live, carried, Some(temp_id));
+            server.remove_client(temp_id);
+        }
+    })
+}
+
+fn spawn_query_wave(server: Arc<Server>, cwd: PathBuf) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut client = TestClient::new(server);
+        for _ in 0..30 {
+            client.drain_notices();
+            let _: DaemonStatus = client.call_ok("daemon/status", json!({})).await;
+            let _: Value = client
+                .call_ok("session/list", json!({ "cwd": cwd, "archived": true }))
+                .await;
+            #[cfg(feature = "workspace")]
+            let _: Value = client
+                .call_ok("scratch/list", json!({ "archived": true }))
+                .await;
+        }
+        client.disconnect();
+    })
+}
+
+#[tokio::test]
+async fn lock_hierarchy_stress_under_slow_client_overflow_list_status_and_reload() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let limits = ClientLimits {
+        max_messages: 4096,
+        max_bytes: 16 << 20,
+        max_inflight: 16,
+    };
+    let server = Server::with_limits(dir.path().join("home"), limits);
+    let mut anchor = TestClient::new(server.clone());
+    let (thread, live, mut sub_rx) = insert_started_live(&server, &work, "t-lock-stress");
+    server.attach_holder(&live, 1);
+    lock(&live.projection).apply(&make_event(
+        &thread,
+        1,
+        EventKind::TurnStarted {
+            turn: make_turn("stress-turn", TurnStatus::InProgress),
+        },
+    ));
+
+    let drain_subs = tokio::spawn(async move { while sub_rx.recv().await.is_some() {} });
+    let (ready_tx, _ready_rx) = watch::channel(Some(SessionEpoch(1)));
+    let os1 = spawn_os_overflow_worker(
+        server.clone(),
+        thread.clone(),
+        live.clone(),
+        ready_tx.clone(),
+    );
+    let os2 = spawn_os_overflow_worker(server.clone(), thread.clone(), live.clone(), ready_tx);
+    let os3 = spawn_os_status_and_reload_worker(server.clone(), thread.clone(), live.clone());
+    let q1 = spawn_query_wave(server.clone(), work.clone());
+    let q2 = spawn_query_wave(server.clone(), work);
+
+    let server_async = server.clone();
+    let input_wave = tokio::spawn(async move {
+        for step in 0..40u64 {
+            let (cid, _out, _rx) = server_async.add_client();
+            server_async.attach_holder(&live, cid);
+            let _ = server_async
+                .set_client_input_state(cid, step + 1, &thread, true)
+                .await;
+            server_async.close_for_client(cid, step + 2, &thread).await;
+            server_async.remove_client(cid);
+        }
+    });
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        q1.await.unwrap();
+        q2.await.unwrap();
+        input_wave.await.unwrap();
+        tokio::task::spawn_blocking(move || {
+            os1.join().unwrap();
+            os2.join().unwrap();
+            os3.join().unwrap();
+        })
+        .await
+        .unwrap();
+    })
+    .await
+    .expect("lock-order stress test deadlocked or timed out");
+
+    anchor.drain_notices();
+    let status: DaemonStatus = anchor.call_ok("daemon/status", json!({})).await;
+    assert_eq!(status.connected_clients, 1);
+    anchor.close().await;
+    drain_subs.await.unwrap();
+}
+
+#[tokio::test]
+async fn non_tokio_os_thread_broadcast_overflow_cleans_up_input_state_and_close_pending_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let limits = ClientLimits {
+        max_messages: 2,
+        max_bytes: 512,
+        max_inflight: 4,
+    };
+    let server = Server::with_limits(dir.path().join("home"), limits);
+    let mut healthy = TestClient::new(server.clone());
+    let (slow_id, slow_out, _slow_rx) = server.add_client();
+
+    let (thread_input, live_input, mut sub_rx) =
+        insert_started_live(&server, dir.path(), "t-native-input");
+    server.attach_holder(&live_input, 1);
+    server.attach_holder(&live_input, slow_id);
+    let _ = server
+        .set_client_input_state(slow_id, 1, &thread_input, true)
+        .await;
+    assert_eq!(
+        sub_rx.recv().await.unwrap().op,
+        Op::InputState { blocked: true }
+    );
+
+    let (thread_closing, live_closing, _closing_rx) =
+        insert_started_live(&server, dir.path(), "t-native-close");
+    let pump_done = Arc::new(tokio::sync::Notify::new());
+    let pump_done_bg = pump_done.clone();
+    let live_closing_bg = live_closing.clone();
+    *lock(&live_closing.pump) = Some(tokio::spawn(async move {
+        live_closing_bg.shutdown.cancelled().await;
+        pump_done_bg.notify_one();
+    }));
+    server.attach_holder(&live_closing, 1);
+    server.attach_holder(&live_closing, slow_id);
+    let _: Value = healthy
+        .call_ok("session/close", json!({ "thread_id": thread_closing }))
+        .await;
+    assert!(lock(&server.sessions).contains_key(&thread_closing));
+
+    let server_native = server.clone();
+    std::thread::spawn(move || {
+        assert!(tokio::runtime::Handle::try_current().is_err());
+        for idx in 0..5 {
+            let line = json!({
+                "jsonrpc": "2.0",
+                "method": "terminal/output",
+                "params": { "id": "pty-1", "seq": idx, "data": "out" }
+            })
+            .to_string();
+            server_native.broadcast_line(&line);
+        }
+    })
+    .join()
+    .unwrap();
+
+    assert!(slow_out.is_disconnected());
+    let unblocked = tokio::time::timeout(Duration::from_secs(2), sub_rx.recv())
+        .await
+        .expect("non-Tokio overflow did not spawn sync_input_state")
+        .unwrap();
+    assert_eq!(unblocked.op, Op::InputState { blocked: false });
+    tokio::time::timeout(Duration::from_secs(2), pump_done.notified())
+        .await
+        .expect("non-Tokio overflow did not shut down close_pending session");
+    assert!(!lock(&server.sessions).contains_key(&thread_closing));
+
+    healthy.drain_notices();
+    healthy.close().await;
+}
+
+fn btw_update_event(
+    thread_id: &ThreadId,
+    sub_id: &tiechui_protocol::SubmissionId,
+    side_id: &str,
+) -> Event {
+    use tiechui_protocol::{BTW_EVENT, BtwEvent, BtwView, ModelInfo, ThinkingLevel, TokenUsage};
+
+    let view = BtwView {
+        id: side_id.into(),
+        model: ModelInfo {
+            provider: "fixture".into(),
+            id: "model".into(),
+            context_window: 128000,
+            reasoning: false,
+            thinking_levels: vec![ThinkingLevel::Off],
+        },
+        thinking: ThinkingLevel::Off,
+        messages: vec![],
+        busy: false,
+        context: None,
+        total: TokenUsage::default(),
+        notice: None,
+    };
+    Event {
+        submission_id: Some(sub_id.clone()),
+        thread_id: thread_id.clone(),
+        epoch: SessionEpoch(0),
+        event: EventKind::Extension {
+            name: BTW_EVENT.into(),
+            data: serde_json::to_value(BtwEvent::Update { view, open: true }).unwrap(),
+        },
+    }
+}
+
+#[tokio::test]
+async fn lagged_resync_unblocks_btw_wait_projection_for_full_and_split_submissions() {
+    let root = tempfile::tempdir().unwrap();
+    let app = Server::new(root.path().join("cfg"));
+    let (thread, live, bus, rx, ready_tx) = setup_bus_session(&app, root.path(), "t-btw-lag", 2);
+    let mut watcher = TestClient::new(app.clone());
+
+    bus.emit(thread_started_event(&thread, 0));
+    let sub1 = tiechui_protocol::SubmissionId("sub-btw-1".into());
+    lock(&live.projection).track_submission(sub1.clone());
+    bus.emit(btw_update_event(&thread, &sub1, "side-1"));
+    for _ in 0..6 {
+        bus.emit(make_event(
+            &thread,
+            0,
+            EventKind::RetryAvailable { available: false },
+        ));
+    }
+
+    let live_wait1 = live.clone();
+    let sub1_wait = sub1.clone();
+    let wait1 =
+        tokio::spawn(
+            async move { super::btw::sync_btw_submission(&live_wait1, &sub1_wait, 1).await },
+        );
+
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let gate_bg = gate.clone();
+    let actor = tokio::spawn(async move {
+        gate_bg.notified().await;
+        Ok::<(), String>(())
+    });
+    let _ =
+        start_pump_and_wait_resync(&app, &mut watcher, &thread, &live, rx, ready_tx, actor).await;
+
+    tokio::time::timeout(Duration::from_secs(2), wait1)
+        .await
+        .expect("btw wait_projection hung after Lagged rebuild_from")
+        .unwrap()
+        .unwrap();
+    assert_eq!(lock(&live.projection).btw_view().unwrap().id, "side-1");
+
+    verify_split_lag_btw_submission(&live, &thread, &bus).await;
+
+    gate.notify_one();
+    drop(bus);
+    watcher.close().await;
+}
+
+async fn verify_split_lag_btw_submission(live: &Arc<Live>, thread: &ThreadId, bus: &EventBus) {
+    let sub2 = tiechui_protocol::SubmissionId("sub-btw-2".into());
+    lock(&live.projection).track_submission(sub2.clone());
+
+    let ev1 = Event {
+        submission_id: Some(sub2.clone()),
+        thread_id: thread.clone(),
+        epoch: SessionEpoch(0),
+        event: EventKind::QueueUpdated {
+            steering: vec![],
+            follow_up: vec![],
+        },
+    };
+    bus.emit(ev1);
+    let (core_mid, _) = live.state.resync();
+    lock(&live.projection).rebuild_from(core_mid);
+    live.applied.notify_waiters();
+
+    bus.emit(btw_update_event(thread, &sub2, "side-2"));
+    let live_wait2 = live.clone();
+    let sub2_wait = sub2.clone();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        super::btw::sync_btw_submission(&live_wait2, &sub2_wait, 2),
+    )
+    .await
+    .expect("split-lag btw wait_projection hung after second event arrived")
+    .unwrap();
+    assert_eq!(lock(&live.projection).btw_view().unwrap().id, "side-2");
+}
+
+#[tokio::test]
+async fn per_client_inbound_seq_prevents_out_of_order_input_state_from_sticking_blocked() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::new(dir.path().join("home"));
+    let (client_id, out, mut rx) = server.add_client();
+    let (thread, live, mut sub_rx) = insert_bounded_live(&server, dir.path(), "t-input-seq", 128);
+    server.attach_holder(&live, client_id);
+
+    server
+        .set_client_input_state(client_id, 2, &thread, false)
+        .await
+        .unwrap();
+    server
+        .set_client_input_state(client_id, 1, &thread, true)
+        .await
+        .unwrap();
+    assert!(lock(&live.clients).input_blockers.is_empty());
+    assert!(!lock(&live.clients).effective_input_blocked);
+    assert!(sub_rx.try_recv().is_err());
+
+    let (peer_id, _peer_out, _peer_rx) = server.add_client();
+    server.attach_holder(&live, peer_id);
+    server.close_for_client(client_id, 4, &thread).await;
+    server
+        .set_client_input_state(client_id, 3, &thread, true)
+        .await
+        .unwrap();
+    assert!(lock(&live.clients).input_blockers.is_empty());
+    server.attach_holder(&live, client_id);
+
+    for pair in 0..30 {
+        for (offset, blocked) in [(1, true), (2, false)] {
+            let line = json!({
+                "jsonrpc": "2.0",
+                "id": pair * 2 + offset,
+                "method": "session/submit",
+                "params": {
+                    "thread_id": thread,
+                    "op": { "kind": "input_state", "blocked": blocked }
+                }
+            })
+            .to_string();
+            assert!(server.receive_line(client_id, &out, line.as_bytes()).await);
+        }
+    }
+    for _ in 0..60 {
+        let _ = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    let mut last_blocked = false;
+    while let Ok(sub) = sub_rx.try_recv() {
+        if let Op::InputState { blocked } = sub.op {
+            last_blocked = blocked;
+        }
+    }
+    assert!(!last_blocked);
+    assert!(lock(&live.clients).input_blockers.is_empty());
+    assert!(!lock(&live.clients).effective_input_blocked);
+
+    server.remove_client(client_id);
+    server.remove_client(peer_id);
+    server.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn atomic_open_holder_lease_survives_concurrent_close_and_rolls_back_on_error() {
+    let root = tempfile::tempdir().unwrap();
+    let app = Server::new(root.path().join("cfg"));
+    let (thread, live, mut sub_rx) = insert_bounded_live(&app, root.path(), "t-atomic-open", 1);
+    let mut client_a = TestClient::new(app.clone());
+    let mut client_b = TestClient::new(app.clone());
+
+    let _: Snapshot = client_a
+        .call_ok("session/open", json!({ "path": live.path }))
+        .await;
+    let bad_err = client_b
+        .call(
+            "session/open",
+            json!({ "path": live.path, "model": "bad-format" }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(bad_err["code"], -32602);
+    assert_eq!(lock(&live.clients).holders.len(), 1);
+
+    live.submissions
+        .try_send(Submission {
+            id: tiechui_protocol::SubmissionId("filler".into()),
+            thread_id: thread.clone(),
+            epoch: SessionEpoch(1),
+            op: Op::Interrupt {
+                turn_id: TurnId("filler".into()),
+            },
+        })
+        .unwrap();
+
+    let path = live.path.clone();
+    let open_b = tokio::spawn(async move {
+        let snap: Snapshot = client_b
+            .call_ok("session/open", json!({ "path": path, "model": "alpha/m1" }))
+            .await;
+        (client_b, snap)
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(lock(&live.clients).holders.len(), 2);
+
+    let _: Value = client_a
+        .call_ok("session/close", json!({ "thread_id": thread }))
+        .await;
+    assert!(!live.shutdown.is_cancelled());
+    assert!(lock(&app.sessions).contains_key(&thread));
+
+    assert!(sub_rx.recv().await.is_some());
+    assert!(sub_rx.recv().await.is_some());
+    let (mut client_b, snap_b) = open_b.await.unwrap();
+    assert_eq!(snap_b.thread_id, thread);
+    assert!(!live.shutdown.is_cancelled());
+
+    let _: Value = client_b
+        .call_ok("session/close", json!({ "thread_id": thread }))
+        .await;
+    assert!(live.shutdown.is_cancelled());
+    assert!(!lock(&app.sessions).contains_key(&thread));
+
+    verify_failed_reopen_after_peer_close(&app, root.path(), &mut client_a, &mut client_b).await;
+
+    client_a.disconnect();
+    client_b.close().await;
+}
+
+async fn verify_failed_reopen_after_peer_close(
+    server: &Arc<Server>,
+    dir: &Path,
+    client_a: &mut TestClient,
+    client_b: &mut TestClient,
+) {
+    let (thread, live, sub_rx) = insert_bounded_live(server, dir, "t-rollback-close", 1);
+    let _: Snapshot = client_a
+        .call_ok("session/open", json!({ "path": live.path }))
+        .await;
+    live.submissions
+        .try_send(Submission {
+            id: tiechui_protocol::SubmissionId("filler-2".into()),
+            thread_id: thread.clone(),
+            epoch: SessionEpoch(1),
+            op: Op::Interrupt {
+                turn_id: TurnId("filler".into()),
+            },
+        })
+        .unwrap();
+
+    let server_bg = server.clone();
+    let path = live.path.clone();
+    let open_fail = tokio::spawn(async move {
+        server_bg
+            .open_snapshot(
+                2,
+                "session/open",
+                json!({ "path": path, "model": "alpha/m1" }),
+            )
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let _: Value = client_a
+        .call_ok("session/close", json!({ "thread_id": thread }))
+        .await;
+    drop(sub_rx);
+    assert!(open_fail.await.unwrap().is_err());
+    assert!(live.shutdown.is_cancelled());
+    assert!(!lock(&server.sessions).contains_key(&thread));
+
+    let (_dead_id, dead_out, mut dead_rx) = server.add_client();
+    assert!(!server.snapshot(99, &dead_out, tiechui_protocol::rpc::Id::Number(7), &live));
+    let dead_reply: Value = serde_json::from_str(&dead_rx.recv().await.unwrap()).unwrap();
+    assert_eq!(dead_reply["error"]["code"], -32602);
+    let _ = client_b;
 }

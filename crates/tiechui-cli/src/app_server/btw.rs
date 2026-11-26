@@ -155,25 +155,40 @@ async fn call_btw(
             return Err(map_error(error));
         }
     };
-    let sync = if outcome.emitted > 0 {
-        wait_projection(&live, |p| p.submission_count(&sub_id) >= outcome.emitted).await
-    } else {
-        Ok(())
-    };
-    lock(&live.projection).untrack_submission(&sub_id);
-    sync?;
-    let settled = if let Some(mut settle) = outcome.settle {
-        let _ = settle.wait_for(|done| *done).await;
-        wait_projection(&live, |p| !p.side_busy()).await?;
-        true
-    } else {
-        false
-    };
+    sync_btw_submission(&live, &sub_id, outcome.emitted).await?;
+    let settled = await_btw_settle(&live, outcome.settle).await?;
     Ok(ResolvedBtw {
         live,
         view: outcome.view,
         settled,
     })
+}
+
+pub(super) async fn sync_btw_submission(
+    live: &Live,
+    sub_id: &tiechui_protocol::SubmissionId,
+    emitted: u32,
+) -> Result<(), rpc::Error> {
+    let target = live.state.watermark();
+    let sync = if emitted > 0 {
+        wait_projection(live, |p| p.submission_ready(sub_id, emitted, target)).await
+    } else {
+        Ok(())
+    };
+    lock(&live.projection).untrack_submission(sub_id);
+    sync
+}
+
+async fn await_btw_settle(
+    live: &Live,
+    settle: Option<tokio::sync::watch::Receiver<bool>>,
+) -> Result<bool, rpc::Error> {
+    let Some(mut settle) = settle else {
+        return Ok(false);
+    };
+    let _ = settle.wait_for(|done| *done).await;
+    wait_projection(live, |p| !p.side_busy()).await?;
+    Ok(true)
 }
 
 async fn wait_projection(

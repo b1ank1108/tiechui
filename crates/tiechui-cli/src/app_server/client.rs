@@ -1,6 +1,7 @@
 //! Bounded per-client outbound queue and in-flight request admission for `chui app-server`.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use tokio::sync::{Notify, Semaphore};
@@ -116,6 +117,7 @@ enum PopResult {
 struct ClientOutInner {
     queue: Arc<ClientQueue>,
     inflight: Arc<Semaphore>,
+    next_inbound_seq: AtomicU64,
 }
 
 impl Drop for ClientOutInner {
@@ -149,6 +151,7 @@ pub(super) fn channel(limits: ClientLimits) -> (ClientOut, ClientRx) {
         inner: Arc::new(ClientOutInner {
             queue: queue.clone(),
             inflight: Arc::new(Semaphore::new(limits.max_inflight.max(1))),
+            next_inbound_seq: AtomicU64::new(0),
         }),
     };
     (out, ClientRx { queue })
@@ -169,6 +172,10 @@ impl ClientOut {
 
     pub(super) fn inflight(&self) -> &Arc<Semaphore> {
         &self.inner.inflight
+    }
+
+    pub(super) fn next_inbound_seq(&self) -> u64 {
+        self.inner.next_inbound_seq.fetch_add(1, Ordering::Relaxed) + 1
     }
 }
 
