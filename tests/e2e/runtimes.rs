@@ -878,32 +878,59 @@ async fn the_permissions_command_switches_the_mode_and_other_commands_reach_the_
 }
 
 #[tokio::test]
-async fn a_scratch_session_may_run_on_an_external_runtime_in_the_shared_scratch_dir() {
+async fn a_bot_session_may_run_on_an_external_or_native_runtime_in_the_bot_home_dir() {
     let fixture = Fixture::new();
     fixture.script(json!({"turns": []}));
+    fixture.script(json!({"turns": []}));
     let mut client = fixture.client().await;
+    let bot: tiechui_protocol::app::BotRecord = serde_json::from_value(
+        client
+            .ok(
+                "bots/create",
+                json!({"name": "Runtime Bot", "runtime": "fake"}),
+            )
+            .await,
+    )
+    .unwrap();
+    assert_eq!(bot.runtime, "fake");
     let opened = snapshot(
         client
-            .ok("session/open", json!({"scratch": {}, "runtime": "fake"}))
+            .ok("session/open", json!({"cwd": bot.path, "runtime": "fake"}))
             .await,
     );
     assert_eq!(opened.runtime.as_deref(), Some("fake"));
-    let scratch = fixture.home.join("scratch").join("default");
     assert_eq!(
         std::fs::canonicalize(&opened.cwd).unwrap(),
-        std::fs::canonicalize(&scratch).unwrap()
+        std::fs::canonicalize(&bot.path).unwrap()
     );
     let listed: Vec<SessionSummary> =
-        serde_json::from_value(client.ok("scratch/list", json!({})).await).unwrap();
+        serde_json::from_value(client.ok("session/list", json!({"cwd": bot.path})).await).unwrap();
     assert_eq!(listed.len(), 1, "{listed:?}");
     assert_eq!(listed[0].thread_id, opened.thread_id);
     assert_eq!(listed[0].runtime.as_deref(), Some("fake"));
 
-    let native = snapshot(client.ok("session/open", json!({"scratch": {}})).await);
+    let reset: tiechui_protocol::app::BotResetHomeResult = serde_json::from_value(
+        client
+            .ok(
+                "bots/reset_home",
+                json!({"bot_id": bot.id, "runtime": "fake"}),
+            )
+            .await,
+    )
+    .unwrap();
+    let reopened_reset = snapshot(
+        client
+            .ok("session/open", json!({"path": reset.session.path}))
+            .await,
+    );
+    assert_eq!(reopened_reset.runtime.as_deref(), Some("fake"));
+    assert_eq!(reopened_reset.thread_id, reset.session.thread_id);
+
+    let native = snapshot(client.ok("session/open", json!({"cwd": bot.path})).await);
     assert_eq!(native.runtime.as_deref(), Some("chui"));
     assert_eq!(native.cwd, opened.cwd);
     let error = client
-        .call("session/open", json!({"scratch": {}, "runtime": "nope"}))
+        .call("session/open", json!({"cwd": bot.path, "runtime": "nope"}))
         .await
         .unwrap_err();
     assert!(

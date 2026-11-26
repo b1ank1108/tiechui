@@ -2,6 +2,9 @@
 //! message per line. Each session runs as in the TUI, with approvals sent to the client.
 
 mod agents;
+mod bots;
+#[cfg(all(test, feature = "workspace"))]
+mod bots_tests;
 mod btw;
 #[cfg(all(test, feature = "workspace"))]
 mod btw_tests;
@@ -13,9 +16,6 @@ mod multi_client_tests;
 mod projection;
 mod prompts;
 mod providers;
-mod scratch;
-#[cfg(all(test, feature = "workspace"))]
-mod scratch_tests;
 mod skills;
 mod textgen;
 #[cfg(all(test, feature = "workspace"))]
@@ -203,6 +203,8 @@ struct Server {
     shutdown: CancellationToken,
     cancels: Mutex<textgen::CancelRegistry>,
     title_tasks: Mutex<Vec<JoinHandle<()>>>,
+    #[cfg(feature = "workspace")]
+    bots_lock: tokio::sync::Mutex<()>,
     #[cfg(feature = "workspace")]
     cleanup_lock: tokio::sync::Mutex<()>,
     #[cfg(feature = "workspace")]
@@ -694,6 +696,8 @@ impl Server {
                 cancels: Mutex::default(),
                 title_tasks: Mutex::default(),
                 #[cfg(feature = "workspace")]
+                bots_lock: tokio::sync::Mutex::new(()),
+                #[cfg(feature = "workspace")]
                 cleanup_lock: tokio::sync::Mutex::new(()),
                 #[cfg(feature = "workspace")]
                 cleanup_gen: AtomicU64::new(0),
@@ -1078,8 +1082,8 @@ impl Server {
         if btw::handles(method) {
             return btw::handle(self, method, params).await;
         }
-        if scratch::handles(method) {
-            return scratch::list(self, params).await;
+        if bots::handles(method) {
+            return bots::handle(self, method, params).await;
         }
         if mcp::handles(method) {
             return self.dispatch_mcp(method, params).await;
@@ -1254,16 +1258,35 @@ impl Server {
 
     async fn list(&self, params: Value) -> Reply {
         let params: SessionListParams = parse(params)?;
+        #[cfg(feature = "workspace")]
+        if let Some(bot) = tiechui_workspace::bot_for_cwd(&self.home, Path::new(&params.cwd)) {
+            return bots::list_bot_sessions(self, &bot, params.archived).await;
+        }
         let home = self.home.clone();
         let cwd = PathBuf::from(&params.cwd);
         let summaries = blocking(move |cancel| {
             let mut cwds = vec![cwd.clone()];
             #[cfg(feature = "workspace")]
-            cwds.extend(tiechui_workspace::project_worktree_paths(&home, &cwd));
+            cwds.extend(
+                tiechui_workspace::project_worktree_paths(&home, &cwd)
+                    .into_iter()
+                    .filter(|p| !tiechui_workspace::is_under_bots_root(&home, p)),
+            );
             let (summaries, _) =
                 tiechui_session::summaries_in(&home, &cwds, cancel).map_err(|e| e.to_string())?;
             Ok(summaries
                 .into_iter()
+                .filter(|s| {
+                    #[cfg(feature = "workspace")]
+                    {
+                        !tiechui_workspace::is_under_bots_root(&home, &s.header.cwd)
+                    }
+                    #[cfg(not(feature = "workspace"))]
+                    {
+                        let _ = s;
+                        true
+                    }
+                })
                 .map(|s| {
                     #[cfg(feature = "workspace")]
                     let worktree = tiechui_workspace::session_worktree(&home, &s.header.cwd);
@@ -1309,8 +1332,8 @@ impl Server {
 
     async fn open(self: &Arc<Self>, params: Value) -> Result<(Arc<Live>, bool), rpc::Error> {
         let params: SessionOpenParams = parse(params)?;
-        match (params.path, params.cwd, params.scratch) {
-            (Some(path), None, None) => {
+        match (params.path, params.cwd) {
+            (Some(path), None) => {
                 let live = self
                     .open_existing(
                         PathBuf::from(path),
@@ -1321,7 +1344,7 @@ impl Server {
                     .await?;
                 Ok((live, false))
             }
-            (None, Some(cwd), None) => {
+            (None, Some(cwd)) => {
                 let runtime = requested_runtime(params.runtime.as_deref());
                 let live = self
                     .open_new(
@@ -1334,19 +1357,7 @@ impl Server {
                     .await?;
                 Ok((live, false))
             }
-            (None, None, Some(_)) => {
-                let runtime = requested_runtime(params.runtime.as_deref());
-                let live = scratch::open_scratch(
-                    self,
-                    runtime,
-                    params.model,
-                    params.thinking,
-                    params.mode,
-                )
-                .await?;
-                Ok((live, true))
-            }
-            _ => Err(invalid("give exactly one of path, cwd and scratch")),
+            _ => Err(invalid("give exactly one of path and cwd")),
         }
     }
 

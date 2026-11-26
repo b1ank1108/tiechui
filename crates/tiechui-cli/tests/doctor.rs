@@ -271,7 +271,7 @@ fn doctor_accepts_managed_worktree_user_files_and_symlinks_while_checking_worktr
 }
 
 #[test]
-fn doctor_checks_scratch_root_and_entries_while_ignoring_interior_user_files() {
+fn doctor_checks_bots_root_and_entries_while_ignoring_interior_user_files() {
     use std::os::unix::fs::symlink;
 
     let root = tempfile::tempdir().unwrap();
@@ -284,47 +284,85 @@ fn doctor_checks_scratch_root_and_entries_while_ignoring_interior_user_files() {
     fs::write(&external_file, "hello\n").unwrap();
 
     let profile = root.path().join("profile");
-    let scratch = profile.join("scratch");
-    let entry = scratch.join("2026-11-17-测试脚本-0123abcd");
-    let sub = entry.join("sub");
-    fs::create_dir_all(&sub).unwrap();
-    for dir in [&profile, &scratch, &entry] {
+    let bots = profile.join("bots");
+    let active_bot = bots.join("ops-helper");
+    let retained_bot = bots.join("retained-helper");
+    fs::create_dir_all(active_bot.join("memory")).unwrap();
+    fs::create_dir_all(active_bot.join("sub")).unwrap();
+    fs::create_dir_all(retained_bot.join("memory")).unwrap();
+    for dir in [&profile, &bots, &active_bot, &retained_bot] {
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
     }
-    fs::set_permissions(&sub, fs::Permissions::from_mode(0o755)).unwrap();
-    symlink(&external_file, entry.join("linked.txt")).unwrap();
+    fs::set_permissions(active_bot.join("sub"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(
+        retained_bot.join("memory"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    symlink(&external_file, active_bot.join("linked.txt")).unwrap();
+    symlink(&external_file, retained_bot.join("linked.txt")).unwrap();
+    fs::write(retained_bot.join("SOUL.md"), "retained soul\n").unwrap();
+    fs::write(retained_bot.join("MEMORY.md"), "retained memory\n").unwrap();
 
-    let run_doctor = || {
-        let out = Command::new(&binary)
-            .env_clear()
-            .current_dir(&debug)
-            .args(["doctor", "--profile"])
-            .arg(&profile)
-            .output()
-            .unwrap();
-        (out.status.code(), String::from_utf8(out.stdout).unwrap())
-    };
+    let bot_json_path = active_bot.join("bot.json");
+    let valid_bot_json = serde_json::to_vec_pretty(&json!({
+        "id": "bot-0123abcd",
+        "name": "Ops Helper",
+        "slug": "ops-helper",
+        "avatar": "🛠️",
+        "runtime": "chui",
+        "model": null,
+        "thinking": null,
+        "permission_mode": null,
+        "chat_session_id": null,
+        "sidebar_order": 0,
+        "created_at": 1000,
+        "updated_at": 1000
+    }))
+    .unwrap();
+    fs::write(&bot_json_path, &valid_bot_json).unwrap();
+    fs::set_permissions(&bot_json_path, fs::Permissions::from_mode(0o600)).unwrap();
 
-    let (code, ok_out) = run_doctor();
+    let (code, ok_out) = run_doctor_profile(&binary, &profile);
     assert_eq!(code, Some(0), "{ok_out}");
     assert!(ok_out.contains("Doctor: OK"), "{ok_out}");
 
-    fs::set_permissions(&entry, fs::Permissions::from_mode(0o755)).unwrap();
-    let (code, bad_entry_out) = run_doctor();
+    fs::set_permissions(&bot_json_path, fs::Permissions::from_mode(0o644)).unwrap();
+    let (code, bad_json_mode) = run_doctor_profile(&binary, &profile);
+    assert_eq!(code, Some(2), "{bad_json_mode}");
+    assert!(
+        bad_json_mode.contains("bot.json: expected permissions 0600"),
+        "{bad_json_mode}"
+    );
+
+    fs::set_permissions(&bot_json_path, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(&bot_json_path, r#"{"id":"x","slug":"wrong-slug"}"#).unwrap();
+    let (code, bad_json_schema) = run_doctor_profile(&binary, &profile);
+    assert_eq!(code, Some(2), "{bad_json_schema}");
+    assert!(
+        bad_json_schema.contains("invalid bot.json schema"),
+        "{bad_json_schema}"
+    );
+
+    fs::write(&bot_json_path, &valid_bot_json).unwrap();
+    fs::set_permissions(&bot_json_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    fs::set_permissions(&active_bot, fs::Permissions::from_mode(0o755)).unwrap();
+    let (code, bad_entry_out) = run_doctor_profile(&binary, &profile);
     assert_eq!(code, Some(2), "{bad_entry_out}");
     assert!(
-        bad_entry_out.contains("2026-11-17-测试脚本-0123abcd: expected permissions 0700"),
+        bad_entry_out.contains("ops-helper: expected permissions 0700"),
         "{bad_entry_out}"
     );
     assert!(!bad_entry_out.contains("/sub:"), "{bad_entry_out}");
     assert!(!bad_entry_out.contains("linked.txt"), "{bad_entry_out}");
 
-    fs::set_permissions(&entry, fs::Permissions::from_mode(0o700)).unwrap();
-    fs::set_permissions(&scratch, fs::Permissions::from_mode(0o755)).unwrap();
-    let (code, bad_root_out) = run_doctor();
+    fs::set_permissions(&active_bot, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&bots, fs::Permissions::from_mode(0o755)).unwrap();
+    let (code, bad_root_out) = run_doctor_profile(&binary, &profile);
     assert_eq!(code, Some(2), "{bad_root_out}");
     assert!(
-        bad_root_out.contains("scratch: expected permissions 0700"),
+        bad_root_out.contains("bots: expected permissions 0700"),
         "{bad_root_out}"
     );
 }

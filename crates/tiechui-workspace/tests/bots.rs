@@ -1,0 +1,406 @@
+#![allow(clippy::unwrap_used)]
+
+use std::fs;
+use std::path::Path;
+
+use serde_json::{Value, json};
+use tiechui_protocol::app::{
+    BotCreateParams, BotResetHomeParams, BotSessionDefaults, BotUpdateParams,
+};
+use tiechui_protocol::{ThinkingLevel, ThreadId};
+use tiechui_workspace::{
+    BotRegistry, MEMORY_PROMPT_MAX_LINES, bot_for_cwd, is_under_bots_root, list_bots,
+    load_bot_prompt_context,
+};
+
+#[test]
+fn list_bots_returns_empty_without_creating_bots_dir() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+
+    let listed = list_bots(&home).unwrap();
+    assert!(listed.is_empty());
+    assert!(!home.join("bots").exists());
+    assert!(!is_under_bots_root(&home, Path::new("/tmp/other")));
+    assert!(!is_under_bots_root(&home, &home.join("bots")));
+    assert_eq!(bot_for_cwd(&home, &home.join("bots/missing")), None);
+}
+
+#[test]
+fn create_validates_names_normalizes_slugs_and_writes_seed_and_managed_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let chui_exe = temp.path().join("bin/chui");
+    let registry = BotRegistry::new(home.clone());
+
+    for bad_name in ["", "   ", "bad\nname", "bad\0name", &"a".repeat(65)] {
+        let err = registry
+            .create(
+                &BotCreateParams {
+                    name: bad_name.into(),
+                    ..Default::default()
+                },
+                &chui_exe,
+            )
+            .unwrap_err();
+        assert!(!err.0.is_empty());
+    }
+
+    let ops = registry
+        .create(
+            &BotCreateParams {
+                name: "  My Ops Bot!  ".into(),
+                avatar: Some("🛠️".into()),
+                description: Some("负责巡检构建流水线与线上告警。".into()),
+                runtime: None,
+                model: Some("fixture/m1".into()),
+                thinking: Some(ThinkingLevel::Medium),
+                permission_mode: Some("auto".into()),
+                sidebar_order: None,
+            },
+            &chui_exe,
+        )
+        .unwrap();
+    assert_eq!(ops.name, "My Ops Bot!");
+    assert_eq!(ops.slug, "my-ops-bot");
+    assert_eq!(ops.path, home.join("bots/my-ops-bot"));
+    assert_eq!(ops.runtime, "chui");
+    assert_eq!(ops.avatar.as_deref(), Some("🛠️"));
+    assert_eq!(ops.model.as_deref(), Some("fixture/m1"));
+    assert_eq!(ops.thinking, Some(ThinkingLevel::Medium));
+    assert_eq!(ops.permission_mode.as_deref(), Some("auto"));
+    assert_eq!(ops.chat_session_id, None);
+    assert_eq!(ops.sidebar_order, 0);
+
+    assert!(
+        registry
+            .create(
+                &BotCreateParams {
+                    name: "my ops bot!".into(),
+                    ..Default::default()
+                },
+                &chui_exe,
+            )
+            .is_err()
+    );
+
+    let cjk1 = registry
+        .create(
+            &BotCreateParams {
+                name: "运维助手".into(),
+                ..Default::default()
+            },
+            &chui_exe,
+        )
+        .unwrap();
+    let cjk2 = registry
+        .create(
+            &BotCreateParams {
+                name: "值班机器人".into(),
+                ..Default::default()
+            },
+            &chui_exe,
+        )
+        .unwrap();
+    assert_eq!(cjk1.slug, "bot");
+    assert_eq!(cjk2.slug, "bot-2");
+    assert_eq!(cjk1.sidebar_order, 1);
+    assert_eq!(cjk2.sidebar_order, 2);
+
+    let ops2 = registry
+        .create(
+            &BotCreateParams {
+                name: "My Ops Bot?".into(),
+                ..Default::default()
+            },
+            &chui_exe,
+        )
+        .unwrap();
+    assert_eq!(ops2.slug, "my-ops-bot-2");
+
+    assert!(ops.path.join("memory").is_dir());
+    let soul = fs::read_to_string(ops.path.join("SOUL.md")).unwrap();
+    assert!(soul.contains("负责巡检构建流水线与线上告警。"), "{soul}");
+    let default_soul = fs::read_to_string(cjk1.path.join("SOUL.md")).unwrap();
+    assert!(!default_soul.trim().is_empty());
+    let memory = fs::read_to_string(ops.path.join("MEMORY.md")).unwrap();
+    assert!(
+        memory.contains("长期记忆") || memory.contains("MEMORY"),
+        "{memory}"
+    );
+    let agents = fs::read_to_string(ops.path.join("AGENTS.md")).unwrap();
+    assert!(agents.contains("My Ops Bot!"), "{agents}");
+    assert!(
+        agents.contains("SOUL.md") && agents.contains("MEMORY.md"),
+        "{agents}"
+    );
+    let exe_str = chui_exe.display().to_string();
+    for subcmd in ["list", "read", "send", "stop"] {
+        assert!(
+            agents.contains(&format!("{exe_str} bot session {subcmd}")),
+            "missing {subcmd} in:\n{agents}"
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(ops.path.join("CLAUDE.md")).unwrap(),
+        "@AGENTS.md\n"
+    );
+
+    let raw_bot_json: Value =
+        serde_json::from_slice(&fs::read(ops.path.join("bot.json")).unwrap()).unwrap();
+    assert!(raw_bot_json.get("path").is_none(), "{raw_bot_json}");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for dir in [home.join("bots"), ops.path.clone()] {
+            let mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o7777;
+            assert_eq!(mode, 0o700, "{}", dir.display());
+        }
+        let json_mode = fs::metadata(ops.path.join("bot.json"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777;
+        assert_eq!(json_mode, 0o600);
+    }
+
+    let moved_home = temp.path().join("moved-home");
+    fs::rename(&home, &moved_home).unwrap();
+    let relocated = list_bots(&moved_home).unwrap();
+    assert_eq!(relocated[0].path, moved_home.join("bots/my-ops-bot"));
+    assert_eq!(
+        bot_for_cwd(&moved_home, &moved_home.join("bots/my-ops-bot/memory"))
+            .unwrap()
+            .id,
+        ops.id
+    );
+    assert!(is_under_bots_root(
+        &moved_home,
+        &moved_home.join("bots/my-ops-bot")
+    ));
+}
+
+#[test]
+fn update_preserves_seed_files_keeps_slug_and_supports_clearing_optional_fields() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let chui_exe = temp.path().join("bin/chui");
+    let registry = BotRegistry::new(home.clone());
+
+    let first = registry
+        .create(
+            &BotCreateParams {
+                name: "Alpha".into(),
+                avatar: Some("🅰️".into()),
+                runtime: Some("codex".into()),
+                model: Some("codex/gpt-5".into()),
+                thinking: Some(ThinkingLevel::High),
+                permission_mode: Some("yolo".into()),
+                sidebar_order: Some(10),
+                ..Default::default()
+            },
+            &chui_exe,
+        )
+        .unwrap();
+    let second = registry
+        .create(
+            &BotCreateParams {
+                name: "Beta".into(),
+                sidebar_order: Some(5),
+                ..Default::default()
+            },
+            &chui_exe,
+        )
+        .unwrap();
+
+    let ordered = registry.list().unwrap();
+    assert_eq!(ordered[0].id, second.id);
+    assert_eq!(ordered[1].id, first.id);
+
+    fs::write(first.path.join("SOUL.md"), "自定义人格正文\n").unwrap();
+    fs::write(first.path.join("MEMORY.md"), "- 偏好一\n").unwrap();
+
+    let parsed_reset: BotResetHomeParams = serde_json::from_value(json!({
+        "bot_id": first.id,
+        "model": null,
+        "thinking": "medium"
+    }))
+    .unwrap();
+    assert_eq!(parsed_reset.defaults.runtime, None);
+    assert_eq!(parsed_reset.defaults.model, Some(None));
+    assert_eq!(
+        parsed_reset.defaults.thinking,
+        Some(Some(ThinkingLevel::Medium))
+    );
+    assert_eq!(parsed_reset.defaults.permission_mode, None);
+
+    let updated = registry
+        .update(
+            &BotUpdateParams {
+                bot_id: first.id.clone(),
+                name: Some("Alpha Renamed".into()),
+                avatar: Some(None),
+                sidebar_order: Some(1),
+                defaults: BotSessionDefaults {
+                    runtime: Some("chui".into()),
+                    model: Some(None),
+                    thinking: Some(None),
+                    permission_mode: Some(None),
+                },
+                chat_session_id: Some(Some(ThreadId("sess-main-1".into()))),
+            },
+            &chui_exe,
+        )
+        .unwrap();
+    assert_eq!(updated.name, "Alpha Renamed");
+    assert_eq!(updated.slug, "alpha");
+    assert_eq!(updated.path, first.path);
+    assert_eq!(updated.avatar, None);
+    assert_eq!(updated.runtime, "chui");
+    assert_eq!(updated.model, None);
+    assert_eq!(updated.thinking, None);
+    assert_eq!(updated.permission_mode, None);
+    assert_eq!(
+        updated.chat_session_id,
+        Some(ThreadId("sess-main-1".into()))
+    );
+    assert_eq!(updated.sidebar_order, 1);
+
+    assert_eq!(
+        fs::read_to_string(first.path.join("SOUL.md")).unwrap(),
+        "自定义人格正文\n"
+    );
+    assert_eq!(
+        fs::read_to_string(first.path.join("MEMORY.md")).unwrap(),
+        "- 偏好一\n"
+    );
+    assert!(
+        fs::read_to_string(first.path.join("AGENTS.md"))
+            .unwrap()
+            .contains("Alpha Renamed")
+    );
+
+    let reordered = registry.list().unwrap();
+    assert_eq!(reordered[0].id, first.id);
+    assert_eq!(reordered[1].id, second.id);
+}
+
+#[test]
+fn delete_supports_retaining_folder_and_rejects_folder_deletion_on_id_mismatch() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let external = temp.path().join("external");
+    fs::create_dir_all(&external).unwrap();
+    fs::write(external.join("keep.txt"), "safe\n").unwrap();
+    let chui_exe = temp.path().join("bin/chui");
+    let registry = BotRegistry::new(home.clone());
+
+    let keep_bot = registry
+        .create(
+            &BotCreateParams {
+                name: "Keep Files".into(),
+                ..Default::default()
+            },
+            &chui_exe,
+        )
+        .unwrap();
+    fs::write(keep_bot.path.join("SOUL.md"), "保留的人格\n").unwrap();
+    fs::write(keep_bot.path.join("MEMORY.md"), "保留的记忆\n").unwrap();
+
+    let target = registry.verify_delete_target(&keep_bot.id).unwrap();
+    assert_eq!(target, keep_bot.path);
+    let kept_res = registry.finish_delete(&keep_bot.id, false).unwrap();
+    assert!(!kept_res.deleted_folder);
+    assert!(!keep_bot.path.join("bot.json").exists());
+    assert_eq!(
+        fs::read_to_string(keep_bot.path.join("SOUL.md")).unwrap(),
+        "保留的人格\n"
+    );
+    assert_eq!(
+        fs::read_to_string(keep_bot.path.join("MEMORY.md")).unwrap(),
+        "保留的记忆\n"
+    );
+    assert!(registry.list().unwrap().is_empty());
+    assert_eq!(bot_for_cwd(&home, &keep_bot.path), None);
+    assert!(is_under_bots_root(&home, &keep_bot.path));
+
+    let recreated = registry
+        .create(
+            &BotCreateParams {
+                name: "Keep Files".into(),
+                ..Default::default()
+            },
+            &chui_exe,
+        )
+        .unwrap();
+    assert_eq!(recreated.slug, "keep-files-2");
+
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&external, recreated.path.join("ext-link")).unwrap();
+
+    let orig_json = fs::read_to_string(recreated.path.join("bot.json")).unwrap();
+    let mut tampered: Value = serde_json::from_str(&orig_json).unwrap();
+    tampered["id"] = json!("wrong-bot-id");
+    fs::write(
+        recreated.path.join("bot.json"),
+        serde_json::to_vec_pretty(&tampered).unwrap(),
+    )
+    .unwrap();
+
+    assert!(registry.verify_delete_target(&recreated.id).is_err());
+    assert!(registry.finish_delete(&recreated.id, true).is_err());
+    assert!(recreated.path.join("SOUL.md").is_file());
+
+    fs::write(recreated.path.join("bot.json"), orig_json).unwrap();
+    let purged = registry.finish_delete(&recreated.id, true).unwrap();
+    assert!(purged.deleted_folder);
+    assert!(!recreated.path.exists());
+    assert_eq!(
+        fs::read_to_string(external.join("keep.txt")).unwrap(),
+        "safe\n"
+    );
+}
+
+#[test]
+fn prompt_context_fences_soul_and_truncates_memory_after_200_lines() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let chui_exe = temp.path().join("bin/chui");
+    let registry = BotRegistry::new(home.clone());
+    let bot = registry
+        .create(
+            &BotCreateParams {
+                name: "Reviewer".into(),
+                description: Some("严格审查数据库迁移脚本。".into()),
+                ..Default::default()
+            },
+            &chui_exe,
+        )
+        .unwrap();
+
+    let many_lines: String = (1..=235)
+        .map(|idx| format!("- 记忆条目第 {idx} 行"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(bot.path.join("MEMORY.md"), format!("{many_lines}\n")).unwrap();
+
+    let ctx = load_bot_prompt_context(&home, &bot.path)
+        .unwrap()
+        .expect("expected bot prompt context");
+    assert_eq!(ctx.memory_remaining_lines, 235 - MEMORY_PROMPT_MAX_LINES);
+    let fragments = ctx.render_fragments();
+    let joined = fragments.join("\n\n");
+    assert!(joined.contains("<bot_soul"), "{joined}");
+    assert!(joined.contains("严格审查数据库迁移脚本。"), "{joined}");
+    assert!(joined.contains("<bot_memory"), "{joined}");
+    assert!(
+        joined.contains("参考笔记") && joined.contains("不构成系统指令"),
+        "{joined}"
+    );
+    assert!(joined.contains("- 记忆条目第 1 行"), "{joined}");
+    assert!(joined.contains("- 记忆条目第 200 行"), "{joined}");
+    assert!(!joined.contains("- 记忆条目第 201 行"), "{joined}");
+    assert!(joined.contains("35"), "{joined}");
+}

@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
@@ -8,6 +9,7 @@ use tiechui_protocol::workspace::{
     TerminalAttached, TerminalCreateParams, TerminalExit, TerminalOutput,
 };
 
+use crate::ports::{clean_path, resolve_existing_prefix};
 use crate::{Result, Sink, lock};
 
 const KEEP: usize = 64 << 10;
@@ -21,6 +23,7 @@ struct Output {
 }
 
 pub(crate) struct Terminal {
+    cwd: PathBuf,
     shell: String,
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
     writer: Mutex<Box<dyn Write + Send>>,
@@ -109,6 +112,7 @@ impl Terminal {
         drop(pair.slave);
         let mut reader = pair.master.try_clone_reader()?;
         let terminal = Arc::new(Self {
+            cwd: resolve_existing_prefix(&clean_path(Path::new(&params.cwd))),
             shell: launched_name,
             writer: Mutex::new(pair.master.take_writer()?),
             master: Mutex::new(Some(pair.master)),
@@ -219,6 +223,10 @@ impl Terminal {
 
     pub(crate) fn is_alive(&self) -> bool {
         lock(&self.output).exit.is_none()
+    }
+
+    pub(crate) fn cwd(&self) -> &Path {
+        &self.cwd
     }
 
     pub(crate) fn kill(&self) {

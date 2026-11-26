@@ -1,0 +1,498 @@
+#![allow(clippy::unwrap_used)]
+
+use std::path::Path;
+
+use serde_json::{Value, json};
+use tiechui_protocol::app::{
+    BotDeleteResult, BotRecord, BotResetHomeResult, BotsChanged, DaemonStatus, LiveState,
+    SessionSummary, Snapshot, TrashResult,
+};
+use tiechui_protocol::workspace::WorktreeEntry;
+use wiremock::matchers::method;
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+use super::tests::{TestClient, isolated_home_child, sse_chat};
+use super::worktree_tests::{
+    append_turn, assert_doctor_ok, init_repo, new_configured_client, run_user_turn,
+    setup_mock_server_and_client, sse_tool_calls,
+};
+
+#[cfg(unix)]
+fn set_mode_0600(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+#[cfg(not(unix))]
+fn set_mode_0600(_path: &Path) {}
+
+#[cfg(unix)]
+fn assert_mode(path: &Path, expected: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+    assert_eq!(
+        mode,
+        expected,
+        "unexpected mode {mode:04o} on {}",
+        path.display()
+    );
+}
+
+async fn wait_bots_changed(client: &mut TestClient) -> BotsChanged {
+    client
+        .wait_matching("bots/changed", |msg| {
+            if msg.get("method") != Some(&json!("bots/changed")) {
+                return None;
+            }
+            Some(serde_json::from_value(msg["params"].clone()).unwrap())
+        })
+        .await
+}
+
+async fn attach_lightweight_title_mock(client: &mut TestClient) -> MockServer {
+    let light = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(sse_chat("自动生成的会话标题"), "text/event-stream"),
+        )
+        .mount(&light)
+        .await;
+    let _: Value = client
+        .call_ok(
+            "providers/save",
+            json!({
+                "name": "light",
+                "wire": "openai-completions",
+                "base_url": light.uri(),
+                "api_key": "sk-light"
+            }),
+        )
+        .await;
+    let _: Value = client
+        .call_ok(
+            "providers/save_model",
+            json!({
+                "provider": "light",
+                "previous": null,
+                "model": {
+                    "id": "fast",
+                    "context_window": 64000,
+                    "max_output": 2048,
+                    "levels": ["off"],
+                    "mapping": {},
+                    "images": false
+                }
+            }),
+        )
+        .await;
+    let _: Value = client
+        .call_ok(
+            "config/update",
+            json!({ "key": "lightweight_model", "value": "light/fast" }),
+        )
+        .await;
+    light
+}
+
+fn request_system_text(req: &wiremock::Request) -> String {
+    let payload: Value = serde_json::from_slice(&req.body).unwrap();
+    payload["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| matches!(m["role"].as_str(), Some("system" | "developer")))
+        .filter_map(|m| m["content"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+async fn verify_removed_methods_and_empty_bots(client: &mut TestClient, home: &Path) {
+    assert!(client.call("session/open", json!({})).await.is_err());
+    let err = client.call("unknown/method", json!({})).await.unwrap_err();
+    assert_eq!(err["code"], -32601);
+
+    let initial: Vec<BotRecord> = client.call_ok("bots/list", json!({})).await;
+    assert!(initial.is_empty());
+    assert!(!home.join("bots").exists());
+}
+
+async fn verify_bot_turn_and_prompt_injection(
+    client: &mut TestClient,
+    mock: &MockServer,
+    bot: &BotRecord,
+) -> Snapshot {
+    let opened: Snapshot = client
+        .call_ok("session/open", json!({ "cwd": bot.path, "mode": "yolo" }))
+        .await;
+    assert_eq!(opened.worktree, None);
+
+    client.drain_notices();
+    let updated: BotRecord = client
+        .call_ok(
+            "bots/update",
+            json!({ "bot_id": bot.id, "chat_session_id": opened.thread_id }),
+        )
+        .await;
+    assert_eq!(updated.chat_session_id, Some(opened.thread_id.clone()));
+    let changed = wait_bots_changed(client).await;
+    assert_eq!(changed.bots.len(), 1);
+
+    let _ = run_user_turn(client, &opened.thread_id, "检查工作目录与提示词").await;
+    client.drain_title_tasks().await;
+
+    let recorded_pwd = std::fs::read_to_string(bot.path.join("pwd.txt")).unwrap();
+    assert_eq!(
+        Path::new(recorded_pwd.trim()).canonicalize().unwrap(),
+        bot.path.canonicalize().unwrap()
+    );
+    assert_eq!(
+        std::fs::read_to_string(bot.path.join("sub/out.txt")).unwrap(),
+        "bot-ok\n"
+    );
+
+    let requests = mock.received_requests().await.unwrap();
+    let sys_prompt = request_system_text(&requests[0]);
+    assert!(sys_prompt.contains("<bot_soul"), "{sys_prompt}");
+    assert!(
+        sys_prompt.contains("负责值班巡检与日志排障。"),
+        "{sys_prompt}"
+    );
+    assert!(sys_prompt.contains("<bot_memory"), "{sys_prompt}");
+    assert!(sys_prompt.contains("参考笔记"), "{sys_prompt}");
+    assert!(sys_prompt.contains("bot session list"), "{sys_prompt}");
+
+    let listed: Vec<SessionSummary> = client
+        .call_ok("session/list", json!({ "cwd": bot.path }))
+        .await;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].thread_id, opened.thread_id);
+    assert_eq!(listed[0].title.as_deref(), Some("主对话"));
+    assert_eq!(listed[0].live, Some(LiveState::Idle));
+
+    opened
+}
+
+async fn verify_reset_home_reloads_updated_soul_and_truncated_memory(
+    client: &mut TestClient,
+    mock: &MockServer,
+    bot: &BotRecord,
+    old_main: &Snapshot,
+) {
+    std::fs::write(
+        bot.path.join("SOUL.md"),
+        "更新后的新职责：专门审计 SQL 慢查询。\n",
+    )
+    .unwrap();
+    let long_memory = (1..=225)
+        .map(|idx| format!("- 历史记忆第 {idx} 条"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(bot.path.join("MEMORY.md"), format!("{long_memory}\n")).unwrap();
+
+    client.drain_notices();
+    let renamed: BotRecord = client
+        .call_ok(
+            "bots/update",
+            json!({
+                "bot_id": bot.id,
+                "name": "SQL 审计员",
+                "avatar": null
+            }),
+        )
+        .await;
+    assert_eq!(renamed.name, "SQL 审计员");
+    assert_eq!(renamed.avatar, None);
+    assert_eq!(renamed.path, bot.path);
+    let _ = wait_bots_changed(client).await;
+
+    client.drain_notices();
+    let reset: BotResetHomeResult = client
+        .call_ok("bots/reset_home", json!({ "bot_id": bot.id }))
+        .await;
+    let _ = wait_bots_changed(client).await;
+    client.wait_sessions_changed().await;
+    assert_eq!(reset.previous_session_id, Some(old_main.thread_id.clone()));
+    assert_ne!(reset.bot.chat_session_id, Some(old_main.thread_id.clone()));
+    assert_eq!(reset.session.title.as_deref(), Some("主对话"));
+
+    let new_snap: Snapshot = client
+        .call_ok("session/open", json!({ "path": reset.session.path }))
+        .await;
+    let _ = run_user_turn(client, &new_snap.thread_id, "开始新的主对话").await;
+
+    let requests = mock.received_requests().await.unwrap();
+    let latest_sys = request_system_text(requests.last().unwrap());
+    assert!(
+        latest_sys.contains("更新后的新职责：专门审计 SQL 慢查询。"),
+        "{latest_sys}"
+    );
+    assert!(latest_sys.contains("- 历史记忆第 200 条"), "{latest_sys}");
+    assert!(!latest_sys.contains("- 历史记忆第 201 条"), "{latest_sys}");
+    assert!(latest_sys.contains("25"), "{latest_sys}");
+
+    let history: Vec<SessionSummary> = client
+        .call_ok("session/list", json!({ "cwd": bot.path }))
+        .await;
+    assert_eq!(history.len(), 2);
+    let old_entry = history
+        .iter()
+        .find(|s| s.thread_id == old_main.thread_id)
+        .unwrap();
+    assert_eq!(old_entry.live, None);
+    assert_ne!(old_entry.title.as_deref(), Some("主对话"));
+    assert_eq!(old_entry.first_message, "检查工作目录与提示词");
+}
+
+#[tokio::test]
+async fn bots_crud_lazy_main_chat_prompt_injection_reset_home_and_doctor() {
+    let Some(home) = isolated_home_child(
+        "TC_BOTS_CRUD_PROMPT_HOME",
+        "app_server::bots_tests::bots_crud_lazy_main_chat_prompt_injection_reset_home_and_doctor",
+    ) else {
+        return;
+    };
+    tiechui_config::private::create_dir_all(&home).unwrap();
+
+    let pwd = if cfg!(windows) { "pwd -W" } else { "pwd" };
+    let (mock, mut client) = setup_mock_server_and_client(
+        &home,
+        vec![
+            sse_tool_calls(&[(
+                "call-bot-bash",
+                "bash",
+                json!({
+                    "command": format!("{pwd} > pwd.txt && mkdir -m 0755 sub && printf 'bot-ok\\n' > sub/out.txt")
+                }),
+            )]),
+            sse_chat("bot command finished"),
+            sse_chat("new main chat ready"),
+        ],
+    )
+    .await;
+    let _light = attach_lightweight_title_mock(&mut client).await;
+
+    verify_removed_methods_and_empty_bots(&mut client, &home).await;
+
+    client.drain_notices();
+    let created: BotRecord = client
+        .call_ok(
+            "bots/create",
+            json!({
+                "name": "值班巡检员",
+                "avatar": "🛡️",
+                "description": "负责值班巡检与日志排障。"
+            }),
+        )
+        .await;
+    let changed = wait_bots_changed(&mut client).await;
+    assert_eq!(changed.bots, vec![created.clone()]);
+    assert_eq!(created.chat_session_id, None);
+
+    set_mode_0600(&home.join("providers.toml"));
+    #[cfg(unix)]
+    {
+        assert_mode(&home.join("bots"), 0o700);
+        assert_mode(&created.path, 0o700);
+        assert_mode(&created.path.join("bot.json"), 0o600);
+    }
+
+    let first_main = verify_bot_turn_and_prompt_injection(&mut client, &mock, &created).await;
+    verify_reset_home_reloads_updated_soul_and_truncated_memory(
+        &mut client,
+        &mock,
+        &created,
+        &first_main,
+    )
+    .await;
+
+    assert_doctor_ok(&home).await;
+    client.close().await;
+}
+
+async fn seed_project_and_worktree(home: &Path, repo: &Path) {
+    let mut setup = new_configured_client(home).await;
+    let wt: WorktreeEntry = setup
+        .call_ok("worktree/create", json!({ "root": repo }))
+        .await;
+    let proj_snap: Snapshot = setup
+        .call_ok(
+            "session/open",
+            json!({ "cwd": repo, "model": "fixture/m1" }),
+        )
+        .await;
+    let wt_snap: Snapshot = setup
+        .call_ok(
+            "session/open",
+            json!({ "cwd": wt.path, "model": "fixture/m1" }),
+        )
+        .await;
+    setup.close().await;
+    append_turn(Path::new(&proj_snap.path), "project turn");
+    append_turn(Path::new(&wt_snap.path), "worktree turn");
+}
+
+async fn verify_dual_delete_policies(
+    client: &mut TestClient,
+    bot_keep: &BotRecord,
+    bot_purge: &BotRecord,
+) {
+    let _: Value = client
+        .call_ok(
+            "terminal/create",
+            json!({
+                "id": "bot-keep-term",
+                "cwd": bot_keep.path,
+                "cols": 80,
+                "rows": 24
+            }),
+        )
+        .await;
+    assert_eq!(
+        client
+            .call_ok::<DaemonStatus>("daemon/status", json!({}))
+            .await
+            .alive_terminals,
+        1
+    );
+
+    client.drain_notices();
+    let kept: BotDeleteResult = client
+        .call_ok(
+            "bots/delete",
+            json!({ "bot_id": bot_keep.id, "delete_folder": false }),
+        )
+        .await;
+    assert!(!kept.deleted_folder);
+    let _ = wait_bots_changed(client).await;
+    assert_eq!(
+        client
+            .call_ok::<DaemonStatus>("daemon/status", json!({}))
+            .await
+            .alive_terminals,
+        0
+    );
+    assert!(bot_keep.path.join("SOUL.md").is_file());
+    assert!(bot_keep.path.join("MEMORY.md").is_file());
+    assert!(!bot_keep.path.join("bot.json").exists());
+
+    let orig_json = std::fs::read_to_string(bot_purge.path.join("bot.json")).unwrap();
+    let mut tampered: Value = serde_json::from_str(&orig_json).unwrap();
+    tampered["id"] = json!("tampered-other-id");
+    std::fs::write(
+        bot_purge.path.join("bot.json"),
+        serde_json::to_vec_pretty(&tampered).unwrap(),
+    )
+    .unwrap();
+    set_mode_0600(&bot_purge.path.join("bot.json"));
+
+    assert!(
+        client
+            .call(
+                "bots/delete",
+                json!({ "bot_id": bot_purge.id, "delete_folder": true })
+            )
+            .await
+            .is_err()
+    );
+    assert!(bot_purge.path.join("SOUL.md").is_file());
+
+    std::fs::write(bot_purge.path.join("bot.json"), orig_json).unwrap();
+    set_mode_0600(&bot_purge.path.join("bot.json"));
+
+    client.drain_notices();
+    let purged: BotDeleteResult = client
+        .call_ok(
+            "bots/delete",
+            json!({ "bot_id": bot_purge.id, "delete_folder": true }),
+        )
+        .await;
+    assert!(purged.deleted_folder);
+    let _ = wait_bots_changed(client).await;
+    client.wait_sessions_changed().await;
+    assert!(!bot_purge.path.exists());
+    let remaining: Vec<BotRecord> = client.call_ok("bots/list", json!({})).await;
+    assert!(remaining.is_empty());
+}
+
+#[tokio::test]
+async fn bots_session_list_isolation_archive_trash_and_dual_delete_policies() {
+    let Some(home) = isolated_home_child(
+        "TC_BOTS_ISOLATION_DELETE_HOME",
+        "app_server::bots_tests::bots_session_list_isolation_archive_trash_and_dual_delete_policies",
+    ) else {
+        return;
+    };
+    tiechui_config::private::create_dir_all(&home).unwrap();
+    let workspace_dir = tempfile::tempdir().unwrap();
+    let repo = workspace_dir.path().join("normal-repo");
+    init_repo(&repo);
+    seed_project_and_worktree(&home, &repo).await;
+
+    let (_mock, mut client) =
+        setup_mock_server_and_client(&home, vec![sse_chat("r1"), sse_chat("r2"), sse_chat("r3")])
+            .await;
+
+    let bot_keep: BotRecord = client
+        .call_ok("bots/create", json!({ "name": "Keep Bot" }))
+        .await;
+    let bot_purge: BotRecord = client
+        .call_ok("bots/create", json!({ "name": "Purge Bot" }))
+        .await;
+
+    let s1: Snapshot = client
+        .call_ok("session/open", json!({ "cwd": bot_purge.path }))
+        .await;
+    let _ = run_user_turn(&mut client, &s1.thread_id, "主对话提问").await;
+    let s2: Snapshot = client
+        .call_ok("session/open", json!({ "cwd": bot_purge.path }))
+        .await;
+    let _ = run_user_turn(&mut client, &s2.thread_id, "附加会话提问").await;
+    let s_keep: Snapshot = client
+        .call_ok("session/open", json!({ "cwd": bot_keep.path }))
+        .await;
+    let _ = run_user_turn(&mut client, &s_keep.thread_id, "保留目录提问").await;
+
+    let bot_sessions: Vec<SessionSummary> = client
+        .call_ok("session/list", json!({ "cwd": bot_purge.path }))
+        .await;
+    assert_eq!(bot_sessions.len(), 2);
+
+    let proj_sessions: Vec<SessionSummary> =
+        client.call_ok("session/list", json!({ "cwd": repo })).await;
+    assert_eq!(proj_sessions.len(), 2);
+    assert!(
+        proj_sessions
+            .iter()
+            .all(|s| s.thread_id != s1.thread_id && s.thread_id != s2.thread_id)
+    );
+
+    let _: Value = client
+        .call_ok(
+            "session/archive",
+            json!({ "path": s2.path, "archived": true }),
+        )
+        .await;
+    let active_only: Vec<SessionSummary> = client
+        .call_ok("session/list", json!({ "cwd": bot_purge.path }))
+        .await;
+    assert_eq!(active_only.len(), 1);
+    let with_archived: Vec<SessionSummary> = client
+        .call_ok(
+            "session/list",
+            json!({ "cwd": bot_purge.path, "archived": true }),
+        )
+        .await;
+    assert_eq!(with_archived.len(), 2);
+
+    let trashed: TrashResult = client
+        .call_ok("session/trash", json!({ "path": s2.path }))
+        .await;
+    assert!(trashed.trashed);
+
+    verify_dual_delete_policies(&mut client, &bot_keep, &bot_purge).await;
+
+    set_mode_0600(&home.join("providers.toml"));
+    assert_doctor_ok(&home).await;
+    client.close().await;
+}

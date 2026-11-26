@@ -152,8 +152,43 @@ fn is_managed_worktree_dir(relative: &Path) -> bool {
     relative.starts_with("worktrees") && relative.components().count() == 3
 }
 
-fn is_scratch_workspace_dir(relative: &Path) -> bool {
-    relative.starts_with("scratch") && relative.components().count() == 2
+fn is_bot_workspace_dir(relative: &Path) -> bool {
+    relative.starts_with("bots") && relative.components().count() == 2
+}
+
+fn check_bot_dir(path: &Path, findings: &mut Vec<String>) -> Result<()> {
+    let bot_json = path.join("bot.json");
+    let meta = match fs::symlink_metadata(&bot_json) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            findings.push(format!("{}: {err}", bot_json.display()));
+            return Ok(());
+        }
+    };
+    if meta.file_type().is_symlink() {
+        findings.push(format!("{}: symlink is not checked", bot_json.display()));
+        return Ok(());
+    }
+    if !meta.is_file() {
+        findings.push(format!(
+            "{}: expected a regular profile file",
+            bot_json.display()
+        ));
+        return Ok(());
+    }
+    mode(&bot_json, 0o600, findings)?;
+    let slug = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    let valid = fs::read(&bot_json)
+        .ok()
+        .and_then(|bytes| {
+            serde_json::from_slice::<tiechui_protocol::app::BotDiskRecord>(&bytes).ok()
+        })
+        .is_some_and(|disk| disk.validate(slug).is_ok());
+    if !valid {
+        findings.push(format!("{}: invalid bot.json schema", bot_json.display()));
+    }
+    Ok(())
 }
 
 fn deploy_symlink_spec(relative: &Path) -> Option<(&'static str, &'static str)> {
@@ -265,8 +300,11 @@ fn walk_dir(
     cancel: &CancellationToken,
 ) -> Result<()> {
     mode(path, 0o700, findings)?;
-    if is_managed_worktree_dir(relative) || is_scratch_workspace_dir(relative) {
+    if is_managed_worktree_dir(relative) {
         return Ok(());
+    }
+    if is_bot_workspace_dir(relative) {
+        return check_bot_dir(path, findings);
     }
     for entry in fs::read_dir(path)? {
         let path = entry?.path();
@@ -303,6 +341,7 @@ fn walk(
         return check_mcp_tools_cache(path, findings);
     }
     if relative == Path::new("secrets.env")
+        || relative == Path::new("bots/.lock")
         || relative.starts_with("mcp-oauth")
         || relative.starts_with("tokens")
     {

@@ -720,6 +720,7 @@ async fn attach_runtime_modules(
     let registry = registry_slot
         .as_mut()
         .ok_or_else(|| runtime_error("missing prepared registry"))?;
+    register_bot_context_provider(env, registry, warnings).await?;
     load_and_register_context_files(env, store, registry, &cancel, warnings).await?;
     Ok(prompts)
 }
@@ -845,6 +846,93 @@ async fn load_prompts_module(
         .map_err(runtime_error)?;
     warnings.extend(prompts.warnings.iter().map(|w| format!("prompts: {w}")));
     Ok(Some(prompts))
+}
+
+#[cfg(feature = "workspace")]
+struct BotContextProvider {
+    ctx: tiechui_workspace::BotPromptContext,
+    rendered: Vec<String>,
+}
+
+#[cfg(feature = "workspace")]
+#[tiechui_plugin_api::async_trait]
+impl tiechui_plugin_api::ContextProvider for BotContextProvider {
+    fn describe(&self, fragments: &[String]) -> Vec<tiechui_plugin_api::PromptFragment> {
+        fragments
+            .iter()
+            .map(|text| describe_bot_fragment(&self.ctx, text))
+            .collect()
+    }
+
+    async fn fragments(
+        &self,
+        _: &tiechui_plugin_api::TurnInput,
+        cancel: CancellationToken,
+    ) -> Result<Vec<String>, tiechui_plugin_api::ToolError> {
+        if cancel.is_cancelled() {
+            return Err(tiechui_plugin_api::ToolError("Operation aborted".into()));
+        }
+        Ok(self.rendered.clone())
+    }
+}
+
+#[cfg(feature = "workspace")]
+fn describe_bot_fragment(
+    ctx: &tiechui_workspace::BotPromptContext,
+    text: &str,
+) -> tiechui_plugin_api::PromptFragment {
+    let is_soul = text.starts_with("<bot_soul");
+    let references = if is_soul {
+        ctx.soul
+            .as_ref()
+            .map(|s| vec![(ctx.soul_path.display().to_string(), s.clone())])
+            .unwrap_or_default()
+    } else {
+        ctx.memory_full
+            .as_ref()
+            .map(|m| vec![(ctx.memory_path.display().to_string(), m.clone())])
+            .unwrap_or_default()
+    };
+    tiechui_plugin_api::PromptFragment {
+        label: if is_soul { "bot_soul" } else { "bot_memory" }.into(),
+        category: "Instructions".into(),
+        source: "bot-context".into(),
+        text: text.to_owned(),
+        references,
+    }
+}
+
+async fn register_bot_context_provider(
+    env: &EnvironmentStage,
+    registry: &mut Registry,
+    warnings: &mut Vec<String>,
+) -> Result<(), Failure> {
+    #[cfg(not(feature = "workspace"))]
+    {
+        let _ = (env, registry, warnings);
+        Ok(())
+    }
+    #[cfg(feature = "workspace")]
+    {
+        let (home, cwd) = (env.home.clone(), env.cwd.clone());
+        let loaded = tokio::task::spawn_blocking(move || {
+            tiechui_workspace::load_bot_prompt_context(&home, &cwd)
+        })
+        .await
+        .map_err(runtime_error)?;
+        match loaded {
+            Ok(Some(ctx)) => {
+                let rendered = ctx.render_fragments();
+                if !rendered.is_empty() {
+                    registry
+                        .register_context_provider(Arc::new(BotContextProvider { ctx, rendered }));
+                }
+            }
+            Ok(None) => {}
+            Err(err) => warnings.push(format!("bot-context: {}", err.0)),
+        }
+        Ok(())
+    }
 }
 
 async fn load_and_register_context_files(
