@@ -1,10 +1,10 @@
 //! Files, Git and terminals under project roots for `chui app-server` clients. Independent
 //! of the agent: each call names its root, and notifications go to a [`Sink`].
 
+mod bots;
 mod fs;
 mod git;
 mod ports;
-mod scratch;
 mod search;
 mod shell;
 mod terminal;
@@ -22,12 +22,15 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+pub use bots::{
+    BotError, BotErrorKind, BotPromptContext, BotRegistry, BotResult, MEMORY_PROMPT_MAX_LINES,
+    bot_for_cwd, is_path_within, is_under_bots_root, list_bots, load_bot_prompt_context,
+};
 pub use fs::{create, delete, list, mkdir, read, rename, tree, tree_with_home, write};
 pub use git::{
     branches_with_env, commit_diff_with_env, compare_with_env, log_with_env, pull_request_with_env,
     run_with_env, show_with_env, status_with_env,
 };
-pub use scratch::{default_scratch_dir, is_scratch_dir, list_scratch_dirs};
 pub use search::{search, search_with_home};
 use tiechui_protocol::workspace::{
     DownloadReadParams, DownloadReadResult, DownloadStartResult, PortEntry, PortStopParams,
@@ -91,6 +94,7 @@ pub fn root(root: &str) -> Result<PathBuf> {
 
 pub struct Workspace {
     home: Option<PathBuf>,
+    bots: Option<bots::BotRegistry>,
     sink: Sink,
     watches: Mutex<HashMap<PathBuf, watch::Watch>>,
     terminals: Mutex<HashMap<String, Arc<terminal::Terminal>>>,
@@ -108,16 +112,24 @@ impl Workspace {
     }
 
     fn new_inner(home: Option<PathBuf>, sink: Sink) -> Self {
+        let bots = home.clone().map(bots::BotRegistry::new);
         let ports = ports::PortMonitor::new(home.clone(), sink.clone());
         let transfers = Arc::new(transfer::TransferManager::new(home.clone()));
         Self {
             home,
+            bots,
             sink,
             watches: Mutex::default(),
             terminals: Mutex::default(),
             ports,
             transfers,
         }
+    }
+
+    pub fn bots(&self) -> BotResult<&bots::BotRegistry> {
+        self.bots
+            .as_ref()
+            .ok_or_else(|| BotError::internal("workspace has no home directory"))
     }
 
     fn configured_terminal_shell(&self) -> Option<String> {
@@ -186,6 +198,32 @@ impl Workspace {
         if let Some(terminal) = lock(&self.terminals).remove(id) {
             terminal.kill();
         }
+    }
+
+    pub fn kill_terminals_under(&self, dir: &Path) {
+        let target = ports::resolve_existing_prefix(&ports::clean_path(dir));
+        let removed: Vec<Arc<terminal::Terminal>> = {
+            let mut terminals = lock(&self.terminals);
+            let ids: Vec<String> = terminals
+                .iter()
+                .filter(|(_, term)| win_path::path_starts_with(term.cwd(), &target))
+                .map(|(id, _)| id.clone())
+                .collect();
+            ids.into_iter()
+                .filter_map(|id| terminals.remove(&id))
+                .collect()
+        };
+        for terminal in removed {
+            terminal.kill();
+        }
+    }
+
+    pub fn unwatch_under(&self, dir: &Path) {
+        let target = ports::resolve_existing_prefix(&ports::clean_path(dir));
+        lock(&self.watches).retain(|watched, _| {
+            let resolved = ports::resolve_existing_prefix(&ports::clean_path(watched));
+            !win_path::path_starts_with(&resolved, &target)
+        });
     }
 
     pub fn alive_terminals(&self) -> usize {

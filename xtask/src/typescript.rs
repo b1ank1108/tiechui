@@ -58,8 +58,15 @@ pub fn run(root: &Path, check: bool) -> Result<()> {
                 d.visit::<app::ProtocolIncompatible>();
                 d.visit::<app::DaemonStatus>();
                 d.visit::<app::SessionListParams>();
-                d.visit::<app::ScratchListParams>();
-                d.visit::<app::ScratchOpenParams>();
+                d.visit::<app::BotListParams>();
+                d.visit::<app::BotRecord>();
+                d.visit::<app::BotCreateParams>();
+                d.visit::<app::BotUpdateParams>();
+                d.visit::<app::BotResetHomeParams>();
+                d.visit::<app::BotResetHomeResult>();
+                d.visit::<app::BotDeleteParams>();
+                d.visit::<app::BotDeleteResult>();
+                d.visit::<app::BotsChanged>();
                 d.visit::<app::SessionWorktree>();
                 d.visit::<app::SessionSummary>();
                 d.visit::<app::SessionOpenParams>();

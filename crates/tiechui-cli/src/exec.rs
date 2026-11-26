@@ -71,6 +71,7 @@ pub(crate) struct Options {
     pub thinking: Option<String>,
     pub mode: Option<String>,
     pub approval: Option<String>,
+    pub bot_host: Option<crate::bot::BotHostRef>,
 }
 
 impl Options {
@@ -90,6 +91,7 @@ impl Options {
                 get("mode")
             },
             approval: get("approval"),
+            bot_host: None,
         }
     }
 }
@@ -173,6 +175,7 @@ pub(crate) struct Prepared {
     /// The working directory as given.
     pub cwd: PathBuf,
     pub path: PathBuf,
+    pub bot_lease: Option<std::sync::Arc<dyn crate::bot::BotCredentialHandle>>,
 }
 
 /// The running session and the loaded `[tui]` settings. Problems that do not stop the

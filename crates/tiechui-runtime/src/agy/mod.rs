@@ -434,6 +434,7 @@ mod tests {
                     thinking: None,
                     mode: None,
                     resume: None,
+                    env: Vec::new(),
                 },
             )
             .unwrap();

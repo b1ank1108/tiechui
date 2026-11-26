@@ -114,6 +114,7 @@ impl Driver for CodexDriver {
             resume_thread: None,
             policy: Policy::of(None),
             cwd: String::new(),
+            env: Vec::new(),
             model: None,
             thread_model: String::new(),
             requested_thinking: ThinkingLevel::Off,
@@ -347,6 +348,7 @@ struct CodexBackend {
     resume_thread: Option<String>,
     policy: Policy,
     cwd: String,
+    env: Vec<(String, String)>,
     model: Option<String>,
     thread_model: String,
     requested_thinking: ThinkingLevel,
@@ -622,11 +624,13 @@ impl CodexBackend {
     fn spawn_run(&mut self, events: mpsc::Sender<BackendEvent>) -> Result<(), String> {
         let binary =
             resolve_in_path("codex", self.launch.path.as_deref()).ok_or("codex is not on PATH")?;
-        let mut process = Process::spawn(
+        let mut process = Process::spawn_env(
             &binary,
             &["app-server", "--listen", "stdio://"],
             std::path::Path::new(&self.cwd),
             self.launch.path.as_ref(),
+            |_| false,
+            &self.env,
         )
         .map_err(|error| format!("cannot start {}: {error}", binary.display()))?;
         let (stdin, stdout, stderr) = process.take_stdio("codex")?;
@@ -704,6 +708,7 @@ impl Backend for CodexBackend {
         }
         self.policy = Policy::of(params.mode.as_deref());
         self.cwd = params.cwd.display().to_string();
+        self.env = params.env.clone();
         self.model = params.model.clone();
         let (events, received) = mpsc::channel(1024);
         self.events_tx = Some(events.clone());

@@ -77,6 +77,7 @@ fn make_live(
         clients: Mutex::default(),
         input_sync: tokio::sync::Mutex::new(()),
         end_snapshots: None,
+        bot_lease: Mutex::new(None),
     })
 }
 
@@ -750,9 +751,7 @@ fn spawn_query_wave(server: Arc<Server>, cwd: PathBuf) -> tokio::task::JoinHandl
                 .call_ok("session/list", json!({ "cwd": cwd, "archived": true }))
                 .await;
             #[cfg(feature = "workspace")]
-            let _: Value = client
-                .call_ok("scratch/list", json!({ "archived": true }))
-                .await;
+            let _: Value = client.call_ok("bots/list", json!({})).await;
         }
         client.disconnect();
     })

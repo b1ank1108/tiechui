@@ -7,6 +7,8 @@ use tiechui_protocol::{
 };
 use tokio::sync::mpsc;
 
+pub const BOT_SESSION_FILE_ENV: &str = "CHUI_BOT_SESSION_FILE";
+
 /// What `Backend::start` is given.
 #[derive(Debug, Clone)]
 pub struct StartParams {
@@ -18,6 +20,8 @@ pub struct StartParams {
     pub mode: Option<String>,
     /// The external thread of an earlier run of this session; resume it instead of starting one.
     pub resume: Option<String>,
+    /// Session-scoped environment variables injected into the runtime process.
+    pub env: Vec<(String, String)>,
 }
 
 /// What `Backend::start` reports.

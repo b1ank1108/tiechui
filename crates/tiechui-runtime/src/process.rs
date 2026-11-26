@@ -155,7 +155,9 @@ fn should_remove_var(
     let Some(name) = name else {
         return false;
     };
-    strip(name) || is_windows_shadow(name, set)
+    name.eq_ignore_ascii_case(crate::backend::BOT_SESSION_FILE_ENV)
+        || strip(name)
+        || is_windows_shadow(name, set)
 }
 
 fn is_windows_shadow(name: &str, set: &[(String, String)]) -> bool {

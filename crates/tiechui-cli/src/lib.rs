@@ -2,6 +2,7 @@
 
 mod app_server;
 mod approvals;
+mod bot;
 mod diagnostics;
 mod doctor;
 mod exec;
@@ -185,6 +186,7 @@ pub fn run(name: &'static str) {
                         .help("Bridge stdio to a running app-server Unix domain socket"),
                 ),
         )
+        .subcommand(bot::command())
         .get_matches();
     if let Some(("doctor", args)) = matches.subcommand() {
         if let Err(error) = doctor::run(args) {
@@ -258,6 +260,7 @@ pub fn run(name: &'static str) {
         return;
     }
     let code = match matches.subcommand() {
+        Some(("bot", args)) => runtime.block_on(bot::run_cli(name, args)),
         Some(("exec", args)) => runtime.block_on(exec::run(args)),
         Some(("setup", _)) => runtime.block_on(setup::command()),
         Some(("app-server", args)) => runtime.block_on(app_server::run(args)),

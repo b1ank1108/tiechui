@@ -284,12 +284,13 @@ impl ClaudeBackend {
             .ok_or_else(|| SpawnFailure::Other("claude is not on PATH".into()))?;
         let args = self.args(params, id, resume);
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        let mut process = Process::spawn_filtered(
+        let mut process = Process::spawn_env(
             &binary,
             &args,
             &params.cwd,
             self.launch.path.as_ref(),
             items::is_host_variable,
+            &params.env,
         )
         .map_err(|error| {
             SpawnFailure::Other(format!("cannot start {}: {error}", binary.display()))

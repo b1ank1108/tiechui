@@ -21,8 +21,8 @@ mod session;
 pub use agents::ScopedItemId;
 pub use agy::AgyDriver;
 pub use backend::{
-    Backend, BackendEvent, BackendItem, ChildOf, CommandAction, ScopedKnownItem, StartParams,
-    Started, Steered, SubagentUpdate,
+    BOT_SESSION_FILE_ENV, Backend, BackendEvent, BackendItem, ChildOf, CommandAction,
+    ScopedKnownItem, StartParams, Started, Steered, SubagentUpdate,
 };
 pub use claude::ClaudeDriver;
 pub use codex::CodexDriver;
@@ -32,7 +32,9 @@ pub use registry::{
     Driver, Launch, PROBE_TIMEOUT, Probe, Registry, at_least, capabilities_of, parse_version,
     probe_binary, resolve_in_path,
 };
-pub use session::{INTERRUPT_WINDOW, Open, Opened, SessionConfig, SnapshotWaiter, open_session};
+pub use session::{
+    EnvHook, INTERRUPT_WINDOW, Open, Opened, SessionConfig, SnapshotWaiter, open_session,
+};
 
 /// A tool result's `output` in the shape native tools use, so every client renders it alike.
 pub fn tool_output(text: &str, is_error: bool, details: serde_json::Value) -> serde_json::Value {

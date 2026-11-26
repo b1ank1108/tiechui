@@ -24,7 +24,7 @@ impl Rule {
 }
 
 /// Tools that only read or stay within the session; the rest ask unless rules allow them.
-const SAFE_TOOLS: [&str; 27] = [
+const SAFE_TOOLS: [&str; 29] = [
     "read",
     "grep",
     "find",
@@ -52,6 +52,8 @@ const SAFE_TOOLS: [&str; 27] = [
     "subagent_list",
     "subagent_result",
     "subagent_stop",
+    "bot_session_list",
+    "bot_session_read",
 ];
 const MCP_METADATA: [&str; 5] = [
     "mcp_status",

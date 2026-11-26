@@ -3,6 +3,7 @@
 //! a snapshot's `seq` is the last number its events include.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -112,14 +113,6 @@ pub struct SessionListParams {
     pub archived: bool,
 }
 
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct ScratchListParams {
-    /// Include archived scratch sessions.
-    #[serde(default)]
-    pub archived: bool,
-}
-
 /// What an open session is doing.
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -174,21 +167,13 @@ pub struct SessionSummary {
     pub capabilities: Option<RuntimeCapabilities>,
 }
 
-/// Starts `session/open` in the shared `$TIECHUI_HOME/scratch/default` directory.
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct ScratchOpenParams {}
-
-/// Opens the session file at `path`, starts a new session in `cwd`, or starts one in the shared
-/// scratch directory when `scratch` is set.
+/// Opens the session file at `path` or starts a new session in `cwd`.
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct SessionOpenParams {
     pub cwd: Option<String>,
     pub path: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub scratch: Option<ScratchOpenParams>,
     /// `<provider>/<model id>`.
     pub model: Option<String>,
     pub thinking: Option<ThinkingLevel>,
@@ -199,6 +184,276 @@ pub struct SessionOpenParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "typescript", ts(optional))]
     pub runtime: Option<String>,
+}
+
+fn deserialize_patch<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[cfg_attr(feature = "typescript", ts(type = "Record<string, never>"))]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct BotListParams {}
+
+/// Persistent named assistant running under `$TIECHUI_HOME/bots/<slug>/`.
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BotRecord {
+    pub id: String,
+    pub name: String,
+    pub slug: String,
+    pub avatar: Option<String>,
+    pub runtime: String,
+    pub model: Option<String>,
+    pub thinking: Option<ThinkingLevel>,
+    pub permission_mode: Option<String>,
+    pub chat_session_id: Option<ThreadId>,
+    /// Computed dynamically from `$TIECHUI_HOME/bots/<slug>`.
+    pub path: PathBuf,
+    #[serde(default)]
+    pub sidebar_order: i64,
+    /// Unix milliseconds.
+    pub created_at: u64,
+    /// Unix milliseconds.
+    pub updated_at: u64,
+}
+
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct BotCreateParams {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<String>,
+    /// Optional one-line role description written into the initial `SOUL.md`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<ThinkingLevel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidebar_order: Option<i64>,
+}
+
+/// Optional patch fields for a Bot's default session runtime, model, thinking, and permission mode.
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BotSessionDefaults {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_patch"
+    )]
+    #[cfg_attr(feature = "typescript", ts(optional = nullable, as = "Option<String>"))]
+    #[schemars(with = "Option<String>")]
+    pub model: Option<Option<String>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_patch"
+    )]
+    #[cfg_attr(
+        feature = "typescript",
+        ts(optional = nullable, as = "Option<ThinkingLevel>")
+    )]
+    #[schemars(with = "Option<ThinkingLevel>")]
+    pub thinking: Option<Option<ThinkingLevel>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_patch"
+    )]
+    #[cfg_attr(feature = "typescript", ts(optional = nullable, as = "Option<String>"))]
+    #[schemars(with = "Option<String>")]
+    pub permission_mode: Option<Option<String>>,
+}
+
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BotUpdateParams {
+    pub bot_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_patch"
+    )]
+    #[cfg_attr(feature = "typescript", ts(optional = nullable, as = "Option<String>"))]
+    #[schemars(with = "Option<String>")]
+    pub avatar: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidebar_order: Option<i64>,
+    #[serde(flatten)]
+    #[cfg_attr(feature = "typescript", ts(flatten))]
+    pub defaults: BotSessionDefaults,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_patch"
+    )]
+    #[cfg_attr(
+        feature = "typescript",
+        ts(optional = nullable, as = "Option<ThreadId>")
+    )]
+    #[schemars(with = "Option<ThreadId>")]
+    pub chat_session_id: Option<Option<ThreadId>>,
+}
+
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BotResetHomeParams {
+    pub bot_id: String,
+    #[serde(flatten)]
+    #[cfg_attr(feature = "typescript", ts(flatten))]
+    pub defaults: BotSessionDefaults,
+}
+
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BotResetHomeResult {
+    pub bot: BotRecord,
+    pub session: SessionSummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_session_id: Option<ThreadId>,
+}
+
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BotDeleteParams {
+    pub bot_id: String,
+    #[serde(default)]
+    pub delete_folder: bool,
+}
+
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BotDeleteResult {
+    pub bot_id: String,
+    pub deleted_folder: bool,
+    pub path: PathBuf,
+}
+
+/// The `bots/changed` notification.
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BotsChanged {
+    pub bots: Vec<BotRecord>,
+}
+
+/// On-disk `bot.json` schema inside `$TIECHUI_HOME/bots/<slug>/bot.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BotDiskRecord {
+    pub id: String,
+    pub name: String,
+    pub slug: String,
+    pub avatar: Option<String>,
+    pub runtime: String,
+    pub model: Option<String>,
+    pub thinking: Option<ThinkingLevel>,
+    pub permission_mode: Option<String>,
+    pub chat_session_id: Option<ThreadId>,
+    #[serde(default)]
+    pub sidebar_order: i64,
+    pub created_at: u64,
+    pub updated_at: u64,
+}
+
+impl BotDiskRecord {
+    pub fn from_record(record: &BotRecord) -> Self {
+        Self {
+            id: record.id.clone(),
+            name: record.name.clone(),
+            slug: record.slug.clone(),
+            avatar: record.avatar.clone(),
+            runtime: record.runtime.clone(),
+            model: record.model.clone(),
+            thinking: record.thinking,
+            permission_mode: record.permission_mode.clone(),
+            chat_session_id: record.chat_session_id.clone(),
+            sidebar_order: record.sidebar_order,
+            created_at: record.created_at,
+            updated_at: record.updated_at,
+        }
+    }
+
+    pub fn into_record(self, path: PathBuf) -> BotRecord {
+        BotRecord {
+            id: self.id,
+            name: self.name,
+            slug: self.slug,
+            path,
+            avatar: self.avatar,
+            runtime: self.runtime,
+            model: self.model,
+            thinking: self.thinking,
+            permission_mode: self.permission_mode,
+            chat_session_id: self.chat_session_id,
+            sidebar_order: self.sidebar_order,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+        }
+    }
+
+    pub fn validate(&self, expected_slug: &str) -> Result<(), String> {
+        validate_bot_id_and_slug(&self.id, &self.slug, expected_slug)?;
+        validate_bot_name_str(&self.name)?;
+        if self.runtime.trim().is_empty() {
+            return Err("bot runtime must not be empty".into());
+        }
+        if let Some(mode) = &self.permission_mode
+            && !matches!(mode.as_str(), "rules" | "auto" | "yolo")
+        {
+            return Err(format!("invalid bot permission_mode {mode}"));
+        }
+        Ok(())
+    }
+}
+
+pub fn is_valid_bot_slug(slug: &str) -> bool {
+    !slug.is_empty()
+        && !slug.starts_with('-')
+        && !slug.ends_with('-')
+        && slug
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+pub fn validate_bot_name_str(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("bot name must not be empty".into());
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err("bot name must not contain control characters".into());
+    }
+    if trimmed.chars().count() > 64 {
+        return Err("bot name must be at most 64 characters".into());
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn validate_bot_id_and_slug(id: &str, slug: &str, expected_slug: &str) -> Result<(), String> {
+    if id.trim().is_empty() || id.chars().any(char::is_control) {
+        return Err("invalid bot id".into());
+    }
+    if slug != expected_slug || !is_valid_bot_slug(slug) {
+        return Err("bot slug does not match directory".into());
+    }
+    Ok(())
 }
 
 /// Events that rebuild the session's current state, as if received from its start.

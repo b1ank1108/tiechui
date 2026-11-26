@@ -1082,7 +1082,7 @@ fn with_optional_lock<T>(lock_path: Option<&Path>, work: impl FnOnce() -> Result
     }
 }
 
-fn with_file_lock<T>(lock_path: &Path, work: impl FnOnce() -> Result<T>) -> Result<T> {
+pub(crate) fn with_file_lock<T>(lock_path: &Path, work: impl FnOnce() -> Result<T>) -> Result<T> {
     let key = crate::win_path::path_key(&resolve_existing_prefix(lock_path));
     let mutex = process_mutex(&key);
     let _guard = lock(&mutex);

@@ -2241,3 +2241,71 @@ async fn default_rules_allow_subagent_list_result_and_stop_while_subagent_and_se
     );
     assert_eq!(f.asks(), 2);
 }
+
+#[tokio::test]
+async fn bot_session_list_and_read_are_safe_while_send_and_stop_require_approval_unless_yolo() {
+    let f = Fixture::new(None);
+    assert_eq!(
+        f.call("bot_session_list", json!({})).await,
+        BeforeToolCall::Allow
+    );
+    assert_eq!(
+        f.call("bot_session_read", json!({"session_id": "s1", "limit": 5}))
+            .await,
+        BeforeToolCall::Allow
+    );
+    assert_eq!(f.asks(), 0);
+
+    denied(
+        f.call(
+            "bot_session_send",
+            json!({"session_id": "s1", "message": "use read-only"}),
+        )
+        .await,
+    );
+    assert_eq!(f.asks(), 1);
+    denied(
+        f.call("bot_session_stop", json!({"session_id": "s1"}))
+            .await,
+    );
+    assert_eq!(f.asks(), 2);
+
+    *f.prompter.decision.lock().unwrap() = Some(ApprovalDecision::AllowOnce);
+    assert_eq!(
+        f.call(
+            "bot_session_send",
+            json!({"session_id": "s1", "message": "use read-only"}),
+        )
+        .await,
+        BeforeToolCall::Allow
+    );
+    assert_eq!(
+        f.call("bot_session_stop", json!({"session_id": "s1"}))
+            .await,
+        BeforeToolCall::Allow
+    );
+    assert_eq!(f.asks(), 4);
+
+    let mut yolo = Fixture::new(None);
+    let module = PermissionsModule::with_requester(
+        yolo.cwd.clone(),
+        yolo.home.clone(),
+        yolo.prompter.clone(),
+    )
+    .with_mode(PermissionMode::Yolo);
+    yolo.registry = Registry::from_modules(&[&module], &ModuleConfig::default()).unwrap();
+    assert_eq!(
+        yolo.call(
+            "bot_session_send",
+            json!({"session_id": "s1", "message": "fast"}),
+        )
+        .await,
+        BeforeToolCall::Allow
+    );
+    assert_eq!(
+        yolo.call("bot_session_stop", json!({"session_id": "s1"}))
+            .await,
+        BeforeToolCall::Allow
+    );
+    assert_eq!(yolo.asks(), 0);
+}

@@ -9,6 +9,7 @@ pub(crate) struct Children {
     pub permissions: PermissionsModule,
     pub rewind: PathBuf,
     pub mcp: Option<tiechui_module_mcp::McpModule>,
+    pub bot_session_file: Option<PathBuf>,
 }
 impl Children {
     fn base_registry(&self) -> Result<Registry, ToolError> {
@@ -39,6 +40,9 @@ impl Children {
         }
         if let Some(mcp) = &self.mcp {
             mcp.register(&mut registry, &self.config)?;
+        }
+        if let Some(session_file) = &self.bot_session_file {
+            crate::bot::register_bash_env(&mut registry, session_file);
         }
         Ok(registry)
     }
@@ -160,6 +164,7 @@ mod tests {
             ),
             rewind: cwd.join("rewind"),
             mcp: None,
+            bot_session_file: None,
         };
         let parent = ToolContext {
             cwd,

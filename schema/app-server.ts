@@ -90,6 +90,40 @@ export type ArchiveParams = { path: string, archived: boolean, };
 
 export type BackgroundNotification = { id: ItemId, notifications: Array<NotificationItem>, };
 
+export type BotCreateParams = { name: string, avatar?: string | null, 
+/**
+ * Optional one-line role description written into the initial `SOUL.md`.
+ */
+description?: string | null, runtime?: string | null, model?: string | null, thinking?: ThinkingLevel | null, permission_mode?: string | null, sidebar_order?: number | null, };
+
+export type BotDeleteParams = { bot_id: string, delete_folder: boolean, };
+
+export type BotDeleteResult = { bot_id: string, deleted_folder: boolean, path: string, };
+
+export type BotListParams = Record<string, never>;
+
+export type BotRecord = { id: string, name: string, slug: string, avatar: string | null, runtime: string, model: string | null, thinking: ThinkingLevel | null, permission_mode: string | null, chat_session_id: ThreadId | null, 
+/**
+ * Computed dynamically from `$TIECHUI_HOME/bots/<slug>`.
+ */
+path: string, sidebar_order: number, 
+/**
+ * Unix milliseconds.
+ */
+created_at: number, 
+/**
+ * Unix milliseconds.
+ */
+updated_at: number, };
+
+export type BotResetHomeParams = { bot_id: string, runtime?: string | null, model?: string | null, thinking?: ThinkingLevel | null, permission_mode?: string | null, };
+
+export type BotResetHomeResult = { bot: BotRecord, session: SessionSummary, previous_session_id?: ThreadId | null, };
+
+export type BotUpdateParams = { bot_id: string, name?: string | null, avatar?: string | null, sidebar_order?: number | null, chat_session_id?: ThreadId | null, runtime?: string | null, model?: string | null, thinking?: ThinkingLevel | null, permission_mode?: string | null, };
+
+export type BotsChanged = { bots: Array<BotRecord>, };
+
 export type Branches = { local: Array<string>, remote: Array<string>, };
 
 export type BtwAction = { "Send": { content: Array<InputContent>, } } | "Stop" | "Close" | "Share";
@@ -728,14 +762,6 @@ export type RuntimeUnsupported = { runtime: string,
  */
 feature: string, };
 
-export type ScratchListParams = { 
-/**
- * Include archived scratch sessions.
- */
-archived: boolean, };
-
-export type ScratchOpenParams = Record<symbol, never>;
-
 export type SearchGroup = { path: string, hits: Array<SearchHit>, };
 
 export type SearchHit = { 
@@ -772,7 +798,7 @@ export type SessionListParams = { cwd: string,
  */
 archived: boolean, };
 
-export type SessionOpenParams = { cwd: string | null, path: string | null, scratch?: ScratchOpenParams | null, 
+export type SessionOpenParams = { cwd: string | null, path: string | null, 
 /**
  * `<provider>/<model id>`.
  */

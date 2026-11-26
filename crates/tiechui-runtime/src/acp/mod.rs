@@ -148,13 +148,15 @@ impl AcpBackend {
         let spec = self.config.dialect.launch(&self.config.launch, params)?;
         let binary = self.resolve_program(&spec.program)?;
         let args: Vec<&str> = spec.args.iter().map(String::as_str).collect();
+        let mut env_set = spec.env_set;
+        env_set.extend(params.env.iter().cloned());
         let mut process = Process::spawn_env(
             &binary,
             &args,
             &params.cwd,
             self.config.launch.path.as_ref(),
             |name| spec.env_remove.iter().any(|k| name.eq_ignore_ascii_case(k)),
-            &spec.env_set,
+            &env_set,
         )
         .map_err(|error| format!("cannot start {}: {error}", binary.display()))?;
         let peer = self.config.dialect.provider_id();

@@ -75,6 +75,7 @@ impl SessionSubprocesses {
 pub(crate) struct StartupGuard {
     session_cancel: CancellationToken,
     subprocesses: SessionSubprocesses,
+    bot_lease: Option<Arc<dyn crate::bot::BotCredentialHandle>>,
     armed: bool,
 }
 
@@ -83,6 +84,7 @@ impl StartupGuard {
         Self {
             session_cancel,
             subprocesses: SessionSubprocesses::default(),
+            bot_lease: None,
             armed: true,
         }
     }
@@ -93,6 +95,20 @@ impl StartupGuard {
 
     fn track_extension(&mut self, extension: Extension) {
         self.subprocesses.extensions.push(extension);
+    }
+
+    fn set_bot_lease(&mut self, lease: Arc<dyn crate::bot::BotCredentialHandle>) {
+        self.bot_lease = Some(lease);
+    }
+
+    fn take_bot_lease(&mut self) -> Option<Arc<dyn crate::bot::BotCredentialHandle>> {
+        self.bot_lease.take()
+    }
+
+    fn revoke_bot_lease(&mut self) {
+        if let Some(lease) = self.bot_lease.take() {
+            lease.revoke();
+        }
     }
 
     fn track_mcp(&mut self, mcp: McpModule) {
@@ -106,6 +122,7 @@ impl StartupGuard {
 
     async fn teardown(mut self, registry: Option<Registry>) {
         self.armed = false;
+        self.revoke_bot_lease();
         self.session_cancel.cancel();
         drop(registry);
         let subprocesses = std::mem::take(&mut self.subprocesses);
@@ -116,6 +133,7 @@ impl StartupGuard {
 impl Drop for StartupGuard {
     fn drop(&mut self) {
         if self.armed {
+            self.revoke_bot_lease();
             self.session_cancel.cancel();
             self.subprocesses.kill_now();
         }
@@ -186,6 +204,8 @@ struct EnvironmentStage {
     explicit_mode: Option<PermissionMode>,
     inbox: Inbox,
     prompts: Arc<Prompts>,
+    bot_host: Option<crate::bot::BotHostRef>,
+    bot_session_file: std::sync::Mutex<Option<PathBuf>>,
 }
 
 struct SessionStage {
@@ -260,6 +280,7 @@ async fn run_staged(
     let registry = registry_slot
         .take()
         .ok_or_else(|| runtime_error("missing prepared registry"))?;
+    let bot_lease = guard.take_bot_lease();
     finalize_session(
         env,
         registry,
@@ -268,6 +289,7 @@ async fn run_staged(
         input.epoch,
         input.interactive,
         input.cancel,
+        bot_lease,
         warnings,
     )
 }
@@ -359,6 +381,8 @@ async fn resolve_environment(
         explicit_mode,
         inbox,
         prompts,
+        bot_host: options.bot_host.clone(),
+        bot_session_file: std::sync::Mutex::new(None),
     })
 }
 
@@ -752,7 +776,14 @@ async fn attach_runtime_modules(
         let registry = registry_slot
             .as_mut()
             .ok_or_else(|| runtime_error("missing prepared registry"))?;
-        register_subagents(env, interactive, mcp, registry)?;
+        register_subagents(
+            env,
+            store.header().id.as_str(),
+            interactive,
+            mcp,
+            guard,
+            registry,
+        )?;
         registry
             .register_context_provider(Arc::new(StaticContext(vec![BASE_SYSTEM_PROMPT.into()])));
     }
@@ -761,6 +792,7 @@ async fn attach_runtime_modules(
     let registry = registry_slot
         .as_mut()
         .ok_or_else(|| runtime_error("missing prepared registry"))?;
+    register_bot_context_provider(env, registry, warnings).await?;
     load_and_register_context_files(env, store, registry, &cancel, warnings).await?;
     Ok(prompts)
 }
@@ -805,12 +837,37 @@ async fn start_mcp_module(
     Ok(Some(mcp))
 }
 
+fn bind_bot_session(
+    env: &EnvironmentStage,
+    session_id: &str,
+    guard: &mut StartupGuard,
+) -> Result<Option<PathBuf>, Failure> {
+    let Some(host_ref) = &env.bot_host else {
+        return Ok(None);
+    };
+    let Some(binding) = host_ref
+        .0
+        .issue_session_file(session_id, &env.cwd)
+        .map_err(runtime_error)?
+    else {
+        return Ok(None);
+    };
+    guard.set_bot_lease(binding.lease);
+    Ok(Some(binding.file_path))
+}
+
 fn register_subagents(
     env: &EnvironmentStage,
+    session_id: &str,
     interactive: bool,
     mcp: Option<McpModule>,
+    guard: &mut StartupGuard,
     registry: &mut Registry,
 ) -> Result<(), Failure> {
+    let bot_session_file = bind_bot_session(env, session_id, guard)?;
+    *env.bot_session_file
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = bot_session_file.clone();
     let confirmation = interactive
         .then(|| env.prompts.clone() as Arc<dyn tiechui_module_subagents::ProjectConfirmation>);
     crate::subagents::register(
@@ -822,6 +879,7 @@ fn register_subagents(
             permissions: env.permissions.clone(),
             rewind: env.home.join("state/rewind"),
             mcp,
+            bot_session_file,
         },
         env.home.clone(),
         env.agent_trusted,
@@ -888,6 +946,107 @@ async fn load_prompts_module(
         .map_err(runtime_error)?;
     warnings.extend(prompts.warnings.iter().map(|w| format!("prompts: {w}")));
     Ok(Some(prompts))
+}
+
+#[cfg(feature = "workspace")]
+struct BotContextProvider {
+    ctx: tiechui_workspace::BotPromptContext,
+    rendered: Vec<String>,
+}
+
+#[cfg(feature = "workspace")]
+#[tiechui_plugin_api::async_trait]
+impl tiechui_plugin_api::ContextProvider for BotContextProvider {
+    fn describe(&self, fragments: &[String]) -> Vec<tiechui_plugin_api::PromptFragment> {
+        fragments
+            .iter()
+            .map(|text| describe_bot_fragment(&self.ctx, text))
+            .collect()
+    }
+
+    async fn fragments(
+        &self,
+        _: &tiechui_plugin_api::TurnInput,
+        cancel: CancellationToken,
+    ) -> Result<Vec<String>, tiechui_plugin_api::ToolError> {
+        if cancel.is_cancelled() {
+            return Err(tiechui_plugin_api::ToolError("Operation aborted".into()));
+        }
+        Ok(self.rendered.clone())
+    }
+}
+
+#[cfg(feature = "workspace")]
+fn describe_bot_fragment(
+    ctx: &tiechui_workspace::BotPromptContext,
+    text: &str,
+) -> tiechui_plugin_api::PromptFragment {
+    let is_soul = text.starts_with("<bot_soul");
+    let references = if is_soul {
+        ctx.soul
+            .as_ref()
+            .map(|s| vec![(ctx.soul_path.display().to_string(), s.clone())])
+            .unwrap_or_default()
+    } else {
+        ctx.memory_full
+            .as_ref()
+            .map(|m| vec![(ctx.memory_path.display().to_string(), m.clone())])
+            .unwrap_or_default()
+    };
+    tiechui_plugin_api::PromptFragment {
+        label: if is_soul { "bot_soul" } else { "bot_memory" }.into(),
+        category: "Instructions".into(),
+        source: "bot-context".into(),
+        text: text.to_owned(),
+        references,
+    }
+}
+
+fn attach_bot_tools(env: &EnvironmentStage, registry: &mut Registry) -> Result<(), Failure> {
+    let file = env
+        .bot_session_file
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if let (Some(host_ref), Some(session_file)) = (&env.bot_host, file.as_deref()) {
+        crate::bot::register_native_bot_tools(registry, host_ref.0.clone(), session_file)
+            .map_err(runtime_error)?;
+    }
+    Ok(())
+}
+
+async fn register_bot_context_provider(
+    env: &EnvironmentStage,
+    registry: &mut Registry,
+    warnings: &mut Vec<String>,
+) -> Result<(), Failure> {
+    attach_bot_tools(env, registry)?;
+    #[cfg(not(feature = "workspace"))]
+    {
+        let _ = warnings;
+        Ok(())
+    }
+    #[cfg(feature = "workspace")]
+    {
+        let (home, cwd) = (env.home.clone(), env.cwd.clone());
+        let loaded = tokio::task::spawn_blocking(move || {
+            tiechui_workspace::load_bot_prompt_context(&home, &cwd)
+        })
+        .await
+        .map_err(runtime_error)?;
+        match loaded {
+            Ok(Some(ctx)) => {
+                let rendered = ctx.render_fragments();
+                if !rendered.is_empty() {
+                    registry
+                        .register_context_provider(Arc::new(BotContextProvider { ctx, rendered }));
+                }
+            }
+            Ok(None) => {}
+            Err(err) => warnings.push(format!("bot-context: {}", err.0)),
+        }
+        Ok(())
+    }
 }
 
 async fn load_and_register_context_files(
@@ -957,6 +1116,7 @@ fn finalize_session(
     epoch: SessionEpoch,
     interactive: bool,
     cancel: CancellationToken,
+    bot_lease: Option<Arc<dyn crate::bot::BotCredentialHandle>>,
     warnings: &mut Vec<String>,
 ) -> Result<Prepared, Failure> {
     let providers = build_provider_map(&session.model, session.provider, &env.loaded, warnings);
@@ -1001,6 +1161,7 @@ fn finalize_session(
         tui,
         cwd: session.given,
         path,
+        bot_lease,
     })
 }
 

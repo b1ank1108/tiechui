@@ -44,6 +44,33 @@ pub enum Open {
     Path(PathBuf),
 }
 
+type EnvHookFn =
+    dyn Fn(&str, &std::path::Path) -> Result<Vec<(String, String)>, String> + Send + Sync;
+
+#[derive(Clone)]
+pub struct EnvHook(Arc<EnvHookFn>);
+
+impl EnvHook {
+    pub fn new(
+        f: impl Fn(&str, &std::path::Path) -> Result<Vec<(String, String)>, String>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        Self(Arc::new(f))
+    }
+
+    fn resolve(&self, id: &str, cwd: &std::path::Path) -> Result<Vec<(String, String)>, String> {
+        (self.0)(id, cwd)
+    }
+}
+
+impl std::fmt::Debug for EnvHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("EnvHook(..)")
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SessionConfig {
     pub home: PathBuf,
@@ -54,6 +81,7 @@ pub struct SessionConfig {
     /// `rules`, `auto` or `yolo`.
     pub mode: Option<String>,
     pub interrupt_window: Duration,
+    pub env_hook: Option<EnvHook>,
     #[cfg(test)]
     pub(crate) end_snapshot_delay: Option<Duration>,
 }
@@ -68,6 +96,7 @@ impl SessionConfig {
             thinking: None,
             mode: None,
             interrupt_window: crate::process::overridable(INTERRUPT_WINDOW, INTERRUPT_WINDOW_ENV),
+            env_hook: None,
             #[cfg(test)]
             end_snapshot_delay: None,
         }
@@ -128,16 +157,11 @@ pub struct Opened {
     pub end_snapshots: SnapshotWaiter,
 }
 
-/// Opens or creates the session file, starts the backend's thread (resuming the one the file
-/// names) and runs the session until `shutdown` is cancelled, its submissions close or the
-/// backend goes away.
-pub async fn open_session(
+async fn open_runtime_store(
     runtime: &str,
-    capabilities: RuntimeCapabilities,
-    mut backend: Box<dyn Backend>,
-    config: SessionConfig,
-    shutdown: CancellationToken,
-) -> Result<Opened, String> {
+    config: &SessionConfig,
+    shutdown: &CancellationToken,
+) -> Result<SessionStore, String> {
     let runtime_id = runtime.to_owned();
     let (home, open, cancel) = (config.home.clone(), config.open.clone(), shutdown.clone());
     let store = tokio::task::spawn_blocking(move || match open {
@@ -148,17 +172,40 @@ pub async fn open_session(
     .map_err(|error| error.to_string())?
     .map_err(|error| error.to_string())?;
     match store.header().runtime.as_deref() {
-        Some(stored) if stored == runtime => {}
-        stored => {
-            return Err(format!(
-                "{} belongs to runtime {}, not {runtime}",
-                store.path().display(),
-                stored.unwrap_or("chui")
-            ));
-        }
+        Some(stored) if stored == runtime => Ok(store),
+        stored => Err(format!(
+            "{} belongs to runtime {}, not {runtime}",
+            store.path().display(),
+            stored.unwrap_or("chui")
+        )),
     }
+}
+
+fn resolve_start_env(
+    hook: Option<&EnvHook>,
+    id: &str,
+    cwd: &std::path::Path,
+) -> Result<Vec<(String, String)>, String> {
+    match hook {
+        Some(hook) => hook.resolve(id, cwd),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// Opens or creates the session file, starts the backend's thread (resuming the one the file
+/// names) and runs the session until `shutdown` is cancelled, its submissions close or the
+/// backend goes away.
+pub async fn open_session(
+    runtime: &str,
+    capabilities: RuntimeCapabilities,
+    mut backend: Box<dyn Backend>,
+    config: SessionConfig,
+    shutdown: CancellationToken,
+) -> Result<Opened, String> {
+    let store = open_runtime_store(runtime, &config, &shutdown).await?;
     let path = store.path().to_owned();
     let cwd = store.header().cwd.clone();
+    let id = store.header().id.clone();
     let resume = history::external_id(&store);
     let is_new = matches!(config.open, Open::New { .. });
     let requested_model = config
@@ -177,6 +224,7 @@ pub async fn open_session(
     let requested_mode = explicit_mode.or(stored_mode);
     let effective_mode = requested_mode.unwrap_or("rules").to_owned();
     let persist_initial_mode = explicit_mode.is_some() && explicit_mode != stored_mode;
+    let env = resolve_start_env(config.env_hook.as_ref(), &id, &cwd)?;
     let (started, backend_events) = match backend
         .start(StartParams {
             cwd: cwd.clone(),
@@ -184,6 +232,7 @@ pub async fn open_session(
             thinking: requested_thinking,
             mode: requested_mode.map(str::to_owned),
             resume: resume.clone(),
+            env,
         })
         .await
     {
@@ -193,7 +242,6 @@ pub async fn open_session(
             return Err(error);
         }
     };
-    let id = store.header().id.clone();
     let (events, receiver, state) = EventBus::new(EVENT_CAPACITY);
     let (submissions, ops) = mpsc::channel(64);
     let model_ref = ModelRef {
