@@ -860,3 +860,252 @@ async fn agy_bot_session_preserves_credential_env_across_yolo_restart_and_queues
     assert!(!agy_bot_cred.exists());
     let _ = client.finish().await;
 }
+
+#[tokio::test]
+async fn live_open_idle_session_preserves_completed_turns_clears_resolved_approvals_rejects_stop_and_sends_new_turn()
+ {
+    let temp = TempDir::new().unwrap();
+    let home = temp.path().join("profile");
+    let proj_dir = temp.path().join("proj");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let note_path = proj_dir.join("note.txt");
+
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/alpha/v1/chat/completions"))
+        .respond_with(SequenceSse(Mutex::new(VecDeque::from(vec![
+            sse_tool_calls(&[(
+                "p-write-1",
+                "write",
+                json!({ "path": note_path, "content": "turn1-ok" }),
+            )]),
+            sse_chat("turn1-finished"),
+            sse_chat("turn2-finished"),
+        ]))))
+        .mount(&mock)
+        .await;
+
+    write_providers_and_config(&home, &mock.uri(), &mock.uri());
+    let mut client = spawn_app_server(temp.path(), &home, &proj_dir);
+    client
+        .ok("trust", json!({ "cwd": &proj_dir, "action": "allow" }))
+        .await;
+
+    let proj_snap: Snapshot = serde_json::from_value(
+        client
+            .ok(
+                "session/open",
+                json!({ "cwd": &proj_dir, "mode": "rules", "model": "alpha/m1" }),
+            )
+            .await,
+    )
+    .unwrap();
+    let proj_id = proj_snap.thread_id.0.clone();
+
+    client
+        .ok(
+            "session/submit",
+            json!({ "thread_id": &proj_id, "op": user_input("执行第一轮写入") }),
+        )
+        .await;
+    let ask = wait_thread_event(&mut client, &proj_id, |ev| {
+        matches!(ev, EventKind::ApprovalRequested { .. })
+    })
+    .await;
+    let EventKind::ApprovalRequested {
+        approval_id,
+        request: ApprovalRequest::Permission { tool, .. },
+        ..
+    } = ask
+    else {
+        panic!("expected write permission request, got {ask:?}");
+    };
+    assert_eq!(tool, "write");
+
+    client
+        .ok(
+            "session/submit",
+            json!({
+                "thread_id": &proj_id,
+                "op": {
+                    "kind": "approval_response",
+                    "approval_id": approval_id,
+                    "decision": ApprovalDecision::AllowOnce
+                }
+            }),
+        )
+        .await;
+    let _ = wait_thread_event(&mut client, &proj_id, |ev| {
+        matches!(ev, EventKind::ApprovalResolved { .. })
+    })
+    .await;
+    let EventKind::TurnCompleted { turn: proj_t1 } =
+        wait_thread_event(&mut client, &proj_id, |ev| {
+            matches!(ev, EventKind::TurnCompleted { .. })
+        })
+        .await
+    else {
+        unreachable!();
+    };
+    assert_eq!(proj_t1.status, TurnStatus::Completed);
+
+    let bot: BotRecord = serde_json::from_value(
+        client
+            .ok(
+                "bots/create",
+                json!({ "name": "巡检员", "description": "检查已打开空闲会话" }),
+            )
+            .await,
+    )
+    .unwrap();
+    let bot_snap: Snapshot = serde_json::from_value(
+        client
+            .ok(
+                "session/open",
+                json!({ "cwd": bot.path, "mode": "yolo", "model": "beta/m1" }),
+            )
+            .await,
+    )
+    .unwrap();
+    let bot_sess_id = bot_snap.thread_id.0.clone();
+
+    Mock::given(method("POST"))
+        .and(path("/beta/v1/chat/completions"))
+        .respond_with(SequenceSse(Mutex::new(VecDeque::from(vec![
+            sse_tool_calls(&[
+                (
+                    "r1",
+                    "bot_session_read",
+                    json!({ "session_id": &proj_id, "limit": 10 }),
+                ),
+                ("s1", "bot_session_stop", json!({ "session_id": &proj_id })),
+            ]),
+            sse_tool_calls(&[(
+                "m1",
+                "bot_session_send",
+                json!({ "session_id": &proj_id, "message": "继续执行第二轮检查" }),
+            )]),
+            sse_chat("inspected-and-sent"),
+            sse_tool_calls(&[(
+                "r2",
+                "bot_session_read",
+                json!({ "session_id": &proj_id, "limit": 10 }),
+            )]),
+            sse_chat("read-two-turns"),
+        ]))))
+        .mount(&mock)
+        .await;
+
+    client
+        .ok(
+            "session/submit",
+            json!({ "thread_id": &bot_sess_id, "op": user_input("读取并尝试中断与发送新回合") }),
+        )
+        .await;
+    let EventKind::TurnCompleted { turn: bot_t1 } =
+        wait_thread_event(&mut client, &bot_sess_id, |ev| {
+            matches!(ev, EventKind::TurnCompleted { .. })
+        })
+        .await
+    else {
+        unreachable!();
+    };
+    assert_eq!(bot_t1.status, TurnStatus::Completed);
+
+    let find_output = |turn: &tiechui_protocol::Turn, call_id: &str| -> (Value, bool) {
+        turn.items
+            .iter()
+            .find_map(|item| match item {
+                Item::Known(KnownItem::ToolResult {
+                    call_id: cid,
+                    output,
+                    is_error,
+                    ..
+                }) if cid.0 == call_id => Some((output.clone(), *is_error)),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing tool result for {call_id}"))
+    };
+
+    let (r1_out, r1_err) = find_output(&bot_t1, "r1");
+    assert!(!r1_err, "{}", tool_result_text(&r1_out));
+    let r1_json = &r1_out["structured_content"];
+    assert_eq!(r1_json["state"], "idle", "{r1_out}");
+    assert_eq!(r1_json["total_turns"], 1, "{r1_out}");
+    let r1_turns = r1_json["turns"].as_array().unwrap();
+    assert_eq!(r1_turns.len(), 1, "{r1_out}");
+    assert_eq!(r1_turns[0]["status"], "completed", "{r1_out}");
+    assert!(
+        r1_json["in_flight_tools"]
+            .as_array()
+            .is_none_or(Vec::is_empty),
+        "resolved approval leaked into in_flight_tools: {r1_out}"
+    );
+
+    let (s1_out, s1_err) = find_output(&bot_t1, "s1");
+    let s1_text = tool_result_text(&s1_out);
+    assert!(s1_err, "stop on idle session must fail: {s1_text}");
+    assert!(
+        s1_text.contains("no active turn"),
+        "unexpected stop error: {s1_text}"
+    );
+
+    let (m1_out, m1_err) = find_output(&bot_t1, "m1");
+    assert!(!m1_err, "{}", tool_result_text(&m1_out));
+    assert_eq!(
+        m1_out["structured_content"]["delivery"], "new_turn",
+        "{m1_out}"
+    );
+
+    let EventKind::TurnCompleted { turn: proj_t2 } =
+        wait_thread_event(&mut client, &proj_id, |ev| {
+            matches!(ev, EventKind::TurnCompleted { .. })
+        })
+        .await
+    else {
+        unreachable!();
+    };
+    assert_eq!(proj_t2.status, TurnStatus::Completed);
+
+    client
+        .ok(
+            "session/submit",
+            json!({ "thread_id": &bot_sess_id, "op": user_input("再次读取两轮历史") }),
+        )
+        .await;
+    let EventKind::TurnCompleted { turn: bot_t2 } =
+        wait_thread_event(&mut client, &bot_sess_id, |ev| {
+            matches!(ev, EventKind::TurnCompleted { .. })
+        })
+        .await
+    else {
+        unreachable!();
+    };
+    assert_eq!(bot_t2.status, TurnStatus::Completed);
+
+    let (r2_out, r2_err) = find_output(&bot_t2, "r2");
+    assert!(!r2_err, "{}", tool_result_text(&r2_out));
+    let r2_json = &r2_out["structured_content"];
+    assert_eq!(r2_json["state"], "idle", "{r2_out}");
+    assert_eq!(r2_json["total_turns"], 2, "{r2_out}");
+    let r2_turns = r2_json["turns"].as_array().unwrap();
+    assert_eq!(r2_turns.len(), 2, "{r2_out}");
+    assert_eq!(r2_turns[0]["status"], "completed", "{r2_out}");
+    assert_eq!(r2_turns[1]["status"], "completed", "{r2_out}");
+    assert!(
+        r2_turns[0].to_string().contains("turn1-finished"),
+        "{r2_out}"
+    );
+    assert!(
+        r2_turns[1].to_string().contains("turn2-finished"),
+        "{r2_out}"
+    );
+    assert!(
+        r2_json["in_flight_tools"]
+            .as_array()
+            .is_none_or(Vec::is_empty),
+        "{r2_out}"
+    );
+
+    let _ = client.finish().await;
+}

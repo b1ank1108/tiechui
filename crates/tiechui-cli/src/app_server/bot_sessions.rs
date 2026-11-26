@@ -12,8 +12,8 @@ use serde_json::Value;
 use tiechui_model::{Content, Role};
 use tiechui_protocol::app::{BotRecord, LiveState};
 use tiechui_protocol::{
-    ApprovalRequest, DEFAULT_RUNTIME, Event, EventKind, InputContent, InputDelivery, Item,
-    KnownItem, Op, SteeringMode, SubagentItem, ThreadId, Turn, TurnId, TurnStatus,
+    ApprovalId, ApprovalRequest, DEFAULT_RUNTIME, Event, EventKind, InputContent, InputDelivery,
+    Item, KnownItem, Op, SteeringMode, SubagentItem, ThreadId, Turn, TurnId, TurnStatus,
 };
 use tiechui_session::{EntryKind, SessionStore, Summary};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -536,10 +536,19 @@ fn snapshot_one_live(thread_id: &ThreadId, live: &Live) -> LiveSessionSnap {
 
 fn active_turn_id(live: &Live) -> Option<TurnId> {
     let events = lock(&live.projection).snapshot();
-    events.iter().rev().find_map(|ev| match &ev.event {
-        EventKind::TurnStarted { turn } => Some(turn.id.clone()),
-        _ => None,
-    })
+    active_turn_id_in_events(&events)
+}
+
+fn active_turn_id_in_events(events: &[Event]) -> Option<TurnId> {
+    let mut current = None;
+    for ev in events {
+        match &ev.event {
+            EventKind::ThreadStarted { .. } | EventKind::TurnCompleted { .. } => current = None,
+            EventKind::TurnStarted { turn } => current = Some(turn.id.clone()),
+            _ => {}
+        }
+    }
+    current
 }
 
 fn fold_snapshot_events(events: &[Event]) -> FoldedSnapshot {
@@ -555,17 +564,37 @@ struct SnapshotFoldState {
     completed: Vec<Turn>,
     active: Option<Turn>,
     completed_calls: HashSet<String>,
-    approval_tools: Vec<String>,
+    pending_approvals: Vec<(ApprovalId, String)>,
 }
 
 impl SnapshotFoldState {
     fn apply(&mut self, kind: &EventKind) {
+        if self.apply_turn_lifecycle(kind) {
+            return;
+        }
+        self.apply_turn_detail(kind);
+    }
+
+    fn apply_turn_lifecycle(&mut self, kind: &EventKind) -> bool {
         match kind {
-            EventKind::ThreadStarted { thread, .. } => self.completed = thread.turns.clone(),
+            EventKind::ThreadStarted { thread, .. } => {
+                self.completed = thread.turns.clone();
+                self.active = None;
+                self.completed_calls.clear();
+                self.pending_approvals.clear();
+            }
             EventKind::TurnStarted { turn } => {
                 self.completed_calls = finished_call_ids(&turn.items);
                 self.active = Some(turn.clone());
             }
+            EventKind::TurnCompleted { turn } => self.on_turn_completed(turn),
+            _ => return false,
+        }
+        true
+    }
+
+    fn apply_turn_detail(&mut self, kind: &EventKind) {
+        match kind {
             EventKind::ItemStarted { item, .. } => self.on_item_started(item),
             EventKind::ItemCompleted { item, .. } => self.on_item_completed(item),
             EventKind::ItemDelta { item_id, delta, .. } => {
@@ -574,11 +603,51 @@ impl SnapshotFoldState {
                 }
             }
             EventKind::ApprovalRequested {
+                turn_id,
+                approval_id,
                 request: ApprovalRequest::Permission { tool, .. },
-                ..
-            } => push_unique(&mut self.approval_tools, tool),
+            } => self.on_approval_requested(turn_id.as_ref(), approval_id, tool),
+            EventKind::ApprovalResolved { approval_id } => {
+                self.pending_approvals.retain(|(id, _)| id != approval_id);
+            }
             _ => {}
         }
+    }
+
+    fn on_turn_completed(&mut self, turn: &Turn) {
+        let prev = self.active.take();
+        let mut finished = turn.clone();
+        if finished.items.is_empty()
+            && let Some(active) = prev
+            && active.id == finished.id
+        {
+            finished.items = active.items;
+        }
+        self.completed_calls.clear();
+        self.pending_approvals.clear();
+        upsert_completed_turn(&mut self.completed, finished);
+    }
+
+    fn on_approval_requested(
+        &mut self,
+        turn_id: Option<&TurnId>,
+        approval_id: &ApprovalId,
+        tool: &str,
+    ) {
+        if turn_id.is_some_and(|id| id.0.starts_with("side-")) {
+            return;
+        }
+        if let Some((_, existing)) = self
+            .pending_approvals
+            .iter_mut()
+            .find(|(id, _)| id == approval_id)
+        {
+            existing.clear();
+            existing.push_str(tool);
+            return;
+        }
+        self.pending_approvals
+            .push((approval_id.clone(), tool.to_owned()));
     }
 
     fn on_item_started(&mut self, item: &Item) {
@@ -603,7 +672,7 @@ impl SnapshotFoldState {
         let in_flight_tools = compute_in_flight_tools(
             self.active.as_ref(),
             &self.completed_calls,
-            &self.approval_tools,
+            &self.pending_approvals,
         );
         if let Some(turn) = self.active {
             self.completed.push(turn);
@@ -613,6 +682,14 @@ impl SnapshotFoldState {
             in_flight_tools,
         }
     }
+}
+
+fn upsert_completed_turn(completed: &mut Vec<Turn>, finished: Turn) {
+    if let Some(slot) = completed.iter_mut().find(|cur| cur.id == finished.id) {
+        *slot = finished;
+        return;
+    }
+    completed.push(finished);
 }
 
 fn upsert_turn_item(items: &mut Vec<Item>, next: Item) {
@@ -652,20 +729,19 @@ fn append_item_delta(items: &mut [Item], target_id: &str, delta: &str) {
 fn compute_in_flight_tools(
     active: Option<&Turn>,
     finished: &HashSet<String>,
-    approval_tools: &[String],
+    pending_approvals: &[(ApprovalId, String)],
 ) -> Vec<String> {
-    let Some(turn) = active else {
-        return approval_tools.to_vec();
-    };
     let mut out = Vec::new();
-    for item in &turn.items {
-        if let Some((call_id, name)) = extract_tool_call(item)
-            && !finished.contains(call_id)
-        {
-            push_unique(&mut out, name);
+    if let Some(turn) = active {
+        for item in &turn.items {
+            if let Some((call_id, name)) = extract_tool_call(item)
+                && !finished.contains(call_id)
+            {
+                push_unique(&mut out, name);
+            }
         }
     }
-    for tool in approval_tools {
+    for (_, tool) in pending_approvals {
         push_unique(&mut out, tool);
     }
     out
@@ -1243,4 +1319,171 @@ async fn exec_stop(server: &Server, target_id: &str) -> Result<Value, String> {
         submission_id: submitted.submission_id.0,
     })
     .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use tiechui_protocol::{ApprovalId, ItemId, SessionEpoch, Thread};
+
+    fn ev(kind: EventKind) -> Event {
+        Event {
+            submission_id: None,
+            thread_id: ThreadId("sess-1".into()),
+            epoch: SessionEpoch(1),
+            event: kind,
+        }
+    }
+
+    fn make_turn(id: &str, status: TurnStatus, items: Vec<Item>) -> Turn {
+        Turn {
+            id: TurnId(id.into()),
+            status,
+            items,
+            started_at: 1,
+            ended_at: (status != TurnStatus::InProgress).then_some(2),
+            error: None,
+        }
+    }
+
+    fn perm_request(tool: &str, call_id: &str) -> ApprovalRequest {
+        ApprovalRequest::Permission {
+            actor: None,
+            call_id: call_id.into(),
+            tool: tool.into(),
+            arguments: json!({}),
+            surface: tool.into(),
+            values: vec![],
+            matched_pattern: None,
+            origin: "direct".into(),
+            session_patterns: vec![],
+            preview: None,
+        }
+    }
+
+    #[test]
+    fn fold_and_active_turn_finalize_completed_turns_and_resolved_or_side_approvals() {
+        let user_1 = Item::Known(KnownItem::UserMessage {
+            id: ItemId("u1".into()),
+            content: vec![InputContent::Text {
+                text: "turn 1".into(),
+            }],
+        });
+        let assistant_1_start = Item::Known(KnownItem::AssistantMessage {
+            id: ItemId("a1".into()),
+            text: String::new(),
+        });
+        let user_2 = Item::Known(KnownItem::UserMessage {
+            id: ItemId("u2".into()),
+            content: vec![InputContent::Text {
+                text: "turn 2".into(),
+            }],
+        });
+        let assistant_2 = Item::Known(KnownItem::AssistantMessage {
+            id: ItemId("a2".into()),
+            text: "done 2".into(),
+        });
+
+        let mut events = vec![
+            ev(EventKind::ThreadStarted {
+                thread: Thread {
+                    id: ThreadId("sess-1".into()),
+                    epoch: SessionEpoch(1),
+                    turns: vec![],
+                },
+                replay: false,
+            }),
+            ev(EventKind::TurnStarted {
+                turn: make_turn("t1", TurnStatus::InProgress, vec![user_1.clone()]),
+            }),
+            ev(EventKind::ApprovalRequested {
+                turn_id: Some(TurnId("t1".into())),
+                approval_id: ApprovalId("ap-1".into()),
+                request: perm_request("write", "call-1"),
+            }),
+            ev(EventKind::ApprovalRequested {
+                turn_id: Some(TurnId("t1".into())),
+                approval_id: ApprovalId("ap-2".into()),
+                request: perm_request("write", "call-2"),
+            }),
+            ev(EventKind::ApprovalResolved {
+                approval_id: ApprovalId("ap-1".into()),
+            }),
+        ];
+
+        assert_eq!(active_turn_id_in_events(&events), Some(TurnId("t1".into())));
+        let mid_fold = fold_snapshot_events(&events);
+        assert_eq!(mid_fold.in_flight_tools, vec!["write".to_owned()]);
+
+        events.extend([
+            ev(EventKind::ApprovalResolved {
+                approval_id: ApprovalId("ap-2".into()),
+            }),
+            ev(EventKind::ItemStarted {
+                turn_id: TurnId("t1".into()),
+                item: assistant_1_start,
+            }),
+            ev(EventKind::ItemDelta {
+                turn_id: TurnId("t1".into()),
+                item_id: ItemId("a1".into()),
+                delta: "done 1".into(),
+            }),
+            ev(EventKind::TurnCompleted {
+                turn: make_turn("t1", TurnStatus::Completed, vec![]),
+            }),
+            ev(EventKind::ApprovalRequested {
+                turn_id: Some(TurnId("side-1".into())),
+                approval_id: ApprovalId("ap-side".into()),
+                request: perm_request("bash", "command-side-1-call_1"),
+            }),
+        ]);
+
+        assert_eq!(active_turn_id_in_events(&events), None);
+        let after_t1 = fold_snapshot_events(&events);
+        assert_eq!(after_t1.turns.len(), 1);
+        assert_eq!(after_t1.turns[0].id, TurnId("t1".into()));
+        assert_eq!(after_t1.turns[0].status, TurnStatus::Completed);
+        assert_eq!(after_t1.turns[0].items.len(), 2);
+        assert!(after_t1.in_flight_tools.is_empty());
+
+        events.extend([
+            ev(EventKind::TurnStarted {
+                turn: make_turn("t2", TurnStatus::InProgress, vec![user_2.clone()]),
+            }),
+            ev(EventKind::TurnCompleted {
+                turn: make_turn("t2", TurnStatus::Completed, vec![user_2, assistant_2]),
+            }),
+        ]);
+
+        assert_eq!(active_turn_id_in_events(&events), None);
+        let after_t2 = fold_snapshot_events(&events);
+        assert_eq!(after_t2.turns.len(), 2);
+        assert_eq!(after_t2.turns[0].id, TurnId("t1".into()));
+        assert_eq!(after_t2.turns[0].status, TurnStatus::Completed);
+        assert_eq!(after_t2.turns[1].id, TurnId("t2".into()));
+        assert_eq!(after_t2.turns[1].status, TurnStatus::Completed);
+        assert!(after_t2.in_flight_tools.is_empty());
+
+        events.extend([
+            ev(EventKind::TurnStarted {
+                turn: make_turn("t3", TurnStatus::InProgress, vec![]),
+            }),
+            ev(EventKind::ApprovalRequested {
+                turn_id: Some(TurnId("t3".into())),
+                approval_id: ApprovalId("ap-3".into()),
+                request: perm_request("bash", "call-3"),
+            }),
+            ev(EventKind::TurnCompleted {
+                turn: make_turn("t3", TurnStatus::Interrupted, vec![]),
+            }),
+        ]);
+
+        assert_eq!(active_turn_id_in_events(&events), None);
+        let after_t3 = fold_snapshot_events(&events);
+        assert_eq!(after_t3.turns.len(), 3);
+        assert_eq!(after_t3.turns[2].status, TurnStatus::Interrupted);
+        assert!(after_t3.in_flight_tools.is_empty());
+    }
 }
