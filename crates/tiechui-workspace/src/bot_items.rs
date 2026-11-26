@@ -1,0 +1,1215 @@
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use tiechui_protocol::app::BotRecord;
+use tiechui_protocol::bot_items::{
+    BOT_ITEM_DESCRIPTION_MAX_CHARS, BOT_ITEM_DONE_MEANS_MAX_CHARS, BOT_ITEM_LINK_LABEL_MAX_CHARS,
+    BOT_ITEM_LINK_TARGET_MAX_CHARS, BOT_ITEM_LINKS_MAX_COUNT, BOT_ITEM_TEXT_MAX_CHARS, BotItem,
+    BotItemActor, BotItemAnswerEntry, BotItemCancelBatchParams, BotItemCommentParams,
+    BotItemCreateParams, BotItemDetail, BotItemEvent, BotItemEventKind, BotItemGetParams,
+    BotItemLink, BotItemLinkKind, BotItemLinkParams, BotItemQuestion, BotItemQuestionInput,
+    BotItemSnoozeParams, BotItemSource, BotItemStatus, BotItemUpdateParams,
+    validate_bot_item_question_input, validate_bot_item_title, validate_optional_bounded_text,
+    validate_required_bounded_text,
+};
+
+use crate::bots::{
+    BotError, BotResult, ensure_not_symlink, list_bots, with_bot_file_lock, write_atomic_file,
+};
+use crate::worktree::{now_ms, random_short_id};
+
+const ITEMS_JSON_FILENAME: &str = "items.json";
+const ITEMS_LOCK_FILENAME: &str = ".items.lock";
+const ITEMS_FORMAT_VERSION: u32 = 1;
+const SILENT_MARKER: &str = "[[SILENT]]";
+const LEGACY_SILENT_MARKER: &str = "NO_REPLY";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BotItemsDiskFile {
+    format_version: u32,
+    next_number: u64,
+    next_event_seq: u64,
+    #[serde(default)]
+    items: Vec<BotItem>,
+    #[serde(default)]
+    events: Vec<BotItemEvent>,
+}
+
+impl Default for BotItemsDiskFile {
+    fn default() -> Self {
+        Self {
+            format_version: ITEMS_FORMAT_VERSION,
+            next_number: 1,
+            next_event_seq: 1,
+            items: Vec::new(),
+            events: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct BotItemLookup<'a> {
+    pub item_id: Option<&'a str>,
+    pub number: Option<u64>,
+}
+
+impl<'a> BotItemLookup<'a> {
+    pub fn parse_flexible(raw: &'a str) -> BotResult<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(BotError::invalid("事项标识不能为空"));
+        }
+        if let Some(num_raw) = trimmed.strip_prefix('#') {
+            let n = num_raw
+                .parse::<u64>()
+                .ok()
+                .filter(|&n| n >= 1)
+                .ok_or_else(|| BotError::invalid(format!("无效的事项编号 {trimmed}")))?;
+            return Ok(Self {
+                item_id: None,
+                number: Some(n),
+            });
+        }
+        if let Ok(n) = trimmed.parse::<u64>() {
+            if n == 0 {
+                return Err(BotError::invalid("事项编号必须从 1 开始"));
+            }
+            return Ok(Self {
+                item_id: None,
+                number: Some(n),
+            });
+        }
+        Ok(Self {
+            item_id: Some(trimmed),
+            number: None,
+        })
+    }
+}
+
+pub fn is_silent_bot_reply(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed == SILENT_MARKER || trimmed == LEGACY_SILENT_MARKER
+}
+
+pub fn strip_silent_bot_marker(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if is_silent_bot_reply(trimmed) {
+        return Some(String::new());
+    }
+    for marker in [SILENT_MARKER, LEGACY_SILENT_MARKER] {
+        if let Some(prefix) = trimmed.strip_suffix(marker) {
+            let before = prefix.trim_end();
+            if before.is_empty() || prefix.ends_with('\n') || prefix.ends_with(' ') {
+                return Some(before.to_owned());
+            }
+        }
+    }
+    None
+}
+
+pub struct BotItemsStore {
+    home: PathBuf,
+}
+
+impl BotItemsStore {
+    pub fn new(home: PathBuf) -> Self {
+        Self { home }
+    }
+
+    pub fn list(&self, bot_id: &str) -> BotResult<Vec<BotItem>> {
+        self.list_at(bot_id, now_ms())
+    }
+
+    pub fn list_at(&self, bot_id: &str, now: u64) -> BotResult<Vec<BotItem>> {
+        let bot = self.resolve_bot(bot_id)?;
+        let items_path = bot.path.join(ITEMS_JSON_FILENAME);
+        if !items_file_exists(&items_path)? {
+            return Ok(Vec::new());
+        }
+        with_bot_file_lock(&bot.path.join(ITEMS_LOCK_FILENAME), || {
+            let Some(mut disk) = read_items_file(&items_path)? else {
+                return Ok(Vec::new());
+            };
+            if expire_due_snoozes(&mut disk, now) {
+                write_items_file(&items_path, &disk)?;
+            }
+            Ok(sorted_items(&disk.items))
+        })
+    }
+
+    pub fn get(&self, params: &BotItemGetParams) -> BotResult<BotItemDetail> {
+        self.get_at(params, now_ms())
+    }
+
+    pub fn get_at(&self, params: &BotItemGetParams, now: u64) -> BotResult<BotItemDetail> {
+        let bot = self.resolve_bot(&params.bot_id)?;
+        let lookup = BotItemLookup {
+            item_id: params.item_id.as_deref(),
+            number: params.number,
+        };
+        self.read_detail(&bot, lookup, now)
+    }
+
+    pub fn get_by_ref(&self, bot_id: &str, raw_ref: &str) -> BotResult<BotItemDetail> {
+        let bot = self.resolve_bot(bot_id)?;
+        let lookup = BotItemLookup::parse_flexible(raw_ref)?;
+        self.read_detail(&bot, lookup, now_ms())
+    }
+
+    fn read_detail(
+        &self,
+        bot: &BotRecord,
+        lookup: BotItemLookup<'_>,
+        now: u64,
+    ) -> BotResult<BotItemDetail> {
+        if lookup.item_id.is_none() && lookup.number.is_none() {
+            return Err(BotError::invalid("必须提供 item_id 或 number"));
+        }
+        let items_path = bot.path.join(ITEMS_JSON_FILENAME);
+        if !items_file_exists(&items_path)? {
+            return Err(not_found_error(lookup));
+        }
+        with_bot_file_lock(&bot.path.join(ITEMS_LOCK_FILENAME), || {
+            let mut disk = read_items_file(&items_path)?.unwrap_or_default();
+            if expire_due_snoozes(&mut disk, now) {
+                write_items_file(&items_path, &disk)?;
+            }
+            let idx = find_item_index(&disk.items, lookup)?;
+            Ok(detail_for_item(&disk, idx))
+        })
+    }
+
+    pub fn create(
+        &self,
+        params: &BotItemCreateParams,
+        actor: BotItemActor,
+    ) -> BotResult<BotItemDetail> {
+        self.create_at(params, actor, now_ms())
+    }
+
+    pub fn create_at(
+        &self,
+        params: &BotItemCreateParams,
+        actor: BotItemActor,
+        now: u64,
+    ) -> BotResult<BotItemDetail> {
+        let bot = self.resolve_bot(&params.bot_id)?;
+        let validated = validate_create_fields(params)?;
+        self.mutate_bot(&bot, |disk| {
+            expire_due_snoozes(disk, now);
+            let idx = append_created_item(disk, &bot.id, validated, actor, now)?;
+            Ok(detail_for_item(disk, idx))
+        })
+    }
+
+    pub fn update(
+        &self,
+        params: &BotItemUpdateParams,
+        actor: BotItemActor,
+    ) -> BotResult<BotItemDetail> {
+        self.update_at(params, actor, now_ms())
+    }
+
+    pub fn update_at(
+        &self,
+        params: &BotItemUpdateParams,
+        actor: BotItemActor,
+        now: u64,
+    ) -> BotResult<BotItemDetail> {
+        let bot = self.resolve_bot(&params.bot_id)?;
+        self.mutate_bot(&bot, |disk| {
+            expire_due_snoozes(disk, now);
+            let lookup = BotItemLookup::parse_flexible(&params.item_id)?;
+            let idx = find_item_index(&disk.items, lookup)?;
+            apply_item_update(disk, idx, params, &actor, now)?;
+            Ok(detail_for_item(disk, idx))
+        })
+    }
+
+    pub fn cancel_batch(
+        &self,
+        params: &BotItemCancelBatchParams,
+        actor: BotItemActor,
+    ) -> BotResult<Vec<BotItem>> {
+        self.cancel_batch_at(params, actor, now_ms())
+    }
+
+    pub fn cancel_batch_at(
+        &self,
+        params: &BotItemCancelBatchParams,
+        actor: BotItemActor,
+        now: u64,
+    ) -> BotResult<Vec<BotItem>> {
+        if params.entries.is_empty() {
+            return self.list_at(&params.bot_id, now);
+        }
+        let bot = self.resolve_bot(&params.bot_id)?;
+        self.mutate_bot(&bot, |disk| {
+            expire_due_snoozes(disk, now);
+            apply_batch_cancels(disk, params, &actor, now)?;
+            Ok(sorted_items(&disk.items))
+        })
+    }
+
+    pub fn comment(
+        &self,
+        params: &BotItemCommentParams,
+        actor: BotItemActor,
+    ) -> BotResult<BotItemDetail> {
+        self.comment_at(params, actor, now_ms())
+    }
+
+    pub fn comment_at(
+        &self,
+        params: &BotItemCommentParams,
+        actor: BotItemActor,
+        now: u64,
+    ) -> BotResult<BotItemDetail> {
+        let bot = self.resolve_bot(&params.bot_id)?;
+        self.mutate_bot(&bot, |disk| {
+            expire_due_snoozes(disk, now);
+            let lookup = BotItemLookup::parse_flexible(&params.item_id)?;
+            let idx = find_item_index(&disk.items, lookup)?;
+            apply_item_comment(disk, idx, params, &actor, now)?;
+            Ok(detail_for_item(disk, idx))
+        })
+    }
+
+    pub fn snooze(&self, params: &BotItemSnoozeParams) -> BotResult<BotItemDetail> {
+        self.snooze_at(params, now_ms())
+    }
+
+    pub fn snooze_at(&self, params: &BotItemSnoozeParams, now: u64) -> BotResult<BotItemDetail> {
+        let bot = self.resolve_bot(&params.bot_id)?;
+        self.mutate_bot(&bot, |disk| {
+            expire_due_snoozes(disk, now);
+            let lookup = BotItemLookup::parse_flexible(&params.item_id)?;
+            let idx = find_item_index(&disk.items, lookup)?;
+            apply_item_snooze(disk, idx, params.snoozed_until, now)?;
+            Ok(detail_for_item(disk, idx))
+        })
+    }
+
+    pub fn link(
+        &self,
+        params: &BotItemLinkParams,
+        actor: BotItemActor,
+    ) -> BotResult<BotItemDetail> {
+        self.link_at(params, actor, now_ms())
+    }
+
+    pub fn link_at(
+        &self,
+        params: &BotItemLinkParams,
+        actor: BotItemActor,
+        now: u64,
+    ) -> BotResult<BotItemDetail> {
+        let bot = self.resolve_bot(&params.bot_id)?;
+        let link = validate_link(params.kind, &params.target, params.label.as_deref())?;
+        self.mutate_bot(&bot, |disk| {
+            expire_due_snoozes(disk, now);
+            let lookup = BotItemLookup::parse_flexible(&params.item_id)?;
+            let idx = find_item_index(&disk.items, lookup)?;
+            apply_item_link(disk, idx, link, &actor, now)?;
+            Ok(detail_for_item(disk, idx))
+        })
+    }
+
+    pub fn bind_subagent(
+        &self,
+        bot_id: &str,
+        item_number: u64,
+        session_target: &str,
+        label: Option<&str>,
+        actor: BotItemActor,
+    ) -> BotResult<BotItemDetail> {
+        self.bind_subagent_at(bot_id, item_number, session_target, label, actor, now_ms())
+    }
+
+    pub fn bind_subagent_at(
+        &self,
+        bot_id: &str,
+        item_number: u64,
+        session_target: &str,
+        label: Option<&str>,
+        actor: BotItemActor,
+        now: u64,
+    ) -> BotResult<BotItemDetail> {
+        let bot = self.resolve_bot(bot_id)?;
+        let link = validate_link(BotItemLinkKind::Session, session_target, label)?;
+        self.mutate_bot(&bot, |disk| {
+            expire_due_snoozes(disk, now);
+            let lookup = BotItemLookup {
+                item_id: None,
+                number: Some(item_number),
+            };
+            let idx = find_item_index(&disk.items, lookup)?;
+            apply_subagent_binding(disk, idx, link, &actor, now)?;
+            Ok(detail_for_item(disk, idx))
+        })
+    }
+
+    fn resolve_bot(&self, bot_id: &str) -> BotResult<BotRecord> {
+        list_bots(&self.home)?
+            .into_iter()
+            .find(|item| item.id == bot_id)
+            .ok_or_else(|| BotError::invalid(format!("bot {bot_id} does not exist")))
+    }
+
+    fn mutate_bot<T>(
+        &self,
+        bot: &BotRecord,
+        work: impl FnOnce(&mut BotItemsDiskFile) -> BotResult<T>,
+    ) -> BotResult<T> {
+        let items_path = bot.path.join(ITEMS_JSON_FILENAME);
+        with_bot_file_lock(&bot.path.join(ITEMS_LOCK_FILENAME), || {
+            let mut disk = read_items_file(&items_path)?.unwrap_or_default();
+            let result = work(&mut disk)?;
+            write_items_file(&items_path, &disk)?;
+            Ok(result)
+        })
+    }
+}
+
+struct ValidatedCreate {
+    title: String,
+    description: Option<String>,
+    done_means: Option<String>,
+    status: BotItemStatus,
+    source: BotItemSource,
+    chat_session_id: Option<tiechui_protocol::ThreadId>,
+    question: Option<BotItemQuestionInput>,
+    close_note: Option<String>,
+}
+
+fn validate_create_fields(params: &BotItemCreateParams) -> BotResult<ValidatedCreate> {
+    let title = validate_bot_item_title(&params.title).map_err(BotError::invalid)?;
+    let description = validate_optional_bounded_text(
+        params.description.as_deref(),
+        "事项说明",
+        BOT_ITEM_DESCRIPTION_MAX_CHARS,
+    )
+    .map_err(BotError::invalid)?;
+    let done_means = validate_optional_bounded_text(
+        params.done_means.as_deref(),
+        "完成标准",
+        BOT_ITEM_DONE_MEANS_MAX_CHARS,
+    )
+    .map_err(BotError::invalid)?;
+    let mut status = params.status.unwrap_or(BotItemStatus::Planned);
+    let question = params
+        .question
+        .as_ref()
+        .map(validate_bot_item_question_input)
+        .transpose()
+        .map_err(BotError::invalid)?;
+    if question.is_some() && params.status.is_none() {
+        status = BotItemStatus::NeedsYou;
+    }
+    if question.is_some() && status != BotItemStatus::NeedsYou {
+        return Err(BotError::invalid("仅在 needs_you 状态下允许附带决策问题"));
+    }
+    let close_note = validate_close_note_for_status(status, params.close_note.as_deref())?;
+    let chat_session_id = params
+        .chat_session_id
+        .as_ref()
+        .filter(|id| !id.0.trim().is_empty())
+        .cloned();
+    Ok(ValidatedCreate {
+        title,
+        description,
+        done_means,
+        status,
+        source: params.source.unwrap_or_default(),
+        chat_session_id,
+        question,
+        close_note,
+    })
+}
+
+fn validate_close_note_for_status(
+    status: BotItemStatus,
+    raw_note: Option<&str>,
+) -> BotResult<Option<String>> {
+    if status == BotItemStatus::Canceled {
+        let reason = validate_required_bounded_text(
+            raw_note.unwrap_or(""),
+            "取消原因",
+            BOT_ITEM_TEXT_MAX_CHARS,
+        )
+        .map_err(|_| BotError::invalid("取消事项必须填写原因（最长 8000 字符）"))?;
+        return Ok(Some(reason));
+    }
+    validate_optional_bounded_text(raw_note, "关闭说明", BOT_ITEM_TEXT_MAX_CHARS)
+        .map_err(BotError::invalid)
+}
+
+fn append_created_item(
+    disk: &mut BotItemsDiskFile,
+    bot_id: &str,
+    input: ValidatedCreate,
+    actor: BotItemActor,
+    now: u64,
+) -> BotResult<usize> {
+    let number = disk.next_number.max(1);
+    disk.next_number = number.saturating_add(1);
+    let item_id = format!("item-{}{}", random_short_id(0), random_short_id(1));
+    let created_ev_id = alloc_event_id(disk);
+    let mut last_event_id = created_ev_id.clone();
+    let canceled_by_owner =
+        input.status == BotItemStatus::Canceled && matches!(actor, BotItemActor::Owner);
+    disk.events.push(BotItemEvent {
+        id: created_ev_id,
+        item_id: item_id.clone(),
+        item_number: number,
+        actor: actor.clone(),
+        event: BotItemEventKind::Created {
+            status: input.status,
+            source: input.source,
+        },
+        at: now,
+    });
+    let question = input.question.map(|q| {
+        let q_ev_id = alloc_event_id(disk);
+        let built = BotItemQuestion {
+            event_id: q_ev_id.clone(),
+            context: q.context,
+            questions: q.questions,
+        };
+        last_event_id = q_ev_id.clone();
+        disk.events.push(BotItemEvent {
+            id: q_ev_id,
+            item_id: item_id.clone(),
+            item_number: number,
+            actor,
+            event: BotItemEventKind::QuestionAsked {
+                question: built.clone(),
+            },
+            at: now,
+        });
+        built
+    });
+    disk.items.push(BotItem {
+        id: item_id,
+        bot_id: bot_id.to_owned(),
+        number,
+        title: input.title,
+        description: input.description,
+        done_means: input.done_means,
+        status: input.status,
+        chat_session_id: input.chat_session_id,
+        chat_title: None,
+        source: input.source,
+        links: Vec::new(),
+        question,
+        close_note: input.close_note,
+        canceled_by_owner,
+        snoozed_until: None,
+        version: 1,
+        last_event_id,
+        created_at: now,
+        updated_at: now,
+        last_activity_at: now,
+    });
+    Ok(disk.items.len() - 1)
+}
+
+fn apply_item_update(
+    disk: &mut BotItemsDiskFile,
+    idx: usize,
+    params: &BotItemUpdateParams,
+    actor: &BotItemActor,
+    now: u64,
+) -> BotResult<()> {
+    let prev_status = disk.items[idx].status;
+    let next_status = resolve_target_status(&disk.items[idx], params, actor)?;
+    let changed_fields = update_metadata_fields(&mut disk.items[idx], params)?;
+    let validated_question = validate_question_patch(next_status, &params.question)?;
+    let next_close_note = resolve_updated_close_note(
+        &disk.items[idx],
+        prev_status,
+        next_status,
+        &params.close_note,
+    )?;
+
+    clear_snooze_for_actor(disk, idx, actor, now);
+    let mut touched = false;
+    if !changed_fields.is_empty() {
+        record_event(
+            disk,
+            idx,
+            actor.clone(),
+            BotItemEventKind::Updated {
+                fields: changed_fields,
+            },
+            now,
+        );
+        touched = true;
+    }
+    if next_status != prev_status {
+        transition_item_status(disk, idx, next_status, next_close_note, actor, now);
+        touched = true;
+    } else if params.close_note.is_some() && disk.items[idx].close_note != next_close_note {
+        disk.items[idx].close_note = next_close_note;
+        touched = true;
+    }
+    if apply_question_patch(disk, idx, validated_question, actor, now) {
+        touched = true;
+    }
+    if touched {
+        bump_item_activity(&mut disk.items[idx], now);
+    }
+    Ok(())
+}
+
+fn resolve_target_status(
+    item: &BotItem,
+    params: &BotItemUpdateParams,
+    actor: &BotItemActor,
+) -> BotResult<BotItemStatus> {
+    let target = match params.status {
+        Some(status) => status,
+        None if matches!(params.question, Some(Some(_))) => BotItemStatus::NeedsYou,
+        None => item.status,
+    };
+    if item.status == BotItemStatus::Canceled
+        && item.canceled_by_owner
+        && target.is_open()
+        && matches!(actor, BotItemActor::Bot { .. })
+    {
+        return Err(BotError::invalid(
+            "该事项已被用户取消（canceled_by_owner），Bot 不能直接重新打开；请先调用 comment 说明需要重开的理由，由用户确认后再调整。",
+        ));
+    }
+    Ok(target)
+}
+
+fn update_metadata_fields(
+    item: &mut BotItem,
+    params: &BotItemUpdateParams,
+) -> BotResult<Vec<String>> {
+    let mut fields = Vec::new();
+    if let Some(raw_title) = &params.title {
+        let title = validate_bot_item_title(raw_title).map_err(BotError::invalid)?;
+        if item.title != title {
+            item.title = title;
+            fields.push("title".into());
+        }
+    }
+    if let Some(patch_desc) = &params.description {
+        let next = validate_optional_bounded_text(
+            patch_desc.as_deref(),
+            "事项说明",
+            BOT_ITEM_DESCRIPTION_MAX_CHARS,
+        )
+        .map_err(BotError::invalid)?;
+        if item.description != next {
+            item.description = next;
+            fields.push("description".into());
+        }
+    }
+    if let Some(patch_done) = &params.done_means {
+        let next = validate_optional_bounded_text(
+            patch_done.as_deref(),
+            "完成标准",
+            BOT_ITEM_DONE_MEANS_MAX_CHARS,
+        )
+        .map_err(BotError::invalid)?;
+        if item.done_means != next {
+            item.done_means = next;
+            fields.push("done_means".into());
+        }
+    }
+    Ok(fields)
+}
+
+fn validate_question_patch(
+    next_status: BotItemStatus,
+    patch: &Option<Option<BotItemQuestionInput>>,
+) -> BotResult<Option<Option<BotItemQuestionInput>>> {
+    match patch {
+        None => Ok(None),
+        Some(None) => Ok(Some(None)),
+        Some(Some(raw)) => {
+            if next_status != BotItemStatus::NeedsYou {
+                return Err(BotError::invalid("仅在 needs_you 状态下允许设置决策问题"));
+            }
+            let validated = validate_bot_item_question_input(raw).map_err(BotError::invalid)?;
+            Ok(Some(Some(validated)))
+        }
+    }
+}
+
+fn resolve_updated_close_note(
+    item: &BotItem,
+    prev_status: BotItemStatus,
+    next_status: BotItemStatus,
+    patch_note: &Option<Option<String>>,
+) -> BotResult<Option<String>> {
+    let candidate = match patch_note {
+        Some(opt) => opt.as_deref(),
+        None if next_status == prev_status => item.close_note.as_deref(),
+        None => None,
+    };
+    if next_status.is_open() && patch_note.is_none() {
+        return Ok(None);
+    }
+    validate_close_note_for_status(next_status, candidate)
+}
+
+fn transition_item_status(
+    disk: &mut BotItemsDiskFile,
+    idx: usize,
+    next_status: BotItemStatus,
+    close_note: Option<String>,
+    actor: &BotItemActor,
+    now: u64,
+) {
+    let prev = disk.items[idx].status;
+    disk.items[idx].status = next_status;
+    disk.items[idx].close_note = close_note.clone();
+    if prev == BotItemStatus::NeedsYou && next_status != BotItemStatus::NeedsYou {
+        disk.items[idx].question = None;
+    }
+    if next_status == BotItemStatus::Canceled {
+        disk.items[idx].canceled_by_owner = matches!(actor, BotItemActor::Owner);
+        disk.items[idx].snoozed_until = None;
+    } else if next_status == BotItemStatus::Done {
+        disk.items[idx].snoozed_until = None;
+    } else if matches!(actor, BotItemActor::Owner) {
+        disk.items[idx].canceled_by_owner = false;
+    }
+    record_event(
+        disk,
+        idx,
+        actor.clone(),
+        BotItemEventKind::StatusChanged {
+            from: prev,
+            to: next_status,
+            note: close_note,
+        },
+        now,
+    );
+}
+
+fn apply_question_patch(
+    disk: &mut BotItemsDiskFile,
+    idx: usize,
+    patch: Option<Option<BotItemQuestionInput>>,
+    actor: &BotItemActor,
+    now: u64,
+) -> bool {
+    match patch {
+        None => false,
+        Some(None) => disk.items[idx].question.take().is_some(),
+        Some(Some(q_input)) => {
+            let ev_id = alloc_event_id(disk);
+            let question = BotItemQuestion {
+                event_id: ev_id.clone(),
+                context: q_input.context,
+                questions: q_input.questions,
+            };
+            disk.items[idx].question = Some(question.clone());
+            push_event_with_id(
+                disk,
+                idx,
+                ev_id,
+                actor.clone(),
+                BotItemEventKind::QuestionAsked { question },
+                now,
+            );
+            true
+        }
+    }
+}
+
+fn apply_batch_cancels(
+    disk: &mut BotItemsDiskFile,
+    params: &BotItemCancelBatchParams,
+    actor: &BotItemActor,
+    now: u64,
+) -> BotResult<()> {
+    let mut resolved = Vec::with_capacity(params.entries.len());
+    for entry in &params.entries {
+        let lookup = BotItemLookup::parse_flexible(&entry.item_id)?;
+        let idx = find_item_index(&disk.items, lookup)?;
+        let reason =
+            validate_required_bounded_text(&entry.reason, "取消原因", BOT_ITEM_TEXT_MAX_CHARS)
+                .map_err(BotError::invalid)?;
+        resolved.push((idx, reason));
+    }
+    for (idx, reason) in resolved {
+        if disk.items[idx].status == BotItemStatus::Canceled {
+            continue;
+        }
+        clear_snooze_for_actor(disk, idx, actor, now);
+        transition_item_status(disk, idx, BotItemStatus::Canceled, Some(reason), actor, now);
+        bump_item_activity(&mut disk.items[idx], now);
+    }
+    Ok(())
+}
+
+fn apply_item_comment(
+    disk: &mut BotItemsDiskFile,
+    idx: usize,
+    params: &BotItemCommentParams,
+    actor: &BotItemActor,
+    now: u64,
+) -> BotResult<()> {
+    if matches!(actor, BotItemActor::Owner) {
+        apply_owner_comment(disk, idx, params, now)
+    } else {
+        let text =
+            validate_required_bounded_text(&params.text, "评论内容", BOT_ITEM_TEXT_MAX_CHARS)
+                .map_err(BotError::invalid)?;
+        clear_snooze_for_actor(disk, idx, actor, now);
+        record_event(
+            disk,
+            idx,
+            actor.clone(),
+            BotItemEventKind::Commented {
+                text,
+                plain: true,
+                answered_event_id: None,
+                answers: Vec::new(),
+            },
+            now,
+        );
+        bump_item_activity(&mut disk.items[idx], now);
+        Ok(())
+    }
+}
+
+fn apply_owner_comment(
+    disk: &mut BotItemsDiskFile,
+    idx: usize,
+    params: &BotItemCommentParams,
+    now: u64,
+) -> BotResult<()> {
+    let answered_event_id = verify_owner_question_version(&disk.items[idx], params)?;
+    let answers = sanitize_answer_entries(&params.answers)?;
+    let text = resolve_owner_comment_text(&params.text, &answers)?;
+
+    clear_snooze_for_actor(disk, idx, &BotItemActor::Owner, now);
+    record_event(
+        disk,
+        idx,
+        BotItemActor::Owner,
+        BotItemEventKind::Commented {
+            text,
+            plain: params.plain,
+            answered_event_id,
+            answers,
+        },
+        now,
+    );
+    if disk.items[idx].status == BotItemStatus::NeedsYou && !params.plain {
+        transition_item_status(
+            disk,
+            idx,
+            BotItemStatus::Working,
+            None,
+            &BotItemActor::Owner,
+            now,
+        );
+    }
+    bump_item_activity(&mut disk.items[idx], now);
+    Ok(())
+}
+
+fn verify_owner_question_version(
+    item: &BotItem,
+    params: &BotItemCommentParams,
+) -> BotResult<Option<String>> {
+    if params.plain {
+        return Ok(None);
+    }
+    let current_id = item.question.as_ref().map(|q| q.event_id.as_str());
+    if let Some(expected) = params.question_event_id.as_deref() {
+        if current_id != Some(expected) {
+            return Err(BotError::conflict(format!(
+                "事项 #{} 上的提问已更新或已结束，请核对最新问题后再发送。",
+                item.number
+            )));
+        }
+        return Ok(Some(expected.to_owned()));
+    }
+    if !params.answers.is_empty() && current_id.is_none() {
+        return Err(BotError::conflict(format!(
+            "事项 #{} 当前没有待回答的问题，请刷新后重试。",
+            item.number
+        )));
+    }
+    Ok(current_id.map(str::to_owned))
+}
+
+fn sanitize_answer_entries(raw: &[BotItemAnswerEntry]) -> BotResult<Vec<BotItemAnswerEntry>> {
+    let mut out = Vec::with_capacity(raw.len());
+    for entry in raw {
+        let prompt =
+            validate_required_bounded_text(&entry.prompt, "问题题干", BOT_ITEM_TEXT_MAX_CHARS)
+                .map_err(BotError::invalid)?;
+        let mut selected = Vec::with_capacity(entry.selected.len());
+        for choice in &entry.selected {
+            selected.push(
+                validate_required_bounded_text(choice, "已选选项", BOT_ITEM_TEXT_MAX_CHARS)
+                    .map_err(BotError::invalid)?,
+            );
+        }
+        let custom_text = validate_optional_bounded_text(
+            entry.custom_text.as_deref(),
+            "补充回答",
+            BOT_ITEM_TEXT_MAX_CHARS,
+        )
+        .map_err(BotError::invalid)?;
+        let skipped = entry.skipped || (selected.is_empty() && custom_text.is_none());
+        out.push(BotItemAnswerEntry {
+            prompt,
+            selected,
+            custom_text,
+            skipped,
+        });
+    }
+    Ok(out)
+}
+
+fn resolve_owner_comment_text(raw_text: &str, answers: &[BotItemAnswerEntry]) -> BotResult<String> {
+    if let Some(explicit) =
+        validate_optional_bounded_text(Some(raw_text), "评论内容", BOT_ITEM_TEXT_MAX_CHARS)
+            .map_err(BotError::invalid)?
+    {
+        return Ok(explicit);
+    }
+    if answers.is_empty() || answers.iter().all(|a| a.skipped) {
+        return Err(BotError::invalid("回答或评论内容不能为空"));
+    }
+    let synthesized = answers
+        .iter()
+        .map(format_single_answer_line)
+        .collect::<Vec<_>>()
+        .join("\n");
+    validate_required_bounded_text(&synthesized, "回答汇总", BOT_ITEM_TEXT_MAX_CHARS)
+        .map_err(BotError::invalid)
+}
+
+fn format_single_answer_line(entry: &BotItemAnswerEntry) -> String {
+    if entry.skipped {
+        return format!("- {}：未作答（已跳过）", entry.prompt);
+    }
+    let mut parts = entry.selected.clone();
+    if let Some(custom) = &entry.custom_text {
+        parts.push(custom.clone());
+    }
+    format!("- {}：{}", entry.prompt, parts.join("；"))
+}
+
+fn apply_item_snooze(
+    disk: &mut BotItemsDiskFile,
+    idx: usize,
+    snoozed_until: Option<u64>,
+    now: u64,
+) -> BotResult<()> {
+    match snoozed_until {
+        Some(until) => {
+            if !disk.items[idx].status.is_open() {
+                return Err(BotError::invalid("仅未完结事项支持设置延后提醒"));
+            }
+            if until <= now {
+                return Err(BotError::invalid("延后到期时间必须晚于当前时间"));
+            }
+            disk.items[idx].snoozed_until = Some(until);
+            disk.items[idx].updated_at = now.max(disk.items[idx].updated_at);
+            disk.items[idx].version = disk.items[idx].version.saturating_add(1);
+            record_event(
+                disk,
+                idx,
+                BotItemActor::Owner,
+                BotItemEventKind::Snoozed {
+                    snoozed_until: until,
+                },
+                now,
+            );
+        }
+        None => {
+            if disk.items[idx].snoozed_until.take().is_some() {
+                disk.items[idx].updated_at = now.max(disk.items[idx].updated_at);
+                disk.items[idx].version = disk.items[idx].version.saturating_add(1);
+                record_event(
+                    disk,
+                    idx,
+                    BotItemActor::Owner,
+                    BotItemEventKind::Unsnoozed {
+                        reason: "manual".into(),
+                    },
+                    now,
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_link(
+    kind: BotItemLinkKind,
+    raw_target: &str,
+    raw_label: Option<&str>,
+) -> BotResult<BotItemLink> {
+    let target =
+        validate_required_bounded_text(raw_target, "关联引用目标", BOT_ITEM_LINK_TARGET_MAX_CHARS)
+            .map_err(BotError::invalid)?;
+    let label =
+        validate_optional_bounded_text(raw_label, "引用标签", BOT_ITEM_LINK_LABEL_MAX_CHARS)
+            .map_err(BotError::invalid)?;
+    Ok(BotItemLink {
+        kind,
+        target,
+        label,
+        active: None,
+    })
+}
+
+fn upsert_link_entry(links: &mut Vec<BotItemLink>, link: &BotItemLink) -> BotResult<bool> {
+    if let Some(existing) = links
+        .iter_mut()
+        .find(|item| item.kind == link.kind && item.target == link.target)
+    {
+        if link.label.is_some() && existing.label != link.label {
+            existing.label = link.label.clone();
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+    if links.len() >= BOT_ITEM_LINKS_MAX_COUNT {
+        return Err(BotError::invalid(format!(
+            "单条事项最多绑定 {BOT_ITEM_LINKS_MAX_COUNT} 条关联引用"
+        )));
+    }
+    links.push(link.clone());
+    Ok(true)
+}
+
+fn apply_item_link(
+    disk: &mut BotItemsDiskFile,
+    idx: usize,
+    link: BotItemLink,
+    actor: &BotItemActor,
+    now: u64,
+) -> BotResult<()> {
+    clear_snooze_for_actor(disk, idx, actor, now);
+    if upsert_link_entry(&mut disk.items[idx].links, &link)? {
+        record_event(
+            disk,
+            idx,
+            actor.clone(),
+            BotItemEventKind::Linked { link },
+            now,
+        );
+        bump_item_activity(&mut disk.items[idx], now);
+    }
+    Ok(())
+}
+
+fn apply_subagent_binding(
+    disk: &mut BotItemsDiskFile,
+    idx: usize,
+    link: BotItemLink,
+    actor: &BotItemActor,
+    now: u64,
+) -> BotResult<()> {
+    if disk.items[idx].status == BotItemStatus::Canceled && disk.items[idx].canceled_by_owner {
+        return Err(BotError::invalid(
+            "该事项已被用户取消，不能直接绑定后台子代理重开；请先发表事项评论征询用户。",
+        ));
+    }
+    clear_snooze_for_actor(disk, idx, actor, now);
+    let inserted = upsert_link_entry(&mut disk.items[idx].links, &link)?;
+    if inserted {
+        record_event(
+            disk,
+            idx,
+            actor.clone(),
+            BotItemEventKind::Linked { link },
+            now,
+        );
+    }
+    if disk.items[idx].status == BotItemStatus::Planned {
+        transition_item_status(disk, idx, BotItemStatus::Working, None, actor, now);
+    }
+    bump_item_activity(&mut disk.items[idx], now);
+    Ok(())
+}
+
+fn expire_due_snoozes(disk: &mut BotItemsDiskFile, now: u64) -> bool {
+    let mut changed = false;
+    for idx in 0..disk.items.len() {
+        let expired = disk.items[idx]
+            .snoozed_until
+            .is_some_and(|until| until <= now);
+        if expired {
+            disk.items[idx].snoozed_until = None;
+            disk.items[idx].updated_at = now.max(disk.items[idx].updated_at);
+            disk.items[idx].version = disk.items[idx].version.saturating_add(1);
+            record_event(
+                disk,
+                idx,
+                BotItemActor::System {
+                    reason: "snooze_expired".into(),
+                },
+                BotItemEventKind::Unsnoozed {
+                    reason: "expired".into(),
+                },
+                now,
+            );
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn clear_snooze_for_actor(disk: &mut BotItemsDiskFile, idx: usize, actor: &BotItemActor, now: u64) {
+    if disk.items[idx].snoozed_until.take().is_some() {
+        let reason = match actor {
+            BotItemActor::Owner => "owner_reply",
+            BotItemActor::Bot { .. } => "bot_activity",
+            BotItemActor::System { .. } => "system",
+        };
+        record_event(
+            disk,
+            idx,
+            actor.clone(),
+            BotItemEventKind::Unsnoozed {
+                reason: reason.into(),
+            },
+            now,
+        );
+    }
+}
+
+fn bump_item_activity(item: &mut BotItem, now: u64) {
+    let ts = now.max(item.updated_at);
+    item.updated_at = ts;
+    item.last_activity_at = ts.max(item.last_activity_at);
+    item.version = item.version.saturating_add(1);
+}
+
+fn alloc_event_id(disk: &mut BotItemsDiskFile) -> String {
+    let seq = disk.next_event_seq.max(1);
+    disk.next_event_seq = seq.saturating_add(1);
+    format!("e{seq}")
+}
+
+fn record_event(
+    disk: &mut BotItemsDiskFile,
+    idx: usize,
+    actor: BotItemActor,
+    kind: BotItemEventKind,
+    now: u64,
+) {
+    let ev_id = alloc_event_id(disk);
+    push_event_with_id(disk, idx, ev_id, actor, kind, now);
+}
+
+fn push_event_with_id(
+    disk: &mut BotItemsDiskFile,
+    idx: usize,
+    ev_id: String,
+    actor: BotItemActor,
+    kind: BotItemEventKind,
+    now: u64,
+) {
+    let item_id = disk.items[idx].id.clone();
+    let item_number = disk.items[idx].number;
+    disk.items[idx].last_event_id = ev_id.clone();
+    disk.events.push(BotItemEvent {
+        id: ev_id,
+        item_id,
+        item_number,
+        actor,
+        event: kind,
+        at: now,
+    });
+}
+
+fn find_item_index(items: &[BotItem], lookup: BotItemLookup<'_>) -> BotResult<usize> {
+    items
+        .iter()
+        .position(|item| {
+            let id_ok = lookup.item_id.is_none_or(|id| item.id == id);
+            let num_ok = lookup.number.is_none_or(|num| item.number == num);
+            id_ok && num_ok
+        })
+        .ok_or_else(|| not_found_error(lookup))
+}
+
+fn not_found_error(lookup: BotItemLookup<'_>) -> BotError {
+    if let Some(num) = lookup.number {
+        BotError::invalid(format!("事项 #{num} 不存在"))
+    } else if let Some(id) = lookup.item_id {
+        BotError::invalid(format!("事项 {id} 不存在"))
+    } else {
+        BotError::invalid("事项不存在")
+    }
+}
+
+fn detail_for_item(disk: &BotItemsDiskFile, idx: usize) -> BotItemDetail {
+    let item = disk.items[idx].clone();
+    let events = disk
+        .events
+        .iter()
+        .filter(|ev| ev.item_id == item.id)
+        .cloned()
+        .collect();
+    BotItemDetail { item, events }
+}
+
+fn sorted_items(items: &[BotItem]) -> Vec<BotItem> {
+    let mut out = items.to_vec();
+    out.sort_by(|a, b| {
+        b.last_activity_at
+            .cmp(&a.last_activity_at)
+            .then_with(|| b.number.cmp(&a.number))
+    });
+    out
+}
+
+fn items_file_exists(path: &Path) -> BotResult<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(BotError::invalid(format!(
+                    "{} must be a regular file",
+                    path.display()
+                )));
+            }
+            Ok(true)
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn read_items_file(path: &Path) -> BotResult<Option<BotItemsDiskFile>> {
+    if !items_file_exists(path)? {
+        return Ok(None);
+    }
+    let bytes = fs::read(path)?;
+    let parsed: BotItemsDiskFile = serde_json::from_slice(&bytes)
+        .map_err(|e| BotError::internal(format!("invalid {}: {e}", path.display())))?;
+    if parsed.format_version != ITEMS_FORMAT_VERSION {
+        return Err(BotError::internal(format!(
+            "unsupported items.json format_version {}",
+            parsed.format_version
+        )));
+    }
+    Ok(Some(parsed))
+}
+
+fn write_items_file(path: &Path, disk: &BotItemsDiskFile) -> BotResult<()> {
+    ensure_not_symlink(path)?;
+    let mut bytes = serde_json::to_vec_pretty(disk)?;
+    bytes.push(b'\n');
+    write_atomic_file(path, &bytes, true)?;
+    Ok(())
+}

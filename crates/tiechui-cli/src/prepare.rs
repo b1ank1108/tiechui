@@ -617,6 +617,9 @@ fn register_builtin_modules(
         }),
         schedules: schedules.clone(),
     };
+    if env.bot_host.is_some() {
+        crate::bot::register_bot_approval_interceptor(registry);
+    }
     let modules: [&dyn Module; 13] = [
         &compaction,
         &tiechui_module_btw::BtwModule,
@@ -981,6 +984,15 @@ fn describe_bot_fragment(
     ctx: &tiechui_workspace::BotPromptContext,
     text: &str,
 ) -> tiechui_plugin_api::PromptFragment {
+    if text.starts_with("<bot_items_guidelines") {
+        return tiechui_plugin_api::PromptFragment {
+            label: "bot_items_guidelines".into(),
+            category: "Instructions".into(),
+            source: "bot-context".into(),
+            text: text.to_owned(),
+            references: Vec::new(),
+        };
+    }
     let is_soul = text.starts_with("<bot_soul");
     let references = if is_soul {
         ctx.soul
@@ -1036,7 +1048,10 @@ async fn register_bot_context_provider(
         .map_err(runtime_error)?;
         match loaded {
             Ok(Some(ctx)) => {
-                let rendered = ctx.render_fragments();
+                let mut rendered = ctx.render_fragments();
+                rendered.push(tiechui_workspace::render_bot_items_guidelines(
+                    &ctx.bot_name,
+                ));
                 if !rendered.is_empty() {
                     registry
                         .register_context_provider(Arc::new(BotContextProvider { ctx, rendered }));

@@ -253,6 +253,9 @@ async fn dispatch_action(
             let id = reject_self_target(caller_id, &session_id)?;
             exec_stop(server, &id).await
         }
+        BotSessionAction::Item(item_action) => {
+            super::bot_items::exec_bot_item_action(server, caller_id, caller_bot, item_action).await
+        }
     }
 }
 
@@ -853,6 +856,7 @@ fn latest_qa_in_turns(turns: &[Turn]) -> (Option<String>, Option<String>) {
         }
         if latest_assistant.is_none()
             && let Item::Known(KnownItem::AssistantMessage { text, .. }) = item
+            && !is_silent_reply(text)
         {
             latest_assistant = compact_preview(text);
         }
@@ -871,9 +875,9 @@ fn latest_qa_in_store(store: &SessionStore) -> (Option<String>, Option<String>) 
             continue;
         };
         if latest_user.is_none() && message.role == Role::User {
-            latest_user = message_text_preview(&message.content);
+            latest_user = message_text_preview(&message.content, false);
         } else if latest_assistant.is_none() && message.role == Role::Assistant {
-            latest_assistant = message_text_preview(&message.content);
+            latest_assistant = message_text_preview(&message.content, true);
         }
         if latest_user.is_some() && latest_assistant.is_some() {
             break;
@@ -882,7 +886,12 @@ fn latest_qa_in_store(store: &SessionStore) -> (Option<String>, Option<String>) 
     (latest_user, latest_assistant)
 }
 
-fn message_text_preview(parts: &[Content]) -> Option<String> {
+fn is_silent_reply(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed == "[[SILENT]]" || trimmed == "NO_REPLY"
+}
+
+fn message_text_preview(parts: &[Content], skip_silent: bool) -> Option<String> {
     let joined = parts
         .iter()
         .filter_map(|part| match part {
@@ -891,6 +900,9 @@ fn message_text_preview(parts: &[Content]) -> Option<String> {
         })
         .collect::<Vec<_>>()
         .join("\n");
+    if skip_silent && is_silent_reply(&joined) {
+        return None;
+    }
     compact_preview(&joined)
 }
 

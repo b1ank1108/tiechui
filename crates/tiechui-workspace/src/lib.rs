@@ -1,6 +1,7 @@
 //! Files, Git and terminals under project roots for `chui app-server` clients. Independent
 //! of the agent: each call names its root, and notifications go to a [`Sink`].
 
+mod bot_items;
 mod bots;
 mod fs;
 mod git;
@@ -22,9 +23,11 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+pub use bot_items::{BotItemLookup, BotItemsStore, is_silent_bot_reply, strip_silent_bot_marker};
 pub use bots::{
     BotError, BotErrorKind, BotPromptContext, BotRegistry, BotResult, MEMORY_PROMPT_MAX_LINES,
     bot_for_cwd, is_path_within, is_under_bots_root, list_bots, load_bot_prompt_context,
+    render_bot_items_guidelines,
 };
 pub use fs::{create, delete, list, mkdir, read, rename, tree, tree_with_home, write};
 pub use git::{
@@ -95,6 +98,7 @@ pub fn root(root: &str) -> Result<PathBuf> {
 pub struct Workspace {
     home: Option<PathBuf>,
     bots: Option<bots::BotRegistry>,
+    bot_items: Option<bot_items::BotItemsStore>,
     sink: Sink,
     watches: Mutex<HashMap<PathBuf, watch::Watch>>,
     terminals: Mutex<HashMap<String, Arc<terminal::Terminal>>>,
@@ -113,11 +117,13 @@ impl Workspace {
 
     fn new_inner(home: Option<PathBuf>, sink: Sink) -> Self {
         let bots = home.clone().map(bots::BotRegistry::new);
+        let bot_items = home.clone().map(bot_items::BotItemsStore::new);
         let ports = ports::PortMonitor::new(home.clone(), sink.clone());
         let transfers = Arc::new(transfer::TransferManager::new(home.clone()));
         Self {
             home,
             bots,
+            bot_items,
             sink,
             watches: Mutex::default(),
             terminals: Mutex::default(),
@@ -128,6 +134,12 @@ impl Workspace {
 
     pub fn bots(&self) -> BotResult<&bots::BotRegistry> {
         self.bots
+            .as_ref()
+            .ok_or_else(|| BotError::internal("workspace has no home directory"))
+    }
+
+    pub fn bot_items(&self) -> BotResult<&bot_items::BotItemsStore> {
+        self.bot_items
             .as_ref()
             .ok_or_else(|| BotError::internal("workspace has no home directory"))
     }

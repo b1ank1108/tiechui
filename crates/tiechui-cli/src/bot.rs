@@ -46,6 +46,7 @@ pub(crate) enum BotSessionAction {
     Stop {
         session_id: String,
     },
+    Item(crate::bot_items_cli::BotItemAction),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -197,6 +198,7 @@ pub(crate) fn command() -> Command {
         .about("Bot session autonomy commands")
         .subcommand_required(true)
         .subcommand(session_cmd)
+        .subcommand(crate::bot_items_cli::item_subcommand())
 }
 
 pub(crate) async fn run_cli(name: &str, args: &ArgMatches) -> i32 {
@@ -208,13 +210,22 @@ pub(crate) async fn run_cli(name: &str, args: &ArgMatches) -> i32 {
 }
 
 pub(crate) async fn run(args: &ArgMatches) -> Result<(), String> {
-    let Some(("session", sess_args)) = args.subcommand() else {
-        return Err("missing bot subcommand".into());
+    let (action, json_out) = match args.subcommand() {
+        Some(("session", sess_args)) => {
+            let Some((sub, sub_args)) = sess_args.subcommand() else {
+                return Err("missing bot session subcommand".into());
+            };
+            parse_cli_action(sub, sub_args)?
+        }
+        Some(("item", item_args)) => {
+            let Some((sub, sub_args)) = item_args.subcommand() else {
+                return Err("missing bot item subcommand".into());
+            };
+            let (item_act, json_out) = crate::bot_items_cli::parse_item_cli_action(sub, sub_args)?;
+            (BotSessionAction::Item(item_act), json_out)
+        }
+        _ => return Err("missing bot subcommand".into()),
     };
-    let Some((sub, sub_args)) = sess_args.subcommand() else {
-        return Err("missing bot session subcommand".into());
-    };
-    let (action, json_out) = parse_cli_action(sub, sub_args)?;
     let cred = load_credential_from_env()?;
     let result = call_loopback(&cred, &action).await?;
     let rendered = render_cli_output(&action, &result, json_out)?;
@@ -385,6 +396,9 @@ pub(crate) fn format_action_value(action: &BotSessionAction, value: &Value) -> S
         BotSessionAction::Read { .. } => format_read_value(value),
         BotSessionAction::Send { .. } => format_send_value(value),
         BotSessionAction::Stop { .. } => format_stop_value(value),
+        BotSessionAction::Item(item_action) => {
+            crate::bot_items_cli::format_item_action_value(item_action, value)
+        }
     }
 }
 
@@ -709,6 +723,8 @@ pub(crate) fn register_bash_env(registry: &mut Registry, session_file: &Path) {
     );
 }
 
+pub(crate) use crate::bot_items_cli::register_bot_approval_interceptor;
+
 pub(crate) fn register_native_bot_tools(
     registry: &mut Registry,
     host: Arc<dyn BotSessionHost>,
@@ -725,6 +741,7 @@ pub(crate) fn register_native_bot_tools(
             },
         }))?;
     }
+    crate::bot_items_cli::register_item_tools_and_hooks(registry, host)?;
     register_bash_env(registry, session_file);
     Ok(())
 }
