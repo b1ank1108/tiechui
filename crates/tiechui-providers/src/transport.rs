@@ -128,6 +128,15 @@ impl Transport {
         self.models.get(&id.0).map(|model| model.cache_retention)
     }
 
+    pub fn automatic_prompt_cache_ttl(&self, id: &ModelId) -> Option<Duration> {
+        match self.cache_retention(id)? {
+            tiechui_config::CacheRetention::None => None,
+            tiechui_config::CacheRetention::Short | tiechui_config::CacheRetention::Long => {
+                Some(Duration::from_secs(300))
+            }
+        }
+    }
+
     pub fn capabilities(&self, id: &ModelId) -> ModelCapabilities {
         match self.models.get(&id.0) {
             Some(model) => ModelCapabilities {

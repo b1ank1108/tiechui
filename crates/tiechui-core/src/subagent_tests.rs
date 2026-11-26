@@ -3763,3 +3763,184 @@ async fn fork_snapshot_uses_arc_sharing_and_skips_when_disabled_or_in_child() {
     assert!(Arc::ptr_eq(&wire, &snap1.wire));
     assert!(Arc::ptr_eq(&snap1, &snap2));
 }
+
+#[tokio::test]
+async fn fork_snapshot_truncates_ephemeral_tail_and_clears_after_execute_and_compact() {
+    struct NoopClient;
+    impl tiechui_plugin_api::ActorClient for NoopClient {
+        fn bind(&self, _: Arc<dyn tiechui_plugin_api::ChildRunner>) {}
+    }
+
+    struct SimpleNoopTool(ToolSpec);
+    #[async_trait]
+    impl Tool for SimpleNoopTool {
+        fn spec(&self) -> &ToolSpec {
+            &self.0
+        }
+        fn concurrency(&self, _: &serde_json::Value) -> Concurrency {
+            Concurrency::Shared
+        }
+        async fn run(&self, _: ToolCall, _: ToolContext) -> Result<ToolOutput, ToolError> {
+            Ok(ToolOutput::text("ok"))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let cancel = CancellationToken::new();
+    let store = SessionStore::create(&dir.path().join("home"), dir.path(), &cancel).unwrap();
+    let model = ModelRef {
+        provider: "fake".into(),
+        model: ModelId("fake/a".into()),
+    };
+    let tool_call = ToolCall {
+        id: "call-1".into(),
+        name: "noop_tool".into(),
+        arguments: json!({}),
+        opaque: None,
+    };
+    let (req_tx, mut req_rx) = mpsc::unbounded_channel();
+    let mut providers: BTreeMap<String, Arc<dyn ModelProvider>> = BTreeMap::new();
+    providers.insert(
+        "fake".into(),
+        Arc::new(FakeProvider {
+            scripts: Mutex::new(VecDeque::from([
+                Script::events(vec![
+                    StreamEvent::ContentComplete {
+                        index: 0,
+                        content: Content::ToolCall(tool_call.clone()),
+                    },
+                    StreamEvent::Finish {
+                        reason: StopReason::ToolUse,
+                        usage: Usage {
+                            input: 50,
+                            output: 10,
+                            ..Default::default()
+                        },
+                    },
+                ]),
+                answer("final answer"),
+                answer("## Goal\nCompacted"),
+                answer("## Goal\nTurn prefix compacted"),
+            ])),
+            requests: req_tx,
+        }),
+    );
+    let mut registry = Registry::default();
+    registry.register_actor_client(Arc::new(NoopClient));
+    registry
+        .register_tool(Arc::new(SimpleNoopTool(ToolSpec {
+            name: "noop_tool".into(),
+            description: "noop".into(),
+            input_schema: json!({"type":"object"}),
+        })))
+        .unwrap();
+    let (mut actor, _tx, _rx, _state) = SessionActor::new(
+        store,
+        SessionConfig {
+            compaction: tiechui_plugin_api::CompactionConfig {
+                enabled: true,
+                keep_recent_tokens: 1,
+                ..Default::default()
+            },
+            session: Default::default(),
+            model: model.clone(),
+            thinking: None,
+            providers,
+            registry,
+            retry: Arc::new(BoundedRetry::default()),
+            interactions: None,
+            epoch: SessionEpoch(0),
+            short_cache: false,
+        },
+        actors::ActorOverrides::default(),
+        cancel.clone(),
+    );
+    actor.system = "system prompt".into();
+    actor
+        .append(EntryKind::Message {
+            message: Message {
+                role: Role::User,
+                content: vec![text_content("durable user prompt ".repeat(20))],
+                opaque: None,
+            },
+            usage: None,
+            model: None,
+            stop_reason: None,
+            reasoning: None,
+            details: None,
+        })
+        .await
+        .unwrap();
+    actor.turn_context = vec!["EPHEMERAL_TURN_CONTEXT_SECRET".into()];
+    actor.open_turn(&SubmissionId("sub-1".into()));
+    actor.turn_context = vec!["EPHEMERAL_TURN_CONTEXT_SECRET".into()];
+
+    let (msg, outcome, origin, usage, reasoning) = actor.request(Instant::now()).await.unwrap();
+    let sent_req = req_rx.recv().await.unwrap();
+    assert!(
+        format!("{:?}", sent_req.messages).contains("EPHEMERAL_TURN_CONTEXT_SECRET"),
+        "ephemeral turn_context should be sent to model"
+    );
+    let wire = actor.last_wire_request.as_ref().unwrap().clone();
+    assert_eq!(wire.messages.len(), 1);
+    assert!(
+        !format!("{:?}", wire.messages).contains("EPHEMERAL_TURN_CONTEXT_SECRET"),
+        "WireRequest.messages must truncate at ..view.durable"
+    );
+
+    let _ = outcome.unwrap();
+    actor.capture_fork_snapshot(&msg, &origin, StopReason::ToolUse, reasoning);
+    assert!(actor.fork_snapshot.lock().unwrap().is_some());
+    actor
+        .persist_assistant(msg, origin, StopReason::ToolUse, usage, reasoning)
+        .await
+        .unwrap();
+    {
+        actor.last_wire_request = None;
+        let exec_res = actor.execute(vec![tool_call], StopReason::ToolUse).await;
+        actor.clear_fork_snapshot();
+        exec_res.unwrap();
+    }
+    assert!(actor.last_wire_request.is_none());
+    assert!(actor.fork_snapshot.lock().unwrap().is_none());
+
+    actor
+        .append(EntryKind::Message {
+            message: Message {
+                role: Role::User,
+                content: vec![text_content("second durable user prompt ".repeat(20))],
+                opaque: None,
+            },
+            usage: None,
+            model: None,
+            stop_reason: None,
+            reasoning: None,
+            details: None,
+        })
+        .await
+        .unwrap();
+    let _ = actor.request(Instant::now()).await.unwrap();
+    assert!(actor.last_wire_request.is_some());
+    actor
+        .persist_assistant(
+            Message {
+                role: Role::Assistant,
+                content: vec![text_content("done ".repeat(20))],
+                opaque: None,
+            },
+            model.clone(),
+            StopReason::EndTurn,
+            usage,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        actor
+            .compact(CompactionReason::Manual, None, false)
+            .await
+            .unwrap()
+    );
+    assert!(actor.last_wire_request.is_none());
+    assert!(actor.fork_snapshot.lock().unwrap().is_none());
+}

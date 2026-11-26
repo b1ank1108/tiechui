@@ -121,6 +121,8 @@ pub fn usage_entry(usage: &TokenUsage, model: tiechui_session::ModelRef) -> Entr
         usage: usage_of(usage),
         model: Some(model),
         request_id: None,
+        prefix: None,
+        tail_tokens: None,
     }
 }
 
@@ -357,6 +359,7 @@ pub struct TurnUsage {
     pub turn_id: TurnId,
     pub last: TokenUsage,
     pub total: TokenUsage,
+    pub turn_total: TokenUsage,
 }
 
 pub fn turns(store: &SessionStore) -> Vec<Turn> {
@@ -405,30 +408,29 @@ impl TurnBuilder {
 
     fn push_usage(&mut self, usage: &Usage) {
         let last = tokens_of(usage);
-        self.total.input += last.input;
-        self.total.output += last.output;
-        self.total.cache_read += last.cache_read;
-        self.total.cache_write += last.cache_write;
-        self.total.reasoning += last.reasoning;
-        self.total.cache_write_1h += last.cache_write_1h;
-        self.total.cost_nano_usd = match (self.total.cost_nano_usd, last.cost_nano_usd) {
-            (None, None) => None,
-            (a, b) => Some(a.unwrap_or(0) + b.unwrap_or(0)),
-        };
+        self.total.accumulate(last);
         if let Some(turn_id) = self.turns.last().map(|turn| turn.id.clone()) {
-            self.upsert_usage(turn_id, last, self.total);
+            self.upsert_usage(turn_id, last, self.total, last);
         }
     }
 
-    fn upsert_usage(&mut self, turn_id: TurnId, last: TokenUsage, total: TokenUsage) {
+    fn upsert_usage(
+        &mut self,
+        turn_id: TurnId,
+        last: TokenUsage,
+        total: TokenUsage,
+        delta: TokenUsage,
+    ) {
         if let Some(existing) = self.usage.iter_mut().find(|item| item.turn_id == turn_id) {
             existing.last = last;
             existing.total = total;
+            existing.turn_total.accumulate(delta);
         } else {
             self.usage.push(TurnUsage {
                 turn_id,
                 last,
                 total,
+                turn_total: delta,
             });
         }
     }
@@ -470,16 +472,18 @@ impl TurnBuilder {
                 let target_id = self.turns[pos].id.clone();
                 let nested_ids: Vec<TurnId> = steers.iter().map(|t| t.id.clone()).collect();
                 let mut latest = None;
+                let mut nested_turn_total = TokenUsage::default();
                 self.usage.retain(|item| {
                     if nested_ids.contains(&item.turn_id) {
                         latest = Some((item.last, item.total));
+                        nested_turn_total.accumulate(item.turn_total);
                         false
                     } else {
                         true
                     }
                 });
                 if let Some((last, total)) = latest {
-                    self.upsert_usage(target_id, last, total);
+                    self.upsert_usage(target_id, last, total, nested_turn_total);
                 }
             }
             self.turns[pos]
@@ -924,11 +928,13 @@ mod tests {
                     turn_id: TurnId(t1),
                     last: u(5, 1),
                     total: u(35, 6),
+                    turn_total: u(35, 6),
                 },
                 TurnUsage {
                     turn_id: TurnId(t2),
                     last: u(30, 4),
                     total: u(65, 10),
+                    turn_total: u(30, 4),
                 },
             ]
         );

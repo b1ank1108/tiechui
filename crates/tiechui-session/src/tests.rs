@@ -154,6 +154,8 @@ fn reload_matches_every_entry_kind_and_context() {
         EntryKind::Usage {
             request_id: None,
             model: None,
+            prefix: None,
+            tail_tokens: None,
             usage: Usage {
                 input: 40,
                 output: 10,
@@ -446,6 +448,8 @@ fn torn_tail_is_reported_ignored_and_only_repaired_on_append() {
                 EntryKind::Usage {
                     request_id: None,
                     model: None,
+                    prefix: None,
+                    tail_tokens: None,
                     usage: Usage::default()
                 },
                 &fixture.cancel
@@ -804,6 +808,8 @@ fn cancelled_operations_do_not_create_or_modify_sessions() {
                 EntryKind::Usage {
                     request_id: None,
                     model: None,
+                    prefix: None,
+                    tail_tokens: None,
                     usage: Usage::default()
                 },
                 &cancelled
@@ -836,6 +842,8 @@ fn unexpected_external_append_is_rejected_without_changing_memory() {
                 EntryKind::Usage {
                     request_id: None,
                     model: None,
+                    prefix: None,
+                    tail_tokens: None,
                     usage: Usage::default()
                 },
                 &fixture.cancel

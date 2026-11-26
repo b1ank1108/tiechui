@@ -843,7 +843,7 @@ async fn short_cache_session_on_long_anthropic_model_cools_after_five_minutes() 
             CancellationToken::new(),
         );
         let touched = Instant::now();
-        actor.cache_touch = Some((model.clone(), touched));
+        actor.touch_cache(model.clone(), touched);
         let _ = actor
             .request(touched + Duration::from_secs(elapsed_secs))
             .await
@@ -1946,11 +1946,13 @@ async fn warm_actor(
     mpsc::Sender<Submission>,
     mpsc::UnboundedReceiver<ModelRequest>,
 ) {
-    let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
-    let home = root.path().join("home");
-    let cwd = root.path().join("work");
-    std::fs::create_dir_all(&cwd).unwrap();
-    let store = SessionStore::create(&home, &cwd, &CancellationToken::new()).unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let store = SessionStore::create(
+        &root.path().join("home"),
+        root.path(),
+        &CancellationToken::new(),
+    )
+    .unwrap();
     let (tx, rx) = mpsc::unbounded_channel();
     let provider = Arc::new(WarmCacheProvider {
         scripts: Mutex::new(scripts.into()),
@@ -2034,7 +2036,7 @@ async fn run_main_step(
     let (msg, outcome, origin, usage, reasoning) = actor.request(Instant::now()).await.unwrap();
     let req = rx.recv().await.unwrap();
     if usage.cache_read > 0 || usage.cache_write > 0 {
-        actor.cache_touch = Some((origin.clone(), Instant::now()));
+        actor.touch_cache(origin.clone(), Instant::now());
     }
     actor
         .persist_assistant(msg, origin, outcome.unwrap(), usage, reasoning)
@@ -2092,7 +2094,7 @@ async fn warm_summary_reuses_prefix_forbids_tools_disables_thinking_and_falls_ba
     );
 
     append_user_turn(&mut actor, &"third task detail ".repeat(20)).await;
-    actor.cache_touch = Some((actor.model.clone(), Instant::now()));
+    actor.touch_cache(actor.model.clone(), Instant::now());
     assert!(
         actor
             .compact(CompactionReason::Manual, None, false)
@@ -2196,10 +2198,10 @@ async fn cold_threshold_ratio_defaults_off_and_triggers_early_when_idle_or_reope
     .await;
     append_user_turn(&mut actor_off, &"history ".repeat(40)).await;
     let _ = run_main_step(&mut actor_off, &mut rx_off).await;
-    actor_off.cache_touch = Some((
+    actor_off.touch_cache(
         actor_off.model.clone(),
         Instant::now() - Duration::from_secs(600),
-    ));
+    );
     append_user_turn(&mut actor_off, "next").await;
     actor_off.auto_compact(false).await.unwrap();
     assert!(rx_off.try_recv().is_err());
@@ -2229,10 +2231,10 @@ async fn cold_threshold_ratio_defaults_off_and_triggers_early_when_idle_or_reope
     actor_on.auto_compact(false).await.unwrap();
     assert!(rx_on.try_recv().is_err());
 
-    actor_on.cache_touch = Some((
+    actor_on.touch_cache(
         actor_on.model.clone(),
         Instant::now() - Duration::from_secs(600),
-    ));
+    );
     actor_on.auto_compact(false).await.unwrap();
     let cold_req = rx_on.try_recv().expect("expected cold compaction request");
     assert!(cold_req.disable_cache);
@@ -2344,4 +2346,257 @@ async fn cold_threshold_ratio_defaults_off_and_triggers_early_when_idle_or_reope
         .try_recv()
         .expect("expected reopened cold compaction request");
     assert!(reopen_req.disable_cache);
+}
+
+struct FoldBarrierProjector;
+#[async_trait]
+impl tiechui_plugin_api::RequestProjection for FoldBarrierProjector {
+    fn fold(
+        &self,
+        kind: &str,
+        _data: &serde_json::Value,
+    ) -> Option<tiechui_plugin_api::ContextFold> {
+        (kind == "context.fold_barrier").then_some(tiechui_plugin_api::ContextFold {
+            before: 1000,
+            after: 100,
+            prefix: 1,
+            forced: false,
+        })
+    }
+
+    async fn project(
+        &self,
+        _ctx: tiechui_plugin_api::ProjectionContext,
+        _: CancellationToken,
+    ) -> Result<Option<tiechui_plugin_api::ProjectedRequest>, ToolError> {
+        Ok(None)
+    }
+}
+
+struct ThinkingPreservingWarmProvider {
+    scripts: Mutex<VecDeque<Script>>,
+    requests: mpsc::UnboundedSender<ModelRequest>,
+}
+
+#[async_trait]
+impl ModelProvider for ThinkingPreservingWarmProvider {
+    fn capabilities(&self, _: &ModelId) -> tiechui_model::ModelCapabilities {
+        tiechui_model::ModelCapabilities {
+            context_window: 10_000,
+            max_output: 2_000,
+            reasoning: true,
+            images: false,
+        }
+    }
+
+    fn thinking_levels(&self, _: &ModelId) -> Vec<Option<ReasoningLevel>> {
+        vec![None, Some(ReasoningLevel::Low), Some(ReasoningLevel::High)]
+    }
+
+    fn prompt_cache_ttl(&self, _: &ModelId, _: bool) -> Option<Duration> {
+        Some(Duration::from_secs(300))
+    }
+
+    fn warm_cache_preserves_thinking(&self, _: &ModelId) -> bool {
+        true
+    }
+
+    async fn stream(
+        &self,
+        request: ModelRequest,
+        _: CancellationToken,
+    ) -> Result<BoxStream<'static, Result<StreamEvent, ProviderError>>, ProviderError> {
+        script_stream(&self.scripts, &self.requests, request)
+    }
+}
+
+#[tokio::test]
+async fn warm_summary_handles_uncached_projection_fold_barriers_ambiguous_errors_and_thinking() {
+    let compaction = CompactionConfig {
+        enabled: true,
+        reserve_tokens: 1000,
+        keep_recent_tokens: 10,
+        ..Default::default()
+    };
+
+    let (_r1, mut uncached_proj, _s1, mut rx1) = warm_actor(
+        vec![
+            cached_answer("first answer", 40, 200),
+            cached_answer("second answer", 40, 220),
+            answer("## Goal\nSerialized fallback on projection cache miss"),
+        ],
+        compaction.clone(),
+        Some(ReasoningLevel::High),
+        Duration::from_secs(300),
+        10_000,
+        |r| r.register_projection(Arc::new(FoldBarrierProjector)),
+    )
+    .await;
+    append_user_turn(&mut uncached_proj, &"first detail ".repeat(20)).await;
+    let _ = run_main_step(&mut uncached_proj, &mut rx1).await;
+    append_user_turn(&mut uncached_proj, &"second detail ".repeat(20)).await;
+    let _ = run_main_step(&mut uncached_proj, &mut rx1).await;
+    uncached_proj.cached_projection = None;
+    assert!(
+        uncached_proj
+            .compact(CompactionReason::Manual, None, false)
+            .await
+            .unwrap()
+    );
+    let fallback_miss = rx1.recv().await.unwrap();
+    assert!(fallback_miss.disable_cache && fallback_miss.tools.is_empty());
+
+    let (_r2, mut barrier_actor, _s2, mut rx2) = warm_actor(
+        vec![
+            cached_answer("first answer", 40, 200),
+            cached_answer("second answer", 40, 220),
+            answer("## Goal\nSerialized fallback on fold barrier"),
+        ],
+        compaction.clone(),
+        None,
+        Duration::from_secs(300),
+        10_000,
+        |r| r.register_projection(Arc::new(FoldBarrierProjector)),
+    )
+    .await;
+    append_user_turn(&mut barrier_actor, &"first detail ".repeat(20)).await;
+    let _ = run_main_step(&mut barrier_actor, &mut rx2).await;
+    barrier_actor
+        .append(EntryKind::Custom {
+            kind: "context.fold_barrier".into(),
+            data: json!({}),
+        })
+        .await
+        .unwrap();
+    append_user_turn(&mut barrier_actor, &"second detail ".repeat(20)).await;
+    let _ = run_main_step(&mut barrier_actor, &mut rx2).await;
+    assert!(
+        barrier_actor
+            .compact(CompactionReason::Manual, None, false)
+            .await
+            .unwrap()
+    );
+    let fallback_barrier = rx2.recv().await.unwrap();
+    assert!(fallback_barrier.disable_cache && fallback_barrier.tools.is_empty());
+
+    let root = tempfile::tempdir().unwrap();
+    let store = SessionStore::create(
+        &root.path().join("home"),
+        root.path(),
+        &CancellationToken::new(),
+    )
+    .unwrap();
+    let (tx, mut rx3) = mpsc::unbounded_channel();
+    let provider: Arc<dyn ModelProvider> = Arc::new(ThinkingPreservingWarmProvider {
+        scripts: Mutex::new(
+            vec![
+                cached_answer("first answer", 40, 200),
+                cached_answer("second answer", 40, 220),
+                Script::error(ErrorKind::AmbiguousRequest),
+                answer("## Goal\nSerialized after ambiguous 400"),
+            ]
+            .into(),
+        ),
+        requests: tx,
+    });
+    let (mut anth_actor, _s3, _e3, _st3) = SessionActor::new(
+        store,
+        SessionConfig {
+            compaction,
+            session: Default::default(),
+            model: ModelRef {
+                provider: "anth".into(),
+                model: ModelId("anth/claude".into()),
+            },
+            thinking: Some(ReasoningLevel::High),
+            providers: BTreeMap::from([("anth".into(), provider)]),
+            registry: Registry::default(),
+            retry: Arc::new(BoundedRetry {
+                max_retries: 2,
+                ..Default::default()
+            }),
+            interactions: None,
+            epoch: SessionEpoch(0),
+            short_cache: false,
+        },
+        actors::ActorOverrides::default(),
+        CancellationToken::new(),
+    );
+    append_user_turn(&mut anth_actor, &"first detail ".repeat(20)).await;
+    let _ = run_main_step(&mut anth_actor, &mut rx3).await;
+    append_user_turn(&mut anth_actor, &"second detail ".repeat(20)).await;
+    let _ = run_main_step(&mut anth_actor, &mut rx3).await;
+    assert!(
+        anth_actor
+            .compact(CompactionReason::Manual, None, false)
+            .await
+            .unwrap()
+    );
+    let warm_anth_req = rx3.recv().await.unwrap();
+    assert!(warm_anth_req.forbid_tools && !warm_anth_req.disable_cache);
+    assert_eq!(warm_anth_req.reasoning, Some(ReasoningLevel::Low));
+    let ambiguous_fallback = rx3.recv().await.unwrap();
+    assert!(ambiguous_fallback.disable_cache && !ambiguous_fallback.forbid_tools);
+}
+
+#[tokio::test]
+async fn reopened_usage_anchor_validates_prefix_and_cross_model_switch_tracks_cold_and_stale() {
+    let (_root, mut actor, _sub, mut rx) = warm_actor(
+        vec![
+            cached_answer("a1", 5000, 400),
+            cached_answer("b1", 4000, 300),
+        ],
+        CompactionConfig::default(),
+        None,
+        Duration::from_secs(300),
+        20_000,
+        |_| {},
+    )
+    .await;
+    let model_a = actor.model.clone();
+    let model_b = ModelRef {
+        provider: "warm".into(),
+        model: ModelId("warm/other".into()),
+    };
+    append_user_turn(&mut actor, "short question").await;
+    let _ = run_main_step(&mut actor, &mut rx).await;
+    let path = actor.store.as_ref().unwrap().path().to_owned();
+
+    let same_tokens = actor.context_tokens(false).await.unwrap();
+    assert!(same_tokens >= 5400);
+
+    actor.usage_prefixes.clear();
+    let reopened_same_tokens = actor.context_tokens(false).await.unwrap();
+    assert_eq!(reopened_same_tokens, same_tokens);
+
+    actor.system = "changed system prompt after reopen with extra MCP instructions".into();
+    let reopened_changed_tokens = actor.context_tokens(false).await.unwrap();
+    assert!(
+        reopened_changed_tokens < 1000,
+        "stale usage anchor must be rejected when prefix changes: {reopened_changed_tokens}"
+    );
+    actor.system = "stable system prompt".into();
+
+    let now = Instant::now();
+    assert!(actor.is_cache_warm(now));
+    assert!(!actor.is_cache_cold(now));
+
+    actor.model = model_b.clone();
+    assert!(
+        actor.is_cache_cold(now),
+        "switching A -> B must report cold for model B with A's history"
+    );
+    assert!(!actor.is_cache_warm(now));
+
+    append_user_turn(&mut actor, "question for B").await;
+    let _ = run_main_step(&mut actor, &mut rx).await;
+    assert!(actor.is_cache_warm(Instant::now()));
+
+    actor.model = model_a;
+    assert!(
+        !actor.is_cache_warm(Instant::now()),
+        "switching A -> B -> A after B responded must not report stale A as warm"
+    );
+    assert!(actor.is_cache_cold(Instant::now()));
+    let _ = path;
 }

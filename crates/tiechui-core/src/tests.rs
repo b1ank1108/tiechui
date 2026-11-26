@@ -1988,6 +1988,7 @@ async fn model_and_thinking_changes_survive_reload_and_resume_without_changing_o
                     cache_write: 4 * count,
                     ..Default::default()
                 },
+                turn_total: Some(usage),
             }
         );
     }

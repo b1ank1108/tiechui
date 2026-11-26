@@ -1529,8 +1529,8 @@ impl Server {
             let mut cwds = vec![cwd.clone()];
             #[cfg(feature = "workspace")]
             cwds.extend(tiechui_workspace::project_worktree_paths(&home, &cwd));
-            let (summaries, _) =
-                tiechui_session::summaries_in(&home, &cwds, cancel).map_err(|e| e.to_string())?;
+            let (summaries, _) = tiechui_session::summaries_in_without_text(&home, &cwds, cancel)
+                .map_err(|e| e.to_string())?;
             Ok(summaries
                 .into_iter()
                 .map(|s| {
@@ -2850,7 +2850,7 @@ fn archive_before(
     let now = tiechui_session::now_ms();
     let before = now.saturating_sub(days.saturating_mul(24 * 60 * 60 * 1000));
     let (summaries, _) =
-        tiechui_session::summaries(home, None, cancel).map_err(|e| e.to_string())?;
+        tiechui_session::summaries_without_text(home, None, cancel).map_err(|e| e.to_string())?;
     let mut archived = vec![];
     for summary in summaries {
         if summary.meta.archived_at.is_none()

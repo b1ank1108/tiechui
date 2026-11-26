@@ -184,6 +184,7 @@ impl SessionProjection {
                 turn_id,
                 last,
                 total,
+                ..
             } => self.apply_token_usage(event, turn_id, *last, *total),
             EventKind::Extension { name, data } => self.apply_extension(name, data, event),
             _ => {}
@@ -219,6 +220,7 @@ impl SessionProjection {
                 turn_id,
                 last,
                 total,
+                ..
             } = &turn_event.event
             {
                 let (turn_id, last, total) = (turn_id.clone(), *last, *total);

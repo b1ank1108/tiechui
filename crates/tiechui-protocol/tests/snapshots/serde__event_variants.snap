@@ -99,6 +99,33 @@ expression: values
   {
     "epoch": 7,
     "event": {
+      "kind": "token_usage_updated",
+      "last": {
+        "cache_read": 0,
+        "cache_write": 0,
+        "input": 17,
+        "output": 5
+      },
+      "total": {
+        "cache_read": 0,
+        "cache_write": 0,
+        "input": 170,
+        "output": 50
+      },
+      "turn_id": "turn-1",
+      "turn_total": {
+        "cache_read": 0,
+        "cache_write": 0,
+        "input": 34,
+        "output": 10
+      }
+    },
+    "submission_id": "submission-1",
+    "thread_id": "thread-1"
+  },
+  {
+    "epoch": 7,
+    "event": {
       "kind": "turn_completed",
       "turn": {
         "id": "turn-1",

@@ -675,6 +675,7 @@ fn the_line_sits_under_the_composer_and_hides_while_waiting() {
         turn_id: TurnId("turn".into()),
         last: used(90),
         total: usage(1, 1, 0, 0),
+        turn_total: None,
     }));
     assert!(
         live(&mut app)
@@ -758,6 +759,7 @@ fn compaction_shows_in_the_run_state_and_the_context_until_the_next_usage() {
         turn_id: TurnId("turn".into()),
         last: used(10),
         total: usage(40, 40, 80, 0),
+        turn_total: None,
     }));
     assert_eq!(state(&mut app), split("", "Thinking · 90% left"));
 }

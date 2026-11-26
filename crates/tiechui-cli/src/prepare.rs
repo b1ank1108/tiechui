@@ -783,7 +783,7 @@ async fn start_mcp_module(
     let registry = registry_slot
         .as_mut()
         .ok_or_else(|| runtime_error("missing prepared registry"))?;
-    let mcp = McpModule::from_config(
+    let mcp = McpModule::from_config_async(
         &env.loaded.config,
         registry.mcp_sources(),
         &env.cwd,
@@ -792,7 +792,8 @@ async fn start_mcp_module(
         cancel.clone(),
         elicitation,
         Some(&env.home),
-    );
+    )
+    .await;
     guard.track_mcp(mcp.clone());
     mcp.register(registry, &env.loaded.config)
         .map_err(runtime_error)?;

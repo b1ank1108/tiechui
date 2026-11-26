@@ -478,6 +478,20 @@ pub struct TokenUsage {
     pub cost_nano_usd: Option<u64>,
 }
 
+impl TokenUsage {
+    pub fn accumulate(&mut self, other: Self) {
+        self.input = self.input.saturating_add(other.input);
+        self.output = self.output.saturating_add(other.output);
+        self.cache_read = self.cache_read.saturating_add(other.cache_read);
+        self.cache_write = self.cache_write.saturating_add(other.cache_write);
+        self.reasoning = self.reasoning.saturating_add(other.reasoning);
+        self.cache_write_1h = self.cache_write_1h.saturating_add(other.cache_write_1h);
+        if let Some(cost) = other.cost_nano_usd {
+            self.cost_nano_usd = Some(self.cost_nano_usd.unwrap_or(0).saturating_add(cost));
+        }
+    }
+}
+
 fn is_false(value: &bool) -> bool {
     !value
 }
@@ -561,6 +575,10 @@ pub enum EventKind {
         last: TokenUsage,
         /// Cumulative token usage for the thread.
         total: TokenUsage,
+        /// Cumulative token usage for this turn alone.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "typescript", ts(optional))]
+        turn_total: Option<TokenUsage>,
     },
     TurnCompleted {
         turn: Turn,

@@ -10,6 +10,7 @@ pub(super) struct TurnUsage {
     pub(super) turn_id: TurnId,
     pub(super) last: TokenUsage,
     pub(super) total: TokenUsage,
+    pub(super) raw_turn_total: Usage,
 }
 
 pub(super) fn replay(turns: &mut Vec<Turn>, usage: &mut Vec<TurnUsage>, entry: &Entry) -> bool {
@@ -102,33 +103,52 @@ fn settle(
 
 fn fold_turn_usage(usage: &mut Vec<TurnUsage>, target: &TurnId, nested: &[TurnId]) {
     let mut latest = None;
+    let mut nested_turn_total = Usage::default();
     usage.retain(|item| {
         if nested.contains(&item.turn_id) {
             latest = Some((item.last, item.total));
+            add_usage(&mut nested_turn_total, item.raw_turn_total);
             false
         } else {
             true
         }
     });
     if let Some((last, total)) = latest {
-        upsert_turn_usage(usage, target.clone(), last, total);
+        if let Some(existing) = usage.iter_mut().find(|item| &item.turn_id == target) {
+            existing.last = last;
+            existing.total = total;
+            add_usage(&mut existing.raw_turn_total, nested_turn_total);
+        } else {
+            usage.push(TurnUsage {
+                turn_id: target.clone(),
+                last,
+                total,
+                raw_turn_total: nested_turn_total,
+            });
+        }
     }
 }
 
 pub(super) fn upsert_turn_usage(
     usage: &mut Vec<TurnUsage>,
     turn_id: TurnId,
-    last: TokenUsage,
+    previous: Usage,
+    next: Usage,
     total: TokenUsage,
 ) {
+    let last = tokens(next);
     if let Some(existing) = usage.iter_mut().find(|item| item.turn_id == turn_id) {
         existing.last = last;
         existing.total = total;
+        replace_usage(&mut existing.raw_turn_total, previous, next);
     } else {
+        let mut raw_turn_total = Usage::default();
+        replace_usage(&mut raw_turn_total, previous, next);
         usage.push(TurnUsage {
             turn_id,
             last,
             total,
+            raw_turn_total,
         });
     }
 }

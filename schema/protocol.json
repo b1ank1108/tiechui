@@ -1041,6 +1041,17 @@
             },
             "turn_id": {
               "type": "string"
+            },
+            "turn_total": {
+              "description": "Cumulative token usage for this turn alone.",
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/TokenUsage"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             }
           }
         },
