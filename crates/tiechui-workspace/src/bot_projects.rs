@@ -1,0 +1,231 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+
+use serde_json::{Value, json};
+use tiechui_protocol::BotProjectEntry;
+
+use crate::bots::{
+    BOTS_LOCK_FILENAME, BotError, BotResult, bots_root, ensure_bots_root, is_under_bots_root,
+    with_bot_file_lock, write_atomic_file,
+};
+use crate::ports::{clean_path, resolve_existing_prefix};
+use crate::worktree::git_common_dir;
+
+pub const BOT_PROJECTS_FILENAME: &str = "projects.json";
+const BOT_PROJECTS_VERSION: u64 = 1;
+
+pub fn bot_projects_file_path(home: &Path) -> BotResult<PathBuf> {
+    Ok(bots_root(home)?.join(BOT_PROJECTS_FILENAME))
+}
+
+pub fn sync_bot_projects(
+    home: &Path,
+    incoming: &[BotProjectEntry],
+    env: &BTreeMap<String, String>,
+) -> BotResult<Vec<BotProjectEntry>> {
+    let root = ensure_bots_root(home)?;
+    with_bot_file_lock(&root.join(BOTS_LOCK_FILENAME), || {
+        let normalized = normalize_projects(home, incoming, env);
+        let mut bytes = serde_json::to_vec_pretty(&json!({
+            "version": BOT_PROJECTS_VERSION,
+            "projects": &normalized,
+        }))?;
+        bytes.push(b'\n');
+        write_atomic_file(&root.join(BOT_PROJECTS_FILENAME), &bytes, true)?;
+        Ok(normalized)
+    })
+}
+
+pub fn load_bot_projects(home: &Path) -> BotResult<Vec<BotProjectEntry>> {
+    let path = bot_projects_file_path(home)?;
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err.into()),
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(BotError::invalid(
+            "bots/projects.json must be a regular file",
+        ));
+    }
+    let bytes = fs::read(&path)?;
+    let root: Value = serde_json::from_slice(&bytes)
+        .map_err(|_| BotError::invalid("invalid bots/projects.json schema"))?;
+    if root.get("version").and_then(Value::as_u64) != Some(BOT_PROJECTS_VERSION) {
+        return Err(BotError::invalid(
+            "unsupported bots/projects.json schema version",
+        ));
+    }
+    let projects_val = root
+        .get("projects")
+        .cloned()
+        .ok_or_else(|| BotError::invalid("invalid bots/projects.json schema"))?;
+    let projects: Vec<BotProjectEntry> = serde_json::from_value(projects_val)
+        .map_err(|_| BotError::invalid("invalid bots/projects.json schema"))?;
+    Ok(projects
+        .into_iter()
+        .filter(|entry| {
+            let p = Path::new(&entry.path);
+            p.is_absolute() && p.is_dir() && !is_under_bots_root(home, p)
+        })
+        .collect())
+}
+
+pub fn resolve_registered_bot_project(
+    home: &Path,
+    query: &str,
+    env: &BTreeMap<String, String>,
+) -> BotResult<BotProjectEntry> {
+    let needle = query.trim();
+    if needle.is_empty() {
+        return Err(BotError::invalid("project must not be empty"));
+    }
+    let registered = load_bot_projects(home)?;
+    if registered.is_empty() {
+        return Err(BotError::invalid(
+            "no open Git projects are registered on this host; open a Git project in the desktop workspace first",
+        ));
+    }
+    let matched = find_project_match(&registered, needle)?;
+    let root_path = Path::new(&matched.path);
+    if git_common_dir(root_path, env).is_err() {
+        return Err(BotError::invalid(format!(
+            "registered project '{}' ({}) is not a valid Git repository",
+            matched.name, matched.path
+        )));
+    }
+    Ok(matched)
+}
+
+fn find_project_match(registered: &[BotProjectEntry], needle: &str) -> BotResult<BotProjectEntry> {
+    if let Some(by_id) = registered.iter().find(|p| p.id == needle) {
+        return Ok(by_id.clone());
+    }
+    let query_path = Path::new(needle);
+    if query_path.is_absolute() {
+        let target_key = resolve_existing_prefix(&clean_path(query_path));
+        if let Some(by_path) = registered.iter().find(|p| {
+            crate::win_path::paths_equal(&resolve_existing_prefix(Path::new(&p.path)), &target_key)
+        }) {
+            return Ok(by_path.clone());
+        }
+    }
+    let lower = needle.to_lowercase();
+    let name_hits: Vec<&BotProjectEntry> = registered
+        .iter()
+        .filter(|p| p.name.to_lowercase() == lower)
+        .collect();
+    match name_hits.as_slice() {
+        [single] => Ok((*single).clone()),
+        [] => Err(BotError::invalid(format!(
+            "project '{needle}' is not in the registered same-host open Git projects ({})",
+            registered
+                .iter()
+                .map(|p| format!("{} [{}]", p.name, p.path))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))),
+        many => Err(BotError::invalid(format!(
+            "project name '{needle}' is ambiguous on this host; specify path or id ({})",
+            many.iter()
+                .map(|p| format!("{}: {}", p.id, p.path))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))),
+    }
+}
+
+fn normalize_projects(
+    home: &Path,
+    incoming: &[BotProjectEntry],
+    env: &BTreeMap<String, String>,
+) -> Vec<BotProjectEntry> {
+    let mut seen_paths: Vec<PathBuf> = Vec::new();
+    let mut out = Vec::new();
+    for item in incoming {
+        let raw_path = item.path.trim();
+        let path = Path::new(raw_path);
+        if raw_path.is_empty() || !path.is_absolute() || !path.is_dir() {
+            continue;
+        }
+        let cleaned = clean_path(path);
+        if is_under_bots_root(home, &cleaned) {
+            continue;
+        }
+        if git_common_dir(&cleaned, env).is_err() {
+            continue;
+        }
+        let resolved = resolve_existing_prefix(&cleaned);
+        if seen_paths
+            .iter()
+            .any(|prev| crate::win_path::paths_equal(prev, &resolved))
+        {
+            continue;
+        }
+        seen_paths.push(resolved);
+        let fallback_name = cleaned
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("project");
+        let name = {
+            let trimmed = item.name.trim();
+            if trimmed.is_empty() {
+                fallback_name.to_owned()
+            } else {
+                trimmed.to_owned()
+            }
+        };
+        let id = {
+            let trimmed = item.id.trim();
+            if trimmed.is_empty() {
+                cleaned.display().to_string()
+            } else {
+                trimmed.to_owned()
+            }
+        };
+        out.push(BotProjectEntry {
+            id,
+            name,
+            path: cleaned.display().to_string(),
+        });
+    }
+    out
+}
+
+pub fn render_bot_projects_fragment(
+    projects_path: &Path,
+    projects: &[BotProjectEntry],
+    escape_attr: impl Fn(&str) -> String,
+    escape_body: impl Fn(&str) -> String,
+) -> Option<String> {
+    if projects.is_empty() {
+        return None;
+    }
+    let list = projects
+        .iter()
+        .map(|p| format!("- {} (id: {}, path: {})", p.name, p.id, p.path))
+        .collect::<Vec<_>>()
+        .join("\n");
+    Some(format!(
+        "<bot_projects path=\"{}\">\n当前执行主机已打开的可派发 Git 项目（跨项目代码修改必须通过受管 Worktree 工作会话执行，Bot 自身目录保持不变）：\n{}\n</bot_projects>",
+        escape_attr(&projects_path.display().to_string()),
+        escape_body(&list),
+    ))
+}
+
+pub fn render_agents_worktree_section(exe: &str, projects: &[BotProjectEntry]) -> String {
+    let project_lines = if projects.is_empty() {
+        "- （当前暂无已同步的同机 Git 项目）".to_owned()
+    } else {
+        projects
+            .iter()
+            .map(|p| format!("- `{}`：`{}`（ID：`{}`）", p.name, p.path, p.id))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    format!(
+        "\n## 跨项目受管 Worktree 派发\n\n你的工作目录始终锁定在当前 Bot 主目录，严禁直接把业务仓库加入当前会话可写目录。需要在同机已打开的 Git 项目上阅读或修改代码时，请派发独立的受管 Worktree 后台工作会话：\n\n- 创建受管 Worktree 并后台派发任务：`{exe} bot worktree start <project> \"<prompt>\" [--base <branch>] [--runtime <rt>] [--model <model>] [--thinking <level>]`\n- 查看当前 Bot 关联的受管 Worktree 与运行状态：`{exe} bot worktree list [--project <project>]`\n- 向已有 Worktree 工作会话追加指令：`{exe} bot worktree send <session_id|worktree> \"<message>\"`\n- 中止正在运行的 Worktree 工作会话回合：`{exe} bot worktree stop <session_id|worktree>`\n- 附理由拒绝等待中的工具审批（允许操作仅限桌面端真人确认，禁止代点 `--allow`）：`{exe} bot worktree approve <session_id|worktree> --deny \"<reason>\"`\n\n### 同机可派发 Git 项目\n\n{project_lines}\n"
+    )
+}

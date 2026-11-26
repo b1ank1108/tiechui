@@ -950,8 +950,8 @@ async fn load_prompts_module(
 
 #[cfg(feature = "workspace")]
 struct BotContextProvider {
+    home: PathBuf,
     ctx: tiechui_workspace::BotPromptContext,
-    rendered: Vec<String>,
 }
 
 #[cfg(feature = "workspace")]
@@ -972,7 +972,17 @@ impl tiechui_plugin_api::ContextProvider for BotContextProvider {
         if cancel.is_cancelled() {
             return Err(tiechui_plugin_api::ToolError("Operation aborted".into()));
         }
-        Ok(self.rendered.clone())
+        let home = self.home.clone();
+        let projects = tokio::task::spawn_blocking(move || {
+            tiechui_workspace::load_bot_projects(&home)
+        })
+        .await
+        .ok()
+        .and_then(Result::ok);
+        Ok(match projects {
+            Some(list) => self.ctx.render_fragments_with_projects(&list),
+            None => self.ctx.render_fragments(),
+        })
     }
 }
 
@@ -981,20 +991,36 @@ fn describe_bot_fragment(
     ctx: &tiechui_workspace::BotPromptContext,
     text: &str,
 ) -> tiechui_plugin_api::PromptFragment {
-    let is_soul = text.starts_with("<bot_soul");
-    let references = if is_soul {
-        ctx.soul
+    if text.starts_with("<bot_soul") {
+        let references = ctx
+            .soul
             .as_ref()
             .map(|s| vec![(ctx.soul_path.display().to_string(), s.clone())])
-            .unwrap_or_default()
-    } else {
-        ctx.memory_full
-            .as_ref()
-            .map(|m| vec![(ctx.memory_path.display().to_string(), m.clone())])
-            .unwrap_or_default()
-    };
+            .unwrap_or_default();
+        return tiechui_plugin_api::PromptFragment {
+            label: "bot_soul".into(),
+            category: "Instructions".into(),
+            source: "bot-context".into(),
+            text: text.to_owned(),
+            references,
+        };
+    }
+    if text.starts_with("<bot_projects") {
+        return tiechui_plugin_api::PromptFragment {
+            label: "bot_projects".into(),
+            category: "Instructions".into(),
+            source: "bot-context".into(),
+            text: text.to_owned(),
+            references: vec![(ctx.projects_path.display().to_string(), text.to_owned())],
+        };
+    }
+    let references = ctx
+        .memory_full
+        .as_ref()
+        .map(|m| vec![(ctx.memory_path.display().to_string(), m.clone())])
+        .unwrap_or_default();
     tiechui_plugin_api::PromptFragment {
-        label: if is_soul { "bot_soul" } else { "bot_memory" }.into(),
+        label: "bot_memory".into(),
         category: "Instructions".into(),
         source: "bot-context".into(),
         text: text.to_owned(),
@@ -1036,11 +1062,10 @@ async fn register_bot_context_provider(
         .map_err(runtime_error)?;
         match loaded {
             Ok(Some(ctx)) => {
-                let rendered = ctx.render_fragments();
-                if !rendered.is_empty() {
-                    registry
-                        .register_context_provider(Arc::new(BotContextProvider { ctx, rendered }));
-                }
+                registry.register_context_provider(Arc::new(BotContextProvider {
+                    home: env.home.clone(),
+                    ctx,
+                }));
             }
             Ok(None) => {}
             Err(err) => warnings.push(format!("bot-context: {}", err.0)),

@@ -15,6 +15,9 @@ use tiechui_plugin_api::{
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 
+#[path = "bot_worktree_cli.rs"]
+mod worktree_cli;
+
 pub(crate) const BOT_CREDENTIAL_VERSION: u32 = 1;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -46,6 +49,11 @@ pub(crate) enum BotSessionAction {
     Stop {
         session_id: String,
     },
+    WorktreeStart(tiechui_protocol::BotWorktreeStartParams),
+    WorktreeList(tiechui_protocol::BotWorktreeListParams),
+    WorktreeSend(tiechui_protocol::BotWorktreeSendParams),
+    WorktreeStop(tiechui_protocol::BotWorktreeStopParams),
+    WorktreeApprove(tiechui_protocol::BotWorktreeApproveParams),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -197,6 +205,7 @@ pub(crate) fn command() -> Command {
         .about("Bot session autonomy commands")
         .subcommand_required(true)
         .subcommand(session_cmd)
+        .subcommand(worktree_cli::worktree_subcommand())
 }
 
 pub(crate) async fn run_cli(name: &str, args: &ArgMatches) -> i32 {
@@ -208,13 +217,21 @@ pub(crate) async fn run_cli(name: &str, args: &ArgMatches) -> i32 {
 }
 
 pub(crate) async fn run(args: &ArgMatches) -> Result<(), String> {
-    let Some(("session", sess_args)) = args.subcommand() else {
-        return Err("missing bot subcommand".into());
+    let (action, json_out) = match args.subcommand() {
+        Some(("session", sess_args)) => {
+            let Some((sub, sub_args)) = sess_args.subcommand() else {
+                return Err("missing bot session subcommand".into());
+            };
+            parse_cli_action(sub, sub_args)?
+        }
+        Some(("worktree", wt_args)) => {
+            let Some((sub, sub_args)) = wt_args.subcommand() else {
+                return Err("missing bot worktree subcommand".into());
+            };
+            worktree_cli::parse_worktree_cli_action(sub, sub_args)?
+        }
+        _ => return Err("missing bot subcommand".into()),
     };
-    let Some((sub, sub_args)) = sess_args.subcommand() else {
-        return Err("missing bot session subcommand".into());
-    };
-    let (action, json_out) = parse_cli_action(sub, sub_args)?;
     let cred = load_credential_from_env()?;
     let result = call_loopback(&cred, &action).await?;
     let rendered = render_cli_output(&action, &result, json_out)?;
@@ -385,6 +402,11 @@ pub(crate) fn format_action_value(action: &BotSessionAction, value: &Value) -> S
         BotSessionAction::Read { .. } => format_read_value(value),
         BotSessionAction::Send { .. } => format_send_value(value),
         BotSessionAction::Stop { .. } => format_stop_value(value),
+        BotSessionAction::WorktreeStart(_) => worktree_cli::format_worktree_start(value),
+        BotSessionAction::WorktreeList(_) => worktree_cli::format_worktree_list(value),
+        BotSessionAction::WorktreeSend(_) => worktree_cli::format_worktree_send(value),
+        BotSessionAction::WorktreeStop(_) => worktree_cli::format_worktree_stop(value),
+        BotSessionAction::WorktreeApprove(_) => worktree_cli::format_worktree_approve(value),
     }
 }
 
@@ -507,6 +529,11 @@ enum ToolKind {
     Read,
     Send,
     Stop,
+    WorktreeStart,
+    WorktreeList,
+    WorktreeSend,
+    WorktreeStop,
+    WorktreeApprove,
 }
 
 struct BotSessionTool {
@@ -522,7 +549,10 @@ impl Tool for BotSessionTool {
     }
 
     fn read_only(&self) -> bool {
-        matches!(self.kind, ToolKind::List | ToolKind::Read)
+        matches!(
+            self.kind,
+            ToolKind::List | ToolKind::Read | ToolKind::WorktreeList
+        )
     }
 
     fn concurrency(&self, _: &Value) -> Concurrency {
@@ -576,6 +606,11 @@ fn parse_tool_action(kind: ToolKind, args: &Value) -> Result<BotSessionAction, T
         ToolKind::Stop => Ok(BotSessionAction::Stop {
             session_id: str_field(args, "session_id")?,
         }),
+        ToolKind::WorktreeStart => worktree_cli::parse_worktree_tool_start(args),
+        ToolKind::WorktreeList => Ok(worktree_cli::parse_worktree_tool_list(args)),
+        ToolKind::WorktreeSend => worktree_cli::parse_worktree_tool_send(args),
+        ToolKind::WorktreeStop => worktree_cli::parse_worktree_tool_stop(args),
+        ToolKind::WorktreeApprove => worktree_cli::parse_worktree_tool_approve(args),
     }
 }
 
@@ -714,7 +749,10 @@ pub(crate) fn register_native_bot_tools(
     host: Arc<dyn BotSessionHost>,
     session_file: &Path,
 ) -> Result<(), ToolError> {
-    for (kind, name, description, input_schema) in tool_specs() {
+    for (kind, name, description, input_schema) in tool_specs()
+        .into_iter()
+        .chain(worktree_cli::worktree_tool_specs())
+    {
         registry.register_tool(Arc::new(BotSessionTool {
             host: host.clone(),
             kind,

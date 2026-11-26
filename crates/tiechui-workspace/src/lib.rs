@@ -1,6 +1,7 @@
 //! Files, Git and terminals under project roots for `chui app-server` clients. Independent
 //! of the agent: each call names its root, and notifications go to a [`Sink`].
 
+mod bot_projects;
 mod bots;
 mod fs;
 mod git;
@@ -22,6 +23,10 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+pub use bot_projects::{
+    BOT_PROJECTS_FILENAME, bot_projects_file_path, load_bot_projects,
+    resolve_registered_bot_project, sync_bot_projects,
+};
 pub use bots::{
     BotError, BotErrorKind, BotPromptContext, BotRegistry, BotResult, MEMORY_PROMPT_MAX_LINES,
     bot_for_cwd, is_path_within, is_under_bots_root, list_bots, load_bot_prompt_context,

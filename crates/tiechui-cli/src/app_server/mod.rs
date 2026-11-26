@@ -3,6 +3,7 @@
 
 mod agents;
 mod bot_sessions;
+mod bot_worktrees;
 mod bots;
 #[cfg(all(test, feature = "workspace"))]
 mod bots_tests;
@@ -1264,6 +1265,9 @@ impl Server {
         if bots::handles(method) {
             return bots::handle(self, method, params).await;
         }
+        if bot_worktrees::handles(method) {
+            return bot_worktrees::handle(self, method, params).await;
+        }
         if mcp::handles(method) {
             return self.dispatch_mcp(method, params).await;
         }
@@ -1549,7 +1553,19 @@ impl Server {
         }
         let home = self.home.clone();
         let cwd = PathBuf::from(&params.cwd);
-        let summaries = blocking(move |cancel| {
+        let live_entries: Vec<(ThreadId, PathBuf, PathBuf, LiveState)> = lock(&self.sessions)
+            .iter()
+            .filter(|(_, live)| !live.shutdown.is_cancelled())
+            .map(|(tid, live)| {
+                (
+                    tid.clone(),
+                    live.path.clone(),
+                    live.cwd.clone(),
+                    lock(&live.projection).state(),
+                )
+            })
+            .collect();
+        let listed = blocking(move |cancel| {
             let mut cwds = vec![cwd.clone()];
             #[cfg(feature = "workspace")]
             cwds.extend(
@@ -1557,9 +1573,14 @@ impl Server {
                     .into_iter()
                     .filter(|p| !tiechui_workspace::is_under_bots_root(&home, p)),
             );
+            let live_map: HashMap<ThreadId, LiveState> = live_entries
+                .iter()
+                .map(|(tid, _, _, st)| (tid.clone(), *st))
+                .collect();
             let (summaries, _) = tiechui_session::summaries_in_without_text(&home, &cwds, cancel)
                 .map_err(|e| e.to_string())?;
-            Ok(summaries
+            let mut seen = HashSet::new();
+            let mut out: Vec<SessionSummary> = summaries
                 .into_iter()
                 .filter(|s| {
                     #[cfg(feature = "workspace")]
@@ -1572,46 +1593,80 @@ impl Server {
                         true
                     }
                 })
+                .filter(|s| params.archived || s.meta.archived_at.is_none())
                 .map(|s| {
                     #[cfg(feature = "workspace")]
                     let worktree = tiechui_workspace::session_worktree(&home, &s.header.cwd);
                     #[cfg(not(feature = "workspace"))]
                     let worktree = None;
-                    (s, worktree)
+                    let thread_id = ThreadId(s.header.id);
+                    seen.insert(thread_id.clone());
+                    let runtime = s
+                        .header
+                        .runtime
+                        .unwrap_or_else(|| tiechui_protocol::DEFAULT_RUNTIME.into());
+                    SessionSummary {
+                        capabilities: Some(tiechui_runtime::capabilities_of(&runtime)),
+                        runtime: Some(runtime),
+                        live: live_map.get(&thread_id).copied(),
+                        thread_id,
+                        path: s.path.display().to_string(),
+                        cwd: s.header.cwd.display().to_string(),
+                        worktree,
+                        created_at: s.header.created_at,
+                        modified: s.modified,
+                        first_message: s.first_message,
+                        title: s.meta.title,
+                        archived_at: s.meta.archived_at,
+                        parent: s.header.parent_session.map(|p| p.display().to_string()),
+                    }
                 })
-                .collect::<Vec<_>>())
+                .collect();
+            #[cfg(feature = "workspace")]
+            for (tid, path, live_cwd, state) in &live_entries {
+                if seen.contains(tid)
+                    || tiechui_workspace::is_under_bots_root(&home, live_cwd)
+                    || !cwds.iter().any(|c| {
+                        tiechui_workspace::is_path_within(live_cwd, c)
+                            && tiechui_workspace::is_path_within(c, live_cwd)
+                    })
+                {
+                    continue;
+                }
+                if let Ok(store) = SessionStore::open_read_only(path, cancel) {
+                    let meta = tiechui_session::meta(path).ok().unwrap_or_default();
+                    if !params.archived && meta.archived_at.is_some() {
+                        continue;
+                    }
+                    let header = store.header();
+                    let runtime = header
+                        .runtime
+                        .clone()
+                        .unwrap_or_else(|| tiechui_protocol::DEFAULT_RUNTIME.into());
+                    out.push(SessionSummary {
+                        capabilities: Some(tiechui_runtime::capabilities_of(&runtime)),
+                        runtime: Some(runtime),
+                        live: Some(*state),
+                        thread_id: tid.clone(),
+                        path: path.display().to_string(),
+                        cwd: header.cwd.display().to_string(),
+                        worktree: tiechui_workspace::session_worktree(&home, &header.cwd),
+                        created_at: header.created_at,
+                        modified: header.created_at,
+                        first_message: String::new(),
+                        title: meta.title,
+                        archived_at: meta.archived_at,
+                        parent: header
+                            .parent_session
+                            .as_ref()
+                            .map(|p| p.display().to_string()),
+                    });
+                }
+            }
+            out.sort_by_key(|s| std::cmp::Reverse(s.modified));
+            Ok(out)
         })
         .await?;
-        let sessions = lock(&self.sessions);
-        let mut listed: Vec<_> = summaries
-            .into_iter()
-            .filter(|(s, _)| params.archived || s.meta.archived_at.is_none())
-            .map(|(s, worktree)| {
-                let thread_id = ThreadId(s.header.id);
-                let runtime = s
-                    .header
-                    .runtime
-                    .unwrap_or_else(|| tiechui_protocol::DEFAULT_RUNTIME.into());
-                SessionSummary {
-                    capabilities: Some(tiechui_runtime::capabilities_of(&runtime)),
-                    runtime: Some(runtime),
-                    live: sessions
-                        .get(&thread_id)
-                        .map(|live| lock(&live.projection).state()),
-                    thread_id,
-                    path: s.path.display().to_string(),
-                    cwd: s.header.cwd.display().to_string(),
-                    worktree,
-                    created_at: s.header.created_at,
-                    modified: s.modified,
-                    first_message: s.first_message,
-                    title: s.meta.title,
-                    archived_at: s.meta.archived_at,
-                    parent: s.header.parent_session.map(|p| p.display().to_string()),
-                }
-            })
-            .collect();
-        listed.sort_by_key(|s| std::cmp::Reverse(s.modified));
         value(listed)
     }
 
@@ -1686,6 +1741,54 @@ impl Server {
             prev_close_pending: false,
             started_here: true,
         })
+    }
+
+    pub(super) async fn open_new_headless(
+        self: &Arc<Self>,
+        runtime: Option<&str>,
+        cwd: PathBuf,
+        model: Option<String>,
+        thinking: Option<tiechui_protocol::ThinkingLevel>,
+        mode: Option<String>,
+    ) -> Result<(ThreadId, Arc<Live>), rpc::Error> {
+        let holder = AttachHolder::Reload(None);
+        match runtime {
+            Some(runtime) => {
+                let config = SessionConfigParams {
+                    model,
+                    thinking,
+                    mode,
+                };
+                let open = ExternalOpen::New { cwd };
+                self.start_external(runtime, open, config, SessionEpoch(0), None, holder)
+                    .await
+            }
+            None => {
+                let options = chui_options(model, thinking, mode);
+                self.start(options, Open::New(cwd), SessionEpoch(0), None, holder)
+                    .await
+            }
+        }
+    }
+
+    pub(super) async fn close_if_unheld_idle(self: &Arc<Self>, thread: &ThreadId) {
+        let closing = {
+            let mut sessions = lock(&self.sessions);
+            let Some(live) = sessions.get(thread).cloned() else {
+                return;
+            };
+            if !lock(&live.clients).holders.is_empty() || lock(&live.projection).busy() {
+                return;
+            }
+            sessions.remove(thread)
+        };
+        if let Some(live) = closing {
+            if let Some(waiter) = &live.end_snapshots {
+                waiter.wait().await;
+            }
+            shutdown_live(live).await;
+            self.notify("sessions/changed", Value::Null);
+        }
     }
 
     pub(super) async fn open_existing_headless(
@@ -2079,7 +2182,21 @@ impl Server {
         mut event: Event,
     ) {
         let settled = is_settled_event(&event.event);
-        let settled_live = settled.then(|| self.live(thread).ok()).flatten();
+        #[cfg(feature = "workspace")]
+        let worktree_hook = matches!(
+            &event.event,
+            EventKind::TurnStarted { .. }
+                | EventKind::TurnCompleted { .. }
+                | EventKind::ApprovalRequested { .. }
+                | EventKind::ApprovalResolved { .. }
+        );
+        #[cfg(not(feature = "workspace"))]
+        let worktree_hook = false;
+        let active_live = (settled || worktree_hook)
+            .then(|| self.live(thread).ok())
+            .flatten();
+        #[cfg(feature = "workspace")]
+        let hook_event = worktree_hook.then(|| event.event.clone());
         let (dropped_clients, title_texts) = {
             let mut projection = lock(projection);
             projection.normalize_event(&mut event);
@@ -2094,7 +2211,9 @@ impl Server {
             (dropped_clients, title_texts)
         };
         self.remove_clients(dropped_clients);
-        if let (Some(texts), Some(live)) = (title_texts, &settled_live) {
+        if settled
+            && let (Some(texts), Some(live)) = (title_texts, &active_live)
+        {
             textgen::spawn_session_title(
                 self.clone(),
                 live.path.clone(),
@@ -2102,8 +2221,12 @@ impl Server {
                 self.shutdown.child_token(),
             );
         }
+        #[cfg(feature = "workspace")]
+        if let (Some(ev), Some(live)) = (hook_event, &active_live) {
+            bot_worktrees::on_session_event(self, thread, live, &ev);
+        }
         self.touch();
-        if let Some(live) = settled_live {
+        if settled && let Some(live) = active_live {
             self.settle(thread, &live);
         }
     }
