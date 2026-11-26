@@ -742,6 +742,176 @@ async fn sigint_during_bash_settles_session_and_can_resume() {
     fixture.server.verify().unwrap();
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn sigint_during_prepare_reaps_plugin_and_fast_ready_mcp_subprocesses() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new("anthropic-messages", "delayed.json").await;
+    let canonical_cwd = fixture.cwd.canonicalize().unwrap();
+    tiechui_config::TrustStore::new(&fixture.home)
+        .set(&canonical_cwd, Some(true), &CancellationToken::new())
+        .unwrap();
+
+    let plugin_pid_file = fixture.root.path().join("plugin.pid");
+    let fast_pid_file = fixture.root.path().join("fast-mcp.pid");
+    let slow_pid_file = fixture.root.path().join("slow-mcp.pid");
+
+    let plugin_root = fixture.home.join("plugins/sigint-plugin");
+    std::fs::create_dir_all(plugin_root.join(".tiechui-plugin")).unwrap();
+    let plugin_root = plugin_root.canonicalize().unwrap();
+    let plugin_script = plugin_root.join("server.py");
+    std::fs::write(
+        &plugin_script,
+        r#"#!/usr/bin/env python3
+import json, os, sys, time
+with open(sys.argv[1], "w") as f:
+    f.write(str(os.getpid()))
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg.get("method") == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": msg.get("params", {})}) + "\n")
+        sys.stdout.flush()
+        break
+time.sleep(60)
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&plugin_script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(
+        plugin_root.join(".tiechui-plugin/plugin.json"),
+        serde_json::json!({
+            "name": "sigint-plugin",
+            "tiechui": { "apiVersion": 1 },
+            "extension": {
+                "command": "server.py",
+                "args": [plugin_pid_file.to_string_lossy()],
+                "capabilities": [],
+                "contributions": {}
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let hash =
+        tiechui_module_plugins::content_hash(&plugin_root, &CancellationToken::new()).unwrap();
+    std::fs::create_dir_all(fixture.home.join("plugin-grants")).unwrap();
+    std::fs::write(
+        fixture.home.join("plugin-grants/sigint-plugin.json"),
+        serde_json::json!({
+            "plugin": "sigint-plugin",
+            "root": plugin_root,
+            "hash": hash,
+            "capabilities": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let fast_mcp = fixture.root.path().join("fast-mcp.py");
+    std::fs::write(
+        &fast_mcp,
+        r#"#!/usr/bin/env python3
+import json, os, sys, time
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    if msg.get("method") == "initialize":
+        res = {"protocolVersion": "2025-03-26", "capabilities": {"tools": {}}, "serverInfo": {"name": "fast", "version": "1"}}
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": res}) + "\n")
+        sys.stdout.flush()
+    elif msg.get("method") == "tools/list":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"tools": []}}) + "\n")
+        sys.stdout.flush()
+        with open(sys.argv[1], "w") as f:
+            f.write(str(os.getpid()))
+        break
+time.sleep(60)
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&fast_mcp, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let slow_mcp = fixture.root.path().join("slow-mcp.py");
+    std::fs::write(
+        &slow_mcp,
+        "#!/usr/bin/env python3\nimport os, sys, time\nwith open(sys.argv[1], 'w') as f:\n    f.write(str(os.getpid()))\ntime.sleep(60)\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&slow_mcp, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    std::fs::write(
+        fixture.home.join("config.toml"),
+        format!(
+            "model = \"fixture/model\"\n[mcp_servers.fast_mcp]\ncommand = \"{}\"\nargs = [\"{}\"]\n[mcp_servers.slow_mcp]\ncommand = \"{}\"\nargs = [\"{}\"]\n",
+            fast_mcp.display(),
+            fast_pid_file.display(),
+            slow_mcp.display(),
+            slow_pid_file.display(),
+        ),
+    )
+    .unwrap();
+
+    let child = fixture
+        .command("Hello")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let chui_pid = child.id().unwrap();
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !plugin_pid_file.exists() || !fast_pid_file.exists() || !slow_pid_file.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("plugin and MCP subprocesses must spawn during prepare");
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    sigint(chui_pid);
+    let output = tokio::time::timeout(Duration::from_secs(5), child.wait_with_output())
+        .await
+        .expect("chui exec must exit promptly on SIGINT during prepare")
+        .unwrap();
+    assert_eq!(output.status.code(), Some(130), "{output:?}");
+
+    for (label, file) in [
+        ("plugin", &plugin_pid_file),
+        ("fast_mcp", &fast_pid_file),
+        ("slow_mcp", &slow_pid_file),
+    ] {
+        let pid: i32 = std::fs::read_to_string(file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let gone = (unsafe { libc::kill(pid, 0) } == -1)
+                    && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+                if gone {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{label} pid {pid} survived SIGINT during prepare"));
+        let ps = std::process::Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "pid="])
+            .output()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&ps.stdout).trim().is_empty(),
+            "{label} pid {pid} still in ps: {:?}",
+            String::from_utf8_lossy(&ps.stdout)
+        );
+    }
+}
+
 mod dual_subagents {
     use std::net::SocketAddr;
     use std::sync::atomic::{AtomicUsize, Ordering};

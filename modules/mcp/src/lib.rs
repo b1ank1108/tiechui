@@ -9,7 +9,8 @@ mod resources;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use rmcp::{Peer, RoleClient};
@@ -17,6 +18,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tiechui_plugin_api::model::ToolSpec;
+use tiechui_plugin_api::process::{KillHandle, ProcessGroup};
 use tiechui_plugin_api::protocol::CommandInfo;
 use tiechui_plugin_api::tools::ToolSource;
 use tiechui_plugin_api::{
@@ -68,9 +70,31 @@ struct Server {
 
 struct Inner {
     servers: RwLock<BTreeMap<String, Server>>,
+    live_groups: Mutex<BTreeMap<u64, KillHandle>>,
+    next_group_id: AtomicU64,
     cancel: CancellationToken,
     network: NetworkConfig,
     home: Option<PathBuf>,
+}
+
+impl Inner {
+    pub(crate) fn track_group(self: &Arc<Self>, group: &mut ProcessGroup) {
+        let id = self.next_group_id.fetch_add(1, Ordering::Relaxed);
+        self.live_groups
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, group.kill_handle());
+        let inner = Arc::downgrade(self);
+        group.on_reap(move || {
+            if let Some(inner) = inner.upgrade() {
+                inner
+                    .live_groups
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&id);
+            }
+        });
+    }
 }
 
 struct Lifetime(CancellationToken);
@@ -174,6 +198,8 @@ impl McpModule {
         let cancel = cancel.child_token();
         let inner = Arc::new(Inner {
             servers: RwLock::default(),
+            live_groups: Mutex::default(),
+            next_group_id: AtomicU64::new(1),
             cancel: cancel.clone(),
             network,
             home: home.map(Path::to_owned),
@@ -300,6 +326,37 @@ impl McpModule {
         servers
             .values()
             .any(|server| server.status.state == ServerState::Starting)
+    }
+
+    pub fn kill_live_subprocesses(&self) {
+        let handles: Vec<_> = self
+            .inner
+            .live_groups
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        for handle in handles {
+            handle.kill();
+        }
+    }
+
+    pub fn has_live_connections(&self) -> bool {
+        if !self
+            .inner
+            .live_groups
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+        {
+            return true;
+        }
+        let servers = self.inner.servers.read().unwrap_or_else(|e| e.into_inner());
+        servers.values().any(|server| {
+            server.status.state == ServerState::Starting
+                || (server.status.state == ServerState::Ready && server.lazy.is_none())
+        })
     }
 
     pub fn statuses(&self) -> Vec<ServerStatus> {

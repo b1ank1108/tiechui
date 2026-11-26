@@ -14,8 +14,8 @@ use tiechui_plugin_api::model::{ToolCall, ToolSpec};
 use tiechui_plugin_api::process::{ProcessGroup, deadline, seconds};
 use tiechui_plugin_api::serde_json::{self, Value, json};
 use tiechui_plugin_api::{
-    CancellationToken, Concurrency, McpServerDefinition, NetworkConfig, Tool, ToolContext,
-    ToolError, ToolOutput, async_trait,
+    CancellationToken, Concurrency, McpServerDefinition, Tool, ToolContext, ToolError, ToolOutput,
+    async_trait,
 };
 
 use crate::{Inner, ServerState};
@@ -70,14 +70,15 @@ impl ClientHandler for Handler {
 }
 
 async fn connect(
+    inner: &Arc<Inner>,
     definition: &McpServerDefinition,
     cwd: PathBuf,
     handler: Handler,
     cancel: CancellationToken,
     oauth: Option<crate::oauth::OAuthStore>,
-    network: &NetworkConfig,
 ) -> Result<(RunningService<RoleClient, Handler>, Option<ProcessGroup>), ToolError> {
     let config = &definition.config;
+    let network = &inner.network;
     if definition.name.is_empty()
         || !definition
             .name
@@ -101,15 +102,12 @@ async fn connect(
                 &config.env_vars,
                 &env,
             )?;
+            inner.track_group(&mut group);
             let stdout = group
-                .child
-                .stdout
-                .take()
+                .take_stdout()
                 .ok_or_else(|| ToolError("MCP stdout unavailable".into()))?;
             let stdin = group
-                .child
-                .stdin
-                .take()
+                .take_stdin()
                 .ok_or_else(|| ToolError("MCP stdin unavailable".into()))?;
             let service = serve_client_with_ct(handler, (stdout, stdin), cancel)
                 .await
@@ -193,12 +191,12 @@ async fn connect_and_discover(
             elicitation,
         };
         let (service, group) = connect(
+            inner,
             definition,
             cwd,
             handler,
             inner.cancel.child_token(),
             oauth,
-            &inner.network,
         )
         .await?;
         let info = service.peer_info();
@@ -265,16 +263,15 @@ async fn monitor_server(
     inner: Arc<Inner>,
     name: String,
     service: RunningService<RoleClient, Handler>,
-    _group: Option<ProcessGroup>,
+    group: Option<ProcessGroup>,
 ) {
     let stopped = service.cancellation_token();
     let result = tokio::select! {
         _ = inner.cancel.cancelled() => { stopped.cancel(); Ok(()) },
         result = service.waiting() => Err(ToolError(format!("MCP connection closed: {result:?}"))),
     };
-    #[cfg(windows)]
-    if let Some(mut group) = _group {
-        let _ = group.child.kill().await;
+    if let Some(mut group) = group {
+        group.kill_and_wait().await;
     }
     finish_server(&inner, &name, result);
 }

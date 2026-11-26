@@ -25,14 +25,17 @@ pub(crate) fn runtime_error(error: impl ToString) -> Failure {
 
 pub(crate) async fn run(args: &ArgMatches) -> i32 {
     let (signals, mut interrupted) = mpsc::unbounded_channel();
+    let force_quit = CancellationToken::new();
+    let force_signal = force_quit.clone();
     let listener = tokio::spawn(async move {
         let mut count = 0;
         loop {
             match tokio::signal::ctrl_c().await {
                 Ok(()) => {
                     count += 1;
-                    if count == 2 {
-                        std::process::exit(130);
+                    if count >= 2 {
+                        force_signal.cancel();
+                        break;
                     }
                     let _ = signals.send(Ok(()));
                 }
@@ -43,7 +46,11 @@ pub(crate) async fn run(args: &ArgMatches) -> i32 {
             }
         }
     });
-    let result = execute(args, &mut interrupted).await;
+    let result = tokio::select! {
+        biased;
+        _ = force_quit.cancelled() => Ok(130),
+        res = execute(args, &mut interrupted) => res,
+    };
     listener.abort();
     match result {
         Ok(code) => code,
@@ -159,6 +166,7 @@ pub(crate) enum Open {
 
 pub(crate) struct Prepared {
     pub handle: SessionHandle,
+    pub subprocesses: crate::prepare::SessionSubprocesses,
     /// The session's thread id.
     pub id: String,
     pub tui: tiechui_config::TuiConfig,
@@ -221,6 +229,38 @@ pub(crate) fn parse_model(value: &str) -> Result<ModelRef, Failure> {
     })
 }
 
+struct ExecCleanup {
+    shutdown: CancellationToken,
+    subprocesses: crate::prepare::SessionSubprocesses,
+    armed: bool,
+}
+
+impl Drop for ExecCleanup {
+    fn drop(&mut self) {
+        if self.armed {
+            self.shutdown.cancel();
+            self.subprocesses.kill_now();
+        }
+    }
+}
+
+async fn abort_prepare_on_signal(
+    shutdown: &CancellationToken,
+    signal: Option<io::Result<()>>,
+    prepare_fut: impl std::future::Future<Output = Result<Prepared, Failure>>,
+) -> Result<i32, Failure> {
+    shutdown.cancel();
+    if let Ok(prepared) = prepare_fut.await {
+        drop(prepared.handle.submissions);
+        let _ = prepared.handle.task.await;
+        prepared.subprocesses.teardown().await;
+    }
+    signal
+        .ok_or_else(|| runtime_error("signal listener stopped"))?
+        .map_err(runtime_error)?;
+    Ok(130)
+}
+
 async fn execute(
     args: &ArgMatches,
     signals: &mut mpsc::UnboundedReceiver<io::Result<()>>,
@@ -229,21 +269,37 @@ async fn execute(
     let mut warnings = Vec::new();
     let schedules = Default::default();
     let options = Options::from_args(args);
-    let mut handle = tokio::select! {
-        biased;
-        signal = signals.recv() => {
-            shutdown.cancel();
-            signal.ok_or_else(|| runtime_error("signal listener stopped"))?.map_err(runtime_error)?;
-            return Ok(130);
-        }
-        result = prepare(&options, shutdown.clone(), false, Open::Args, SessionEpoch(0), &schedules, &mut warnings) => {
-            for warning in &warnings {
-                eprintln!("{warning}");
+    let prepared = {
+        let prepare_fut = prepare(
+            &options,
+            shutdown.clone(),
+            false,
+            Open::Args,
+            SessionEpoch(0),
+            &schedules,
+            &mut warnings,
+        );
+        tokio::pin!(prepare_fut);
+        tokio::select! {
+            biased;
+            signal = signals.recv() => {
+                return abort_prepare_on_signal(&shutdown, signal, prepare_fut).await;
             }
-            result?.handle
+            result = &mut prepare_fut => result,
         }
     };
+    for warning in &warnings {
+        eprintln!("{warning}");
+    }
+    let prepared = prepared?;
+    let mut handle = prepared.handle;
+    let mut cleanup = ExecCleanup {
+        shutdown: shutdown.clone(),
+        subprocesses: prepared.subprocesses,
+        armed: true,
+    };
     let result = drive(args, signals, &mut handle).await;
+    cleanup.armed = false;
     shutdown.cancel();
     drop(handle.submissions);
     let settled = handle
@@ -251,6 +307,7 @@ async fn execute(
         .await
         .map_err(runtime_error)?
         .map_err(runtime_error);
+    std::mem::take(&mut cleanup.subprocesses).teardown().await;
     let code = result?;
     settled?;
     Ok(code)
