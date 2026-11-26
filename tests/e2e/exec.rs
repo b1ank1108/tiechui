@@ -760,20 +760,22 @@ async fn sigint_during_prepare_reaps_plugin_and_fast_ready_mcp_subprocesses() {
     let plugin_root = fixture.home.join("plugins/sigint-plugin");
     std::fs::create_dir_all(plugin_root.join(".tiechui-plugin")).unwrap();
     let plugin_root = plugin_root.canonicalize().unwrap();
-    let plugin_script = plugin_root.join("server.py");
+    let plugin_script = plugin_root.join("server.sh");
     std::fs::write(
         &plugin_script,
-        r#"#!/usr/bin/env python3
-import json, os, sys, time
-with open(sys.argv[1], "w") as f:
-    f.write(str(os.getpid()))
-for line in sys.stdin:
-    msg = json.loads(line)
-    if msg.get("method") == "initialize":
-        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": msg.get("params", {})}) + "\n")
-        sys.stdout.flush()
-        break
-time.sleep(60)
+        r#"#!/bin/sh
+echo $$ > "$1"
+/usr/bin/awk '
+/"method"[[:space:]]*:[[:space:]]*"initialize"/ {
+    match($0, /"id"[[:space:]]*:[[:space:]]*[^,}]*/)
+    id = substr($0, RSTART, RLENGTH)
+    sub(/^"id"[[:space:]]*:[[:space:]]*/, "", id)
+    printf "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"apiVersion\":1,\"capabilities\":[],\"contributions\":{}}}\n", id
+    fflush()
+    exit
+}
+'
+exec sleep 60
 "#,
     )
     .unwrap();
@@ -784,7 +786,7 @@ time.sleep(60)
             "name": "sigint-plugin",
             "tiechui": { "apiVersion": 1 },
             "extension": {
-                "command": "server.py",
+                "command": "server.sh",
                 "args": [plugin_pid_file.to_string_lossy()],
                 "capabilities": [],
                 "contributions": {}
@@ -808,38 +810,37 @@ time.sleep(60)
     )
     .unwrap();
 
-    let fast_mcp = fixture.root.path().join("fast-mcp.py");
+    let fast_mcp = fixture.root.path().join("fast-mcp.sh");
     std::fs::write(
         &fast_mcp,
-        r#"#!/usr/bin/env python3
-import json, os, sys, time
-for line in sys.stdin:
-    line = line.strip()
-    if not line:
-        continue
-    msg = json.loads(line)
-    if msg.get("method") == "initialize":
-        res = {"protocolVersion": "2025-03-26", "capabilities": {"tools": {}}, "serverInfo": {"name": "fast", "version": "1"}}
-        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": res}) + "\n")
-        sys.stdout.flush()
-    elif msg.get("method") == "tools/list":
-        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"tools": []}}) + "\n")
-        sys.stdout.flush()
-        with open(sys.argv[1], "w") as f:
-            f.write(str(os.getpid()))
-        break
-time.sleep(60)
+        r#"#!/bin/sh
+/usr/bin/awk -v pidfile="$1" -v pid="$$" '
+/"method"[[:space:]]*:[[:space:]]*"initialize"/ {
+    match($0, /"id"[[:space:]]*:[[:space:]]*[^,}]*/)
+    id = substr($0, RSTART, RLENGTH)
+    sub(/^"id"[[:space:]]*:[[:space:]]*/, "", id)
+    printf "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"fast\",\"version\":\"1\"}}}\n", id
+    fflush()
+}
+/"method"[[:space:]]*:[[:space:]]*"tools\/list"/ {
+    match($0, /"id"[[:space:]]*:[[:space:]]*[^,}]*/)
+    id = substr($0, RSTART, RLENGTH)
+    sub(/^"id"[[:space:]]*:[[:space:]]*/, "", id)
+    printf "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"tools\":[]}}\n", id
+    fflush()
+    print pid > pidfile
+    close(pidfile)
+    exit
+}
+'
+exec sleep 60
 "#,
     )
     .unwrap();
     std::fs::set_permissions(&fast_mcp, std::fs::Permissions::from_mode(0o700)).unwrap();
 
-    let slow_mcp = fixture.root.path().join("slow-mcp.py");
-    std::fs::write(
-        &slow_mcp,
-        "#!/usr/bin/env python3\nimport os, sys, time\nwith open(sys.argv[1], 'w') as f:\n    f.write(str(os.getpid()))\ntime.sleep(60)\n",
-    )
-    .unwrap();
+    let slow_mcp = fixture.root.path().join("slow-mcp.sh");
+    std::fs::write(&slow_mcp, "#!/bin/sh\necho $$ > \"$1\"\nexec sleep 60\n").unwrap();
     std::fs::set_permissions(&slow_mcp, std::fs::Permissions::from_mode(0o700)).unwrap();
 
     std::fs::write(

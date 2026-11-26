@@ -560,6 +560,17 @@ async fn wait_end_snapshots(enabled: bool, waiter: &SnapshotWaiter) {
     }
 }
 
+async fn recv_backend_when(
+    enabled: bool,
+    rx: &mut mpsc::Receiver<BackendEvent>,
+) -> Option<BackendEvent> {
+    if enabled {
+        rx.recv().await
+    } else {
+        std::future::pending().await
+    }
+}
+
 fn record_external_snapshot(
     home: &std::path::Path,
     cwd: &std::path::Path,
@@ -671,12 +682,13 @@ impl Session {
         loop {
             let deadline = self.interrupt_at;
             let waiting_end = self.waiting_on_end_snapshots();
+            let can_read_backend = self.starting_turn.is_none();
             let step = tokio::select! {
                 biased;
                 () = shutdown.cancelled() => DriveStep::Stop,
                 submission = ops.recv() => DriveStep::Op(submission),
-                event = self.backend_events.recv() => DriveStep::Backend(event),
                 () = wait_start_snapshot(&mut self.starting_turn) => DriveStep::StartSnapshotReady,
+                event = recv_backend_when(can_read_backend, &mut self.backend_events) => DriveStep::Backend(event),
                 () = wait_end_snapshots(waiting_end, &self.end_snapshots) => DriveStep::EndSnapshotsIdle,
                 () = sleep_until_opt(deadline) => DriveStep::Expired,
             };
@@ -695,16 +707,16 @@ impl Session {
     }
 
     async fn apply_step(&mut self, step: DriveStep) -> Result<bool, String> {
-        match step {
+        let result = match step {
             DriveStep::Stop | DriveStep::Op(None) => return Ok(false),
-            DriveStep::Op(Some(submission)) => self.handle_op(submission).await?,
-            DriveStep::Backend(Some(event)) => self.handle_backend(event).await?,
-            DriveStep::Backend(None) => return Err(format!("{} exited", self.runtime)),
-            DriveStep::StartSnapshotReady => self.finish_starting_turn().await?,
-            DriveStep::EndSnapshotsIdle => self.drain_queue().await?,
-            DriveStep::Expired => self.interrupt_expired().await?,
-        }
-        Ok(true)
+            DriveStep::Op(Some(submission)) => self.handle_op(submission).await,
+            DriveStep::Backend(Some(event)) => self.handle_backend(event).await,
+            DriveStep::Backend(None) => Err(format!("{} exited", self.runtime)),
+            DriveStep::StartSnapshotReady => self.finish_starting_turn().await,
+            DriveStep::EndSnapshotsIdle => self.drain_queue().await,
+            DriveStep::Expired => self.interrupt_expired().await,
+        };
+        result.map(|()| true)
     }
 
     async fn close(&mut self, error: Option<&str>) {
@@ -2986,33 +2998,49 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn end_of_turn_snapshot_runs_async_without_delaying_turn_completed_and_serializes_next_turn()
-     {
-        use tiechui_module_rewind::store::{SnapshotRecord, Store as RewindStore};
+    struct DelayedSnapshotRig {
+        _root: tempfile::TempDir,
+        home: PathBuf,
+        cwd: PathBuf,
+        calls: Arc<Mutex<Vec<String>>>,
+        backend_tx: mpsc::Sender<BackendEvent>,
+        opened: Opened,
+        shutdown: CancellationToken,
+    }
 
+    async fn open_delayed_snapshot_rig(delay_ms: u64, init_git: bool) -> DelayedSnapshotRig {
         let root = tempfile::tempdir().unwrap();
         let home = root.path().join("home");
         let cwd = root.path().join("repo");
         std::fs::create_dir_all(&home).unwrap();
         std::fs::create_dir_all(&cwd).unwrap();
-        let git = |args: &[&str]| {
-            let out = std::process::Command::new("git")
-                .current_dir(&cwd)
-                .args(args)
-                .env("GIT_AUTHOR_NAME", "Tiechui")
-                .env("GIT_AUTHOR_EMAIL", "tiechui@example.com")
-                .env("GIT_COMMITTER_NAME", "Tiechui")
-                .env("GIT_COMMITTER_EMAIL", "tiechui@example.com")
-                .output()
-                .unwrap();
-            assert!(out.status.success(), "git {args:?}: {out:?}");
-        };
-        git(&["init", "-q"]);
-        std::fs::write(cwd.join("file.txt"), "v0\n").unwrap();
-        git(&["add", "."]);
-        git(&["commit", "-q", "-m", "init"]);
-
+        if init_git {
+            for args in [
+                &["init", "-q"][..],
+                &["config", "user.name", "Tiechui"][..],
+                &["config", "user.email", "tiechui@example.com"][..],
+            ] {
+                assert!(
+                    std::process::Command::new("git")
+                        .current_dir(&cwd)
+                        .args(args)
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+            }
+            std::fs::write(cwd.join("file.txt"), "v0\n").unwrap();
+            for args in [&["add", "."][..], &["commit", "-q", "-m", "init"][..]] {
+                assert!(
+                    std::process::Command::new("git")
+                        .current_dir(&cwd)
+                        .args(args)
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+            }
+        }
         let calls = Arc::new(Mutex::new(Vec::new()));
         let (backend_tx, backend_rx) = mpsc::channel(32);
         let mock = Mock {
@@ -3023,8 +3051,8 @@ mod tests {
         };
         let shutdown = CancellationToken::new();
         let mut config = SessionConfig::new(home.clone(), Open::New { cwd: cwd.clone() });
-        config.end_snapshot_delay = Some(Duration::from_millis(500));
-        let opened = open_session(
+        config.end_snapshot_delay = Some(Duration::from_millis(delay_ms));
+        let mut opened = open_session(
             "mock",
             RuntimeCapabilities::minimal(),
             Box::new(mock),
@@ -3033,57 +3061,81 @@ mod tests {
         )
         .await
         .unwrap();
-        let mut events = opened.handle.events;
-        let submissions = opened.handle.submissions;
-        let waiter = opened.end_snapshots;
-        let thread_id = ThreadId(opened.id.clone());
-
-        async fn recv_until(
-            events: &mut broadcast::Receiver<Event>,
-            pred: fn(&EventKind) -> bool,
-        ) -> EventKind {
-            loop {
-                let ev = tokio::time::timeout(Duration::from_secs(5), events.recv())
-                    .await
-                    .unwrap()
-                    .unwrap();
-                if pred(&ev.event) {
-                    return ev.event;
-                }
-            }
-        }
-        recv_until(&mut events, |k| {
+        recv_matching(&mut opened.handle.events, |k| {
             matches!(k, EventKind::ThreadStarted { .. })
         })
         .await;
+        DelayedSnapshotRig {
+            _root: root,
+            home,
+            cwd,
+            calls,
+            backend_tx,
+            opened,
+            shutdown,
+        }
+    }
 
+    async fn recv_matching(
+        events: &mut broadcast::Receiver<Event>,
+        pred: impl Fn(&EventKind) -> bool,
+    ) -> EventKind {
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(5), events.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if pred(&ev.event) {
+                return ev.event;
+            }
+        }
+    }
+
+    async fn send_rig_follow_up(
+        submissions: &mpsc::Sender<Submission>,
+        thread_id: &str,
+        sub_id: &str,
+        text: &str,
+    ) {
         submissions
             .send(Submission {
-                id: SubmissionId("s1".into()),
-                thread_id: thread_id.clone(),
+                id: SubmissionId(sub_id.into()),
+                thread_id: ThreadId(thread_id.into()),
                 epoch: SessionEpoch(0),
                 op: Op::UserInput {
-                    content: vec![InputContent::Text { text: "t1".into() }],
+                    content: vec![InputContent::Text { text: text.into() }],
                     delivery: InputDelivery::FollowUp,
                 },
             })
             .await
             .unwrap();
-        let EventKind::TurnStarted { turn: t1 } = recv_until(&mut events, started).await else {
+    }
+
+    #[tokio::test]
+    async fn end_of_turn_snapshot_runs_async_without_delaying_turn_completed_and_serializes_next_turn()
+     {
+        use tiechui_module_rewind::store::{SnapshotRecord, Store as RewindStore};
+
+        let mut rig = open_delayed_snapshot_rig(500, true).await;
+        let id = rig.opened.id.clone();
+        send_rig_follow_up(&rig.opened.handle.submissions, &id, "s1", "t1").await;
+        let EventKind::TurnStarted { turn: t1 } =
+            recv_matching(&mut rig.opened.handle.events, started).await
+        else {
             unreachable!();
         };
         tokio::time::timeout(Duration::from_secs(5), async {
-            while calls.lock().unwrap().is_empty() {
+            while rig.calls.lock().unwrap().is_empty() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
         .expect("start_turn not called after start snapshot");
-        std::fs::write(cwd.join("file.txt"), "v1\n").unwrap();
+        std::fs::write(rig.cwd.join("file.txt"), "v1\n").unwrap();
 
         let sent_complete = std::time::Instant::now();
-        backend_tx.send(completed()).await.unwrap();
-        recv_until(&mut events, is_turn_completed).await;
+        rig.backend_tx.send(completed()).await.unwrap();
+        recv_matching(&mut rig.opened.handle.events, is_turn_completed).await;
         let completed_latency = sent_complete.elapsed();
         assert!(
             completed_latency < Duration::from_millis(50),
@@ -3091,35 +3143,25 @@ mod tests {
         );
 
         let after_completed = std::time::Instant::now();
-        submissions
-            .send(Submission {
-                id: SubmissionId("s2".into()),
-                thread_id: thread_id.clone(),
-                epoch: SessionEpoch(0),
-                op: Op::UserInput {
-                    content: vec![InputContent::Text { text: "t2".into() }],
-                    delivery: InputDelivery::FollowUp,
-                },
-            })
-            .await
-            .unwrap();
+        send_rig_follow_up(&rig.opened.handle.submissions, &id, "s2", "t2").await;
 
-        let ((), next_started) = tokio::join!(
+        let waiter = rig.opened.end_snapshots.clone();
+        let events = &mut rig.opened.handle.events;
+        let ((), (_, t2_started_elapsed)) = tokio::join!(
             async {
                 waiter.wait().await;
             },
             async {
-                let ev = recv_until(&mut events, started).await;
+                let ev = recv_matching(events, started).await;
                 (ev, after_completed.elapsed())
             }
         );
-        let (_, t2_started_elapsed) = next_started;
         assert!(
             t2_started_elapsed >= Duration::from_millis(400),
             "next turn started before end snapshot finished: {t2_started_elapsed:?}"
         );
 
-        let rewind = RewindStore::new(&home.join("state/rewind"), &cwd, &opened.id).unwrap();
+        let rewind = RewindStore::new(&rig.home.join("state/rewind"), &rig.cwd, &id).unwrap();
         let end_snap = rewind
             .snapshot(&tiechui_module_rewind::end_anchor(&t1.id.0))
             .unwrap();
@@ -3128,8 +3170,8 @@ mod tests {
             "expected ready end snapshot: {end_snap:?}"
         );
 
-        shutdown.cancel();
-        let _ = opened.handle.task.await;
+        rig.shutdown.cancel();
+        let _ = rig.opened.handle.task.await;
     }
 
     #[test]
@@ -3232,112 +3274,32 @@ mod tests {
 
     #[tokio::test]
     async fn delayed_end_snapshot_keeps_drive_loop_responsive_to_retract_and_busy() {
-        let root = tempfile::tempdir().unwrap();
-        let home = root.path().join("home");
-        let cwd = root.path().join("repo");
-        std::fs::create_dir_all(&home).unwrap();
-        std::fs::create_dir_all(&cwd).unwrap();
-
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let (backend_tx, backend_rx) = mpsc::channel(32);
-        let mock = Mock {
-            calls: calls.clone(),
-            events: Some(backend_rx),
-            steer: Steered::Accepted,
-            start_errors: Arc::default(),
-        };
-        let shutdown = CancellationToken::new();
-        let mut config = SessionConfig::new(home, Open::New { cwd });
-        config.end_snapshot_delay = Some(Duration::from_millis(600));
-        let opened = open_session(
-            "mock",
-            RuntimeCapabilities::minimal(),
-            Box::new(mock),
-            config,
-            shutdown.clone(),
-        )
-        .await
-        .unwrap();
-        let mut events = opened.handle.events;
-        let submissions = opened.handle.submissions;
-        let state = opened.handle.state;
-        let thread_id = ThreadId(opened.id);
-
-        loop {
-            let ev = tokio::time::timeout(Duration::from_secs(5), events.recv())
-                .await
-                .unwrap()
-                .unwrap();
-            if matches!(ev.event, EventKind::ThreadStarted { .. }) {
-                break;
-            }
-        }
-
-        submissions
-            .send(Submission {
-                id: SubmissionId("s1".into()),
-                thread_id: thread_id.clone(),
-                epoch: SessionEpoch(0),
-                op: Op::UserInput {
-                    content: vec![InputContent::Text { text: "t1".into() }],
-                    delivery: InputDelivery::FollowUp,
-                },
-            })
-            .await
-            .unwrap();
-        loop {
-            let ev = tokio::time::timeout(Duration::from_secs(5), events.recv())
-                .await
-                .unwrap()
-                .unwrap();
-            if matches!(ev.event, EventKind::TurnStarted { .. }) {
-                break;
-            }
-        }
-        backend_tx.send(completed()).await.unwrap();
-        loop {
-            let ev = tokio::time::timeout(Duration::from_secs(5), events.recv())
-                .await
-                .unwrap()
-                .unwrap();
-            if matches!(ev.event, EventKind::TurnCompleted { .. }) {
-                break;
-            }
-        }
+        let mut rig = open_delayed_snapshot_rig(600, false).await;
+        let id = rig.opened.id.clone();
+        send_rig_follow_up(&rig.opened.handle.submissions, &id, "s1", "t1").await;
+        recv_matching(&mut rig.opened.handle.events, started).await;
+        rig.backend_tx.send(completed()).await.unwrap();
+        recv_matching(&mut rig.opened.handle.events, is_turn_completed).await;
 
         let retract_started = std::time::Instant::now();
-        submissions
-            .send(Submission {
-                id: SubmissionId("s2".into()),
-                thread_id: thread_id.clone(),
-                epoch: SessionEpoch(0),
-                op: Op::UserInput {
-                    content: vec![InputContent::Text { text: "t2".into() }],
-                    delivery: InputDelivery::FollowUp,
-                },
-            })
-            .await
-            .unwrap();
-        loop {
-            let ev = tokio::time::timeout(Duration::from_secs(5), events.recv())
-                .await
-                .unwrap()
-                .unwrap();
-            if matches!(&ev.event, EventKind::QueueUpdated { follow_up, .. } if follow_up.len() == 1)
-            {
-                break;
-            }
-        }
-        let (proj, _) = state.resync();
+        send_rig_follow_up(&rig.opened.handle.submissions, &id, "s2", "t2").await;
+        recv_matching(
+            &mut rig.opened.handle.events,
+            |k| matches!(k, EventKind::QueueUpdated { follow_up, .. } if follow_up.len() == 1),
+        )
+        .await;
+        let (proj, _) = rig.opened.handle.state.resync();
         assert!(
             proj.busy(),
             "session must report busy while queued turn awaits end snapshot"
         );
 
-        submissions
+        rig.opened
+            .handle
+            .submissions
             .send(Submission {
                 id: SubmissionId("s3".into()),
-                thread_id: thread_id.clone(),
+                thread_id: ThreadId(id),
                 epoch: SessionEpoch(0),
                 op: Op::Retract {
                     submission_ids: vec![SubmissionId("s2".into())],
@@ -3345,25 +3307,21 @@ mod tests {
             })
             .await
             .unwrap();
-        loop {
-            let ev = tokio::time::timeout(Duration::from_secs(5), events.recv())
-                .await
-                .unwrap()
-                .unwrap();
-            if matches!(&ev.event, EventKind::InputRetracted { inputs } if inputs.len() == 1) {
-                break;
-            }
-        }
+        recv_matching(
+            &mut rig.opened.handle.events,
+            |k| matches!(k, EventKind::InputRetracted { inputs } if inputs.len() == 1),
+        )
+        .await;
         assert!(
             retract_started.elapsed() < Duration::from_millis(250),
             "retract blocked on end snapshot: {:?}",
             retract_started.elapsed()
         );
-        opened.end_snapshots.wait().await;
+        rig.opened.end_snapshots.wait().await;
         tokio::time::sleep(Duration::from_millis(50)).await;
-        assert_eq!(*calls.lock().unwrap(), ["turn t1"]);
+        assert_eq!(*rig.calls.lock().unwrap(), ["turn t1"]);
 
-        shutdown.cancel();
-        let _ = opened.handle.task.await;
+        rig.shutdown.cancel();
+        let _ = rig.opened.handle.task.await;
     }
 }

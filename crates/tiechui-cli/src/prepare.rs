@@ -221,13 +221,13 @@ pub(crate) async fn run(
         epoch,
         schedules,
     };
-    run_with_hook(input, warnings, || Ok(())).await
+    run_with_hook(input, warnings, std::future::ready(Ok(()))).await
 }
 
 async fn run_with_hook(
     input: AssemblyInput<'_>,
     warnings: &mut Vec<String>,
-    after_runtime: impl FnOnce() -> Result<(), Failure>,
+    after_runtime: impl std::future::Future<Output = Result<(), Failure>>,
 ) -> Result<Prepared, Failure> {
     let mut guard = StartupGuard::new(input.cancel.child_token());
     let mut registry = None;
@@ -249,13 +249,13 @@ async fn run_staged(
     warnings: &mut Vec<String>,
     guard: &mut StartupGuard,
     registry_slot: &mut Option<Registry>,
-    after_runtime: impl FnOnce() -> Result<(), Failure>,
+    after_runtime: impl std::future::Future<Output = Result<(), Failure>>,
 ) -> Result<Prepared, Failure> {
     let stage_cancel = guard.token();
     let (env, session, prompts) =
         prepare_stages(&input, &stage_cancel, warnings, guard, registry_slot).await?;
     check_stage_cancel(&stage_cancel)?;
-    after_runtime()?;
+    after_runtime.await?;
     check_stage_cancel(&stage_cancel)?;
     let registry = registry_slot
         .take()
@@ -1381,7 +1381,8 @@ time.sleep(60)
             epoch: SessionEpoch(0),
             schedules: &schedules,
         };
-        let err = run_with_hook(input, &mut warnings, || {
+        let err = run_with_hook(input, &mut warnings, async {
+            wait_for_file(&mcp_pid_file).await;
             Err(config_error("injected post-mcp failure"))
         })
         .await
@@ -1396,12 +1397,7 @@ time.sleep(60)
         assert_pid_terminated(mcp_pid, "mcp").await;
     }
 
-    const SLOW_MCP_SCRIPT: &str = r#"#!/usr/bin/env python3
-import os, sys, time
-with open(sys.argv[1], "w") as f:
-    f.write(str(os.getpid()))
-time.sleep(60)
-"#;
+    const SLOW_MCP_SCRIPT: &str = "#!/bin/sh\necho $$ > \"$1\"\nexec sleep 60\n";
 
     async fn wait_for_file(path: &Path) {
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -1534,24 +1530,32 @@ time.sleep(60)
             let mut warnings = Vec::new();
             let schedules = Schedules::default();
             let cancel = CancellationToken::new();
-            let mut fut = Box::pin(run(
-                &options,
-                cancel.clone(),
-                false,
-                Open::Args,
-                SessionEpoch(0),
-                &schedules,
-                &mut warnings,
-            ));
+            let input = AssemblyInput {
+                options: &options,
+                cancel: cancel.clone(),
+                interactive: false,
+                open: Open::Args,
+                epoch: SessionEpoch(0),
+                schedules: &schedules,
+            };
+            let hook_cancel = cancel.clone();
+            let hook_plugin = plugin_pid_file.clone();
+            let hook_fast = fast_pid_file.clone();
+            let hook_slow = slow_pid_file.clone();
+            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+            let mut fut = Box::pin(run_with_hook(input, &mut warnings, async move {
+                wait_for_file(&hook_plugin).await;
+                wait_for_file(&hook_fast).await;
+                wait_for_file(&hook_slow).await;
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                let _ = ready_tx.send(());
+                hook_cancel.cancelled().await;
+                Err(runtime_error("session preparation cancelled"))
+            }));
 
             tokio::select! {
                 res = &mut fut => panic!("prepare finished unexpectedly: {:?}", res.err()),
-                () = async {
-                    wait_for_file(&plugin_pid_file).await;
-                    wait_for_file(&fast_pid_file).await;
-                    wait_for_file(&slow_pid_file).await;
-                    tokio::time::sleep(Duration::from_millis(30)).await;
-                } => {}
+                ready = ready_rx => ready.unwrap(),
             }
 
             let plugin_pid = read_pid(&plugin_pid_file);
