@@ -1381,7 +1381,6 @@ async fn external_fake_bot_session_cli_commands_steer_interrupt_enforce_credenti
 
     let fixture = Fixture::new();
 
-    // Non-Bot CLI invocation without CHUI_BOT_SESSION_FILE fails with non-zero exit code.
     let no_cred = support::command()
         .env("HOME", fixture.root.path())
         .env("TIECHUI_HOME", &fixture.home)
@@ -1396,7 +1395,6 @@ async fn external_fake_bot_session_cli_commands_steer_interrupt_enforce_credenti
         "expected stderr diagnostic when CHUI_BOT_SESSION_FILE is absent"
     );
 
-    // Prepare initial script so we can open sessions.
     fixture.script(json!({
         "steer": "accept",
         "turns": [
@@ -1406,7 +1404,6 @@ async fn external_fake_bot_session_cli_commands_steer_interrupt_enforce_credenti
 
     let mut client = fixture.client().await;
 
-    // Open target external session in normal project cwd and start a hanging turn.
     let target = open_fake(&mut client, &fixture).await;
     let target_id = target.thread_id.0.clone();
     client
@@ -1419,7 +1416,6 @@ async fn external_fake_bot_session_cli_commands_steer_interrupt_enforce_credenti
         .until(|kind| matches!(kind, EventKind::TurnStarted { .. }))
         .await;
 
-    // Create Bot and verify AGENTS.md contains `<chui> bot session list|read|send|stop`.
     let bot: BotRecord = serde_json::from_value(
         client
             .ok(
@@ -1440,9 +1436,6 @@ async fn external_fake_bot_session_cli_commands_steer_interrupt_enforce_credenti
     let list_out_path = fixture.root.path().join("bot-list.json");
     let read_out_path = fixture.root.path().join("bot-read.json");
 
-    // Script for the Bot's `fake` session:
-    // 1. Dump env & run `chui bot session list --json` and `read --json`
-    // 2. Request command approval, then run `chui bot session send` and `chui bot session stop`!
     let inspect_cmd = format!(
         "env > '{}' && '{}' bot session list --json > '{}' && '{}' bot session read '{}' --limit 5 --json > '{}'",
         env_dump_path.display(),

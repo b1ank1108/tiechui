@@ -23,8 +23,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 pub use bots::{
-    BotPromptContext, BotRegistry, MEMORY_PROMPT_MAX_LINES, bot_error_message, bot_for_cwd,
-    is_invalid_bot_error, is_path_within, is_under_bots_root, list_bots, load_bot_prompt_context,
+    BotError, BotErrorKind, BotPromptContext, BotRegistry, BotResult, MEMORY_PROMPT_MAX_LINES,
+    bot_for_cwd, is_path_within, is_under_bots_root, list_bots, load_bot_prompt_context,
 };
 pub use fs::{create, delete, list, mkdir, read, rename, tree, tree_with_home, write};
 pub use git::{
@@ -126,10 +126,10 @@ impl Workspace {
         }
     }
 
-    pub fn bots(&self) -> Result<&bots::BotRegistry> {
+    pub fn bots(&self) -> BotResult<&bots::BotRegistry> {
         self.bots
             .as_ref()
-            .ok_or_else(|| Error("workspace has no home directory".into()))
+            .ok_or_else(|| BotError::internal("workspace has no home directory"))
     }
 
     fn configured_terminal_shell(&self) -> Option<String> {

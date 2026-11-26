@@ -318,7 +318,6 @@ async fn native_bot_tools_list_read_steer_with_approval_and_yolo_wake_persisted_
         "regular project session leaked bot tools: {reg_tool_names:?}"
     );
 
-    // 3. Start slow running turn on proj_running.
     let running_snap: Snapshot = serde_json::from_value(
         client
             .ok(
@@ -728,8 +727,6 @@ async fn agy_bot_session_preserves_credential_env_across_yolo_restart_and_queues
     )
     .unwrap();
 
-    // Open an `agy` Bot session and switch to `yolo` (triggers `restart_and_resume`), verifying
-    // `CHUI_BOT_SESSION_FILE` is injected on both spawns and no token env var is leaked.
     let agy_bot_snap: Snapshot = serde_json::from_value(
         client
             .ok("session/open", json!({ "cwd": bot.path, "runtime": "agy" }))

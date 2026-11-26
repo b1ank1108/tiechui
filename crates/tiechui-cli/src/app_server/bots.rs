@@ -55,20 +55,19 @@ pub(super) async fn handle(server: &Arc<Server>, method: &str, params: Value) ->
 }
 
 #[cfg(feature = "workspace")]
-fn map_bot_err(error: tiechui_workspace::Error) -> rpc::Error {
-    let invalid_input = tiechui_workspace::is_invalid_bot_error(&error);
-    let msg = tiechui_workspace::bot_error_message(error);
-    if invalid_input {
-        invalid(msg)
-    } else {
-        internal(msg)
+fn map_bot_err(error: tiechui_workspace::BotError) -> rpc::Error {
+    match error.kind {
+        tiechui_workspace::BotErrorKind::InvalidInput => invalid(error.message),
+        tiechui_workspace::BotErrorKind::Internal => internal(error.message),
     }
 }
 
 #[cfg(feature = "workspace")]
 async fn run_bot_op<T: Send + 'static>(
     server: &Server,
-    work: impl FnOnce(&tiechui_workspace::BotRegistry) -> tiechui_workspace::Result<T> + Send + 'static,
+    work: impl FnOnce(&tiechui_workspace::BotRegistry) -> tiechui_workspace::BotResult<T>
+    + Send
+    + 'static,
 ) -> Result<T, rpc::Error> {
     let ws = server.workspace.clone();
     tokio::task::spawn_blocking(move || work(ws.bots()?))
@@ -121,7 +120,7 @@ fn validate_runtime_and_model(
 #[cfg(feature = "workspace")]
 async fn broadcast_bots_changed(server: &Arc<Server>) -> Result<(), rpc::Error> {
     let ws = server.workspace.clone();
-    let bots = blocking(move |_| ws.bots().and_then(|b| b.list()).map_err(|e| e.0)).await?;
+    let bots = blocking(move |_| ws.bots().and_then(|b| b.list()).map_err(|e| e.message)).await?;
     server.notify("bots/changed", BotsChanged { bots });
     Ok(())
 }
@@ -153,21 +152,29 @@ async fn create(server: &Arc<Server>, params: Value) -> Reply {
 }
 
 #[cfg(feature = "workspace")]
+fn effective_runtime<'a>(patch: Option<&'a str>, current: &'a str) -> &'a str {
+    let Some(raw) = patch else {
+        return current;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        DEFAULT_RUNTIME
+    } else {
+        trimmed
+    }
+}
+
+#[cfg(feature = "workspace")]
 fn validate_update_target(
     server: &Server,
     old_bot: &BotRecord,
     params: &BotUpdateParams,
 ) -> Result<(), rpc::Error> {
-    let effective_rt = params
-        .defaults
-        .runtime
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&old_bot.runtime);
+    let effective_rt = effective_runtime(params.defaults.runtime.as_deref(), &old_bot.runtime);
     let next_model = match &params.defaults.model {
         Some(opt) => opt.as_deref(),
-        None => old_bot.model.as_deref(),
+        None if effective_rt == old_bot.runtime => old_bot.model.as_deref(),
+        None => None,
     };
     validate_runtime_and_model(server, effective_rt, next_model)
 }
@@ -281,13 +288,7 @@ fn resolve_reset_defaults(
     params: &BotResetHomeParams,
 ) -> Result<EffectiveSessionDefaults, rpc::Error> {
     let patch = &params.defaults;
-    let runtime = patch
-        .runtime
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&bot.runtime)
-        .to_owned();
+    let runtime = effective_runtime(patch.runtime.as_deref(), &bot.runtime).to_owned();
     let model = match &patch.model {
         Some(opt) => opt
             .as_deref()

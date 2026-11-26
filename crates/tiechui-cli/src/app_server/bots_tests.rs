@@ -496,3 +496,91 @@ async fn bots_session_list_isolation_archive_trash_and_dual_delete_policies() {
     assert_doctor_ok(&home).await;
     client.close().await;
 }
+
+#[tokio::test]
+async fn bots_update_resets_cross_runtime_model_when_switching_runtime_without_model() {
+    let Some(home) = isolated_home_child(
+        "TC_BOTS_RUNTIME_SWITCH_HOME",
+        "app_server::bots_tests::bots_update_resets_cross_runtime_model_when_switching_runtime_without_model",
+    ) else {
+        return;
+    };
+    tiechui_config::private::create_dir_all(&home).unwrap();
+    let mut client = new_configured_client(&home).await;
+
+    let claude_bot: BotRecord = client
+        .call_ok(
+            "bots/create",
+            json!({
+                "name": "Claude Reviewer",
+                "runtime": "claude",
+                "model": "opus"
+            }),
+        )
+        .await;
+    assert_eq!(claude_bot.runtime, "claude");
+    assert_eq!(claude_bot.model.as_deref(), Some("opus"));
+
+    let switched_to_chui: BotRecord = client
+        .call_ok(
+            "bots/update",
+            json!({
+                "bot_id": claude_bot.id,
+                "runtime": "chui"
+            }),
+        )
+        .await;
+    assert_eq!(switched_to_chui.runtime, "chui");
+    assert_eq!(switched_to_chui.model, None);
+
+    let with_native_model: BotRecord = client
+        .call_ok(
+            "bots/update",
+            json!({
+                "bot_id": claude_bot.id,
+                "model": "fixture/m1"
+            }),
+        )
+        .await;
+    assert_eq!(with_native_model.runtime, "chui");
+    assert_eq!(with_native_model.model.as_deref(), Some("fixture/m1"));
+
+    let kept_on_same_rt: BotRecord = client
+        .call_ok(
+            "bots/update",
+            json!({
+                "bot_id": claude_bot.id,
+                "runtime": "chui",
+                "name": "Native Reviewer"
+            }),
+        )
+        .await;
+    assert_eq!(kept_on_same_rt.model.as_deref(), Some("fixture/m1"));
+
+    let switched_to_codex: BotRecord = client
+        .call_ok(
+            "bots/update",
+            json!({
+                "bot_id": claude_bot.id,
+                "runtime": "codex"
+            }),
+        )
+        .await;
+    assert_eq!(switched_to_codex.runtime, "codex");
+    assert_eq!(switched_to_codex.model, None);
+
+    let bad_explicit = client
+        .call(
+            "bots/update",
+            json!({
+                "bot_id": claude_bot.id,
+                "runtime": "chui",
+                "model": "opus"
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(bad_explicit["code"], -32602);
+
+    client.close().await;
+}
