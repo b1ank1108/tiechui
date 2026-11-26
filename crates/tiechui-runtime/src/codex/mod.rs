@@ -581,11 +581,13 @@ impl Backend for CodexBackend {
         }
         let binary =
             resolve_in_path("codex", self.launch.path.as_deref()).ok_or("codex is not on PATH")?;
-        let mut process = Process::spawn(
+        let mut process = Process::spawn_env(
             &binary,
             &["app-server", "--listen", "stdio://"],
             &params.cwd,
             self.launch.path.as_ref(),
+            |_| false,
+            &params.env,
         )
         .map_err(|error| format!("cannot start {}: {error}", binary.display()))?;
         let (stdin, stdout, stderr) = process.take_stdio("codex")?;

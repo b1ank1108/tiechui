@@ -112,6 +112,8 @@ impl Driver for FakeDriver {
             next_steer: 1,
             shared: Arc::default(),
             model: catalogue().remove(0),
+            cwd: PathBuf::new(),
+            env: Vec::new(),
         }))
     }
 }
@@ -130,6 +132,8 @@ struct FakeBackend {
     next_steer: u64,
     shared: Arc<Shared>,
     model: ModelInfo,
+    cwd: PathBuf,
+    env: Vec<(String, String)>,
 }
 
 const LEVELS: [ThinkingLevel; 4] = [
@@ -204,6 +208,8 @@ impl Backend for FakeBackend {
             params.model.as_deref().unwrap_or("none"),
             params.thinking.map_or_else(|| "none".into(), level_name),
         ));
+        self.cwd = params.cwd.clone();
+        self.env = params.env.clone();
         if let Some(model) = catalogue()
             .into_iter()
             .find(|model| Some(&model.id) == params.model.as_ref())
@@ -231,7 +237,13 @@ impl Backend for FakeBackend {
             .ok_or_else(|| format!("the script has no turn {}", self.next_turn))?;
         self.next_turn += 1;
         let events = self.events.clone().ok_or("the backend is not started")?;
-        tokio::spawn(play(steps, events, self.shared.clone()));
+        tokio::spawn(play(
+            steps,
+            events,
+            self.shared.clone(),
+            self.cwd.clone(),
+            self.env.clone(),
+        ));
         Ok(TurnStart::Started)
     }
 
@@ -336,15 +348,25 @@ impl Backend for FakeBackend {
 struct Player {
     events: mpsc::Sender<BackendEvent>,
     shared: Arc<Shared>,
+    cwd: PathBuf,
+    env: Vec<(String, String)>,
     counter: u64,
     ended: bool,
     idled: bool,
 }
 
-async fn play(steps: Vec<Value>, events: mpsc::Sender<BackendEvent>, shared: Arc<Shared>) {
+async fn play(
+    steps: Vec<Value>,
+    events: mpsc::Sender<BackendEvent>,
+    shared: Arc<Shared>,
+    cwd: PathBuf,
+    env: Vec<(String, String)>,
+) {
     let mut player = Player {
         events,
         shared,
+        cwd,
+        env,
         counter: 0,
         ended: false,
         idled: false,
@@ -509,12 +531,15 @@ impl Player {
         let command = step["command"].as_str().unwrap_or_default();
         let call_raw = self.id("call");
         let result_raw = self.id("result");
-        let is_error = step["is_error"].as_bool().unwrap_or(false);
-        let output = tool_output(
-            step["output"].as_str().unwrap_or_default(),
-            is_error,
-            Value::Null,
-        );
+        let (text, is_error) = if step["exec"].as_bool() == Some(true) {
+            exec_fake_command(command, &self.cwd, &self.env).await
+        } else {
+            (
+                step["output"].as_str().unwrap_or_default().to_owned(),
+                step["is_error"].as_bool().unwrap_or(false),
+            )
+        };
+        let output = tool_output(&text, is_error, Value::Null);
         if let Some((parent_call, agent)) = parent {
             let call = agents::scoped(agent, &call_raw);
             let result = agents::scoped(agent, &result_raw);
@@ -680,4 +705,53 @@ fn final_state(step: &Value) -> SubagentState {
         Some("running") => SubagentState::Running,
         _ => SubagentState::Completed,
     }
+}
+
+async fn exec_fake_command(
+    command: &str,
+    cwd: &std::path::Path,
+    env: &[(String, String)],
+) -> (String, bool) {
+    let (prog, flag) = if cfg!(windows) {
+        ("cmd", "/C")
+    } else {
+        ("/bin/sh", "-c")
+    };
+    let run_dir = if cwd.is_dir() {
+        cwd
+    } else {
+        std::path::Path::new(".")
+    };
+    let spawned = crate::process::Process::spawn_env(
+        std::path::Path::new(prog),
+        &[flag, command],
+        run_dir,
+        None,
+        |_| false,
+        env,
+    );
+    let mut proc = match spawned {
+        Ok(proc) => proc,
+        Err(error) => return (error.to_string(), true),
+    };
+    drop(proc.stdin.take());
+    collect_fake_output(&mut proc).await
+}
+
+async fn collect_fake_output(proc: &mut crate::process::Process) -> (String, bool) {
+    use tokio::io::AsyncReadExt;
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    if let Some(mut out) = proc.stdout.take() {
+        let _ = out.read_to_end(&mut stdout).await;
+    }
+    if let Some(mut err) = proc.stderr.take() {
+        let _ = err.read_to_end(&mut stderr).await;
+    }
+    let ok = proc.child.wait().await.is_ok_and(|s| s.success());
+    let mut combined = String::from_utf8_lossy(&stdout).into_owned();
+    if !stderr.is_empty() {
+        combined.push_str(&String::from_utf8_lossy(&stderr));
+    }
+    (combined, !ok)
 }

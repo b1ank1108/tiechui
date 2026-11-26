@@ -2,6 +2,7 @@
 //! message per line. Each session runs as in the TUI, with approvals sent to the client.
 
 mod agents;
+mod bot_sessions;
 mod bots;
 #[cfg(all(test, feature = "workspace"))]
 mod bots_tests;
@@ -137,6 +138,15 @@ struct Live {
     clients: Mutex<SessionClients>,
     input_sync: tokio::sync::Mutex<()>,
     end_snapshots: Option<tiechui_runtime::SnapshotWaiter>,
+    bot_lease: Mutex<Option<Arc<dyn crate::bot::BotCredentialHandle>>>,
+}
+
+impl Live {
+    fn revoke_bot_credential(&self) {
+        if let Some(lease) = lock(&self.bot_lease).take() {
+            lease.revoke();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -164,6 +174,7 @@ impl Live {
             clients: Mutex::default(),
             input_sync: tokio::sync::Mutex::new(()),
             end_snapshots: None,
+            bot_lease: Mutex::new(None),
         })
     }
 }
@@ -176,6 +187,7 @@ struct Attached {
     runtime: String,
     capabilities: RuntimeCapabilities,
     end_snapshots: Option<tiechui_runtime::SnapshotWaiter>,
+    bot_lease: Option<Arc<dyn crate::bot::BotCredentialHandle>>,
 }
 
 struct SessionConfigParams {
@@ -203,6 +215,7 @@ struct Server {
     shutdown: CancellationToken,
     cancels: Mutex<textgen::CancelRegistry>,
     title_tasks: Mutex<Vec<JoinHandle<()>>>,
+    bot_sessions: Arc<bot_sessions::BotSessionHub>,
     #[cfg(feature = "workspace")]
     bots_lock: tokio::sync::Mutex<()>,
     #[cfg(feature = "workspace")]
@@ -637,6 +650,7 @@ async fn blocking<T: Send + 'static>(
 }
 
 async fn shutdown_live(live: Arc<Live>) {
+    live.revoke_bot_credential();
     live.shutdown.cancel();
     live.applied.notify_waiters();
     let pump = lock(&live.pump).take();
@@ -655,6 +669,7 @@ impl Server {
         let activity = Arc::new(Notify::new());
         let activity_seq = Arc::new(AtomicU64::new(0));
         let server = Arc::new_cyclic(|weak: &std::sync::Weak<Self>| {
+            let bot_sessions = bot_sessions::BotSessionHub::new(home.clone(), weak.clone());
             #[cfg(feature = "workspace")]
             let workspace = {
                 let ws_server = weak.clone();
@@ -675,8 +690,6 @@ impl Server {
                     }),
                 )
             };
-            #[cfg(not(feature = "workspace"))]
-            let _ = weak;
             Self {
                 runtimes: Registry::builtin(tiechui_runtime::Launch::from_env()),
                 home,
@@ -695,6 +708,7 @@ impl Server {
                 shutdown: CancellationToken::new(),
                 cancels: Mutex::default(),
                 title_tasks: Mutex::default(),
+                bot_sessions,
                 #[cfg(feature = "workspace")]
                 bots_lock: tokio::sync::Mutex::new(()),
                 #[cfg(feature = "workspace")]
@@ -769,6 +783,7 @@ impl Server {
         let mut to_shutdown = Vec::with_capacity(close_threads.len());
         for thread in close_threads {
             if let Some(live) = sessions.remove(&thread) {
+                live.revoke_bot_credential();
                 live.shutdown.cancel();
                 live.applied.notify_waiters();
                 to_shutdown.push(live);
@@ -862,6 +877,7 @@ impl Server {
         for thread in open {
             self.force_close(&thread).await;
         }
+        self.bot_sessions.shutdown();
         self.drain_title_tasks().await;
         #[cfg(feature = "workspace")]
         self.workspace.close();
@@ -1478,6 +1494,7 @@ impl Server {
                 .await;
         }
         options.home.get_or_insert_with(|| self.home.clone());
+        options.bot_host = Some(crate::bot::BotHostRef(self.bot_sessions.clone()));
         let shutdown = CancellationToken::new();
         let mut warnings = Vec::new();
         let prepared = prepare(
@@ -1498,6 +1515,7 @@ impl Server {
             id,
             cwd,
             path,
+            bot_lease,
             ..
         } = prepared.map_err(|(_, message)| internal(message))?;
         let session = Attached {
@@ -1508,8 +1526,28 @@ impl Server {
             runtime: tiechui_protocol::DEFAULT_RUNTIME.into(),
             capabilities: RuntimeCapabilities::native(),
             end_snapshots: None,
+            bot_lease,
         };
         self.attach(session, shutdown, epoch, projection).await
+    }
+
+    fn configure_external_bot_env(
+        &self,
+        config: &mut SessionConfig,
+    ) -> Arc<Mutex<Option<Arc<dyn crate::bot::BotCredentialHandle>>>> {
+        let slot = Arc::new(Mutex::new(None));
+        let hub = self.bot_sessions.clone();
+        let slot_ref = slot.clone();
+        config.env_hook = Some(tiechui_runtime::EnvHook::new(move |id, cwd| {
+            use crate::bot::BotSessionHost as _;
+            let Some(binding) = hub.issue_session_file(id, cwd)? else {
+                return Ok(Vec::new());
+            };
+            let path = binding.file_path.display().to_string();
+            *lock(&slot_ref) = Some(binding.lease);
+            Ok(vec![(tiechui_runtime::BOT_SESSION_FILE_ENV.into(), path)])
+        }));
+        slot
     }
 
     async fn start_external(
@@ -1532,6 +1570,7 @@ impl Server {
         config.model = params.model;
         config.thinking = params.thinking;
         config.mode = params.mode;
+        let lease_slot = self.configure_external_bot_env(&mut config);
         let capabilities = driver.capabilities();
         let opened =
             tiechui_runtime::open_session(runtime, capabilities, backend, config, shutdown.clone())
@@ -1545,6 +1584,7 @@ impl Server {
             runtime: runtime.to_owned(),
             capabilities,
             end_snapshots: Some(opened.end_snapshots),
+            bot_lease: lock(&lease_slot).take(),
         };
         self.attach(session, shutdown, epoch, projection).await
     }
@@ -1564,6 +1604,7 @@ impl Server {
             runtime,
             capabilities,
             end_snapshots,
+            bot_lease,
         } = session;
         let thread = ThreadId(id);
         let projection = projection.unwrap_or_default();
@@ -1585,6 +1626,7 @@ impl Server {
             clients: Mutex::default(),
             input_sync: tokio::sync::Mutex::new(()),
             end_snapshots,
+            bot_lease: Mutex::new(bot_lease),
         });
         lock(&self.sessions).insert(thread.clone(), live.clone());
         let pump = tokio::spawn(self.clone().pump(
@@ -1597,6 +1639,7 @@ impl Server {
         *lock(&live.pump) = Some(pump);
         if started.wait_for(Option::is_some).await.is_err() {
             lock(&self.sessions).remove(&thread);
+            live.revoke_bot_credential();
             return Err(internal("the session ended before it started"));
         }
         Ok((thread, live))
@@ -1633,6 +1676,7 @@ impl Server {
             Ok(Err(error)) => Some(error),
             Err(error) => Some(error.to_string()),
         };
+        live.revoke_bot_credential();
         if !live.shutdown.is_cancelled() {
             lock(&self.sessions).remove(&thread);
             self.notify(
@@ -1922,6 +1966,7 @@ impl Server {
         if clients.close_pending && clients.holders.is_empty() {
             drop(clients);
             sessions.remove(thread);
+            reloaded.revoke_bot_credential();
             reloaded.shutdown.cancel();
             reloaded.applied.notify_waiters();
             return (true, false);
@@ -2864,6 +2909,7 @@ pub(super) mod tests {
             clients: Mutex::default(),
             input_sync: tokio::sync::Mutex::new(()),
             end_snapshots: None,
+            bot_lease: Mutex::new(None),
         })
     }
 

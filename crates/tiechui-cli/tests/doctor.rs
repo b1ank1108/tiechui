@@ -774,6 +774,39 @@ fn doctor_allows_private_mcp_tools_cache_and_rejects_bad_mode_or_schema() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn doctor_allows_private_bot_session_credentials_and_rejects_bad_mode() {
+    let root = tempfile::tempdir().unwrap();
+    let debug = root.path().join("target/debug");
+    fs::create_dir_all(&debug).unwrap();
+    let binary = debug.join("chui");
+    fs::hard_link(env!("CARGO_BIN_EXE_chui"), &binary).unwrap();
+    let profile = root.path().join("profile");
+    let run_dir = profile.join("run");
+    make_dir_0700(&profile);
+    make_dir_0700(&run_dir);
+    let cred_file = run_dir.join("bot-session-s1.json");
+    fs::write(
+        &cred_file,
+        r#"{"version":1,"endpoint":"127.0.0.1:12345","token":"deadbeef","session_id":"s1","bot_id":"bot-1"}"#,
+    )
+    .unwrap();
+    fs::set_permissions(&cred_file, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let (code, ok_out) = run_doctor_profile(&binary, &profile);
+    assert_eq!(code, Some(0), "{ok_out}");
+    assert!(ok_out.contains("Doctor: OK"), "{ok_out}");
+
+    fs::set_permissions(&cred_file, fs::Permissions::from_mode(0o644)).unwrap();
+    let (code, bad_out) = run_doctor_profile(&binary, &profile);
+    assert_eq!(code, Some(2), "{bad_out}");
+    assert!(
+        bad_out.contains("bot-session-s1.json: expected permissions 0600"),
+        "{bad_out}"
+    );
+}
+
 fn walk(path: &Path) -> Vec<(std::path::PathBuf, Vec<u8>, u32)> {
     let mut result = vec![];
     for entry in fs::read_dir(path).unwrap() {

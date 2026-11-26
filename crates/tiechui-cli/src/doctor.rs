@@ -292,6 +292,26 @@ fn check_mcp_tools_cache(path: &Path, findings: &mut Vec<String>) -> Result<()> 
     Ok(())
 }
 
+fn is_bot_session_credential(relative: &Path) -> bool {
+    if relative.parent() != Some(Path::new("run")) {
+        return false;
+    }
+    relative
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|s| s.strip_prefix("bot-session-"))
+        .and_then(|s| s.strip_suffix(".json"))
+        .is_some_and(|id| !id.is_empty())
+}
+
+fn is_private_metadata_only(relative: &Path) -> bool {
+    relative == Path::new("secrets.env")
+        || relative == Path::new("bots/.lock")
+        || relative.starts_with("mcp-oauth")
+        || relative.starts_with("tokens")
+        || is_bot_session_credential(relative)
+}
+
 fn walk_dir(
     path: &Path,
     relative: &Path,
@@ -340,11 +360,7 @@ fn walk(
     if relative == Path::new("cache/mcp-tools.json") {
         return check_mcp_tools_cache(path, findings);
     }
-    if relative == Path::new("secrets.env")
-        || relative == Path::new("bots/.lock")
-        || relative.starts_with("mcp-oauth")
-        || relative.starts_with("tokens")
-    {
+    if is_private_metadata_only(relative) {
         // Only metadata is inspected: credential bytes are never opened.
         mode(path, 0o600, findings)?;
     } else if relative == Path::new("config.toml") {
