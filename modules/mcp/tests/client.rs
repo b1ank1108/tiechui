@@ -786,16 +786,19 @@ async fn stdio_mcp_disk_cache_lazy_startup_and_drift_refresh() {
     std::fs::remove_file(&pid_file).unwrap();
 
     let start_at = std::time::Instant::now();
+    let other_worktree = temp.path().join("other-worktree");
+    std::fs::create_dir_all(&other_worktree).unwrap();
     let cancel2 = CancellationToken::new();
-    let mod2 = McpModule::start_with_profile(
+    let mod2 = McpModule::start_with_profile_async(
         vec![def.clone()],
-        cwd,
+        &other_worktree,
         false,
         cancel2.clone(),
         Arc::new(DeclineElicitation),
         Some(&home),
         tiechui_plugin_api::NetworkConfig::default(),
-    );
+    )
+    .await;
     assert!(!mod2.has_starting());
     ready(&mod2).await;
     assert!(

@@ -7,7 +7,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
 
 use serde::Deserialize;
@@ -20,6 +20,7 @@ use crate::storage::session_dir_lenient;
 use crate::{EntryKind, FORMAT_VERSION, Header, Meta, SessionError, SessionStore, check_cancel};
 
 const SUMMARY_CACHE_LIMIT: usize = 2048;
+const SUMMARY_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Summary {
@@ -87,30 +88,55 @@ impl FileStamp {
     }
 }
 
-#[derive(Clone)]
 struct CachedSummary {
     header: Header,
     modified: u64,
     first_message: String,
-    text: String,
+    text: Option<Arc<str>>,
 }
 
 struct CachedEntry {
     stamp: FileStamp,
-    summary: Option<CachedSummary>,
+    summary: Option<Arc<CachedSummary>>,
+    bytes: usize,
     last_used: u64,
 }
 
 #[derive(Default)]
 struct SummaryCache {
     clock: u64,
+    total_bytes: usize,
     entries: HashMap<PathBuf, CachedEntry>,
 }
 
+fn entry_approx_bytes(path: &Path, summary: Option<&CachedSummary>) -> usize {
+    let base = path.as_os_str().len() + 96;
+    let Some(summary) = summary else {
+        return base;
+    };
+    base + summary.header.id.len()
+        + summary.header.cwd.as_os_str().len()
+        + summary.first_message.len()
+        + summary.text.as_deref().map_or(0, str::len)
+}
+
 impl SummaryCache {
-    fn get(&mut self, path: &Path, stamp: FileStamp) -> Option<Option<CachedSummary>> {
+    fn get(
+        &mut self,
+        path: &Path,
+        stamp: FileStamp,
+        include_text: bool,
+    ) -> Option<Option<Arc<CachedSummary>>> {
         let entry = self.entries.get_mut(path)?;
         if entry.stamp != stamp {
+            return None;
+        }
+        if include_text
+            && entry
+                .summary
+                .as_ref()
+                .is_some_and(|summary| summary.text.is_none())
+        {
             return None;
         }
         self.clock = self.clock.wrapping_add(1);
@@ -118,26 +144,70 @@ impl SummaryCache {
         Some(entry.summary.clone())
     }
 
-    fn insert(&mut self, path: PathBuf, stamp: FileStamp, summary: Option<CachedSummary>) {
+    fn insert(&mut self, path: PathBuf, stamp: FileStamp, summary: Option<Arc<CachedSummary>>) {
+        self.insert_with_limits(
+            path,
+            stamp,
+            summary,
+            SUMMARY_CACHE_LIMIT,
+            SUMMARY_CACHE_MAX_BYTES,
+        );
+    }
+
+    fn insert_with_limits(
+        &mut self,
+        path: PathBuf,
+        stamp: FileStamp,
+        summary: Option<Arc<CachedSummary>>,
+        max_entries: usize,
+        max_bytes: usize,
+    ) {
+        if let Some(prev) = self.entries.remove(&path) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.bytes);
+        }
+        let bytes = entry_approx_bytes(&path, summary.as_deref());
+        if bytes > max_bytes || max_entries == 0 {
+            return;
+        }
         self.clock = self.clock.wrapping_add(1);
         let used = self.clock;
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
         self.entries.insert(
             path,
             CachedEntry {
                 stamp,
                 summary,
+                bytes,
                 last_used: used,
             },
         );
-        if self.entries.len() > SUMMARY_CACHE_LIMIT
-            && let Some(oldest) = self
+        self.evict_to_limits(max_entries, max_bytes);
+    }
+
+    fn evict_to_limits(&mut self, max_entries: usize, max_bytes: usize) {
+        while self.entries.len() > max_entries || self.total_bytes > max_bytes {
+            let Some(oldest) = self
                 .entries
                 .iter()
                 .min_by_key(|(_, entry)| entry.last_used)
                 .map(|(key, _)| key.clone())
-        {
-            self.entries.remove(&oldest);
+            else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+            }
         }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    fn total_bytes(&self) -> usize {
+        self.total_bytes
     }
 }
 
@@ -178,11 +248,34 @@ pub fn summaries(
     cwd: Option<&Path>,
     cancel: &CancellationToken,
 ) -> Result<(Vec<Summary>, Vec<SessionError>), SessionError> {
+    summaries_opts(home, cwd, cancel, true)
+}
+
+/// Like [`summaries`], omitting full transcript `text` concatenation for list-only callers.
+pub fn summaries_without_text(
+    home: &Path,
+    cwd: Option<&Path>,
+    cancel: &CancellationToken,
+) -> Result<(Vec<Summary>, Vec<SessionError>), SessionError> {
+    summaries_opts(home, cwd, cancel, false)
+}
+
+fn summaries_opts(
+    home: &Path,
+    cwd: Option<&Path>,
+    cancel: &CancellationToken,
+    include_text: bool,
+) -> Result<(Vec<Summary>, Vec<SessionError>), SessionError> {
     match cwd {
-        Some(cwd) => summarize_dirs(home, &[crate::session_dir(home, cwd)?], cancel),
+        Some(cwd) => summarize_dirs(
+            home,
+            &[crate::session_dir(home, cwd)?],
+            cancel,
+            include_text,
+        ),
         None => {
             let dirs = all_session_dirs(home, cancel)?;
-            summarize_dirs(home, &dirs, cancel)
+            summarize_dirs(home, &dirs, cancel, include_text)
         }
     }
 }
@@ -195,6 +288,24 @@ pub fn summaries_in(
     cwds: &[PathBuf],
     cancel: &CancellationToken,
 ) -> Result<(Vec<Summary>, Vec<SessionError>), SessionError> {
+    summaries_in_opts(home, cwds, cancel, true)
+}
+
+/// Like [`summaries_in`], omitting full transcript `text` concatenation for list-only callers.
+pub fn summaries_in_without_text(
+    home: &Path,
+    cwds: &[PathBuf],
+    cancel: &CancellationToken,
+) -> Result<(Vec<Summary>, Vec<SessionError>), SessionError> {
+    summaries_in_opts(home, cwds, cancel, false)
+}
+
+fn summaries_in_opts(
+    home: &Path,
+    cwds: &[PathBuf],
+    cancel: &CancellationToken,
+    include_text: bool,
+) -> Result<(Vec<Summary>, Vec<SessionError>), SessionError> {
     let Some((first, rest)) = cwds.split_first() else {
         return Ok((Vec::new(), Vec::new()));
     };
@@ -204,7 +315,7 @@ pub fn summaries_in(
         dirs.insert(session_dir_lenient(home, extra));
     }
     let dirs: Vec<PathBuf> = dirs.into_iter().collect();
-    summarize_dirs(home, &dirs, cancel)
+    summarize_dirs(home, &dirs, cancel, include_text)
 }
 
 fn read_dir_or_none(path: &Path) -> Result<Option<fs::ReadDir>, SessionError> {
@@ -241,6 +352,7 @@ fn summarize_dirs(
     home: &Path,
     dirs: &[PathBuf],
     cancel: &CancellationToken,
+    include_text: bool,
 ) -> Result<(Vec<Summary>, Vec<SessionError>), SessionError> {
     let mut candidates = Vec::new();
     let mut diagnostics = Vec::new();
@@ -251,7 +363,7 @@ fn summarize_dirs(
     let mut summaries = Vec::with_capacity(candidates.len());
     for (raw_path, canonical_path) in candidates {
         check_cancel(&raw_path, cancel)?;
-        match summary_cached(&canonical_path, cancel) {
+        match summary_cached(&canonical_path, cancel, include_text) {
             Ok(Some(summary)) => summaries.push(summary),
             Ok(None) => {}
             Err(error) => diagnostics.push(error),
@@ -310,18 +422,20 @@ fn collect_dir_files(
 fn summary_cached(
     canonical_path: &Path,
     cancel: &CancellationToken,
+    include_text: bool,
 ) -> Result<Option<Summary>, SessionError> {
     let metadata =
         fs::metadata(canonical_path).map_err(|error| SessionError::new(canonical_path, error))?;
     let stamp = FileStamp::from_metadata(&metadata);
     let cached = {
         let mut guard = summary_cache().lock().unwrap_or_else(|e| e.into_inner());
-        guard.get(canonical_path, stamp)
+        guard.get(canonical_path, stamp, include_text)
     };
     let entry = match cached {
         Some(entry) => entry,
         None => {
-            let (scanned, final_stamp) = scan_summary_file(canonical_path, cancel)?;
+            let (scanned, final_stamp) = scan_summary_file(canonical_path, cancel, include_text)?;
+            let scanned = scanned.map(Arc::new);
             if final_stamp == Some(stamp) {
                 let mut guard = summary_cache().lock().unwrap_or_else(|e| e.into_inner());
                 guard.insert(canonical_path.to_owned(), stamp, scanned.clone());
@@ -332,12 +446,17 @@ fn summary_cached(
     let Some(cached) = entry else {
         return Ok(None);
     };
+    let text = if include_text {
+        cached.text.as_deref().unwrap_or_default().to_owned()
+    } else {
+        String::new()
+    };
     Ok(Some(Summary {
         path: canonical_path.to_owned(),
-        header: cached.header,
+        header: cached.header.clone(),
         modified: cached.modified,
-        first_message: cached.first_message,
-        text: cached.text,
+        first_message: cached.first_message.clone(),
+        text,
         meta: crate::meta(canonical_path)?,
     }))
 }
@@ -484,6 +603,7 @@ struct ScanLine {
 }
 
 struct SummaryAccumulator {
+    include_text: bool,
     modified: Option<u64>,
     first_message: Option<String>,
     text: String,
@@ -491,13 +611,28 @@ struct SummaryAccumulator {
 }
 
 impl SummaryAccumulator {
-    fn new() -> Self {
+    fn new(include_text: bool) -> Self {
         Self {
+            include_text,
             modified: None,
             first_message: None,
             text: String::new(),
             seen_ids: HashSet::new(),
         }
+    }
+
+    fn append_text(&mut self, parts: &[String]) {
+        if !self.include_text {
+            return;
+        }
+        let joined = parts.join(" ");
+        if joined.is_empty() {
+            return;
+        }
+        if !self.text.is_empty() {
+            self.text.push(' ');
+        }
+        self.text.push_str(&joined);
     }
 
     fn apply(&mut self, header_id: &str, entry: ScanLine) -> Result<(), &'static str> {
@@ -511,17 +646,13 @@ impl SummaryAccumulator {
             return Ok(());
         }
         self.modified = self.modified.max(Some(entry.timestamp));
-        let joined = message.texts.join(" ");
-        if joined.is_empty() {
+        if message.texts.iter().all(String::is_empty) {
             return Ok(());
         }
         if message.role == Role::User && self.first_message.is_none() {
             self.first_message = first_message_from_parts(&message.texts);
         }
-        if !self.text.is_empty() {
-            self.text.push(' ');
-        }
-        self.text.push_str(&joined);
+        self.append_text(&message.texts);
         Ok(())
     }
 }
@@ -586,8 +717,9 @@ fn scan_summary_entries(
     header_id: &str,
     reader: &mut BufReader<&File>,
     cancel: &CancellationToken,
+    include_text: bool,
 ) -> Result<SummaryAccumulator, SessionError> {
-    let mut acc = SummaryAccumulator::new();
+    let mut acc = SummaryAccumulator::new(include_text);
     let mut line = Vec::new();
     let mut number = 1usize;
     loop {
@@ -612,6 +744,7 @@ fn scan_summary_entries(
 fn scan_summary_file(
     path: &Path,
     cancel: &CancellationToken,
+    include_text: bool,
 ) -> Result<(Option<CachedSummary>, Option<FileStamp>), SessionError> {
     check_cancel(path, cancel)?;
     let file = File::open(path).map_err(|error| SessionError::new(path, error))?;
@@ -621,13 +754,13 @@ fn scan_summary_file(
         .read_until(b'\n', &mut line)
         .map_err(|error| SessionError::new(path, error))?;
     let header = parse_header_line(path, &line)?;
-    let acc = scan_summary_entries(path, &header.id, &mut reader, cancel)?;
+    let acc = scan_summary_entries(path, &header.id, &mut reader, cancel, include_text)?;
     let final_stamp = file.metadata().ok().map(|m| FileStamp::from_metadata(&m));
     let summary = acc.modified.map(|modified| CachedSummary {
         header,
         modified,
         first_message: acc.first_message.unwrap_or_default(),
-        text: acc.text,
+        text: include_text.then(|| Arc::<str>::from(acc.text)),
     });
     Ok((summary, final_stamp))
 }
@@ -757,4 +890,84 @@ fn contents(parts: &[Content]) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n\n")
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use tiechui_model::Message;
+
+    fn sample_summary(id: &str, body_len: usize) -> Arc<CachedSummary> {
+        Arc::new(CachedSummary {
+            header: Header {
+                format_version: FORMAT_VERSION,
+                id: id.into(),
+                created_at: 1,
+                cwd: PathBuf::from("/tmp/work"),
+                parent_session: None,
+                runtime: None,
+            },
+            modified: 2,
+            first_message: "hello".into(),
+            text: Some(Arc::<str>::from("x".repeat(body_len))),
+        })
+    }
+
+    #[test]
+    fn summary_cache_shares_arc_on_hit_enforces_byte_budget_and_upgrades_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let meta = fs::metadata(dir.path()).unwrap();
+        let stamp = FileStamp::from_metadata(&meta);
+        let mut cache = SummaryCache::default();
+
+        let p1 = PathBuf::from("/tmp/s1.jsonl");
+        let p2 = PathBuf::from("/tmp/s2.jsonl");
+        let s1 = sample_summary("s1", 400);
+        let s2 = sample_summary("s2", 400);
+        cache.insert_with_limits(p1.clone(), stamp, Some(s1.clone()), 16, 1000);
+        let hit = cache.get(&p1, stamp, true).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&s1, &hit));
+
+        cache.insert_with_limits(p2.clone(), stamp, Some(s2), 16, 1000);
+        assert_eq!(cache.len(), 1);
+        assert!(cache.total_bytes() <= 1000);
+        assert!(cache.get(&p1, stamp, true).is_none());
+        assert!(cache.get(&p2, stamp, true).is_some());
+
+        let cancel = CancellationToken::new();
+        let home = dir.path().join("home");
+        let work = dir.path().join("work");
+        fs::create_dir_all(&work).unwrap();
+        let mut store = SessionStore::create(&home, &work, &cancel).unwrap();
+        store
+            .append(
+                EntryKind::Message {
+                    message: Message {
+                        role: Role::User,
+                        content: vec![Content::Text {
+                            text: "opening question".into(),
+                            opaque: None,
+                        }],
+                        opaque: None,
+                    },
+                    usage: None,
+                    model: None,
+                    stop_reason: None,
+                    reasoning: None,
+                    details: None,
+                },
+                &cancel,
+            )
+            .unwrap();
+        let cwds = vec![work];
+        let (meta_only, diags) = summaries_in_without_text(&home, &cwds, &cancel).unwrap();
+        assert!(diags.is_empty());
+        assert_eq!(meta_only[0].first_message, "opening question");
+        assert!(meta_only[0].text.is_empty());
+
+        let (full, diags) = summaries_in(&home, &cwds, &cancel).unwrap();
+        assert!(diags.is_empty());
+        assert_eq!(full[0].text, "opening question");
+    }
 }

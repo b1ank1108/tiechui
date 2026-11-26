@@ -14,6 +14,8 @@ struct Fence {
     start: usize,
     ch: u8,
     len: usize,
+    quote_depth: usize,
+    max_close_indent: usize,
 }
 
 #[derive(Debug, Default)]
@@ -21,6 +23,9 @@ struct Scanner {
     pos: usize,
     open_fence: Option<Fence>,
     table_start: Option<usize>,
+    pending_table: Option<usize>,
+    quote_depth: usize,
+    list_indent: usize,
     after_blank: bool,
     disable_splits: bool,
     splits: Vec<usize>,
@@ -149,22 +154,105 @@ fn is_fence_close(trimmed: &str, fence: Fence) -> bool {
             .all(|b| b == b' ' || b == b'\t')
 }
 
-fn is_list_start(trimmed: &str) -> bool {
+fn list_marker_bytes(trimmed: &str) -> Option<usize> {
     let bytes = trimmed.as_bytes();
-    let Some(&first) = bytes.first() else {
-        return false;
-    };
+    let &first = bytes.first()?;
     if matches!(first, b'-' | b'*' | b'+') {
         return bytes
             .get(1)
-            .is_none_or(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'));
+            .is_none_or(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+            .then_some(1);
     }
     let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
-    (1..=9).contains(&digits)
+    let valid = (1..=9).contains(&digits)
         && matches!(bytes.get(digits), Some(b'.' | b')'))
         && bytes
             .get(digits + 1)
-            .is_none_or(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+            .is_none_or(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'));
+    valid.then_some(digits + 1)
+}
+
+fn is_list_start(trimmed: &str) -> bool {
+    list_marker_bytes(trimmed).is_some()
+}
+
+fn list_marker_advance(trimmed: &str) -> Option<(usize, usize)> {
+    let marker_len = list_marker_bytes(trimmed)?;
+    let rest = trimmed[marker_len..].trim_end_matches(['\r', '\n']);
+    let pad = if rest.is_empty() {
+        1
+    } else {
+        let col = leading_indent(rest);
+        if (1..=4).contains(&col) { col } else { 1 }
+    };
+    Some((marker_len, marker_len + pad))
+}
+
+fn strip_one_quote(line: &str) -> Option<&str> {
+    if leading_indent(line) > 3 {
+        return None;
+    }
+    let rest = line.trim_start_matches([' ', '\t']).strip_prefix('>')?;
+    Some(
+        rest.strip_prefix(' ')
+            .or_else(|| rest.strip_prefix('\t'))
+            .unwrap_or(rest),
+    )
+}
+
+fn strip_quotes(mut line: &str) -> (usize, &str) {
+    let mut depth = 0;
+    while let Some(rest) = strip_one_quote(line) {
+        depth += 1;
+        line = rest;
+    }
+    (depth, line)
+}
+
+fn strip_n_quotes(mut line: &str, count: usize) -> Option<&str> {
+    for _ in 0..count {
+        line = strip_one_quote(line)?;
+    }
+    Some(line)
+}
+
+fn contains_unescaped_pipe(text: &str) -> bool {
+    let mut escaped = false;
+    for b in text.bytes() {
+        if escaped {
+            escaped = false;
+        } else if b == b'\\' {
+            escaped = true;
+        } else if b == b'|' {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_delimiter_cell(cell: &str) -> bool {
+    let cell = cell.trim();
+    let cell = cell.strip_prefix(':').unwrap_or(cell);
+    let cell = cell.strip_suffix(':').unwrap_or(cell);
+    !cell.is_empty() && cell.bytes().all(|b| b == b'-')
+}
+
+fn is_table_delimiter(trimmed: &str) -> bool {
+    let s = trimmed.trim_end_matches(['\r', '\n']).trim();
+    if !contains_unescaped_pipe(s) {
+        return false;
+    }
+    let inner = s.strip_prefix('|').unwrap_or(s);
+    let inner = if inner.ends_with('|') && !inner.ends_with("\\|") {
+        &inner[..inner.len() - 1]
+    } else {
+        inner
+    };
+    !inner.is_empty() && inner.split('|').all(is_delimiter_cell)
+}
+
+fn is_table_header_candidate(rel_indent: usize, content: &str) -> bool {
+    rel_indent <= 3 && !content.starts_with('#') && contains_unescaped_pipe(content)
 }
 
 fn line_disables_splits(indent: usize, trimmed: &str) -> bool {
@@ -173,7 +261,8 @@ fn line_disables_splits(indent: usize, trimmed: &str) -> bool {
 }
 
 fn tail_disables_splits(tail: &str) -> bool {
-    line_disables_splits(leading_indent(tail), tail.trim_start())
+    let (_, after_quotes) = strip_quotes(tail);
+    line_disables_splits(leading_indent(after_quotes), after_quotes.trim_start())
 }
 
 impl Scanner {
@@ -190,26 +279,84 @@ impl Scanner {
         self.pos = end;
     }
 
+    fn check_open_fence(&mut self, line: &str) -> bool {
+        let Some(fence) = self.open_fence else {
+            return false;
+        };
+        let Some(after_quotes) = strip_n_quotes(line, fence.quote_depth) else {
+            self.open_fence = None;
+            return false;
+        };
+        let indent = leading_indent(after_quotes);
+        let trimmed = after_quotes.trim_start_matches([' ', '\t']);
+        if indent <= fence.max_close_indent && is_fence_close(trimmed, fence) {
+            self.open_fence = None;
+        }
+        true
+    }
+
+    fn peel_list_containers<'a>(&mut self, indent: usize, trimmed: &'a str) -> (usize, &'a str) {
+        if indent < self.list_indent {
+            self.list_indent = 0;
+        }
+        let mut base = self.list_indent;
+        let mut cur_indent = indent;
+        let mut cur = trimmed;
+        while cur_indent <= base + 3 {
+            let Some((marker_bytes, advance)) = list_marker_advance(cur) else {
+                break;
+            };
+            base = cur_indent + advance;
+            let rest = &cur[marker_bytes..];
+            cur_indent = cur_indent + marker_bytes + leading_indent(rest);
+            cur = rest.trim_start_matches([' ', '\t']);
+        }
+        self.list_indent = base;
+        (cur_indent.saturating_sub(base), cur)
+    }
+
     fn scan_line(&mut self, offset: usize, line: &str) {
-        let indent = leading_indent(line);
-        let trimmed = line.trim_start();
-        if let Some(fence) = self.open_fence {
-            if indent <= 3 && is_fence_close(trimmed, fence) {
-                self.open_fence = None;
-            }
+        if self.check_open_fence(line) {
             return;
         }
+        let indent = leading_indent(line);
+        let trimmed = line.trim_start();
         if trimmed.is_empty() {
             self.table_start = None;
+            self.pending_table = None;
+            self.quote_depth = 0;
             self.after_blank = true;
             return;
         }
-        self.record_split(offset, indent, trimmed);
-        self.update_block_hold(offset, indent, trimmed);
+        let (quote_depth, after_quotes) = strip_quotes(line);
+        if quote_depth != self.quote_depth {
+            self.table_start = None;
+            self.pending_table = None;
+            self.list_indent = 0;
+            self.quote_depth = quote_depth;
+        }
+        let q_indent = leading_indent(after_quotes);
+        let q_trimmed = after_quotes.trim_start_matches([' ', '\t']);
+        if q_trimmed.trim_end_matches(['\r', '\n']).is_empty() {
+            self.table_start = None;
+            self.pending_table = None;
+            self.after_blank = false;
+            return;
+        }
+        let (rel_indent, content) = self.peel_list_containers(q_indent, q_trimmed);
+        self.record_split(offset, indent, trimmed, rel_indent, content);
+        self.update_block_hold(offset, quote_depth, rel_indent, content);
     }
 
-    fn record_split(&mut self, offset: usize, indent: usize, trimmed: &str) {
-        if line_disables_splits(indent, trimmed) {
+    fn record_split(
+        &mut self,
+        offset: usize,
+        indent: usize,
+        trimmed: &str,
+        rel_indent: usize,
+        content: &str,
+    ) {
+        if line_disables_splits(indent, trimmed) || line_disables_splits(rel_indent, content) {
             self.disable_splits = true;
             self.splits.clear();
         } else if !self.disable_splits
@@ -223,22 +370,36 @@ impl Scanner {
         self.after_blank = false;
     }
 
-    fn update_block_hold(&mut self, offset: usize, indent: usize, trimmed: &str) {
-        if indent <= 3
-            && let Some((ch, len)) = parse_fence_open(trimmed)
+    fn update_block_hold(
+        &mut self,
+        offset: usize,
+        quote_depth: usize,
+        rel_indent: usize,
+        content: &str,
+    ) {
+        if rel_indent <= 3
+            && let Some((ch, len)) = parse_fence_open(content)
         {
             self.open_fence = Some(Fence {
                 start: offset,
                 ch,
                 len,
+                quote_depth,
+                max_close_indent: self.list_indent + 3,
             });
             self.table_start = None;
+            self.pending_table = None;
             return;
         }
-        if trimmed.starts_with('|') {
-            self.table_start.get_or_insert(offset);
-        } else {
-            self.table_start = None;
+        if let Some(header) = self.pending_table.take()
+            && rel_indent <= 3
+            && is_table_delimiter(content)
+        {
+            self.table_start = Some(header);
+            return;
+        }
+        if self.table_start.is_none() && is_table_header_candidate(rel_indent, content) {
+            self.pending_table = Some(offset);
         }
     }
 
@@ -246,6 +407,7 @@ impl Scanner {
         self.open_fence
             .map(|fence| fence.start)
             .or(self.table_start)
+            .or(self.pending_table)
             .unwrap_or(self.pos)
     }
 }
@@ -617,6 +779,30 @@ Trailing paragraph.";
         ] {
             verify_stream_chunks(doc, 11, 80, &theme, false);
         }
+    }
+
+    #[test]
+    fn quoted_list_fences_and_pipeless_tables_hold_until_complete() {
+        let theme = Theme::fixture(ColorLevel::TrueColor, false);
+        for doc in [
+            "Intro\n\n> ```rust\n> fn quoted() -> usize {\n>     42\n> }\n> ```\n\nAfter\n",
+            "- item one\n  ```rust\n  fn in_list() {}\n\n  fn second() {}\n  ```\n\n10. tenth\n    ~~~\n    fenced inside wide marker\n    ~~~\n",
+            "Before\n\nCol A | Col B\n--- | ---\n中文 | 42\nplain | 99\n\nAfter\n",
+            "Prose with a | pipe that is not a table\nSecond prose line\n\nAfter\n",
+            "> ```rust\n> unclosed inside quote\n\nOutside quote paragraph\n",
+        ] {
+            for step in [7, 19, 64] {
+                verify_stream_chunks(doc, step, 80, &theme, true);
+            }
+        }
+
+        let mut table_stream = Stream::default();
+        table_stream.push("Col A | Col B\n");
+        assert!(table_stream.commit(80, &theme).is_empty());
+        table_stream.push("--- | ---\n1 | 2\n");
+        assert!(table_stream.commit(80, &theme).is_empty());
+        table_stream.push("\n");
+        assert!(!table_stream.commit(80, &theme).is_empty());
     }
 
     #[test]

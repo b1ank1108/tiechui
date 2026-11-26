@@ -177,8 +177,8 @@ fn load_persisted_summaries(
     if cwds.is_empty() {
         return Ok(Vec::new());
     }
-    let (summaries, _) =
-        tiechui_session::summaries_in(home, cwds, cancel).map_err(|e| e.to_string())?;
+    let (summaries, _) = tiechui_session::summaries_in_without_text(home, cwds, cancel)
+        .map_err(|e| e.to_string())?;
     Ok(summaries)
 }
 

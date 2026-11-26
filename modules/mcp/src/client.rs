@@ -229,7 +229,7 @@ async fn connect_and_discover(
     deadline(startup_timeout, inner.cancel.clone(), startup).await
 }
 
-fn save_stdio_cache(
+async fn save_stdio_cache(
     inner: &Inner,
     definition: &McpServerDefinition,
     cwd: &std::path::Path,
@@ -239,8 +239,13 @@ fn save_stdio_cache(
     if let Some(home) = &inner.home
         && crate::cache::is_stdio(&definition.config)
     {
-        let fp = crate::cache::fingerprint(definition, cwd);
-        crate::cache::save_entry(home, &fp, tools, resources);
+        let home = home.clone();
+        let fp = crate::cache::fingerprint(definition, cwd, &inner.network);
+        let tools = tools.to_vec();
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::cache::save_entry(&home, &fp, &tools, resources);
+        })
+        .await;
     }
 }
 
@@ -291,7 +296,7 @@ pub(super) async fn run_server(
     };
     match outcome {
         Ok((service, group, tools, resources, timeout)) => {
-            save_stdio_cache(&inner, &definition, &cwd, &tools, resources);
+            save_stdio_cache(&inner, &definition, &cwd, &tools, resources).await;
             {
                 let mut servers = inner.servers.write().unwrap_or_else(|e| e.into_inner());
                 if let Some(server) = servers.get_mut(&name) {
@@ -347,7 +352,7 @@ fn connected_peer(
     Ok(Some((peer.clone(), server.resources, server.timeout)))
 }
 
-fn commit_lazy_connection(
+async fn commit_lazy_connection(
     inner: &Arc<Inner>,
     server_name: &str,
     lazy: &crate::LazyServer,
@@ -355,7 +360,13 @@ fn commit_lazy_connection(
 ) -> (Peer<RoleClient>, Vec<rmcp::model::Tool>, bool, Duration) {
     let (service, group, tools, resources, timeout) = connected;
     if let Some(home) = &inner.home {
-        crate::cache::save_entry(home, &lazy.fingerprint, &tools, resources);
+        let home = home.clone();
+        let fp = lazy.fingerprint.clone();
+        let cached_tools = tools.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::cache::save_entry(&home, &fp, &cached_tools, resources);
+        })
+        .await;
     }
     let peer = service.peer().clone();
     {
@@ -425,7 +436,7 @@ pub(super) async fn ensure_connected(
         }
     };
     let (peer, tools, resources, timeout) =
-        commit_lazy_connection(inner, server_name, &lazy, connected);
+        commit_lazy_connection(inner, server_name, &lazy, connected).await;
     if let Some(expected) = expected {
         check_tool_drift(server_name, expected, &tools)?;
     }

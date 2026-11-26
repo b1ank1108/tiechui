@@ -294,12 +294,6 @@ struct SteerDetails {
     steer: Option<bool>,
 }
 
-#[derive(Deserialize)]
-struct BashArgs {
-    #[serde(default)]
-    command: Option<String>,
-}
-
 struct BashCallPart(Option<String>);
 
 #[derive(Default)]
@@ -309,7 +303,15 @@ struct BashCallFields {
     command: Option<String>,
 }
 
+fn extract_bash_command(value: &Value) -> Option<String> {
+    value.get("command")?.as_str().map(str::to_owned)
+}
+
 impl BashCallFields {
+    fn can_read_arguments(&self) -> bool {
+        self.is_call != Some(false) && self.is_bash != Some(false)
+    }
+
     fn read_field<'de, A: MapAccess<'de>>(
         &mut self,
         key: &str,
@@ -324,8 +326,9 @@ impl BashCallFields {
                 let name: Cow<'de, str> = map.next_value()?;
                 self.is_bash = Some(name == "bash");
             }
-            "arguments" if self.is_call != Some(false) && self.is_bash != Some(false) => {
-                self.command = map.next_value::<BashArgs>().ok().and_then(|a| a.command);
+            "arguments" if self.can_read_arguments() => {
+                let value: Value = map.next_value()?;
+                self.command = extract_bash_command(&value);
             }
             _ => {
                 let _ = map.next_value::<IgnoredAny>()?;
@@ -1569,5 +1572,90 @@ fn remove_file(top: &Path, path: &str) -> Result<(), String> {
             Err(format!("could not remove {path}: {e}"))
         }
         _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn malformed_bash_arguments_do_not_corrupt_turn_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().canonicalize().unwrap();
+        let path = cwd.join("session.jsonl");
+        let lines = [
+            json!({
+                "format_version": 1,
+                "id": "hdr-1",
+                "created_at": 1,
+                "cwd": cwd,
+            }),
+            json!({
+                "id": "u1",
+                "timestamp": 2,
+                "kind": "message",
+                "message": {
+                    "role": "user",
+                    "content": [{"kind": "text", "text": "run command"}],
+                }
+            }),
+            json!({
+                "id": "a1",
+                "parent_id": "u1",
+                "timestamp": 3,
+                "kind": "message",
+                "model": {"provider": "p", "model": "m"},
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "kind": "tool_call",
+                            "id": "c1",
+                            "name": "bash",
+                            "arguments": {"command": 123, "timeout": 5},
+                            "opaque": {"nested": [1, 2, 3]}
+                        },
+                        {
+                            "kind": "tool_call",
+                            "id": "c2",
+                            "name": "bash",
+                            "arguments": "not-an-object",
+                            "extra": true
+                        },
+                        {
+                            "kind": "tool_call",
+                            "id": "c3",
+                            "name": "bash",
+                            "arguments": {"command": "echo ok", "timeout": 5}
+                        }
+                    ]
+                }
+            }),
+            json!({
+                "id": "u2",
+                "parent_id": "a1",
+                "timestamp": 4,
+                "kind": "message",
+                "message": {
+                    "role": "user",
+                    "content": [{"kind": "text", "text": "second turn"}],
+                }
+            }),
+        ];
+        let mut raw = String::new();
+        for line in lines {
+            raw.push_str(&line.to_string());
+            raw.push('\n');
+        }
+        fs::write(&path, raw).unwrap();
+
+        let index = load_turn_index(&path, &CancellationToken::new()).unwrap();
+        assert_eq!(index.turns.len(), 2);
+        assert_eq!(index.turns[0].user_entry_id, "u1");
+        assert_eq!(index.turns[0].turn_commands, vec!["echo ok"]);
+        assert_eq!(index.turns[1].user_entry_id, "u2");
     }
 }

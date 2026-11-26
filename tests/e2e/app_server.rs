@@ -4712,3 +4712,159 @@ async fn daemon_concurrent_open_close_pipelined_input_state_and_flooded_btw_stay
     disconnect_bridge(client_b).await;
     let _ = daemon.kill().await;
 }
+
+#[tokio::test]
+async fn malformed_bash_args_session_supports_turn_changes_and_rewind() {
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let fixture = Fixture::new().await;
+    std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&fixture.cwd)
+        .status()
+        .unwrap();
+    let hello = fixture.cwd.join("hello.txt");
+    std::fs::write(&hello, "before\n").unwrap();
+
+    let mock = MockServer::start().await;
+    let sse = |body: Vec<serde_json::Value>| {
+        let mut out = String::new();
+        for chunk in body {
+            out.push_str(&format!("data: {chunk}\n\n"));
+        }
+        out.push_str("data: [DONE]\n\n");
+        ResponseTemplate::new(200).set_body_raw(out, "text/event-stream")
+    };
+    let seq = std::sync::atomic::AtomicUsize::new(0);
+    Mock::given(method("POST"))
+        .respond_with(move |_: &wiremock::Request| {
+            match seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                0 => sse(vec![
+                    json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"bad_bash","type":"function","function":{"name":"bash","arguments":"{\"command\":123,\"timeout\":5}"}}]},"finish_reason":null}]}),
+                    json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}),
+                ]),
+                1 => sse(vec![
+                    json!({"choices":[{"index":0,"delta":{"content":"recovered"},"finish_reason":null}]}),
+                    json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+                ]),
+                2 => sse(vec![
+                    json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"good_write","type":"function","function":{"name":"write","arguments":"{\"path\":\"hello.txt\",\"content\":\"after\\n\"}"}}]},"finish_reason":null}]}),
+                    json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}),
+                ]),
+                _ => sse(vec![
+                    json!({"choices":[{"index":0,"delta":{"content":"done"},"finish_reason":null}]}),
+                    json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+                ]),
+            }
+        })
+        .mount(&mock)
+        .await;
+
+    std::fs::write(
+        fixture.home.join("config.toml"),
+        "model = \"fixture/model\"\n\n[retry]\nenabled = false\n",
+    )
+    .unwrap();
+    std::fs::write(
+        fixture.home.join("providers.toml"),
+        format!(
+            "[fixture]\nwire = \"openai-completions\"\nbase_url = \"{}\"\napi_key_env = \"TC_E2E_FAKE_KEY\"\nmodels = [{{ id = \"model\", context_window = 200000, max_output = 4096 }}]\n",
+            mock.uri()
+        ),
+    )
+    .unwrap();
+
+    let mut client = fixture.client().await;
+    let opened = snapshot(
+        client
+            .ok("session/open", json!({"cwd": fixture.cwd, "mode": "yolo"}))
+            .await,
+    );
+    let thread = json!(opened.thread_id);
+
+    let submit_turn = |prompt: &str| {
+        json!({
+            "thread_id": thread,
+            "op": {
+                "kind": "user_input",
+                "delivery": "follow_up",
+                "content": [{"kind": "text", "text": prompt}]
+            }
+        })
+    };
+    client
+        .ok("session/submit", submit_turn("trigger malformed bash"))
+        .await;
+    let t1 = client
+        .until(|e| matches!(e, EventKind::TurnCompleted { .. }))
+        .await;
+    let t1_item = match &t1.last().unwrap().event.event {
+        EventKind::TurnCompleted { turn } => turn
+            .items
+            .iter()
+            .find_map(|item| match item {
+                Item::Known(KnownItem::UserMessage { id, .. }) => Some(id.0.clone()),
+                _ => None,
+            })
+            .unwrap(),
+        _ => unreachable!(),
+    };
+
+    client
+        .ok("session/submit", submit_turn("edit hello.txt"))
+        .await;
+    let t2 = client
+        .until(|e| matches!(e, EventKind::TurnCompleted { .. }))
+        .await;
+    let t2_item = match &t2.last().unwrap().event.event {
+        EventKind::TurnCompleted { turn } => turn
+            .items
+            .iter()
+            .find_map(|item| match item {
+                Item::Known(KnownItem::UserMessage { id, .. }) => Some(id.0.clone()),
+                _ => None,
+            })
+            .unwrap(),
+        _ => unreachable!(),
+    };
+
+    assert_eq!(
+        client
+            .ok(
+                "turn/changes",
+                json!({"thread_id": thread, "item_id": t1_item})
+            )
+            .await,
+        json!({"changes": [], "reverted": false})
+    );
+    assert_eq!(
+        client
+            .ok(
+                "turn/changes",
+                json!({"thread_id": thread, "item_id": t2_item})
+            )
+            .await,
+        json!({"changes": [{"path": "hello.txt", "before": "before\n", "after": "after\n"}], "reverted": false})
+    );
+    assert_eq!(
+        client
+            .ok(
+                "turn/rewind",
+                json!({"thread_id": thread, "item_id": t2_item})
+            )
+            .await,
+        json!({"conflicts": []})
+    );
+    assert_eq!(std::fs::read_to_string(&hello).unwrap(), "before\n");
+
+    let rewound = client
+        .ok(
+            "session/rewind",
+            json!({"thread_id": thread, "item_id": t2_item, "mode": "chat_only"}),
+        )
+        .await;
+    assert_eq!(rewound["mode"], "chat_only");
+    assert!(rewound["submission_id"].is_string());
+    assert_eq!(rewound["conflicts"], json!([]));
+}
