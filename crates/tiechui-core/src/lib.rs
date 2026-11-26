@@ -137,8 +137,8 @@ pub struct SessionActor {
     last_request: Option<tiechui_plugin_api::RequestObservation>,
     request_meta: estimate::UsageAnchorMeta,
     usage_prefixes: VecDeque<(String, estimate::UsageAnchorMeta)>,
-    /// The model and monotonic time of the latest response that read or wrote the prompt cache.
-    cache_touch: Option<(ModelRef, std::time::Instant)>,
+    /// Per-model monotonic time of the latest response that read or wrote the prompt cache.
+    cache_touch: Vec<(ModelRef, std::time::Instant)>,
     session_context: Vec<String>,
     turn_context: Vec<String>,
     turn: Option<Turn>,
@@ -241,7 +241,7 @@ impl SessionActor {
             last_request: None,
             request_meta: estimate::UsageAnchorMeta::default(),
             usage_prefixes: VecDeque::new(),
-            cache_touch: None,
+            cache_touch: Vec::new(),
             session_context: vec![],
             turn_context: vec![],
             config,
@@ -698,6 +698,7 @@ impl SessionActor {
         self.total = total;
         self.turn_total = Usage::default();
         self.context = context;
+        self.cache_touch.clear();
         Ok(())
     }
 
@@ -935,6 +936,9 @@ impl SessionActor {
                         model: model.clone(),
                     })
                     .await?;
+                    if self.model != model {
+                        self.cached_projection = None;
+                    }
                     self.model = model;
                     self.last_request = None;
                     self.thinking = clamp(self.requested, &self.levels(&self.model));
@@ -1055,9 +1059,9 @@ impl SessionActor {
         self.command_cancel.cancel();
         self.command_cancel = self.shutdown.child_token();
         self.last_request = None;
-        self.last_wire_request = None;
         self.cached_projection = None;
-        *self.fork_snapshot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.cache_touch.clear();
+        self.clear_fork_snapshot();
         self.invalidate_branch_view();
         self.system_fragments.clear();
         let shown = self.shown();
@@ -1478,66 +1482,116 @@ impl SessionActor {
         }
     }
 
+    fn touch_cache(&mut self, model: ModelRef, at: std::time::Instant) {
+        self.cache_touch.retain(|(m, _)| m == &model);
+        self.cache_touch.push((model, at));
+    }
+
+    fn cache_touched_at(&self, model: &ModelRef) -> Option<std::time::Instant> {
+        self.cache_touch
+            .iter()
+            .rev()
+            .find(|(m, _)| m == model)
+            .map(|(_, at)| *at)
+    }
+
+    fn has_prompt_cache(&self, model: &ModelRef, usage: &Usage) -> bool {
+        model == &self.model && (usage.cache_read > 0 || usage.cache_write > 0)
+    }
+
     fn cached_usage_entry_ms(&self, entry: &tiechui_session::Entry) -> Option<u64> {
         if self.excluded.contains(&entry.id) {
             return None;
         }
-        match &entry.kind {
+        let matched = match &entry.kind {
             EntryKind::Message {
                 usage: Some(usage),
                 model: Some(model),
                 stop_reason,
                 ..
-            } if model == &self.model
-                && !matches!(stop_reason, Some(StopReason::Error | StopReason::Cancelled))
-                && (usage.cache_read > 0 || usage.cache_write > 0) =>
-            {
-                Some(entry.timestamp)
+            } => {
+                !matches!(stop_reason, Some(StopReason::Error | StopReason::Cancelled))
+                    && self.has_prompt_cache(model, usage)
             }
-            _ => None,
-        }
+            EntryKind::Usage {
+                usage,
+                model: Some(model),
+                ..
+            } => self.has_prompt_cache(model, usage),
+            _ => false,
+        };
+        matched.then_some(entry.timestamp)
     }
 
-    fn last_cached_usage_timestamp_ms(&self) -> Option<u64> {
+    fn is_cross_model_assistant(&self, entry: &tiechui_session::Entry) -> bool {
+        !self.excluded.contains(&entry.id)
+            && matches!(
+                &entry.kind,
+                EntryKind::Message {
+                    message,
+                    model: Some(model),
+                    stop_reason,
+                    ..
+                } if message.role == Role::Assistant
+                    && model != &self.model
+                    && !matches!(stop_reason, Some(StopReason::Error | StopReason::Cancelled))
+            )
+    }
+
+    fn cache_warmth(&self, now: std::time::Instant) -> Option<bool> {
+        let provider = self.config.providers.get(&self.model.provider)?;
+        let ttl = provider.prompt_cache_ttl(&self.model.model, self.config.short_cache)?;
         let store = self.store().ok()?;
         let path = store
             .path_to_root(store.current_leaf().unwrap_or(&store.header().id))
             .ok()?;
         for entry in path.into_iter().rev() {
-            if matches!(&entry.kind, EntryKind::Compaction { .. })
-                || matches!(&entry.kind, EntryKind::ModelChange { model } if model != &self.model)
-            {
-                return None;
+            if matches!(&entry.kind, EntryKind::Compaction { .. }) {
+                break;
+            }
+            if self.is_cross_model_assistant(entry) {
+                return Some(false);
             }
             if let Some(ts) = self.cached_usage_entry_ms(entry) {
-                return Some(ts);
+                let elapsed = self
+                    .cache_touched_at(&self.model)
+                    .map(|at| now.saturating_duration_since(at))
+                    .unwrap_or_else(|| {
+                        std::time::Duration::from_millis(
+                            tiechui_session::now_ms().saturating_sub(ts),
+                        )
+                    });
+                return Some(elapsed <= ttl);
             }
         }
-        None
-    }
-
-    fn cache_elapsed(
-        &self,
-        now: std::time::Instant,
-    ) -> Option<(std::time::Duration, std::time::Duration)> {
-        let provider = self.config.providers.get(&self.model.provider)?;
-        let ttl = provider.prompt_cache_ttl(&self.model.model, self.config.short_cache)?;
-        if let Some((model, at)) = &self.cache_touch {
-            return (model == &self.model).then(|| (now.saturating_duration_since(*at), ttl));
-        }
-        let last_ms = self.last_cached_usage_timestamp_ms()?;
-        let elapsed_ms = tiechui_session::now_ms().saturating_sub(last_ms);
-        Some((std::time::Duration::from_millis(elapsed_ms), ttl))
+        self.cache_touched_at(&self.model)
+            .map(|at| now.saturating_duration_since(at) <= ttl)
     }
 
     fn is_cache_cold(&self, now: std::time::Instant) -> bool {
-        self.cache_elapsed(now)
-            .is_some_and(|(elapsed, ttl)| elapsed > ttl)
+        self.cache_warmth(now) == Some(false)
     }
 
     fn is_cache_warm(&self, now: std::time::Instant) -> bool {
-        self.cache_elapsed(now)
-            .is_some_and(|(elapsed, ttl)| elapsed <= ttl)
+        self.cache_warmth(now) == Some(true)
+    }
+
+    fn has_fold_barrier(&self) -> Result<bool, String> {
+        if self.registry.projections().is_empty() {
+            return Ok(false);
+        }
+        let store = self.store()?;
+        let path = store
+            .path_to_root(store.current_leaf().unwrap_or(&store.header().id))
+            .map_err(|e| e.to_string())?;
+        Ok(path.into_iter().any(|entry| match &entry.kind {
+            EntryKind::Custom { kind, data } => self
+                .registry
+                .projections()
+                .iter()
+                .any(|projection| projection.fold(kind, data).is_some()),
+            _ => false,
+        }))
     }
 
     fn projection_key(
@@ -1962,7 +2016,7 @@ impl SessionActor {
             Arc::new(actors::WireRequest {
                 system: view.wire_system,
                 tools: view.tools.clone(),
-                messages: view.messages[usize::from(view.assembled_system)..].to_vec(),
+                messages: view.messages[usize::from(view.assembled_system)..view.durable].to_vec(),
                 cache_key: cache_key.clone(),
             })
         });
@@ -2100,6 +2154,9 @@ impl SessionActor {
                 usage,
                 model: Some(origin.clone()),
                 request_id: accounted.as_ref().map(|(id, _)| id.clone()),
+                prefix: Some(self.request_meta.prefix),
+                tail_tokens: (self.request_meta.tail_tokens > 0)
+                    .then_some(self.request_meta.tail_tokens),
             })
             .await?;
         if accounted.is_none() {
@@ -2188,9 +2245,10 @@ impl SessionActor {
                 reasoning,
                 details: None,
                 message: message.clone(),
-                model: Some(model),
+                model: Some(model.clone()),
             })
             .await?;
+        self.cache_touch.retain(|(m, _)| m == &model);
         for (index, content) in message.content.into_iter().enumerate() {
             let streamed = self
                 .stream_order
@@ -2335,6 +2393,11 @@ impl SessionActor {
             self.tool_result(call, output).await?;
         }
         Ok(())
+    }
+
+    fn clear_fork_snapshot(&mut self) {
+        self.last_wire_request = None;
+        *self.fork_snapshot.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     fn can_capture_fork_snapshot(&self) -> bool {
@@ -2725,6 +2788,7 @@ impl SessionActor {
             self.emit(EventKind::TurnCompleted { turn });
         }
         self.turn_total = Usage::default();
+        self.clear_fork_snapshot();
         self.submission = None;
     }
 }

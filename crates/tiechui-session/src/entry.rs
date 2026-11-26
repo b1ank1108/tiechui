@@ -104,6 +104,11 @@ pub enum EntryKind {
         /// First usage entry of this request; later snapshots replace its accounting.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         request_id: Option<String>,
+        /// Hash of the system prompt and tool specs that produced this usage snapshot.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prefix: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tail_tokens: Option<u64>,
     },
     Compaction {
         summary: String,

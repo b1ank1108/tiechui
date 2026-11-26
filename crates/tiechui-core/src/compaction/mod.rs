@@ -373,7 +373,8 @@ impl SessionActor {
         self.context = None;
         self.last_request = None;
         self.cached_projection = None;
-        self.cache_touch = None;
+        self.cache_touch.clear();
+        self.clear_fork_snapshot();
         self.usage_prefixes.clear();
         self.retry_available = false;
         self.emit(EventKind::RetryAvailable { available: false });
@@ -682,16 +683,46 @@ impl SessionActor {
         )
     }
 
+    fn warm_summary_reasoning(&self, provider: &dyn ModelProvider) -> Option<ReasoningLevel> {
+        if self.thinking.is_some() && provider.warm_cache_preserves_thinking(&self.model.model) {
+            self.levels(&self.model)
+                .into_iter()
+                .flatten()
+                .next()
+                .or(self.thinking)
+        } else {
+            None
+        }
+    }
+
+    fn can_warm_summarize_projections(&self, now: std::time::Instant) -> Result<bool, String> {
+        if self.registry.projections().is_empty() {
+            return Ok(true);
+        }
+        if self.has_fold_barrier()? {
+            return Ok(false);
+        }
+        let tools = self.visible_tools();
+        let system = self.system_message();
+        let key = self.projection_key(now, &tools, system.as_ref())?;
+        Ok(self
+            .try_reuse_projection(&key, false)?
+            .is_some_and(|(_, _, projected)| !projected))
+    }
+
     async fn build_warm_summary_request(
         &mut self,
+        provider: &dyn ModelProvider,
         previous: Option<&str>,
         instructions: Option<&str>,
         has_retained: bool,
         target: u64,
     ) -> Result<Option<ModelRequest>, String> {
-        let view = self
-            .prepare_request_view(std::time::Instant::now(), false)
-            .await?;
+        let now = std::time::Instant::now();
+        if !self.can_warm_summarize_projections(now)? {
+            return Ok(None);
+        }
+        let view = self.prepare_request_view(now, false).await?;
         if view.projected {
             return Ok(None);
         }
@@ -728,7 +759,7 @@ impl SessionActor {
             tools: view.tools,
             forbid_tools: true,
             max_output: None,
-            reasoning: None,
+            reasoning: self.warm_summary_reasoning(provider),
         }))
     }
 
@@ -798,7 +829,9 @@ impl SessionActor {
             }
             if matches!(
                 error.kind,
-                ErrorKind::ContextOverflow | ErrorKind::InvalidRequest
+                ErrorKind::ContextOverflow
+                    | ErrorKind::InvalidRequest
+                    | ErrorKind::AmbiguousRequest
             ) {
                 return Ok(None);
             }
@@ -831,7 +864,13 @@ impl SessionActor {
             .ok_or("unknown provider")?;
         let target = self.summary_target(provider.as_ref());
         let Some(request) = self
-            .build_warm_summary_request(previous, instructions, has_retained, target)
+            .build_warm_summary_request(
+                provider.as_ref(),
+                previous,
+                instructions,
+                has_retained,
+                target,
+            )
             .await?
         else {
             return Ok(None);

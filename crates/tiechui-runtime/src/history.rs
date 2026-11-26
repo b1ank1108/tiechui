@@ -121,6 +121,8 @@ pub fn usage_entry(usage: &TokenUsage, model: tiechui_session::ModelRef) -> Entr
         usage: usage_of(usage),
         model: Some(model),
         request_id: None,
+        prefix: None,
+        tail_tokens: None,
     }
 }
 

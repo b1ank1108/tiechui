@@ -48,28 +48,59 @@ fn is_fold_entry(
         .any(|projection| projection.fold(kind, data).is_some())
 }
 
-fn anchor_matches(
-    ctx: &AnchorContext<'_>,
-    usage_id: Option<&str>,
-    model: Option<&ModelRef>,
-) -> Option<UsageAnchorMeta> {
-    if model != Some(ctx.model) {
-        return None;
-    }
-    let Some(meta) = usage_id.and_then(|id| {
-        ctx.usage_prefixes
-            .iter()
-            .find(|(key, _)| key == id)
-            .map(|(_, meta)| *meta)
-    }) else {
-        return (!ctx.projected).then(UsageAnchorMeta::default);
-    };
+fn match_in_memory_anchor(ctx: &AnchorContext<'_>, id: &str) -> Option<UsageAnchorMeta> {
+    let (_, meta) = ctx.usage_prefixes.iter().find(|(key, _)| key == id)?;
     if meta.prefix != ctx.prefix || ctx.durable_messages.len() < meta.durable_len {
         return None;
     }
     let durable_matches =
         messages_hash(&ctx.durable_messages[..meta.durable_len]) == meta.durable_hash;
-    durable_matches.then_some(meta)
+    durable_matches.then_some(*meta)
+}
+
+fn match_persisted_anchor(
+    ctx: &AnchorContext<'_>,
+    stored_prefix: Option<u64>,
+    stored_tail: Option<u64>,
+) -> Option<UsageAnchorMeta> {
+    if ctx.projected {
+        return None;
+    }
+    match stored_prefix {
+        Some(prefix) => (prefix == ctx.prefix).then_some(UsageAnchorMeta {
+            prefix,
+            tail_tokens: stored_tail.unwrap_or(0),
+            ..UsageAnchorMeta::default()
+        }),
+        None => (ctx.prefix == crate::inspection::prefix(&[], &[]))
+            .then_some(UsageAnchorMeta::default()),
+    }
+}
+
+fn anchor_matches(
+    ctx: &AnchorContext<'_>,
+    usage_id: Option<&str>,
+    model: Option<&ModelRef>,
+    stored_prefix: Option<u64>,
+    stored_tail: Option<u64>,
+) -> Option<UsageAnchorMeta> {
+    if model != Some(ctx.model) {
+        return None;
+    }
+    if let Some(id) = usage_id
+        && let Some(meta) = match_in_memory_anchor(ctx, id)
+    {
+        return Some(meta);
+    }
+    match_persisted_anchor(ctx, stored_prefix, stored_tail)
+}
+
+struct PendingUsage {
+    id: String,
+    usage: Usage,
+    model: Option<ModelRef>,
+    prefix: Option<u64>,
+    tail_tokens: Option<u64>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -81,7 +112,7 @@ fn update_message_anchor(
     stop_reason: Option<StopReason>,
     usage: Option<Usage>,
     model: Option<&ModelRef>,
-    pending: &mut Option<(String, Usage, Option<ModelRef>)>,
+    pending: &mut Option<PendingUsage>,
     anchor: &mut Option<(usize, Usage, UsageAnchorMeta)>,
 ) {
     if message.role == Role::System {
@@ -97,15 +128,17 @@ fn update_message_anchor(
         return;
     }
     let effective_usage = usage
-        .or_else(|| pending_entry.as_ref().map(|(_, u, _)| *u))
+        .or_else(|| pending_entry.as_ref().map(|p| p.usage))
         .unwrap_or_default();
     if effective_usage == Usage::default() {
         return;
     }
-    let effective_model = model.or_else(|| pending_entry.as_ref().and_then(|(_, _, m)| m.as_ref()));
-    let usage_id = pending_entry.as_ref().map(|(id, _, _)| id.as_str());
-    *anchor =
-        anchor_matches(ctx, usage_id, effective_model).map(|meta| (index, effective_usage, meta));
+    let effective_model = model.or_else(|| pending_entry.as_ref().and_then(|p| p.model.as_ref()));
+    let usage_id = pending_entry.as_ref().map(|p| p.id.as_str());
+    let stored_prefix = pending_entry.as_ref().and_then(|p| p.prefix);
+    let stored_tail = pending_entry.as_ref().and_then(|p| p.tail_tokens);
+    *anchor = anchor_matches(ctx, usage_id, effective_model, stored_prefix, stored_tail)
+        .map(|meta| (index, effective_usage, meta));
 }
 
 fn trailing_messages<'a>(
@@ -154,9 +187,17 @@ pub(super) fn anchored(ctx: &AnchorContext<'_>) -> Result<Option<u64>, String> {
                 usage,
                 model,
                 request_id,
+                prefix,
+                tail_tokens,
             } => {
                 let id = request_id.as_deref().unwrap_or(&entry.id).to_owned();
-                pending = Some((id, *usage, model.clone()));
+                pending = Some(PendingUsage {
+                    id,
+                    usage: *usage,
+                    model: model.clone(),
+                    prefix: *prefix,
+                    tail_tokens: *tail_tokens,
+                });
             }
             EntryKind::Message {
                 message,

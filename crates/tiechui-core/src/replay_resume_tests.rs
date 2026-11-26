@@ -577,6 +577,8 @@ async fn context_clamping_uses_successful_usage_and_only_estimates_trailing_mess
                             usage,
                             request_id: None,
                             model: Some(fixture_model()),
+                            prefix: None,
+                            tail_tokens: None,
                         },
                         &cancel,
                     )
@@ -604,6 +606,8 @@ async fn context_clamping_uses_successful_usage_and_only_estimates_trailing_mess
                             usage: failed_usage,
                             request_id: None,
                             model: Some(fixture_model()),
+                            prefix: None,
+                            tail_tokens: None,
                         },
                         &cancel,
                     )
@@ -1918,64 +1922,76 @@ async fn turn_total_stays_exact_across_mid_turn_session_updated_branch_and_faile
         cache_read: 15,
         ..Default::default()
     };
-    let (gate_tx, gate_rx) = tokio::sync::oneshot::channel();
-    let mut h = Harness::new(vec![
-        Script::events(vec![
-            StreamEvent::ContentComplete {
-                index: 0,
-                content: text_content("turn 1 answer".into()),
-            },
-            StreamEvent::Finish {
-                reason: StopReason::EndTurn,
-                usage: u_t1,
-            },
-        ]),
-        Script::events(vec![
-            StreamEvent::ContentComplete {
-                index: 0,
-                content: text_content("abandoned branch turn".into()),
-            },
-            StreamEvent::Finish {
-                reason: StopReason::EndTurn,
-                usage: u_t2a,
-            },
-        ]),
-        Script::events(vec![StreamEvent::Finish {
-            reason: StopReason::Length,
-            usage: u_failed_cmp,
-        }]),
-        Script::events(vec![
-            StreamEvent::ContentComplete {
-                index: 0,
-                content: call("step"),
-            },
-            StreamEvent::Finish {
-                reason: StopReason::ToolUse,
-                usage: u_t2b_step1,
-            },
-        ]),
-        Script {
-            error: None,
-            steps: VecDeque::from([
-                Step::Wait(gate_rx),
-                Step::Event(StreamEvent::ContentComplete {
+    let (step2_tx, step2_rx) = tokio::sync::oneshot::channel();
+    let mut h = Harness::with_compaction(
+        vec![
+            Script::events(vec![
+                StreamEvent::ContentComplete {
                     index: 0,
-                    content: text_content("post-branch answer".into()),
-                }),
-                Step::Event(StreamEvent::Finish {
+                    content: text_content("turn 1 answer ".repeat(20)),
+                },
+                StreamEvent::Finish {
                     reason: StopReason::EndTurn,
-                    usage: u_t2b_step2,
-                }),
+                    usage: u_t1,
+                },
             ]),
+            Script::events(vec![
+                StreamEvent::ContentComplete {
+                    index: 0,
+                    content: text_content("abandoned branch turn ".repeat(20)),
+                },
+                StreamEvent::Finish {
+                    reason: StopReason::EndTurn,
+                    usage: u_t2a,
+                },
+            ]),
+            Script::events(vec![StreamEvent::Finish {
+                reason: StopReason::Length,
+                usage: u_failed_cmp,
+            }]),
+            Script::events(vec![
+                StreamEvent::ContentComplete {
+                    index: 0,
+                    content: call("step"),
+                },
+                StreamEvent::Finish {
+                    reason: StopReason::ToolUse,
+                    usage: u_t2b_step1,
+                },
+            ]),
+            Script {
+                error: None,
+                steps: VecDeque::from([
+                    Step::Wait(step2_rx),
+                    Step::Event(StreamEvent::ContentComplete {
+                        index: 0,
+                        content: text_content("post-branch answer".into()),
+                    }),
+                    Step::Event(StreamEvent::Finish {
+                        reason: StopReason::EndTurn,
+                        usage: u_t2b_step2,
+                    }),
+                ]),
+            },
+        ],
+        Arc::new(BoundedRetry::default()),
+        json!({"type":"object","properties":{"value":{"type":"string"}},"required":["value"]}),
+        |_| {},
+        tiechui_plugin_api::CompactionConfig {
+            enabled: false,
+            keep_recent_tokens: 1,
+            ..Default::default()
         },
-    ])
+    )
     .await;
 
-    h.input("turn 1", InputDelivery::FollowUp).await;
+    h.input(&"turn 1 ".repeat(20), InputDelivery::FollowUp)
+        .await;
     h.end(TurnStatus::Completed).await;
     let first_leaf = h.snapshot().await.current_leaf().unwrap().to_owned();
 
-    h.input("turn 2a", InputDelivery::FollowUp).await;
+    h.input(&"turn 2a ".repeat(20), InputDelivery::FollowUp)
+        .await;
     h.end(TurnStatus::Completed).await;
 
     h.send(Op::Compact { instructions: None }).await;
@@ -1986,29 +2002,24 @@ async fn turn_total_stays_exact_across_mid_turn_session_updated_branch_and_faile
     })
     .await;
     h.epoch = SessionEpoch(1);
+    h.until(|e| matches!(e, EventKind::ThreadStarted { .. }))
+        .await;
     h.until(|e| matches!(e, EventKind::RetryAvailable { .. }))
         .await;
 
+    let tool_gate = h.gate_tool("step");
     h.input("turn 2b", InputDelivery::FollowUp).await;
-    h.until(|e| {
-        matches!(
-            e,
-            EventKind::ItemCompleted {
-                item: Item::Known(KnownItem::ToolResult { .. }),
-                ..
-            }
-        )
-    })
-    .await;
+    assert_eq!(recv(&mut h.started).await, "step");
     h.send(Op::SetThinking {
-        level: ThinkingLevel::Medium,
+        level: ThinkingLevel::Low,
     })
     .await;
+    let _ = tool_gate.send(());
     h.until(|e| {
         matches!(
             e,
             EventKind::SessionUpdated {
-                thinking: ThinkingLevel::Medium,
+                thinking: ThinkingLevel::Low,
                 ..
             }
         )
@@ -2025,7 +2036,7 @@ async fn turn_total_stays_exact_across_mid_turn_session_updated_branch_and_faile
         .collect();
     assert_eq!(mid_turn_totals, vec![tokens(u_t1), tokens(u_t2b_step1)]);
 
-    let _ = gate_tx.send(());
+    let _ = step2_tx.send(());
     h.end(TurnStatus::Completed).await;
 
     let expected_t2b = TokenUsage {
@@ -2060,35 +2071,26 @@ async fn turn_total_stays_exact_across_mid_turn_session_updated_branch_and_faile
     assert_eq!(snap_session_total, expected_session_total);
 
     let (mut resumed, shutdown, _rx) = h.resume(vec![], origin("a"), SessionEpoch(2)).await;
-    let mut startup = Vec::new();
+    let mut reopened_turn_totals = Vec::new();
+    let mut reopened_session_total = None;
     loop {
-        let ev = tokio::time::timeout(Duration::from_secs(5), resumed.events.recv())
+        let next = tokio::time::timeout(Duration::from_secs(5), resumed.events.recv())
             .await
             .unwrap()
             .unwrap()
             .event;
-        let done = matches!(ev, EventKind::RetryAvailable { .. });
-        startup.push(ev);
-        if done {
-            break;
+        match next {
+            EventKind::TokenUsageUpdated {
+                turn_total: Some(t),
+                ..
+            } => reopened_turn_totals.push(t),
+            EventKind::SessionUpdated { total, .. } => reopened_session_total = Some(total),
+            EventKind::RetryAvailable { .. } => break,
+            _ => {}
         }
     }
-    let reopened_turn_totals: Vec<_> = startup
-        .iter()
-        .filter_map(|e| match e {
-            EventKind::TokenUsageUpdated { turn_total, .. } => *turn_total,
-            _ => None,
-        })
-        .collect();
     assert_eq!(reopened_turn_totals, vec![tokens(u_t1), expected_t2b]);
-    let reopened_session_total = startup
-        .iter()
-        .find_map(|e| match e {
-            EventKind::SessionUpdated { total, .. } => Some(*total),
-            _ => None,
-        })
-        .unwrap();
-    assert_eq!(reopened_session_total, expected_session_total);
+    assert_eq!(reopened_session_total, Some(expected_session_total));
     shutdown.cancel();
     resumed.task.await.unwrap().unwrap();
 }

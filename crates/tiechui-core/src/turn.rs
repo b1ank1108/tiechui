@@ -302,7 +302,7 @@ impl SessionActor {
         state: &mut TurnLoopState,
     ) {
         if usage.cache_read > 0 || usage.cache_write > 0 {
-            self.cache_touch = Some((origin.clone(), Instant::now()));
+            self.touch_cache(origin.clone(), Instant::now());
         }
         self.retry_available = false;
         self.emit(EventKind::RetryAvailable { available: false });
@@ -320,6 +320,7 @@ impl SessionActor {
         state: &mut TurnLoopState,
         attempt: &mut RetryAttemptState,
     ) -> Result<RequestErrorFlow, String> {
+        self.clear_fork_snapshot();
         let same_model = origin == self.model;
         let cancelled = error.kind == ErrorKind::Cancelled || self.cancel.is_cancelled();
         self.audit_partial(message, origin, usage, reasoning, cancelled)
@@ -513,10 +514,14 @@ impl SessionActor {
                 response.reason,
                 response.reasoning,
             );
-            self.execute(calls, response.reason).await?;
+            self.last_wire_request = None;
+            let fork_guard = ForkSnapshotReset(self.fork_snapshot.clone());
+            let exec_result = self.execute(calls, response.reason).await;
+            drop(fork_guard);
+            exec_result?;
             state.tool_steps += 1;
         } else {
-            self.last_wire_request = None;
+            self.clear_fork_snapshot();
         }
         Ok(has_tools)
     }
@@ -585,6 +590,16 @@ impl SessionActor {
         })
         .await?;
         Ok(())
+    }
+}
+
+struct ForkSnapshotReset(
+    std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<super::actors::ForkSnapshot>>>>,
+);
+
+impl Drop for ForkSnapshotReset {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
 
