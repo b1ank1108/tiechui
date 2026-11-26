@@ -356,6 +356,9 @@ impl SessionActor {
             .await?;
         if let Some(usage) = result.usage {
             add_usage(&mut self.total, usage);
+            if self.turn.is_some() {
+                add_usage(&mut self.turn_total, usage);
+            }
             if is_non_zero_usage(usage)
                 && let Some(turn) = &self.turn
             {
@@ -363,6 +366,7 @@ impl SessionActor {
                     turn_id: turn.id.clone(),
                     last: tokens(usage),
                     total: tokens(self.total),
+                    turn_total: Some(tokens(self.turn_total)),
                 });
             }
         }

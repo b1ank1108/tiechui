@@ -302,6 +302,7 @@ mod turn_state {
         events: EventBus,
         turn: Option<OpenTurn>,
         submission: Option<SubmissionId>,
+        turn_totals: std::collections::HashMap<TurnId, TokenUsage>,
     }
 
     impl TurnLog {
@@ -312,6 +313,7 @@ mod turn_state {
                 events,
                 turn: None,
                 submission: None,
+                turn_totals: std::collections::HashMap::new(),
             }
         }
 
@@ -349,6 +351,7 @@ mod turn_state {
         }
 
         pub(super) fn start_turn(&mut self, id: TurnId, derived: bool) {
+            self.turn_totals.remove(&id);
             let turn = Turn {
                 id,
                 status: TurnStatus::InProgress,
@@ -417,7 +420,8 @@ mod turn_state {
             self.emit(EventKind::Error { message });
         }
 
-        pub(super) fn emit_thread_started(&self, turns: Vec<Turn>) {
+        pub(super) fn emit_thread_started(&mut self, turns: Vec<Turn>) {
+            self.turn_totals.clear();
             self.emit(EventKind::ThreadStarted {
                 thread: Thread {
                     id: self.thread.clone(),
@@ -428,16 +432,36 @@ mod turn_state {
             });
         }
 
-        pub(super) fn emit_token_usage(
-            &self,
+        pub(super) fn emit_replayed_token_usage(
+            &mut self,
             turn_id: TurnId,
             last: TokenUsage,
             total: TokenUsage,
+            turn_total: TokenUsage,
         ) {
+            self.turn_totals.insert(turn_id.clone(), turn_total);
             self.emit(EventKind::TokenUsageUpdated {
                 turn_id,
                 last,
                 total,
+                turn_total: Some(turn_total),
+            });
+        }
+
+        pub(super) fn emit_token_usage(
+            &mut self,
+            turn_id: TurnId,
+            last: TokenUsage,
+            total: TokenUsage,
+        ) {
+            let entry = self.turn_totals.entry(turn_id.clone()).or_default();
+            entry.accumulate(last);
+            let turn_total = *entry;
+            self.emit(EventKind::TokenUsageUpdated {
+                turn_id,
+                last,
+                total,
+                turn_total: Some(turn_total),
             });
         }
 
@@ -790,8 +814,12 @@ impl Session {
         self.last_turn = turns.last().map(|turn| turn.id.clone());
         self.turns.emit_thread_started(turns);
         for entry in turn_usage {
-            self.turns
-                .emit_token_usage(entry.turn_id, entry.last, entry.total);
+            self.turns.emit_replayed_token_usage(
+                entry.turn_id,
+                entry.last,
+                entry.total,
+                entry.turn_total,
+            );
         }
         self.turns
             .emit_extension(PERMISSION_MODE_EVENT.into(), self.mode.clone().into());
@@ -2449,7 +2477,8 @@ mod tests {
                     turn_id,
                     last,
                     total,
-                } => Some((turn_id.clone(), *last, *total)),
+                    turn_total,
+                } => Some((turn_id.clone(), *last, *total, *turn_total)),
                 _ => None,
             })
             .collect();
@@ -2465,6 +2494,12 @@ mod tests {
                         cache_read: 50,
                         ..Default::default()
                     },
+                    Some(TokenUsage {
+                        input: 250,
+                        output: 50,
+                        cache_read: 50,
+                        ..Default::default()
+                    }),
                 ),
                 (
                     thread.turns[1].id.clone(),
@@ -2475,6 +2510,7 @@ mod tests {
                         cache_read: 110,
                         ..Default::default()
                     },
+                    Some(u3),
                 ),
             ]
         );

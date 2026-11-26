@@ -1849,7 +1849,8 @@ async fn native_reopen_replays_per_turn_token_usage_in_chronological_order() {
                 turn_id,
                 last,
                 total,
-            } => Some((turn_id.clone(), *last, *total)),
+                turn_total,
+            } => Some((turn_id.clone(), *last, *total, *turn_total)),
             _ => None,
         })
         .collect();
@@ -1868,10 +1869,226 @@ async fn native_reopen_replays_per_turn_token_usage_in_chronological_order() {
     assert_eq!(
         usage_events,
         vec![
-            (thread.turns[0].id.clone(), tokens(u2), expected_t1_total),
-            (thread.turns[1].id.clone(), tokens(u3), expected_t2_total),
+            (
+                thread.turns[0].id.clone(),
+                tokens(u2),
+                expected_t1_total,
+                Some(expected_t1_total),
+            ),
+            (
+                thread.turns[1].id.clone(),
+                tokens(u3),
+                expected_t2_total,
+                Some(tokens(u3)),
+            ),
         ]
     );
+    shutdown.cancel();
+    resumed.task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn turn_total_stays_exact_across_mid_turn_session_updated_branch_and_failed_summary_usage() {
+    let u_t1 = Usage {
+        input: 100,
+        output: 10,
+        cache_read: 20,
+        ..Default::default()
+    };
+    let u_t2a = Usage {
+        input: 500,
+        output: 50,
+        cache_read: 80,
+        ..Default::default()
+    };
+    let u_failed_cmp = Usage {
+        input: 90,
+        output: 9,
+        ..Default::default()
+    };
+    let u_t2b_step1 = Usage {
+        input: 40,
+        output: 4,
+        cache_read: 5,
+        ..Default::default()
+    };
+    let u_t2b_step2 = Usage {
+        input: 60,
+        output: 6,
+        cache_read: 15,
+        ..Default::default()
+    };
+    let (gate_tx, gate_rx) = tokio::sync::oneshot::channel();
+    let mut h = Harness::new(vec![
+        Script::events(vec![
+            StreamEvent::ContentComplete {
+                index: 0,
+                content: text_content("turn 1 answer".into()),
+            },
+            StreamEvent::Finish {
+                reason: StopReason::EndTurn,
+                usage: u_t1,
+            },
+        ]),
+        Script::events(vec![
+            StreamEvent::ContentComplete {
+                index: 0,
+                content: text_content("abandoned branch turn".into()),
+            },
+            StreamEvent::Finish {
+                reason: StopReason::EndTurn,
+                usage: u_t2a,
+            },
+        ]),
+        Script::events(vec![StreamEvent::Finish {
+            reason: StopReason::Length,
+            usage: u_failed_cmp,
+        }]),
+        Script::events(vec![
+            StreamEvent::ContentComplete {
+                index: 0,
+                content: call("step"),
+            },
+            StreamEvent::Finish {
+                reason: StopReason::ToolUse,
+                usage: u_t2b_step1,
+            },
+        ]),
+        Script {
+            error: None,
+            steps: VecDeque::from([
+                Step::Wait(gate_rx),
+                Step::Event(StreamEvent::ContentComplete {
+                    index: 0,
+                    content: text_content("post-branch answer".into()),
+                }),
+                Step::Event(StreamEvent::Finish {
+                    reason: StopReason::EndTurn,
+                    usage: u_t2b_step2,
+                }),
+            ]),
+        },
+    ])
+    .await;
+
+    h.input("turn 1", InputDelivery::FollowUp).await;
+    h.end(TurnStatus::Completed).await;
+    let first_leaf = h.snapshot().await.current_leaf().unwrap().to_owned();
+
+    h.input("turn 2a", InputDelivery::FollowUp).await;
+    h.end(TurnStatus::Completed).await;
+
+    h.send(Op::Compact { instructions: None }).await;
+    h.end(TurnStatus::Failed).await;
+
+    h.send(Op::Branch {
+        entry_id: first_leaf,
+    })
+    .await;
+    h.epoch = SessionEpoch(1);
+    h.until(|e| matches!(e, EventKind::RetryAvailable { .. }))
+        .await;
+
+    h.input("turn 2b", InputDelivery::FollowUp).await;
+    h.until(|e| {
+        matches!(
+            e,
+            EventKind::ItemCompleted {
+                item: Item::Known(KnownItem::ToolResult { .. }),
+                ..
+            }
+        )
+    })
+    .await;
+    h.send(Op::SetThinking {
+        level: ThinkingLevel::Medium,
+    })
+    .await;
+    h.until(|e| {
+        matches!(
+            e,
+            EventKind::SessionUpdated {
+                thinking: ThinkingLevel::Medium,
+                ..
+            }
+        )
+    })
+    .await;
+
+    let mid_snap = h.handle.state.resync().0.snapshot();
+    let mid_turn_totals: Vec<_> = mid_snap
+        .iter()
+        .filter_map(|e| match &e.event {
+            EventKind::TokenUsageUpdated { turn_total, .. } => *turn_total,
+            _ => None,
+        })
+        .collect();
+    assert_eq!(mid_turn_totals, vec![tokens(u_t1), tokens(u_t2b_step1)]);
+
+    let _ = gate_tx.send(());
+    h.end(TurnStatus::Completed).await;
+
+    let expected_t2b = TokenUsage {
+        input: 100,
+        output: 10,
+        cache_read: 20,
+        ..Default::default()
+    };
+    let expected_session_total = TokenUsage {
+        input: 790,
+        output: 79,
+        cache_read: 120,
+        ..Default::default()
+    };
+
+    let post_snap = h.handle.state.resync().0.snapshot();
+    let post_turn_totals: Vec<_> = post_snap
+        .iter()
+        .filter_map(|e| match &e.event {
+            EventKind::TokenUsageUpdated { turn_total, .. } => *turn_total,
+            _ => None,
+        })
+        .collect();
+    assert_eq!(post_turn_totals, vec![tokens(u_t1), expected_t2b]);
+    let snap_session_total = post_snap
+        .iter()
+        .find_map(|e| match &e.event {
+            EventKind::SessionUpdated { total, .. } => Some(*total),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(snap_session_total, expected_session_total);
+
+    let (mut resumed, shutdown, _rx) = h.resume(vec![], origin("a"), SessionEpoch(2)).await;
+    let mut startup = Vec::new();
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(5), resumed.events.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .event;
+        let done = matches!(ev, EventKind::RetryAvailable { .. });
+        startup.push(ev);
+        if done {
+            break;
+        }
+    }
+    let reopened_turn_totals: Vec<_> = startup
+        .iter()
+        .filter_map(|e| match e {
+            EventKind::TokenUsageUpdated { turn_total, .. } => *turn_total,
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reopened_turn_totals, vec![tokens(u_t1), expected_t2b]);
+    let reopened_session_total = startup
+        .iter()
+        .find_map(|e| match e {
+            EventKind::SessionUpdated { total, .. } => Some(*total),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(reopened_session_total, expected_session_total);
     shutdown.cancel();
     resumed.task.await.unwrap().unwrap();
 }

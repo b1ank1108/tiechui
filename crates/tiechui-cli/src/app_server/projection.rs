@@ -274,6 +274,7 @@ mod tests {
                 turn_id: TurnId("turn".into()),
                 last: usage(100),
                 total: usage(total),
+                turn_total: Some(usage(total)),
             }));
         }
         let snapshot = p.snapshot();
@@ -281,7 +282,12 @@ mod tests {
             &snapshot[..],
             [
                 Event {
-                    event: EventKind::TokenUsageUpdated { turn_id, last, total: usage_total },
+                    event: EventKind::TokenUsageUpdated {
+                        turn_id,
+                        last,
+                        total: usage_total,
+                        turn_total: Some(turn_total),
+                    },
                     ..
                 },
                 Event {
@@ -291,6 +297,7 @@ mod tests {
             ] if turn_id == &TurnId("turn".into())
                 && *last == usage(100)
                 && *usage_total == usage(200)
+                && *turn_total == usage(200)
                 && *context == usage(100)
                 && *total == usage(200)
         ));
@@ -623,11 +630,13 @@ mod tests {
             turn_id: TurnId("t1".into()),
             last: usage(100, 10),
             total: usage(100, 10),
+            turn_total: Some(usage(100, 10)),
         }));
         p.apply(&event(EventKind::TokenUsageUpdated {
             turn_id: TurnId("t1".into()),
             last: usage(200, 20),
             total: usage(300, 30),
+            turn_total: Some(usage(300, 30)),
         }));
         p.apply(&event(EventKind::TurnCompleted {
             turn: make_turn("t1", TurnStatus::Completed),
@@ -640,6 +649,7 @@ mod tests {
             turn_id: TurnId("t2".into()),
             last: usage(400, 40),
             total: usage(700, 70),
+            turn_total: Some(usage(400, 40)),
         }));
         p.apply(&event(EventKind::TurnCompleted {
             turn: make_turn("t2", TurnStatus::Completed),
@@ -652,6 +662,7 @@ mod tests {
             turn_id: TurnId("t3".into()),
             last: usage(500, 50),
             total: usage(1200, 120),
+            turn_total: Some(usage(500, 50)),
         }));
 
         let mid = p.snapshot();
@@ -663,6 +674,7 @@ mod tests {
                     turn_id,
                     last,
                     total,
+                    ..
                 } => format!("usage:{}:{}:{}", turn_id.0, last.input, total.input),
                 EventKind::SessionUpdated { context, total, .. } => {
                     format!("session:{}:{}", context.map_or(0, |u| u.input), total.input)
@@ -695,6 +707,7 @@ mod tests {
                     turn_id,
                     last,
                     total,
+                    ..
                 } => format!("usage:{}:{}:{}", turn_id.0, last.input, total.input),
                 EventKind::SessionUpdated { context, total, .. } => {
                     format!("session:{}:{}", context.map_or(0, |u| u.input), total.input)
@@ -774,6 +787,7 @@ mod tests {
             turn_id: TurnId("t1".into()),
             last: usage(100),
             total: usage(100),
+            turn_total: Some(usage(100)),
         }));
         p.apply(&event(EventKind::TurnCompleted {
             turn: make_turn("t1", TurnStatus::Completed),
@@ -785,6 +799,7 @@ mod tests {
             turn_id: TurnId("cmp".into()),
             last: usage(50),
             total: usage(150),
+            turn_total: Some(usage(50)),
         }));
         p.apply(&event(EventKind::SessionUpdated {
             model,

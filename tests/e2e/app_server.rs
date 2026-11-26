@@ -2872,12 +2872,29 @@ mod parity {
         snapshot_epoch1: Snapshot,
         reopened: Snapshot,
         expected: ExpectedParity,
+        post_branch_live_events: Vec<Event>,
+        post_branch_snapshot: Snapshot,
+        post_branch_reopened: Snapshot,
+        expected_post_branch: ExpectedPostBranchParity,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     struct ExpectedTurnUsage {
         turn_index: usize,
         usage: TokenUsage,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    struct ExpectedPostBranchParity {
+        turn_count: usize,
+        turn_statuses: Vec<TurnStatus>,
+        steered_user_messages: Vec<String>,
+        post_branch_user_message: String,
+        post_branch_assistant_text: String,
+        permission_mode: String,
+        retry_available: bool,
+        total_usage: TokenUsage,
+        per_turn_usage_deltas: Vec<ExpectedTurnUsage>,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2982,6 +2999,15 @@ mod parity {
             sse_text("Started background task.", 240, 35, 40),
             sse_text("Background task finished cleanly.", 280, 30, 50),
             http_error("upstream failure before shell"),
+            sse_tool(
+                "call_read_branch",
+                "read",
+                json!({"path":"hello.txt"}),
+                160,
+                20,
+                40,
+            ),
+            sse_text("Post-branch summary: hello.txt is after.", 250, 35, 70),
         ]
     }
 
@@ -3065,7 +3091,8 @@ mod parity {
                     turn_id,
                     last,
                     total,
-                } => self.apply_usage(&turn_id.0, *last, *total),
+                    turn_total,
+                } => self.apply_usage(&turn_id.0, *last, *total, *turn_total),
                 EventKind::SessionUpdated { total, .. } => self.total = *total,
                 EventKind::Extension { name, data } if name == PERMISSION_MODE_EVENT => {
                     self.permission_mode = data.as_str().map(str::to_owned);
@@ -3085,7 +3112,23 @@ mod parity {
             }
         }
 
-        fn apply_usage(&mut self, turn_id: &str, last: TokenUsage, total: TokenUsage) {
+        fn apply_usage(
+            &mut self,
+            turn_id: &str,
+            last: TokenUsage,
+            total: TokenUsage,
+            turn_total: Option<TokenUsage>,
+        ) {
+            if let Some(turn_total) = turn_total {
+                self.before
+                    .insert(turn_id.to_owned(), TokenUsage::default());
+                self.usage.insert(turn_id.to_owned(), turn_total);
+                if usage_sum(&total) >= usage_sum(&self.total) {
+                    self.total = total;
+                }
+                self.usage_total = Some(total);
+                return;
+            }
             let existing = self.before.get(turn_id).copied();
             let stale_before = existing.is_some_and(|before| {
                 !self.usage.contains_key(turn_id)
@@ -3310,7 +3353,110 @@ mod parity {
         );
     }
 
+    fn expected_post_branch_parity() -> ExpectedPostBranchParity {
+        ExpectedPostBranchParity {
+            turn_count: 2,
+            turn_statuses: vec![TurnStatus::Completed, TurnStatus::Completed],
+            steered_user_messages: vec![
+                "Edit hello.txt to after".into(),
+                "Also confirm the edit succeeded".into(),
+            ],
+            post_branch_user_message: "Summarize hello.txt after branch".into(),
+            post_branch_assistant_text: "Post-branch summary: hello.txt is after.".into(),
+            permission_mode: "rules".into(),
+            retry_available: false,
+            total_usage: TokenUsage {
+                input: 2150,
+                output: 345,
+                cache_read: 580,
+                cache_write: 0,
+                reasoning: 0,
+                cache_write_1h: 0,
+                cost_nano_usd: None,
+            },
+            per_turn_usage_deltas: vec![
+                ExpectedTurnUsage {
+                    turn_index: 0,
+                    usage: TokenUsage {
+                        input: 320,
+                        output: 60,
+                        cache_read: 60,
+                        ..Default::default()
+                    },
+                },
+                ExpectedTurnUsage {
+                    turn_index: 1,
+                    usage: TokenUsage {
+                        input: 300,
+                        output: 55,
+                        cache_read: 110,
+                        ..Default::default()
+                    },
+                },
+            ],
+        }
+    }
+
+    fn assert_post_branch_matches(
+        label: &str,
+        folded: &Folded,
+        expected: &ExpectedPostBranchParity,
+    ) {
+        assert_eq!(folded.turns.len(), expected.turn_count, "{label}");
+        let statuses: Vec<_> = folded.turns.iter().map(|t| t.status).collect();
+        assert_eq!(statuses, expected.turn_statuses, "{label}");
+        assert_eq!(
+            user_texts(&folded.turns[0]),
+            expected.steered_user_messages,
+            "{label}"
+        );
+        assert_eq!(
+            user_texts(&folded.turns[1]),
+            vec![expected.post_branch_user_message.clone()],
+            "{label}"
+        );
+        assert_eq!(
+            assistant_texts(&folded.turns[1]),
+            vec![expected.post_branch_assistant_text.as_str()],
+            "{label}"
+        );
+        assert_eq!(
+            folded.permission_mode.as_deref(),
+            Some(expected.permission_mode.as_str()),
+            "{label}"
+        );
+        assert_eq!(folded.retry_available, expected.retry_available, "{label}");
+        assert!(!folded.approval_open, "{label}");
+        assert_eq!(folded.total, expected.total_usage, "{label}");
+        assert_eq!(
+            folded.per_turn_deltas(),
+            expected.per_turn_usage_deltas,
+            "{label}"
+        );
+    }
+
+    fn assert_all_token_events_have_turn_total(label: &str, events: &[Event]) {
+        for ev in events {
+            if let EventKind::TokenUsageUpdated { turn_total, .. } = &ev.event {
+                assert!(turn_total.is_some(), "{label}: missing turn_total: {ev:?}");
+            }
+        }
+    }
+
     fn assert_fixture_parity(fixture: &ParityFixture) {
+        for (label, events) in [
+            ("live_epoch0", &fixture.live_epoch0_events),
+            ("live_all", &fixture.live_events),
+            ("snapshot_epoch0", &fixture.snapshot_epoch0.events),
+            ("snapshot_epoch1", &fixture.snapshot_epoch1.events),
+            ("reopened", &fixture.reopened.events),
+            ("post_branch_live", &fixture.post_branch_live_events),
+            ("post_branch_snapshot", &fixture.post_branch_snapshot.events),
+            ("post_branch_reopened", &fixture.post_branch_reopened.events),
+        ] {
+            assert_all_token_events_have_turn_total(label, events);
+        }
+
         let live_e0 = Folded::fold(&fixture.live_epoch0_events);
         let live_all = Folded::fold(&fixture.live_events);
         let snap_e0 = Folded::fold(&fixture.snapshot_epoch0.events);
@@ -3332,6 +3478,20 @@ mod parity {
         assert_eq!(snap_e0.epoch, 0);
         assert_eq!(snap_e1.epoch, 1);
         assert_eq!(live_all.epochs_seen, vec![0, 1]);
+
+        let pb_live = Folded::fold(&fixture.post_branch_live_events);
+        let pb_snap = Folded::fold(&fixture.post_branch_snapshot.events);
+        let pb_reopened = Folded::fold(&fixture.post_branch_reopened.events);
+        for (label, folded) in [
+            ("post_branch_live", &pb_live),
+            ("post_branch_snapshot", &pb_snap),
+            ("post_branch_reopened", &pb_reopened),
+        ] {
+            assert_post_branch_matches(label, folded, &fixture.expected_post_branch);
+        }
+        assert_eq!(pb_snap.epoch, 1);
+        assert_eq!(pb_reopened.epoch, 0);
+        assert_eq!(pb_live.epochs_seen, vec![0, 1]);
     }
 
     fn record(log: &mut Vec<Event>, batch: Vec<SessionEvent>) {
@@ -3536,19 +3696,83 @@ mod parity {
 
         let mut fresh = fixture.client().await;
         let reopened = snapshot(fresh.ok("session/open", json!({"path": path})).await);
+        fresh.events.retain(|se| se.seq > reopened.seq);
+        let mut post_branch_live = reopened.events.clone();
+        let branch_target_item = reopened
+            .events
+            .iter()
+            .find_map(|ev| match &ev.event {
+                EventKind::ThreadStarted { thread, .. } => {
+                    thread.turns[1].items.iter().find_map(|item| match item {
+                        Item::Known(KnownItem::UserMessage { id, .. }) => Some(id.0.clone()),
+                        _ => None,
+                    })
+                }
+                _ => None,
+            })
+            .expect("missing turn 2 user_message item");
+        fresh
+            .ok(
+                "session/branch",
+                json!({"thread_id": reopened.thread_id, "item_id": branch_target_item}),
+            )
+            .await;
+        until_step(
+            &mut fresh,
+            &mut post_branch_live,
+            "post-branch epoch1 replay",
+            |e| matches!(e, EventKind::RetryAvailable { .. }),
+        )
+        .await;
+        fresh
+            .ok(
+                "session/submit",
+                json!({"thread_id": reopened.thread_id, "op": {"kind": "user_input", "delivery": "follow_up", "content": [{"kind": "text", "text": "Summarize hello.txt after branch"}]}}),
+            )
+            .await;
+        until_step(
+            &mut fresh,
+            &mut post_branch_live,
+            "post-branch turn2 completed",
+            |e| matches!(e, EventKind::TurnCompleted { .. }),
+        )
+        .await;
+        let post_branch_snapshot = snapshot(
+            fresh
+                .ok("session/snapshot", json!({"thread_id": reopened.thread_id}))
+                .await,
+        );
         fresh
             .ok("session/close", json!({"thread_id": reopened.thread_id}))
+            .await;
+        drop(fresh);
+
+        let mut reopen_after_branch = fixture.client().await;
+        let post_branch_reopened = snapshot(
+            reopen_after_branch
+                .ok("session/open", json!({"path": path}))
+                .await,
+        );
+        reopen_after_branch
+            .ok(
+                "session/close",
+                json!({"thread_id": post_branch_reopened.thread_id}),
+            )
             .await;
 
         ParityFixture {
             schema_version: 1,
-            description: "Real chui app-server parity trace covering approval, steer, per-turn usage, failed turn + manual retry, compaction, background-shell auto-continuation, failed turn + !cmd run_shell, epoch reload, and disk reopen.".into(),
+            description: "Real chui app-server parity trace covering approval, steer, per-turn turn_total usage, failed turn + manual retry, compaction, background-shell auto-continuation, failed turn + !cmd run_shell, epoch reload, disk reopen, and post-branch new turn + snapshot + reopen.".into(),
             live_epoch0_events,
             live_events: live,
             snapshot_epoch0,
             snapshot_epoch1,
             reopened,
             expected: expected_parity(),
+            post_branch_live_events: post_branch_live,
+            post_branch_snapshot,
+            post_branch_reopened,
+            expected_post_branch: expected_post_branch_parity(),
         }
     }
 
@@ -3561,7 +3785,7 @@ mod parity {
         };
         Mock::given(method("POST"))
             .respond_with(responder)
-            .expect(10)
+            .expect(12)
             .mount(&mock)
             .await;
         std::fs::write(
@@ -3606,6 +3830,173 @@ mod parity {
 #[tokio::test]
 async fn parity_trace_matches_across_live_snapshot_reload_and_reopen() {
     parity::run_test().await;
+}
+
+#[tokio::test]
+async fn unrecorded_session_branch_before_mode_switch_restores_default_rules_before_retry_barrier()
+{
+    use tiechui_protocol::Event;
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let fixture = Fixture::new().await;
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            format!(
+                "data: {}\n\ndata: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                json!({"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":null}]}),
+                json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+                json!({"choices":[],"usage":{"prompt_tokens":20,"completion_tokens":5}}),
+            ),
+            "text/event-stream",
+        ))
+        .mount(&mock)
+        .await;
+    std::fs::write(
+        fixture.home.join("config.toml"),
+        "model = \"fixture/model\"\n\n[retry]\nenabled = false\n",
+    )
+    .unwrap();
+    std::fs::write(
+        fixture.home.join("providers.toml"),
+        format!(
+            "[fixture]\nwire = \"openai-completions\"\nbase_url = \"{}\"\napi_key_env = \"TC_E2E_FAKE_KEY\"\nmodels = [{{ id = \"model\", context_window = 200000, max_output = 4096 }}]\n",
+            mock.uri()
+        ),
+    )
+    .unwrap();
+
+    let assert_mode_before_retry = |events: &[Event], expected_mode: &str, label: &str| {
+        let mode_idx = events
+            .iter()
+            .position(|ev| {
+                matches!(
+                    &ev.event,
+                    EventKind::Extension { name, data }
+                        if name == tiechui_protocol::PERMISSION_MODE_EVENT
+                            && data.as_str() == Some(expected_mode)
+                )
+            })
+            .unwrap_or_else(|| {
+                panic!("{label}: missing permission mode {expected_mode}: {events:?}")
+            });
+        let retry_idx = events
+            .iter()
+            .position(|ev| matches!(ev.event, EventKind::RetryAvailable { .. }))
+            .unwrap_or_else(|| panic!("{label}: missing RetryAvailable: {events:?}"));
+        assert!(
+            mode_idx < retry_idx,
+            "{label}: expected Restore mode event ({mode_idx}) before RetryAvailable ({retry_idx})"
+        );
+    };
+
+    let mut client = fixture.client().await;
+    let opened = snapshot(client.ok("session/open", json!({"cwd": fixture.cwd})).await);
+    assert_mode_before_retry(&opened.events, "rules", "initial open");
+    let thread = opened.thread_id.0.clone();
+    let path = opened.path.clone();
+
+    client
+        .ok(
+            "session/submit",
+            json!({"thread_id": thread, "op": {"kind": "user_input", "delivery": "follow_up", "content": [{"kind": "text", "text": "turn 1 in default rules"}]}}),
+        )
+        .await;
+    client
+        .until(|e| matches!(e, EventKind::TurnCompleted { .. }))
+        .await;
+
+    client
+        .ok(
+            "session/submit",
+            json!({"thread_id": thread, "op": {"kind": "user_input", "delivery": "follow_up", "content": [{"kind": "text", "text": "turn 2 before yolo"}]}}),
+        )
+        .await;
+    let t2_batch = client
+        .until(|e| matches!(e, EventKind::TurnCompleted { .. }))
+        .await;
+    let t2_user_item = t2_batch
+        .iter()
+        .find_map(|ev| match &ev.event.event {
+            EventKind::TurnCompleted { turn } => turn.items.iter().find_map(|item| match item {
+                Item::Known(KnownItem::UserMessage { id, .. }) => Some(id.0.clone()),
+                _ => None,
+            }),
+            _ => None,
+        })
+        .expect("missing turn 2 user item");
+
+    client
+        .ok(
+            "session/submit",
+            json!({"thread_id": thread, "op": {"kind": "run_command", "name": "permissions", "arguments": "yolo"}}),
+        )
+        .await;
+    client
+        .until(|e| {
+            matches!(
+                e,
+                EventKind::Extension { name, data }
+                    if name == tiechui_protocol::PERMISSION_MODE_EVENT
+                        && data.as_str() == Some("yolo")
+            )
+        })
+        .await;
+
+    client
+        .ok(
+            "session/submit",
+            json!({"thread_id": thread, "op": {"kind": "user_input", "delivery": "follow_up", "content": [{"kind": "text", "text": "turn 3 in yolo"}]}}),
+        )
+        .await;
+    client
+        .until(|e| matches!(e, EventKind::TurnCompleted { .. }))
+        .await;
+
+    client
+        .ok("session/close", json!({"thread_id": thread}))
+        .await;
+    drop(client);
+
+    let mut reopened_client = fixture.client().await;
+    let reopened = snapshot(
+        reopened_client
+            .ok("session/open", json!({"path": path}))
+            .await,
+    );
+    reopened_client.events.retain(|se| se.seq > reopened.seq);
+    assert_mode_before_retry(&reopened.events, "yolo", "reopened on yolo leaf");
+
+    reopened_client
+        .ok(
+            "session/branch",
+            json!({"thread_id": reopened.thread_id, "item_id": t2_user_item}),
+        )
+        .await;
+    let replay_batch: Vec<Event> = reopened_client
+        .until(|e| matches!(e, EventKind::RetryAvailable { .. }))
+        .await
+        .into_iter()
+        .map(|se| se.event)
+        .collect();
+    assert_mode_before_retry(&replay_batch, "rules", "branch back before yolo switch");
+
+    let snap_after = snapshot(
+        reopened_client
+            .ok("session/snapshot", json!({"thread_id": reopened.thread_id}))
+            .await,
+    );
+    let snap_mode = snap_after.events.iter().find_map(|ev| match &ev.event {
+        EventKind::Extension { name, data } if name == tiechui_protocol::PERMISSION_MODE_EVENT => {
+            data.as_str()
+        }
+        _ => None,
+    });
+    assert_eq!(snap_mode, Some("rules"));
+    reopened_client
+        .ok("session/close", json!({"thread_id": reopened.thread_id}))
+        .await;
 }
 
 #[cfg(unix)]

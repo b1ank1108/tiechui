@@ -128,6 +128,7 @@ pub struct SessionActor {
     requested: Option<ReasoningLevel>,
     thinking: Option<ReasoningLevel>,
     total: Usage,
+    turn_total: Usage,
     /// The latest request's usage on the current branch: what the context holds.
     context: Option<Usage>,
     excluded: HashSet<String>,
@@ -249,6 +250,7 @@ impl SessionActor {
             scheduler: Arc::default(),
             epoch,
             total: Usage::default(),
+            turn_total: Usage::default(),
             context: None,
             excluded: HashSet::new(),
             turn: None,
@@ -385,6 +387,7 @@ impl SessionActor {
                 turn_id: entry.turn_id,
                 last: entry.last,
                 total: entry.total,
+                turn_total: Some(tokens(entry.raw_turn_total)),
             });
         }
         if let Some(content) = self.saved_draft() {
@@ -413,9 +416,6 @@ impl SessionActor {
                 .iter()
                 .map(|command| command.info())
                 .collect(),
-        });
-        self.emit(EventKind::RetryAvailable {
-            available: self.retry_available,
         });
     }
 
@@ -696,6 +696,7 @@ impl SessionActor {
             self.turn_context = retry_context;
         }
         self.total = total;
+        self.turn_total = Usage::default();
         self.context = context;
         Ok(())
     }
@@ -779,6 +780,9 @@ impl SessionActor {
         self.runtime(tiechui_plugin_api::RuntimeEvent::Restore { navigation: false })
             .await?;
         self.inherit_runtime().await?;
+        self.emit(EventKind::RetryAvailable {
+            available: self.retry_available,
+        });
         let resumed = self.store()?.entries().iter().any(|entry| matches!(&entry.kind, EntryKind::Message { message, .. } if message.role == Role::User));
         let outcome = self
             .lifecycle(
@@ -1072,6 +1076,9 @@ impl SessionActor {
         self.publish_thread(replay);
         self.runtime(tiechui_plugin_api::RuntimeEvent::Restore { navigation: replay })
             .await?;
+        self.emit(EventKind::RetryAvailable {
+            available: self.retry_available,
+        });
         Ok(())
     }
 
@@ -2045,6 +2052,7 @@ impl SessionActor {
                 turn_id: turn.id.clone(),
                 last: tokens(*usage),
                 total: tokens(self.total),
+                turn_total: Some(tokens(self.turn_total)),
             });
         }
         Ok((
@@ -2103,6 +2111,9 @@ impl SessionActor {
         }
         let (id, previous) = accounted.take().unwrap_or((id, Usage::default()));
         replace_usage(&mut self.total, previous, usage);
+        if self.turn.is_some() {
+            replace_usage(&mut self.turn_total, previous, usage);
+        }
         *accounted = Some((id, usage));
         self.context = Some(usage);
         Ok(())
@@ -2465,6 +2476,7 @@ impl SessionActor {
         self.submission = Some(submission.clone());
         self.cancel = CancellationToken::new();
         self.turn_context.clear();
+        self.turn_total = Usage::default();
         self.turn_anchor = None;
         self.notification_turn = None;
         let turn = Turn {
@@ -2712,6 +2724,7 @@ impl SessionActor {
             }
             self.emit(EventKind::TurnCompleted { turn });
         }
+        self.turn_total = Usage::default();
         self.submission = None;
     }
 }
@@ -2812,7 +2825,8 @@ fn record_history_usage<'a>(
                 notification_history::upsert_turn_usage(
                     turn_usage,
                     turn_id.clone(),
-                    tokens(*usage),
+                    previous,
+                    *usage,
                     tokens(*branch_total),
                 );
             }
@@ -2821,16 +2835,6 @@ fn record_history_usage<'a>(
         EntryKind::Custom { kind, data } if kind == compaction::FAILED_SUMMARY_USAGE => {
             if let Ok(usage) = serde_json::from_value::<Usage>(data.clone()) {
                 add_usage(branch_total, usage);
-                if is_non_zero_usage(usage)
-                    && let Some(turn_id) = active_turn
-                {
-                    notification_history::upsert_turn_usage(
-                        turn_usage,
-                        turn_id.clone(),
-                        tokens(usage),
-                        tokens(*branch_total),
-                    );
-                }
             }
             true
         }
@@ -2852,7 +2856,8 @@ fn record_compaction_usage(
         notification_history::upsert_turn_usage(
             turn_usage,
             turn_id,
-            tokens(usage),
+            Usage::default(),
+            usage,
             tokens(*branch_total),
         );
     }

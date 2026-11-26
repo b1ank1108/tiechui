@@ -221,6 +221,7 @@ impl Module for PermissionsModule {
         });
         if self.actor.is_none() {
             registry.register_runtime(Arc::new(ModeFeed {
+                initial_mode: config.permissions.mode.unwrap_or_else(|| self.mode.get()),
                 mode: self.mode.clone(),
                 sent: Mutex::new(None),
             }));
@@ -251,6 +252,7 @@ fn stored_branch_mode(branch: &BranchView) -> Option<PermissionMode> {
 }
 
 struct ModeFeed {
+    initial_mode: PermissionMode,
     mode: SharedPermissionMode,
     sent: Mutex<Option<PermissionMode>>,
 }
@@ -261,8 +263,9 @@ impl RuntimeExtension for ModeFeed {
         match event {
             RuntimeEvent::Restore { navigation } => {
                 *sent = None;
-                if *navigation && let Some(restored) = stored_branch_mode(branch) {
-                    self.mode.set(restored);
+                if *navigation {
+                    self.mode
+                        .set(stored_branch_mode(branch).unwrap_or(self.initial_mode));
                 }
             }
             RuntimeEvent::Extension { name, .. } if name == PERMISSION_MODE_EVENT => {
@@ -1236,5 +1239,54 @@ mod tests {
                 .unwrap(),
             BeforeToolCall::Deny(_)
         ));
+    }
+
+    #[test]
+    fn mode_feed_restores_initial_mode_when_branching_before_first_recorded_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("repo");
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+
+        let module = PermissionsModule::headless(cwd.clone(), home, HeadlessPolicy::Unavailable);
+        let mut registry = Registry::default();
+        module
+            .register(&mut registry, &ModuleConfig::default())
+            .unwrap();
+        let feed = registry.runtime_extensions()[0].clone();
+
+        module.mode().set(PermissionMode::Yolo);
+        let unrecorded_branch = BranchView {
+            session_id: "s1".into(),
+            leaf: "e1".into(),
+            cwd: cwd.clone(),
+            parent_session: None,
+            entries: Arc::from([]),
+        };
+
+        let out = feed
+            .event(
+                &RuntimeEvent::Restore { navigation: false },
+                &unrecorded_branch,
+            )
+            .unwrap();
+        assert_eq!(module.mode().get(), PermissionMode::Yolo);
+        assert_eq!(
+            out.events,
+            vec![(PERMISSION_MODE_EVENT.into(), json!("yolo"))]
+        );
+
+        let nav_out = feed
+            .event(
+                &RuntimeEvent::Restore { navigation: true },
+                &unrecorded_branch,
+            )
+            .unwrap();
+        assert_eq!(module.mode().get(), PermissionMode::Rules);
+        assert_eq!(
+            nav_out.events,
+            vec![(PERMISSION_MODE_EVENT.into(), json!("rules"))]
+        );
     }
 }

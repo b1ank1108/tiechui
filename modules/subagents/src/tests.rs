@@ -183,6 +183,11 @@ impl ChildRunner for Runner {
                 output: 3,
                 ..Default::default()
             },
+            turn_total: Some(TokenUsage {
+                input: 7,
+                output: 3,
+                ..Default::default()
+            }),
         }));
         if request.task == "fail" {
             events(event(EventKind::Error {
