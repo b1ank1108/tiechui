@@ -4155,4 +4155,169 @@ async fn initialize_negotiates_compatibility_window_and_capabilities() {
         .await
         .unwrap_err();
     assert_eq!(invalid_window["code"], -32602);
+
+    let legacy_wire: InitializeResult = serde_json::from_value(json!({
+        "protocol_version": 2,
+        "server_version": "0.1.0",
+        "home": fixture.home.display().to_string(),
+        "capabilities": ["workspace"],
+    }))
+    .unwrap();
+    assert_eq!(legacy_wire.min_compatible_version, 1);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn daemon_concurrent_open_close_pipelined_input_state_and_flooded_btw_stay_consistent() {
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let fixture = Fixture::new().await;
+    let mock = MockServer::start().await;
+    let mut flood_sse = String::new();
+    for idx in 0..1600 {
+        flood_sse.push_str(&format!(
+            "data: {}\n\n",
+            json!({
+                "choices": [{
+                    "index": 0,
+                    "delta": { "content": format!("d{idx} ") },
+                    "finish_reason": serde_json::Value::Null
+                }]
+            })
+        ));
+    }
+    flood_sse.push_str(&format!(
+        "data: {}\n\ndata: [DONE]\n\n",
+        json!({
+            "choices": [{
+                "index": 0,
+                "delta": { "content": "done" },
+                "finish_reason": "stop"
+            }]
+        })
+    ));
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(flood_sse, "text/event-stream"))
+        .mount(&mock)
+        .await;
+
+    std::fs::write(
+        fixture.home.join("providers.toml"),
+        format!(
+            "[fixture]\nwire = \"openai-completions\"\nbase_url = \"{}\"\napi_key_env = \"TC_E2E_FAKE_KEY\"\nmodels = [{{ id = \"model\", context_window = 200000, max_output = 4096 }}]\n",
+            mock.uri()
+        ),
+    )
+    .unwrap();
+
+    let short_dir = tempfile::Builder::new()
+        .prefix("tc-rf2-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let sock = short_dir.path().join("app.sock");
+    let mut daemon = fixture.spawn_daemon(&sock, None);
+    wait_for_socket(&sock).await;
+
+    let mut client_a = fixture.connect_client(&sock);
+    let mut client_b = fixture.connect_client(&sock);
+    let cwd = fixture.cwd.display().to_string();
+
+    let snap_a = snapshot(
+        client_a
+            .ok("session/open", json!({ "cwd": cwd, "mode": "yolo" }))
+            .await,
+    );
+    let thread = json!(snap_a.thread_id);
+
+    for _ in 0..12 {
+        let _ = client_a
+            .send(
+                "session/submit",
+                json!({ "thread_id": thread, "op": { "kind": "input_state", "blocked": true } }),
+            )
+            .await;
+        let _ = client_a
+            .send(
+                "session/submit",
+                json!({ "thread_id": thread, "op": { "kind": "input_state", "blocked": false } }),
+            )
+            .await;
+    }
+    client_a
+        .ok(
+            "session/submit",
+            json!({ "thread_id": thread, "op": { "kind": "input_state", "blocked": false } }),
+        )
+        .await;
+
+    client_a
+        .ok(
+            "session/submit",
+            json!({
+                "thread_id": thread,
+                "op": {
+                    "kind": "user_input",
+                    "delivery": "steer",
+                    "content": [{ "kind": "text", "text": "flood" }]
+                }
+            }),
+        )
+        .await;
+
+    let btw_open = tokio::time::timeout(
+        Duration::from_secs(5),
+        client_b.ok("btw/open", json!({ "thread_id": thread, "create": true })),
+    )
+    .await
+    .expect("btw/open hung under concurrent main-turn event flood");
+    assert!(btw_open["id"].as_str().is_some());
+
+    let _: serde_json::Value = client_b.ok("daemon/status", json!({})).await;
+    let _: serde_json::Value = client_b.ok("session/list", json!({ "cwd": cwd })).await;
+
+    let _ = tokio::time::timeout(
+        Duration::from_secs(10),
+        client_a.until(|e| matches!(e, EventKind::TurnCompleted { .. })),
+    )
+    .await
+    .expect("flood turn did not finish");
+
+    let open_b_id = client_b
+        .send("session/open", json!({ "path": snap_a.path }))
+        .await;
+    let close_a_id = client_a
+        .send("session/close", json!({ "thread_id": thread }))
+        .await;
+
+    let mut close_done = false;
+    while !close_done {
+        let msg = client_a.read().await;
+        if msg["id"] == close_a_id {
+            assert!(msg.get("error").is_none(), "close failed: {msg}");
+            close_done = true;
+        }
+    }
+    let mut snap_b = None;
+    while snap_b.is_none() {
+        let msg = client_b.read().await;
+        if msg["id"] == open_b_id {
+            assert!(msg.get("error").is_none(), "concurrent open failed: {msg}");
+            snap_b = Some(snapshot(msg["result"].clone()));
+        }
+    }
+    assert_eq!(snap_b.unwrap().thread_id, snap_a.thread_id);
+    let still_open = snapshot(
+        client_b
+            .ok("session/snapshot", json!({ "thread_id": thread }))
+            .await,
+    );
+    assert_eq!(still_open.thread_id, snap_a.thread_id);
+    client_b
+        .ok("session/close", json!({ "thread_id": thread }))
+        .await;
+
+    disconnect_bridge(client_a).await;
+    disconnect_bridge(client_b).await;
+    let _ = daemon.kill().await;
 }

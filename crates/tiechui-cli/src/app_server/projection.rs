@@ -11,11 +11,17 @@ use tiechui_protocol::{BtwView, Event, EventKind, SessionEpoch, SubmissionId};
 use super::textgen::InitialTitleTrigger;
 
 #[derive(Default)]
+struct TrackedSubmission {
+    seen: u32,
+    rebuilt: bool,
+}
+
+#[derive(Default)]
 pub(super) struct Projection {
     pub seq: u64,
     core: SessionProjection,
     pending_ready: Option<SessionEpoch>,
-    tracked_submissions: HashMap<SubmissionId, u32>,
+    tracked_submissions: HashMap<SubmissionId, TrackedSubmission>,
     initial_title: InitialTitleTrigger,
 }
 
@@ -25,7 +31,7 @@ impl Projection {
     }
 
     pub fn set_epoch(&mut self, epoch: SessionEpoch) {
-        self.core.epoch = epoch;
+        self.core.set_epoch(epoch);
     }
 
     pub fn state(&self) -> LiveState {
@@ -50,11 +56,20 @@ impl Projection {
     }
 
     pub(super) fn track_submission(&mut self, id: SubmissionId) {
-        self.tracked_submissions.insert(id, 0);
+        self.tracked_submissions
+            .insert(id, TrackedSubmission::default());
     }
 
-    pub(super) fn submission_count(&self, id: &SubmissionId) -> u32 {
-        self.tracked_submissions.get(id).copied().unwrap_or(0)
+    pub(super) fn submission_ready(
+        &self,
+        id: &SubmissionId,
+        emitted: u32,
+        target: (u64, u64),
+    ) -> bool {
+        let Some(tracked) = self.tracked_submissions.get(id) else {
+            return false;
+        };
+        tracked.seen >= emitted || (tracked.rebuilt && self.core.watermark() >= target)
     }
 
     pub(super) fn untrack_submission(&mut self, id: &SubmissionId) {
@@ -67,9 +82,9 @@ impl Projection {
 
     fn bump_tracked(&mut self, event: &Event) {
         if let Some(sub_id) = &event.submission_id
-            && let Some(count) = self.tracked_submissions.get_mut(sub_id)
+            && let Some(tracked) = self.tracked_submissions.get_mut(sub_id)
         {
-            *count += 1;
+            tracked.seen += 1;
         }
     }
 
@@ -88,6 +103,9 @@ impl Projection {
     pub fn rebuild_from(&mut self, core: SessionProjection) -> (u64, Option<SessionEpoch>) {
         self.seq += 1;
         self.core = core;
+        for tracked in self.tracked_submissions.values_mut() {
+            tracked.rebuilt = true;
+        }
         let ready = (self.core.has_started() && self.core.has_retry_event()).then(|| {
             self.pending_ready = None;
             self.core.epoch

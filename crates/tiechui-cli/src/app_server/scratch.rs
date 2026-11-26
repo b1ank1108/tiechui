@@ -17,7 +17,7 @@ use tiechui_session::{SessionStore, Summary};
 #[cfg(feature = "workspace")]
 use tokio_util::sync::CancellationToken;
 
-use super::{Live, Reply, Server};
+use super::{HolderLease, Reply, Server};
 #[cfg(feature = "workspace")]
 use super::{blocking, lock, parse, value};
 
@@ -27,14 +27,15 @@ pub(super) fn handles(method: &str) -> bool {
 
 pub(super) async fn open_scratch(
     server: &Arc<Server>,
+    client_id: u64,
     runtime: Option<&str>,
     model: Option<String>,
     thinking: Option<tiechui_protocol::ThinkingLevel>,
     mode: Option<String>,
-) -> Result<Arc<Live>, rpc::Error> {
+) -> Result<HolderLease, rpc::Error> {
     #[cfg(not(feature = "workspace"))]
     {
-        let _ = (server, runtime, model, thinking, mode);
+        let _ = (server, client_id, runtime, model, thinking, mode);
         Err(super::internal("workspace feature is disabled"))
     }
     #[cfg(feature = "workspace")]
@@ -42,7 +43,9 @@ pub(super) async fn open_scratch(
         let home = server.home.clone();
         let cwd = blocking(move |_| tiechui_workspace::default_scratch_dir(&home).map_err(|e| e.0))
             .await?;
-        server.open_new(runtime, cwd, model, thinking, mode).await
+        server
+            .open_new(client_id, runtime, cwd, model, thinking, mode)
+            .await
     }
 }
 

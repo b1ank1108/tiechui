@@ -19,7 +19,7 @@ pub const APP_MIN_COMPATIBLE_VERSION: u32 = 1;
 pub const PROTOCOL_INCOMPATIBLE_CODE: i64 = -32011;
 
 fn default_min_compatible_version() -> u32 {
-    APP_MIN_COMPATIBLE_VERSION
+    1
 }
 
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
@@ -907,4 +907,25 @@ pub struct ApprovalParams {
     pub thread_id: ThreadId,
     pub approval_id: ApprovalId,
     pub decision: ApprovalDecision,
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use serde_json::json;
+
+    use super::InitializeResult;
+
+    #[test]
+    fn initialize_result_defaults_missing_min_compatible_version_to_v1() {
+        let parsed: InitializeResult = serde_json::from_value(json!({
+            "protocol_version": 3,
+            "server_version": "0.1.0",
+            "home": "/tmp/tiechui",
+            "capabilities": [],
+        }))
+        .unwrap();
+        assert_eq!(parsed.protocol_version, 3);
+        assert_eq!(parsed.min_compatible_version, 1);
+    }
 }

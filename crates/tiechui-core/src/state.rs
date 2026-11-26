@@ -15,6 +15,7 @@ use tokio::sync::broadcast;
 #[derive(Default, Clone)]
 pub struct SessionProjection {
     pub epoch: SessionEpoch,
+    epoch_events: u64,
     thread: Option<Event>,
     usage: Vec<Event>,
     turn: Vec<Event>,
@@ -27,6 +28,17 @@ pub struct SessionProjection {
 }
 
 impl SessionProjection {
+    pub fn set_epoch(&mut self, epoch: SessionEpoch) {
+        if self.epoch != epoch {
+            self.epoch = epoch;
+            self.epoch_events = 0;
+        }
+    }
+
+    pub fn watermark(&self) -> (u64, u64) {
+        (self.epoch.0, self.epoch_events)
+    }
+
     pub fn state(&self) -> LiveState {
         if self.has_main_approval() {
             LiveState::Waiting
@@ -120,7 +132,8 @@ impl SessionProjection {
     }
 
     pub fn apply(&mut self, event: &Event) {
-        self.epoch = event.epoch;
+        self.set_epoch(event.epoch);
+        self.epoch_events += 1;
         if self.apply_turn_event(event) {
             return;
         }
@@ -392,6 +405,10 @@ impl SessionState {
 
     fn lock(&self) -> MutexGuard<'_, StateInner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn watermark(&self) -> (u64, u64) {
+        self.lock().projection.watermark()
     }
 
     /// Returns a linearizable projection snapshot together with a fresh broadcast receiver
