@@ -42,7 +42,13 @@ type TraceEventKind =
   | { kind: "item_started"; turn_id: string; item: TraceItem }
   | { kind: "item_delta"; turn_id: string; item_id: string; delta: string }
   | { kind: "item_completed"; turn_id: string; item: TraceItem }
-  | { kind: "token_usage_updated"; turn_id: string; last: TokenUsage; total: TokenUsage }
+  | {
+      kind: "token_usage_updated";
+      turn_id: string;
+      last: TokenUsage;
+      total: TokenUsage;
+      turn_total?: TokenUsage;
+    }
   | { kind: "session_updated"; total: TokenUsage; context: TokenUsage | null }
   | { kind: "extension"; name: string; data: JsonValue }
   | { kind: "retry_available"; available: boolean }
@@ -71,6 +77,18 @@ interface ExpectedTurnUsage {
   usage: TokenUsage;
 }
 
+interface ExpectedPostBranchParity {
+  turn_count: number;
+  turn_statuses: TraceTurn["status"][];
+  steered_user_messages: string[];
+  post_branch_user_message: string;
+  post_branch_assistant_text: string;
+  permission_mode: string;
+  retry_available: boolean;
+  total_usage: TokenUsage;
+  per_turn_usage_deltas: ExpectedTurnUsage[];
+}
+
 interface ParityFixture {
   schema_version: number;
   live_epoch0_events: TraceEnvelope[];
@@ -94,6 +112,10 @@ interface ParityFixture {
     total_usage: TokenUsage;
     per_turn_usage_deltas: ExpectedTurnUsage[];
   };
+  post_branch_live_events: TraceEnvelope[];
+  post_branch_snapshot: TraceSnapshot;
+  post_branch_reopened: TraceSnapshot;
+  expected_post_branch: ExpectedPostBranchParity;
 }
 
 interface FoldedState {
@@ -140,19 +162,14 @@ function applyTokenUsage(
   turnId: string,
   last: TokenUsage,
   total: TokenUsage,
+  turnTotal?: TokenUsage,
 ): void {
   assertTokenUsageShape(last);
   assertTokenUsageShape(total);
-  const existing = state.before[turnId];
-  const staleBefore =
-    existing !== undefined &&
-    !(turnId in state.usage) &&
-    usageSum(last) > 0 &&
-    usageSum(total) <= usageSum(existing);
-  if (existing === undefined || staleBefore) {
-    state.before[turnId] = state.usageTotal ?? ZERO_USAGE;
-  }
-  state.usage[turnId] = total;
+  assert.ok(turnTotal, `missing turn_total on token_usage_updated for ${turnId}`);
+  assertTokenUsageShape(turnTotal);
+  state.before[turnId] = ZERO_USAGE;
+  state.usage[turnId] = turnTotal;
   if (usageSum(total) >= usageSum(state.total)) {
     state.total = total;
   }
@@ -187,7 +204,7 @@ function applyTurnEvent(state: FoldedState, event: TraceEventKind): boolean {
     }
     case "token_usage_updated": {
       const e = event as Extract<TraceEventKind, { kind: "token_usage_updated" }>;
-      applyTokenUsage(state, e.turn_id, e.last, e.total);
+      applyTokenUsage(state, e.turn_id, e.last, e.total, e.turn_total);
       return true;
     }
     default:
@@ -327,7 +344,33 @@ function assertFoldedMatches(label: string, state: FoldedState, expected: Parity
   assert.deepEqual(perTurnDeltas(state), expected.per_turn_usage_deltas, label);
 }
 
-test("shared real app-server trace folds identically across live, snapshots, epoch reload, and disk reopen", async () => {
+function assertPostBranchMatches(
+  label: string,
+  state: FoldedState,
+  expected: ExpectedPostBranchParity,
+): void {
+  assert.equal(state.turns.length, expected.turn_count, label);
+  assert.deepEqual(
+    state.turns.map((turn) => turn.status),
+    expected.turn_statuses,
+    label,
+  );
+  assert.deepEqual(userTexts(state.turns[0]), expected.steered_user_messages, label);
+  assert.deepEqual(userTexts(state.turns[1]), [expected.post_branch_user_message], label);
+  assert.ok(
+    state.turns[1].items.some(
+      (item) => item.kind === "assistant_message" && item.text === expected.post_branch_assistant_text,
+    ),
+    label,
+  );
+  assert.equal(state.permissionMode, expected.permission_mode, label);
+  assert.equal(state.retryAvailable, expected.retry_available, label);
+  assert.equal(state.approvalOpen, false, label);
+  assert.deepEqual(state.total, expected.total_usage, label);
+  assert.deepEqual(perTurnDeltas(state), expected.per_turn_usage_deltas, label);
+}
+
+test("shared real app-server trace folds identically across live, snapshots, epoch reload, disk reopen, and post-branch snapshot", async () => {
   const url = new URL("../../../crates/tiechui-cli/tests/fixtures/app-server-parity-trace.json", import.meta.url);
   const fixture = JSON.parse(await readFile(url, "utf8")) as ParityFixture;
   assert.equal(fixture.schema_version, 1);
@@ -355,4 +398,18 @@ test("shared real app-server trace folds identically across live, snapshots, epo
   assert.equal(snapEpoch0.epoch, 0);
   assert.equal(snapEpoch1.epoch, 1);
   assert.deepEqual(liveAll.epochsSeen, [0, 1]);
+
+  const pbLive = foldEvents(fixture.post_branch_live_events);
+  const pbSnap = foldEvents(fixture.post_branch_snapshot.events);
+  const pbReopened = foldEvents(fixture.post_branch_reopened.events);
+  for (const [label, folded] of [
+    ["post_branch_live", pbLive],
+    ["post_branch_snapshot", pbSnap],
+    ["post_branch_reopened", pbReopened],
+  ] as const) {
+    assertPostBranchMatches(label, folded, fixture.expected_post_branch);
+  }
+  assert.equal(pbSnap.epoch, 1);
+  assert.equal(pbReopened.epoch, 0);
+  assert.deepEqual(pbLive.epochsSeen, [0, 1]);
 });

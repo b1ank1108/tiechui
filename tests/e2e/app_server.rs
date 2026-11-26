@@ -2872,12 +2872,29 @@ mod parity {
         snapshot_epoch1: Snapshot,
         reopened: Snapshot,
         expected: ExpectedParity,
+        post_branch_live_events: Vec<Event>,
+        post_branch_snapshot: Snapshot,
+        post_branch_reopened: Snapshot,
+        expected_post_branch: ExpectedPostBranchParity,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     struct ExpectedTurnUsage {
         turn_index: usize,
         usage: TokenUsage,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    struct ExpectedPostBranchParity {
+        turn_count: usize,
+        turn_statuses: Vec<TurnStatus>,
+        steered_user_messages: Vec<String>,
+        post_branch_user_message: String,
+        post_branch_assistant_text: String,
+        permission_mode: String,
+        retry_available: bool,
+        total_usage: TokenUsage,
+        per_turn_usage_deltas: Vec<ExpectedTurnUsage>,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2982,6 +2999,15 @@ mod parity {
             sse_text("Started background task.", 240, 35, 40),
             sse_text("Background task finished cleanly.", 280, 30, 50),
             http_error("upstream failure before shell"),
+            sse_tool(
+                "call_read_branch",
+                "read",
+                json!({"path":"hello.txt"}),
+                160,
+                20,
+                40,
+            ),
+            sse_text("Post-branch summary: hello.txt is after.", 250, 35, 70),
         ]
     }
 
@@ -3065,7 +3091,8 @@ mod parity {
                     turn_id,
                     last,
                     total,
-                } => self.apply_usage(&turn_id.0, *last, *total),
+                    turn_total,
+                } => self.apply_usage(&turn_id.0, *last, *total, *turn_total),
                 EventKind::SessionUpdated { total, .. } => self.total = *total,
                 EventKind::Extension { name, data } if name == PERMISSION_MODE_EVENT => {
                     self.permission_mode = data.as_str().map(str::to_owned);
@@ -3085,7 +3112,23 @@ mod parity {
             }
         }
 
-        fn apply_usage(&mut self, turn_id: &str, last: TokenUsage, total: TokenUsage) {
+        fn apply_usage(
+            &mut self,
+            turn_id: &str,
+            last: TokenUsage,
+            total: TokenUsage,
+            turn_total: Option<TokenUsage>,
+        ) {
+            if let Some(turn_total) = turn_total {
+                self.before
+                    .insert(turn_id.to_owned(), TokenUsage::default());
+                self.usage.insert(turn_id.to_owned(), turn_total);
+                if usage_sum(&total) >= usage_sum(&self.total) {
+                    self.total = total;
+                }
+                self.usage_total = Some(total);
+                return;
+            }
             let existing = self.before.get(turn_id).copied();
             let stale_before = existing.is_some_and(|before| {
                 !self.usage.contains_key(turn_id)
@@ -3310,7 +3353,110 @@ mod parity {
         );
     }
 
+    fn expected_post_branch_parity() -> ExpectedPostBranchParity {
+        ExpectedPostBranchParity {
+            turn_count: 2,
+            turn_statuses: vec![TurnStatus::Completed, TurnStatus::Completed],
+            steered_user_messages: vec![
+                "Edit hello.txt to after".into(),
+                "Also confirm the edit succeeded".into(),
+            ],
+            post_branch_user_message: "Summarize hello.txt after branch".into(),
+            post_branch_assistant_text: "Post-branch summary: hello.txt is after.".into(),
+            permission_mode: "rules".into(),
+            retry_available: false,
+            total_usage: TokenUsage {
+                input: 2150,
+                output: 345,
+                cache_read: 580,
+                cache_write: 0,
+                reasoning: 0,
+                cache_write_1h: 0,
+                cost_nano_usd: None,
+            },
+            per_turn_usage_deltas: vec![
+                ExpectedTurnUsage {
+                    turn_index: 0,
+                    usage: TokenUsage {
+                        input: 320,
+                        output: 60,
+                        cache_read: 60,
+                        ..Default::default()
+                    },
+                },
+                ExpectedTurnUsage {
+                    turn_index: 1,
+                    usage: TokenUsage {
+                        input: 300,
+                        output: 55,
+                        cache_read: 110,
+                        ..Default::default()
+                    },
+                },
+            ],
+        }
+    }
+
+    fn assert_post_branch_matches(
+        label: &str,
+        folded: &Folded,
+        expected: &ExpectedPostBranchParity,
+    ) {
+        assert_eq!(folded.turns.len(), expected.turn_count, "{label}");
+        let statuses: Vec<_> = folded.turns.iter().map(|t| t.status).collect();
+        assert_eq!(statuses, expected.turn_statuses, "{label}");
+        assert_eq!(
+            user_texts(&folded.turns[0]),
+            expected.steered_user_messages,
+            "{label}"
+        );
+        assert_eq!(
+            user_texts(&folded.turns[1]),
+            vec![expected.post_branch_user_message.clone()],
+            "{label}"
+        );
+        assert_eq!(
+            assistant_texts(&folded.turns[1]),
+            vec![expected.post_branch_assistant_text.as_str()],
+            "{label}"
+        );
+        assert_eq!(
+            folded.permission_mode.as_deref(),
+            Some(expected.permission_mode.as_str()),
+            "{label}"
+        );
+        assert_eq!(folded.retry_available, expected.retry_available, "{label}");
+        assert!(!folded.approval_open, "{label}");
+        assert_eq!(folded.total, expected.total_usage, "{label}");
+        assert_eq!(
+            folded.per_turn_deltas(),
+            expected.per_turn_usage_deltas,
+            "{label}"
+        );
+    }
+
+    fn assert_all_token_events_have_turn_total(label: &str, events: &[Event]) {
+        for ev in events {
+            if let EventKind::TokenUsageUpdated { turn_total, .. } = &ev.event {
+                assert!(turn_total.is_some(), "{label}: missing turn_total: {ev:?}");
+            }
+        }
+    }
+
     fn assert_fixture_parity(fixture: &ParityFixture) {
+        for (label, events) in [
+            ("live_epoch0", &fixture.live_epoch0_events),
+            ("live_all", &fixture.live_events),
+            ("snapshot_epoch0", &fixture.snapshot_epoch0.events),
+            ("snapshot_epoch1", &fixture.snapshot_epoch1.events),
+            ("reopened", &fixture.reopened.events),
+            ("post_branch_live", &fixture.post_branch_live_events),
+            ("post_branch_snapshot", &fixture.post_branch_snapshot.events),
+            ("post_branch_reopened", &fixture.post_branch_reopened.events),
+        ] {
+            assert_all_token_events_have_turn_total(label, events);
+        }
+
         let live_e0 = Folded::fold(&fixture.live_epoch0_events);
         let live_all = Folded::fold(&fixture.live_events);
         let snap_e0 = Folded::fold(&fixture.snapshot_epoch0.events);
@@ -3332,6 +3478,20 @@ mod parity {
         assert_eq!(snap_e0.epoch, 0);
         assert_eq!(snap_e1.epoch, 1);
         assert_eq!(live_all.epochs_seen, vec![0, 1]);
+
+        let pb_live = Folded::fold(&fixture.post_branch_live_events);
+        let pb_snap = Folded::fold(&fixture.post_branch_snapshot.events);
+        let pb_reopened = Folded::fold(&fixture.post_branch_reopened.events);
+        for (label, folded) in [
+            ("post_branch_live", &pb_live),
+            ("post_branch_snapshot", &pb_snap),
+            ("post_branch_reopened", &pb_reopened),
+        ] {
+            assert_post_branch_matches(label, folded, &fixture.expected_post_branch);
+        }
+        assert_eq!(pb_snap.epoch, 1);
+        assert_eq!(pb_reopened.epoch, 0);
+        assert_eq!(pb_live.epochs_seen, vec![0, 1]);
     }
 
     fn record(log: &mut Vec<Event>, batch: Vec<SessionEvent>) {
@@ -3536,19 +3696,83 @@ mod parity {
 
         let mut fresh = fixture.client().await;
         let reopened = snapshot(fresh.ok("session/open", json!({"path": path})).await);
+        fresh.events.retain(|se| se.seq > reopened.seq);
+        let mut post_branch_live = reopened.events.clone();
+        let branch_target_item = reopened
+            .events
+            .iter()
+            .find_map(|ev| match &ev.event {
+                EventKind::ThreadStarted { thread, .. } => {
+                    thread.turns[1].items.iter().find_map(|item| match item {
+                        Item::Known(KnownItem::UserMessage { id, .. }) => Some(id.0.clone()),
+                        _ => None,
+                    })
+                }
+                _ => None,
+            })
+            .expect("missing turn 2 user_message item");
+        fresh
+            .ok(
+                "session/branch",
+                json!({"thread_id": reopened.thread_id, "item_id": branch_target_item}),
+            )
+            .await;
+        until_step(
+            &mut fresh,
+            &mut post_branch_live,
+            "post-branch epoch1 replay",
+            |e| matches!(e, EventKind::RetryAvailable { .. }),
+        )
+        .await;
+        fresh
+            .ok(
+                "session/submit",
+                json!({"thread_id": reopened.thread_id, "op": {"kind": "user_input", "delivery": "follow_up", "content": [{"kind": "text", "text": "Summarize hello.txt after branch"}]}}),
+            )
+            .await;
+        until_step(
+            &mut fresh,
+            &mut post_branch_live,
+            "post-branch turn2 completed",
+            |e| matches!(e, EventKind::TurnCompleted { .. }),
+        )
+        .await;
+        let post_branch_snapshot = snapshot(
+            fresh
+                .ok("session/snapshot", json!({"thread_id": reopened.thread_id}))
+                .await,
+        );
         fresh
             .ok("session/close", json!({"thread_id": reopened.thread_id}))
+            .await;
+        drop(fresh);
+
+        let mut reopen_after_branch = fixture.client().await;
+        let post_branch_reopened = snapshot(
+            reopen_after_branch
+                .ok("session/open", json!({"path": path}))
+                .await,
+        );
+        reopen_after_branch
+            .ok(
+                "session/close",
+                json!({"thread_id": post_branch_reopened.thread_id}),
+            )
             .await;
 
         ParityFixture {
             schema_version: 1,
-            description: "Real chui app-server parity trace covering approval, steer, per-turn usage, failed turn + manual retry, compaction, background-shell auto-continuation, failed turn + !cmd run_shell, epoch reload, and disk reopen.".into(),
+            description: "Real chui app-server parity trace covering approval, steer, per-turn turn_total usage, failed turn + manual retry, compaction, background-shell auto-continuation, failed turn + !cmd run_shell, epoch reload, disk reopen, and post-branch new turn + snapshot + reopen.".into(),
             live_epoch0_events,
             live_events: live,
             snapshot_epoch0,
             snapshot_epoch1,
             reopened,
             expected: expected_parity(),
+            post_branch_live_events: post_branch_live,
+            post_branch_snapshot,
+            post_branch_reopened,
+            expected_post_branch: expected_post_branch_parity(),
         }
     }
 
@@ -3561,7 +3785,7 @@ mod parity {
         };
         Mock::given(method("POST"))
             .respond_with(responder)
-            .expect(10)
+            .expect(12)
             .mount(&mock)
             .await;
         std::fs::write(
@@ -3606,6 +3830,173 @@ mod parity {
 #[tokio::test]
 async fn parity_trace_matches_across_live_snapshot_reload_and_reopen() {
     parity::run_test().await;
+}
+
+#[tokio::test]
+async fn unrecorded_session_branch_before_mode_switch_restores_default_rules_before_retry_barrier()
+{
+    use tiechui_protocol::Event;
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let fixture = Fixture::new().await;
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            format!(
+                "data: {}\n\ndata: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                json!({"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":null}]}),
+                json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+                json!({"choices":[],"usage":{"prompt_tokens":20,"completion_tokens":5}}),
+            ),
+            "text/event-stream",
+        ))
+        .mount(&mock)
+        .await;
+    std::fs::write(
+        fixture.home.join("config.toml"),
+        "model = \"fixture/model\"\n\n[retry]\nenabled = false\n",
+    )
+    .unwrap();
+    std::fs::write(
+        fixture.home.join("providers.toml"),
+        format!(
+            "[fixture]\nwire = \"openai-completions\"\nbase_url = \"{}\"\napi_key_env = \"TC_E2E_FAKE_KEY\"\nmodels = [{{ id = \"model\", context_window = 200000, max_output = 4096 }}]\n",
+            mock.uri()
+        ),
+    )
+    .unwrap();
+
+    let assert_mode_before_retry = |events: &[Event], expected_mode: &str, label: &str| {
+        let mode_idx = events
+            .iter()
+            .position(|ev| {
+                matches!(
+                    &ev.event,
+                    EventKind::Extension { name, data }
+                        if name == tiechui_protocol::PERMISSION_MODE_EVENT
+                            && data.as_str() == Some(expected_mode)
+                )
+            })
+            .unwrap_or_else(|| {
+                panic!("{label}: missing permission mode {expected_mode}: {events:?}")
+            });
+        let retry_idx = events
+            .iter()
+            .position(|ev| matches!(ev.event, EventKind::RetryAvailable { .. }))
+            .unwrap_or_else(|| panic!("{label}: missing RetryAvailable: {events:?}"));
+        assert!(
+            mode_idx < retry_idx,
+            "{label}: expected Restore mode event ({mode_idx}) before RetryAvailable ({retry_idx})"
+        );
+    };
+
+    let mut client = fixture.client().await;
+    let opened = snapshot(client.ok("session/open", json!({"cwd": fixture.cwd})).await);
+    assert_mode_before_retry(&opened.events, "rules", "initial open");
+    let thread = opened.thread_id.0.clone();
+    let path = opened.path.clone();
+
+    client
+        .ok(
+            "session/submit",
+            json!({"thread_id": thread, "op": {"kind": "user_input", "delivery": "follow_up", "content": [{"kind": "text", "text": "turn 1 in default rules"}]}}),
+        )
+        .await;
+    client
+        .until(|e| matches!(e, EventKind::TurnCompleted { .. }))
+        .await;
+
+    client
+        .ok(
+            "session/submit",
+            json!({"thread_id": thread, "op": {"kind": "user_input", "delivery": "follow_up", "content": [{"kind": "text", "text": "turn 2 before yolo"}]}}),
+        )
+        .await;
+    let t2_batch = client
+        .until(|e| matches!(e, EventKind::TurnCompleted { .. }))
+        .await;
+    let t2_user_item = t2_batch
+        .iter()
+        .find_map(|ev| match &ev.event.event {
+            EventKind::TurnCompleted { turn } => turn.items.iter().find_map(|item| match item {
+                Item::Known(KnownItem::UserMessage { id, .. }) => Some(id.0.clone()),
+                _ => None,
+            }),
+            _ => None,
+        })
+        .expect("missing turn 2 user item");
+
+    client
+        .ok(
+            "session/submit",
+            json!({"thread_id": thread, "op": {"kind": "run_command", "name": "permissions", "arguments": "yolo"}}),
+        )
+        .await;
+    client
+        .until(|e| {
+            matches!(
+                e,
+                EventKind::Extension { name, data }
+                    if name == tiechui_protocol::PERMISSION_MODE_EVENT
+                        && data.as_str() == Some("yolo")
+            )
+        })
+        .await;
+
+    client
+        .ok(
+            "session/submit",
+            json!({"thread_id": thread, "op": {"kind": "user_input", "delivery": "follow_up", "content": [{"kind": "text", "text": "turn 3 in yolo"}]}}),
+        )
+        .await;
+    client
+        .until(|e| matches!(e, EventKind::TurnCompleted { .. }))
+        .await;
+
+    client
+        .ok("session/close", json!({"thread_id": thread}))
+        .await;
+    drop(client);
+
+    let mut reopened_client = fixture.client().await;
+    let reopened = snapshot(
+        reopened_client
+            .ok("session/open", json!({"path": path}))
+            .await,
+    );
+    reopened_client.events.retain(|se| se.seq > reopened.seq);
+    assert_mode_before_retry(&reopened.events, "yolo", "reopened on yolo leaf");
+
+    reopened_client
+        .ok(
+            "session/branch",
+            json!({"thread_id": reopened.thread_id, "item_id": t2_user_item}),
+        )
+        .await;
+    let replay_batch: Vec<Event> = reopened_client
+        .until(|e| matches!(e, EventKind::RetryAvailable { .. }))
+        .await
+        .into_iter()
+        .map(|se| se.event)
+        .collect();
+    assert_mode_before_retry(&replay_batch, "rules", "branch back before yolo switch");
+
+    let snap_after = snapshot(
+        reopened_client
+            .ok("session/snapshot", json!({"thread_id": reopened.thread_id}))
+            .await,
+    );
+    let snap_mode = snap_after.events.iter().find_map(|ev| match &ev.event {
+        EventKind::Extension { name, data } if name == tiechui_protocol::PERMISSION_MODE_EVENT => {
+            data.as_str()
+        }
+        _ => None,
+    });
+    assert_eq!(snap_mode, Some("rules"));
+    reopened_client
+        .ok("session/close", json!({"thread_id": reopened.thread_id}))
+        .await;
 }
 
 #[cfg(unix)]
@@ -4155,4 +4546,325 @@ async fn initialize_negotiates_compatibility_window_and_capabilities() {
         .await
         .unwrap_err();
     assert_eq!(invalid_window["code"], -32602);
+
+    let legacy_wire: InitializeResult = serde_json::from_value(json!({
+        "protocol_version": 2,
+        "server_version": "0.1.0",
+        "home": fixture.home.display().to_string(),
+        "capabilities": ["workspace"],
+    }))
+    .unwrap();
+    assert_eq!(legacy_wire.min_compatible_version, 1);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn daemon_concurrent_open_close_pipelined_input_state_and_flooded_btw_stay_consistent() {
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let fixture = Fixture::new().await;
+    let mock = MockServer::start().await;
+    let mut flood_sse = String::new();
+    for idx in 0..1600 {
+        flood_sse.push_str(&format!(
+            "data: {}\n\n",
+            json!({
+                "choices": [{
+                    "index": 0,
+                    "delta": { "content": format!("d{idx} ") },
+                    "finish_reason": serde_json::Value::Null
+                }]
+            })
+        ));
+    }
+    flood_sse.push_str(&format!(
+        "data: {}\n\ndata: [DONE]\n\n",
+        json!({
+            "choices": [{
+                "index": 0,
+                "delta": { "content": "done" },
+                "finish_reason": "stop"
+            }]
+        })
+    ));
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(flood_sse, "text/event-stream"))
+        .mount(&mock)
+        .await;
+
+    std::fs::write(
+        fixture.home.join("providers.toml"),
+        format!(
+            "[fixture]\nwire = \"openai-completions\"\nbase_url = \"{}\"\napi_key_env = \"TC_E2E_FAKE_KEY\"\nmodels = [{{ id = \"model\", context_window = 200000, max_output = 4096 }}]\n",
+            mock.uri()
+        ),
+    )
+    .unwrap();
+
+    let short_dir = tempfile::Builder::new()
+        .prefix("tc-rf2-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let sock = short_dir.path().join("app.sock");
+    let mut daemon = fixture.spawn_daemon(&sock, None);
+    wait_for_socket(&sock).await;
+
+    let mut client_a = fixture.connect_client(&sock);
+    let mut client_b = fixture.connect_client(&sock);
+    let cwd = fixture.cwd.display().to_string();
+
+    let snap_a = snapshot(
+        client_a
+            .ok("session/open", json!({ "cwd": cwd, "mode": "yolo" }))
+            .await,
+    );
+    let thread = json!(snap_a.thread_id);
+
+    for _ in 0..12 {
+        let _ = client_a
+            .send(
+                "session/submit",
+                json!({ "thread_id": thread, "op": { "kind": "input_state", "blocked": true } }),
+            )
+            .await;
+        let _ = client_a
+            .send(
+                "session/submit",
+                json!({ "thread_id": thread, "op": { "kind": "input_state", "blocked": false } }),
+            )
+            .await;
+    }
+    client_a
+        .ok(
+            "session/submit",
+            json!({ "thread_id": thread, "op": { "kind": "input_state", "blocked": false } }),
+        )
+        .await;
+
+    client_a
+        .ok(
+            "session/submit",
+            json!({
+                "thread_id": thread,
+                "op": {
+                    "kind": "user_input",
+                    "delivery": "steer",
+                    "content": [{ "kind": "text", "text": "flood" }]
+                }
+            }),
+        )
+        .await;
+
+    let btw_open = tokio::time::timeout(
+        Duration::from_secs(5),
+        client_b.ok("btw/open", json!({ "thread_id": thread, "create": true })),
+    )
+    .await
+    .expect("btw/open hung under concurrent main-turn event flood");
+    assert!(btw_open["id"].as_str().is_some());
+
+    let _: serde_json::Value = client_b.ok("daemon/status", json!({})).await;
+    let _: serde_json::Value = client_b.ok("session/list", json!({ "cwd": cwd })).await;
+
+    let _ = tokio::time::timeout(
+        Duration::from_secs(10),
+        client_a.until(|e| matches!(e, EventKind::TurnCompleted { .. })),
+    )
+    .await
+    .expect("flood turn did not finish");
+
+    let open_b_id = client_b
+        .send("session/open", json!({ "path": snap_a.path }))
+        .await;
+    let close_a_id = client_a
+        .send("session/close", json!({ "thread_id": thread }))
+        .await;
+
+    let mut close_done = false;
+    while !close_done {
+        let msg = client_a.read().await;
+        if msg["id"] == close_a_id {
+            assert!(msg.get("error").is_none(), "close failed: {msg}");
+            close_done = true;
+        }
+    }
+    let mut snap_b = None;
+    while snap_b.is_none() {
+        let msg = client_b.read().await;
+        if msg["id"] == open_b_id {
+            assert!(msg.get("error").is_none(), "concurrent open failed: {msg}");
+            snap_b = Some(snapshot(msg["result"].clone()));
+        }
+    }
+    assert_eq!(snap_b.unwrap().thread_id, snap_a.thread_id);
+    let still_open = snapshot(
+        client_b
+            .ok("session/snapshot", json!({ "thread_id": thread }))
+            .await,
+    );
+    assert_eq!(still_open.thread_id, snap_a.thread_id);
+    client_b
+        .ok("session/close", json!({ "thread_id": thread }))
+        .await;
+
+    disconnect_bridge(client_a).await;
+    disconnect_bridge(client_b).await;
+    let _ = daemon.kill().await;
+}
+
+#[tokio::test]
+async fn malformed_bash_args_session_supports_turn_changes_and_rewind() {
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let fixture = Fixture::new().await;
+    std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&fixture.cwd)
+        .status()
+        .unwrap();
+    let hello = fixture.cwd.join("hello.txt");
+    std::fs::write(&hello, "before\n").unwrap();
+
+    let mock = MockServer::start().await;
+    let sse = |body: Vec<serde_json::Value>| {
+        let mut out = String::new();
+        for chunk in body {
+            out.push_str(&format!("data: {chunk}\n\n"));
+        }
+        out.push_str("data: [DONE]\n\n");
+        ResponseTemplate::new(200).set_body_raw(out, "text/event-stream")
+    };
+    let seq = std::sync::atomic::AtomicUsize::new(0);
+    Mock::given(method("POST"))
+        .respond_with(move |_: &wiremock::Request| {
+            match seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                0 => sse(vec![
+                    json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"bad_bash","type":"function","function":{"name":"bash","arguments":"{\"command\":123,\"timeout\":5}"}}]},"finish_reason":null}]}),
+                    json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}),
+                ]),
+                1 => sse(vec![
+                    json!({"choices":[{"index":0,"delta":{"content":"recovered"},"finish_reason":null}]}),
+                    json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+                ]),
+                2 => sse(vec![
+                    json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"good_write","type":"function","function":{"name":"write","arguments":"{\"path\":\"hello.txt\",\"content\":\"after\\n\"}"}}]},"finish_reason":null}]}),
+                    json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}),
+                ]),
+                _ => sse(vec![
+                    json!({"choices":[{"index":0,"delta":{"content":"done"},"finish_reason":null}]}),
+                    json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+                ]),
+            }
+        })
+        .mount(&mock)
+        .await;
+
+    std::fs::write(
+        fixture.home.join("config.toml"),
+        "model = \"fixture/model\"\n\n[retry]\nenabled = false\n",
+    )
+    .unwrap();
+    std::fs::write(
+        fixture.home.join("providers.toml"),
+        format!(
+            "[fixture]\nwire = \"openai-completions\"\nbase_url = \"{}\"\napi_key_env = \"TC_E2E_FAKE_KEY\"\nmodels = [{{ id = \"model\", context_window = 200000, max_output = 4096 }}]\n",
+            mock.uri()
+        ),
+    )
+    .unwrap();
+
+    let mut client = fixture.client().await;
+    let opened = snapshot(
+        client
+            .ok("session/open", json!({"cwd": fixture.cwd, "mode": "yolo"}))
+            .await,
+    );
+    let thread = json!(opened.thread_id);
+
+    let submit_turn = |prompt: &str| {
+        json!({
+            "thread_id": thread,
+            "op": {
+                "kind": "user_input",
+                "delivery": "follow_up",
+                "content": [{"kind": "text", "text": prompt}]
+            }
+        })
+    };
+    client
+        .ok("session/submit", submit_turn("trigger malformed bash"))
+        .await;
+    let t1 = client
+        .until(|e| matches!(e, EventKind::TurnCompleted { .. }))
+        .await;
+    let t1_item = match &t1.last().unwrap().event.event {
+        EventKind::TurnCompleted { turn } => turn
+            .items
+            .iter()
+            .find_map(|item| match item {
+                Item::Known(KnownItem::UserMessage { id, .. }) => Some(id.0.clone()),
+                _ => None,
+            })
+            .unwrap(),
+        _ => unreachable!(),
+    };
+
+    client
+        .ok("session/submit", submit_turn("edit hello.txt"))
+        .await;
+    let t2 = client
+        .until(|e| matches!(e, EventKind::TurnCompleted { .. }))
+        .await;
+    let t2_item = match &t2.last().unwrap().event.event {
+        EventKind::TurnCompleted { turn } => turn
+            .items
+            .iter()
+            .find_map(|item| match item {
+                Item::Known(KnownItem::UserMessage { id, .. }) => Some(id.0.clone()),
+                _ => None,
+            })
+            .unwrap(),
+        _ => unreachable!(),
+    };
+
+    assert_eq!(
+        client
+            .ok(
+                "turn/changes",
+                json!({"thread_id": thread, "item_id": t1_item})
+            )
+            .await,
+        json!({"changes": [], "reverted": false})
+    );
+    assert_eq!(
+        client
+            .ok(
+                "turn/changes",
+                json!({"thread_id": thread, "item_id": t2_item})
+            )
+            .await,
+        json!({"changes": [{"path": "hello.txt", "before": "before\n", "after": "after\n"}], "reverted": false})
+    );
+    assert_eq!(
+        client
+            .ok(
+                "turn/rewind",
+                json!({"thread_id": thread, "item_id": t2_item})
+            )
+            .await,
+        json!({"conflicts": []})
+    );
+    assert_eq!(std::fs::read_to_string(&hello).unwrap(), "before\n");
+
+    let rewound = client
+        .ok(
+            "session/rewind",
+            json!({"thread_id": thread, "item_id": t2_item, "mode": "chat_only"}),
+        )
+        .await;
+    assert_eq!(rewound["mode"], "chat_only");
+    assert!(rewound["submission_id"].is_string());
+    assert_eq!(rewound["conflicts"], json!([]));
 }

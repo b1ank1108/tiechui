@@ -137,6 +137,8 @@ pub trait AcpDialect: Send + Sync {
         true
     }
 
+    async fn prepare_commands(&self) {}
+
     fn classify_commands(&self, _commands: &mut [CommandInfo]) {}
 
     fn command_prompt(&self, name: &str, arguments: &str) -> String {

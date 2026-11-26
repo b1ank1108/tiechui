@@ -1938,6 +1938,30 @@ fn checkpoint_ref_pin_delete_and_orphan_sweep_preserve_active_and_pass_fsck() {
     )
     .unwrap();
 
+    let outside_snap =
+        ws::capture_worktree_snapshot(&wt_path, "sess-explicit-outside", "turn-1").unwrap();
+    let rewind_dir = home.join("state/rewind/ws-explicit/sess-explicit");
+    std::fs::create_dir_all(&rewind_dir).unwrap();
+    std::fs::write(
+        rewind_dir.join("manifest.json"),
+        serde_json::json!({
+            "version": 2,
+            "root": wt_path,
+            "session_id": "sess-explicit-outside",
+            "checkpoints": {},
+            "head": {},
+            "snapshots": {
+                "turn-1": {
+                    "status": "ready",
+                    "reference": outside_snap.reference,
+                    "tree": outside_snap.tree
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
     let live = vec![ws::LiveWorktreeSession {
         session_id: "sess-fork".into(),
         cwd: wt_path.clone(),
@@ -1970,7 +1994,11 @@ fn checkpoint_ref_pin_delete_and_orphan_sweep_preserve_active_and_pass_fsck() {
     .collect();
     assert_eq!(
         remaining,
-        BTreeSet::from([active_snap.reference.clone(), fork_snap.reference.clone()])
+        BTreeSet::from([
+            active_snap.reference.clone(),
+            fork_snap.reference.clone(),
+            outside_snap.reference.clone(),
+        ])
     );
     assert!(!remaining.contains(&orphan_snap.reference));
     assert_eq!(

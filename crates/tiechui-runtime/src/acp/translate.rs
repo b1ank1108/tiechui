@@ -854,6 +854,7 @@ impl AcpTranslator {
         ) else {
             return true;
         };
+        self.dialect.prepare_commands().await;
         let commands = map_commands(&raw, self.dialect.as_ref());
         if self.last_commands.as_ref() == Some(&commands) {
             return true;

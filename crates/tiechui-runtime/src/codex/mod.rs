@@ -19,8 +19,9 @@ use tiechui_protocol::{
     ApprovalDecision, CommandInfo, InputContent, ModelInfo, PERMISSIONS_COMMAND,
     RuntimeCapabilities, ThinkingLevel,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{Mutex as AsyncMutex, mpsc};
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 
 use crate::backend::{
     Backend, BackendEvent, CommandAction, StartParams, Started, SteerOutcome, Steered, TurnStart,
@@ -45,6 +46,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const TURN_ID_WAIT: Duration = Duration::from_secs(5);
 
 const HANDSHAKE_TIMEOUT_ENV: &str = "CHUI_CODEX_HANDSHAKE_TIMEOUT_MS";
+const REQUEST_TIMEOUT_ENV: &str = "CHUI_CODEX_REQUEST_TIMEOUT_MS";
 
 #[derive(Debug, Clone, Copy)]
 struct Timeouts {
@@ -58,7 +60,7 @@ impl Timeouts {
         Self {
             handshake: overridable(HANDSHAKE_TIMEOUT, HANDSHAKE_TIMEOUT_ENV),
             thread: overridable(THREAD_TIMEOUT, HANDSHAKE_TIMEOUT_ENV),
-            request: REQUEST_TIMEOUT,
+            request: overridable(REQUEST_TIMEOUT, REQUEST_TIMEOUT_ENV),
         }
     }
 }
@@ -108,8 +110,11 @@ impl Driver for CodexDriver {
             launch: launch.clone(),
             timeouts: Timeouts::current(),
             run: None,
+            events_tx: None,
+            resume_thread: None,
             policy: Policy::of(None),
             cwd: String::new(),
+            env: Vec::new(),
             model: None,
             thread_model: String::new(),
             requested_thinking: ThinkingLevel::Off,
@@ -120,7 +125,7 @@ impl Driver for CodexDriver {
 }
 
 struct Run {
-    process: Option<Process>,
+    process: Arc<AsyncMutex<Option<Process>>>,
     rpc: Arc<Rpc>,
     shared: Arc<Shared>,
     events: mpsc::WeakSender<BackendEvent>,
@@ -146,6 +151,7 @@ struct PendingSteerDispatch {
     rpc: Arc<Rpc>,
     shared: Arc<Shared>,
     events: mpsc::WeakSender<BackendEvent>,
+    cancel: CancellationToken,
     thread: String,
     generation: u64,
     rpc_id: i64,
@@ -183,7 +189,15 @@ async fn wait_for_turn_id(shared: &Shared, generation: u64, timeout: Duration) -
 
 impl PendingSteerDispatch {
     async fn run(self) {
-        let turn = match wait_for_turn_id(&self.shared, self.generation, self.timeout).await {
+        let waited = tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => return,
+            waited = wait_for_turn_id(&self.shared, self.generation, self.timeout) => waited,
+        };
+        if !self.shared.claim_waiting_steer(self.steer_id) {
+            return;
+        }
+        let turn = match waited {
             TurnWait::Active(turn) => turn,
             TurnWait::Ended => {
                 send_steer_rejected(&self.events, self.steer_id, "no turn is running".into()).await;
@@ -238,6 +252,35 @@ async fn send_steer_rejected(events: &mpsc::WeakSender<BackendEvent>, id: u64, r
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn watch_turn_start_timeout(
+    shared: Arc<Shared>,
+    events: mpsc::WeakSender<BackendEvent>,
+    rpc: Arc<Rpc>,
+    process: Arc<AsyncMutex<Option<Process>>>,
+    rpc_id: i64,
+    generation: u64,
+    timeout: Duration,
+) {
+    tokio::time::sleep(timeout).await;
+    if shared.take_pending_turn_start(rpc_id).is_none() || !shared.fail_unstarted_turn(generation) {
+        return;
+    }
+    shared.mark_isolated();
+    rpc.close();
+    if let Some(proc) = process.lock().await.take() {
+        proc.close().await;
+    }
+    if let Some(events) = events.upgrade() {
+        let _ = events
+            .send(BackendEvent::TurnStartFailed {
+                id: generation,
+                error: CallError::Timeout.describe("codex", "turn/start"),
+            })
+            .await;
+    }
+}
+
 async fn wait_steer_timeout(
     shared: Arc<Shared>,
     events: mpsc::WeakSender<BackendEvent>,
@@ -262,7 +305,9 @@ async fn await_turn_and_interrupt(
     thread: String,
     generation: u64,
 ) {
-    let turn = match wait_for_turn_id(&shared, generation, TURN_ID_WAIT).await {
+    let waited = wait_for_turn_id(&shared, generation, TURN_ID_WAIT).await;
+    shared.finish_waiting_interrupt();
+    let turn = match waited {
         TurnWait::Active(turn) => turn,
         TurnWait::Ended | TurnWait::Closed => return,
         TurnWait::TimedOut => {
@@ -275,6 +320,7 @@ async fn await_turn_and_interrupt(
         }
     };
     let rpc_id = rpc.next_id();
+    shared.insert_pending_interrupt(rpc_id);
     if let Err(error) = rpc
         .write_request(
             rpc_id,
@@ -282,13 +328,15 @@ async fn await_turn_and_interrupt(
             json!({"threadId": thread, "turnId": turn}),
         )
         .await
-        && let Some(events) = events.upgrade()
     {
-        let _ = events
-            .send(BackendEvent::Error(
-                CallError::Closed(error).describe("codex", "turn/interrupt"),
-            ))
-            .await;
+        shared.take_pending_interrupt(rpc_id);
+        if let Some(events) = events.upgrade() {
+            let _ = events
+                .send(BackendEvent::Error(
+                    CallError::Closed(error).describe("codex", "turn/interrupt"),
+                ))
+                .await;
+        }
     }
 }
 
@@ -296,8 +344,11 @@ struct CodexBackend {
     launch: Launch,
     timeouts: Timeouts,
     run: Option<Run>,
+    events_tx: Option<mpsc::Sender<BackendEvent>>,
+    resume_thread: Option<String>,
     policy: Policy,
     cwd: String,
+    env: Vec<(String, String)>,
     model: Option<String>,
     thread_model: String,
     requested_thinking: ThinkingLevel,
@@ -338,6 +389,7 @@ impl CodexBackend {
         let thread: wire::ThreadResponse = serde_json::from_value(value)
             .map_err(|error| format!("codex thread response: {error}"))?;
         *shared.thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(thread.thread.id.clone());
+        self.resume_thread = Some(thread.thread.id.clone());
         self.thread_model = if thread.model.is_empty() {
             self.model.clone().unwrap_or_else(|| "codex".into())
         } else {
@@ -568,6 +620,81 @@ impl CodexBackend {
             .root()
             .ok_or_else(|| "codex has no thread yet".into())
     }
+
+    fn spawn_run(&mut self, events: mpsc::Sender<BackendEvent>) -> Result<(), String> {
+        let binary =
+            resolve_in_path("codex", self.launch.path.as_deref()).ok_or("codex is not on PATH")?;
+        let mut process = Process::spawn_env(
+            &binary,
+            &["app-server", "--listen", "stdio://"],
+            std::path::Path::new(&self.cwd),
+            self.launch.path.as_ref(),
+            |_| false,
+            &self.env,
+        )
+        .map_err(|error| format!("cannot start {}: {error}", binary.display()))?;
+        let (stdin, stdout, stderr) = process.take_stdio("codex")?;
+        let rpc = Arc::new(Rpc::new(stdin, "codex", false));
+        let shared = Arc::new(Shared::default());
+        let tail = StderrTail::default();
+        let weak = events.downgrade();
+        let (frames, inbound) = mpsc::channel(256);
+        let translator = Translator::new(shared.clone(), rpc.clone(), events, tail.clone());
+        let tasks = vec![
+            tokio::spawn(process::read_frames("codex", stdout, frames)),
+            tokio::spawn(process::read_stderr("codex", stderr, tail)),
+            tokio::spawn(translator.run(inbound)),
+        ];
+        self.run = Some(Run {
+            process: Arc::new(AsyncMutex::new(Some(process))),
+            rpc,
+            shared,
+            events: weak,
+            tasks,
+        });
+        Ok(())
+    }
+
+    async fn isolate_run(&mut self) {
+        if let Some(run) = self.run.take() {
+            run.shared.mark_isolated();
+            for task in &run.tasks {
+                task.abort();
+            }
+            run.rpc.close();
+            if let Some(process) = run.process.lock().await.take() {
+                process.close().await;
+            }
+        }
+    }
+
+    async fn respawn_resuming(&mut self) -> Result<(), String> {
+        self.isolate_run().await;
+        let events = self
+            .events_tx
+            .clone()
+            .ok_or_else(|| "codex is not running".to_owned())?;
+        self.spawn_run(events)?;
+        let resume = self.resume_thread.clone();
+        let run = self.running()?;
+        let (rpc, shared) = (run.rpc.clone(), run.shared.clone());
+        if let Err(error) = async {
+            self.initialize(&rpc, &shared).await?;
+            let (value, _) = self.open_thread(&rpc, resume.as_deref()).await?;
+            let thread: wire::ThreadResponse = serde_json::from_value(value)
+                .map_err(|error| format!("codex thread response: {error}"))?;
+            *shared.thread.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(thread.thread.id.clone());
+            self.resume_thread = Some(thread.thread.id);
+            Ok::<(), String>(())
+        }
+        .await
+        {
+            self.isolate_run().await;
+            return Err(error);
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -579,40 +706,16 @@ impl Backend for CodexBackend {
         if self.run.is_some() {
             return Err("codex is already running".into());
         }
-        let binary =
-            resolve_in_path("codex", self.launch.path.as_deref()).ok_or("codex is not on PATH")?;
-        let mut process = Process::spawn_env(
-            &binary,
-            &["app-server", "--listen", "stdio://"],
-            &params.cwd,
-            self.launch.path.as_ref(),
-            |_| false,
-            &params.env,
-        )
-        .map_err(|error| format!("cannot start {}: {error}", binary.display()))?;
-        let (stdin, stdout, stderr) = process.take_stdio("codex")?;
-        let rpc = Arc::new(Rpc::new(stdin, "codex", false));
-        let shared = Arc::new(Shared::default());
-        let tail = StderrTail::default();
-        let (events, received) = mpsc::channel(1024);
-        let weak = events.downgrade();
-        let (frames, inbound) = mpsc::channel(256);
-        let translator = Translator::new(shared.clone(), rpc.clone(), events, tail.clone());
-        let tasks = vec![
-            tokio::spawn(process::read_frames("codex", stdout, frames)),
-            tokio::spawn(process::read_stderr("codex", stderr, tail)),
-            tokio::spawn(translator.run(inbound)),
-        ];
-        self.run = Some(Run {
-            process: Some(process),
-            rpc,
-            shared,
-            events: weak,
-            tasks,
-        });
         self.policy = Policy::of(params.mode.as_deref());
         self.cwd = params.cwd.display().to_string();
+        self.env = params.env.clone();
         self.model = params.model.clone();
+        let (events, received) = mpsc::channel(1024);
+        self.events_tx = Some(events.clone());
+        if let Err(error) = self.spawn_run(events) {
+            self.events_tx = None;
+            return Err(error);
+        }
         match self.handshake(&params).await {
             Ok(started) => Ok((started, received)),
             Err(error) => {
@@ -623,6 +726,9 @@ impl Backend for CodexBackend {
     }
 
     async fn start_turn(&mut self, input: &[InputContent]) -> Result<TurnStart, String> {
+        if self.run.as_ref().is_none_or(|run| run.shared.is_isolated()) {
+            self.respawn_resuming().await?;
+        }
         let thread = self.thread_id()?;
         let params = serde_json::to_value(wire::TurnStartParams {
             thread_id: &thread,
@@ -644,21 +750,15 @@ impl Backend for CodexBackend {
             run.shared.abort_turn_start(rpc_id, generation);
             return Err(CallError::Closed(error).describe("codex", "turn/start"));
         }
-        let (shared, events) = (run.shared.clone(), run.events.clone());
-        run.spawn(async move {
-            tokio::time::sleep(timeout).await;
-            if shared.take_pending_turn_start(rpc_id).is_some()
-                && shared.fail_unstarted_turn(generation)
-                && let Some(events) = events.upgrade()
-            {
-                let _ = events
-                    .send(BackendEvent::TurnStartFailed {
-                        id: generation,
-                        error: CallError::Timeout.describe("codex", "turn/start"),
-                    })
-                    .await;
-            }
-        });
+        run.spawn(watch_turn_start_timeout(
+            run.shared.clone(),
+            run.events.clone(),
+            run.rpc.clone(),
+            run.process.clone(),
+            rpc_id,
+            generation,
+            timeout,
+        ));
         Ok(TurnStart::Pending(generation))
     }
 
@@ -693,10 +793,12 @@ impl Backend for CodexBackend {
         if !state.awaiting_turn_started {
             return Ok(Steered::Rejected("no turn is running".into()));
         }
+        let cancel = run.shared.register_waiting_steer(steer_id);
         let dispatch = PendingSteerDispatch {
             rpc: run.rpc.clone(),
             shared: run.shared.clone(),
             events: run.events.clone(),
+            cancel,
             thread,
             generation: state.generation,
             rpc_id,
@@ -708,13 +810,23 @@ impl Backend for CodexBackend {
         Ok(Steered::Pending(steer_id))
     }
 
+    fn cancel_steer(&mut self, steer_id: u64) {
+        if let Some(run) = &self.run {
+            run.shared.cancel_steer(steer_id);
+        }
+    }
+
     async fn interrupt(&mut self) -> Result<(), String> {
+        if self.run.as_ref().is_none_or(|run| run.shared.is_isolated()) {
+            return Ok(());
+        }
         let thread = self.thread_id()?;
         let run = self.running_mut()?;
         let state = run.shared.turn.borrow().clone();
         if let Some(turn) = state.active {
             let rpc_id = run.rpc.next_id();
-            return run
+            run.shared.insert_pending_interrupt(rpc_id);
+            if let Err(error) = run
                 .rpc
                 .write_request(
                     rpc_id,
@@ -722,11 +834,16 @@ impl Backend for CodexBackend {
                     json!({"threadId": thread, "turnId": turn}),
                 )
                 .await
-                .map_err(|error| CallError::Closed(error).describe("codex", "turn/interrupt"));
+            {
+                run.shared.take_pending_interrupt(rpc_id);
+                return Err(CallError::Closed(error).describe("codex", "turn/interrupt"));
+            }
+            return Ok(());
         }
         if !state.awaiting_turn_started {
             return Ok(());
         }
+        run.shared.begin_waiting_interrupt();
         let (rpc, shared, events) = (run.rpc.clone(), run.shared.clone(), run.events.clone());
         run.spawn(await_turn_and_interrupt(
             rpc,
@@ -738,12 +855,24 @@ impl Backend for CodexBackend {
         Ok(())
     }
 
+    async fn abandon_turn(&mut self) {
+        let should_isolate = self
+            .run
+            .as_ref()
+            .is_some_and(|run| run.shared.abandon_turn());
+        if should_isolate {
+            self.isolate_run().await;
+        }
+    }
+
     async fn answer_approval(
         &mut self,
         approval_id: &str,
         decision: ApprovalDecision,
     ) -> Result<(), String> {
-        let run = self.running()?;
+        let Some(run) = &self.run else {
+            return Ok(());
+        };
         let Some(pending) = run.shared.take_approval(approval_id) else {
             return Ok(());
         };
@@ -789,14 +918,8 @@ impl Backend for CodexBackend {
     }
 
     async fn shutdown(&mut self) {
-        if let Some(mut run) = self.run.take() {
-            for task in &run.tasks {
-                task.abort();
-            }
-            if let Some(process) = run.process.take() {
-                process.close().await;
-            }
-        }
+        self.events_tx = None;
+        self.isolate_run().await;
     }
 }
 

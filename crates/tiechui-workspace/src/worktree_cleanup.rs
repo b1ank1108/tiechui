@@ -117,11 +117,95 @@ fn collect_checkpoint_sweep_targets(
         active_sessions.insert(live.session_id.clone());
         candidate_dirs.push(live.cwd.clone());
     }
+    collect_rewind_manifest_targets(
+        &home.join("state/rewind"),
+        &mut active_sessions,
+        &mut candidate_dirs,
+    );
     for record in read_registry_unlocked(home) {
         candidate_dirs.push(PathBuf::from(record.project_root));
         candidate_dirs.push(PathBuf::from(record.path));
     }
     Ok((active_sessions, candidate_dirs))
+}
+
+fn collect_rewind_manifest_targets(
+    rewind_base: &Path,
+    active_sessions: &mut BTreeSet<String>,
+    candidate_dirs: &mut Vec<PathBuf>,
+) {
+    let Ok(workspaces) = std::fs::read_dir(rewind_base) else {
+        return;
+    };
+    for ws_entry in workspaces.flatten() {
+        let Ok(sessions) = std::fs::read_dir(ws_entry.path()) else {
+            continue;
+        };
+        for sess_entry in sessions.flatten() {
+            read_one_rewind_manifest(
+                &sess_entry.path().join("manifest.json"),
+                active_sessions,
+                candidate_dirs,
+            );
+        }
+    }
+}
+
+fn read_one_rewind_manifest(
+    manifest_path: &Path,
+    active_sessions: &mut BTreeSet<String>,
+    candidate_dirs: &mut Vec<PathBuf>,
+) {
+    let Ok(file) = File::open(manifest_path) else {
+        return;
+    };
+    let Ok(value) = serde_json::from_reader::<_, Value>(BufReader::new(file)) else {
+        return;
+    };
+    if let Some(root) = value["root"].as_str().filter(|s| !s.is_empty()) {
+        candidate_dirs.push(PathBuf::from(root));
+    }
+    if let Some(id) = value["session_id"].as_str().filter(|s| !s.is_empty()) {
+        active_sessions.insert(id.to_owned());
+        return;
+    }
+    if let Some(snapshots) = value["snapshots"].as_object() {
+        for snap in snapshots.values() {
+            if let Some(id) = snap["reference"]
+                .as_str()
+                .and_then(unsanitize_checkpoint_session_id)
+            {
+                active_sessions.insert(id);
+            }
+        }
+    }
+}
+
+fn decode_escaped_ref_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut idx = 0;
+    while idx < bytes.len() {
+        if bytes[idx] == b'_' {
+            let hex = bytes
+                .get(idx + 1..idx + 3)
+                .and_then(|s| std::str::from_utf8(s).ok())?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            idx += 3;
+        } else {
+            out.push(bytes[idx]);
+            idx += 1;
+        }
+    }
+    Some(out)
+}
+
+fn unsanitize_checkpoint_session_id(reference: &str) -> Option<String> {
+    let comp = reference
+        .strip_prefix("refs/tiechui/checkpoints/")?
+        .split('/')
+        .next()
+        .filter(|c| !c.is_empty() && *c != "_")?;
+    String::from_utf8(decode_escaped_ref_bytes(comp.as_bytes())?).ok()
 }
 
 fn sweep_repo_orphan_checkpoints(

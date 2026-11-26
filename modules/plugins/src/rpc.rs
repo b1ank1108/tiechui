@@ -107,14 +107,10 @@ impl Peer {
         cancel: CancellationToken,
     ) -> Result<Arc<Self>, ToolError> {
         let stdout = group
-            .child
-            .stdout
-            .take()
+            .take_stdout()
             .ok_or_else(|| ToolError("Plugin stdout unavailable".into()))?;
         let stdin = group
-            .child
-            .stdin
-            .take()
+            .take_stdin()
             .ok_or_else(|| ToolError("Plugin stdin unavailable".into()))?;
         let transport = Stdio {
             read: BufReader::new(stdout),
@@ -147,14 +143,14 @@ impl Peer {
                 _ = cancel.cancelled() => {
                     let _ = tokio::time::timeout(Duration::from_millis(200), async {
                         let _ = shutdown.send_request(rmcp::model::ClientRequest::CustomRequest(CustomRequest::new("shutdown", Some(json!({}))))).await.map_err(error)?;
-                        group.child.wait().await.map_err(ToolError::from)
+                        group.wait().await.map_err(ToolError::from)
                     }).await;
                 },
-                _ = group.child.wait() => {},
+                _ = group.wait() => {},
                 _ = &mut waiting => {},
             }
             service_cancel.cancel();
-            drop(group);
+            group.kill_and_wait().await;
             stopped.cancel();
         });
         Ok(peer)

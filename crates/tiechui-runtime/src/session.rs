@@ -31,6 +31,7 @@ use crate::history;
 /// How long an interrupt may take to end the turn before the session ends it itself.
 pub const INTERRUPT_WINDOW: Duration = Duration::from_secs(10);
 
+const INTERRUPT_WINDOW_ENV: &str = "CHUI_EXTERNAL_INTERRUPT_WINDOW_MS";
 const EVENT_CAPACITY: usize = 8192;
 
 /// Which session `open_session` opens.
@@ -94,7 +95,7 @@ impl SessionConfig {
             model: None,
             thinking: None,
             mode: None,
-            interrupt_window: INTERRUPT_WINDOW,
+            interrupt_window: crate::process::overridable(INTERRUPT_WINDOW, INTERRUPT_WINDOW_ENV),
             env_hook: None,
             #[cfg(test)]
             end_snapshot_delay: None,
@@ -134,6 +135,10 @@ impl SnapshotWaiter {
         SnapshotGuard {
             in_flight: self.in_flight.clone(),
         }
+    }
+
+    pub fn is_busy(&self) -> bool {
+        *self.in_flight.borrow() > 0
     }
 
     pub async fn wait(&self) {
@@ -267,6 +272,7 @@ pub async fn open_session(
         last_turn: None,
         next_input_order: 0,
         follow_up: VecDeque::new(),
+        starting_turn: None,
         pending_turn_start: None,
         pending_steers: VecDeque::new(),
         approvals: Vec::new(),
@@ -344,6 +350,7 @@ mod turn_state {
         events: EventBus,
         turn: Option<OpenTurn>,
         submission: Option<SubmissionId>,
+        turn_totals: std::collections::HashMap<TurnId, TokenUsage>,
     }
 
     impl TurnLog {
@@ -354,6 +361,7 @@ mod turn_state {
                 events,
                 turn: None,
                 submission: None,
+                turn_totals: std::collections::HashMap::new(),
             }
         }
 
@@ -391,6 +399,7 @@ mod turn_state {
         }
 
         pub(super) fn start_turn(&mut self, id: TurnId, derived: bool) {
+            self.turn_totals.remove(&id);
             let turn = Turn {
                 id,
                 status: TurnStatus::InProgress,
@@ -459,7 +468,8 @@ mod turn_state {
             self.emit(EventKind::Error { message });
         }
 
-        pub(super) fn emit_thread_started(&self, turns: Vec<Turn>) {
+        pub(super) fn emit_thread_started(&mut self, turns: Vec<Turn>) {
+            self.turn_totals.clear();
             self.emit(EventKind::ThreadStarted {
                 thread: Thread {
                     id: self.thread.clone(),
@@ -470,16 +480,36 @@ mod turn_state {
             });
         }
 
-        pub(super) fn emit_token_usage(
-            &self,
+        pub(super) fn emit_replayed_token_usage(
+            &mut self,
             turn_id: TurnId,
             last: TokenUsage,
             total: TokenUsage,
+            turn_total: TokenUsage,
         ) {
+            self.turn_totals.insert(turn_id.clone(), turn_total);
             self.emit(EventKind::TokenUsageUpdated {
                 turn_id,
                 last,
                 total,
+                turn_total: Some(turn_total),
+            });
+        }
+
+        pub(super) fn emit_token_usage(
+            &mut self,
+            turn_id: TurnId,
+            last: TokenUsage,
+            total: TokenUsage,
+        ) {
+            let entry = self.turn_totals.entry(turn_id.clone()).or_default();
+            entry.accumulate(last);
+            let turn_total = *entry;
+            self.emit(EventKind::TokenUsageUpdated {
+                turn_id,
+                last,
+                total,
+                turn_total: Some(turn_total),
             });
         }
 
@@ -514,9 +544,13 @@ mod turn_state {
             self.emit(EventKind::RetryAvailable { available });
         }
 
-        pub(super) fn emit_queue_updated(&self, follow_up: Vec<QueuedInput>) {
+        pub(super) fn emit_queue_updated(
+            &self,
+            steering: Vec<QueuedInput>,
+            follow_up: Vec<QueuedInput>,
+        ) {
             self.emit(EventKind::QueueUpdated {
-                steering: vec![],
+                steering,
                 follow_up,
             });
         }
@@ -557,10 +591,20 @@ struct PendingSteer {
     content: Vec<InputContent>,
 }
 
+struct StartingTurn {
+    submission: SubmissionId,
+    entry: String,
+    content: Vec<InputContent>,
+    snapshot: tokio::task::JoinHandle<()>,
+    queued_busy: Option<QueuedInput>,
+}
+
 enum DriveStep {
     Stop,
     Op(Option<Submission>),
     Backend(Option<BackendEvent>),
+    StartSnapshotReady,
+    EndSnapshotsIdle,
     Expired,
 }
 
@@ -568,6 +612,34 @@ async fn sleep_until_opt(deadline: Option<Instant>) {
     match deadline {
         Some(at) => tokio::time::sleep_until(at).await,
         None => std::future::pending().await,
+    }
+}
+
+async fn wait_start_snapshot(starting: &mut Option<StartingTurn>) {
+    match starting {
+        Some(turn) => {
+            let _ = (&mut turn.snapshot).await;
+        }
+        None => std::future::pending().await,
+    }
+}
+
+async fn wait_end_snapshots(enabled: bool, waiter: &SnapshotWaiter) {
+    if enabled {
+        waiter.wait().await;
+    } else {
+        std::future::pending::<()>().await;
+    }
+}
+
+async fn recv_backend_when(
+    enabled: bool,
+    rx: &mut mpsc::Receiver<BackendEvent>,
+) -> Option<BackendEvent> {
+    if enabled {
+        rx.recv().await
+    } else {
+        std::future::pending().await
     }
 }
 
@@ -644,6 +716,7 @@ struct Session {
     last_turn: Option<TurnId>,
     next_input_order: u64,
     follow_up: VecDeque<QueuedEntry>,
+    starting_turn: Option<StartingTurn>,
     pending_turn_start: Option<(u64, TurnId)>,
     pending_steers: VecDeque<PendingSteer>,
     approvals: Vec<String>,
@@ -680,11 +753,15 @@ impl Session {
         self.publish_thread().await?;
         loop {
             let deadline = self.interrupt_at;
+            let waiting_end = self.waiting_on_end_snapshots();
+            let can_read_backend = self.starting_turn.is_none();
             let step = tokio::select! {
                 biased;
                 () = shutdown.cancelled() => DriveStep::Stop,
                 submission = ops.recv() => DriveStep::Op(submission),
-                event = self.backend_events.recv() => DriveStep::Backend(event),
+                () = wait_start_snapshot(&mut self.starting_turn) => DriveStep::StartSnapshotReady,
+                event = recv_backend_when(can_read_backend, &mut self.backend_events) => DriveStep::Backend(event),
+                () = wait_end_snapshots(waiting_end, &self.end_snapshots) => DriveStep::EndSnapshotsIdle,
                 () = sleep_until_opt(deadline) => DriveStep::Expired,
             };
             if !self.apply_step(step).await? {
@@ -693,26 +770,36 @@ impl Session {
         }
     }
 
+    fn waiting_on_end_snapshots(&self) -> bool {
+        !self.turns.is_open()
+            && self.starting_turn.is_none()
+            && self.pending_steers.is_empty()
+            && !self.follow_up.is_empty()
+            && self.end_snapshots.is_busy()
+    }
+
     async fn apply_step(&mut self, step: DriveStep) -> Result<bool, String> {
-        match step {
-            DriveStep::Stop | DriveStep::Op(None) => Ok(false),
-            DriveStep::Op(Some(submission)) => {
-                self.handle_op(submission).await?;
-                Ok(true)
-            }
-            DriveStep::Backend(Some(event)) => {
-                self.handle_backend(event).await?;
-                Ok(true)
-            }
+        let result = match step {
+            DriveStep::Stop | DriveStep::Op(None) => return Ok(false),
+            DriveStep::Op(Some(submission)) => self.handle_op(submission).await,
+            DriveStep::Backend(Some(event)) => self.handle_backend(event).await,
             DriveStep::Backend(None) => Err(format!("{} exited", self.runtime)),
-            DriveStep::Expired => {
-                self.interrupt_expired().await?;
-                Ok(true)
-            }
-        }
+            DriveStep::StartSnapshotReady => self.finish_starting_turn().await,
+            DriveStep::EndSnapshotsIdle => self.drain_queue().await,
+            DriveStep::Expired => self.interrupt_expired().await,
+        };
+        result.map(|()| true)
     }
 
     async fn close(&mut self, error: Option<&str>) {
+        self.retract_all_unpersisted();
+        if let Some(starting) = self.starting_turn.take() {
+            starting.snapshot.abort();
+            if self.turns.open_derived() {
+                self.close_derived(TurnStatus::Completed).await;
+            }
+            self.open_persisted_root_turn(starting.submission, &starting.entry, &starting.content);
+        }
         self.cancel_approvals(ApprovalDecision::Cancel).await;
         if let Some(message) = error.filter(|_| self.interrupt_at.is_none()) {
             self.turns.emit_error(message.to_owned());
@@ -775,8 +862,12 @@ impl Session {
         self.last_turn = turns.last().map(|turn| turn.id.clone());
         self.turns.emit_thread_started(turns);
         for entry in turn_usage {
-            self.turns
-                .emit_token_usage(entry.turn_id, entry.last, entry.total);
+            self.turns.emit_replayed_token_usage(
+                entry.turn_id,
+                entry.last,
+                entry.total,
+                entry.turn_total,
+            );
         }
         self.turns
             .emit_extension(PERMISSION_MODE_EVENT.into(), self.mode.clone().into());
@@ -795,25 +886,74 @@ impl Session {
     }
 
     fn publish_queue(&self) {
-        self.turns.emit_queue_updated(
-            self.follow_up
-                .iter()
-                .map(|entry| QueuedInput {
-                    submission_id: entry.submission.id.clone(),
-                    content: entry.content.clone(),
-                })
-                .collect(),
-        );
+        let steering = self
+            .pending_steers
+            .iter()
+            .map(|pending| QueuedInput {
+                submission_id: pending.submission.id.clone(),
+                content: pending.content.clone(),
+            })
+            .collect();
+        let mut follow_up =
+            Vec::with_capacity(self.follow_up.len() + usize::from(self.starting_turn.is_some()));
+        if let Some(starting) = &self.starting_turn
+            && let Some(busy) = &starting.queued_busy
+        {
+            follow_up.push(busy.clone());
+        }
+        follow_up.extend(self.follow_up.iter().map(|entry| QueuedInput {
+            submission_id: entry.submission.id.clone(),
+            content: entry.content.clone(),
+        }));
+        self.turns.emit_queue_updated(steering, follow_up);
     }
 
-    fn queue_follow_up(&mut self, entry: QueuedEntry) {
+    fn insert_follow_up_sorted(&mut self, entry: QueuedEntry) {
         let index = self
             .follow_up
             .iter()
             .position(|queued| queued.order > entry.order)
             .unwrap_or(self.follow_up.len());
         self.follow_up.insert(index, entry);
+    }
+
+    fn queue_follow_up(&mut self, entry: QueuedEntry) {
+        self.insert_follow_up_sorted(entry);
         self.publish_queue();
+    }
+
+    fn requeue_pending_steers(&mut self) {
+        if self.pending_steers.is_empty() {
+            return;
+        }
+        while let Some(pending) = self.pending_steers.pop_front() {
+            self.backend.cancel_steer(pending.id);
+            self.insert_follow_up_sorted(QueuedEntry {
+                order: pending.order,
+                submission: pending.submission,
+                content: pending.content,
+            });
+        }
+        self.publish_queue();
+    }
+
+    fn retract_all_unpersisted(&mut self) {
+        if self.pending_steers.is_empty() && self.follow_up.is_empty() {
+            return;
+        }
+        self.requeue_pending_steers();
+        let inputs: Vec<QueuedInput> = self
+            .follow_up
+            .drain(..)
+            .map(|entry| QueuedInput {
+                submission_id: entry.submission.id,
+                content: entry.content,
+            })
+            .collect();
+        if !inputs.is_empty() {
+            self.turns.emit_input_retracted(inputs);
+            self.publish_queue();
+        }
     }
 
     async fn ensure_turn_end_tracking(&mut self) -> Result<(), String> {
@@ -825,34 +965,69 @@ impl Session {
         Ok(())
     }
 
-    async fn start_root_turn(
+    fn open_persisted_root_turn(
+        &mut self,
+        submission: SubmissionId,
+        entry: &str,
+        content: &[InputContent],
+    ) -> TurnId {
+        self.turns.set_submission(Some(submission));
+        let turn_id = TurnId(entry.to_owned());
+        self.turns.start_turn(turn_id.clone(), false);
+        self.turns.show_item(Item::Known(KnownItem::UserMessage {
+            id: history::user_item_id(entry),
+            content: content.to_vec(),
+        }));
+        turn_id
+    }
+
+    async fn begin_root_turn(
         &mut self,
         submission: SubmissionId,
         content: Vec<InputContent>,
+        queued_busy: Option<QueuedInput>,
     ) -> Result<(), String> {
-        self.end_snapshots.wait().await;
-        if self.cancel.is_cancelled() {
-            return Ok(());
-        }
-        self.turns.set_submission(Some(submission));
         self.ensure_turn_end_tracking().await?;
         let entry = self
             .append(history::user_entry(&content, InputDelivery::FollowUp))
             .await?;
-        let turn_id = TurnId(entry.clone());
-        self.turns.start_turn(turn_id.clone(), false);
-        self.turns.show_item(Item::Known(KnownItem::UserMessage {
-            id: history::user_item_id(&entry),
-            content: content.clone(),
-        }));
-        let _ = self.capture_snapshot(&entry).await;
-        match self.backend.start_turn(&content).await {
+        let snapshot = self.capture_snapshot(&entry);
+        let notify = queued_busy.is_some();
+        self.starting_turn = Some(StartingTurn {
+            submission,
+            entry,
+            content,
+            snapshot,
+            queued_busy,
+        });
+        if notify {
+            self.publish_queue();
+        }
+        Ok(())
+    }
+
+    async fn finish_starting_turn(&mut self) -> Result<(), String> {
+        let Some(starting) = self.starting_turn.take() else {
+            return Ok(());
+        };
+        if self.turns.open_derived() {
+            self.close_derived(TurnStatus::Completed).await;
+        }
+        let had_busy = starting.queued_busy.is_some();
+        let turn_id =
+            self.open_persisted_root_turn(starting.submission, &starting.entry, &starting.content);
+        if had_busy {
+            self.publish_queue();
+        }
+        self.interrupt_at = None;
+        match self.backend.start_turn(&starting.content).await {
             Ok(TurnStart::Started) => self.pending_turn_start = None,
             Ok(TurnStart::Pending(id)) => self.pending_turn_start = Some((id, turn_id)),
             Err(error) => {
                 self.pending_turn_start = None;
                 self.turns.emit_error(error.clone());
                 self.complete(TurnStatus::Failed, Some(error)).await;
+                self.drain_queue().await?;
             }
         }
         Ok(())
@@ -916,7 +1091,12 @@ impl Session {
     }
 
     async fn complete(&mut self, status: TurnStatus, error: Option<String>) {
-        self.interrupt_at = None;
+        let keep_interrupt = self.turns.open_root()
+            && status == TurnStatus::Completed
+            && self.backend.has_background_work();
+        if !keep_interrupt {
+            self.interrupt_at = None;
+        }
         self.pending_turn_start = None;
         if let Some(closing) = self.turns.begin_close(status, error) {
             self.last_turn = Some(closing.turn_id().clone());
@@ -937,12 +1117,19 @@ impl Session {
     }
 
     async fn drain_queue(&mut self) -> Result<(), String> {
-        if self.turns.is_open() {
+        if self.turns.is_open()
+            || self.starting_turn.is_some()
+            || !self.pending_steers.is_empty()
+            || self.end_snapshots.is_busy()
+        {
             return Ok(());
         }
         if let Some(entry) = self.follow_up.pop_front() {
-            self.publish_queue();
-            self.start_root_turn(entry.submission.id, entry.content)
+            let busy = QueuedInput {
+                submission_id: entry.submission.id.clone(),
+                content: entry.content.clone(),
+            };
+            self.begin_root_turn(entry.submission.id, entry.content, Some(busy))
                 .await?;
         }
         Ok(())
@@ -963,10 +1150,7 @@ impl Session {
                 approval_id,
                 decision,
             } => self.answer(approval_id, decision).await,
-            Op::Retract { submission_ids } => {
-                self.retract(&submission_ids);
-                Ok(())
-            }
+            Op::Retract { submission_ids } => self.retract(&submission_ids).await,
             Op::InputState { .. } | Op::ClearDraft | Op::Reload => Ok(()),
             _ => self.handle_gated_op(submission).await,
         }
@@ -1104,23 +1288,42 @@ impl Session {
         let Some(pending) = self.pending_steers.remove(pos) else {
             return Ok(());
         };
-        match outcome {
-            SteerOutcome::Accepted => {
-                if self.turns.open_root() && self.turns.turn_id().as_ref() == Some(&pending.turn_id)
-                {
-                    self.accept_steer(pending.content).await?;
-                }
-            }
-            SteerOutcome::Rejected(_) => {
-                self.queue_follow_up(QueuedEntry {
-                    order: pending.order,
-                    submission: pending.submission,
-                    content: pending.content,
-                });
-                self.drain_queue().await?;
-            }
+        let same_open_root =
+            self.turns.open_root() && self.turns.turn_id().as_ref() == Some(&pending.turn_id);
+        if matches!(outcome, SteerOutcome::Accepted) && same_open_root {
+            self.publish_queue();
+            self.accept_steer(pending.content).await?;
+            return self.drain_queue().await;
         }
-        Ok(())
+        self.queue_follow_up(QueuedEntry {
+            order: pending.order,
+            submission: pending.submission,
+            content: pending.content,
+        });
+        self.drain_queue().await
+    }
+
+    async fn user_input_without_root_turn(
+        &mut self,
+        submission: Submission,
+        content: Vec<InputContent>,
+    ) -> Result<(), String> {
+        self.flush_and_close_derived().await?;
+        let defer = self.end_snapshots.is_busy()
+            || self.starting_turn.is_some()
+            || !self.pending_steers.is_empty()
+            || !self.follow_up.is_empty();
+        if !defer {
+            return self.begin_root_turn(submission.id, content, None).await;
+        }
+        let order = self.next_input_order;
+        self.next_input_order += 1;
+        self.queue_follow_up(QueuedEntry {
+            order,
+            submission,
+            content,
+        });
+        self.drain_queue().await
     }
 
     async fn user_input(
@@ -1130,8 +1333,7 @@ impl Session {
         delivery: InputDelivery,
     ) -> Result<(), String> {
         if !self.turns.open_root() {
-            self.flush_and_close_derived().await?;
-            return self.start_root_turn(submission.id, content).await;
+            return self.user_input_without_root_turn(submission, content).await;
         }
         let order = self.next_input_order;
         self.next_input_order += 1;
@@ -1149,6 +1351,7 @@ impl Session {
                             submission,
                             content,
                         });
+                        self.publish_queue();
                         return Ok(());
                     }
                 }
@@ -1164,18 +1367,23 @@ impl Session {
         Ok(())
     }
 
-    fn retract(&mut self, ids: &[SubmissionId]) {
+    async fn retract(&mut self, ids: &[SubmissionId]) -> Result<(), String> {
         let mut inputs = Vec::new();
+        let mut cancelled_steers = Vec::new();
         self.pending_steers.retain(|pending| {
             if !ids.contains(&pending.submission.id) {
                 return true;
             }
+            cancelled_steers.push(pending.id);
             inputs.push(QueuedInput {
                 submission_id: pending.submission.id.clone(),
                 content: pending.content.clone(),
             });
             false
         });
+        for steer_id in cancelled_steers {
+            self.backend.cancel_steer(steer_id);
+        }
         self.follow_up.retain(|entry| {
             if !ids.contains(&entry.submission.id) {
                 return true;
@@ -1188,10 +1396,31 @@ impl Session {
         });
         self.turns.emit_input_retracted(inputs);
         self.publish_queue();
+        self.drain_queue().await
+    }
+
+    async fn interrupt_starting_turn(&mut self) -> Result<bool, String> {
+        let Some(starting) = self.starting_turn.take() else {
+            return Ok(false);
+        };
+        starting.snapshot.abort();
+        if self.turns.open_derived() {
+            self.close_derived(TurnStatus::Completed).await;
+        }
+        self.open_persisted_root_turn(starting.submission, &starting.entry, &starting.content);
+        if starting.queued_busy.is_some() {
+            self.publish_queue();
+        }
+        self.complete(TurnStatus::Interrupted, None).await;
+        self.drain_queue().await?;
+        Ok(true)
     }
 
     async fn interrupt(&mut self) -> Result<(), String> {
-        if !self.turns.is_open() {
+        if self.interrupt_starting_turn().await? {
+            return Ok(());
+        }
+        if !self.turns.is_open() && !self.backend.has_background_work() {
             return Ok(());
         }
         if let Err(error) = self.backend.interrupt().await {
@@ -1210,6 +1439,8 @@ impl Session {
                 self.interrupt_window.as_secs()
             ));
             self.cancel_approvals(ApprovalDecision::Cancel).await;
+            self.backend.abandon_turn().await;
+            self.requeue_pending_steers();
             self.complete(TurnStatus::Interrupted, None).await;
             self.drain_queue().await?;
         }
@@ -1305,6 +1536,7 @@ impl Session {
         if matches {
             self.pending_turn_start = None;
             self.turns.emit_error(error.clone());
+            self.requeue_pending_steers();
             self.complete(TurnStatus::Failed, Some(error)).await;
             self.drain_queue().await?;
         }
@@ -2293,7 +2525,8 @@ mod tests {
                     turn_id,
                     last,
                     total,
-                } => Some((turn_id.clone(), *last, *total)),
+                    turn_total,
+                } => Some((turn_id.clone(), *last, *total, *turn_total)),
                 _ => None,
             })
             .collect();
@@ -2309,6 +2542,12 @@ mod tests {
                         cache_read: 50,
                         ..Default::default()
                     },
+                    Some(TokenUsage {
+                        input: 250,
+                        output: 50,
+                        cache_read: 50,
+                        ..Default::default()
+                    }),
                 ),
                 (
                     thread.turns[1].id.clone(),
@@ -2319,6 +2558,7 @@ mod tests {
                         cache_read: 110,
                         ..Default::default()
                     },
+                    Some(u3),
                 ),
             ]
         );
@@ -2842,33 +3082,49 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn end_of_turn_snapshot_runs_async_without_delaying_turn_completed_and_serializes_next_turn()
-     {
-        use tiechui_module_rewind::store::{SnapshotRecord, Store as RewindStore};
+    struct DelayedSnapshotRig {
+        _root: tempfile::TempDir,
+        home: PathBuf,
+        cwd: PathBuf,
+        calls: Arc<Mutex<Vec<String>>>,
+        backend_tx: mpsc::Sender<BackendEvent>,
+        opened: Opened,
+        shutdown: CancellationToken,
+    }
 
+    async fn open_delayed_snapshot_rig(delay_ms: u64, init_git: bool) -> DelayedSnapshotRig {
         let root = tempfile::tempdir().unwrap();
         let home = root.path().join("home");
         let cwd = root.path().join("repo");
         std::fs::create_dir_all(&home).unwrap();
         std::fs::create_dir_all(&cwd).unwrap();
-        let git = |args: &[&str]| {
-            let out = std::process::Command::new("git")
-                .current_dir(&cwd)
-                .args(args)
-                .env("GIT_AUTHOR_NAME", "Tiechui")
-                .env("GIT_AUTHOR_EMAIL", "tiechui@example.com")
-                .env("GIT_COMMITTER_NAME", "Tiechui")
-                .env("GIT_COMMITTER_EMAIL", "tiechui@example.com")
-                .output()
-                .unwrap();
-            assert!(out.status.success(), "git {args:?}: {out:?}");
-        };
-        git(&["init", "-q"]);
-        std::fs::write(cwd.join("file.txt"), "v0\n").unwrap();
-        git(&["add", "."]);
-        git(&["commit", "-q", "-m", "init"]);
-
+        if init_git {
+            for args in [
+                &["init", "-q"][..],
+                &["config", "user.name", "Tiechui"][..],
+                &["config", "user.email", "tiechui@example.com"][..],
+            ] {
+                assert!(
+                    std::process::Command::new("git")
+                        .current_dir(&cwd)
+                        .args(args)
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+            }
+            std::fs::write(cwd.join("file.txt"), "v0\n").unwrap();
+            for args in [&["add", "."][..], &["commit", "-q", "-m", "init"][..]] {
+                assert!(
+                    std::process::Command::new("git")
+                        .current_dir(&cwd)
+                        .args(args)
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+            }
+        }
         let calls = Arc::new(Mutex::new(Vec::new()));
         let (backend_tx, backend_rx) = mpsc::channel(32);
         let mock = Mock {
@@ -2879,8 +3135,8 @@ mod tests {
         };
         let shutdown = CancellationToken::new();
         let mut config = SessionConfig::new(home.clone(), Open::New { cwd: cwd.clone() });
-        config.end_snapshot_delay = Some(Duration::from_millis(500));
-        let opened = open_session(
+        config.end_snapshot_delay = Some(Duration::from_millis(delay_ms));
+        let mut opened = open_session(
             "mock",
             RuntimeCapabilities::minimal(),
             Box::new(mock),
@@ -2889,57 +3145,81 @@ mod tests {
         )
         .await
         .unwrap();
-        let mut events = opened.handle.events;
-        let submissions = opened.handle.submissions;
-        let waiter = opened.end_snapshots;
-        let thread_id = ThreadId(opened.id.clone());
-
-        async fn recv_until(
-            events: &mut broadcast::Receiver<Event>,
-            pred: fn(&EventKind) -> bool,
-        ) -> EventKind {
-            loop {
-                let ev = tokio::time::timeout(Duration::from_secs(5), events.recv())
-                    .await
-                    .unwrap()
-                    .unwrap();
-                if pred(&ev.event) {
-                    return ev.event;
-                }
-            }
-        }
-        recv_until(&mut events, |k| {
+        recv_matching(&mut opened.handle.events, |k| {
             matches!(k, EventKind::ThreadStarted { .. })
         })
         .await;
+        DelayedSnapshotRig {
+            _root: root,
+            home,
+            cwd,
+            calls,
+            backend_tx,
+            opened,
+            shutdown,
+        }
+    }
 
+    async fn recv_matching(
+        events: &mut broadcast::Receiver<Event>,
+        pred: impl Fn(&EventKind) -> bool,
+    ) -> EventKind {
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(5), events.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if pred(&ev.event) {
+                return ev.event;
+            }
+        }
+    }
+
+    async fn send_rig_follow_up(
+        submissions: &mpsc::Sender<Submission>,
+        thread_id: &str,
+        sub_id: &str,
+        text: &str,
+    ) {
         submissions
             .send(Submission {
-                id: SubmissionId("s1".into()),
-                thread_id: thread_id.clone(),
+                id: SubmissionId(sub_id.into()),
+                thread_id: ThreadId(thread_id.into()),
                 epoch: SessionEpoch(0),
                 op: Op::UserInput {
-                    content: vec![InputContent::Text { text: "t1".into() }],
+                    content: vec![InputContent::Text { text: text.into() }],
                     delivery: InputDelivery::FollowUp,
                 },
             })
             .await
             .unwrap();
-        let EventKind::TurnStarted { turn: t1 } = recv_until(&mut events, started).await else {
+    }
+
+    #[tokio::test]
+    async fn end_of_turn_snapshot_runs_async_without_delaying_turn_completed_and_serializes_next_turn()
+     {
+        use tiechui_module_rewind::store::{SnapshotRecord, Store as RewindStore};
+
+        let mut rig = open_delayed_snapshot_rig(500, true).await;
+        let id = rig.opened.id.clone();
+        send_rig_follow_up(&rig.opened.handle.submissions, &id, "s1", "t1").await;
+        let EventKind::TurnStarted { turn: t1 } =
+            recv_matching(&mut rig.opened.handle.events, started).await
+        else {
             unreachable!();
         };
         tokio::time::timeout(Duration::from_secs(5), async {
-            while calls.lock().unwrap().is_empty() {
+            while rig.calls.lock().unwrap().is_empty() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
         .expect("start_turn not called after start snapshot");
-        std::fs::write(cwd.join("file.txt"), "v1\n").unwrap();
+        std::fs::write(rig.cwd.join("file.txt"), "v1\n").unwrap();
 
         let sent_complete = std::time::Instant::now();
-        backend_tx.send(completed()).await.unwrap();
-        recv_until(&mut events, is_turn_completed).await;
+        rig.backend_tx.send(completed()).await.unwrap();
+        recv_matching(&mut rig.opened.handle.events, is_turn_completed).await;
         let completed_latency = sent_complete.elapsed();
         assert!(
             completed_latency < Duration::from_millis(50),
@@ -2947,35 +3227,25 @@ mod tests {
         );
 
         let after_completed = std::time::Instant::now();
-        submissions
-            .send(Submission {
-                id: SubmissionId("s2".into()),
-                thread_id: thread_id.clone(),
-                epoch: SessionEpoch(0),
-                op: Op::UserInput {
-                    content: vec![InputContent::Text { text: "t2".into() }],
-                    delivery: InputDelivery::FollowUp,
-                },
-            })
-            .await
-            .unwrap();
+        send_rig_follow_up(&rig.opened.handle.submissions, &id, "s2", "t2").await;
 
-        let ((), next_started) = tokio::join!(
+        let waiter = rig.opened.end_snapshots.clone();
+        let events = &mut rig.opened.handle.events;
+        let ((), (_, t2_started_elapsed)) = tokio::join!(
             async {
                 waiter.wait().await;
             },
             async {
-                let ev = recv_until(&mut events, started).await;
+                let ev = recv_matching(events, started).await;
                 (ev, after_completed.elapsed())
             }
         );
-        let (_, t2_started_elapsed) = next_started;
         assert!(
             t2_started_elapsed >= Duration::from_millis(400),
             "next turn started before end snapshot finished: {t2_started_elapsed:?}"
         );
 
-        let rewind = RewindStore::new(&home.join("state/rewind"), &cwd, &opened.id).unwrap();
+        let rewind = RewindStore::new(&rig.home.join("state/rewind"), &rig.cwd, &id).unwrap();
         let end_snap = rewind
             .snapshot(&tiechui_module_rewind::end_anchor(&t1.id.0))
             .unwrap();
@@ -2984,8 +3254,8 @@ mod tests {
             "expected ready end snapshot: {end_snap:?}"
         );
 
-        shutdown.cancel();
-        let _ = opened.handle.task.await;
+        rig.shutdown.cancel();
+        let _ = rig.opened.handle.task.await;
     }
 
     #[test]
@@ -3036,5 +3306,106 @@ mod tests {
             panic!("expected TurnCompleted last: {events:?}");
         };
         assert_eq!(turn.items, vec![updated, second]);
+    }
+
+    #[tokio::test]
+    async fn turn_ending_before_pending_steer_resolves_preserves_message_and_strict_order() {
+        let mut h = harness(Steered::Pending(77), RuntimeCapabilities::minimal(), WINDOW).await;
+        h.input("first", InputDelivery::FollowUp).await;
+        h.until(started).await;
+
+        let steered = h.input("second", InputDelivery::Steer).await;
+        let follow = h.input("third", InputDelivery::FollowUp).await;
+        h.until(|kind| {
+            matches!(
+                kind,
+                EventKind::QueueUpdated { steering, follow_up }
+                    if steering.len() == 1 && follow_up.len() == 1
+            )
+        })
+        .await;
+
+        h.backend.send(completed()).await.unwrap();
+        h.until(is_turn_completed).await;
+        assert_eq!(h.calls(), ["turn first", "steer second"]);
+
+        h.backend
+            .send(BackendEvent::SteerResolved {
+                id: 77,
+                outcome: SteerOutcome::Accepted,
+            })
+            .await
+            .unwrap();
+        let seen = h.until(started).await;
+        assert!(seen.iter().any(|kind| matches!(
+            kind,
+            EventKind::QueueUpdated { follow_up, .. }
+                if follow_up.len() == 2
+                    && follow_up[0].submission_id == steered
+                    && follow_up[1].submission_id == follow
+        )));
+        h.backend.send(completed()).await.unwrap();
+        h.until(is_turn_completed).await;
+        h.until(started).await;
+        h.backend.send(completed()).await.unwrap();
+        h.until(is_turn_completed).await;
+
+        assert_eq!(
+            h.calls(),
+            ["turn first", "steer second", "turn second", "turn third"]
+        );
+    }
+
+    #[tokio::test]
+    async fn delayed_end_snapshot_keeps_drive_loop_responsive_to_retract_and_busy() {
+        let mut rig = open_delayed_snapshot_rig(600, false).await;
+        let id = rig.opened.id.clone();
+        send_rig_follow_up(&rig.opened.handle.submissions, &id, "s1", "t1").await;
+        recv_matching(&mut rig.opened.handle.events, started).await;
+        rig.backend_tx.send(completed()).await.unwrap();
+        recv_matching(&mut rig.opened.handle.events, is_turn_completed).await;
+
+        let retract_started = std::time::Instant::now();
+        send_rig_follow_up(&rig.opened.handle.submissions, &id, "s2", "t2").await;
+        recv_matching(
+            &mut rig.opened.handle.events,
+            |k| matches!(k, EventKind::QueueUpdated { follow_up, .. } if follow_up.len() == 1),
+        )
+        .await;
+        let (proj, _) = rig.opened.handle.state.resync();
+        assert!(
+            proj.busy(),
+            "session must report busy while queued turn awaits end snapshot"
+        );
+
+        rig.opened
+            .handle
+            .submissions
+            .send(Submission {
+                id: SubmissionId("s3".into()),
+                thread_id: ThreadId(id),
+                epoch: SessionEpoch(0),
+                op: Op::Retract {
+                    submission_ids: vec![SubmissionId("s2".into())],
+                },
+            })
+            .await
+            .unwrap();
+        recv_matching(
+            &mut rig.opened.handle.events,
+            |k| matches!(k, EventKind::InputRetracted { inputs } if inputs.len() == 1),
+        )
+        .await;
+        assert!(
+            retract_started.elapsed() < Duration::from_millis(250),
+            "retract blocked on end snapshot: {:?}",
+            retract_started.elapsed()
+        );
+        rig.opened.end_snapshots.wait().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(*rig.calls.lock().unwrap(), ["turn t1"]);
+
+        rig.shutdown.cancel();
+        let _ = rig.opened.handle.task.await;
     }
 }

@@ -438,15 +438,19 @@ impl SessionActor {
                     }
                 }
                 EntryKind::Usage {
-                    usage, request_id, ..
+                    usage,
+                    request_id,
+                    prefix,
+                    ..
                 } => {
                     pending = Some(*usage);
                     let id = request_id.as_ref().unwrap_or(&entry.id);
-                    pending_prefix = self
-                        .usage_prefixes
-                        .iter()
-                        .find(|(key, _)| key == id)
-                        .map(|(_, meta)| meta.prefix);
+                    pending_prefix = (*prefix).or_else(|| {
+                        self.usage_prefixes
+                            .iter()
+                            .find(|(key, _)| key == id)
+                            .map(|(_, meta)| meta.prefix)
+                    });
                 }
                 EntryKind::ModelChange { .. } | EntryKind::Compaction { .. } => {
                     reset = true;

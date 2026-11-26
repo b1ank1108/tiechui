@@ -66,6 +66,11 @@ pub trait ModelProvider: Send + Sync {
         None
     }
 
+    /// Whether disabling reasoning on a warm-cache request invalidates cached message prefixes.
+    fn warm_cache_preserves_thinking(&self, _model: &ModelId) -> bool {
+        false
+    }
+
     async fn stream(
         &self,
         request: ModelRequest,
@@ -136,6 +141,9 @@ impl ModelProvider for RedactedProvider {
     }
     fn prompt_cache_ttl(&self, model: &ModelId, short_cache: bool) -> Option<std::time::Duration> {
         self.inner.prompt_cache_ttl(model, short_cache)
+    }
+    fn warm_cache_preserves_thinking(&self, model: &ModelId) -> bool {
+        self.inner.warm_cache_preserves_thinking(model)
     }
     async fn stream(
         &self,

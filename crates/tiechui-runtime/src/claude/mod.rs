@@ -618,6 +618,14 @@ impl Backend for ClaudeBackend {
         })
     }
 
+    fn has_background_work(&self) -> bool {
+        self.running().is_ok_and(|run| {
+            run.shared.claude_turn()
+                || run.shared.live_agents.load(Ordering::SeqCst) > 0
+                || !run.shared.approvals().is_empty()
+        })
+    }
+
     async fn interrupt(&mut self) -> Result<(), String> {
         let id = self.next_request_id();
         let Ok(run) = self.running() else {

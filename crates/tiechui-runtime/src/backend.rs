@@ -247,6 +247,19 @@ pub trait Backend: Send {
     /// Adds input to the running turn.
     async fn steer(&mut self, input: &[InputContent]) -> Result<Steered, String>;
 
+    /// Cancels an asynchronous steer (`Steered::Pending(steer_id)`) before dispatch if still waiting.
+    fn cancel_steer(&mut self, steer_id: u64) {
+        let _ = steer_id;
+    }
+
+    /// Whether background sub-agents, autonomous turns or approvals remain active outside a root turn.
+    fn has_background_work(&self) -> bool {
+        false
+    }
+
+    /// Isolates a stuck runtime after the session abandons an unconfirmed interrupted turn.
+    async fn abandon_turn(&mut self) {}
+
     /// Asks the running turn to stop. The session waits for `TurnCompleted`.
     async fn interrupt(&mut self) -> Result<(), String>;
 

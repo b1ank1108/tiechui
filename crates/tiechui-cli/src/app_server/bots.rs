@@ -609,8 +609,8 @@ fn collect_bot_summaries(
             cwds.push(item.cwd.clone());
         }
     }
-    let (persisted, _) =
-        tiechui_session::summaries_in(home, &cwds, cancel).map_err(|e| e.to_string())?;
+    let (persisted, _) = tiechui_session::summaries_in_without_text(home, &cwds, cancel)
+        .map_err(|e| e.to_string())?;
     let live_map: HashMap<ThreadId, LiveState> = live_sessions
         .iter()
         .map(|s| (s.thread_id.clone(), s.state))

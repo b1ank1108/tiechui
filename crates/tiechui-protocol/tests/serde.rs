@@ -325,6 +325,25 @@ fn event_variants() {
                 cache_write: 30,
                 ..Default::default()
             },
+            turn_total: None,
+        },
+        EventKind::TokenUsageUpdated {
+            turn_id: TurnId("turn-1".into()),
+            last: TokenUsage {
+                input: 17,
+                output: 5,
+                ..Default::default()
+            },
+            total: TokenUsage {
+                input: 170,
+                output: 50,
+                ..Default::default()
+            },
+            turn_total: Some(TokenUsage {
+                input: 34,
+                output: 10,
+                ..Default::default()
+            }),
         },
         EventKind::TurnCompleted {
             turn: Turn {

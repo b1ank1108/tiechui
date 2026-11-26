@@ -1785,6 +1785,25 @@ async fn local_skills_are_classified_as_skills_and_literal_dollar_submission_rea
         "---\nname: my-local-skill\ndescription: Local workspace skill\n---\nbody\n",
     )
     .unwrap();
+    std::fs::create_dir_all(fixture.cwd.join(".agents/skills/plan")).unwrap();
+    std::fs::write(
+        fixture.cwd.join(".agents/skills/plan/SKILL.md"),
+        "---\nname: plan\ndescription: Colliding local plan skill\n---\nbody\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        std::fs::create_dir_all(fixture.cwd.join(".agents/skills/fifo-skill")).unwrap();
+        let fifo = std::ffi::CString::new(
+            fixture
+                .cwd
+                .join(".agents/skills/fifo-skill/SKILL.md")
+                .to_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    }
     std::fs::create_dir_all(fixture.cwd.join(".agent/skills/renamed_dir")).unwrap();
     std::fs::write(
         fixture.cwd.join(".agent/skills/renamed_dir/SKILL.md"),
@@ -1831,6 +1850,15 @@ async fn local_skills_are_classified_as_skills_and_literal_dollar_submission_rea
                     "notify": { "params": { "update": {
                         "sessionUpdate": "agent_message_chunk",
                         "content": { "type": "text", "text": "skill ran 2" }
+                    }}}
+                }],
+                "stopReason": "end_turn"
+            },
+            {
+                "steps": [{
+                    "notify": { "params": { "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": "plan ran" }
                     }}}
                 }],
                 "stopReason": "end_turn"
@@ -1895,6 +1923,19 @@ async fn local_skills_are_classified_as_skills_and_literal_dollar_submission_rea
         .until(|e| matches!(e, EventKind::TurnCompleted { .. }))
         .await;
 
+    client
+        .ok(
+            "session/submit",
+            json!({
+                "thread_id": thread_id,
+                "op": { "kind": "run_command", "name": "plan", "arguments": "keep slash" }
+            }),
+        )
+        .await;
+    client
+        .until(|e| matches!(e, EventKind::TurnCompleted { .. }))
+        .await;
+
     let prompts: Vec<String> = fixture
         .logs()
         .into_iter()
@@ -1910,6 +1951,7 @@ async fn local_skills_are_classified_as_skills_and_literal_dollar_submission_rea
         vec![
             "$my-local-skill check src".to_owned(),
             "$frontmatter-skill now".to_owned(),
+            "/plan keep slash".to_owned(),
         ]
     );
 

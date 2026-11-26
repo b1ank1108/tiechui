@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -7,7 +7,7 @@ use tiechui_config::{ConfigPaths, IgnoredReason, LoadedConfig, TrustStore};
 use tiechui_core::{BoundedRetry, Inbox, Interactions, SessionActor, SessionConfig};
 use tiechui_model::ReasoningLevel;
 use tiechui_module_context_files::ContextFilesModule;
-use tiechui_module_mcp::{DeclineElicitation, McpModule, ServerState};
+use tiechui_module_mcp::{DeclineElicitation, McpModule};
 use tiechui_module_permissions::PermissionsModule;
 use tiechui_module_plugins::Extension;
 use tiechui_module_prompts::PromptsModule;
@@ -48,12 +48,33 @@ const BUILTIN_STATUS_MODULES: [&str; 16] = [
     "context-files",
 ];
 
+#[derive(Clone, Default)]
+pub(crate) struct SessionSubprocesses {
+    extensions: Vec<Extension>,
+    mcp: Option<McpModule>,
+}
+
+impl SessionSubprocesses {
+    pub(crate) fn kill_now(&self) {
+        for extension in &self.extensions {
+            extension.kill_subprocesses();
+        }
+        if let Some(mcp) = &self.mcp {
+            mcp.kill_live_subprocesses();
+        }
+    }
+
+    pub(crate) async fn teardown(self) {
+        teardown_extensions(self.extensions).await;
+        teardown_mcp(self.mcp).await;
+    }
+}
+
 /// Tracks background subprocesses started during session preparation so failure or
 /// future cancellation at any stage tears them down cleanly with zero leaks.
 pub(crate) struct StartupGuard {
     session_cancel: CancellationToken,
-    extensions: Vec<Extension>,
-    mcp: Option<(McpModule, HashSet<String>)>,
+    subprocesses: SessionSubprocesses,
     bot_lease: Option<Arc<dyn crate::bot::BotCredentialHandle>>,
     armed: bool,
 }
@@ -62,8 +83,7 @@ impl StartupGuard {
     fn new(session_cancel: CancellationToken) -> Self {
         Self {
             session_cancel,
-            extensions: Vec::new(),
-            mcp: None,
+            subprocesses: SessionSubprocesses::default(),
             bot_lease: None,
             armed: true,
         }
@@ -74,7 +94,7 @@ impl StartupGuard {
     }
 
     fn track_extension(&mut self, extension: Extension) {
-        self.extensions.push(extension);
+        self.subprocesses.extensions.push(extension);
     }
 
     fn set_bot_lease(&mut self, lease: Arc<dyn crate::bot::BotCredentialHandle>) {
@@ -92,17 +112,12 @@ impl StartupGuard {
     }
 
     fn track_mcp(&mut self, mcp: McpModule) {
-        let eager = mcp
-            .statuses()
-            .into_iter()
-            .filter(|status| status.state == ServerState::Starting)
-            .map(|status| status.name)
-            .collect();
-        self.mcp = Some((mcp, eager));
+        self.subprocesses.mcp = Some(mcp);
     }
 
-    fn disarm(&mut self) {
+    fn disarm(&mut self) -> SessionSubprocesses {
         self.armed = false;
+        std::mem::take(&mut self.subprocesses)
     }
 
     async fn teardown(mut self, registry: Option<Registry>) {
@@ -110,10 +125,8 @@ impl StartupGuard {
         self.revoke_bot_lease();
         self.session_cancel.cancel();
         drop(registry);
-        let extensions = std::mem::take(&mut self.extensions);
-        let mcp = self.mcp.take();
-        teardown_extensions(extensions).await;
-        teardown_mcp(mcp).await;
+        let subprocesses = std::mem::take(&mut self.subprocesses);
+        subprocesses.teardown().await;
     }
 }
 
@@ -122,6 +135,7 @@ impl Drop for StartupGuard {
         if self.armed {
             self.revoke_bot_lease();
             self.session_cancel.cancel();
+            self.subprocesses.kill_now();
         }
     }
 }
@@ -144,30 +158,37 @@ async fn teardown_extensions(extensions: Vec<Extension>) {
                 .on_event(&LifecycleEvent::SessionEnd, &ctx, deadline.clone())
                 .await;
         }
+        for extension in &extensions {
+            extension.wait_stopped().await;
+        }
     })
     .await;
-    drop(extensions);
+    for extension in &extensions {
+        extension.kill_subprocesses();
+    }
 }
 
-fn mcp_has_live_tracked_server(mcp: &McpModule, eager: &HashSet<String>) -> bool {
-    mcp.statuses().iter().any(|status| {
-        status.state == ServerState::Starting
-            || (status.state == ServerState::Ready && eager.contains(&status.name))
-    })
-}
-
-async fn teardown_mcp(mcp: Option<(McpModule, HashSet<String>)>) {
-    let Some((mcp, eager)) = mcp else {
+async fn teardown_mcp(mcp: Option<McpModule>) {
+    let Some(mcp) = mcp else {
         return;
     };
+    mcp.kill_live_subprocesses();
     let _ = tokio::time::timeout(TEARDOWN_TIMEOUT, async {
-        while mcp_has_live_tracked_server(&mcp, &eager) {
+        while mcp.has_live_connections() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
     .await;
+    mcp.kill_live_subprocesses();
     drop(mcp);
     tokio::task::yield_now().await;
+}
+
+fn check_stage_cancel(cancel: &CancellationToken) -> Result<(), Failure> {
+    if cancel.is_cancelled() {
+        return Err(runtime_error("session preparation cancelled"));
+    }
+    Ok(())
 }
 
 struct EnvironmentStage {
@@ -220,20 +241,20 @@ pub(crate) async fn run(
         epoch,
         schedules,
     };
-    run_with_hook(input, warnings, || Ok(())).await
+    run_with_hook(input, warnings, std::future::ready(Ok(()))).await
 }
 
 async fn run_with_hook(
     input: AssemblyInput<'_>,
     warnings: &mut Vec<String>,
-    after_runtime: impl FnOnce() -> Result<(), Failure>,
+    after_runtime: impl std::future::Future<Output = Result<(), Failure>>,
 ) -> Result<Prepared, Failure> {
     let mut guard = StartupGuard::new(input.cancel.child_token());
     let mut registry = None;
     let result = run_staged(input, warnings, &mut guard, &mut registry, after_runtime).await;
     match result {
-        Ok(prepared) => {
-            guard.disarm();
+        Ok(mut prepared) => {
+            prepared.subprocesses = guard.disarm();
             Ok(prepared)
         }
         Err(error) => {
@@ -248,38 +269,14 @@ async fn run_staged(
     warnings: &mut Vec<String>,
     guard: &mut StartupGuard,
     registry_slot: &mut Option<Registry>,
-    after_runtime: impl FnOnce() -> Result<(), Failure>,
+    after_runtime: impl std::future::Future<Output = Result<(), Failure>>,
 ) -> Result<Prepared, Failure> {
     let stage_cancel = guard.token();
-    let env = resolve_environment(
-        input.options,
-        &input.open,
-        input.interactive,
-        &stage_cancel,
-        warnings,
-    )
-    .await?;
-    assemble_core_registry(
-        &env,
-        input.interactive,
-        input.schedules,
-        guard,
-        registry_slot,
-        warnings,
-    )
-    .await?;
-    let mut session =
-        open_and_resolve_session(&env, input.options, &input.open, &stage_cancel, warnings).await?;
-    let prompts = attach_runtime_modules(
-        &env,
-        &mut session.store,
-        input.interactive,
-        guard,
-        registry_slot,
-        warnings,
-    )
-    .await?;
-    after_runtime()?;
+    let (env, session, prompts) =
+        prepare_stages(&input, &stage_cancel, warnings, guard, registry_slot).await?;
+    check_stage_cancel(&stage_cancel)?;
+    after_runtime.await?;
+    check_stage_cancel(&stage_cancel)?;
     let registry = registry_slot
         .take()
         .ok_or_else(|| runtime_error("missing prepared registry"))?;
@@ -295,6 +292,48 @@ async fn run_staged(
         bot_lease,
         warnings,
     )
+}
+
+async fn prepare_stages(
+    input: &AssemblyInput<'_>,
+    stage_cancel: &CancellationToken,
+    warnings: &mut Vec<String>,
+    guard: &mut StartupGuard,
+    registry_slot: &mut Option<Registry>,
+) -> Result<(EnvironmentStage, SessionStage, Option<PromptsModule>), Failure> {
+    check_stage_cancel(stage_cancel)?;
+    let env = resolve_environment(
+        input.options,
+        &input.open,
+        input.interactive,
+        stage_cancel,
+        warnings,
+    )
+    .await?;
+    check_stage_cancel(stage_cancel)?;
+    assemble_core_registry(
+        &env,
+        input.interactive,
+        input.schedules,
+        guard,
+        registry_slot,
+        warnings,
+    )
+    .await?;
+    check_stage_cancel(stage_cancel)?;
+    let mut session =
+        open_and_resolve_session(&env, input.options, &input.open, stage_cancel, warnings).await?;
+    check_stage_cancel(stage_cancel)?;
+    let prompts = attach_runtime_modules(
+        &env,
+        &mut session.store,
+        input.interactive,
+        guard,
+        registry_slot,
+        warnings,
+    )
+    .await?;
+    Ok((env, session, prompts))
 }
 
 async fn resolve_environment(
@@ -509,6 +548,7 @@ async fn start_plugin_extensions(
 ) -> Result<(), Failure> {
     let cancel = guard.token();
     for plugin in &plugins.plugins {
+        check_stage_cancel(&cancel)?;
         let host =
             interactive.then(|| env.prompts.clone() as Arc<dyn tiechui_module_plugins::PluginHost>);
         let Some(extension) =
@@ -525,6 +565,7 @@ async fn start_plugin_extensions(
             .map_err(runtime_error)?;
         if !interactive {
             extension.wait_for_startup(cancel.clone()).await;
+            check_stage_cancel(&cancel)?;
         }
     }
     Ok(())
@@ -774,7 +815,7 @@ async fn start_mcp_module(
     let registry = registry_slot
         .as_mut()
         .ok_or_else(|| runtime_error("missing prepared registry"))?;
-    let mcp = McpModule::from_config(
+    let mcp = McpModule::from_config_async(
         &env.loaded.config,
         registry.mcp_sources(),
         &env.cwd,
@@ -783,13 +824,15 @@ async fn start_mcp_module(
         cancel.clone(),
         elicitation,
         Some(&env.home),
-    );
+    )
+    .await;
     guard.track_mcp(mcp.clone());
     mcp.register(registry, &env.loaded.config)
         .map_err(runtime_error)?;
     if !interactive && mcp.has_starting() {
         // Bound the handshake grace so a slow local server cannot stall the first turn.
-        let _ = tokio::time::timeout(MCP_STARTUP_GRACE, mcp.wait_for_startup(cancel)).await;
+        let _ = tokio::time::timeout(MCP_STARTUP_GRACE, mcp.wait_for_startup(cancel.clone())).await;
+        check_stage_cancel(&cancel)?;
     }
     Ok(Some(mcp))
 }
@@ -1113,6 +1156,7 @@ fn finalize_session(
     );
     Ok(Prepared {
         handle,
+        subprocesses: SessionSubprocesses::default(),
         id,
         tui,
         cwd: session.given,
@@ -1303,8 +1347,10 @@ time.sleep(60)
 
     const MCP_SCRIPT: &str = r#"#!/usr/bin/env python3
 import json, os, sys, time
-with open(sys.argv[1], "w") as f:
-    f.write(str(os.getpid()))
+after = len(sys.argv) > 2 and sys.argv[2] == "after"
+if not after:
+    with open(sys.argv[1], "w") as f:
+        f.write(str(os.getpid()))
 for line in sys.stdin:
     line = line.strip()
     if not line:
@@ -1322,6 +1368,9 @@ for line in sys.stdin:
     elif method == "tools/list":
         sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"tools": []}}) + "\n")
         sys.stdout.flush()
+        if after:
+            with open(sys.argv[1], "w") as f:
+                f.write(str(os.getpid()))
         break
 time.sleep(60)
 "#;
@@ -1408,7 +1457,20 @@ time.sleep(60)
             }
         })
         .await;
-        assert!(gone.is_ok(), "{label} subprocess pid {pid} leaked");
+        if gone.is_err() {
+            let ps = std::process::Command::new("ps")
+                .args([
+                    "-o",
+                    "pid=,ppid=,pgid=,stat=,command=",
+                    "-p",
+                    &pid.to_string(),
+                ])
+                .output()
+                .ok()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+                .unwrap_or_default();
+            panic!("{label} subprocess pid {pid} leaked (ps: {ps})");
+        }
     }
 
     #[tokio::test]
@@ -1481,7 +1543,8 @@ time.sleep(60)
             epoch: SessionEpoch(0),
             schedules: &schedules,
         };
-        let err = run_with_hook(input, &mut warnings, || {
+        let err = run_with_hook(input, &mut warnings, async {
+            wait_for_file(&mcp_pid_file).await;
             Err(config_error("injected post-mcp failure"))
         })
         .await
@@ -1494,6 +1557,184 @@ time.sleep(60)
         let mcp_pid = read_pid(&mcp_pid_file);
         assert_pid_terminated(plugin_pid, "plugin").await;
         assert_pid_terminated(mcp_pid, "mcp").await;
+    }
+
+    const SLOW_MCP_SCRIPT: &str = "#!/bin/sh\necho $$ > \"$1\"\nexec sleep 60\n";
+
+    async fn wait_for_file(path: &Path) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !path.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {}", path.display()));
+    }
+
+    #[tokio::test]
+    async fn track_mcp_reaps_already_ready_eager_server_without_spawning_cached_lazy_server() {
+        let temp = tempfile::tempdir().unwrap();
+        let (home, cwd) = setup_fixture(temp.path());
+        let fast_script = temp.path().join("fast-mcp.py");
+        let lazy_script = temp.path().join("lazy-mcp.py");
+        let fast_pid_file = temp.path().join("fast.pid");
+        let lazy_pid_file = temp.path().join("lazy.pid");
+        write_executable(&fast_script, MCP_SCRIPT);
+        write_executable(&lazy_script, MCP_SCRIPT);
+
+        let lazy_def = tiechui_plugin_api::McpServerDefinition {
+            name: "lazy_mcp".into(),
+            config: tiechui_plugin_api::McpServerConfig {
+                command: Some(lazy_script.display().to_string()),
+                args: vec![lazy_pid_file.display().to_string(), "after".into()],
+                ..Default::default()
+            },
+            origin: tiechui_plugin_api::McpOrigin::User(home.join("config.toml")),
+        };
+        let seed_cancel = CancellationToken::new();
+        let seed = McpModule::start_with_profile(
+            vec![lazy_def.clone()],
+            &cwd,
+            true,
+            seed_cancel.clone(),
+            Arc::new(DeclineElicitation),
+            Some(&home),
+            Default::default(),
+        );
+        wait_for_file(&lazy_pid_file).await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let seed_pid = read_pid(&lazy_pid_file);
+        seed_cancel.cancel();
+        seed.kill_live_subprocesses();
+        assert_pid_terminated(seed_pid, "seed_lazy").await;
+        fs::remove_file(&lazy_pid_file).unwrap();
+        write_executable(&lazy_script, SLOW_MCP_SCRIPT);
+
+        let fast_def = tiechui_plugin_api::McpServerDefinition {
+            name: "fast_mcp".into(),
+            config: tiechui_plugin_api::McpServerConfig {
+                command: Some(fast_script.display().to_string()),
+                args: vec![fast_pid_file.display().to_string(), "after".into()],
+                ..Default::default()
+            },
+            origin: tiechui_plugin_api::McpOrigin::User(home.join("config.toml")),
+        };
+        let mut guard = StartupGuard::new(CancellationToken::new());
+        let mcp = McpModule::start_with_profile(
+            vec![fast_def, lazy_def],
+            &cwd,
+            true,
+            guard.token(),
+            Arc::new(DeclineElicitation),
+            Some(&home),
+            Default::default(),
+        );
+        wait_for_file(&fast_pid_file).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while mcp
+                .statuses()
+                .iter()
+                .any(|s| s.name == "fast_mcp" && s.state != tiechui_module_mcp::ServerState::Ready)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let fast_pid = read_pid(&fast_pid_file);
+        guard.track_mcp(mcp);
+        let started = std::time::Instant::now();
+        guard.teardown(None).await;
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "cached lazy server must not stall teardown"
+        );
+        assert!(
+            !lazy_pid_file.exists(),
+            "cached lazy server must stay unspawned"
+        );
+        assert_pid_terminated(fast_pid, "fast_mcp").await;
+    }
+
+    #[tokio::test]
+    async fn prepare_cancelled_or_dropped_mid_flight_kills_plugin_and_fast_ready_mcp() {
+        for drop_future in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let (home, cwd) = setup_fixture(temp.path());
+            let plugin_pid_file = temp.path().join("plugin.pid");
+            let fast_pid_file = temp.path().join("fast.pid");
+            let slow_pid_file = temp.path().join("slow.pid");
+            install_authorized_plugin(&home, &plugin_pid_file);
+
+            let fast_script = temp.path().join("fast-mcp.py");
+            let slow_script = temp.path().join("slow-mcp.py");
+            write_executable(&fast_script, MCP_SCRIPT);
+            write_executable(&slow_script, SLOW_MCP_SCRIPT);
+            write_valid_provider(&home);
+            fs::write(
+                home.join("config.toml"),
+                format!(
+                    "model = 'fixture/model'\n[mcp_servers.fast_mcp]\ncommand = '{}'\nargs = ['{}', 'after']\n[mcp_servers.slow_mcp]\ncommand = '{}'\nargs = ['{}']\n",
+                    fast_script.display(),
+                    fast_pid_file.display(),
+                    slow_script.display(),
+                    slow_pid_file.display(),
+                ),
+            )
+            .unwrap();
+
+            let options = Options {
+                home: Some(home),
+                cwd: Some(cwd),
+                ..Options::default()
+            };
+            let mut warnings = Vec::new();
+            let schedules = Schedules::default();
+            let cancel = CancellationToken::new();
+            let input = AssemblyInput {
+                options: &options,
+                cancel: cancel.clone(),
+                interactive: false,
+                open: Open::Args,
+                epoch: SessionEpoch(0),
+                schedules: &schedules,
+            };
+            let hook_cancel = cancel.clone();
+            let hook_plugin = plugin_pid_file.clone();
+            let hook_fast = fast_pid_file.clone();
+            let hook_slow = slow_pid_file.clone();
+            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+            let mut fut = Box::pin(run_with_hook(input, &mut warnings, async move {
+                wait_for_file(&hook_plugin).await;
+                wait_for_file(&hook_fast).await;
+                wait_for_file(&hook_slow).await;
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                let _ = ready_tx.send(());
+                hook_cancel.cancelled().await;
+                Err(runtime_error("session preparation cancelled"))
+            }));
+
+            tokio::select! {
+                res = &mut fut => panic!("prepare finished unexpectedly: {:?}", res.err()),
+                ready = ready_rx => ready.unwrap(),
+            }
+
+            let plugin_pid = read_pid(&plugin_pid_file);
+            let fast_pid = read_pid(&fast_pid_file);
+            let slow_pid = read_pid(&slow_pid_file);
+
+            if drop_future {
+                drop(fut);
+            } else {
+                cancel.cancel();
+                assert!(fut.await.is_err());
+            }
+
+            assert_pid_terminated(plugin_pid, &format!("plugin(drop={drop_future})")).await;
+            assert_pid_terminated(slow_pid, &format!("slow_mcp(drop={drop_future})")).await;
+            assert_pid_terminated(fast_pid, &format!("fast_mcp(drop={drop_future})")).await;
+        }
     }
 
     #[tokio::test]
@@ -1511,7 +1752,7 @@ time.sleep(60)
         let token = {
             let mut guard = StartupGuard::new(root.child_token());
             let token = guard.token();
-            guard.disarm();
+            let _ = guard.disarm();
             token
         };
         assert!(!token.is_cancelled());

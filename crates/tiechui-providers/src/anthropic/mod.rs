@@ -62,6 +62,10 @@ impl ModelProvider for Anthropic {
         }
     }
 
+    fn warm_cache_preserves_thinking(&self, model: &ModelId) -> bool {
+        self.capabilities(model).reasoning
+    }
+
     fn normalize_tool_call_id(&self, id: &str) -> String {
         normalize_id(id)
     }

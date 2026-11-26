@@ -301,16 +301,28 @@ fn validate_fork_exclusions(raw: &RawTask) -> Result<bool, ToolError> {
     Ok(true)
 }
 
+fn normalize_agent_param(raw: Option<String>) -> Result<Option<String>, ToolError> {
+    let Some(agent) = raw else {
+        return Ok(None);
+    };
+    let trimmed = agent.trim();
+    if trimmed.is_empty() {
+        return Err(ToolError(
+            "Agent name must not be blank; omit `agent` to use the default subagent".into(),
+        ));
+    }
+    if definitions::is_reserved_name(trimmed) {
+        return Err(ToolError(definitions::RESERVED_DEFAULT_ERROR.into()));
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
 fn validate_raw_task(raw: RawTask) -> Result<ValidatedTask, ToolError> {
     if raw.task.trim().is_empty() {
         return Err(ToolError("Tasks must not be empty".into()));
     }
     let fork = validate_fork_exclusions(&raw)?;
-    if raw.agent.as_deref().is_some_and(|a| a.trim().is_empty()) {
-        return Err(ToolError(
-            "Agent name must not be blank; omit `agent` to use the default subagent".into(),
-        ));
-    }
+    let agent = normalize_agent_param(raw.agent)?;
     let name = validate_name(raw.name)?;
     let thinking = raw
         .thinking
@@ -318,7 +330,7 @@ fn validate_raw_task(raw: RawTask) -> Result<ValidatedTask, ToolError> {
         .map(parse_child_thinking)
         .transpose()?;
     Ok(ValidatedTask {
-        agent: raw.agent,
+        agent,
         name,
         fork,
         background: raw.background,
@@ -385,16 +397,20 @@ pub(crate) fn lookup_agent<'a>(
     name: &str,
     catalog: &'a definitions::Catalog,
 ) -> Result<&'a definitions::Definition, ToolError> {
-    if let Some(def) = catalog.agents.get(name) {
+    let key = name.trim();
+    if definitions::is_reserved_name(key) {
+        return Err(ToolError(definitions::RESERVED_DEFAULT_ERROR.into()));
+    }
+    if let Some(def) = catalog.agents.get(key) {
         return Ok(def);
     }
-    if let Some((path, reason)) = catalog.invalid.get(name) {
+    if let Some((path, reason)) = catalog.invalid.get(key) {
         return Err(ToolError(format!(
-            "Invalid agent definition '{name}' in {}: {reason}",
+            "Invalid agent definition '{key}' in {}: {reason}",
             path.display()
         )));
     }
-    Err(unknown_agent_error(name, &catalog.agents))
+    Err(unknown_agent_error(key, &catalog.agents))
 }
 
 fn resolve_model(task_model: Option<&str>, agent_model: Option<&str>) -> Option<String> {

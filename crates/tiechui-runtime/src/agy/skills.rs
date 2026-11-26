@@ -2,7 +2,11 @@
 //! `availableCommands` entries that carry no wire kind metadata.
 
 use std::collections::HashSet;
+use std::fs::{File, OpenOptions};
+use std::io::Read;
 use std::path::{Path, PathBuf};
+
+const MAX_SKILL_FRONTMATTER_BYTES: u64 = 64 * 1024;
 
 const WORKSPACE_SKILL_DIRS: &[&str] = &[
     ".agents/skills",
@@ -55,7 +59,7 @@ fn scan_skill_root(root: &Path, out: &mut HashSet<String>) {
     for entry in entries.flatten() {
         let dir = entry.path();
         let skill_md = dir.join("SKILL.md");
-        if !skill_md.is_file() {
+        if !is_regular_non_symlink(&skill_md) {
             continue;
         }
         let fallback = entry.file_name().to_string_lossy().into_owned();
@@ -65,10 +69,44 @@ fn scan_skill_root(root: &Path, out: &mut HashSet<String>) {
     }
 }
 
+fn is_regular_non_symlink(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|meta| meta.file_type().is_file())
+        .unwrap_or(false)
+}
+
+#[cfg(unix)]
+fn open_regular_nonblocking(path: &Path) -> Option<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    file.metadata().ok()?.file_type().is_file().then_some(file)
+}
+
+#[cfg(not(unix))]
+fn open_regular_nonblocking(path: &Path) -> Option<File> {
+    if !is_regular_non_symlink(path) {
+        return None;
+    }
+    let file = File::open(path).ok()?;
+    file.metadata().ok()?.file_type().is_file().then_some(file)
+}
+
+fn read_bounded_frontmatter(path: &Path) -> Option<String> {
+    let file = open_regular_nonblocking(path)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_SKILL_FRONTMATTER_BYTES)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 fn skill_name(skill_md: &Path, fallback: &str) -> Option<String> {
-    let frontmatter = std::fs::read_to_string(skill_md)
-        .ok()
-        .and_then(|text| parse_frontmatter_name(&text));
+    let frontmatter =
+        read_bounded_frontmatter(skill_md).and_then(|text| parse_frontmatter_name(&text));
     let raw = frontmatter.as_deref().unwrap_or(fallback);
     let cleaned = raw.trim().trim_start_matches(['/', '$']);
     (!cleaned.is_empty()).then(|| cleaned.to_owned())
@@ -157,5 +195,43 @@ mod tests {
         assert!(names.contains("root-skill"), "{names:?}");
         assert!(names.contains("custom-name"), "{names:?}");
         assert!(!names.contains("outside-repo"), "{names:?}");
+    }
+
+    #[test]
+    fn skips_symlinks_and_fifos_and_caps_large_skill_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let skills_dir = dir.path().join(".agents/skills");
+        std::fs::create_dir_all(skills_dir.join("huge-skill")).unwrap();
+        let mut huge = String::from("---\nname: capped-skill\n---\n");
+        huge.push_str(&"x".repeat(256 * 1024));
+        std::fs::write(skills_dir.join("huge-skill/SKILL.md"), huge).unwrap();
+
+        let target = dir.path().join("external.md");
+        std::fs::write(&target, "---\nname: symlinked\n---\n").unwrap();
+        std::fs::create_dir_all(skills_dir.join("link-skill")).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&target, skills_dir.join("link-skill/SKILL.md")).unwrap();
+            std::fs::create_dir_all(skills_dir.join("fifo-skill")).unwrap();
+            let fifo_c = std::ffi::CString::new(
+                skills_dir
+                    .join("fifo-skill/SKILL.md")
+                    .to_str()
+                    .unwrap()
+                    .as_bytes(),
+            )
+            .unwrap();
+            assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+        }
+
+        let mut names = HashSet::new();
+        scan_skill_root(&skills_dir, &mut names);
+        assert!(names.contains("capped-skill"), "{names:?}");
+        #[cfg(unix)]
+        {
+            assert!(!names.contains("symlinked"), "{names:?}");
+            assert!(!names.contains("link-skill"), "{names:?}");
+            assert!(!names.contains("fifo-skill"), "{names:?}");
+        }
     }
 }

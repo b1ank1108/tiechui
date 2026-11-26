@@ -14,8 +14,8 @@ use tiechui_plugin_api::model::{ToolCall, ToolSpec};
 use tiechui_plugin_api::process::{ProcessGroup, deadline, seconds};
 use tiechui_plugin_api::serde_json::{self, Value, json};
 use tiechui_plugin_api::{
-    CancellationToken, Concurrency, McpServerDefinition, NetworkConfig, Tool, ToolContext,
-    ToolError, ToolOutput, async_trait,
+    CancellationToken, Concurrency, McpServerDefinition, Tool, ToolContext, ToolError, ToolOutput,
+    async_trait,
 };
 
 use crate::{Inner, ServerState};
@@ -70,14 +70,15 @@ impl ClientHandler for Handler {
 }
 
 async fn connect(
+    inner: &Arc<Inner>,
     definition: &McpServerDefinition,
     cwd: PathBuf,
     handler: Handler,
     cancel: CancellationToken,
     oauth: Option<crate::oauth::OAuthStore>,
-    network: &NetworkConfig,
 ) -> Result<(RunningService<RoleClient, Handler>, Option<ProcessGroup>), ToolError> {
     let config = &definition.config;
+    let network = &inner.network;
     if definition.name.is_empty()
         || !definition
             .name
@@ -101,15 +102,12 @@ async fn connect(
                 &config.env_vars,
                 &env,
             )?;
+            inner.track_group(&mut group);
             let stdout = group
-                .child
-                .stdout
-                .take()
+                .take_stdout()
                 .ok_or_else(|| ToolError("MCP stdout unavailable".into()))?;
             let stdin = group
-                .child
-                .stdin
-                .take()
+                .take_stdin()
                 .ok_or_else(|| ToolError("MCP stdin unavailable".into()))?;
             let service = serve_client_with_ct(handler, (stdout, stdin), cancel)
                 .await
@@ -193,12 +191,12 @@ async fn connect_and_discover(
             elicitation,
         };
         let (service, group) = connect(
+            inner,
             definition,
             cwd,
             handler,
             inner.cancel.child_token(),
             oauth,
-            &inner.network,
         )
         .await?;
         let info = service.peer_info();
@@ -231,7 +229,7 @@ async fn connect_and_discover(
     deadline(startup_timeout, inner.cancel.clone(), startup).await
 }
 
-fn save_stdio_cache(
+async fn save_stdio_cache(
     inner: &Inner,
     definition: &McpServerDefinition,
     cwd: &std::path::Path,
@@ -241,8 +239,13 @@ fn save_stdio_cache(
     if let Some(home) = &inner.home
         && crate::cache::is_stdio(&definition.config)
     {
-        let fp = crate::cache::fingerprint(definition, cwd);
-        crate::cache::save_entry(home, &fp, tools, resources);
+        let home = home.clone();
+        let fp = crate::cache::fingerprint(definition, cwd, &inner.network);
+        let tools = tools.to_vec();
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::cache::save_entry(&home, &fp, &tools, resources);
+        })
+        .await;
     }
 }
 
@@ -265,16 +268,15 @@ async fn monitor_server(
     inner: Arc<Inner>,
     name: String,
     service: RunningService<RoleClient, Handler>,
-    _group: Option<ProcessGroup>,
+    group: Option<ProcessGroup>,
 ) {
     let stopped = service.cancellation_token();
     let result = tokio::select! {
         _ = inner.cancel.cancelled() => { stopped.cancel(); Ok(()) },
         result = service.waiting() => Err(ToolError(format!("MCP connection closed: {result:?}"))),
     };
-    #[cfg(windows)]
-    if let Some(mut group) = _group {
-        let _ = group.child.kill().await;
+    if let Some(mut group) = group {
+        group.kill_and_wait().await;
     }
     finish_server(&inner, &name, result);
 }
@@ -294,7 +296,7 @@ pub(super) async fn run_server(
     };
     match outcome {
         Ok((service, group, tools, resources, timeout)) => {
-            save_stdio_cache(&inner, &definition, &cwd, &tools, resources);
+            save_stdio_cache(&inner, &definition, &cwd, &tools, resources).await;
             {
                 let mut servers = inner.servers.write().unwrap_or_else(|e| e.into_inner());
                 if let Some(server) = servers.get_mut(&name) {
@@ -350,7 +352,7 @@ fn connected_peer(
     Ok(Some((peer.clone(), server.resources, server.timeout)))
 }
 
-fn commit_lazy_connection(
+async fn commit_lazy_connection(
     inner: &Arc<Inner>,
     server_name: &str,
     lazy: &crate::LazyServer,
@@ -358,7 +360,13 @@ fn commit_lazy_connection(
 ) -> (Peer<RoleClient>, Vec<rmcp::model::Tool>, bool, Duration) {
     let (service, group, tools, resources, timeout) = connected;
     if let Some(home) = &inner.home {
-        crate::cache::save_entry(home, &lazy.fingerprint, &tools, resources);
+        let home = home.clone();
+        let fp = lazy.fingerprint.clone();
+        let cached_tools = tools.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::cache::save_entry(&home, &fp, &cached_tools, resources);
+        })
+        .await;
     }
     let peer = service.peer().clone();
     {
@@ -428,7 +436,7 @@ pub(super) async fn ensure_connected(
         }
     };
     let (peer, tools, resources, timeout) =
-        commit_lazy_connection(inner, server_name, &lazy, connected);
+        commit_lazy_connection(inner, server_name, &lazy, connected).await;
     if let Some(expected) = expected {
         check_tool_drift(server_name, expected, &tools)?;
     }

@@ -588,10 +588,18 @@ impl AcpBackend {
             for task in run.tasks.drain(..) {
                 let _ = task.await;
             }
-            let targets = run.descendants.prepare_close().await;
+            let mut targets = run.descendants.prepare_close().await;
             if let Some(process) = run.process.take() {
+                let sweep = Arc::clone(&run.descendants);
+                let mid = tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    let _ = tokio::task::spawn_blocking(move || sweep.record_now()).await;
+                });
                 process.close().await;
+                let _ = mid.await;
             }
+            let late = run.descendants.prepare_close().await;
+            targets.merge(late);
             reap::finish_reap(targets).await;
         }
     }

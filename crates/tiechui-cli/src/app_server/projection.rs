@@ -11,11 +11,17 @@ use tiechui_protocol::{BtwView, Event, EventKind, SessionEpoch, SubmissionId};
 use super::textgen::InitialTitleTrigger;
 
 #[derive(Default)]
+struct TrackedSubmission {
+    seen: u32,
+    rebuilt: bool,
+}
+
+#[derive(Default)]
 pub(super) struct Projection {
     pub seq: u64,
     core: SessionProjection,
     pending_ready: Option<SessionEpoch>,
-    tracked_submissions: HashMap<SubmissionId, u32>,
+    tracked_submissions: HashMap<SubmissionId, TrackedSubmission>,
     initial_title: InitialTitleTrigger,
 }
 
@@ -25,7 +31,7 @@ impl Projection {
     }
 
     pub fn set_epoch(&mut self, epoch: SessionEpoch) {
-        self.core.epoch = epoch;
+        self.core.set_epoch(epoch);
     }
 
     pub fn state(&self) -> LiveState {
@@ -50,11 +56,20 @@ impl Projection {
     }
 
     pub(super) fn track_submission(&mut self, id: SubmissionId) {
-        self.tracked_submissions.insert(id, 0);
+        self.tracked_submissions
+            .insert(id, TrackedSubmission::default());
     }
 
-    pub(super) fn submission_count(&self, id: &SubmissionId) -> u32 {
-        self.tracked_submissions.get(id).copied().unwrap_or(0)
+    pub(super) fn submission_ready(
+        &self,
+        id: &SubmissionId,
+        emitted: u32,
+        target: (u64, u64),
+    ) -> bool {
+        let Some(tracked) = self.tracked_submissions.get(id) else {
+            return false;
+        };
+        tracked.seen >= emitted || (tracked.rebuilt && self.core.watermark() >= target)
     }
 
     pub(super) fn untrack_submission(&mut self, id: &SubmissionId) {
@@ -67,9 +82,9 @@ impl Projection {
 
     fn bump_tracked(&mut self, event: &Event) {
         if let Some(sub_id) = &event.submission_id
-            && let Some(count) = self.tracked_submissions.get_mut(sub_id)
+            && let Some(tracked) = self.tracked_submissions.get_mut(sub_id)
         {
-            *count += 1;
+            tracked.seen += 1;
         }
     }
 
@@ -88,6 +103,9 @@ impl Projection {
     pub fn rebuild_from(&mut self, core: SessionProjection) -> (u64, Option<SessionEpoch>) {
         self.seq += 1;
         self.core = core;
+        for tracked in self.tracked_submissions.values_mut() {
+            tracked.rebuilt = true;
+        }
         let ready = (self.core.has_started() && self.core.has_retry_event()).then(|| {
             self.pending_ready = None;
             self.core.epoch
@@ -256,6 +274,7 @@ mod tests {
                 turn_id: TurnId("turn".into()),
                 last: usage(100),
                 total: usage(total),
+                turn_total: Some(usage(total)),
             }));
         }
         let snapshot = p.snapshot();
@@ -263,7 +282,12 @@ mod tests {
             &snapshot[..],
             [
                 Event {
-                    event: EventKind::TokenUsageUpdated { turn_id, last, total: usage_total },
+                    event: EventKind::TokenUsageUpdated {
+                        turn_id,
+                        last,
+                        total: usage_total,
+                        turn_total: Some(turn_total),
+                    },
                     ..
                 },
                 Event {
@@ -273,6 +297,7 @@ mod tests {
             ] if turn_id == &TurnId("turn".into())
                 && *last == usage(100)
                 && *usage_total == usage(200)
+                && *turn_total == usage(200)
                 && *context == usage(100)
                 && *total == usage(200)
         ));
@@ -605,11 +630,13 @@ mod tests {
             turn_id: TurnId("t1".into()),
             last: usage(100, 10),
             total: usage(100, 10),
+            turn_total: Some(usage(100, 10)),
         }));
         p.apply(&event(EventKind::TokenUsageUpdated {
             turn_id: TurnId("t1".into()),
             last: usage(200, 20),
             total: usage(300, 30),
+            turn_total: Some(usage(300, 30)),
         }));
         p.apply(&event(EventKind::TurnCompleted {
             turn: make_turn("t1", TurnStatus::Completed),
@@ -622,6 +649,7 @@ mod tests {
             turn_id: TurnId("t2".into()),
             last: usage(400, 40),
             total: usage(700, 70),
+            turn_total: Some(usage(400, 40)),
         }));
         p.apply(&event(EventKind::TurnCompleted {
             turn: make_turn("t2", TurnStatus::Completed),
@@ -634,6 +662,7 @@ mod tests {
             turn_id: TurnId("t3".into()),
             last: usage(500, 50),
             total: usage(1200, 120),
+            turn_total: Some(usage(500, 50)),
         }));
 
         let mid = p.snapshot();
@@ -645,6 +674,7 @@ mod tests {
                     turn_id,
                     last,
                     total,
+                    ..
                 } => format!("usage:{}:{}:{}", turn_id.0, last.input, total.input),
                 EventKind::SessionUpdated { context, total, .. } => {
                     format!("session:{}:{}", context.map_or(0, |u| u.input), total.input)
@@ -677,6 +707,7 @@ mod tests {
                     turn_id,
                     last,
                     total,
+                    ..
                 } => format!("usage:{}:{}:{}", turn_id.0, last.input, total.input),
                 EventKind::SessionUpdated { context, total, .. } => {
                     format!("session:{}:{}", context.map_or(0, |u| u.input), total.input)
@@ -756,6 +787,7 @@ mod tests {
             turn_id: TurnId("t1".into()),
             last: usage(100),
             total: usage(100),
+            turn_total: Some(usage(100)),
         }));
         p.apply(&event(EventKind::TurnCompleted {
             turn: make_turn("t1", TurnStatus::Completed),
@@ -767,6 +799,7 @@ mod tests {
             turn_id: TurnId("cmp".into()),
             last: usage(50),
             total: usage(150),
+            turn_total: Some(usage(50)),
         }));
         p.apply(&event(EventKind::SessionUpdated {
             model,

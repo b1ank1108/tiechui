@@ -913,7 +913,7 @@ fn build_session_list(
     cancel: &CancellationToken,
 ) -> Result<Vec<BotSessionListItem>, String> {
     let (mut summaries, _) =
-        tiechui_session::summaries(home, None, cancel).map_err(|e| e.to_string())?;
+        tiechui_session::summaries_without_text(home, None, cancel).map_err(|e| e.to_string())?;
     summaries.sort_by_key(|s| Reverse(s.modified));
     let summary_by_id: HashMap<String, Summary> = summaries
         .iter()
@@ -1198,7 +1198,7 @@ fn find_session_file_sync(
     cancel: &CancellationToken,
 ) -> Result<PathBuf, String> {
     let (summaries, _) =
-        tiechui_session::summaries(home, None, cancel).map_err(|e| e.to_string())?;
+        tiechui_session::summaries_without_text(home, None, cancel).map_err(|e| e.to_string())?;
     if let Some(found) = summaries.into_iter().find(|s| s.header.id == session_id) {
         return Ok(found.path);
     }
@@ -1276,7 +1276,7 @@ async fn ensure_target_open(
     .await
     .map_err(|e| e.to_string())??;
     let live = server
-        .open_existing(path, None, None, None)
+        .open_existing_headless(path)
         .await
         .map_err(|e| e.message)?;
     server.notify("sessions/changed", Value::Null);

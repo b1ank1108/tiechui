@@ -246,7 +246,11 @@ last: TokenUsage,
 /**
  * Cumulative token usage for the thread.
  */
-total: TokenUsage, } | { "kind": "turn_completed", turn: Turn, } | { "kind": "approval_requested", turn_id: TurnId | null, approval_id: ApprovalId, request: ApprovalRequest, } | { "kind": "approval_resolved", approval_id: ApprovalId, } | { "kind": "error", message: string, } | { "kind": "session_updated", model: ModelInfo, thinking: ThinkingLevel, 
+total: TokenUsage, 
+/**
+ * Cumulative token usage for this turn alone.
+ */
+turn_total?: TokenUsage, } | { "kind": "turn_completed", turn: Turn, } | { "kind": "approval_requested", turn_id: TurnId | null, approval_id: ApprovalId, request: ApprovalRequest, } | { "kind": "approval_resolved", approval_id: ApprovalId, } | { "kind": "error", message: string, } | { "kind": "session_updated", model: ModelInfo, thinking: ThinkingLevel, 
 /**
  * The latest request's usage on the current branch, if any.
  */

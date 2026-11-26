@@ -9,7 +9,8 @@ mod resources;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use rmcp::{Peer, RoleClient};
@@ -17,6 +18,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tiechui_plugin_api::model::ToolSpec;
+use tiechui_plugin_api::process::{KillHandle, ProcessGroup};
 use tiechui_plugin_api::protocol::CommandInfo;
 use tiechui_plugin_api::tools::ToolSource;
 use tiechui_plugin_api::{
@@ -68,9 +70,31 @@ struct Server {
 
 struct Inner {
     servers: RwLock<BTreeMap<String, Server>>,
+    live_groups: Mutex<BTreeMap<u64, KillHandle>>,
+    next_group_id: AtomicU64,
     cancel: CancellationToken,
     network: NetworkConfig,
     home: Option<PathBuf>,
+}
+
+impl Inner {
+    pub(crate) fn track_group(self: &Arc<Self>, group: &mut ProcessGroup) {
+        let id = self.next_group_id.fetch_add(1, Ordering::Relaxed);
+        self.live_groups
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, group.kill_handle());
+        let inner = Arc::downgrade(self);
+        group.on_reap(move || {
+            if let Some(inner) = inner.upgrade() {
+                inner
+                    .live_groups
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&id);
+            }
+        });
+    }
 }
 
 struct Lifetime(CancellationToken);
@@ -148,7 +172,8 @@ impl McpModule {
         home: Option<&Path>,
         network: NetworkConfig,
     ) -> Self {
-        Self::start_inner(
+        let tool_cache = load_tool_cache_sync(home, true);
+        Self::start_with_cache(
             definitions,
             cwd,
             project_trusted,
@@ -156,12 +181,11 @@ impl McpModule {
             elicitation,
             home,
             network,
-            true,
+            tool_cache,
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn start_inner(
+    pub async fn start_with_profile_async(
         definitions: Vec<McpServerDefinition>,
         cwd: &Path,
         project_trusted: bool,
@@ -169,11 +193,36 @@ impl McpModule {
         elicitation: Arc<dyn ElicitationHandler>,
         home: Option<&Path>,
         network: NetworkConfig,
-        use_cache: bool,
+    ) -> Self {
+        let tool_cache = load_tool_cache_async(home, true).await;
+        Self::start_with_cache(
+            definitions,
+            cwd,
+            project_trusted,
+            cancel,
+            elicitation,
+            home,
+            network,
+            tool_cache,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_with_cache(
+        definitions: Vec<McpServerDefinition>,
+        cwd: &Path,
+        project_trusted: bool,
+        cancel: CancellationToken,
+        elicitation: Arc<dyn ElicitationHandler>,
+        home: Option<&Path>,
+        network: NetworkConfig,
+        tool_cache: cache::ToolCache,
     ) -> Self {
         let cancel = cancel.child_token();
         let inner = Arc::new(Inner {
             servers: RwLock::default(),
+            live_groups: Mutex::default(),
+            next_group_id: AtomicU64::new(1),
             cancel: cancel.clone(),
             network,
             home: home.map(Path::to_owned),
@@ -181,11 +230,6 @@ impl McpModule {
         let module = Self {
             inner: inner.clone(),
             _lifetime: Arc::new(Lifetime(cancel)),
-        };
-        let tool_cache = if use_cache {
-            home.map(cache::load).unwrap_or_default()
-        } else {
-            cache::ToolCache::default()
         };
         for definition in definitions {
             register_server(
@@ -212,7 +256,8 @@ impl McpModule {
         elicitation: Arc<dyn ElicitationHandler>,
         home: Option<&Path>,
     ) -> Self {
-        Self::from_config_inner(
+        let tool_cache = load_tool_cache_sync(home, true);
+        Self::from_config_with_cache(
             config,
             sources,
             cwd,
@@ -221,7 +266,32 @@ impl McpModule {
             cancel,
             elicitation,
             home,
-            true,
+            tool_cache,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn from_config_async(
+        config: &ModuleConfig,
+        sources: &[Arc<dyn McpSource>],
+        cwd: &Path,
+        project: Option<&Path>,
+        trusted: bool,
+        cancel: CancellationToken,
+        elicitation: Arc<dyn ElicitationHandler>,
+        home: Option<&Path>,
+    ) -> Self {
+        let tool_cache = load_tool_cache_async(home, true).await;
+        Self::from_config_with_cache(
+            config,
+            sources,
+            cwd,
+            project,
+            trusted,
+            cancel,
+            elicitation,
+            home,
+            tool_cache,
         )
     }
 
@@ -236,7 +306,7 @@ impl McpModule {
         elicitation: Arc<dyn ElicitationHandler>,
         home: Option<&Path>,
     ) -> Self {
-        Self::from_config_inner(
+        Self::from_config_with_cache(
             config,
             sources,
             cwd,
@@ -245,12 +315,12 @@ impl McpModule {
             cancel,
             elicitation,
             home,
-            false,
+            cache::ToolCache::default(),
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn from_config_inner(
+    fn from_config_with_cache(
         config: &ModuleConfig,
         sources: &[Arc<dyn McpSource>],
         cwd: &Path,
@@ -259,31 +329,10 @@ impl McpModule {
         cancel: CancellationToken,
         elicitation: Arc<dyn ElicitationHandler>,
         home: Option<&Path>,
-        use_cache: bool,
+        tool_cache: cache::ToolCache,
     ) -> Self {
-        let mut definitions: Vec<_> = config
-            .mcp_servers
-            .iter()
-            .map(|(name, server)| {
-                let path = config.mcp_origins.get(name).cloned().unwrap_or_default();
-                McpServerDefinition {
-                    name: name.clone(),
-                    config: server.clone(),
-                    origin: if project == Some(path.as_path()) {
-                        McpOrigin::Project(path)
-                    } else {
-                        McpOrigin::User(path)
-                    },
-                }
-            })
-            .collect();
-        definitions.extend(sources.iter().flat_map(|source| source.servers()));
-        if config.modules.get("mcp") == Some(&false) {
-            for definition in &mut definitions {
-                definition.config.enabled = Some(false);
-            }
-        }
-        Self::start_inner(
+        let definitions = collect_definitions(config, sources, project);
+        Self::start_with_cache(
             definitions,
             cwd,
             trusted,
@@ -291,7 +340,7 @@ impl McpModule {
             elicitation,
             home,
             config.network.clone(),
-            use_cache,
+            tool_cache,
         )
     }
 
@@ -300,6 +349,37 @@ impl McpModule {
         servers
             .values()
             .any(|server| server.status.state == ServerState::Starting)
+    }
+
+    pub fn kill_live_subprocesses(&self) {
+        let handles: Vec<_> = self
+            .inner
+            .live_groups
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        for handle in handles {
+            handle.kill();
+        }
+    }
+
+    pub fn has_live_connections(&self) -> bool {
+        if !self
+            .inner
+            .live_groups
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+        {
+            return true;
+        }
+        let servers = self.inner.servers.read().unwrap_or_else(|e| e.into_inner());
+        servers.values().any(|server| {
+            server.status.state == ServerState::Starting
+                || (server.status.state == ServerState::Ready && server.lazy.is_none())
+        })
     }
 
     pub fn statuses(&self) -> Vec<ServerStatus> {
@@ -484,6 +564,51 @@ fn server_oauth(
         .map(|(home, url)| oauth::OAuthStore::new(home, &definition.name, url, network.clone()))
 }
 
+fn load_tool_cache_sync(home: Option<&Path>, use_cache: bool) -> cache::ToolCache {
+    home.filter(|_| use_cache)
+        .map(cache::load)
+        .unwrap_or_default()
+}
+
+async fn load_tool_cache_async(home: Option<&Path>, use_cache: bool) -> cache::ToolCache {
+    let Some(home) = home.filter(|_| use_cache).map(Path::to_owned) else {
+        return cache::ToolCache::default();
+    };
+    tokio::task::spawn_blocking(move || cache::load(&home))
+        .await
+        .unwrap_or_default()
+}
+
+fn collect_definitions(
+    config: &ModuleConfig,
+    sources: &[Arc<dyn McpSource>],
+    project: Option<&Path>,
+) -> Vec<McpServerDefinition> {
+    let mut definitions: Vec<_> = config
+        .mcp_servers
+        .iter()
+        .map(|(name, server)| {
+            let path = config.mcp_origins.get(name).cloned().unwrap_or_default();
+            McpServerDefinition {
+                name: name.clone(),
+                config: server.clone(),
+                origin: if project == Some(path.as_path()) {
+                    McpOrigin::Project(path)
+                } else {
+                    McpOrigin::User(path)
+                },
+            }
+        })
+        .collect();
+    definitions.extend(sources.iter().flat_map(|source| source.servers()));
+    if config.modules.get("mcp") == Some(&false) {
+        for definition in &mut definitions {
+            definition.config.enabled = Some(false);
+        }
+    }
+    definitions
+}
+
 type InitialServerState = (
     ServerState,
     Vec<rmcp::model::Tool>,
@@ -494,6 +619,7 @@ type InitialServerState = (
 fn initial_server_state(
     definition: &McpServerDefinition,
     cwd: &Path,
+    network: &NetworkConfig,
     disabled: bool,
     elicitation: &Arc<dyn ElicitationHandler>,
     tool_cache: &cache::ToolCache,
@@ -502,7 +628,7 @@ fn initial_server_state(
         return (ServerState::Disabled, vec![], false, None);
     }
     if cache::is_stdio(&definition.config) {
-        let fp = cache::fingerprint(definition, cwd);
+        let fp = cache::fingerprint(definition, cwd, network);
         if let Some(entry) = tool_cache.servers.get(&fp) {
             return (
                 ServerState::Ready,
@@ -559,8 +685,14 @@ fn register_server(
     };
     let timeout = tiechui_plugin_api::process::seconds(definition.config.tool_timeout_sec, 60.0)
         .unwrap_or(Duration::from_secs(60));
-    let (state, tools, resources, lazy) =
-        initial_server_state(&definition, cwd, disabled, elicitation, tool_cache);
+    let (state, tools, resources, lazy) = initial_server_state(
+        &definition,
+        cwd,
+        &inner.network,
+        disabled,
+        elicitation,
+        tool_cache,
+    );
     let spawn_eager = !disabled && lazy.is_none();
     servers.insert(
         name.clone(),

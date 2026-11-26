@@ -91,10 +91,10 @@ fn prompt_cache_ttl_follows_the_declared_retention_on_messages_only() {
     let mut config = config("http://fixture.invalid");
     let model = ModelId("fixture/fixture-model".into());
     let unknown = ModelId("unknown".into());
-    for (retention, normal, short) in [
-        (CacheRetention::None, None, None),
-        (CacheRetention::Short, Some(300), Some(300)),
-        (CacheRetention::Long, Some(3600), Some(300)),
+    for (retention, normal, short, auto_prefix) in [
+        (CacheRetention::None, None, None, None),
+        (CacheRetention::Short, Some(300), Some(300), Some(300)),
+        (CacheRetention::Long, Some(3600), Some(300), Some(300)),
     ] {
         config.models[0].cache_retention = retention;
         let anthropic = adapter(&config);
@@ -103,13 +103,19 @@ fn prompt_cache_ttl_follows_the_declared_retention_on_messages_only() {
         config.wire = Wire::OpenaiResponses;
         let responses = adapter(&config);
         config.wire = Wire::AnthropicMessages;
+        let auto_ttl = auto_prefix.map(std::time::Duration::from_secs);
         for (short_cache, ttl) in [(false, normal), (true, short)] {
             let ttl = ttl.map(std::time::Duration::from_secs);
             assert_eq!(anthropic.prompt_cache_ttl(&model, short_cache), ttl);
             assert_eq!(anthropic.prompt_cache_ttl(&unknown, short_cache), None);
-            assert_eq!(completions.prompt_cache_ttl(&model, short_cache), None);
-            assert_eq!(responses.prompt_cache_ttl(&model, short_cache), None);
+            assert_eq!(completions.prompt_cache_ttl(&model, short_cache), auto_ttl);
+            assert_eq!(completions.prompt_cache_ttl(&unknown, short_cache), None);
+            assert_eq!(responses.prompt_cache_ttl(&model, short_cache), auto_ttl);
+            assert_eq!(responses.prompt_cache_ttl(&unknown, short_cache), None);
         }
+        assert!(anthropic.warm_cache_preserves_thinking(&model));
+        assert!(!completions.warm_cache_preserves_thinking(&model));
+        assert!(!responses.warm_cache_preserves_thinking(&model));
         let redacted = crate::RedactedProvider {
             inner: anthropic,
             network: Default::default(),
@@ -122,6 +128,7 @@ fn prompt_cache_ttl_follows_the_declared_retention_on_messages_only() {
             redacted.prompt_cache_ttl(&model, true),
             short.map(std::time::Duration::from_secs)
         );
+        assert!(redacted.warm_cache_preserves_thinking(&model));
     }
 }
 

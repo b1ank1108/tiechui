@@ -3778,3 +3778,42 @@ fn unknown_script_step_key_causes_fake_claude_to_fail_with_clear_error() {
         );
     }
 }
+
+#[tokio::test]
+async fn interrupt_right_after_root_turn_ends_before_derived_turn_opens_still_reaches_background_subagent()
+ {
+    let fixture = Fixture::new();
+    let mut steps = handshake();
+    steps.push(user_message("go"));
+    steps.extend(background_spawn("a1", "toolu_agent"));
+    steps.extend([
+        expect(json!({"type": "control_request", "request": {"subtype": "interrupt"}})),
+        emit(json!({"type": "control_response", "response": {
+            "subtype": "success", "request_id": "$id", "response": {"still_queued": []}}})),
+    ]);
+    steps.extend(task_ended("a1", "toolu_agent", "stopped", "Agent stopped"));
+    steps.push(user_message("after"));
+    steps.extend(simple_turn("msg_after", "ok", usage_json(1, 1, 0, 0)));
+    fixture.script(steps);
+
+    let mut client = fixture.client();
+    let opened = open(&mut client, &fixture, None).await;
+    let thread = opened.thread_id.0.clone();
+
+    submit(&mut client, &thread, "go", "follow_up").await;
+    let root = client.until(is_completed).await;
+    assert_eq!(completed_status(&root), TurnStatus::Completed);
+
+    submit_op(&mut client, &thread, json!({"kind": "interrupt_idle"})).await;
+    let derived_events = client.until(is_completed).await;
+    assert_eq!(completed_status(&derived_events), TurnStatus::Interrupted);
+    assert_eq!(
+        states_of(&subagent_states(&derived_events), "a1").last(),
+        Some(&(SubagentState::Interrupted, Some("Agent stopped".into())))
+    );
+
+    submit(&mut client, &thread, "after", "follow_up").await;
+    let after = client.until(is_completed).await;
+    assert_eq!(completed_status(&after), TurnStatus::Completed);
+    assert_script_followed(&fixture);
+}

@@ -61,6 +61,10 @@ impl ModelProvider for Openai {
         normalize_id(id)
     }
 
+    fn prompt_cache_ttl(&self, model: &ModelId, _short_cache: bool) -> Option<std::time::Duration> {
+        self.transport.automatic_prompt_cache_ttl(model)
+    }
+
     async fn stream(
         &self,
         request: ModelRequest,
