@@ -1,6 +1,6 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs;
-use std::io::{Read, Write};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::mpsc::{self, Receiver};
@@ -510,6 +510,8 @@ fn list_snapshot_tree_entries(
     Ok((all_paths, checkout_entries, gitlinks))
 }
 
+const STREAM_COPY_BUF: usize = 64 * 1024;
+
 fn materialize_tree_entries(
     runner: &BoundedGit<'_>,
     toplevel: &Path,
@@ -522,81 +524,154 @@ fn materialize_tree_entries(
     for entry in entries {
         worktree_carry::prepare_checkout_target(toplevel, &entry.path)?;
     }
-    let unique_oids: Vec<&str> = entries
-        .iter()
-        .map(|entry| entry.oid.as_str())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    let batch = fetch_blob_batch(runner, toplevel, &unique_oids, env)?;
-    let blobs = parse_cat_file_batch(&batch, &unique_oids)?;
+    let exec_mask = probe_umask_exec_permissions();
+    stream_cat_file_batch(runner, toplevel, entries, exec_mask, env)
+}
+
+fn build_batch_stdin(entries: &[TreeEntry]) -> Vec<u8> {
+    let mut stdin_bytes = Vec::with_capacity(entries.len() * 42);
     for entry in entries {
-        let bytes = blobs
-            .get(entry.oid.as_str())
-            .ok_or_else(|| crate::Error(format!("missing blob {}", entry.oid)))?;
-        write_materialized_entry(toplevel, entry, bytes)?;
+        stdin_bytes.extend_from_slice(entry.oid.as_bytes());
+        stdin_bytes.push(b'\n');
+    }
+    stdin_bytes
+}
+
+fn spawn_batch_stream_worker(
+    child: &mut Child,
+    toplevel: &Path,
+    entries: &[TreeEntry],
+    exec_mask: u32,
+) -> Result<(PipeRx, Receiver<Result<()>>)> {
+    let stdin_bytes = build_batch_stdin(entries);
+    if let Some(mut stdin_pipe) = child.stdin.take() {
+        std::thread::spawn(move || {
+            let _ = stdin_pipe.write_all(&stdin_bytes);
+        });
+    }
+    let stderr_rx = child.stderr.take().map(spawn_pipe_reader);
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| crate::Error("git cat-file stdout unavailable".into()))?;
+    let root = toplevel.to_path_buf();
+    let owned_entries = entries.to_vec();
+    let (stream_tx, stream_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut reader = BufReader::with_capacity(STREAM_COPY_BUF, stdout);
+        let res = stream_entries_from_reader(&mut reader, &root, &owned_entries, exec_mask);
+        let _ = stream_tx.send(res);
+    });
+    Ok((stderr_rx, stream_rx))
+}
+
+fn stream_cat_file_batch(
+    runner: &BoundedGit<'_>,
+    toplevel: &Path,
+    entries: &[TreeEntry],
+    exec_mask: u32,
+    env: &BTreeMap<String, String>,
+) -> Result<()> {
+    runner.check_budget()?;
+    let mut child = spawn_git_process(toplevel, &["cat-file", "--batch"], true, env)?;
+    let (stderr_rx, stream_rx) =
+        spawn_batch_stream_worker(&mut child, toplevel, entries, exec_mask)?;
+    match wait_for_child_until(&mut child, runner.deadline, runner.is_cancelled) {
+        WaitOutcome::Exited(status) => {
+            let stderr = recv_pipe(stderr_rx);
+            git::decode_status_bytes(status, &[], &stderr)?;
+            stream_rx
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(|_| crate::Error("git cat-file stream worker did not finish".into()))?
+        }
+        WaitOutcome::TimedOut => fail(format!(
+            "git snapshot timed out after {}ms",
+            runner.timeout.as_millis()
+        )),
+        WaitOutcome::Cancelled => fail("git snapshot cancelled"),
+        WaitOutcome::Failed(err) => Err(err.into()),
+    }
+}
+
+fn stream_entries_from_reader(
+    reader: &mut BufReader<impl Read>,
+    toplevel: &Path,
+    entries: &[TreeEntry],
+    exec_mask: u32,
+) -> Result<()> {
+    let mut header = String::new();
+    for entry in entries {
+        header.clear();
+        let n = reader.read_line(&mut header)?;
+        if n == 0 {
+            return fail(format!("truncated cat-file header for {}", entry.oid));
+        }
+        let size = parse_cat_file_header(&header)?;
+        stream_one_entry(reader, toplevel, entry, size, exec_mask)?;
+        consume_batch_newline(reader)?;
     }
     Ok(())
 }
 
-fn fetch_blob_batch(
-    runner: &BoundedGit<'_>,
-    toplevel: &Path,
-    oids: &[&str],
-    env: &BTreeMap<String, String>,
-) -> Result<Vec<u8>> {
-    let mut stdin_bytes = Vec::with_capacity(oids.len() * 42);
-    for oid in oids {
-        stdin_bytes.extend_from_slice(oid.as_bytes());
-        stdin_bytes.push(b'\n');
+fn parse_cat_file_header(header: &str) -> Result<u64> {
+    let parts: Vec<&str> = header.split_whitespace().collect();
+    if parts.len() != 3 || parts[1] != "blob" {
+        return fail(format!("unexpected cat-file response: {}", header.trim()));
     }
-    runner.run_bytes(toplevel, &["cat-file", "--batch"], Some(&stdin_bytes), env)
+    parts[2]
+        .parse::<u64>()
+        .map_err(|_| crate::Error(format!("invalid blob size in {}", header.trim())))
 }
 
-fn parse_cat_file_batch<'a>(
-    batch: &'a [u8],
-    oids: &[&'a str],
-) -> Result<HashMap<&'a str, &'a [u8]>> {
-    let mut pos = 0;
-    let mut out = HashMap::with_capacity(oids.len());
-    for &expected_oid in oids {
-        let rel_nl = batch[pos..]
-            .iter()
-            .position(|&b| b == b'\n')
-            .ok_or_else(|| crate::Error(format!("truncated cat-file header for {expected_oid}")))?;
-        let header = std::str::from_utf8(&batch[pos..pos + rel_nl])
-            .map_err(|_| crate::Error("invalid UTF-8 in cat-file header".into()))?;
-        pos += rel_nl + 1;
-        let parts: Vec<&str> = header.split_whitespace().collect();
-        if parts.len() != 3 || parts[1] != "blob" {
-            return fail(format!("unexpected cat-file response: {header}"));
-        }
-        let size: usize = parts[2]
-            .parse()
-            .map_err(|_| crate::Error(format!("invalid blob size in {header}")))?;
-        if pos + size > batch.len() {
-            return fail(format!("truncated blob body for {expected_oid}"));
-        }
-        out.insert(expected_oid, &batch[pos..pos + size]);
-        pos += size;
-        if batch.get(pos) == Some(&b'\n') {
-            pos += 1;
-        }
+fn consume_batch_newline(reader: &mut impl Read) -> Result<()> {
+    let mut nl = [0_u8; 1];
+    reader.read_exact(&mut nl)?;
+    if nl[0] != b'\n' {
+        return fail("missing trailing newline in cat-file --batch stream");
     }
-    Ok(out)
+    Ok(())
 }
 
-fn write_materialized_entry(toplevel: &Path, entry: &TreeEntry, bytes: &[u8]) -> Result<()> {
-    let target = worktree_carry::safe_join_rel(toplevel, &entry.path)?;
+fn copy_exact_stream(
+    reader: &mut impl Read,
+    writer: &mut impl Write,
+    size: u64,
+    oid: &str,
+) -> Result<()> {
+    let copied = std::io::copy(&mut reader.take(size), writer)?;
+    if copied != size {
+        return fail(format!("truncated blob body for {oid}"));
+    }
+    Ok(())
+}
+
+fn prepare_entry_file_target(toplevel: &Path, rel_path: &str) -> Result<PathBuf> {
+    let target = worktree_carry::safe_join_rel(toplevel, rel_path)?;
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)?;
     }
     clear_existing_file(&target)?;
+    Ok(target)
+}
+
+fn stream_one_entry(
+    reader: &mut impl Read,
+    toplevel: &Path,
+    entry: &TreeEntry,
+    size: u64,
+    exec_mask: u32,
+) -> Result<()> {
+    let target = prepare_entry_file_target(toplevel, &entry.path)?;
     if entry.mode == "120000" {
-        return write_symlink_target(&target, bytes);
+        let mut bytes = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
+        copy_exact_stream(reader, &mut bytes, size, &entry.oid)?;
+        return write_symlink_target(&target, &bytes);
     }
-    fs::write(&target, bytes)?;
-    set_materialized_mode(&target, &entry.mode)
+    let file = File::create(&target)?;
+    let mut writer = BufWriter::with_capacity(STREAM_COPY_BUF, file);
+    copy_exact_stream(reader, &mut writer, size, &entry.oid)?;
+    let file = writer.into_inner().map_err(|err| err.into_error())?;
+    set_materialized_mode(&file, &target, &entry.mode, exec_mask)
 }
 
 fn clear_existing_file(target: &Path) -> Result<()> {
@@ -629,14 +704,39 @@ fn write_symlink_target(target: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 #[cfg(unix)]
-fn set_materialized_mode(target: &Path, mode: &str) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    let unix_mode = if mode == "100755" { 0o755 } else { 0o644 };
-    fs::set_permissions(target, fs::Permissions::from_mode(unix_mode)).map_err(Into::into)
+fn probe_umask_exec_permissions() -> u32 {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let Ok(temp) = tempfile::tempdir() else {
+        return 0o755;
+    };
+    let probe = temp.path().join("umask-probe");
+    if fs::DirBuilder::new().mode(0o777).create(&probe).is_err() {
+        return 0o755;
+    }
+    fs::metadata(&probe)
+        .map(|meta| meta.permissions().mode() & 0o777)
+        .unwrap_or(0o755)
 }
 
 #[cfg(not(unix))]
-fn set_materialized_mode(_target: &Path, _mode: &str) -> Result<()> {
+fn probe_umask_exec_permissions() -> u32 {
+    0o755
+}
+
+#[cfg(unix)]
+fn set_materialized_mode(file: &File, _target: &Path, mode: &str, exec_mask: u32) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let unix_mode = if mode == "100755" {
+        exec_mask
+    } else {
+        exec_mask & 0o666
+    };
+    file.set_permissions(fs::Permissions::from_mode(unix_mode))
+        .map_err(Into::into)
+}
+
+#[cfg(not(unix))]
+fn set_materialized_mode(_file: &File, _target: &Path, _mode: &str, _exec_mask: u32) -> Result<()> {
     Ok(())
 }
 
@@ -931,13 +1031,7 @@ impl<'a> BoundedGit<'a> {
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 
-    fn run_bytes(
-        &self,
-        root: &Path,
-        args: &[&str],
-        stdin_bytes: Option<&[u8]>,
-        env: &BTreeMap<String, String>,
-    ) -> Result<Vec<u8>> {
+    fn check_budget(&self) -> Result<()> {
         if self.is_cancelled.is_some_and(|cancelled| cancelled()) {
             return fail("git snapshot cancelled");
         }
@@ -947,6 +1041,17 @@ impl<'a> BoundedGit<'a> {
                 self.timeout.as_millis()
             ));
         }
+        Ok(())
+    }
+
+    fn run_bytes(
+        &self,
+        root: &Path,
+        args: &[&str],
+        stdin_bytes: Option<&[u8]>,
+        env: &BTreeMap<String, String>,
+    ) -> Result<Vec<u8>> {
+        self.check_budget()?;
         let mut child = spawn_git_process(root, args, stdin_bytes.is_some(), env)?;
         let (stdout_rx, stderr_rx) = attach_child_io(&mut child, stdin_bytes);
         match wait_for_child_until(&mut child, self.deadline, self.is_cancelled) {

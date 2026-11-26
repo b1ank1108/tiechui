@@ -1436,6 +1436,81 @@ fn chunked_binary_upload_download_zip_archive_conflicts_and_cleanup() {
                 .download_start(1, &root_str, "sym-out/secret.txt")
                 .is_err()
         );
+
+        let slash_up = workspace
+            .upload_start(
+                1,
+                &UploadStartParams {
+                    root: root_str.clone(),
+                    path: "a/b.txt".into(),
+                    overwrite: false,
+                    size: None,
+                },
+            )
+            .unwrap();
+        workspace
+            .upload_write(
+                1,
+                &UploadWriteParams {
+                    transfer_id: slash_up.transfer_id.clone(),
+                    data: STANDARD.encode(b"nested-slash"),
+                },
+            )
+            .unwrap();
+        let slash_fin = workspace.upload_finish(1, &slash_up.transfer_id).unwrap();
+        assert_eq!(slash_fin.path, "a/b.txt");
+
+        let bslash_up = workspace
+            .upload_start(
+                1,
+                &UploadStartParams {
+                    root: root_str.clone(),
+                    path: "a\\b.txt".into(),
+                    overwrite: false,
+                    size: None,
+                },
+            )
+            .unwrap();
+        workspace
+            .upload_write(
+                1,
+                &UploadWriteParams {
+                    transfer_id: bslash_up.transfer_id.clone(),
+                    data: STANDARD.encode(b"literal-backslash"),
+                },
+            )
+            .unwrap();
+        let bslash_fin = workspace.upload_finish(1, &bslash_up.transfer_id).unwrap();
+        assert_eq!(bslash_fin.path, "a\\b.txt");
+
+        let stats = ws::stat_many(root, &["a/b.txt".into(), "a\\b.txt".into()]).unwrap();
+        assert_eq!(stats.len(), 2);
+        assert_eq!(stats[0].size, b"nested-slash".len() as u64);
+        assert_eq!(stats[1].size, b"literal-backslash".len() as u64);
+
+        let dl_bslash = workspace.download_start(1, &root_str, "a\\b.txt").unwrap();
+        assert_eq!(dl_bslash.name, "a\\b.txt");
+        let chunk_bslash = workspace
+            .download_read(
+                1,
+                &DownloadReadParams {
+                    transfer_id: dl_bslash.transfer_id,
+                    chunk_size: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            STANDARD.decode(chunk_bslash.data).unwrap(),
+            b"literal-backslash"
+        );
+        assert_eq!(
+            std::fs::read(root.join("a/b.txt")).unwrap(),
+            b"nested-slash"
+        );
+        assert_eq!(
+            std::fs::read(root.join("a\\b.txt")).unwrap(),
+            b"literal-backslash"
+        );
     }
 
     workspace.close();
