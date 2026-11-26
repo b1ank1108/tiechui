@@ -619,7 +619,7 @@ impl Translator {
         {
             return false;
         }
-        let aborted = self.aborted(&incoming);
+        let aborted = self.aborted(&incoming, failed);
         self.shared.claude_turn.store(false, Ordering::SeqCst);
         if !self.shared.turn_active.swap(false, Ordering::SeqCst) {
             return self
@@ -650,13 +650,16 @@ impl Translator {
         self.out.send_now(BackendEvent::ContextWindow(window)).await
     }
 
-    fn aborted(&self, incoming: &Incoming) -> bool {
-        let interrupt_sent = self.shared.interrupt_sent.swap(false, Ordering::SeqCst);
-        interrupt_sent
-            || incoming
-                .terminal_reason
-                .as_deref()
-                .is_some_and(|reason| reason.starts_with("aborted"))
+    fn aborted(&self, incoming: &Incoming, failed: bool) -> bool {
+        let terminal_aborted = incoming
+            .terminal_reason
+            .as_deref()
+            .is_some_and(|reason| reason.starts_with("aborted"));
+        if terminal_aborted {
+            self.shared.interrupt_sent.store(false, Ordering::SeqCst);
+            return true;
+        }
+        failed && self.shared.interrupt_sent.swap(false, Ordering::SeqCst)
     }
 
     async fn end_result_outside_session_turn(

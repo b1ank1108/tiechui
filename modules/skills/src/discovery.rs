@@ -109,11 +109,14 @@ impl Scan<'_> {
     }
 
     fn matcher(&mut self, dir: &Path) -> Result<Gitignore, ToolError> {
-        let prefix = dir
+        let raw_prefix = dir
             .strip_prefix(&self.root.path)
             .unwrap_or(dir)
-            .to_string_lossy()
-            .replace('\\', "/");
+            .to_string_lossy();
+        #[cfg(windows)]
+        let prefix = raw_prefix.replace('\\', "/");
+        #[cfg(not(windows))]
+        let prefix = raw_prefix.into_owned();
         let prefix = if prefix.is_empty() {
             prefix
         } else {

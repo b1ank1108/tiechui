@@ -137,16 +137,14 @@ async fn git(cwd: &Path, args: &[String], cancel: &CancellationToken) -> Result<
             ),
         ]),
     )?;
-    process.child.stdin.take();
+    process.take_stdin();
     let mut stdout = process
-        .child
-        .stdout
-        .take()
+        .take_stdout()
         .ok_or_else(|| ToolError("missing git stdout".into()))?;
     let operation = async {
         let mut output = String::new();
         stdout.read_to_string(&mut output).await?;
-        if !process.child.wait().await?.success() {
+        if !process.wait().await?.success() {
             return Err(ToolError(format!(
                 "git {} failed",
                 args.first().map_or("", String::as_str)

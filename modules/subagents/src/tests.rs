@@ -444,6 +444,35 @@ async fn default_subagent_uses_build_default_and_rejects_removed_builtins_or_bla
     assert!(err.contains("Unknown agent: scout"), "{err}");
     assert!(err.contains("auditor"), "{err}");
     assert_eq!(h.runner.started.load(Ordering::SeqCst), 1);
+
+    for reserved in ["default", "DEFAULT", " default ", "  DeFaUlT\t"] {
+        let err = h
+            .run_id("reserved", json!({"agent": reserved, "task": "check"}))
+            .await
+            .unwrap_err()
+            .0;
+        assert_eq!(err, definitions::RESERVED_DEFAULT_ERROR, "{reserved}");
+    }
+    for bad_resume in ["DEFAULT", " default ", "   "] {
+        let err = super::dispatch::lookup_resume_agent(
+            &h.service.home,
+            &h.ctx.cwd,
+            bad_resume,
+            &h.ctx.cancel,
+        )
+        .err()
+        .expect("non-canonical reserved or blank resume agent must fail")
+        .0;
+        assert_eq!(err, definitions::RESERVED_DEFAULT_ERROR, "{bad_resume}");
+    }
+    let padded = h
+        .run_id(
+            "padded",
+            json!({"agent": "  auditor ", "task": "padded ok"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(padded.tasks[0].agent, "auditor");
 }
 
 #[tokio::test]

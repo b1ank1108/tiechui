@@ -6,6 +6,7 @@ mod tools;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -182,11 +183,41 @@ fn parse_model_line(line: &str) -> Option<String> {
     valid.then(|| id.to_owned())
 }
 
+const BUILTIN_SLASH_COMMANDS: &[&str] = &[
+    "goal", "compact", "schedule", "browser", "plan", "grill-me", "teamwork", "learn", "boost",
+    "swarm", "logout",
+];
+
+fn is_builtin_slash_command(name: &str) -> bool {
+    let trimmed = name.trim().trim_start_matches('/');
+    BUILTIN_SLASH_COMMANDS
+        .iter()
+        .any(|builtin| trimmed.eq_ignore_ascii_case(builtin))
+}
+
 #[derive(Default)]
 pub struct AgyDialect {
     root: Mutex<Option<PathRoot>>,
     cwd: Mutex<Option<PathBuf>>,
     skills: Mutex<HashSet<String>>,
+    skills_loaded: AtomicBool,
+}
+
+impl AgyDialect {
+    fn cached_skills(&self) -> HashSet<String> {
+        if !self.skills_loaded.load(Ordering::Acquire)
+            && let Some(cwd) = self.cwd.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        {
+            let fresh = skills::discover_skill_names(&cwd);
+            *self.skills.lock().unwrap_or_else(|e| e.into_inner()) = fresh.clone();
+            self.skills_loaded.store(true, Ordering::Release);
+            return fresh;
+        }
+        self.skills
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
 }
 
 #[async_trait]
@@ -198,8 +229,7 @@ impl AcpDialect for AgyDialect {
     fn launch(&self, _launch: &Launch, params: &StartParams) -> Result<AcpLaunchSpec, String> {
         *self.root.lock().unwrap_or_else(|e| e.into_inner()) = Some(PathRoot::new(&params.cwd));
         *self.cwd.lock().unwrap_or_else(|e| e.into_inner()) = Some(params.cwd.clone());
-        *self.skills.lock().unwrap_or_else(|e| e.into_inner()) =
-            skills::discover_skill_names(&params.cwd);
+        self.skills_loaded.store(false, Ordering::Release);
         let mut args = vec!["acp".to_owned()];
         if params.mode.as_deref() == Some("yolo") {
             args.push("--dangerously-skip-permissions".to_owned());
@@ -258,33 +288,33 @@ impl AcpDialect for AgyDialect {
             .eq_ignore_ascii_case("logout")
     }
 
-    fn classify_commands(&self, commands: &mut [CommandInfo]) {
+    async fn prepare_commands(&self) {
         let cwd = self.cwd.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let discovered = match cwd {
-            Some(cwd) => {
-                let fresh = skills::discover_skill_names(&cwd);
-                *self.skills.lock().unwrap_or_else(|e| e.into_inner()) = fresh.clone();
-                fresh
-            }
-            None => self
-                .skills
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone(),
+        let Some(cwd) = cwd else {
+            return;
         };
+        if let Ok(fresh) =
+            tokio::task::spawn_blocking(move || skills::discover_skill_names(&cwd)).await
+        {
+            *self.skills.lock().unwrap_or_else(|e| e.into_inner()) = fresh;
+            self.skills_loaded.store(true, Ordering::Release);
+        }
+    }
+
+    fn classify_commands(&self, commands: &mut [CommandInfo]) {
+        let discovered = self.cached_skills();
+        let mut seen_builtins = HashSet::new();
         for command in commands {
-            if discovered.contains(&command.name) {
+            let builtin = is_builtin_slash_command(&command.name);
+            let first_builtin = builtin && seen_builtins.insert(command.name.to_ascii_lowercase());
+            if !first_builtin && discovered.contains(&command.name) {
                 command.kind = CommandKind::Skill;
             }
         }
     }
 
     fn command_prompt(&self, name: &str, arguments: &str) -> String {
-        let is_skill = self
-            .skills
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(name);
+        let is_skill = !is_builtin_slash_command(name) && self.cached_skills().contains(name);
         let prefix = if is_skill { '$' } else { '/' };
         if arguments.is_empty() {
             format!("{prefix}{name}")
@@ -368,6 +398,66 @@ mod tests {
             root.relativize(Path::new("/etc/hosts").to_str().unwrap()),
             "/etc/hosts"
         );
+        #[cfg(unix)]
+        {
+            let literal_backslash = dir.path().join("src/a\\b.ts");
+            assert_eq!(
+                root.relativize(&literal_backslash.display().to_string()),
+                "src/a\\b.ts"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn builtin_slash_commands_are_not_clobbered_by_colliding_local_skill_names() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".agents/skills/plan")).unwrap();
+        std::fs::write(
+            dir.path().join(".agents/skills/plan/SKILL.md"),
+            "---\nname: plan\n---\nbody\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.path().join(".agents/skills/custom")).unwrap();
+        std::fs::write(
+            dir.path().join(".agents/skills/custom/SKILL.md"),
+            "---\nname: custom\n---\nbody\n",
+        )
+        .unwrap();
+
+        let dialect = AgyDialect::default();
+        dialect
+            .launch(
+                &Launch::default(),
+                &StartParams {
+                    cwd: dir.path().to_path_buf(),
+                    model: None,
+                    thinking: None,
+                    mode: None,
+                    resume: None,
+                },
+            )
+            .unwrap();
+        dialect.prepare_commands().await;
+
+        let mut cmds = vec![
+            CommandInfo {
+                name: "plan".into(),
+                description: "Built-in plan".into(),
+                argument_hint: None,
+                kind: CommandKind::Command,
+            },
+            CommandInfo {
+                name: "custom".into(),
+                description: "Custom skill".into(),
+                argument_hint: None,
+                kind: CommandKind::Command,
+            },
+        ];
+        dialect.classify_commands(&mut cmds);
+        assert_eq!(cmds[0].kind, CommandKind::Command);
+        assert_eq!(cmds[1].kind, CommandKind::Skill);
+        assert_eq!(dialect.command_prompt("plan", "feature"), "/plan feature");
+        assert_eq!(dialect.command_prompt("custom", "now"), "$custom now");
     }
 
     #[test]

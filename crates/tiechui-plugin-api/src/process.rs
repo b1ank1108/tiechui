@@ -80,13 +80,46 @@ pub async fn request(
     }
 }
 
-pub struct ProcessGroup {
-    pub child: Child,
-    _tree: tiechui_tools::exec::Tree,
+#[derive(Clone)]
+pub struct KillHandle(Arc<tiechui_tools::exec::Tree>);
+
+impl KillHandle {
+    pub fn kill(&self) {
+        let _ = self.0.kill();
+    }
 }
+
+pub struct ProcessGroup {
+    child: Option<Child>,
+    tree: Arc<tiechui_tools::exec::Tree>,
+    on_reap: Option<Box<dyn FnOnce() + Send>>,
+}
+
 impl Drop for ProcessGroup {
     fn drop(&mut self) {
-        let _ = self.child.start_kill();
+        let _ = self.tree.kill();
+        let on_reap = self.on_reap.take();
+        let Some(mut child) = self.child.take() else {
+            if let Some(done) = on_reap {
+                done();
+            }
+            return;
+        };
+        let _ = child.start_kill();
+        if matches!(child.try_wait(), Ok(None))
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            runtime.spawn(async move {
+                let _ = child.wait().await;
+                if let Some(done) = on_reap {
+                    done();
+                }
+            });
+            return;
+        }
+        if let Some(done) = on_reap {
+            done();
+        }
     }
 }
 
@@ -127,7 +160,55 @@ impl ProcessGroup {
             result => result,
         };
         let (child, tree) = spawned?;
-        Ok(Self { child, _tree: tree })
+        Ok(Self {
+            child: Some(child),
+            tree: Arc::new(tree),
+            on_reap: None,
+        })
+    }
+
+    pub fn id(&self) -> Option<u32> {
+        self.child.as_ref().and_then(Child::id)
+    }
+
+    pub fn take_stdin(&mut self) -> Option<tokio::process::ChildStdin> {
+        self.child.as_mut()?.stdin.take()
+    }
+
+    pub fn take_stdout(&mut self) -> Option<tokio::process::ChildStdout> {
+        self.child.as_mut()?.stdout.take()
+    }
+
+    pub fn kill_handle(&self) -> KillHandle {
+        KillHandle(self.tree.clone())
+    }
+
+    pub fn on_reap(&mut self, callback: impl FnOnce() + Send + 'static) {
+        self.on_reap = Some(Box::new(callback));
+    }
+
+    pub async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        let child = self
+            .child
+            .as_mut()
+            .ok_or_else(|| std::io::Error::other("process already reaped"))?;
+        let status = child.wait().await;
+        self.child = None;
+        if let Some(done) = self.on_reap.take() {
+            done();
+        }
+        status
+    }
+
+    pub async fn kill_and_wait(&mut self) {
+        let _ = self.tree.kill();
+        if let Some(mut child) = self.child.take() {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+        }
+        if let Some(done) = self.on_reap.take() {
+            done();
+        }
     }
 }
 
@@ -301,17 +382,15 @@ mod tests {
                 &env,
             )
             .unwrap();
-            drop(group.child.stdin.take());
+            drop(group.take_stdin());
             let mut output = String::new();
             group
-                .child
-                .stdout
-                .take()
+                .take_stdout()
                 .unwrap()
                 .read_to_string(&mut output)
                 .await
                 .unwrap();
-            assert!(group.child.wait().await.unwrap().success());
+            assert!(group.wait().await.unwrap().success());
             assert_eq!(output, "\"hello & goodbye\"\r\n");
             assert!(!temp.path().join("goodbye").exists());
             std::fs::remove_file(script).unwrap();
@@ -339,7 +418,7 @@ mod tests {
             &env,
         )
         .unwrap();
-        assert_eq!(group.child.wait().await.unwrap().code(), Some(23));
+        assert_eq!(group.wait().await.unwrap().code(), Some(23));
     }
 
     #[cfg(unix)]
@@ -360,7 +439,7 @@ mod tests {
         )
         .unwrap();
         let parent_group = unsafe { libc::getpgrp() };
-        let id = group.child.id().unwrap() as i32;
+        let id = group.id().unwrap() as i32;
         assert_eq!(unsafe { libc::getpgid(id) }, id);
         assert_ne!(id, parent_group);
         assert_eq!(

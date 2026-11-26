@@ -62,11 +62,12 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("--version") => {
+            log_argv(&args);
             let version = std::env::var(FAKE_CODEX_VERSION).unwrap_or("0.171.0".into());
             println!("codex-cli {version}");
         }
         Some("--sleeper") => std::thread::sleep(Duration::from_secs(600)),
-        Some("app-server") => serve(),
+        Some("app-server") => serve(&args),
         other => {
             eprintln!("fake codex: unexpected arguments {other:?}");
             std::process::exit(2);
@@ -74,9 +75,32 @@ fn main() {
     }
 }
 
-fn serve() {
-    let script = std::fs::read_to_string(std::env::var(FAKE_CODEX_SCRIPT).unwrap()).unwrap();
+fn log_argv(args: &[String]) {
+    fake_runtime::log(
+        &std::env::var(FAKE_CODEX_LOG).ok(),
+        &serde_json::json!({ "argv": args }).to_string(),
+    );
+}
+
+fn launch_index() -> usize {
+    let Ok(path) = std::env::var(FAKE_CODEX_LOG) else {
+        return 0;
+    };
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| line.starts_with("{\"argv\":") && !line.contains("\"--version\""))
+        .count()
+}
+
+fn serve(args: &[String]) {
+    let base = std::env::var(FAKE_CODEX_SCRIPT).unwrap();
+    let numbered = format!("{base}.{}", launch_index());
+    let script = std::fs::read_to_string(&numbered)
+        .or_else(|_| std::fs::read_to_string(&base))
+        .unwrap();
     let log_path = std::env::var(FAKE_CODEX_LOG).ok();
+    log_argv(args);
     let mut sleeper = Command::new(std::env::current_exe().unwrap());
     sleeper
         .arg("--sleeper")

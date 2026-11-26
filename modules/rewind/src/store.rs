@@ -34,6 +34,8 @@ type Files = BTreeMap<String, Option<Version>>;
 struct Manifest {
     version: u32,
     root: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session_id: Option<String>,
     checkpoints: BTreeMap<String, Files>,
     head: Files,
     /// The versions an undone turn had left, by its first anchor.
@@ -218,13 +220,17 @@ impl Store {
     fn load(&self) -> Result<Manifest> {
         let path = self.directory.join("manifest.json");
         match read_json::<Manifest>(&path) {
-            Ok(data) if matches!(data.version, 1 | 2) && data.root == self.root => {
+            Ok(mut data) if matches!(data.version, 1 | 2) && data.root == self.root => {
+                if data.session_id.is_none() {
+                    data.session_id = Some(self.session_id.clone());
+                }
                 Ok(Manifest { version: 2, ..data })
             }
             Ok(_) => Err(ToolError("Invalid rewind manifest".into())),
             Err(_) if !path.try_exists()? => Ok(Manifest {
                 version: 2,
                 root: self.root.clone(),
+                session_id: Some(self.session_id.clone()),
                 checkpoints: BTreeMap::new(),
                 head: BTreeMap::new(),
                 undone: BTreeMap::new(),

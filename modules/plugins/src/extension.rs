@@ -7,7 +7,7 @@ use std::{
     path::Path,
     sync::{
         Arc, Mutex, RwLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -35,6 +35,8 @@ struct State {
     hash: RwLock<Option<String>>,
     freshness: Arc<tokio::sync::Mutex<crate::freshness::Freshness>>,
     peer: RwLock<Option<Arc<Peer>>>,
+    live_groups: Mutex<BTreeMap<u64, process::KillHandle>>,
+    next_group_id: AtomicU64,
     authorized: AtomicBool,
     cancel: CancellationToken,
     startup: CancellationToken,
@@ -80,6 +82,8 @@ impl Extension {
             hash: RwLock::default(),
             freshness: Arc::default(),
             peer: RwLock::default(),
+            live_groups: Mutex::default(),
+            next_group_id: AtomicU64::new(1),
             authorized: AtomicBool::new(false),
             calls: Mutex::new(cancel.child_token()),
             cancel: cancel.clone(),
@@ -110,9 +114,56 @@ impl Extension {
             _ = self.state.startup.cancelled() => {},
         }
     }
+
+    pub fn kill_subprocesses(&self) {
+        let handles: Vec<_> = self
+            .state
+            .live_groups
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        for handle in handles {
+            handle.kill();
+        }
+    }
+
+    pub fn has_live_subprocesses(&self) -> bool {
+        !self
+            .state
+            .live_groups
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    }
+
+    pub async fn wait_stopped(&self) {
+        self.state.finished.cancelled().await;
+        while self.has_live_subprocesses() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
 }
 
 impl State {
+    fn track_group(self: &Arc<Self>, group: &mut process::ProcessGroup) {
+        let id = self.next_group_id.fetch_add(1, Ordering::Relaxed);
+        self.live_groups
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, group.kill_handle());
+        let state = Arc::downgrade(self);
+        group.on_reap(move || {
+            if let Some(state) = state.upgrade() {
+                state
+                    .live_groups
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&id);
+            }
+        });
+    }
     fn status(&self, text: String) {
         let status = PluginStatus {
             plugin: self.plugin.name.clone(),
@@ -230,7 +281,8 @@ impl State {
             let connection = self.cancel.child_token();
             let mut spawned = None;
             let result = async {
-                let group = process::ProcessGroup::spawn(&self.plugin.root.join(&extension.command), &extension.args, &self.plugin.root, &[], &BTreeMap::new())?;
+                let mut group = process::ProcessGroup::spawn(&self.plugin.root.join(&extension.command), &extension.args, &self.plugin.root, &[], &BTreeMap::new())?;
+                self.track_group(&mut group);
                 let peer = Peer::start(group, self.clone(), connection.clone())?;
                 spawned = Some(peer.clone());
                 process::deadline(Duration::from_secs(10), connection.clone(), async {

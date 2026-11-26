@@ -585,8 +585,11 @@ fn canonical_root_dir(root: &Path) -> Result<PathBuf> {
 }
 
 fn parse_relative_parts(raw: &str) -> Result<Vec<OsString>> {
+    #[cfg(windows)]
     let normalized = raw.replace('\\', "/");
-    let parts: Option<Vec<OsString>> = Path::new(&normalized)
+    #[cfg(not(windows))]
+    let normalized = raw;
+    let parts: Option<Vec<OsString>> = Path::new(normalized)
         .components()
         .map(|comp| match comp {
             Component::Normal(part) => Some(part.to_owned()),

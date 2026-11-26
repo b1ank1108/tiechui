@@ -45,7 +45,11 @@ impl PathRoot {
 
     fn strip_base(&self, candidate: &Path, base: &Path) -> Option<String> {
         let rel = candidate.strip_prefix(base).ok()?;
-        let rendered = rel.to_str()?.replace('\\', "/");
+        let raw = rel.to_str()?;
+        #[cfg(windows)]
+        let rendered = raw.replace('\\', "/");
+        #[cfg(not(windows))]
+        let rendered = raw.to_owned();
         if rendered.is_empty() {
             Some(".".into())
         } else {

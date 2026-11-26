@@ -233,8 +233,10 @@ pub fn run(name: &'static str) {
             && let Err(error) = runtime.block_on(mcp::run(command, args))
         {
             eprintln!("{name}: {error}");
+            runtime.shutdown_timeout(std::time::Duration::from_millis(250));
             std::process::exit(2);
         }
+        runtime.shutdown_timeout(std::time::Duration::from_millis(250));
         return;
     }
     if let Some(("plugin", args)) = matches.subcommand() {
@@ -248,6 +250,7 @@ pub fn run(name: &'static str) {
                 _ = tokio::signal::ctrl_c() => { cancel.cancel(); Err("Operation aborted".into()) }
             }
         });
+        runtime.shutdown_timeout(std::time::Duration::from_millis(250));
         if let Err(error) = result {
             eprintln!("{name}: {error}");
             std::process::exit(2);
@@ -261,5 +264,8 @@ pub fn run(name: &'static str) {
         None => runtime.block_on(interactive::run(&matches)),
         Some(_) => return,
     };
-    std::process::exit(code);
+    runtime.shutdown_timeout(std::time::Duration::from_millis(250));
+    if code != 0 {
+        std::process::exit(code);
+    }
 }
