@@ -326,23 +326,27 @@ fn queued_steer_output(task_id: &str, task_name: &Option<String>) -> ToolOutput 
     }
 }
 
-fn lookup_resume_agent(
+pub(crate) fn lookup_resume_agent(
     home: &Path,
     cwd: &Path,
     agent_name: &str,
     cancel: &CancellationToken,
 ) -> Result<Option<definitions::Definition>, ToolError> {
-    if agent_name == "default" {
+    if agent_name == definitions::RESERVED_DEFAULT_NAME {
         return Ok(None);
     }
+    let key = agent_name.trim();
+    if key.is_empty() || definitions::is_reserved_name(key) {
+        return Err(ToolError(definitions::RESERVED_DEFAULT_ERROR.into()));
+    }
     let catalog = definitions::discover_catalog(home, cwd, "both", cancel)?;
-    if let Some((path, reason)) = catalog.invalid.get(agent_name) {
+    if let Some((path, reason)) = catalog.invalid.get(key) {
         return Err(ToolError(format!(
-            "Invalid agent definition '{agent_name}' in {}: {reason}",
+            "Invalid agent definition '{key}' in {}: {reason}",
             path.display()
         )));
     }
-    Ok(catalog.agents.get(agent_name).cloned())
+    Ok(catalog.agents.get(key).cloned())
 }
 
 pub(crate) fn agent_model_label(task: &AgentTask) -> String {

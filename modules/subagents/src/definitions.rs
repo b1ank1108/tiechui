@@ -130,8 +130,15 @@ fn extract_frontmatter(text: &str) -> Result<(YamlOwned, String), ParseFailure> 
 
 fn parse(text: &str, project: bool, path: PathBuf) -> Result<Definition, ParseFailure> {
     let (doc, prompt) = extract_frontmatter(text)?;
-    let name = parse_required_string(&doc, "name")
+    let raw_name = parse_required_string(&doc, "name")
         .map_err(|reason| ParseFailure { name: None, reason })?;
+    let name = raw_name.trim().to_owned();
+    if name.is_empty() {
+        return Err(ParseFailure {
+            name: None,
+            reason: "missing or invalid `name`".into(),
+        });
+    }
     if is_reserved_name(&name) {
         return Err(ParseFailure {
             name: Some(RESERVED_DEFAULT_NAME.into()),
@@ -169,12 +176,17 @@ fn record_parsed(catalog: &mut Catalog, path: PathBuf, parsed: Result<Definition
             if let Some(name) = failure.name {
                 catalog.agents.remove(&name);
                 catalog.invalid.insert(name, (path, failure.reason));
-            } else if let Some(stem) = path.file_stem().and_then(|s| s.to_str())
-                && !catalog.agents.contains_key(stem)
-            {
-                catalog
-                    .invalid
-                    .insert(stem.to_owned(), (path, failure.reason));
+            } else if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                let key = if is_reserved_name(stem) {
+                    RESERVED_DEFAULT_NAME
+                } else {
+                    stem.trim()
+                };
+                if !key.is_empty() && !catalog.agents.contains_key(key) {
+                    catalog
+                        .invalid
+                        .insert(key.to_owned(), (path, failure.reason));
+                }
             }
         }
     }
