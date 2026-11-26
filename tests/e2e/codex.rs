@@ -3478,3 +3478,164 @@ async fn fake_codex_wildcard_expect_matches_any_value_and_still_rejects_mismatch
     assert_eq!(output.status.code(), Some(3));
     assert!(!bad.mismatches().is_empty());
 }
+
+#[tokio::test]
+async fn retracting_steer_while_turn_start_is_pending_cancels_dispatch_before_codex_sees_it() {
+    let fixture = Fixture::new();
+    let mut steps = handshake(("untrusted", "read-only"));
+    steps.extend([
+        expect(json!({"method": "turn/start", "params": {
+            "threadId": THREAD, "input": [{"type": "text", "text": "first"}]}})),
+        json!({"sleep_ms": 250}),
+        answer(json!({"turn": {"id": TURN, "items": [], "status": "inProgress"}})),
+        notify(
+            "turn/started",
+            json!({"threadId": THREAD, "turn": {"id": TURN, "items": [], "status": "inProgress"}}),
+        ),
+    ]);
+    steps.extend(agent_text("msg-1", TURN, &["only first"]));
+    steps.push(turn_done(TURN, "completed"));
+    fixture.script(steps);
+
+    let mut client = fixture.client();
+    let opened = open(&mut client, &fixture, None).await;
+    let thread = opened.thread_id.0.clone();
+
+    submit(&mut client, &thread, "first", "follow_up").await;
+    until_turn_started(&mut client).await;
+
+    let steer_res = client
+        .ok(
+            "session/submit",
+            json!({
+                "thread_id": thread,
+                "op": {
+                    "kind": "user_input",
+                    "delivery": "steer",
+                    "content": [{"kind": "text", "text": "never send me"}]
+                }
+            }),
+        )
+        .await;
+    let steer_sub = steer_res["submission_id"].as_str().unwrap().to_owned();
+    client
+        .ok(
+            "session/submit",
+            json!({
+                "thread_id": thread,
+                "op": {
+                    "kind": "retract",
+                    "submission_ids": [steer_sub]
+                }
+            }),
+        )
+        .await;
+
+    let done = client.until(is_completed).await;
+    assert_eq!(completed_status(&done), TurnStatus::Completed);
+    assert!(
+        !fixture
+            .received()
+            .iter()
+            .any(|frame| frame["method"] == "turn/steer"),
+        "cancelled pending steer must never be sent to codex: {:?}",
+        fixture.received()
+    );
+    assert_script_followed(&fixture);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn expired_interrupt_and_hung_turn_start_isolate_codex_group_and_resume_cleanly() {
+    let fixture = Fixture::new();
+    let (pid0, child0) = (fixture.path("codex0.pid"), fixture.path("child0.pid"));
+    let (pid1, child1) = (fixture.path("codex1.pid"), fixture.path("child1.pid"));
+
+    let mut launch0 = vec![json!({"self_pid": pid0}), json!({"grandchild": child0})];
+    launch0.extend(handshake(("untrusted", "read-only")));
+    launch0.extend(turn_start("hang interrupt", TURN));
+    launch0.extend([
+        expect(json!({"method": "turn/interrupt", "params": {
+            "threadId": THREAD, "turnId": TURN}})),
+        json!({"hang": true}),
+    ]);
+    fixture.script_for_launch(0, launch0);
+
+    let respawn_handshake = || {
+        vec![
+            expect(json!({"method": "initialize"})),
+            answer(json!({"userAgent": "fake/0.171.0 (test)"})),
+            expect(json!({"method": "initialized"})),
+            expect(json!({"method": "thread/resume", "params": {"threadId": THREAD}})),
+            answer(thread_response()),
+        ]
+    };
+
+    let mut launch1 = vec![json!({"self_pid": pid1}), json!({"grandchild": child1})];
+    launch1.extend(respawn_handshake());
+    launch1.extend([
+        expect(json!({"method": "turn/start", "params": {
+            "threadId": THREAD, "input": [{"type": "text", "text": "hang start"}]}})),
+        json!({"hang": true}),
+    ]);
+    fixture.script_for_launch(1, launch1);
+
+    let mut launch2 = respawn_handshake();
+    launch2.extend(turn_start("recovered", "turn-3"));
+    launch2.extend(agent_text("msg-3", "turn-3", &["fresh codex ok"]));
+    launch2.push(turn_done("turn-3", "completed"));
+    fixture.script_for_launch(2, launch2);
+    fixture.script(vec![]);
+
+    let mut client = fixture.client_with(&[
+        ("CHUI_EXTERNAL_INTERRUPT_WINDOW_MS", "300"),
+        ("CHUI_CODEX_REQUEST_TIMEOUT_MS", "450"),
+    ]);
+    let opened = open(&mut client, &fixture, None).await;
+    let thread = opened.thread_id.0.clone();
+
+    submit(&mut client, &thread, "hang interrupt", "follow_up").await;
+    let turn1_events = client
+        .until(|kind| matches!(kind, EventKind::TurnStarted { .. }))
+        .await;
+    let EventKind::TurnStarted { turn: t1 } = &turn1_events.last().unwrap().event.event else {
+        unreachable!()
+    };
+    let (p0, g0) = (pid_in(&pid0), pid_in(&child0));
+    assert!(alive(p0) && alive(g0));
+
+    client
+        .ok("session/submit", interrupt(&thread, &t1.id))
+        .await;
+    let interrupted = client.until(is_completed).await;
+    assert_eq!(completed_status(&interrupted), TurnStatus::Interrupted);
+    assert!(gone(p0).await, "hung codex 0 reaped after interrupt expiry");
+    assert!(gone(g0).await, "hung codex 0 grandchild reaped");
+
+    submit(&mut client, &thread, "hang start", "follow_up").await;
+    let failed = client.until(is_completed).await;
+    assert_eq!(completed_status(&failed), TurnStatus::Failed);
+    let (p1, g1) = (pid_in(&pid1), pid_in(&child1));
+    assert!(
+        gone(p1).await,
+        "hung codex 1 reaped after turn/start timeout"
+    );
+    assert!(gone(g1).await, "hung codex 1 grandchild reaped");
+
+    submit(&mut client, &thread, "recovered", "follow_up").await;
+    let recovered = client.until(is_completed).await;
+    assert_eq!(completed_status(&recovered), TurnStatus::Completed);
+    assert!(
+        known(&recovered).iter().any(|item| matches!(
+            item,
+            KnownItem::AssistantMessage { text, .. } if text == "fresh codex ok"
+        )),
+        "expected clean turn after respawn: {:?}",
+        known(&recovered)
+    );
+    assert!(
+        fixture.mismatches().is_empty(),
+        "{:?}",
+        fixture.mismatches()
+    );
+}

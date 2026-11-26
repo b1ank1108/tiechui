@@ -2,13 +2,15 @@
 //! usage, and the server's requests for approval. Frames of sub-agent threads never start or end
 //! a root turn; `agents` maps them to sub-agent items, status updates and approvals.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tiechui_protocol::{ApprovalDecision, ApprovalRequest, ItemId, KnownItem, TurnStatus};
 use tokio::sync::{Notify, mpsc, watch};
+use tokio_util::sync::CancellationToken;
 
 use super::debug;
 use super::items;
@@ -37,11 +39,36 @@ pub struct TurnState {
 
 impl TurnState {
     pub fn record_turn_id_if_unset(&mut self, id: String) {
-        if self.awaiting_turn_started {
+        if self.awaiting_turn_started && self.active.is_none() {
             self.active = Some(id);
             self.awaiting_turn_started = false;
         }
     }
+}
+
+fn apply_root_turn_started(state: &mut TurnState, turn_id: &str) -> bool {
+    if state.generation > 0
+        && !state.awaiting_turn_started
+        && state.active.as_deref() != Some(turn_id)
+    {
+        return false;
+    }
+    if state.active.is_none() {
+        state.active = Some(turn_id.to_owned());
+    }
+    if state.active.as_deref() == Some(turn_id) && state.awaiting_turn_started {
+        state.awaiting_turn_started = false;
+        state.started_gen = state.generation;
+    }
+    true
+}
+
+fn is_inactive_turn_end(state: &TurnState) -> bool {
+    if state.active.is_some() || state.generation == 0 {
+        return false;
+    }
+    (state.awaiting_turn_started && state.started_gen < state.generation)
+        || state.completed_gen == state.generation
 }
 
 pub struct Pending {
@@ -77,8 +104,14 @@ pub struct Shared {
     pub turn: watch::Sender<TurnState>,
     pub approvals: Mutex<HashMap<String, Pending>>,
     pub first_frame: Notify,
+    isolated: AtomicBool,
+    abandoned_turns: Mutex<HashSet<String>>,
+    abandoned_turn_starts: Mutex<HashSet<i64>>,
     pending_turn_starts: Mutex<HashMap<i64, u64>>,
     pending_steers: Mutex<HashMap<i64, u64>>,
+    waiting_steers: Mutex<HashMap<u64, CancellationToken>>,
+    pending_interrupts: Mutex<HashSet<i64>>,
+    waiting_interrupts: AtomicUsize,
 }
 
 impl Default for Shared {
@@ -88,8 +121,14 @@ impl Default for Shared {
             turn: watch::channel(TurnState::default()).0,
             approvals: Mutex::default(),
             first_frame: Notify::new(),
+            isolated: AtomicBool::new(false),
+            abandoned_turns: Mutex::default(),
+            abandoned_turn_starts: Mutex::default(),
             pending_turn_starts: Mutex::default(),
             pending_steers: Mutex::default(),
+            waiting_steers: Mutex::default(),
+            pending_interrupts: Mutex::default(),
+            waiting_interrupts: AtomicUsize::new(0),
         }
     }
 }
@@ -102,6 +141,108 @@ impl Shared {
             .clone()
     }
 
+    pub fn is_isolated(&self) -> bool {
+        self.isolated.load(Ordering::SeqCst)
+    }
+
+    pub fn mark_isolated(&self) {
+        self.isolated.store(true, Ordering::SeqCst);
+        let _ = self.abandon_turn();
+        self.pending_interrupts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.waiting_interrupts.store(0, Ordering::SeqCst);
+    }
+
+    pub fn abandon_turn(&self) -> bool {
+        let mut prev_active = None;
+        let mut had_awaiting = false;
+        self.turn.send_modify(|state| {
+            prev_active = state.active.take();
+            had_awaiting = std::mem::replace(&mut state.awaiting_turn_started, false);
+            state.completed_gen = state.generation;
+        });
+        if let Some(turn_id) = prev_active {
+            self.record_abandoned_turn(turn_id);
+        }
+        let stale_starts: Vec<i64> = self
+            .pending_turn_starts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+            .map(|(rpc_id, _)| rpc_id)
+            .collect();
+        if !stale_starts.is_empty() {
+            self.abandoned_turn_starts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend(stale_starts);
+        }
+        for (_, token) in self
+            .waiting_steers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+        {
+            token.cancel();
+        }
+        self.pending_steers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        let unanswered_interrupt = !self
+            .pending_interrupts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+            || self.waiting_interrupts.load(Ordering::SeqCst) > 0;
+        had_awaiting || unanswered_interrupt
+    }
+
+    pub fn insert_pending_interrupt(&self, rpc_id: i64) {
+        self.pending_interrupts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(rpc_id);
+    }
+
+    pub fn take_pending_interrupt(&self, rpc_id: i64) -> bool {
+        self.pending_interrupts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&rpc_id)
+    }
+
+    pub fn begin_waiting_interrupt(&self) {
+        self.waiting_interrupts.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub fn finish_waiting_interrupt(&self) {
+        self.waiting_interrupts.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    pub fn record_abandoned_turn(&self, turn_id: String) {
+        self.abandoned_turns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(turn_id);
+    }
+
+    pub fn is_abandoned_turn(&self, turn_id: &str) -> bool {
+        self.abandoned_turns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(turn_id)
+    }
+
+    pub fn take_abandoned_turn_start(&self, rpc_id: i64) -> bool {
+        self.abandoned_turn_starts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&rpc_id)
+    }
+
     pub fn take_approval(&self, id: &str) -> Option<Pending> {
         self.approvals().remove(id)
     }
@@ -112,15 +253,29 @@ impl Shared {
 
     pub fn begin_turn_start(&self, rpc_id: i64) -> u64 {
         let mut generation = 0;
+        let mut prev_active = None;
         self.turn.send_modify(|state| {
+            prev_active = state.active.take();
             state.generation += 1;
             state.awaiting_turn_started = true;
             generation = state.generation;
         });
-        self.pending_turn_starts
+        if let Some(turn_id) = prev_active {
+            self.record_abandoned_turn(turn_id);
+        }
+        let mut pending = self
+            .pending_turn_starts
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(rpc_id, generation);
+            .unwrap_or_else(|e| e.into_inner());
+        let stale: Vec<i64> = pending.drain().map(|(old_id, _)| old_id).collect();
+        pending.insert(rpc_id, generation);
+        drop(pending);
+        if !stale.is_empty() {
+            self.abandoned_turn_starts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend(stale);
+        }
         generation
     }
 
@@ -137,12 +292,17 @@ impl Shared {
     }
 
     pub fn record_turn_start_id(&self, generation: u64, id: String) {
+        let mut accepted = false;
         self.turn.send_modify(|state| {
             if state.generation == generation && state.completed_gen < generation {
-                state.record_turn_id_if_unset(id);
+                state.record_turn_id_if_unset(id.clone());
                 state.started_gen = state.started_gen.max(generation);
+                accepted = state.active.as_deref() == Some(id.as_str());
             }
         });
+        if !accepted {
+            self.record_abandoned_turn(id);
+        }
     }
 
     pub fn fail_unstarted_turn(&self, generation: u64) -> bool {
@@ -157,6 +317,38 @@ impl Shared {
             }
         });
         failed
+    }
+
+    pub fn register_waiting_steer(&self, steer_id: u64) -> CancellationToken {
+        let token = CancellationToken::new();
+        self.waiting_steers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(steer_id, token.clone());
+        token
+    }
+
+    pub fn claim_waiting_steer(&self, steer_id: u64) -> bool {
+        self.waiting_steers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&steer_id)
+            .is_some_and(|token| !token.is_cancelled())
+    }
+
+    pub fn cancel_steer(&self, steer_id: u64) {
+        if let Some(token) = self
+            .waiting_steers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&steer_id)
+        {
+            token.cancel();
+        }
+        self.pending_steers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, id| *id != steer_id);
     }
 
     pub fn insert_pending_steer(&self, rpc_id: i64, steer_id: u64) {
@@ -176,6 +368,11 @@ impl Shared {
 
 fn rpc_id_i64(id: &Value) -> Option<i64> {
     id.as_i64().or_else(|| id.as_str()?.parse().ok())
+}
+
+enum TrackedResponse {
+    Handled(bool),
+    Unhandled(Result<Value, RpcError>),
 }
 
 pub(super) struct ToolStub<Id = String> {
@@ -252,6 +449,9 @@ impl Translator {
     }
 
     async fn exited(&mut self) {
+        if self.shared.is_isolated() {
+            return;
+        }
         self.out.flush().await;
         let detail = self.stderr.detail();
         self.out
@@ -272,6 +472,9 @@ impl Translator {
     }
 
     async fn frame(&mut self, frame: &[u8]) -> bool {
+        if self.shared.is_isolated() {
+            return false;
+        }
         self.shared.first_frame.notify_one();
         let incoming: Incoming = match serde_json::from_slice(frame) {
             Ok(incoming) => incoming,
@@ -300,15 +503,47 @@ impl Translator {
             (None, None) => Ok(Value::Null),
         };
         if let Some(rpc_id) = rpc_id_i64(&id) {
-            if let Some(generation) = self.shared.take_pending_turn_start(rpc_id) {
-                return self.on_turn_start_response(generation, outcome).await;
-            }
-            if let Some(steer_id) = self.shared.take_pending_steer(rpc_id) {
-                return self.on_steer_response(steer_id, outcome).await;
+            match self.dispatch_tracked_response(rpc_id, outcome).await {
+                TrackedResponse::Handled(alive) => return alive,
+                TrackedResponse::Unhandled(rest) => {
+                    self.rpc.resolve(&id, rest);
+                    return true;
+                }
             }
         }
         self.rpc.resolve(&id, outcome);
         true
+    }
+
+    async fn dispatch_tracked_response(
+        &mut self,
+        rpc_id: i64,
+        outcome: Result<Value, RpcError>,
+    ) -> TrackedResponse {
+        if self.shared.take_abandoned_turn_start(rpc_id) {
+            self.record_abandoned_start_id(outcome);
+            return TrackedResponse::Handled(true);
+        }
+        if let Some(generation) = self.shared.take_pending_turn_start(rpc_id) {
+            return TrackedResponse::Handled(
+                self.on_turn_start_response(generation, outcome).await,
+            );
+        }
+        if let Some(steer_id) = self.shared.take_pending_steer(rpc_id) {
+            return TrackedResponse::Handled(self.on_steer_response(steer_id, outcome).await);
+        }
+        if self.shared.take_pending_interrupt(rpc_id) {
+            return TrackedResponse::Handled(true);
+        }
+        TrackedResponse::Unhandled(outcome)
+    }
+
+    fn record_abandoned_start_id(&self, outcome: Result<Value, RpcError>) {
+        if let Ok(value) = outcome
+            && let Ok(response) = serde_json::from_value::<TurnResponse>(value)
+        {
+            self.shared.record_abandoned_turn(response.turn.id);
+        }
     }
 
     async fn on_turn_start_response(
@@ -383,14 +618,24 @@ impl Translator {
             return true;
         };
         if self.is_root(&note.thread_id) {
-            self.shared.turn.send_modify(|state| {
-                state.active = Some(note.turn.id);
-                state.awaiting_turn_started = false;
-                state.started_gen = state.generation;
-            });
+            self.accept_root_turn_started(note.turn.id);
             return true;
         }
         self.agent_turn_started(&note.thread_id).await
+    }
+
+    fn accept_root_turn_started(&self, turn_id: String) {
+        if self.shared.is_abandoned_turn(&turn_id) {
+            debug(&format!("dropped turn/started of abandoned turn {turn_id}"));
+            return;
+        }
+        let mut abandoned = false;
+        self.shared.turn.send_modify(|state| {
+            abandoned = !apply_root_turn_started(state, &turn_id);
+        });
+        if abandoned {
+            self.shared.record_abandoned_turn(turn_id);
+        }
     }
 
     async fn on_turn_completed(&mut self, params: Value) -> bool {
@@ -513,13 +758,26 @@ impl Translator {
     }
 
     fn is_stale_turn_end(&self, turn_id: &str) -> bool {
-        if self.last_completed.as_deref() == Some(turn_id) {
+        if self.shared.is_isolated()
+            || self.last_completed.as_deref() == Some(turn_id)
+            || self.shared.is_abandoned_turn(turn_id)
+        {
             return true;
         }
-        let active = self.shared.turn.borrow().active.clone();
-        if active.is_some_and(|active| active != turn_id) {
+        let state = self.shared.turn.borrow().clone();
+        if state
+            .active
+            .as_deref()
+            .is_some_and(|active| active != turn_id)
+        {
             debug(&format!(
                 "dropped the end of turn {turn_id}, not the active one"
+            ));
+            return true;
+        }
+        if is_inactive_turn_end(&state) {
+            debug(&format!(
+                "dropped the end of turn {turn_id} outside an active turn"
             ));
             return true;
         }

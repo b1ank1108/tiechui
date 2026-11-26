@@ -110,6 +110,7 @@ impl Driver for FakeDriver {
             events: None,
             next_turn: 0,
             next_steer: 1,
+            pending_steers: HashMap::new(),
             shared: Arc::default(),
             model: catalogue().remove(0),
         }))
@@ -128,6 +129,7 @@ struct FakeBackend {
     events: Option<mpsc::Sender<BackendEvent>>,
     next_turn: usize,
     next_steer: u64,
+    pending_steers: HashMap<u64, tokio::task::JoinHandle<()>>,
     shared: Arc<Shared>,
     model: ModelInfo,
 }
@@ -245,11 +247,12 @@ impl Backend for FakeBackend {
             .collect();
         self.log(&format!("steer {text}"));
         if let Some(delay) = self.script["steer_delay_ms"].as_u64() {
+            self.pending_steers.retain(|_, task| !task.is_finished());
             let id = self.next_steer;
             self.next_steer += 1;
             let events = self.events.clone().ok_or("the backend is not started")?;
             let reject = self.script["steer"] == "reject";
-            tokio::spawn(async move {
+            let handle = tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(delay)).await;
                 let outcome = if reject {
                     SteerOutcome::Rejected("the script rejects steering".into())
@@ -260,6 +263,7 @@ impl Backend for FakeBackend {
                     .send(BackendEvent::SteerResolved { id, outcome })
                     .await;
             });
+            self.pending_steers.insert(id, handle);
             return Ok(Steered::Pending(id));
         }
         Ok(if self.script["steer"] == "reject" {
@@ -267,6 +271,13 @@ impl Backend for FakeBackend {
         } else {
             Steered::Accepted
         })
+    }
+
+    fn cancel_steer(&mut self, steer_id: u64) {
+        self.log(&format!("cancel_steer {steer_id}"));
+        if let Some(task) = self.pending_steers.remove(&steer_id) {
+            task.abort();
+        }
     }
 
     async fn interrupt(&mut self) -> Result<(), String> {
