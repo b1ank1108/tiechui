@@ -102,6 +102,8 @@ export type BotDeleteResult = { bot_id: string, deleted_folder: boolean, path: s
 
 export type BotListParams = Record<string, never>;
 
+export type BotProjectEntry = { id: string, name: string, path: string, };
+
 export type BotRecord = { id: string, name: string, slug: string, avatar: string | null, runtime: string, model: string | null, thinking: ThinkingLevel | null, permission_mode: string | null, chat_session_id: ThreadId | null, 
 /**
  * Computed dynamically from `$TIECHUI_HOME/bots/<slug>`.
@@ -120,7 +122,53 @@ export type BotResetHomeParams = { bot_id: string, runtime?: string | null, mode
 
 export type BotResetHomeResult = { bot: BotRecord, session: SessionSummary, previous_session_id?: ThreadId | null, };
 
+export type BotSyncProjectsParams = { projects: Array<BotProjectEntry>, };
+
+export type BotSyncProjectsResult = { projects: Array<BotProjectEntry>, };
+
 export type BotUpdateParams = { bot_id: string, name?: string | null, avatar?: string | null, sidebar_order?: number | null, chat_session_id?: ThreadId | null, runtime?: string | null, model?: string | null, thinking?: ThinkingLevel | null, permission_mode?: string | null, };
+
+export type BotWorktreeApproveParams = { 
+/**
+ * Worktree session id, worktree name, or worktree path.
+ */
+target: string, approval_id?: ApprovalId, decision: ApprovalDecision, };
+
+export type BotWorktreeApproveResult = { session_id: ThreadId, approval_id: ApprovalId, submission_id: SubmissionId, };
+
+export type BotWorktreeItem = { worktree: WorktreeEntry, project_name?: string, session_id?: ThreadId, title?: string, runtime?: string, state: string, pending_approval_id?: ApprovalId, modified: number, };
+
+export type BotWorktreeListParams = { bot_id?: string, project?: string, };
+
+export type BotWorktreeListResult = { worktrees: Array<BotWorktreeItem>, };
+
+export type BotWorktreeReleaseParams = { path: string, };
+
+export type BotWorktreeReleaseResult = { path: string, released: boolean, };
+
+export type BotWorktreeSendParams = { 
+/**
+ * Worktree session id, worktree name, or worktree path.
+ */
+target: string, message: string, };
+
+export type BotWorktreeSendResult = { session_id: ThreadId, worktree_path: string, delivery: string, submission_id: SubmissionId, };
+
+export type BotWorktreeStartParams = { 
+/**
+ * Same-host registered Git project name, id, or absolute path.
+ */
+project: string, prompt: string, base_branch?: string, runtime?: string, model?: string, thinking?: ThinkingLevel, };
+
+export type BotWorktreeStartResult = { session_id: ThreadId, project_name: string, worktree: WorktreeEntry, runtime: string, };
+
+export type BotWorktreeStopParams = { 
+/**
+ * Worktree session id, worktree name, or worktree path.
+ */
+target: string, };
+
+export type BotWorktreeStopResult = { session_id: ThreadId, turn_id: TurnId, submission_id: SubmissionId, };
 
 export type BotsChanged = { bots: Array<BotRecord>, };
 
@@ -861,7 +909,15 @@ runtime?: string,
  */
 capabilities?: RuntimeCapabilities, };
 
-export type SessionWorktree = { path: string, name: string, branch: string, base_branch: string, };
+export type SessionWorktree = { path: string, name: string, branch: string, base_branch: string, 
+/**
+ * Owning Bot id while this worktree belongs to a Bot.
+ */
+owner_bot_id?: string, 
+/**
+ * Originating Bot session id notified on background completion or approval wait.
+ */
+coordinator_session_id?: ThreadId, };
 
 export type ShellDetail = { id: string, output: string, log_path: string | null, };
 
@@ -1113,7 +1169,15 @@ export type WorktreeEntry = { name: string, path: string, project_root: string, 
 /**
  * Unix milliseconds when the worktree was created.
  */
-created_at: number, post_create: PostCreateResult, };
+created_at: number, post_create: PostCreateResult, 
+/**
+ * Owning Bot id while this worktree belongs to a Bot.
+ */
+owner_bot_id?: string, 
+/**
+ * Originating Bot session id notified on background completion or approval wait.
+ */
+coordinator_session_id?: ThreadId, };
 
 export type WorktreeListParams = { root?: string | null, };
 

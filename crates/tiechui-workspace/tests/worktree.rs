@@ -2151,3 +2151,96 @@ fn outside_dir(temp: &tempfile::TempDir) -> PathBuf {
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
+
+#[test]
+fn bot_worktree_ownership_persists_releases_and_cleans_up_independently() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let repo = temp.path().join("bot-target-repo");
+    init_repo(&repo);
+    let env = BTreeMap::new();
+
+    let coord_a = tiechui_protocol::ThreadId("sess-coord-a".into());
+    let coord_b = tiechui_protocol::ThreadId("sess-coord-b".into());
+    let coord_main = tiechui_protocol::ThreadId("sess-bot-main".into());
+
+    let wt_a = ws::create_bot_worktree_with_options(
+        &home,
+        &repo,
+        ws::CreateWorktreeOptions::default(),
+        "release-bot",
+        &coord_a,
+        &env,
+    )
+    .unwrap();
+    let wt_b = ws::create_bot_worktree_with_options(
+        &home,
+        &repo,
+        ws::CreateWorktreeOptions::default(),
+        "release-bot",
+        &coord_b,
+        &env,
+    )
+    .unwrap();
+    let wt_other = ws::create_bot_worktree_with_options(
+        &home,
+        &repo,
+        ws::CreateWorktreeOptions::default(),
+        "ops-bot",
+        &coord_a,
+        &env,
+    )
+    .unwrap();
+
+    assert_eq!(wt_a.owner_bot_id.as_deref(), Some("release-bot"));
+    assert_eq!(wt_a.coordinator_session_id, Some(coord_a.clone()));
+    let sess_wt_a = ws::session_worktree(&home, Path::new(&wt_a.path)).unwrap();
+    assert_eq!(sess_wt_a.owner_bot_id.as_deref(), Some("release-bot"));
+    assert_eq!(sess_wt_a.coordinator_session_id, Some(coord_a));
+
+    assert!(ws::update_worktree_coordinator(&home, Path::new(&wt_a.path), coord_main.clone()).unwrap());
+    let updated_a = ws::session_worktree(&home, Path::new(&wt_a.path)).unwrap();
+    assert_eq!(updated_a.coordinator_session_id, Some(coord_main));
+
+    // Keep wt_b dirty and wt_other active while wt_a is clean and idle; idle cleanup must judge each Bot worktree independently.
+    std::fs::write(Path::new(&wt_b.path).join("dirty.txt"), "dirty\n").unwrap();
+    let live_other = [ws::LiveWorktreeSession {
+        session_id: "sess-other-live".into(),
+        cwd: PathBuf::from(&wt_other.path),
+        path: None,
+        title: Some("Other task".into()),
+    }];
+    let cleanup = ws::cleanup_worktrees_with_env(
+        &home,
+        ws::WorktreeCleanupPolicy {
+            auto_clean_idle_days: Some(7),
+            auto_clean_on_session_delete: false,
+        },
+        &live_other,
+        wt_a.created_at + 8 * 86_400_000,
+        &env,
+    )
+    .unwrap();
+    assert!(cleanup.removed.iter().any(|r| r.path == wt_a.path));
+    assert!(!Path::new(&wt_a.path).exists());
+    assert!(Path::new(&wt_b.path).is_dir());
+    assert!(Path::new(&wt_other.path).is_dir());
+
+    // Releasing a single worktree clears Bot ownership while preserving the checkout.
+    assert!(ws::release_worktree_bot_owner(&home, Path::new(&wt_other.path)).unwrap());
+    assert!(!ws::release_worktree_bot_owner(&home, Path::new(&wt_other.path)).unwrap());
+    let released_other = ws::session_worktree(&home, Path::new(&wt_other.path)).unwrap();
+    assert_eq!(released_other.owner_bot_id, None);
+    assert_eq!(released_other.coordinator_session_id, None);
+    assert!(Path::new(&wt_other.path).is_dir());
+
+    // Bulk release on Bot deletion clears remaining ownership for that Bot without deleting checkouts.
+    let count = ws::release_all_bot_worktrees(&home, "release-bot").unwrap();
+    assert_eq!(count, 1);
+    let released_b = ws::managed_worktree_with_env(&home, Path::new(&wt_b.path), &env)
+        .unwrap()
+        .unwrap();
+    assert_eq!(released_b.owner_bot_id, None);
+    assert_eq!(released_b.coordinator_session_id, None);
+    assert!(Path::new(&wt_b.path).is_dir());
+}

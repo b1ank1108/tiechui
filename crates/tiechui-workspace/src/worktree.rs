@@ -8,6 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use tiechui_protocol::ThreadId;
 use tiechui_protocol::app::SessionWorktree;
 use tiechui_protocol::workspace::{PostCreateResult, WorktreeEntry, WorktreeRemoveResult};
 
@@ -35,11 +36,13 @@ pub(crate) struct Record {
     pub(crate) base_branch: String,
     pub(crate) created_at: u64,
     pub(crate) post_create: PostCreateResult,
+    pub(crate) owner_bot_id: Option<String>,
+    pub(crate) coordinator_session_id: Option<ThreadId>,
 }
 
 impl Record {
     fn to_json(&self) -> Value {
-        json!({
+        let mut obj = json!({
             "name": self.name,
             "path": self.path,
             "project_root": self.project_root,
@@ -47,7 +50,19 @@ impl Record {
             "base_branch": self.base_branch,
             "created_at": self.created_at,
             "post_create": self.post_create,
-        })
+        });
+        if let Some(map) = obj.as_object_mut() {
+            if let Some(owner_bot_id) = &self.owner_bot_id {
+                map.insert("owner_bot_id".into(), Value::String(owner_bot_id.clone()));
+            }
+            if let Some(coord) = &self.coordinator_session_id {
+                map.insert(
+                    "coordinator_session_id".into(),
+                    Value::String(coord.0.clone()),
+                );
+            }
+        }
+        obj
     }
 
     fn from_json(value: &Value) -> Option<Self> {
@@ -55,6 +70,10 @@ impl Record {
             .get("post_create")
             .and_then(|raw| serde_json::from_value(raw.clone()).ok())
             .unwrap_or_default();
+        let owner_bot_id = str_field(value, "owner_bot_id").filter(|s| !s.trim().is_empty());
+        let coordinator_session_id = str_field(value, "coordinator_session_id")
+            .filter(|s| !s.trim().is_empty())
+            .map(ThreadId);
         Some(Self {
             name: str_field(value, "name")?,
             path: str_field(value, "path")?,
@@ -63,6 +82,8 @@ impl Record {
             base_branch: str_field(value, "base_branch")?,
             created_at: value.get("created_at")?.as_u64()?,
             post_create,
+            owner_bot_id,
+            coordinator_session_id,
         })
     }
 
@@ -99,6 +120,35 @@ pub fn create_worktree_with_options(
     options: CreateWorktreeOptions,
     env: &BTreeMap<String, String>,
 ) -> Result<WorktreeEntry> {
+    create_worktree_inner(home, project_root, options, None, None, env)
+}
+
+pub fn create_bot_worktree_with_options(
+    home: &Path,
+    project_root: &Path,
+    options: CreateWorktreeOptions,
+    owner_bot_id: &str,
+    coordinator_session_id: &ThreadId,
+    env: &BTreeMap<String, String>,
+) -> Result<WorktreeEntry> {
+    create_worktree_inner(
+        home,
+        project_root,
+        options,
+        Some(owner_bot_id.to_owned()),
+        Some(coordinator_session_id.clone()),
+        env,
+    )
+}
+
+fn create_worktree_inner(
+    home: &Path,
+    project_root: &Path,
+    options: CreateWorktreeOptions,
+    owner_bot_id: Option<String>,
+    coordinator_session_id: Option<ThreadId>,
+    env: &BTreeMap<String, String>,
+) -> Result<WorktreeEntry> {
     let clean_project = validate_project_dir(project_root)?;
     let common_dir = git_common_dir(&clean_project, env)?;
     let wt_parent_dir = in_project_worktrees_dir(&clean_project);
@@ -109,6 +159,8 @@ pub fn create_worktree_with_options(
             &common_dir,
             &wt_parent_dir,
             &options,
+            owner_bot_id,
+            coordinator_session_id,
             env,
         )
     })?;
@@ -135,15 +187,20 @@ pub fn create_worktree_with_options(
         dirty,
         created_at: record.created_at,
         post_create: record.post_create,
+        owner_bot_id: record.owner_bot_id,
+        coordinator_session_id: record.coordinator_session_id,
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn create_locked(
     home: &Path,
     clean_project: &Path,
     common_dir: &Path,
     wt_parent_dir: &Path,
     options: &CreateWorktreeOptions,
+    owner_bot_id: Option<String>,
+    coordinator_session_id: Option<ThreadId>,
     env: &BTreeMap<String, String>,
 ) -> Result<Record> {
     let (base_label, start_point) =
@@ -162,6 +219,8 @@ fn create_locked(
         base_branch: base_label,
         created_at,
         post_create: PostCreateResult::default(),
+        owner_bot_id,
+        coordinator_session_id,
     };
     checkout_and_register(home, &start_point, carried.as_ref(), &record, env)?;
     Ok(record)
@@ -258,6 +317,8 @@ pub fn list_worktrees_with_env(
             dirty,
             created_at: record.created_at,
             post_create: record.post_create,
+            owner_bot_id: record.owner_bot_id,
+            coordinator_session_id: record.coordinator_session_id,
         });
     }
     Ok(entries)
@@ -507,6 +568,8 @@ pub fn session_worktree(home: &Path, cwd: &Path) -> Option<SessionWorktree> {
         name: record.name,
         branch,
         base_branch: record.base_branch,
+        owner_bot_id: record.owner_bot_id,
+        coordinator_session_id: record.coordinator_session_id,
     })
 }
 
@@ -540,7 +603,96 @@ pub fn managed_worktree_with_env(
         dirty,
         created_at: record.created_at,
         post_create: record.post_create,
+        owner_bot_id: record.owner_bot_id,
+        coordinator_session_id: record.coordinator_session_id,
     }))
+}
+
+pub fn release_worktree_bot_owner(home: &Path, path: &Path) -> Result<bool> {
+    if !path.is_absolute() {
+        return fail(format!("{} is not an absolute path", path.display()));
+    }
+    let wt_dir = worktrees_dir(home);
+    if !wt_dir.exists() {
+        return fail(format!("{} is not a managed worktree", path.display()));
+    }
+    let target_key = resolve_existing_prefix(path);
+    with_file_lock(&wt_dir.join(REGISTRY_LOCK_FILENAME), || {
+        let mut records = load_registry_file(&wt_dir.join(REGISTRY_FILENAME))?;
+        let record = records
+            .iter_mut()
+            .find(|item| {
+                crate::win_path::paths_equal(
+                    &resolve_existing_prefix(Path::new(&item.path)),
+                    &target_key,
+                )
+            })
+            .ok_or_else(|| crate::Error(format!("{} is not a managed worktree", path.display())))?;
+        let changed = record.owner_bot_id.is_some() || record.coordinator_session_id.is_some();
+        if changed {
+            record.owner_bot_id = None;
+            record.coordinator_session_id = None;
+            save_registry_file(&wt_dir, &records)?;
+        }
+        Ok(changed)
+    })
+}
+
+pub fn release_all_bot_worktrees(home: &Path, bot_id: &str) -> Result<usize> {
+    let wt_dir = worktrees_dir(home);
+    if !wt_dir.exists() {
+        return Ok(0);
+    }
+    with_file_lock(&wt_dir.join(REGISTRY_LOCK_FILENAME), || {
+        let mut records = load_registry_file(&wt_dir.join(REGISTRY_FILENAME))?;
+        let mut released = 0_usize;
+        for record in &mut records {
+            if record.owner_bot_id.as_deref() == Some(bot_id) {
+                record.owner_bot_id = None;
+                record.coordinator_session_id = None;
+                released += 1;
+            }
+        }
+        if released > 0 {
+            save_registry_file(&wt_dir, &records)?;
+        }
+        Ok(released)
+    })
+}
+
+pub fn update_worktree_coordinator(
+    home: &Path,
+    path: &Path,
+    coordinator_session_id: ThreadId,
+) -> Result<bool> {
+    if !path.is_absolute() {
+        return fail(format!("{} is not an absolute path", path.display()));
+    }
+    let wt_dir = worktrees_dir(home);
+    if !wt_dir.exists() {
+        return Ok(false);
+    }
+    let target_key = resolve_existing_prefix(path);
+    with_file_lock(&wt_dir.join(REGISTRY_LOCK_FILENAME), || {
+        let mut records = load_registry_file(&wt_dir.join(REGISTRY_FILENAME))?;
+        let Some(record) = records.iter_mut().find(|item| {
+            crate::win_path::paths_equal(
+                &resolve_existing_prefix(Path::new(&item.path)),
+                &target_key,
+            )
+        }) else {
+            return Ok(false);
+        };
+        if record.owner_bot_id.is_none() {
+            return Ok(false);
+        }
+        if record.coordinator_session_id.as_ref() == Some(&coordinator_session_id) {
+            return Ok(false);
+        }
+        record.coordinator_session_id = Some(coordinator_session_id);
+        save_registry_file(&wt_dir, &records)?;
+        Ok(true)
+    })
 }
 
 fn validate_project_dir(project_root: &Path) -> Result<PathBuf> {
