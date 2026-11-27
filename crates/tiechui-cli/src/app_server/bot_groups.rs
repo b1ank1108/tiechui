@@ -1,0 +1,2151 @@
+#[cfg(feature = "workspace")]
+use std::collections::{HashMap, HashSet};
+#[cfg(feature = "workspace")]
+use std::path::{Path, PathBuf};
+#[cfg(feature = "workspace")]
+use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(feature = "workspace")]
+use std::sync::{Mutex, Weak};
+use std::sync::Arc;
+
+use serde_json::Value;
+#[cfg(feature = "workspace")]
+use tiechui_protocol::app::{
+    BOT_GROUP_MAX_MEMBERS, BOT_GROUP_MIN_MEMBERS, BotGroupAuthor, BotGroupCreateParams,
+    BotGroupCreateThreadParams, BotGroupCreateThreadResult, BotGroupDeleteParams,
+    BotGroupDeleteThreadParams, BotGroupEvent, BotGroupEventKind, BotGroupHandoffSource,
+    BotGroupLatest, BotGroupListParams, BotGroupMember, BotGroupMessage, BotGroupReadParams,
+    BotGroupReadResult, BotGroupRecord, BotGroupRenameThreadParams, BotGroupSendParams,
+    BotGroupSendResult, BotGroupStopParams, BotGroupThread, BotGroupTurn, BotGroupTurnStatus,
+    BotGroupUpdateParams, BotGroupWaitingMember, BotGroupsChanged, BotRecord, LiveState,
+    validate_bot_group_name_str,
+};
+use tiechui_protocol::rpc;
+#[cfg(feature = "workspace")]
+use tiechui_protocol::{
+    InputContent, InputDelivery, Item, KnownItem, Op, SubmissionId, ThreadId, Turn, TurnId,
+    TurnStatus,
+};
+#[cfg(feature = "workspace")]
+use tiechui_session::SessionStore;
+#[cfg(feature = "workspace")]
+use tiechui_workspace::{
+    BotError, BotErrorKind, BotGroupNamedMember, BotGroupRegistry, BotResult,
+    MemberTurnPromptInput, append_group_message_snapshot, build_member_turn_prompt,
+    ensure_unique_group_name, freeze_member_turns_in_room, is_silent_reply,
+    read_group_room_messages, read_group_room_page, resolve_reply_handoffs,
+    resolve_updated_reply_mode, resolve_user_audience,
+};
+#[cfg(feature = "workspace")]
+use tokio::sync::mpsc;
+#[cfg(feature = "workspace")]
+use tokio::task::JoinHandle;
+#[cfg(feature = "workspace")]
+use tokio_util::sync::CancellationToken;
+
+use super::{Reply, Server};
+#[cfg(feature = "workspace")]
+use super::{Live, failure, internal, invalid, lock, parse, value};
+
+#[cfg(feature = "workspace")]
+const DEFAULT_PAGE_LIMIT: usize = 50;
+#[cfg(feature = "workspace")]
+const LATEST_PREVIEW_MAX_CHARS: usize = 120;
+#[cfg(feature = "workspace")]
+const AUTO_THREAD_TITLE_MAX_CHARS: usize = 40;
+#[cfg(feature = "workspace")]
+const MAX_HANDOFF_CHAIN_PER_ROOT: usize = 16;
+
+pub(super) fn handles(method: &str) -> bool {
+    matches!(
+        method,
+        "bots/groups/list"
+            | "bots/groups/create"
+            | "bots/groups/read"
+            | "bots/groups/update"
+            | "bots/groups/create_thread"
+            | "bots/groups/delete_thread"
+            | "bots/groups/rename_thread"
+            | "bots/groups/send"
+            | "bots/groups/stop"
+            | "bots/groups/delete"
+    )
+}
+
+pub(super) async fn handle(server: &Arc<Server>, method: &str, params: Value) -> Reply {
+    #[cfg(not(feature = "workspace"))]
+    {
+        let _ = (server, method, params);
+        Err(super::internal("workspace feature is disabled"))
+    }
+    #[cfg(feature = "workspace")]
+    match method {
+        "bots/groups/list" => list(server, params).await,
+        "bots/groups/create" => create(server, params).await,
+        "bots/groups/read" => read(server, params).await,
+        "bots/groups/update" => update(server, params).await,
+        "bots/groups/create_thread" => create_thread(server, params).await,
+        "bots/groups/delete_thread" => delete_thread(server, params).await,
+        "bots/groups/rename_thread" => rename_thread(server, params).await,
+        "bots/groups/send" => send(server, params).await,
+        "bots/groups/stop" => stop(server, params).await,
+        "bots/groups/delete" => delete_group(server, params).await,
+        _ => Err(failure(-32601, format!("unknown method {method}"))),
+    }
+}
+
+#[cfg(feature = "workspace")]
+#[derive(Clone)]
+struct QueuedTurnJob {
+    group_id: String,
+    thread_id: Option<String>,
+    message_id: String,
+    operation_id: String,
+    bot_id: String,
+    session_id: ThreadId,
+    mention_offset: Option<usize>,
+}
+
+#[cfg(feature = "workspace")]
+struct WorkerSlot {
+    tx: mpsc::UnboundedSender<QueuedTurnJob>,
+    handle: JoinHandle<()>,
+}
+
+#[cfg(feature = "workspace")]
+pub(super) struct BotGroupEngine {
+    server: Weak<Server>,
+    group_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    workers: Mutex<HashMap<ThreadId, WorkerSlot>>,
+    inflight_sessions: Mutex<HashMap<ThreadId, usize>>,
+    next_id: AtomicU64,
+    shutdown: CancellationToken,
+}
+
+#[cfg(feature = "workspace")]
+impl BotGroupEngine {
+    pub(super) fn new(server: Weak<Server>) -> Arc<Self> {
+        Arc::new(Self {
+            server,
+            group_locks: Mutex::default(),
+            workers: Mutex::default(),
+            inflight_sessions: Mutex::default(),
+            next_id: AtomicU64::new(1),
+            shutdown: CancellationToken::new(),
+        })
+    }
+
+    pub(super) async fn shutdown(&self) {
+        self.shutdown.cancel();
+        let handles: Vec<JoinHandle<()>> = lock(&self.workers)
+            .drain()
+            .map(|(_, slot)| slot.handle)
+            .collect();
+        for handle in handles {
+            handle.abort();
+            let _ = handle.await;
+        }
+    }
+
+    fn group_mutex(&self, group_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        lock(&self.group_locks)
+            .entry(group_id.to_owned())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    fn mint_id(&self, prefix: &str) -> String {
+        let seq = self.next_id.fetch_add(1, Ordering::Relaxed);
+        format!("{prefix}-{}-{seq}", tiechui_session::now_ms())
+    }
+
+    fn enqueue_job(self: &Arc<Self>, job: QueuedTurnJob) {
+        if self.shutdown.is_cancelled() {
+            return;
+        }
+        *lock(&self.inflight_sessions)
+            .entry(job.session_id.clone())
+            .or_insert(0) += 1;
+        let mut workers = lock(&self.workers);
+        if let Some(slot) = workers.get(&job.session_id)
+            && !slot.handle.is_finished()
+            && slot.tx.send(job.clone()).is_ok()
+        {
+            return;
+        }
+        let Some(server) = self.server.upgrade() else {
+            self.dec_inflight(&job.session_id);
+            return;
+        };
+        let Some(rt) = server.runtime_handle() else {
+            self.dec_inflight(&job.session_id);
+            return;
+        };
+        let (tx, rx) = mpsc::unbounded_channel();
+        let _ = tx.send(job.clone());
+        let engine = self.clone();
+        let session_id = job.session_id.clone();
+        let handle = rt.spawn(async move {
+            run_member_worker(engine, session_id, rx).await;
+        });
+        workers.insert(job.session_id, WorkerSlot { tx, handle });
+    }
+
+    fn dec_inflight(&self, session_id: &ThreadId) {
+        let mut guard = lock(&self.inflight_sessions);
+        if let Some(count) = guard.get_mut(session_id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                guard.remove(session_id);
+            }
+        }
+    }
+
+    fn has_inflight(&self, session_id: &ThreadId) -> bool {
+        lock(&self.inflight_sessions)
+            .get(session_id)
+            .copied()
+            .unwrap_or(0)
+            > 0
+    }
+}
+
+#[cfg(feature = "workspace")]
+fn map_bot_err(error: BotError) -> rpc::Error {
+    match error.kind {
+        BotErrorKind::InvalidInput => invalid(error.message),
+        BotErrorKind::Internal => internal(error.message),
+    }
+}
+
+#[cfg(feature = "workspace")]
+async fn run_group_op<T: Send + 'static>(
+    server: &Server,
+    work: impl FnOnce(&BotGroupRegistry, &tiechui_workspace::BotRegistry) -> BotResult<T>
+    + Send
+    + 'static,
+) -> Result<T, rpc::Error> {
+    let ws = server.workspace.clone();
+    tokio::task::spawn_blocking(move || work(ws.bot_groups()?, ws.bots()?))
+        .await
+        .map_err(internal)?
+        .map_err(map_bot_err)
+}
+
+#[cfg(feature = "workspace")]
+fn enrich_group_live_state(server: &Server, group: &mut BotGroupRecord, bots: &[BotRecord]) {
+    let bot_by_id: HashMap<&str, &BotRecord> = bots.iter().map(|b| (b.id.as_str(), b)).collect();
+    let sessions = lock(&server.sessions);
+    let mut waiting = Vec::new();
+    let main_status = compute_room_live_state(
+        server,
+        &sessions,
+        &bot_by_id,
+        None,
+        &group.members,
+        &mut waiting,
+    );
+    let mut overall = main_status;
+    for thread in &mut group.threads {
+        let t_status = compute_room_live_state(
+            server,
+            &sessions,
+            &bot_by_id,
+            Some(thread.id.as_str()),
+            &thread.members,
+            &mut waiting,
+        );
+        thread.live_status = t_status;
+        overall = merge_live_priority(overall, t_status);
+    }
+    group.live_status = overall;
+    group.waiting_members = waiting;
+}
+
+#[cfg(feature = "workspace")]
+fn compute_room_live_state(
+    server: &Server,
+    sessions: &HashMap<ThreadId, Arc<Live>>,
+    bot_by_id: &HashMap<&str, &BotRecord>,
+    thread_id: Option<&str>,
+    members: &[BotGroupMember],
+    waiting_out: &mut Vec<BotGroupWaitingMember>,
+) -> Option<LiveState> {
+    let mut agg: Option<LiveState> = None;
+    for member in members {
+        let live_state = sessions
+            .get(&member.session_id)
+            .filter(|live| !live.shutdown.is_cancelled())
+            .map(|live| lock(&live.projection).state());
+        let effective = match live_state {
+            Some(LiveState::Waiting) => {
+                let bot = bot_by_id.get(member.bot_id.as_str()).copied();
+                waiting_out.push(BotGroupWaitingMember {
+                    thread_id: thread_id.map(str::to_owned),
+                    bot_id: member.bot_id.clone(),
+                    bot_name: bot.map_or_else(|| member.bot_id.clone(), |b| b.name.clone()),
+                    avatar: bot.and_then(|b| b.avatar.clone()),
+                    session_id: member.session_id.clone(),
+                    session_path: member.session_path.clone(),
+                });
+                Some(LiveState::Waiting)
+            }
+            Some(LiveState::Running) => Some(LiveState::Running),
+            _ if server.bot_groups.has_inflight(&member.session_id) => Some(LiveState::Running),
+            other => other,
+        };
+        agg = merge_live_priority(agg, effective);
+    }
+    agg
+}
+
+#[cfg(feature = "workspace")]
+fn merge_live_priority(a: Option<LiveState>, b: Option<LiveState>) -> Option<LiveState> {
+    fn rank(state: LiveState) -> u8 {
+        match state {
+            LiveState::Waiting => 4,
+            LiveState::Running => 3,
+            LiveState::Failed => 2,
+            LiveState::Idle => 1,
+        }
+    }
+    match (a, b) {
+        (Some(x), Some(y)) => {
+            if rank(y) > rank(x) {
+                Some(y)
+            } else {
+                Some(x)
+            }
+        }
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
+}
+
+#[cfg(feature = "workspace")]
+async fn load_enriched_groups(server: &Server) -> Result<Vec<BotGroupRecord>, rpc::Error> {
+    let (mut groups, bots) =
+        run_group_op(server, |groups, bots| Ok((groups.list()?, bots.list()?))).await?;
+    for group in &mut groups {
+        enrich_group_live_state(server, group, &bots);
+    }
+    Ok(groups)
+}
+
+#[cfg(feature = "workspace")]
+async fn broadcast_groups_changed(server: &Arc<Server>) -> Result<Vec<BotGroupRecord>, rpc::Error> {
+    let groups = load_enriched_groups(server).await?;
+    server.notify(
+        "bots/groups_changed",
+        BotGroupsChanged {
+            groups: groups.clone(),
+        },
+    );
+    Ok(groups)
+}
+
+#[cfg(feature = "workspace")]
+fn emit_group_event(
+    server: &Arc<Server>,
+    group_id: &str,
+    thread_id: Option<&str>,
+    event: BotGroupEventKind,
+) {
+    server.notify(
+        "bots/group_event",
+        BotGroupEvent {
+            group_id: group_id.to_owned(),
+            thread_id: thread_id.map(str::to_owned),
+            event,
+        },
+    );
+}
+
+#[cfg(feature = "workspace")]
+fn emit_message_upserted(
+    server: &Arc<Server>,
+    thread_id: Option<&str>,
+    group: BotGroupRecord,
+    message: BotGroupMessage,
+) {
+    let group_id = group.id.clone();
+    emit_group_event(
+        server,
+        &group_id,
+        thread_id,
+        BotGroupEventKind::MessageUpserted {
+            group: Box::new(group),
+            message: Box::new(message),
+        },
+    );
+}
+
+#[cfg(feature = "workspace")]
+async fn list(server: &Server, params: Value) -> Reply {
+    if !params.is_null() {
+        let _: BotGroupListParams = parse(params)?;
+    }
+    let groups = load_enriched_groups(server).await?;
+    value(groups)
+}
+
+#[cfg(feature = "workspace")]
+fn validate_requested_member_ids(
+    member_bot_ids: &[String],
+    bots: &[BotRecord],
+) -> BotResult<Vec<BotRecord>> {
+    if member_bot_ids.len() < BOT_GROUP_MIN_MEMBERS {
+        return Err(BotError::invalid(format!(
+            "群聊至少需要 {BOT_GROUP_MIN_MEMBERS} 名成员"
+        )));
+    }
+    if member_bot_ids.len() > BOT_GROUP_MAX_MEMBERS {
+        return Err(BotError::invalid(format!(
+            "群聊最多支持 {BOT_GROUP_MAX_MEMBERS} 名成员"
+        )));
+    }
+    let by_id: HashMap<&str, &BotRecord> = bots.iter().map(|b| (b.id.as_str(), b)).collect();
+    let mut seen = HashSet::with_capacity(member_bot_ids.len());
+    let mut resolved = Vec::with_capacity(member_bot_ids.len());
+    for bot_id in member_bot_ids {
+        let trimmed = bot_id.trim();
+        if !seen.insert(trimmed) {
+            return Err(BotError::invalid(format!("重复的群成员 {trimmed}")));
+        }
+        let bot = by_id
+            .get(trimmed)
+            .copied()
+            .ok_or_else(|| BotError::invalid(format!("Bot {trimmed} 不存在")))?;
+        resolved.push(bot.clone());
+    }
+    Ok(resolved)
+}
+
+#[cfg(feature = "workspace")]
+fn create_room_members_for_bots(
+    home: &Path,
+    bots: &[BotRecord],
+    room_title: &str,
+    cancel: &CancellationToken,
+) -> BotResult<Vec<BotGroupMember>> {
+    let mut members = Vec::with_capacity(bots.len());
+    for bot in bots {
+        let (session_id, session_path) =
+            super::bots::create_bot_member_session(home, bot, room_title, cancel)
+                .map_err(BotError::internal)?;
+        members.push(BotGroupMember {
+            bot_id: bot.id.clone(),
+            session_id,
+            session_path,
+            stopped_through_seq: 0,
+            cursor_event_seq: 0,
+        });
+    }
+    Ok(members)
+}
+
+#[cfg(feature = "workspace")]
+async fn create(server: &Arc<Server>, params: Value) -> Reply {
+    let params: BotGroupCreateParams = parse(params)?;
+    let _guard = server.bots_lock.lock().await;
+    let home = server.home.clone();
+    let (mut created, bots) = run_group_op(server, move |groups, bots| {
+        let clean_name = validate_bot_group_name_str(&params.name).map_err(BotError::invalid)?;
+        let all_bots = bots.list()?;
+        let selected = validate_requested_member_ids(&params.member_bot_ids, &all_bots)?;
+        let cancel = CancellationToken::new();
+        let title = format!("群聊：{clean_name}");
+        let members = create_room_members_for_bots(&home, &selected, &title, &cancel)?;
+        let group = groups.create(
+            &clean_name,
+            members,
+            params.reply_mode,
+            params.sidebar_order,
+        )?;
+        Ok((group, all_bots))
+    })
+    .await?;
+    enrich_group_live_state(server, &mut created, &bots);
+    let _ = broadcast_groups_changed(server).await?;
+    value(created)
+}
+
+#[cfg(feature = "workspace")]
+async fn read(server: &Server, params: Value) -> Reply {
+    let params: BotGroupReadParams = parse(params)?;
+    let group_id = params.group_id.clone();
+    let thread_id = params.thread_id.clone();
+    let before_seq = params.before_seq;
+    let limit = params.limit.map_or(DEFAULT_PAGE_LIMIT, |n| n as usize);
+    let (mut group, bots, messages, has_earlier) = run_group_op(server, move |groups, bots| {
+        let group = groups.get(&group_id)?;
+        if let Some(tid) = thread_id.as_deref()
+            && !group.threads.iter().any(|t| t.id == tid)
+        {
+            return Err(BotError::invalid(format!("群子话题 {tid} 不存在")));
+        }
+        let (messages, has_earlier) =
+            read_group_room_page(&group.path, thread_id.as_deref(), before_seq, limit)?;
+        Ok((group, bots.list()?, messages, has_earlier))
+    })
+    .await?;
+    enrich_group_live_state(server, &mut group, &bots);
+    value(BotGroupReadResult {
+        group,
+        messages,
+        has_earlier,
+    })
+}
+
+#[cfg(feature = "workspace")]
+fn snapshot_frozen_turn_from_session(
+    server: &Server,
+    turn: &BotGroupTurn,
+    cancel: &CancellationToken,
+) -> Option<Turn> {
+    let target_turn_id = turn.session_turn_id.as_ref()?;
+    if let Ok(live) = server.live(&turn.session_id) {
+        let events = lock(&live.projection).snapshot();
+        if let Some(found) = super::bot_sessions::fold_snapshot_turns(&events)
+            .into_iter()
+            .find(|t| &t.id == target_turn_id)
+        {
+            return Some(found);
+        }
+    }
+    let store = SessionStore::open_read_only(Path::new(&turn.session_path), cancel).ok()?;
+    tiechui_runtime::turns(&store)
+        .into_iter()
+        .find(|t| &t.id == target_turn_id)
+}
+
+#[cfg(feature = "workspace")]
+struct MembershipDiffResult {
+    closed_sessions: Vec<ThreadId>,
+    upserted_messages: Vec<(Option<String>, BotGroupMessage)>,
+}
+
+#[cfg(feature = "workspace")]
+fn reconcile_room_members(
+    home: &Path,
+    room_title: &str,
+    existing_members: &mut Vec<BotGroupMember>,
+    former_session_ids: &mut Vec<ThreadId>,
+    target_bots: &[BotRecord],
+    closed_sessions: &mut Vec<ThreadId>,
+    cancel: &CancellationToken,
+) -> BotResult<Vec<String>> {
+    let target_ids: HashSet<&str> = target_bots.iter().map(|b| b.id.as_str()).collect();
+    let mut removed_bot_ids = Vec::new();
+    let mut old_by_bot: HashMap<String, BotGroupMember> = HashMap::new();
+    for member in existing_members.drain(..) {
+        if target_ids.contains(member.bot_id.as_str()) {
+            old_by_bot.insert(member.bot_id.clone(), member);
+        } else {
+            if !former_session_ids.contains(&member.session_id) {
+                former_session_ids.push(member.session_id.clone());
+            }
+            closed_sessions.push(member.session_id);
+            removed_bot_ids.push(member.bot_id);
+        }
+    }
+    let mut rebuilt = Vec::with_capacity(target_bots.len());
+    for bot in target_bots {
+        if let Some(existing) = old_by_bot.remove(&bot.id) {
+            rebuilt.push(existing);
+        } else {
+            let (session_id, session_path) =
+                super::bots::create_bot_member_session(home, bot, room_title, cancel)
+                    .map_err(BotError::internal)?;
+            rebuilt.push(BotGroupMember {
+                bot_id: bot.id.clone(),
+                session_id,
+                session_path,
+                stopped_through_seq: 0,
+                cursor_event_seq: 0,
+            });
+        }
+    }
+    *existing_members = rebuilt;
+    Ok(removed_bot_ids)
+}
+
+#[cfg(feature = "workspace")]
+fn apply_group_update_fields(
+    server: &Server,
+    group: &mut BotGroupRecord,
+    existing_groups: &[BotGroupRecord],
+    all_bots: &[BotRecord],
+    params: &BotGroupUpdateParams,
+) -> BotResult<MembershipDiffResult> {
+    if let Some(raw_name) = &params.name {
+        let clean = validate_bot_group_name_str(raw_name).map_err(BotError::invalid)?;
+        ensure_unique_group_name(existing_groups, &clean, Some(&group.id))?;
+        group.name = clean;
+    }
+    if let Some(order) = params.sidebar_order {
+        group.sidebar_order = order;
+    }
+    let mut diff = MembershipDiffResult {
+        closed_sessions: Vec::new(),
+        upserted_messages: Vec::new(),
+    };
+    if let Some(member_bot_ids) = &params.member_bot_ids {
+        let selected = validate_requested_member_ids(member_bot_ids, all_bots)?;
+        let cancel = CancellationToken::new();
+        let main_title = format!("群聊：{}", group.name);
+        let removed_main = reconcile_room_members(
+            &server.home,
+            &main_title,
+            &mut group.members,
+            &mut group.former_session_ids,
+            &selected,
+            &mut diff.closed_sessions,
+            &cancel,
+        )?;
+        for bot_id in &removed_main {
+            let msgs = freeze_member_turns_in_room(
+                &group.path,
+                None,
+                bot_id,
+                |t| snapshot_frozen_turn_from_session(server, t, &cancel),
+                &mut group.event_seq,
+            )?;
+            diff.upserted_messages
+                .extend(msgs.into_iter().map(|m| (None, m)));
+        }
+        for thread in &mut group.threads {
+            let t_title = format!(
+                "群聊：{} / {}",
+                group.name,
+                thread.title.as_deref().unwrap_or("子话题")
+            );
+            let removed_thread = reconcile_room_members(
+                &server.home,
+                &t_title,
+                &mut thread.members,
+                &mut thread.former_session_ids,
+                &selected,
+                &mut diff.closed_sessions,
+                &cancel,
+            )?;
+            for bot_id in &removed_thread {
+                let msgs = freeze_member_turns_in_room(
+                    &group.path,
+                    Some(&thread.id),
+                    bot_id,
+                    |t| snapshot_frozen_turn_from_session(server, t, &cancel),
+                    &mut group.event_seq,
+                )?;
+                diff.upserted_messages
+                    .extend(msgs.into_iter().map(|m| (Some(thread.id.clone()), m)));
+            }
+        }
+    }
+    group.reply_mode =
+        resolve_updated_reply_mode(&group.reply_mode, params.reply_mode.clone(), &group.members)?;
+    Ok(diff)
+}
+
+#[cfg(feature = "workspace")]
+async fn update(server: &Arc<Server>, params: Value) -> Reply {
+    let params: BotGroupUpdateParams = parse(params)?;
+    let group_mutex = server.bot_groups.group_mutex(&params.group_id);
+    let _group_guard = group_mutex.lock().await;
+    let server_ref = server.clone();
+    let group_id = params.group_id.clone();
+    let expected_rev = params.revision;
+    let ((mut updated, diff), all_bots) = run_group_op(server, move |groups, bots| {
+        let all_bots = bots.list()?;
+        let res = groups.mutate(&group_id, expected_rev, true, |group, existing| {
+            apply_group_update_fields(&server_ref, group, existing, &all_bots, &params)
+        })?;
+        Ok((res, all_bots))
+    })
+    .await?;
+    for session_id in diff.closed_sessions {
+        server.force_close(&session_id).await;
+    }
+    enrich_group_live_state(server, &mut updated, &all_bots);
+    for (tid, msg) in diff.upserted_messages {
+        emit_group_event(
+            server,
+            &updated.id,
+            tid.as_deref(),
+            BotGroupEventKind::MessageUpserted {
+                group: Box::new(updated.clone()),
+                message: Box::new(msg),
+            },
+        );
+    }
+    emit_group_event(
+        server,
+        &updated.id,
+        None,
+        BotGroupEventKind::GroupUpdated {
+            group: Box::new(updated.clone()),
+        },
+    );
+    let _ = broadcast_groups_changed(server).await?;
+    value(updated)
+}
+
+#[cfg(feature = "workspace")]
+pub(super) async fn on_bot_deleting(server: &Arc<Server>, bot_id: &str) -> Result<(), rpc::Error> {
+    let groups = run_group_op(server, |groups, _| groups.list()).await?;
+    let affected: Vec<BotGroupRecord> = groups
+        .into_iter()
+        .filter(|g| g.members.iter().any(|m| m.bot_id == bot_id))
+        .collect();
+    for group in &affected {
+        if group.members.len() <= BOT_GROUP_MIN_MEMBERS {
+            return Err(invalid(format!(
+                "该 Bot 仍在 2 人群聊「{}」中，请先删除群聊或补充其他成员",
+                group.name
+            )));
+        }
+    }
+    for group in affected {
+        let remaining: Vec<String> = group
+            .members
+            .iter()
+            .filter(|m| m.bot_id != bot_id)
+            .map(|m| m.bot_id.clone())
+            .collect();
+        let req = serde_json::to_value(BotGroupUpdateParams {
+            group_id: group.id,
+            revision: None,
+            name: None,
+            member_bot_ids: Some(remaining),
+            reply_mode: None,
+            sidebar_order: None,
+        })
+        .map_err(internal)?;
+        let _ = update(server, req).await?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "workspace")]
+async fn create_thread(server: &Arc<Server>, params: Value) -> Reply {
+    let params: BotGroupCreateThreadParams = parse(params)?;
+    let group_mutex = server.bot_groups.group_mutex(&params.group_id);
+    let _group_guard = group_mutex.lock().await;
+    let home = server.home.clone();
+    let thread_id = server.bot_groups.mint_id("gt");
+    let clean_title = params
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let group_id = params.group_id.clone();
+    let ((mut updated, created_thread), all_bots) = run_group_op(server, move |groups, bots| {
+        let all_bots = bots.list()?;
+        let res = groups.mutate(&group_id, None, true, |group, _| {
+            let member_ids: Vec<String> = group.members.iter().map(|m| m.bot_id.clone()).collect();
+            let selected = validate_requested_member_ids(&member_ids, &all_bots)?;
+            let cancel = CancellationToken::new();
+            let room_title = format!(
+                "群聊：{} / {}",
+                group.name,
+                clean_title.as_deref().unwrap_or("子话题")
+            );
+            let members = create_room_members_for_bots(&home, &selected, &room_title, &cancel)?;
+            let now = tiechui_session::now_ms();
+            let thread = BotGroupThread {
+                id: thread_id,
+                title: clean_title,
+                members,
+                former_session_ids: Vec::new(),
+                latest: None,
+                live_status: None,
+                created_at: now,
+                updated_at: now,
+            };
+            group.threads.push(thread.clone());
+            Ok(thread)
+        })?;
+        Ok((res, all_bots))
+    })
+    .await?;
+    enrich_group_live_state(server, &mut updated, &all_bots);
+    emit_group_event(
+        server,
+        &updated.id,
+        Some(&created_thread.id),
+        BotGroupEventKind::GroupUpdated {
+            group: Box::new(updated.clone()),
+        },
+    );
+    let _ = broadcast_groups_changed(server).await?;
+    value(BotGroupCreateThreadResult {
+        group: updated,
+        thread: created_thread,
+    })
+}
+
+#[cfg(feature = "workspace")]
+async fn delete_thread(server: &Arc<Server>, params: Value) -> Reply {
+    let params: BotGroupDeleteThreadParams = parse(params)?;
+    let group_mutex = server.bot_groups.group_mutex(&params.group_id);
+    let _group_guard = group_mutex.lock().await;
+    let group_id = params.group_id.clone();
+    let thread_id = params.thread_id.clone();
+    let thread_id_emit = params.thread_id.clone();
+    let ((mut updated, closed_sessions), all_bots) = run_group_op(server, move |groups, bots| {
+        let all_bots = bots.list()?;
+        let (updated, removed) = groups.mutate(&group_id, None, true, |group, _| {
+            let pos = group
+                .threads
+                .iter()
+                .position(|t| t.id == thread_id)
+                .ok_or_else(|| BotError::invalid(format!("群子话题 {thread_id} 不存在")))?;
+            let removed = group.threads.remove(pos);
+            let mut sessions: Vec<ThreadId> =
+                removed.members.into_iter().map(|m| m.session_id).collect();
+            sessions.extend(removed.former_session_ids);
+            Ok(sessions)
+        })?;
+        let _ = groups.remove_thread_log(&updated.path, &params.thread_id);
+        Ok(((updated, removed), all_bots))
+    })
+    .await?;
+    for session_id in closed_sessions {
+        server.force_close(&session_id).await;
+    }
+    enrich_group_live_state(server, &mut updated, &all_bots);
+    emit_group_event(
+        server,
+        &updated.id,
+        Some(&thread_id_emit),
+        BotGroupEventKind::GroupUpdated {
+            group: Box::new(updated.clone()),
+        },
+    );
+    let _ = broadcast_groups_changed(server).await?;
+    value(updated)
+}
+
+#[cfg(feature = "workspace")]
+async fn rename_thread(server: &Arc<Server>, params: Value) -> Reply {
+    let params: BotGroupRenameThreadParams = parse(params)?;
+    let group_mutex = server.bot_groups.group_mutex(&params.group_id);
+    let _group_guard = group_mutex.lock().await;
+    let group_id = params.group_id.clone();
+    let thread_id = params.thread_id.clone();
+    let next_title = params
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let (mut updated, all_bots) = run_group_op(server, move |groups, bots| {
+        let all_bots = bots.list()?;
+        let (updated, ()) = groups.mutate(&group_id, None, true, |group, _| {
+            let thread = group
+                .threads
+                .iter_mut()
+                .find(|t| t.id == thread_id)
+                .ok_or_else(|| BotError::invalid(format!("群子话题 {thread_id} 不存在")))?;
+            thread.title = next_title;
+            thread.updated_at = tiechui_session::now_ms().max(thread.updated_at);
+            Ok(())
+        })?;
+        Ok((updated, all_bots))
+    })
+    .await?;
+    enrich_group_live_state(server, &mut updated, &all_bots);
+    emit_group_event(
+        server,
+        &updated.id,
+        Some(&params.thread_id),
+        BotGroupEventKind::GroupUpdated {
+            group: Box::new(updated.clone()),
+        },
+    );
+    let _ = broadcast_groups_changed(server).await?;
+    value(updated)
+}
+
+#[cfg(feature = "workspace")]
+fn extract_input_text(content: &[InputContent]) -> (String, bool) {
+    let mut parts = Vec::new();
+    let mut has_image = false;
+    for part in content {
+        match part {
+            InputContent::Text { text } if !text.trim().is_empty() => parts.push(text.as_str()),
+            InputContent::Image { .. } => has_image = true,
+            _ => {}
+        }
+    }
+    (parts.join("\n"), has_image)
+}
+
+#[cfg(feature = "workspace")]
+fn summarize_latest_text(text: &str, has_image: bool) -> String {
+    let one_line = text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    if one_line.is_empty() {
+        return if has_image {
+            "[图片]".into()
+        } else {
+            String::new()
+        };
+    }
+    let chars: Vec<char> = one_line.chars().collect();
+    if chars.len() > LATEST_PREVIEW_MAX_CHARS {
+        let head: String = chars[..LATEST_PREVIEW_MAX_CHARS].iter().collect();
+        format!("{head}…")
+    } else {
+        one_line.to_owned()
+    }
+}
+
+#[cfg(feature = "workspace")]
+fn room_members_slice<'a>(
+    group: &'a BotGroupRecord,
+    thread_id: Option<&str>,
+) -> BotResult<&'a [BotGroupMember]> {
+    let Some(tid) = thread_id else {
+        return Ok(&group.members);
+    };
+    group
+        .threads
+        .iter()
+        .find(|t| t.id == tid)
+        .map(|t| t.members.as_slice())
+        .ok_or_else(|| BotError::invalid(format!("群子话题 {tid} 不存在")))
+}
+
+#[cfg(feature = "workspace")]
+fn room_members_mut<'a>(
+    group: &'a mut BotGroupRecord,
+    thread_id: Option<&str>,
+) -> BotResult<&'a mut [BotGroupMember]> {
+    let Some(tid) = thread_id else {
+        return Ok(&mut group.members);
+    };
+    group
+        .threads
+        .iter_mut()
+        .find(|t| t.id == tid)
+        .map(|t| t.members.as_mut_slice())
+        .ok_or_else(|| BotError::invalid(format!("群子话题 {tid} 不存在")))
+}
+
+#[cfg(feature = "workspace")]
+fn build_queued_turn(
+    engine: &BotGroupEngine,
+    member: &BotGroupMember,
+    bot: &BotRecord,
+    snapshot_seq: u64,
+) -> BotGroupTurn {
+    BotGroupTurn {
+        operation_id: engine.mint_id("op"),
+        bot_id: bot.id.clone(),
+        bot_name: bot.name.clone(),
+        avatar: bot.avatar.clone(),
+        runtime: bot.runtime.clone(),
+        model: bot.model.clone(),
+        session_id: member.session_id.clone(),
+        session_path: member.session_path.clone(),
+        session_turn_id: None,
+        submission_id: None,
+        status: BotGroupTurnStatus::Queued,
+        reply: None,
+        error: None,
+        handed_off: Vec::new(),
+        revoked: false,
+        snapshot_event_seq: snapshot_seq,
+        completed_event_seq: None,
+        frozen_turn: None,
+    }
+}
+
+#[cfg(feature = "workspace")]
+fn prepare_send_in_group(
+    engine: &BotGroupEngine,
+    group: &mut BotGroupRecord,
+    all_bots: &[BotRecord],
+    params: &BotGroupSendParams,
+    text: String,
+    has_image: bool,
+) -> BotResult<(BotGroupMessage, Vec<QueuedTurnJob>)> {
+    let thread_id = params.thread_id.as_deref();
+    let existing = read_group_room_messages(&group.path, thread_id)?;
+    if let Some(msg_id) = params.message_id.as_deref()
+        && let Some(found) = existing.iter().find(|m| m.id == msg_id)
+    {
+        return Ok((found.clone(), Vec::new()));
+    }
+    let members = room_members_slice(group, thread_id)?.to_vec();
+    let bot_by_id: HashMap<&str, &BotRecord> = all_bots.iter().map(|b| (b.id.as_str(), b)).collect();
+    let named: Vec<BotGroupNamedMember> = members
+        .iter()
+        .filter_map(|m| {
+            bot_by_id.get(m.bot_id.as_str()).map(|b| BotGroupNamedMember {
+                bot_id: b.id.clone(),
+                name: b.name.clone(),
+            })
+        })
+        .collect();
+    let audience = resolve_user_audience(&text, &group.reply_mode, &named)?;
+    let next_seq = existing.last().map_or(1, |last| last.seq.saturating_add(1));
+    group.event_seq = group.event_seq.saturating_add(1);
+    let msg_event_seq = group.event_seq;
+    let msg_id = params
+        .message_id
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| engine.mint_id("gm"));
+
+    let mut turns = Vec::with_capacity(audience.len());
+    let mut jobs = Vec::with_capacity(audience.len());
+    for target_bot_id in audience {
+        let Some(member) = members.iter().find(|m| m.bot_id == target_bot_id) else {
+            continue;
+        };
+        let Some(bot) = bot_by_id.get(target_bot_id.as_str()).copied() else {
+            continue;
+        };
+        let turn = build_queued_turn(engine, member, bot, msg_event_seq);
+        jobs.push(QueuedTurnJob {
+            group_id: group.id.clone(),
+            thread_id: params.thread_id.clone(),
+            message_id: msg_id.clone(),
+            operation_id: turn.operation_id.clone(),
+            bot_id: bot.id.clone(),
+            session_id: member.session_id.clone(),
+            mention_offset: None,
+        });
+        turns.push(turn);
+    }
+
+    let now = tiechui_session::now_ms();
+    let message = BotGroupMessage {
+        id: msg_id,
+        group_id: group.id.clone(),
+        thread_id: params.thread_id.clone(),
+        seq: next_seq,
+        event_seq: msg_event_seq,
+        author: BotGroupAuthor::User,
+        content: params.content.clone(),
+        text: text.clone(),
+        created_at: now,
+        root_message_id: None,
+        root_seq: None,
+        handoff_from: None,
+        turns,
+    };
+    append_group_message_snapshot(&group.path, thread_id, &message)?;
+    update_room_latest_and_title(group, thread_id, None, &text, has_image, now);
+    Ok((message, jobs))
+}
+
+#[cfg(feature = "workspace")]
+fn update_room_latest_and_title(
+    group: &mut BotGroupRecord,
+    thread_id: Option<&str>,
+    author_name: Option<String>,
+    text: &str,
+    has_image: bool,
+    at: u64,
+) {
+    let preview = summarize_latest_text(text, has_image);
+    let latest = BotGroupLatest {
+        author_name,
+        text: preview.clone(),
+        at,
+    };
+    group.latest = Some(latest.clone());
+    if let Some(tid) = thread_id
+        && let Some(thread) = group.threads.iter_mut().find(|t| t.id == tid)
+    {
+        if thread.title.is_none() && !preview.is_empty() && preview != "[图片]" {
+            let title_chars: Vec<char> = preview.chars().collect();
+            let auto_title: String = title_chars
+                .iter()
+                .take(AUTO_THREAD_TITLE_MAX_CHARS)
+                .collect();
+            thread.title = Some(auto_title);
+        }
+        thread.latest = Some(latest);
+        thread.updated_at = at.max(thread.updated_at);
+    }
+}
+
+#[cfg(feature = "workspace")]
+async fn send(server: &Arc<Server>, params: Value) -> Reply {
+    let params: BotGroupSendParams = parse(params)?;
+    let (text, has_image) = extract_input_text(&params.content);
+    if text.trim().is_empty() && !has_image {
+        return Err(invalid("群聊消息不能为空"));
+    }
+    let group_mutex = server.bot_groups.group_mutex(&params.group_id);
+    let _group_guard = group_mutex.lock().await;
+    let engine = server.bot_groups.clone();
+    let group_id = params.group_id.clone();
+    let thread_id = params.thread_id.clone();
+    let ((mut updated, message, jobs), all_bots) = run_group_op(server, move |groups, bots| {
+        let all_bots = bots.list()?;
+        let (updated, (message, jobs)) = groups.mutate(&group_id, None, false, |group, _| {
+            prepare_send_in_group(&engine, group, &all_bots, &params, text, has_image)
+        })?;
+        Ok(((updated, message, jobs), all_bots))
+    })
+    .await?;
+
+    for job in jobs {
+        server.bot_groups.enqueue_job(job);
+    }
+    enrich_group_live_state(server, &mut updated, &all_bots);
+    emit_group_event(
+        server,
+        &updated.id,
+        thread_id.as_deref(),
+        BotGroupEventKind::MessageUpserted {
+            group: Box::new(updated.clone()),
+            message: Box::new(message.clone()),
+        },
+    );
+    let _ = broadcast_groups_changed(server).await?;
+    value(BotGroupSendResult {
+        group: updated,
+        message,
+    })
+}
+
+#[cfg(feature = "workspace")]
+fn stop_queued_turns_in_room(
+    group: &mut BotGroupRecord,
+    thread_id: Option<&str>,
+    bot_id_filter: Option<&str>,
+    cutoff_seq: u64,
+) -> BotResult<(Vec<ThreadId>, Vec<BotGroupMessage>)> {
+    let messages = read_group_room_messages(&group.path, thread_id)?;
+    let members = room_members_mut(group, thread_id)?;
+    let mut target_sessions = Vec::new();
+    for member in members.iter_mut() {
+        if bot_id_filter.is_none_or(|target| target == member.bot_id) {
+            member.stopped_through_seq = member.stopped_through_seq.max(cutoff_seq);
+            target_sessions.push(member.session_id.clone());
+        }
+    }
+    let mut updated_msgs = Vec::new();
+    for mut msg in messages {
+        let eff_root = msg.root_seq.unwrap_or(msg.seq);
+        if eff_root > cutoff_seq {
+            continue;
+        }
+        let mut touched = false;
+        for turn in &mut msg.turns {
+            if bot_id_filter.is_some_and(|target| target != turn.bot_id) {
+                continue;
+            }
+            if turn.status == BotGroupTurnStatus::Queued {
+                turn.status = BotGroupTurnStatus::Interrupted;
+                touched = true;
+            }
+        }
+        if touched {
+            group.event_seq = group.event_seq.saturating_add(1);
+            msg.event_seq = group.event_seq;
+            append_group_message_snapshot(&group.path, thread_id, &msg)?;
+            updated_msgs.push(msg);
+        }
+    }
+    Ok((target_sessions, updated_msgs))
+}
+
+#[cfg(feature = "workspace")]
+async fn stop(server: &Arc<Server>, params: Value) -> Reply {
+    let params: BotGroupStopParams = parse(params)?;
+    let group_mutex = server.bot_groups.group_mutex(&params.group_id);
+    let _group_guard = group_mutex.lock().await;
+    let group_id = params.group_id.clone();
+    let thread_id = params.thread_id.clone();
+    let bot_id_filter = params.bot_id.clone();
+    let ((mut updated, (target_sessions, upserted_msgs)), all_bots) =
+        run_group_op(server, move |groups, bots| {
+            let all_bots = bots.list()?;
+            let res = groups.mutate(&group_id, None, true, |group, _| {
+                let msgs = read_group_room_messages(&group.path, thread_id.as_deref())?;
+                let cutoff = msgs.last().map_or(0, |last| last.seq);
+                stop_queued_turns_in_room(
+                    group,
+                    thread_id.as_deref(),
+                    bot_id_filter.as_deref(),
+                    cutoff,
+                )
+            })?;
+            Ok((res, all_bots))
+        })
+        .await?;
+
+    for session_id in target_sessions {
+        if let Ok(live) = server.live(&session_id)
+            && let Some(turn_id) = super::bot_sessions::active_turn_id(&live)
+        {
+            let _ = server
+                .submit(&session_id, Op::Interrupt { turn_id })
+                .await;
+        }
+    }
+
+    enrich_group_live_state(server, &mut updated, &all_bots);
+    for msg in upserted_msgs {
+        emit_group_event(
+            server,
+            &updated.id,
+            params.thread_id.as_deref(),
+            BotGroupEventKind::MessageUpserted {
+                group: Box::new(updated.clone()),
+                message: Box::new(msg),
+            },
+        );
+    }
+    emit_group_event(
+        server,
+        &updated.id,
+        params.thread_id.as_deref(),
+        BotGroupEventKind::GroupUpdated {
+            group: Box::new(updated.clone()),
+        },
+    );
+    let _ = broadcast_groups_changed(server).await?;
+    value(updated)
+}
+
+#[cfg(feature = "workspace")]
+async fn delete_group(server: &Arc<Server>, params: Value) -> Reply {
+    let params: BotGroupDeleteParams = parse(params)?;
+    let group_mutex = server.bot_groups.group_mutex(&params.group_id);
+    let _group_guard = group_mutex.lock().await;
+    let group_id = params.group_id.clone();
+    let existing = run_group_op(server, move |groups, _| groups.get(&group_id)).await?;
+    let mut sessions_to_close: Vec<ThreadId> =
+        existing.members.into_iter().map(|m| m.session_id).collect();
+    sessions_to_close.extend(existing.former_session_ids);
+    for thread in existing.threads {
+        sessions_to_close.extend(thread.members.into_iter().map(|m| m.session_id));
+        sessions_to_close.extend(thread.former_session_ids);
+    }
+    for session_id in sessions_to_close {
+        server.force_close(&session_id).await;
+    }
+
+    let del_id = params.group_id.clone();
+    let deleted = run_group_op(server, move |groups, _| groups.delete(&del_id)).await?;
+    lock(&server.bot_groups.group_locks).remove(&params.group_id);
+    emit_group_event(
+        server,
+        &params.group_id,
+        None,
+        BotGroupEventKind::GroupDeleted {
+            group_id: params.group_id.clone(),
+        },
+    );
+    let _ = broadcast_groups_changed(server).await?;
+    value(deleted)
+}
+
+#[cfg(feature = "workspace")]
+async fn run_member_worker(
+    engine: Arc<BotGroupEngine>,
+    session_id: ThreadId,
+    mut rx: mpsc::UnboundedReceiver<QueuedTurnJob>,
+) {
+    while let Some(job) = rx.recv().await {
+        if engine.shutdown.is_cancelled() {
+            engine.dec_inflight(&session_id);
+            break;
+        }
+        if let Some(server) = engine.server.upgrade() {
+            execute_queued_turn(&server, &engine, &job).await;
+        }
+        engine.dec_inflight(&session_id);
+        if let Some(server) = engine.server.upgrade() {
+            let _ = broadcast_groups_changed(&server).await;
+        }
+    }
+}
+
+#[cfg(feature = "workspace")]
+struct PreparedTurnExecution {
+    bot: BotRecord,
+    session_path: PathBuf,
+    snapshot_seq: u64,
+    eff_root_seq: u64,
+    content: Vec<InputContent>,
+}
+
+#[cfg(feature = "workspace")]
+type AbortedTurnNotice = (BotGroupRecord, BotGroupMessage, Vec<BotRecord>);
+
+#[cfg(feature = "workspace")]
+enum PreflightOutcome {
+    Ready(Box<PreparedTurnExecution>),
+    Aborted(Option<Box<AbortedTurnNotice>>),
+}
+
+#[cfg(feature = "workspace")]
+fn preflight_turn_job(
+    groups: &BotGroupRegistry,
+    bots: &tiechui_workspace::BotRegistry,
+    job: &QueuedTurnJob,
+) -> BotResult<PreflightOutcome> {
+    let all_bots = bots.list()?;
+    let group_now = match groups.get(&job.group_id) {
+        Ok(g) => g,
+        Err(_) => return Ok(PreflightOutcome::Aborted(None)),
+    };
+    let room_msgs = read_group_room_messages(&group_now.path, job.thread_id.as_deref())?;
+    let Some(trigger_msg) = room_msgs.iter().find(|m| m.id == job.message_id).cloned() else {
+        return Ok(PreflightOutcome::Aborted(None));
+    };
+    let eff_root_seq = trigger_msg.root_seq.unwrap_or(trigger_msg.seq);
+    let members = match room_members_slice(&group_now, job.thread_id.as_deref()) {
+        Ok(m) => m,
+        Err(_) => return Ok(PreflightOutcome::Aborted(None)),
+    };
+    let active_member = members
+        .iter()
+        .find(|m| m.bot_id == job.bot_id && m.session_id == job.session_id)
+        .cloned();
+    let Some(member) = active_member else {
+        let aborted = mark_turn_terminal_status(
+            groups,
+            job,
+            BotGroupTurnStatus::Interrupted,
+            None,
+            &all_bots,
+        )?;
+        return Ok(PreflightOutcome::Aborted(aborted.map(Box::new)));
+    };
+    if member.stopped_through_seq >= eff_root_seq {
+        let aborted = mark_turn_terminal_status(
+            groups,
+            job,
+            BotGroupTurnStatus::Interrupted,
+            None,
+            &all_bots,
+        )?;
+        return Ok(PreflightOutcome::Aborted(aborted.map(Box::new)));
+    };
+    let Some(bot) = all_bots.iter().find(|b| b.id == job.bot_id).cloned() else {
+        let aborted = mark_turn_terminal_status(
+            groups,
+            job,
+            BotGroupTurnStatus::Failed,
+            Some("Bot 已被移除".into()),
+            &all_bots,
+        )?;
+        return Ok(PreflightOutcome::Aborted(aborted.map(Box::new)));
+    };
+
+    let root_msg = trigger_msg
+        .root_message_id
+        .as_deref()
+        .and_then(|rid| room_msgs.iter().find(|m| m.id == rid))
+        .unwrap_or(&trigger_msg);
+    let naming_turn = find_naming_turn(&room_msgs, &trigger_msg, job.mention_offset);
+    let thread_title = job
+        .thread_id
+        .as_deref()
+        .and_then(|tid| group_now.threads.iter().find(|t| t.id == tid))
+        .and_then(|t| t.title.as_deref());
+    let prompt = build_member_turn_prompt(&MemberTurnPromptInput {
+        group_name: &group_now.name,
+        thread_title,
+        bot_id: &bot.id,
+        bot_name: &bot.name,
+        cursor_event_seq: member.cursor_event_seq,
+        room_messages: &room_msgs,
+        trigger_message: &trigger_msg,
+        root_user_message: root_msg,
+        naming_turn,
+    });
+    let mut content = vec![InputContent::Text { text: prompt }];
+    for part in &root_msg.content {
+        if matches!(part, InputContent::Image { .. }) {
+            content.push(part.clone());
+        }
+    }
+    Ok(PreflightOutcome::Ready(Box::new(PreparedTurnExecution {
+        bot,
+        session_path: PathBuf::from(&member.session_path),
+        snapshot_seq: group_now.event_seq,
+        eff_root_seq,
+        content,
+    })))
+}
+
+#[cfg(feature = "workspace")]
+fn find_naming_turn<'a>(
+    room_msgs: &'a [BotGroupMessage],
+    trigger_msg: &BotGroupMessage,
+    mention_offset: Option<usize>,
+) -> Option<(&'a BotGroupTurn, usize)> {
+    let handoff = trigger_msg.handoff_from.as_ref()?;
+    let offset = mention_offset.unwrap_or(0);
+    room_msgs
+        .iter()
+        .rev()
+        .flat_map(|m| m.turns.iter().rev())
+        .find(|t| t.bot_id == handoff.bot_id && t.status == BotGroupTurnStatus::Completed)
+        .map(|t| (t, offset))
+}
+
+#[cfg(feature = "workspace")]
+fn mark_turn_terminal_status(
+    groups: &BotGroupRegistry,
+    job: &QueuedTurnJob,
+    status: BotGroupTurnStatus,
+    error: Option<String>,
+    all_bots: &[BotRecord],
+) -> BotResult<Option<(BotGroupRecord, BotGroupMessage, Vec<BotRecord>)>> {
+    let (updated, maybe_msg) = groups.mutate(&job.group_id, None, false, |group, _| {
+        let mut msgs = read_group_room_messages(&group.path, job.thread_id.as_deref())?;
+        let Some(msg) = msgs.iter_mut().find(|m| m.id == job.message_id) else {
+            return Ok(None);
+        };
+        let Some(turn) = msg
+            .turns
+            .iter_mut()
+            .find(|t| t.operation_id == job.operation_id)
+        else {
+            return Ok(None);
+        };
+        turn.status = status;
+        turn.error = error;
+        group.event_seq = group.event_seq.saturating_add(1);
+        msg.event_seq = group.event_seq;
+        let cloned = msg.clone();
+        append_group_message_snapshot(&group.path, job.thread_id.as_deref(), &cloned)?;
+        Ok(Some(cloned))
+    })?;
+    Ok(maybe_msg.map(|m| (updated, m, all_bots.to_vec())))
+}
+
+#[cfg(feature = "workspace")]
+async fn execute_queued_turn(
+    server: &Arc<Server>,
+    engine: &Arc<BotGroupEngine>,
+    job: &QueuedTurnJob,
+) {
+    let preflight = {
+        let group_mutex = engine.group_mutex(&job.group_id);
+        let _guard = group_mutex.lock().await;
+        let job_clone = job.clone();
+        run_group_op(server, move |groups, bots| {
+            preflight_turn_job(groups, bots, &job_clone)
+        })
+        .await
+    };
+    let prepared = match preflight {
+        Ok(PreflightOutcome::Ready(p)) => *p,
+        Ok(PreflightOutcome::Aborted(Some(boxed))) => {
+            let (mut grp, msg, bots) = *boxed;
+            enrich_group_live_state(server, &mut grp, &bots);
+            emit_message_upserted(server, job.thread_id.as_deref(), grp, msg);
+            return;
+        }
+        _ => return,
+    };
+
+    let (thread_id, live) = match server
+        .open_bot_group_session(prepared.session_path.clone(), &prepared.bot)
+        .await
+    {
+        Ok(pair) => pair,
+        Err(err) => {
+            fail_job_turn(server, engine, job, err.message).await;
+            return;
+        }
+    };
+
+    wait_until_session_not_busy(&live, &engine.shutdown).await;
+    if is_job_stopped_now(server, job, prepared.eff_root_seq).await {
+        abort_interrupted_job(server, engine, job).await;
+        return;
+    }
+
+    let before_turn_ids: HashSet<TurnId> = {
+        let events = lock(&live.projection).snapshot();
+        super::bot_sessions::fold_snapshot_turns(&events)
+            .into_iter()
+            .map(|t| t.id)
+            .collect()
+    };
+    let op = Op::UserInput {
+        content: prepared.content,
+        delivery: InputDelivery::FollowUp,
+    };
+    let submission_id = match server.send_submission(&thread_id, &live, op, false).await {
+        Ok(sub_id) => sub_id,
+        Err(err) => {
+            fail_job_turn(server, engine, job, err.message).await;
+            return;
+        }
+    };
+
+    update_running_turn_metadata(
+        server,
+        engine,
+        job,
+        &prepared.bot,
+        submission_id,
+        prepared.snapshot_seq,
+    )
+    .await;
+    observe_member_turn_to_completion(
+        server,
+        engine,
+        job,
+        &thread_id,
+        &live,
+        &before_turn_ids,
+        prepared.snapshot_seq,
+        prepared.eff_root_seq,
+    )
+    .await;
+}
+
+#[cfg(feature = "workspace")]
+async fn wait_until_session_not_busy(live: &Live, shutdown: &CancellationToken) {
+    loop {
+        let notified = live.applied.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if !lock(&live.projection).busy() || live.shutdown.is_cancelled() {
+            break;
+        }
+        tokio::select! {
+            () = &mut notified => {}
+            () = shutdown.cancelled() => break,
+        }
+    }
+}
+
+#[cfg(feature = "workspace")]
+async fn is_job_stopped_now(server: &Server, job: &QueuedTurnJob, eff_root_seq: u64) -> bool {
+    let gid = job.group_id.clone();
+    let tid = job.thread_id.clone();
+    let bid = job.bot_id.clone();
+    let sid = job.session_id.clone();
+    run_group_op(server, move |groups, _| {
+        let Ok(group) = groups.get(&gid) else {
+            return Ok(true);
+        };
+        let Ok(members) = room_members_slice(&group, tid.as_deref()) else {
+            return Ok(true);
+        };
+        let Some(member) = members.iter().find(|m| m.bot_id == bid && m.session_id == sid) else {
+            return Ok(true);
+        };
+        Ok(member.stopped_through_seq >= eff_root_seq)
+    })
+    .await
+    .unwrap_or(true)
+}
+
+#[cfg(feature = "workspace")]
+async fn fail_job_turn(
+    server: &Arc<Server>,
+    engine: &BotGroupEngine,
+    job: &QueuedTurnJob,
+    err_msg: String,
+) {
+    let group_mutex = engine.group_mutex(&job.group_id);
+    let _guard = group_mutex.lock().await;
+    let job_clone = job.clone();
+    if let Ok(Some((mut grp, msg, bots))) = run_group_op(server, move |groups, bots| {
+        let all_bots = bots.list()?;
+        mark_turn_terminal_status(
+            groups,
+            &job_clone,
+            BotGroupTurnStatus::Failed,
+            Some(err_msg),
+            &all_bots,
+        )
+    })
+    .await
+    {
+        enrich_group_live_state(server, &mut grp, &bots);
+        emit_message_upserted(server, job.thread_id.as_deref(), grp, msg);
+    }
+}
+
+#[cfg(feature = "workspace")]
+async fn abort_interrupted_job(
+    server: &Arc<Server>,
+    engine: &BotGroupEngine,
+    job: &QueuedTurnJob,
+) {
+    let group_mutex = engine.group_mutex(&job.group_id);
+    let _guard = group_mutex.lock().await;
+    let job_clone = job.clone();
+    if let Ok(Some((mut grp, msg, bots))) = run_group_op(server, move |groups, bots| {
+        let all_bots = bots.list()?;
+        mark_turn_terminal_status(
+            groups,
+            &job_clone,
+            BotGroupTurnStatus::Interrupted,
+            None,
+            &all_bots,
+        )
+    })
+    .await
+    {
+        enrich_group_live_state(server, &mut grp, &bots);
+        emit_message_upserted(server, job.thread_id.as_deref(), grp, msg);
+    }
+}
+
+#[cfg(feature = "workspace")]
+async fn update_running_turn_metadata(
+    server: &Arc<Server>,
+    engine: &BotGroupEngine,
+    job: &QueuedTurnJob,
+    bot: &BotRecord,
+    submission_id: SubmissionId,
+    snapshot_seq: u64,
+) {
+    let group_mutex = engine.group_mutex(&job.group_id);
+    let _guard = group_mutex.lock().await;
+    let job_clone = job.clone();
+    let bot_clone = bot.clone();
+    if let Ok((mut grp, Some(msg), bots)) = run_group_op(server, move |groups, bots| {
+        let all_bots = bots.list()?;
+        let (updated, maybe_msg) = groups.mutate(&job_clone.group_id, None, false, |group, _| {
+            let mut msgs = read_group_room_messages(&group.path, job_clone.thread_id.as_deref())?;
+            let Some(msg) = msgs.iter_mut().find(|m| m.id == job_clone.message_id) else {
+                return Ok(None);
+            };
+            let Some(turn) = msg
+                .turns
+                .iter_mut()
+                .find(|t| t.operation_id == job_clone.operation_id)
+            else {
+                return Ok(None);
+            };
+            turn.status = BotGroupTurnStatus::Running;
+            turn.submission_id = Some(submission_id);
+            turn.bot_name = bot_clone.name;
+            turn.avatar = bot_clone.avatar;
+            turn.runtime = bot_clone.runtime;
+            turn.model = bot_clone.model;
+            turn.snapshot_event_seq = snapshot_seq;
+            group.event_seq = group.event_seq.saturating_add(1);
+            msg.event_seq = group.event_seq;
+            let cloned = msg.clone();
+            append_group_message_snapshot(&group.path, job_clone.thread_id.as_deref(), &cloned)?;
+            Ok(Some(cloned))
+        })?;
+        Ok((updated, maybe_msg, all_bots))
+    })
+    .await
+    {
+        enrich_group_live_state(server, &mut grp, &bots);
+        emit_message_upserted(server, job.thread_id.as_deref(), grp, msg);
+        let _ = broadcast_groups_changed(server).await;
+    }
+}
+
+#[cfg(feature = "workspace")]
+#[allow(clippy::too_many_arguments)]
+async fn observe_member_turn_to_completion(
+    server: &Arc<Server>,
+    engine: &Arc<BotGroupEngine>,
+    job: &QueuedTurnJob,
+    session_id: &ThreadId,
+    live: &Arc<Live>,
+    before_turn_ids: &HashSet<TurnId>,
+    snapshot_seq: u64,
+    eff_root_seq: u64,
+) {
+    let mut tracked_turn_id: Option<TurnId> = None;
+    let mut last_reported_status = BotGroupTurnStatus::Running;
+    let mut interrupt_sent = false;
+
+    loop {
+        let notified = live.applied.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        let (proj_state, folded_turns) = {
+            let proj = lock(&live.projection);
+            (
+                proj.state(),
+                super::bot_sessions::fold_snapshot_turns(&proj.snapshot()),
+            )
+        };
+        let matched_turn = match &tracked_turn_id {
+            Some(tid) => folded_turns.into_iter().find(|t| &t.id == tid),
+            None => folded_turns
+                .into_iter()
+                .find(|t| !before_turn_ids.contains(&t.id)),
+        };
+
+        if let Some(turn) = matched_turn {
+            let tid_changed = tracked_turn_id.as_ref() != Some(&turn.id);
+            tracked_turn_id = Some(turn.id.clone());
+            if turn.status == TurnStatus::InProgress {
+                let desired = if proj_state == LiveState::Waiting {
+                    BotGroupTurnStatus::Waiting
+                } else {
+                    BotGroupTurnStatus::Running
+                };
+                if tid_changed || desired != last_reported_status {
+                    last_reported_status = desired;
+                    sync_in_progress_turn(server, engine, job, &turn.id, desired).await;
+                }
+                if !interrupt_sent && is_job_stopped_now(server, job, eff_root_seq).await {
+                    interrupt_sent = true;
+                    let _ = server
+                        .submit(session_id, Op::Interrupt { turn_id: turn.id })
+                        .await;
+                }
+            } else {
+                finalize_completed_member_turn(
+                    server,
+                    engine,
+                    job,
+                    turn,
+                    snapshot_seq,
+                    eff_root_seq,
+                )
+                .await;
+                return;
+            }
+        } else if live.shutdown.is_cancelled() {
+            abort_interrupted_job(server, engine, job).await;
+            return;
+        }
+
+        if live.shutdown.is_cancelled() {
+            abort_interrupted_job(server, engine, job).await;
+            return;
+        }
+
+        tokio::select! {
+            () = &mut notified => {}
+            () = engine.shutdown.cancelled() => return,
+        }
+    }
+}
+
+#[cfg(feature = "workspace")]
+async fn sync_in_progress_turn(
+    server: &Arc<Server>,
+    engine: &BotGroupEngine,
+    job: &QueuedTurnJob,
+    session_turn_id: &TurnId,
+    status: BotGroupTurnStatus,
+) {
+    let group_mutex = engine.group_mutex(&job.group_id);
+    let _guard = group_mutex.lock().await;
+    let job_clone = job.clone();
+    let tid = session_turn_id.clone();
+    if let Ok((mut grp, Some(msg), bots)) = run_group_op(server, move |groups, bots| {
+        let all_bots = bots.list()?;
+        let (updated, maybe_msg) = groups.mutate(&job_clone.group_id, None, false, |group, _| {
+            let mut msgs = read_group_room_messages(&group.path, job_clone.thread_id.as_deref())?;
+            let Some(msg) = msgs.iter_mut().find(|m| m.id == job_clone.message_id) else {
+                return Ok(None);
+            };
+            let Some(turn) = msg
+                .turns
+                .iter_mut()
+                .find(|t| t.operation_id == job_clone.operation_id)
+            else {
+                return Ok(None);
+            };
+            turn.session_turn_id = Some(tid);
+            turn.status = status;
+            group.event_seq = group.event_seq.saturating_add(1);
+            msg.event_seq = group.event_seq;
+            let cloned = msg.clone();
+            append_group_message_snapshot(&group.path, job_clone.thread_id.as_deref(), &cloned)?;
+            Ok(Some(cloned))
+        })?;
+        Ok((updated, maybe_msg, all_bots))
+    })
+    .await
+    {
+        enrich_group_live_state(server, &mut grp, &bots);
+        emit_message_upserted(server, job.thread_id.as_deref(), grp, msg);
+        let _ = broadcast_groups_changed(server).await;
+    }
+}
+
+#[cfg(feature = "workspace")]
+fn extract_assistant_reply_text(turn: &Turn) -> String {
+    turn.items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Known(KnownItem::AssistantMessage { text, .. }) if !text.trim().is_empty() => {
+                Some(text.as_str())
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+#[cfg(feature = "workspace")]
+struct FinalizedTurnCommit {
+    source_message: BotGroupMessage,
+    handoff_messages: Vec<BotGroupMessage>,
+    handoff_jobs: Vec<QueuedTurnJob>,
+}
+
+#[cfg(feature = "workspace")]
+fn classify_finished_turn(
+    was_stopped: bool,
+    finished_turn: &Turn,
+    reply_text: &str,
+) -> BotGroupTurnStatus {
+    if was_stopped || finished_turn.status == TurnStatus::Interrupted {
+        BotGroupTurnStatus::Interrupted
+    } else if finished_turn.status == TurnStatus::Failed {
+        BotGroupTurnStatus::Failed
+    } else if is_silent_reply(reply_text) {
+        BotGroupTurnStatus::Silent
+    } else {
+        BotGroupTurnStatus::Completed
+    }
+}
+
+#[cfg(feature = "workspace")]
+fn resolve_allowed_handoffs(
+    can_handoff: bool,
+    reply_text: &str,
+    speaker_bot_id: &str,
+    eff_root_seq: u64,
+    members_snapshot: &[BotGroupMember],
+    bot_by_id: &HashMap<&str, &BotRecord>,
+) -> Vec<tiechui_workspace::ReplyHandoffTarget> {
+    if !can_handoff {
+        return Vec::new();
+    }
+    let named_members: Vec<BotGroupNamedMember> = members_snapshot
+        .iter()
+        .filter_map(|m| {
+            bot_by_id.get(m.bot_id.as_str()).map(|b| BotGroupNamedMember {
+                bot_id: b.id.clone(),
+                name: b.name.clone(),
+            })
+        })
+        .collect();
+    resolve_reply_handoffs(reply_text, speaker_bot_id, &named_members)
+        .into_iter()
+        .filter(|target| {
+            members_snapshot
+                .iter()
+                .any(|m| m.bot_id == target.bot_id && m.stopped_through_seq < eff_root_seq)
+        })
+        .collect()
+}
+
+#[cfg(feature = "workspace")]
+fn apply_finished_turn_to_message(
+    msg: &mut BotGroupMessage,
+    operation_id: &str,
+    finished_turn: Turn,
+    final_status: BotGroupTurnStatus,
+    reply_text: &str,
+    handed_off: Vec<String>,
+    completed_seq: u64,
+) -> Option<(String, Option<String>)> {
+    let turn = msg
+        .turns
+        .iter_mut()
+        .find(|t| t.operation_id == operation_id)?;
+    turn.session_turn_id = Some(finished_turn.id.clone());
+    turn.status = final_status;
+    turn.reply = (final_status == BotGroupTurnStatus::Completed).then(|| reply_text.to_owned());
+    turn.error = (final_status == BotGroupTurnStatus::Failed)
+        .then(|| finished_turn.error.clone())
+        .flatten();
+    turn.handed_off = handed_off;
+    turn.completed_event_seq = Some(completed_seq);
+    turn.frozen_turn = Some(finished_turn);
+    msg.event_seq = completed_seq;
+    Some((turn.bot_name.clone(), turn.avatar.clone()))
+}
+
+#[cfg(feature = "workspace")]
+struct HandoffDispatchContext<'a> {
+    engine: &'a BotGroupEngine,
+    job: &'a QueuedTurnJob,
+    speaker_name: &'a str,
+    speaker_avatar: &'a Option<String>,
+    root_message_id: &'a str,
+    eff_root_seq: u64,
+    members_snapshot: &'a [BotGroupMember],
+    bot_by_id: &'a HashMap<&'a str, &'a BotRecord>,
+}
+
+#[cfg(feature = "workspace")]
+fn append_handoff_messages(
+    ctx: &HandoffDispatchContext<'_>,
+    group: &mut BotGroupRecord,
+    mut next_seq: u64,
+    handoffs: Vec<tiechui_workspace::ReplyHandoffTarget>,
+) -> BotResult<(Vec<BotGroupMessage>, Vec<QueuedTurnJob>)> {
+    let thread_id = ctx.job.thread_id.as_deref();
+    let mut handoff_messages = Vec::with_capacity(handoffs.len());
+    let mut handoff_jobs = Vec::with_capacity(handoffs.len());
+    for target in handoffs {
+        let Some(target_member) = ctx
+            .members_snapshot
+            .iter()
+            .find(|m| m.bot_id == target.bot_id)
+        else {
+            continue;
+        };
+        let Some(target_bot) = ctx.bot_by_id.get(target.bot_id.as_str()).copied() else {
+            continue;
+        };
+        group.event_seq = group.event_seq.saturating_add(1);
+        let h_event_seq = group.event_seq;
+        let h_msg_id = format!("handoff:{}:{}", ctx.job.operation_id, target_bot.id);
+        let h_text = format!("{} 点名 {}", ctx.speaker_name, target_bot.name);
+        let woken_turn = build_queued_turn(ctx.engine, target_member, target_bot, h_event_seq);
+        let woken_op_id = woken_turn.operation_id.clone();
+        let h_msg = BotGroupMessage {
+            id: h_msg_id.clone(),
+            group_id: group.id.clone(),
+            thread_id: ctx.job.thread_id.clone(),
+            seq: next_seq,
+            event_seq: h_event_seq,
+            author: BotGroupAuthor::Bot {
+                bot_id: ctx.job.bot_id.clone(),
+                bot_name: ctx.speaker_name.to_owned(),
+                avatar: ctx.speaker_avatar.clone(),
+            },
+            content: vec![InputContent::Text {
+                text: h_text.clone(),
+            }],
+            text: h_text,
+            created_at: tiechui_session::now_ms(),
+            root_message_id: Some(ctx.root_message_id.to_owned()),
+            root_seq: Some(ctx.eff_root_seq),
+            handoff_from: Some(BotGroupHandoffSource {
+                bot_id: ctx.job.bot_id.clone(),
+                bot_name: ctx.speaker_name.to_owned(),
+                target_bot_id: target_bot.id.clone(),
+                target_bot_name: target_bot.name.clone(),
+            }),
+            turns: vec![woken_turn],
+        };
+        append_group_message_snapshot(&group.path, thread_id, &h_msg)?;
+        handoff_jobs.push(QueuedTurnJob {
+            group_id: group.id.clone(),
+            thread_id: ctx.job.thread_id.clone(),
+            message_id: h_msg_id,
+            operation_id: woken_op_id,
+            bot_id: target_bot.id.clone(),
+            session_id: target_member.session_id.clone(),
+            mention_offset: Some(target.mention_byte_offset),
+        });
+        handoff_messages.push(h_msg);
+        next_seq = next_seq.saturating_add(1);
+    }
+    Ok((handoff_messages, handoff_jobs))
+}
+
+#[cfg(feature = "workspace")]
+fn sync_member_cursor_and_room_latest(
+    group: &mut BotGroupRecord,
+    job: &QueuedTurnJob,
+    final_status: BotGroupTurnStatus,
+    snapshot_seq: u64,
+    speaker_name: &str,
+    reply_text: &str,
+) -> BotResult<()> {
+    let thread_id = job.thread_id.as_deref();
+    if matches!(
+        final_status,
+        BotGroupTurnStatus::Completed | BotGroupTurnStatus::Silent
+    ) && let Some(m) = room_members_mut(group, thread_id)?
+        .iter_mut()
+        .find(|m| m.bot_id == job.bot_id && m.session_id == job.session_id)
+    {
+        m.cursor_event_seq = m.cursor_event_seq.max(snapshot_seq);
+    }
+    if final_status == BotGroupTurnStatus::Completed && !reply_text.trim().is_empty() {
+        update_room_latest_and_title(
+            group,
+            thread_id,
+            Some(speaker_name.to_owned()),
+            reply_text,
+            false,
+            tiechui_session::now_ms(),
+        );
+    }
+    Ok(())
+}
+
+#[cfg(feature = "workspace")]
+struct CommitTurnArgs<'a> {
+    engine: &'a BotGroupEngine,
+    all_bots: &'a [BotRecord],
+    job: &'a QueuedTurnJob,
+    finished_turn: Turn,
+    snapshot_seq: u64,
+    eff_root_seq: u64,
+}
+
+#[cfg(feature = "workspace")]
+fn commit_finished_turn_and_handoffs(
+    group: &mut BotGroupRecord,
+    args: CommitTurnArgs<'_>,
+) -> BotResult<Option<FinalizedTurnCommit>> {
+    let thread_id = args.job.thread_id.as_deref();
+    let mut msgs = read_group_room_messages(&group.path, thread_id)?;
+    let handoff_count_for_root = msgs
+        .iter()
+        .filter(|m| m.handoff_from.is_some() && m.root_seq == Some(args.eff_root_seq))
+        .count();
+    let Some(msg_idx) = msgs.iter().position(|m| m.id == args.job.message_id) else {
+        return Ok(None);
+    };
+    let members_snapshot = room_members_slice(group, thread_id)?.to_vec();
+    let was_stopped = members_snapshot
+        .iter()
+        .find(|m| m.bot_id == args.job.bot_id && m.session_id == args.job.session_id)
+        .is_none_or(|m| m.stopped_through_seq >= args.eff_root_seq);
+
+    let reply_text = extract_assistant_reply_text(&args.finished_turn);
+    let final_status = classify_finished_turn(was_stopped, &args.finished_turn, &reply_text);
+    group.event_seq = group.event_seq.saturating_add(1);
+    let completed_seq = group.event_seq;
+    let bot_by_id: HashMap<&str, &BotRecord> =
+        args.all_bots.iter().map(|b| (b.id.as_str(), b)).collect();
+    let can_handoff = final_status == BotGroupTurnStatus::Completed
+        && !was_stopped
+        && handoff_count_for_root < MAX_HANDOFF_CHAIN_PER_ROOT;
+    let handoffs = resolve_allowed_handoffs(
+        can_handoff,
+        &reply_text,
+        &args.job.bot_id,
+        args.eff_root_seq,
+        &members_snapshot,
+        &bot_by_id,
+    );
+
+    let root_message_id = msgs[msg_idx]
+        .root_message_id
+        .clone()
+        .unwrap_or_else(|| msgs[msg_idx].id.clone());
+    let handed_off_ids: Vec<String> = handoffs.iter().map(|h| h.bot_id.clone()).collect();
+    let Some((speaker_name, speaker_avatar)) = apply_finished_turn_to_message(
+        &mut msgs[msg_idx],
+        &args.job.operation_id,
+        args.finished_turn,
+        final_status,
+        &reply_text,
+        handed_off_ids,
+        completed_seq,
+    ) else {
+        return Ok(None);
+    };
+    let source_message = msgs[msg_idx].clone();
+    append_group_message_snapshot(&group.path, thread_id, &source_message)?;
+    sync_member_cursor_and_room_latest(
+        group,
+        args.job,
+        final_status,
+        args.snapshot_seq,
+        &speaker_name,
+        &reply_text,
+    )?;
+
+    let next_seq = msgs.last().map_or(1, |m| m.seq.saturating_add(1));
+    let ctx = HandoffDispatchContext {
+        engine: args.engine,
+        job: args.job,
+        speaker_name: &speaker_name,
+        speaker_avatar: &speaker_avatar,
+        root_message_id: &root_message_id,
+        eff_root_seq: args.eff_root_seq,
+        members_snapshot: &members_snapshot,
+        bot_by_id: &bot_by_id,
+    };
+    let (handoff_messages, handoff_jobs) =
+        append_handoff_messages(&ctx, group, next_seq, handoffs)?;
+    Ok(Some(FinalizedTurnCommit {
+        source_message,
+        handoff_messages,
+        handoff_jobs,
+    }))
+}
+
+#[cfg(feature = "workspace")]
+async fn finalize_completed_member_turn(
+    server: &Arc<Server>,
+    engine: &Arc<BotGroupEngine>,
+    job: &QueuedTurnJob,
+    finished_turn: Turn,
+    snapshot_seq: u64,
+    eff_root_seq: u64,
+) {
+    let group_mutex = engine.group_mutex(&job.group_id);
+    let _guard = group_mutex.lock().await;
+    let engine_ref = engine.clone();
+    let job_clone = job.clone();
+    let committed = run_group_op(server, move |groups, bots| {
+        let all_bots = bots.list()?;
+        let (updated, maybe_commit) = groups.mutate(&job_clone.group_id, None, false, |group, _| {
+            commit_finished_turn_and_handoffs(
+                group,
+                CommitTurnArgs {
+                    engine: &engine_ref,
+                    all_bots: &all_bots,
+                    job: &job_clone,
+                    finished_turn,
+                    snapshot_seq,
+                    eff_root_seq,
+                },
+            )
+        })?;
+        Ok((updated, maybe_commit, all_bots))
+    })
+    .await;
+
+    let Ok((mut grp, Some(commit), bots)) = committed else {
+        return;
+    };
+    for next_job in commit.handoff_jobs {
+        engine.enqueue_job(next_job);
+    }
+    enrich_group_live_state(server, &mut grp, &bots);
+    emit_group_event(
+        server,
+        &grp.id,
+        job.thread_id.as_deref(),
+        BotGroupEventKind::MessageUpserted {
+            group: Box::new(grp.clone()),
+            message: Box::new(commit.source_message),
+        },
+    );
+    for h_msg in commit.handoff_messages {
+        emit_group_event(
+            server,
+            &grp.id,
+            job.thread_id.as_deref(),
+            BotGroupEventKind::MessageUpserted {
+                group: Box::new(grp.clone()),
+                message: Box::new(h_msg),
+            },
+        );
+    }
+    let _ = broadcast_groups_changed(server).await;
+}

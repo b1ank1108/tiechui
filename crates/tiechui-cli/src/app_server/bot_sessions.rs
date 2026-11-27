@@ -534,9 +534,13 @@ fn snapshot_one_live(thread_id: &ThreadId, live: &Live) -> LiveSessionSnap {
     }
 }
 
-fn active_turn_id(live: &Live) -> Option<TurnId> {
+pub(super) fn active_turn_id(live: &Live) -> Option<TurnId> {
     let events = lock(&live.projection).snapshot();
     active_turn_id_in_events(&events)
+}
+
+pub(super) fn fold_snapshot_turns(events: &[Event]) -> Vec<Turn> {
+    fold_snapshot_events(events).turns
 }
 
 fn active_turn_id_in_events(events: &[Event]) -> Option<TurnId> {
