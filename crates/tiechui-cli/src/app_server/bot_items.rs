@@ -16,7 +16,7 @@ use tiechui_protocol::bot_items::{
 #[cfg(feature = "workspace")]
 use tiechui_protocol::{
     Event, EventKind, InputContent, InputDelivery, Op, SUBAGENTS_EVENT, SteeringMode,
-    SubagentsView, ThreadId, TurnId,
+    SubagentsView, ThreadId,
 };
 #[cfg(feature = "workspace")]
 use tokio_util::sync::CancellationToken;
@@ -715,24 +715,11 @@ async fn resolve_wakeup_target(
 fn choose_wakeup_delivery(live: &Live, woke: bool) -> InputDelivery {
     let has_active_turn = {
         let events = lock(&live.projection).snapshot();
-        active_turn_in_events(&events).is_some()
+        super::bot_sessions::active_turn_id_in_events(&events).is_some()
     };
     if has_active_turn && live.capabilities.steering == SteeringMode::Inject && !woke {
         InputDelivery::Steer
     } else {
         InputDelivery::FollowUp
     }
-}
-
-#[cfg(feature = "workspace")]
-fn active_turn_in_events(events: &[Event]) -> Option<TurnId> {
-    let mut current = None;
-    for ev in events {
-        match &ev.event {
-            EventKind::ThreadStarted { .. } | EventKind::TurnCompleted { .. } => current = None,
-            EventKind::TurnStarted { turn } => current = Some(turn.id.clone()),
-            _ => {}
-        }
-    }
-    current
 }

@@ -11,6 +11,16 @@ use tiechui_plugin_api::{
 
 use crate::{MAX_CONCURRENT_TASKS, MAX_PARALLEL_TASKS, definitions, state::DispatchMode};
 
+fn item_number_schema() -> Value {
+    json!({
+        "anyOf": [
+            { "type": "integer", "minimum": 1 },
+            { "type": "string" }
+        ],
+        "description": "Optional Bot item number (e.g. 1 or '#1') to link when launching a background subagent inside a Bot session."
+    })
+}
+
 fn task_item_schema(thinking: &Value, allow_fork: bool) -> Value {
     let mut props = serde_json::Map::from_iter([
         ("agent".into(), json!({"type": "string"})),
@@ -20,6 +30,7 @@ fn task_item_schema(thinking: &Value, allow_fork: bool) -> Value {
         ("cwd".into(), json!({"type": "string"})),
         ("model".into(), json!({"type": "string"})),
         ("thinking".into(), thinking.clone()),
+        ("item_number".into(), item_number_schema()),
     ]);
     if allow_fork {
         props.insert("fork".into(), json!({"type": "boolean"}));
@@ -56,6 +67,7 @@ pub(crate) fn dispatch_spec() -> ToolSpec {
                 "thinking": thinking,
                 "tasks": {"type": "array", "items": parallel_task},
                 "chain": {"type": "array", "items": chain_task},
+                "item_number": item_number_schema(),
                 "agentScope": {"type": "string", "enum": ["user", "project", "both"], "default": "user"}
             }
         }),

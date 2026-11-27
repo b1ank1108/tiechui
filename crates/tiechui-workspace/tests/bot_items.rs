@@ -14,7 +14,6 @@ use tiechui_protocol::bot_items::{
 };
 use tiechui_workspace::{
     BotErrorKind, BotItemsStore, BotRegistry, is_silent_bot_reply, render_bot_items_guidelines,
-    strip_silent_bot_marker,
 };
 
 fn create_test_bot(home: &Path) -> String {
@@ -504,16 +503,79 @@ fn silent_markers_and_guidelines_behave_as_specified() {
     assert!(is_silent_bot_reply("  [[SILENT]]\n"));
     assert!(is_silent_bot_reply("NO_REPLY"));
     assert!(!is_silent_bot_reply("已完成 [[SILENT]] 并不是纯静默"));
-    assert_eq!(strip_silent_bot_marker("[[SILENT]]"), Some(String::new()));
-    assert_eq!(strip_silent_bot_marker("  NO_REPLY "), Some(String::new()));
-    assert_eq!(
-        strip_silent_bot_marker("已更新事项评论\n[[SILENT]]"),
-        Some("已更新事项评论".into())
-    );
-    assert_eq!(strip_silent_bot_marker("正常对话回复"), None);
 
     let guidelines = render_bot_items_guidelines("巡检 & \"Bot\"");
     assert!(guidelines.starts_with("<bot_items_guidelines bot=\"巡检 &amp; &quot;Bot&quot;\">"));
     assert!(guidelines.contains("[[SILENT]]"));
     assert!(guidelines.ends_with("</bot_items_guidelines>"));
+}
+
+#[test]
+fn owner_canceled_blocks_done_bypass_and_url_link_requires_http_scheme() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let bot_id = create_test_bot(&home);
+    let store = BotItemsStore::new(home);
+    let created = store
+        .create(
+            &BotItemCreateParams {
+                bot_id: bot_id.clone(),
+                title: "测试双步绕过".into(),
+                description: None,
+                done_means: None,
+                status: None,
+                chat_session_id: None,
+                source: None,
+                question: None,
+                close_note: None,
+            },
+            BotItemActor::Owner,
+        )
+        .unwrap();
+    store
+        .update(
+            &BotItemUpdateParams {
+                bot_id: bot_id.clone(),
+                item_id: created.item.id.clone(),
+                title: None,
+                description: None,
+                done_means: None,
+                status: Some(BotItemStatus::Canceled),
+                question: None,
+                close_note: Some(Some("用户取消".into())),
+            },
+            BotItemActor::Owner,
+        )
+        .unwrap();
+
+    let bot_done_err = store
+        .update(
+            &BotItemUpdateParams {
+                bot_id: bot_id.clone(),
+                item_id: created.item.id.clone(),
+                title: None,
+                description: None,
+                done_means: None,
+                status: Some(BotItemStatus::Done),
+                question: None,
+                close_note: Some(Some("试图改成已完成再重开".into())),
+            },
+            BotItemActor::Bot { session_id: None },
+        )
+        .unwrap_err();
+    assert_eq!(bot_done_err.kind, BotErrorKind::InvalidInput);
+
+    let bad_url_err = store
+        .link(
+            &tiechui_protocol::bot_items::BotItemLinkParams {
+                bot_id,
+                item_id: created.item.id,
+                kind: tiechui_protocol::bot_items::BotItemLinkKind::Url,
+                target: "javascript:alert(1)".into(),
+                label: None,
+            },
+            BotItemActor::Owner,
+        )
+        .unwrap_err();
+    assert_eq!(bad_url_err.kind, BotErrorKind::InvalidInput);
 }

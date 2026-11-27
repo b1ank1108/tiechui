@@ -93,22 +93,6 @@ pub fn is_silent_bot_reply(raw: &str) -> bool {
     trimmed == SILENT_MARKER || trimmed == LEGACY_SILENT_MARKER
 }
 
-pub fn strip_silent_bot_marker(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if is_silent_bot_reply(trimmed) {
-        return Some(String::new());
-    }
-    for marker in [SILENT_MARKER, LEGACY_SILENT_MARKER] {
-        if let Some(prefix) = trimmed.strip_suffix(marker) {
-            let before = prefix.trim_end();
-            if before.is_empty() || prefix.ends_with('\n') || prefix.ends_with(' ') {
-                return Some(before.to_owned());
-            }
-        }
-    }
-    None
-}
-
 pub struct BotItemsStore {
     home: PathBuf,
 }
@@ -516,6 +500,26 @@ fn append_created_item(
     Ok(disk.items.len() - 1)
 }
 
+fn apply_status_or_close_note_change(
+    disk: &mut BotItemsDiskFile,
+    idx: usize,
+    next_status: BotItemStatus,
+    has_close_note_patch: bool,
+    next_close_note: Option<String>,
+    actor: &BotItemActor,
+    now: u64,
+) -> bool {
+    if next_status != disk.items[idx].status {
+        transition_item_status(disk, idx, next_status, next_close_note, actor, now);
+        return true;
+    }
+    if has_close_note_patch && disk.items[idx].close_note != next_close_note {
+        disk.items[idx].close_note = next_close_note;
+        return true;
+    }
+    false
+}
+
 fn apply_item_update(
     disk: &mut BotItemsDiskFile,
     idx: usize,
@@ -535,8 +539,8 @@ fn apply_item_update(
     )?;
 
     clear_snooze_for_actor(disk, idx, actor, now);
-    let mut touched = false;
-    if !changed_fields.is_empty() {
+    let mut touched = !changed_fields.is_empty();
+    if touched {
         record_event(
             disk,
             idx,
@@ -546,18 +550,17 @@ fn apply_item_update(
             },
             now,
         );
-        touched = true;
     }
-    if next_status != prev_status {
-        transition_item_status(disk, idx, next_status, next_close_note, actor, now);
-        touched = true;
-    } else if params.close_note.is_some() && disk.items[idx].close_note != next_close_note {
-        disk.items[idx].close_note = next_close_note;
-        touched = true;
-    }
-    if apply_question_patch(disk, idx, validated_question, actor, now) {
-        touched = true;
-    }
+    touched |= apply_status_or_close_note_change(
+        disk,
+        idx,
+        next_status,
+        params.close_note.is_some(),
+        next_close_note,
+        actor,
+        now,
+    );
+    touched |= apply_question_patch(disk, idx, validated_question, actor, now);
     if touched {
         bump_item_activity(&mut disk.items[idx], now);
     }
@@ -576,11 +579,11 @@ fn resolve_target_status(
     };
     if item.status == BotItemStatus::Canceled
         && item.canceled_by_owner
-        && target.is_open()
+        && target != BotItemStatus::Canceled
         && matches!(actor, BotItemActor::Bot { .. })
     {
         return Err(BotError::invalid(
-            "该事项已被用户取消（canceled_by_owner），Bot 不能直接重新打开；请先调用 comment 说明需要重开的理由，由用户确认后再调整。",
+            "该事项已被用户取消（canceled_by_owner），Bot 不能直接重新打开或变更状态；请先调用 comment 说明理由，由用户确认后再调整。",
         ));
     }
     Ok(target)
@@ -959,6 +962,12 @@ fn validate_link(
     let target =
         validate_required_bounded_text(raw_target, "关联引用目标", BOT_ITEM_LINK_TARGET_MAX_CHARS)
             .map_err(BotError::invalid)?;
+    if kind == BotItemLinkKind::Url
+        && !target.starts_with("http://")
+        && !target.starts_with("https://")
+    {
+        return Err(BotError::invalid("外部链接必须以 http:// 或 https:// 开头"));
+    }
     let label =
         validate_optional_bounded_text(raw_label, "引用标签", BOT_ITEM_LINK_LABEL_MAX_CHARS)
             .map_err(BotError::invalid)?;

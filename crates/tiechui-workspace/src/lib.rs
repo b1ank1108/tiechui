@@ -23,7 +23,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-pub use bot_items::{BotItemLookup, BotItemsStore, is_silent_bot_reply, strip_silent_bot_marker};
+pub use bot_items::{BotItemLookup, BotItemsStore, is_silent_bot_reply};
 pub use bots::{
     BotError, BotErrorKind, BotPromptContext, BotRegistry, BotResult, MEMORY_PROMPT_MAX_LINES,
     bot_for_cwd, is_path_within, is_under_bots_root, list_bots, load_bot_prompt_context,

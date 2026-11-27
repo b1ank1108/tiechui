@@ -112,75 +112,77 @@ pub(crate) fn item_subcommand() -> Command {
         .subcommand(build_show_cmd())
 }
 
+fn attach_question_cli_args(cmd: Command) -> Command {
+    cmd.arg(
+        Arg::new("context")
+            .long("context")
+            .allow_hyphen_values(true),
+    )
+    .arg(
+        Arg::new("ask")
+            .long("ask")
+            .action(ArgAction::Append)
+            .allow_hyphen_values(true),
+    )
+    .arg(
+        Arg::new("option")
+            .long("option")
+            .action(ArgAction::Append)
+            .allow_hyphen_values(true),
+    )
+    .arg(
+        Arg::new("recommended")
+            .long("recommended")
+            .value_parser(clap::value_parser!(usize)),
+    )
+    .arg(Arg::new("multi").long("multi").action(ArgAction::SetTrue))
+    .arg(
+        Arg::new("question_json")
+            .long("question-json")
+            .allow_hyphen_values(true),
+    )
+}
+
 fn build_add_cmd() -> Command {
-    Command::new("add")
-        .arg(Arg::new("positional_title").allow_hyphen_values(false))
-        .arg(Arg::new("title").long("title").allow_hyphen_values(true))
-        .arg(
-            Arg::new("description")
-                .long("description")
-                .allow_hyphen_values(true),
-        )
-        .arg(
-            Arg::new("done_means")
-                .long("done-means")
-                .allow_hyphen_values(true),
-        )
-        .arg(Arg::new("status").long("status"))
-        .arg(
-            Arg::new("question_json")
-                .long("question-json")
-                .allow_hyphen_values(true),
-        )
-        .arg(json_flag())
+    attach_question_cli_args(
+        Command::new("add")
+            .arg(Arg::new("positional_title").allow_hyphen_values(false))
+            .arg(Arg::new("title").long("title").allow_hyphen_values(true))
+            .arg(
+                Arg::new("description")
+                    .long("description")
+                    .allow_hyphen_values(true),
+            )
+            .arg(
+                Arg::new("done_means")
+                    .long("done-means")
+                    .allow_hyphen_values(true),
+            )
+            .arg(Arg::new("status").long("status")),
+    )
+    .arg(json_flag())
 }
 
 fn build_set_cmd() -> Command {
-    Command::new("set")
-        .arg(Arg::new("item").required(true))
-        .arg(Arg::new("title").long("title").allow_hyphen_values(true))
-        .arg(
-            Arg::new("description")
-                .long("description")
-                .allow_hyphen_values(true),
-        )
-        .arg(
-            Arg::new("done_means")
-                .long("done-means")
-                .allow_hyphen_values(true),
-        )
-        .arg(Arg::new("status").long("status"))
-        .arg(Arg::new("reason").long("reason").allow_hyphen_values(true))
-        .arg(Arg::new("note").long("note").allow_hyphen_values(true))
-        .arg(
-            Arg::new("context")
-                .long("context")
-                .allow_hyphen_values(true),
-        )
-        .arg(
-            Arg::new("ask")
-                .long("ask")
-                .action(ArgAction::Append)
-                .allow_hyphen_values(true),
-        )
-        .arg(
-            Arg::new("option")
-                .long("option")
-                .action(ArgAction::Append)
-                .allow_hyphen_values(true),
-        )
-        .arg(
-            Arg::new("recommended")
-                .long("recommended")
-                .value_parser(clap::value_parser!(usize)),
-        )
-        .arg(Arg::new("multi").long("multi").action(ArgAction::SetTrue))
-        .arg(
-            Arg::new("question_json")
-                .long("question-json")
-                .allow_hyphen_values(true),
-        )
-        .arg(json_flag())
+    attach_question_cli_args(
+        Command::new("set")
+            .arg(Arg::new("item").required(true))
+            .arg(Arg::new("title").long("title").allow_hyphen_values(true))
+            .arg(
+                Arg::new("description")
+                    .long("description")
+                    .allow_hyphen_values(true),
+            )
+            .arg(
+                Arg::new("done_means")
+                    .long("done-means")
+                    .allow_hyphen_values(true),
+            )
+            .arg(Arg::new("status").long("status"))
+            .arg(Arg::new("reason").long("reason").allow_hyphen_values(true))
+            .arg(Arg::new("note").long("note").allow_hyphen_values(true)),
+    )
+    .arg(json_flag())
 }
 
 fn build_comment_cmd() -> Command {
@@ -234,48 +236,76 @@ pub(crate) fn parse_item_cli_action(
     args: &ArgMatches,
 ) -> Result<(BotItemAction, bool), String> {
     let json_out = args.get_flag("json");
-    let action = match sub {
-        "add" => parse_add_cli(args)?,
-        "set" => parse_set_cli(args)?,
-        "comment" => BotItemAction::Comment {
-            item: req_str(args, "item")?,
-            text: opt_str(args, "text")
-                .or_else(|| opt_str(args, "positional_text"))
-                .ok_or_else(|| "missing comment text".to_owned())?,
-        },
-        "done" => BotItemAction::Done {
-            item: req_str(args, "item")?,
-            note: opt_str(args, "note"),
-        },
-        "cancel" => BotItemAction::Cancel {
-            item: req_str(args, "item")?,
-            reason: opt_str(args, "reason")
-                .or_else(|| opt_str(args, "positional_reason"))
-                .ok_or_else(|| "missing --reason for cancel".to_owned())?,
-        },
-        "link" => BotItemAction::Link {
-            item: req_str(args, "item")?,
-            kind: opt_str(args, "kind")
-                .as_deref()
-                .map(parse_link_kind_str)
-                .transpose()?,
-            target: req_str(args, "target")?,
-            label: opt_str(args, "label"),
-        },
-        "list" => BotItemAction::List {
-            status: opt_str(args, "status")
-                .as_deref()
-                .map(parse_status_str)
-                .transpose()?,
-            all: args.get_flag("all"),
-        },
-        "show" => BotItemAction::Show {
-            item: req_str(args, "item")?,
-            after: opt_str(args, "after"),
-        },
-        other => return Err(format!("unknown bot item command {other}")),
-    };
+    let action = dispatch_cli_subcommand(sub, args)?;
     Ok((action, json_out))
+}
+
+fn dispatch_cli_subcommand(sub: &str, args: &ArgMatches) -> Result<BotItemAction, String> {
+    match sub {
+        "add" => parse_add_cli(args),
+        "set" => parse_set_cli(args),
+        "comment" => parse_comment_cli(args),
+        "done" => parse_done_cli(args),
+        "cancel" => parse_cancel_cli(args),
+        "link" => parse_link_cli(args),
+        "list" => parse_list_cli(args),
+        "show" => parse_show_cli(args),
+        other => Err(format!("unknown bot item command {other}")),
+    }
+}
+
+fn parse_comment_cli(args: &ArgMatches) -> Result<BotItemAction, String> {
+    Ok(BotItemAction::Comment {
+        item: req_str(args, "item")?,
+        text: opt_str(args, "text")
+            .or_else(|| opt_str(args, "positional_text"))
+            .ok_or_else(|| "missing comment text".to_owned())?,
+    })
+}
+
+fn parse_done_cli(args: &ArgMatches) -> Result<BotItemAction, String> {
+    Ok(BotItemAction::Done {
+        item: req_str(args, "item")?,
+        note: opt_str(args, "note"),
+    })
+}
+
+fn parse_cancel_cli(args: &ArgMatches) -> Result<BotItemAction, String> {
+    Ok(BotItemAction::Cancel {
+        item: req_str(args, "item")?,
+        reason: opt_str(args, "reason")
+            .or_else(|| opt_str(args, "positional_reason"))
+            .ok_or_else(|| "missing --reason for cancel".to_owned())?,
+    })
+}
+
+fn parse_link_cli(args: &ArgMatches) -> Result<BotItemAction, String> {
+    Ok(BotItemAction::Link {
+        item: req_str(args, "item")?,
+        kind: opt_str(args, "kind")
+            .as_deref()
+            .map(parse_link_kind_str)
+            .transpose()?,
+        target: req_str(args, "target")?,
+        label: opt_str(args, "label"),
+    })
+}
+
+fn parse_list_cli(args: &ArgMatches) -> Result<BotItemAction, String> {
+    Ok(BotItemAction::List {
+        status: opt_str(args, "status")
+            .as_deref()
+            .map(parse_status_str)
+            .transpose()?,
+        all: args.get_flag("all"),
+    })
+}
+
+fn parse_show_cli(args: &ArgMatches) -> Result<BotItemAction, String> {
+    Ok(BotItemAction::Show {
+        item: req_str(args, "item")?,
+        after: opt_str(args, "after"),
+    })
 }
 
 fn parse_add_cli(args: &ArgMatches) -> Result<BotItemAction, String> {
@@ -286,10 +316,7 @@ fn parse_add_cli(args: &ArgMatches) -> Result<BotItemAction, String> {
         .as_deref()
         .map(parse_status_str)
         .transpose()?;
-    let question = opt_str(args, "question_json")
-        .as_deref()
-        .map(parse_question_json)
-        .transpose()?;
+    let question = parse_set_question_flags(args)?.flatten();
     Ok(BotItemAction::Add {
         title,
         description: opt_str(args, "description"),
@@ -348,6 +375,11 @@ fn parse_set_question_flags(
         .collect();
     let recommended = args.get_one::<usize>("recommended").copied();
     let multi = args.get_flag("multi");
+    if asks.len() > 1 && (!options.is_empty() || recommended.is_some() || multi) {
+        return Err(
+            "multiple --ask flags cannot be combined with --option/--recommended/--multi; pass --question-json for multi-question option cards".into(),
+        );
+    }
     let questions = build_cli_question_items(&asks, &options, recommended, multi);
     Ok(Some(Some(BotItemQuestionInput {
         context: opt_str(args, "context"),
@@ -645,41 +677,65 @@ fn parse_item_tool_call(kind: ItemToolKind, args: &Value) -> Result<BotItemActio
     match kind {
         ItemToolKind::Add => parse_tool_add(args),
         ItemToolKind::Set => parse_tool_set(args),
-        ItemToolKind::Comment => Ok(BotItemAction::Comment {
-            item: item_ref_field(args)?,
-            text: req_tool_str(args, "text")?,
-        }),
-        ItemToolKind::Done => Ok(BotItemAction::Done {
-            item: item_ref_field(args)?,
-            note: opt_tool_str(args, "note"),
-        }),
-        ItemToolKind::Cancel => Ok(BotItemAction::Cancel {
-            item: item_ref_field(args)?,
-            reason: req_tool_str(args, "reason")?,
-        }),
-        ItemToolKind::Link => Ok(BotItemAction::Link {
-            item: item_ref_field(args)?,
-            kind: opt_tool_str(args, "kind")
-                .as_deref()
-                .map(parse_link_kind_str)
-                .transpose()
-                .map_err(ToolError)?,
-            target: req_tool_str(args, "target")?,
-            label: opt_tool_str(args, "label"),
-        }),
-        ItemToolKind::List => Ok(BotItemAction::List {
-            status: opt_tool_str(args, "status")
-                .as_deref()
-                .map(parse_status_str)
-                .transpose()
-                .map_err(ToolError)?,
-            all: args.get("all").and_then(Value::as_bool).unwrap_or(false),
-        }),
-        ItemToolKind::Show => Ok(BotItemAction::Show {
-            item: item_ref_field(args)?,
-            after: opt_tool_str(args, "after"),
-        }),
+        ItemToolKind::Comment => parse_tool_comment(args),
+        ItemToolKind::Done => parse_tool_done(args),
+        ItemToolKind::Cancel => parse_tool_cancel(args),
+        ItemToolKind::Link => parse_tool_link(args),
+        ItemToolKind::List => parse_tool_list(args),
+        ItemToolKind::Show => parse_tool_show(args),
     }
+}
+
+fn parse_tool_comment(args: &Value) -> Result<BotItemAction, ToolError> {
+    Ok(BotItemAction::Comment {
+        item: item_ref_field(args)?,
+        text: req_tool_str(args, "text")?,
+    })
+}
+
+fn parse_tool_done(args: &Value) -> Result<BotItemAction, ToolError> {
+    Ok(BotItemAction::Done {
+        item: item_ref_field(args)?,
+        note: opt_tool_str(args, "note"),
+    })
+}
+
+fn parse_tool_cancel(args: &Value) -> Result<BotItemAction, ToolError> {
+    Ok(BotItemAction::Cancel {
+        item: item_ref_field(args)?,
+        reason: req_tool_str(args, "reason")?,
+    })
+}
+
+fn parse_tool_link(args: &Value) -> Result<BotItemAction, ToolError> {
+    Ok(BotItemAction::Link {
+        item: item_ref_field(args)?,
+        kind: opt_tool_str(args, "kind")
+            .as_deref()
+            .map(parse_link_kind_str)
+            .transpose()
+            .map_err(ToolError)?,
+        target: req_tool_str(args, "target")?,
+        label: opt_tool_str(args, "label"),
+    })
+}
+
+fn parse_tool_list(args: &Value) -> Result<BotItemAction, ToolError> {
+    Ok(BotItemAction::List {
+        status: opt_tool_str(args, "status")
+            .as_deref()
+            .map(parse_status_str)
+            .transpose()
+            .map_err(ToolError)?,
+        all: args.get("all").and_then(Value::as_bool).unwrap_or(false),
+    })
+}
+
+fn parse_tool_show(args: &Value) -> Result<BotItemAction, ToolError> {
+    Ok(BotItemAction::Show {
+        item: item_ref_field(args)?,
+        after: opt_tool_str(args, "after"),
+    })
 }
 
 fn parse_tool_add(args: &Value) -> Result<BotItemAction, ToolError> {
@@ -956,6 +1012,73 @@ fn parse_item_number_value(raw: &Value) -> Result<u64, ToolError> {
 
 type StrippedSubagentBindings = (Value, Vec<Option<u64>>);
 
+fn pop_item_number_field(
+    map: &mut serde_json::Map<String, Value>,
+) -> Result<Option<u64>, ToolError> {
+    map.remove("item_number")
+        .filter(|v| !v.is_null())
+        .map(|v| parse_item_number_value(&v))
+        .transpose()
+}
+
+fn is_background_task_map(map: &serde_json::Map<String, Value>, top_bg: bool) -> bool {
+    let explicit = map.get("background").and_then(Value::as_bool);
+    let fork = map.get("fork").and_then(Value::as_bool).unwrap_or(false);
+    explicit.unwrap_or(top_bg || fork)
+}
+
+fn strip_nested_task_item_numbers(
+    items: &mut [Value],
+    top_item: Option<u64>,
+    top_bg: bool,
+    per_task: &mut Vec<Option<u64>>,
+) -> Result<bool, ToolError> {
+    let mut nested_found = false;
+    for elem in items {
+        let Some(map) = elem.as_object_mut() else {
+            continue;
+        };
+        let item_num = pop_item_number_field(map)?;
+        let effective = item_num.or(top_item);
+        if effective.is_some() && !is_background_task_map(map, top_bg) {
+            return Err(ToolError(
+                "`item_number` on `subagent` requires `background: true`".into(),
+            ));
+        }
+        nested_found |= item_num.is_some();
+        per_task.push(effective);
+    }
+    Ok(nested_found)
+}
+
+fn top_level_background_flag(cleaned: &serde_json::Map<String, Value>) -> bool {
+    cleaned
+        .get("background")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || cleaned
+            .get("fork")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+}
+
+fn extract_nested_subagent_arrays(
+    cleaned: &mut serde_json::Map<String, Value>,
+    top_item: Option<u64>,
+    top_bg: bool,
+    per_task: &mut Vec<Option<u64>>,
+) -> Result<(bool, bool), ToolError> {
+    let mut nested_found = false;
+    let mut has_array = false;
+    for key in ["tasks", "chain"] {
+        if let Some(Value::Array(items)) = cleaned.get_mut(key) {
+            has_array = true;
+            nested_found |= strip_nested_task_item_numbers(items, top_item, top_bg, per_task)?;
+        }
+    }
+    Ok((nested_found, has_array))
+}
+
 fn strip_subagent_item_numbers(
     args: &Value,
 ) -> Result<Option<StrippedSubagentBindings>, ToolError> {
@@ -963,37 +1086,84 @@ fn strip_subagent_item_numbers(
         return Ok(None);
     };
     let mut cleaned = obj.clone();
-    let top_item = cleaned
-        .remove("item_number")
-        .filter(|v| !v.is_null())
-        .map(|v| parse_item_number_value(&v))
-        .transpose()?;
+    let top_item = pop_item_number_field(&mut cleaned)?;
+    let top_bg = top_level_background_flag(&cleaned);
     let mut per_task = Vec::new();
-    let mut nested_found = false;
-    for key in ["tasks", "chain"] {
-        if let Some(Value::Array(items)) = cleaned.get_mut(key) {
-            for elem in items {
-                if let Some(map) = elem.as_object_mut() {
-                    let item_num = map
-                        .remove("item_number")
-                        .filter(|v| !v.is_null())
-                        .map(|v| parse_item_number_value(&v))
-                        .transpose()?;
-                    if item_num.is_some() {
-                        nested_found = true;
-                    }
-                    per_task.push(item_num.or(top_item));
-                }
-            }
-        }
-    }
+    let (nested_found, has_array) =
+        extract_nested_subagent_arrays(&mut cleaned, top_item, top_bg, &mut per_task)?;
     if top_item.is_none() && !nested_found {
         return Ok(None);
+    }
+    if !has_array && !top_bg {
+        return Err(ToolError(
+            "`item_number` on `subagent` requires `background: true`".into(),
+        ));
     }
     if per_task.is_empty() {
         per_task.push(top_item);
     }
     Ok(Some((Value::Object(cleaned), per_task)))
+}
+
+fn append_tool_warning(output: &ToolOutput, warnings: &[String]) -> Option<ToolOutput> {
+    if warnings.is_empty() {
+        return None;
+    }
+    let suffix = format!("\n\n{}", warnings.join("\n"));
+    let mut next = output.clone();
+    for block in &mut next.content {
+        if let tiechui_plugin_api::model::Content::Text { text, .. } = block {
+            text.push_str(&suffix);
+            return Some(next);
+        }
+    }
+    next.content
+        .extend(ToolOutput::text(warnings.join("\n")).content);
+    Some(next)
+}
+
+impl BotSubagentItemInterceptor {
+    async fn bind_spawned_agents(
+        &self,
+        thread_id: &str,
+        agents: &[Value],
+        bindings: &[Option<u64>],
+    ) -> Vec<String> {
+        let mut warnings = Vec::new();
+        for (idx, agent_val) in agents.iter().enumerate() {
+            let item_num = bindings
+                .get(idx)
+                .copied()
+                .flatten()
+                .or_else(|| bindings.first().copied().flatten());
+            let Some(item_number) = item_num else {
+                continue;
+            };
+            let Some(agent_id) = agent_val.get("agent_id").and_then(Value::as_str) else {
+                continue;
+            };
+            let label = agent_val
+                .get("name")
+                .and_then(Value::as_str)
+                .or_else(|| agent_val.get("agent").and_then(Value::as_str))
+                .map(str::to_owned);
+            if let Err(err) = self
+                .host
+                .execute(
+                    thread_id,
+                    BotSessionAction::Item(BotItemAction::BindSubagent {
+                        item_number,
+                        agent_id: agent_id.to_owned(),
+                        label,
+                    }),
+                )
+                .await
+            {
+                warnings.push(format!("未能绑定事项 #{item_number}：{err}"));
+            }
+        }
+        warnings
+    }
 }
 
 #[async_trait]
@@ -1033,40 +1203,18 @@ impl ToolInterceptor for BotSubagentItemInterceptor {
         let Some(bindings) = bindings else {
             return Ok(None);
         };
-        if let Some(structured) = &output.structured_content
-            && let Some(agents) = structured.get("agents").and_then(Value::as_array)
-        {
-            for (idx, agent_val) in agents.iter().enumerate() {
-                let item_num = bindings
-                    .get(idx)
-                    .copied()
-                    .flatten()
-                    .or_else(|| bindings.first().copied().flatten());
-                let Some(item_number) = item_num else {
-                    continue;
-                };
-                let Some(agent_id) = agent_val.get("agent_id").and_then(Value::as_str) else {
-                    continue;
-                };
-                let label = agent_val
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .or_else(|| agent_val.get("agent").and_then(Value::as_str))
-                    .map(str::to_owned);
-                let _ = self
-                    .host
-                    .execute(
-                        &ctx.scope.thread_id.0,
-                        BotSessionAction::Item(BotItemAction::BindSubagent {
-                            item_number,
-                            agent_id: agent_id.to_owned(),
-                            label,
-                        }),
-                    )
-                    .await;
-            }
-        }
-        Ok(None)
+        let Some(agents) = output
+            .structured_content
+            .as_ref()
+            .and_then(|s| s.get("agents"))
+            .and_then(Value::as_array)
+        else {
+            return Ok(None);
+        };
+        let warnings = self
+            .bind_spawned_agents(&ctx.scope.thread_id.0, agents, &bindings)
+            .await;
+        Ok(append_tool_warning(output, &warnings))
     }
 
     async fn settled(&self, call: &ToolCall, _: ToolContext) -> Result<(), ToolError> {
@@ -1202,7 +1350,7 @@ mod tests {
     }
 
     #[test]
-    fn cli_subcommands_parse_add_set_comment_done_cancel_link_list_and_show() {
+    fn cli_subcommands_parse_add_and_set_questions() {
         let (add, json_out) = parse_cmd(&[
             "item",
             "add",
@@ -1210,10 +1358,25 @@ mod tests {
             "排查慢查询",
             "--done-means",
             "P99 < 100ms",
+            "--ask",
+            "是否开启慢查询采样？",
+            "--option",
+            "开启|采样 1%",
             "--json",
         ]);
         assert!(json_out);
-        assert!(matches!(add, BotItemAction::Add { title, .. } if title == "排查慢查询"));
+        assert!(
+            matches!(add, BotItemAction::Add { title, question: Some(q), .. } if title == "排查慢查询" && q.questions.len() == 1)
+        );
+
+        let cmd = item_subcommand();
+        let m = cmd
+            .try_get_matches_from([
+                "item", "set", "#3", "--ask", "Q1", "--ask", "Q2", "--option", "A",
+            ])
+            .unwrap();
+        let (s, a) = m.subcommand().unwrap();
+        assert!(parse_item_cli_action(s, a).is_err());
 
         let (set, _) = parse_cmd(&[
             "item",
@@ -1247,7 +1410,10 @@ mod tests {
             }
             other => panic!("unexpected parsed action: {other:?}"),
         }
+    }
 
+    #[test]
+    fn cli_subcommands_parse_comment_done_and_cancel() {
         let (comment, _) = parse_cmd(&["item", "comment", "2", "已完成预热压测"]);
         assert!(
             matches!(comment, BotItemAction::Comment { item, text } if item == "2" && text == "已完成预热压测")
@@ -1262,7 +1428,10 @@ mod tests {
         assert!(
             matches!(cancel, BotItemAction::Cancel { item, reason } if item == "4" && reason == "上游已回滚")
         );
+    }
 
+    #[test]
+    fn cli_subcommands_parse_link_list_show_and_bg_subagent_guard() {
         let (link, _) = parse_cmd(&["item", "link", "1", "https://example.com/pr/42"]);
         assert!(
             matches!(link, BotItemAction::Link { item, kind: None, target, .. } if item == "1" && target == "https://example.com/pr/42")
@@ -1286,5 +1455,12 @@ mod tests {
         assert!(
             matches!(show, BotItemAction::Show { item, after } if item == "#1" && after.as_deref() == Some("e2"))
         );
+
+        let fg_err = strip_subagent_item_numbers(&json!({
+            "task": "同步前台任务",
+            "background": false,
+            "item_number": 1
+        }));
+        assert!(fg_err.is_err());
     }
 }

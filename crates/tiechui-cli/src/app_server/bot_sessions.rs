@@ -542,7 +542,7 @@ fn active_turn_id(live: &Live) -> Option<TurnId> {
     active_turn_id_in_events(&events)
 }
 
-fn active_turn_id_in_events(events: &[Event]) -> Option<TurnId> {
+pub(super) fn active_turn_id_in_events(events: &[Event]) -> Option<TurnId> {
     let mut current = None;
     for ev in events {
         match &ev.event {
@@ -856,7 +856,7 @@ fn latest_qa_in_turns(turns: &[Turn]) -> (Option<String>, Option<String>) {
         }
         if latest_assistant.is_none()
             && let Item::Known(KnownItem::AssistantMessage { text, .. }) = item
-            && !is_silent_reply(text)
+            && !tiechui_workspace::is_silent_bot_reply(text)
         {
             latest_assistant = compact_preview(text);
         }
@@ -886,11 +886,6 @@ fn latest_qa_in_store(store: &SessionStore) -> (Option<String>, Option<String>) 
     (latest_user, latest_assistant)
 }
 
-fn is_silent_reply(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    trimmed == "[[SILENT]]" || trimmed == "NO_REPLY"
-}
-
 fn message_text_preview(parts: &[Content], skip_silent: bool) -> Option<String> {
     let joined = parts
         .iter()
@@ -900,7 +895,7 @@ fn message_text_preview(parts: &[Content], skip_silent: bool) -> Option<String> 
         })
         .collect::<Vec<_>>()
         .join("\n");
-    if skip_silent && is_silent_reply(&joined) {
+    if skip_silent && tiechui_workspace::is_silent_bot_reply(&joined) {
         return None;
     }
     compact_preview(&joined)
