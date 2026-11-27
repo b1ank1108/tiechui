@@ -1633,6 +1633,14 @@ impl Server {
                 {
                     continue;
                 }
+                let worktree = tiechui_workspace::session_worktree(&home, live_cwd);
+                if worktree
+                    .as_ref()
+                    .and_then(|w| w.owner_bot_id.as_deref())
+                    .is_none()
+                {
+                    continue;
+                }
                 if let Ok(store) = SessionStore::open_read_only(path, cancel) {
                     let meta = tiechui_session::meta(path).ok().unwrap_or_default();
                     if !params.archived && meta.archived_at.is_some() {
@@ -1650,7 +1658,7 @@ impl Server {
                         thread_id: tid.clone(),
                         path: path.display().to_string(),
                         cwd: header.cwd.display().to_string(),
-                        worktree: tiechui_workspace::session_worktree(&home, &header.cwd),
+                        worktree,
                         created_at: header.created_at,
                         modified: header.created_at,
                         first_message: String::new(),

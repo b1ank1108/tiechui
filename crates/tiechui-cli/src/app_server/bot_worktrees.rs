@@ -803,10 +803,7 @@ async fn deliver_wakeup_to_bot(
     } else {
         message
     };
-    let (live, woke) = ensure_target_open(server, &target_thread).await?;
-    let (delivery, _) = choose_send_delivery(&live, woke);
-    // Use FollowUp so background wakeups start a turn when idle and queue cleanly behind an active turn.
-    let _ = delivery;
+    let _ = ensure_target_open(server, &target_thread).await?;
     server
         .submit(
             &target_thread,

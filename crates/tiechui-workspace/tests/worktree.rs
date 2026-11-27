@@ -2202,7 +2202,6 @@ fn bot_worktree_ownership_persists_releases_and_cleans_up_independently() {
     let updated_a = ws::session_worktree(&home, Path::new(&wt_a.path)).unwrap();
     assert_eq!(updated_a.coordinator_session_id, Some(coord_main));
 
-    // Keep wt_b dirty and wt_other active while wt_a is clean and idle; idle cleanup must judge each Bot worktree independently.
     std::fs::write(Path::new(&wt_b.path).join("dirty.txt"), "dirty\n").unwrap();
     let live_other = [ws::LiveWorktreeSession {
         session_id: "sess-other-live".into(),
@@ -2226,7 +2225,6 @@ fn bot_worktree_ownership_persists_releases_and_cleans_up_independently() {
     assert!(Path::new(&wt_b.path).is_dir());
     assert!(Path::new(&wt_other.path).is_dir());
 
-    // Releasing a single worktree clears Bot ownership while preserving the checkout.
     assert!(ws::release_worktree_bot_owner(&home, Path::new(&wt_other.path)).unwrap());
     assert!(!ws::release_worktree_bot_owner(&home, Path::new(&wt_other.path)).unwrap());
     let released_other = ws::session_worktree(&home, Path::new(&wt_other.path)).unwrap();
@@ -2234,7 +2232,6 @@ fn bot_worktree_ownership_persists_releases_and_cleans_up_independently() {
     assert_eq!(released_other.coordinator_session_id, None);
     assert!(Path::new(&wt_other.path).is_dir());
 
-    // Bulk release on Bot deletion clears remaining ownership for that Bot without deleting checkouts.
     let count = ws::release_all_bot_worktrees(&home, "release-bot").unwrap();
     assert_eq!(count, 1);
     let released_b = ws::managed_worktree_with_env(&home, Path::new(&wt_b.path), &env)

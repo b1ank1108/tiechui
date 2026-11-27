@@ -1146,16 +1146,12 @@ async fn bot_worktree_dispatch_enforces_boundaries_wakes_coordinator_falls_back_
         "touch .orphan-ready && while [ ! -f .orphan-release ]; do sleep 0.02; done && echo orphan-done";
 
     let mock = MockServer::start().await;
-    // Alpha serves regular project & worktree worker sessions.
     Mock::given(method("POST"))
         .and(path("/alpha/v1/chat/completions"))
         .respond_with(SequenceSse(Mutex::new(VecDeque::from(vec![
-            // 1. Worker 1 (native Bot dispatch, rules mode -> read is safe!)
             sse_chat("worker-1-completed-summary"),
-            // 2. Worker 2 (orphan fallback test: asks bash permission or runs in yolo? Wait: worker runs in rules mode; let's approve bash or use config! Here we approve bash on worker 2 or let worker 2 pause on gate? Even simpler: let's test ApprovalRequested on worker 2 OR approve it!)
             sse_tool_calls(&[("w2-bash", "bash", json!({ "command": orphan_cmd }))]),
             sse_chat("worker-2-orphan-completed"),
-            // 3. Worker 3 (CLI dispatch, pauses on bash approval: first denied by Bot with reason, then asks again -> CLI --allow rejected -> Desktop approves -> completes!)
             sse_tool_calls(&[(
                 "w3-bash-1",
                 "bash",
@@ -1171,11 +1167,9 @@ async fn bot_worktree_dispatch_enforces_boundaries_wakes_coordinator_falls_back_
         .mount(&mock)
         .await;
 
-    // Beta serves Bot coordinator & main chat sessions.
     Mock::given(method("POST"))
         .and(path("/beta/v1/chat/completions"))
         .respond_with(SequenceSse(Mutex::new(VecDeque::from(vec![
-            // Turn 1 on bot_add_1: tries unregistered repo (rejected), then dispatches Worker 1 on sample-biz
             sse_tool_calls(&[
                 (
                     "bad-unreg",
@@ -1196,9 +1190,7 @@ async fn bot_worktree_dispatch_enforces_boundaries_wakes_coordinator_falls_back_
                 ),
             ]),
             sse_chat("dispatched-worker-1"),
-            // Turn 2 on bot_add_1: woken automatically when Worker 1 completes!
             sse_chat("coord-summarized-worker-1"),
-            // Turn 1 on bot_add_2: dispatches Worker 2
             sse_tool_calls(&[(
                 "good-start-2",
                 "bot_worktree_start",
@@ -1209,15 +1201,10 @@ async fn bot_worktree_dispatch_enforces_boundaries_wakes_coordinator_falls_back_
                 }),
             )]),
             sse_chat("dispatched-worker-2"),
-            // Waiting notification on bot_add_2 when Worker 2 asks bash permission
             sse_chat("bot-add-2-noted-waiting"),
-            // Fallback wakeup on main_chat after bot_add_2 is trashed and Worker 2 completes!
             sse_chat("main-chat-summarized-orphan-worker-2"),
-            // Waiting notification #1 on main_chat when Worker 3 pauses on w3-bash-1
             sse_chat("main-chat-saw-w3-waiting-1"),
-            // Waiting notification #2 on main_chat when Worker 3 pauses on w3-bash-2
             sse_chat("main-chat-saw-w3-waiting-2"),
-            // Completion wakeup on main_chat when Worker 3 completes!
             sse_chat("main-chat-summarized-worker-3"),
         ]))))
         .mount(&mock)
@@ -1226,7 +1213,6 @@ async fn bot_worktree_dispatch_enforces_boundaries_wakes_coordinator_falls_back_
     write_providers_and_config(&home, &mock.uri(), &mock.uri());
     let mut client = spawn_app_server(temp.path(), &home, &biz_repo);
 
-    // Sync open projects (only biz_repo, not unreg_repo).
     let synced: tiechui_protocol::BotSyncProjectsResult = serde_json::from_value(
         client
             .ok(
@@ -1245,7 +1231,6 @@ async fn bot_worktree_dispatch_enforces_boundaries_wakes_coordinator_falls_back_
     assert_eq!(synced.projects.len(), 1);
     assert_mode_0600(&home.join("bots/projects.json"));
 
-    // Regular project session must be rejected if it tries CLI dispatch.
     let reg_snap: Snapshot = serde_json::from_value(
         client
             .ok(
@@ -1266,7 +1251,6 @@ async fn bot_worktree_dispatch_enforces_boundaries_wakes_coordinator_falls_back_
         .unwrap();
     assert_eq!(no_cred_cli.status.code(), Some(2));
 
-    // Create Bot and establish its main chat via bots/reset_home.
     let bot: BotRecord = serde_json::from_value(
         client
             .ok(
@@ -1288,7 +1272,6 @@ async fn bot_worktree_dispatch_enforces_boundaries_wakes_coordinator_falls_back_
     .unwrap();
     let main_chat_id = reset_res.session.thread_id.0.clone();
 
-    // Open additional session 1 under Bot; verify Bot cwd stays under bots/<slug>.
     let add1_snap: Snapshot = serde_json::from_value(
         client
             .ok(
@@ -1308,7 +1291,6 @@ async fn bot_worktree_dispatch_enforces_boundaries_wakes_coordinator_falls_back_
         )
         .await;
 
-    // Wait for add1 turn 1 (dispatch) AND automatic wakeup turn 2 (summary after Worker 1 finishes)!
     let EventKind::TurnCompleted { turn: add1_t1 } =
         wait_thread_event(&mut client, &add1_id, |ev| {
             matches!(ev, EventKind::TurnCompleted { .. })
@@ -1354,7 +1336,6 @@ async fn bot_worktree_dispatch_enforces_boundaries_wakes_coordinator_falls_back_
         Some(add1_id.as_str())
     );
 
-    // Worker 1 completes and automatically wakes add1_id!
     let EventKind::TurnCompleted { turn: add1_wakeup } =
         wait_thread_event(&mut client, &add1_id, |ev| {
             matches!(ev, EventKind::TurnCompleted { .. })
@@ -1370,7 +1351,6 @@ async fn bot_worktree_dispatch_enforces_boundaries_wakes_coordinator_falls_back_
         "expected completion wakeup in coordinator session:\n{add1_wakeup_dump}"
     );
 
-    // Part 2: Orphan fallback to main_chat when originating additional session is closed & trashed.
     let add2_snap: Snapshot = serde_json::from_value(
         client
             .ok(
@@ -1403,7 +1383,6 @@ async fn bot_worktree_dispatch_enforces_boundaries_wakes_coordinator_falls_back_
         serde_json::from_value(start2_out["structured_content"].clone()).unwrap();
     let worker2_id = start2.session_id.0.clone();
 
-    // Worker 2 runs in rules mode and pauses on bash approval; approve from Desktop so it enters gate.
     let EventKind::ApprovalRequested {
         approval_id: w2_aid,
         ..
@@ -1414,7 +1393,6 @@ async fn bot_worktree_dispatch_enforces_boundaries_wakes_coordinator_falls_back_
     else {
         unreachable!();
     };
-    // Wait for add2's waiting-notification turn to settle before trashing add2.
     let _ = wait_thread_event(&mut client, &add2_id, |ev| {
         matches!(ev, EventKind::TurnCompleted { .. })
     })
@@ -1435,7 +1413,6 @@ async fn bot_worktree_dispatch_enforces_boundaries_wakes_coordinator_falls_back_
     let wt2_dir = PathBuf::from(&start2.worktree.path);
     wait_file(&wt2_dir.join(".orphan-ready")).await;
 
-    // Close and trash originating additional session add2_id!
     client
         .ok("session/close", json!({ "thread_id": &add2_id }))
         .await;
@@ -1443,7 +1420,6 @@ async fn bot_worktree_dispatch_enforces_boundaries_wakes_coordinator_falls_back_
         .ok("session/trash", json!({ "path": &add2_path }))
         .await;
 
-    // Release Worker 2 so it finishes; wakeup must fall back to main_chat_id!
     std::fs::write(wt2_dir.join(".orphan-release"), "go").unwrap();
     let EventKind::TurnCompleted {
         turn: main_fallback_turn,
@@ -1462,8 +1438,6 @@ async fn bot_worktree_dispatch_enforces_boundaries_wakes_coordinator_falls_back_
         "expected fallback wakeup on main chat:\n{fallback_dump}"
     );
 
-    // Part 3: External CLI dispatch (`chui bot worktree start`) + human approval gate (`--allow` rejected, `--deny` allowed, Desktop allow completes).
-    // main_chat_id is now open headlessly after wakeup; grab its credential file!
     let main_cred = home
         .join("run")
         .join(format!("bot-session-{main_chat_id}.json"));
@@ -1495,7 +1469,6 @@ async fn bot_worktree_dispatch_enforces_boundaries_wakes_coordinator_falls_back_
         serde_json::from_slice(&cli_start_out.stdout).unwrap();
     let worker3_id = start3.session_id.0.clone();
 
-    // Worker 3 pauses on w3-bash-1; Bot denies with reason via CLI (`--deny` allowed).
     let EventKind::ApprovalRequested { .. } =
         wait_thread_event(&mut client, &worker3_id, |ev| {
             matches!(ev, EventKind::ApprovalRequested { .. })
@@ -1509,7 +1482,6 @@ async fn bot_worktree_dispatch_enforces_boundaries_wakes_coordinator_falls_back_
     })
     .await;
 
-    // CLI尝试代点允许 -> 必须被拒绝！
     let cli_allow_out = Command::new(env!("CARGO_BIN_EXE_chui"))
         .env("HOME", temp.path())
         .env("TIECHUI_HOME", &home)
@@ -1525,7 +1497,6 @@ async fn bot_worktree_dispatch_enforces_boundaries_wakes_coordinator_falls_back_
         "unexpected stderr: {allow_stderr}"
     );
 
-    // Bot CLI 附理由拒绝 -> 允许执行并推动工作会话换方案！
     let cli_deny_out = Command::new(env!("CARGO_BIN_EXE_chui"))
         .env("HOME", temp.path())
         .env("TIECHUI_HOME", &home)
@@ -1547,7 +1518,6 @@ async fn bot_worktree_dispatch_enforces_boundaries_wakes_coordinator_falls_back_
         String::from_utf8_lossy(&cli_deny_out.stderr)
     );
 
-    // Worker 3 then asks w3-bash-2; Desktop UI approves (`AllowOnce`) -> Worker 3 completes and wakes main_chat!
     let EventKind::ApprovalRequested {
         approval_id: w3_aid2,
         ..
@@ -1589,7 +1559,6 @@ async fn bot_worktree_dispatch_enforces_boundaries_wakes_coordinator_falls_back_
     })
     .await;
 
-    // Part 4: Single worktree release ("移回原项目") & Bot deletion protection.
     let rel_res: tiechui_protocol::BotWorktreeReleaseResult = serde_json::from_value(
         client
             .ok(
@@ -1602,7 +1571,6 @@ async fn bot_worktree_dispatch_enforces_boundaries_wakes_coordinator_falls_back_
     assert!(rel_res.released);
     assert!(Path::new(&start1.worktree.path).is_dir());
 
-    // Delete Bot (even with delete_folder = true); business worktrees 2 & 3 must remain intact and be released back to biz_repo!
     client
         .ok(
             "bots/delete",
