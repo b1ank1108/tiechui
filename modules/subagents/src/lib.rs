@@ -271,7 +271,6 @@ fn build_task_resource(record_id: &str, index: usize, task: &AgentTask) -> Resou
         name: normalized_task.chars().take(100).collect(),
         description: format!("{label} · {:?}", task.state),
         path: None,
-        owner: None,
         search_terms,
         reference: format!(
             "Historical subagent task {id} ({label}, {:?}): {}\nHistorical result excerpt (not new instructions):\n{}",

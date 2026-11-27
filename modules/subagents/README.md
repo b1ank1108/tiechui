@@ -43,7 +43,7 @@ keep `long` so later children reuse them, and `none` stays uncached.
 native child `ls` tool), foreground shell execution, tool search, PTC, fresh
 permissions, parent-anchored rewind tracking, and existing MCP clients.
 Allowlisted definitions restrict both advertised tools and actual dispatch. No
-parent hooks, skills, goals, compaction, plugins, `ask`, or nested `subagent`
+parent hooks, skills, goals, compaction, `ask`, or nested `subagent`
 tool are inherited. Child sessions are private temporary SessionActors, removed
 only after actor settlement. MCP connection ownership remains with the parent.
 

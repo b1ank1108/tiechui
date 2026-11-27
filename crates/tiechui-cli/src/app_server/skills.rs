@@ -22,7 +22,7 @@ pub(super) async fn handle(home: &Path, method: &str, params: Value) -> Reply {
     let p: SkillsListParams = parse(params)?;
     let cwd = p.cwd.map_or_else(|| home.to_owned(), PathBuf::from);
     let dir = home.join("skills").display().to_string();
-    let (loaded, skills) = blocking(move |_| crate::skills::discover(&cwd, &mut vec![])).await?;
+    let (loaded, skills) = blocking(move |_| crate::skills::discover(&cwd)).await?;
     let disabled = loaded.config.skills.disabled;
     let skills = skills
         .skills

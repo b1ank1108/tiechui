@@ -117,7 +117,7 @@ fn question(cwd: &Path, target: &Path) -> Question {
     let mut body = vec![
         cwd.display().to_string(),
         String::new(),
-        "Project settings, hooks, skills, MCP servers and plugins stay off until you trust this \
+        "Project settings, hooks, skills and MCP servers stay off until you trust this \
          folder. They can run code automatically, so trust it only if you trust its files."
             .to_owned(),
     ];
@@ -143,16 +143,6 @@ fn question(cwd: &Path, target: &Path) -> Question {
 }
 
 pub(crate) fn has_project_resources(cwd: &Path, home: &Path) -> bool {
-    let user_plugins = home.join("plugins");
-    let user_plugins = user_plugins.canonicalize().unwrap_or(user_plugins);
-    if tiechui_module_plugins::project_locations(cwd)
-        .iter()
-        .any(|path| {
-            path.exists() && path.canonicalize().unwrap_or_else(|_| path.clone()) != user_plugins
-        })
-    {
-        return true;
-    }
     let home = home.canonicalize().unwrap_or_else(|_| home.to_owned());
     if [".agents", ".claude"].iter().any(|name| {
         let directory = cwd.join(name);
@@ -167,7 +157,6 @@ pub(crate) fn has_project_resources(cwd: &Path, home: &Path) -> bool {
                 "skills",
                 "hooks",
                 "hooks.json",
-                "plugins",
                 "prompts",
                 "commands",
                 "agents",

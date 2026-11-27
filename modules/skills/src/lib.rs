@@ -15,8 +15,8 @@ use tiechui_plugin_api::protocol::{
 };
 use tiechui_plugin_api::{
     CancellationToken, Command, CommandSession, Compactor, ContextProvider, Module, ModuleConfig,
-    Registry, RestoreContext, RestoredContext, SessionEffect, SkillRoot, ToolError, TurnInput,
-    async_trait, resolve_tool_path, serde_json,
+    Registry, RestoreContext, RestoredContext, SessionEffect, ToolError, TurnInput, async_trait,
+    resolve_tool_path, serde_json,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,7 +64,6 @@ impl SkillsModule {
         user_home: &Path,
         config_home: &Path,
         project_trusted: bool,
-        contributed: &[Arc<dyn SkillRoot>],
         cancel: &CancellationToken,
     ) -> Result<Self, ToolError> {
         check(cancel)?;
@@ -92,20 +91,6 @@ impl SkillsModule {
                     &path,
                     "skipping untrusted project skills",
                 ));
-            }
-        }
-        for contributor in contributed {
-            check(cancel)?;
-            for path in contributor.paths() {
-                let path = if path.is_absolute() {
-                    path
-                } else {
-                    cwd.join(path)
-                };
-                roots.push(Root {
-                    path,
-                    source: "plugin",
-                });
             }
         }
         discovery::load(&roots, &mut result, cancel)?;
@@ -164,11 +149,6 @@ impl Module for SkillsModule {
             .iter()
             .map(|skill| {
                 let path = skill.path.to_string_lossy().into_owned();
-                let owner = registry
-                    .skill_roots()
-                    .iter()
-                    .find(|root| root.paths().iter().any(|path| skill.path.starts_with(path)))
-                    .and_then(|root| root.owner());
                 tiechui_plugin_api::protocol::Resource {
                     id: format!("skill:{path}"),
                     kind: tiechui_plugin_api::protocol::ResourceKind::Skill,
@@ -185,7 +165,6 @@ impl Module for SkillsModule {
                     source: Some(skill.root.source.into()),
                     manual: skill.disable_model_invocation,
                     path: Some(path.clone()),
-                    owner,
                     search_terms: vec![path],
                 }
             })

@@ -41,7 +41,7 @@ enum Command {
         #[arg(long)]
         prefix: std::path::PathBuf,
     },
-    /// Generate TypeScript plugin protocol types, or check for drift.
+    /// Generate the app-server TypeScript protocol types, or check for drift.
     Typescript {
         #[arg(long)]
         check: bool,

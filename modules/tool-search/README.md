@@ -1,7 +1,7 @@
 # Tool search
 
-Enabled by default; set `[modules] tool-search = false` to disable it. MCP and
-plugin tool definitions are deferred when their estimated size exceeds 10% of
+Enabled by default; set `[modules] tool-search = false` to disable it. MCP tool
+definitions are deferred when their estimated size exceeds 10% of
 the model window (20,000 tokens when the window is unknown). Built-in tools and
 MCP resource tools stay visible. Registries that exclude either discovery tool
 through the allowed-tools filter retain their direct tool definitions.

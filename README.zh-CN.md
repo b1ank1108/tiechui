@@ -34,7 +34,6 @@
 - **权限闸门。** 对工具、shell 命令、路径和 MCP 调用的规则，分三种模式：`rules`、`auto`（由模型审查规则本会询问的调用）和 `yolo`。
 - **后台 shell。** 长时间运行的命令可转入后台，结束时通知模型。
 - **模块。** 提问、旁聊、目标、定时提示、子代理、技能、提示模板、hooks 和 MCP。
-- **插件。** 声明式 T1 包；进程外 T2 JSON-RPC 插件，附 Rust 与 TypeScript SDK；以及 Git 市场。
 
 交互界面和 `exec` 共用同一个会话 actor、provider、工具、权限和模块。
 
@@ -123,7 +122,6 @@ profile 目录是 `$TIECHUI_HOME`，默认 `~/.tiechui`：
 | `providers.toml` | provider 及其模型 |
 | `sessions/` | 会话日志，按工作目录分组 |
 | `trust.json` | 项目信任决定 |
-| `plugins/`、`plugin-grants/`、`plugin-data/` | 已安装的包、能力授权、插件数据 |
 | `mcp-oauth/` | MCP OAuth 令牌（0600） |
 | `agents/`、`themes/` | 用户子代理定义、额外的 `.tmTheme` 文件 |
 | `state/` | 回退、压缩和子代理状态 |
@@ -221,10 +219,10 @@ chui exec "Continue" --resume SESSION_ID --json --approval allow-listed
 - `--json`，打印协议事件；
 - `--approval`，见[权限与信任](#权限与信任)。
 
-其他子命令有 `setup`、`doctor`、`trust`、`plugin`、`skills`、`hooks` 和 `mcp`，都支持 `--help`。
+其他子命令有 `setup`、`doctor`、`trust`、`skills`、`hooks` 和 `mcp`，都支持 `--help`。
 `chui app-server` 通过 stdio 上的 JSON-RPC 向桌面客户端提供会话及其项目的文件、Git 与终端，以及用户的供应商、设置、MCP 服务器、技能、提示模板、子代理定义与 hooks，类型生成在 `schema/app-server.ts`。
 内置工具是 `read`、`write`、`edit`、`grep`、`find` 和 `bash`，以及管理后台命令的
-`shell_list`、`shell_output` 和 `shell_stop`。模块、插件和 MCP 服务器会添加更多工具。
+`shell_list`、`shell_output` 和 `shell_stop`。模块和 MCP 服务器会添加更多工具。
 
 ### 按键
 
@@ -246,7 +244,7 @@ chui exec "Continue" --resume SESSION_ID --json --approval allow-listed
 在输入框中：
 
 - `/` 在输入框上方打开命令：Tab 补全，Enter 执行。
-- `@` 查找文件和目录。Tab 进入目录；Enter 插入 `@path` 引用。Shift+Tab 切到 All，包含插件、技能和任务。
+- `@` 查找文件和目录。Tab 进入目录；Enter 插入 `@path` 引用。Shift+Tab 切到 All，包含 MCP 服务器、技能和任务。
 - `$` 按名称或描述选择技能；Tab/Enter 插入绑定的引用。发送消息时才加载技能说明。
 - `!command` 经过权限闸门运行 shell 命令。和模型的命令一样，它会出现在 `/shells` 里，也可以转入后台。
 
@@ -260,7 +258,7 @@ chui exec "Continue" --resume SESSION_ID --json --approval allow-listed
 | --- | --- |
 | `/model [provider/id]`、`/thinking [level]` | 切换模型或思考级别，并保存为新会话的默认值 |
 | `/new`、`/resume`、`/retry` | 新会话、已保存的会话、重试失败的请求 |
-| `/reload` | 重新加载配置、上下文文件、技能、提示模板、MCP、插件和 hooks |
+| `/reload` | 重新加载配置、上下文文件、技能、提示模板、MCP 和 hooks |
 | `/compact [instructions]` | 立即总结较早的上下文 |
 | `/context [system\|tools\|injections\|messages\|cache]` | 查看发送给模型的内容 |
 | `/rewind [detach]` | 把代码、对话或两者恢复到更早的回合 |
@@ -277,7 +275,7 @@ chui exec "Continue" --resume SESSION_ID --json --approval allow-listed
 | `/theme`、`/statusline` | 语法主题选择器、状态行显示项 |
 | `/help`、`/quit` | 快捷键、退出 |
 
-禁用模块会移除它的命令。插件和[提示模板](#技能提示模板上下文文件和-hooks)可以添加命令。
+禁用模块会移除它的命令。[提示模板](#技能提示模板上下文文件和-hooks)可以添加命令。
 
 ### 功能
 
@@ -357,7 +355,7 @@ chui exec "Continue" --resume SESSION_ID --json --approval allow-listed
 除非有用户 `protected_path` 规则放行：`.git`、`.husky`、`.agents`、`.claude`、`.tiechui`、
 `.vscode`、`.idea`、`~/.config/git`、shell 配置文件、`.gitconfig`、`.mcp.json` 和 `.env` 文件。
 `yolo` 会批准受保护路径写入和显式 `ask` 规则，自动拒绝 MCP elicitation，同时保留
-`request_user_input` 以及目录、hooks 和插件的信任确认。无效的项目权限规则会失效关闭，
+`request_user_input` 以及目录和 hooks 的信任确认。无效的项目权限规则会失效关闭，
 在 `rules` 和 `auto` 下询问你，在 `yolo` 下不弹框立即拒绝。
 
 无界面运行通过 `--approval` 选择：
@@ -369,7 +367,7 @@ chui exec "Continue" --resume SESSION_ID --json --approval allow-listed
 | `yolo` | 未指定 `--mode` 时等同于 `--mode yolo` |
 
 `chui trust allow|deny|status --cwd DIR`（或 `/trust`）决定是否加载项目的 `.agents/`
-配置、规则、技能、提示模板和 hooks，并兼容 `.claude/`。命令 hooks 和 T2 插件能力有各自的审批。
+配置、规则、技能、提示模板和 hooks，并兼容 `.claude/`。命令 hooks 有各自的审批。
 见 [modules/permissions](modules/permissions/README.md)。
 
 `chui` 第一次打开含有这些文件的项目时会询问，并按 Git 根目录保存答案。之后对新增或
@@ -377,32 +375,6 @@ chui exec "Continue" --resume SESSION_ID --json --approval allow-listed
 在那里请使用 `chui trust allow`。`chui exec` 从不询问：它跳过未决定的项目内容并给出警告。
 
 ## 扩展
-
-### 插件
-
-- **T1 插件**是由技能、MCP 服务器和 hooks 组成的声明式包。
-- **T2 插件**是通过换行分隔的 JSON-RPC 2.0 通信的独立进程。
-  - 它们可以添加工具、命令、拦截器和面板。
-  - 它们的能力需要一次交互式授权，并绑定包的内容哈希。包变化后会再次询问。
-  - 无界面运行要求授权已经存在。
-
-```sh
-chui plugin marketplace add ~/src/tiechui-plugins --ref main   # 本地克隆或公开的 Git URL
-chui plugin add sdk-typescript@tiechui-plugins
-chui plugin list --json
-chui plugin upgrade [NAME]        # 只在显式执行时升级，并显示变化
-chui plugin remove NAME
-chui plugin add ./path/to/package # 本地包
-```
-
-市场使用 Codex 的 `marketplace.json` 布局。安装固定到解析出的提交和内容哈希。Git 运行时
-隔离你的配置，也不带自己的凭据，所以私有市场要从本地克隆添加。官方示例市场
-`tiechui-plugins` 暂未公开。
-
-延伸阅读：
-
-- [Rust SDK](crates/tiechui-plugin-sdk/README.md)
-- [TypeScript SDK](sdk/typescript/README.md)：零依赖，Node 25，无需 npm
 
 ### 技能、提示模板、上下文文件和 hooks
 
@@ -470,14 +442,13 @@ OAuth 令牌自动刷新，以 0600 权限保存。登出会删除本地令牌�
 
 ```sh
 cargo fetch --locked && cargo deny fetch    # 离线检查前执行一次
-just check     # fmt、clippy、nextest、deny、schema 与 SDK 漂移、打包测试
+just check     # fmt、clippy、nextest、deny、schema 与 TypeScript 漂移、打包测试
 just pty       # 针对本地模拟 provider 的终端模拟器测试
 just pty resume approval                    # 选定的 PTY 用例
-just plugins-check                          # 存在 ../tiechui-plugins 时校验它
 ```
 
 - `check` 的每一部分都是独立 recipe：`fmt`、`lint`、`test`、`deny`、`schema-check`、
-  `sdk-check` 和 `packaging-check`。
+  `ts-check` 和 `packaging-check`。
 - `just fmt` 只检查；`cargo fmt --all` 会改写。
 - 磁盘较小时设置 `CARGO_INCREMENTAL=0`。
 - PTY 测试见 [tests/pty](tests/pty/README.md)。
@@ -502,8 +473,8 @@ just plugins-check                          # 存在 ../tiechui-plugins 时校�
 | `crates/tiechui-config`、`tiechui-session` | 类型化配置、JSONL 会话存储 |
 | `crates/tiechui-exec`、`tiechui-tools` | 进程执行、内置工具 |
 | `crates/tiechui-tui`、`tiechui-cli` | 终端界面（只依赖协议）、CLI |
-| `crates/tiechui-plugin-api`、`tiechui-plugin-sdk`、`sdk/typescript` | 模块 API、插件 SDK |
-| `modules/` | editing、exec、permissions、ask、hooks、context-files、skills、prompts、mcp、plugins、context、rewind、btw、goal、loop、compaction、subagents、tool-search、ptc |
+| `crates/tiechui-plugin-api` | 模块 API |
+| `modules/` | editing、exec、permissions、ask、hooks、context-files、skills、prompts、mcp、context、rewind、btw、goal、loop、compaction、subagents、tool-search、ptc |
 | `xtask/`、`scripts/`、`tests/` | 维护任务、打包、PTY 测试 |
 
 功能都以模块形式放在 `tiechui-plugin-api` 之后。内核不携带功能策略，TUI 只依赖协议。

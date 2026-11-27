@@ -41,7 +41,6 @@ tiechui-module-exec.workspace = true
 tiechui-module-ask.workspace = true
 tiechui-module-permissions.workspace = true
 tiechui-module-hooks.workspace = true
-tiechui-module-plugins.workspace = true
 tiechui-plugin-api.workspace = true
 clap.workspace = true
 futures.workspace = true

@@ -4,7 +4,6 @@
 use std::path::Path;
 
 use serde_json::Value;
-use tiechui_config::ConfigPaths;
 use tiechui_module_hooks::{Event, Handler, HooksModule, approve, edit};
 use tiechui_protocol::app::*;
 use tokio_util::sync::CancellationToken;
@@ -56,7 +55,7 @@ pub(super) async fn handle(home: &Path, method: &str, params: Value) -> Reply {
         "hooks/approve" => {
             let p: HookApproveParams = parse(params)?;
             blocking(move |cancel| {
-                let (hooks, _) = load(&home, &project(&home, p.cwd)?, cancel)?;
+                let hooks = load(&home, &project(&home, p.cwd)?, cancel)?;
                 let pending: Vec<_> = hooks
                     .hooks()
                     .iter()
@@ -74,7 +73,7 @@ pub(super) async fn handle(home: &Path, method: &str, params: Value) -> Reply {
         _ => {
             let p: HooksListParams = parse(params)?;
             let path = home.join("hooks.json").display().to_string();
-            let (module, mut diagnostics) =
+            let module =
                 blocking(move |cancel| load(&home, &project(&home, p.cwd)?, cancel)).await?;
             let hooks = module
                 .hooks()
@@ -92,37 +91,17 @@ pub(super) async fn handle(home: &Path, method: &str, params: Value) -> Reply {
                     editable: hook.editable(),
                 })
                 .collect();
-            diagnostics.extend(module.diagnostics);
             value(HookList {
                 path,
                 hooks,
-                diagnostics,
+                diagnostics: module.diagnostics,
             })
         }
     }
 }
 
-/// The hooks a session in `cwd` loads, plugins' included, with plugin warnings.
-fn load(
-    home: &Path,
-    cwd: &Path,
-    cancel: &CancellationToken,
-) -> Result<(HooksModule, Vec<String>), String> {
-    let paths = ConfigPaths::for_home(home, cwd).map_err(|e| e.to_string())?;
+/// The hooks a session in `cwd` loads.
+fn load(home: &Path, cwd: &Path, cancel: &CancellationToken) -> Result<HooksModule, String> {
     let trusted = crate::trust::is_trusted(home, cwd, cancel)?;
-    let loaded =
-        tiechui_config::load(&paths, trusted, &toml::Table::new()).map_err(|e| e.to_string())?;
-    let mut warnings = Vec::new();
-    let registry =
-        crate::plugins::registry(cwd, home, trusted, &loaded.config, cancel, &mut warnings)?;
-    let hooks = HooksModule::load_with_sources(
-        cwd,
-        home,
-        trusted,
-        Default::default(),
-        registry.hook_sources(),
-        cancel,
-    )
-    .map_err(|e| e.0)?;
-    Ok((hooks, warnings))
+    HooksModule::load(cwd, home, trusted, Default::default(), cancel).map_err(|e| e.0)
 }

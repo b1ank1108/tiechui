@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
-import type { BackgroundNotification, JsonValue, TokenUsage } from "../protocol.ts";
+import type { BackgroundNotification, JsonValue, TokenUsage } from "../../schema/app-server.ts";
 
 interface UserTextContent {
   kind: "text";
@@ -371,7 +371,7 @@ function assertPostBranchMatches(
 }
 
 test("shared real app-server trace folds identically across live, snapshots, epoch reload, disk reopen, and post-branch snapshot", async () => {
-  const url = new URL("../../../crates/tiechui-cli/tests/fixtures/app-server-parity-trace.json", import.meta.url);
+  const url = new URL("../../crates/tiechui-cli/tests/fixtures/app-server-parity-trace.json", import.meta.url);
   const fixture = JSON.parse(await readFile(url, "utf8")) as ParityFixture;
   assert.equal(fixture.schema_version, 1);
 

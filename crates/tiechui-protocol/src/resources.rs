@@ -18,7 +18,6 @@ pub struct Resource {
     pub name: String,
     pub description: String,
     pub path: Option<String>,
-    pub owner: Option<String>,
     pub search_terms: Vec<String>,
     pub reference: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]

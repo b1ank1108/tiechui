@@ -452,46 +452,37 @@ async fn streamable_http_calls_cancellation_and_timeout_notify_the_server() {
 }
 
 #[tokio::test]
-async fn file_and_parsed_sources_preserve_environment_cwd_and_trust() {
-    use tiechui_module_mcp::FileMcpSource;
+async fn definitions_preserve_environment_cwd_and_trust() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/mcp-tests");
     std::fs::create_dir_all(&root).unwrap();
     let temp = tempfile::tempdir_in(root).unwrap();
-    let mut definition = definition("source", 0);
-    definition.config.cwd = Some(temp.path().canonicalize().unwrap());
-    definition.config.env_vars = vec!["CARGO".into()];
-    definition
+    let mut source = definition("source", 0);
+    source.config.cwd = Some(temp.path().canonicalize().unwrap());
+    source.config.env_vars = vec!["CARGO".into()];
+    source
         .config
         .env
         .insert("MCP_EXPLICIT".into(), "fixture".into());
-    definition
+    source
         .config
         .env
         .insert("HOME".into(), temp.path().display().to_string());
-    definition
+    source
         .config
         .env
         .insert("TIECHUI_HOME".into(), temp.path().display().to_string());
-    let mut registry = Registry::default();
-    registry.register_mcp_source(Arc::new(FileMcpSource(vec![definition])));
-    let file = temp.path().join("project.toml");
-    std::fs::write(
-        &file,
-        "[mcp_servers.untrusted]\ncommand = '/nonexistent/project'\n",
-    )
-    .unwrap();
-    registry.register_mcp_source(Arc::new(FileMcpSource::load(&file, true).unwrap()));
+    let mut untrusted = definition("untrusted", 0);
+    untrusted.config.command = Some("/nonexistent/project".into());
+    untrusted.origin = McpOrigin::Project(temp.path().join("project.toml"));
     let cancel = CancellationToken::new();
-    let module = McpModule::from_config(
-        &ModuleConfig::default(),
-        registry.mcp_sources(),
+    let module = McpModule::start(
+        vec![source, untrusted],
         temp.path(),
-        None,
         false,
         cancel.clone(),
         Arc::new(DeclineElicitation),
-        None,
     );
+    let mut registry = Registry::default();
     module
         .register(&mut registry, &ModuleConfig::default())
         .unwrap();
@@ -538,19 +529,17 @@ fn start_with_network(
         network,
         ..Default::default()
     };
-    let mut registry = Registry::default();
-    registry.register_mcp_source(Arc::new(tiechui_module_mcp::FileMcpSource(vec![def])));
     let cancel = CancellationToken::new();
-    let module = McpModule::from_config(
-        &cfg,
-        registry.mcp_sources(),
+    let module = McpModule::start_with_profile(
+        vec![def],
         cwd,
-        None,
         false,
         cancel.clone(),
         Arc::new(DeclineElicitation),
         None,
+        cfg.network.clone(),
     );
+    let mut registry = Registry::default();
     module.register(&mut registry, &cfg).unwrap();
     (module, registry, cancel)
 }

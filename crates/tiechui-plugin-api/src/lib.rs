@@ -291,24 +291,11 @@ pub trait SessionObserver: Send + Sync {
     fn observe(&self, event: &SessionEvent);
 }
 
-/// Declares roots only; discovery and project trust belong to the host.
-pub trait SkillRoot: Send + Sync {
-    fn owner(&self) -> Option<String> {
-        None
-    }
-    fn paths(&self) -> Vec<PathBuf>;
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum McpOrigin {
     User(PathBuf),
     Project(PathBuf),
     Extension(String),
-    Plugin {
-        name: String,
-        root: PathBuf,
-        project: bool,
-    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -316,33 +303,6 @@ pub struct McpServerDefinition {
     pub name: String,
     pub config: McpServerConfig,
     pub origin: McpOrigin,
-}
-
-/// Contributes parsed definitions, retaining provenance for trust and diagnostics.
-pub trait McpSource: Send + Sync {
-    fn servers(&self) -> Vec<McpServerDefinition>;
-}
-
-#[derive(Debug, Clone)]
-pub struct HookFile {
-    pub path: PathBuf,
-    /// JSON pointer for declarations embedded in a manifest.
-    pub pointer: Option<String>,
-}
-
-/// Bundled hooks retain their package identity for approval and execution checks.
-pub trait HookSource: Send + Sync + std::fmt::Debug {
-    fn files(&self) -> Vec<HookFile>;
-    fn root(&self) -> &std::path::Path;
-    fn data_root(&self) -> &std::path::Path;
-    fn content_hash(&self, cancel: &CancellationToken) -> Result<String, ToolError>;
-}
-
-#[derive(Debug, Clone)]
-pub struct PluginDirectories {
-    pub name: String,
-    pub prompts: Vec<PathBuf>,
-    pub agents: Vec<PathBuf>,
 }
 
 pub struct RegisteredInterceptor {
@@ -373,10 +333,6 @@ pub struct Registry {
     interceptors: Vec<RegisteredInterceptor>,
     turns: Vec<Arc<dyn TurnObserver>>,
     sessions: Vec<Arc<dyn SessionObserver>>,
-    skills: Vec<Arc<dyn SkillRoot>>,
-    mcp: Vec<Arc<dyn McpSource>>,
-    hooks: Vec<Arc<dyn HookSource>>,
-    plugin_directories: Vec<PluginDirectories>,
     approvals: Vec<Arc<dyn ApprovalInterceptor>>,
     lifecycle: Vec<Arc<dyn LifecycleInterceptor>>,
     commands: Vec<Arc<dyn Command>>,
@@ -525,24 +481,6 @@ impl Registry {
     pub fn register_session_observer(&mut self, observer: Arc<dyn SessionObserver>) {
         self.sessions.push(observer);
     }
-    pub fn register_skill_root(&mut self, root: Arc<dyn SkillRoot>) {
-        self.skills.push(root);
-    }
-    pub fn register_mcp_source(&mut self, source: Arc<dyn McpSource>) {
-        self.mcp.push(source);
-    }
-    pub fn register_hook_source(&mut self, source: Arc<dyn HookSource>) {
-        self.hooks.push(source);
-    }
-    pub fn hook_sources(&self) -> &[Arc<dyn HookSource>] {
-        &self.hooks
-    }
-    pub fn register_plugin_directories(&mut self, directories: PluginDirectories) {
-        self.plugin_directories.push(directories);
-    }
-    pub fn plugin_directories(&self) -> &[PluginDirectories] {
-        &self.plugin_directories
-    }
     pub fn tools(&self) -> &ToolRegistry {
         &self.tools
     }
@@ -557,11 +495,5 @@ impl Registry {
     }
     pub fn session_observers(&self) -> &[Arc<dyn SessionObserver>] {
         &self.sessions
-    }
-    pub fn skill_roots(&self) -> &[Arc<dyn SkillRoot>] {
-        &self.skills
-    }
-    pub fn mcp_sources(&self) -> &[Arc<dyn McpSource>] {
-        &self.mcp
     }
 }

@@ -793,7 +793,6 @@ fn ctrl_enter_idle_submits_literally_and_skips_popups() {
             name: "review".into(),
             description: "Review code".into(),
             source: Some("user".into()),
-            owner: None,
             search_terms: vec![],
             manual: false,
             reference: "/skills/review/SKILL.md".into(),

@@ -71,7 +71,7 @@ pub fn catalog(modules: &[CommandInfo]) -> Vec<Command> {
         ),
         builtin(
             "reload",
-            "Reload configuration, context files, skills, MCP servers, plugins and hooks",
+            "Reload configuration, context files, skills, MCP servers and hooks",
             None,
             Builtin::Reload,
         ),

@@ -11,7 +11,6 @@ pub(crate) async fn run(command: &str, args: &ArgMatches) -> Result<(), String> 
     let trusted = crate::trust::is_trusted(&home, &cwd, &cancel)?;
     let loaded =
         tiechui_config::load(&paths, trusted, &toml::Table::new()).map_err(|e| e.to_string())?;
-    let registry = super::plugins::load(&cwd, &home, trusted, &loaded.config, &cancel)?;
     if command != "list" {
         use tiechui_module_mcp::oauth::{Login, OAuthStore};
         let name = args
@@ -22,14 +21,6 @@ pub(crate) async fn run(command: &str, args: &ArgMatches) -> Result<(), String> 
             .mcp_servers
             .get(name)
             .cloned()
-            .or_else(|| {
-                registry
-                    .mcp_sources()
-                    .iter()
-                    .flat_map(|source| source.servers())
-                    .find(|s| &s.name == name)
-                    .map(|s| s.config)
-            })
             .ok_or_else(|| format!("No MCP server named {name}"))?;
         let url = server
             .url
@@ -77,7 +68,6 @@ pub(crate) async fn run(command: &str, args: &ArgMatches) -> Result<(), String> 
     }
     let module = McpModule::from_config_live(
         &loaded.config,
-        registry.mcp_sources(),
         &cwd,
         paths.project.as_deref(),
         trusted,

@@ -10,7 +10,6 @@ mod exec;
 mod hooks;
 mod interactive;
 mod mcp;
-mod plugins;
 mod prepare;
 mod setup;
 mod skills;
@@ -67,27 +66,6 @@ pub fn run(name: &'static str) {
                 .num_args(0..=1)
                 .default_missing_value("")
                 .help("resume a session by id, or choose one"),
-        )
-        .subcommand(
-            Command::new("plugin")
-                .about("Manage plugin packages and Git marketplaces")
-                .subcommand_required(true)
-                .subcommand(Command::new("add").arg(Arg::new("path").required(true))
-                    .arg(Arg::new("cwd").long("cwd").value_name("DIRECTORY")))
-                .subcommand(Command::new("remove").arg(Arg::new("name").required(true))
-                    .arg(Arg::new("cwd").long("cwd").value_name("DIRECTORY")))
-                .subcommand(Command::new("upgrade").arg(Arg::new("name"))
-                    .arg(Arg::new("cwd").long("cwd").value_name("DIRECTORY")))
-                .subcommand(Command::new("marketplace").subcommand_required(true)
-                    .subcommand(Command::new("add").arg(Arg::new("source").required(true))
-                        .arg(Arg::new("ref").long("ref"))
-                        .arg(Arg::new("cwd").long("cwd")))
-                    .subcommand(Command::new("list").arg(Arg::new("cwd").long("cwd")))
-                    .subcommand(Command::new("remove").arg(Arg::new("source").required(true))
-                        .arg(Arg::new("cwd").long("cwd"))))
-                .subcommand(Command::new("list")
-                    .arg(Arg::new("cwd").long("cwd").value_name("DIRECTORY"))
-                    .arg(Arg::new("json").long("json").action(clap::ArgAction::SetTrue))),
         )
         .subcommand(
             Command::new("hooks")
@@ -240,24 +218,6 @@ pub fn run(name: &'static str) {
             std::process::exit(2);
         }
         runtime.shutdown_timeout(std::time::Duration::from_millis(250));
-        return;
-    }
-    if let Some(("plugin", args)) = matches.subcommand() {
-        let cancel = tiechui_plugin_api::CancellationToken::new();
-        let result = runtime.block_on(async {
-            tokio::select! {
-                result = async {
-                    let (command, args) = args.subcommand().ok_or("missing plugin command")?;
-                    plugins::run(command, args, &cancel).await
-                } => result,
-                _ = tokio::signal::ctrl_c() => { cancel.cancel(); Err("Operation aborted".into()) }
-            }
-        });
-        runtime.shutdown_timeout(std::time::Duration::from_millis(250));
-        if let Err(error) = result {
-            eprintln!("{name}: {error}");
-            std::process::exit(2);
-        }
         return;
     }
     let code = match matches.subcommand() {

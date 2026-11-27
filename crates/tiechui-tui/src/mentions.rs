@@ -1,6 +1,6 @@
 //! `@` file mentions: one cancellable index per session, matched in memory.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::{
     Arc, Mutex,
@@ -476,20 +476,6 @@ pub fn catalog(resources: &[Resource], query: &str, mode: Mode, skills: bool) ->
             })
         })
         .collect::<Vec<_>>();
-    let owners = found
-        .iter()
-        .filter_map(|m| m.resource.as_ref())
-        .filter(|r| r.kind == ResourceKind::Plugin)
-        .filter_map(|r| r.owner.as_ref())
-        .cloned()
-        .collect::<HashSet<_>>();
-    found.retain(|m| {
-        skills
-            || m.resource.as_ref().is_none_or(|r| {
-                r.kind != ResourceKind::Skill
-                    || r.owner.as_ref().is_none_or(|o| !owners.contains(o))
-            })
-    });
     found.sort_by_key(|m| {
         (
             match m.resource.as_ref().map(|r| r.kind) {

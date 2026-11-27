@@ -87,7 +87,7 @@ remaining `ask` gates (including explicit `ask` rules and `protected_path`) are
 approved (`outcome = "approved"`, `source = "yolo"`), `fail-closed` rules from
 invalid project config are denied without prompting (`Invalid project permission
 configuration.`), and the CLI host declines MCP elicitations while preserving
-`request_user_input` and folder, hook, subagent, and plugin trust/capability
+`request_user_input` and folder, hook and subagent trust
 prompts.
 
 The main session reports its mode to the TUI as the `tiechui.permissions.mode`

@@ -52,7 +52,6 @@ jobs:
       - run: just check
         env:
           CARGO_NET_OFFLINE: 'true'
-      # Only the two sibling-marketplace SDK cases skip on a standalone checkout.
       - run: just pty
         env:
           CARGO_NET_OFFLINE: 'true'

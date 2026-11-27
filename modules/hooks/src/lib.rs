@@ -4,7 +4,7 @@ mod config;
 mod output;
 mod runner;
 
-pub use config::{Handler, Hook, OnFailure, approve, edit, trust, trust_with_sources};
+pub use config::{Handler, Hook, OnFailure, approve, edit, trust};
 pub use output::Outcome;
 
 use std::path::Path;
@@ -91,24 +91,13 @@ impl HooksModule {
         permission_mode: tiechui_plugin_api::SharedPermissionMode,
         cancel: &CancellationToken,
     ) -> Result<Self, ToolError> {
-        Self::load_with_sources(cwd, home, trusted, permission_mode, &[], cancel)
-    }
-
-    pub fn load_with_sources(
-        cwd: &Path,
-        home: &Path,
-        trusted: bool,
-        permission_mode: tiechui_plugin_api::SharedPermissionMode,
-        sources: &[Arc<dyn tiechui_plugin_api::HookSource>],
-        cancel: &CancellationToken,
-    ) -> Result<Self, ToolError> {
         let cwd = cwd.canonicalize()?;
         let home = if home.is_absolute() {
             home.to_owned()
         } else {
             cwd.join(home)
         };
-        let (hooks, diagnostics) = config::discover(&cwd, &home, trusted, sources, cancel)?;
+        let (hooks, diagnostics) = config::discover(&cwd, &home, trusted, cancel)?;
         Ok(Self {
             runtime: Arc::new(Runtime {
                 hooks,

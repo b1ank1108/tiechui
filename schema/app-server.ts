@@ -72,7 +72,7 @@ export type ApprovalId = string;
 
 export type ApprovalParams = { thread_id: ThreadId, approval_id: ApprovalId, decision: ApprovalDecision, };
 
-export type ApprovalRequest = { "kind": "plugin", plugin: string, prompt: PluginPrompt, } | { "kind": "information", title: string, text: string, } | { "kind": "editor", title: string, text: string, } | { "kind": "rewind", panel: RewindPanel, } | { "kind": "permission", actor?: string | null, call_id: string, tool: string, arguments: JsonValue, surface: string, 
+export type ApprovalRequest = { "kind": "information", title: string, text: string, } | { "kind": "editor", title: string, text: string, } | { "kind": "rewind", panel: RewindPanel, } | { "kind": "permission", actor?: string | null, call_id: string, tool: string, arguments: JsonValue, surface: string, 
 /**
  * What the rule was matched against, such as the command or the paths.
  */
@@ -518,7 +518,7 @@ args: Array<string> | null,
  */
 timeout: number, path: string, 
 /**
- * `user`, `project` or `plugin`.
+ * `user` or `project`.
  */
 source: string, 
 /**
@@ -537,7 +537,7 @@ export type HookList = {
  */
 path: string, hooks: Array<HookEntry>, 
 /**
- * Files, handlers and plugins that could not be loaded.
+ * Files and handlers that could not be loaded.
  */
 diagnostics: Array<string>, };
 
@@ -562,7 +562,7 @@ previous: string | null, };
 
 export type HooksListParams = { 
 /**
- * The project whose hooks a session there loads; without one, the user's and plugins' alone.
+ * The project whose hooks a session there loads; without one, the user's alone.
  */
 cwd: string | null, };
 
@@ -702,17 +702,9 @@ export type NotificationSource = "subagent" | "shell";
 
 export type Op = { "kind": "compact", instructions: string | null, } | { "kind": "input_state", blocked: boolean, } | { "kind": "interrupt_idle" } | { "kind": "command_input", name: string, data: JsonValue, } | { "kind": "clear_draft" } | { "kind": "retry" } | { "kind": "user_input", content: Array<InputContent>, delivery: InputDelivery, } | { "kind": "interrupt", turn_id: TurnId, } | { "kind": "set_model", provider: string, model: string, } | { "kind": "set_thinking", level: ThinkingLevel, } | { "kind": "branch", entry_id: string, } | { "kind": "reload" } | { "kind": "approval_response", approval_id: ApprovalId, decision: ApprovalDecision, } | { "kind": "retract", submission_ids: Array<SubmissionId>, } | { "kind": "run_command", name: string, arguments: string, } | { "kind": "run_shell", command: string, };
 
-export type PanelField = { id: string, label: string, required: boolean, };
-
-export type PanelNode = { "kind": "text", text: string, } | { "kind": "markdown", text: string, } | { "kind": "list", children: Array<PanelNode>, } | { "kind": "form", fields: Array<PanelField>, } | { "kind": "progress", label: string, value: number, total: number, };
-
 export type Params = Array<JsonValue> | { [key in string]: JsonValue };
 
 export type PathParams = { path: string, };
-
-export type PluginPanel = { title: string, nodes: Array<PanelNode>, };
-
-export type PluginPrompt = { "kind": "select", title: string, text: string, options: Array<string>, } | { "kind": "confirm", title: string, text: string, } | { "kind": "input", title: string, text: string, } | { "kind": "panel", panel: PluginPanel, };
 
 export type PortEntry = { root: string, port: number, pid: number, process: string, address: string, 
 /**
@@ -828,7 +820,7 @@ title: string | null, };
 
 export type Request = { jsonrpc: Version, id: Id, method: string, params?: Params, };
 
-export type Resource = { id: string, kind: ResourceKind, name: string, description: string, path: string | null, owner: string | null, search_terms: Array<string>, reference: string, source?: string | null, manual: boolean, };
+export type Resource = { id: string, kind: ResourceKind, name: string, description: string, path: string | null, search_terms: Array<string>, reference: string, source?: string | null, manual: boolean, };
 
 export type ResourceKind = "Plugin" | "Skill" | "Task";
 
@@ -1063,7 +1055,7 @@ path: string,
  */
 root: string, 
 /**
- * `user`, `project` or `plugin`.
+ * `user` or `project`.
  */
 source: string, 
 /**

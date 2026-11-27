@@ -22,11 +22,8 @@ import termios
 import threading
 import time
 import unicodedata
-from unittest import SkipTest
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "scripts"))
-from plugins import PLUGINS, commit_fixture, copy_repository
 
 BIN = Path(os.environ.get("TIECHUI_BIN", ROOT / "target/debug/chui")).resolve()
 ESC = "\x1b"
@@ -387,13 +384,6 @@ class Fixture:
             if failed:
                 (self.root / ("terminal-%d.raw" % i)).write_bytes(session.raw)
                 (self.root / ("screen-%d.txt" % i)).write_text(session.screen.text(), encoding="utf-8")
-        if hasattr(self, "plugin_pids") and self.plugin_pids.exists():
-            pids = [int(pid) for pid in self.plugin_pids.read_text().split()]
-            for group in pids[::2]:
-                try:
-                    os.killpg(group, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
         self.mock.close()
         if failed:
             (self.root / "requests.json").write_text(json.dumps(self.mock.requests, indent=2), encoding="utf-8")
@@ -1865,162 +1855,6 @@ def composer_resources(f):
     s.exit()
 
 
-def allow_tool(f, tool):
-    """Plugin tools ask by default; these scenarios exercise the plugin, not the approval."""
-    with f.config.open("a", encoding="utf-8") as config:
-        config.write('[permissions]\nrules = [{surface = "%s", pattern = "*", action = "allow"}]\n' % tool)
-
-
-def t2_plugins(f, marketplace=False):
-    f.plugin_pids = f.root / "pids"
-    package = f.root / "plugin"
-    (package / ".tiechui-plugin").mkdir(parents=True)
-    shutil.copy2(ROOT / "target/debug/t2-test-plugin", package / "server")
-    manifest = {
-        "name": "fixture", "tiechui": {"apiVersion": 1},
-        "extension": {
-            "command": "server", "args": [str(f.root)],
-            "capabilities": ["tools", "commands", "tool.intercept", "ui.panel", "ui.notify", "status.set"],
-            "contributions": {
-                "tools": [{"name": "echo", "description": "Test plugin tool", "inputSchema": {"type": "object"}}],
-                "commands": [{"name": "ui", "description": "Open plugin panel"}],
-                "interceptors": ["before_policy"],
-            },
-        },
-    }
-    (package / ".tiechui-plugin/plugin.json").write_text(json.dumps(manifest), encoding="utf-8")
-    def git(*args):
-        return subprocess.run(["git", *args], cwd=package, env={**f.env,
-            "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
-            "GIT_AUTHOR_NAME": "Fixture", "GIT_AUTHOR_EMAIL": "fixture@example.invalid",
-            "GIT_COMMITTER_NAME": "Fixture", "GIT_COMMITTER_EMAIL": "fixture@example.invalid"},
-            check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout.decode().strip()
-
-    def commit(parent=None):
-        for path in [".tiechui-plugin/plugin.json", "server", "marketplace.json"]:
-            blob = git("hash-object", "-w", path)
-            mode = "100755" if path == "server" else "100644"
-            git("update-index", "--add", "--cacheinfo", mode + "," + blob + "," + path)
-        tree = git("write-tree")
-        revision = git("commit-tree", tree, "-m", "fixture", *(["-p", parent] if parent else []))
-        git("update-ref", "refs/heads/main", revision)
-        return revision
-
-    if marketplace:
-        git("init", "-q", "-b", "main")
-        (package / "marketplace.json").write_text(json.dumps({
-            "name": "local-market", "plugins": [{"name": "fixture", "source": {"source": "local", "path": "."}}]
-        }), encoding="utf-8")
-        revision = commit()
-        f.cli("plugin", "marketplace", "add", str(package))
-        f.cli("plugin", "add", "fixture@local-market")
-    else:
-        f.cli("plugin", "add", str(package))
-    f.cli("trust", "allow")
-    allow_tool(f, "plugin_fixture_echo")
-    s = Session(f)
-    s.wait("Authorize plugin fixture")
-    s.check(not (f.root / "pids").exists(), "Plugin started before capability approval")
-    s.send("\r")
-    s.wait("fixture: ready")
-    s.command("call the plugin", "T2_TOOL_DONE")
-    s.check("Plugin tool result" in s.raw.decode("utf-8", "replace"), "Missing plugin tool result")
-    s.command("try the denied action", "T2_DENY_DONE")
-    s.check("Denied by test plugin" in s.raw.decode("utf-8", "replace"), "Missing interceptor denial")
-    # Plugin UI commands are refused until the turn that printed the reply has ended.
-    s.wait("T2_DENY_DONE", absent="esc to interrupt")
-    s.command("/plugin_fixture_ui panel", "Test plugin panel")
-    s.wait("Build: 1/2")
-    s.check("Markdown node" in s.screen.text(), "Missing declarative markdown")
-    s.send("\x1b")
-    s.wait("UI completed")
-    s.command("/plugin_fixture_ui notify", "Plugin notification")
-    s.wait("UI completed")
-    responses = [json.loads(line) for line in (f.root / "responses").read_text().splitlines()]
-    s.check(responses[-1] == {"result": None}, "Notification did not return null immediately")
-    s.command("/plugin_fixture_ui status", "Fixture status")
-    pids = [int(pid) for pid in (f.root / "pids").read_text().split()]
-    s.exit()
-    deadline = time.monotonic() + 5
-    while time.monotonic() < deadline:
-        remaining = []
-        for pid in pids:
-            try:
-                os.kill(pid, 0)
-                remaining.append(pid)
-            except ProcessLookupError:
-                pass
-        if not remaining:
-            break
-        time.sleep(0.05)
-    s.check(not remaining, "Plugin process group survived exit: %r" % remaining)
-    f.mock.replies.extend([Reply(tools=[("plugin_fixture_echo", {"action": "notify"})]), Reply("NOTIFY_DONE")])
-    result = f.cli("exec", "call the notification tool")
-    s.check(b"fixture: Notice: Plugin notification" in result.stderr, "Headless notification missing from stderr")
-    s.check(b"Plugin notification" not in result.stdout, "Headless notification leaked to stdout")
-    s.check(b"NOTIFY_DONE" in result.stdout, "Headless notification blocked the turn")
-    if marketplace:
-        manifest["version"] = "2.0.0"
-        (package / ".tiechui-plugin/plugin.json").write_text(json.dumps(manifest), encoding="utf-8")
-        upgraded = commit(revision)
-        result = f.cli("plugin", "upgrade", "fixture").stdout.decode()
-        s.check(revision in result and upgraded in result, "Upgrade did not show commit change")
-        s.check("M .tiechui-plugin/plugin.json" in result, "Upgrade did not show changed manifest")
-        s.check("capabilities require approval" in result, "T2 upgrade omitted capability notice")
-        s = Session(f)
-        s.wait("Authorize plugin fixture")
-        s.send("\r")
-        s.wait("fixture: ready")
-        s.exit()
-        for extension in [None, {"command": "server", "capabilities": []}]:
-            if extension is None:
-                manifest.pop("extension")
-            else:
-                manifest["extension"] = extension
-            (package / ".tiechui-plugin/plugin.json").write_text(json.dumps(manifest), encoding="utf-8")
-            upgraded = commit(upgraded)
-            result = f.cli("plugin", "upgrade", "fixture").stdout.decode()
-            s.check("capabilities require approval" not in result, "Upgrade without capabilities requested approval")
-
-
-def sdk_plugin(f, language):
-    if not PLUGINS.is_dir():
-        raise SkipTest("sibling tiechui-plugins repository is absent")
-    if language == "typescript" and shutil.which("node") is None:
-        raise SkipTest("node is not installed")
-    repository = f.root / "plugins-repository"
-    copy_repository(repository)
-    name = "sdk-" + language
-    package = repository / "plugins" / name
-    if language == "rust":
-        shutil.copy2(ROOT / "target/debug/tiechui-example-plugin", package / "server")
-    commit_fixture(repository, f.home)
-    f.cli("plugin", "marketplace", "add", str(repository), "--ref", "fixture-v1")
-    f.cli("plugin", "add", name + "@tiechui-plugins")
-    f.cli("trust", "allow")
-    allow_tool(f, "plugin_%s_greet" % name)
-    s = Session(f)
-    s.wait("Authorize plugin " + name)
-    s.send("\r")
-    s.wait(name + ": ready")
-    s.command("greet the SDK", "SDK_TOOL_DONE")
-    s.check("Hello, world!" in s.raw.decode("utf-8", "replace"), "Missing SDK tool result")
-    s.command("greet the blocked name", "SDK_DENY_DONE")
-    s.check("The example blocks this name" in s.raw.decode("utf-8", "replace"), "Missing SDK interceptor denial")
-    s.wait("SDK_DENY_DONE", absent="esc to interrupt")
-    s.command("/plugin_" + name + "_panel", "SDK example panel")
-    s.wait("Hello from the plugin SDK")
-    s.send(ESC)
-    s.wait("Panel closed")
-    s.exit()
-
-
-def sdk_replies(language):
-    tool = "plugin_sdk-" + language + "_greet"
-    return [Reply(tools=[(tool, {})]), Reply("SDK_TOOL_DONE"),
-            Reply(tools=[(tool, {"name": "blocked"})]), Reply("SDK_DENY_DONE")]
-
-
 def diagnostics_disabled(f):
     f.config.write_text(f.config.read_text() + '\n[modules]\nediting=false\npermissions=false\nskills=false\nmcp=false\nsubagents=false\ncontext=false\nbtw=false\ngoal=false\nloop=false\nrewind=false\ncompaction=false\nask=false\nhooks=false\nexec=false\ncontext-files=false\n')
     s = f.start()
@@ -2033,10 +1867,6 @@ def diagnostics_disabled(f):
 CASES = {
     "fullscreen": (fullscreen, lambda: [Reply("\n".join("FULL_ROW_%02d" % n for n in range(70)) + "\nFULL_HOLD", hold=True, tail=" FULL_DONE")]),
     "inline": (inline, lambda: [Reply("INLINE_DONE")]),
-    "marketplace": (lambda f: t2_plugins(f, marketplace=True), lambda: [Reply(tools=[("plugin_fixture_echo", {})]), Reply("T2_TOOL_DONE"), Reply(tools=[("plugin_fixture_echo", {"action": "deny"})]), Reply("T2_DENY_DONE")]),
-    "sdk-typescript": (lambda f: sdk_plugin(f, "typescript"), lambda: sdk_replies("typescript")),
-    "sdk-rust": (lambda f: sdk_plugin(f, "rust"), lambda: sdk_replies("rust")),
-    "t2-plugins": (t2_plugins, lambda: [Reply(tools=[("plugin_fixture_echo", {})]), Reply("T2_TOOL_DONE"), Reply(tools=[("plugin_fixture_echo", {"action": "deny"})]), Reply("T2_DENY_DONE")]),
     "composer-resources": (composer_resources, lambda: [Reply("RESOURCES_DONE")]),
     "diagnostics-disabled": (diagnostics_disabled, lambda: []),
     "subagents": (subagents, lambda: [
@@ -2145,9 +1975,6 @@ def main():
             last.check(len(fixture.mock.requests) == len(fixture.mock.replies), "Script not fully consumed")
             failed = False
             print("PASS", name, flush=True)
-        except SkipTest as error:
-            failed = False
-            print("SKIP", name, str(error), flush=True)
         except Exception as error:
             print("FAIL", name, str(error), flush=True)
             if fixture.sessions and "--- screen ---" not in str(error):

@@ -2,13 +2,12 @@ use std::collections::BTreeMap;
 use std::fs::{self, TryLockError};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tiechui_plugin_api::serde_json::{self, json};
-use tiechui_plugin_api::{CancellationToken, HookFile, HookSource, ToolError};
+use tiechui_plugin_api::{CancellationToken, ToolError};
 
 use crate::{Event, check};
 
@@ -75,10 +74,6 @@ pub struct Hook {
     #[serde(skip)]
     pub(crate) project: bool,
     #[serde(skip)]
-    pub(crate) plugin: Option<Arc<dyn HookSource>>,
-    #[serde(skip)]
-    pointer: Option<String>,
-    #[serde(skip)]
     regex: Option<Regex>,
     #[serde(skip)]
     group_index: usize,
@@ -87,21 +82,15 @@ pub struct Hook {
 }
 
 impl Hook {
-    /// `user`, `project` or `plugin`.
+    /// `user` or `project`.
     pub fn source(&self) -> &'static str {
-        match (&self.plugin, self.project) {
-            (Some(_), _) => "plugin",
-            (None, true) => "project",
-            (None, false) => "user",
-        }
+        if self.project { "project" } else { "user" }
     }
 
     /// Whether [`edit`] may change it: only handlers in `hooks.json` files, whose other content
     /// is hooks alone.
     pub fn editable(&self) -> bool {
-        self.plugin.is_none()
-            && self.pointer.is_none()
-            && self.path.file_name() == Some("hooks.json".as_ref())
+        self.path.file_name() == Some("hooks.json".as_ref())
     }
 
     /// What runs, for review: `command` alone for shell handlers, otherwise the program and its
@@ -193,7 +182,7 @@ fn matcher(event: Event, value: Option<&str>) -> Option<&str> {
 }
 
 pub(crate) fn verify(hook: &Hook, bytes: &[u8]) -> bool {
-    let Ok(file) = parse(bytes, hook.pointer.as_deref()) else {
+    let Ok(file) = serde_json::from_slice::<HooksFile>(bytes) else {
         return false;
     };
     let Some(group) = file
@@ -209,15 +198,7 @@ pub(crate) fn verify(hook: &Hook, bytes: &[u8]) -> bool {
                 hook.event,
                 matcher(hook.event, group.matcher.as_deref()),
                 command,
-            ) == hook.hash.split('/').next().unwrap_or_default()
-    })
-}
-
-fn parse(bytes: &[u8], pointer: Option<&str>) -> Result<HooksFile, serde_json::Error> {
-    let value: serde_json::Value = serde_json::from_slice(bytes)?;
-    serde_json::from_value(match pointer {
-        Some(pointer) => value.pointer(pointer).cloned().unwrap_or_default(),
-        None => value,
+            ) == hook.hash
     })
 }
 
@@ -247,7 +228,6 @@ pub(crate) fn discover(
     cwd: &Path,
     home: &Path,
     trusted: bool,
-    sources: &[Arc<dyn HookSource>],
     cancel: &CancellationToken,
 ) -> Result<(Vec<Hook>, Vec<String>), ToolError> {
     check(cancel)?;
@@ -255,31 +235,13 @@ pub(crate) fn discover(
     let mut hooks = Vec::new();
     let mut diagnostics = Vec::new();
     let user = home.join("hooks.json");
-    let files = std::iter::once((user.clone(), false))
-        .chain(
-            project_paths(cwd)
-                .into_iter()
-                .filter(|p| p != &user)
-                .map(|p| (p, true)),
-        )
-        .map(|(path, project)| {
-            (
-                HookFile {
-                    path,
-                    pointer: None,
-                },
-                project,
-                None,
-            )
-        });
-    let bundled = sources.iter().flat_map(|source| {
-        source
-            .files()
+    let files = std::iter::once((user.clone(), false)).chain(
+        project_paths(cwd)
             .into_iter()
-            .map(move |file| (file, false, Some(source.clone())))
-    });
-    for (file, project, plugin) in files.chain(bundled) {
-        let HookFile { path, pointer } = file;
+            .filter(|p| p != &user)
+            .map(|p| (p, true)),
+    );
+    for (path, project) in files {
         check(cancel)?;
         let bytes = match fs::read(&path) {
             Ok(bytes) => bytes,
@@ -289,23 +251,12 @@ pub(crate) fn discover(
                 continue;
             }
         };
-        let parsed = match parse(&bytes, pointer.as_deref()) {
+        let parsed = match serde_json::from_slice::<HooksFile>(&bytes) {
             Ok(parsed) => parsed,
             Err(error) => {
                 diagnostics.push(format!("{}: {error}", path.display()));
                 continue;
             }
-        };
-        let content_hash = match &plugin {
-            Some(source) => match source.content_hash(cancel) {
-                Ok(hash) => Some(hash),
-                Err(error) => {
-                    check(cancel)?;
-                    diagnostics.push(format!("{}: {error}", path.display()));
-                    continue;
-                }
-            },
-            None => None,
         };
         for (name, groups) in parsed.hooks {
             let Some(event) = Event::from_wire(&name) else {
@@ -340,28 +291,16 @@ pub(crate) fn discover(
                         ));
                         continue;
                     }
-                    let declaration_hash = identity(event, pattern, command);
-                    let current_hash = content_hash
-                        .as_ref()
-                        .map_or(declaration_hash.clone(), |hash| {
-                            format!("{declaration_hash}/{hash}")
-                        });
+                    let current_hash = identity(event, pattern, command);
                     let key = format!(
                         "file:{}:{}:{group_index}:{handler_index}",
-                        format_args!(
-                            "{}{}",
-                            path.display(),
-                            pointer
-                                .as_ref()
-                                .map(|p| format!("#{p}"))
-                                .unwrap_or_default()
-                        ),
+                        path.display(),
                         serde_json::to_value(event)
                             .map_err(|e| ToolError(e.to_string()))?
                             .as_str()
                             .unwrap_or_default()
                     );
-                    let trust = if !project && plugin.is_none() {
+                    let trust = if !project {
                         "user"
                     } else if project && !trusted {
                         "untrusted_project"
@@ -386,8 +325,6 @@ pub(crate) fn discover(
                         trust: trust.into(),
                         hash: current_hash.clone(),
                         project,
-                        plugin: plugin.clone(),
-                        pointer: pointer.clone(),
                         regex: regex.clone(),
                         group_index,
                         handler_index,
@@ -410,27 +347,14 @@ fn read_state(home: &Path) -> Result<BTreeMap<String, String>, ToolError> {
 
 /// Approves normalized handler identities without granting project trust itself.
 pub fn trust(cwd: &Path, home: &Path, cancel: &CancellationToken) -> Result<usize, ToolError> {
-    trust_with_sources(cwd, home, true, &[], cancel)
-}
-
-pub fn trust_with_sources(
-    cwd: &Path,
-    home: &Path,
-    project_trusted: bool,
-    sources: &[Arc<dyn HookSource>],
-    cancel: &CancellationToken,
-) -> Result<usize, ToolError> {
     update_state(home, cancel, |state| {
         let mut count = 0;
         let cwd = cwd.canonicalize().map_err(|e| ToolError(e.to_string()))?;
-        let (hooks, diagnostics) = discover(&cwd, home, project_trusted, sources, cancel)?;
+        let (hooks, diagnostics) = discover(&cwd, home, true, cancel)?;
         if !diagnostics.is_empty() {
             return Err(ToolError(diagnostics.join("\n")));
         }
-        for hook in hooks
-            .into_iter()
-            .filter(|hook| (hook.project && project_trusted) || hook.plugin.is_some())
-        {
+        for hook in hooks.into_iter().filter(|hook| hook.project) {
             check(cancel)?;
             state.insert(hook.key, hook.hash);
             count += 1;
@@ -468,7 +392,7 @@ pub fn edit(
         return Err(ToolError("The command is empty".into()));
     }
     update_state(home, cancel, |state| {
-        let (hooks, _) = discover(&cwd, home, true, &[], cancel)?;
+        let (hooks, _) = discover(&cwd, home, true, cancel)?;
         let previous = previous
             .map(|key| {
                 hooks
@@ -537,7 +461,7 @@ pub fn edit(
         for (path, document) in &files {
             write(path, document)?;
         }
-        let (hooks, _) = discover(&cwd, home, true, &[], cancel)?;
+        let (hooks, _) = discover(&cwd, home, true, cancel)?;
         for hook in hooks
             .into_iter()
             .filter(|hook| hook.project && touched(&hook.path))
@@ -573,7 +497,7 @@ fn document<'a>(
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => b"{}".to_vec(),
                 Err(error) => return Err(ToolError(format!("{}: {error}", path.display()))),
             };
-            let document = parse(&bytes, None)
+            let document = serde_json::from_slice::<HooksFile>(&bytes)
                 .and_then(|_| serde_json::from_slice::<serde_json::Value>(&bytes))
                 .ok()
                 .filter(serde_json::Value::is_object)

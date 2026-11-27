@@ -120,27 +120,9 @@ fn json(path: &Path) -> Result<Value> {
     Ok(serde_json::from_slice(&fs::read(path)?)?)
 }
 
-fn grants(path: &Path, plugin: bool) -> Result<()> {
+fn grants(path: &Path) -> Result<()> {
     let value = json(path)?;
-    if plugin {
-        let fields = value.as_object().ok_or("invalid plugin grant")?;
-        if fields.len() != 4
-            || !value["plugin"].is_string()
-            || !value["root"]
-                .as_str()
-                .is_some_and(|root| Path::new(root).is_absolute())
-            || !value["hash"]
-                .as_str()
-                .and_then(|hash| hash.strip_prefix("sha256:"))
-                .is_some_and(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
-            || !value["capabilities"].is_array()
-        {
-            return Err("unsupported plugin grant schema".into());
-        }
-        serde_json::from_value::<Vec<tiechui_protocol::PluginCapability>>(
-            value["capabilities"].clone(),
-        )?;
-    } else if path.file_name().is_some_and(|name| name == "trust.json") {
+    if path.file_name().is_some_and(|name| name == "trust.json") {
         serde_json::from_value::<BTreeMap<PathBuf, Option<bool>>>(value)?;
     } else {
         serde_json::from_value::<BTreeMap<String, String>>(value)?;
@@ -497,12 +479,8 @@ fn walk(
         {
             return Err("invalid session header or unsupported format_version".into());
         }
-    } else if relative == Path::new("trust.json")
-        || relative == Path::new("hooks-trust.json")
-        || relative.starts_with("plugin-grants")
-            && path.extension().is_some_and(|ext| ext == "json")
-    {
-        grants(path, relative.starts_with("plugin-grants"))?;
+    } else if relative == Path::new("trust.json") || relative == Path::new("hooks-trust.json") {
+        grants(path)?;
     }
     Ok(())
 }

@@ -12,7 +12,7 @@ return await Promise.all(paths.map(async path => {
 }));
 ```
 
-File, search, shell and MCP tools are callable by their real names, including deferred MCP tools. Each call uses the host's validation, permissions, hooks, scheduler and settlement. Errors reject with an `Error` carrying a `tool` property; caught failures still appear in the final summary. Control tools and plugin tools without programmatic support are rejected.
+File, search, shell and MCP tools are callable by their real names, including deferred MCP tools. Each call uses the host's validation, permissions, hooks, scheduler and settlement. Errors reject with an `Error` carrying a `tool` property; caught failures still appear in the final summary. Control tools and other tools without programmatic support are rejected.
 
 Each run uses a fresh QuickJS runtime on a dedicated thread, with a 64 MiB heap, 1 MiB JS stack and 30 seconds of JavaScript execution time. Waiting for tools or approval does not consume that time budget. There is no filesystem, network, module loader, `require`, or timer API. `rquickjs` embeds the engine without an external runtime; building its C sources requires a C compiler.
 

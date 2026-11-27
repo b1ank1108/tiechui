@@ -18,7 +18,6 @@ fn resource(kind: ResourceKind, name: &str) -> Resource {
         name: name.into(),
         description: "A bounded resource description".into(),
         path: None,
-        owner: None,
         search_terms: vec!["中文".into()],
         reference: format!("real reference for {name}"),
         source: None,
@@ -93,11 +92,9 @@ fn screen(app: &mut App) -> String {
 }
 
 #[test]
-fn catalogs_filter_modes_owners_and_fold_unicode() {
-    let mut resources = catalog();
-    resources[0].owner = Some("package".into());
-    resources[1].owner = Some("package".into());
-    assert_eq!(mentions::catalog(&resources, "", Mode::All, false).len(), 2);
+fn catalogs_filter_modes_and_fold_unicode() {
+    let resources = catalog();
+    assert_eq!(mentions::catalog(&resources, "", Mode::All, false).len(), 3);
     assert!(mentions::catalog(&resources, "", Mode::Filesystem, false).is_empty());
     assert_eq!(
         mentions::catalog(&resources, "review", Mode::All, false)[0]
@@ -114,7 +111,7 @@ fn catalogs_filter_modes_owners_and_fold_unicode() {
     );
     assert_eq!(
         mentions::catalog(&resources, "中文", Mode::All, false).len(),
-        2
+        3
     );
     assert_eq!(Mode::All.cycle().cycle(), Mode::All);
     assert_eq!(Mode::All.cycle(), Mode::Filesystem);

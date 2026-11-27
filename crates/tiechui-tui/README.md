@@ -114,7 +114,7 @@ clear behavior. Running tasks require two fresh Escape presses after stopping.
 
 `@` shows immediate children of the current directory, then fuzzy-searches paths
 as you type. Tab enters directories; Enter inserts an atomic `@path` reference.
-Shift+Tab switches Files/All, exposing plugins, skills and current-branch tasks;
+Shift+Tab switches Files/All, exposing MCP servers, skills and current-branch tasks;
 left/right move the cursor. `$` selects skills by name or description, including
 manual-only skills, and inserts a reference bound to the loaded path. `/skills`
 opens the same picker through a module event, restoring the draft on cancellation.

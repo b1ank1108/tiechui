@@ -1,5 +1,5 @@
 [workspace]
-members = ["modules/ptc", "modules/tool-search", "modules/subagents", "modules/compaction", "modules/goal", "modules/loop", "modules/btw", "modules/rewind", "modules/context", "crates/tiechui-protocol", "crates/tiechui-model", "crates/tiechui-config", "crates/tiechui-providers", "crates/tiechui-session", "crates/tiechui-runtime", "crates/tiechui-exec", "crates/tiechui-tools", "crates/tiechui-plugin-api", "crates/tiechui-plugin-sdk", "modules/exec", "modules/ask", "crates/tiechui-core", "crates/tiechui-cli", "crates/tiechui-tui", "crates/tiechui-workspace", "modules/editing", "modules/context-files", "modules/skills", "modules/prompts", "modules/mcp", "modules/permissions", "modules/hooks", "modules/plugins", "xtask"]
+members = ["modules/ptc", "modules/tool-search", "modules/subagents", "modules/compaction", "modules/goal", "modules/loop", "modules/btw", "modules/rewind", "modules/context", "crates/tiechui-protocol", "crates/tiechui-model", "crates/tiechui-config", "crates/tiechui-providers", "crates/tiechui-session", "crates/tiechui-runtime", "crates/tiechui-exec", "crates/tiechui-tools", "crates/tiechui-plugin-api", "modules/exec", "modules/ask", "crates/tiechui-core", "crates/tiechui-cli", "crates/tiechui-tui", "crates/tiechui-workspace", "modules/editing", "modules/context-files", "modules/skills", "modules/prompts", "modules/mcp", "modules/permissions", "modules/hooks", "xtask"]
 resolver = "3"
 
 [workspace.package]
@@ -58,7 +58,6 @@ tempfile = "3.23.0"
 tiechui-config = { version = "0.6.0", path = "crates/tiechui-config" }
 tiechui-core = { version = "0.6.0", path = "crates/tiechui-core" }
 tiechui-plugin-api = { version = "0.6.0", path = "crates/tiechui-plugin-api" }
-tiechui-plugin-sdk = { version = "0.6.0", path = "crates/tiechui-plugin-sdk" }
 ts-rs = { version = "12.0.1", features = ["serde-json-impl", "no-serde-warnings"] }
 tiechui-module-ask = { version = "0.6.0", path = "modules/ask" }
 tiechui-module-exec = { version = "0.6.0", path = "modules/exec" }
@@ -69,7 +68,6 @@ tiechui-module-skills = { version = "0.6.0", path = "modules/skills" }
 tiechui-module-prompts = { version = "0.6.0", path = "modules/prompts" }
 tiechui-module-permissions = { version = "0.6.0", path = "modules/permissions" }
 tiechui-module-hooks = { version = "0.6.0", path = "modules/hooks" }
-tiechui-module-plugins = { version = "0.6.0", path = "modules/plugins" }
 tiechui-module-mcp = { version = "0.6.0", path = "modules/mcp" }
 tiechui-exec = { version = "0.6.0", path = "crates/tiechui-exec" }
 tiechui-model = { version = "0.6.0", path = "crates/tiechui-model" }
@@ -99,7 +97,6 @@ unwrap_used = "deny"
 print_stdout = "deny"
 
 [profile.dev]
-# Line tables keep backtraces readable while debug binaries stay small; tests copy and hash
-# plugin binaries, which full DWARF makes several times larger on Linux.
+# Line tables keep backtraces readable while debug binaries stay small.
 # Use CARGO_PROFILE_DEV_DEBUG=full when a debugger needs locals.
 debug = "line-tables-only"
