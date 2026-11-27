@@ -12,10 +12,6 @@ pub fn run(root: &Path, check: bool) -> Result<()> {
         ("schema/protocol.json", protocol),
         ("schema/config.json", tiechui_config::schema()),
         ("schema/providers.json", tiechui_config::providers_schema()),
-        (
-            "schema/plugin.json",
-            schemars::schema_for!(tiechui_protocol::PluginProtocol),
-        ),
     ] {
         let generated = format!("{}\n", serde_json::to_string_pretty(&schema)?);
         let path = root.join(relative);
@@ -56,7 +52,6 @@ mod tests {
             temp.path().join("schema/protocol.json"),
             temp.path().join("schema/config.json"),
             temp.path().join("schema/providers.json"),
-            temp.path().join("schema/plugin.json"),
         ];
         assert!(run(temp.path(), true).is_err());
         assert!(paths.iter().all(|path| !path.exists()));

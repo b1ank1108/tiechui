@@ -58,7 +58,6 @@ enum Mode {
 }
 
 pub struct Elicitation {
-    label: &'static str,
     server: String,
     message: String,
     mode: Mode,
@@ -70,11 +69,6 @@ fn accept() -> ApprovalDecision {
 }
 
 impl Elicitation {
-    pub fn plugin(plugin: &str, request: &Value) -> Self {
-        let mut prompt = Self::new(plugin, request);
-        prompt.label = "Plugin: ";
-        prompt
-    }
     pub fn new(server: &str, request: &Value) -> Self {
         let schema = &request["requestedSchema"];
         let empty = schema.is_null()
@@ -104,7 +98,6 @@ impl Elicitation {
             },
         };
         Self {
-            label: "Server: ",
             server: server.to_owned(),
             message: request["message"].as_str().unwrap_or_default().to_owned(),
             mode,
@@ -240,7 +233,7 @@ impl Elicitation {
         let mut rows = vec![Line::default()];
         rows.extend(wrap::wrap(
             &[
-                Span::raw(self.label),
+                Span::raw("Server: "),
                 Span::styled(
                     self.server.clone(),
                     Style::default().add_modifier(Modifier::BOLD),

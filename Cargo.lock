@@ -3087,7 +3087,6 @@ dependencies = [
  "tiechui-module-loop",
  "tiechui-module-mcp",
  "tiechui-module-permissions",
- "tiechui-module-plugins",
  "tiechui-module-prompts",
  "tiechui-module-ptc",
  "tiechui-module-rewind",
@@ -3335,24 +3334,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tiechui-module-plugins"
-version = "0.6.0"
-dependencies = [
- "libc",
- "rmcp",
- "serde",
- "sha2 0.10.9",
- "tempfile",
- "tiechui-module-hooks",
- "tiechui-module-mcp",
- "tiechui-module-skills",
- "tiechui-plugin-api",
- "tiechui-plugin-sdk",
- "tokio",
- "url",
-]
-
-[[package]]
 name = "tiechui-module-prompts"
 version = "0.6.0"
 dependencies = [
@@ -3436,18 +3417,6 @@ dependencies = [
  "tokio-util",
  "toml",
  "url",
-]
-
-[[package]]
-name = "tiechui-plugin-sdk"
-version = "0.6.0"
-dependencies = [
- "async-trait",
- "serde",
- "serde_json",
- "tiechui-protocol",
- "tokio",
- "tokio-util",
 ]
 
 [[package]]

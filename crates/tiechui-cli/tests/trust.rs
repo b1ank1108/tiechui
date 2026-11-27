@@ -97,7 +97,6 @@ fn project_resources_without_config_are_skipped_without_prompting() {
         ".claude/skills",
         ".claude/agents",
         ".agents/hooks",
-        ".agents/plugins",
         ".agents/mcp.json",
         ".agents/skills",
     ] {

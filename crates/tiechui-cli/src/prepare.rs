@@ -9,12 +9,8 @@ use tiechui_model::ReasoningLevel;
 use tiechui_module_context_files::ContextFilesModule;
 use tiechui_module_mcp::{DeclineElicitation, McpModule};
 use tiechui_module_permissions::PermissionsModule;
-use tiechui_module_plugins::Extension;
 use tiechui_module_prompts::PromptsModule;
-use tiechui_plugin_api::{
-    LifecycleContext, LifecycleEvent, LifecycleInterceptor, Module, PermissionMode, Registry,
-    StaticContext,
-};
+use tiechui_plugin_api::{Module, PermissionMode, Registry, StaticContext};
 use tiechui_protocol::SessionEpoch;
 use tiechui_providers::{ErrorKind, ModelProvider};
 use tiechui_session::{EntryKind, ModelRef, SessionStore};
@@ -50,22 +46,17 @@ const BUILTIN_STATUS_MODULES: [&str; 16] = [
 
 #[derive(Clone, Default)]
 pub(crate) struct SessionSubprocesses {
-    extensions: Vec<Extension>,
     mcp: Option<McpModule>,
 }
 
 impl SessionSubprocesses {
     pub(crate) fn kill_now(&self) {
-        for extension in &self.extensions {
-            extension.kill_subprocesses();
-        }
         if let Some(mcp) = &self.mcp {
             mcp.kill_live_subprocesses();
         }
     }
 
     pub(crate) async fn teardown(self) {
-        teardown_extensions(self.extensions).await;
         teardown_mcp(self.mcp).await;
     }
 }
@@ -91,10 +82,6 @@ impl StartupGuard {
 
     fn token(&self) -> CancellationToken {
         self.session_cancel.clone()
-    }
-
-    fn track_extension(&mut self, extension: Extension) {
-        self.subprocesses.extensions.push(extension);
     }
 
     fn set_bot_lease(&mut self, lease: Arc<dyn crate::bot::BotCredentialHandle>) {
@@ -137,34 +124,6 @@ impl Drop for StartupGuard {
             self.session_cancel.cancel();
             self.subprocesses.kill_now();
         }
-    }
-}
-
-async fn teardown_extensions(extensions: Vec<Extension>) {
-    if extensions.is_empty() {
-        return;
-    }
-    let ctx = LifecycleContext {
-        session_id: String::new(),
-        turn_id: String::new(),
-        cwd: PathBuf::new(),
-        transcript_path: None,
-        model: String::new(),
-    };
-    let deadline = CancellationToken::new();
-    let _ = tokio::time::timeout(TEARDOWN_TIMEOUT, async {
-        for extension in &extensions {
-            let _ = extension
-                .on_event(&LifecycleEvent::SessionEnd, &ctx, deadline.clone())
-                .await;
-        }
-        for extension in &extensions {
-            extension.wait_stopped().await;
-        }
-    })
-    .await;
-    for extension in &extensions {
-        extension.kill_subprocesses();
     }
 }
 
@@ -520,69 +479,21 @@ async fn assemble_core_registry(
     warnings: &mut Vec<String>,
 ) -> Result<(), Failure> {
     let cancel = guard.token();
-    let plugins = crate::plugins::discovered(
-        &env.cwd,
-        &env.home,
-        env.trusted,
-        &env.loaded.config,
-        &cancel,
-        warnings,
-    )
-    .map_err(config_error)?;
-    let registry = plugins.registry(&env.loaded.config).map_err(config_error)?;
-    *registry_slot = Some(registry);
-    start_plugin_extensions(env, &plugins, interactive, guard, registry_slot).await?;
-    let registry = registry_slot
-        .as_mut()
-        .ok_or_else(|| runtime_error("missing prepared registry"))?;
-    let hooks = load_hooks_module(env, registry, &cancel, warnings)?;
+    let registry = registry_slot.insert(Registry::default());
+    let hooks = load_hooks_module(env, &cancel, warnings)?;
     register_builtin_modules(env, &hooks, interactive, schedules, registry)
-}
-
-async fn start_plugin_extensions(
-    env: &EnvironmentStage,
-    plugins: &tiechui_module_plugins::Plugins,
-    interactive: bool,
-    guard: &mut StartupGuard,
-    registry_slot: &mut Option<Registry>,
-) -> Result<(), Failure> {
-    let cancel = guard.token();
-    for plugin in &plugins.plugins {
-        check_stage_cancel(&cancel)?;
-        let host =
-            interactive.then(|| env.prompts.clone() as Arc<dyn tiechui_module_plugins::PluginHost>);
-        let Some(extension) =
-            Extension::start(plugin, &env.home, env.agent_trusted, host, cancel.clone())
-        else {
-            continue;
-        };
-        guard.track_extension(extension.clone());
-        let registry = registry_slot
-            .as_mut()
-            .ok_or_else(|| runtime_error("missing prepared registry"))?;
-        extension
-            .register(registry, &env.loaded.config)
-            .map_err(runtime_error)?;
-        if !interactive {
-            extension.wait_for_startup(cancel.clone()).await;
-            check_stage_cancel(&cancel)?;
-        }
-    }
-    Ok(())
 }
 
 fn load_hooks_module(
     env: &EnvironmentStage,
-    registry: &Registry,
     cancel: &CancellationToken,
     warnings: &mut Vec<String>,
 ) -> Result<tiechui_module_hooks::HooksModule, Failure> {
-    let hooks = tiechui_module_hooks::HooksModule::load_with_sources(
+    let hooks = tiechui_module_hooks::HooksModule::load(
         &env.cwd,
         &env.home,
         env.trusted,
         env.permissions.mode(),
-        registry.hook_sources(),
         cancel,
     )
     .map_err(config_error)?;
@@ -820,7 +731,6 @@ async fn start_mcp_module(
         .ok_or_else(|| runtime_error("missing prepared registry"))?;
     let mcp = McpModule::from_config_async(
         &env.loaded.config,
-        registry.mcp_sources(),
         &env.cwd,
         env.paths.project.as_deref(),
         env.trusted,
@@ -900,28 +810,21 @@ async fn load_and_register_skills(
     if env.loaded.config.modules.get("skills") == Some(&false) {
         return Ok(());
     }
-    let registry = registry_slot
-        .take()
-        .ok_or_else(|| runtime_error("missing prepared registry"))?;
     let (skills_cwd, skills_home, trusted, skills_cancel) = (
         env.cwd.clone(),
         env.home.clone(),
         env.trusted,
         cancel.clone(),
     );
-    let (mut registry, skills) = tokio::task::spawn_blocking(move || {
-        let skills = crate::skills::load(
-            &skills_cwd,
-            &skills_home,
-            trusted,
-            &registry,
-            &skills_cancel,
-        )
-        .map_err(runtime_error)?;
-        Ok::<_, Failure>((registry, skills))
+    let skills = tokio::task::spawn_blocking(move || {
+        crate::skills::load(&skills_cwd, &skills_home, trusted, &skills_cancel)
     })
     .await
-    .map_err(runtime_error)??;
+    .map_err(runtime_error)?
+    .map_err(runtime_error)?;
+    let registry = registry_slot
+        .as_mut()
+        .ok_or_else(|| runtime_error("missing prepared registry"))?;
     for diagnostic in &skills.diagnostics {
         warnings.push(format!(
             "skills: {}: {}",
@@ -930,9 +833,8 @@ async fn load_and_register_skills(
         ));
     }
     skills
-        .register(&mut registry, &env.loaded.config)
+        .register(registry, &env.loaded.config)
         .map_err(runtime_error)?;
-    *registry_slot = Some(registry);
     Ok(())
 }
 
@@ -1366,24 +1268,9 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
 
-    use serde_json::json;
     use tiechui_module_loop::Schedules;
 
     use super::*;
-
-    const PLUGIN_SCRIPT: &str = r#"#!/usr/bin/env python3
-import json, os, sys, time
-with open(sys.argv[1], "w") as f:
-    f.write(str(os.getpid()))
-for line in sys.stdin:
-    msg = json.loads(line)
-    if msg.get("method") == "initialize":
-        resp = {"jsonrpc": "2.0", "id": msg["id"], "result": msg.get("params", {})}
-        sys.stdout.write(json.dumps(resp) + "\n")
-        sys.stdout.flush()
-        break
-time.sleep(60)
-"#;
 
     const MCP_SCRIPT: &str = r#"#!/usr/bin/env python3
 import json, os, sys, time
@@ -1418,42 +1305,6 @@ time.sleep(60)
     fn write_executable(path: &Path, body: &str) {
         fs::write(path, body).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
-    }
-
-    fn install_authorized_plugin(home: &Path, pid_file: &Path) {
-        let root = home.join("plugins/leak-plugin");
-        fs::create_dir_all(root.join(".tiechui-plugin")).unwrap();
-        let root = root.canonicalize().unwrap();
-        write_executable(&root.join("server.py"), PLUGIN_SCRIPT);
-        fs::write(
-            root.join(".tiechui-plugin/plugin.json"),
-            json!({
-                "name": "leak-plugin",
-                "tiechui": { "apiVersion": 1 },
-                "extension": {
-                    "command": "server.py",
-                    "args": [pid_file.to_string_lossy()],
-                    "capabilities": [],
-                    "contributions": {}
-                }
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let cancel = CancellationToken::new();
-        let hash = tiechui_module_plugins::content_hash(&root, &cancel).unwrap();
-        fs::create_dir_all(home.join("plugin-grants")).unwrap();
-        fs::write(
-            home.join("plugin-grants/leak-plugin.json"),
-            json!({
-                "plugin": "leak-plugin",
-                "root": root,
-                "hash": hash,
-                "capabilities": []
-            })
-            .to_string(),
-        )
-        .unwrap();
     }
 
     fn setup_fixture(temp: &Path) -> (PathBuf, PathBuf) {
@@ -1514,46 +1365,10 @@ time.sleep(60)
     }
 
     #[tokio::test]
-    async fn prepare_failure_after_plugin_start_terminates_plugin_subprocess() {
+    async fn prepare_failure_after_mcp_start_terminates_mcp_subprocess() {
         let temp = tempfile::tempdir().unwrap();
         let (home, cwd) = setup_fixture(temp.path());
-        let plugin_pid_file = temp.path().join("plugin.pid");
-        install_authorized_plugin(&home, &plugin_pid_file);
-
-        let options = Options {
-            home: Some(home),
-            cwd: Some(cwd),
-            model: Some("missing-provider/model".into()),
-            ..Options::default()
-        };
-        let mut warnings = Vec::new();
-        let schedules = Schedules::default();
-        let err = run(
-            &options,
-            CancellationToken::new(),
-            false,
-            Open::Args,
-            SessionEpoch(0),
-            &schedules,
-            &mut warnings,
-        )
-        .await
-        .err()
-        .expect("prepare must fail on unknown provider");
-        assert_eq!(err.0, 2);
-        assert!(err.1.contains("unknown provider"), "{}", err.1);
-
-        let plugin_pid = read_pid(&plugin_pid_file);
-        assert_pid_terminated(plugin_pid, "plugin").await;
-    }
-
-    #[tokio::test]
-    async fn prepare_failure_after_plugin_and_mcp_start_terminates_all_subprocesses() {
-        let temp = tempfile::tempdir().unwrap();
-        let (home, cwd) = setup_fixture(temp.path());
-        let plugin_pid_file = temp.path().join("plugin.pid");
         let mcp_pid_file = temp.path().join("mcp.pid");
-        install_authorized_plugin(&home, &plugin_pid_file);
 
         let mcp_script = temp.path().join("mcp-server.py");
         write_executable(&mcp_script, MCP_SCRIPT);
@@ -1593,9 +1408,7 @@ time.sleep(60)
         assert_eq!(err.0, 2);
         assert!(err.1.contains("injected post-mcp failure"), "{}", err.1);
 
-        let plugin_pid = read_pid(&plugin_pid_file);
         let mcp_pid = read_pid(&mcp_pid_file);
-        assert_pid_terminated(plugin_pid, "plugin").await;
         assert_pid_terminated(mcp_pid, "mcp").await;
     }
 
@@ -1698,14 +1511,12 @@ time.sleep(60)
     }
 
     #[tokio::test]
-    async fn prepare_cancelled_or_dropped_mid_flight_kills_plugin_and_fast_ready_mcp() {
+    async fn prepare_cancelled_or_dropped_mid_flight_kills_mcp_servers() {
         for drop_future in [false, true] {
             let temp = tempfile::tempdir().unwrap();
             let (home, cwd) = setup_fixture(temp.path());
-            let plugin_pid_file = temp.path().join("plugin.pid");
             let fast_pid_file = temp.path().join("fast.pid");
             let slow_pid_file = temp.path().join("slow.pid");
-            install_authorized_plugin(&home, &plugin_pid_file);
 
             let fast_script = temp.path().join("fast-mcp.py");
             let slow_script = temp.path().join("slow-mcp.py");
@@ -1741,12 +1552,10 @@ time.sleep(60)
                 schedules: &schedules,
             };
             let hook_cancel = cancel.clone();
-            let hook_plugin = plugin_pid_file.clone();
             let hook_fast = fast_pid_file.clone();
             let hook_slow = slow_pid_file.clone();
             let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
             let mut fut = Box::pin(run_with_hook(input, &mut warnings, async move {
-                wait_for_file(&hook_plugin).await;
                 wait_for_file(&hook_fast).await;
                 wait_for_file(&hook_slow).await;
                 tokio::time::sleep(Duration::from_millis(30)).await;
@@ -1760,7 +1569,6 @@ time.sleep(60)
                 ready = ready_rx => ready.unwrap(),
             }
 
-            let plugin_pid = read_pid(&plugin_pid_file);
             let fast_pid = read_pid(&fast_pid_file);
             let slow_pid = read_pid(&slow_pid_file);
 
@@ -1771,7 +1579,6 @@ time.sleep(60)
                 assert!(fut.await.is_err());
             }
 
-            assert_pid_terminated(plugin_pid, &format!("plugin(drop={drop_future})")).await;
             assert_pid_terminated(slow_pid, &format!("slow_mcp(drop={drop_future})")).await;
             assert_pid_terminated(fast_pid, &format!("fast_mcp(drop={drop_future})")).await;
         }

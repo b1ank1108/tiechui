@@ -159,12 +159,6 @@ fn doctor_reports_broken_install_profile_and_schemas_without_changes() {
     )
     .unwrap();
     fs::write(profile.join("trust.json"), r#"{"schema_version":999}"#).unwrap();
-    fs::create_dir(profile.join("plugin-grants")).unwrap();
-    fs::write(
-        profile.join("plugin-grants/bad.json"),
-        r#"{"schema_version":999}"#,
-    )
-    .unwrap();
     let before: Vec<_> = walk(&profile);
     let result = doctor(&prefix, &profile);
     assert!(!result.status.success());
@@ -179,7 +173,6 @@ fn doctor_reports_broken_install_profile_and_schemas_without_changes() {
         "providers schema",
         "format_version",
         "trust.json",
-        "plugin grant schema",
         "mcp-oauth",
     ] {
         assert!(output.contains(expected), "missing {expected}: {output}");

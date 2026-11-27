@@ -4,33 +4,21 @@ use std::path::{Path, PathBuf};
 use clap::ArgMatches;
 use tiechui_config::{ConfigPaths, LoadedConfig};
 use tiechui_module_skills::SkillsModule;
-use tiechui_plugin_api::{CancellationToken, Registry};
+use tiechui_plugin_api::CancellationToken;
 
 pub(crate) fn load(
     cwd: &Path,
     home: &Path,
     trusted: bool,
-    registry: &Registry,
     cancel: &CancellationToken,
 ) -> Result<SkillsModule, String> {
     let user_home =
         tiechui_config::user_home().ok_or("set HOME or USERPROFILE for user skill discovery")?;
-    SkillsModule::load(
-        cwd,
-        &user_home,
-        home,
-        trusted,
-        registry.skill_roots(),
-        cancel,
-    )
-    .map_err(|error| error.to_string())
+    SkillsModule::load(cwd, &user_home, home, trusted, cancel).map_err(|error| error.to_string())
 }
 
-/// The configuration and skills a session in `cwd` loads; plugin warnings go to `warnings`.
-pub(crate) fn discover(
-    cwd: &Path,
-    warnings: &mut Vec<String>,
-) -> Result<(LoadedConfig, SkillsModule), String> {
+/// The configuration and skills a session in `cwd` loads.
+pub(crate) fn discover(cwd: &Path) -> Result<(LoadedConfig, SkillsModule), String> {
     let cwd = cwd.canonicalize().map_err(|error| error.to_string())?;
     let paths = ConfigPaths::discover(&cwd).map_err(|error| error.to_string())?;
     let home = paths.user.parent().ok_or("missing config directory")?;
@@ -38,9 +26,7 @@ pub(crate) fn discover(
     let trusted = crate::trust::is_trusted(home, &cwd, &cancel)?;
     let loaded = tiechui_config::load(&paths, trusted, &toml::Table::new())
         .map_err(|error| error.to_string())?;
-    let registry =
-        super::plugins::registry(&cwd, home, trusted, &loaded.config, &cancel, warnings)?;
-    let skills = load(&cwd, home, trusted, &registry, &cancel)?;
+    let skills = load(&cwd, home, trusted, &cancel)?;
     Ok((loaded, skills))
 }
 
@@ -49,12 +35,7 @@ pub(crate) fn list(args: &ArgMatches) -> Result<(), String> {
         .get_one::<String>("cwd")
         .map_or_else(std::env::current_dir, |path| Ok(PathBuf::from(path)))
         .map_err(|error| error.to_string())?;
-    let mut warnings = Vec::new();
-    let discovered = discover(&cwd, &mut warnings);
-    for warning in warnings {
-        eprintln!("{warning}");
-    }
-    let (loaded, skills) = discovered?;
+    let (loaded, skills) = discover(&cwd)?;
     let disabled = &loaded.config.skills.disabled;
     let mut stdout = std::io::stdout().lock();
     if args.get_flag("json") {

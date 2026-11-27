@@ -52,10 +52,7 @@ fn lock_path(home: &Path) -> PathBuf {
 }
 
 fn is_project_origin(origin: &McpOrigin) -> bool {
-    matches!(
-        origin,
-        McpOrigin::Project(_) | McpOrigin::Plugin { project: true, .. }
-    )
+    matches!(origin, McpOrigin::Project(_))
 }
 
 fn fingerprint_cwd(definition: &McpServerDefinition, cwd: &Path) -> Option<String> {

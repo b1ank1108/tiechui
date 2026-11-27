@@ -1,16 +1,13 @@
 # Skills
 
 The host loads `SkillsModule` on a blocking worker, passing its project trust
-decision, user home, config home (`TIECHUI_HOME` or `~/.tiechui`), and registered
-`SkillRoot` contributions. The module depends on no Tiechui runtime crate except
+decision, user home and config home (`TIECHUI_HOME` or `~/.tiechui`). The module depends on no Tiechui runtime crate except
 `tiechui-plugin-api` and registers its catalog through `ContextProvider`.
 
 Roots, in discovery order:
 
 1. `~/.agents/skills`, `~/.claude/skills`, `<config home>/skills`.
 2. `<cwd>/.agents/skills`, `<cwd>/.claude/skills` (trusted projects only).
-3. Contributions in registry and path order. The host must trust project plugins
-   before activating them or accepting their root contributions.
 
 Discovery needs no configuration. Use `modules.skills` to disable catalog
 injection. Skills named in the user config's `skills.disabled` stay out of the

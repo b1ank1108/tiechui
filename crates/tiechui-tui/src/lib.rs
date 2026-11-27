@@ -25,7 +25,6 @@ pub mod palette;
 mod paste;
 pub use paste::Clipboard;
 mod permission;
-mod plugin;
 mod program;
 mod prompt;
 pub mod render;

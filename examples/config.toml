@@ -19,11 +19,9 @@
 # Skills need no configuration. User roots, in order: ~/.agents/skills,
 # ~/.claude/skills, then <TIECHUI_HOME>/skills.
 # Trusted projects: .agents/skills, .claude/skills.
-# Plugin roots follow; the first matching skill name wins.
 
 [modules]
 # All built-in modules are enabled by default. Set an entry to false to disable it.
-# Installed plugins use their package names here and retain their own trust rules.
 ask = true
 btw = true
 compaction = true
@@ -43,7 +41,6 @@ skills = true
 subagents = true
 tool-search = true
 ptc = true
-# example-plugin = false
 
 [retry]
 # Transient failures use bounded exponential backoff; adapters do not retry on their own.

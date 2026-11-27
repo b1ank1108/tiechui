@@ -25,28 +25,6 @@ impl Prompts {
 }
 
 #[async_trait]
-impl tiechui_module_plugins::PluginHost for Prompts {
-    async fn ask(
-        &self,
-        plugin: &str,
-        prompt: tiechui_protocol::PluginPrompt,
-        cancel: CancellationToken,
-    ) -> Result<ApprovalDecision, ToolError> {
-        Ok(self
-            .interactions
-            .ask(
-                ApprovalRequest::Plugin {
-                    plugin: plugin.into(),
-                    prompt,
-                },
-                cancel,
-            )
-            .await
-            .unwrap_or(ApprovalDecision::Cancel))
-    }
-}
-
-#[async_trait]
 impl tiechui_module_ask::QuestionRequester for Prompts {
     async fn request(
         &self,
@@ -137,11 +115,10 @@ mod tests {
     use tiechui_core::{BoundedRetry, SessionActor, SessionConfig, SessionHandle};
     use tiechui_model::ModelId;
     use tiechui_module_ask::QuestionRequester;
-    use tiechui_module_plugins::PluginHost;
     use tiechui_module_subagents::ProjectConfirmation;
     use tiechui_plugin_api::Registry;
     use tiechui_protocol::{
-        EventKind, Op, PluginPrompt, Question, SessionEpoch, Submission, SubmissionId, ThreadId,
+        EventKind, Op, Question, SessionEpoch, Submission, SubmissionId, ThreadId,
     };
     use tiechui_session::{ModelRef, SessionStore};
 
@@ -365,25 +342,6 @@ mod tests {
             question.await.unwrap(),
             Some(json!({"answers": {"q1": {"answers": ["staging"]}}}))
         );
-
-        let prompts = h.prompts.clone();
-        let p_cancel = cancel.clone();
-        let plugin = tokio::spawn(async move {
-            PluginHost::ask(
-                prompts.as_ref(),
-                "demo-plugin",
-                PluginPrompt::Confirm {
-                    title: "Capability".into(),
-                    text: "Allow network?".into(),
-                },
-                p_cancel,
-            )
-            .await
-            .expect("plugin prompt result")
-        });
-        let seen = h.answer(ApprovalDecision::AllowOnce).await;
-        assert!(matches!(seen, ApprovalRequest::Plugin { .. }));
-        assert_eq!(plugin.await.unwrap(), ApprovalDecision::AllowOnce);
 
         let prompts = h.prompts.clone();
         let c_cancel = cancel.clone();

@@ -6,7 +6,7 @@ commands.
 
 The host loads `PromptsModule` on a blocking worker with its project trust
 decision and config home (`TIECHUI_HOME` or `~/.tiechui`), and registers it after
-every other command source, so built-in, module and plugin commands keep their
+every other command source, so built-in and module commands keep their
 names.
 
 Roots, in precedence order:

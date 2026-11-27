@@ -549,7 +549,7 @@ def verify():
         with source() as (archive, metadata):
             report.update(metadata)
             step("locked-dependencies", lambda: run(["cargo", "metadata", "--locked", "--offline", "--format-version", "1"]))
-            step("checks", lambda: run(["just", "fmt", "lint", "test", "schema-check", "sdk-check", "packaging-check"]))
+            step("checks", lambda: run(["just", "fmt", "lint", "test", "schema-check", "ts-check", "packaging-check"]))
             step("deny", deny_check)
             step("pty", lambda: run(["just", "pty"]))
             artifact, identical = step("dist", lambda: dist(archive, metadata, output / "dist"))

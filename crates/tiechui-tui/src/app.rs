@@ -171,7 +171,6 @@ pub struct App {
     hostname: Option<String>,
     goal_status: Option<String>,
     loop_status: Option<String>,
-    plugin_status: std::collections::BTreeMap<String, String>,
     input_blocked: bool,
     status_line: StatusLineConfig,
     picker: Option<StatusPicker>,
@@ -374,7 +373,6 @@ impl App {
             hostname: options.hostname,
             goal_status: None,
             loop_status: None,
-            plugin_status: Default::default(),
             input_blocked: false,
             status_line: options.status_line,
             picker: None,
@@ -592,7 +590,6 @@ impl App {
         }
         self.goal_status = None;
         self.loop_status = None;
-        self.plugin_status.clear();
         self.input_blocked = false;
         self.turn = None;
         self.started = None;
@@ -1035,24 +1032,13 @@ impl App {
                     self.refresh_mention();
                 }
             }
-            EventKind::Extension { name, data } if name == tiechui_protocol::PLUGIN_EVENT => {
-                if let Ok(status) = serde_json::from_value::<tiechui_protocol::PluginStatus>(data) {
-                    if status.text.is_empty() {
-                        self.plugin_status.remove(&status.plugin);
-                    } else {
-                        self.plugin_status.insert(status.plugin, status.text);
-                    }
-                }
-            }
             EventKind::Extension { name, data } if name == "tiechui.goal.status" => {
                 self.goal_status = data.as_str().map(str::to_owned);
             }
             EventKind::Extension { name, data } if name == "tiechui.loop.status" => {
                 self.loop_status = data.as_str().map(str::to_owned);
             }
-            EventKind::Extension { name, data }
-                if name == "module.notice" || name == tiechui_protocol::PLUGIN_NOTICE_EVENT =>
-            {
+            EventKind::Extension { name, data } if name == "module.notice" => {
                 self.notice = data.as_str().map(str::to_owned);
             }
             EventKind::Extension { name, data } if name == tiechui_protocol::SUBAGENTS_EVENT => {
@@ -3121,7 +3107,6 @@ impl App {
         }
         let budget = (self.height * 2 / 3).max(8).min(self.height);
         let footer = 3
-            + self.plugin_status.len()
             + usize::from(self.has_activity_row())
             + usize::from(self.stash.is_some())
             + usize::from(self.notice.is_some())
@@ -3240,13 +3225,6 @@ impl App {
         }
         if self.menu.is_none() && self.mention.is_none() && self.help {
             lines.extend(self.help_lines());
-        }
-        for (plugin, text) in &self.plugin_status {
-            lines.push(wrap::fit(
-                vec![Span::styled(format!("  {plugin}: {text}"), self.theme.dim)],
-                self.width,
-                true,
-            ));
         }
         // An open menu takes the status line's row for its keys.
         let keys: Option<&[(&str, &str)]> = match (&self.menu, &self.mention) {

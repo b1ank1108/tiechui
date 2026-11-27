@@ -44,7 +44,6 @@ pub(super) async fn handle(
             let cancel = CancellationToken::new();
             let module = McpModule::from_config_live(
                 &config,
-                &[],
                 home,
                 None,
                 false,

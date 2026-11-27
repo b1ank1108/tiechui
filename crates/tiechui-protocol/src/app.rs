@@ -904,7 +904,7 @@ pub struct SkillEntry {
     pub path: String,
     /// The skills directory it was found in.
     pub root: String,
-    /// `user`, `project` or `plugin`.
+    /// `user` or `project`.
     pub source: String,
     /// Loaded only through `$name`, never offered to the model.
     pub manual: bool,
@@ -1039,7 +1039,7 @@ pub struct AgentDeleteParams {
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct HooksListParams {
-    /// The project whose hooks a session there loads; without one, the user's and plugins' alone.
+    /// The project whose hooks a session there loads; without one, the user's alone.
     pub cwd: Option<String>,
 }
 
@@ -1049,7 +1049,7 @@ pub struct HookList {
     /// `$TIECHUI_HOME/hooks.json`.
     pub path: String,
     pub hooks: Vec<HookEntry>,
-    /// Files, handlers and plugins that could not be loaded.
+    /// Files and handlers that could not be loaded.
     pub diagnostics: Vec<String>,
 }
 
@@ -1066,7 +1066,7 @@ pub struct HookEntry {
     /// Seconds.
     pub timeout: u64,
     pub path: String,
-    /// `user`, `project` or `plugin`.
+    /// `user` or `project`.
     pub source: String,
     /// `user` and `trusted` handlers run; `unapproved` and `changed` ones wait for
     /// `hooks/approve`, `untrusted_project` ones for project trust.

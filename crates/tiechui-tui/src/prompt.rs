@@ -21,7 +21,6 @@ pub enum Outcome {
 }
 
 pub enum Prompt {
-    PluginPanel(crate::plugin::Panel),
     Information(crate::information::Information),
     Editor(crate::editor::Editor),
     Rewind(crate::rewind::Rewind),
@@ -34,7 +33,6 @@ impl Prompt {
     /// `cwd` and `home` shorten paths in permission requests.
     pub fn new(request: ApprovalRequest, cwd: &Path, home: Option<&Path>) -> Self {
         match request {
-            ApprovalRequest::Plugin { plugin, prompt } => crate::plugin::prompt(plugin, prompt),
             ApprovalRequest::Information { title, text } => {
                 Self::Information(crate::information::Information::new(title, text))
             }
@@ -71,7 +69,6 @@ impl Prompt {
 
     pub fn key(&mut self, key: KeyEvent) -> Outcome {
         match self {
-            Self::PluginPanel(prompt) => prompt.key(key),
             Self::Information(prompt) => prompt.key(key),
             Self::Editor(prompt) => prompt.key(key),
             Self::Rewind(prompt) => prompt.key(key),
@@ -83,7 +80,6 @@ impl Prompt {
 
     pub fn paste(&mut self, text: &str) {
         match self {
-            Self::PluginPanel(prompt) => prompt.paste(text),
             Self::Information(_) => {}
             Self::Editor(prompt) => prompt.paste(text),
             Self::Rewind(_) => {}
@@ -101,7 +97,6 @@ impl Prompt {
         theme: &Theme,
     ) -> (Vec<Line<'static>>, Option<(usize, usize)>) {
         match self {
-            Self::PluginPanel(prompt) => prompt.render(width, height, theme),
             Self::Information(prompt) => (prompt.render(width, height, theme), None),
             Self::Editor(prompt) => prompt.render(width, height, theme),
             Self::Rewind(prompt) => (prompt.render(width, height.saturating_sub(2), theme), None),

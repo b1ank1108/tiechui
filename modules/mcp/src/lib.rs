@@ -22,7 +22,7 @@ use tiechui_plugin_api::process::{KillHandle, ProcessGroup};
 use tiechui_plugin_api::protocol::CommandInfo;
 use tiechui_plugin_api::tools::ToolSource;
 use tiechui_plugin_api::{
-    CancellationToken, Command, McpOrigin, McpServerDefinition, McpSource, Module, ModuleConfig,
+    CancellationToken, Command, McpOrigin, McpServerDefinition, Module, ModuleConfig,
     NetworkConfig, Registry, Tool, ToolError, async_trait, serde_json,
 };
 
@@ -108,39 +108,6 @@ impl Drop for Lifetime {
 pub struct McpModule {
     inner: Arc<Inner>,
     _lifetime: Arc<Lifetime>,
-}
-
-/// A file is one way to produce the same parsed contributions plugins provide.
-pub struct FileMcpSource(pub Vec<McpServerDefinition>);
-impl FileMcpSource {
-    pub fn load(path: &Path, project: bool) -> Result<Self, ToolError> {
-        #[derive(serde::Deserialize)]
-        struct File {
-            #[serde(default)]
-            mcp_servers: BTreeMap<String, tiechui_plugin_api::McpServerConfig>,
-        }
-        let file: File = toml::from_str(&std::fs::read_to_string(path)?)
-            .map_err(|_| ToolError(format!("{}: invalid MCP configuration", path.display())))?;
-        Ok(Self(
-            file.mcp_servers
-                .into_iter()
-                .map(|(name, config)| McpServerDefinition {
-                    name,
-                    config,
-                    origin: if project {
-                        McpOrigin::Project(path.into())
-                    } else {
-                        McpOrigin::User(path.into())
-                    },
-                })
-                .collect(),
-        ))
-    }
-}
-impl McpSource for FileMcpSource {
-    fn servers(&self) -> Vec<McpServerDefinition> {
-        self.0.clone()
-    }
 }
 
 impl McpModule {
@@ -248,7 +215,6 @@ impl McpModule {
     #[allow(clippy::too_many_arguments)]
     pub fn from_config(
         config: &ModuleConfig,
-        sources: &[Arc<dyn McpSource>],
         cwd: &Path,
         project: Option<&Path>,
         trusted: bool,
@@ -259,7 +225,6 @@ impl McpModule {
         let tool_cache = load_tool_cache_sync(home, true);
         Self::from_config_with_cache(
             config,
-            sources,
             cwd,
             project,
             trusted,
@@ -273,7 +238,6 @@ impl McpModule {
     #[allow(clippy::too_many_arguments)]
     pub async fn from_config_async(
         config: &ModuleConfig,
-        sources: &[Arc<dyn McpSource>],
         cwd: &Path,
         project: Option<&Path>,
         trusted: bool,
@@ -284,7 +248,6 @@ impl McpModule {
         let tool_cache = load_tool_cache_async(home, true).await;
         Self::from_config_with_cache(
             config,
-            sources,
             cwd,
             project,
             trusted,
@@ -298,7 +261,6 @@ impl McpModule {
     #[allow(clippy::too_many_arguments)]
     pub fn from_config_live(
         config: &ModuleConfig,
-        sources: &[Arc<dyn McpSource>],
         cwd: &Path,
         project: Option<&Path>,
         trusted: bool,
@@ -308,7 +270,6 @@ impl McpModule {
     ) -> Self {
         Self::from_config_with_cache(
             config,
-            sources,
             cwd,
             project,
             trusted,
@@ -322,7 +283,6 @@ impl McpModule {
     #[allow(clippy::too_many_arguments)]
     fn from_config_with_cache(
         config: &ModuleConfig,
-        sources: &[Arc<dyn McpSource>],
         cwd: &Path,
         project: Option<&Path>,
         trusted: bool,
@@ -331,7 +291,7 @@ impl McpModule {
         home: Option<&Path>,
         tool_cache: cache::ToolCache,
     ) -> Self {
-        let definitions = collect_definitions(config, sources, project);
+        let definitions = collect_definitions(config, project);
         Self::start_with_cache(
             definitions,
             cwd,
@@ -543,7 +503,6 @@ fn origin_label(origin: &McpOrigin) -> String {
     match origin {
         McpOrigin::User(path) | McpOrigin::Project(path) => path.display().to_string(),
         McpOrigin::Extension(id) => id.clone(),
-        McpOrigin::Plugin { name, root, .. } => format!("plugin:{name}:{}", root.display()),
     }
 }
 
@@ -579,11 +538,7 @@ async fn load_tool_cache_async(home: Option<&Path>, use_cache: bool) -> cache::T
         .unwrap_or_default()
 }
 
-fn collect_definitions(
-    config: &ModuleConfig,
-    sources: &[Arc<dyn McpSource>],
-    project: Option<&Path>,
-) -> Vec<McpServerDefinition> {
+fn collect_definitions(config: &ModuleConfig, project: Option<&Path>) -> Vec<McpServerDefinition> {
     let mut definitions: Vec<_> = config
         .mcp_servers
         .iter()
@@ -600,7 +555,6 @@ fn collect_definitions(
             }
         })
         .collect();
-    definitions.extend(sources.iter().flat_map(|source| source.servers()));
     if config.modules.get("mcp") == Some(&false) {
         for definition in &mut definitions {
             definition.config.enabled = Some(false);
@@ -657,11 +611,7 @@ fn register_server(
     tool_cache: &cache::ToolCache,
 ) {
     let name = definition.name.clone();
-    let trusted = project_trusted
-        || !matches!(
-            definition.origin,
-            McpOrigin::Project(_) | McpOrigin::Plugin { project: true, .. }
-        );
+    let trusted = project_trusted || !matches!(definition.origin, McpOrigin::Project(_));
     let disabled = definition.config.enabled == Some(false) || !trusted;
     let oauth = server_oauth(home, &definition, &inner.network);
     let origin = origin_label(&definition.origin);
@@ -774,7 +724,6 @@ impl tiechui_plugin_api::ResourceProvider for McpModule {
                     name: server.name.clone(),
                     description: description.clone(),
                     path: None,
-                    owner: None,
                     search_terms: vec![format!("mcp__{}", server.name)],
                     reference: format!(
                         "@{} (available MCP capabilities: {description})",

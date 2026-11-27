@@ -2,21 +2,13 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use tiechui_module_skills::SkillsModule;
 use tiechui_plugin_api::model::{Content, Message, Role, ToolCall, ToolResult};
 use tiechui_plugin_api::{
     CancellationToken, Compactor, ContextProvider, LifecycleContext, Module, ModuleConfig,
-    Registry, RestoreContext, RestoredContext, SkillRoot, TurnInput, serde_json,
+    Registry, RestoreContext, RestoredContext, TurnInput, serde_json,
 };
-
-struct Extra(Vec<PathBuf>);
-impl SkillRoot for Extra {
-    fn paths(&self) -> Vec<PathBuf> {
-        self.0.clone()
-    }
-}
 
 struct Fixture {
     temp: tempfile::TempDir,
@@ -44,15 +36,12 @@ impl Fixture {
         }
     }
 
-    fn load(&self, trusted: bool, extra: Vec<PathBuf>) -> SkillsModule {
-        let mut registry = Registry::default();
-        registry.register_skill_root(Arc::new(Extra(extra)));
+    fn load(&self, trusted: bool) -> SkillsModule {
         SkillsModule::load(
             &self.cwd,
             &self.user,
             &self.home,
             trusted,
-            registry.skill_roots(),
             &CancellationToken::new(),
         )
         .unwrap()
@@ -62,6 +51,19 @@ impl Fixture {
 fn write(path: &Path, content: &str) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, content).unwrap();
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), target).unwrap();
+        }
+    }
 }
 
 fn skill(path: &Path, name: &str) {
@@ -74,8 +76,12 @@ fn skill(path: &Path, name: &str) {
 #[test]
 fn catalog_and_validation_diagnostics_match_golden() {
     let fixture = Fixture::new();
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-    let loaded = fixture.load(false, vec![path.clone()]);
+    let path = fixture.home.join("skills");
+    copy_dir(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures"),
+        &path,
+    );
+    let loaded = fixture.load(false);
     let normalize = |text: &str| {
         text.replace(path.to_str().unwrap(), "/skills-fixtures")
             .replace(std::path::MAIN_SEPARATOR, "/")
@@ -101,14 +107,12 @@ fn catalog_and_validation_diagnostics_match_golden() {
 #[test]
 fn default_roots_are_ordered_and_same_name_skills_coexist() {
     let fixture = Fixture::new();
-    let plugin = fixture.temp.path().join("plugin");
     let roots = [
         fixture.user.join(".agents/skills"),
         fixture.user.join(".claude/skills"),
         fixture.home.join("skills"),
         fixture.cwd.join(".agents/skills"),
         fixture.cwd.join(".claude/skills"),
-        plugin.clone(),
     ];
     for (index, root) in roots.iter().enumerate() {
         skill(&root.join("a/SKILL.md"), "duplicate");
@@ -118,7 +122,7 @@ fn default_roots_are_ordered_and_same_name_skills_coexist() {
         &fixture.cwd.join(".tiechui/skills/legacy/SKILL.md"),
         "legacy-only",
     );
-    let loaded = fixture.load(true, vec![plugin]);
+    let loaded = fixture.load(true);
     assert_eq!(
         loaded
             .skills
@@ -135,9 +139,7 @@ fn default_roots_are_ordered_and_same_name_skills_coexist() {
             "duplicate",
             "unique-3",
             "duplicate",
-            "unique-4",
-            "duplicate",
-            "unique-5"
+            "unique-4"
         ]
     );
     assert_eq!(loaded.skills[0].root.path, roots[0]);
@@ -172,7 +174,7 @@ fn untrusted_project_is_skipped_before_parsing_and_cannot_shadow_user() {
         &fixture.cwd.join(".claude/skills/bad/SKILL.md"),
         "---\ndescription: \"unterminated\n---\n",
     );
-    let loaded = fixture.load(false, vec![]);
+    let loaded = fixture.load(false);
     assert_eq!(loaded.skills.len(), 1);
     assert_eq!(loaded.skills[0].root.source, "user");
     assert_eq!(loaded.diagnostics.len(), 2);
@@ -182,7 +184,7 @@ fn untrusted_project_is_skipped_before_parsing_and_cannot_shadow_user() {
             .iter()
             .all(|d| d.message == "skipping untrusted project skills")
     );
-    let loaded = fixture.load(true, vec![]);
+    let loaded = fixture.load(true);
     assert_eq!(loaded.skills[0].root.source, "user");
     assert_eq!(loaded.skills.len(), 2);
     assert_eq!(
@@ -234,7 +236,7 @@ fn frontmatter_types_newlines_bom_and_utf16_limits() {
         write(&root.join(dir).join("SKILL.md"), &content);
     }
     write(&root.join("broken.md"), "---\nname: \"unterminated\n---\n");
-    let loaded = fixture.load(true, vec![]);
+    let loaded = fixture.load(true);
     assert_eq!(loaded.skills.len(), 2);
     assert_eq!(loaded.skills[0].name, "fallback");
     assert_eq!(loaded.skills[0].description, "  Keep spaces  ");
@@ -309,7 +311,7 @@ fn repairs_unquoted_prose_without_modifying_files_or_valid_yaml_values() {
             &format!("---\n{fields}---\nBODY"),
         );
     }
-    let loaded = fixture.load(true, vec![]);
+    let loaded = fixture.load(true);
     assert!(loaded.diagnostics.is_empty(), "{:?}", loaded.diagnostics);
     assert_eq!(loaded.skills.len(), cases.len());
     for (name, fields, description, manual) in cases {
@@ -337,7 +339,7 @@ fn failed_scalar_repair_reports_the_original_yaml_error() {
         &fixture.home.join("skills/bad/SKILL.md"),
         &format!("---\n{yaml}---\n"),
     );
-    let loaded = fixture.load(true, vec![]);
+    let loaded = fixture.load(true);
     assert!(loaded.skills.is_empty());
     assert_eq!(loaded.diagnostics.len(), 1);
     assert_eq!(
@@ -372,7 +374,7 @@ fn discovery_honors_root_files_stop_recursion_hidden_and_ignore_rules() {
     write(&root.join(".ignore"), "ignored/\n");
     write(&root.join(".fdignore"), "fd-ignored/\n");
     write(&root.join("nested/.ignore"), "/local/\n");
-    let loaded = fixture.load(true, vec![]);
+    let loaded = fixture.load(true);
     assert_eq!(
         loaded
             .skills
@@ -383,7 +385,7 @@ fn discovery_honors_root_files_stop_recursion_hidden_and_ignore_rules() {
     );
     assert!(loaded.diagnostics.is_empty());
     skill(&root.join("SKILL.md"), "whole-root");
-    let loaded = fixture.load(true, vec![]);
+    let loaded = fixture.load(true);
     assert_eq!(loaded.skills.len(), 1);
     assert_eq!(loaded.skills[0].name, "whole-root");
 }
@@ -401,7 +403,7 @@ fn follows_symlinks_deduplicates_real_files_and_stops_cycles() {
     symlink(&outside, root.join("b")).unwrap();
     symlink(&root, root.join("cycle")).unwrap();
     symlink(root.join("absent"), root.join("broken")).unwrap();
-    let loaded = fixture.load(true, vec![outside]);
+    let loaded = fixture.load(true);
     assert_eq!(loaded.skills.len(), 1);
     assert_eq!(loaded.diagnostics.len(), 1);
     assert_eq!(
@@ -417,7 +419,7 @@ async fn context_registration_omits_disabled_skills_and_honors_cancellation() {
         &fixture.home.join("skills/a/SKILL.md"),
         "---\ndescription: Hidden\ndisable-model-invocation: true\n---\n",
     );
-    let loaded = fixture.load(true, vec![]);
+    let loaded = fixture.load(true);
     let mut registry = Registry::default();
     loaded
         .register(&mut registry, &ModuleConfig::default())
@@ -436,19 +438,9 @@ async fn context_registration_omits_disabled_skills_and_honors_cancellation() {
     let cancel = CancellationToken::new();
     cancel.cancel();
     assert!(loaded.fragments(&input, cancel.clone()).await.is_err());
-    assert!(
-        SkillsModule::load(
-            &fixture.cwd,
-            &fixture.user,
-            &fixture.home,
-            true,
-            &[],
-            &cancel
-        )
-        .is_err()
-    );
+    assert!(SkillsModule::load(&fixture.cwd, &fixture.user, &fixture.home, true, &cancel).is_err());
     skill(&fixture.home.join("skills/b/SKILL.md"), "visible");
-    let loaded = fixture.load(true, vec![]);
+    let loaded = fixture.load(true);
     assert_eq!(
         loaded
             .fragments(&input, CancellationToken::new())
@@ -471,10 +463,7 @@ async fn skills_disabled_in_config_are_left_out_of_the_session() {
     let mut config = ModuleConfig::default();
     config.skills.disabled = vec!["unwanted".into()];
     let mut registry = Registry::default();
-    fixture
-        .load(true, vec![])
-        .register(&mut registry, &config)
-        .unwrap();
+    fixture.load(true).register(&mut registry, &config).unwrap();
     let names: Vec<_> = registry.resources().into_iter().map(|r| r.name).collect();
     assert_eq!(names, ["kept"]);
     let input = TurnInput {
@@ -504,7 +493,7 @@ async fn explicit_skills_load_on_submission_with_exact_source_binding() {
         &path,
         "---\nname: review\ndescription: Review changes\ndisable-model-invocation: true\n---\nMANUAL_BODY\n",
     );
-    let loaded = fixture.load(true, vec![]);
+    let loaded = fixture.load(true);
     let mut registry = Registry::default();
     loaded
         .register(&mut registry, &ModuleConfig::default())
@@ -606,7 +595,7 @@ async fn same_name_skills_require_paths_and_never_rebind_stale_selections() {
             ),
         );
     }
-    let loaded = fixture.load(true, vec![]);
+    let loaded = fixture.load(true);
     let mut registry = Registry::default();
     loaded
         .register(&mut registry, &ModuleConfig::default())
@@ -650,7 +639,7 @@ async fn same_name_skills_require_paths_and_never_rebind_stale_selections() {
         }
     }
     fs::remove_file(&loaded.skills[1].path).unwrap();
-    let remaining = fixture.load(true, vec![]);
+    let remaining = fixture.load(true);
     let input = |text: String| TurnInput {
         cwd: fixture.cwd.clone(),
         content: vec![InputContent::Text { text }],
@@ -724,7 +713,7 @@ async fn checkpoint_restore_rereads_loaded_skills_latest_first_within_budget() {
             "LONG ".repeat(2000)
         ),
     );
-    let loaded = fixture.load(true, vec![]);
+    let loaded = fixture.load(true);
     let path = |name: &str| {
         loaded
             .skills

@@ -34,7 +34,6 @@
 - **A permission gate.** Rules for tools, shell commands, paths and MCP calls, in three modes: `rules`, `auto` (a model reviews what the rules would ask about) and `yolo`.
 - **Background shells.** Long-running commands move to the background; the model is told when they finish.
 - **Modules.** Questions, side chats, goals, scheduled prompts, subagents, skills, prompt templates, hooks and MCP.
-- **Plugins.** Declarative T1 packages, out-of-process T2 JSON-RPC plugins with Rust and TypeScript SDKs, and a Git marketplace.
 
 The interactive UI and `exec` run on the same session actor, providers, tools,
 permissions and modules.
@@ -132,7 +131,6 @@ The profile directory is `$TIECHUI_HOME`, default `~/.tiechui`:
 | `providers.toml` | Providers and their models |
 | `sessions/` | Session logs, grouped by working directory |
 | `trust.json` | Project trust decisions |
-| `plugins/`, `plugin-grants/`, `plugin-data/` | Installed packages, capability grants, plugin data |
 | `mcp-oauth/` | MCP OAuth tokens (0600) |
 | `agents/`, `themes/` | User subagent definitions, extra `.tmTheme` files |
 | `state/` | Rewind, compaction and subagent state |
@@ -242,11 +240,11 @@ chui exec "Continue" --resume SESSION_ID --json --approval allow-listed
 - `--json`, which prints protocol events;
 - `--approval`, described in [Permissions and trust](#permissions-and-trust).
 
-Other subcommands are `setup`, `doctor`, `trust`, `plugin`, `skills`, `hooks`
+Other subcommands are `setup`, `doctor`, `trust`, `skills`, `hooks`
 and `mcp`, and each has `--help`. `chui app-server` serves sessions to desktop
 clients over JSON-RPC on stdio, along with files, Git and terminals for their projects and the user's providers, settings, MCP servers, skills, prompts, agents and hooks; its types are generated in `schema/app-server.ts`. The built-in tools are `read`, `write`, `edit`,
 `grep`, `find` and `bash`, plus `shell_list`, `shell_output` and `shell_stop` for
-background commands. Modules, plugins and MCP servers add more.
+background commands. Modules and MCP servers add more.
 
 ### Keys
 
@@ -268,7 +266,7 @@ background commands. Modules, plugins and MCP servers add more.
 In the composer:
 
 - `/` opens commands above the composer: Tab completes, Enter runs.
-- `@` finds files and directories. Tab enters a directory; Enter inserts an `@path` reference. Shift+Tab switches to All, including plugins, skills and tasks.
+- `@` finds files and directories. Tab enters a directory; Enter inserts an `@path` reference. Shift+Tab switches to All, including MCP servers, skills and tasks.
 - `$` selects a skill by name or description; Tab/Enter inserts its bound reference. Its instructions load when you send the message.
 - `!command` runs a shell command through the permission gate. Like the model's commands, it shows in `/shells` and can move to the background.
 
@@ -284,7 +282,7 @@ a goal or scheduled tasks. `/statusline` chooses the items. See
 | --- | --- |
 | `/model [provider/id]`, `/thinking [level]` | Switch model or thinking level and save it as the default for new sessions |
 | `/new`, `/resume`, `/retry` | New session, saved session, retry the failed request |
-| `/reload` | Reload config, context files, skills, prompts, MCP, plugins and hooks |
+| `/reload` | Reload config, context files, skills, prompts, MCP and hooks |
 | `/compact [instructions]` | Summarize older context now |
 | `/context [system\|tools\|injections\|messages\|cache]` | Inspect what is sent to the model |
 | `/rewind [detach]` | Restore code, conversation or both to an earlier turn |
@@ -301,7 +299,7 @@ a goal or scheduled tasks. `/statusline` chooses the items. See
 | `/theme`, `/statusline` | Syntax theme picker, status line items |
 | `/help`, `/quit` | Shortcuts, exit |
 
-Disabling a module removes its commands. Plugins and [prompt templates](#skills-prompts-context-files-and-hooks) can add commands.
+Disabling a module removes its commands. [Prompt templates](#skills-prompts-context-files-and-hooks) can add commands.
 
 ### Features
 
@@ -392,7 +390,7 @@ Explicit `deny` rules apply in every mode. Writes to **protected paths** ask in
 `.husky`, `.agents`, `.claude`, `.tiechui`, `.vscode`, `.idea`, `~/.config/git`,
 shell profiles, `.gitconfig`, `.mcp.json` and `.env` files. `yolo` approves those writes and
 explicit `ask` rules, declines MCP elicitations, and keeps `request_user_input`
-and folder, hook and plugin trust prompts. Invalid project permission rules fail
+and folder and hook trust prompts. Invalid project permission rules fail
 closed. They ask in `rules` and `auto`, and `yolo` denies them immediately
 without prompting.
 
@@ -406,7 +404,7 @@ Headless runs choose `--approval`:
 
 `chui trust allow|deny|status --cwd DIR` (or `/trust`) decides whether a project's
 `.agents/` configuration, rules, skills, prompts and hooks load, with `.claude/`
-compatibility. Command hooks and T2 plugin capabilities have their own approvals. See
+compatibility. Command hooks have their own approvals. See
 [modules/permissions](modules/permissions/README.md).
 
 The first time `chui` opens a project with such files, it asks and saves the answer
@@ -416,33 +414,6 @@ would inherit them; use `chui trust allow` there. `chui exec` never asks: it ski
 undecided project content and warns.
 
 ## Extend
-
-### Plugins
-
-- **T1 plugins** are declarative packages of skills, MCP servers and hooks.
-- **T2 plugins** are separate processes speaking newline-delimited JSON-RPC 2.0.
-  - They can add tools, commands, interceptors and panels.
-  - Their capabilities need an interactive grant tied to the package's content hash. A changed package asks again.
-  - Headless runs need the grant to already exist.
-
-```sh
-chui plugin marketplace add ~/src/tiechui-plugins --ref main   # a local clone or a public Git URL
-chui plugin add sdk-typescript@tiechui-plugins
-chui plugin list --json
-chui plugin upgrade [NAME]        # explicit only; shows what changed
-chui plugin remove NAME
-chui plugin add ./path/to/package # local package
-```
-
-Marketplaces use Codex's `marketplace.json` layout. Installs are pinned to the
-resolved commit and content hash. Git runs with your config isolated and no
-credentials of its own, so a private marketplace is added from a local clone.
-The official example marketplace, `tiechui-plugins`, is not public yet.
-
-Further reading:
-
-- the [Rust SDK](crates/tiechui-plugin-sdk/README.md)
-- the [TypeScript SDK](sdk/typescript/README.md): dependency-free, Node 25, no npm step
 
 ### Skills, prompts, context files and hooks
 
@@ -524,14 +495,13 @@ Tests use no network and no real credentials.
 
 ```sh
 cargo fetch --locked && cargo deny fetch    # once, before offline checks
-just check     # fmt, clippy, nextest, deny, schema and SDK drift, packaging tests
+just check     # fmt, clippy, nextest, deny, schema and TypeScript drift, packaging tests
 just pty       # terminal emulator suite against a local mock provider
 just pty resume approval                    # selected PTY cases
-just plugins-check                          # validates ../tiechui-plugins when present
 ```
 
 - Each part of `check` is its own recipe: `fmt`, `lint`, `test`, `deny`,
-  `schema-check`, `sdk-check` and `packaging-check`.
+  `schema-check`, `ts-check` and `packaging-check`.
 - `just fmt` only checks; `cargo fmt --all` rewrites.
 - On a small disk, set `CARGO_INCREMENTAL=0`.
 - The PTY suite is described in [tests/pty](tests/pty/README.md).
@@ -557,8 +527,8 @@ the workspace version:
 | `crates/tiechui-config`, `tiechui-session` | Typed config, JSONL session store |
 | `crates/tiechui-exec`, `tiechui-tools` | Process execution, built-in tools |
 | `crates/tiechui-tui`, `tiechui-cli` | Terminal UI (protocol only), CLI |
-| `crates/tiechui-plugin-api`, `tiechui-plugin-sdk`, `sdk/typescript` | Module API, plugin SDKs |
-| `modules/` | editing, exec, permissions, ask, hooks, context-files, skills, prompts, mcp, plugins, context, rewind, btw, goal, loop, compaction, subagents, tool-search, ptc |
+| `crates/tiechui-plugin-api` | Module API |
+| `modules/` | editing, exec, permissions, ask, hooks, context-files, skills, prompts, mcp, context, rewind, btw, goal, loop, compaction, subagents, tool-search, ptc |
 | `xtask/`, `scripts/`, `tests/` | Maintenance tasks, packaging, PTY tests |
 
 Features live in modules behind `tiechui-plugin-api`. The kernel carries no

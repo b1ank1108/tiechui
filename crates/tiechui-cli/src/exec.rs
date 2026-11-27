@@ -559,9 +559,7 @@ impl Output {
                 }
                 | EventKind::RequestRetry { .. }
                 | EventKind::TurnCompleted { .. }
-        ) || matches!(&event.event, EventKind::Extension { name, data }
-            if name == tiechui_protocol::PLUGIN_NOTICE_EVENT && data.is_string())
-        {
+        ) {
             self.end_line(&mut stdout)?;
         }
         stdout.flush()?;
@@ -576,13 +574,6 @@ impl Output {
                 last.input, last.output, last.cache_read, last.cache_write
             ),
             EventKind::Error { message } => eprintln!("error: {message}"),
-            EventKind::Extension { name, data }
-                if name == tiechui_protocol::PLUGIN_NOTICE_EVENT =>
-            {
-                if let Some(text) = data.as_str() {
-                    eprintln!("{text}");
-                }
-            }
             EventKind::CompactionStarted { reason } => eprintln!("compaction: {reason:?}"),
             EventKind::CompactionProgress {
                 phase,

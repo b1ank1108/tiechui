@@ -744,7 +744,7 @@ async fn sigint_during_bash_settles_session_and_can_resume() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn sigint_during_prepare_reaps_plugin_and_fast_ready_mcp_subprocesses() {
+async fn sigint_during_prepare_reaps_fast_ready_and_slow_mcp_subprocesses() {
     use std::os::unix::fs::PermissionsExt;
 
     let fixture = Fixture::new("anthropic-messages", "delayed.json").await;
@@ -753,62 +753,8 @@ async fn sigint_during_prepare_reaps_plugin_and_fast_ready_mcp_subprocesses() {
         .set(&canonical_cwd, Some(true), &CancellationToken::new())
         .unwrap();
 
-    let plugin_pid_file = fixture.root.path().join("plugin.pid");
     let fast_pid_file = fixture.root.path().join("fast-mcp.pid");
     let slow_pid_file = fixture.root.path().join("slow-mcp.pid");
-
-    let plugin_root = fixture.home.join("plugins/sigint-plugin");
-    std::fs::create_dir_all(plugin_root.join(".tiechui-plugin")).unwrap();
-    let plugin_root = plugin_root.canonicalize().unwrap();
-    let plugin_script = plugin_root.join("server.sh");
-    std::fs::write(
-        &plugin_script,
-        r#"#!/bin/sh
-echo $$ > "$1"
-/usr/bin/awk '
-/"method"[[:space:]]*:[[:space:]]*"initialize"/ {
-    match($0, /"id"[[:space:]]*:[[:space:]]*[^,}]*/)
-    id = substr($0, RSTART, RLENGTH)
-    sub(/^"id"[[:space:]]*:[[:space:]]*/, "", id)
-    printf "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"apiVersion\":1,\"capabilities\":[],\"contributions\":{}}}\n", id
-    fflush()
-    exit
-}
-'
-exec sleep 60
-"#,
-    )
-    .unwrap();
-    std::fs::set_permissions(&plugin_script, std::fs::Permissions::from_mode(0o700)).unwrap();
-    std::fs::write(
-        plugin_root.join(".tiechui-plugin/plugin.json"),
-        serde_json::json!({
-            "name": "sigint-plugin",
-            "tiechui": { "apiVersion": 1 },
-            "extension": {
-                "command": "server.sh",
-                "args": [plugin_pid_file.to_string_lossy()],
-                "capabilities": [],
-                "contributions": {}
-            }
-        })
-        .to_string(),
-    )
-    .unwrap();
-    let hash =
-        tiechui_module_plugins::content_hash(&plugin_root, &CancellationToken::new()).unwrap();
-    std::fs::create_dir_all(fixture.home.join("plugin-grants")).unwrap();
-    std::fs::write(
-        fixture.home.join("plugin-grants/sigint-plugin.json"),
-        serde_json::json!({
-            "plugin": "sigint-plugin",
-            "root": plugin_root,
-            "hash": hash,
-            "capabilities": []
-        })
-        .to_string(),
-    )
-    .unwrap();
 
     let fast_mcp = fixture.root.path().join("fast-mcp.sh");
     std::fs::write(
@@ -864,12 +810,12 @@ exec sleep 60
     let chui_pid = child.id().unwrap();
 
     tokio::time::timeout(Duration::from_secs(10), async {
-        while !plugin_pid_file.exists() || !fast_pid_file.exists() || !slow_pid_file.exists() {
+        while !fast_pid_file.exists() || !slow_pid_file.exists() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("plugin and MCP subprocesses must spawn during prepare");
+    .expect("MCP subprocesses must spawn during prepare");
     tokio::time::sleep(Duration::from_millis(30)).await;
 
     sigint(chui_pid);
@@ -879,11 +825,7 @@ exec sleep 60
         .unwrap();
     assert_eq!(output.status.code(), Some(130), "{output:?}");
 
-    for (label, file) in [
-        ("plugin", &plugin_pid_file),
-        ("fast_mcp", &fast_pid_file),
-        ("slow_mcp", &slow_pid_file),
-    ] {
+    for (label, file) in [("fast_mcp", &fast_pid_file), ("slow_mcp", &slow_pid_file)] {
         let pid: i32 = std::fs::read_to_string(file)
             .unwrap()
             .trim()

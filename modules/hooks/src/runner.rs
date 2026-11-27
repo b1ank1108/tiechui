@@ -20,33 +20,15 @@ pub(crate) async fn run(
     tokio::select! {
         biased;
         _ = cancel.cancelled() => Err(ToolError("Operation aborted".into())),
-        result = tokio::time::timeout(Duration::from_secs(hook.timeout), execute(hook, input, cwd, &cancel)) => match result {
+        result = tokio::time::timeout(Duration::from_secs(hook.timeout), execute(hook, input, cwd)) => match result {
             Ok(result) => result,
             Err(_) => Err(ToolError(format!("hook timed out after {}s", hook.timeout))),
         },
     }
 }
 
-async fn execute(
-    hook: &Hook,
-    input: &str,
-    cwd: &Path,
-    cancel: &CancellationToken,
-) -> Result<std::process::Output, ToolError> {
-    if let Some(source) = &hook.plugin {
-        let source = source.clone();
-        let scan_cancel = cancel.child_token();
-        let _guard = scan_cancel.clone().drop_guard();
-        let hash = tokio::task::spawn_blocking(move || source.content_hash(&scan_cancel))
-            .await
-            .map_err(|e| ToolError(e.to_string()))??;
-        if hook.hash.split_once('/').map(|(_, hash)| hash) != Some(hash.as_str()) {
-            return Err(ToolError(
-                "Plugin contents changed; run chui hooks trust".into(),
-            ));
-        }
-    }
-    if hook.project || hook.plugin.is_some() {
+async fn execute(hook: &Hook, input: &str, cwd: &Path) -> Result<std::process::Output, ToolError> {
+    if hook.project {
         let bytes = tokio::fs::read(&hook.path)
             .await
             .map_err(|e| ToolError(e.to_string()))?;
@@ -76,15 +58,6 @@ async fn execute(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    if let Some(source) = &hook.plugin {
-        tiechui_plugin_api::private::create_dir_all(source.data_root())?;
-        command
-            .env("PLUGIN_ROOT", source.root())
-            .env("CLAUDE_PLUGIN_ROOT", source.root());
-        command
-            .env("PLUGIN_DATA", source.data_root())
-            .env("CLAUDE_PLUGIN_DATA", source.data_root());
-    }
     for name in [
         "CODEX_EXEC_SERVER_NOISE_AUTH_TOKEN",
         "NODE_REPL_AUTH_TOKEN",

@@ -9,15 +9,10 @@ use std::{
     },
     path::Path,
     process::Command,
-    sync::Arc,
 };
 use tiechui_config::TrustStore;
 use tiechui_module_mcp::oauth::OAuthStore;
-use tiechui_module_plugins::{Extension, PluginHost};
-use tiechui_plugin_api::{
-    CancellationToken, ModuleConfig, ToolError, async_trait,
-    protocol::{ApprovalDecision, PluginPrompt},
-};
+use tiechui_plugin_api::CancellationToken;
 
 fn mode(path: &Path, expected: u32) {
     assert_eq!(
@@ -60,19 +55,6 @@ fn fresh_profile_paths_are_private_and_pass_doctor() {
         .build()
         .unwrap()
         .block_on(exercise(Path::new(&root)));
-}
-
-struct Approve;
-#[async_trait]
-impl PluginHost for Approve {
-    async fn ask(
-        &self,
-        _: &str,
-        _: PluginPrompt,
-        _: CancellationToken,
-    ) -> Result<ApprovalDecision, ToolError> {
-        Ok(ApprovalDecision::Accept { content: None })
-    }
 }
 
 async fn exercise(root: &Path) {
@@ -153,56 +135,25 @@ async fn exercise(root: &Path) {
     let session = tiechui_session::SessionStore::create(&home, root, &cancel).unwrap();
     mode(session.path(), 0o600);
 
-    let source = root.join("source");
-    fs::create_dir_all(source.join(".tiechui-plugin")).unwrap();
-    fs::write(source.join(".tiechui-plugin/plugin.json"), serde_json::json!({
-        "name":"fixture", "tiechui":{"apiVersion":1},
-        "extension":{"command":"server", "capabilities":[], "contributions":{}},
-        "hooks":{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command", "command":"printf 'private hook'"}]}]}}
-    }).to_string()).unwrap();
-    fs::write(source.join("server"), "#!/bin/sh\nexit 0\n").unwrap();
-    fs::set_permissions(source.join("server"), fs::Permissions::from_mode(0o755)).unwrap();
-    tiechui_module_plugins::add(&source, &home, &cancel).unwrap();
-    mode(&home.join("plugins/.lock"), 0o600);
-    mode(&home.join("plugins/.records/fixture.json"), 0o600);
-    mode(&home.join("plugins/fixture/server"), 0o755);
-    let plugins =
-        tiechui_module_plugins::discover(root, &home, true, &ModuleConfig::default(), &cancel)
-            .unwrap();
-    let plugin = &plugins.plugins[0];
-    assert!(plugin.diagnostics.is_empty(), "{:?}", plugin.diagnostics);
-    let extension =
-        Extension::start(plugin, &home, true, Some(Arc::new(Approve)), cancel.clone()).unwrap();
-    tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        extension.wait_for_startup(cancel.clone()),
+    fs::create_dir_all(root.join(".git")).unwrap();
+    fs::create_dir_all(root.join(".agents")).unwrap();
+    fs::write(
+        root.join(".agents/hooks.json"),
+        serde_json::json!({
+            "hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command", "command":"printf 'private hook'"}]}]}
+        })
+        .to_string(),
     )
-    .await
     .unwrap();
-    mode(&home.join("plugin-grants/fixture.json"), 0o600);
-    let registry = plugins.registry(&ModuleConfig::default()).unwrap();
     assert_eq!(
-        tiechui_module_hooks::trust_with_sources(
-            root,
-            &home,
-            true,
-            registry.hook_sources(),
-            &cancel
-        )
-        .unwrap(),
+        tiechui_module_hooks::trust(root, &home, &cancel).unwrap(),
         1
     );
     mode(&home.join("hooks-trust.lock"), 0o600);
     mode(&home.join("hooks-trust.json"), 0o600);
-    let hooks = tiechui_module_hooks::HooksModule::load_with_sources(
-        root,
-        &home,
-        true,
-        Default::default(),
-        registry.hook_sources(),
-        &cancel,
-    )
-    .unwrap();
+    let hooks =
+        tiechui_module_hooks::HooksModule::load(root, &home, true, Default::default(), &cancel)
+            .unwrap();
     let result = hooks
         .dispatch(
             tiechui_module_hooks::Event::UserPromptSubmit,
@@ -214,7 +165,6 @@ async fn exercise(root: &Path) {
         .await
         .unwrap();
     assert_eq!(result.context, ["private hook"]);
-    mode(&plugin.data_root, 0o700);
     assert_private_directories(&home);
 
     let result = doctor(&home);
@@ -225,37 +175,6 @@ async fn exercise(root: &Path) {
             .contains("Doctor: OK")
     );
     cancel.cancel();
-
-    let grant_path = home.join("plugin-grants/fixture.json");
-    let original = fs::read(&grant_path).unwrap();
-    let mut grant: serde_json::Value = serde_json::from_slice(&original).unwrap();
-    assert_eq!(
-        grant["hash"],
-        tiechui_module_plugins::content_hash(&plugin.root, &CancellationToken::new()).unwrap()
-    );
-    for hash in [
-        serde_json::Value::Null,
-        serde_json::json!(42),
-        serde_json::json!(""),
-        serde_json::json!("a".repeat(64)),
-        serde_json::json!(format!("sha256:{}", "a".repeat(63))),
-        serde_json::json!(format!("sha256:{}", "a".repeat(65))),
-        serde_json::json!(format!("sha256:{}g", "a".repeat(63))),
-        serde_json::json!(format!("sha512:{}", "a".repeat(64))),
-        serde_json::json!(format!("sha256:{}\n", "a".repeat(64))),
-    ] {
-        grant["hash"] = hash;
-        fs::write(&grant_path, serde_json::to_vec(&grant).unwrap()).unwrap();
-        let result = doctor(&home);
-        assert_eq!(result.status.code(), Some(2), "{grant}: {result:?}");
-        assert!(
-            String::from_utf8(result.stdout)
-                .unwrap()
-                .contains("unsupported plugin grant schema")
-        );
-    }
-    fs::write(&grant_path, original).unwrap();
-    assert!(doctor(&home).status.success());
 
     exercise_prompts_agents_and_trash(root).await;
 }

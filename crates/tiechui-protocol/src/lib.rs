@@ -1,8 +1,6 @@
 //! Client-facing data contracts. Model messages and execution belong to other crates.
 
-mod plugin;
 mod resources;
-pub use plugin::*;
 pub use resources::*;
 mod btw;
 mod shells;
@@ -162,10 +160,6 @@ pub struct Question {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ApprovalRequest {
-    Plugin {
-        plugin: String,
-        prompt: PluginPrompt,
-    },
     Information {
         title: String,
         text: String,
