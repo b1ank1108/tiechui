@@ -130,7 +130,9 @@ async fn bot_groups_handoff_chain_silent_incremental_history_threads_revocation_
         &home,
         vec![
             sse_chat("主理结论：架构可行（忽略 `@观察员` 代码块），请 @安全审计 继续核查风险。"),
-            sse_chat("安全核查完成：无高危漏洞，请 @观察员 补充意见，也忽略 @安全审计 自引用与 @all。"),
+            sse_chat(
+                "安全核查完成：无高危漏洞，请 @观察员 补充意见，也忽略 @安全审计 自引用与 @all。",
+            ),
             sse_chat("NO_REPLY"),
             sse_chat("收到前序全部结论，汇总完毕。"),
             sse_chat("子话题独立讨论回复。"),
@@ -262,8 +264,14 @@ async fn bot_groups_handoff_chain_silent_incremental_history_threads_revocation_
     let m2_last_user = last_user_message_text(&requests[3]);
     let m2_history = extract_quoted_history_block(&m2_last_user);
     assert!(m2_req_text.contains("负责系统架构评审。"), "{m2_req_text}");
-    assert!(m2_last_user.contains("<quoted_room_history>"), "{m2_last_user}");
-    assert!(m2_history.contains("安全核查完成：无高危漏洞"), "{m2_history}");
+    assert!(
+        m2_last_user.contains("<quoted_room_history>"),
+        "{m2_last_user}"
+    );
+    assert!(
+        m2_history.contains("安全核查完成：无高危漏洞"),
+        "{m2_history}"
+    );
     assert!(
         !m2_history.contains("请评审网关重构方案"),
         "prior answered user prompt must not be re-injected: {m2_history}"

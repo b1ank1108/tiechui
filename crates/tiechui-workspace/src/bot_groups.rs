@@ -106,8 +106,9 @@ impl BotGroupRegistry {
         let name = validate_bot_group_name_str(raw_name).map_err(BotError::invalid)?;
         validate_member_bounds(&members)?;
         let default_bot_id = members[0].bot_id.clone();
-        let effective_mode =
-            reply_mode.unwrap_or(BotGroupReplyMode::Bot { bot_id: default_bot_id });
+        let effective_mode = reply_mode.unwrap_or(BotGroupReplyMode::Bot {
+            bot_id: default_bot_id,
+        });
         validate_reply_mode_against_members(&effective_mode, &members)?;
         let root = ensure_groups_root(&self.home)?;
         let created = with_group_file_lock(&root.join(GROUPS_LOCK_FILENAME), || {
@@ -520,7 +521,11 @@ fn render_trigger_instruction(input: &MemberTurnPromptInput<'_>) -> String {
     if let Some(handoff) = &input.trigger_message.handoff_from {
         format!(
             "群成员「{}」在回应用户消息（#{}）时通过 @{} 点名请你接力发言。\n原始用户消息（#{}）：\n{}",
-            handoff.bot_name, input.root_user_message.seq, input.bot_name, input.root_user_message.seq, body
+            handoff.bot_name,
+            input.root_user_message.seq,
+            input.bot_name,
+            input.root_user_message.seq,
+            body
         )
     } else {
         format!(
@@ -567,7 +572,9 @@ fn build_user_history_item(
 
 fn collect_incremental_history_lines(input: &MemberTurnPromptInput<'_>) -> Vec<QuotedHistoryLine> {
     let mut items: Vec<(u64, u64, u64, QuotedHistoryLine)> = Vec::new();
-    let naming_op_id = input.naming_turn.map(|(turn, _)| turn.operation_id.as_str());
+    let naming_op_id = input
+        .naming_turn
+        .map(|(turn, _)| turn.operation_id.as_str());
     for msg in input.room_messages {
         if let Some(user_item) = build_user_history_item(input, msg) {
             items.push(user_item);
@@ -602,7 +609,11 @@ fn collect_incremental_history_lines(input: &MemberTurnPromptInput<'_>) -> Vec<Q
             },
         ));
     }
-    items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+    items.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
     items.into_iter().map(|(_, _, _, line)| line).collect()
 }
 
@@ -919,8 +930,7 @@ fn quoted_history_regex() -> &'static Regex {
 fn quoted_string_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new("\u{201c}[^\u{201d}]*\u{201d}|\"[^\"\\n]*\"")
-            .unwrap_or_else(|_| unreachable!())
+        Regex::new("\u{201c}[^\u{201d}]*\u{201d}|\"[^\"\\n]*\"").unwrap_or_else(|_| unreachable!())
     })
 }
 
@@ -1193,7 +1203,10 @@ fn verify_direct_group_child(root: &Path, dir: &Path) -> BotResult<String> {
         .and_then(|n| n.to_str())
         .filter(|s| is_valid_bot_group_slug(s))
         .ok_or_else(|| {
-            BotError::invalid(format!("invalid bot group directory name {}", dir.display()))
+            BotError::invalid(format!(
+                "invalid bot group directory name {}",
+                dir.display()
+            ))
         })?;
     Ok(slug.to_owned())
 }

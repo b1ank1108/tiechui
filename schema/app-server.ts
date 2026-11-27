@@ -160,7 +160,59 @@ export type BotGroupWaitingMember = { thread_id?: string | null, bot_id: string,
 
 export type BotGroupsChanged = { groups: Array<BotGroupRecord>, };
 
+export type BotItem = { id: string, bot_id: string, number: number, title: string, description?: string | null, done_means?: string | null, status: BotItemStatus, chat_session_id?: ThreadId | null, chat_title?: string | null, source: BotItemSource, links: Array<BotItemLink>, question?: BotItemQuestion | null, close_note?: string | null, canceled_by_owner?: boolean, snoozed_until?: number | null, version: number, last_event_id: string, created_at: number, updated_at: number, last_activity_at: number, };
+
+export type BotItemActor = { "kind": "owner" } | { "kind": "bot", session_id?: ThreadId | null, } | { "kind": "system", reason: string, };
+
+export type BotItemAnswerEntry = { prompt: string, selected?: Array<string>, custom_text?: string | null, skipped?: boolean, };
+
+export type BotItemCancelBatchParams = { bot_id: string, entries: Array<BotItemCancelEntry>, };
+
+export type BotItemCancelEntry = { item_id: string, reason: string, };
+
+export type BotItemCommentParams = { bot_id: string, item_id: string, text: string, plain?: boolean, question_event_id?: string, answers?: Array<BotItemAnswerEntry>, };
+
+export type BotItemCreateParams = { bot_id: string, title: string, description?: string, done_means?: string, status?: BotItemStatus, chat_session_id?: ThreadId, source?: BotItemSource, question?: BotItemQuestionInput, close_note?: string, };
+
+export type BotItemDetail = { item: BotItem, events: Array<BotItemEvent>, };
+
+export type BotItemEvent = { id: string, item_id: string, item_number: number, actor: BotItemActor, event: BotItemEventKind, at: number, };
+
+export type BotItemEventKind = { "kind": "created", status: BotItemStatus, source: BotItemSource, } | { "kind": "updated", fields: Array<string>, } | { "kind": "status_changed", from: BotItemStatus, to: BotItemStatus, note?: string | null, } | { "kind": "question_asked", question: BotItemQuestion, } | { "kind": "commented", text: string, plain?: boolean, answered_event_id?: string | null, answers?: Array<BotItemAnswerEntry>, } | { "kind": "linked", link: BotItemLink, } | { "kind": "snoozed", snoozed_until: number, } | { "kind": "unsnoozed", reason: string, };
+
+export type BotItemGetParams = { bot_id: string, item_id?: string, number?: number, };
+
+export type BotItemLink = { kind: BotItemLinkKind, target: string, label?: string | null, 
+/**
+ * Populated on read for `session` links when a linked background subagent or session is still running.
+ */
+active?: boolean | null, };
+
+export type BotItemLinkKind = "file" | "url" | "session";
+
+export type BotItemLinkParams = { bot_id: string, item_id: string, kind: BotItemLinkKind, target: string, label?: string, };
+
+export type BotItemQuestion = { event_id: string, context?: string | null, questions: Array<BotItemQuestionItem>, };
+
+export type BotItemQuestionInput = { context?: string | null, questions: Array<BotItemQuestionItem>, };
+
+export type BotItemQuestionItem = { prompt: string, options: Array<BotItemQuestionOption>, recommended?: number | null, multi?: boolean, };
+
+export type BotItemQuestionOption = { label: string, detail?: string | null, };
+
+export type BotItemSnoozeParams = { bot_id: string, item_id: string, snoozed_until: number | null, };
+
+export type BotItemSource = "manual" | "subagent" | "schedule";
+
+export type BotItemStatus = "planned" | "working" | "needs_you" | "done" | "canceled";
+
+export type BotItemUpdateParams = { bot_id: string, item_id: string, title?: string, description?: string | null, done_means?: string | null, status?: BotItemStatus, close_note?: string | null, question?: BotItemQuestionInput | null, };
+
+export type BotItemsListParams = { bot_id: string, };
+
 export type BotListParams = Record<string, never>;
+
+export type BotProjectEntry = { id: string, name: string, path: string, };
 
 export type BotRecord = { id: string, name: string, slug: string, avatar: string | null, runtime: string, model: string | null, thinking: ThinkingLevel | null, permission_mode: string | null, chat_session_id: ThreadId | null, 
 /**
@@ -180,9 +232,57 @@ export type BotResetHomeParams = { bot_id: string, runtime?: string | null, mode
 
 export type BotResetHomeResult = { bot: BotRecord, session: SessionSummary, previous_session_id?: ThreadId | null, };
 
+export type BotSyncProjectsParams = { projects: Array<BotProjectEntry>, };
+
+export type BotSyncProjectsResult = { projects: Array<BotProjectEntry>, };
+
 export type BotUpdateParams = { bot_id: string, name?: string | null, avatar?: string | null, sidebar_order?: number | null, chat_session_id?: ThreadId | null, runtime?: string | null, model?: string | null, thinking?: ThinkingLevel | null, permission_mode?: string | null, };
 
+export type BotWorktreeApproveParams = { 
+/**
+ * Worktree session id, worktree name, or worktree path.
+ */
+target: string, approval_id?: ApprovalId, decision: ApprovalDecision, };
+
+export type BotWorktreeApproveResult = { session_id: ThreadId, approval_id: ApprovalId, submission_id: SubmissionId, };
+
+export type BotWorktreeItem = { worktree: WorktreeEntry, project_name?: string, session_id?: ThreadId, title?: string, runtime?: string, state: string, pending_approval_id?: ApprovalId, modified: number, };
+
+export type BotWorktreeListParams = { bot_id?: string, project?: string, };
+
+export type BotWorktreeListResult = { worktrees: Array<BotWorktreeItem>, };
+
+export type BotWorktreeReleaseParams = { path: string, };
+
+export type BotWorktreeReleaseResult = { path: string, released: boolean, };
+
+export type BotWorktreeSendParams = { 
+/**
+ * Worktree session id, worktree name, or worktree path.
+ */
+target: string, message: string, };
+
+export type BotWorktreeSendResult = { session_id: ThreadId, worktree_path: string, delivery: string, submission_id: SubmissionId, };
+
+export type BotWorktreeStartParams = { 
+/**
+ * Same-host registered Git project name, id, or absolute path.
+ */
+project: string, prompt: string, base_branch?: string, runtime?: string, model?: string, thinking?: ThinkingLevel, };
+
+export type BotWorktreeStartResult = { session_id: ThreadId, project_name: string, worktree: WorktreeEntry, runtime: string, };
+
+export type BotWorktreeStopParams = { 
+/**
+ * Worktree session id, worktree name, or worktree path.
+ */
+target: string, };
+
+export type BotWorktreeStopResult = { session_id: ThreadId, turn_id: TurnId, submission_id: SubmissionId, };
+
 export type BotsChanged = { bots: Array<BotRecord>, };
+
+export type BotsItemsChanged = { bot_id: string, items: Array<BotItem>, };
 
 export type Branches = { local: Array<string>, remote: Array<string>, };
 
@@ -921,7 +1021,15 @@ runtime?: string,
  */
 capabilities?: RuntimeCapabilities, };
 
-export type SessionWorktree = { path: string, name: string, branch: string, base_branch: string, };
+export type SessionWorktree = { path: string, name: string, branch: string, base_branch: string, 
+/**
+ * Owning Bot id while this worktree belongs to a Bot.
+ */
+owner_bot_id?: string, 
+/**
+ * Originating Bot session id notified on background completion or approval wait.
+ */
+coordinator_session_id?: ThreadId, };
 
 export type ShellDetail = { id: string, output: string, log_path: string | null, };
 
@@ -1173,7 +1281,15 @@ export type WorktreeEntry = { name: string, path: string, project_root: string, 
 /**
  * Unix milliseconds when the worktree was created.
  */
-created_at: number, post_create: PostCreateResult, };
+created_at: number, post_create: PostCreateResult, 
+/**
+ * Owning Bot id while this worktree belongs to a Bot.
+ */
+owner_bot_id?: string, 
+/**
+ * Originating Bot session id notified on background completion or approval wait.
+ */
+coordinator_session_id?: ThreadId, };
 
 export type WorktreeListParams = { root?: string | null, };
 

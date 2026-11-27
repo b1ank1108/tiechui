@@ -16,10 +16,14 @@ pub use btw::*;
 pub use rewind::*;
 pub mod app;
 mod bot_groups;
+pub mod bot_items;
+pub use bot_items::*;
+pub mod bot_worktree;
 mod context;
 pub mod rpc;
 mod runtime;
 pub mod workspace;
+pub use bot_worktree::*;
 pub use context::*;
 pub use runtime::*;
 

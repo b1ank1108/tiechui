@@ -55,9 +55,10 @@ pub(super) async fn handle(server: &Arc<Server>, method: &str, params: Value) ->
 }
 
 #[cfg(feature = "workspace")]
-fn map_bot_err(error: tiechui_workspace::BotError) -> rpc::Error {
+pub(super) fn map_bot_err(error: tiechui_workspace::BotError) -> rpc::Error {
     match error.kind {
-        tiechui_workspace::BotErrorKind::InvalidInput => invalid(error.message),
+        tiechui_workspace::BotErrorKind::InvalidInput
+        | tiechui_workspace::BotErrorKind::Conflict => invalid(error.message),
         tiechui_workspace::BotErrorKind::Internal => internal(error.message),
     }
 }
@@ -77,7 +78,7 @@ async fn run_bot_op<T: Send + 'static>(
 }
 
 #[cfg(feature = "workspace")]
-fn resolve_chui_exe() -> PathBuf {
+pub(super) fn resolve_chui_exe() -> PathBuf {
     let Ok(exe) = std::env::current_exe() else {
         return PathBuf::from("chui");
     };
@@ -101,7 +102,7 @@ fn resolve_chui_exe() -> PathBuf {
 }
 
 #[cfg(feature = "workspace")]
-fn validate_runtime_and_model(
+pub(super) fn validate_runtime_and_model(
     server: &Server,
     runtime: &str,
     model: Option<&str>,
@@ -118,7 +119,7 @@ fn validate_runtime_and_model(
 }
 
 #[cfg(feature = "workspace")]
-async fn broadcast_bots_changed(server: &Arc<Server>) -> Result<(), rpc::Error> {
+pub(super) async fn broadcast_bots_changed(server: &Arc<Server>) -> Result<(), rpc::Error> {
     let ws = server.workspace.clone();
     let bots = blocking(move |_| ws.bots().and_then(|b| b.list()).map_err(|e| e.message)).await?;
     server.notify("bots/changed", BotsChanged { bots });
@@ -528,12 +529,126 @@ fn to_reasoning_level(level: ThinkingLevel) -> Option<ReasoningLevel> {
 }
 
 #[cfg(feature = "workspace")]
+pub(super) async fn ensure_or_create_main_chat_session(
+    server: &Arc<Server>,
+    bot: &BotRecord,
+) -> Result<(BotRecord, PathBuf), rpc::Error> {
+    let _guard = server.bots_lock.lock().await;
+    let current = load_bot(server, &bot.id).await?;
+    if let Some(main_id) = &current.chat_session_id {
+        if let Ok(live) = server.live(main_id) {
+            return Ok((current, live.path.clone()));
+        }
+        let home = server.home.clone();
+        let dir = current.path.clone();
+        let id = main_id.clone();
+        let found =
+            blocking(move |cancel| Ok(resolve_session_path(&home, &dir, &id, None, cancel)))
+                .await?;
+        if let Some(path) = found {
+            return Ok((current, path));
+        }
+    }
+    let defaults = EffectiveSessionDefaults {
+        runtime: current.runtime.clone(),
+        model: current.model.clone(),
+        thinking: current.thinking,
+        permission_mode: current.permission_mode.clone(),
+    };
+    let created = create_main_chat_session(&server.home, &current.path, &defaults).await?;
+    let session_path = PathBuf::from(&created.path);
+    let update_req = BotUpdateParams {
+        bot_id: current.id,
+        chat_session_id: Some(Some(created.thread_id)),
+        ..Default::default()
+    };
+    let exe = resolve_chui_exe();
+    let updated = run_bot_op(server, move |bots| bots.update(&update_req, &exe)).await?;
+    broadcast_bots_changed(server).await?;
+    server.notify("sessions/changed", Value::Null);
+    Ok((updated, session_path))
+}
+
+#[cfg(feature = "workspace")]
+pub(super) async fn ensure_bot_main_chat(
+    server: &Arc<Server>,
+    bot: &BotRecord,
+) -> Result<ThreadId, String> {
+    if let Some(existing_id) = &bot.chat_session_id
+        && is_main_session_present(server, &bot.path, existing_id).await
+    {
+        return Ok(existing_id.clone());
+    }
+    let _guard = server.bots_lock.lock().await;
+    let fresh = load_bot(server, &bot.id).await.map_err(|e| e.message)?;
+    if let Some(existing_id) = &fresh.chat_session_id
+        && is_main_session_present(server, &fresh.path, existing_id).await
+    {
+        return Ok(existing_id.clone());
+    }
+    let defaults = EffectiveSessionDefaults {
+        runtime: fresh.runtime.clone(),
+        model: fresh.model.clone(),
+        thinking: fresh.thinking,
+        permission_mode: fresh.permission_mode.clone(),
+    };
+    let created = create_main_chat_session(&server.home, &fresh.path, &defaults)
+        .await
+        .map_err(|e| e.message)?;
+    let main_id = created.thread_id.clone();
+    let update_req = BotUpdateParams {
+        bot_id: fresh.id,
+        name: None,
+        avatar: None,
+        sidebar_order: None,
+        defaults: BotSessionDefaults::default(),
+        chat_session_id: Some(Some(main_id.clone())),
+    };
+    let exe = resolve_chui_exe();
+    run_bot_op(server, move |bots| bots.update(&update_req, &exe))
+        .await
+        .map_err(|e| e.message)?;
+    let _ = broadcast_bots_changed(server).await;
+    server.notify("sessions/changed", Value::Null);
+    Ok(main_id)
+}
+
+#[cfg(feature = "workspace")]
+async fn is_main_session_present(server: &Server, bot_dir: &Path, id: &ThreadId) -> bool {
+    let live_path = server.live(id).ok().map(|l| l.path.clone());
+    let home = server.home.clone();
+    let dir = bot_dir.to_path_buf();
+    let id = id.clone();
+    tokio::task::spawn_blocking(move || {
+        let Some(path) =
+            resolve_session_path(&home, &dir, &id, live_path, &CancellationToken::new())
+        else {
+            return false;
+        };
+        tiechui_session::meta(&path)
+            .map(|m| m.archived_at.is_none())
+            .unwrap_or(true)
+    })
+    .await
+    .unwrap_or(false)
+}
+
+#[cfg(feature = "workspace")]
 async fn delete(server: &Arc<Server>, params: Value) -> Reply {
     let params: BotDeleteParams = parse(params)?;
     super::bot_groups::on_bot_deleting(server, &params.bot_id).await?;
     let _guard = server.bots_lock.lock().await;
     let check_id = params.bot_id.clone();
     let bot_dir = run_bot_op(server, move |bots| bots.verify_delete_target(&check_id)).await?;
+
+    let home_for_wt = server.home.clone();
+    let wt_bot_id = params.bot_id.clone();
+    blocking(move |_| {
+        tiechui_workspace::release_all_bot_worktrees(&home_for_wt, &wt_bot_id)
+            .map(|_| ())
+            .map_err(|e| e.0)
+    })
+    .await?;
 
     close_sessions_under(server, &bot_dir).await;
     server.workspace.unwatch_under(&bot_dir);

@@ -589,3 +589,85 @@ fn update_resets_model_when_switching_runtime_without_explicit_model_and_preserv
         "invalid: raw filesystem message"
     );
 }
+
+#[test]
+fn sync_bot_projects_writes_0600_filters_non_git_and_bot_dirs_and_injects_prompt_context() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let chui_exe = temp.path().join("bin/chui");
+    let git_repo = temp.path().join("sample-git");
+    let plain_dir = temp.path().join("plain-folder");
+    fs::create_dir_all(&git_repo).unwrap();
+    fs::create_dir_all(&plain_dir).unwrap();
+    let init_status = std::process::Command::new("git")
+        .current_dir(&git_repo)
+        .args(["init", "-b", "main"])
+        .status()
+        .unwrap();
+    assert!(init_status.success());
+
+    let registry = BotRegistry::new(home.clone());
+    let bot = registry
+        .create(
+            &BotCreateParams {
+                name: "Coordinator".into(),
+                ..Default::default()
+            },
+            &chui_exe,
+        )
+        .unwrap();
+
+    let env = std::collections::BTreeMap::new();
+    let synced = tiechui_workspace::sync_bot_projects(
+        &home,
+        &[
+            tiechui_protocol::BotProjectEntry {
+                id: "p-sample".into(),
+                name: "Sample Repo".into(),
+                path: git_repo.display().to_string(),
+            },
+            tiechui_protocol::BotProjectEntry {
+                id: "p-plain".into(),
+                name: "Plain".into(),
+                path: plain_dir.display().to_string(),
+            },
+            tiechui_protocol::BotProjectEntry {
+                id: "p-bot".into(),
+                name: "Self Bot".into(),
+                path: bot.path.display().to_string(),
+            },
+        ],
+        &env,
+    )
+    .unwrap();
+    assert_eq!(synced.len(), 1);
+    assert_eq!(synced[0].id, "p-sample");
+    assert_eq!(synced[0].name, "Sample Repo");
+
+    let projects_file = tiechui_workspace::bot_projects_file_path(&home).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&projects_file).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o600);
+    }
+
+    registry.refresh_all_managed_files(&chui_exe).unwrap();
+    let agents = fs::read_to_string(bot.path.join("AGENTS.md")).unwrap();
+    assert!(agents.contains("bot worktree start"), "{agents}");
+    assert!(agents.contains("Sample Repo"), "{agents}");
+
+    let ctx = load_bot_prompt_context(&home, &bot.path).unwrap().unwrap();
+    let rendered = ctx.render_fragments().join("\n\n");
+    assert!(rendered.contains("<bot_projects"), "{rendered}");
+    assert!(rendered.contains("Sample Repo"), "{rendered}");
+    assert!(tiechui_workspace::resolve_registered_bot_project(&home, "Sample Repo", &env).is_ok());
+    assert!(
+        tiechui_workspace::resolve_registered_bot_project(
+            &home,
+            &plain_dir.display().to_string(),
+            &env
+        )
+        .is_err()
+    );
+}

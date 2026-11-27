@@ -2,6 +2,8 @@
 //! of the agent: each call names its root, and notifications go to a [`Sink`].
 
 mod bot_groups;
+mod bot_items;
+mod bot_projects;
 mod bots;
 mod fs;
 mod git;
@@ -30,9 +32,15 @@ pub use bot_groups::{
     read_group_room_messages, read_group_room_page, resolve_reply_handoffs,
     resolve_updated_reply_mode, resolve_user_audience, room_log_filename,
 };
+pub use bot_items::{BotItemLookup, BotItemsStore, is_silent_bot_reply};
+pub use bot_projects::{
+    BOT_PROJECTS_FILENAME, bot_projects_file_path, load_bot_projects,
+    resolve_registered_bot_project, sync_bot_projects,
+};
 pub use bots::{
     BotError, BotErrorKind, BotPromptContext, BotRegistry, BotResult, MEMORY_PROMPT_MAX_LINES,
     bot_for_cwd, is_path_within, is_under_bots_root, list_bots, load_bot_prompt_context,
+    render_bot_items_guidelines,
 };
 pub use fs::{create, delete, list, mkdir, read, rename, tree, tree_with_home, write};
 pub use git::{
@@ -47,10 +55,11 @@ use tiechui_protocol::workspace::{
 };
 pub use transfer::stat_many;
 pub use worktree::{
-    CreateWorktreeOptions, create_worktree_with_env, create_worktree_with_options,
-    ensure_worktree_checkout, list_worktrees_with_env, managed_worktree_with_env,
-    project_worktree_paths, prune_orphan_worktree_records, remove_worktree_with_env,
-    session_worktree, worktree_project_root,
+    CreateWorktreeOptions, create_bot_worktree_with_options, create_worktree_with_env,
+    create_worktree_with_options, ensure_worktree_checkout, list_worktrees_with_env,
+    managed_worktree_with_env, project_worktree_paths, prune_orphan_worktree_records,
+    release_all_bot_worktrees, release_worktree_bot_owner, remove_worktree_with_env,
+    session_worktree, update_worktree_coordinator, worktree_project_root,
 };
 pub use worktree_cleanup::{
     LiveWorktreeSession, WorktreeCleanupPolicy, cleanup_worktrees, cleanup_worktrees_with_env,
@@ -104,6 +113,7 @@ pub struct Workspace {
     home: Option<PathBuf>,
     bots: Option<bots::BotRegistry>,
     bot_groups: Option<bot_groups::BotGroupRegistry>,
+    bot_items: Option<bot_items::BotItemsStore>,
     sink: Sink,
     watches: Mutex<HashMap<PathBuf, watch::Watch>>,
     terminals: Mutex<HashMap<String, Arc<terminal::Terminal>>>,
@@ -123,12 +133,14 @@ impl Workspace {
     fn new_inner(home: Option<PathBuf>, sink: Sink) -> Self {
         let bots = home.clone().map(bots::BotRegistry::new);
         let bot_groups = home.clone().map(bot_groups::BotGroupRegistry::new);
+        let bot_items = home.clone().map(bot_items::BotItemsStore::new);
         let ports = ports::PortMonitor::new(home.clone(), sink.clone());
         let transfers = Arc::new(transfer::TransferManager::new(home.clone()));
         Self {
             home,
             bots,
             bot_groups,
+            bot_items,
             sink,
             watches: Mutex::default(),
             terminals: Mutex::default(),
@@ -145,6 +157,12 @@ impl Workspace {
 
     pub fn bot_groups(&self) -> BotResult<&bot_groups::BotGroupRegistry> {
         self.bot_groups
+            .as_ref()
+            .ok_or_else(|| BotError::internal("workspace has no home directory"))
+    }
+
+    pub fn bot_items(&self) -> BotResult<&bot_items::BotItemsStore> {
+        self.bot_items
             .as_ref()
             .ok_or_else(|| BotError::internal("workspace has no home directory"))
     }

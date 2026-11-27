@@ -172,7 +172,10 @@ fn check_bot_group_log(path: &Path, findings: &mut Vec<String>) -> Result<()> {
             continue;
         }
         if serde_json::from_str::<tiechui_protocol::app::BotGroupMessage>(&line).is_err() {
-            findings.push(format!("{}: invalid bot group message line", path.display()));
+            findings.push(format!(
+                "{}: invalid bot group message line",
+                path.display()
+            ));
             break;
         }
     }
@@ -189,7 +192,10 @@ fn validate_bot_group_json(path: &Path, findings: &mut Vec<String>) {
         })
         .is_some_and(|disk| disk.validate(slug).is_ok());
     if !valid_group {
-        findings.push(format!("{}: invalid group.json schema", group_json.display()));
+        findings.push(format!(
+            "{}: invalid group.json schema",
+            group_json.display()
+        ));
     }
 }
 
@@ -360,6 +366,17 @@ fn check_worktree_registry(path: &Path, findings: &mut Vec<String>) -> Result<()
     Ok(())
 }
 
+fn check_bot_projects(path: &Path, findings: &mut Vec<String>) -> Result<()> {
+    mode(path, 0o600, findings)?;
+    let value = json(path)?;
+    if value["version"] != 1 || !value["projects"].is_array() {
+        return Err("invalid bot projects schema".into());
+    }
+    serde_json::from_value::<Vec<tiechui_protocol::BotProjectEntry>>(value["projects"].clone())
+        .map_err(|_| "invalid bot projects schema")?;
+    Ok(())
+}
+
 fn check_mcp_tools_cache(path: &Path, findings: &mut Vec<String>) -> Result<()> {
     mode(path, 0o600, findings)?;
     let value = json(path)?;
@@ -437,6 +454,9 @@ fn walk(
     }
     if relative == Path::new("worktrees/registry.json") {
         return check_worktree_registry(path, findings);
+    }
+    if relative == Path::new("bots/projects.json") {
+        return check_bot_projects(path, findings);
     }
     if relative == Path::new("cache/mcp-tools.json") {
         return check_mcp_tools_cache(path, findings);

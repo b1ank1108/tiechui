@@ -2,11 +2,11 @@
 use std::collections::{HashMap, HashSet};
 #[cfg(feature = "workspace")]
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 #[cfg(feature = "workspace")]
 use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(feature = "workspace")]
 use std::sync::{Mutex, Weak};
-use std::sync::Arc;
 
 use serde_json::Value;
 #[cfg(feature = "workspace")]
@@ -43,9 +43,9 @@ use tokio::task::JoinHandle;
 #[cfg(feature = "workspace")]
 use tokio_util::sync::CancellationToken;
 
-use super::{Reply, Server};
 #[cfg(feature = "workspace")]
 use super::{Live, failure, internal, invalid, lock, parse, value};
+use super::{Reply, Server};
 
 #[cfg(feature = "workspace")]
 const DEFAULT_PAGE_LIMIT: usize = 50;
@@ -225,7 +225,7 @@ impl BotGroupEngine {
 #[cfg(feature = "workspace")]
 fn map_bot_err(error: BotError) -> rpc::Error {
     match error.kind {
-        BotErrorKind::InvalidInput => invalid(error.message),
+        BotErrorKind::InvalidInput | BotErrorKind::Conflict => invalid(error.message),
         BotErrorKind::Internal => internal(error.message),
     }
 }
@@ -1047,14 +1047,17 @@ fn prepare_send_in_group(
         return Ok((found.clone(), Vec::new()));
     }
     let members = room_members_slice(group, thread_id)?.to_vec();
-    let bot_by_id: HashMap<&str, &BotRecord> = all_bots.iter().map(|b| (b.id.as_str(), b)).collect();
+    let bot_by_id: HashMap<&str, &BotRecord> =
+        all_bots.iter().map(|b| (b.id.as_str(), b)).collect();
     let named: Vec<BotGroupNamedMember> = members
         .iter()
         .filter_map(|m| {
-            bot_by_id.get(m.bot_id.as_str()).map(|b| BotGroupNamedMember {
-                bot_id: b.id.clone(),
-                name: b.name.clone(),
-            })
+            bot_by_id
+                .get(m.bot_id.as_str())
+                .map(|b| BotGroupNamedMember {
+                    bot_id: b.id.clone(),
+                    name: b.name.clone(),
+                })
         })
         .collect();
     let audience = resolve_user_audience(&text, &group.reply_mode, &named)?;
@@ -1251,9 +1254,7 @@ async fn interrupt_live_sessions(server: &Server, target_sessions: Vec<ThreadId>
         if let Ok(live) = server.live(&session_id)
             && let Some(turn_id) = super::bot_sessions::active_turn_id(&live)
         {
-            let _ = server
-                .submit(&session_id, Op::Interrupt { turn_id })
-                .await;
+            let _ = server.submit(&session_id, Op::Interrupt { turn_id }).await;
         }
     }
 }
@@ -1453,7 +1454,14 @@ fn rotate_member_session_if_runtime_changed(
         slot.session_id = new_sid.clone();
         slot.session_path = new_spath.clone();
         let updated_member = slot.clone();
-        sync_rotated_turn_session_on_disk(&group_path, job, bot, &new_sid, &new_spath, &mut group.event_seq)?;
+        sync_rotated_turn_session_on_disk(
+            &group_path,
+            job,
+            bot,
+            &new_sid,
+            &new_spath,
+            &mut group.event_seq,
+        )?;
         Ok((updated_member, Some(old_sid)))
     })?;
     Ok(out)
@@ -1564,7 +1572,13 @@ fn preflight_turn_job(
         .find(|m| m.bot_id == job.bot_id && m.session_id == job.session_id)
         .cloned();
     let Some(member) = active_member.filter(|m| m.stopped_through_seq < eff_root_seq) else {
-        return abort_preflight_turn(groups, job, BotGroupTurnStatus::Interrupted, None, &all_bots);
+        return abort_preflight_turn(
+            groups,
+            job,
+            BotGroupTurnStatus::Interrupted,
+            None,
+            &all_bots,
+        );
     };
     let Some(bot) = all_bots.iter().find(|b| b.id == job.bot_id).cloned() else {
         return abort_preflight_turn(
@@ -1763,7 +1777,10 @@ async fn is_job_stopped_now(server: &Server, job: &QueuedTurnJob, eff_root_seq: 
         let Ok(members) = room_members_slice(&group, tid.as_deref()) else {
             return Ok(true);
         };
-        let Some(member) = members.iter().find(|m| m.bot_id == bid && m.session_id == sid) else {
+        let Some(member) = members
+            .iter()
+            .find(|m| m.bot_id == bid && m.session_id == sid)
+        else {
             return Ok(true);
         };
         Ok(member.stopped_through_seq >= eff_root_seq)
@@ -1800,11 +1817,7 @@ async fn fail_job_turn(
 }
 
 #[cfg(feature = "workspace")]
-async fn abort_interrupted_job(
-    server: &Arc<Server>,
-    engine: &BotGroupEngine,
-    job: &QueuedTurnJob,
-) {
+async fn abort_interrupted_job(server: &Arc<Server>, engine: &BotGroupEngine, job: &QueuedTurnJob) {
     let group_mutex = engine.group_mutex(&job.group_id);
     let _guard = group_mutex.lock().await;
     let job_clone = job.clone();
@@ -1841,32 +1854,38 @@ async fn update_running_turn_metadata(
     let spath_str = session_path.display().to_string();
     if let Ok((mut grp, Some(msg), bots)) = run_group_op(server, move |groups, bots| {
         let all_bots = bots.list()?;
-        let (updated, maybe_msg) = groups.mutate(&job_clone.group_id, None, false, |group, _| {
-            let mut msgs = read_group_room_messages(&group.path, job_clone.thread_id.as_deref())?;
-            let Some(msg) = msgs.iter_mut().find(|m| m.id == job_clone.message_id) else {
-                return Ok(None);
-            };
-            let Some(turn) = msg
-                .turns
-                .iter_mut()
-                .find(|t| t.operation_id == job_clone.operation_id)
-            else {
-                return Ok(None);
-            };
-            turn.status = BotGroupTurnStatus::Running;
-            turn.submission_id = Some(submission_id);
-            turn.session_id = job_clone.session_id.clone();
-            turn.session_path = spath_str;
-            turn.bot_name = bot_clone.name;
-            turn.avatar = bot_clone.avatar;
-            turn.runtime = bot_clone.runtime;
-            turn.model = bot_clone.model;
-            group.event_seq = group.event_seq.saturating_add(1);
-            msg.event_seq = group.event_seq;
-            let cloned = msg.clone();
-            append_group_message_snapshot(&group.path, job_clone.thread_id.as_deref(), &cloned)?;
-            Ok(Some(cloned))
-        })?;
+        let (updated, maybe_msg) =
+            groups.mutate(&job_clone.group_id, None, false, |group, _| {
+                let mut msgs =
+                    read_group_room_messages(&group.path, job_clone.thread_id.as_deref())?;
+                let Some(msg) = msgs.iter_mut().find(|m| m.id == job_clone.message_id) else {
+                    return Ok(None);
+                };
+                let Some(turn) = msg
+                    .turns
+                    .iter_mut()
+                    .find(|t| t.operation_id == job_clone.operation_id)
+                else {
+                    return Ok(None);
+                };
+                turn.status = BotGroupTurnStatus::Running;
+                turn.submission_id = Some(submission_id);
+                turn.session_id = job_clone.session_id.clone();
+                turn.session_path = spath_str;
+                turn.bot_name = bot_clone.name;
+                turn.avatar = bot_clone.avatar;
+                turn.runtime = bot_clone.runtime;
+                turn.model = bot_clone.model;
+                group.event_seq = group.event_seq.saturating_add(1);
+                msg.event_seq = group.event_seq;
+                let cloned = msg.clone();
+                append_group_message_snapshot(
+                    &group.path,
+                    job_clone.thread_id.as_deref(),
+                    &cloned,
+                )?;
+                Ok(Some(cloned))
+            })?;
         Ok((updated, maybe_msg, all_bots))
     })
     .await
@@ -1952,8 +1971,11 @@ async fn observe_member_turn_to_completion(ctx: &TurnObserverCtx<'_>) {
         tokio::pin!(notified);
         notified.as_mut().enable();
 
-        let (proj_state, matched_turn) =
-            select_observed_turn(ctx.live, state.tracked_turn_id.as_ref(), ctx.before_turn_ids);
+        let (proj_state, matched_turn) = select_observed_turn(
+            ctx.live,
+            state.tracked_turn_id.as_ref(),
+            ctx.before_turn_ids,
+        );
         if let Some(turn) = matched_turn {
             if turn.status != TurnStatus::InProgress {
                 finalize_completed_member_turn(
@@ -1994,26 +2016,32 @@ async fn sync_in_progress_turn(
     let tid = session_turn_id.clone();
     if let Ok((mut grp, Some(msg), bots)) = run_group_op(server, move |groups, bots| {
         let all_bots = bots.list()?;
-        let (updated, maybe_msg) = groups.mutate(&job_clone.group_id, None, false, |group, _| {
-            let mut msgs = read_group_room_messages(&group.path, job_clone.thread_id.as_deref())?;
-            let Some(msg) = msgs.iter_mut().find(|m| m.id == job_clone.message_id) else {
-                return Ok(None);
-            };
-            let Some(turn) = msg
-                .turns
-                .iter_mut()
-                .find(|t| t.operation_id == job_clone.operation_id)
-            else {
-                return Ok(None);
-            };
-            turn.session_turn_id = Some(tid);
-            turn.status = status;
-            group.event_seq = group.event_seq.saturating_add(1);
-            msg.event_seq = group.event_seq;
-            let cloned = msg.clone();
-            append_group_message_snapshot(&group.path, job_clone.thread_id.as_deref(), &cloned)?;
-            Ok(Some(cloned))
-        })?;
+        let (updated, maybe_msg) =
+            groups.mutate(&job_clone.group_id, None, false, |group, _| {
+                let mut msgs =
+                    read_group_room_messages(&group.path, job_clone.thread_id.as_deref())?;
+                let Some(msg) = msgs.iter_mut().find(|m| m.id == job_clone.message_id) else {
+                    return Ok(None);
+                };
+                let Some(turn) = msg
+                    .turns
+                    .iter_mut()
+                    .find(|t| t.operation_id == job_clone.operation_id)
+                else {
+                    return Ok(None);
+                };
+                turn.session_turn_id = Some(tid);
+                turn.status = status;
+                group.event_seq = group.event_seq.saturating_add(1);
+                msg.event_seq = group.event_seq;
+                let cloned = msg.clone();
+                append_group_message_snapshot(
+                    &group.path,
+                    job_clone.thread_id.as_deref(),
+                    &cloned,
+                )?;
+                Ok(Some(cloned))
+            })?;
         Ok((updated, maybe_msg, all_bots))
     })
     .await
@@ -2077,10 +2105,12 @@ fn resolve_allowed_handoffs(
     let named_members: Vec<BotGroupNamedMember> = members_snapshot
         .iter()
         .filter_map(|m| {
-            bot_by_id.get(m.bot_id.as_str()).map(|b| BotGroupNamedMember {
-                bot_id: b.id.clone(),
-                name: b.name.clone(),
-            })
+            bot_by_id
+                .get(m.bot_id.as_str())
+                .map(|b| BotGroupNamedMember {
+                    bot_id: b.id.clone(),
+                    name: b.name.clone(),
+                })
         })
         .collect();
     resolve_reply_handoffs(reply_text, speaker_bot_id, &named_members)
@@ -2351,19 +2381,20 @@ async fn finalize_completed_member_turn(
     let job_clone = job.clone();
     let committed = run_group_op(server, move |groups, bots| {
         let all_bots = bots.list()?;
-        let (updated, maybe_commit) = groups.mutate(&job_clone.group_id, None, false, |group, _| {
-            commit_finished_turn_and_handoffs(
-                group,
-                CommitTurnArgs {
-                    engine: &engine_ref,
-                    all_bots: &all_bots,
-                    job: &job_clone,
-                    finished_turn,
-                    snapshot_seq,
-                    eff_root_seq,
-                },
-            )
-        })?;
+        let (updated, maybe_commit) =
+            groups.mutate(&job_clone.group_id, None, false, |group, _| {
+                commit_finished_turn_and_handoffs(
+                    group,
+                    CommitTurnArgs {
+                        engine: &engine_ref,
+                        all_bots: &all_bots,
+                        job: &job_clone,
+                        finished_turn,
+                        snapshot_seq,
+                        eff_root_seq,
+                    },
+                )
+            })?;
         Ok((updated, maybe_commit, all_bots))
     })
     .await;
