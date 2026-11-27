@@ -687,24 +687,64 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn preset_hit_skips_capability_prompts_and_roundtrips_provider_config() {
-        let server = mock_gateway(&["claude-sonnet-4-5", "deepseek-chat", "gpt-5.4"]).await;
+    async fn run_custom_setup(
+        catalog: &[&str],
+        key: &str,
+        picks: Vec<usize>,
+        extra_steps: impl IntoIterator<Item = (&'static str, Answer)>,
+    ) -> (
+        Option<String>,
+        Vec<RecordedQuestion>,
+        String,
+        ProviderConfig,
+        Box<dyn tiechui_providers::ModelProvider>,
+    ) {
+        let server = mock_gateway(catalog).await;
         let dir = tempfile::tempdir().unwrap();
         let paths = test_paths(&dir);
-
-        script_answers([
+        let mut steps = vec![
             ("Welcome to Tiechui", Answer::Choice(1)),
             ("API address", Answer::Text(server.uri())),
             ("API key", Answer::Choice(0)),
-            ("API key", Answer::Text("sk-preset-test".into())),
-            ("Models", Answer::Choices(vec![0, 1, 2])),
-        ]);
+            ("API key", Answer::Text(key.into())),
+            ("Models", Answer::Choices(picks)),
+        ];
+        steps.extend(extra_steps);
+        script_answers(steps);
 
         let selected = run(&paths).await.unwrap();
+        let asked = take_asked();
+        let raw = std::fs::read_to_string(paths.providers()).unwrap();
+        let mut loaded = tiechui_config::load_providers(&paths.providers()).unwrap();
+        let local = loaded.remove("local").unwrap();
+        let provider =
+            tiechui_providers::from_config("local", &local, &NetworkConfig::default()).unwrap();
+        (selected, asked, raw, local, provider)
+    }
+
+    fn assert_context_prompt_subject(asked: &[RecordedQuestion], expected_fragment: &str) {
+        let ctx_prompt = asked
+            .iter()
+            .find(|q| q.title == "Context window")
+            .expect("Context window must be prompted");
+        assert!(
+            ctx_prompt.body[0].contains(expected_fragment),
+            "{:?}",
+            ctx_prompt.body
+        );
+    }
+
+    #[tokio::test]
+    async fn preset_hit_skips_capability_prompts_and_roundtrips_provider_config() {
+        let (selected, asked, raw, local, provider) = run_custom_setup(
+            &["claude-sonnet-4-5", "deepseek-chat", "gpt-5.4"],
+            "sk-preset-test",
+            vec![0, 1, 2],
+            [],
+        )
+        .await;
         assert_eq!(selected.as_deref(), Some("local/claude-sonnet-4-5"));
 
-        let asked = take_asked();
         let titles: Vec<&str> = asked.iter().map(|q| q.title.as_str()).collect();
         assert_eq!(
             titles,
@@ -716,8 +756,6 @@ mod tests {
                 "Models"
             ]
         );
-
-        let raw = std::fs::read_to_string(paths.providers()).unwrap();
         assert!(
             raw.contains("thinking_levels = { minimal = false, max = \"max\" }"),
             "{raw}"
@@ -726,11 +764,6 @@ mod tests {
             raw.contains("thinking_levels = { minimal = false, xhigh = \"xhigh\" }"),
             "{raw}"
         );
-
-        let loaded = tiechui_config::load_providers(&paths.providers()).unwrap();
-        let local = &loaded["local"];
-        let provider =
-            tiechui_providers::from_config("local", local, &NetworkConfig::default()).unwrap();
 
         for (index, id) in ["claude-sonnet-4-5", "deepseek-chat", "gpt-5.4"]
             .into_iter()
@@ -754,39 +787,20 @@ mod tests {
 
     #[tokio::test]
     async fn preset_miss_prompts_shared_capabilities_once() {
-        let server = mock_gateway(&["custom-alpha", "custom-beta"]).await;
-        let dir = tempfile::tempdir().unwrap();
-        let paths = test_paths(&dir);
-
-        script_answers([
-            ("Welcome to Tiechui", Answer::Choice(1)),
-            ("API address", Answer::Text(server.uri())),
-            ("API key", Answer::Choice(0)),
-            ("API key", Answer::Text("sk-miss-test".into())),
-            ("Models", Answer::Choices(vec![0, 1])),
-            ("Context window", Answer::Text("128k".into())),
-            ("Max output", Answer::Text("16k".into())),
-            ("Reasoning", Answer::Choice(0)),
-        ]);
-
-        let selected = run(&paths).await.unwrap();
+        let (selected, asked, _, local, provider) = run_custom_setup(
+            &["custom-alpha", "custom-beta"],
+            "sk-miss-test",
+            vec![0, 1],
+            [
+                ("Context window", Answer::Text("128k".into())),
+                ("Max output", Answer::Text("16k".into())),
+                ("Reasoning", Answer::Choice(0)),
+            ],
+        )
+        .await;
         assert_eq!(selected.as_deref(), Some("local/custom-alpha"));
+        assert_context_prompt_subject(&asked, "each of the 2 models");
 
-        let asked = take_asked();
-        let ctx_prompt = asked
-            .iter()
-            .find(|q| q.title == "Context window")
-            .expect("Context window must be prompted");
-        assert!(
-            ctx_prompt.body[0].contains("each of the 2 models"),
-            "{:?}",
-            ctx_prompt.body
-        );
-
-        let loaded = tiechui_config::load_providers(&paths.providers()).unwrap();
-        let local = &loaded["local"];
-        let provider =
-            tiechui_providers::from_config("local", local, &NetworkConfig::default()).unwrap();
         for (index, id) in ["custom-alpha", "custom-beta"].into_iter().enumerate() {
             assert_eq!(local.models[index].id, id);
             assert_eq!(local.models[index].context_window, 128_000);
@@ -804,39 +818,19 @@ mod tests {
 
     #[tokio::test]
     async fn mixed_preset_hit_and_miss_prompts_once_for_unmatched_models() {
-        let server = mock_gateway(&["custom-alpha", "custom-zeta", "o3"]).await;
-        let dir = tempfile::tempdir().unwrap();
-        let paths = test_paths(&dir);
-
-        script_answers([
-            ("Welcome to Tiechui", Answer::Choice(1)),
-            ("API address", Answer::Text(server.uri())),
-            ("API key", Answer::Choice(0)),
-            ("API key", Answer::Text("sk-mixed-test".into())),
-            ("Models", Answer::Choices(vec![2, 0, 1])),
-            ("Context window", Answer::Text("64k".into())),
-            ("Max output", Answer::Text("8k".into())),
-            ("Reasoning", Answer::Choice(1)),
-        ]);
-
-        let selected = run(&paths).await.unwrap();
+        let (selected, asked, _, local, provider) = run_custom_setup(
+            &["custom-alpha", "custom-zeta", "o3"],
+            "sk-mixed-test",
+            vec![2, 0, 1],
+            [
+                ("Context window", Answer::Text("64k".into())),
+                ("Max output", Answer::Text("8k".into())),
+                ("Reasoning", Answer::Choice(1)),
+            ],
+        )
+        .await;
         assert_eq!(selected.as_deref(), Some("local/o3"));
-
-        let asked = take_asked();
-        let ctx_prompt = asked
-            .iter()
-            .find(|q| q.title == "Context window")
-            .expect("Context window must be prompted once for unmatched models");
-        assert!(
-            ctx_prompt.body[0].contains("each of the 2 models"),
-            "{:?}",
-            ctx_prompt.body
-        );
-
-        let loaded = tiechui_config::load_providers(&paths.providers()).unwrap();
-        let local = &loaded["local"];
-        let provider =
-            tiechui_providers::from_config("local", local, &NetworkConfig::default()).unwrap();
+        assert_context_prompt_subject(&asked, "each of the 2 models");
 
         let expected_o3 = tiechui_providers::model_preset("o3")
             .unwrap()

@@ -498,9 +498,8 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn short_list_searches_digits_once_typing_starts_and_picks_digits_when_empty() {
-        let catalog = [
+    fn nine_models() -> [ModelInfo; 9] {
+        [
             model("anthropic", "claude-sonnet-4-0"),
             model("anthropic", "claude-sonnet-4-5"),
             model("openai", "gpt-4o"),
@@ -510,15 +509,34 @@ mod tests {
             model("openai", "gpt-5.4"),
             model("openai", "o1"),
             model("openai", "o3"),
-        ];
-        let Err(mut select) = Select::open(
+        ]
+    }
+
+    fn open_picker(catalog: &[ModelInfo]) -> Select {
+        let Err(select) = Select::open(
             "Model",
             String::new(),
-            models(&catalog, Some(&catalog[0]), Some(ThinkingLevel::Off)),
+            models(catalog, Some(&catalog[0]), Some(ThinkingLevel::Off)),
             "",
         ) else {
             panic!("expected open picker");
         };
+        select
+    }
+
+    fn type_text(select: &mut Select, text: &str) {
+        for ch in text.chars() {
+            assert!(
+                matches!(select.key(press(KeyCode::Char(ch))), Outcome::Open),
+                "typing '{ch}' in {text:?} must stay in search"
+            );
+        }
+    }
+
+    #[test]
+    fn short_list_searches_digits_without_picking_row() {
+        let catalog = nine_models();
+        let mut select = open_picker(&catalog);
 
         let initial = rendered_lines(&select);
         assert!(
@@ -526,12 +544,7 @@ mod tests {
             "{initial:#?}"
         );
 
-        for ch in ['o', '3'] {
-            assert!(
-                matches!(select.key(press(KeyCode::Char(ch))), Outcome::Open),
-                "digit '{ch}' must stay in search instead of picking a row"
-            );
-        }
+        type_text(&mut select, "o3");
         assert_eq!(select.search, "o3");
         let after_o3 = rendered_lines(&select);
         assert!(
@@ -552,21 +565,14 @@ mod tests {
             ),
             _ => panic!("expected Enter to pick filtered o3"),
         }
+    }
 
-        let Err(mut select) = Select::open(
-            "Model",
-            String::new(),
-            models(&catalog, Some(&catalog[0]), Some(ThinkingLevel::Off)),
-            "",
-        ) else {
-            panic!("expected open picker");
-        };
-        for ch in "gpt-5".chars() {
-            assert!(
-                matches!(select.key(press(KeyCode::Char(ch))), Outcome::Open),
-                "typing '{ch}' in gpt-5 must filter without closing"
-            );
-        }
+    #[test]
+    fn short_list_restores_digit_pick_once_search_is_cleared() {
+        let catalog = nine_models();
+        let mut select = open_picker(&catalog);
+
+        type_text(&mut select, "gpt-5");
         assert_eq!(select.search, "gpt-5");
         let after_gpt5 = rendered_lines(&select);
         assert!(
@@ -583,19 +589,6 @@ mod tests {
         );
 
         for _ in 0.."gpt-5".len() {
-            assert!(matches!(
-                select.key(press(KeyCode::Backspace)),
-                Outcome::Open
-            ));
-        }
-        for ch in "sonnet-4-0".chars() {
-            assert!(matches!(
-                select.key(press(KeyCode::Char(ch))),
-                Outcome::Open
-            ));
-        }
-        assert_eq!(select.search, "sonnet-4-0");
-        for _ in 0.."sonnet-4-0".len() {
             assert!(matches!(
                 select.key(press(KeyCode::Backspace)),
                 Outcome::Open
