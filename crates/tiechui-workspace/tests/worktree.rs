@@ -2198,7 +2198,9 @@ fn bot_worktree_ownership_persists_releases_and_cleans_up_independently() {
     assert_eq!(sess_wt_a.owner_bot_id.as_deref(), Some("release-bot"));
     assert_eq!(sess_wt_a.coordinator_session_id, Some(coord_a));
 
-    assert!(ws::update_worktree_coordinator(&home, Path::new(&wt_a.path), coord_main.clone()).unwrap());
+    assert!(
+        ws::update_worktree_coordinator(&home, Path::new(&wt_a.path), coord_main.clone()).unwrap()
+    );
     let updated_a = ws::session_worktree(&home, Path::new(&wt_a.path)).unwrap();
     assert_eq!(updated_a.coordinator_session_id, Some(coord_main));
 

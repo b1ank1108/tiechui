@@ -661,10 +661,13 @@ fn sync_bot_projects_writes_0600_filters_non_git_and_bot_dirs_and_injects_prompt
     let rendered = ctx.render_fragments().join("\n\n");
     assert!(rendered.contains("<bot_projects"), "{rendered}");
     assert!(rendered.contains("Sample Repo"), "{rendered}");
+    assert!(tiechui_workspace::resolve_registered_bot_project(&home, "Sample Repo", &env).is_ok());
     assert!(
-        tiechui_workspace::resolve_registered_bot_project(&home, "Sample Repo", &env).is_ok()
-    );
-    assert!(
-        tiechui_workspace::resolve_registered_bot_project(&home, &plain_dir.display().to_string(), &env).is_err()
+        tiechui_workspace::resolve_registered_bot_project(
+            &home,
+            &plain_dir.display().to_string(),
+            &env
+        )
+        .is_err()
     );
 }

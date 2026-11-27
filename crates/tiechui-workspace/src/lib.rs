@@ -1,6 +1,7 @@
 //! Files, Git and terminals under project roots for `chui app-server` clients. Independent
 //! of the agent: each call names its root, and notifications go to a [`Sink`].
 
+mod bot_groups;
 mod bot_items;
 mod bot_projects;
 mod bots;
@@ -24,6 +25,13 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+pub use bot_groups::{
+    BotGroupNamedMember, BotGroupRegistry, MemberTurnPromptInput, ReplyHandoffTarget,
+    append_group_message_snapshot, build_member_turn_prompt, ensure_unique_group_name,
+    freeze_member_turns_in_room, is_silent_reply, list_bot_groups, mask_non_mention_bytes,
+    read_group_room_messages, read_group_room_page, resolve_reply_handoffs,
+    resolve_updated_reply_mode, resolve_user_audience, room_log_filename,
+};
 pub use bot_items::{BotItemLookup, BotItemsStore, is_silent_bot_reply};
 pub use bot_projects::{
     BOT_PROJECTS_FILENAME, bot_projects_file_path, load_bot_projects,
@@ -104,6 +112,7 @@ pub fn root(root: &str) -> Result<PathBuf> {
 pub struct Workspace {
     home: Option<PathBuf>,
     bots: Option<bots::BotRegistry>,
+    bot_groups: Option<bot_groups::BotGroupRegistry>,
     bot_items: Option<bot_items::BotItemsStore>,
     sink: Sink,
     watches: Mutex<HashMap<PathBuf, watch::Watch>>,
@@ -123,12 +132,14 @@ impl Workspace {
 
     fn new_inner(home: Option<PathBuf>, sink: Sink) -> Self {
         let bots = home.clone().map(bots::BotRegistry::new);
+        let bot_groups = home.clone().map(bot_groups::BotGroupRegistry::new);
         let bot_items = home.clone().map(bot_items::BotItemsStore::new);
         let ports = ports::PortMonitor::new(home.clone(), sink.clone());
         let transfers = Arc::new(transfer::TransferManager::new(home.clone()));
         Self {
             home,
             bots,
+            bot_groups,
             bot_items,
             sink,
             watches: Mutex::default(),
@@ -140,6 +151,12 @@ impl Workspace {
 
     pub fn bots(&self) -> BotResult<&bots::BotRegistry> {
         self.bots
+            .as_ref()
+            .ok_or_else(|| BotError::internal("workspace has no home directory"))
+    }
+
+    pub fn bot_groups(&self) -> BotResult<&bot_groups::BotGroupRegistry> {
+        self.bot_groups
             .as_ref()
             .ok_or_else(|| BotError::internal("workspace has no home directory"))
     }

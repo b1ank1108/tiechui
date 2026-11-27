@@ -244,7 +244,13 @@ impl BotRegistry {
                 updated_at: now,
             };
             let projects = load_bot_projects(&self.home)?;
-            init_bot_directory(&bot_dir, description.as_deref(), &record, chui_exe, &projects)?;
+            init_bot_directory(
+                &bot_dir,
+                description.as_deref(),
+                &record,
+                chui_exe,
+                &projects,
+            )?;
             Ok(record)
         })?;
         self.remember(std::slice::from_ref(&created));

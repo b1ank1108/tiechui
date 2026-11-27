@@ -13,11 +13,10 @@ use tiechui_protocol::workspace::WorktreeEntry;
 use tiechui_protocol::{
     ApprovalDecision, ApprovalId, ApprovalRequest, BotProjectEntry, BotSyncProjectsParams,
     BotSyncProjectsResult, BotWorktreeApproveParams, BotWorktreeApproveResult, BotWorktreeItem,
-    BotWorktreeListResult, BotWorktreeReleaseParams,
-    BotWorktreeReleaseResult, BotWorktreeSendParams, BotWorktreeSendResult,
-    BotWorktreeStartParams, BotWorktreeStartResult, BotWorktreeStopParams, BotWorktreeStopResult,
-    DEFAULT_RUNTIME, EventKind, InputContent, InputDelivery, Item, KnownItem, Op, ThreadId, Turn,
-    TurnStatus,
+    BotWorktreeListResult, BotWorktreeReleaseParams, BotWorktreeReleaseResult,
+    BotWorktreeSendParams, BotWorktreeSendResult, BotWorktreeStartParams, BotWorktreeStartResult,
+    BotWorktreeStopParams, BotWorktreeStopResult, DEFAULT_RUNTIME, EventKind, InputContent,
+    InputDelivery, Item, KnownItem, Op, ThreadId, Turn, TurnStatus,
 };
 #[cfg(feature = "workspace")]
 use tiechui_session::Summary;
@@ -111,12 +110,9 @@ pub(super) async fn dispatch_action(
             exec_worktree_start(server, caller_id, caller_bot, params).await
         }
         BotSessionAction::WorktreeList(params) => {
-            let worktrees = collect_bot_worktree_items(
-                server,
-                Some(&caller_bot.id),
-                params.project.as_deref(),
-            )
-            .await?;
+            let worktrees =
+                collect_bot_worktree_items(server, Some(&caller_bot.id), params.project.as_deref())
+                    .await?;
             serde_json::to_value(BotWorktreeListResult { worktrees }).map_err(|e| e.to_string())
         }
         BotSessionAction::WorktreeSend(params) => {
@@ -246,7 +242,14 @@ fn resolve_dispatch_defaults(
     server: &Server,
     caller_bot: &BotRecord,
     params: &BotWorktreeStartParams,
-) -> Result<(String, Option<String>, Option<tiechui_protocol::ThinkingLevel>), String> {
+) -> Result<
+    (
+        String,
+        Option<String>,
+        Option<tiechui_protocol::ThinkingLevel>,
+    ),
+    String,
+> {
     let runtime = params
         .runtime
         .as_deref()
@@ -260,7 +263,11 @@ fn resolve_dispatch_defaults(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
-        .or_else(|| (runtime == caller_bot.runtime).then(|| caller_bot.model.clone()).flatten());
+        .or_else(|| {
+            (runtime == caller_bot.runtime)
+                .then(|| caller_bot.model.clone())
+                .flatten()
+        });
     let thinking = params.thinking.or(caller_bot.thinking);
     super::bots::validate_runtime_and_model(server, &runtime, model.as_deref())
         .map_err(|e| e.message)?;
@@ -302,7 +309,12 @@ fn build_bot_worktree_items(
         if !matches_worktree_filters(&entry, &projects, bot_id_filter, project_filter) {
             continue;
         }
-        items.push(assemble_worktree_item(entry, &projects, &live_snaps, &summaries));
+        items.push(assemble_worktree_item(
+            entry,
+            &projects,
+            &live_snaps,
+            &summaries,
+        ));
     }
     sort_worktree_items(&mut items);
     Ok(items)
@@ -329,9 +341,13 @@ fn matches_worktree_filters(
     let proj_name = find_project_name(projects, &entry.project_root);
     entry.project_root == raw_proj
         || proj_name.is_some_and(|n| n.eq_ignore_ascii_case(raw_proj))
-        || projects
-            .iter()
-            .any(|p| p.id == raw_proj && tiechui_workspace::is_path_within(Path::new(&entry.project_root), Path::new(&p.path)))
+        || projects.iter().any(|p| {
+            p.id == raw_proj
+                && tiechui_workspace::is_path_within(
+                    Path::new(&entry.project_root),
+                    Path::new(&p.path),
+                )
+        })
 }
 
 #[cfg(feature = "workspace")]
@@ -365,7 +381,9 @@ fn assemble_worktree_item(
         .iter()
         .find(|s| tiechui_workspace::is_path_within(&s.cwd, wt_path))
     {
-        let persisted = summaries.iter().find(|sum| sum.header.id == live.session_id);
+        let persisted = summaries
+            .iter()
+            .find(|sum| sum.header.id == live.session_id);
         let meta = persisted
             .map(|s| s.meta.clone())
             .or_else(|| tiechui_session::meta(&live.path).ok())
@@ -382,7 +400,10 @@ fn assemble_worktree_item(
             worktree,
             project_name,
             session_id: Some(ThreadId(live.session_id.clone())),
-            title: Some(resolve_display_title(meta.title.as_deref(), first_user.as_deref())),
+            title: Some(resolve_display_title(
+                meta.title.as_deref(),
+                first_user.as_deref(),
+            )),
             runtime: Some(live.runtime.clone()),
             state: live_state_name(live.state).into(),
             pending_approval_id,
@@ -391,7 +412,10 @@ fn assemble_worktree_item(
     }
     if let Some(sum) = summaries
         .iter()
-        .filter(|s| s.meta.archived_at.is_none() && tiechui_workspace::is_path_within(&s.header.cwd, wt_path))
+        .filter(|s| {
+            s.meta.archived_at.is_none()
+                && tiechui_workspace::is_path_within(&s.header.cwd, wt_path)
+        })
         .max_by_key(|s| s.modified)
     {
         let runtime = sum
@@ -459,9 +483,7 @@ async fn resolve_owned_target(
                 || item.worktree.name == target
                 || item.worktree.path == target
         })
-        .ok_or_else(|| {
-            format!("no managed worktree owned by this Bot matches '{target}'")
-        })?;
+        .ok_or_else(|| format!("no managed worktree owned by this Bot matches '{target}'"))?;
     let session_id = matched.session_id.ok_or_else(|| {
         format!(
             "worktree {} has no associated worker session",
@@ -495,7 +517,10 @@ async fn exec_worktree_send(
     })
     .await
     {
-        eprintln!("chui: failed to update worktree coordinator on {}: {}", worktree.path, err.0);
+        eprintln!(
+            "chui: failed to update worktree coordinator on {}: {}",
+            worktree.path, err.0
+        );
     }
 
     let (live, woke) = ensure_target_open(server, &target_thread).await?;
@@ -532,9 +557,12 @@ async fn exec_worktree_stop(
     if target_thread.0 == caller_id {
         return Err("refusing self-targeted stop on current bot session".into());
     }
-    let live = server
-        .live(&target_thread)
-        .map_err(|_| format!("worktree session {} is not currently running", target_thread.0))?;
+    let live = server.live(&target_thread).map_err(|_| {
+        format!(
+            "worktree session {} is not currently running",
+            target_thread.0
+        )
+    })?;
     let turn_id = active_turn_id(&live).ok_or_else(|| {
         format!(
             "worktree session {} has no active turn to interrupt",
@@ -625,7 +653,10 @@ fn resolve_pending_approval_id(
             if folded.pending_approvals.iter().any(|(cur, _)| cur == &id) {
                 Ok(id)
             } else {
-                Err(format!("approval {} is not pending on this worktree session", id.0))
+                Err(format!(
+                    "approval {} is not pending on this worktree session",
+                    id.0
+                ))
             }
         }
         None => folded
@@ -675,7 +706,10 @@ pub(super) fn on_session_event(
             tokio::spawn(async move {
                 let text = format_waiting_wakeup(&srv.home, &wt, &worker_id, &aid, &req);
                 if let Err(err) = deliver_wakeup_to_bot(&srv, &wt, &owner_bot_id, text).await {
-                    eprintln!("chui: failed to deliver waiting wakeup from {}: {err}", worker_id.0);
+                    eprintln!(
+                        "chui: failed to deliver waiting wakeup from {}: {err}",
+                        worker_id.0
+                    );
                 }
             });
         }
@@ -686,7 +720,10 @@ pub(super) fn on_session_event(
             tokio::spawn(async move {
                 let text = format_completed_wakeup(&srv.home, &wt, &worker_id, &full_turn);
                 if let Err(err) = deliver_wakeup_to_bot(&srv, &wt, &owner_bot_id, text).await {
-                    eprintln!("chui: failed to deliver completion wakeup from {}: {err}", worker_id.0);
+                    eprintln!(
+                        "chui: failed to deliver completion wakeup from {}: {err}",
+                        worker_id.0
+                    );
                 }
                 srv.close_if_unheld_idle(&worker_id).await;
             });
@@ -713,7 +750,10 @@ fn resolve_worktree_project_label(home: &Path, wt: &SessionWorktree) -> String {
     let projects = match tiechui_workspace::load_bot_projects(home) {
         Ok(list) => list,
         Err(err) => {
-            eprintln!("chui: failed to load bots/projects.json for wakeup label: {}", err.message);
+            eprintln!(
+                "chui: failed to load bots/projects.json for wakeup label: {}",
+                err.message
+            );
             Vec::new()
         }
     };
@@ -744,13 +784,7 @@ fn format_completed_wakeup(
     let summary = summarize_completed_turn(turn);
     format!(
         "<bot_worktree_notification event=\"turn_completed\" status=\"{status_key}\" session_id=\"{}\" branch=\"{}\" worktree_path=\"{}\">\n后台 Worktree 工作会话回合{status_zh}，请汇总处理结果并向用户汇报：\n- 工作会话 ID：{}\n- 所属项目：{project_label}\n- Worktree 分支：{}（基准：{}，路径：{}）\n- 回合状态：{status_zh}\n- 结果摘要：{summary}\n</bot_worktree_notification>",
-        worker_id.0,
-        wt.branch,
-        wt.path,
-        worker_id.0,
-        wt.branch,
-        wt.base_branch,
-        wt.path
+        worker_id.0, wt.branch, wt.path, worker_id.0, wt.branch, wt.base_branch, wt.path
     )
 }
 
@@ -799,7 +833,10 @@ fn describe_approval_wait(request: &ApprovalRequest) -> String {
             if detail.is_empty() {
                 format!("工具 `{tool}` 请求执行权限")
             } else {
-                format!("工具 `{tool}` 请求执行权限（{}）", compact_preview(&detail).unwrap_or(detail))
+                format!(
+                    "工具 `{tool}` 请求执行权限（{}）",
+                    compact_preview(&detail).unwrap_or(detail)
+                )
             }
         }
         ApprovalRequest::Questions { questions } => {
@@ -808,7 +845,10 @@ fn describe_approval_wait(request: &ApprovalRequest) -> String {
                 .map(|q| q.question.as_str())
                 .collect::<Vec<_>>()
                 .join("；");
-            format!("提问卡片等待用户回答：{}", compact_preview(&qs).unwrap_or(qs))
+            format!(
+                "提问卡片等待用户回答：{}",
+                compact_preview(&qs).unwrap_or(qs)
+            )
         }
         _ => "等待桌面端交互确认".into(),
     }
@@ -823,7 +863,8 @@ async fn deliver_wakeup_to_bot(
 ) -> Result<(), String> {
     let ws = server.workspace.clone();
     let bot_id = owner_bot_id.to_owned();
-    let Ok(Ok(bot)) = tokio::task::spawn_blocking(move || ws.bots().and_then(|b| b.get(&bot_id))).await
+    let Ok(Ok(bot)) =
+        tokio::task::spawn_blocking(move || ws.bots().and_then(|b| b.get(&bot_id))).await
     else {
         return Ok(());
     };
@@ -872,17 +913,16 @@ async fn resolve_wakeup_target(
     })
     .await
     {
-        eprintln!("chui: failed to repoint orphan worktree {} to main chat: {}", wt.path, err.0);
+        eprintln!(
+            "chui: failed to repoint orphan worktree {} to main chat: {}",
+            wt.path, err.0
+        );
     }
     Ok((main_id, had_other_coord))
 }
 
 #[cfg(feature = "workspace")]
-async fn is_coordinator_usable(
-    server: &Server,
-    bot: &BotRecord,
-    coord_id: &ThreadId,
-) -> bool {
+async fn is_coordinator_usable(server: &Server, bot: &BotRecord, coord_id: &ThreadId) -> bool {
     let is_main = bot.chat_session_id.as_ref() == Some(coord_id);
     if !is_main && server.live(coord_id).is_err() {
         return false;

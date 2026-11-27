@@ -1142,8 +1142,7 @@ async fn bot_worktree_dispatch_enforces_boundaries_wakes_coordinator_falls_back_
     init_git_repo(&biz_repo);
     init_git_repo(&unreg_repo);
 
-    let orphan_cmd =
-        "touch .orphan-ready && while [ ! -f .orphan-release ]; do sleep 0.02; done && echo orphan-done";
+    let orphan_cmd = "touch .orphan-ready && while [ ! -f .orphan-release ]; do sleep 0.02; done && echo orphan-done";
 
     let mock = MockServer::start().await;
     Mock::given(method("POST"))
@@ -1152,16 +1151,8 @@ async fn bot_worktree_dispatch_enforces_boundaries_wakes_coordinator_falls_back_
             sse_chat("worker-1-completed-summary"),
             sse_tool_calls(&[("w2-bash", "bash", json!({ "command": orphan_cmd }))]),
             sse_chat("worker-2-orphan-completed"),
-            sse_tool_calls(&[(
-                "w3-bash-1",
-                "bash",
-                json!({ "command": "touch .w3-step1" }),
-            )]),
-            sse_tool_calls(&[(
-                "w3-bash-2",
-                "bash",
-                json!({ "command": "touch .w3-step2" }),
-            )]),
+            sse_tool_calls(&[("w3-bash-1", "bash", json!({ "command": "touch .w3-step1" }))]),
+            sse_tool_calls(&[("w3-bash-2", "bash", json!({ "command": "touch .w3-step2" }))]),
             sse_chat("worker-3-finished-after-human-approval"),
         ]))))
         .mount(&mock)
@@ -1320,13 +1311,15 @@ async fn bot_worktree_dispatch_enforces_boundaries_wakes_coordinator_falls_back_
     let start1: tiechui_protocol::BotWorktreeStartResult =
         serde_json::from_value(start1_out["structured_content"].clone()).unwrap();
     assert!(
-        Path::new(&start1.worktree.path)
-            .starts_with(biz_repo.join(".tiechui/worktrees")),
+        Path::new(&start1.worktree.path).starts_with(biz_repo.join(".tiechui/worktrees")),
         "unexpected worktree path {}",
         start1.worktree.path
     );
     assert!(start1.worktree.branch.starts_with("tiechui/"));
-    assert_eq!(start1.worktree.owner_bot_id.as_deref(), Some(bot.id.as_str()));
+    assert_eq!(
+        start1.worktree.owner_bot_id.as_deref(),
+        Some(bot.id.as_str())
+    );
     assert_eq!(
         start1
             .worktree
@@ -1500,11 +1493,10 @@ async fn bot_worktree_dispatch_enforces_boundaries_wakes_coordinator_falls_back_
         serde_json::from_slice(&cli_start_out.stdout).unwrap();
     let worker3_id = start3.session_id.0.clone();
 
-    let EventKind::ApprovalRequested { .. } =
-        wait_thread_event(&mut client, &worker3_id, |ev| {
-            matches!(ev, EventKind::ApprovalRequested { .. })
-        })
-        .await
+    let EventKind::ApprovalRequested { .. } = wait_thread_event(&mut client, &worker3_id, |ev| {
+        matches!(ev, EventKind::ApprovalRequested { .. })
+    })
+    .await
     else {
         unreachable!();
     };
@@ -1612,12 +1604,9 @@ async fn bot_worktree_dispatch_enforces_boundaries_wakes_coordinator_falls_back_
     assert!(Path::new(&start2.worktree.path).is_dir());
     assert!(Path::new(&start3.worktree.path).is_dir());
 
-    let listed_sessions: Vec<tiechui_protocol::app::SessionSummary> = serde_json::from_value(
-        client
-            .ok("session/list", json!({ "cwd": &biz_repo }))
-            .await,
-    )
-    .unwrap();
+    let listed_sessions: Vec<tiechui_protocol::app::SessionSummary> =
+        serde_json::from_value(client.ok("session/list", json!({ "cwd": &biz_repo })).await)
+            .unwrap();
     let wt_sessions: Vec<_> = listed_sessions
         .iter()
         .filter_map(|s| s.worktree.as_ref())

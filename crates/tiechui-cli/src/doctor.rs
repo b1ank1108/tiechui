@@ -156,6 +156,89 @@ fn is_bot_workspace_dir(relative: &Path) -> bool {
     relative.starts_with("bots") && relative.components().count() == 2
 }
 
+fn is_bot_group_dir(relative: &Path) -> bool {
+    relative.starts_with("bot-groups") && relative.components().count() == 2
+}
+
+fn is_bot_group_log_filename(name: &str) -> bool {
+    name == "messages.jsonl" || (name.starts_with("thread-") && name.ends_with(".jsonl"))
+}
+
+fn check_bot_group_log(path: &Path, findings: &mut Vec<String>) -> Result<()> {
+    let reader = BufReader::new(File::open(path)?);
+    for line_res in reader.lines() {
+        let line = line_res?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        if serde_json::from_str::<tiechui_protocol::app::BotGroupMessage>(&line).is_err() {
+            findings.push(format!(
+                "{}: invalid bot group message line",
+                path.display()
+            ));
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn validate_bot_group_json(path: &Path, findings: &mut Vec<String>) {
+    let group_json = path.join("group.json");
+    let slug = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    let valid_group = fs::read(&group_json)
+        .ok()
+        .and_then(|bytes| {
+            serde_json::from_slice::<tiechui_protocol::app::BotGroupDiskRecord>(&bytes).ok()
+        })
+        .is_some_and(|disk| disk.validate(slug).is_ok());
+    if !valid_group {
+        findings.push(format!(
+            "{}: invalid group.json schema",
+            group_json.display()
+        ));
+    }
+}
+
+fn check_bot_group_entry(entry_path: &Path, findings: &mut Vec<String>) -> Result<()> {
+    let meta = fs::symlink_metadata(entry_path)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        findings.push(format!(
+            "{}: expected a regular profile file",
+            entry_path.display()
+        ));
+        return Ok(());
+    }
+    mode(entry_path, 0o600, findings)?;
+    let Some(name) = entry_path.file_name().and_then(|n| n.to_str()) else {
+        return Ok(());
+    };
+    if name == "group.json" {
+        return Ok(());
+    }
+    if is_bot_group_log_filename(name) {
+        check_bot_group_log(entry_path, findings)?;
+    } else {
+        findings.push(format!(
+            "{}: unexpected file in bot group directory",
+            entry_path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn check_bot_group_dir(
+    path: &Path,
+    findings: &mut Vec<String>,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    validate_bot_group_json(path, findings);
+    for entry in fs::read_dir(path)? {
+        check(cancel)?;
+        check_bot_group_entry(&entry?.path(), findings)?;
+    }
+    Ok(())
+}
+
 fn check_bot_dir(path: &Path, findings: &mut Vec<String>) -> Result<()> {
     let bot_json = path.join("bot.json");
     let meta = match fs::symlink_metadata(&bot_json) {
@@ -318,6 +401,7 @@ fn is_bot_session_credential(relative: &Path) -> bool {
 fn is_private_metadata_only(relative: &Path) -> bool {
     relative == Path::new("secrets.env")
         || relative == Path::new("bots/.lock")
+        || relative == Path::new("bot-groups/.lock")
         || relative.starts_with("mcp-oauth")
         || relative.starts_with("tokens")
         || is_bot_session_credential(relative)
@@ -336,6 +420,9 @@ fn walk_dir(
     }
     if is_bot_workspace_dir(relative) {
         return check_bot_dir(path, findings);
+    }
+    if is_bot_group_dir(relative) {
+        return check_bot_group_dir(path, findings, cancel);
     }
     for entry in fs::read_dir(path)? {
         let path = entry?.path();

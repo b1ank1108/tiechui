@@ -976,12 +976,11 @@ impl tiechui_plugin_api::ContextProvider for BotContextProvider {
             return Err(tiechui_plugin_api::ToolError("Operation aborted".into()));
         }
         let home = self.home.clone();
-        let projects = tokio::task::spawn_blocking(move || {
-            tiechui_workspace::load_bot_projects(&home)
-        })
-        .await
-        .ok()
-        .and_then(Result::ok);
+        let projects =
+            tokio::task::spawn_blocking(move || tiechui_workspace::load_bot_projects(&home))
+                .await
+                .ok()
+                .and_then(Result::ok);
         let mut out = match projects {
             Some(list) => self.ctx.render_fragments_with_projects(&list),
             None => self.ctx.render_fragments(),

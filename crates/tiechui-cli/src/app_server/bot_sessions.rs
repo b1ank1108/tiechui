@@ -545,6 +545,10 @@ pub(super) fn active_turn_id(live: &Live) -> Option<TurnId> {
     active_turn_id_in_events(&events)
 }
 
+pub(super) fn fold_snapshot_turns(events: &[Event]) -> Vec<Turn> {
+    fold_snapshot_events(events).turns
+}
+
 pub(super) fn active_turn_id_in_events(events: &[Event]) -> Option<TurnId> {
     let mut current = None;
     for ev in events {

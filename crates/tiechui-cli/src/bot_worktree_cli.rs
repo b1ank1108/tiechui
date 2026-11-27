@@ -154,11 +154,16 @@ fn parse_cli_approve(args: &ArgMatches) -> Result<BotSessionAction, String> {
     } else {
         ApprovalDecision::AllowOnce
     };
-    Ok(BotSessionAction::WorktreeApprove(BotWorktreeApproveParams {
-        target: required_arg(args, "target")?,
-        approval_id: args.get_one::<String>("approval_id").cloned().map(ApprovalId),
-        decision,
-    }))
+    Ok(BotSessionAction::WorktreeApprove(
+        BotWorktreeApproveParams {
+            target: required_arg(args, "target")?,
+            approval_id: args
+                .get_one::<String>("approval_id")
+                .cloned()
+                .map(ApprovalId),
+            decision,
+        },
+    ))
 }
 
 fn opt_str_field(args: &Value, key: &str) -> Option<String> {
@@ -220,11 +225,13 @@ pub(super) fn parse_worktree_tool_approve(args: &Value) -> Result<BotSessionActi
             )));
         }
     };
-    Ok(BotSessionAction::WorktreeApprove(BotWorktreeApproveParams {
-        target: str_field(args, "target")?,
-        approval_id: opt_str_field(args, "approval_id").map(ApprovalId),
-        decision,
-    }))
+    Ok(BotSessionAction::WorktreeApprove(
+        BotWorktreeApproveParams {
+            target: str_field(args, "target")?,
+            approval_id: opt_str_field(args, "approval_id").map(ApprovalId),
+            decision,
+        },
+    ))
 }
 
 pub(super) fn format_worktree_start(value: &Value) -> String {
@@ -258,10 +265,7 @@ pub(super) fn format_worktree_list(value: &Value) -> String {
 }
 
 fn format_worktree_item(item: &BotWorktreeItem) -> String {
-    let sess = item
-        .session_id
-        .as_ref()
-        .map_or("none", |id| id.0.as_str());
+    let sess = item.session_id.as_ref().map_or("none", |id| id.0.as_str());
     let proj = item
         .project_name
         .as_deref()

@@ -436,6 +436,36 @@ async fn create_main_chat_session(
 }
 
 #[cfg(feature = "workspace")]
+pub(super) fn create_bot_member_session(
+    home: &Path,
+    bot: &BotRecord,
+    title: &str,
+    cancel: &CancellationToken,
+) -> Result<(ThreadId, String), String> {
+    let mut store = if bot.runtime == DEFAULT_RUNTIME {
+        SessionStore::create(home, &bot.path, cancel)
+    } else {
+        SessionStore::create_for_runtime(home, &bot.path, &bot.runtime, cancel)
+    }
+    .map_err(|e| e.to_string())?;
+    seed_session_defaults(
+        &mut store,
+        &bot.runtime,
+        bot.model.as_deref(),
+        bot.thinking,
+        bot.permission_mode.as_deref(),
+        cancel,
+    )?;
+    tiechui_session::update_meta(store.path(), |meta| {
+        meta.title = Some(title.to_owned());
+    })
+    .map_err(|e| e.to_string())?;
+    let id = ThreadId(store.header().id.clone());
+    let path = store.path().display().to_string();
+    Ok((id, path))
+}
+
+#[cfg(feature = "workspace")]
 fn seed_session_defaults(
     store: &mut SessionStore,
     runtime: &str,
@@ -590,7 +620,8 @@ async fn is_main_session_present(server: &Server, bot_dir: &Path, id: &ThreadId)
     let dir = bot_dir.to_path_buf();
     let id = id.clone();
     tokio::task::spawn_blocking(move || {
-        let Some(path) = resolve_session_path(&home, &dir, &id, live_path, &CancellationToken::new())
+        let Some(path) =
+            resolve_session_path(&home, &dir, &id, live_path, &CancellationToken::new())
         else {
             return false;
         };
@@ -605,6 +636,7 @@ async fn is_main_session_present(server: &Server, bot_dir: &Path, id: &ThreadId)
 #[cfg(feature = "workspace")]
 async fn delete(server: &Arc<Server>, params: Value) -> Reply {
     let params: BotDeleteParams = parse(params)?;
+    super::bot_groups::on_bot_deleting(server, &params.bot_id).await?;
     let _guard = server.bots_lock.lock().await;
     let check_id = params.bot_id.clone();
     let bot_dir = run_bot_op(server, move |bots| bots.verify_delete_target(&check_id)).await?;
@@ -730,48 +762,61 @@ fn collect_bot_summaries(
         .iter()
         .map(|s| (s.thread_id.clone(), s.state))
         .collect();
+    let group_sessions = tiechui_workspace::BotGroupRegistry::new(home.to_path_buf())
+        .all_group_session_ids()
+        .unwrap_or_default();
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for summary in persisted {
         let item = summary_from_persisted(summary, &live_map);
         seen.insert(item.thread_id.clone());
+        if chat_id != Some(&item.thread_id) && group_sessions.contains(&item.thread_id) {
+            continue;
+        }
         out.push(item);
     }
-    append_unspoken_sessions(
+    let unspoken_ctx = UnspokenSessionsCtx {
         home,
         bot_dir,
         chat_id,
-        live_sessions,
-        &mut seen,
-        &mut out,
+        group_sessions: &group_sessions,
         cancel,
-    );
+    };
+    append_unspoken_sessions(&unspoken_ctx, live_sessions, &mut seen, &mut out);
     out.retain(|item| include_archived || item.archived_at.is_none());
     sort_bot_summaries(&mut out);
     Ok(out)
 }
 
 #[cfg(feature = "workspace")]
+struct UnspokenSessionsCtx<'a> {
+    home: &'a Path,
+    bot_dir: &'a Path,
+    chat_id: Option<&'a ThreadId>,
+    group_sessions: &'a HashSet<ThreadId>,
+    cancel: &'a CancellationToken,
+}
+
+#[cfg(feature = "workspace")]
 fn append_unspoken_sessions(
-    home: &Path,
-    bot_dir: &Path,
-    chat_id: Option<&ThreadId>,
+    ctx: &UnspokenSessionsCtx<'_>,
     live_sessions: &[LiveBotSession],
     seen: &mut HashSet<ThreadId>,
     out: &mut Vec<SessionSummary>,
-    cancel: &CancellationToken,
 ) {
     for live in live_sessions {
         if seen.insert(live.thread_id.clone())
-            && let Some(item) = summary_from_header_file(&live.path, Some(live.state), cancel)
+            && (ctx.chat_id == Some(&live.thread_id)
+                || !ctx.group_sessions.contains(&live.thread_id))
+            && let Some(item) = summary_from_header_file(&live.path, Some(live.state), ctx.cancel)
         {
             out.push(item);
         }
     }
-    if let Some(main_id) = chat_id
+    if let Some(main_id) = ctx.chat_id
         && !seen.contains(main_id)
-        && let Some(path) = resolve_session_path(home, bot_dir, main_id, None, cancel)
-        && let Some(item) = summary_from_header_file(&path, None, cancel)
+        && let Some(path) = resolve_session_path(ctx.home, ctx.bot_dir, main_id, None, ctx.cancel)
+        && let Some(item) = summary_from_header_file(&path, None, ctx.cancel)
     {
         seen.insert(main_id.clone());
         out.push(item);
