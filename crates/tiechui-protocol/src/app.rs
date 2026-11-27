@@ -13,6 +13,8 @@ use crate::{
     ThinkingLevel, ThreadId,
 };
 
+pub use crate::bot_worktree::*;
+
 pub const APP_PROTOCOL_VERSION: u32 = 1;
 pub const APP_MIN_COMPATIBLE_VERSION: u32 = 1;
 
@@ -135,6 +137,14 @@ pub struct SessionWorktree {
     pub name: String,
     pub branch: String,
     pub base_branch: String,
+    /// Owning Bot id while this worktree belongs to a Bot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub owner_bot_id: Option<String>,
+    /// Originating Bot session id notified on background completion or approval wait.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub coordinator_session_id: Option<ThreadId>,
 }
 
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]

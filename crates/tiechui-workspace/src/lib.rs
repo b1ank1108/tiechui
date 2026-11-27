@@ -1,6 +1,7 @@
 //! Files, Git and terminals under project roots for `chui app-server` clients. Independent
 //! of the agent: each call names its root, and notifications go to a [`Sink`].
 
+mod bot_projects;
 mod bots;
 mod fs;
 mod git;
@@ -22,6 +23,10 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+pub use bot_projects::{
+    BOT_PROJECTS_FILENAME, bot_projects_file_path, load_bot_projects,
+    resolve_registered_bot_project, sync_bot_projects,
+};
 pub use bots::{
     BotError, BotErrorKind, BotPromptContext, BotRegistry, BotResult, MEMORY_PROMPT_MAX_LINES,
     bot_for_cwd, is_path_within, is_under_bots_root, list_bots, load_bot_prompt_context,
@@ -39,10 +44,11 @@ use tiechui_protocol::workspace::{
 };
 pub use transfer::stat_many;
 pub use worktree::{
-    CreateWorktreeOptions, create_worktree_with_env, create_worktree_with_options,
-    ensure_worktree_checkout, list_worktrees_with_env, managed_worktree_with_env,
-    project_worktree_paths, prune_orphan_worktree_records, remove_worktree_with_env,
-    session_worktree, worktree_project_root,
+    CreateWorktreeOptions, create_bot_worktree_with_options, create_worktree_with_env,
+    create_worktree_with_options, ensure_worktree_checkout, list_worktrees_with_env,
+    managed_worktree_with_env, project_worktree_paths, prune_orphan_worktree_records,
+    release_all_bot_worktrees, release_worktree_bot_owner, remove_worktree_with_env,
+    session_worktree, update_worktree_coordinator, worktree_project_root,
 };
 pub use worktree_cleanup::{
     LiveWorktreeSession, WorktreeCleanupPolicy, cleanup_worktrees, cleanup_worktrees_with_env,

@@ -5,18 +5,23 @@ use std::io::{ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 
+use tiechui_protocol::BotProjectEntry;
 use tiechui_protocol::DEFAULT_RUNTIME;
 use tiechui_protocol::app::{
     BotCreateParams, BotDeleteResult, BotDiskRecord, BotRecord, BotSessionDefaults,
     BotUpdateParams, is_valid_bot_slug, validate_bot_name_str,
 };
 
+use crate::bot_projects::{
+    bot_projects_file_path, load_bot_projects, render_agents_worktree_section,
+    render_bot_projects_fragment,
+};
 use crate::ports::{clean_path, resolve_existing_prefix};
 use crate::worktree::{now_ms, random_short_id, remove_worktree_dir_safely, with_file_lock};
 use crate::{Error, Result, fail, lock};
 
 pub const MEMORY_PROMPT_MAX_LINES: usize = 200;
-const BOTS_LOCK_FILENAME: &str = ".lock";
+pub(crate) const BOTS_LOCK_FILENAME: &str = ".lock";
 const BOT_JSON_FILENAME: &str = "bot.json";
 const MAX_SLUG_BASE_LEN: usize = 48;
 
@@ -85,10 +90,16 @@ pub struct BotPromptContext {
     pub memory_excerpt: Option<String>,
     pub memory_full: Option<String>,
     pub memory_remaining_lines: usize,
+    pub projects_path: PathBuf,
+    pub projects: Vec<BotProjectEntry>,
 }
 
 impl BotPromptContext {
     pub fn render_fragments(&self) -> Vec<String> {
+        self.render_fragments_with_projects(&self.projects)
+    }
+
+    pub fn render_fragments_with_projects(&self, projects: &[BotProjectEntry]) -> Vec<String> {
         let mut out = Vec::new();
         if let Some(soul) = &self.soul {
             out.push(format!(
@@ -104,6 +115,14 @@ impl BotPromptContext {
                 memory,
                 self.memory_remaining_lines,
             ));
+        }
+        if let Some(projects_frag) = render_bot_projects_fragment(
+            &self.projects_path,
+            projects,
+            escape_xml_attr,
+            escape_fence_body,
+        ) {
+            out.push(projects_frag);
         }
         out
     }
@@ -132,7 +151,8 @@ fn escape_closing_tag(text: &str, needle_lower: &str) -> String {
 
 fn escape_fence_body(text: &str) -> String {
     let step = escape_closing_tag(text, "</bot_soul");
-    escape_closing_tag(&step, "</bot_memory")
+    let step = escape_closing_tag(&step, "</bot_memory");
+    escape_closing_tag(&step, "</bot_projects")
 }
 
 fn render_memory_fragment(path: &Path, excerpt: &str, remaining: usize) -> String {
@@ -215,7 +235,8 @@ impl BotRegistry {
                 created_at: now,
                 updated_at: now,
             };
-            init_bot_directory(&bot_dir, description.as_deref(), &record, chui_exe)?;
+            let projects = load_bot_projects(&self.home)?;
+            init_bot_directory(&bot_dir, description.as_deref(), &record, chui_exe, &projects)?;
             Ok(record)
         })?;
         self.remember(std::slice::from_ref(&created));
@@ -234,12 +255,30 @@ impl BotRegistry {
                     BotError::invalid(format!("bot {} does not exist", params.bot_id))
                 })?;
             apply_bot_update(&mut bot, params, &existing)?;
+            let projects = load_bot_projects(&self.home)?;
             tiechui_config::private::create_dir_all(&bot.path)?;
-            write_managed_files(&bot.path, &bot, chui_exe)?;
+            write_managed_files(&bot.path, &bot, chui_exe, &projects)?;
             Ok(bot)
         })?;
         self.remember(std::slice::from_ref(&updated));
         Ok(updated)
+    }
+
+    pub fn refresh_all_managed_files(&self, chui_exe: &Path) -> BotResult<()> {
+        let root = bots_root(&self.home)?;
+        if !root.is_dir() {
+            return Ok(());
+        }
+        with_bot_file_lock(&root.join(BOTS_LOCK_FILENAME), || {
+            let bots = list_bots(&self.home)?;
+            let projects = load_bot_projects(&self.home)?;
+            for bot in &bots {
+                if bot.path.is_dir() {
+                    write_managed_files(&bot.path, bot, chui_exe, &projects)?;
+                }
+            }
+            Ok(())
+        })
     }
 
     pub fn verify_delete_target(&self, bot_id: &str) -> BotResult<PathBuf> {
@@ -267,7 +306,10 @@ impl BotRegistry {
     }
 }
 
-fn with_bot_file_lock<T>(lock_path: &Path, action: impl FnOnce() -> BotResult<T>) -> BotResult<T> {
+pub(crate) fn with_bot_file_lock<T>(
+    lock_path: &Path,
+    action: impl FnOnce() -> BotResult<T>,
+) -> BotResult<T> {
     let mut inner: Option<BotResult<T>> = None;
     with_file_lock(lock_path, || {
         inner = Some(action());
@@ -276,7 +318,7 @@ fn with_bot_file_lock<T>(lock_path: &Path, action: impl FnOnce() -> BotResult<T>
     inner.ok_or_else(|| BotError::internal("bot file lock callback did not run"))?
 }
 
-fn bots_root(home: &Path) -> BotResult<PathBuf> {
+pub(crate) fn bots_root(home: &Path) -> BotResult<PathBuf> {
     let abs = if home.is_absolute() {
         home.to_path_buf()
     } else {
@@ -285,7 +327,7 @@ fn bots_root(home: &Path) -> BotResult<PathBuf> {
     Ok(clean_path(&abs).join("bots"))
 }
 
-fn ensure_bots_root(home: &Path) -> BotResult<PathBuf> {
+pub(crate) fn ensure_bots_root(home: &Path) -> BotResult<PathBuf> {
     let root = bots_root(home)?;
     tiechui_config::private::create_dir_all(home)?;
     tiechui_config::private::create_dir_all(&root)?;
@@ -443,12 +485,13 @@ fn init_bot_directory(
     description: Option<&str>,
     record: &BotRecord,
     chui_exe: &Path,
+    projects: &[BotProjectEntry],
 ) -> Result<()> {
     tiechui_config::private::create_dir_all(bot_dir)?;
     fs::create_dir_all(bot_dir.join("memory"))?;
     write_seed_if_missing(&bot_dir.join("SOUL.md"), &render_soul_seed(description))?;
     write_seed_if_missing(&bot_dir.join("MEMORY.md"), MEMORY_SEED)?;
-    write_managed_files(bot_dir, record, chui_exe)
+    write_managed_files(bot_dir, record, chui_exe, projects)
 }
 
 const MEMORY_SEED: &str = "# 长期记忆\n\n<!-- 按行记录值得跨会话保留的关键事实与偏好，一行一条；专题内容放入 memory/ 目录并在下方留相对路径索引。 -->\n";
@@ -469,10 +512,11 @@ fn format_exe_for_shell(chui_exe: &Path) -> String {
     }
 }
 
-fn render_agents_md(record: &BotRecord, chui_exe: &Path) -> String {
+fn render_agents_md(record: &BotRecord, chui_exe: &Path, projects: &[BotProjectEntry]) -> String {
     let exe = format_exe_for_shell(chui_exe);
+    let worktree_section = render_agents_worktree_section(&exe, projects);
     format!(
-        "# Bot：{name}\n\n你是常驻助手「{name}」，当前目录是你的专属主目录。\n\n## 目录约定\n\n- `SOUL.md`：你的人格设定、角色职责、交流方式与边界。启动或执行任务前先阅读并遵守其中的约定；除非用户明确要求调整角色设定，否则不要擅自改写 `SOUL.md`。\n- `MEMORY.md`：跨会话长期记忆索引，按行记录关键事实与用户偏好（一行一条，保持精炼）。发现值得长期保留的新事实时及时更新 `MEMORY.md`，过时条目直接修订或删除。\n- `memory/`：存放按主题拆分的详细笔记文件，并在 `MEMORY.md` 中保留相对路径索引。\n- `AGENTS.md` / `CLAUDE.md` / `bot.json`：由系统维护的受管文件，请勿手动修改。\n\n## 同机会话查看与干预\n\n你可以通过以下命令查看或干预当前主机上的其他会话（需要具备当前 Bot 会话凭据）：\n\n- 列举同机会话：`{exe} bot session list`\n- 读取会话最近消息：`{exe} bot session read <session_id>`\n- 向会话发送或插话：`{exe} bot session send <session_id> \"<message>\"`\n- 中止运行中回合：`{exe} bot session stop <session_id>`\n\n不要对当前会话自身执行 `send` 或 `stop`。\n",
+        "# Bot：{name}\n\n你是常驻助手「{name}」，当前目录是你的专属主目录。\n\n## 目录约定\n\n- `SOUL.md`：你的人格设定、角色职责、交流方式与边界。启动或执行任务前先阅读并遵守其中的约定；除非用户明确要求调整角色设定，否则不要擅自改写 `SOUL.md`。\n- `MEMORY.md`：跨会话长期记忆索引，按行记录关键事实与用户偏好（一行一条，保持精炼）。发现值得长期保留的新事实时及时更新 `MEMORY.md`，过时条目直接修订或删除。\n- `memory/`：存放按主题拆分的详细笔记文件，并在 `MEMORY.md` 中保留相对路径索引。\n- `AGENTS.md` / `CLAUDE.md` / `bot.json`：由系统维护的受管文件，请勿手动修改。\n\n## 同机会话查看与干预\n\n你可以通过以下命令查看或干预当前主机上的其他会话（需要具备当前 Bot 会话凭据）：\n\n- 列举同机会话：`{exe} bot session list`\n- 读取会话最近消息：`{exe} bot session read <session_id>`\n- 向会话发送或插话：`{exe} bot session send <session_id> \"<message>\"`\n- 中止运行中回合：`{exe} bot session stop <session_id>`\n\n不要对当前会话自身执行 `send` 或 `stop`。\n{worktree_section}",
         name = record.name
     )
 }
@@ -489,14 +533,19 @@ fn write_seed_if_missing(path: &Path, content: &str) -> Result<()> {
     }
 }
 
-fn write_managed_files(bot_dir: &Path, record: &BotRecord, chui_exe: &Path) -> Result<()> {
+fn write_managed_files(
+    bot_dir: &Path,
+    record: &BotRecord,
+    chui_exe: &Path,
+    projects: &[BotProjectEntry],
+) -> Result<()> {
     let disk = BotDiskRecord::from_record(record);
     let mut json_bytes = serde_json::to_vec_pretty(&disk)?;
     json_bytes.push(b'\n');
     write_atomic_file(&bot_dir.join(BOT_JSON_FILENAME), &json_bytes, true)?;
     write_atomic_file(
         &bot_dir.join("AGENTS.md"),
-        render_agents_md(record, chui_exe).as_bytes(),
+        render_agents_md(record, chui_exe, projects).as_bytes(),
         false,
     )?;
     write_atomic_file(&bot_dir.join("CLAUDE.md"), b"@AGENTS.md\n", false)
@@ -533,7 +582,7 @@ fn open_temp_atomic(tmp: &Path, private_mode: bool) -> Result<fs::File> {
     Ok(file)
 }
 
-fn write_atomic_file(target: &Path, bytes: &[u8], private_mode: bool) -> Result<()> {
+pub(crate) fn write_atomic_file(target: &Path, bytes: &[u8], private_mode: bool) -> Result<()> {
     ensure_not_symlink(target)?;
     let parent = target
         .parent()
@@ -741,6 +790,8 @@ pub fn load_bot_prompt_context(home: &Path, cwd: &Path) -> Result<Option<BotProm
         Some(full) => slice_memory_lines(full),
         None => (None, 0),
     };
+    let projects_path = bot_projects_file_path(home).map_err(|e| Error(e.message))?;
+    let projects = load_bot_projects(home).map_err(|e| Error(e.message))?;
     Ok(Some(BotPromptContext {
         bot_name: bot.name,
         soul_path,
@@ -749,6 +800,8 @@ pub fn load_bot_prompt_context(home: &Path, cwd: &Path) -> Result<Option<BotProm
         memory_excerpt,
         memory_full,
         memory_remaining_lines,
+        projects_path,
+        projects,
     }))
 }
 

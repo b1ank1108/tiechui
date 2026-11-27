@@ -253,6 +253,7 @@ async fn dispatch_action(
             let id = reject_self_target(caller_id, &session_id)?;
             exec_stop(server, &id).await
         }
+        other => super::bot_worktrees::dispatch_action(server, caller_id, caller_bot, other).await,
     }
 }
 
@@ -498,21 +499,23 @@ fn bot_id_for_cwd(bots: &[BotRecord], cwd: &Path) -> Option<String> {
     }
 }
 
-struct LiveSessionSnap {
-    session_id: String,
-    path: PathBuf,
-    cwd: PathBuf,
-    runtime: String,
-    state: LiveState,
-    folded: FoldedSnapshot,
+pub(super) struct LiveSessionSnap {
+    pub(super) session_id: String,
+    pub(super) path: PathBuf,
+    pub(super) cwd: PathBuf,
+    pub(super) runtime: String,
+    pub(super) state: LiveState,
+    pub(super) folded: FoldedSnapshot,
 }
 
-struct FoldedSnapshot {
-    turns: Vec<Turn>,
-    in_flight_tools: Vec<String>,
+pub(super) struct FoldedSnapshot {
+    pub(super) turns: Vec<Turn>,
+    pub(super) in_flight_tools: Vec<String>,
+    #[cfg_attr(not(feature = "workspace"), allow(dead_code))]
+    pub(super) pending_approvals: Vec<(ApprovalId, String)>,
 }
 
-fn snapshot_open_sessions(server: &Server) -> Vec<LiveSessionSnap> {
+pub(super) fn snapshot_open_sessions(server: &Server) -> Vec<LiveSessionSnap> {
     lock(&server.sessions)
         .iter()
         .map(|(thread_id, live)| snapshot_one_live(thread_id, live))
@@ -534,7 +537,7 @@ fn snapshot_one_live(thread_id: &ThreadId, live: &Live) -> LiveSessionSnap {
     }
 }
 
-fn active_turn_id(live: &Live) -> Option<TurnId> {
+pub(super) fn active_turn_id(live: &Live) -> Option<TurnId> {
     let events = lock(&live.projection).snapshot();
     active_turn_id_in_events(&events)
 }
@@ -551,7 +554,7 @@ fn active_turn_id_in_events(events: &[Event]) -> Option<TurnId> {
     current
 }
 
-fn fold_snapshot_events(events: &[Event]) -> FoldedSnapshot {
+pub(super) fn fold_snapshot_events(events: &[Event]) -> FoldedSnapshot {
     let mut state = SnapshotFoldState::default();
     for ev in events {
         state.apply(&ev.event);
@@ -680,6 +683,7 @@ impl SnapshotFoldState {
         FoldedSnapshot {
             turns: self.completed,
             in_flight_tools,
+            pending_approvals: self.pending_approvals,
         }
     }
 }
@@ -780,7 +784,7 @@ fn push_unique(list: &mut Vec<String>, value: &str) {
     }
 }
 
-fn live_state_name(state: LiveState) -> &'static str {
+pub(super) fn live_state_name(state: LiveState) -> &'static str {
     match state {
         LiveState::Running => "running",
         LiveState::Waiting => "waiting",
@@ -798,7 +802,7 @@ fn turn_status_name(status: TurnStatus) -> &'static str {
     }
 }
 
-fn compact_preview(raw: &str) -> Option<String> {
+pub(super) fn compact_preview(raw: &str) -> Option<String> {
     let single = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     if single.is_empty() {
         return None;
@@ -812,7 +816,7 @@ fn compact_preview(raw: &str) -> Option<String> {
     }
 }
 
-fn resolve_display_title(title: Option<&str>, fallback: Option<&str>) -> String {
+pub(super) fn resolve_display_title(title: Option<&str>, fallback: Option<&str>) -> String {
     title
         .and_then(compact_preview)
         .or_else(|| fallback.and_then(compact_preview))
@@ -830,7 +834,7 @@ fn user_content_text(content: &[InputContent]) -> String {
         .join("\n")
 }
 
-fn first_user_in_turns(turns: &[Turn]) -> Option<String> {
+pub(super) fn first_user_in_turns(turns: &[Turn]) -> Option<String> {
     turns
         .iter()
         .flat_map(|t| &t.items)
@@ -1192,7 +1196,7 @@ fn summarize_tool_output(output: &Value, is_error: bool) -> String {
     format!("{prefix}{text}")
 }
 
-fn find_session_file_sync(
+pub(super) fn find_session_file_sync(
     home: &Path,
     session_id: &str,
     cancel: &CancellationToken,
@@ -1261,7 +1265,7 @@ async fn exec_send(
     .map_err(|e| e.to_string())
 }
 
-async fn ensure_target_open(
+pub(super) async fn ensure_target_open(
     server: &Arc<Server>,
     target_thread: &ThreadId,
 ) -> Result<(Arc<Live>, bool), String> {
@@ -1283,7 +1287,7 @@ async fn ensure_target_open(
     Ok((live, true))
 }
 
-fn choose_send_delivery(live: &Live, woke: bool) -> (InputDelivery, &'static str) {
+pub(super) fn choose_send_delivery(live: &Live, woke: bool) -> (InputDelivery, &'static str) {
     if active_turn_id(live).is_some() {
         if live.capabilities.steering == SteeringMode::Inject {
             (InputDelivery::Steer, "steer")

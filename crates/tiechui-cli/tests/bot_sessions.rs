@@ -1106,3 +1106,555 @@ async fn live_open_idle_session_preserves_completed_turns_clears_resolved_approv
 
     let _ = client.finish().await;
 }
+
+fn init_git_repo(dir: &Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    for args in [
+        &["init", "-b", "main"][..],
+        &["config", "user.name", "Tiechui Test"][..],
+        &["config", "user.email", "test@example.com"][..],
+    ] {
+        let st = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(st.success());
+    }
+    std::fs::write(dir.join("README.md"), "# Sample Biz\n").unwrap();
+    for args in [&["add", "."][..], &["commit", "-m", "init"][..]] {
+        let st = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(st.success());
+    }
+}
+
+#[tokio::test]
+async fn bot_worktree_dispatch_enforces_boundaries_wakes_coordinator_falls_back_to_main_blocks_cli_allow_and_releases_on_delete()
+ {
+    let temp = TempDir::new().unwrap();
+    let home = temp.path().join("profile");
+    let biz_repo = temp.path().join("sample-biz");
+    let unreg_repo = temp.path().join("unregistered-repo");
+    init_git_repo(&biz_repo);
+    init_git_repo(&unreg_repo);
+
+    let orphan_cmd =
+        "touch .orphan-ready && while [ ! -f .orphan-release ]; do sleep 0.02; done && echo orphan-done";
+
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/alpha/v1/chat/completions"))
+        .respond_with(SequenceSse(Mutex::new(VecDeque::from(vec![
+            sse_chat("worker-1-completed-summary"),
+            sse_tool_calls(&[("w2-bash", "bash", json!({ "command": orphan_cmd }))]),
+            sse_chat("worker-2-orphan-completed"),
+            sse_tool_calls(&[(
+                "w3-bash-1",
+                "bash",
+                json!({ "command": "touch .w3-step1" }),
+            )]),
+            sse_tool_calls(&[(
+                "w3-bash-2",
+                "bash",
+                json!({ "command": "touch .w3-step2" }),
+            )]),
+            sse_chat("worker-3-finished-after-human-approval"),
+        ]))))
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/beta/v1/chat/completions"))
+        .respond_with(SequenceSse(Mutex::new(VecDeque::from(vec![
+            sse_tool_calls(&[
+                (
+                    "bad-unreg",
+                    "bot_worktree_start",
+                    json!({
+                        "project": unreg_repo.display().to_string(),
+                        "prompt": "should fail"
+                    }),
+                ),
+                (
+                    "good-start-1",
+                    "bot_worktree_start",
+                    json!({
+                        "project": "sample-biz",
+                        "prompt": "检查 README 并给出摘要",
+                        "model": "alpha/m1"
+                    }),
+                ),
+            ]),
+            sse_chat("dispatched-worker-1"),
+            sse_chat("coord-summarized-worker-1"),
+            sse_tool_calls(&[(
+                "good-start-2",
+                "bot_worktree_start",
+                json!({
+                    "project": biz_repo.display().to_string(),
+                    "prompt": "执行慢任务验证孤儿回退",
+                    "model": "alpha/m1"
+                }),
+            )]),
+            sse_chat("dispatched-worker-2"),
+            sse_chat("bot-add-2-noted-waiting"),
+            sse_chat("main-chat-summarized-orphan-worker-2"),
+            sse_chat("main-chat-saw-w3-waiting-1"),
+            sse_chat("main-chat-saw-w3-waiting-2"),
+            sse_chat("main-chat-summarized-worker-3"),
+        ]))))
+        .mount(&mock)
+        .await;
+
+    write_providers_and_config(&home, &mock.uri(), &mock.uri());
+    let mut client = spawn_app_server(temp.path(), &home, &biz_repo);
+
+    let synced: tiechui_protocol::BotSyncProjectsResult = serde_json::from_value(
+        client
+            .ok(
+                "bots/sync_projects",
+                json!({
+                    "projects": [{
+                        "id": "proj-biz",
+                        "name": "sample-biz",
+                        "path": biz_repo.display().to_string(),
+                    }]
+                }),
+            )
+            .await,
+    )
+    .unwrap();
+    assert_eq!(synced.projects.len(), 1);
+    assert_mode_0600(&home.join("bots/projects.json"));
+
+    let reg_snap: Snapshot = serde_json::from_value(
+        client
+            .ok(
+                "session/open",
+                json!({ "cwd": &biz_repo, "mode": "yolo", "model": "alpha/m1" }),
+            )
+            .await,
+    )
+    .unwrap();
+    assert!(reg_snap.worktree.is_none());
+    let no_cred_cli = Command::new(env!("CARGO_BIN_EXE_chui"))
+        .env("HOME", temp.path())
+        .env("TIECHUI_HOME", &home)
+        .env_remove("CHUI_BOT_SESSION_FILE")
+        .args(["bot", "worktree", "start", "sample-biz", "nope"])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(no_cred_cli.status.code(), Some(2));
+
+    let bot: BotRecord = serde_json::from_value(
+        client
+            .ok(
+                "bots/create",
+                json!({
+                    "name": "研发总控",
+                    "model": "beta/m1",
+                    "permission_mode": "yolo"
+                }),
+            )
+            .await,
+    )
+    .unwrap();
+    let reset_res: tiechui_protocol::app::BotResetHomeResult = serde_json::from_value(
+        client
+            .ok("bots/reset_home", json!({ "bot_id": &bot.id }))
+            .await,
+    )
+    .unwrap();
+    let main_chat_id = reset_res.session.thread_id.0.clone();
+
+    let add1_snap: Snapshot = serde_json::from_value(
+        client
+            .ok(
+                "session/open",
+                json!({ "cwd": &bot.path, "mode": "yolo", "model": "beta/m1" }),
+            )
+            .await,
+    )
+    .unwrap();
+    assert_eq!(Path::new(&add1_snap.cwd), bot.path.as_path());
+    let add1_id = add1_snap.thread_id.0.clone();
+
+    client
+        .ok(
+            "session/submit",
+            json!({ "thread_id": &add1_id, "op": user_input("派发任务一") }),
+        )
+        .await;
+
+    let EventKind::TurnCompleted { turn: add1_t1 } =
+        wait_thread_event(&mut client, &add1_id, |ev| {
+            matches!(ev, EventKind::TurnCompleted { .. })
+        })
+        .await
+    else {
+        unreachable!();
+    };
+    let find_tool = |turn: &tiechui_protocol::Turn, cid: &str| -> (Value, bool) {
+        turn.items
+            .iter()
+            .find_map(|it| match it {
+                Item::Known(KnownItem::ToolResult {
+                    call_id,
+                    output,
+                    is_error,
+                    ..
+                }) if call_id.0 == cid => Some((output.clone(), *is_error)),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing tool result {cid}"))
+    };
+    let (bad_out, bad_err) = find_tool(&add1_t1, "bad-unreg");
+    assert!(bad_err, "unregistered repo must be rejected: {bad_out}");
+    let (start1_out, start1_err) = find_tool(&add1_t1, "good-start-1");
+    assert!(!start1_err, "{start1_out}");
+    let start1: tiechui_protocol::BotWorktreeStartResult =
+        serde_json::from_value(start1_out["structured_content"].clone()).unwrap();
+    assert!(
+        Path::new(&start1.worktree.path)
+            .starts_with(biz_repo.join(".tiechui/worktrees")),
+        "unexpected worktree path {}",
+        start1.worktree.path
+    );
+    assert!(start1.worktree.branch.starts_with("tiechui/"));
+    assert_eq!(start1.worktree.owner_bot_id.as_deref(), Some(bot.id.as_str()));
+    assert_eq!(
+        start1
+            .worktree
+            .coordinator_session_id
+            .as_ref()
+            .map(|t| t.0.as_str()),
+        Some(add1_id.as_str())
+    );
+
+    let EventKind::TurnCompleted { turn: add1_wakeup } =
+        wait_thread_event(&mut client, &add1_id, |ev| {
+            matches!(ev, EventKind::TurnCompleted { .. })
+        })
+        .await
+    else {
+        unreachable!();
+    };
+    let add1_wakeup_dump = format!("{:?}", add1_wakeup.items);
+    assert!(
+        add1_wakeup_dump.contains("worker-1-completed-summary")
+            && add1_wakeup_dump.contains("coord-summarized-worker-1"),
+        "expected completion wakeup in coordinator session:\n{add1_wakeup_dump}"
+    );
+
+    let add2_snap: Snapshot = serde_json::from_value(
+        client
+            .ok(
+                "session/open",
+                json!({ "cwd": &bot.path, "mode": "yolo", "model": "beta/m1" }),
+            )
+            .await,
+    )
+    .unwrap();
+    let add2_id = add2_snap.thread_id.0.clone();
+    let add2_path = add2_snap.path.clone();
+
+    client
+        .ok(
+            "session/submit",
+            json!({ "thread_id": &add2_id, "op": user_input("派发孤儿回退任务") }),
+        )
+        .await;
+    let EventKind::TurnCompleted { turn: add2_t1 } =
+        wait_thread_event(&mut client, &add2_id, |ev| {
+            matches!(ev, EventKind::TurnCompleted { .. })
+        })
+        .await
+    else {
+        unreachable!();
+    };
+    let (start2_out, start2_err) = find_tool(&add2_t1, "good-start-2");
+    assert!(!start2_err, "{start2_out}");
+    let start2: tiechui_protocol::BotWorktreeStartResult =
+        serde_json::from_value(start2_out["structured_content"].clone()).unwrap();
+    let worker2_id = start2.session_id.0.clone();
+
+    let EventKind::ApprovalRequested {
+        approval_id: w2_aid,
+        ..
+    } = wait_thread_event(&mut client, &worker2_id, |ev| {
+        matches!(ev, EventKind::ApprovalRequested { .. })
+    })
+    .await
+    else {
+        unreachable!();
+    };
+    let _ = wait_thread_event(&mut client, &add2_id, |ev| {
+        matches!(ev, EventKind::TurnCompleted { .. })
+    })
+    .await;
+    client
+        .ok(
+            "session/submit",
+            json!({
+                "thread_id": &worker2_id,
+                "op": {
+                    "kind": "approval_response",
+                    "approval_id": w2_aid,
+                    "decision": ApprovalDecision::AllowOnce
+                }
+            }),
+        )
+        .await;
+    let wt2_dir = PathBuf::from(&start2.worktree.path);
+    wait_file(&wt2_dir.join(".orphan-ready")).await;
+
+    client
+        .ok("session/close", json!({ "thread_id": &add2_id }))
+        .await;
+    client
+        .ok("session/trash", json!({ "path": &add2_path }))
+        .await;
+
+    std::fs::write(wt2_dir.join(".orphan-release"), "go").unwrap();
+    let EventKind::TurnCompleted {
+        turn: main_fallback_turn,
+    } = wait_thread_event(&mut client, &main_chat_id, |ev| {
+        matches!(ev, EventKind::TurnCompleted { .. })
+    })
+    .await
+    else {
+        unreachable!();
+    };
+    let fallback_dump = format!("{:?}", main_fallback_turn.items);
+    assert!(
+        fallback_dump.contains("回退至主对话")
+            && fallback_dump.contains("worker-2-orphan-completed")
+            && fallback_dump.contains("main-chat-summarized-orphan-worker-2"),
+        "expected fallback wakeup on main chat:\n{fallback_dump}"
+    );
+
+    let main_cred = home
+        .join("run")
+        .join(format!("bot-session-{main_chat_id}.json"));
+    assert!(main_cred.is_file());
+
+    let bad_model_start = Command::new(env!("CARGO_BIN_EXE_chui"))
+        .env("HOME", temp.path())
+        .env("TIECHUI_HOME", &home)
+        .env("CHUI_BOT_SESSION_FILE", &main_cred)
+        .args([
+            "bot",
+            "worktree",
+            "start",
+            "sample-biz",
+            "测试启动失败回滚",
+            "--model",
+            "missing-provider/nope",
+            "--json",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(!bad_model_start.status.success());
+    let wts_after_bad_start: Vec<tiechui_protocol::workspace::WorktreeEntry> =
+        serde_json::from_value(
+            client
+                .ok("worktree/list", json!({ "root": &biz_repo }))
+                .await,
+        )
+        .unwrap();
+    assert_eq!(
+        wts_after_bad_start.len(),
+        2,
+        "failed session launch must roll back created worktree: {wts_after_bad_start:?}"
+    );
+
+    let cli_start_out = Command::new(env!("CARGO_BIN_EXE_chui"))
+        .env("HOME", temp.path())
+        .env("TIECHUI_HOME", &home)
+        .env("CHUI_BOT_SESSION_FILE", &main_cred)
+        .args([
+            "bot",
+            "worktree",
+            "start",
+            "sample-biz",
+            "执行需要审批的命令",
+            "--model",
+            "alpha/m1",
+            "--json",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        cli_start_out.status.success(),
+        "cli start failed: {}",
+        String::from_utf8_lossy(&cli_start_out.stderr)
+    );
+    let start3: tiechui_protocol::BotWorktreeStartResult =
+        serde_json::from_slice(&cli_start_out.stdout).unwrap();
+    let worker3_id = start3.session_id.0.clone();
+
+    let EventKind::ApprovalRequested { .. } =
+        wait_thread_event(&mut client, &worker3_id, |ev| {
+            matches!(ev, EventKind::ApprovalRequested { .. })
+        })
+        .await
+    else {
+        unreachable!();
+    };
+    let _ = wait_thread_event(&mut client, &main_chat_id, |ev| {
+        matches!(ev, EventKind::TurnCompleted { .. })
+    })
+    .await;
+
+    let cli_allow_out = Command::new(env!("CARGO_BIN_EXE_chui"))
+        .env("HOME", temp.path())
+        .env("TIECHUI_HOME", &home)
+        .env("CHUI_BOT_SESSION_FILE", &main_cred)
+        .args(["bot", "worktree", "approve", &worker3_id, "--allow"])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(cli_allow_out.status.code(), Some(2));
+    let allow_stderr = String::from_utf8_lossy(&cli_allow_out.stderr);
+    assert!(
+        allow_stderr.contains("requires human confirmation in the desktop UI"),
+        "unexpected stderr: {allow_stderr}"
+    );
+
+    let cli_deny_out = Command::new(env!("CARGO_BIN_EXE_chui"))
+        .env("HOME", temp.path())
+        .env("TIECHUI_HOME", &home)
+        .env("CHUI_BOT_SESSION_FILE", &main_cred)
+        .args([
+            "bot",
+            "worktree",
+            "approve",
+            &worker3_id,
+            "--deny",
+            "请换用安全命令",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        cli_deny_out.status.success(),
+        "cli deny failed: {}",
+        String::from_utf8_lossy(&cli_deny_out.stderr)
+    );
+
+    let EventKind::ApprovalRequested {
+        approval_id: w3_aid2,
+        ..
+    } = wait_thread_event(&mut client, &worker3_id, |ev| {
+        matches!(ev, EventKind::ApprovalRequested { .. })
+    })
+    .await
+    else {
+        unreachable!();
+    };
+    let _ = wait_thread_event(&mut client, &main_chat_id, |ev| {
+        matches!(ev, EventKind::TurnCompleted { .. })
+    })
+    .await;
+    client
+        .ok(
+            "session/submit",
+            json!({
+                "thread_id": &worker3_id,
+                "op": {
+                    "kind": "approval_response",
+                    "approval_id": w3_aid2,
+                    "decision": ApprovalDecision::AllowOnce
+                }
+            }),
+        )
+        .await;
+    let EventKind::TurnCompleted { turn: w3_done } =
+        wait_thread_event(&mut client, &worker3_id, |ev| {
+            matches!(ev, EventKind::TurnCompleted { .. })
+        })
+        .await
+    else {
+        unreachable!();
+    };
+    assert_eq!(w3_done.status, TurnStatus::Completed);
+    let _ = wait_thread_event(&mut client, &main_chat_id, |ev| {
+        matches!(ev, EventKind::TurnCompleted { .. })
+    })
+    .await;
+
+    let rel_res: tiechui_protocol::BotWorktreeReleaseResult = serde_json::from_value(
+        client
+            .ok(
+                "bots/worktree_release",
+                json!({ "path": &start1.worktree.path }),
+            )
+            .await,
+    )
+    .unwrap();
+    assert!(rel_res.released);
+    assert!(Path::new(&start1.worktree.path).is_dir());
+
+    client
+        .ok(
+            "bots/delete",
+            json!({ "bot_id": &bot.id, "delete_folder": true }),
+        )
+        .await;
+    assert!(!bot.path.exists());
+    assert!(Path::new(&start2.worktree.path).is_dir());
+    assert!(Path::new(&start3.worktree.path).is_dir());
+
+    let listed_sessions: Vec<tiechui_protocol::app::SessionSummary> = serde_json::from_value(
+        client
+            .ok("session/list", json!({ "cwd": &biz_repo }))
+            .await,
+    )
+    .unwrap();
+    let wt_sessions: Vec<_> = listed_sessions
+        .iter()
+        .filter_map(|s| s.worktree.as_ref())
+        .collect();
+    assert_eq!(wt_sessions.len(), 3, "{listed_sessions:?}");
+    for wt in wt_sessions {
+        assert_eq!(
+            wt.owner_bot_id, None,
+            "expected owner_bot_id cleared after release/delete: {wt:?}"
+        );
+        assert_eq!(wt.coordinator_session_id, None);
+    }
+
+    std::fs::write(
+        home.join("config.toml"),
+        "model = \"alpha/m1\"\n[worktrees]\nauto_clean_idle_days = 0\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            home.join("config.toml"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+    }
+    let cleanup_res: tiechui_protocol::workspace::WorktreeCleanupStatus =
+        serde_json::from_value(client.ok("worktree/cleanup", json!({})).await).unwrap();
+    assert!(
+        cleanup_res
+            .removed
+            .iter()
+            .any(|r| r.path == start1.worktree.path),
+        "completed unheld native Bot worktree must be eligible for idle cleanup: {cleanup_res:?}"
+    );
+
+    run_doctor_ok(temp.path(), &home);
+    let _ = client.finish().await;
+}
