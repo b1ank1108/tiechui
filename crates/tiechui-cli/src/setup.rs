@@ -6,11 +6,15 @@ use std::io::Write;
 use std::path::Path;
 
 use futures::StreamExt;
+#[cfg(test)]
+use tests::ask;
 use tiechui_config::{
     ApiKey, Config, ConfigPaths, ModelConfig, NetworkConfig, ProviderConfig, Wire,
 };
 use tiechui_model::{Content, Message, ModelId, ModelRequest, ReasoningLevel, Role};
-use tiechui_tui::consent::{Answer, Input, Question, ask};
+#[cfg(not(test))]
+use tiechui_tui::consent::ask;
+use tiechui_tui::consent::{Answer, Input, Question};
 use tokio_util::sync::CancellationToken;
 
 const FORMATS: [(&str, Wire); 3] = [
@@ -131,59 +135,10 @@ pub(crate) async fn run(paths: &ConfigPaths) -> Result<Option<String>, String> {
         }) else {
             return Ok(None);
         };
-        let subject = match ids.as_slice() {
-            [id] => id.clone(),
-            ids => format!("each of the {} models", ids.len()),
-        };
-        let Some(context_window) = text(
-            "Context window",
-            vec![format!(
-                "The most tokens {subject} reads at once, such as 200000 or 1m."
-            )],
-            "200000",
-            false,
-            tokens,
-        )?
-        else {
+        let Some(models) = declare_models(&ids)? else {
             return Ok(None);
         };
-        let Some(max_output) = text(
-            "Max output",
-            vec![format!("The most tokens {subject} writes in one reply.")],
-            "32000",
-            false,
-            tokens,
-        )?
-        else {
-            return Ok(None);
-        };
-        let Some(reasoning) = choose(
-            "Reasoning",
-            vec![format!(
-                "Does {subject} think before answering? Thinking levels need it."
-            )],
-            vec!["Yes".into(), "No".into()],
-        )?
-        else {
-            return Ok(None);
-        };
-        let reasoning = reasoning == 0;
-        config.models = ids
-            .iter()
-            .map(|id| tiechui_config::ModelConfig {
-                id: id.clone(),
-                cache_retention: Default::default(),
-                prices: None,
-                fallback_models: Vec::new(),
-                context_window,
-                max_output,
-                reasoning,
-                thinking: Default::default(),
-                thinking_levels: None,
-                compat: None,
-                images: false,
-            })
-            .collect();
+        config.models = models;
         let model = format!("{name}/{}", ids[0]);
         if let Err(error) = pending(
             &format!("Checking {model}…"),
@@ -313,13 +268,20 @@ fn save(
     }
     for declared in &config.models {
         table += &format!(
-            "\n[[{name}.models]]\nid = {}\ncontext_window = {}\nmax_output = {}\nreasoning = {}\nimages = {}\n",
+            "\n[[{name}.models]]\nid = {}\ncontext_window = {}\nmax_output = {}\nreasoning = {}\n",
             quote(&declared.id),
             declared.context_window,
             declared.max_output,
             declared.reasoning,
-            declared.images
         );
+        if let Some(levels) = declared
+            .thinking_levels
+            .as_ref()
+            .filter(|levels| !levels.is_empty())
+        {
+            table += &format!("thinking_levels = {}\n", format_thinking_levels(levels));
+        }
+        table += &format!("images = {}\n", declared.images);
     }
     let file = paths.providers();
     tiechui_config::add_provider(&file, name, &table).map_err(|e| e.to_string())?;
@@ -330,6 +292,115 @@ fn save(
             .map_err(|e| format!("{}: {e}", file.display()))?;
     }
     tiechui_config::save_preference(&paths.user, "model", model.into()).map_err(|e| e.to_string())
+}
+
+fn declare_models(ids: &[String]) -> Result<Option<Vec<ModelConfig>>, String> {
+    let resolved: Vec<(&str, Option<tiechui_providers::ModelPreset>)> = ids
+        .iter()
+        .map(|id| (id.as_str(), tiechui_providers::model_preset(id)))
+        .collect();
+    let unmatched: Vec<&str> = resolved
+        .iter()
+        .filter_map(|(id, preset)| preset.is_none().then_some(*id))
+        .collect();
+    if unmatched.is_empty() {
+        return Ok(Some(
+            resolved
+                .into_iter()
+                .filter_map(|(id, preset)| Some(preset?.to_model_config(id)))
+                .collect(),
+        ));
+    }
+    let subject = match unmatched.as_slice() {
+        [id] => (*id).to_owned(),
+        many => format!("each of the {} models", many.len()),
+    };
+    let Some((context_window, max_output, reasoning)) = prompt_capabilities(&subject)? else {
+        return Ok(None);
+    };
+    Ok(Some(
+        resolved
+            .into_iter()
+            .map(|(id, preset)| match preset {
+                Some(preset) => preset.to_model_config(id),
+                None => ModelConfig {
+                    id: id.to_owned(),
+                    cache_retention: Default::default(),
+                    prices: None,
+                    fallback_models: Vec::new(),
+                    context_window,
+                    max_output,
+                    reasoning,
+                    thinking: Default::default(),
+                    thinking_levels: None,
+                    compat: None,
+                    images: false,
+                },
+            })
+            .collect(),
+    ))
+}
+
+fn prompt_capabilities(subject: &str) -> Result<Option<(u64, u64, bool)>, String> {
+    let Some(context_window) = text(
+        "Context window",
+        vec![format!(
+            "The most tokens {subject} reads at once, such as 200000 or 1m."
+        )],
+        "200000",
+        false,
+        tokens,
+    )?
+    else {
+        return Ok(None);
+    };
+    let Some(max_output) = text(
+        "Max output",
+        vec![format!("The most tokens {subject} writes in one reply.")],
+        "32000",
+        false,
+        tokens,
+    )?
+    else {
+        return Ok(None);
+    };
+    let Some(reasoning) = choose(
+        "Reasoning",
+        vec![format!(
+            "Does {subject} think before answering? Thinking levels need it."
+        )],
+        vec!["Yes".into(), "No".into()],
+    )?
+    else {
+        return Ok(None);
+    };
+    Ok(Some((context_window, max_output, reasoning == 0)))
+}
+
+fn format_thinking_levels(
+    levels: &BTreeMap<tiechui_config::ThinkingLevel, tiechui_config::ThinkingLevelValue>,
+) -> String {
+    use tiechui_config::{ThinkingLevel, ThinkingLevelValue};
+    let entries: Vec<String> = levels
+        .iter()
+        .map(|(level, value)| {
+            let key = match level {
+                ThinkingLevel::Off => "off",
+                ThinkingLevel::Minimal => "minimal",
+                ThinkingLevel::Low => "low",
+                ThinkingLevel::Medium => "medium",
+                ThinkingLevel::High => "high",
+                ThinkingLevel::Xhigh => "xhigh",
+                ThinkingLevel::Max => "max",
+            };
+            let val = match value {
+                ThinkingLevelValue::Wire(wire) => toml::Value::from(wire.as_str()).to_string(),
+                ThinkingLevelValue::Unsupported(_) => "false".to_owned(),
+            };
+            format!("{key} = {val}")
+        })
+        .collect();
+    format!("{{ {} }}", entries.join(", "))
 }
 
 /// A gateway's provider name: the host's main label, such as `deepseek` for `api.deepseek.com`.
@@ -527,5 +598,257 @@ mod tests {
         assert_eq!(tokens("1M"), Ok(1_000_000));
         assert_eq!(tokens("128_000"), Ok(128_000));
         assert!(tokens("0").is_err() && tokens("lots").is_err() && tokens("").is_err());
+    }
+
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    struct RecordedQuestion {
+        title: String,
+        body: Vec<String>,
+    }
+
+    thread_local! {
+        static SCRIPT: RefCell<VecDeque<(&'static str, Answer)>> = const { RefCell::new(VecDeque::new()) };
+        static ASKED: RefCell<Vec<RecordedQuestion>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn ask(question: &Question) -> std::io::Result<Answer> {
+        ASKED.with(|asked| {
+            asked.borrow_mut().push(RecordedQuestion {
+                title: question.title.clone(),
+                body: question.body.clone(),
+            });
+        });
+        let (expected_title, answer) = SCRIPT.with(|script| {
+            script.borrow_mut().pop_front().unwrap_or_else(|| {
+                panic!(
+                    "unexpected prompt {:?}: {:?}",
+                    question.title, question.body
+                )
+            })
+        });
+        assert_eq!(question.title, expected_title, "prompt order mismatch");
+        Ok(answer)
+    }
+
+    fn script_answers(steps: impl IntoIterator<Item = (&'static str, Answer)>) {
+        SCRIPT.with(|script| {
+            *script.borrow_mut() = steps.into_iter().collect();
+        });
+        ASKED.with(|asked| asked.borrow_mut().clear());
+    }
+
+    fn take_asked() -> Vec<RecordedQuestion> {
+        SCRIPT.with(|script| {
+            assert!(
+                script.borrow().is_empty(),
+                "unconsumed scripted answers remained"
+            );
+        });
+        ASKED.with(|asked| std::mem::take(&mut *asked.borrow_mut()))
+    }
+
+    async fn mock_gateway(models: &[&str]) -> MockServer {
+        let server = MockServer::start().await;
+        let data: Vec<serde_json::Value> = models
+            .iter()
+            .map(|id| serde_json::json!({ "id": id }))
+            .collect();
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": data,
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"OK\"}}]}\n\ndata: [DONE]\n\n",
+                    ),
+            )
+            .mount(&server)
+            .await;
+        server
+    }
+
+    fn test_paths(dir: &tempfile::TempDir) -> ConfigPaths {
+        let user = dir.path().join("config.toml");
+        std::fs::write(&user, "[network]\nno_proxy = \"127.0.0.1,localhost\"\n").unwrap();
+        ConfigPaths {
+            user,
+            project: None,
+        }
+    }
+
+    async fn run_custom_setup(
+        catalog: &[&str],
+        key: &str,
+        picks: Vec<usize>,
+        extra_steps: impl IntoIterator<Item = (&'static str, Answer)>,
+    ) -> (
+        Option<String>,
+        Vec<RecordedQuestion>,
+        String,
+        ProviderConfig,
+        Box<dyn tiechui_providers::ModelProvider>,
+    ) {
+        let server = mock_gateway(catalog).await;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(&dir);
+        let mut steps = vec![
+            ("Welcome to Tiechui", Answer::Choice(1)),
+            ("API address", Answer::Text(server.uri())),
+            ("API key", Answer::Choice(0)),
+            ("API key", Answer::Text(key.into())),
+            ("Models", Answer::Choices(picks)),
+        ];
+        steps.extend(extra_steps);
+        script_answers(steps);
+
+        let selected = run(&paths).await.unwrap();
+        let asked = take_asked();
+        let raw = std::fs::read_to_string(paths.providers()).unwrap();
+        let mut loaded = tiechui_config::load_providers(&paths.providers()).unwrap();
+        let local = loaded.remove("local").unwrap();
+        let provider =
+            tiechui_providers::from_config("local", &local, &NetworkConfig::default()).unwrap();
+        (selected, asked, raw, local, provider)
+    }
+
+    fn assert_context_prompt_subject(asked: &[RecordedQuestion], expected_fragment: &str) {
+        let ctx_prompt = asked
+            .iter()
+            .find(|q| q.title == "Context window")
+            .expect("Context window must be prompted");
+        assert!(
+            ctx_prompt.body[0].contains(expected_fragment),
+            "{:?}",
+            ctx_prompt.body
+        );
+    }
+
+    #[tokio::test]
+    async fn preset_hit_skips_capability_prompts_and_roundtrips_provider_config() {
+        let (selected, asked, raw, local, provider) = run_custom_setup(
+            &["claude-sonnet-4-5", "deepseek-chat", "gpt-5.4"],
+            "sk-preset-test",
+            vec![0, 1, 2],
+            [],
+        )
+        .await;
+        assert_eq!(selected.as_deref(), Some("local/claude-sonnet-4-5"));
+
+        let titles: Vec<&str> = asked.iter().map(|q| q.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            [
+                "Welcome to Tiechui",
+                "API address",
+                "API key",
+                "API key",
+                "Models"
+            ]
+        );
+        assert!(
+            raw.contains("thinking_levels = { minimal = false, max = \"max\" }"),
+            "{raw}"
+        );
+        assert!(
+            raw.contains("thinking_levels = { minimal = false, xhigh = \"xhigh\" }"),
+            "{raw}"
+        );
+
+        for (index, id) in ["claude-sonnet-4-5", "deepseek-chat", "gpt-5.4"]
+            .into_iter()
+            .enumerate()
+        {
+            let expected = tiechui_providers::model_preset(id)
+                .unwrap()
+                .to_model_config(id);
+            assert_eq!(local.models[index], expected, "{id}");
+            let qualified = ModelId(format!("local/{id}"));
+            let caps = provider.capabilities(&qualified);
+            assert_eq!(caps.images, expected.images, "{id} images");
+            assert_eq!(caps.reasoning, expected.reasoning, "{id} reasoning");
+            assert_eq!(
+                provider.thinking_levels(&qualified),
+                tiechui_providers::offered(&expected),
+                "{id} thinking_levels"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn preset_miss_prompts_shared_capabilities_once() {
+        let (selected, asked, _, local, provider) = run_custom_setup(
+            &["custom-alpha", "custom-beta"],
+            "sk-miss-test",
+            vec![0, 1],
+            [
+                ("Context window", Answer::Text("128k".into())),
+                ("Max output", Answer::Text("16k".into())),
+                ("Reasoning", Answer::Choice(0)),
+            ],
+        )
+        .await;
+        assert_eq!(selected.as_deref(), Some("local/custom-alpha"));
+        assert_context_prompt_subject(&asked, "each of the 2 models");
+
+        for (index, id) in ["custom-alpha", "custom-beta"].into_iter().enumerate() {
+            assert_eq!(local.models[index].id, id);
+            assert_eq!(local.models[index].context_window, 128_000);
+            assert_eq!(local.models[index].max_output, 16_000);
+            assert!(local.models[index].reasoning);
+            assert!(!local.models[index].images);
+            assert_eq!(local.models[index].thinking_levels, None);
+            assert!(
+                !provider
+                    .capabilities(&ModelId(format!("local/{id}")))
+                    .images
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn mixed_preset_hit_and_miss_prompts_once_for_unmatched_models() {
+        let (selected, asked, _, local, provider) = run_custom_setup(
+            &["custom-alpha", "custom-zeta", "o3"],
+            "sk-mixed-test",
+            vec![2, 0, 1],
+            [
+                ("Context window", Answer::Text("64k".into())),
+                ("Max output", Answer::Text("8k".into())),
+                ("Reasoning", Answer::Choice(1)),
+            ],
+        )
+        .await;
+        assert_eq!(selected.as_deref(), Some("local/o3"));
+        assert_context_prompt_subject(&asked, "each of the 2 models");
+
+        let expected_o3 = tiechui_providers::model_preset("o3")
+            .unwrap()
+            .to_model_config("o3");
+        assert_eq!(local.models[0], expected_o3);
+        assert_eq!(
+            provider.thinking_levels(&ModelId("local/o3".into())),
+            tiechui_providers::offered(&expected_o3)
+        );
+        assert!(provider.capabilities(&ModelId("local/o3".into())).images);
+
+        for (index, id) in [(1, "custom-alpha"), (2, "custom-zeta")] {
+            assert_eq!(local.models[index].id, id);
+            assert_eq!(local.models[index].context_window, 64_000);
+            assert_eq!(local.models[index].max_output, 8_000);
+            assert!(!local.models[index].reasoning);
+            assert!(!local.models[index].images);
+            assert_eq!(local.models[index].thinking_levels, None);
+        }
     }
 }
