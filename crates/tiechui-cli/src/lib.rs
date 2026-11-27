@@ -3,6 +3,7 @@
 mod app_server;
 mod approvals;
 mod bot;
+mod bot_items_cli;
 mod diagnostics;
 mod doctor;
 mod exec;

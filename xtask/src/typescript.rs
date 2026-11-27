@@ -67,6 +67,16 @@ pub fn run(root: &Path, check: bool) -> Result<()> {
                 d.visit::<app::BotDeleteParams>();
                 d.visit::<app::BotDeleteResult>();
                 d.visit::<app::BotsChanged>();
+                d.visit::<tiechui_protocol::BotItemsListParams>();
+                d.visit::<tiechui_protocol::BotItemGetParams>();
+                d.visit::<tiechui_protocol::BotItemDetail>();
+                d.visit::<tiechui_protocol::BotItemCreateParams>();
+                d.visit::<tiechui_protocol::BotItemUpdateParams>();
+                d.visit::<tiechui_protocol::BotItemCancelBatchParams>();
+                d.visit::<tiechui_protocol::BotItemCommentParams>();
+                d.visit::<tiechui_protocol::BotItemSnoozeParams>();
+                d.visit::<tiechui_protocol::BotItemLinkParams>();
+                d.visit::<tiechui_protocol::BotsItemsChanged>();
                 d.visit::<tiechui_protocol::BotProjectEntry>();
                 d.visit::<tiechui_protocol::BotSyncProjectsParams>();
                 d.visit::<tiechui_protocol::BotSyncProjectsResult>();

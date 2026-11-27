@@ -49,6 +49,7 @@ pub(crate) enum BotSessionAction {
     Stop {
         session_id: String,
     },
+    Item(crate::bot_items_cli::BotItemAction),
     WorktreeStart(tiechui_protocol::BotWorktreeStartParams),
     WorktreeList(tiechui_protocol::BotWorktreeListParams),
     WorktreeSend(tiechui_protocol::BotWorktreeSendParams),
@@ -205,6 +206,7 @@ pub(crate) fn command() -> Command {
         .about("Bot session autonomy commands")
         .subcommand_required(true)
         .subcommand(session_cmd)
+        .subcommand(crate::bot_items_cli::item_subcommand())
         .subcommand(worktree_cli::worktree_subcommand())
 }
 
@@ -223,6 +225,13 @@ pub(crate) async fn run(args: &ArgMatches) -> Result<(), String> {
                 return Err("missing bot session subcommand".into());
             };
             parse_cli_action(sub, sub_args)?
+        }
+        Some(("item", item_args)) => {
+            let Some((sub, sub_args)) = item_args.subcommand() else {
+                return Err("missing bot item subcommand".into());
+            };
+            let (item_act, json_out) = crate::bot_items_cli::parse_item_cli_action(sub, sub_args)?;
+            (BotSessionAction::Item(item_act), json_out)
         }
         Some(("worktree", wt_args)) => {
             let Some((sub, sub_args)) = wt_args.subcommand() else {
@@ -402,6 +411,9 @@ pub(crate) fn format_action_value(action: &BotSessionAction, value: &Value) -> S
         BotSessionAction::Read { .. } => format_read_value(value),
         BotSessionAction::Send { .. } => format_send_value(value),
         BotSessionAction::Stop { .. } => format_stop_value(value),
+        BotSessionAction::Item(item_action) => {
+            crate::bot_items_cli::format_item_action_value(item_action, value)
+        }
         BotSessionAction::WorktreeStart(_) => worktree_cli::format_worktree_start(value),
         BotSessionAction::WorktreeList(_) => worktree_cli::format_worktree_list(value),
         BotSessionAction::WorktreeSend(_) => worktree_cli::format_worktree_send(value),
@@ -743,6 +755,8 @@ pub(crate) fn register_bash_env(registry: &mut Registry, session_file: &Path) {
     );
 }
 
+pub(crate) use crate::bot_items_cli::register_bot_approval_interceptor;
+
 pub(crate) fn register_native_bot_tools(
     registry: &mut Registry,
     host: Arc<dyn BotSessionHost>,
@@ -762,6 +776,7 @@ pub(crate) fn register_native_bot_tools(
             },
         }))?;
     }
+    crate::bot_items_cli::register_item_tools_and_hooks(registry, host)?;
     register_bash_env(registry, session_file);
     Ok(())
 }

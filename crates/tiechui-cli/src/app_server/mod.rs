@@ -2,6 +2,9 @@
 //! message per line. Each session runs as in the TUI, with approvals sent to the client.
 
 mod agents;
+mod bot_items;
+#[cfg(all(test, feature = "workspace"))]
+mod bot_items_tests;
 mod bot_sessions;
 mod bot_worktrees;
 mod bots;
@@ -1261,6 +1264,9 @@ impl Server {
         }
         if btw::handles(method) {
             return btw::handle(self, method, params).await;
+        }
+        if bot_items::handles(method) {
+            return bot_items::handle(self, method, params).await;
         }
         if bots::handles(method) {
             return bots::handle(self, method, params).await;

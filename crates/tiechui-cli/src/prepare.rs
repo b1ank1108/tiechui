@@ -617,6 +617,9 @@ fn register_builtin_modules(
         }),
         schedules: schedules.clone(),
     };
+    if env.bot_host.is_some() {
+        crate::bot::register_bot_approval_interceptor(registry);
+    }
     let modules: [&dyn Module; 13] = [
         &compaction,
         &tiechui_module_btw::BtwModule,
@@ -979,10 +982,14 @@ impl tiechui_plugin_api::ContextProvider for BotContextProvider {
         .await
         .ok()
         .and_then(Result::ok);
-        Ok(match projects {
+        let mut out = match projects {
             Some(list) => self.ctx.render_fragments_with_projects(&list),
             None => self.ctx.render_fragments(),
-        })
+        };
+        out.push(tiechui_workspace::render_bot_items_guidelines(
+            &self.ctx.bot_name,
+        ));
+        Ok(out)
     }
 }
 
@@ -991,6 +998,15 @@ fn describe_bot_fragment(
     ctx: &tiechui_workspace::BotPromptContext,
     text: &str,
 ) -> tiechui_plugin_api::PromptFragment {
+    if text.starts_with("<bot_items_guidelines") {
+        return tiechui_plugin_api::PromptFragment {
+            label: "bot_items_guidelines".into(),
+            category: "Instructions".into(),
+            source: "bot-context".into(),
+            text: text.to_owned(),
+            references: Vec::new(),
+        };
+    }
     if text.starts_with("<bot_soul") {
         let references = ctx
             .soul

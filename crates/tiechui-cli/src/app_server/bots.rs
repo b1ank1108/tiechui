@@ -57,7 +57,8 @@ pub(super) async fn handle(server: &Arc<Server>, method: &str, params: Value) ->
 #[cfg(feature = "workspace")]
 pub(super) fn map_bot_err(error: tiechui_workspace::BotError) -> rpc::Error {
     match error.kind {
-        tiechui_workspace::BotErrorKind::InvalidInput => invalid(error.message),
+        tiechui_workspace::BotErrorKind::InvalidInput
+        | tiechui_workspace::BotErrorKind::Conflict => invalid(error.message),
         tiechui_workspace::BotErrorKind::Internal => internal(error.message),
     }
 }
@@ -495,6 +496,47 @@ fn to_reasoning_level(level: ThinkingLevel) -> Option<ReasoningLevel> {
     TABLE
         .into_iter()
         .find_map(|(k, v)| (k == level).then_some(v))
+}
+
+#[cfg(feature = "workspace")]
+pub(super) async fn ensure_or_create_main_chat_session(
+    server: &Arc<Server>,
+    bot: &BotRecord,
+) -> Result<(BotRecord, PathBuf), rpc::Error> {
+    let _guard = server.bots_lock.lock().await;
+    let current = load_bot(server, &bot.id).await?;
+    if let Some(main_id) = &current.chat_session_id {
+        if let Ok(live) = server.live(main_id) {
+            return Ok((current, live.path.clone()));
+        }
+        let home = server.home.clone();
+        let dir = current.path.clone();
+        let id = main_id.clone();
+        let found =
+            blocking(move |cancel| Ok(resolve_session_path(&home, &dir, &id, None, cancel)))
+                .await?;
+        if let Some(path) = found {
+            return Ok((current, path));
+        }
+    }
+    let defaults = EffectiveSessionDefaults {
+        runtime: current.runtime.clone(),
+        model: current.model.clone(),
+        thinking: current.thinking,
+        permission_mode: current.permission_mode.clone(),
+    };
+    let created = create_main_chat_session(&server.home, &current.path, &defaults).await?;
+    let session_path = PathBuf::from(&created.path);
+    let update_req = BotUpdateParams {
+        bot_id: current.id,
+        chat_session_id: Some(Some(created.thread_id)),
+        ..Default::default()
+    };
+    let exe = resolve_chui_exe();
+    let updated = run_bot_op(server, move |bots| bots.update(&update_req, &exe)).await?;
+    broadcast_bots_changed(server).await?;
+    server.notify("sessions/changed", Value::Null);
+    Ok((updated, session_path))
 }
 
 #[cfg(feature = "workspace")]

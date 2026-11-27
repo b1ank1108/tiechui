@@ -253,6 +253,9 @@ async fn dispatch_action(
             let id = reject_self_target(caller_id, &session_id)?;
             exec_stop(server, &id).await
         }
+        BotSessionAction::Item(item_action) => {
+            super::bot_items::exec_bot_item_action(server, caller_id, caller_bot, item_action).await
+        }
         other => super::bot_worktrees::dispatch_action(server, caller_id, caller_bot, other).await,
     }
 }
@@ -542,7 +545,7 @@ pub(super) fn active_turn_id(live: &Live) -> Option<TurnId> {
     active_turn_id_in_events(&events)
 }
 
-fn active_turn_id_in_events(events: &[Event]) -> Option<TurnId> {
+pub(super) fn active_turn_id_in_events(events: &[Event]) -> Option<TurnId> {
     let mut current = None;
     for ev in events {
         match &ev.event {
@@ -857,6 +860,7 @@ fn latest_qa_in_turns(turns: &[Turn]) -> (Option<String>, Option<String>) {
         }
         if latest_assistant.is_none()
             && let Item::Known(KnownItem::AssistantMessage { text, .. }) = item
+            && !tiechui_workspace::is_silent_bot_reply(text)
         {
             latest_assistant = compact_preview(text);
         }
@@ -875,9 +879,9 @@ fn latest_qa_in_store(store: &SessionStore) -> (Option<String>, Option<String>) 
             continue;
         };
         if latest_user.is_none() && message.role == Role::User {
-            latest_user = message_text_preview(&message.content);
+            latest_user = message_text_preview(&message.content, false);
         } else if latest_assistant.is_none() && message.role == Role::Assistant {
-            latest_assistant = message_text_preview(&message.content);
+            latest_assistant = message_text_preview(&message.content, true);
         }
         if latest_user.is_some() && latest_assistant.is_some() {
             break;
@@ -886,7 +890,7 @@ fn latest_qa_in_store(store: &SessionStore) -> (Option<String>, Option<String>) 
     (latest_user, latest_assistant)
 }
 
-fn message_text_preview(parts: &[Content]) -> Option<String> {
+fn message_text_preview(parts: &[Content], skip_silent: bool) -> Option<String> {
     let joined = parts
         .iter()
         .filter_map(|part| match part {
@@ -895,6 +899,9 @@ fn message_text_preview(parts: &[Content]) -> Option<String> {
         })
         .collect::<Vec<_>>()
         .join("\n");
+    if skip_silent && tiechui_workspace::is_silent_bot_reply(&joined) {
+        return None;
+    }
     compact_preview(&joined)
 }
 
