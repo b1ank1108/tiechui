@@ -482,6 +482,14 @@ pub struct WorktreeEntry {
     pub created_at: u64,
     #[serde(default)]
     pub post_create: PostCreateResult,
+    /// Owning Bot id while this worktree belongs to a Bot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub owner_bot_id: Option<String>,
+    /// Originating Bot session id notified on background completion or approval wait.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub coordinator_session_id: Option<crate::ThreadId>,
 }
 
 /// Creates a managed session worktree for `root` on branch `tiechui/<name>`.

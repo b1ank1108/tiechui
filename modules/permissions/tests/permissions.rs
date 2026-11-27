@@ -2254,8 +2254,20 @@ async fn bot_session_list_and_read_are_safe_while_send_and_stop_require_approval
             .await,
         BeforeToolCall::Allow
     );
+    assert_eq!(
+        f.call("bot_worktree_list", json!({})).await,
+        BeforeToolCall::Allow
+    );
     assert_eq!(f.asks(), 0);
 
+    denied(
+        f.call(
+            "bot_worktree_start",
+            json!({"project": "sample", "prompt": "check tests"}),
+        )
+        .await,
+    );
+    assert_eq!(f.asks(), 1);
     denied(
         f.call(
             "bot_session_send",
@@ -2263,12 +2275,12 @@ async fn bot_session_list_and_read_are_safe_while_send_and_stop_require_approval
         )
         .await,
     );
-    assert_eq!(f.asks(), 1);
+    assert_eq!(f.asks(), 2);
     denied(
         f.call("bot_session_stop", json!({"session_id": "s1"}))
             .await,
     );
-    assert_eq!(f.asks(), 2);
+    assert_eq!(f.asks(), 3);
 
     *f.prompter.decision.lock().unwrap() = Some(ApprovalDecision::AllowOnce);
     assert_eq!(
@@ -2284,7 +2296,7 @@ async fn bot_session_list_and_read_are_safe_while_send_and_stop_require_approval
             .await,
         BeforeToolCall::Allow
     );
-    assert_eq!(f.asks(), 4);
+    assert_eq!(f.asks(), 5);
 
     let mut yolo = Fixture::new(None);
     let module = PermissionsModule::with_requester(

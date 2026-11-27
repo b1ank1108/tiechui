@@ -154,6 +154,8 @@ async fn worktree_rpc_and_project_session_listing_attribute_managed_worktrees_an
         name: created.name.clone(),
         branch: created.branch.clone(),
         base_branch: "release/v1".into(),
+        owner_bot_id: None,
+        coordinator_session_id: None,
     };
     assert_eq!(wt_snap.cwd, created.path);
     assert_eq!(wt_snap.worktree, Some(expected_wt.clone()));
