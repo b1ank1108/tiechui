@@ -1727,18 +1727,20 @@ impl Server {
         path: PathBuf,
         bot: &BotRecord,
     ) -> Result<(ThreadId, Arc<Live>), rpc::Error> {
-        let effective_mode = bot
-            .permission_mode
-            .clone()
-            .unwrap_or_else(|| "rules".into());
+        let stored_mode = stored_permission_mode_opt(&path).await;
+        let reload_mode = resolve_group_session_mode_override(
+            &self.home,
+            &bot.path,
+            bot.permission_mode.as_deref(),
+            stored_mode.as_deref(),
+        )
+        .await;
         let (thread, live) = match self.by_path(&path) {
             Some((thread, live)) => {
                 if !lock(&live.projection).busy()
-                    && stored_mode_differs(&path, &effective_mode).await
+                    && let Some(next_mode) = reload_mode
                 {
-                    let reloaded = self
-                        .reload_with_mode(&thread, Some(effective_mode))
-                        .await?;
+                    let reloaded = self.reload_with_mode(&thread, Some(next_mode)).await?;
                     (thread, reloaded)
                 } else {
                     (thread, live)
@@ -1746,7 +1748,7 @@ impl Server {
             }
             None => {
                 let options = Options {
-                    mode: Some(effective_mode),
+                    mode: reload_mode.or_else(|| bot.permission_mode.clone()),
                     ..Default::default()
                 };
                 self.start(
@@ -1763,7 +1765,8 @@ impl Server {
             let (cur_model, cur_thinking) = current_session_model_thinking(&live);
             let model_override = bot
                 .model
-                .clone()
+                .as_deref()
+                .map(|m| normalize_bot_model_for_session(&bot.runtime, m))
                 .filter(|m| cur_model.as_deref() != Some(m.as_str()));
             let thinking_override = bot.thinking.filter(|t| cur_thinking != Some(*t));
             self.apply_reopen_overrides(&thread, &live, model_override, thinking_override)
@@ -2948,16 +2951,63 @@ async fn stored_external_runtime(path: &Path) -> Result<Option<String>, rpc::Err
 }
 
 #[cfg(feature = "workspace")]
-async fn stored_mode_differs(path: &Path, expected_mode: &str) -> bool {
+async fn stored_permission_mode_opt(path: &Path) -> Option<String> {
     let path = path.to_owned();
-    let expected = expected_mode.to_owned();
     blocking(move |cancel| {
         let store = SessionStore::open_read_only(&path, cancel).map_err(|e| e.to_string())?;
-        let current = tiechui_session::stored_permission_mode(&store).unwrap_or("rules");
-        Ok(current != expected)
+        Ok(tiechui_session::stored_permission_mode(&store).map(str::to_owned))
     })
     .await
-    .unwrap_or(false)
+    .ok()
+    .flatten()
+}
+
+#[cfg(feature = "workspace")]
+async fn resolve_host_default_permission_mode(home: &Path, cwd: &Path) -> String {
+    let user_cfg_path = home.join("config.toml");
+    let project_cfg_path = cwd.join(".tiechui/config.toml");
+    blocking(move |_| {
+        let mode = crate::setup::user_config(&project_cfg_path)
+            .ok()
+            .and_then(|c| c.permissions.mode)
+            .or_else(|| {
+                crate::setup::user_config(&user_cfg_path)
+                    .ok()
+                    .and_then(|c| c.permissions.mode)
+            })
+            .unwrap_or_default();
+        let label = serde_json::to_value(mode)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_else(|| "rules".into());
+        Ok(label)
+    })
+    .await
+    .unwrap_or_else(|_| "rules".into())
+}
+
+#[cfg(feature = "workspace")]
+async fn resolve_group_session_mode_override(
+    home: &Path,
+    bot_dir: &Path,
+    bot_permission_mode: Option<&str>,
+    stored_mode: Option<&str>,
+) -> Option<String> {
+    if let Some(explicit) = bot_permission_mode {
+        return (stored_mode != Some(explicit)).then(|| explicit.to_owned());
+    }
+    let stored = stored_mode?;
+    let host_default = resolve_host_default_permission_mode(home, bot_dir).await;
+    (stored != host_default).then_some(host_default)
+}
+
+#[cfg(feature = "workspace")]
+pub(super) fn normalize_bot_model_for_session(runtime: &str, raw_model: &str) -> String {
+    if runtime != tiechui_protocol::DEFAULT_RUNTIME && !raw_model.contains('/') {
+        format!("{runtime}/{raw_model}")
+    } else {
+        raw_model.to_owned()
+    }
 }
 
 #[cfg(feature = "workspace")]

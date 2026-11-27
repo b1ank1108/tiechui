@@ -153,27 +153,9 @@ impl BotGroupRegistry {
         let root = existing_groups_root(&self.home, group_id)?;
         let (updated, out) = with_group_file_lock(&root.join(GROUPS_LOCK_FILENAME), || {
             let existing = list_bot_groups(&self.home)?;
-            let mut group = existing
-                .iter()
-                .find(|item| item.id == group_id)
-                .cloned()
-                .ok_or_else(|| BotError::invalid(format!("bot group {group_id} does not exist")))?;
-            if let Some(rev) = expected_revision
-                && group.revision != rev
-            {
-                return Err(BotError::invalid(format!(
-                    "bot group revision conflict: expected {rev}, current {}",
-                    group.revision
-                )));
-            }
+            let mut group = find_mutable_group_checked(&existing, group_id, expected_revision)?;
             let out = edit(&mut group, &existing)?;
-            if bump_revision {
-                group.revision = group.revision.saturating_add(1);
-            }
-            group.updated_at = now_ms().max(group.updated_at);
-            let disk = BotGroupDiskRecord::from_record(&group);
-            disk.validate(&group.slug).map_err(BotError::invalid)?;
-            write_group_json(&group.path, &disk)?;
+            persist_mutated_group(&mut group, bump_revision)?;
             Ok((group, out))
         })?;
         self.remember(std::slice::from_ref(&updated));
@@ -201,6 +183,37 @@ impl BotGroupRegistry {
             remove_file_if_present(&log_path).map_err(BotError::from)
         })
     }
+}
+
+fn find_mutable_group_checked(
+    existing: &[BotGroupRecord],
+    group_id: &str,
+    expected_revision: Option<u64>,
+) -> BotResult<BotGroupRecord> {
+    let group = existing
+        .iter()
+        .find(|item| item.id == group_id)
+        .cloned()
+        .ok_or_else(|| BotError::invalid(format!("bot group {group_id} does not exist")))?;
+    if let Some(rev) = expected_revision
+        && group.revision != rev
+    {
+        return Err(BotError::invalid(format!(
+            "bot group revision conflict: expected {rev}, current {}",
+            group.revision
+        )));
+    }
+    Ok(group)
+}
+
+fn persist_mutated_group(group: &mut BotGroupRecord, bump_revision: bool) -> BotResult<()> {
+    if bump_revision {
+        group.revision = group.revision.saturating_add(1);
+    }
+    group.updated_at = now_ms().max(group.updated_at);
+    let disk = BotGroupDiskRecord::from_record(group);
+    disk.validate(&group.slug).map_err(BotError::invalid)?;
+    write_group_json(&group.path, &disk)
 }
 
 fn collect_room_session_ids(
@@ -345,6 +358,31 @@ pub fn read_group_room_page(
     Ok((filtered[start..].to_vec(), has_earlier))
 }
 
+fn freeze_single_member_turn(
+    turn: &mut BotGroupTurn,
+    resolve_frozen: &mut impl FnMut(&BotGroupTurn) -> Option<Turn>,
+) -> bool {
+    let mut touched = false;
+    if matches!(
+        turn.status,
+        BotGroupTurnStatus::Queued | BotGroupTurnStatus::Running | BotGroupTurnStatus::Waiting
+    ) {
+        turn.status = BotGroupTurnStatus::Interrupted;
+        touched = true;
+    }
+    if !turn.revoked {
+        turn.revoked = true;
+        touched = true;
+    }
+    if turn.frozen_turn.is_none()
+        && let Some(frozen) = resolve_frozen(turn)
+    {
+        turn.frozen_turn = Some(frozen);
+        touched = true;
+    }
+    touched
+}
+
 pub fn freeze_member_turns_in_room(
     group_dir: &Path,
     thread_id: Option<&str>,
@@ -357,26 +395,7 @@ pub fn freeze_member_turns_in_room(
     for mut msg in messages {
         let mut touched = false;
         for turn in &mut msg.turns {
-            if turn.bot_id != bot_id {
-                continue;
-            }
-            if matches!(
-                turn.status,
-                BotGroupTurnStatus::Queued
-                    | BotGroupTurnStatus::Running
-                    | BotGroupTurnStatus::Waiting
-            ) {
-                turn.status = BotGroupTurnStatus::Interrupted;
-                touched = true;
-            }
-            if !turn.revoked {
-                turn.revoked = true;
-                touched = true;
-            }
-            if turn.frozen_turn.is_none()
-                && let Some(frozen) = resolve_frozen(turn)
-            {
-                turn.frozen_turn = Some(frozen);
+            if turn.bot_id == bot_id && freeze_single_member_turn(turn, &mut resolve_frozen) {
                 touched = true;
             }
         }
@@ -511,46 +530,80 @@ fn render_trigger_instruction(input: &MemberTurnPromptInput<'_>) -> String {
     }
 }
 
+fn message_created_event_seq(msg: &BotGroupMessage) -> u64 {
+    msg.turns
+        .first()
+        .map(|t| t.snapshot_event_seq)
+        .filter(|&seq| seq > 0)
+        .unwrap_or(msg.event_seq)
+}
+
+fn build_user_history_item(
+    input: &MemberTurnPromptInput<'_>,
+    msg: &BotGroupMessage,
+) -> Option<(u64, u64, u64, QuotedHistoryLine)> {
+    if !matches!(msg.author, BotGroupAuthor::User) {
+        return None;
+    }
+    if msg.id == input.root_user_message.id || msg.id == input.trigger_message.id {
+        return None;
+    }
+    let created_ev = message_created_event_seq(msg);
+    if created_ev <= input.cursor_event_seq {
+        return None;
+    }
+    Some((
+        created_ev,
+        msg.seq,
+        0,
+        QuotedHistoryLine {
+            seq: msg.seq,
+            author: "用户".into(),
+            text: msg.text.clone(),
+            mandatory: false,
+        },
+    ))
+}
+
 fn collect_incremental_history_lines(input: &MemberTurnPromptInput<'_>) -> Vec<QuotedHistoryLine> {
-    let mut items: Vec<(u64, u64, QuotedHistoryLine)> = Vec::new();
+    let mut items: Vec<(u64, u64, u64, QuotedHistoryLine)> = Vec::new();
     let naming_op_id = input.naming_turn.map(|(turn, _)| turn.operation_id.as_str());
     for msg in input.room_messages {
-        if matches!(msg.author, BotGroupAuthor::User) && msg.event_seq > input.cursor_event_seq {
-            items.push((
-                msg.event_seq,
-                0,
-                QuotedHistoryLine {
-                    seq: msg.seq,
-                    author: "用户".into(),
-                    text: msg.text.clone(),
-                    mandatory: msg.id == input.root_user_message.id,
-                },
-            ));
+        if let Some(user_item) = build_user_history_item(input, msg) {
+            items.push(user_item);
         }
         for (idx, turn) in msg.turns.iter().enumerate() {
             if let Some(line) = build_turn_history_line(input, msg, turn, naming_op_id) {
                 let ev_seq = turn.completed_event_seq.unwrap_or(msg.event_seq);
-                items.push((ev_seq, (idx as u64) + 1, line));
+                items.push((ev_seq, msg.seq, (idx as u64) + 1, line));
             }
         }
     }
     if let Some((speaker_turn, offset)) = input.naming_turn
-        && !items.iter().any(|(_, _, l)| l.mandatory && l.author.contains(&speaker_turn.bot_name))
+        && !items
+            .iter()
+            .any(|(_, _, _, l)| l.mandatory && l.author.contains(&speaker_turn.bot_name))
         && let Some(raw_reply) = &speaker_turn.reply
     {
         items.push((
             u64::MAX,
+            input.trigger_message.seq,
             0,
             QuotedHistoryLine {
                 seq: input.trigger_message.seq,
                 author: format!("Bot:{}", speaker_turn.bot_name),
-                text: excerpt_around_byte(raw_reply, offset, EXCERPT_BEFORE_CHARS, EXCERPT_AFTER_CHARS),
+                text: excerpt_around_byte(
+                    raw_reply,
+                    offset,
+                    EXCERPT_BEFORE_CHARS,
+                    EXCERPT_AFTER_CHARS,
+                ),
                 mandatory: true,
             },
         ));
     }
-    items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    items.into_iter().map(|(_, _, line)| line).collect()
+    items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+    items.into_iter().map(|(_, _, _, line)| line).collect()
 }
 
 fn build_turn_history_line(
@@ -702,6 +755,49 @@ fn is_valid_mention_prefix(prev: Option<char>) -> bool {
     !(ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '@' | '-'))
 }
 
+fn match_best_member_at(
+    text: &str,
+    masked: &[bool],
+    at_byte: usize,
+    members: &[BotGroupNamedMember],
+) -> Option<ScannedMention> {
+    let after_at = &text[at_byte + 1..];
+    let mut best_member: Option<(&BotGroupNamedMember, usize)> = None;
+    for member in members {
+        let Some(matched_bytes) = match_case_insensitive_prefix(after_at, &member.name) else {
+            continue;
+        };
+        let end_byte = at_byte + 1 + matched_bytes;
+        if masked[at_byte..end_byte].iter().any(|&m| m)
+            || !is_valid_member_suffix(&member.name, &text[end_byte..])
+        {
+            continue;
+        }
+        if best_member.is_none_or(|(_, best_len)| matched_bytes > best_len) {
+            best_member = Some((member, matched_bytes));
+        }
+    }
+    best_member.map(|(member, matched_bytes)| ScannedMention {
+        start_byte: at_byte,
+        end_byte: at_byte + 1 + matched_bytes,
+        kind: ScannedMentionKind::Member(member.bot_id.clone()),
+    })
+}
+
+fn match_broadcast_all_at(text: &str, masked: &[bool], at_byte: usize) -> Option<ScannedMention> {
+    let after_at = &text[at_byte + 1..];
+    let all_bytes = match_case_insensitive_prefix(after_at, "all")?;
+    let end_byte = at_byte + 1 + all_bytes;
+    if masked[at_byte..end_byte].iter().any(|&m| m) || !is_valid_keyword_suffix(&text[end_byte..]) {
+        return None;
+    }
+    Some(ScannedMention {
+        start_byte: at_byte,
+        end_byte,
+        kind: ScannedMentionKind::All,
+    })
+}
+
 fn match_mention_at(
     text: &str,
     masked: &[bool],
@@ -709,44 +805,12 @@ fn match_mention_at(
     members: &[BotGroupNamedMember],
     allow_all: bool,
 ) -> Option<ScannedMention> {
-    let after_at = &text[at_byte + 1..];
-    let mut best_member: Option<(&BotGroupNamedMember, usize)> = None;
-    for member in members {
-        if let Some(matched_bytes) = match_case_insensitive_prefix(after_at, &member.name) {
-            let end_byte = at_byte + 1 + matched_bytes;
-            if masked[at_byte..end_byte].iter().any(|&m| m) {
-                continue;
-            }
-            if !is_valid_member_suffix(&member.name, &text[end_byte..]) {
-                continue;
-            }
-            if best_member.is_none_or(|(_, best_len)| matched_bytes > best_len) {
-                best_member = Some((member, matched_bytes));
-            }
-        }
+    if let Some(member_span) = match_best_member_at(text, masked, at_byte, members) {
+        return Some(member_span);
     }
-    if let Some((member, matched_bytes)) = best_member {
-        return Some(ScannedMention {
-            start_byte: at_byte,
-            end_byte: at_byte + 1 + matched_bytes,
-            kind: ScannedMentionKind::Member(member.bot_id.clone()),
-        });
-    }
-    if allow_all
-        && let Some(all_bytes) = match_case_insensitive_prefix(after_at, "all")
-    {
-        let end_byte = at_byte + 1 + all_bytes;
-        if !masked[at_byte..end_byte].iter().any(|&m| m)
-            && is_valid_keyword_suffix(&text[end_byte..])
-        {
-            return Some(ScannedMention {
-                start_byte: at_byte,
-                end_byte,
-                kind: ScannedMentionKind::All,
-            });
-        }
-    }
-    None
+    allow_all
+        .then(|| match_broadcast_all_at(text, masked, at_byte))
+        .flatten()
 }
 
 fn match_case_insensitive_prefix(haystack: &str, target_name: &str) -> Option<usize> {

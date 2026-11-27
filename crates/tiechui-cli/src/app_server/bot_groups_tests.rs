@@ -36,25 +36,52 @@ fn assert_mode(path: &Path, expected: u32) {
     );
 }
 
+fn extract_message_content_text(msg: &Value) -> String {
+    if let Some(s) = msg["content"].as_str() {
+        return s.to_owned();
+    }
+    msg["content"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|part| part["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
+}
+
 fn request_messages_text(req: &Request) -> String {
     let payload: Value = serde_json::from_slice(&req.body).unwrap();
     payload["messages"]
         .as_array()
         .unwrap()
         .iter()
-        .flat_map(|m| {
-            if let Some(s) = m["content"].as_str() {
-                vec![s.to_owned()]
-            } else if let Some(arr) = m["content"].as_array() {
-                arr.iter()
-                    .filter_map(|part| part["text"].as_str().map(str::to_owned))
-                    .collect()
-            } else {
-                Vec::new()
-            }
-        })
+        .map(extract_message_content_text)
+        .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
         .join("\n---\n")
+}
+
+fn last_user_message_text(req: &Request) -> String {
+    let payload: Value = serde_json::from_slice(&req.body).unwrap();
+    payload["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "user")
+        .map(extract_message_content_text)
+        .unwrap_or_default()
+}
+
+fn extract_quoted_history_block(prompt: &str) -> &str {
+    let after_open = prompt
+        .split_once("<quoted_room_history>")
+        .map_or("", |(_, rest)| rest);
+    after_open
+        .split_once("</quoted_room_history>")
+        .map_or(after_open, |(inside, _)| inside)
 }
 
 async fn wait_group_settled(client: &mut TestClient, group_id: &str, thread_id: Option<&str>) {
@@ -107,6 +134,7 @@ async fn bot_groups_handoff_chain_silent_incremental_history_threads_revocation_
             sse_chat("NO_REPLY"),
             sse_chat("收到前序全部结论，汇总完毕。"),
             sse_chat("子话题独立讨论回复。"),
+            sse_chat("退群冻结后增量游标依然准确。"),
         ],
     )
     .await;
@@ -231,9 +259,19 @@ async fn bot_groups_handoff_chain_silent_incremental_history_threads_revocation_
 
     let requests = mock.received_requests().await.unwrap();
     let m2_req_text = request_messages_text(&requests[3]);
+    let m2_last_user = last_user_message_text(&requests[3]);
+    let m2_history = extract_quoted_history_block(&m2_last_user);
     assert!(m2_req_text.contains("负责系统架构评审。"), "{m2_req_text}");
-    assert!(m2_req_text.contains("<quoted_room_history>"), "{m2_req_text}");
-    assert!(m2_req_text.contains("安全核查完成：无高危漏洞"), "{m2_req_text}");
+    assert!(m2_last_user.contains("<quoted_room_history>"), "{m2_last_user}");
+    assert!(m2_history.contains("安全核查完成：无高危漏洞"), "{m2_history}");
+    assert!(
+        !m2_history.contains("请评审网关重构方案"),
+        "prior answered user prompt must not be re-injected: {m2_history}"
+    );
+    assert!(
+        !m2_history.contains("@架构师 请结合安全意见汇总"),
+        "current trigger prompt must not be duplicated inside quoted history: {m2_history}"
+    );
 
     let sub: BotGroupCreateThreadResult = client
         .call_ok("bots/groups/create_thread", json!({ "group_id": group.id }))
@@ -298,6 +336,28 @@ async fn bot_groups_handoff_chain_silent_incremental_history_threads_revocation_
         .await;
     assert!(unaddressed.message.turns.is_empty());
 
+    let _: BotGroupSendResult = client
+        .call_ok(
+            "bots/groups/send",
+            json!({
+                "group_id": group.id,
+                "content": [{ "kind": "text", "text": "请@安全审计 复核备忘记录" }]
+            }),
+        )
+        .await;
+    wait_group_settled(&mut client, &group.id, None).await;
+    let post_revoke_reqs = mock.received_requests().await.unwrap();
+    let sec_last_user = last_user_message_text(&post_revoke_reqs[5]);
+    let sec_history = extract_quoted_history_block(&sec_last_user);
+    assert!(
+        sec_history.contains("仅备忘一条记录，不点名任何人"),
+        "{sec_history}"
+    );
+    assert!(
+        !sec_history.contains("请评审网关重构方案"),
+        "frozen turn bump on m1 must not leak m1 back into incremental history: {sec_history}"
+    );
+
     set_mode_0600(&home.join("providers.toml"));
     assert_doctor_ok(&home).await;
 
@@ -305,6 +365,124 @@ async fn bot_groups_handoff_chain_silent_incremental_history_threads_revocation_
         .call_ok("bots/groups/delete", json!({ "group_id": group.id }))
         .await;
     assert!(!deleted.path.exists());
+    client.close().await;
+}
+
+#[tokio::test]
+async fn bot_groups_follow_default_permission_mode_and_external_model_normalization() {
+    assert_eq!(
+        super::normalize_bot_model_for_session("codex", "o3"),
+        "codex/o3"
+    );
+    assert_eq!(
+        super::normalize_bot_model_for_session("codex", "codex/o3"),
+        "codex/o3"
+    );
+    assert_eq!(
+        super::normalize_bot_model_for_session("chui", "fixture/m1"),
+        "fixture/m1"
+    );
+
+    let Some(home) = isolated_home_child(
+        "TC_BOT_GROUPS_DEFAULT_MODE_HOME",
+        "app_server::bot_groups_tests::bot_groups_follow_default_permission_mode_and_external_model_normalization",
+    ) else {
+        return;
+    };
+    tiechui_config::private::create_dir_all(&home).unwrap();
+
+    let (_mock, mut client) = setup_mock_server_and_client(
+        &home,
+        vec![
+            sse_tool_calls(&[(
+                "call-auto-bash",
+                "bash",
+                json!({ "command": "printf 'auto-default-ok\\n' > default-mode-proof.txt" }),
+            )]),
+            sse_chat("默认权限档自动放行完成。"),
+        ],
+    )
+    .await;
+
+    std::fs::write(home.join("config.toml"), "[permissions]\nmode = \"yolo\"\n").unwrap();
+    set_mode_0600(&home.join("config.toml"));
+
+    let bot_default: BotRecord = client
+        .call_ok(
+            "bots/create",
+            json!({
+                "name": "默认权限猫",
+                "model": "fixture/m1"
+            }),
+        )
+        .await;
+    assert_eq!(bot_default.permission_mode, None);
+    let bot_peer: BotRecord = client
+        .call_ok(
+            "bots/create",
+            json!({
+                "name": "协作者犬",
+                "model": "fixture/m1"
+            }),
+        )
+        .await;
+    let _: Value = client
+        .call_ok("trust", json!({ "cwd": bot_default.path, "allow": true }))
+        .await;
+
+    let group: BotGroupRecord = client
+        .call_ok(
+            "bots/groups/create",
+            json!({
+                "name": "默认权限验证群",
+                "member_bot_ids": [bot_default.id, bot_peer.id]
+            }),
+        )
+        .await;
+    let initial_peer_sid = group
+        .members
+        .iter()
+        .find(|m| m.bot_id == bot_peer.id)
+        .unwrap()
+        .session_id
+        .clone();
+
+    let _: BotGroupSendResult = client
+        .call_ok(
+            "bots/groups/send",
+            json!({
+                "group_id": group.id,
+                "content": [{ "kind": "text", "text": "执行默认权限写入检查" }]
+            }),
+        )
+        .await;
+    wait_group_settled(&mut client, &group.id, None).await;
+    let proof = std::fs::read_to_string(bot_default.path.join("default-mode-proof.txt")).unwrap();
+    assert_eq!(proof.trim(), "auto-default-ok");
+
+    let updated_peer: BotRecord = client
+        .call_ok(
+            "bots/update",
+            json!({
+                "bot_id": bot_peer.id,
+                "runtime": "codex",
+                "model": "o3"
+            }),
+        )
+        .await;
+    assert_eq!(updated_peer.runtime, "codex");
+    let (rotated_member, rotated_old) = super::bot_groups::rotate_member_session_for_test(
+        &home,
+        &group.id,
+        &bot_peer.id,
+        &initial_peer_sid,
+    );
+    assert_eq!(rotated_old, Some(initial_peer_sid.clone()));
+    assert_ne!(rotated_member.session_id, initial_peer_sid);
+
+    set_mode_0600(&home.join("providers.toml"));
+    set_mode_0600(&home.join("config.toml"));
+    assert_doctor_ok(&home).await;
     client.close().await;
 }
 

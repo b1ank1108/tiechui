@@ -179,11 +179,7 @@ fn check_bot_group_log(path: &Path, findings: &mut Vec<String>) -> Result<()> {
     Ok(())
 }
 
-fn check_bot_group_dir(
-    path: &Path,
-    findings: &mut Vec<String>,
-    cancel: &CancellationToken,
-) -> Result<()> {
+fn validate_bot_group_json(path: &Path, findings: &mut Vec<String>) {
     let group_json = path.join("group.json");
     let slug = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
     let valid_group = fs::read(&group_json)
@@ -195,32 +191,44 @@ fn check_bot_group_dir(
     if !valid_group {
         findings.push(format!("{}: invalid group.json schema", group_json.display()));
     }
+}
+
+fn check_bot_group_entry(entry_path: &Path, findings: &mut Vec<String>) -> Result<()> {
+    let meta = fs::symlink_metadata(entry_path)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        findings.push(format!(
+            "{}: expected a regular profile file",
+            entry_path.display()
+        ));
+        return Ok(());
+    }
+    mode(entry_path, 0o600, findings)?;
+    let Some(name) = entry_path.file_name().and_then(|n| n.to_str()) else {
+        return Ok(());
+    };
+    if name == "group.json" {
+        return Ok(());
+    }
+    if is_bot_group_log_filename(name) {
+        check_bot_group_log(entry_path, findings)?;
+    } else {
+        findings.push(format!(
+            "{}: unexpected file in bot group directory",
+            entry_path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn check_bot_group_dir(
+    path: &Path,
+    findings: &mut Vec<String>,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    validate_bot_group_json(path, findings);
     for entry in fs::read_dir(path)? {
         check(cancel)?;
-        let entry_path = entry?.path();
-        let meta = fs::symlink_metadata(&entry_path)?;
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            findings.push(format!(
-                "{}: expected a regular profile file",
-                entry_path.display()
-            ));
-            continue;
-        }
-        mode(&entry_path, 0o600, findings)?;
-        let Some(name) = entry_path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if name == "group.json" {
-            continue;
-        }
-        if is_bot_group_log_filename(name) {
-            check_bot_group_log(&entry_path, findings)?;
-        } else {
-            findings.push(format!(
-                "{}: unexpected file in bot group directory",
-                entry_path.display()
-            ));
-        }
+        check_bot_group_entry(&entry?.path(), findings)?;
     }
     Ok(())
 }

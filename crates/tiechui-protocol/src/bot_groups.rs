@@ -124,7 +124,7 @@ pub struct BotGroupDiskThread {
 }
 
 impl BotGroupDiskThread {
-    pub fn from_thread(thread: &BotGroupThread) -> Self {
+    fn from_thread(thread: &BotGroupThread) -> Self {
         Self {
             id: thread.id.clone(),
             title: thread.title.clone(),
@@ -136,7 +136,7 @@ impl BotGroupDiskThread {
         }
     }
 
-    pub fn into_thread(self) -> BotGroupThread {
+    fn into_thread(self) -> BotGroupThread {
         BotGroupThread {
             id: self.id,
             title: self.title,

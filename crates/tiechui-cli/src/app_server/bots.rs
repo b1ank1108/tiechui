@@ -660,45 +660,48 @@ fn collect_bot_summaries(
         }
         out.push(item);
     }
-    append_unspoken_sessions(
+    let unspoken_ctx = UnspokenSessionsCtx {
         home,
         bot_dir,
         chat_id,
-        live_sessions,
-        &group_sessions,
-        &mut seen,
-        &mut out,
+        group_sessions: &group_sessions,
         cancel,
-    );
+    };
+    append_unspoken_sessions(&unspoken_ctx, live_sessions, &mut seen, &mut out);
     out.retain(|item| include_archived || item.archived_at.is_none());
     sort_bot_summaries(&mut out);
     Ok(out)
 }
 
 #[cfg(feature = "workspace")]
-#[allow(clippy::too_many_arguments)]
+struct UnspokenSessionsCtx<'a> {
+    home: &'a Path,
+    bot_dir: &'a Path,
+    chat_id: Option<&'a ThreadId>,
+    group_sessions: &'a HashSet<ThreadId>,
+    cancel: &'a CancellationToken,
+}
+
+#[cfg(feature = "workspace")]
 fn append_unspoken_sessions(
-    home: &Path,
-    bot_dir: &Path,
-    chat_id: Option<&ThreadId>,
+    ctx: &UnspokenSessionsCtx<'_>,
     live_sessions: &[LiveBotSession],
-    group_sessions: &HashSet<ThreadId>,
     seen: &mut HashSet<ThreadId>,
     out: &mut Vec<SessionSummary>,
-    cancel: &CancellationToken,
 ) {
     for live in live_sessions {
         if seen.insert(live.thread_id.clone())
-            && (chat_id == Some(&live.thread_id) || !group_sessions.contains(&live.thread_id))
-            && let Some(item) = summary_from_header_file(&live.path, Some(live.state), cancel)
+            && (ctx.chat_id == Some(&live.thread_id)
+                || !ctx.group_sessions.contains(&live.thread_id))
+            && let Some(item) = summary_from_header_file(&live.path, Some(live.state), ctx.cancel)
         {
             out.push(item);
         }
     }
-    if let Some(main_id) = chat_id
+    if let Some(main_id) = ctx.chat_id
         && !seen.contains(main_id)
-        && let Some(path) = resolve_session_path(home, bot_dir, main_id, None, cancel)
-        && let Some(item) = summary_from_header_file(&path, None, cancel)
+        && let Some(path) = resolve_session_path(ctx.home, ctx.bot_dir, main_id, None, ctx.cancel)
+        && let Some(item) = summary_from_header_file(&path, None, ctx.cancel)
     {
         seen.insert(main_id.clone());
         out.push(item);
