@@ -246,7 +246,7 @@ impl Select {
     }
 
     fn searching(&self) -> bool {
-        !self.numbered() || !self.search.is_empty()
+        !self.direct_pick()
     }
 
     fn adjustable(&self) -> Option<usize> {
@@ -539,6 +539,12 @@ mod tests {
         let mut select = open_picker(&catalog);
 
         let initial = rendered_lines(&select);
+        assert!(
+            initial
+                .iter()
+                .any(|line| line.contains("1. claude-sonnet-4-0")),
+            "{initial:#?}"
+        );
         assert!(
             initial.last().is_some_and(|h| h.contains("1-9 pick")),
             "{initial:#?}"
