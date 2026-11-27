@@ -237,9 +237,12 @@ impl Select {
             .collect()
     }
 
-    /// Short lists are numbered and pick by digit; longer ones show the search field.
     fn numbered(&self) -> bool {
         self.choices.len() <= 9
+    }
+
+    fn direct_pick(&self) -> bool {
+        self.numbered() && self.search.is_empty()
     }
 
     fn searching(&self) -> bool {
@@ -264,7 +267,7 @@ impl Select {
                     Outcome::Pick(self.choices[*index].ops())
                 });
             }
-            KeyCode::Char(c @ '1'..='9') if self.numbered() && !control => {
+            KeyCode::Char(c @ '1'..='9') if self.direct_pick() && !control => {
                 if let Some(index) = filtered.get(c as usize - '1' as usize) {
                     return Outcome::Pick(self.choices[*index].ops());
                 }
@@ -431,7 +434,7 @@ impl Select {
         if self.adjustable().is_some() {
             pairs.push(("←→", "thinking"));
         }
-        if self.numbered() {
+        if self.direct_pick() {
             pairs.push((&range, "pick"));
         }
         pairs.extend([("a-z", "search"), ("esc", "cancel")]);
@@ -451,5 +454,168 @@ impl Select {
         );
         lines.truncate(height.max(1));
         (lines, cursor.map(|(row, column)| (row + 1, column)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use tiechui_protocol::{ModelInfo, Op, ThinkingLevel};
+
+    use super::{Outcome, Select, models};
+    use crate::palette::{ColorLevel, Palette};
+    use crate::theme::Theme;
+
+    fn model(provider: &str, id: &str) -> ModelInfo {
+        ModelInfo {
+            provider: provider.into(),
+            id: id.into(),
+            context_window: 200_000,
+            reasoning: true,
+            thinking_levels: vec![ThinkingLevel::Off, ThinkingLevel::High],
+        }
+    }
+
+    fn press(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn rendered_lines(select: &Select) -> Vec<String> {
+        let theme = Theme::new(Palette {
+            level: ColorLevel::TrueColor,
+            foreground: None,
+            background: None,
+        });
+        let (lines, _) = select.render(80, 24, &theme);
+        lines
+            .into_iter()
+            .map(|line| {
+                line.spans
+                    .into_iter()
+                    .map(|span| span.content.into_owned())
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn short_list_searches_digits_once_typing_starts_and_picks_digits_when_empty() {
+        let catalog = [
+            model("anthropic", "claude-sonnet-4-0"),
+            model("anthropic", "claude-sonnet-4-5"),
+            model("openai", "gpt-4o"),
+            model("openai", "gpt-4.1"),
+            model("openai", "gpt-5"),
+            model("openai", "gpt-5-mini"),
+            model("openai", "gpt-5.4"),
+            model("openai", "o1"),
+            model("openai", "o3"),
+        ];
+        let Err(mut select) = Select::open(
+            "Model",
+            String::new(),
+            models(&catalog, Some(&catalog[0]), Some(ThinkingLevel::Off)),
+            "",
+        ) else {
+            panic!("expected open picker");
+        };
+
+        let initial = rendered_lines(&select);
+        assert!(
+            initial.last().is_some_and(|h| h.contains("1-9 pick")),
+            "{initial:#?}"
+        );
+
+        for ch in ['o', '3'] {
+            assert!(
+                matches!(select.key(press(KeyCode::Char(ch))), Outcome::Open),
+                "digit '{ch}' must stay in search instead of picking a row"
+            );
+        }
+        assert_eq!(select.search, "o3");
+        let after_o3 = rendered_lines(&select);
+        assert!(
+            after_o3.iter().any(|line| line.contains("Search  o3")),
+            "{after_o3:#?}"
+        );
+        assert!(
+            after_o3.last().is_some_and(|h| !h.contains("pick")),
+            "{after_o3:#?}"
+        );
+        match select.key(press(KeyCode::Enter)) {
+            Outcome::Pick(ops) => assert_eq!(
+                ops,
+                vec![Op::SetModel {
+                    provider: "openai".into(),
+                    model: "openai/o3".into(),
+                }]
+            ),
+            _ => panic!("expected Enter to pick filtered o3"),
+        }
+
+        let Err(mut select) = Select::open(
+            "Model",
+            String::new(),
+            models(&catalog, Some(&catalog[0]), Some(ThinkingLevel::Off)),
+            "",
+        ) else {
+            panic!("expected open picker");
+        };
+        for ch in "gpt-5".chars() {
+            assert!(
+                matches!(select.key(press(KeyCode::Char(ch))), Outcome::Open),
+                "typing '{ch}' in gpt-5 must filter without closing"
+            );
+        }
+        assert_eq!(select.search, "gpt-5");
+        let after_gpt5 = rendered_lines(&select);
+        assert!(
+            after_gpt5.iter().any(|line| line.contains("gpt-5.4")),
+            "{after_gpt5:#?}"
+        );
+        assert!(
+            !after_gpt5.iter().any(|line| line.contains("gpt-4o")),
+            "{after_gpt5:#?}"
+        );
+        assert!(
+            after_gpt5.last().is_some_and(|h| !h.contains("pick")),
+            "{after_gpt5:#?}"
+        );
+
+        for _ in 0.."gpt-5".len() {
+            assert!(matches!(
+                select.key(press(KeyCode::Backspace)),
+                Outcome::Open
+            ));
+        }
+        for ch in "sonnet-4-0".chars() {
+            assert!(matches!(
+                select.key(press(KeyCode::Char(ch))),
+                Outcome::Open
+            ));
+        }
+        assert_eq!(select.search, "sonnet-4-0");
+        for _ in 0.."sonnet-4-0".len() {
+            assert!(matches!(
+                select.key(press(KeyCode::Backspace)),
+                Outcome::Open
+            ));
+        }
+        assert!(select.search.is_empty());
+        let restored = rendered_lines(&select);
+        assert!(
+            restored.last().is_some_and(|h| h.contains("1-9 pick")),
+            "{restored:#?}"
+        );
+        match select.key(press(KeyCode::Char('5'))) {
+            Outcome::Pick(ops) => assert_eq!(
+                ops,
+                vec![Op::SetModel {
+                    provider: "openai".into(),
+                    model: "openai/gpt-5".into(),
+                }]
+            ),
+            _ => panic!("expected digit 5 to pick fifth row when search is empty"),
+        }
     }
 }
