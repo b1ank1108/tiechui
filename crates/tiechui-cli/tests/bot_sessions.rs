@@ -1443,6 +1443,37 @@ async fn bot_worktree_dispatch_enforces_boundaries_wakes_coordinator_falls_back_
         .join(format!("bot-session-{main_chat_id}.json"));
     assert!(main_cred.is_file());
 
+    let bad_model_start = Command::new(env!("CARGO_BIN_EXE_chui"))
+        .env("HOME", temp.path())
+        .env("TIECHUI_HOME", &home)
+        .env("CHUI_BOT_SESSION_FILE", &main_cred)
+        .args([
+            "bot",
+            "worktree",
+            "start",
+            "sample-biz",
+            "测试启动失败回滚",
+            "--model",
+            "missing-provider/nope",
+            "--json",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(!bad_model_start.status.success());
+    let wts_after_bad_start: Vec<tiechui_protocol::workspace::WorktreeEntry> =
+        serde_json::from_value(
+            client
+                .ok("worktree/list", json!({ "root": &biz_repo }))
+                .await,
+        )
+        .unwrap();
+    assert_eq!(
+        wts_after_bad_start.len(),
+        2,
+        "failed session launch must roll back created worktree: {wts_after_bad_start:?}"
+    );
+
     let cli_start_out = Command::new(env!("CARGO_BIN_EXE_chui"))
         .env("HOME", temp.path())
         .env("TIECHUI_HOME", &home)
@@ -1599,6 +1630,30 @@ async fn bot_worktree_dispatch_enforces_boundaries_wakes_coordinator_falls_back_
         );
         assert_eq!(wt.coordinator_session_id, None);
     }
+
+    std::fs::write(
+        home.join("config.toml"),
+        "model = \"alpha/m1\"\n[worktrees]\nauto_clean_idle_days = 0\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            home.join("config.toml"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+    }
+    let cleanup_res: tiechui_protocol::workspace::WorktreeCleanupStatus =
+        serde_json::from_value(client.ok("worktree/cleanup", json!({})).await).unwrap();
+    assert!(
+        cleanup_res
+            .removed
+            .iter()
+            .any(|r| r.path == start1.worktree.path),
+        "completed unheld native Bot worktree must be eligible for idle cleanup: {cleanup_res:?}"
+    );
 
     run_doctor_ok(temp.path(), &home);
     let _ = client.finish().await;

@@ -1,8 +1,6 @@
 #[cfg(feature = "workspace")]
 use std::cmp::Reverse;
 #[cfg(feature = "workspace")]
-use std::collections::BTreeMap;
-#[cfg(feature = "workspace")]
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -15,7 +13,7 @@ use tiechui_protocol::workspace::WorktreeEntry;
 use tiechui_protocol::{
     ApprovalDecision, ApprovalId, ApprovalRequest, BotProjectEntry, BotSyncProjectsParams,
     BotSyncProjectsResult, BotWorktreeApproveParams, BotWorktreeApproveResult, BotWorktreeItem,
-    BotWorktreeListParams, BotWorktreeListResult, BotWorktreeReleaseParams,
+    BotWorktreeListResult, BotWorktreeReleaseParams,
     BotWorktreeReleaseResult, BotWorktreeSendParams, BotWorktreeSendResult,
     BotWorktreeStartParams, BotWorktreeStartResult, BotWorktreeStopParams, BotWorktreeStopResult,
     DEFAULT_RUNTIME, EventKind, InputContent, InputDelivery, Item, KnownItem, Op, ThreadId, Turn,
@@ -38,10 +36,7 @@ use super::{Reply, Server};
 use crate::bot::BotSessionAction;
 
 pub(super) fn handles(method: &str) -> bool {
-    matches!(
-        method,
-        "bots/sync_projects" | "bots/worktree_release" | "bots/worktree_list"
-    )
+    matches!(method, "bots/sync_projects" | "bots/worktree_release")
 }
 
 pub(super) async fn handle(server: &Arc<Server>, method: &str, params: Value) -> Reply {
@@ -54,7 +49,6 @@ pub(super) async fn handle(server: &Arc<Server>, method: &str, params: Value) ->
     match method {
         "bots/sync_projects" => sync_projects(server, params).await,
         "bots/worktree_release" => release_worktree(server, params).await,
-        "bots/worktree_list" => list_worktrees_rpc(server, params).await,
         _ => Err(failure(-32601, format!("unknown method {method}"))),
     }
 }
@@ -66,11 +60,11 @@ async fn sync_projects(server: &Arc<Server>, params: Value) -> Reply {
     let home = server.home.clone();
     let ws = server.workspace.clone();
     let exe = super::bots::resolve_chui_exe();
-    let env = BTreeMap::new();
     let synced = tokio::task::spawn_blocking(move || {
+        let env = super::workspace::git_env(&home);
         let projects = tiechui_workspace::sync_bot_projects(&home, &params.projects, &env)?;
         if let Ok(bots) = ws.bots() {
-            let _ = bots.refresh_all_managed_files(&exe);
+            bots.refresh_all_managed_files(&exe)?;
         }
         Ok::<_, tiechui_workspace::BotError>(projects)
     })
@@ -98,19 +92,6 @@ async fn release_worktree(server: &Arc<Server>, params: Value) -> Reply {
         path: params.path,
         released,
     })
-}
-
-#[cfg(feature = "workspace")]
-async fn list_worktrees_rpc(server: &Server, params: Value) -> Reply {
-    let params: BotWorktreeListParams = if params.is_null() {
-        BotWorktreeListParams::default()
-    } else {
-        parse(params)?
-    };
-    let listed = collect_bot_worktree_items(server, params.bot_id.as_deref(), params.project.as_deref())
-        .await
-        .map_err(internal)?;
-    value(BotWorktreeListResult { worktrees: listed })
 }
 
 pub(super) async fn dispatch_action(
@@ -169,7 +150,7 @@ async fn exec_worktree_start(
     let project_query = params.project.clone();
     let base_branch = params.base_branch.clone();
     let (project, worktree) = tokio::task::spawn_blocking(move || {
-        let env = BTreeMap::new();
+        let env = super::workspace::git_env(&home);
         let proj = tiechui_workspace::resolve_registered_bot_project(&home, &project_query, &env)
             .map_err(|e| e.message)?;
         let wt = tiechui_workspace::create_bot_worktree_with_options(
@@ -190,27 +171,22 @@ async fn exec_worktree_start(
     .await
     .map_err(|e| e.to_string())??;
 
-    let ext_runtime = (runtime != DEFAULT_RUNTIME).then_some(runtime.as_str());
-    let (worker_thread, _) = server
-        .open_new_headless(
-            ext_runtime,
-            PathBuf::from(&worktree.path),
-            model,
-            thinking,
-            None,
-        )
-        .await
-        .map_err(|e| e.message)?;
-    server
-        .submit(
-            &worker_thread,
-            Op::UserInput {
-                content: vec![InputContent::Text { text: prompt }],
-                delivery: InputDelivery::FollowUp,
-            },
-        )
-        .await
-        .map_err(|e| e.message)?;
+    let worker_thread = match launch_worker_session(
+        server,
+        &runtime,
+        PathBuf::from(&worktree.path),
+        model,
+        thinking,
+        prompt,
+    )
+    .await
+    {
+        Ok(tid) => tid,
+        Err(err) => {
+            rollback_created_worktree(&server.home, &worktree.path).await;
+            return Err(err);
+        }
+    };
     server.notify("sessions/changed", Value::Null);
     serde_json::to_value(BotWorktreeStartResult {
         session_id: worker_thread,
@@ -219,6 +195,50 @@ async fn exec_worktree_start(
         runtime,
     })
     .map_err(|e| e.to_string())
+}
+
+#[cfg(feature = "workspace")]
+async fn launch_worker_session(
+    server: &Arc<Server>,
+    runtime: &str,
+    cwd: PathBuf,
+    model: Option<String>,
+    thinking: Option<tiechui_protocol::ThinkingLevel>,
+    prompt: String,
+) -> Result<ThreadId, String> {
+    let ext_runtime = (runtime != DEFAULT_RUNTIME).then_some(runtime);
+    let (worker_thread, _) = server
+        .open_new_headless(ext_runtime, cwd, model, thinking, None)
+        .await
+        .map_err(|e| e.message)?;
+    if let Err(err) = server
+        .submit(
+            &worker_thread,
+            Op::UserInput {
+                content: vec![InputContent::Text { text: prompt }],
+                delivery: InputDelivery::FollowUp,
+            },
+        )
+        .await
+    {
+        server.close_if_unheld_idle(&worker_thread).await;
+        return Err(err.message);
+    }
+    Ok(worker_thread)
+}
+
+#[cfg(feature = "workspace")]
+async fn rollback_created_worktree(home: &Path, wt_path: &str) {
+    let home = home.to_path_buf();
+    let path = PathBuf::from(wt_path);
+    let res = tokio::task::spawn_blocking(move || {
+        let env = super::workspace::git_env(&home);
+        tiechui_workspace::remove_worktree_with_env(&home, &path, true, &env)
+    })
+    .await;
+    if let Ok(Err(err)) = res {
+        eprintln!("chui: failed to roll back worktree {wt_path}: {}", err.0);
+    }
 }
 
 #[cfg(feature = "workspace")]
@@ -271,9 +291,9 @@ fn build_bot_worktree_items(
     bot_id_filter: Option<&str>,
     project_filter: Option<&str>,
 ) -> Result<Vec<BotWorktreeItem>, String> {
-    let env = BTreeMap::new();
+    let env = super::workspace::git_env(home);
     let entries = tiechui_workspace::list_worktrees_with_env(home, None, &env).map_err(|e| e.0)?;
-    let projects = tiechui_workspace::load_bot_projects(home).unwrap_or_default();
+    let projects = tiechui_workspace::load_bot_projects(home).map_err(|e| e.message)?;
     let cancel = CancellationToken::new();
     let (summaries, _) =
         tiechui_session::summaries_without_text(home, None, &cancel).map_err(|e| e.to_string())?;
@@ -470,10 +490,13 @@ async fn exec_worktree_send(
     let home = server.home.clone();
     let wt_path = worktree.path.clone();
     let new_coord = ThreadId(caller_id.to_owned());
-    let _ = tokio::task::spawn_blocking(move || {
+    if let Ok(Err(err)) = tokio::task::spawn_blocking(move || {
         tiechui_workspace::update_worktree_coordinator(&home, Path::new(&wt_path), new_coord)
     })
-    .await;
+    .await
+    {
+        eprintln!("chui: failed to update worktree coordinator on {}: {}", worktree.path, err.0);
+    }
 
     let (live, woke) = ensure_target_open(server, &target_thread).await?;
     let (delivery, label) = choose_send_delivery(&live, woke);
@@ -651,20 +674,21 @@ pub(super) fn on_session_event(
             let req = request.clone();
             tokio::spawn(async move {
                 let text = format_waiting_wakeup(&srv.home, &wt, &worker_id, &aid, &req);
-                let _ = deliver_wakeup_to_bot(&srv, &wt, &owner_bot_id, text).await;
+                if let Err(err) = deliver_wakeup_to_bot(&srv, &wt, &owner_bot_id, text).await {
+                    eprintln!("chui: failed to deliver waiting wakeup from {}: {err}", worker_id.0);
+                }
             });
         }
         EventKind::TurnCompleted { turn } => {
             let full_turn = extract_folded_turn(live, turn);
             let srv = server.clone();
             let worker_id = thread.clone();
-            let worker_live = live.clone();
             tokio::spawn(async move {
                 let text = format_completed_wakeup(&srv.home, &wt, &worker_id, &full_turn);
-                let _ = deliver_wakeup_to_bot(&srv, &wt, &owner_bot_id, text).await;
-                if worker_live.runtime != DEFAULT_RUNTIME {
-                    srv.close_if_unheld_idle(&worker_id).await;
+                if let Err(err) = deliver_wakeup_to_bot(&srv, &wt, &owner_bot_id, text).await {
+                    eprintln!("chui: failed to deliver completion wakeup from {}: {err}", worker_id.0);
                 }
+                srv.close_if_unheld_idle(&worker_id).await;
             });
         }
         _ => {}
@@ -686,7 +710,13 @@ fn extract_folded_turn(live: &Live, raw_turn: &Turn) -> Turn {
 #[cfg(feature = "workspace")]
 fn resolve_worktree_project_label(home: &Path, wt: &SessionWorktree) -> String {
     let root = tiechui_workspace::worktree_project_root(home, Path::new(&wt.path));
-    let projects = tiechui_workspace::load_bot_projects(home).unwrap_or_default();
+    let projects = match tiechui_workspace::load_bot_projects(home) {
+        Ok(list) => list,
+        Err(err) => {
+            eprintln!("chui: failed to load bots/projects.json for wakeup label: {}", err.message);
+            Vec::new()
+        }
+    };
     if let Some(root_path) = &root {
         let root_str = root_path.display().to_string();
         if let Some(name) = find_project_name(&projects, &root_str) {
@@ -837,10 +867,13 @@ async fn resolve_wakeup_target(
     let home = server.home.clone();
     let wt_path = wt.path.clone();
     let next_coord = main_id.clone();
-    let _ = tokio::task::spawn_blocking(move || {
+    if let Ok(Err(err)) = tokio::task::spawn_blocking(move || {
         tiechui_workspace::update_worktree_coordinator(&home, Path::new(&wt_path), next_coord)
     })
-    .await;
+    .await
+    {
+        eprintln!("chui: failed to repoint orphan worktree {} to main chat: {}", wt.path, err.0);
+    }
     Ok((main_id, had_other_coord))
 }
 

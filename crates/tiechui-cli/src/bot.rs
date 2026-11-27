@@ -587,6 +587,9 @@ fn str_field(args: &Value, key: &str) -> Result<String, ToolError> {
 }
 
 fn parse_tool_action(kind: ToolKind, args: &Value) -> Result<BotSessionAction, ToolError> {
+    if let Some(worktree_action) = worktree_cli::parse_worktree_tool_action(kind, args) {
+        return worktree_action;
+    }
     match kind {
         ToolKind::List => Ok(BotSessionAction::List),
         ToolKind::Read => {
@@ -606,11 +609,7 @@ fn parse_tool_action(kind: ToolKind, args: &Value) -> Result<BotSessionAction, T
         ToolKind::Stop => Ok(BotSessionAction::Stop {
             session_id: str_field(args, "session_id")?,
         }),
-        ToolKind::WorktreeStart => worktree_cli::parse_worktree_tool_start(args),
-        ToolKind::WorktreeList => Ok(worktree_cli::parse_worktree_tool_list(args)),
-        ToolKind::WorktreeSend => worktree_cli::parse_worktree_tool_send(args),
-        ToolKind::WorktreeStop => worktree_cli::parse_worktree_tool_stop(args),
-        ToolKind::WorktreeApprove => worktree_cli::parse_worktree_tool_approve(args),
+        _ => Err(ToolError("unsupported bot tool kind".into())),
     }
 }
 

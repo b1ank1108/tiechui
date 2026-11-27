@@ -1582,95 +1582,22 @@ impl Server {
             let mut seen = HashSet::new();
             let mut out: Vec<SessionSummary> = summaries
                 .into_iter()
-                .filter(|s| {
-                    #[cfg(feature = "workspace")]
-                    {
-                        !tiechui_workspace::is_under_bots_root(&home, &s.header.cwd)
-                    }
-                    #[cfg(not(feature = "workspace"))]
-                    {
-                        let _ = s;
-                        true
-                    }
-                })
+                .filter(|s| is_non_bot_session_cwd(&home, &s.header.cwd))
                 .filter(|s| params.archived || s.meta.archived_at.is_none())
-                .map(|s| {
-                    #[cfg(feature = "workspace")]
-                    let worktree = tiechui_workspace::session_worktree(&home, &s.header.cwd);
-                    #[cfg(not(feature = "workspace"))]
-                    let worktree = None;
-                    let thread_id = ThreadId(s.header.id);
-                    seen.insert(thread_id.clone());
-                    let runtime = s
-                        .header
-                        .runtime
-                        .unwrap_or_else(|| tiechui_protocol::DEFAULT_RUNTIME.into());
-                    SessionSummary {
-                        capabilities: Some(tiechui_runtime::capabilities_of(&runtime)),
-                        runtime: Some(runtime),
-                        live: live_map.get(&thread_id).copied(),
-                        thread_id,
-                        path: s.path.display().to_string(),
-                        cwd: s.header.cwd.display().to_string(),
-                        worktree,
-                        created_at: s.header.created_at,
-                        modified: s.modified,
-                        first_message: s.first_message,
-                        title: s.meta.title,
-                        archived_at: s.meta.archived_at,
-                        parent: s.header.parent_session.map(|p| p.display().to_string()),
-                    }
-                })
+                .map(|s| summary_from_persisted(&home, s, &live_map, &mut seen))
                 .collect();
             #[cfg(feature = "workspace")]
-            for (tid, path, live_cwd, state) in &live_entries {
-                if seen.contains(tid)
-                    || tiechui_workspace::is_under_bots_root(&home, live_cwd)
-                    || !cwds.iter().any(|c| {
-                        tiechui_workspace::is_path_within(live_cwd, c)
-                            && tiechui_workspace::is_path_within(c, live_cwd)
-                    })
-                {
-                    continue;
-                }
-                let worktree = tiechui_workspace::session_worktree(&home, live_cwd);
-                if worktree
-                    .as_ref()
-                    .and_then(|w| w.owner_bot_id.as_deref())
-                    .is_none()
-                {
-                    continue;
-                }
-                if let Ok(store) = SessionStore::open_read_only(path, cancel) {
-                    let meta = tiechui_session::meta(path).ok().unwrap_or_default();
-                    if !params.archived && meta.archived_at.is_some() {
-                        continue;
-                    }
-                    let header = store.header();
-                    let runtime = header
-                        .runtime
-                        .clone()
-                        .unwrap_or_else(|| tiechui_protocol::DEFAULT_RUNTIME.into());
-                    out.push(SessionSummary {
-                        capabilities: Some(tiechui_runtime::capabilities_of(&runtime)),
-                        runtime: Some(runtime),
-                        live: Some(*state),
-                        thread_id: tid.clone(),
-                        path: path.display().to_string(),
-                        cwd: header.cwd.display().to_string(),
-                        worktree,
-                        created_at: header.created_at,
-                        modified: header.created_at,
-                        first_message: String::new(),
-                        title: meta.title,
-                        archived_at: meta.archived_at,
-                        parent: header
-                            .parent_session
-                            .as_ref()
-                            .map(|p| p.display().to_string()),
-                    });
-                }
-            }
+            append_unspoken_bot_worktree_sessions(
+                &UnspokenWorktreeCtx {
+                    home: &home,
+                    cwds: &cwds,
+                    seen: &seen,
+                    include_archived: params.archived,
+                    cancel,
+                },
+                &live_entries,
+                &mut out,
+            );
             out.sort_by_key(|s| std::cmp::Reverse(s.modified));
             Ok(out)
         })
@@ -3142,6 +3069,152 @@ fn chui_options(
         thinking: thinking.map(|level| json!(level).as_str().unwrap_or_default().to_owned()),
         mode,
         ..Default::default()
+    }
+}
+
+fn is_non_bot_session_cwd(home: &Path, cwd: &Path) -> bool {
+    #[cfg(feature = "workspace")]
+    {
+        !tiechui_workspace::is_under_bots_root(home, cwd)
+    }
+    #[cfg(not(feature = "workspace"))]
+    {
+        let _ = (home, cwd);
+        true
+    }
+}
+
+struct SummaryParts {
+    thread_id: ThreadId,
+    runtime: Option<String>,
+    live: Option<LiveState>,
+    path: String,
+    cwd: String,
+    worktree: Option<tiechui_protocol::app::SessionWorktree>,
+    created_at: u64,
+    modified: u64,
+    first_message: String,
+    title: Option<String>,
+    archived_at: Option<u64>,
+    parent: Option<String>,
+}
+
+fn build_session_summary(parts: SummaryParts) -> SessionSummary {
+    let runtime = parts
+        .runtime
+        .unwrap_or_else(|| tiechui_protocol::DEFAULT_RUNTIME.into());
+    SessionSummary {
+        capabilities: Some(tiechui_runtime::capabilities_of(&runtime)),
+        runtime: Some(runtime),
+        live: parts.live,
+        thread_id: parts.thread_id,
+        path: parts.path,
+        cwd: parts.cwd,
+        worktree: parts.worktree,
+        created_at: parts.created_at,
+        modified: parts.modified,
+        first_message: parts.first_message,
+        title: parts.title,
+        archived_at: parts.archived_at,
+        parent: parts.parent,
+    }
+}
+
+fn summary_from_persisted(
+    home: &Path,
+    s: tiechui_session::Summary,
+    live_map: &HashMap<ThreadId, LiveState>,
+    seen: &mut HashSet<ThreadId>,
+) -> SessionSummary {
+    #[cfg(feature = "workspace")]
+    let worktree = tiechui_workspace::session_worktree(home, &s.header.cwd);
+    #[cfg(not(feature = "workspace"))]
+    let worktree = {
+        let _ = home;
+        None
+    };
+    let thread_id = ThreadId(s.header.id);
+    let live = live_map.get(&thread_id).copied();
+    seen.insert(thread_id.clone());
+    build_session_summary(SummaryParts {
+        thread_id,
+        runtime: s.header.runtime,
+        live,
+        path: s.path.display().to_string(),
+        cwd: s.header.cwd.display().to_string(),
+        worktree,
+        created_at: s.header.created_at,
+        modified: s.modified,
+        first_message: s.first_message,
+        title: s.meta.title,
+        archived_at: s.meta.archived_at,
+        parent: s.header.parent_session.map(|p| p.display().to_string()),
+    })
+}
+
+#[cfg(feature = "workspace")]
+struct UnspokenWorktreeCtx<'a> {
+    home: &'a Path,
+    cwds: &'a [PathBuf],
+    seen: &'a HashSet<ThreadId>,
+    include_archived: bool,
+    cancel: &'a CancellationToken,
+}
+
+#[cfg(feature = "workspace")]
+fn matches_exact_cwd_list(target: &Path, cwds: &[PathBuf]) -> bool {
+    cwds.iter().any(|c| {
+        tiechui_workspace::is_path_within(target, c)
+            && tiechui_workspace::is_path_within(c, target)
+    })
+}
+
+#[cfg(feature = "workspace")]
+fn unspoken_bot_worktree_summary(
+    ctx: &UnspokenWorktreeCtx<'_>,
+    entry: &(ThreadId, PathBuf, PathBuf, LiveState),
+) -> Option<SessionSummary> {
+    let (tid, path, live_cwd, state) = entry;
+    if ctx.seen.contains(tid)
+        || tiechui_workspace::is_under_bots_root(ctx.home, live_cwd)
+        || !matches_exact_cwd_list(live_cwd, ctx.cwds)
+    {
+        return None;
+    }
+    let worktree = tiechui_workspace::session_worktree(ctx.home, live_cwd)?;
+    worktree.owner_bot_id.as_deref()?;
+    let store = SessionStore::open_read_only(path, ctx.cancel).ok()?;
+    let meta = tiechui_session::meta(path).ok().unwrap_or_default();
+    if !ctx.include_archived && meta.archived_at.is_some() {
+        return None;
+    }
+    let header = store.header();
+    Some(build_session_summary(SummaryParts {
+        thread_id: tid.clone(),
+        runtime: header.runtime.clone(),
+        live: Some(*state),
+        path: path.display().to_string(),
+        cwd: header.cwd.display().to_string(),
+        worktree: Some(worktree),
+        created_at: header.created_at,
+        modified: header.created_at,
+        first_message: String::new(),
+        title: meta.title,
+        archived_at: meta.archived_at,
+        parent: header.parent_session.as_ref().map(|p| p.display().to_string()),
+    }))
+}
+
+#[cfg(feature = "workspace")]
+fn append_unspoken_bot_worktree_sessions(
+    ctx: &UnspokenWorktreeCtx<'_>,
+    live_entries: &[(ThreadId, PathBuf, PathBuf, LiveState)],
+    out: &mut Vec<SessionSummary>,
+) {
+    for entry in live_entries {
+        if let Some(summary) = unspoken_bot_worktree_summary(ctx, entry) {
+            out.push(summary);
+        }
     }
 }
 

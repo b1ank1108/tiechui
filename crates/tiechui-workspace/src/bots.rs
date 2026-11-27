@@ -235,7 +235,7 @@ impl BotRegistry {
                 created_at: now,
                 updated_at: now,
             };
-            let projects = load_bot_projects(&self.home).unwrap_or_default();
+            let projects = load_bot_projects(&self.home)?;
             init_bot_directory(&bot_dir, description.as_deref(), &record, chui_exe, &projects)?;
             Ok(record)
         })?;
@@ -255,7 +255,7 @@ impl BotRegistry {
                     BotError::invalid(format!("bot {} does not exist", params.bot_id))
                 })?;
             apply_bot_update(&mut bot, params, &existing)?;
-            let projects = load_bot_projects(&self.home).unwrap_or_default();
+            let projects = load_bot_projects(&self.home)?;
             tiechui_config::private::create_dir_all(&bot.path)?;
             write_managed_files(&bot.path, &bot, chui_exe, &projects)?;
             Ok(bot)
@@ -271,7 +271,7 @@ impl BotRegistry {
         }
         with_bot_file_lock(&root.join(BOTS_LOCK_FILENAME), || {
             let bots = list_bots(&self.home)?;
-            let projects = load_bot_projects(&self.home).unwrap_or_default();
+            let projects = load_bot_projects(&self.home)?;
             for bot in &bots {
                 if bot.path.is_dir() {
                     write_managed_files(&bot.path, bot, chui_exe, &projects)?;
@@ -791,7 +791,7 @@ pub fn load_bot_prompt_context(home: &Path, cwd: &Path) -> Result<Option<BotProm
         None => (None, 0),
     };
     let projects_path = bot_projects_file_path(home).map_err(|e| Error(e.message))?;
-    let projects = load_bot_projects(home).unwrap_or_default();
+    let projects = load_bot_projects(home).map_err(|e| Error(e.message))?;
     Ok(Some(BotPromptContext {
         bot_name: bot.name,
         soul_path,

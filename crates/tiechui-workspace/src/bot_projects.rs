@@ -38,11 +38,10 @@ pub fn sync_bot_projects(
     })
 }
 
-pub fn load_bot_projects(home: &Path) -> BotResult<Vec<BotProjectEntry>> {
-    let path = bot_projects_file_path(home)?;
-    let meta = match fs::symlink_metadata(&path) {
+fn read_bot_projects_value(path: &Path) -> BotResult<Option<Value>> {
+    let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err.into()),
     };
     if meta.file_type().is_symlink() || !meta.is_file() {
@@ -50,9 +49,22 @@ pub fn load_bot_projects(home: &Path) -> BotResult<Vec<BotProjectEntry>> {
             "bots/projects.json must be a regular file",
         ));
     }
-    let bytes = fs::read(&path)?;
+    let bytes = fs::read(path)?;
     let root: Value = serde_json::from_slice(&bytes)
         .map_err(|_| BotError::invalid("invalid bots/projects.json schema"))?;
+    Ok(Some(root))
+}
+
+fn is_valid_bot_project_path(home: &Path, raw_path: &str) -> bool {
+    let p = Path::new(raw_path);
+    p.is_absolute() && p.is_dir() && !is_under_bots_root(home, p)
+}
+
+pub fn load_bot_projects(home: &Path) -> BotResult<Vec<BotProjectEntry>> {
+    let path = bot_projects_file_path(home)?;
+    let Some(root) = read_bot_projects_value(&path)? else {
+        return Ok(Vec::new());
+    };
     if root.get("version").and_then(Value::as_u64) != Some(BOT_PROJECTS_VERSION) {
         return Err(BotError::invalid(
             "unsupported bots/projects.json schema version",
@@ -66,10 +78,7 @@ pub fn load_bot_projects(home: &Path) -> BotResult<Vec<BotProjectEntry>> {
         .map_err(|_| BotError::invalid("invalid bots/projects.json schema"))?;
     Ok(projects
         .into_iter()
-        .filter(|entry| {
-            let p = Path::new(&entry.path);
-            p.is_absolute() && p.is_dir() && !is_under_bots_root(home, p)
-        })
+        .filter(|entry| is_valid_bot_project_path(home, &entry.path))
         .collect())
 }
 

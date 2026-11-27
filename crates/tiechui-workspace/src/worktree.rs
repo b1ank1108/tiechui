@@ -114,13 +114,18 @@ pub fn create_worktree_with_env(
     )
 }
 
+struct BotOwner {
+    bot_id: String,
+    coordinator_session_id: ThreadId,
+}
+
 pub fn create_worktree_with_options(
     home: &Path,
     project_root: &Path,
     options: CreateWorktreeOptions,
     env: &BTreeMap<String, String>,
 ) -> Result<WorktreeEntry> {
-    create_worktree_inner(home, project_root, options, None, None, env)
+    create_worktree_inner(home, project_root, options, None, env)
 }
 
 pub fn create_bot_worktree_with_options(
@@ -131,22 +136,18 @@ pub fn create_bot_worktree_with_options(
     coordinator_session_id: &ThreadId,
     env: &BTreeMap<String, String>,
 ) -> Result<WorktreeEntry> {
-    create_worktree_inner(
-        home,
-        project_root,
-        options,
-        Some(owner_bot_id.to_owned()),
-        Some(coordinator_session_id.clone()),
-        env,
-    )
+    let owner = BotOwner {
+        bot_id: owner_bot_id.to_owned(),
+        coordinator_session_id: coordinator_session_id.clone(),
+    };
+    create_worktree_inner(home, project_root, options, Some(owner), env)
 }
 
 fn create_worktree_inner(
     home: &Path,
     project_root: &Path,
     options: CreateWorktreeOptions,
-    owner_bot_id: Option<String>,
-    coordinator_session_id: Option<ThreadId>,
+    owner: Option<BotOwner>,
     env: &BTreeMap<String, String>,
 ) -> Result<WorktreeEntry> {
     let clean_project = validate_project_dir(project_root)?;
@@ -159,8 +160,7 @@ fn create_worktree_inner(
             &common_dir,
             &wt_parent_dir,
             &options,
-            owner_bot_id,
-            coordinator_session_id,
+            owner,
             env,
         )
     })?;
@@ -192,15 +192,13 @@ fn create_worktree_inner(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn create_locked(
     home: &Path,
     clean_project: &Path,
     common_dir: &Path,
     wt_parent_dir: &Path,
     options: &CreateWorktreeOptions,
-    owner_bot_id: Option<String>,
-    coordinator_session_id: Option<ThreadId>,
+    owner: Option<BotOwner>,
     env: &BTreeMap<String, String>,
 ) -> Result<Record> {
     let (base_label, start_point) =
@@ -211,6 +209,10 @@ fn create_locked(
     let created_at = now_ms();
     let (name, branch, wt_path) =
         pick_worktree_slot(clean_project, wt_parent_dir, created_at, env)?;
+    let (owner_bot_id, coordinator_session_id) = match owner {
+        Some(o) => (Some(o.bot_id), Some(o.coordinator_session_id)),
+        None => (None, None),
+    };
     let record = Record {
         name,
         path: path_str(&wt_path)?.to_owned(),

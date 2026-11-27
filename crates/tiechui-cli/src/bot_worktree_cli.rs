@@ -75,23 +75,49 @@ pub(super) fn parse_worktree_cli_action(
     args: &ArgMatches,
 ) -> Result<(BotSessionAction, bool), String> {
     let json_out = args.get_flag("json");
-    let action = match sub {
-        "start" => parse_cli_start(args)?,
-        "list" => BotSessionAction::WorktreeList(BotWorktreeListParams {
+    let action = parse_worktree_cli_sub(sub, args)?;
+    Ok((action, json_out))
+}
+
+fn parse_worktree_cli_sub(sub: &str, args: &ArgMatches) -> Result<BotSessionAction, String> {
+    match sub {
+        "start" => parse_cli_start(args),
+        "list" => Ok(BotSessionAction::WorktreeList(BotWorktreeListParams {
             bot_id: None,
             project: args.get_one::<String>("project").cloned(),
-        }),
-        "send" => BotSessionAction::WorktreeSend(BotWorktreeSendParams {
-            target: required_arg(args, "target")?,
-            message: required_arg(args, "message")?,
-        }),
-        "stop" => BotSessionAction::WorktreeStop(BotWorktreeStopParams {
-            target: required_arg(args, "target")?,
-        }),
-        "approve" => parse_cli_approve(args)?,
-        other => return Err(format!("unknown bot worktree command {other}")),
-    };
-    Ok((action, json_out))
+        })),
+        "send" => parse_cli_send(args),
+        "stop" => parse_cli_stop(args),
+        "approve" => parse_cli_approve(args),
+        other => Err(format!("unknown bot worktree command {other}")),
+    }
+}
+
+fn parse_cli_send(args: &ArgMatches) -> Result<BotSessionAction, String> {
+    Ok(BotSessionAction::WorktreeSend(BotWorktreeSendParams {
+        target: required_arg(args, "target")?,
+        message: required_arg(args, "message")?,
+    }))
+}
+
+fn parse_cli_stop(args: &ArgMatches) -> Result<BotSessionAction, String> {
+    Ok(BotSessionAction::WorktreeStop(BotWorktreeStopParams {
+        target: required_arg(args, "target")?,
+    }))
+}
+
+pub(super) fn parse_worktree_tool_action(
+    kind: super::ToolKind,
+    args: &Value,
+) -> Option<Result<BotSessionAction, ToolError>> {
+    match kind {
+        super::ToolKind::WorktreeStart => Some(parse_worktree_tool_start(args)),
+        super::ToolKind::WorktreeList => Some(Ok(parse_worktree_tool_list(args))),
+        super::ToolKind::WorktreeSend => Some(parse_worktree_tool_send(args)),
+        super::ToolKind::WorktreeStop => Some(parse_worktree_tool_stop(args)),
+        super::ToolKind::WorktreeApprove => Some(parse_worktree_tool_approve(args)),
+        _ => None,
+    }
 }
 
 fn parse_cli_start(args: &ArgMatches) -> Result<BotSessionAction, String> {
