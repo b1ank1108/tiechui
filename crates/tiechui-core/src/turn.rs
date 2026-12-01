@@ -114,7 +114,8 @@ impl SessionActor {
         let manual_retry = matches!(submission.op, Op::Retry);
         let context = std::mem::take(&mut self.turn_context);
         let previous_notification = self.notification_turn.take();
-        self.open_turn(&submission.id);
+        let model = super::model_display_id(&self.model);
+        self.open_turn(&submission.id, model);
         if manual_retry {
             self.record_manual_retry_anchor(previous_notification)
                 .await?;

@@ -896,6 +896,7 @@ fn background_notifications_render_compact_rows_once_live_and_on_resume() {
             started_at: 0,
             ended_at: None,
             error: None,
+            model: None,
         },
     }));
     for item in [&single, &empty, &other, &batched] {
@@ -920,6 +921,7 @@ fn background_notifications_render_compact_rows_once_live_and_on_resume() {
             started_at: 0,
             ended_at: None,
             error: None,
+            model: None,
         },
     }));
 
@@ -1005,6 +1007,7 @@ fn background_notifications_render_compact_rows_once_live_and_on_resume() {
                 started_at: 0,
                 ended_at: Some(0),
                 error: None,
+                model: None,
             }],
         },
         replay: false,
@@ -1064,6 +1067,7 @@ fn background_notification_truncates_long_and_escaped_names_to_single_line() {
                         started_at: 0,
                         ended_at: Some(0),
                         error: None,
+                        model: None,
                     }],
                 },
                 replay: false,
@@ -1186,6 +1190,7 @@ fn settled_background_dispatch_updates_closed_cell_and_schedules_reflow() {
                 started_at: 0,
                 ended_at: None,
                 error: None,
+                model: None,
             },
         }),
         t0,
@@ -1213,6 +1218,7 @@ fn settled_background_dispatch_updates_closed_cell_and_schedules_reflow() {
                 started_at: 0,
                 ended_at: Some(0),
                 error: None,
+                model: None,
             },
         }),
         t0,
@@ -1264,6 +1270,7 @@ fn settled_background_dispatch_updates_closed_cell_and_schedules_reflow() {
                     started_at: 0,
                     ended_at: Some(0),
                     error: None,
+                    model: None,
                 }],
             },
             replay: false,

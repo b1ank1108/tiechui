@@ -2622,6 +2622,13 @@
             "$ref": "#/definitions/Item"
           }
         },
+        "model": {
+          "description": "Model id used for this turn.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "started_at": {
           "description": "Unix milliseconds; zero in older clients' data.",
           "default": 0,

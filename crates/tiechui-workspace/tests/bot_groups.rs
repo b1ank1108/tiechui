@@ -150,6 +150,7 @@ fn registry_enforces_private_modes_bounds_moderator_degradation_and_freeze() {
                 started_at: 1,
                 ended_at: Some(2),
                 error: None,
+                model: None,
             })
         },
         &mut ev_seq,

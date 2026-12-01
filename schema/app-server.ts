@@ -1221,7 +1221,11 @@ ended_at?: number | null,
 /**
  * Failure message when `status` is `Failed`.
  */
-error?: string, };
+error?: string, 
+/**
+ * Model id used for this turn.
+ */
+model?: string, };
 
 export type TurnChanges = { changes: Array<FileChange>, 
 /**

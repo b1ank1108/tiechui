@@ -311,12 +311,14 @@ mod turn_state {
         QueuedInput, SessionEpoch, SubmissionId, ThinkingLevel, Thread, ThreadId, TokenUsage, Turn,
         TurnId, TurnStatus,
     };
+    use tiechui_session::ModelRef;
 
     use crate::history;
 
     struct OpenTurn {
         turn: Turn,
         derived: bool,
+        model_ref: ModelRef,
     }
 
     pub(super) struct ClosingTurn {
@@ -335,6 +337,10 @@ mod turn_state {
 
         pub(super) fn error(&self) -> Option<&str> {
             self.turn.error.as_deref()
+        }
+
+        pub(super) fn model(&self) -> Option<&str> {
+            self.turn.model.as_deref()
         }
 
         pub(super) fn is_derived(&self) -> bool {
@@ -377,6 +383,10 @@ mod turn_state {
             self.turn.as_ref().map(|open| open.turn.id.clone())
         }
 
+        pub(super) fn turn_model_ref(&self) -> Option<&ModelRef> {
+            self.turn.as_ref().map(|open| &open.model_ref)
+        }
+
         pub(super) fn is_open(&self) -> bool {
             self.turn.is_some()
         }
@@ -398,7 +408,7 @@ mod turn_state {
             });
         }
 
-        pub(super) fn start_turn(&mut self, id: TurnId, derived: bool) {
+        pub(super) fn start_turn(&mut self, id: TurnId, derived: bool, model_ref: ModelRef) {
             self.turn_totals.remove(&id);
             let turn = Turn {
                 id,
@@ -407,9 +417,14 @@ mod turn_state {
                 started_at: tiechui_session::now_ms(),
                 ended_at: None,
                 error: None,
+                model: tiechui_core::model_display_id(&model_ref),
             };
             self.emit(EventKind::TurnStarted { turn: turn.clone() });
-            self.turn = Some(OpenTurn { turn, derived });
+            self.turn = Some(OpenTurn {
+                turn,
+                derived,
+                model_ref,
+            });
         }
 
         pub(super) fn start_item(&self, item: Item) {
@@ -973,7 +988,8 @@ impl Session {
     ) -> TurnId {
         self.turns.set_submission(Some(submission));
         let turn_id = TurnId(entry.to_owned());
-        self.turns.start_turn(turn_id.clone(), false);
+        self.turns
+            .start_turn(turn_id.clone(), false, self.model_ref.clone());
         self.turns.show_item(Item::Known(KnownItem::UserMessage {
             id: history::user_item_id(entry),
             content: content.to_vec(),
@@ -1079,7 +1095,8 @@ impl Session {
         self.ensure_turn_end_tracking().await?;
         let entry = self.append(history::derived_entry(&from, reason)).await?;
         let marker = history::marker_item(&entry, &from, reason);
-        self.turns.start_turn(TurnId(entry), true);
+        self.turns
+            .start_turn(TurnId(entry), true, self.model_ref.clone());
         self.turns.show_item(marker);
         Ok(())
     }
@@ -1100,8 +1117,12 @@ impl Session {
         self.pending_turn_start = None;
         if let Some(closing) = self.turns.begin_close(status, error) {
             self.last_turn = Some(closing.turn_id().clone());
-            let entry =
-                history::turn_end_entry(closing.turn_id(), closing.status(), closing.error());
+            let entry = history::turn_end_entry(
+                closing.turn_id(),
+                closing.status(),
+                closing.error(),
+                closing.model(),
+            );
             if let Err(message) = self.append(entry).await {
                 self.turns.emit_error(message);
             } else {
@@ -1660,9 +1681,14 @@ impl Session {
             }
             BackendItem::Root(item) => {
                 self.ensure_turn(DerivedReason::Runtime).await?;
+                let model_ref = self
+                    .turns
+                    .turn_model_ref()
+                    .unwrap_or(&self.model_ref)
+                    .clone();
                 if let Some(id) = history::item_id(&Item::Known(item.clone()))
                     && self.persisted.insert(id)
-                    && let Some(kind) = history::item_message(&item, &self.model_ref)
+                    && let Some(kind) = history::item_message(&item, &model_ref)
                 {
                     self.append(kind).await?;
                 }
@@ -1681,7 +1707,12 @@ impl Session {
     }
 
     async fn usage(&mut self, usage: TokenUsage) -> Result<(), String> {
-        let kind = history::usage_entry(&usage, self.model_ref.clone());
+        let model_ref = self
+            .turns
+            .turn_model_ref()
+            .unwrap_or(&self.model_ref)
+            .clone();
+        let kind = history::usage_entry(&usage, model_ref);
         self.append(kind).await?;
         self.context = Some(usage);
         self.total.input += usage.input;
@@ -1771,6 +1802,19 @@ mod tests {
         }
         async fn shutdown(&mut self) {
             self.calls.lock().unwrap().push("shutdown".into());
+        }
+        async fn set_model(&mut self, model: &str) -> Result<ModelInfo, String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("set_model {model}"));
+            Ok(ModelInfo {
+                provider: "mock".into(),
+                id: model.to_owned(),
+                context_window: 0,
+                reasoning: false,
+                thinking_levels: vec![ThinkingLevel::Off],
+            })
         }
     }
 
@@ -3270,7 +3314,14 @@ mod tests {
         log.complete_item(orphan);
         assert!(rx.try_recv().is_err());
 
-        log.start_turn(TurnId("turn-1".into()), false);
+        log.start_turn(
+            TurnId("turn-1".into()),
+            false,
+            ModelRef {
+                provider: "mock".into(),
+                model: ModelId("m".into()),
+            },
+        );
         let first = Item::Known(KnownItem::AssistantMessage {
             id: ItemId("m1".into()),
             text: "draft".into(),
@@ -3407,5 +3458,224 @@ mod tests {
 
         rig.shutdown.cancel();
         let _ = rig.opened.handle.task.await;
+    }
+
+    #[tokio::test]
+    async fn external_session_preserves_turn_model_across_mid_turn_switch_failure_and_reopen() {
+        let caps = RuntimeCapabilities {
+            model: true,
+            ..RuntimeCapabilities::minimal()
+        };
+        let mut h = harness(Steered::Accepted, caps, WINDOW).await;
+
+        h.input("first", InputDelivery::FollowUp).await;
+        let started_1 = h.until(started).await;
+        let EventKind::TurnStarted { turn: t1_start } = started_1.last().unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(t1_start.model.as_deref(), Some("m"));
+
+        h.submit(Op::SetModel {
+            provider: "mock".into(),
+            model: "mock/m2".into(),
+        })
+        .await;
+        h.until(|kind| matches!(kind, EventKind::SessionUpdated { model, .. } if model.id == "m2"))
+            .await;
+
+        h.backend
+            .send(BackendEvent::ItemCompleted(BackendItem::root(
+                KnownItem::AssistantMessage {
+                    id: ItemId("a1".into()),
+                    text: "reply one".into(),
+                },
+            )))
+            .await
+            .unwrap();
+        h.backend.send(completed()).await.unwrap();
+        let done_1 = h.until(is_turn_completed).await;
+        let EventKind::TurnCompleted { turn: t1_done } = done_1.last().unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(t1_done.model.as_deref(), Some("m"));
+
+        h.input("second", InputDelivery::FollowUp).await;
+        let started_2 = h.until(started).await;
+        let EventKind::TurnStarted { turn: t2_start } = started_2.last().unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(t2_start.model.as_deref(), Some("m2"));
+        h.backend
+            .send(BackendEvent::ItemCompleted(BackendItem::root(
+                KnownItem::AssistantMessage {
+                    id: ItemId("a2".into()),
+                    text: "reply two".into(),
+                },
+            )))
+            .await
+            .unwrap();
+        h.backend.send(completed()).await.unwrap();
+        let done_2 = h.until(is_turn_completed).await;
+        let EventKind::TurnCompleted { turn: t2_done } = done_2.last().unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(t2_done.model.as_deref(), Some("m2"));
+
+        h.input("third", InputDelivery::FollowUp).await;
+        h.until(started).await;
+        h.backend
+            .send(BackendEvent::TurnCompleted {
+                status: TurnStatus::Failed,
+                error: Some("backend error".into()),
+            })
+            .await
+            .unwrap();
+        let done_3 = h.until(is_turn_completed).await;
+        let EventKind::TurnCompleted { turn: t3_done } = done_3.last().unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(t3_done.model.as_deref(), Some("m2"));
+
+        let path = h.path.clone();
+        let home = h._home.path().join("home");
+        h.shutdown.cancel();
+        let _ = h.task.await;
+
+        let (_tx, rx) = mpsc::channel(64);
+        let shutdown = CancellationToken::new();
+        let opened = open_session(
+            "mock",
+            caps,
+            Box::new(Mock {
+                calls: Arc::new(Mutex::new(Vec::new())),
+                events: Some(rx),
+                steer: Steered::Accepted,
+                start_errors: Arc::new(Mutex::new(VecDeque::new())),
+            }),
+            SessionConfig::new(home, Open::Path(path)),
+            shutdown.clone(),
+        )
+        .await
+        .unwrap();
+        let mut events = opened.handle.events;
+        let first_event = tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let EventKind::ThreadStarted { thread, .. } = first_event.event else {
+            panic!("expected ThreadStarted: {first_event:?}");
+        };
+        let models: Vec<Option<&str>> = thread.turns.iter().map(|t| t.model.as_deref()).collect();
+        assert_eq!(models, vec![Some("m"), Some("m2"), Some("m2")]);
+        shutdown.cancel();
+        let _ = opened.handle.task.await;
+    }
+
+    #[cfg(feature = "fake-runtime")]
+    #[tokio::test]
+    async fn fake_runtime_populates_turn_model_live_and_on_reopen() {
+        use crate::registry::Driver;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let cwd = dir.path().join("work");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let script = serde_json::json!({
+            "turns": [
+                { "steps": [{ "op": "text", "text": "from fake-model" }] },
+                { "steps": [{ "op": "text", "text": "from fake-small" }] }
+            ]
+        });
+        let caps = crate::fake::FakeDriver.capabilities();
+        let shutdown = CancellationToken::new();
+        let opened = open_session(
+            "fake",
+            caps,
+            crate::fake::backend_for_script(script.clone(), None),
+            SessionConfig::new(home.clone(), Open::New { cwd }),
+            shutdown.clone(),
+        )
+        .await
+        .unwrap();
+        let thread_id = ThreadId(opened.id.clone());
+        let path = opened.path.clone();
+        let submissions = opened.handle.submissions;
+        let mut events = opened.handle.events;
+
+        recv_matching(&mut events, |k| {
+            matches!(k, EventKind::RetryAvailable { .. })
+        })
+        .await;
+
+        send_rig_follow_up(&submissions, &thread_id.0, "s1", "hello 1").await;
+        let EventKind::TurnStarted { turn: t1_start } = recv_matching(&mut events, started).await
+        else {
+            unreachable!()
+        };
+        assert_eq!(t1_start.model.as_deref(), Some("fake-model"));
+        let EventKind::TurnCompleted { turn: t1_done } =
+            recv_matching(&mut events, is_turn_completed).await
+        else {
+            unreachable!()
+        };
+        assert_eq!(t1_done.model.as_deref(), Some("fake-model"));
+
+        submissions
+            .send(Submission {
+                id: SubmissionId("set-model".into()),
+                thread_id: thread_id.clone(),
+                epoch: SessionEpoch(0),
+                op: Op::SetModel {
+                    provider: "fake".into(),
+                    model: "fake/fake-small".into(),
+                },
+            })
+            .await
+            .unwrap();
+        recv_matching(
+            &mut events,
+            |k| matches!(k, EventKind::SessionUpdated { model, .. } if model.id == "fake-small"),
+        )
+        .await;
+
+        send_rig_follow_up(&submissions, &thread_id.0, "s2", "hello 2").await;
+        let EventKind::TurnStarted { turn: t2_start } = recv_matching(&mut events, started).await
+        else {
+            unreachable!()
+        };
+        assert_eq!(t2_start.model.as_deref(), Some("fake-small"));
+        let EventKind::TurnCompleted { turn: t2_done } =
+            recv_matching(&mut events, is_turn_completed).await
+        else {
+            unreachable!()
+        };
+        assert_eq!(t2_done.model.as_deref(), Some("fake-small"));
+
+        shutdown.cancel();
+        let _ = opened.handle.task.await;
+
+        let reopen_shutdown = CancellationToken::new();
+        let reopened = open_session(
+            "fake",
+            caps,
+            crate::fake::backend_for_script(script, None),
+            SessionConfig::new(home, Open::Path(path)),
+            reopen_shutdown.clone(),
+        )
+        .await
+        .unwrap();
+        let mut reopened_events = reopened.handle.events;
+        let EventKind::ThreadStarted { thread, .. } = recv_matching(&mut reopened_events, |k| {
+            matches!(k, EventKind::ThreadStarted { .. })
+        })
+        .await
+        else {
+            unreachable!()
+        };
+        let models: Vec<Option<&str>> = thread.turns.iter().map(|t| t.model.as_deref()).collect();
+        assert_eq!(models, vec![Some("fake-model"), Some("fake-small")]);
+
+        reopen_shutdown.cancel();
+        let _ = reopened.handle.task.await;
     }
 }

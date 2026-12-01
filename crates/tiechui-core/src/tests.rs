@@ -2807,3 +2807,249 @@ async fn interceptors_stream_one_off_requests_on_the_turn_model() {
     h.end(TurnStatus::Completed).await;
     h.stop().await;
 }
+
+#[tokio::test]
+async fn turn_model_tracks_live_switches_and_replays_from_assistant_history() {
+    let mut h = Harness::with_contributions(
+        vec![
+            answer("first reply"),
+            answer("second reply"),
+            Script::error(ErrorKind::Auth),
+        ],
+        Arc::new(BoundedRetry::default()),
+        json!({"type":"object"}),
+        |registry| {
+            #[cfg(unix)]
+            tiechui_plugin_api::Module::register(
+                &tiechui_module_exec::ExecModule { background: false },
+                registry,
+                &Default::default(),
+            )
+            .unwrap();
+        },
+    )
+    .await;
+
+    h.send(Op::SetModel {
+        provider: "fake".into(),
+        model: "fake/mock-model".into(),
+    })
+    .await;
+    h.until(|event| {
+        matches!(
+            event,
+            EventKind::SessionUpdated { model, .. } if model.id == "mock-model"
+        )
+    })
+    .await;
+
+    h.input("turn one", InputDelivery::FollowUp).await;
+    let started_1 = h
+        .until(|event| matches!(event, EventKind::TurnStarted { .. }))
+        .await;
+    let EventKind::TurnStarted { turn: s1 } = started_1.event else {
+        unreachable!()
+    };
+    assert_eq!(s1.model.as_deref(), Some("mock-model"));
+    h.request().await;
+    let completed_1 = h
+        .until(|event| matches!(event, EventKind::TurnCompleted { .. }))
+        .await;
+    let EventKind::TurnCompleted { turn: c1 } = completed_1.event else {
+        unreachable!()
+    };
+    assert_eq!(c1.status, TurnStatus::Completed);
+    assert_eq!(c1.model.as_deref(), Some("mock-model"));
+
+    h.send(Op::SetModel {
+        provider: "fake".into(),
+        model: "fake/mock-model-2".into(),
+    })
+    .await;
+    h.until(|event| {
+        matches!(
+            event,
+            EventKind::SessionUpdated { model, .. } if model.id == "mock-model-2"
+        )
+    })
+    .await;
+
+    h.input("turn two", InputDelivery::FollowUp).await;
+    let started_2 = h
+        .until(|event| matches!(event, EventKind::TurnStarted { .. }))
+        .await;
+    let EventKind::TurnStarted { turn: s2 } = started_2.event else {
+        unreachable!()
+    };
+    assert_eq!(s2.model.as_deref(), Some("mock-model-2"));
+    h.request().await;
+    let completed_2 = h
+        .until(|event| matches!(event, EventKind::TurnCompleted { .. }))
+        .await;
+    let EventKind::TurnCompleted { turn: c2 } = completed_2.event else {
+        unreachable!()
+    };
+    assert_eq!(c2.status, TurnStatus::Completed);
+    assert_eq!(c2.model.as_deref(), Some("mock-model-2"));
+
+    #[cfg(unix)]
+    {
+        h.send(Op::RunShell {
+            command: "printf ok".into(),
+        })
+        .await;
+        let started_shell = h
+            .until(|event| matches!(event, EventKind::TurnStarted { .. }))
+            .await;
+        let EventKind::TurnStarted { turn: ss } = started_shell.event else {
+            unreachable!()
+        };
+        assert_eq!(ss.model, None);
+        let completed_shell = h
+            .until(|event| matches!(event, EventKind::TurnCompleted { .. }))
+            .await;
+        let EventKind::TurnCompleted { turn: cs } = completed_shell.event else {
+            unreachable!()
+        };
+        assert_eq!(cs.status, TurnStatus::Completed);
+        assert_eq!(cs.model, None);
+    }
+
+    h.input("turn failed", InputDelivery::FollowUp).await;
+    let started_fail = h
+        .until(|event| matches!(event, EventKind::TurnStarted { .. }))
+        .await;
+    let EventKind::TurnStarted { turn: sf } = started_fail.event else {
+        unreachable!()
+    };
+    assert_eq!(sf.model.as_deref(), Some("mock-model-2"));
+    h.request().await;
+    let completed_fail = h
+        .until(|event| matches!(event, EventKind::TurnCompleted { .. }))
+        .await;
+    let EventKind::TurnCompleted { turn: cf } = completed_fail.event else {
+        unreachable!()
+    };
+    assert_eq!(cf.status, TurnStatus::Failed);
+    assert_eq!(cf.model.as_deref(), Some("mock-model-2"));
+
+    let (mut resumed, shutdown, _rx) = h
+        .resume(vec![], origin("fake/wrong-default"), SessionEpoch(2))
+        .await;
+    let initial = resumed.events.recv().await.unwrap();
+    let EventKind::ThreadStarted { thread, .. } = initial.event else {
+        panic!("expected ThreadStarted");
+    };
+    let models: Vec<Option<&str>> = thread.turns.iter().map(|t| t.model.as_deref()).collect();
+    #[cfg(unix)]
+    assert_eq!(
+        models,
+        vec![
+            Some("mock-model"),
+            Some("mock-model-2"),
+            None,
+            Some("mock-model-2"),
+        ]
+    );
+    #[cfg(not(unix))]
+    assert_eq!(
+        models,
+        vec![
+            Some("mock-model"),
+            Some("mock-model-2"),
+            Some("mock-model-2")
+        ]
+    );
+    shutdown.cancel();
+    let _ = resumed.task.await;
+}
+
+#[tokio::test]
+async fn legacy_native_session_replays_turn_models_from_assistant_messages() {
+    let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let home = dir.path().join("home");
+    let cwd = dir.path().to_path_buf();
+    let cancel = CancellationToken::new();
+    let mut store = SessionStore::create(&home, &cwd, &cancel).unwrap();
+    let user = |text: &str| EntryKind::Message {
+        message: Message {
+            role: Role::User,
+            content: vec![text_content(text.into())],
+            opaque: None,
+        },
+        usage: None,
+        model: None,
+        stop_reason: None,
+        reasoning: None,
+        details: None,
+    };
+    let assistant = |text: &str, provider: &str, model: &str| EntryKind::Message {
+        message: Message {
+            role: Role::Assistant,
+            content: vec![text_content(text.into())],
+            opaque: None,
+        },
+        usage: None,
+        model: Some(ModelRef {
+            provider: provider.into(),
+            model: ModelId(model.into()),
+        }),
+        stop_reason: Some(StopReason::EndTurn),
+        reasoning: None,
+        details: None,
+    };
+    let t1 = store.append(user("q1"), &cancel).unwrap().id.clone();
+    store
+        .append(assistant("a1", "local", "local/mock-model"), &cancel)
+        .unwrap();
+    store
+        .append(
+            EntryKind::Custom {
+                kind: notification_history::TURN_END.into(),
+                data: json!({ "turn": t1, "status": "completed" }),
+            },
+            &cancel,
+        )
+        .unwrap();
+    let t2 = store.append(user("q2"), &cancel).unwrap().id.clone();
+    store
+        .append(assistant("a2", "local", "local/mock-model-2"), &cancel)
+        .unwrap();
+    store
+        .append(
+            EntryKind::Custom {
+                kind: notification_history::TURN_END.into(),
+                data: json!({ "turn": t2, "status": "completed" }),
+            },
+            &cancel,
+        )
+        .unwrap();
+
+    let (requests, _rx) = mpsc::unbounded_channel();
+    let provider = Arc::new(FakeProvider {
+        scripts: Mutex::new(VecDeque::new()),
+        requests,
+    });
+    let config = SessionConfig {
+        compaction: Default::default(),
+        session: Default::default(),
+        model: origin("fake/other"),
+        thinking: None,
+        providers: BTreeMap::from([("fake".into(), provider as Arc<dyn ModelProvider>)]),
+        registry: Registry::default(),
+        retry: Arc::new(BoundedRetry::default()),
+        interactions: None,
+        epoch: SessionEpoch(0),
+        short_cache: false,
+    };
+    let shutdown = CancellationToken::new();
+    let mut handle = SessionActor::spawn(store, config, shutdown.clone());
+    let initial = handle.events.recv().await.unwrap();
+    let EventKind::ThreadStarted { thread, .. } = initial.event else {
+        panic!("expected ThreadStarted");
+    };
+    let models: Vec<Option<&str>> = thread.turns.iter().map(|t| t.model.as_deref()).collect();
+    assert_eq!(models, vec![Some("mock-model"), Some("mock-model-2")]);
+    shutdown.cancel();
+    let _ = handle.task.await;
+}

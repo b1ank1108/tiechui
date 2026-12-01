@@ -42,6 +42,8 @@ struct TurnEndData {
     status: TurnStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
 }
 
 pub fn turn_error(status: TurnStatus, error: Option<&str>) -> Option<String> {
@@ -63,13 +65,19 @@ pub fn thread_entry(external_id: &str) -> EntryKind {
     }
 }
 
-pub fn turn_end_entry(turn: &TurnId, status: TurnStatus, error: Option<&str>) -> EntryKind {
+pub fn turn_end_entry(
+    turn: &TurnId,
+    status: TurnStatus,
+    error: Option<&str>,
+    model: Option<&str>,
+) -> EntryKind {
     EntryKind::Custom {
         kind: TURN_END_ENTRY.into(),
         data: serde_json::to_value(TurnEndData {
             turn: turn.clone(),
             status,
             error: turn_error(status, error),
+            model: model.filter(|m| !m.is_empty()).map(str::to_owned),
         })
         .unwrap_or(Value::Null),
     }
@@ -371,15 +379,21 @@ pub fn turns_with_usage(store: &SessionStore) -> (Vec<Turn>, Vec<TurnUsage>) {
     for entry in on_branch(store) {
         builder.push_entry(entry);
     }
-    (builder.turns, builder.usage)
+    builder.finish()
+}
+
+struct BuiltTurn {
+    turn: Turn,
+    fallback_model: Option<String>,
 }
 
 struct TurnBuilder {
-    turns: Vec<Turn>,
+    turns: Vec<BuiltTurn>,
     usage: Vec<TurnUsage>,
     total: TokenUsage,
     last_closed: Option<usize>,
     tracks_turn_end: bool,
+    active_model: Option<String>,
 }
 
 impl TurnBuilder {
@@ -390,26 +404,61 @@ impl TurnBuilder {
             total: TokenUsage::default(),
             last_closed: None,
             tracks_turn_end: false,
+            active_model: None,
         }
+    }
+
+    fn finish(self) -> (Vec<Turn>, Vec<TurnUsage>) {
+        let turns = self
+            .turns
+            .into_iter()
+            .map(|mut built| {
+                if built.turn.model.is_none() {
+                    built.turn.model = built.fallback_model;
+                }
+                built.turn
+            })
+            .collect();
+        (turns, self.usage)
     }
 
     fn push_entry(&mut self, entry: &Entry) {
         match &entry.kind {
             EntryKind::Custom { kind, data } => self.push_custom(entry, kind, data),
+            EntryKind::ModelChange { model } => {
+                self.active_model = tiechui_core::model_display_id(model);
+            }
             EntryKind::Message {
-                message, details, ..
-            } if push_message(&mut self.turns, entry, message, details.as_ref()) => {
+                message,
+                model,
+                details,
+                ..
+            } if push_message(
+                &mut self.turns,
+                entry,
+                message,
+                model.as_ref(),
+                details.as_ref(),
+                self.active_model.as_deref(),
+            ) =>
+            {
                 self.mark_open();
             }
-            EntryKind::Usage { usage, .. } => self.push_usage(usage),
+            EntryKind::Usage { usage, model, .. } => self.push_usage(usage, model.as_ref()),
             _ => {}
         }
     }
 
-    fn push_usage(&mut self, usage: &Usage) {
+    fn push_usage(&mut self, usage: &Usage, model: Option<&tiechui_session::ModelRef>) {
         let last = tokens_of(usage);
         self.total.accumulate(last);
-        if let Some(turn_id) = self.turns.last().map(|turn| turn.id.clone()) {
+        if let Some(built) = self.turns.last_mut() {
+            if built.turn.model.is_none()
+                && let Some(model) = model.and_then(tiechui_core::model_display_id)
+            {
+                built.turn.model = Some(model);
+            }
+            let turn_id = built.turn.id.clone();
             self.upsert_usage(turn_id, last, self.total, last);
         }
     }
@@ -441,7 +490,9 @@ impl TurnBuilder {
                 self.tracks_turn_end = true;
             }
             TURN_END_ENTRY => self.record_turn_end(entry, data),
-            DERIVED_ENTRY if push_derived(&mut self.turns, entry, data) => {
+            DERIVED_ENTRY
+                if push_derived(&mut self.turns, entry, data, self.active_model.as_deref()) =>
+            {
                 self.mark_open();
             }
             ITEM_ENTRY => push_runtime_item(&mut self.turns, entry, data),
@@ -451,9 +502,9 @@ impl TurnBuilder {
 
     fn mark_open(&mut self) {
         if self.tracks_turn_end
-            && let Some(turn) = self.turns.last_mut()
+            && let Some(built) = self.turns.last_mut()
         {
-            turn.status = TurnStatus::Interrupted;
+            built.turn.status = TurnStatus::Interrupted;
         }
     }
 
@@ -462,15 +513,20 @@ impl TurnBuilder {
             return;
         };
         self.tracks_turn_end = true;
-        let Some(pos) = self.turns.iter().rposition(|turn| turn.id == end.turn) else {
+        let Some(pos) = self
+            .turns
+            .iter()
+            .rposition(|built| built.turn.id == end.turn)
+        else {
             return;
         };
         if self.last_closed.is_none_or(|closed| pos > closed) {
             // Older writers did not mark steers. The end record identifies their opening turn.
             let steers = self.turns.split_off(pos + 1);
+            let steer_model = steers.iter().rev().find_map(|s| s.turn.model.clone());
             if !steers.is_empty() {
-                let target_id = self.turns[pos].id.clone();
-                let nested_ids: Vec<TurnId> = steers.iter().map(|t| t.id.clone()).collect();
+                let target_id = self.turns[pos].turn.id.clone();
+                let nested_ids: Vec<TurnId> = steers.iter().map(|s| s.turn.id.clone()).collect();
                 let mut latest = None;
                 let mut nested_turn_total = TokenUsage::default();
                 self.usage.retain(|item| {
@@ -487,53 +543,73 @@ impl TurnBuilder {
                 }
             }
             self.turns[pos]
+                .turn
                 .items
-                .extend(steers.into_iter().flat_map(|t| t.items));
+                .extend(steers.into_iter().flat_map(|s| s.turn.items));
+            if let Some(model) = steer_model {
+                self.turns[pos].turn.model = Some(model);
+            }
             self.last_closed = Some(pos);
         }
-        let turn = &mut self.turns[pos];
+        let turn = &mut self.turns[pos].turn;
         turn.status = end.status;
         turn.error = turn_error(end.status, end.error.as_deref());
+        if turn.model.is_none() {
+            turn.model = end.model.filter(|m| !m.is_empty());
+        }
         turn.ended_at = Some(entry.timestamp);
     }
 }
 
-fn push_derived(turns: &mut Vec<Turn>, entry: &Entry, data: &Value) -> bool {
+fn push_derived(
+    turns: &mut Vec<BuiltTurn>,
+    entry: &Entry,
+    data: &Value,
+    active_model: Option<&str>,
+) -> bool {
     let Ok(derived) = serde_json::from_value::<DerivedData>(data.clone()) else {
         return false;
     };
-    turns.push(new_turn(
-        &entry.id,
-        entry.timestamp,
-        vec![marker_item(
+    turns.push(BuiltTurn {
+        turn: new_turn(
             &entry.id,
-            &derived.derived_from,
-            derived.reason,
-        )],
-    ));
+            entry.timestamp,
+            vec![marker_item(
+                &entry.id,
+                &derived.derived_from,
+                derived.reason,
+            )],
+        ),
+        fallback_model: active_model.map(str::to_owned),
+    });
     true
 }
 
-fn push_runtime_item(turns: &mut [Turn], entry: &Entry, data: &Value) {
-    if let (Some(turn), Ok(item)) = (
+fn push_runtime_item(turns: &mut [BuiltTurn], entry: &Entry, data: &Value) {
+    if let (Some(built), Ok(item)) = (
         turns.last_mut(),
         serde_json::from_value::<Item>(data.clone()),
     ) {
-        upsert(turn, item);
-        turn.ended_at = Some(entry.timestamp);
+        upsert(&mut built.turn, item);
+        built.turn.ended_at = Some(entry.timestamp);
     }
 }
 
 fn push_message(
-    turns: &mut Vec<Turn>,
+    turns: &mut Vec<BuiltTurn>,
     entry: &Entry,
     message: &Message,
+    model: Option<&tiechui_session::ModelRef>,
     details: Option<&Value>,
+    active_model: Option<&str>,
 ) -> bool {
     let steer = details.and_then(|d| d.get("runtime.steer")) == Some(&Value::Bool(true));
     let opened = turns.is_empty() || (message.role == Role::User && !steer);
     if opened {
-        turns.push(new_turn(&entry.id, entry.timestamp, vec![]));
+        turns.push(BuiltTurn {
+            turn: new_turn(&entry.id, entry.timestamp, vec![]),
+            fallback_model: active_model.map(str::to_owned),
+        });
     }
     let mut items = Vec::new();
     if message.role == Role::User {
@@ -547,9 +623,14 @@ fn push_message(
             items.extend(content_item(message.role, content, id, details));
         }
     }
-    if let Some(turn) = turns.last_mut() {
-        turn.items.extend(items);
-        turn.ended_at = Some(entry.timestamp);
+    if let Some(built) = turns.last_mut() {
+        built.turn.items.extend(items);
+        if message.role == Role::Assistant
+            && let Some(model) = model.and_then(tiechui_core::model_display_id)
+        {
+            built.turn.model = Some(model);
+        }
+        built.turn.ended_at = Some(entry.timestamp);
     }
     opened
 }
@@ -562,6 +643,7 @@ fn new_turn(id: &str, at: u64, items: Vec<Item>) -> Turn {
         started_at: at,
         ended_at: Some(at),
         error: None,
+        model: None,
     }
 }
 
@@ -691,19 +773,22 @@ mod tests {
         assert_eq!(external_id(&store).as_deref(), Some("ext-legacy"));
         assert!(!tracks_turn_end(&store));
 
-        let EntryKind::Custom { kind, data } =
-            turn_end_entry(&TurnId("t1".into()), TurnStatus::Failed, Some("boom"))
-        else {
+        let EntryKind::Custom { kind, data } = turn_end_entry(
+            &TurnId("t1".into()),
+            TurnStatus::Failed,
+            Some("boom"),
+            Some("m1"),
+        ) else {
             panic!("expected custom turn_end entry");
         };
         assert_eq!(kind, TURN_END_ENTRY);
         assert_eq!(
             data,
-            json!({ "turn": "t1", "status": "failed", "error": "boom" })
+            json!({ "turn": "t1", "status": "failed", "error": "boom", "model": "m1" })
         );
 
         let EntryKind::Custom { data, .. } =
-            turn_end_entry(&TurnId("t2".into()), TurnStatus::Failed, Some(""))
+            turn_end_entry(&TurnId("t2".into()), TurnStatus::Failed, Some(""), Some(""))
         else {
             panic!("expected custom turn_end entry");
         };
@@ -713,6 +798,7 @@ mod tests {
             &TurnId("t3".into()),
             TurnStatus::Interrupted,
             Some("ignored"),
+            None,
         ) else {
             panic!("expected custom turn_end entry");
         };
@@ -936,6 +1022,95 @@ mod tests {
                     total: u(65, 10),
                     turn_total: u(30, 4),
                 },
+            ]
+        );
+    }
+
+    #[test]
+    fn turns_restores_per_turn_model_across_switches_steers_usage_and_derived() {
+        let (_dir, mut store) = new_store();
+        let mref = |provider: &str, model: &str| tiechui_session::ModelRef {
+            provider: provider.into(),
+            model: tiechui_model::ModelId(model.into()),
+        };
+        let assistant_with = |text: &str, provider: &str, model: &str| {
+            item_message(
+                &KnownItem::AssistantMessage {
+                    id: ItemId("a".into()),
+                    text: text.into(),
+                },
+                &mref(provider, model),
+            )
+            .unwrap()
+        };
+
+        append(&mut store, thread_entry("ext-models"));
+
+        let (t1, _) = append(&mut store, text_user("first"));
+        append(
+            &mut store,
+            EntryKind::ModelChange {
+                model: mref("codex", "gpt-5.4-mini"),
+            },
+        );
+        append(&mut store, assistant_with("one", "codex", "gpt-5.4"));
+        append(&mut store, raw_turn_end(&t1, "completed", None));
+
+        let (t2, _) = append(&mut store, text_user("second"));
+        append(&mut store, text_user("legacy steer"));
+        append(&mut store, assistant_with("two", "claude", "claude/sonnet"));
+        append(&mut store, raw_turn_end(&t2, "completed", None));
+
+        let (t3, _) = append(&mut store, text_user("third"));
+        append(
+            &mut store,
+            usage_entry(
+                &TokenUsage {
+                    input: 10,
+                    output: 5,
+                    ..Default::default()
+                },
+                mref("agy", "gemini-4-neon-high"),
+            ),
+        );
+        append(&mut store, raw_turn_end(&t3, "completed", None));
+
+        let (t4, _) = append(&mut store, text_user("fourth"));
+        append(
+            &mut store,
+            EntryKind::Custom {
+                kind: TURN_END_ENTRY.into(),
+                data: json!({
+                    "turn": t4,
+                    "status": "failed",
+                    "error": "boom",
+                    "model": "fake-small"
+                }),
+            },
+        );
+
+        append(
+            &mut store,
+            EntryKind::ModelChange {
+                model: mref("fake", "fake-model"),
+            },
+        );
+        let (t5, _) = append(
+            &mut store,
+            derived_entry(&TurnId(t4.clone()), DerivedReason::Subagent),
+        );
+        append(&mut store, raw_turn_end(&t5, "completed", None));
+
+        let restored = turns(&store);
+        let models: Vec<Option<&str>> = restored.iter().map(|t| t.model.as_deref()).collect();
+        assert_eq!(
+            models,
+            vec![
+                Some("gpt-5.4"),
+                Some("sonnet"),
+                Some("gemini-4-neon-high"),
+                Some("fake-small"),
+                Some("fake-model"),
             ]
         );
     }

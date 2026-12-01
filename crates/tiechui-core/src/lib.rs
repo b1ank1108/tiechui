@@ -432,14 +432,9 @@ impl SessionActor {
             .providers
             .get(&model.provider)
             .map(|provider| provider.capabilities(&model.model));
-        // Model ids are qualified with their provider entry's name.
-        let qualified = &model.model.0;
-        let id = qualified
-            .strip_prefix(&format!("{}/", model.provider))
-            .unwrap_or(qualified);
         ModelInfo {
             provider: model.provider.clone(),
-            id: id.to_owned(),
+            id: model_display_id(model).unwrap_or_default(),
             context_window: capabilities.as_ref().map_or(0, |c| c.context_window),
             reasoning: capabilities.as_ref().is_some_and(|c| c.reasoning),
             thinking_levels: self
@@ -510,7 +505,7 @@ impl SessionActor {
         for entry in path {
             if record_history_usage(
                 entry,
-                turns.last().map(|t| &t.id),
+                turns.last_mut(),
                 &mut requests,
                 &mut branch_total,
                 &mut turn_usage,
@@ -541,6 +536,7 @@ impl SessionActor {
                     started_at: entry.timestamp,
                     ended_at: Some(entry.timestamp),
                     error: None,
+                    model: None,
                 });
                 record_compaction_usage(*usage, turn_id, &mut branch_total, &mut turn_usage);
                 continue;
@@ -548,7 +544,7 @@ impl SessionActor {
             if matches!(entry.kind, EntryKind::CustomMessage { hidden: true, .. }) {
                 continue;
             }
-            let Some((message, _, _)) = entry.kind.context_message() else {
+            let Some((message, model, _)) = entry.kind.context_message() else {
                 continue;
             };
             let details = match &entry.kind {
@@ -600,10 +596,16 @@ impl SessionActor {
                     started_at: entry.timestamp,
                     ended_at: None,
                     error: None,
+                    model: None,
                 });
             }
             if let Some(turn) = turns.last_mut() {
                 turn.items.extend(items.into_iter().map(Item::Known));
+                if message.role == Role::Assistant
+                    && let Some(model) = model.as_ref().and_then(model_display_id)
+                {
+                    turn.model = Some(model);
+                }
                 turn.ended_at = Some(entry.timestamp);
             }
         }
@@ -822,7 +824,7 @@ impl SessionActor {
             match submission.op {
                 Op::Compact { ref instructions } => {
                     let instructions = instructions.clone();
-                    self.open_turn(&submission.id);
+                    self.open_turn(&submission.id, None);
                     let succeeded = self
                         .compact(CompactionReason::Manual, instructions, false)
                         .await?;
@@ -2249,6 +2251,9 @@ impl SessionActor {
             })
             .await?;
         self.cache_touch.retain(|(m, _)| m == &model);
+        if let Some(turn) = self.turn.as_mut() {
+            turn.model = model_display_id(&model);
+        }
         for (index, content) in message.content.into_iter().enumerate() {
             let streamed = self
                 .stream_order
@@ -2534,7 +2539,7 @@ impl SessionActor {
         Ok((ctx, entries))
     }
 
-    fn open_turn(&mut self, submission: &SubmissionId) {
+    fn open_turn(&mut self, submission: &SubmissionId, model: Option<String>) {
         self.sequence += 1;
         self.submission = Some(submission.clone());
         self.cancel = CancellationToken::new();
@@ -2552,6 +2557,7 @@ impl SessionActor {
             started_at: tiechui_session::now_ms(),
             ended_at: None,
             error: None,
+            model,
         };
         self.emit(EventKind::TurnStarted { turn: turn.clone() });
         self.turn = Some(turn);
@@ -2573,7 +2579,7 @@ impl SessionActor {
             });
             return Ok(());
         };
-        self.open_turn(&submission.id);
+        self.open_turn(&submission.id, None);
         let (mut ctx, _) = self.tool_context()?;
         ctx.origin = tiechui_tools::ToolOrigin::User;
         let call = ToolCall {
@@ -2777,6 +2783,9 @@ impl SessionActor {
                 if let Some(error) = &turn.error {
                     data["error"] = error.clone().into();
                 }
+                if let Some(model) = &turn.model {
+                    data["model"] = model.clone().into();
+                }
                 let record = EntryKind::Custom {
                     kind: kind.into(),
                     data,
@@ -2871,24 +2880,40 @@ fn is_non_zero_usage(usage: Usage) -> bool {
         })
 }
 
+pub fn model_display_id(model: &ModelRef) -> Option<String> {
+    let qualified = &model.model.0;
+    let id = qualified
+        .strip_prefix(&format!("{}/", model.provider))
+        .unwrap_or(qualified);
+    (!id.is_empty()).then(|| id.to_owned())
+}
+
 fn record_history_usage<'a>(
     entry: &'a tiechui_session::Entry,
-    active_turn: Option<&TurnId>,
+    active_turn: Option<&mut Turn>,
     requests: &mut std::collections::HashMap<&'a str, Usage>,
     branch_total: &mut Usage,
     turn_usage: &mut Vec<notification_history::TurnUsage>,
 ) -> bool {
     match &entry.kind {
         EntryKind::Usage {
-            usage, request_id, ..
+            usage,
+            model,
+            request_id,
+            ..
         } => {
             let id = request_id.as_deref().unwrap_or(&entry.id);
             let previous = requests.insert(id, *usage).unwrap_or_default();
             replace_usage(branch_total, previous, *usage);
-            if let Some(turn_id) = active_turn {
+            if let Some(turn) = active_turn {
+                if turn.model.is_none()
+                    && let Some(model) = model.as_ref().and_then(model_display_id)
+                {
+                    turn.model = Some(model);
+                }
                 notification_history::upsert_turn_usage(
                     turn_usage,
-                    turn_id.clone(),
+                    turn.id.clone(),
                     previous,
                     *usage,
                     tokens(*branch_total),
