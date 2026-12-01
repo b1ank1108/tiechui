@@ -7,6 +7,7 @@ use tiechui_plugin_api::{ToolError, model::Usage};
 
 pub const ENTRY: &str = "tiechui.goal.state";
 pub const STATUS: &str = "tiechui.goal.status";
+pub const VIEW: &str = "tiechui.goal.view";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

@@ -420,3 +420,280 @@ fn budget_exceeded_pauses_active_goal_preserving_state_and_stops_continuation() 
     drop(s);
     assert!(r.continuation().is_none());
 }
+
+fn event_payload<'a>(output: &'a RuntimeOutput, kind: &str) -> &'a Value {
+    output
+        .events
+        .iter()
+        .find_map(|(name, data)| (name == kind).then_some(data))
+        .unwrap_or_else(|| panic!("expected event {kind}, got {:?}", output.events))
+}
+
+#[test]
+fn runtime_events_emit_goal_view_across_states_usage_elapsed_and_restore() {
+    assert_eq!(VIEW, "tiechui.goal.view");
+    let r = GoalRuntime(Mutex::new(Service::default()));
+    let initial = r
+        .event(&RuntimeEvent::Restore { navigation: false }, &branch())
+        .unwrap();
+    assert_eq!(event_payload(&initial, STATUS), &Value::Null);
+    assert_eq!(event_payload(&initial, VIEW), &Value::Null);
+
+    r.lock()
+        .unwrap()
+        .create("add comments to hello.ts", false, false)
+        .unwrap();
+    r.event(
+        &RuntimeEvent::Input {
+            continuation: None,
+            retry: false,
+        },
+        &branch(),
+    )
+    .unwrap();
+    let after_full = r
+        .event(
+            &RuntimeEvent::Assistant {
+                id: "m1".into(),
+                usage: Some(usage()),
+                tools: true,
+            },
+            &branch(),
+        )
+        .unwrap();
+    let full_view = event_payload(&after_full, VIEW);
+    assert_eq!(full_view["objective"], "add comments to hello.ts");
+    assert_eq!(full_view["status"], "active");
+    assert_eq!(full_view["deferred"], false);
+    assert_eq!(full_view["tokens_used"], 125);
+    assert_eq!(full_view["usage_complete"], true);
+    assert!(full_view["time_used_seconds"].as_f64().unwrap() >= 0.0);
+
+    r.event(
+        &RuntimeEvent::Assistant {
+            id: "m2".into(),
+            usage: None,
+            tools: false,
+        },
+        &branch(),
+    )
+    .unwrap();
+    r.lock().unwrap().run.as_mut().unwrap().clock =
+        Some(std::time::Instant::now() - std::time::Duration::from_secs(4));
+    let ticked = r.event(&RuntimeEvent::Tick, &branch()).unwrap();
+    let ticked_view = event_payload(&ticked, VIEW);
+    assert_eq!(ticked_view["tokens_used"], 125);
+    assert_eq!(ticked_view["usage_complete"], false);
+    let elapsed = ticked_view["time_used_seconds"].as_f64().unwrap();
+    assert!((4.0..5.0).contains(&elapsed));
+
+    r.event(&RuntimeEvent::Settled(TurnStatus::Completed), &branch())
+        .unwrap();
+    let goal_id = r.lock().unwrap().state.goal.as_ref().unwrap().id.clone();
+    r.event(
+        &RuntimeEvent::Input {
+            continuation: Some(Continuation {
+                kind: CONTINUE.into(),
+                generation: 1,
+                identity: goal_id,
+                text: String::new(),
+                blocks: Vec::new(),
+                notifications: Vec::new(),
+                visible: false,
+            }),
+            retry: false,
+        },
+        &branch(),
+    )
+    .unwrap();
+    let deferred = r
+        .event(&RuntimeEvent::Settled(TurnStatus::Completed), &branch())
+        .unwrap();
+    assert_eq!(event_payload(&deferred, VIEW)["status"], "active");
+    assert_eq!(event_payload(&deferred, VIEW)["deferred"], true);
+
+    let saved_active = json!(r.lock().unwrap().state);
+    let paused = r.event(&RuntimeEvent::Interrupt, &branch()).unwrap();
+    assert_eq!(event_payload(&paused, VIEW)["status"], "paused");
+    assert_eq!(event_payload(&paused, VIEW)["deferred"], false);
+    let saved_paused = json!(r.lock().unwrap().state);
+
+    for (error, expected) in [
+        ("network failure", "blocked"),
+        ("insufficient_quota", "usage_limited"),
+    ] {
+        r.lock().unwrap().status(Status::Active).unwrap();
+        r.event(
+            &RuntimeEvent::Input {
+                continuation: None,
+                retry: false,
+            },
+            &branch(),
+        )
+        .unwrap();
+        r.event(&RuntimeEvent::Failure(error.into()), &branch())
+            .unwrap();
+        let failed = r
+            .event(&RuntimeEvent::Settled(TurnStatus::Failed), &branch())
+            .unwrap();
+        assert_eq!(event_payload(&failed, VIEW)["status"], expected);
+        assert_eq!(event_payload(&failed, VIEW)["deferred"], false);
+    }
+
+    r.lock().unwrap().status(Status::Complete).unwrap();
+    let completed = r.event(&RuntimeEvent::Tick, &branch()).unwrap();
+    assert_eq!(event_payload(&completed, VIEW)["status"], "complete");
+    assert_eq!(event_payload(&completed, VIEW)["deferred"], false);
+
+    let entry = |value| BranchEntry {
+        id: "entry".into(),
+        parent_id: None,
+        timestamp: 0,
+        content: None,
+        custom: Some((ENTRY.into(), value)),
+    };
+    let mut b = branch();
+    b.entries = std::sync::Arc::from([entry(saved_active.clone())]);
+    let reopened = r
+        .event(&RuntimeEvent::Restore { navigation: false }, &b)
+        .unwrap();
+    let reopened_view = event_payload(&reopened, VIEW);
+    assert_eq!(reopened_view["objective"], "add comments to hello.ts");
+    assert_eq!(reopened_view["status"], "active");
+    assert_eq!(reopened_view["deferred"], true);
+    assert_eq!(reopened_view["tokens_used"], 125);
+    assert_eq!(reopened_view["usage_complete"], false);
+    assert!(reopened_view["time_used_seconds"].as_f64().unwrap() >= 4.0);
+
+    let navigated = r
+        .event(&RuntimeEvent::Restore { navigation: true }, &b)
+        .unwrap();
+    assert_eq!(event_payload(&navigated, VIEW)["status"], "paused");
+    assert_eq!(event_payload(&navigated, VIEW)["deferred"], false);
+
+    b.entries = std::sync::Arc::from([entry(saved_paused)]);
+    let reopened_paused = r
+        .event(&RuntimeEvent::Restore { navigation: false }, &b)
+        .unwrap();
+    assert_eq!(event_payload(&reopened_paused, VIEW)["status"], "paused");
+    assert_eq!(event_payload(&reopened_paused, VIEW)["deferred"], false);
+
+    let forked = r
+        .event(
+            &RuntimeEvent::Fork {
+                entries: vec![entry(saved_active)],
+            },
+            &branch(),
+        )
+        .unwrap();
+    assert_eq!(event_payload(&forked, VIEW)["status"], "active");
+    assert_eq!(event_payload(&forked, VIEW)["deferred"], true);
+
+    b.entries = std::sync::Arc::from([entry(json!(State::default()))]);
+    let reopened_cleared = r
+        .event(&RuntimeEvent::Restore { navigation: false }, &b)
+        .unwrap();
+    assert_eq!(event_payload(&reopened_cleared, VIEW), &Value::Null);
+
+    for name in [STATUS, VIEW] {
+        let echo = r
+            .event(
+                &RuntimeEvent::Extension {
+                    name: name.into(),
+                    data: Value::Null,
+                },
+                &branch(),
+            )
+            .unwrap();
+        assert!(echo.events.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn commands_emit_goal_view_alongside_status_and_null_on_clear() {
+    let r = runtime();
+    let host = Arc::new(Host {
+        effects: Mutex::default(),
+        answers: Mutex::default(),
+    });
+    let latest_emit = |kind: &str| {
+        host.effects
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find_map(|effect| match effect {
+                SessionEffect::Emit { kind: k, data } if k == kind => Some(data.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("expected emit {kind}"))
+    };
+
+    command(&r, &host, "add comments").await.unwrap();
+    assert_eq!(
+        latest_emit(VIEW),
+        json!({
+            "objective": "add comments",
+            "status": "active",
+            "deferred": false,
+            "tokens_used": 0,
+            "usage_complete": true,
+            "time_used_seconds": 0.0,
+        })
+    );
+
+    command(&r, &host, "pause").await.unwrap();
+    assert_eq!(
+        latest_emit(VIEW),
+        json!({
+            "objective": "add comments",
+            "status": "paused",
+            "deferred": false,
+            "tokens_used": 0,
+            "usage_complete": true,
+            "time_used_seconds": 0.0,
+        })
+    );
+
+    command(&r, &host, "edit refine comments").await.unwrap();
+    assert_eq!(
+        latest_emit(VIEW),
+        json!({
+            "objective": "refine comments",
+            "status": "paused",
+            "deferred": false,
+            "tokens_used": 0,
+            "usage_complete": true,
+            "time_used_seconds": 0.0,
+        })
+    );
+
+    command(&r, &host, "resume").await.unwrap();
+    assert_eq!(
+        latest_emit(VIEW),
+        json!({
+            "objective": "refine comments",
+            "status": "active",
+            "deferred": false,
+            "tokens_used": 0,
+            "usage_complete": true,
+            "time_used_seconds": 0.0,
+        })
+    );
+
+    command(&r, &host, "clear").await.unwrap();
+    assert_eq!(latest_emit(STATUS), Value::Null);
+    assert_eq!(latest_emit(VIEW), Value::Null);
+
+    let effects = host.effects.lock().unwrap();
+    let status_count = effects
+        .iter()
+        .filter(|e| matches!(e, SessionEffect::Emit { kind, .. } if kind == STATUS))
+        .count();
+    let view_count = effects
+        .iter()
+        .filter(|e| matches!(e, SessionEffect::Emit { kind, .. } if kind == VIEW))
+        .count();
+    assert_eq!(status_count, 5);
+    assert_eq!(view_count, 5);
+}

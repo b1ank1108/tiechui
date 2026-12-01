@@ -2,7 +2,7 @@
 mod presentation;
 mod state;
 
-use state::{ENTRY, STATUS, Service, State, Status};
+use state::{ENTRY, STATUS, Service, State, Status, VIEW};
 use std::sync::{Arc, Mutex, MutexGuard};
 use tiechui_plugin_api::{
     model::*,
@@ -71,6 +71,9 @@ impl RuntimeExtension for GoalRuntime {
         let before = s.state.clone();
         let mut output = RuntimeOutput::default();
         match event {
+            RuntimeEvent::Extension { name, .. } if name == STATUS || name == VIEW => {
+                return Ok(output);
+            }
             RuntimeEvent::Restore { navigation } => {
                 s.revision = s.revision.wrapping_add(1);
                 s.run = None;
@@ -197,9 +200,13 @@ impl RuntimeExtension for GoalRuntime {
         if s.state != before && s.seen && !matches!(event, RuntimeEvent::Fork { .. }) {
             output.entries.push((ENTRY.into(), json!(s.state)));
         }
+        let snapshot = s.snapshot();
         output
             .events
-            .push((STATUS.into(), json!(presentation::status(&s.snapshot()))));
+            .push((STATUS.into(), json!(presentation::status(&snapshot))));
+        output
+            .events
+            .push((VIEW.into(), json!(presentation::view(&snapshot))));
         Ok(output)
     }
     fn messages(&self) -> Vec<Message> {
@@ -519,6 +526,13 @@ impl Command for GoalRuntime {
             .apply(SessionEffect::Emit {
                 kind: STATUS.into(),
                 data: json!(presentation::status(&next)),
+            })
+            .await?;
+        session
+            .host
+            .apply(SessionEffect::Emit {
+                kind: VIEW.into(),
+                data: json!(presentation::view(&next)),
             })
             .await?;
         Ok(match args {
