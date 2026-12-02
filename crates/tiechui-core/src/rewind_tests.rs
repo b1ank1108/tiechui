@@ -745,10 +745,28 @@ async fn upper_repo_writes_to_exempted_agent_working_dirs_succeed_and_checkpoint
         "write worktree files",
     );
 
+    let blocked = interception::execute_call(
+        &registry,
+        &ToolScheduler::default(),
+        ToolCall {
+            id: "w-state".into(),
+            name: "write".into(),
+            arguments: json!({"path": ".tiechui/state/run.json", "content": "blocked\n"}),
+            opaque: None,
+        },
+        ctx.clone(),
+    )
+    .await;
+    assert!(blocked.is_error, "{blocked:?}");
+    assert!(
+        matches!(&blocked.content[0], Content::Text { text, .. } if text.contains("protected_path")),
+        "{blocked:?}"
+    );
+    assert!(!cwd.join(".tiechui/state/run.json").exists());
+
     let targets = [
         ".tiechui/worktrees/x/a.txt",
         ".tiechui/plans/plan.md",
-        ".tiechui/state/run.json",
         ".claude/worktrees/x/a.txt",
         ".claude/plans/plan.md",
         ".claude/state/run.json",
