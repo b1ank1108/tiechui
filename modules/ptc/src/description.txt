@@ -5,7 +5,8 @@ need part of; for one or two calls, call the tools directly.
 `code` is the body of an async function: use await, and `return` what you want to see. Call tools as
 `await tools.<name>(args)` with the same arguments as a direct call, e.g. `await tools.read({path: "a.rs"})`
 or `await tools["mcp__github__list_issues"]({owner, repo})`. Tools you would reach through call_tool are
-called the same way, by their exact name. A call resolves to the tool's text output, the same text you would
+called the same way, by their exact name. TypeScript signatures for visible programmatic tools appear below
+under `ALL_TOOLS` when available. A call resolves to the tool's text output, the same text you would
 see, including truncation notes; MCP tools that return `structuredContent` resolve directly to that JSON
 value (or `{structuredContent, content}` when non-equivalent content blocks are also returned). A failed or
 denied call throws an Error whose message is the tool's error text; catch it to continue. bash throws on a

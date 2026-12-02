@@ -3,6 +3,7 @@
 mod engine;
 mod heap;
 mod output;
+mod signatures;
 mod store;
 
 pub use store::{
@@ -35,6 +36,7 @@ impl Module for PtcModule {
         "ptc"
     }
     fn register(&self, registry: &mut Registry, _: &ModuleConfig) -> Result<(), ToolError> {
+        registry.register_tool_transform(Arc::new(signatures::SignaturesTransform));
         registry.register_tool(Arc::new(RunCode {
             spec: ToolSpec {
                 name: "run_code".into(),
@@ -253,9 +255,7 @@ async fn invoke(
         if !tool.programmatic() {
             return Err(format!("{} cannot be called from run_code", call.name));
         }
-        let is_mcp = tool
-            .source()
-            .is_some_and(|source| source.starts_with("MCP server:"));
+        let is_mcp = signatures::is_mcp_server_tool(tool.as_ref());
         let output = invoker.invoke(call.clone(), ctx.clone()).await;
         output::resolve_reply(&call.name, &output, is_mcp)
     }

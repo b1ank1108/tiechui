@@ -9,7 +9,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 use tiechui_plugin_api::{
-    CancellationToken, ToolInvoker,
+    CancellationToken, ToolInvoker, ToolSpecTransform,
     model::Content,
     protocol::{SessionEpoch, ThreadId, TurnId},
     serde_json,
@@ -1311,4 +1311,653 @@ async fn mcp_errors_and_oversized_structured_payloads_reject_properly() {
     assert!(text.contains("has already executed"), "{text}");
     assert!(text.contains("1 MiB"), "{text}");
     assert!(h.tool.spec.description.contains("structuredContent"));
+}
+
+struct SignatureTool {
+    spec: ToolSpec,
+    programmatic: bool,
+    source: Option<String>,
+}
+
+#[async_trait]
+impl Tool for SignatureTool {
+    fn spec(&self) -> &ToolSpec {
+        &self.spec
+    }
+    fn programmatic(&self) -> bool {
+        self.programmatic
+    }
+    fn source(&self) -> Option<String> {
+        self.source.clone()
+    }
+    fn concurrency(&self, _: &Value) -> Concurrency {
+        Concurrency::Shared
+    }
+    async fn run(&self, _: ToolCall, _: ToolContext) -> Result<ToolOutput, ToolError> {
+        Ok(ToolOutput::text("ok"))
+    }
+}
+
+fn sig_tool(
+    name: &str,
+    input_schema: Value,
+    programmatic: bool,
+    source: Option<&str>,
+) -> Arc<dyn Tool> {
+    Arc::new(SignatureTool {
+        spec: ToolSpec {
+            name: name.into(),
+            description: format!("desc for {name}"),
+            input_schema,
+        },
+        programmatic,
+        source: source.map(str::to_owned),
+    })
+}
+
+#[test]
+fn signatures_snapshot_for_builtin_and_nested_mcp_schemas() {
+    let read_schema = json!({
+        "type": "object",
+        "required": ["path"],
+        "properties": {
+            "path": {"type": "string"},
+            "offset": {"type": "number"},
+            "limit": {"type": "number"},
+            "column": {"type": "integer", "minimum": 1},
+            "maxChars": {"type": "integer", "minimum": 1, "maximum": 8192}
+        }
+    });
+    assert_eq!(
+        signatures::render_tool_signature("read", &read_schema, false),
+        "tools.read(args: { column?: number; limit?: number; maxChars?: number; offset?: number; path: string }): Promise<string>;"
+    );
+
+    let bash_schema = json!({
+        "type": "object",
+        "required": ["command"],
+        "properties": {
+            "command": {"type": "string"},
+            "timeout": {"type": "number"}
+        }
+    });
+    assert_eq!(
+        signatures::render_tool_signature("bash", &bash_schema, false),
+        "tools.bash(args: { command: string; timeout?: number }): Promise<string>;"
+    );
+
+    let edit_schema = json!({
+        "type": "object",
+        "required": ["path", "edits"],
+        "properties": {
+            "path": {"type": "string"},
+            "edits": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "required": ["oldText", "newText"],
+                    "properties": {
+                        "oldText": {"type": "string"},
+                        "newText": {"type": "string"}
+                    }
+                }
+            }
+        }
+    });
+    assert_eq!(
+        signatures::render_tool_signature("edit", &edit_schema, false),
+        "tools.edit(args: { edits: { newText: string; oldText: string }[]; path: string }): Promise<string>;"
+    );
+
+    let grep_schema = json!({
+        "type": "object",
+        "required": ["pattern"],
+        "properties": {
+            "pattern": {"type": "string"},
+            "outputMode": {
+                "anyOf": [
+                    {"type": "string", "const": "content"},
+                    {"type": "string", "const": "files_with_matches"},
+                    {"type": "string", "const": "count"}
+                ]
+            },
+            "ignoreCase": {"type": "boolean"}
+        }
+    });
+    assert_eq!(
+        signatures::render_tool_signature("grep", &grep_schema, false),
+        "tools.grep(args: { ignoreCase?: boolean; outputMode?: \"content\" | \"files_with_matches\" | \"count\"; pattern: string }): Promise<string>;"
+    );
+
+    let ls_schema = json!({
+        "type": "object",
+        "properties": {
+            "path": {"type": "string"},
+            "limit": {"type": "integer", "minimum": 1}
+        }
+    });
+    assert_eq!(
+        signatures::render_tool_signature("ls", &ls_schema, false),
+        "tools.ls(args?: { limit?: number; path?: string }): Promise<string>;"
+    );
+
+    let nested_mcp_schema = json!({
+        "$defs": {
+            "Filter": {
+                "type": "object",
+                "required": ["field"],
+                "properties": {
+                    "field": {"type": "string"},
+                    "op": {"enum": ["eq", "neq", "gt", "eq"]},
+                    "value": {"type": ["string", "number", "boolean", "null"]}
+                }
+            },
+            "a/b~c": {"const": 42}
+        },
+        "definitions": {
+            "Tag": {"type": "string"}
+        },
+        "type": "object",
+        "required": ["query"],
+        "properties": {
+            "query": {"type": "string"},
+            "filter": {"$ref": "#/$defs/Filter"},
+            "escaped": {"$ref": "#/$defs/a~1b~0c"},
+            "tags": {"type": "array", "items": {"$ref": "#/definitions/Tag"}},
+            "pair": {"type": "array", "prefixItems": [{"type": "string"}, {"type": "integer"}]},
+            "legacyTuple": {"type": "array", "items": [{"type": "boolean"}, {"type": "null"}]},
+            "mode": {"oneOf": [{"const": "fast"}, {"const": "full"}]},
+            "merged": {
+                "allOf": [
+                    {"type": "object", "required": ["a"], "properties": {"a": {"type": "string"}}},
+                    {"type": "object", "properties": {"b": {"type": "number"}}}
+                ]
+            },
+            "extras": {
+                "type": "object",
+                "properties": {"fixed": {"type": "boolean"}},
+                "additionalProperties": {"type": "string"}
+            }
+        }
+    });
+    assert_eq!(
+        signatures::render_tool_signature("mcp__demo__query_records", &nested_mcp_schema, true),
+        "tools.mcp__demo__query_records(args: { escaped?: 42; extras?: { fixed?: boolean; [key: string]: string }; filter?: { field: string; op?: \"eq\" | \"neq\" | \"gt\"; value?: string | number | boolean | null }; legacyTuple?: [boolean, null]; merged?: { a: string } & { b?: number }; mode?: \"fast\" | \"full\"; pair?: [string, number]; query: string; tags?: string[] }): Promise<unknown>;"
+    );
+}
+
+#[test]
+fn signatures_are_deterministic_across_property_and_tool_orders() {
+    let schema_a: Value = serde_json::from_str(
+        r#"{"type":"object","required":["z","a"],"properties":{"z":{"type":"boolean"},"m":{"type":"number"},"a":{"type":"string"}}}"#,
+    )
+    .unwrap();
+    let schema_b: Value = serde_json::from_str(
+        r#"{"properties":{"a":{"type":"string"},"z":{"type":"boolean"},"m":{"type":"number"}},"required":["a","z"],"type":"object"}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        signatures::render_type(&schema_a),
+        signatures::render_type(&schema_b)
+    );
+    assert_eq!(
+        signatures::render_type(&schema_a),
+        "{ a: string; m?: number; z: boolean }"
+    );
+
+    let t_bash = sig_tool(
+        "bash",
+        json!({"type":"object","required":["command"],"properties":{"command":{"type":"string"}}}),
+        true,
+        None,
+    );
+    let t_read = sig_tool(
+        "read",
+        json!({"type":"object","required":["path"],"properties":{"path":{"type":"string"}}}),
+        true,
+        None,
+    );
+    let t_mcp = sig_tool(
+        "mcp__demo__list",
+        json!({"type":"object"}),
+        true,
+        Some("MCP server: demo"),
+    );
+    let t_run = sig_tool("run_code", json!({"type":"object"}), false, None);
+
+    let callable_1 = vec![t_mcp.clone(), t_run.clone(), t_read.clone(), t_bash.clone()];
+    let mut specs_1: Vec<_> = callable_1.iter().map(|t| t.spec().clone()).collect();
+    signatures::SignaturesTransform.transform(&callable_1, &mut specs_1);
+
+    let callable_2 = vec![t_bash, t_read, t_mcp, t_run];
+    let mut specs_2: Vec<_> = callable_2.iter().map(|t| t.spec().clone()).collect();
+    signatures::SignaturesTransform.transform(&callable_2, &mut specs_2);
+
+    let desc_1 = &specs_1
+        .iter()
+        .find(|s| s.name == "run_code")
+        .unwrap()
+        .description;
+    let desc_2 = &specs_2
+        .iter()
+        .find(|s| s.name == "run_code")
+        .unwrap()
+        .description;
+    assert_eq!(desc_1, desc_2);
+}
+
+#[test]
+fn signatures_handle_recursive_refs_deep_nesting_and_diamond_dags() {
+    let self_cycle = json!({"$ref": "#"});
+    assert_eq!(signatures::render_type(&self_cycle), "unknown");
+
+    let linked_list = json!({
+        "$defs": {
+            "Node": {
+                "type": "object",
+                "required": ["value"],
+                "properties": {
+                    "value": {"type": "string"},
+                    "next": {"$ref": "#/$defs/Node"}
+                }
+            }
+        },
+        "type": "object",
+        "properties": {
+            "head": {"$ref": "#/$defs/Node"}
+        }
+    });
+    assert_eq!(
+        signatures::render_type(&linked_list),
+        "{ head?: { next?: unknown; value: string } }"
+    );
+
+    let mutual_cycle = json!({
+        "$defs": {
+            "A": {"type": "object", "properties": {"b": {"$ref": "#/$defs/B"}}},
+            "B": {"type": "object", "properties": {"a": {"$ref": "#/$defs/A"}}}
+        },
+        "$ref": "#/$defs/A"
+    });
+    assert_eq!(
+        signatures::render_type(&mutual_cycle),
+        "{ b?: { a?: unknown } }"
+    );
+
+    let unresolved = json!({
+        "type": "object",
+        "properties": {
+            "missing": {"$ref": "#/$defs/DoesNotExist"},
+            "external": {"$ref": "https://example.com/schema.json"}
+        }
+    });
+    assert_eq!(
+        signatures::render_type(&unresolved),
+        "{ external?: unknown; missing?: unknown }"
+    );
+
+    let dag_reuse = json!({
+        "$defs": {
+            "Item": {"type": "object", "required": ["id"], "properties": {"id": {"type": "integer"}}}
+        },
+        "type": "object",
+        "properties": {
+            "left": {"$ref": "#/$defs/Item"},
+            "right": {"$ref": "#/$defs/Item"}
+        }
+    });
+    assert_eq!(
+        signatures::render_type(&dag_reuse),
+        "{ left?: { id: number }; right?: { id: number } }"
+    );
+
+    let mut deep = json!({"type": "string"});
+    for _ in 0..=(signatures::MAX_DEPTH + 4) {
+        deep = json!({"type": "object", "properties": {"child": deep}});
+    }
+    let deep_rendered = signatures::render_type(&deep);
+    assert!(deep_rendered.contains("unknown"), "{deep_rendered}");
+    assert!(!deep_rendered.contains("string"), "{deep_rendered}");
+
+    let mut defs = serde_json::Map::new();
+    defs.insert("L0".into(), json!({"type": "string"}));
+    for level in 1..=7 {
+        let prev = format!("#/$defs/L{}", level - 1);
+        let mut props = serde_json::Map::new();
+        for branch in 0..8 {
+            props.insert(format!("b{branch}"), json!({"$ref": prev}));
+        }
+        defs.insert(
+            format!("L{level}"),
+            json!({"type": "object", "properties": props}),
+        );
+    }
+    let diamond = json!({"$defs": defs, "$ref": "#/$defs/L7"});
+    let sig = signatures::render_tool_signature("mcp__demo__diamond", &diamond, true);
+    assert!(sig.len() <= signatures::MAX_TOOL_BYTES, "len={}", sig.len());
+}
+
+#[test]
+fn signatures_quote_special_property_keys_and_tool_names() {
+    let schema = json!({
+        "type": "object",
+        "required": ["x-api-key", ""],
+        "properties": {
+            "x-api-key": {"type": "string"},
+            "with space": {"type": "number"},
+            "123": {"type": "boolean"},
+            "": {"type": "null"},
+            "a\"b\\c": {"type": "string"},
+            "$valid_1": {"type": "integer"}
+        }
+    });
+    assert_eq!(
+        signatures::render_type(&schema),
+        r#"{ "": null; $valid_1?: number; "123"?: boolean; "a\"b\\c"?: string; "with space"?: number; "x-api-key": string }"#
+    );
+    assert_eq!(
+        signatures::render_tool_signature("my-tool.v1", &json!({"type": "object"}), false),
+        r#"tools["my-tool.v1"](args?: Record<string, unknown>): Promise<string>;"#
+    );
+    assert_eq!(
+        signatures::render_tool_signature("bad \"name\"\\1", &json!({"type": "object"}), true),
+        r#"tools["bad \"name\"\\1"](args?: Record<string, unknown>): Promise<unknown>;"#
+    );
+}
+
+#[test]
+fn signatures_handle_empty_boolean_and_precedence_schemas() {
+    assert_eq!(signatures::render_type(&json!({})), "unknown");
+    assert_eq!(
+        signatures::render_tool_signature("any_input", &json!({}), false),
+        "tools.any_input(args?: unknown): Promise<string>;"
+    );
+    assert_eq!(
+        signatures::render_type(&json!({"type": "object"})),
+        "Record<string, unknown>"
+    );
+    assert_eq!(
+        signatures::render_type(
+            &json!({"type": "object", "properties": {}, "additionalProperties": false})
+        ),
+        "{}"
+    );
+    assert_eq!(
+        signatures::render_type(
+            &json!({"type": "object", "additionalProperties": {"type": "number"}})
+        ),
+        "Record<string, number>"
+    );
+    assert_eq!(signatures::render_type(&json!(true)), "unknown");
+    assert_eq!(signatures::render_type(&json!(false)), "never");
+    assert_eq!(signatures::render_type(&json!({"enum": []})), "never");
+    assert_eq!(
+        signatures::render_type(&json!({"type": "array"})),
+        "unknown[]"
+    );
+    assert_eq!(
+        signatures::render_type(&json!({
+            "type": "array",
+            "items": {"anyOf": [{"type": "string"}, {"type": "number"}]}
+        })),
+        "(string | number)[]"
+    );
+    assert_eq!(
+        signatures::render_type(&json!({
+            "type": "array",
+            "items": {
+                "allOf": [
+                    {"type": "object", "properties": {"a": {"type": "string"}}},
+                    {"type": "object", "properties": {"b": {"type": "number"}}}
+                ]
+            }
+        })),
+        "({ a?: string } & { b?: number })[]"
+    );
+    assert_eq!(
+        signatures::render_type(&json!({
+            "type": "array",
+            "items": {"type": "object", "properties": {"x": {"type": ["string", "null"]}}}
+        })),
+        "{ x?: string | null }[]"
+    );
+    assert_eq!(
+        signatures::render_type(&json!({
+            "type": "array",
+            "items": {"const": "a | b"}
+        })),
+        "\"a | b\"[]"
+    );
+    assert_eq!(
+        signatures::render_type(&json!({
+            "allOf": [
+                {"anyOf": [{"type": "string"}, {"type": "number"}]},
+                {"const": "x"}
+            ]
+        })),
+        "(string | number) & \"x\""
+    );
+}
+
+#[test]
+fn signatures_enforce_per_tool_and_total_catalog_byte_caps() {
+    let mut big_props = serde_json::Map::new();
+    for i in 0..80 {
+        big_props.insert(
+            format!("field_{i:03}_description_key"),
+            json!({"type": "string"}),
+        );
+    }
+    let big_schema = json!({"type": "object", "properties": big_props});
+    let bounded = signatures::render_tool_signature("mcp__demo__wide", &big_schema, true);
+    assert_eq!(
+        bounded,
+        "tools.mcp__demo__wide(args?: Record<string, unknown>): Promise<unknown>;"
+    );
+    assert!(bounded.len() <= signatures::MAX_TOOL_BYTES);
+
+    let unicode_name = "工具名".repeat(400);
+    let bounded_unicode =
+        signatures::render_tool_signature(&unicode_name, &json!({"type": "object"}), true);
+    assert!(
+        bounded_unicode.len() <= signatures::MAX_TOOL_BYTES,
+        "len={}",
+        bounded_unicode.len()
+    );
+    assert!(bounded_unicode.ends_with("..."));
+
+    let mut rich_props = serde_json::Map::new();
+    for i in 0..25 {
+        rich_props.insert(format!("param_{i:02}"), json!({"type": "string"}));
+    }
+    let rich_schema = json!({"type": "object", "required": ["param_00"], "properties": rich_props});
+    let mut moderate_callable: Vec<Arc<dyn Tool>> = (0..28)
+        .map(|i| {
+            sig_tool(
+                &format!("mcp__demo__tool_{i:02}"),
+                rich_schema.clone(),
+                true,
+                Some("MCP server: demo"),
+            )
+        })
+        .collect();
+    moderate_callable.push(sig_tool("run_code", json!({"type": "object"}), false, None));
+    let mut moderate_specs: Vec<_> = moderate_callable.iter().map(|t| t.spec().clone()).collect();
+    let base_len = moderate_specs
+        .iter()
+        .find(|s| s.name == "run_code")
+        .unwrap()
+        .description
+        .len();
+    signatures::SignaturesTransform.transform(&moderate_callable, &mut moderate_specs);
+    let moderate_desc = &moderate_specs
+        .iter()
+        .find(|s| s.name == "run_code")
+        .unwrap()
+        .description;
+    let moderate_added = &moderate_desc[base_len..];
+    assert!(
+        moderate_added.len() <= signatures::MAX_CATALOG_BYTES,
+        "moderate added {} > {}",
+        moderate_added.len(),
+        signatures::MAX_CATALOG_BYTES
+    );
+    assert!(moderate_added.contains("tools.mcp__demo__tool_00(args: {"));
+    assert!(moderate_added.contains("tools.mcp__demo__tool_27(args?: Record<string, unknown>)"));
+
+    let mut massive_callable: Vec<Arc<dyn Tool>> = (0..300)
+        .map(|i| {
+            sig_tool(
+                &format!("mcp__demo__many_{i:03}"),
+                json!({"type": "object", "properties": {"id": {"type": "string"}}}),
+                true,
+                Some("MCP server: demo"),
+            )
+        })
+        .collect();
+    massive_callable.push(sig_tool("run_code", json!({"type": "object"}), false, None));
+    let mut massive_specs: Vec<_> = massive_callable.iter().map(|t| t.spec().clone()).collect();
+    signatures::SignaturesTransform.transform(&massive_callable, &mut massive_specs);
+    let massive_desc = &massive_specs
+        .iter()
+        .find(|s| s.name == "run_code")
+        .unwrap()
+        .description;
+    let massive_added = &massive_desc[base_len..];
+    assert!(
+        massive_added.len() <= signatures::MAX_CATALOG_BYTES,
+        "massive added {} > {}",
+        massive_added.len(),
+        signatures::MAX_CATALOG_BYTES
+    );
+    assert!(massive_added.contains("// ... +"), "{massive_added}");
+    assert!(massive_added.contains("more tools"), "{massive_added}");
+}
+
+#[test]
+fn signatures_transform_wires_ptc_module_respects_deferral_and_filters_control_tools() {
+    let mut config = ModuleConfig::default();
+    let enabled = Registry::from_modules(&[&PtcModule], &config).unwrap();
+    assert_eq!(enabled.tool_transforms().len(), 1);
+    let raw_run_code = enabled.tools().get("run_code").unwrap();
+    let raw_desc = &raw_run_code.spec().description;
+    assert!(!raw_desc.contains("Available programmatic tools (ALL_TOOLS):"));
+
+    config.modules.insert("ptc".into(), false);
+    let disabled = Registry::from_modules(&[&PtcModule], &config).unwrap();
+    assert!(disabled.tool_transforms().is_empty());
+
+    let read = sig_tool(
+        "read",
+        json!({"type": "object", "required": ["path"], "properties": {"path": {"type": "string"}}}),
+        true,
+        None,
+    );
+    let mcp_visible = sig_tool(
+        "mcp__demo__visible",
+        json!({"type": "object", "properties": {"q": {"type": "string"}}}),
+        true,
+        Some("MCP server: demo"),
+    );
+    let mcp_resource = sig_tool(
+        "read_mcp_resource",
+        json!({"type": "object", "required": ["uri"], "properties": {"uri": {"type": "string"}}}),
+        true,
+        Some("MCP resources"),
+    );
+    let mcp_deferred_1 = sig_tool(
+        "mcp__demo__deferred_1",
+        json!({"type": "object", "properties": {"secret": {"type": "string"}}}),
+        true,
+        Some("MCP server: demo"),
+    );
+    let mcp_deferred_2 = sig_tool(
+        "mcp__demo__deferred_2",
+        json!({"type": "object", "properties": {"other": {"type": "number"}}}),
+        true,
+        Some("MCP server: demo"),
+    );
+    let ask = sig_tool("ask", json!({"type": "object"}), false, None);
+    let tool_search = sig_tool("tool_search", json!({"type": "object"}), false, None);
+    let call_tool = sig_tool("call_tool", json!({"type": "object"}), false, None);
+    let run_code = enabled.tools().get("run_code").unwrap();
+
+    let callable = vec![
+        read.clone(),
+        mcp_visible.clone(),
+        mcp_resource.clone(),
+        mcp_deferred_1,
+        mcp_deferred_2,
+        ask.clone(),
+        tool_search.clone(),
+        call_tool.clone(),
+        run_code.clone(),
+    ];
+    let mut specs = vec![
+        read.spec().clone(),
+        mcp_visible.spec().clone(),
+        mcp_resource.spec().clone(),
+        ask.spec().clone(),
+        tool_search.spec().clone(),
+        call_tool.spec().clone(),
+        run_code.spec().clone(),
+    ];
+    enabled.tool_transforms()[0].transform(&callable, &mut specs);
+    let run_desc = &specs
+        .iter()
+        .find(|s| s.name == "run_code")
+        .unwrap()
+        .description;
+    assert!(run_desc.contains("Available programmatic tools (ALL_TOOLS):"));
+    assert!(run_desc.contains("tools.read(args: { path: string }): Promise<string>;"));
+    assert!(
+        run_desc.contains("tools.mcp__demo__visible(args?: { q?: string }): Promise<unknown>;")
+    );
+    assert!(run_desc.contains("tools.read_mcp_resource(args: { uri: string }): Promise<string>;"));
+    assert!(!run_desc.contains("tools.ask"));
+    assert!(!run_desc.contains("tools.run_code"));
+    assert!(!run_desc.contains("tools.tool_search"));
+    assert!(!run_desc.contains("tools.call_tool"));
+    assert!(!run_desc.contains("mcp__demo__deferred_1"));
+    assert!(!run_desc.contains("mcp__demo__deferred_2"));
+    assert!(
+        run_desc
+            .contains("// 2 deferred tools from tool_search are also callable via tools.<name>."),
+        "{run_desc}"
+    );
+
+    let mut without_run_code = vec![read.spec().clone(), ask.spec().clone()];
+    let before = without_run_code.clone();
+    enabled.tool_transforms()[0].transform(&callable, &mut without_run_code);
+    assert_eq!(without_run_code, before);
+
+    let mut no_programmatic_specs = vec![ask.spec().clone(), run_code.spec().clone()];
+    let before_desc = run_code.spec().description.clone();
+    enabled.tool_transforms()[0]
+        .transform(&[ask.clone(), run_code.clone()], &mut no_programmatic_specs);
+    assert_eq!(
+        no_programmatic_specs
+            .iter()
+            .find(|s| s.name == "run_code")
+            .unwrap()
+            .description,
+        before_desc
+    );
+
+    let one_deferred = sig_tool(
+        "mcp__demo__only_deferred",
+        json!({"type": "object"}),
+        true,
+        Some("MCP server: demo"),
+    );
+    let mut deferred_only_specs = vec![run_code.spec().clone()];
+    enabled.tool_transforms()[0]
+        .transform(&[one_deferred, run_code.clone()], &mut deferred_only_specs);
+    let deferred_only_desc = &deferred_only_specs[0].description;
+    assert!(deferred_only_desc.contains("Available programmatic tools (ALL_TOOLS):"));
+    assert!(
+        deferred_only_desc
+            .contains("// 1 deferred tool from tool_search is also callable via tools.<name>."),
+        "{deferred_only_desc}"
+    );
 }
