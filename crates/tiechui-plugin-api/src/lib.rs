@@ -326,9 +326,15 @@ pub trait ToolPresentation: Send + Sync {
     fn present(&self, ctx: PresentationContext) -> Vec<model::ToolSpec>;
 }
 
+pub trait ToolSpecTransform: Send + Sync {
+    /// Post-processes presented tool specifications before sending a request.
+    fn transform(&self, callable: &[Arc<dyn Tool>], specs: &mut Vec<model::ToolSpec>);
+}
+
 #[derive(Default)]
 pub struct Registry {
     presentation: Option<Arc<dyn ToolPresentation>>,
+    tool_transforms: Vec<Arc<dyn ToolSpecTransform>>,
     actors: Vec<Arc<dyn ActorClient>>,
     projections: Vec<Arc<dyn RequestProjection>>,
     compactors: Vec<Arc<dyn Compactor>>,
@@ -359,6 +365,12 @@ impl Registry {
     }
     pub fn presentation(&self) -> Option<&Arc<dyn ToolPresentation>> {
         self.presentation.as_ref()
+    }
+    pub fn register_tool_transform(&mut self, transform: Arc<dyn ToolSpecTransform>) {
+        self.tool_transforms.push(transform);
+    }
+    pub fn tool_transforms(&self) -> &[Arc<dyn ToolSpecTransform>] {
+        &self.tool_transforms
     }
     pub fn module_states(&self) -> &[(String, bool)] {
         &self.module_states

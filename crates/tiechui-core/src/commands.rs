@@ -23,6 +23,7 @@ struct Host {
     registry: Arc<Registry>,
     scheduler: Arc<ToolScheduler>,
     branch: BranchView,
+    session_path: Option<PathBuf>,
     lifetime: CancellationToken,
 }
 fn scope_turn_id(scope: &str) -> String {
@@ -87,6 +88,7 @@ impl CommandHost for Host {
                 scheduler: self.scheduler.clone(),
                 model: None,
                 providers: Default::default(),
+                session_path: self.session_path.clone(),
             })),
             branch: Arc::new(self.branch.entries.to_vec()),
             parent_session: self.branch.parent_session.clone(),
@@ -493,6 +495,7 @@ impl SessionActor {
                 .map(|model| self.model_info(&model))
                 .collect(),
         };
+        let session_path = Some(store.path().to_path_buf());
         let host = Arc::new(Host {
             tx: self.commands_tx.clone(),
             current: std::sync::Mutex::new(None),
@@ -502,6 +505,7 @@ impl SessionActor {
             registry: self.registry.clone(),
             scheduler: self.scheduler.clone(),
             branch: self.branch_view().map_err(ToolError)?,
+            session_path,
             lifetime: self.command_cancel.clone(),
         });
         let session = CommandSession {
@@ -549,6 +553,7 @@ impl SessionActor {
             ));
         }
         let branch = self.branch_view().map_err(ToolError)?;
+        let session_path = self.store().ok().map(|store| store.path().to_path_buf());
         let (tx, mut rx) = mpsc::unbounded_channel();
         let session = CommandSession {
             branch: branch.clone(),
@@ -561,6 +566,7 @@ impl SessionActor {
                 registry: self.registry.clone(),
                 scheduler: self.scheduler.clone(),
                 branch,
+                session_path,
                 lifetime: self.command_cancel.clone(),
             }),
         };

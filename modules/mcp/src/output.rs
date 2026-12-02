@@ -199,14 +199,49 @@ pub(super) fn convert(
     {
         content.push(text(format!("MCP tool {server}/{tool} returned an error")));
     }
+    deduplicate_fallback_content(&mut result);
+    Ok(finalize_output(server, tool, content, is_error, result))
+}
+
+fn finalize_output(
+    server: &str,
+    tool: &str,
+    content: Vec<Content>,
+    is_error: bool,
+    structured_content: Value,
+) -> ToolOutput {
     let mut output = ToolOutput {
         content,
         is_error,
         details: Some(json!({"server":server,"tool":tool})),
-        structured_content: Some(result),
+        structured_content: Some(structured_content),
     };
     limit(&mut output);
-    Ok(output)
+    if let Some(details) = output.details.as_mut() {
+        details["contentBlockCount"] = json!(output.content.len());
+    }
+    output
+}
+
+fn deduplicate_fallback_content(result: &mut Value) {
+    let Some(object) = result.as_object_mut() else {
+        return;
+    };
+    if object
+        .get("isError")
+        .is_some_and(|v| !v.is_null() && v.as_bool() != Some(false))
+    {
+        return;
+    }
+    let equivalent = object
+        .get("structuredContent")
+        .zip(object.get("content"))
+        .is_some_and(|(structured, content)| {
+            tiechui_plugin_api::tools::output::is_equivalent_text_fallback(structured, content)
+        });
+    if equivalent {
+        object.remove("content");
+    }
 }
 
 pub(super) fn resource(
@@ -286,5 +321,315 @@ mod tests {
         assert!(
             matches!(&output.content[6], Content::Text { text, .. } if text.contains("read_mcp_resource"))
         );
+    }
+
+    #[test]
+    fn deduplicates_equivalent_text_fallback_ignoring_whitespace_and_key_order() {
+        let exact = convert(
+            "demo",
+            "list",
+            json!({
+                "structuredContent": { "items": [1, 2, 3] },
+                "content": [{ "type": "text", "text": "{\"items\":[1,2,3]}" }]
+            }),
+            false,
+        )
+        .unwrap();
+        assert!(!exact.is_error);
+        assert_eq!(exact.content, vec![text("{\"items\":[1,2,3]}")]);
+        let envelope = exact.structured_content.as_ref().unwrap();
+        assert_eq!(envelope["structuredContent"], json!({ "items": [1, 2, 3] }));
+        assert!(envelope.get("content").is_none());
+
+        let reordered = convert(
+            "demo",
+            "reordered",
+            json!({
+                "structuredContent": { "b": 2, "a": { "y": true, "x": 1 } },
+                "content": [{
+                    "type": "text",
+                    "text": "  {\n  \"a\": {\n    \"x\": 1.0,\n    \"y\": true\n  },\n  \"b\": 2\n}  "
+                }]
+            }),
+            false,
+        )
+        .unwrap();
+        assert!(
+            reordered
+                .structured_content
+                .as_ref()
+                .unwrap()
+                .get("content")
+                .is_none()
+        );
+        assert!(
+            matches!(&reordered.content[0], Content::Text { text, .. } if text.contains("\"x\": 1.0"))
+        );
+    }
+
+    #[test]
+    fn retains_non_equivalent_and_special_content_alongside_structured_content() {
+        let cases = [
+            (
+                "different_json",
+                json!({
+                    "structuredContent": { "items": [1, 2, 3] },
+                    "content": [{ "type": "text", "text": "{\"items\":[1,2,4]}" }]
+                }),
+            ),
+            (
+                "number_vs_string",
+                json!({
+                    "structuredContent": { "v": 1 },
+                    "content": [{ "type": "text", "text": "{\"v\":\"1\"}" }]
+                }),
+            ),
+            (
+                "number_vs_bool",
+                json!({
+                    "structuredContent": { "v": 1 },
+                    "content": [{ "type": "text", "text": "{\"v\":true}" }]
+                }),
+            ),
+            (
+                "negative_zero_vs_zero",
+                json!({
+                    "structuredContent": { "z": -0.0 },
+                    "content": [{ "type": "text", "text": "{\"z\":0.0}" }]
+                }),
+            ),
+            (
+                "int_zero_vs_negative_zero",
+                json!({
+                    "structuredContent": { "z": 0 },
+                    "content": [{ "type": "text", "text": "{\"z\":-0.0}" }]
+                }),
+            ),
+            (
+                "large_int_precision",
+                json!({
+                    "structuredContent": { "id": 9_007_199_254_740_993_u64 },
+                    "content": [{ "type": "text", "text": "{\"id\":9007199254740992.0}" }]
+                }),
+            ),
+            (
+                "prose_summary",
+                json!({
+                    "structuredContent": { "items": [1, 2, 3] },
+                    "content": [{ "type": "text", "text": "Found 3 items." }]
+                }),
+            ),
+            (
+                "multiple_blocks",
+                json!({
+                    "structuredContent": { "items": [1, 2, 3] },
+                    "content": [
+                        { "type": "text", "text": "{\"items\":[1,2,3]}" },
+                        { "type": "text", "text": "extra" }
+                    ]
+                }),
+            ),
+            (
+                "extra_block_metadata",
+                json!({
+                    "structuredContent": { "items": [1, 2, 3] },
+                    "content": [{
+                        "type": "text",
+                        "text": "{\"items\":[1,2,3]}",
+                        "annotations": { "audience": ["user"] }
+                    }]
+                }),
+            ),
+            (
+                "image_block",
+                json!({
+                    "structuredContent": { "items": [1, 2, 3] },
+                    "content": [{ "type": "image", "data": "aA==", "mimeType": "image/png" }]
+                }),
+            ),
+            (
+                "is_error_true",
+                json!({
+                    "isError": true,
+                    "structuredContent": { "items": [1, 2, 3] },
+                    "content": [{ "type": "text", "text": "{\"items\":[1,2,3]}" }]
+                }),
+            ),
+            (
+                "structured_content_null_non_equivalent",
+                json!({
+                    "structuredContent": null,
+                    "content": [{ "type": "text", "text": "summary" }]
+                }),
+            ),
+            (
+                "structured_content_missing",
+                json!({
+                    "content": [{ "type": "text", "text": "null" }]
+                }),
+            ),
+        ];
+
+        for (label, payload) in cases {
+            let output = convert("demo", label, payload, false).unwrap();
+            let envelope = output.structured_content.as_ref().unwrap();
+            assert!(
+                envelope.get("content").is_some(),
+                "{label}: expected content to be retained, got {envelope}"
+            );
+        }
+
+        let mut deep = json!(1);
+        for _ in 0..70 {
+            deep = json!({ "n": deep });
+        }
+        let deep_text = serde_json::to_string(&deep).unwrap();
+        let output = convert(
+            "demo",
+            "deep",
+            json!({
+                "structuredContent": deep,
+                "content": [{ "type": "text", "text": deep_text }]
+            }),
+            false,
+        )
+        .unwrap();
+        assert!(
+            output
+                .structured_content
+                .as_ref()
+                .unwrap()
+                .get("content")
+                .is_some(),
+            "deep nesting above recursion cap should safely retain content"
+        );
+    }
+
+    #[test]
+    fn preserves_lossless_structured_content_when_limit_truncates_text_content() {
+        let large = "a".repeat(25_000);
+        let structured = json!({ "payload": large });
+        let fallback_text = serde_json::to_string(&structured).unwrap();
+        let output = convert(
+            "demo",
+            "large",
+            json!({
+                "structuredContent": structured,
+                "content": [{ "type": "text", "text": fallback_text }]
+            }),
+            false,
+        )
+        .unwrap();
+        let full_path = output
+            .details
+            .as_ref()
+            .and_then(|d| d["fullOutputPath"].as_str())
+            .map(str::to_owned);
+        assert!(
+            matches!(&output.content[0], Content::Text { text, .. } if text.contains("chars truncated"))
+        );
+        let envelope = output.structured_content.as_ref().unwrap();
+        assert!(envelope.get("content").is_none());
+        assert_eq!(
+            envelope["structuredContent"]["payload"]
+                .as_str()
+                .unwrap()
+                .len(),
+            25_000
+        );
+        if let Some(path) = full_path {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    #[test]
+    fn treats_explicit_null_structured_content_as_present_and_records_block_count() {
+        let missing = convert(
+            "demo",
+            "missing",
+            json!({ "content": [{ "type": "text", "text": "null" }] }),
+            false,
+        )
+        .unwrap();
+        let envelope = missing.structured_content.as_ref().unwrap();
+        assert!(envelope.get("structuredContent").is_none());
+        assert!(envelope.get("content").is_some());
+        assert_eq!(missing.details.as_ref().unwrap()["contentBlockCount"], 1);
+
+        let null_equiv = convert(
+            "demo",
+            "null_equiv",
+            json!({
+                "structuredContent": null,
+                "content": [{ "type": "text", "text": "null" }]
+            }),
+            false,
+        )
+        .unwrap();
+        let envelope = null_equiv.structured_content.as_ref().unwrap();
+        assert_eq!(envelope.get("structuredContent"), Some(&Value::Null));
+        assert!(envelope.get("content").is_none());
+        assert_eq!(null_equiv.details.as_ref().unwrap()["contentBlockCount"], 1);
+
+        let null_empty = convert(
+            "demo",
+            "null_empty",
+            json!({ "structuredContent": null, "content": [] }),
+            false,
+        )
+        .unwrap();
+        assert_eq!(null_empty.content, vec![text("null")]);
+        assert_eq!(
+            null_empty
+                .structured_content
+                .as_ref()
+                .unwrap()
+                .get("structuredContent"),
+            Some(&Value::Null)
+        );
+        assert_eq!(null_empty.details.as_ref().unwrap()["contentBlockCount"], 1);
+
+        let null_extra = convert(
+            "demo",
+            "null_extra",
+            json!({
+                "structuredContent": null,
+                "content": [{ "type": "text", "text": "summary" }]
+            }),
+            false,
+        )
+        .unwrap();
+        let envelope = null_extra.structured_content.as_ref().unwrap();
+        assert_eq!(envelope.get("structuredContent"), Some(&Value::Null));
+        assert_eq!(
+            envelope["content"],
+            json!([{ "type": "text", "text": "summary" }])
+        );
+        assert_eq!(null_extra.details.as_ref().unwrap()["contentBlockCount"], 1);
+
+        let truncated_multi = convert(
+            "demo",
+            "truncated_multi",
+            json!({
+                "content": [
+                    { "type": "text", "text": "a".repeat(15_000) },
+                    { "type": "text", "text": "b".repeat(15_000) }
+                ]
+            }),
+            false,
+        )
+        .unwrap();
+        assert_eq!(truncated_multi.content.len(), 1);
+        assert_eq!(
+            truncated_multi.details.as_ref().unwrap()["contentBlockCount"],
+            1
+        );
+        if let Some(path) = truncated_multi
+            .details
+            .as_ref()
+            .and_then(|d| d["fullOutputPath"].as_str())
+        {
+            let _ = std::fs::remove_file(path);
+        }
     }
 }

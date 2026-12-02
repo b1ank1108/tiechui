@@ -3180,6 +3180,7 @@ async fn rules_mode_preflights_blind_write_before_approval_without_existence_ora
             scheduler: scheduler.clone(),
             model: None,
             providers: BTreeMap::new(),
+            session_path: None,
         })),
         branch: Default::default(),
         parent_session: None,

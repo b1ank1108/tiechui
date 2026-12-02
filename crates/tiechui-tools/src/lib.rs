@@ -118,6 +118,10 @@ pub trait ToolInvoker: Send + Sync {
     fn get(&self, name: &str) -> Option<Arc<dyn Tool>>;
     /// Runs through the same validation, interceptors, scheduling and settlement as a model call.
     async fn invoke(&self, call: ToolCall, ctx: ToolContext) -> ToolOutput;
+    /// The host-confirmed session file path for the active session, if persisted on disk.
+    fn session_path(&self) -> Option<PathBuf> {
+        None
+    }
     /// The turn's model, for one-off requests such as permission reviews.
     fn model(&self) -> Option<ModelId> {
         None

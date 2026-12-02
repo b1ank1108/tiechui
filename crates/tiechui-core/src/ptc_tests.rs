@@ -20,7 +20,7 @@ async fn execute(registry: Arc<Registry>, call: ToolCall, cwd: &std::path::Path)
     .expect("tool call must settle")
 }
 fn register(registry: &mut Registry) {
-    PtcModule
+    PtcModule::default()
         .register(registry, &ModuleConfig::default())
         .unwrap();
 }
@@ -600,5 +600,332 @@ async fn bash_errors_throw_and_cancellation_reaps_the_process_group() {
         !execute(registry, program("return 'responsive';"), root.path())
             .await
             .is_error
+    );
+}
+
+#[derive(Clone, Default)]
+struct StructuredMcpServer;
+
+impl rmcp::ServerHandler for StructuredMcpServer {
+    fn get_info(&self) -> rmcp::model::ServerConfig {
+        rmcp::model::ServerConfig::new(
+            rmcp::model::ServerCapabilities::builder()
+                .enable_tools()
+                .build(),
+        )
+    }
+
+    async fn list_tools(
+        &self,
+        _: Option<rmcp::model::PaginatedRequestParams>,
+        _: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::ListToolsResult, rmcp::ErrorData> {
+        Ok(serde_json::from_value(json!({
+            "tools": [
+                {
+                    "name": "list",
+                    "description": "Return structured items with equivalent text fallback.",
+                    "inputSchema": {"type": "object", "properties": {}}
+                },
+                {
+                    "name": "annotated",
+                    "description": "Return structured items with non-equivalent summary text.",
+                    "inputSchema": {"type": "object", "properties": {}}
+                }
+            ]
+        }))
+        .unwrap())
+    }
+
+    async fn call_tool(
+        &self,
+        request: rmcp::model::CallToolRequestParams,
+        _: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
+        let result = match request.name.as_ref() {
+            "list" => json!({
+                "structuredContent": { "items": [1, 2, 3] },
+                "content": [{ "type": "text", "text": "{\"items\":[1,2,3]}" }]
+            }),
+            "annotated" => json!({
+                "structuredContent": { "items": [1, 2, 3] },
+                "content": [{ "type": "text", "text": "Found 3 items." }]
+            }),
+            _ => json!({"content": [{"type": "text", "text": "unknown"}], "isError": true}),
+        };
+        Ok(
+            serde_json::from_value::<rmcp::model::CallToolResult>(result)
+                .unwrap()
+                .into(),
+        )
+    }
+}
+
+struct StructuredMcpFixture {
+    registry: Arc<Registry>,
+    stop: CancellationToken,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl StructuredMcpFixture {
+    async fn start() -> Self {
+        Self::start_with(|_| {}).await
+    }
+
+    async fn start_with(configure: impl FnOnce(&mut Registry)) -> Self {
+        use rmcp::transport::streamable_http_server::{
+            StreamableHttpService, session::local::LocalSessionManager,
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let sessions = Arc::new(LocalSessionManager::default());
+        let service =
+            StreamableHttpService::new(|| Ok(StructuredMcpServer), sessions, Default::default());
+        let router = axum::Router::new().nest_service("/mcp", service);
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+
+        let stop = CancellationToken::new();
+        let config = McpServerConfig {
+            url: Some(url),
+            ..Default::default()
+        };
+        let definition = McpServerDefinition {
+            name: "structured".into(),
+            origin: McpOrigin::Extension("test".into()),
+            config,
+        };
+        let elicitation = Arc::new(DeclineElicitation);
+        let module = McpModule::start(
+            vec![definition],
+            std::path::Path::new("."),
+            false,
+            stop.clone(),
+            elicitation,
+        );
+        module.wait_for_startup(stop.clone()).await;
+
+        let mut registry = Registry::default();
+        module
+            .register(&mut registry, &ModuleConfig::default())
+            .unwrap();
+        register(&mut registry);
+        configure(&mut registry);
+        Self {
+            registry: Arc::new(registry),
+            stop,
+            server,
+        }
+    }
+}
+
+impl Drop for StructuredMcpFixture {
+    fn drop(&mut self) {
+        self.stop.cancel();
+        self.server.abort();
+    }
+}
+
+fn builtin_registry(ptc_home: Option<&std::path::Path>) -> Registry {
+    let mut registry = Registry::default();
+    tiechui_module_editing::EditingModule
+        .register_child(&mut registry, &ModuleConfig::default())
+        .unwrap();
+    registry
+        .register_tool(Arc::new(tiechui_tools::BashTool::default()))
+        .unwrap();
+    if let Some(home) = ptc_home {
+        PtcModule::for_home(home)
+            .register(&mut registry, &ModuleConfig::default())
+            .unwrap();
+    }
+    registry
+}
+
+fn make_actor_config(registry: Registry) -> SessionConfig {
+    SessionConfig {
+        registry,
+        model: origin("a"),
+        providers: BTreeMap::new(),
+        retry: Arc::new(BoundedRetry::default()),
+        compaction: Default::default(),
+        session: Default::default(),
+        thinking: None,
+        interactions: None,
+        epoch: SessionEpoch(0),
+        short_cache: false,
+    }
+}
+
+fn parse_program_output_json(output: &ToolOutput) -> serde_json::Value {
+    assert!(!output.is_error, "{output:?}");
+    let rendered = text(output);
+    let body = rendered.split("\n\ntool calls:").next().unwrap();
+    serde_json::from_str(body).unwrap()
+}
+
+#[tokio::test]
+async fn mcp_structured_content_passes_js_object_without_duplicate_json_text() {
+    let fixture = StructuredMcpFixture::start().await;
+    let cwd = std::env::current_dir().unwrap();
+
+    let direct = execute(
+        fixture.registry.clone(),
+        call_tool("direct", "mcp__structured__list", json!({})),
+        &cwd,
+    )
+    .await;
+    assert!(!direct.is_error, "{direct:?}");
+    let envelope = direct.structured_content.as_ref().unwrap();
+    assert_eq!(envelope["structuredContent"], json!({ "items": [1, 2, 3] }));
+    assert!(envelope.get("content").is_none());
+
+    let output = execute(
+        fixture.registry.clone(),
+        program(
+            "const r = await tools.mcp__structured__list({}); \
+             return { len: r.items.length, direct: r };",
+        ),
+        &cwd,
+    )
+    .await;
+    assert_eq!(
+        parse_program_output_json(&output),
+        json!({ "len": 3, "direct": { "items": [1, 2, 3] } })
+    );
+    assert!(!text(&output).contains("\"content\""), "{}", text(&output));
+
+    let annotated = execute(
+        fixture.registry.clone(),
+        program(
+            "const r = await tools.mcp__structured__annotated({}); \
+             return { len: r.structuredContent.items.length, note: r.content[0].text };",
+        ),
+        &cwd,
+    )
+    .await;
+    assert_eq!(
+        parse_program_output_json(&annotated),
+        json!({ "len": 3, "note": "Found 3 items." })
+    );
+}
+
+#[tokio::test]
+async fn session_actor_visible_tools_attaches_all_tools_signatures_only_when_ptc_registered() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let (home, cwd) = (sandbox.path().join("home"), sandbox.path().join("work"));
+    for dir in [&home, &cwd] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+
+    let make_actor = |registry: Registry| {
+        let cancel = CancellationToken::new();
+        let store = SessionStore::create(&home, &cwd, &cancel).unwrap();
+        SessionActor::new(
+            store,
+            make_actor_config(registry),
+            actors::ActorOverrides::default(),
+            cancel,
+        )
+        .0
+    };
+
+    let without_registry = builtin_registry(None);
+    assert!(without_registry.tool_transforms().is_empty());
+    let without_actor = make_actor(without_registry);
+    let without_specs = without_actor.visible_tools();
+    assert!(!without_specs.is_empty());
+    assert!(
+        without_specs
+            .iter()
+            .all(|spec| spec.name != "run_code" && !spec.description.contains("ALL_TOOLS"))
+    );
+
+    let with_registry = builtin_registry(Some(&home));
+    assert_eq!(with_registry.tool_transforms().len(), 1);
+    let with_actor = make_actor(with_registry);
+    let with_specs = with_actor.visible_tools();
+    assert_eq!(with_specs, with_actor.visible_tools());
+
+    let run_code = with_specs
+        .iter()
+        .find(|spec| spec.name == "run_code")
+        .unwrap();
+    assert!(
+        run_code
+            .description
+            .contains("Available programmatic tools (ALL_TOOLS):"),
+        "{}",
+        run_code.description
+    );
+    assert!(run_code.description.contains("tools.read("));
+    assert!(run_code.description.contains("tools.bash("));
+    assert!(!run_code.description.contains("tools.run_code"));
+
+    let non_ptc: Vec<_> = with_specs
+        .into_iter()
+        .filter(|spec| spec.name != "run_code")
+        .collect();
+    assert_eq!(non_ptc, without_specs);
+}
+
+#[tokio::test]
+async fn post_tool_use_hook_additional_context_is_preserved_on_structured_mcp_calls() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    let hook_cmd = concat!(
+        "cat >/dev/null; printf '%s' ",
+        r#"'{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":"HOOK_CONTEXT_PRESERVED"}}'"#
+    );
+    let cfg = json!({
+        "hooks": {
+            "PostToolUse": [{
+                "matcher": "mcp__structured__list|mcp__structured__annotated",
+                "hooks": [{ "type": "command", "command": hook_cmd }]
+            }]
+        }
+    });
+    std::fs::write(home.join("hooks.json"), cfg.to_string()).unwrap();
+    let cancel = CancellationToken::new();
+    let hooks = tiechui_module_hooks::HooksModule::load(
+        root.path(),
+        &home,
+        false,
+        Default::default(),
+        &cancel,
+    )
+    .unwrap();
+    let fixture = StructuredMcpFixture::start_with(|registry| {
+        hooks.register(registry, &ModuleConfig::default()).unwrap();
+    })
+    .await;
+
+    let output = execute(
+        fixture.registry.clone(),
+        program(
+            "const deduped = await tools.mcp__structured__list({}); \
+             const annotated = await tools.mcp__structured__annotated({}); \
+             return { deduped, annotated };",
+        ),
+        root.path(),
+    )
+    .await;
+    assert_eq!(
+        parse_program_output_json(&output),
+        json!({
+            "deduped": {
+                "structuredContent": { "items": [1, 2, 3] },
+                "content": [{ "type": "text", "text": "HOOK_CONTEXT_PRESERVED" }]
+            },
+            "annotated": {
+                "structuredContent": { "items": [1, 2, 3] },
+                "content": [
+                    { "type": "text", "text": "Found 3 items." },
+                    { "type": "text", "text": "HOOK_CONTEXT_PRESERVED" }
+                ]
+            }
+        })
     );
 }

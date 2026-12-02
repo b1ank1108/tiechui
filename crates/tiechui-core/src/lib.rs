@@ -2525,14 +2525,19 @@ impl SessionActor {
         if let Some(tools) = &self.overrides.tools {
             return tools.clone();
         }
-        match self.registry.presentation() {
+        let callable = self.registry.tools().callable();
+        let mut specs = match self.registry.presentation() {
             Some(presentation) => presentation.present(tiechui_plugin_api::PresentationContext {
-                tools: self.registry.tools().callable(),
+                tools: callable.clone(),
                 window: self.model_info(&self.model).context_window,
                 estimate_tools: |tools| tiechui_providers::estimate::input(&[], tools),
             }),
-            None => self.registry.tools().specs(),
+            None => callable.iter().map(|tool| tool.spec().clone()).collect(),
+        };
+        for transform in self.registry.tool_transforms() {
+            transform.transform(&callable, &mut specs);
         }
+        specs
     }
 
     /// The active turn's tool context and the receiver of entries its tools append.
@@ -2560,6 +2565,7 @@ impl SessionActor {
                     .get(&self.model.provider)
                     .map(|provider| (self.model.model.clone(), provider.clone())),
                 providers: self.config.providers.clone(),
+                session_path: Some(self.store()?.path().to_path_buf()),
             })),
             branch: Arc::new(self.branch_view()?.entries.to_vec()),
             parent_session: self.store()?.header().parent_session.clone(),

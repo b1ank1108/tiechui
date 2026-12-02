@@ -9,7 +9,10 @@ use rquickjs::{
 use tiechui_plugin_api::{CancellationToken, serde_json};
 use tokio::sync::mpsc::UnboundedSender;
 
-use super::{Event, MAX_CALLS, Reply};
+use super::{
+    Event, MAX_CALLS, Reply,
+    store::{SessionStore, StoreWait},
+};
 
 pub(super) struct Result {
     pub value: std::result::Result<Option<String>, String>,
@@ -65,8 +68,130 @@ impl Budget {
     }
 }
 
+fn check_budget(ctx: &Ctx<'_>, budget: &Budget) -> rquickjs::Result<()> {
+    if let Some(reason) = budget.reason() {
+        return Err(Exception::throw_message(ctx, reason));
+    }
+    Ok(())
+}
+
+fn run_store_op<T>(
+    ctx: &Ctx<'_>,
+    budget: &Budget,
+    op: impl FnOnce(&StoreWait) -> std::result::Result<T, tiechui_plugin_api::ToolError>,
+) -> rquickjs::Result<T> {
+    check_budget(ctx, budget)?;
+    let wait = StoreWait {
+        cancel: budget.cancel.clone(),
+        deadline: budget.deadline,
+    };
+    let res = op(&wait);
+    check_budget(ctx, budget)?;
+    res.map_err(|err| Exception::throw_message(ctx, &err.0))
+}
+
+fn make_store_set<'js>(
+    ctx: &Ctx<'js>,
+    store: SessionStore,
+    budget: Rc<Budget>,
+) -> rquickjs::Result<Function<'js>> {
+    Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'_>, key: String, value: String| {
+            run_store_op(&ctx, &budget, |wait| store.set(&key, &value, wait))
+        },
+    )
+}
+
+fn make_store_get<'js>(
+    ctx: &Ctx<'js>,
+    store: SessionStore,
+    budget: Rc<Budget>,
+) -> rquickjs::Result<Function<'js>> {
+    Function::new(ctx.clone(), move |ctx: Ctx<'_>, key: String| {
+        run_store_op(&ctx, &budget, |wait| store.get(&key, wait))
+    })
+}
+
+fn make_store_keys<'js>(
+    ctx: &Ctx<'js>,
+    store: SessionStore,
+    budget: Rc<Budget>,
+) -> rquickjs::Result<Function<'js>> {
+    Function::new(ctx.clone(), move |ctx: Ctx<'_>| {
+        run_store_op(&ctx, &budget, |wait| store.keys(wait))
+    })
+}
+
+fn make_store_del<'js>(
+    ctx: &Ctx<'js>,
+    store: SessionStore,
+    budget: Rc<Budget>,
+) -> rquickjs::Result<Function<'js>> {
+    Function::new(ctx.clone(), move |ctx: Ctx<'_>, key: String| {
+        run_store_op(&ctx, &budget, |wait| store.delete(&key, wait))
+    })
+}
+
+fn make_store_ops<'js>(
+    ctx: &Ctx<'js>,
+    store: &SessionStore,
+    budget: &Rc<Budget>,
+) -> rquickjs::Result<Object<'js>> {
+    let ops = Object::new(ctx.clone())?;
+    attach_store_write_ops(ctx, &ops, store, budget)?;
+    attach_store_read_ops(ctx, &ops, store, budget)?;
+    Ok(ops)
+}
+
+fn attach_store_write_ops<'js>(
+    ctx: &Ctx<'js>,
+    ops: &Object<'js>,
+    store: &SessionStore,
+    budget: &Rc<Budget>,
+) -> rquickjs::Result<()> {
+    ops.set("set", make_store_set(ctx, store.clone(), budget.clone())?)?;
+    ops.set("del", make_store_del(ctx, store.clone(), budget.clone())?)
+}
+
+fn attach_store_read_ops<'js>(
+    ctx: &Ctx<'js>,
+    ops: &Object<'js>,
+    store: &SessionStore,
+    budget: &Rc<Budget>,
+) -> rquickjs::Result<()> {
+    ops.set("get", make_store_get(ctx, store.clone(), budget.clone())?)?;
+    ops.set("keys", make_store_keys(ctx, store.clone(), budget.clone())?)
+}
+
+fn install_bridge_globals<'js>(ctx: &Ctx<'js>, bridge: &Object<'js>) -> rquickjs::Result<()> {
+    let globals = ctx.globals();
+    for name in [
+        "tools",
+        "console",
+        "store",
+        "load",
+        "storeKeys",
+        "storeDelete",
+    ] {
+        globals.set(name, bridge.get::<_, Value>(name)?)?;
+    }
+    Ok(())
+}
+
+fn deliver_reply(deliver: &Function<'_>, reply: Reply) -> rquickjs::Result<()> {
+    deliver.call((
+        reply.index as u32,
+        reply.name,
+        reply.payload,
+        reply.error,
+        reply.structured,
+    ))
+}
+
 pub(super) fn run(
     code: String,
+    store: SessionStore,
     events: UnboundedSender<Event>,
     replies: Receiver<Reply>,
     cancel: CancellationToken,
@@ -140,12 +265,10 @@ pub(super) fn run(
                     captured.push_str(&line[..end]);
                     overflow.set(overflow.get() || end < line.len());
                 })?;
+                let store_ops = make_store_ops(&ctx, &store, &budget)?;
                 let factory: Function = ctx.eval(include_str!("bridge.js"))?;
-                let bridge: Object = factory.call((send, log))?;
-                ctx.globals()
-                    .set("tools", bridge.get::<_, Object>("tools")?)?;
-                ctx.globals()
-                    .set("console", bridge.get::<_, Object>("console")?)?;
+                let bridge: Object = factory.call((send, log, store_ops))?;
+                install_bridge_globals(&ctx, &bridge)?;
                 let deliver: Function = bridge.get("deliver")?;
                 let serialize: Function = bridge.get("serialize")?;
                 let mut options = rquickjs::context::EvalOptions::default();
@@ -164,12 +287,7 @@ pub(super) fn run(
                         return Ok(value);
                     }
                     while let Ok(reply) = replies.try_recv() {
-                        deliver.call::<_, ()>((
-                            reply.index as u32,
-                            reply.name,
-                            reply.text,
-                            reply.error,
-                        ))?;
+                        deliver_reply(&deliver, reply)?;
                     }
                     if ctx.execute_pending_job() {
                         continue;
@@ -178,12 +296,7 @@ pub(super) fn run(
                     let reply = replies.recv_timeout(Duration::from_millis(10));
                     budget.resume();
                     if let Ok(reply) = reply {
-                        deliver.call::<_, ()>((
-                            reply.index as u32,
-                            reply.name,
-                            reply.text,
-                            reply.error,
-                        ))?;
+                        deliver_reply(&deliver, reply)?;
                     }
                 }
             };
