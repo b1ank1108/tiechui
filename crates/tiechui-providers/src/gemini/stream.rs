@@ -33,11 +33,9 @@ const RATE_QUOTA_MARKERS: &[&str] = &[
     "per_second",
     "per-second",
     "per second",
-    "perday",
-    "per_day",
-    "per-day",
-    "per day",
 ];
+
+const DAILY_QUOTA_MARKERS: &[&str] = &["perday", "per_day", "per-day", "per day", "daily"];
 
 const CONTEXT_OVERFLOW_PATTERNS: &[&str] = &[
     "exceeds the maximum number of tokens",
@@ -155,9 +153,10 @@ fn is_transient(status: Option<u16>, code: Option<u16>, rpc: &str) -> bool {
 
 #[derive(Default)]
 struct ErrorDetails {
-    has_retry_info: bool,
     retry_delay: Option<Duration>,
-    error_reason: Option<String>,
+    has_invalid_api_key: bool,
+    has_terminal_reason: bool,
+    has_daily_quota_failure: bool,
     has_rate_quota_failure: bool,
 }
 
@@ -196,16 +195,40 @@ fn parse_retry_delay(raw: &str) -> Option<Duration> {
     parse_seconds_duration(trimmed.strip_suffix('s')?.trim())
 }
 
-fn is_rate_quota_violation(violation: &Value) -> bool {
+fn violation_matches(violation: &Value, markers: &[&str]) -> bool {
     ["quotaId", "description", "subject", "quotaMetric"]
         .into_iter()
         .filter_map(|field| violation.get(field).and_then(Value::as_str))
         .any(|text| {
             let lower = text.to_ascii_lowercase();
-            RATE_QUOTA_MARKERS
-                .iter()
-                .any(|marker| lower.contains(marker))
+            markers.iter().any(|marker| lower.contains(marker))
         })
+}
+
+fn apply_error_info(details: &mut ErrorDetails, item: &Value) {
+    let Some(reason) = item.get("reason").and_then(Value::as_str) else {
+        return;
+    };
+    match reason {
+        "API_KEY_INVALID" => details.has_invalid_api_key = true,
+        "BILLING_DISABLED" | "BILLING_NOT_ENABLED" | "ACCOUNT_SUSPENDED" => {
+            details.has_terminal_reason = true;
+        }
+        _ => {}
+    }
+}
+
+fn apply_quota_failure(details: &mut ErrorDetails, item: &Value) {
+    let Some(violations) = item.get("violations").and_then(Value::as_array) else {
+        return;
+    };
+    for violation in violations {
+        if violation_matches(violation, DAILY_QUOTA_MARKERS) {
+            details.has_daily_quota_failure = true;
+        } else if violation_matches(violation, RATE_QUOTA_MARKERS) {
+            details.has_rate_quota_failure = true;
+        }
+    }
 }
 
 fn apply_error_detail(details: &mut ErrorDetails, item: &Value) {
@@ -213,25 +236,15 @@ fn apply_error_detail(details: &mut ErrorDetails, item: &Value) {
         return;
     };
     if kind.ends_with("google.rpc.RetryInfo") {
-        details.has_retry_info = true;
         details.retry_delay = details.retry_delay.or_else(|| {
             item.get("retryDelay")
                 .and_then(Value::as_str)
                 .and_then(parse_retry_delay)
         });
     } else if kind.ends_with("google.rpc.ErrorInfo") {
-        details.error_reason = details.error_reason.take().or_else(|| {
-            item.get("reason")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        });
-    } else if kind.ends_with("google.rpc.QuotaFailure")
-        && item
-            .get("violations")
-            .and_then(Value::as_array)
-            .is_some_and(|violations| violations.iter().any(is_rate_quota_violation))
-    {
-        details.has_rate_quota_failure = true;
+        apply_error_info(details, item);
+    } else if kind.ends_with("google.rpc.QuotaFailure") {
+        apply_quota_failure(details, item);
     }
 }
 
@@ -252,18 +265,14 @@ fn is_auth_error(
     rpc: &str,
     details: &ErrorDetails,
 ) -> bool {
-    is_auth(status, code, rpc) || details.error_reason.as_deref() == Some("API_KEY_INVALID")
+    is_auth(status, code, rpc) || details.has_invalid_api_key
 }
 
 fn classify_rate_limit(error: &Value, message: &str, details: &ErrorDetails) -> ErrorKind {
-    if details.has_retry_info {
-        return ErrorKind::RateLimit;
+    if details.has_terminal_reason || details.has_daily_quota_failure {
+        return ErrorKind::InvalidRequest;
     }
-    let terminal_reason = matches!(
-        details.error_reason.as_deref(),
-        Some("BILLING_DISABLED" | "ACCOUNT_SUSPENDED")
-    );
-    if terminal_reason || (!details.has_rate_quota_failure && is_terminal_billing(error, message)) {
+    if !details.has_rate_quota_failure && is_terminal_billing(error, message) {
         ErrorKind::InvalidRequest
     } else {
         ErrorKind::RateLimit
@@ -438,6 +447,7 @@ pub(crate) struct State {
     usage: Usage,
     usage_update: Option<Usage>,
     usage_seen: bool,
+    terminal_usage_seen: bool,
     finished: bool,
 }
 
@@ -509,6 +519,7 @@ impl State {
             usage: Usage::default(),
             usage_update: None,
             usage_seen: false,
+            terminal_usage_seen: false,
             finished: false,
         }
     }
@@ -681,7 +692,21 @@ impl State {
     }
 
     fn ready_to_finish(&self) -> bool {
-        self.reason.is_some() && self.usage_seen && !self.usage.partial
+        self.reason.is_some() && self.terminal_usage_seen && !self.usage.partial
+    }
+
+    fn finish_if_ready(
+        &mut self,
+        chunk_has_candidates_usage: bool,
+        events: &mut Vec<StreamEvent>,
+    ) -> Result<(), ProviderError> {
+        if self.reason.is_some() && chunk_has_candidates_usage {
+            self.terminal_usage_seen = true;
+        }
+        if !self.finished && self.ready_to_finish() {
+            self.finalize(events)?;
+        }
+        Ok(())
     }
 
     fn finalize(&mut self, events: &mut Vec<StreamEvent>) -> Result<(), ProviderError> {
@@ -723,6 +748,10 @@ impl Decoder for State {
         delay: Option<Duration>,
     ) -> Result<Vec<StreamEvent>, ProviderError> {
         let chunk = parse_chunk(data, delay)?;
+        let chunk_has_candidates_usage = chunk
+            .usage_metadata
+            .as_ref()
+            .is_some_and(|usage| usage.candidates_token_count.is_some());
         self.record_usage(chunk.usage_metadata);
         let mut events = if let Some(candidate) = chunk.candidates.into_iter().flatten().next() {
             self.decode_candidate(candidate)?
@@ -734,9 +763,7 @@ impl Decoder for State {
         } else {
             Vec::new()
         };
-        if !self.finished && self.ready_to_finish() {
-            self.finalize(&mut events)?;
-        }
+        self.finish_if_ready(chunk_has_candidates_usage, &mut events)?;
         Ok(events)
     }
 

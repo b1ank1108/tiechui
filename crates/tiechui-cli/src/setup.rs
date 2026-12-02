@@ -1080,6 +1080,26 @@ mod tests {
 
         let provider =
             tiechui_providers::from_config("local", &local, &NetworkConfig::default()).unwrap();
+        assert_eq!(
+            provider.thinking_levels(&ModelId("local/gemini-4-argon".into())),
+            [
+                Some(ReasoningLevel::Low),
+                Some(ReasoningLevel::Medium),
+                Some(ReasoningLevel::High),
+            ]
+        );
+        assert_eq!(
+            provider
+                .stream(
+                    gemini_test_request("local/gemini-4-argon", Some(ReasoningLevel::Minimal)),
+                    CancellationToken::new(),
+                )
+                .await
+                .err()
+                .unwrap()
+                .kind,
+            tiechui_providers::ErrorKind::InvalidRequest
+        );
 
         for (model_id, level) in [
             ("local/gemini-4-argon", Some(ReasoningLevel::Medium)),
@@ -1135,6 +1155,14 @@ mod tests {
         assert_eq!(selected.as_deref(), Some("local/gemini-4-custom"));
         assert!(raw.contains("thinking = \"adaptive\""), "{raw}");
         assert_eq!(local.models[0].thinking, tiechui_config::Thinking::Adaptive);
+        assert_eq!(
+            tiechui_providers::offered(&local.models[0]),
+            [
+                Some(ReasoningLevel::Low),
+                Some(ReasoningLevel::Medium),
+                Some(ReasoningLevel::High),
+            ]
+        );
     }
 
     #[tokio::test]

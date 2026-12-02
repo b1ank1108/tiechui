@@ -265,16 +265,22 @@ the encoder sets `skip_thought_signature_validator` on only the first
 `functionCall` of each current-turn model step. Budget reasoning models emit
 `generationConfig.thinkingConfig` with `thinkingBudget`, clamp positive budgets
 to each Gemini 2.5 model's legal range (falling back to `-1` auto when room is
-below minimum), and disable thinking with `thinkingBudget: 0` when reasoning is
-absent unless `thinking_levels.off = false` or the model is `gemini-2.5-pro`;
-adaptive models emit uppercase `thinkingLevel` and omit `thinkingConfig` when
-reasoning is absent and unmapped. `usageMetadata` merges sparse chunks per
-field, maps cached prompt tokens to `cache_read`, and adds `thoughtsTokenCount`
-to `output` alongside `reasoning`. Streams emit `Finish` immediately once both
-a terminal `finishReason` (`STOP`, `MAX_TOKENS`, or `CONTINUATION` mapped to
-`Length`) and complete usage arrive, without waiting for EOF. `RESOURCE_EXHAUSTED`
-prioritizes `google.rpc.RetryInfo` (propagating `retryDelay`) and
-`ErrorInfo`/`QuotaFailure` before treating an error as terminal billing.
+below minimum), reject explicit `0` budgets on `gemini-2.5-pro`, and disable
+thinking with `thinkingBudget: 0` when reasoning is absent unless
+`thinking_levels.off = false` or the model is `gemini-2.5-pro`; adaptive models
+emit uppercase `thinkingLevel` and omit `thinkingConfig` when reasoning is
+absent and unmapped, and `google-gemini` defaults disallow `off`/`minimal` on
+Gemini 2.5 Pro, Gemini 3 Pro, and Gemini 4+. `usageMetadata` merges sparse
+chunks per field, maps cached prompt tokens to `cache_read`, and adds
+`thoughtsTokenCount` to `output` alongside `reasoning`. Streams emit `Finish`
+immediately once a terminal `finishReason` (`STOP`, `MAX_TOKENS`, or
+`CONTINUATION` mapped to `Length`) has arrived and terminal/post-terminal usage
+completes (not reusing a pre-terminal snapshot when the terminal frame omits
+output counts), without waiting for EOF. `RESOURCE_EXHAUSTED` classifies
+terminal billing/account `ErrorInfo` reasons and daily (`PerDay`) `QuotaFailure`
+violations as `InvalidRequest` even when `google.rpc.RetryInfo` is present,
+while per-minute/second rate limits and generic `RetryInfo` stay retryable
+`RateLimit` (propagating `retryDelay`).
 
 ## Limitations
 

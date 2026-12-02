@@ -1348,6 +1348,49 @@ fn gemini_2_5_budget_clamping_respects_model_minimums_and_falls_back_to_auto() {
 }
 
 #[test]
+fn gemini_2_5_pro_rejects_explicit_zero_budget_while_flash_models_allow_it() {
+    let mut cfg = gemini_config(None);
+    let model = &mut cfg.models[0];
+    model.thinking = Thinking::Budget;
+    model.thinking_levels = Some(BTreeMap::from([
+        (L::Off, V::Wire("0".into())),
+        (L::Low, V::Wire("0".into())),
+    ]));
+
+    for pro_id in [
+        "gemini-2.5-pro",
+        "models/gemini-2.5-pro",
+        "gemini-2.5-pro-preview-05-06",
+    ] {
+        model.id = pro_id.into();
+        let off_err = crate::gemini::request::encode(&gemini_request(), model).unwrap_err();
+        assert_eq!(
+            off_err.kind,
+            ErrorKind::InvalidRequest,
+            "{pro_id} off=0 must fail"
+        );
+        let mut low_req = gemini_request();
+        low_req.reasoning = Some(ReasoningLevel::Low);
+        let low_err = crate::gemini::request::encode(&low_req, model).unwrap_err();
+        assert_eq!(
+            low_err.kind,
+            ErrorKind::InvalidRequest,
+            "{pro_id} low=0 must fail"
+        );
+    }
+
+    for flash_id in ["gemini-2.5-flash", "gemini-2.5-flash-lite"] {
+        model.id = flash_id.into();
+        let body = crate::gemini::request::encode(&gemini_request(), model).unwrap();
+        assert_eq!(
+            body["generationConfig"]["thinkingConfig"],
+            json!({"includeThoughts": false, "thinkingBudget": 0}),
+            "{flash_id} off=0 should disable thinking"
+        );
+    }
+}
+
+#[test]
 fn gemini_wire_defaults_cover_v4_v3_v25_and_leave_other_wires_unchanged() {
     use ReasoningLevel as R;
 
@@ -1356,14 +1399,37 @@ fn gemini_wire_defaults_cover_v4_v3_v25_and_leave_other_wires_unchanged() {
     assert_eq!(argon_gem.thinking, Thinking::Adaptive);
     assert_eq!(
         crate::offered(&argon_gem),
-        [
-            None,
-            Some(R::Minimal),
-            Some(R::Low),
-            Some(R::Medium),
-            Some(R::High),
-        ]
+        [Some(R::Low), Some(R::Medium), Some(R::High)]
     );
+    let mut minimal_req = gemini_request();
+    minimal_req.reasoning = Some(R::Minimal);
+    assert_eq!(
+        crate::gemini::request::encode(&minimal_req, &argon_gem)
+            .unwrap_err()
+            .kind,
+        ErrorKind::InvalidRequest
+    );
+    let mut low_req = gemini_request();
+    low_req.reasoning = Some(R::Low);
+    assert_eq!(
+        crate::gemini::request::encode(&low_req, &argon_gem).unwrap()["generationConfig"]["thinkingConfig"],
+        json!({"includeThoughts": true, "thinkingLevel": "LOW"})
+    );
+    assert!(
+        crate::gemini::request::encode(&gemini_request(), &argon_gem).unwrap()["generationConfig"]
+            .get("thinkingConfig")
+            .is_none()
+    );
+    for g4_id in ["gemini-4-pro", "gemini-4-carbon", "models/gemini-4-argon"] {
+        let preset = crate::model_preset(g4_id).unwrap();
+        let cfg = preset.to_model_config_for_wire(g4_id, Wire::GoogleGemini);
+        assert_eq!(cfg.thinking, Thinking::Adaptive, "{g4_id}");
+        assert_eq!(
+            crate::offered(&cfg),
+            [Some(R::Low), Some(R::Medium), Some(R::High)],
+            "{g4_id}"
+        );
+    }
     for other_wire in [
         Wire::AnthropicMessages,
         Wire::OpenaiCompletions,
@@ -1451,6 +1517,16 @@ fn gemini_wire_defaults_cover_v4_v3_v25_and_leave_other_wires_unchanged() {
     assert_eq!(manual_25_pro.thinking, Thinking::Budget);
     assert_eq!(
         crate::offered(&manual_25_pro),
+        [Some(R::Low), Some(R::Medium), Some(R::High)]
+    );
+
+    let mut manual_4 = gemini_config(None).models.remove(0);
+    manual_4.id = "gemini-4-custom".into();
+    manual_4.thinking_levels = None;
+    crate::apply_wire_defaults(&mut manual_4, Wire::GoogleGemini);
+    assert_eq!(manual_4.thinking, Thinking::Adaptive);
+    assert_eq!(
+        crate::offered(&manual_4),
         [Some(R::Low), Some(R::Medium), Some(R::High)]
     );
 
@@ -2661,6 +2737,117 @@ async fn sparse_usage_chunks_merge_fields_and_keep_alive_streams_finish_without_
     );
 }
 
+async fn collect_stalled_sse(fixture: &str) -> Vec<Result<StreamEvent, ProviderError>> {
+    use super::streams::StalledServer;
+
+    let stalled = StalledServer::start(Some(fixture)).await;
+    tokio::time::timeout(Duration::from_secs(1), async {
+        gemini_provider(Some(&stalled.base))
+            .stream(gemini_request(), CancellationToken::new())
+            .await
+            .unwrap()
+            .collect()
+            .await
+    })
+    .await
+    .unwrap()
+}
+
+fn text_sse_chunk(text: &str, finish_reason: Option<&str>, usage: Option<Value>) -> String {
+    let mut candidate = json!({"content": {"role": "model", "parts": [{"text": text}]}});
+    if let Some(reason) = finish_reason {
+        candidate["finishReason"] = json!(reason);
+    }
+    let mut payload = json!({"candidates": [candidate]});
+    if let Some(usage) = usage {
+        payload["usageMetadata"] = usage;
+    }
+    sse_data(payload)
+}
+
+#[tokio::test]
+async fn stop_without_usage_waits_for_trailing_usage_instead_of_reusing_intermediate_snapshot() {
+    let mid_usage = json!({"promptTokenCount": 100, "candidatesTokenCount": 1});
+    let final_usage = json!({"promptTokenCount": 100, "candidatesTokenCount": 9});
+    let trailing_final = sse_data(json!({"candidates": [], "usageMetadata": final_usage}));
+
+    let intermediate_then_stop_then_final = format!(
+        "{}{}{}",
+        text_sse_chunk("Hello", None, Some(mid_usage.clone())),
+        text_sse_chunk(" world", Some("STOP"), None),
+        trailing_final
+    );
+    let expected_final = Usage {
+        partial: false,
+        input: 100,
+        output: 9,
+        ..Usage::default()
+    };
+    for events in [
+        collect_sse(&intermediate_then_stop_then_final, gemini_request()).await,
+        collect_stalled_sse(&intermediate_then_stop_then_final).await,
+    ] {
+        assert!(events.contains(&Ok(StreamEvent::ContentComplete {
+            index: 0,
+            content: text("Hello world"),
+        })));
+        assert_eq!(
+            events.last(),
+            Some(&Ok(StreamEvent::Finish {
+                reason: StopReason::EndTurn,
+                usage: expected_final,
+            }))
+        );
+    }
+
+    let prompt_only_on_stop = format!(
+        "{}{}{}",
+        text_sse_chunk("A", None, Some(mid_usage.clone())),
+        text_sse_chunk("B", Some("STOP"), Some(json!({"promptTokenCount": 100}))),
+        sse_data(json!({"candidates": [], "usageMetadata": {"candidatesTokenCount": 9}}))
+    );
+    assert_eq!(
+        collect_stalled_sse(&prompt_only_on_stop).await.last(),
+        Some(&Ok(StreamEvent::Finish {
+            reason: StopReason::EndTurn,
+            usage: expected_final,
+        }))
+    );
+
+    let eof_without_trailing_usage = format!(
+        "{}{}",
+        text_sse_chunk("Hi", None, Some(mid_usage.clone())),
+        text_sse_chunk("!", Some("STOP"), None)
+    );
+    assert_eq!(
+        collect_sse(&eof_without_trailing_usage, gemini_request())
+            .await
+            .last(),
+        Some(&Ok(StreamEvent::Finish {
+            reason: StopReason::EndTurn,
+            usage: Usage {
+                partial: false,
+                input: 100,
+                output: 1,
+                ..Usage::default()
+            },
+        }))
+    );
+
+    let complete_usage_on_stop = format!(
+        "{}{}",
+        text_sse_chunk("Hi", None, Some(mid_usage)),
+        text_sse_chunk("!", Some("STOP"), Some(final_usage))
+    );
+    assert_eq!(
+        collect_stalled_sse(&complete_usage_on_stop).await.last(),
+        Some(&Ok(StreamEvent::Finish {
+            reason: StopReason::EndTurn,
+            usage: expected_final,
+        }))
+    );
+}
+
 #[tokio::test]
 async fn empty_candidates_usage_chunks_and_stream_edge_errors() {
     let usage_chunks = format!(
@@ -3042,6 +3229,161 @@ async fn http_and_in_stream_gemini_errors_classify_accurately() {
         None,
     );
     assert_eq!(api_key_invalid.kind, ErrorKind::Auth);
+}
+
+async fn assert_http_and_sse_error_kind(
+    status: u16,
+    body: Value,
+    expected_kind: ErrorKind,
+    expected_delay: Option<Duration>,
+) {
+    let http_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(status).set_body_json(body.clone()))
+        .expect(1)
+        .mount(&http_server)
+        .await;
+    let http_err = gemini_provider(Some(&http_server.uri()))
+        .stream(gemini_request(), CancellationToken::new())
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(http_err.kind, expected_kind, "HTTP body: {body}");
+    assert_eq!(http_err.retry_after, expected_delay, "HTTP body: {body}");
+
+    let sse_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(sse_data(body.clone()), "text/event-stream"),
+        )
+        .expect(1)
+        .mount(&sse_server)
+        .await;
+    let sse_events: Vec<_> = gemini_provider(Some(&sse_server.uri()))
+        .stream(gemini_request(), CancellationToken::new())
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    let sse_err = sse_events.last().unwrap().as_ref().unwrap_err();
+    assert_eq!(sse_err.kind, expected_kind, "SSE body: {body}");
+    assert_eq!(sse_err.retry_after, expected_delay, "SSE body: {body}");
+}
+
+#[tokio::test]
+async fn terminal_billing_and_daily_quota_errors_outrank_retry_info_on_http_and_sse() {
+    let billing_with_retry = json!({
+        "error": {
+            "code": 429,
+            "status": "RESOURCE_EXHAUSTED",
+            "message": "Quota exceeded",
+            "details": [
+                {
+                    "@type": "type.googleapis.com/google.rpc.RetryInfo",
+                    "retryDelay": "5s"
+                },
+                {
+                    "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                    "reason": "BILLING_DISABLED"
+                }
+            ]
+        }
+    });
+    assert_http_and_sse_error_kind(
+        429,
+        billing_with_retry,
+        ErrorKind::InvalidRequest,
+        Some(Duration::from_secs(5)),
+    )
+    .await;
+
+    let daily_quota_with_retry = json!({
+        "error": {
+            "code": 429,
+            "status": "RESOURCE_EXHAUSTED",
+            "message": "You exceeded your current quota, please check your plan and billing details.",
+            "details": [
+                {
+                    "@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                    "violations": [{
+                        "quotaId": "GenerateRequestsPerDayPerProjectPerModel-FreeTier",
+                        "description": "Quota exceeded for requests per day"
+                    }]
+                },
+                {
+                    "@type": "type.googleapis.com/google.rpc.RetryInfo",
+                    "retryDelay": "4s"
+                }
+            ]
+        }
+    });
+    assert_http_and_sse_error_kind(
+        429,
+        daily_quota_with_retry,
+        ErrorKind::InvalidRequest,
+        Some(Duration::from_secs(4)),
+    )
+    .await;
+
+    let mixed_daily_and_minute_with_retry = json!({
+        "error": {
+            "code": 429,
+            "status": "RESOURCE_EXHAUSTED",
+            "message": "Quota exceeded",
+            "details": [
+                {
+                    "@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                    "violations": [
+                        {
+                            "quotaId": "GenerateRequestsPerMinutePerProjectPerModel-FreeTier"
+                        },
+                        {
+                            "quotaId": "GenerateRequestsPerDayPerProjectPerModel-FreeTier"
+                        }
+                    ]
+                },
+                {
+                    "@type": "type.googleapis.com/google.rpc.RetryInfo",
+                    "retryDelay": "2s"
+                }
+            ]
+        }
+    });
+    assert_http_and_sse_error_kind(
+        429,
+        mixed_daily_and_minute_with_retry,
+        ErrorKind::InvalidRequest,
+        Some(Duration::from_secs(2)),
+    )
+    .await;
+
+    let per_minute_with_retry = json!({
+        "error": {
+            "code": 429,
+            "status": "RESOURCE_EXHAUSTED",
+            "message": "You exceeded your current quota, please check your plan and billing details.",
+            "details": [
+                {
+                    "@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                    "violations": [{
+                        "quotaId": "GenerateRequestsPerMinutePerProjectPerModel-FreeTier",
+                        "description": "Quota exceeded for requests per minute"
+                    }]
+                },
+                {
+                    "@type": "type.googleapis.com/google.rpc.RetryInfo",
+                    "retryDelay": "12.5s"
+                }
+            ]
+        }
+    });
+    assert_http_and_sse_error_kind(
+        429,
+        per_minute_with_retry,
+        ErrorKind::RateLimit,
+        Some(Duration::from_millis(12_500)),
+    )
+    .await;
 }
 
 #[tokio::test]

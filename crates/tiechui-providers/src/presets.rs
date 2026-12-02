@@ -52,9 +52,15 @@ pub fn apply_wire_defaults(model: &mut ModelConfig, wire: Wire) {
     }
     let bare = normalized_gemini_name(&model.id);
     model.thinking = gemini_thinking_for_bare(&bare);
-    if model.reasoning && (is_gemini_3_pro(&bare) || is_gemini_2_5_pro_bare(&bare)) {
+    if model.reasoning && always_thinks_without_minimal(&bare) {
         disallow_off_and_minimal(model);
     }
+}
+
+fn always_thinks_without_minimal(bare: &str) -> bool {
+    gemini_major_version(bare).is_some_and(|major| major >= 4)
+        || is_gemini_3_pro(bare)
+        || is_gemini_2_5_pro_bare(bare)
 }
 
 fn gemini_thinking_for_bare(bare: &str) -> Thinking {

@@ -154,9 +154,12 @@ fn fit_budget(
     model: &ModelConfig,
     budget: u64,
     max_output: &mut u64,
-) -> i64 {
+) -> Result<i64, ProviderError> {
     if budget == 0 {
-        return 0;
+        if crate::presets::is_gemini_2_5_pro(&model.id) {
+            return Err(invalid("gemini-2.5-pro does not support thinkingBudget 0"));
+        }
+        return Ok(0);
     }
     let (min_budget, max_budget) = budget_bounds(&model.id);
     let mut budget = budget.max(min_budget);
@@ -169,11 +172,11 @@ fn fit_budget(
     }
     let room = max_output.saturating_sub(1024);
     if room >= min_budget {
-        budget.min(room) as i64
+        Ok(budget.min(room) as i64)
     } else if min_budget > 1 {
-        -1
+        Ok(-1)
     } else {
-        budget.min(1024) as i64
+        Ok(budget.min(1024) as i64)
     }
 }
 
@@ -187,7 +190,7 @@ fn encode_budget_thinking(
         ThinkingInput::Mapped(wire) => parse_budget(wire)?,
         ThinkingInput::Default(level) => default_budget(level),
     };
-    let fitted = fit_budget(request, model, budget, max_output);
+    let fitted = fit_budget(request, model, budget, max_output)?;
     Ok(json!({
         "includeThoughts": fitted != 0,
         "thinkingBudget": fitted,
