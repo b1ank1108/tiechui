@@ -2,8 +2,10 @@ use std::io::Write;
 
 use base64::Engine;
 use tiechui_plugin_api::model::Content;
-use tiechui_plugin_api::serde_json::{self, Value, json};
+use tiechui_plugin_api::serde_json::{self, Map, Number, Value, json};
 use tiechui_plugin_api::{ToolError, ToolOutput};
+
+const MAX_JSON_EQ_DEPTH: usize = 64;
 
 fn text(value: impl Into<String>) -> Content {
     Content::Text {
@@ -199,6 +201,7 @@ pub(super) fn convert(
     {
         content.push(text(format!("MCP tool {server}/{tool} returned an error")));
     }
+    deduplicate_fallback_content(&mut result);
     let mut output = ToolOutput {
         content,
         is_error,
@@ -207,6 +210,102 @@ pub(super) fn convert(
     };
     limit(&mut output);
     Ok(output)
+}
+
+fn is_neg_zero(number: &Number) -> bool {
+    number
+        .as_f64()
+        .is_some_and(|f| f == 0.0 && f.is_sign_negative())
+}
+
+fn int_eq_float(int: i128, float: f64) -> bool {
+    let truncated = float as i128;
+    truncated == int && (truncated as f64) == float
+}
+
+fn numbers_equal(left: &Number, right: &Number) -> bool {
+    if is_neg_zero(left) != is_neg_zero(right) {
+        return false;
+    }
+    match (left.as_i128(), right.as_i128()) {
+        (Some(a), Some(b)) => a == b,
+        (Some(a), None) => right.as_f64().is_some_and(|b| int_eq_float(a, b)),
+        (None, Some(b)) => left.as_f64().is_some_and(|a| int_eq_float(b, a)),
+        (None, None) => left
+            .as_f64()
+            .zip(right.as_f64())
+            .is_some_and(|(a, b)| a == b),
+    }
+}
+
+fn arrays_equivalent(left: &[Value], right: &[Value], depth: usize) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right)
+            .all(|(a, b)| json_equivalent(a, b, depth))
+}
+
+fn objects_equivalent(left: &Map<String, Value>, right: &Map<String, Value>, depth: usize) -> bool {
+    left.len() == right.len()
+        && left.iter().all(|(k, v)| {
+            right
+                .get(k)
+                .is_some_and(|other| json_equivalent(v, other, depth))
+        })
+}
+
+fn json_equivalent(left: &Value, right: &Value, depth: usize) -> bool {
+    let Some(next) = depth.checked_sub(1) else {
+        return false;
+    };
+    match (left, right) {
+        (Value::Null, Value::Null) => true,
+        (Value::Bool(a), Value::Bool(b)) => a == b,
+        (Value::String(a), Value::String(b)) => a == b,
+        (Value::Number(a), Value::Number(b)) => numbers_equal(a, b),
+        (Value::Array(a), Value::Array(b)) => arrays_equivalent(a, b, next),
+        (Value::Object(a), Value::Object(b)) => objects_equivalent(a, b, next),
+        _ => false,
+    }
+}
+
+fn is_equivalent_text_fallback(structured: &Value, content: &Value) -> bool {
+    let Some([block]) = content.as_array().map(Vec::as_slice) else {
+        return false;
+    };
+    let Some(fields) = block.as_object() else {
+        return false;
+    };
+    if fields.len() != 2 || fields.get("type").and_then(Value::as_str) != Some("text") {
+        return false;
+    }
+    let Some(raw) = fields.get("text").and_then(Value::as_str) else {
+        return false;
+    };
+    serde_json::from_str::<Value>(raw)
+        .ok()
+        .is_some_and(|parsed| json_equivalent(structured, &parsed, MAX_JSON_EQ_DEPTH))
+}
+
+fn deduplicate_fallback_content(result: &mut Value) {
+    let Some(object) = result.as_object_mut() else {
+        return;
+    };
+    if object
+        .get("isError")
+        .is_some_and(|v| !v.is_null() && v.as_bool() != Some(false))
+    {
+        return;
+    }
+    let equivalent = object
+        .get("structuredContent")
+        .filter(|v| !v.is_null())
+        .zip(object.get("content"))
+        .is_some_and(|(structured, content)| is_equivalent_text_fallback(structured, content));
+    if equivalent {
+        object.remove("content");
+    }
 }
 
 pub(super) fn resource(
@@ -286,5 +385,218 @@ mod tests {
         assert!(
             matches!(&output.content[6], Content::Text { text, .. } if text.contains("read_mcp_resource"))
         );
+    }
+
+    #[test]
+    fn deduplicates_equivalent_text_fallback_ignoring_whitespace_and_key_order() {
+        let exact = convert(
+            "demo",
+            "list",
+            json!({
+                "structuredContent": { "items": [1, 2, 3] },
+                "content": [{ "type": "text", "text": "{\"items\":[1,2,3]}" }]
+            }),
+            false,
+        )
+        .unwrap();
+        assert!(!exact.is_error);
+        assert_eq!(exact.content, vec![text("{\"items\":[1,2,3]}")]);
+        let envelope = exact.structured_content.as_ref().unwrap();
+        assert_eq!(envelope["structuredContent"], json!({ "items": [1, 2, 3] }));
+        assert!(envelope.get("content").is_none());
+
+        let reordered = convert(
+            "demo",
+            "reordered",
+            json!({
+                "structuredContent": { "b": 2, "a": { "y": true, "x": 1 } },
+                "content": [{
+                    "type": "text",
+                    "text": "  {\n  \"a\": {\n    \"x\": 1.0,\n    \"y\": true\n  },\n  \"b\": 2\n}  "
+                }]
+            }),
+            false,
+        )
+        .unwrap();
+        assert!(
+            reordered
+                .structured_content
+                .as_ref()
+                .unwrap()
+                .get("content")
+                .is_none()
+        );
+        assert!(
+            matches!(&reordered.content[0], Content::Text { text, .. } if text.contains("\"x\": 1.0"))
+        );
+    }
+
+    #[test]
+    fn retains_non_equivalent_and_special_content_alongside_structured_content() {
+        let cases = [
+            (
+                "different_json",
+                json!({
+                    "structuredContent": { "items": [1, 2, 3] },
+                    "content": [{ "type": "text", "text": "{\"items\":[1,2,4]}" }]
+                }),
+            ),
+            (
+                "number_vs_string",
+                json!({
+                    "structuredContent": { "v": 1 },
+                    "content": [{ "type": "text", "text": "{\"v\":\"1\"}" }]
+                }),
+            ),
+            (
+                "number_vs_bool",
+                json!({
+                    "structuredContent": { "v": 1 },
+                    "content": [{ "type": "text", "text": "{\"v\":true}" }]
+                }),
+            ),
+            (
+                "negative_zero_vs_zero",
+                json!({
+                    "structuredContent": { "z": -0.0 },
+                    "content": [{ "type": "text", "text": "{\"z\":0.0}" }]
+                }),
+            ),
+            (
+                "int_zero_vs_negative_zero",
+                json!({
+                    "structuredContent": { "z": 0 },
+                    "content": [{ "type": "text", "text": "{\"z\":-0.0}" }]
+                }),
+            ),
+            (
+                "large_int_precision",
+                json!({
+                    "structuredContent": { "id": 9_007_199_254_740_993_u64 },
+                    "content": [{ "type": "text", "text": "{\"id\":9007199254740992.0}" }]
+                }),
+            ),
+            (
+                "prose_summary",
+                json!({
+                    "structuredContent": { "items": [1, 2, 3] },
+                    "content": [{ "type": "text", "text": "Found 3 items." }]
+                }),
+            ),
+            (
+                "multiple_blocks",
+                json!({
+                    "structuredContent": { "items": [1, 2, 3] },
+                    "content": [
+                        { "type": "text", "text": "{\"items\":[1,2,3]}" },
+                        { "type": "text", "text": "extra" }
+                    ]
+                }),
+            ),
+            (
+                "extra_block_metadata",
+                json!({
+                    "structuredContent": { "items": [1, 2, 3] },
+                    "content": [{
+                        "type": "text",
+                        "text": "{\"items\":[1,2,3]}",
+                        "annotations": { "audience": ["user"] }
+                    }]
+                }),
+            ),
+            (
+                "image_block",
+                json!({
+                    "structuredContent": { "items": [1, 2, 3] },
+                    "content": [{ "type": "image", "data": "aA==", "mimeType": "image/png" }]
+                }),
+            ),
+            (
+                "is_error_true",
+                json!({
+                    "isError": true,
+                    "structuredContent": { "items": [1, 2, 3] },
+                    "content": [{ "type": "text", "text": "{\"items\":[1,2,3]}" }]
+                }),
+            ),
+            (
+                "structured_content_null",
+                json!({
+                    "structuredContent": null,
+                    "content": [{ "type": "text", "text": "null" }]
+                }),
+            ),
+        ];
+
+        for (label, payload) in cases {
+            let output = convert("demo", label, payload, false).unwrap();
+            let envelope = output.structured_content.as_ref().unwrap();
+            assert!(
+                envelope.get("content").is_some(),
+                "{label}: expected content to be retained, got {envelope}"
+            );
+        }
+
+        let mut deep = json!(1);
+        for _ in 0..70 {
+            deep = json!({ "n": deep });
+        }
+        let deep_text = serde_json::to_string(&deep).unwrap();
+        let output = convert(
+            "demo",
+            "deep",
+            json!({
+                "structuredContent": deep,
+                "content": [{ "type": "text", "text": deep_text }]
+            }),
+            false,
+        )
+        .unwrap();
+        assert!(
+            output
+                .structured_content
+                .as_ref()
+                .unwrap()
+                .get("content")
+                .is_some(),
+            "deep nesting above recursion cap should safely retain content"
+        );
+    }
+
+    #[test]
+    fn preserves_lossless_structured_content_when_limit_truncates_text_content() {
+        let large = "a".repeat(25_000);
+        let structured = json!({ "payload": large });
+        let fallback_text = serde_json::to_string(&structured).unwrap();
+        let output = convert(
+            "demo",
+            "large",
+            json!({
+                "structuredContent": structured,
+                "content": [{ "type": "text", "text": fallback_text }]
+            }),
+            false,
+        )
+        .unwrap();
+        let full_path = output
+            .details
+            .as_ref()
+            .and_then(|d| d["fullOutputPath"].as_str())
+            .map(str::to_owned);
+        assert!(
+            matches!(&output.content[0], Content::Text { text, .. } if text.contains("chars truncated"))
+        );
+        let envelope = output.structured_content.as_ref().unwrap();
+        assert!(envelope.get("content").is_none());
+        assert_eq!(
+            envelope["structuredContent"]["payload"]
+                .as_str()
+                .unwrap()
+                .len(),
+            25_000
+        );
+        if let Some(path) = full_path {
+            let _ = std::fs::remove_file(path);
+        }
     }
 }

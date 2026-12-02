@@ -172,6 +172,16 @@ fn install_bridge_globals<'js>(ctx: &Ctx<'js>, bridge: &Object<'js>) -> rquickjs
     Ok(())
 }
 
+fn deliver_reply(deliver: &Function<'_>, reply: Reply) -> rquickjs::Result<()> {
+    deliver.call((
+        reply.index as u32,
+        reply.name,
+        reply.payload,
+        reply.error,
+        reply.structured,
+    ))
+}
+
 pub(super) fn run(
     code: String,
     store: SessionStore,
@@ -270,12 +280,7 @@ pub(super) fn run(
                         return Ok(value);
                     }
                     while let Ok(reply) = replies.try_recv() {
-                        deliver.call::<_, ()>((
-                            reply.index as u32,
-                            reply.name,
-                            reply.text,
-                            reply.error,
-                        ))?;
+                        deliver_reply(&deliver, reply)?;
                     }
                     if ctx.execute_pending_job() {
                         continue;
@@ -284,12 +289,7 @@ pub(super) fn run(
                     let reply = replies.recv_timeout(Duration::from_millis(10));
                     budget.resume();
                     if let Ok(reply) = reply {
-                        deliver.call::<_, ()>((
-                            reply.index as u32,
-                            reply.name,
-                            reply.text,
-                            reply.error,
-                        ))?;
+                        deliver_reply(&deliver, reply)?;
                     }
                 }
             };

@@ -72,8 +72,25 @@ enum Event {
 struct Reply {
     index: usize,
     name: String,
-    text: String,
+    payload: String,
     error: bool,
+    structured: bool,
+}
+
+impl Reply {
+    fn from_result(index: usize, name: String, result: Result<(String, bool), String>) -> Self {
+        let (error, payload, structured) = match result {
+            Ok((payload, structured)) => (false, payload, structured),
+            Err(message) => (true, message, false),
+        };
+        Self {
+            index,
+            name,
+            payload,
+            error,
+            structured,
+        }
+    }
 }
 
 #[async_trait]
@@ -155,7 +172,7 @@ impl Tool for RunCode {
                 Some((index, state, reply)) = children.next(), if !children.is_empty() => {
                     let child: &mut ProgramCall = &mut record.calls[index - 1];
                     child.state = state;
-                    child.error = reply.error.then(|| reply.text.clone());
+                    child.error = reply.error.then(|| reply.payload.clone());
                     let _ = replies.send(reply);
                     dirty = true;
                 }
@@ -222,35 +239,33 @@ async fn invoke(
     error: Option<String>,
 ) -> (usize, ProgramCallState, Reply) {
     let result = async {
-        if let Some(error) = error { return Err(error); }
+        if let Some(error) = error {
+            return Err(error);
+        }
         let _permit = tokio::select! {
             biased;
             _ = ctx.cancel.cancelled() => return Err("Operation aborted".into()),
             permit = permits.acquire() => permit.map_err(|_| "Tool queue closed".to_owned())?,
         };
-        let tool = invoker.get(&call.name).ok_or_else(|| format!("Unknown or unavailable tool {}", call.name))?;
+        let tool = invoker
+            .get(&call.name)
+            .ok_or_else(|| format!("Unknown or unavailable tool {}", call.name))?;
         if !tool.programmatic() {
             return Err(format!("{} cannot be called from run_code", call.name));
         }
+        let is_mcp = tool
+            .source()
+            .is_some_and(|source| source.starts_with("MCP server:"));
         let output = invoker.invoke(call.clone(), ctx.clone()).await;
-        let text = output::text(&output);
-        if text.len() > MAX_RESULT {
-            return Err(format!("{} has already executed, but its result exceeds 1 MiB and cannot be passed to JavaScript", call.name));
-        }
-        if output.is_error { Err(text) } else { Ok(text) }
-    }.await;
+        output::resolve_reply(&call.name, &output, is_mcp)
+    }
+    .await;
     let state = match &result {
         Ok(_) => ProgramCallState::Completed,
         Err(_) if ctx.cancel.is_cancelled() => ProgramCallState::Cancelled,
         Err(_) => ProgramCallState::Failed,
     };
-    let reply = Reply {
-        index,
-        name: call.name,
-        error: result.is_err(),
-        text: result.unwrap_or_else(|text| text),
-    };
-    (index, state, reply)
+    (index, state, Reply::from_result(index, call.name, result))
 }
 
 #[cfg(test)]

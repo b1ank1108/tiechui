@@ -945,3 +945,370 @@ async fn store_respects_cancellation_and_description_documents_store_apis() {
     assert!(res.is_error);
     assert!(output::text(&res).contains("Operation aborted"));
 }
+
+struct StaticTool {
+    spec: ToolSpec,
+    source: Option<String>,
+    output: ToolOutput,
+}
+
+#[async_trait]
+impl Tool for StaticTool {
+    fn spec(&self) -> &ToolSpec {
+        &self.spec
+    }
+    fn programmatic(&self) -> bool {
+        true
+    }
+    fn source(&self) -> Option<String> {
+        self.source.clone()
+    }
+    fn concurrency(&self, _: &Value) -> Concurrency {
+        Concurrency::Shared
+    }
+    async fn run(&self, _: ToolCall, _: ToolContext) -> Result<ToolOutput, ToolError> {
+        Ok(self.output.clone())
+    }
+}
+
+fn harness_with_tools(extra: Vec<Arc<dyn Tool>>) -> Harness {
+    let temp = TestTempDir::new();
+    let store_root = temp.path().join("state").join("ptc");
+    let mut registry = Registry::default();
+    PtcModule
+        .register(&mut registry, &ModuleConfig::default())
+        .unwrap();
+    for tool in extra {
+        registry.register_tool(tool).unwrap();
+    }
+    let tool = RunCode {
+        spec: registry.tools().get("run_code").unwrap().spec().clone(),
+        budget: JS_BUDGET,
+        store_root: Some(store_root),
+    };
+    let updates = Arc::new(Mutex::new(vec![]));
+    let captured = updates.clone();
+    Harness {
+        tool,
+        active: Arc::new(AtomicUsize::new(0)),
+        peak: Arc::new(AtomicUsize::new(0)),
+        settled: Arc::new(AtomicUsize::new(0)),
+        updates,
+        temp,
+        ctx: ToolContext {
+            invoker: Some(Arc::new(Invoker { registry })),
+            branch: Default::default(),
+            parent_session: None,
+            cwd: ".".into(),
+            cancel: CancellationToken::new(),
+            updates: Arc::new(move |update| captured.lock().unwrap().push(update)),
+            append_entry: Arc::new(|_| Ok(())),
+            epoch: SessionEpoch(3),
+            scope: ExecutionScope {
+                thread_id: ThreadId("test".into()),
+                turn_id: TurnId("turn".into()),
+            },
+            origin: Default::default(),
+        },
+    }
+}
+
+fn static_tool(name: &str, source: Option<&str>, output: ToolOutput) -> Arc<dyn Tool> {
+    Arc::new(StaticTool {
+        spec: ToolSpec {
+            name: name.into(),
+            description: String::new(),
+            input_schema: json!({"type": "object"}),
+        },
+        source: source.map(str::to_owned),
+        output,
+    })
+}
+
+#[tokio::test]
+async fn mcp_structured_content_resolves_to_js_object_and_deduplicates_equivalent_text() {
+    let pre_deduped = static_tool(
+        "mcp__demo__list",
+        Some("MCP server: demo"),
+        ToolOutput {
+            content: vec![Content::Text {
+                text: "{\"items\":[1,2,3]}".into(),
+                opaque: None,
+            }],
+            structured_content: Some(json!({
+                "structuredContent": { "items": [1, 2, 3] }
+            })),
+            ..Default::default()
+        },
+    );
+    let raw_with_fallback = static_tool(
+        "mcp__demo__list_raw",
+        Some("MCP server: demo"),
+        ToolOutput {
+            content: vec![Content::Text {
+                text: "{\"items\":[1,2,3]}".into(),
+                opaque: None,
+            }],
+            structured_content: Some(json!({
+                "structuredContent": { "items": [1, 2, 3] },
+                "content": [{ "type": "text", "text": "{\"items\":[1,2,3]}" }],
+                "isError": false
+            })),
+            ..Default::default()
+        },
+    );
+    let h = harness_with_tools(vec![pre_deduped, raw_with_fallback]);
+
+    for tool_name in ["mcp__demo__list", "mcp__demo__list_raw"] {
+        let len_res = h
+            .run(&format!(
+                "const r = await tools.{tool_name}(); return r.items.length;"
+            ))
+            .await;
+        assert!(!len_res.is_error, "{tool_name}: {len_res:?}");
+        assert_eq!(output::text(&len_res), "3\n\ntool calls: 1 succeeded");
+
+        let direct_res = h.run(&format!("return await tools.{tool_name}();")).await;
+        assert!(!direct_res.is_error, "{tool_name}: {direct_res:?}");
+        assert_eq!(
+            output::text(&direct_res),
+            "{\n  \"items\": [\n    1,\n    2,\n    3\n  ]\n}\n\ntool calls: 1 succeeded"
+        );
+    }
+}
+
+#[tokio::test]
+async fn mcp_structured_content_deduplicates_key_order_and_whitespace_variants() {
+    let reordered = static_tool(
+        "mcp__demo__reordered",
+        Some("MCP server: demo"),
+        ToolOutput {
+            content: vec![Content::Text {
+                text: "{\n  \"a\": { \"x\": 1.0, \"y\": true },\n  \"b\": 2\n}".into(),
+                opaque: None,
+            }],
+            structured_content: Some(json!({
+                "structuredContent": { "b": 2, "a": { "y": true, "x": 1 } },
+                "content": [{
+                    "type": "text",
+                    "text": "{\n  \"a\": { \"x\": 1.0, \"y\": true },\n  \"b\": 2\n}"
+                }],
+                "isError": false
+            })),
+            ..Default::default()
+        },
+    );
+    let h = harness_with_tools(vec![reordered]);
+    let res = h
+        .run("const r = await tools.mcp__demo__reordered(); return { isObj: typeof r === 'object', value: r };")
+        .await;
+    assert!(!res.is_error, "{res:?}");
+    let text = output::text(&res);
+    let body = text.split("\n\ntool calls:").next().unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(body).unwrap(),
+        json!({ "isObj": true, "value": { "a": { "x": 1, "y": true }, "b": 2 } })
+    );
+}
+
+#[tokio::test]
+async fn mcp_structured_content_retains_non_equivalent_content_without_is_error_false() {
+    let prose = static_tool(
+        "mcp__demo__prose",
+        Some("MCP server: demo"),
+        ToolOutput {
+            content: vec![Content::Text {
+                text: "Summary: 3 items".into(),
+                opaque: None,
+            }],
+            structured_content: Some(json!({
+                "structuredContent": { "items": [1, 2, 3] },
+                "content": [{ "type": "text", "text": "Summary: 3 items" }],
+                "isError": false
+            })),
+            ..Default::default()
+        },
+    );
+    let mismatch = static_tool(
+        "mcp__demo__mismatch",
+        Some("MCP server: demo"),
+        ToolOutput {
+            content: vec![Content::Text {
+                text: "{\"items\":[1,2,4]}".into(),
+                opaque: None,
+            }],
+            structured_content: Some(json!({
+                "structuredContent": { "items": [1, 2, 3] },
+                "content": [{ "type": "text", "text": "{\"items\":[1,2,4]}" }],
+                "isError": false
+            })),
+            ..Default::default()
+        },
+    );
+    let h = harness_with_tools(vec![prose, mismatch]);
+
+    let prose_res = h
+        .run("const r = await tools.mcp__demo__prose(); return { len: r.structuredContent.items.length, text: r.content[0].text, hasIsError: 'isError' in r };")
+        .await;
+    assert!(!prose_res.is_error, "{prose_res:?}");
+    let body = output::text(&prose_res);
+    let body = body.split("\n\ntool calls:").next().unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(body).unwrap(),
+        json!({ "len": 3, "text": "Summary: 3 items", "hasIsError": false })
+    );
+
+    let mismatch_res = h.run("return await tools.mcp__demo__mismatch();").await;
+    assert!(!mismatch_res.is_error, "{mismatch_res:?}");
+    let body = output::text(&mismatch_res);
+    let body = body.split("\n\ntool calls:").next().unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(body).unwrap(),
+        json!({
+            "structuredContent": { "items": [1, 2, 3] },
+            "content": [{ "type": "text", "text": "{\"items\":[1,2,4]}" }]
+        })
+    );
+}
+
+#[tokio::test]
+async fn mcp_plain_text_and_non_mcp_tools_stay_strings() {
+    let mcp_plain = static_tool(
+        "mcp__demo__plain",
+        Some("MCP server: demo"),
+        ToolOutput {
+            content: vec![Content::Text {
+                text: "{\"items\":[1,2,3]}".into(),
+                opaque: None,
+            }],
+            structured_content: Some(json!({
+                "content": [{ "type": "text", "text": "{\"items\":[1,2,3]}" }]
+            })),
+            ..Default::default()
+        },
+    );
+    let mcp_null = static_tool(
+        "mcp__demo__null_structured",
+        Some("MCP server: demo"),
+        ToolOutput {
+            content: vec![Content::Text {
+                text: "null".into(),
+                opaque: None,
+            }],
+            structured_content: Some(json!({
+                "structuredContent": null,
+                "content": [{ "type": "text", "text": "null" }]
+            })),
+            ..Default::default()
+        },
+    );
+    let non_mcp = static_tool(
+        "builtin_structured",
+        None,
+        ToolOutput {
+            content: vec![Content::Text {
+                text: "plain text".into(),
+                opaque: None,
+            }],
+            structured_content: Some(json!({
+                "structuredContent": { "items": [1, 2, 3] }
+            })),
+            ..Default::default()
+        },
+    );
+    let mcp_resources = static_tool(
+        "read_mcp_resource",
+        Some("MCP resources"),
+        ToolOutput {
+            content: vec![Content::Text {
+                text: "resource body".into(),
+                opaque: None,
+            }],
+            structured_content: Some(json!({
+                "structuredContent": { "items": [1, 2, 3] }
+            })),
+            ..Default::default()
+        },
+    );
+    let h = harness_with_tools(vec![mcp_plain, mcp_null, non_mcp, mcp_resources]);
+
+    let res = h
+        .run(
+            "const a = await tools.mcp__demo__plain(); \
+             const b = await tools.mcp__demo__null_structured(); \
+             const c = await tools.builtin_structured(); \
+             const d = await tools.read_mcp_resource(); \
+             return { \
+               aType: typeof a, aVal: a, \
+               bType: typeof b, bVal: b, \
+               cType: typeof c, cVal: c, \
+               dType: typeof d, dVal: d \
+             };",
+        )
+        .await;
+    assert!(!res.is_error, "{res:?}");
+    let body = output::text(&res);
+    let body = body.split("\n\ntool calls:").next().unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(body).unwrap(),
+        json!({
+            "aType": "string", "aVal": "{\"items\":[1,2,3]}",
+            "bType": "string", "bVal": "null",
+            "cType": "string", "cVal": "plain text",
+            "dType": "string", "dVal": "resource body"
+        })
+    );
+}
+
+#[tokio::test]
+async fn mcp_errors_and_oversized_structured_payloads_reject_properly() {
+    let failing = static_tool(
+        "mcp__demo__fail",
+        Some("MCP server: demo"),
+        ToolOutput {
+            is_error: true,
+            content: vec![Content::Text {
+                text: "server denied request".into(),
+                opaque: None,
+            }],
+            structured_content: Some(json!({
+                "isError": true,
+                "structuredContent": { "code": 403 }
+            })),
+            ..Default::default()
+        },
+    );
+    let oversized = static_tool(
+        "mcp__demo__huge",
+        Some("MCP server: demo"),
+        ToolOutput {
+            content: vec![Content::Text {
+                text: "Warning: truncated output".into(),
+                opaque: None,
+            }],
+            structured_content: Some(json!({
+                "structuredContent": { "blob": "x".repeat(MAX_RESULT + 1) }
+            })),
+            ..Default::default()
+        },
+    );
+    let h = harness_with_tools(vec![failing, oversized]);
+
+    let err_res = h
+        .run("try { await tools.mcp__demo__fail(); return 'unexpected'; } catch (e) { return { msg: e.message, tool: e.tool }; }")
+        .await;
+    assert!(!err_res.is_error, "{err_res:?}");
+    let body = output::text(&err_res);
+    let body = body.split("\n\ntool calls:").next().unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(body).unwrap(),
+        json!({ "msg": "server denied request", "tool": "mcp__demo__fail" })
+    );
+
+    let huge_res = h.run("return await tools.mcp__demo__huge();").await;
+    assert!(huge_res.is_error, "{huge_res:?}");
+    let text = output::text(&huge_res);
+    assert!(text.contains("has already executed"), "{text}");
+    assert!(text.contains("1 MiB"), "{text}");
+    assert!(h.tool.spec.description.contains("structuredContent"));
+}

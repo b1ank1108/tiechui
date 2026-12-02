@@ -48,15 +48,15 @@
       assertKey(key);
       return storeOps.del(key);
     },
-    deliver(index, name, text, failed) {
+    deliver(index, name, payload, failed, structured) {
       const entry = pending.get(index);
       if (!entry) return;
       pending.delete(index);
       if (failed) {
-        entry.error.message = text;
+        entry.error.message = payload;
         entry.error.tool = name;
         entry.reject(entry.error);
-      } else entry.resolve(text);
+      } else entry.resolve(structured ? JSON.parse(payload) : payload);
     },
     serialize: value => value === undefined ? undefined :
       typeof value === "string" ? value : JSON.stringify(value, null, 2)
