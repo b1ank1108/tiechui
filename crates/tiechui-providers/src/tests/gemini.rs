@@ -1,16 +1,19 @@
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use tiechui_config::{
     ApiKey, CacheRetention, ModelPrices, ThinkingLevel as L, ThinkingLevelValue as V,
     UnsupportedLevel,
 };
-use tiechui_model::{OpaqueData, ToolResult, Usage};
+use tiechui_model::{OpaqueData, StopReason, ToolResult, Usage};
 use wiremock::matchers::query_param;
 
 use super::*;
 use crate::ErrorKind;
 use crate::gemini::{AuthKind, Endpoint, Gemini};
+
+pub(super) const PLAIN: &str = include_str!("../../tests/fixtures/gemini/plain_text.sse");
 
 fn gemini_config(base: Option<&str>) -> ProviderConfig {
     ProviderConfig {
@@ -1067,4 +1070,842 @@ fn from_config_wires_google_gemini_metadata_and_cost() {
         let test_provider = crate::testing::provider("google", &cfg).unwrap();
         assert_eq!(test_provider.models(), vec![id]);
     }
+}
+
+async fn collect_sse(fixture: &str, req: ModelRequest) -> Vec<Result<StreamEvent, ProviderError>> {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1beta/models/gemini-2.5-pro:streamGenerateContent"))
+        .and(query_param("alt", "sse"))
+        .and(header("x-goog-api-key", "fixture-key"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(fixture, "text/event-stream"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    gemini_provider(Some(&server.uri()))
+        .stream(req, CancellationToken::new())
+        .await
+        .unwrap()
+        .collect()
+        .await
+}
+
+fn sse_data(value: Value) -> String {
+    format!("data: {value}\n\n")
+}
+
+#[tokio::test]
+async fn plain_text_stream_and_usage_metadata() {
+    let events = collect_sse(PLAIN, gemini_request()).await;
+    let expected_usage = Usage {
+        partial: false,
+        input: 7,
+        output: 2,
+        cache_read: 11,
+        ..Usage::default()
+    };
+    assert_eq!(
+        events,
+        vec![
+            Ok(StreamEvent::TextDelta {
+                index: 0,
+                delta: "Hello".into(),
+            }),
+            Ok(StreamEvent::Usage {
+                usage: expected_usage,
+            }),
+            Ok(StreamEvent::TextDelta {
+                index: 0,
+                delta: "!".into(),
+            }),
+            Ok(StreamEvent::ContentComplete {
+                index: 0,
+                content: text("Hello!"),
+            }),
+            Ok(StreamEvent::Finish {
+                reason: StopReason::EndTurn,
+                usage: expected_usage,
+            }),
+        ]
+    );
+
+    let with_thoughts = format!(
+        "{}{}",
+        sse_data(json!({
+            "candidates": [{"content": {"role": "model", "parts": [{"text": "Hi"}]}}]
+        })),
+        sse_data(json!({
+            "candidates": [{"content": {"role": "model", "parts": [{"text": " there"}]}, "finishReason": "STOP"}],
+            "usageMetadata": {
+                "promptTokenCount": 120,
+                "candidatesTokenCount": 30,
+                "thoughtsTokenCount": 20,
+                "cachedContentTokenCount": 40,
+                "totalTokenCount": 170
+            }
+        }))
+    );
+    let events = collect_sse(&with_thoughts, gemini_request()).await;
+    let Ok(StreamEvent::Finish {
+        reason: StopReason::EndTurn,
+        usage,
+    }) = events.last().unwrap()
+    else {
+        panic!("{events:?}");
+    };
+    assert_eq!(
+        *usage,
+        Usage {
+            partial: false,
+            input: 80,
+            output: 50,
+            cache_read: 40,
+            reasoning: 20,
+            ..Usage::default()
+        }
+    );
+}
+
+#[tokio::test]
+async fn thinking_text_and_parallel_function_calls_preserve_thought_signatures() {
+    let stream = format!(
+        "{}{}{}{}{}",
+        sse_data(json!({
+            "candidates": [{"content": {"role": "model", "parts": [{"text": "Step 1. ", "thought": true}]}}]
+        })),
+        sse_data(json!({
+            "candidates": [{"content": {"role": "model", "parts": [{"text": "Step 2.", "thought": true, "thoughtSignature": "sig_think"}]}}]
+        })),
+        sse_data(json!({
+            "candidates": [{"content": {"role": "model", "parts": [{"text": "Calling tools."}]}}]
+        })),
+        sse_data(json!({
+            "candidates": [{"content": {"role": "model", "parts": [{"text": "", "thoughtSignature": "sig_text_tail"}]}}]
+        })),
+        sse_data(json!({
+            "candidates": [{
+                "content": {
+                    "role": "model",
+                    "parts": [
+                        {"functionCall": {"name": "read", "args": {"path": "a.txt"}}, "thoughtSignature": "sig_fc1"},
+                        {"functionCall": {"name": "ping"}}
+                    ]
+                },
+                "finishReason": "STOP"
+            }],
+            "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 5}
+        }))
+    );
+
+    let events = collect_sse(&stream, gemini_request()).await;
+    assert_eq!(
+        events,
+        vec![
+            Ok(StreamEvent::ThinkingDelta {
+                index: 0,
+                delta: "Step 1. ".into(),
+            }),
+            Ok(StreamEvent::ThinkingDelta {
+                index: 0,
+                delta: "Step 2.".into(),
+            }),
+            Ok(StreamEvent::ContentComplete {
+                index: 0,
+                content: Content::Thinking {
+                    text: "Step 1. Step 2.".into(),
+                    redacted: false,
+                    opaque: Some(OpaqueData("sig_think".into())),
+                },
+            }),
+            Ok(StreamEvent::TextDelta {
+                index: 1,
+                delta: "Calling tools.".into(),
+            }),
+            Ok(StreamEvent::Usage {
+                usage: Usage {
+                    input: 10,
+                    output: 5,
+                    ..Usage::default()
+                },
+            }),
+            Ok(StreamEvent::ContentComplete {
+                index: 1,
+                content: Content::Text {
+                    text: "Calling tools.".into(),
+                    opaque: Some(OpaqueData("sig_text_tail".into())),
+                },
+            }),
+            Ok(StreamEvent::ToolCallStart {
+                index: 2,
+                id: "call_gemini_1".into(),
+                name: "read".into(),
+            }),
+            Ok(StreamEvent::ToolCallArgumentsDelta {
+                index: 2,
+                delta: r#"{"path":"a.txt"}"#.into(),
+            }),
+            Ok(StreamEvent::ContentComplete {
+                index: 2,
+                content: Content::ToolCall(ToolCall {
+                    id: "call_gemini_1".into(),
+                    name: "read".into(),
+                    arguments: json!({"path": "a.txt"}),
+                    opaque: Some(OpaqueData("sig_fc1".into())),
+                }),
+            }),
+            Ok(StreamEvent::ToolCallStart {
+                index: 3,
+                id: "call_gemini_2".into(),
+                name: "ping".into(),
+            }),
+            Ok(StreamEvent::ToolCallArgumentsDelta {
+                index: 3,
+                delta: "{}".into(),
+            }),
+            Ok(StreamEvent::ContentComplete {
+                index: 3,
+                content: Content::ToolCall(ToolCall {
+                    id: "call_gemini_2".into(),
+                    name: "ping".into(),
+                    arguments: json!({}),
+                    opaque: None,
+                }),
+            }),
+            Ok(StreamEvent::Finish {
+                reason: StopReason::ToolUse,
+                usage: Usage {
+                    input: 10,
+                    output: 5,
+                    ..Usage::default()
+                },
+            }),
+        ]
+    );
+
+    let trailing_empty_sig = format!(
+        "{}{}",
+        sse_data(json!({
+            "candidates": [{"content": {"role": "model", "parts": [{"text": "Think only", "thought": true}]}}]
+        })),
+        sse_data(json!({
+            "candidates": [{
+                "content": {"role": "model", "parts": [{"text": "", "thoughtSignature": "sig_empty_text"}]},
+                "finishReason": "STOP"
+            }],
+            "usageMetadata": {"promptTokenCount": 5, "candidatesTokenCount": 1}
+        }))
+    );
+    let events = collect_sse(&trailing_empty_sig, gemini_request()).await;
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, Ok(StreamEvent::TextDelta { .. }))),
+        "{events:?}"
+    );
+    assert!(events.contains(&Ok(StreamEvent::ContentComplete {
+        index: 1,
+        content: Content::Text {
+            text: String::new(),
+            opaque: Some(OpaqueData("sig_empty_text".into())),
+        },
+    })));
+
+    let signed_text_is_not_thinking = sse_data(json!({
+        "candidates": [{
+            "content": {"role": "model", "parts": [{"text": "Plain answer.", "thoughtSignature": "sig_plain"}]},
+            "finishReason": "STOP"
+        }],
+        "usageMetadata": {"promptTokenCount": 4, "candidatesTokenCount": 2}
+    }));
+    let events = collect_sse(&signed_text_is_not_thinking, gemini_request()).await;
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, Ok(StreamEvent::ThinkingDelta { .. }))),
+        "{events:?}"
+    );
+    assert!(events.contains(&Ok(StreamEvent::ContentComplete {
+        index: 0,
+        content: Content::Text {
+            text: "Plain answer.".into(),
+            opaque: Some(OpaqueData("sig_plain".into())),
+        },
+    })));
+}
+
+#[tokio::test]
+async fn call_id_synthesis_avoids_collisions_across_turns_and_duplicates() {
+    let mut req = gemini_request();
+    req.messages.extend([
+        message(
+            Role::Assistant,
+            vec![
+                call("call_gemini_1", "a.txt"),
+                call("call_gemini_2", "b.txt"),
+                call("explicit_id", "c.txt"),
+            ],
+        ),
+        message(
+            Role::Tool,
+            vec![
+                tool_result("call_gemini_1", vec![text("a")], false),
+                tool_result("call_gemini_2", vec![text("b")], false),
+                tool_result("explicit_id", vec![text("c")], false),
+            ],
+        ),
+    ]);
+    let stream = sse_data(json!({
+        "candidates": [{
+            "content": {
+                "role": "model",
+                "parts": [
+                    {"functionCall": {"name": "read", "args": {"path": "d.txt"}}},
+                    {"functionCall": {"id": "explicit_id", "name": "read", "args": {"path": "e.txt"}}},
+                    {"functionCall": {"id": "fresh_id", "name": "read", "args": {"path": "f.txt"}}},
+                    {"functionCall": {"id": "fresh_id", "name": "read", "args": {"path": "g.txt"}}}
+                ]
+            },
+            "finishReason": "STOP"
+        }],
+        "usageMetadata": {"promptTokenCount": 20, "candidatesTokenCount": 8}
+    }));
+
+    let events = collect_sse(&stream, req).await;
+    let ids: Vec<String> = events
+        .iter()
+        .filter_map(|event| match event {
+            Ok(StreamEvent::ContentComplete {
+                content: Content::ToolCall(call),
+                ..
+            }) => Some(call.id.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            "call_gemini_3",
+            "call_gemini_4",
+            "fresh_id",
+            "call_gemini_5"
+        ]
+    );
+    assert!(matches!(
+        events.last(),
+        Some(Ok(StreamEvent::Finish {
+            reason: StopReason::ToolUse,
+            ..
+        }))
+    ));
+}
+
+#[tokio::test]
+async fn finish_reasons_refusals_and_prompt_feedback_preserve_usage_order() {
+    let max_tokens = sse_data(json!({
+        "candidates": [{
+            "content": {"role": "model", "parts": [{"functionCall": {"name": "read", "args": {"path": "a.txt"}}}]},
+            "finishReason": "MAX_TOKENS"
+        }],
+        "usageMetadata": {"promptTokenCount": 12, "candidatesTokenCount": 4}
+    }));
+    let events = collect_sse(&max_tokens, gemini_request()).await;
+    assert!(matches!(
+        events.last(),
+        Some(Ok(StreamEvent::Finish {
+            reason: StopReason::Length,
+            ..
+        }))
+    ));
+
+    let unspecified_then_stop = format!(
+        "{}{}",
+        sse_data(json!({
+            "candidates": [{"content": {"role": "model", "parts": [{"text": "ok"}]}, "finishReason": "FINISH_REASON_UNSPECIFIED"}]
+        })),
+        sse_data(json!({
+            "candidates": [{"finishReason": "STOP"}],
+            "usageMetadata": {"promptTokenCount": 4, "candidatesTokenCount": 1}
+        }))
+    );
+    let events = collect_sse(&unspecified_then_stop, gemini_request()).await;
+    assert!(matches!(
+        events.last(),
+        Some(Ok(StreamEvent::Finish {
+            reason: StopReason::EndTurn,
+            ..
+        }))
+    ));
+
+    for reason in [
+        "SAFETY",
+        "RECITATION",
+        "PROHIBITED_CONTENT",
+        "MALFORMED_FUNCTION_CALL",
+    ] {
+        let refusal = sse_data(json!({
+            "candidates": [{"finishReason": reason}],
+            "usageMetadata": {"promptTokenCount": 9, "candidatesTokenCount": 2}
+        }));
+        let events = collect_sse(&refusal, gemini_request()).await;
+        assert_eq!(events.len(), 2, "{reason}: {events:?}");
+        assert_eq!(
+            events[0],
+            Ok(StreamEvent::Usage {
+                usage: Usage {
+                    input: 9,
+                    output: 2,
+                    ..Usage::default()
+                }
+            })
+        );
+        let err = events[1].as_ref().unwrap_err();
+        assert_eq!(err.kind, ErrorKind::InvalidRequest, "{reason}");
+        assert!(err.message.contains(reason), "{reason}: {err}");
+    }
+
+    let prompt_blocked = sse_data(json!({
+        "candidates": [],
+        "promptFeedback": {"blockReason": "SAFETY"},
+        "usageMetadata": {"promptTokenCount": 15, "candidatesTokenCount": 0}
+    }));
+    let events = collect_sse(&prompt_blocked, gemini_request()).await;
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert_eq!(
+        events[0],
+        Ok(StreamEvent::Usage {
+            usage: Usage {
+                input: 15,
+                output: 0,
+                ..Usage::default()
+            }
+        })
+    );
+    let err = events[1].as_ref().unwrap_err();
+    assert_eq!(err.kind, ErrorKind::InvalidRequest);
+    assert!(err.message.contains("prompt blocked: SAFETY"), "{err}");
+}
+
+#[tokio::test]
+async fn empty_candidates_usage_chunks_and_stream_edge_errors() {
+    let usage_chunks = format!(
+        "{}{}{}{}",
+        sse_data(json!({
+            "candidates": [],
+            "usageMetadata": {"promptTokenCount": 18}
+        })),
+        sse_data(json!({
+            "candidates": [{"content": {"role": "model", "parts": [{"text": "Done"}]}, "finishReason": "STOP"}]
+        })),
+        sse_data(json!({
+            "candidates": [],
+            "usageMetadata": {"promptTokenCount": 18, "candidatesTokenCount": 6, "cachedContentTokenCount": 8}
+        })),
+        sse_data(json!({
+            "candidates": [],
+            "usageMetadata": {"trafficType": "ON_DEMAND"}
+        }))
+    );
+    let events = collect_sse(&usage_chunks, gemini_request()).await;
+    assert!(matches!(
+        events.last(),
+        Some(Ok(StreamEvent::Finish {
+            reason: StopReason::EndTurn,
+            usage: Usage {
+                partial: false,
+                input: 10,
+                output: 6,
+                cache_read: 8,
+                ..
+            }
+        }))
+    ));
+
+    let truncated = sse_data(json!({
+        "candidates": [{"content": {"role": "model", "parts": [{"text": "Cut"}]}}]
+    }));
+    let events = collect_sse(&truncated, gemini_request()).await;
+    assert_eq!(
+        events.last().unwrap().as_ref().unwrap_err().kind,
+        ErrorKind::TransientNetwork
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, Ok(StreamEvent::Finish { .. })))
+    );
+
+    let after_finish = format!(
+        "{}{}",
+        sse_data(json!({
+            "candidates": [{"content": {"role": "model", "parts": [{"text": "A"}]}, "finishReason": "STOP"}]
+        })),
+        sse_data(json!({
+            "candidates": [{"content": {"role": "model", "parts": [{"text": "B"}]}}]
+        }))
+    );
+    let events = collect_sse(&after_finish, gemini_request()).await;
+    assert_eq!(
+        events.last().unwrap().as_ref().unwrap_err().kind,
+        ErrorKind::TransientNetwork
+    );
+
+    for bad_stream in [
+        "data: not-json\n\n".to_owned(),
+        sse_data(json!({
+            "candidates": [{"content": {"role": "model", "parts": [{"functionCall": {"name": "", "args": {}}}]}, "finishReason": "STOP"}]
+        })),
+        sse_data(json!({
+            "candidates": [{"content": {"role": "model", "parts": [{"functionCall": {"name": "read", "args": ["not-obj"]}}]}, "finishReason": "STOP"}]
+        })),
+    ] {
+        let events = collect_sse(&bad_stream, gemini_request()).await;
+        assert_eq!(
+            events.last().unwrap().as_ref().unwrap_err().kind,
+            ErrorKind::TransientNetwork,
+            "{bad_stream}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn http_and_in_stream_gemini_errors_classify_accurately() {
+    let http_cases = [
+        (
+            401,
+            json!({"error": {"code": 401, "message": "API key invalid", "status": "UNAUTHENTICATED"}}),
+            ErrorKind::Auth,
+        ),
+        (
+            403,
+            json!({"error": {"code": 403, "message": "Access denied", "status": "PERMISSION_DENIED"}}),
+            ErrorKind::Auth,
+        ),
+        (
+            429,
+            json!({"error": {"code": 429, "message": "Quota exceeded for quota metric 'generate_content_requests'", "status": "RESOURCE_EXHAUSTED"}}),
+            ErrorKind::RateLimit,
+        ),
+        (
+            429,
+            json!([{"error": {"code": 429, "message": "Quota exceeded for quota metric 'requests'", "status": "RESOURCE_EXHAUSTED"}}]),
+            ErrorKind::RateLimit,
+        ),
+        (
+            429,
+            json!({"error": {"code": 429, "message": "Billing account disabled", "status": "RESOURCE_EXHAUSTED"}}),
+            ErrorKind::InvalidRequest,
+        ),
+        (
+            429,
+            json!({"error": {"code": 429, "message": "insufficient_quota on account", "status": "RESOURCE_EXHAUSTED"}}),
+            ErrorKind::InvalidRequest,
+        ),
+        (
+            413,
+            json!({"error": {"code": 413, "message": "Payload too large"}}),
+            ErrorKind::ContextOverflow,
+        ),
+        (
+            400,
+            json!({"error": {"code": 400, "message": "The input token count (1050000) exceeds the maximum number of tokens allowed (1048576).", "status": "INVALID_ARGUMENT"}}),
+            ErrorKind::ContextOverflow,
+        ),
+        (
+            400,
+            json!({"error": {"code": 400, "message": "Prompt is too long for model", "status": "INVALID_ARGUMENT"}}),
+            ErrorKind::ContextOverflow,
+        ),
+        (
+            400,
+            json!({"error": {"code": 400, "message": "Invalid JSON payload received", "status": "INVALID_ARGUMENT"}}),
+            ErrorKind::InvalidRequest,
+        ),
+        (
+            404,
+            json!({"error": {"code": 404, "message": "Model not found", "status": "NOT_FOUND"}}),
+            ErrorKind::InvalidRequest,
+        ),
+        (
+            503,
+            json!({"error": {"code": 503, "message": "The model is overloaded", "status": "UNAVAILABLE"}}),
+            ErrorKind::Overloaded,
+        ),
+        (
+            500,
+            json!({"error": {"code": 500, "message": "Internal error encountered", "status": "INTERNAL"}}),
+            ErrorKind::TransientNetwork,
+        ),
+        (
+            504,
+            json!({"error": {"code": 504, "message": "Deadline expired", "status": "DEADLINE_EXCEEDED"}}),
+            ErrorKind::TransientNetwork,
+        ),
+        (
+            409,
+            json!({"error": {"code": 409, "message": "Aborted", "status": "ABORTED"}}),
+            ErrorKind::TransientNetwork,
+        ),
+        (
+            200,
+            json!({"error": {"code": 503, "message": "json 200 overload", "status": "UNAVAILABLE"}}),
+            ErrorKind::Overloaded,
+        ),
+    ];
+
+    for (status, body, expected_kind) in http_cases {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(status)
+                    .insert_header("retry-after", "3")
+                    .set_body_json(body.clone()),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let err = gemini_provider(Some(&server.uri()))
+            .stream(gemini_request(), CancellationToken::new())
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("status {status} body {body} should fail"));
+        assert_eq!(err.kind, expected_kind, "status {status} body {body}");
+        assert_eq!(err.retry_after, Some(Duration::from_secs(3)));
+    }
+
+    for (sse_err, expected_kind, expected_msg) in [
+        (
+            sse_data(
+                json!({"error": {"code": 503, "status": "UNAVAILABLE", "message": "midstream busy"}}),
+            ),
+            ErrorKind::Overloaded,
+            "midstream busy",
+        ),
+        (
+            sse_data(
+                json!([{"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "midstream rpm"}}]),
+            ),
+            ErrorKind::RateLimit,
+            "midstream rpm",
+        ),
+        (
+            sse_data(json!({"error": {"status": "DEADLINE_EXCEEDED"}})),
+            ErrorKind::TransientNetwork,
+            "DEADLINE_EXCEEDED",
+        ),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("retry-after-ms", "750")
+                    .set_body_raw(sse_err, "text/event-stream"),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let events: Vec<_> = gemini_provider(Some(&server.uri()))
+            .stream(gemini_request(), CancellationToken::new())
+            .await
+            .unwrap()
+            .collect()
+            .await;
+        let err = events.last().unwrap().as_ref().unwrap_err();
+        assert_eq!(err.kind, expected_kind);
+        assert_eq!(err.message, expected_msg);
+        assert_eq!(err.retry_after, Some(Duration::from_millis(750)));
+    }
+
+    let list_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1beta/models"))
+        .respond_with(ResponseTemplate::new(503).set_body_json(json!([
+            {"error": {"code": 503, "status": "UNAVAILABLE", "message": "vertex array unavailable"}}
+        ])))
+        .expect(1)
+        .mount(&list_server)
+        .await;
+    let mut cfg = gemini_config(Some(&list_server.uri()));
+    cfg.api_key = Some(ApiKey("fixture-key".into()));
+    cfg.models.clear();
+    let list_err = crate::list_models(&cfg, &Default::default(), &CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert_eq!(list_err.kind, ErrorKind::Overloaded);
+    assert_eq!(list_err.message, "vertex array unavailable");
+
+    let string_code = crate::gemini::stream::classify_error(
+        None,
+        &json!({"error": {"code": "429", "message": "too many requests"}}),
+        Some(Duration::from_secs(2)),
+    );
+    assert_eq!(string_code.kind, ErrorKind::RateLimit);
+    assert_eq!(string_code.retry_after, Some(Duration::from_secs(2)));
+
+    let redacted = crate::gemini::stream::classify_error(
+        Some(500),
+        &json!({"error": {"message": "via http://alice:supersecret@proxy.invalid:8080 failed"}}),
+        None,
+    );
+    assert_eq!(redacted.kind, ErrorKind::TransientNetwork);
+    assert!(
+        !redacted.message.contains("supersecret"),
+        "{}",
+        redacted.message
+    );
+
+    let huge = "x".repeat(3000);
+    let truncated = crate::gemini::stream::classify_error(
+        Some(400),
+        &json!({"error": {"message": huge}}),
+        None,
+    );
+    assert_eq!(truncated.kind, ErrorKind::InvalidRequest);
+    assert_eq!(truncated.message.chars().count(), 2048);
+
+    let fallback = crate::gemini::stream::classify_error(None, &json!({}), None);
+    assert_eq!(fallback.kind, ErrorKind::InvalidRequest);
+    assert_eq!(fallback.message, "provider request failed");
+}
+
+#[tokio::test]
+async fn two_turn_round_trip_replays_signatures_and_merged_function_responses_without_ids() {
+    let server = MockServer::start().await;
+    let turn1_sse = sse_data(json!({
+        "candidates": [{
+            "content": {
+                "role": "model",
+                "parts": [
+                    {"text": "Need both files.", "thought": true, "thoughtSignature": "sig-t1-think"},
+                    {"functionCall": {"name": "read", "args": {"path": "alpha.txt"}}, "thoughtSignature": "sig-t1-call"},
+                    {"functionCall": {"name": "stat", "args": {"path": "beta.txt"}}}
+                ]
+            },
+            "finishReason": "STOP"
+        }],
+        "usageMetadata": {"promptTokenCount": 50, "candidatesTokenCount": 12, "thoughtsTokenCount": 8}
+    }));
+    let turn2_sse = sse_data(json!({
+        "candidates": [{
+            "content": {
+                "role": "model",
+                "parts": [{"text": "Alpha and beta checked.", "thoughtSignature": "sig-t2-final"}]
+            },
+            "finishReason": "STOP"
+        }],
+        "usageMetadata": {"promptTokenCount": 90, "candidatesTokenCount": 10}
+    }));
+    let turn = AtomicUsize::new(0);
+    Mock::given(method("POST"))
+        .and(path("/v1beta/models/gemini-2.5-pro:streamGenerateContent"))
+        .and(query_param("alt", "sse"))
+        .and(header("x-goog-api-key", "fixture-key"))
+        .respond_with(move |_: &wiremock::Request| {
+            let body = if turn.fetch_add(1, Ordering::SeqCst) == 0 {
+                turn1_sse.clone()
+            } else {
+                turn2_sse.clone()
+            };
+            ResponseTemplate::new(200).set_body_raw(body, "text/event-stream")
+        })
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    let provider = gemini_provider(Some(&server.uri()));
+    let mut req = gemini_request();
+    req.tools = vec![tool("read"), tool("stat")];
+
+    let turn1_events: Vec<_> = provider
+        .stream(req.clone(), CancellationToken::new())
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    assert!(matches!(
+        turn1_events.last(),
+        Some(Ok(StreamEvent::Finish {
+            reason: StopReason::ToolUse,
+            ..
+        }))
+    ));
+    let assistant_content: Vec<Content> = turn1_events
+        .into_iter()
+        .filter_map(|event| match event.unwrap() {
+            StreamEvent::ContentComplete { content, .. } => Some(content),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(assistant_content.len(), 3);
+
+    let call_ids: Vec<String> = assistant_content
+        .iter()
+        .filter_map(|block| match block {
+            Content::ToolCall(call) => Some(call.id.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(call_ids, ["call_gemini_1", "call_gemini_2"]);
+
+    req.messages
+        .push(message(Role::Assistant, assistant_content));
+    req.messages.push(message(
+        Role::Tool,
+        vec![tool_result(
+            "call_gemini_1",
+            vec![text("alpha contents")],
+            false,
+        )],
+    ));
+    req.messages.push(message(
+        Role::Tool,
+        vec![tool_result("call_gemini_2", vec![text("beta meta")], false)],
+    ));
+
+    let turn2_events: Vec<_> = provider
+        .stream(req, CancellationToken::new())
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    assert!(turn2_events.contains(&Ok(StreamEvent::ContentComplete {
+        index: 0,
+        content: Content::Text {
+            text: "Alpha and beta checked.".into(),
+            opaque: Some(OpaqueData("sig-t2-final".into())),
+        },
+    })));
+    assert!(matches!(
+        turn2_events.last(),
+        Some(Ok(StreamEvent::Finish {
+            reason: StopReason::EndTurn,
+            ..
+        }))
+    ));
+
+    let received = server.received_requests().await.unwrap();
+    assert_eq!(received.len(), 2);
+    let turn2_body: Value = serde_json::from_slice(&received[1].body).unwrap();
+    let contents = turn2_body["contents"].as_array().unwrap();
+    assert_eq!(contents.len(), 3);
+    assert_eq!(
+        contents[1],
+        json!({
+            "role": "model",
+            "parts": [
+                {"thought": true, "text": "Need both files.", "thoughtSignature": "sig-t1-think"},
+                {"functionCall": {"name": "read", "args": {"path": "alpha.txt"}}, "thoughtSignature": "sig-t1-call"},
+                {"functionCall": {"name": "stat", "args": {"path": "beta.txt"}}}
+            ]
+        })
+    );
+    assert_eq!(
+        contents[2],
+        json!({
+            "role": "user",
+            "parts": [
+                {"functionResponse": {"name": "read", "response": {"output": "alpha contents"}}},
+                {"functionResponse": {"name": "stat", "response": {"output": "beta meta"}}}
+            ]
+        })
+    );
 }

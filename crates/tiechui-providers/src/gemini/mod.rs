@@ -1,22 +1,27 @@
 pub(crate) mod request;
+pub(crate) mod stream;
 
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use futures::stream::BoxStream;
-use reqwest::{Client, RequestBuilder, StatusCode, Url, header::HeaderValue};
+use reqwest::{Client, RequestBuilder, Response, StatusCode, Url, header::HeaderValue};
 use serde_json::Value;
 use tiechui_config::ProviderConfig;
-use tiechui_model::{ModelCapabilities, ModelId, ModelRequest, ReasoningLevel, StreamEvent, Usage};
+use tiechui_model::{
+    Content, Message, ModelCapabilities, ModelId, ModelRequest, ReasoningLevel, StreamEvent, Usage,
+};
 use tokio_util::sync::CancellationToken;
 
-use crate::error::{classify, retry_after};
+use crate::error::retry_after;
 use crate::transport::Transport;
 use crate::{ErrorKind, ModelProvider, ProviderError};
 
 pub(crate) const ROOT: &str = "https://generativelanguage.googleapis.com";
 const MODELS_PAGE_SIZE: &str = "1000";
+const MAX_ERROR_BYTES: usize = 64 * 1024;
 
 fn invalid(message: &str) -> ProviderError {
     ProviderError::new(ErrorKind::InvalidRequest, message)
@@ -248,6 +253,60 @@ fn parse_model_list(body: &Value) -> Result<Vec<String>, ProviderError> {
     Ok(ids)
 }
 
+fn is_json_response(response: &Response) -> bool {
+    response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"))
+}
+
+async fn read_bounded_json(
+    response: &mut Response,
+    cancel: &CancellationToken,
+) -> Result<Value, ProviderError> {
+    let mut bytes = Vec::new();
+    while bytes.len() < MAX_ERROR_BYTES {
+        let chunk = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(ProviderError::cancelled()),
+            next = response.chunk() => next,
+        };
+        let Ok(Some(slice)) = chunk else {
+            break;
+        };
+        let take = slice.len().min(MAX_ERROR_BYTES - bytes.len());
+        bytes.extend_from_slice(&slice[..take]);
+    }
+    Ok(serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+}
+
+async fn send_stream(
+    outgoing: RequestBuilder,
+    cancel: &CancellationToken,
+) -> Result<(Response, Option<Duration>), ProviderError> {
+    let mut response = race_cancel(cancel, outgoing.send()).await?;
+    let delay = retry_after(response.headers(), SystemTime::now());
+    if !response.status().is_success() || is_json_response(&response) {
+        let status = response.status().as_u16();
+        let body = read_bounded_json(&mut response, cancel).await?;
+        return Err(stream::classify_error(Some(status), &body, delay));
+    }
+    Ok((response, delay))
+}
+
+fn collect_call_ids(messages: &[Message]) -> BTreeSet<String> {
+    messages
+        .iter()
+        .flat_map(|message| &message.content)
+        .filter_map(|block| match block {
+            Content::ToolCall(call) => Some(call.id.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
 pub(crate) async fn list_models(
     auth: AuthKind,
     url: Url,
@@ -259,7 +318,7 @@ pub(crate) async fn list_models(
     let outgoing = client.get(url).header(auth.header_name(), header_value);
     let (status, delay, body) = fetch_json(outgoing, cancel).await?;
     if !status.is_success() {
-        return Err(classify(Some(status.as_u16()), &body, delay));
+        return Err(stream::classify_error(Some(status.as_u16()), &body, delay));
     }
     parse_model_list(&body)
 }
@@ -325,8 +384,15 @@ impl ModelProvider for Gemini {
         }
         let model = self.transport.model(&request.model)?;
         let body = request::encode(&request, model)?;
-        let _outgoing = self.build_stream_request(&model.id, &body)?;
-        Err(invalid("gemini streaming decoder is not implemented yet"))
+        let existing_call_ids = collect_call_ids(&request.messages);
+        let outgoing = self.build_stream_request(&model.id, &body)?;
+        let (response, delay) = send_stream(outgoing, &cancel).await?;
+        Ok(crate::transport::stream(
+            response,
+            stream::State::new(existing_call_ids),
+            delay,
+            cancel,
+        ))
     }
 
     fn models(&self) -> Vec<ModelId> {

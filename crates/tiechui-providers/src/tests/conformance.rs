@@ -25,20 +25,28 @@ fn adapter(wire: Wire, base: &str, client: reqwest::Client) -> Box<dyn ModelProv
     }
 }
 
-const WIRES: [Wire; 3] = [
+const WIRES: [Wire; 4] = [
+    Wire::AnthropicMessages,
+    Wire::OpenaiCompletions,
+    Wire::OpenaiResponses,
+    Wire::GoogleGemini,
+];
+
+const TERMINAL_MARKER_WIRES: [Wire; 3] = [
     Wire::AnthropicMessages,
     Wire::OpenaiCompletions,
     Wire::OpenaiResponses,
 ];
 
 const RESPONSES_PREFIX: &str = "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"message\"}}\n\ndata: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"Hello\"}\n\n";
+const GEMINI_PREFIX: &str = "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Hello\"}]}}]}\n\n";
 
 fn fixture(wire: Wire) -> &'static str {
     match wire {
         Wire::AnthropicMessages => PLAIN,
         Wire::OpenaiCompletions => super::openai::PLAIN,
         Wire::OpenaiResponses => super::responses::PLAIN,
-        Wire::GoogleGemini => unreachable!("gemini streaming is tested once implemented"),
+        Wire::GoogleGemini => super::gemini::PLAIN,
     }
 }
 
@@ -58,7 +66,7 @@ async fn same_neutral_conversations_produce_the_same_events_on_both_wires() {
         message(Role::User, vec![text("Continue")]),
     ]);
     later.tools = vec![tool("read")];
-    let mut baseline = None;
+    let mut baseline: Option<Vec<Result<StreamEvent, ProviderError>>> = None;
     for wire in WIRES {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -90,7 +98,15 @@ async fn same_neutral_conversations_produce_the_same_events_on_both_wires() {
                 .filter(|event| !matches!(event, Ok(StreamEvent::Usage { .. })))
                 .collect();
             if let Some(expected) = &baseline {
-                assert_eq!(&events, expected);
+                if wire == Wire::GoogleGemini {
+                    let mut normalized = expected.clone();
+                    if let Some(Ok(StreamEvent::Finish { usage, .. })) = normalized.last_mut() {
+                        usage.cache_write = 0;
+                    }
+                    assert_eq!(&events, &normalized);
+                } else {
+                    assert_eq!(&events, expected);
+                }
             } else {
                 baseline = Some(events);
             }
@@ -107,7 +123,7 @@ async fn both_wires_cancel_stalled_bodies_within_100_ms() {
                 "data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}\n\n"
             }
             Wire::OpenaiResponses => RESPONSES_PREFIX,
-            Wire::GoogleGemini => unreachable!("gemini streaming is tested once implemented"),
+            Wire::GoogleGemini => GEMINI_PREFIX,
         };
         let server = StalledServer::start(Some(prefix)).await;
         let provider = adapter(
@@ -191,7 +207,7 @@ async fn both_wires_bound_silent_headers_and_body_reads() {
                 "data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}\n\n"
             }
             Wire::OpenaiResponses => RESPONSES_PREFIX,
-            Wire::GoogleGemini => unreachable!("gemini streaming is tested once implemented"),
+            Wire::GoogleGemini => GEMINI_PREFIX,
         };
         for body in [None, Some(""), Some(prefix)] {
             let server = StalledServer::start(body).await;
@@ -238,7 +254,7 @@ async fn both_wires_bound_silent_headers_and_body_reads() {
 
 #[tokio::test]
 async fn both_wires_finish_at_the_terminal_marker_without_socket_eof() {
-    for wire in WIRES {
+    for wire in TERMINAL_MARKER_WIRES {
         let server = StalledServer::start(Some(fixture(wire))).await;
         let provider = adapter(
             wire,
@@ -340,7 +356,9 @@ async fn usage_in_a_refusal_event_is_delivered_before_the_error_on_each_wire() {
             Wire::OpenaiResponses => {
                 "data: {\"type\":\"response.incomplete\",\"response\":{\"incomplete_details\":{\"reason\":\"content_filter\"},\"usage\":{\"input_tokens\":9,\"output_tokens\":2}}}\n\n"
             }
-            Wire::GoogleGemini => unreachable!("gemini streaming is tested once implemented"),
+            Wire::GoogleGemini => {
+                "data: {\"candidates\":[{\"finishReason\":\"SAFETY\"}],\"usageMetadata\":{\"promptTokenCount\":9,\"candidatesTokenCount\":2}}\n\n"
+            }
         };
         let server = MockServer::start().await;
         Mock::given(method("POST"))

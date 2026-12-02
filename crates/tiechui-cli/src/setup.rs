@@ -17,10 +17,11 @@ use tiechui_tui::consent::ask;
 use tiechui_tui::consent::{Answer, Input, Question};
 use tokio_util::sync::CancellationToken;
 
-const FORMATS: [(&str, Wire); 3] = [
+const FORMATS: [(&str, Wire); 4] = [
     ("Anthropic Messages", Wire::AnthropicMessages),
     ("OpenAI Chat Completions", Wire::OpenaiCompletions),
     ("OpenAI Responses", Wire::OpenaiResponses),
+    ("Google Gemini", Wire::GoogleGemini),
 ];
 
 /// `chui setup`.
@@ -850,5 +851,46 @@ mod tests {
             assert!(!local.models[index].images);
             assert_eq!(local.models[index].thinking_levels, None);
         }
+    }
+
+    #[tokio::test]
+    async fn google_gemini_setup_lists_probes_and_saves_wire() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1beta/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "models": [{"name": "models/gemini-2.5-pro"}],
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1beta/models/gemini-2.5-pro:streamGenerateContent"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(
+                        "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"OK\"}]},\"finishReason\":\"STOP\"}]}\n\n",
+                    ),
+            )
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(&dir);
+        script_answers([
+            ("Welcome to Tiechui", Answer::Choice(3)),
+            ("API address", Answer::Text(server.uri())),
+            ("API key", Answer::Choice(0)),
+            ("API key", Answer::Text("gem-key".into())),
+            ("Models", Answer::Choices(vec![0])),
+        ]);
+
+        let selected = run(&paths).await.unwrap();
+        let _ = take_asked();
+        assert_eq!(selected.as_deref(), Some("local/gemini-2.5-pro"));
+        let raw = std::fs::read_to_string(paths.providers()).unwrap();
+        assert!(raw.contains("wire = \"google-gemini\""), "{raw}");
+        let loaded = tiechui_config::load_providers(&paths.providers()).unwrap();
+        assert_eq!(loaded["local"].wire, Wire::GoogleGemini);
     }
 }
