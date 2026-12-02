@@ -149,6 +149,16 @@ impl PasteBurst {
 mod tests {
     use super::*;
 
+    fn begin_burst(burst: &mut PasteBurst, retro: &str, ch: char, at: Instant) {
+        assert_eq!(
+            burst.on_plain_char(at),
+            Some(CharDecision::BeginBuffer { retro_chars: 1 })
+        );
+        burst.begin_with_retro_grabbed(retro.into(), at);
+        burst.append_char_to_buffer(ch, at);
+        assert!(burst.is_active());
+    }
+
     #[test]
     fn rapid_multiline_burst_folds_cr_lf_and_tab_and_flushes_after_timeout() {
         let mut burst = PasteBurst::default();
@@ -158,13 +168,7 @@ mod tests {
         assert_eq!(burst.flush_if_due(t0 + Duration::from_millis(50)), None);
 
         let t1 = t0 + Duration::from_millis(1);
-        assert_eq!(
-            burst.on_plain_char(t1),
-            Some(CharDecision::BeginBuffer { retro_chars: 1 })
-        );
-        burst.begin_with_retro_grabbed("a".into(), t1);
-        burst.append_char_to_buffer('b', t1);
-        assert!(burst.is_active());
+        begin_burst(&mut burst, "a", 'b', t1);
 
         let t2 = t0 + Duration::from_millis(2);
         assert!(burst.append_control_char_if_active('\r', t2));
@@ -206,13 +210,7 @@ mod tests {
         assert_eq!(burst.flush_before_modified_input(), None);
 
         let t1 = t0 + Duration::from_millis(1);
-        assert_eq!(
-            burst.on_plain_char(t1),
-            Some(CharDecision::BeginBuffer { retro_chars: 1 })
-        );
-        burst.begin_with_retro_grabbed("a".into(), t1);
-        burst.append_char_to_buffer('b', t1);
-        assert!(burst.is_active());
+        begin_burst(&mut burst, "a", 'b', t1);
         assert_eq!(burst.flush_before_modified_input(), Some("ab".into()));
         assert!(!burst.is_active());
         burst.clear_window_after_non_char();
@@ -225,13 +223,7 @@ mod tests {
         let t0 = Instant::now();
         assert_eq!(burst.on_plain_char(t0), None);
         let t1 = t0 + Duration::from_millis(1);
-        assert_eq!(
-            burst.on_plain_char(t1),
-            Some(CharDecision::BeginBuffer { retro_chars: 1 })
-        );
-        burst.begin_with_retro_grabbed("a".into(), t1);
-        burst.append_char_to_buffer('b', t1);
-        assert!(burst.is_active());
+        begin_burst(&mut burst, "a", 'b', t1);
 
         burst.clear_after_explicit_paste();
         assert!(!burst.is_active());

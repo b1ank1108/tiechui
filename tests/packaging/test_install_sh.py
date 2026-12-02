@@ -34,7 +34,7 @@ class InstallScriptControllingTty(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
 
-    def _run_sourced(self, body: str, env_overrides=None, stdin_data=""):
+    def _run_sourced(self, body: str, env_overrides=None, stdout=subprocess.PIPE):
         env = {
             "PATH": os.environ["PATH"],
             "HOME": str(self.root / "home"),
@@ -46,17 +46,27 @@ class InstallScriptControllingTty(unittest.TestCase):
         script = f'. "{INSTALLER}"\n{body}\n'
         return subprocess.run(
             ["sh", "-eu", "-c", script],
-            input=stdin_data,
+            stdin=subprocess.DEVNULL,
+            stdout=stdout,
+            stderr=subprocess.PIPE,
             env=env,
-            capture_output=True,
             text=True,
             timeout=10,
         )
 
+    def _drain_fd(self, fd: int) -> bytes:
+        data = bytearray()
+        while select.select([fd], [], [], 0.05)[0]:
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                break
+            data.extend(chunk)
+        return bytes(data)
+
     def test_macos_piped_launch_uses_ps_controlling_tty_instead_of_dev_tty(self):
         master, slave = pty.openpty()
-        self.addCleanup(os.close, master)
         self.addCleanup(os.close, slave)
+        self.addCleanup(os.close, master)
         slave_path = os.ttyname(slave)
         tty_name = slave_path.removeprefix("/dev/")
 
@@ -73,7 +83,7 @@ class InstallScriptControllingTty(unittest.TestCase):
         launch_log = self.root / "chui.stdin"
         _make_executable(
             install_dir / "chui",
-            f'#!/bin/sh\ntty > "{launch_log}"\n',
+            f'#!/bin/sh\ntty > "{launch_log}"\nexit 1\n',
         )
 
         os.write(master, b"y\n")
@@ -85,19 +95,55 @@ class InstallScriptControllingTty(unittest.TestCase):
         result = self._run_sourced(
             'os=apple-darwin\nprintf "tty=%s\\n" "$(controlling_tty)"\nmaybe_launch\n',
             env_overrides=env,
+            stdout=slave,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn(f"tty={slave_path}", result.stdout)
         ps_args = ps_log.read_text(encoding="utf-8").strip()
         self.assertRegex(ps_args, r"^-p [0-9]+ -o tty=$")
         self.assertEqual(launch_log.read_text(encoding="utf-8").strip(), slave_path)
 
-        prompt_bytes = bytearray()
-        while select.select([master], [], [], 0.05)[0]:
-            prompt_bytes.extend(os.read(master, 4096))
-        self.assertIn(b"Start chui now?", bytes(prompt_bytes))
+        tty_output = self._drain_fd(master)
+        self.assertIn(f"tty={slave_path}".encode(), tty_output)
+        self.assertIn(b"Start chui now?", tty_output)
+
+    def _setup_macos_tty_stubs(self):
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, slave)
+        self.addCleanup(os.close, master)
+        tty_name = os.ttyname(slave).removeprefix("/dev/")
+
+        stub_bin = self.root / "stub-bin"
+        stub_bin.mkdir()
+        _make_executable(stub_bin / "ps", f'#!/bin/sh\nprintf "{tty_name}\\n"\n')
+        install_dir = self.root / "install-bin"
+        install_dir.mkdir()
+        launch_marker = self.root / "launched"
+        _make_executable(install_dir / "chui", f'#!/bin/sh\ntouch "{launch_marker}"\n')
+        return master, slave, tty_name, stub_bin, install_dir, launch_marker
+
+    def test_non_tty_stdout_skips_prompt_and_launch_without_blocking(self):
+        master, _slave, tty_name, stub_bin, install_dir, launch_marker = (
+            self._setup_macos_tty_stubs()
+        )
+        env = {
+            "PATH": f"{stub_bin}:{os.environ['PATH']}",
+            "TIECHUI_INSTALL_DIR": str(install_dir),
+            "TIECHUI_NON_INTERACTIVE": "false",
+        }
+        result = self._run_sourced(
+            'os=apple-darwin\nprintf "tty=%s\\n" "$(controlling_tty)"\nmaybe_launch\n',
+            env_overrides=env,
+            stdout=subprocess.PIPE,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"tty=/dev/{tty_name}", result.stdout)
+        self.assertFalse(launch_marker.exists())
+        self.assertEqual(self._drain_fd(master), b"")
 
     def test_macos_detached_tty_skips_prompt_and_launch(self):
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, slave)
+        self.addCleanup(os.close, master)
         stub_bin = self.root / "stub-bin"
         stub_bin.mkdir()
         install_dir = self.root / "install-bin"
@@ -119,24 +165,15 @@ class InstallScriptControllingTty(unittest.TestCase):
                 result = self._run_sourced(
                     'os=apple-darwin\nif controlling_tty >/dev/null; then exit 99; fi\nmaybe_launch\n',
                     env_overrides=env,
+                    stdout=slave,
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertFalse(launch_marker.exists())
 
     def test_non_interactive_and_decline_do_not_launch(self):
-        master, slave = pty.openpty()
-        self.addCleanup(os.close, master)
-        self.addCleanup(os.close, slave)
-        tty_name = os.ttyname(slave).removeprefix("/dev/")
-
-        stub_bin = self.root / "stub-bin"
-        stub_bin.mkdir()
-        _make_executable(stub_bin / "ps", f'#!/bin/sh\nprintf "{tty_name}\\n"\n')
-        install_dir = self.root / "install-bin"
-        install_dir.mkdir()
-        launch_marker = self.root / "launched"
-        _make_executable(install_dir / "chui", f'#!/bin/sh\ntouch "{launch_marker}"\n')
-
+        master, slave, _tty_name, stub_bin, install_dir, launch_marker = (
+            self._setup_macos_tty_stubs()
+        )
         for flag in ("1", "true", "YES"):
             with self.subTest(non_interactive=flag):
                 env = {
@@ -147,9 +184,11 @@ class InstallScriptControllingTty(unittest.TestCase):
                 result = self._run_sourced(
                     "os=apple-darwin\nmaybe_launch\n",
                     env_overrides=env,
+                    stdout=slave,
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertFalse(launch_marker.exists())
+                self.assertEqual(self._drain_fd(master), b"")
 
         os.write(master, b"n\n")
         env = {
@@ -160,14 +199,16 @@ class InstallScriptControllingTty(unittest.TestCase):
         result = self._run_sourced(
             "os=apple-darwin\nmaybe_launch\n",
             env_overrides=env,
+            stdout=slave,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(launch_marker.exists())
+        self.assertIn(b"Start chui now?", self._drain_fd(master))
 
     def test_linux_branch_falls_back_to_dev_tty_when_ctty_exists(self):
         master, slave = pty.openpty()
-        self.addCleanup(os.close, master)
         self.addCleanup(os.close, slave)
+        self.addCleanup(os.close, master)
 
         def attach_ctty():
             os.setsid()

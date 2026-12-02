@@ -52,6 +52,19 @@ fn ghostty_over_ssh_upgrades_to_truecolor_without_colorterm_and_respects_overrid
         ColorLevel::Ansi16
     );
     assert_eq!(
+        caps(&[("TERM", "xterm-ghostty"), ("FORCE_COLOR", "")]).color_level(),
+        ColorLevel::TrueColor
+    );
+    assert_eq!(
+        caps(&[
+            ("TERM", "xterm-ghostty"),
+            ("FORCE_COLOR", ""),
+            ("TMUX", "/tmp/tmux-1000/default,123,0"),
+        ])
+        .color_level(),
+        ColorLevel::TrueColor
+    );
+    assert_eq!(
         caps(&[("TERM", "xterm-ghostty"), ("NO_COLOR", "")]).color_level(),
         ColorLevel::Unknown
     );
@@ -263,6 +276,15 @@ fn cursor_shape_preserves_host_shape_by_default_and_resets_only_when_overridden(
     assert_eq!(out, b"\x1b[6 q");
     out.clear();
     shape.restore(&mut out)?;
+    assert_eq!(out, b"\x1b[0 q");
+    out.clear();
+    shape.restore(&mut out)?;
+    assert!(out.is_empty());
+
+    shape.set(&mut out, SetCursorStyle::SteadyBar)?;
+    assert_eq!(out, b"\x1b[6 q");
+    out.clear();
+    shape.set(&mut out, SetCursorStyle::DefaultUserShape)?;
     assert_eq!(out, b"\x1b[0 q");
     out.clear();
     shape.restore(&mut out)?;

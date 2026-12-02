@@ -340,7 +340,7 @@ fn explicit_or_ghostty_truecolor(
     // inherited outer variables when a multiplexer may advertise a narrower palette.
     has_explicit_truecolor(env, term)
         || (env.has_non_empty("WT_SESSION") && !has_force)
-        || (term == GHOSTTY_TERM && force.is_none() && !forced_basic)
+        || (term == GHOSTTY_TERM && !has_force && !forced_basic)
 }
 
 fn supports_truecolor(

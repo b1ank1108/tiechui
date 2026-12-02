@@ -612,3 +612,133 @@ fn steer_interrupt_guard_expires_and_does_not_arm_after_retract() {
             .any(|row| row.contains("Message received. Ignored one interrupt."))
     );
 }
+
+#[test]
+fn demoted_steer_does_not_arm_interrupt_guard() {
+    let mut app = running_app();
+    let t0 = Instant::now();
+    typed(&mut app, "demoted steer");
+    app.key_at(key(KeyCode::Enter), t0);
+    let steer_id = app.take_submissions()[0].id.0.clone();
+
+    app.event_at(
+        event(EventKind::QueueUpdated {
+            steering: vec![queued(&steer_id, "demoted steer")],
+            follow_up: vec![],
+        }),
+        t0 + Duration::from_millis(20),
+    );
+    app.event_at(
+        event(EventKind::QueueUpdated {
+            steering: vec![],
+            follow_up: vec![queued(&steer_id, "demoted steer")],
+        }),
+        t0 + Duration::from_millis(40),
+    );
+
+    app.key_at(key(KeyCode::Esc), t0 + Duration::from_millis(60));
+    assert!(
+        ops(&mut app)
+            .iter()
+            .any(|op| matches!(op, Op::Interrupt { .. })),
+        "demoted steer must not swallow Esc interrupt"
+    );
+    assert!(
+        !screen(&mut app)
+            .iter()
+            .any(|row| row.contains("Message received. Ignored one interrupt."))
+    );
+}
+
+#[test]
+fn early_user_message_receipt_before_queue_clear_still_arms_steer_guard() {
+    let mut app = running_app();
+    let t0 = Instant::now();
+    typed(&mut app, "early receipt");
+    app.key_at(key(KeyCode::Enter), t0);
+    let steer_id = app.take_submissions()[0].id.0.clone();
+
+    app.event_at(
+        event(EventKind::QueueUpdated {
+            steering: vec![queued(&steer_id, "early receipt")],
+            follow_up: vec![],
+        }),
+        t0 + Duration::from_millis(20),
+    );
+    app.event_at(
+        event_with_id(
+            &steer_id,
+            EventKind::ItemStarted {
+                turn_id: TurnId("turn-1".into()),
+                item: Item::Known(KnownItem::UserMessage {
+                    id: ItemId("u-early".into()),
+                    content: vec![InputContent::Text {
+                        text: "early receipt".into(),
+                    }],
+                }),
+            },
+        ),
+        t0 + Duration::from_millis(30),
+    );
+    app.event_at(
+        event(EventKind::QueueUpdated {
+            steering: vec![],
+            follow_up: vec![],
+        }),
+        t0 + Duration::from_millis(40),
+    );
+
+    app.key_at(key(KeyCode::Esc), t0 + Duration::from_millis(60));
+    assert!(
+        ops(&mut app).is_empty(),
+        "first Esc after queue clears must be ignored"
+    );
+    assert!(
+        screen(&mut app)
+            .iter()
+            .any(|row| row.contains("Message received. Ignored one interrupt."))
+    );
+
+    app.key_at(key(KeyCode::Esc), t0 + Duration::from_millis(80));
+    assert!(
+        ops(&mut app)
+            .iter()
+            .any(|op| matches!(op, Op::Interrupt { .. }))
+    );
+}
+
+#[test]
+fn arg_menu_plain_enter_completes_and_runs_while_ctrl_enter_submits_literally() {
+    let mut app = ready_app(Options::default());
+
+    typed(&mut app, "/thinking h");
+    app.key(key(KeyCode::Enter));
+    assert_eq!(
+        ops(&mut app),
+        [Op::SetThinking {
+            level: ThinkingLevel::High,
+        }]
+    );
+
+    typed(&mut app, "/permissions ");
+    app.key(key(KeyCode::Down));
+    app.key(key(KeyCode::Down));
+    app.key(key(KeyCode::Enter));
+    assert_eq!(
+        ops(&mut app),
+        [Op::RunCommand {
+            name: "permissions".into(),
+            arguments: "yolo".into(),
+        }]
+    );
+
+    typed(&mut app, "/permissions y");
+    app.key(with(KeyCode::Enter, KeyModifiers::CONTROL));
+    assert_eq!(
+        ops(&mut app),
+        [Op::RunCommand {
+            name: "permissions".into(),
+            arguments: "y".into(),
+        }]
+    );
+}

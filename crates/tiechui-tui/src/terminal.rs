@@ -194,9 +194,8 @@ impl CursorShape {
             return Ok(());
         }
         execute!(out, style)?;
-        if style != SetCursorStyle::DefaultUserShape {
-            self.overridden.store(true, Ordering::Relaxed);
-        }
+        self.overridden
+            .store(style != SetCursorStyle::DefaultUserShape, Ordering::Relaxed);
         Ok(())
     }
 

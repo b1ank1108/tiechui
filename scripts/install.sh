@@ -54,6 +54,9 @@ prompt_yes_no() {
     case "$non_interactive" in
         1 | [Tt][Rr][Uu][Ee] | [Yy][Ee][Ss]) return 1 ;;
     esac
+    if [ ! -t 1 ]; then
+        return 1
+    fi
 
     if [ -t 0 ]; then
         printf '%s [y/N] ' "$prompt"
@@ -80,9 +83,9 @@ maybe_launch() {
         return 0
     fi
     if [ -t 0 ]; then
-        "$dir/chui"
+        "$dir/chui" || true
     elif tty_device=$(controlling_tty); then
-        "$dir/chui" <"$tty_device"
+        "$dir/chui" <"$tty_device" || true
     fi
 }
 

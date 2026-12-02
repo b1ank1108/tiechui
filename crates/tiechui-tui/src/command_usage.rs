@@ -93,17 +93,6 @@ fn read_recent(path: &Path) -> io::Result<VecDeque<String>> {
     parse_recent_file(File::open(path)?)
 }
 
-fn ensure_private_dir(parent: &Path) -> io::Result<()> {
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(parent)
-}
-
 fn create_private_temp(parent: &Path) -> io::Result<(PathBuf, File)> {
     let pid = std::process::id();
     for _ in 0..16 {
@@ -147,7 +136,7 @@ fn write_atomically(path: &Path, recent: &VecDeque<String>) -> io::Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::other("command-usage path has no parent"))?;
-    ensure_private_dir(parent)?;
+    tiechui_config::private::create_dir_all(parent)?;
     let bytes = serde_json::to_vec(recent)?;
     let (temp, file) = create_private_temp(parent)?;
     let result = write_and_rename(file, &bytes, &temp, path);

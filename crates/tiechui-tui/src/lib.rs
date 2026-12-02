@@ -737,7 +737,7 @@ where
     fn drain_wheel(&mut self, cx: &mut Context<'_>, mut wheel: MouseEvent) -> (MouseEvent, usize) {
         let mut count = 1;
         while count < MAX_WHEEL_BATCH {
-            match Pin::new(&mut self.inner).poll_next(cx) {
+            match self.take_next(cx) {
                 Poll::Ready(Some(Ok(TermEvent::Mouse(next)))) if same_wheel(wheel, next) => {
                     wheel = next;
                     count += 1;
@@ -1094,6 +1094,10 @@ mod tests {
         assert!(copied.lines().count() > 20, "{copied}");
     }
 
+    fn poll_ok(batcher: &mut EventBatcher<MockStream>) -> Poll<Option<TerminalInput>> {
+        poll_once(batcher).map(|item| item.map(Result::unwrap))
+    }
+
     #[tokio::test]
     async fn discard_typeahead_drops_queued_keys_and_pastes_while_preserving_focus_and_resize() {
         let stale_key = TermEvent::Key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
@@ -1114,16 +1118,61 @@ mod tests {
         batcher.discard_typeahead().await;
 
         assert_eq!(
-            poll_once(&mut batcher).map(|o| o.map(Result::unwrap)),
+            poll_ok(&mut batcher),
             Poll::Ready(Some(TerminalInput::Event(focus)))
         );
         assert_eq!(
-            poll_once(&mut batcher).map(|o| o.map(Result::unwrap)),
+            poll_ok(&mut batcher),
             Poll::Ready(Some(TerminalInput::Event(resize)))
         );
         assert_eq!(
-            poll_once(&mut batcher).map(|o| o.map(Result::unwrap)),
+            poll_ok(&mut batcher),
             Poll::Ready(Some(TerminalInput::Event(fresh_key)))
+        );
+    }
+
+    #[tokio::test]
+    async fn drain_wheel_respects_pending_order_after_discard_typeahead() {
+        let stale_key = TermEvent::Key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        let scroll1 = wheel(MouseEventKind::ScrollUp, 5, 5, KeyModifiers::NONE);
+        let focus = TermEvent::FocusLost;
+        let scroll2 = wheel(MouseEventKind::ScrollUp, 6, 6, KeyModifiers::NONE);
+
+        let mut batcher = EventBatcher::new(MockStream::new(vec![
+            ready(stale_key),
+            ready(scroll1.clone()),
+            ready(focus.clone()),
+            Poll::Pending,
+            ready(scroll2.clone()),
+            Poll::Pending,
+        ]));
+
+        batcher.discard_typeahead().await;
+
+        let TermEvent::Mouse(scroll1_m) = scroll1 else {
+            unreachable!()
+        };
+        let TermEvent::Mouse(scroll2_m) = scroll2 else {
+            unreachable!()
+        };
+
+        assert_eq!(
+            poll_ok(&mut batcher),
+            Poll::Ready(Some(TerminalInput::Wheel {
+                event: scroll1_m,
+                count: 1,
+            }))
+        );
+        assert_eq!(
+            poll_ok(&mut batcher),
+            Poll::Ready(Some(TerminalInput::Event(focus)))
+        );
+        assert_eq!(
+            poll_ok(&mut batcher),
+            Poll::Ready(Some(TerminalInput::Wheel {
+                event: scroll2_m,
+                count: 1,
+            }))
         );
     }
 }

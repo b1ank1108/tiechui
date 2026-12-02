@@ -1200,17 +1200,25 @@ impl App {
             }
             live.contains(id) || !*seen
         });
-        self.track_steer_queue_transition(&steering, now);
+        self.track_steer_queue_transition(&steering, &follow_up, now);
         self.steering = steering;
         self.follow_up = follow_up;
     }
 
-    fn track_steer_queue_transition(&mut self, next_steering: &[QueuedInput], now: Instant) {
+    fn track_steer_queue_transition(
+        &mut self,
+        next_steering: &[QueuedInput],
+        next_follow_up: &[QueuedInput],
+        now: Instant,
+    ) {
         if !self.running() {
             return;
         }
         for input in next_steering {
             self.pending_steers.insert(input.submission_id.clone());
+        }
+        for input in next_follow_up {
+            self.pending_steers.remove(&input.submission_id);
         }
         if !next_steering.is_empty() {
             self.steer_interrupt_guard = None;
@@ -1231,12 +1239,15 @@ impl App {
         item: &KnownItem,
         now: Instant,
     ) {
-        if !self.running() || self.interrupting || !matches!(item, KnownItem::UserMessage { .. }) {
+        if !self.running()
+            || self.interrupting
+            || !self.steering.is_empty()
+            || !matches!(item, KnownItem::UserMessage { .. })
+        {
             return;
         }
         if let Some(id) = submission_id
             && self.pending_steers.remove(id)
-            && self.steering.is_empty()
         {
             self.steer_interrupt_guard = Some(now + STEER_INTERRUPT_GUARD_WINDOW);
         }
@@ -1808,6 +1819,16 @@ impl App {
         }
     }
 
+    fn run_arg_menu(&mut self) -> Option<Exit> {
+        self.accept_arg_menu()?;
+        self.submit(InputDelivery::FollowUp);
+        Some(if std::mem::take(&mut self.quit) {
+            Exit::Quit
+        } else {
+            Exit::Running
+        })
+    }
+
     fn arg_menu_key(&mut self, key: &KeyEvent) -> Option<Exit> {
         self.arg_menu.as_ref()?;
         if self.move_arg_menu(key) {
@@ -1815,6 +1836,7 @@ impl App {
         }
         match key.code {
             KeyCode::Tab if key.modifiers.is_empty() => self.accept_arg_menu(),
+            KeyCode::Enter if key.modifiers.is_empty() => self.run_arg_menu(),
             KeyCode::Esc => {
                 self.arg_menu_dismissed = Some(self.composer.text().to_owned());
                 self.arg_menu = None;
