@@ -22,9 +22,8 @@ use crate::{markdown, wrap};
 
 /// The narrowest terminal that shows the sessions beside the conversation.
 const SPLIT: usize = 100;
-/// Rows of a user message and of a reply in the preview.
-const ASKED: usize = 3;
-const REPLY: usize = 8;
+const MARGIN: usize = 2;
+const REPLY_LINES: usize = 4;
 
 pub enum Outcome {
     Open,
@@ -391,6 +390,7 @@ impl Resume {
     /// Exactly `rows` lines, or fewer on the smallest terminals.
     pub fn render(&mut self, width: usize, rows: usize, theme: &Theme) -> Vec<Line<'static>> {
         let width = width.max(1);
+        let inner = width.saturating_sub(MARGIN).max(1);
         let title = self.rule(width, theme);
         if rows < 4 {
             return [title, self.hints(width, theme)][2usize.saturating_sub(rows)..].to_vec();
@@ -402,27 +402,12 @@ impl Resume {
         {
             body.push(wrap::fit(
                 vec![Span::raw("  "), Span::styled(error.clone(), theme.error)],
-                width,
+                inner,
                 true,
             ));
         }
         if self.full.is_none() {
-            let toolbar = self.toolbar(theme);
-            let toolbar_width: usize = toolbar.iter().map(|span| wrap::width(&span.content)).sum();
-            if width >= toolbar_width + 24 {
-                let search = self.search(width - toolbar_width - 2, theme);
-                body.push(sheet::split(search, toolbar, width));
-            } else {
-                body.push(Line::from(self.search(width, theme)));
-                if room >= 8 {
-                    let mut line = vec![Span::raw("  ")];
-                    line.extend(toolbar);
-                    body.push(wrap::fit(line, width, true));
-                }
-            }
-            if room >= 6 {
-                body.push(Line::default());
-            }
+            body.extend(self.header_rows(inner, room, theme));
         }
         let height = room.saturating_sub(body.len()).max(1);
         self.height = height;
@@ -437,25 +422,47 @@ impl Resume {
                 self.scroll = self.scroll.min(lines.len().saturating_sub(height));
                 lines.into_iter().skip(self.scroll).take(height).collect()
             }
-            None if self.filtered.is_empty() => {
-                let text = if self.loading[usize::from(self.all)] {
-                    "Loading sessions…"
-                } else if !self.query.text().is_empty() {
-                    "No matching sessions"
-                } else {
-                    "No sessions yet"
-                };
-                vec![Line::from(vec![
-                    Span::raw("  "),
-                    Span::styled(text, theme.dim),
-                ])]
-            }
+            None if self.filtered.is_empty() => vec![Line::from(vec![
+                Span::raw("  "),
+                Span::styled(self.empty_label(), theme.dim),
+            ])],
             None => self.sessions(height, width, theme),
         };
         body.extend(rest);
         body.resize(room, Line::default());
         let hints = self.hints(width, theme);
         sheet::frame(theme.accent, title, body, hints, width)
+    }
+
+    fn empty_label(&self) -> &'static str {
+        if self.loading[usize::from(self.all)] {
+            "Loading sessions…"
+        } else if !self.query.text().is_empty() {
+            "No matching sessions"
+        } else {
+            "No sessions yet"
+        }
+    }
+
+    fn header_rows(&self, inner: usize, room: usize, theme: &Theme) -> Vec<Line<'static>> {
+        let mut rows = Vec::new();
+        let toolbar = self.toolbar(theme);
+        let toolbar_width: usize = toolbar.iter().map(|span| wrap::width(&span.content)).sum();
+        if inner >= toolbar_width + 24 {
+            let search = self.search(inner - toolbar_width - 2, theme);
+            rows.push(sheet::split(search, toolbar, inner));
+        } else {
+            rows.push(wrap::fit(self.search(inner, theme), inner, true));
+            if room >= 8 {
+                let mut line = vec![Span::raw("  ")];
+                line.extend(toolbar);
+                rows.push(wrap::fit(line, inner, true));
+            }
+        }
+        if room >= 6 {
+            rows.push(Line::default());
+        }
+        rows
     }
 
     fn rule(&self, width: usize, theme: &Theme) -> Line<'static> {
@@ -491,6 +498,7 @@ impl Resume {
     }
 
     fn hints(&self, width: usize, theme: &Theme) -> Line<'static> {
+        let inner = width.saturating_sub(MARGIN).max(1);
         if self.full.is_some() {
             let position = format!("{} / {}", self.scroll + 1, self.lines.max(1));
             return sheet::hints(
@@ -502,7 +510,7 @@ impl Resume {
                     ("esc", "back"),
                 ],
                 Some(&position),
-                width,
+                inner,
             );
         }
         let back = if self.fresh { "start new" } else { "back" };
@@ -518,18 +526,17 @@ impl Resume {
                 ("esc", back),
             ],
             position.as_deref(),
-            width,
+            inner,
         )
     }
 
-    /// `Search` and the query with a block cursor, which stays visible; a hint while empty.
+    /// `Search` and the query with a block cursor, or a dim placeholder while empty.
     fn search(&self, width: usize, theme: &Theme) -> Vec<Span<'static>> {
         if self.query.text().is_empty() {
             return vec![
                 Span::raw("  "),
                 Span::styled("Search  ", theme.dim),
-                Span::styled("t", Style::default().add_modifier(Modifier::REVERSED)),
-                Span::styled("ype to filter…", theme.dim.add_modifier(Modifier::ITALIC)),
+                Span::styled("type to filter…", theme.dim.add_modifier(Modifier::ITALIC)),
             ];
         }
         let room = width.saturating_sub(10);
@@ -537,11 +544,13 @@ impl Resume {
         let mut after = after.graphemes(true);
         let under = after.next().unwrap_or(" ").to_owned();
         let mut before = before.to_owned();
-        while wrap::width(&before) + wrap::width(&under) > room {
+        while !before.is_empty() && wrap::width(&before) + wrap::width(&under) > room {
             before.remove(0);
         }
         let mut after = after.as_str().to_owned();
-        while wrap::width(&before) + wrap::width(&under) + wrap::width(&after) > room {
+        while !after.is_empty()
+            && wrap::width(&before) + wrap::width(&under) + wrap::width(&after) > room
+        {
             after.pop();
         }
         vec![
@@ -553,57 +562,27 @@ impl Resume {
         ]
     }
 
-    /// `Scope ● This folder ○ All    Sort ● Updated ○ Created`, the focused group's label in
-    /// the accent.
+    /// `Scope This folder  All    Sort Updated  Created`, the focused group's label in the accent.
     fn toolbar(&self, theme: &Theme) -> Vec<Span<'static>> {
-        let group = |label: &str, options: [&'static str; 2], active: bool, focused: bool| {
-            let mut spans = vec![Span::styled(
-                format!("{label} "),
-                if focused {
-                    theme.accent.add_modifier(Modifier::BOLD)
-                } else {
-                    theme.dim
-                },
-            )];
-            for (index, option) in options.into_iter().enumerate() {
-                if index > 0 {
-                    spans.push(Span::raw("  "));
-                }
-                if (index == 1) == active {
-                    let dot = if focused {
-                        theme.accent
-                    } else {
-                        Style::default()
-                    };
-                    spans.push(Span::styled("● ", dot));
-                    spans.push(Span::styled(
-                        option,
-                        Style::default().add_modifier(Modifier::BOLD),
-                    ));
-                } else {
-                    spans.push(Span::styled("○ ", theme.dim));
-                    spans.push(Span::styled(option, theme.dim));
-                }
-            }
-            spans
-        };
-        let mut spans = group(
+        let mut spans = toolbar_group(
             "Scope",
             ["This folder", "All"],
             self.all,
             !self.sort_focused,
+            theme,
         );
         spans.push(Span::raw("    "));
-        spans.extend(group(
+        spans.extend(toolbar_group(
             "Sort",
             ["Updated", "Created"],
             self.created,
             self.sort_focused,
+            theme,
         ));
         spans
     }
 
-    /// The list beside the selected session on wide terminals, above its turns otherwise.
+    /// The list beside the selected session on wide terminals, above its summary otherwise.
     fn sessions(&mut self, height: usize, width: usize, theme: &Theme) -> Vec<Line<'static>> {
         if width >= SPLIT && height >= 6 {
             return self.columns(height, width, theme);
@@ -612,15 +591,7 @@ impl Resume {
         let reserve = if pane { height / 2 } else { 0 };
         let shown = self.scroll_to(height.saturating_sub(reserve), 1);
         let visible = self.visible(shown);
-        let home = self.home.as_deref();
-        let folders: Vec<String> = visible
-            .iter()
-            .filter(|_| self.all)
-            .map(|session| match session.cwd.file_name() {
-                Some(name) if width < 80 => name.to_string_lossy().into_owned(),
-                _ => compact_path(&session.cwd, home),
-            })
-            .collect();
+        let folders = self.narrow_folders(&visible, width);
         let folder_width = folders
             .iter()
             .map(|folder| wrap::width(folder))
@@ -633,103 +604,111 @@ impl Resume {
             .map(|date| wrap::width(date))
             .max()
             .unwrap_or(0);
-        let mut lines = Vec::new();
-        for (offset, session) in visible.iter().enumerate() {
-            let selected = self.top + offset == self.selected;
-            let tone = if selected { theme.secondary } else { theme.dim };
-            let mut right = Vec::new();
-            if let Some(folder) = folders.get(offset) {
-                let cell = wrap::fit(vec![Span::styled(folder.clone(), tone)], folder_width, true);
-                let used = wrap::line_width(&cell);
-                right.extend(cell.spans);
-                right.push(Span::raw(" ".repeat(folder_width - used + 2)));
-            }
-            right.push(Span::styled(
-                format!("{:>date_width$}", dates[offset]),
-                tone,
-            ));
-            right.push(Span::raw("  "));
-            let line = sheet::split(heading(session, selected, theme), right, width);
-            lines.push(if selected {
-                pad(line, width, theme.selection())
-            } else {
-                line
-            });
-        }
+        let mut lines: Vec<Line<'static>> = visible
+            .iter()
+            .enumerate()
+            .map(|(offset, session)| {
+                let selected = self.top + offset == self.selected;
+                let tone = if selected { theme.secondary } else { theme.dim };
+                let right = narrow_meta(
+                    folders.get(offset).map(String::as_str),
+                    folder_width,
+                    &dates[offset],
+                    date_width,
+                    tone,
+                );
+                session_row(session, right, width, selected, theme)
+            })
+            .collect();
         if pane {
-            lines.push(Line::default());
-            if let Some(session) = self.current() {
-                let mut meta = self.turn_count(&session.path);
-                meta.push(format!(
-                    "created {}",
-                    relative(session.created_at, self.reference)
-                ));
-                let mut line = vec![Span::raw("  ")];
-                line.extend(
-                    sheet::rule(
-                        theme.separator,
-                        &[vec![Span::styled(
-                            "Preview",
-                            theme.secondary.add_modifier(Modifier::BOLD),
-                        )]],
-                        &[vec![Span::styled(meta.join(" · "), theme.dim)]],
-                        width.saturating_sub(2),
-                    )
-                    .spans,
-                );
-                lines.push(Line::from(line));
-                let path = session.path.clone();
-                let rows = height.saturating_sub(shown + 2);
-                let inner = width.saturating_sub(2).max(1);
-                lines.extend(
-                    self.digest(&path, inner, rows, theme)
-                        .into_iter()
-                        .map(|line| {
-                            let mut spans = vec![Span::raw("  ")];
-                            spans.extend(line.spans);
-                            Line::from(spans)
-                        }),
-                );
-            }
+            let preview_rows = height.saturating_sub(shown + 2);
+            lines.extend(self.narrow_preview(width, preview_rows, theme));
         }
         lines
     }
 
-    /// Two rows per session on the left; the selected one's title, details and turns on the
-    /// right.
-    fn columns(&mut self, height: usize, width: usize, theme: &Theme) -> Vec<Line<'static>> {
-        let left = width * 12 / 25;
-        let right = width - left - 3;
-        let shown = self.scroll_to(height, 2);
-        let mut rows = Vec::new();
-        for (offset, session) in self.visible(shown).into_iter().enumerate() {
-            let selected = self.top + offset == self.selected;
-            let when = self.when(session);
-            let meta = match session.cwd.file_name().filter(|_| self.all) {
-                Some(folder) => format!("{} · {when}", folder.to_string_lossy()),
-                None => when,
-            };
-            let base = if selected {
-                theme.selection()
-            } else {
-                Style::default()
-            };
-            let tone = if selected { theme.secondary } else { theme.dim };
-            rows.push(pad(
-                wrap::fit(heading(session, selected, theme), left - 1, true),
-                left,
-                base,
-            ));
-            rows.push(pad(
-                wrap::fit(
-                    vec![Span::raw("    "), Span::styled(meta, tone)],
-                    left - 1,
-                    true,
-                ),
-                left,
-                base,
-            ));
+    fn narrow_folders(&self, visible: &[&Summary], width: usize) -> Vec<String> {
+        if !self.all {
+            return Vec::new();
         }
+        let home = self.home.as_deref();
+        visible
+            .iter()
+            .map(|session| match session.cwd.file_name() {
+                Some(name) if width < 80 => name.to_string_lossy().into_owned(),
+                _ => compact_path(&session.cwd, home),
+            })
+            .collect()
+    }
+
+    fn narrow_preview(&self, width: usize, rows: usize, theme: &Theme) -> Vec<Line<'static>> {
+        let mut lines = vec![Line::default()];
+        let Some(session) = self.current() else {
+            return lines;
+        };
+        let mut meta = self.turn_count(&session.path);
+        if let Some(created) = self.distinct_created(session) {
+            meta.push(format!("created {created}"));
+        }
+        let inner = width.saturating_sub(MARGIN * 2).max(1);
+        let metas = if meta.is_empty() {
+            Vec::new()
+        } else {
+            vec![vec![Span::styled(meta.join(" · "), theme.dim)]]
+        };
+        let mut header = vec![Span::raw("  ")];
+        header.extend(
+            sheet::rule(
+                theme.separator,
+                &[vec![Span::styled(
+                    "Preview",
+                    theme.secondary.add_modifier(Modifier::BOLD),
+                )]],
+                &metas,
+                inner,
+            )
+            .spans,
+        );
+        lines.push(Line::from(header));
+        lines.extend(
+            self.digest(&session.path, inner, rows, theme)
+                .into_iter()
+                .map(|line| {
+                    if line.spans.is_empty() {
+                        line
+                    } else {
+                        let mut spans = vec![Span::raw("  ")];
+                        spans.extend(line.spans);
+                        Line::from(spans)
+                    }
+                }),
+        );
+        lines
+    }
+
+    /// Single compact row per session on the left (42%); the selected one's summary on the right (58%).
+    fn columns(&mut self, height: usize, width: usize, theme: &Theme) -> Vec<Line<'static>> {
+        let left = width * 42 / 100;
+        let right = width.saturating_sub(left + 5).max(1);
+        let content_width = left.saturating_sub(4).max(1);
+        let shown = self.scroll_to(height, 1);
+        let rows: Vec<Line<'static>> = self
+            .visible(shown)
+            .into_iter()
+            .enumerate()
+            .map(|(offset, session)| {
+                let selected = self.top + offset == self.selected;
+                let tone = if selected { theme.secondary } else { theme.dim };
+                let meta = self.wide_meta(session, content_width);
+                session_row(
+                    session,
+                    vec![Span::styled(meta, tone)],
+                    left,
+                    selected,
+                    theme,
+                )
+            })
+            .collect();
         let detail = self.detail(right, height, theme);
         (0..height)
             .map(|index| {
@@ -737,14 +716,50 @@ impl Resume {
                     .get(index)
                     .cloned()
                     .unwrap_or_else(|| Line::from(" ".repeat(left)));
-                line.spans.push(Span::styled(" │ ", theme.separator));
-                if let Some(row) = detail.get(index) {
+                line.spans.push(Span::styled("│", theme.separator));
+                if let Some(row) = detail.get(index)
+                    && !row.spans.is_empty()
+                {
+                    line.spans.push(Span::raw("  "));
                     line.spans
                         .extend(wrap::fit(row.spans.clone(), right, true).spans);
                 }
                 line
             })
             .collect()
+    }
+
+    fn wide_meta(&self, session: &Summary, content_width: usize) -> String {
+        let when = self.when(session);
+        let cap = content_width
+            .saturating_sub(wrap::width(&when) + 15)
+            .min(12);
+        match self.short_folder(&session.cwd, cap) {
+            Some(folder) => format!("{folder} · {when}"),
+            None => when,
+        }
+    }
+
+    fn short_folder(&self, cwd: &Path, limit: usize) -> Option<String> {
+        if !self.all || limit == 0 {
+            return None;
+        }
+        let name = cwd
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| compact_path(cwd, self.home.as_deref()));
+        if name.is_empty() {
+            return None;
+        }
+        let fitted = wrap::fit(vec![Span::raw(name)], limit, true);
+        Some(
+            fitted
+                .spans
+                .into_iter()
+                .map(|span| span.content)
+                .collect::<String>(),
+        )
     }
 
     /// Keeps the selection among `rows / per` visible sessions; returns how many there are.
@@ -789,7 +804,32 @@ impl Resume {
         }
     }
 
-    /// The selected session's title, where and when, then its turns.
+    fn distinct_created(&self, session: &Summary) -> Option<String> {
+        let updated = relative(session.modified, self.reference);
+        let created = relative(session.created_at, self.reference);
+        (session.modified != session.created_at && updated != created).then_some(created)
+    }
+
+    fn detail_meta(&self, session: &Summary) -> String {
+        let mut meta = Vec::new();
+        if self.all {
+            let folder = compact_path(&session.cwd, self.home.as_deref());
+            if !folder.is_empty() {
+                meta.push(folder);
+            }
+        }
+        meta.extend(self.turn_count(&session.path));
+        meta.push(format!(
+            "updated {}",
+            relative(session.modified, self.reference)
+        ));
+        if let Some(created) = self.distinct_created(session) {
+            meta.push(format!("created {created}"));
+        }
+        meta.join(" · ")
+    }
+
+    /// The selected session's title, deduplicated metadata, then prompt outline and latest reply.
     fn detail(&self, width: usize, rows: usize, theme: &Theme) -> Vec<Line<'static>> {
         let Some(session) = self.current() else {
             return Vec::new();
@@ -804,29 +844,24 @@ impl Resume {
             &[],
         );
         let mut lines = clip(title, 2, width);
-        let mut meta = vec![compact_path(&session.cwd, self.home.as_deref())];
-        meta.extend(self.turn_count(&session.path));
-        meta.push(format!(
-            "updated {}",
-            relative(session.modified, self.reference)
-        ));
-        meta.push(format!(
-            "created {}",
-            relative(session.created_at, self.reference)
-        ));
         lines.push(wrap::fit(
-            vec![Span::styled(meta.join(" · "), theme.dim)],
+            vec![Span::styled(self.detail_meta(session), theme.dim)],
             width,
             true,
         ));
         lines.push(Line::from(Span::styled("─".repeat(width), theme.separator)));
+        lines.push(Line::default());
         let room = rows.saturating_sub(lines.len());
         lines.extend(self.digest(&session.path, width, room, theme));
+        lines.truncate(rows);
         lines
     }
 
-    /// The newest turns that fit in `rows`, oldest first, under a count of the earlier ones.
+    /// Numbered prompt outline and plain-text summary of the latest assistant reply.
     fn digest(&self, path: &Path, width: usize, rows: usize, theme: &Theme) -> Vec<Line<'static>> {
+        if rows == 0 {
+            return Vec::new();
+        }
         let notice = |text: String, style: Style| vec![Line::from(Span::styled(text, style))];
         let parts = match self.previews.get(path) {
             None | Some(Preview::Loading) => {
@@ -837,42 +872,20 @@ impl Resume {
             }
             Some(Preview::Ready(parts)) => parts,
         };
-        let mut blocks: Vec<Vec<Line<'static>>> = turns(parts)
-            .iter()
-            .map(|turn| turn.render(width, theme))
-            .collect();
-        let Some(newest) = blocks.last() else {
+        let turns = turns(parts);
+        if turns.is_empty() {
             return notice("No conversation messages yet.".into(), theme.dim);
-        };
-        let mut start = blocks.len();
-        let mut used = 0;
-        while start > 0 {
-            let need = blocks[start - 1].len() + usize::from(start < blocks.len());
-            let header = if start > 1 { 2 } else { 0 };
-            if used + need + header > rows {
-                break;
-            }
-            used += need;
-            start -= 1;
         }
-        if start == blocks.len() {
-            return newest.iter().take(rows).cloned().collect();
+        let prompts: Vec<String> = turns
+            .iter()
+            .filter_map(|turn| turn.user.map(single_line))
+            .filter(|text| !text.is_empty())
+            .collect();
+        let mut reply = latest_reply(parts, width, theme);
+        if reply.is_empty() {
+            reply = activity_summary(parts, width, theme);
         }
-        let mut lines = Vec::new();
-        if start > 0 {
-            lines.push(Line::from(Span::styled(
-                format!("↑ {start} earlier {}", plural(start, "turn")),
-                theme.dim,
-            )));
-            lines.push(Line::default());
-        }
-        for (index, block) in blocks.drain(start..).enumerate() {
-            if index > 0 {
-                lines.push(Line::default());
-            }
-            lines.extend(block);
-        }
-        lines
+        compose_digest(&prompts, &reply, width, rows, theme)
     }
 
     /// The whole conversation; tool calls as one row each.
@@ -943,106 +956,15 @@ impl Resume {
     }
 }
 
-/// What the user asked, the tools that ran for it and the last reply.
 #[derive(Default)]
 struct Turn<'a> {
     user: Option<&'a str>,
-    calls: Vec<Tool>,
-    compacted: bool,
-    notices: Vec<&'a str>,
-    reply: Option<&'a str>,
+    has_activity: bool,
 }
 
 impl Turn<'_> {
     fn is_empty(&self) -> bool {
-        self.user.is_none()
-            && self.calls.is_empty()
-            && !self.compacted
-            && self.notices.is_empty()
-            && self.reply.is_none()
-    }
-
-    /// `Explored 3 files · Ran 1 command · Context compacted`, in the order they first ran.
-    fn activity(&self) -> String {
-        let mut counts: Vec<((&str, Option<&str>), usize)> = Vec::new();
-        for call in &self.calls {
-            let group = tools::tally(call);
-            match counts.iter_mut().find(|(seen, _)| *seen == group) {
-                Some((_, count)) => *count += 1,
-                None => counts.push((group, 1)),
-            }
-        }
-        let mut items: Vec<String> = counts
-            .into_iter()
-            .map(|((verb, noun), count)| match noun {
-                Some(noun) => format!("{verb} {count} {}", plural(count, noun)),
-                None => verb.to_owned(),
-            })
-            .collect();
-        if self.compacted {
-            items.push("Context compacted".into());
-        }
-        items.join(" · ")
-    }
-
-    fn render(&self, width: usize, theme: &Theme) -> Vec<Line<'static>> {
-        let mut lines = Vec::new();
-        if let Some(user) = self.user {
-            let rows = wrap::wrap(
-                &[Span::raw(single_line(user))],
-                width,
-                &[Span::styled(
-                    "› ",
-                    theme.accent.add_modifier(Modifier::BOLD),
-                )],
-                &[Span::raw("  ")],
-            );
-            lines.extend(
-                clip(rows, ASKED, width)
-                    .into_iter()
-                    .map(|line| pad(line, width, theme.user())),
-            );
-        }
-        let quiet = |text: String| {
-            wrap::fit(
-                vec![
-                    Span::raw("  "),
-                    Span::styled("◦ ", theme.dim),
-                    Span::styled(text, theme.dim),
-                ],
-                width,
-                true,
-            )
-        };
-        let activity = self.activity();
-        if !activity.is_empty() {
-            lines.push(quiet(activity));
-        }
-        lines.extend(self.notices.iter().map(|notice| quiet(single_line(notice))));
-        if let Some(reply) = self.reply {
-            let rows = markdown_rows(reply, width.saturating_sub(2).max(1), theme);
-            let more = rows.len().saturating_sub(REPLY);
-            for (index, row) in rows.into_iter().take(REPLY).enumerate() {
-                let marker = if index == 0 {
-                    Span::styled("• ", theme.dim)
-                } else {
-                    Span::raw("  ")
-                };
-                let mut spans = vec![marker];
-                spans.extend(row.spans);
-                lines.push(Line::from(spans));
-            }
-            if more > 0 {
-                lines.push(Line::from(vec![
-                    Span::raw("  "),
-                    Span::styled(
-                        format!("… {more} more {}", plural(more, "line")),
-                        theme.dim.add_modifier(Modifier::ITALIC),
-                    ),
-                ]));
-            }
-        }
-        lines
+        self.user.is_none() && !self.has_activity
     }
 }
 
@@ -1056,13 +978,12 @@ fn turns(parts: &[Part]) -> Vec<Turn<'_>> {
                 &mut turn,
                 Turn {
                     user: Some(text),
-                    ..Turn::default()
+                    has_activity: false,
                 },
             )),
-            Part::Assistant(text) => turn.reply = Some(text),
-            Part::Call { name, arguments } => turn.calls.push(call(name, arguments)),
-            Part::Compaction(_) => turn.compacted = true,
-            Part::Notice(text) => turn.notices.push(text),
+            Part::Assistant(_) | Part::Call { .. } | Part::Compaction(_) | Part::Notice(_) => {
+                turn.has_activity = true
+            }
             Part::Output(_) => {}
         }
     }
@@ -1071,18 +992,58 @@ fn turns(parts: &[Part]) -> Vec<Turn<'_>> {
     turns
 }
 
-/// A finished call, as the tool cells describe one.
-fn call(name: &str, arguments: &Value) -> Tool {
-    let mut tool = Tool::new(String::new(), name.to_owned(), arguments.clone());
-    tool.output = Some(Value::Null);
-    tool
+fn toolbar_group(
+    label: &str,
+    options: [&'static str; 2],
+    active: bool,
+    focused: bool,
+    theme: &Theme,
+) -> Vec<Span<'static>> {
+    let label_style = if focused {
+        theme.accent.add_modifier(Modifier::BOLD)
+    } else {
+        theme.dim
+    };
+    let mut spans = vec![Span::styled(format!("{label} "), label_style)];
+    for (index, option) in options.into_iter().enumerate() {
+        if index > 0 {
+            spans.push(Span::raw("  "));
+        }
+        let style = if (index == 1) == active {
+            Style::default().add_modifier(Modifier::BOLD)
+        } else {
+            theme.dim
+        };
+        spans.push(Span::styled(option, style));
+    }
+    spans
 }
 
-/// `›` and the title, bold when selected.
-fn heading(session: &Summary, selected: bool, theme: &Theme) -> Vec<Span<'static>> {
+fn narrow_meta(
+    folder: Option<&str>,
+    folder_width: usize,
+    date: &str,
+    date_width: usize,
+    tone: Style,
+) -> Vec<Span<'static>> {
+    let mut right = Vec::new();
+    if let Some(folder) = folder {
+        let cell = wrap::fit(
+            vec![Span::styled(folder.to_owned(), tone)],
+            folder_width,
+            true,
+        );
+        let used = wrap::line_width(&cell);
+        right.extend(cell.spans);
+        right.push(Span::raw(" ".repeat(folder_width - used + 2)));
+    }
+    right.push(Span::styled(format!("{date:>date_width$}"), tone));
+    right
+}
+
+fn session_title(session: &Summary, selected: bool, theme: &Theme) -> Vec<Span<'static>> {
     let bold = Style::default().add_modifier(Modifier::BOLD);
     vec![
-        Span::raw("  "),
         if selected {
             Span::styled("› ", theme.accent.add_modifier(Modifier::BOLD))
         } else {
@@ -1095,13 +1056,311 @@ fn heading(session: &Summary, selected: bool, theme: &Theme) -> Vec<Span<'static
     ]
 }
 
+fn session_row(
+    session: &Summary,
+    right: Vec<Span<'static>>,
+    width: usize,
+    selected: bool,
+    theme: &Theme,
+) -> Line<'static> {
+    let base = if selected {
+        theme.selection()
+    } else {
+        Style::default()
+    };
+    if width < 5 {
+        return pad(
+            wrap::fit(session_title(session, selected, theme), width, true),
+            width,
+            base,
+        );
+    }
+    let content_width = width - 4;
+    let inner = sheet::split(
+        session_title(session, selected, theme),
+        right,
+        content_width,
+    );
+    let fill = content_width.saturating_sub(wrap::line_width(&inner));
+    let mut spans = vec![Span::raw(" "), Span::styled(" ", base)];
+    for span in inner.spans {
+        spans.push(Span::styled(span.content, base.patch(span.style)));
+    }
+    spans.push(Span::styled(" ".repeat(fill + 1), base));
+    spans.push(Span::raw(" "));
+    Line::from(spans)
+}
+
+fn digest_budget(prompts: usize, reply: usize, room: usize) -> (usize, usize, bool) {
+    if prompts == 0 {
+        return (0, reply.min(room), false);
+    }
+    if reply == 0 {
+        return (prompts.min(room), 0, false);
+    }
+    if prompts + 1 + reply <= room {
+        return (prompts, reply, true);
+    }
+    if room <= 2 {
+        return (1, reply.min(room.saturating_sub(1)), false);
+    }
+    let avail = room - 1;
+    let max_reply = avail.saturating_sub(prompts.min(2)).max(1);
+    let reply_rows = reply.min(max_reply);
+    let prompt_rows = prompts.min(avail.saturating_sub(reply_rows));
+    (prompt_rows, reply_rows, true)
+}
+
+fn prompt_line(index: usize, text: &str, width: usize, theme: &Theme) -> Line<'static> {
+    wrap::fit(
+        vec![
+            Span::styled(format!("{}. ", index + 1), theme.dim),
+            Span::raw(text.to_owned()),
+        ],
+        width,
+        true,
+    )
+}
+
+fn outline_lines(
+    prompts: &[String],
+    budget: usize,
+    width: usize,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    if budget == 0 || prompts.is_empty() {
+        return Vec::new();
+    }
+    if prompts.len() <= budget {
+        return prompts
+            .iter()
+            .enumerate()
+            .map(|(index, text)| prompt_line(index, text, width, theme))
+            .collect();
+    }
+    if budget == 1 {
+        return vec![prompt_line(0, &prompts[0], width, theme)];
+    }
+    let tail = budget - 2;
+    let skipped = prompts.len() - 1 - tail;
+    let mut lines = vec![prompt_line(0, &prompts[0], width, theme)];
+    lines.push(wrap::fit(
+        vec![Span::styled(
+            format!("… {skipped} more {}", plural(skipped, "prompt")),
+            theme.dim.add_modifier(Modifier::ITALIC),
+        )],
+        width,
+        true,
+    ));
+    let start = prompts.len() - tail;
+    for (offset, text) in prompts[start..].iter().enumerate() {
+        lines.push(prompt_line(start + offset, text, width, theme));
+    }
+    lines
+}
+
+fn latest_reply(parts: &[Part], width: usize, theme: &Theme) -> Vec<Line<'static>> {
+    parts
+        .iter()
+        .rev()
+        .find_map(|part| match part {
+            Part::Assistant(text) => {
+                let lines = reply_summary_lines(text, width, theme);
+                (!lines.is_empty()).then_some(lines)
+            }
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+struct ActivityTally {
+    verb: &'static str,
+    noun: Option<&'static str>,
+    count: usize,
+}
+
+fn tally_activity(parts: &[Part]) -> (Vec<ActivityTally>, bool) {
+    let mut counts: Vec<ActivityTally> = Vec::new();
+    let mut compacted = false;
+    for part in parts {
+        match part {
+            Part::Call { name, arguments } => {
+                let (verb, noun) = tools::tally(&call(name, arguments));
+                match counts
+                    .iter_mut()
+                    .find(|entry| entry.verb == verb && entry.noun == noun)
+                {
+                    Some(entry) => entry.count += 1,
+                    None => counts.push(ActivityTally {
+                        verb,
+                        noun,
+                        count: 1,
+                    }),
+                }
+            }
+            Part::Compaction(_) => compacted = true,
+            _ => {}
+        }
+    }
+    (counts, compacted)
+}
+
+fn activity_summary(parts: &[Part], width: usize, theme: &Theme) -> Vec<Line<'static>> {
+    let (counts, compacted) = tally_activity(parts);
+    let mut items: Vec<String> = counts
+        .into_iter()
+        .map(|entry| match entry.noun {
+            Some(noun) => format!(
+                "{} {} {}",
+                entry.verb,
+                entry.count,
+                plural(entry.count, noun)
+            ),
+            None => entry.verb.to_owned(),
+        })
+        .collect();
+    if compacted {
+        items.push("Context compacted".into());
+    }
+    if items.is_empty() {
+        return Vec::new();
+    }
+    vec![wrap::fit(
+        vec![
+            Span::styled("◦ ", theme.dim),
+            Span::styled(items.join(" · "), theme.dim),
+        ],
+        width,
+        true,
+    )]
+}
+
+fn reply_summary_lines(reply: &str, width: usize, theme: &Theme) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    let indent = [Span::raw("  ")];
+    for paragraph in markdown_plain(reply) {
+        let first = if lines.is_empty() {
+            [Span::styled("• ", theme.dim)]
+        } else {
+            [Span::raw("  ")]
+        };
+        lines.extend(wrap::wrap(
+            &[Span::styled(paragraph, theme.secondary)],
+            width,
+            &first,
+            &indent,
+        ));
+    }
+    clip(lines, REPLY_LINES, width)
+}
+
+fn ends_summary_line(end: pulldown_cmark::TagEnd) -> bool {
+    matches!(
+        end,
+        pulldown_cmark::TagEnd::Paragraph
+            | pulldown_cmark::TagEnd::Heading(_)
+            | pulldown_cmark::TagEnd::Item
+            | pulldown_cmark::TagEnd::CodeBlock
+            | pulldown_cmark::TagEnd::TableRow
+    )
+}
+
+fn push_summary_line(lines: &mut Vec<String>, current: &mut String) {
+    let trimmed = current.split_whitespace().collect::<Vec<_>>().join(" ");
+    if !trimmed.is_empty() {
+        lines.push(trimmed);
+    }
+    current.clear();
+}
+
+fn append_summary_text(lines: &mut Vec<String>, current: &mut String, text: &str) {
+    for (index, segment) in text.split('\n').enumerate() {
+        if index > 0 {
+            push_summary_line(lines, current);
+        }
+        current.push_str(segment);
+    }
+}
+
+fn markdown_plain(text: &str) -> Vec<String> {
+    use pulldown_cmark::{Event, Options, Parser, TagEnd};
+    let source = plain(text);
+    let options = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH;
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    for event in Parser::new_ext(&source, options) {
+        match event {
+            Event::Text(part) | Event::Code(part) => {
+                append_summary_text(&mut lines, &mut current, &part);
+            }
+            Event::SoftBreak | Event::End(TagEnd::TableCell) => current.push(' '),
+            Event::HardBreak => push_summary_line(&mut lines, &mut current),
+            Event::End(end) if ends_summary_line(end) => {
+                push_summary_line(&mut lines, &mut current);
+            }
+            _ => {}
+        }
+    }
+    push_summary_line(&mut lines, &mut current);
+    lines
+}
+
+fn append_transcript_hint(
+    lines: &mut Vec<Line<'static>>,
+    width: usize,
+    rows: usize,
+    theme: &Theme,
+) {
+    if !lines.is_empty() && lines.len() + 2 <= rows {
+        lines.push(Line::default());
+    }
+    lines.push(wrap::fit(
+        vec![
+            Span::styled("ctrl+t", theme.secondary),
+            Span::styled(" to view full conversation", theme.dim),
+        ],
+        width,
+        true,
+    ));
+}
+
+fn compose_digest(
+    prompts: &[String],
+    reply: &[Line<'static>],
+    width: usize,
+    rows: usize,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    let content_room = rows.saturating_sub(1).max(1);
+    let (prompt_rows, reply_rows, gap) = digest_budget(prompts.len(), reply.len(), content_room);
+    let mut lines = outline_lines(prompts, prompt_rows, width, theme);
+    if gap {
+        lines.push(Line::default());
+    }
+    if reply_rows > 0 {
+        lines.extend(clip(reply.to_vec(), reply_rows, width));
+    }
+    if rows >= 2 || lines.is_empty() {
+        append_transcript_hint(&mut lines, width, rows, theme);
+    }
+    lines
+}
+
+/// A finished call, as the tool cells describe one.
+fn call(name: &str, arguments: &Value) -> Tool {
+    let mut tool = Tool::new(String::new(), name.to_owned(), arguments.clone());
+    tool.output = Some(Value::Null);
+    tool
+}
+
 /// At most `rows` lines, the last one ending in `…` when more were cut.
 fn clip(mut lines: Vec<Line<'static>>, rows: usize, width: usize) -> Vec<Line<'static>> {
     if lines.len() > rows {
         lines.truncate(rows);
         if let Some(last) = lines.pop() {
             let mut spans = last.spans;
-            spans.push(Span::raw("…"));
+            let style = spans.last().map_or_else(Style::default, |span| span.style);
+            spans.push(Span::styled("…", style));
             lines.push(wrap::fit(spans, width, true));
         }
     }
@@ -1267,16 +1526,434 @@ fn civil(time: u64) -> (i64, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::palette::ColorLevel;
+
+    const REFERENCE: u64 = 1_800_000_000_000;
+
+    fn test_theme() -> Theme {
+        Theme::fixture(ColorLevel::TrueColor, false)
+    }
+
+    fn summary(id: &str, cwd: &str, title: &str, modified_min: u64, created_min: u64) -> Summary {
+        Summary {
+            path: PathBuf::from(format!("/sessions/{id}.jsonl")),
+            id: id.into(),
+            cwd: PathBuf::from(cwd),
+            created_at: REFERENCE - created_min * 60_000,
+            modified: REFERENCE - modified_min * 60_000,
+            first_message: title.into(),
+            text: title.into(),
+        }
+    }
+
+    fn line_text(line: &Line<'_>) -> String {
+        line.spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect::<String>()
+    }
+
+    fn picker_with(sessions: Vec<Summary>, preview: Option<(&str, Vec<Part>)>) -> Resume {
+        let mut resume = Resume::new(1, false, PathBuf::from("/work/app"), None, REFERENCE);
+        resume.loaded(Loaded::List {
+            all: false,
+            sessions: Ok(sessions),
+        });
+        if let Some((id, parts)) = preview {
+            resume.loaded(Loaded::Preview {
+                path: PathBuf::from(format!("/sessions/{id}.jsonl")),
+                parts: Ok(parts),
+            });
+        }
+        resume
+    }
 
     #[test]
     fn dates_are_relative_then_absolute() {
-        let reference = 1_800_000_000_000;
-        let ago = |minutes: u64| relative(reference - minutes * 60_000, reference);
+        let ago = |minutes: u64| relative(REFERENCE - minutes * 60_000, REFERENCE);
         assert_eq!(
             [ago(0), ago(5), ago(125), ago(3 * 1440), ago(31 * 1440)],
             ["now", "5m ago", "2h ago", "3d ago", "2026-12-15"]
         );
-        assert_eq!(relative(0, reference), "unknown");
+        assert_eq!(relative(0, REFERENCE), "unknown");
         assert_eq!(civil(951_782_400_000), (2000, 2, 29));
+    }
+
+    #[test]
+    fn empty_search_shows_dim_placeholder_without_reversed_cursor() {
+        let theme = test_theme();
+        let mut resume = picker_with(vec![summary("a1", "/work/app", "fix login", 5, 60)], None);
+        let lines = resume.render(114, 20, &theme);
+        let search_row = &lines[1];
+        assert!(
+            line_text(search_row).starts_with("  Search  type to filter…"),
+            "{}",
+            line_text(search_row)
+        );
+        assert!(
+            !search_row
+                .spans
+                .iter()
+                .any(|span| span.style.add_modifier.contains(Modifier::REVERSED)),
+            "empty search placeholder must not reverse-highlight any character: {search_row:?}"
+        );
+        assert!(
+            search_row
+                .spans
+                .iter()
+                .any(|span| span.content.contains("type to filter…")
+                    && span.style.fg == theme.dim.fg),
+            "placeholder should use dim tone: {search_row:?}"
+        );
+
+        resume.key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+        let lines = resume.render(114, 20, &theme);
+        assert!(
+            lines[1]
+                .spans
+                .iter()
+                .any(|span| span.style.add_modifier.contains(Modifier::REVERSED)),
+            "non-empty search should render the cursor: {:?}",
+            lines[1]
+        );
+    }
+
+    #[test]
+    fn toolbar_omits_radio_bullets_and_styles_active_and_focused_groups() {
+        let theme = test_theme();
+        let mut resume = picker_with(vec![summary("a1", "/work/app", "fix login", 5, 60)], None);
+        let lines = resume.render(114, 30, &theme);
+        let row = &lines[1];
+        let text = line_text(row);
+        assert!(!text.contains('●') && !text.contains('○'), "{text}");
+        assert!(
+            text.trim_end()
+                .ends_with("Scope This folder  All    Sort Updated  Created"),
+            "{text}"
+        );
+        assert_eq!(wrap::width(text.trim_end()), 112, "2-cell right margin");
+
+        let style_of = |row: &Line<'_>, needle: &str| {
+            row.spans
+                .iter()
+                .find(|span| span.content.as_ref() == needle)
+                .unwrap_or_else(|| panic!("missing span {needle:?} in {row:?}"))
+                .style
+        };
+        assert_eq!(
+            style_of(row, "Scope "),
+            theme.accent.add_modifier(Modifier::BOLD)
+        );
+        assert_eq!(style_of(row, "Sort "), theme.dim);
+        assert!(
+            style_of(row, "This folder")
+                .add_modifier
+                .contains(Modifier::BOLD)
+        );
+        assert_eq!(style_of(row, "All"), theme.dim);
+        assert!(
+            style_of(row, "Updated")
+                .add_modifier
+                .contains(Modifier::BOLD)
+        );
+        assert_eq!(style_of(row, "Created"), theme.dim);
+
+        resume.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        resume.key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        let lines = resume.render(114, 30, &theme);
+        let row = &lines[1];
+        assert_eq!(style_of(row, "Scope "), theme.dim);
+        assert_eq!(
+            style_of(row, "Sort "),
+            theme.accent.add_modifier(Modifier::BOLD)
+        );
+        assert_eq!(style_of(row, "Updated"), theme.dim);
+        assert!(
+            style_of(row, "Created")
+                .add_modifier
+                .contains(Modifier::BOLD)
+        );
+    }
+
+    #[test]
+    fn detail_metadata_deduplicates_folder_and_identical_timestamps() {
+        let theme = test_theme();
+        let right_of = |lines: &[Line<'_>]| -> Vec<String> {
+            lines
+                .iter()
+                .filter_map(|line| {
+                    let full = line_text(line);
+                    full.split_once('│')
+                        .map(|(_, right)| right.trim().to_owned())
+                })
+                .collect()
+        };
+
+        let mut same_time = picker_with(
+            vec![summary("a1", "/work/app", "quick task", 5, 5)],
+            Some(("a1", vec![Part::User("quick task".into())])),
+        );
+        let right = right_of(&same_time.render(114, 20, &theme));
+        assert_eq!(right[1], "1 turn · updated 5m ago", "{right:#?}");
+        assert!(!right[1].contains("/work/app"));
+        assert!(!right[1].contains("created"));
+
+        let mut diff_time = picker_with(
+            vec![summary("a1", "/work/app", "long task", 5, 3 * 1440)],
+            Some(("a1", vec![Part::User("long task".into())])),
+        );
+        let right = right_of(&diff_time.render(114, 20, &theme));
+        assert_eq!(
+            right[1], "1 turn · updated 5m ago · created 3d ago",
+            "{right:#?}"
+        );
+        assert!(!right[1].contains("/work/app"));
+
+        let mut all_same = picker_with(vec![summary("a1", "/work/app", "old task", 10, 60)], None);
+        all_same.key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        all_same.loaded(Loaded::List {
+            all: true,
+            sessions: Ok(vec![summary("b2", "/elsewhere/site", "fresh task", 1, 1)]),
+        });
+        let right = right_of(&all_same.render(114, 20, &theme));
+        assert_eq!(right[1], "/elsewhere/site · updated 1m ago", "{right:#?}");
+        assert!(!right[1].contains("created"));
+    }
+
+    #[test]
+    fn detail_renders_numbered_prompt_outline_and_four_line_plain_reply_summary() {
+        let theme = test_theme();
+        let long_reply = "\
+## Summary\n\n\
+Done: **validated** the `email` field across login and signup flows.\n\n\
+Added unit tests covering empty passwords, malformed addresses, and unicode local parts.\n\n\
+Updated error banners in the form component so users see field-level hints immediately.\n\n\
+Verified all integration suites pass without regressions across wide and narrow viewports.\n\n\
+Extra trailing paragraph that must be clipped out of the four-line summary.";
+        let parts = vec![
+            Part::User("first prompt about login validation and a very long explanation that should truncate cleanly on one line".into()),
+            Part::Assistant("earlier reply that should not be shown".into()),
+            Part::User("second prompt asking for regression tests".into()),
+            Part::Assistant(long_reply.into()),
+        ];
+        let mut resume = picker_with(
+            vec![summary("a1", "/work/app", "fix login", 5, 120)],
+            Some(("a1", parts)),
+        );
+        let lines = resume.render(114, 24, &theme);
+        let right: Vec<String> = lines
+            .iter()
+            .filter_map(|line| {
+                let full = line_text(line);
+                full.split_once('│')
+                    .map(|(_, right)| right.trim().to_owned())
+            })
+            .collect();
+
+        assert!(
+            right[2].starts_with("───"),
+            "divider below meta: {right:#?}"
+        );
+        assert!(right[3].is_empty(), "blank line below divider: {right:#?}");
+        assert!(right[4].starts_with("1. first prompt"), "{right:#?}");
+        assert!(
+            right[4].ends_with('…'),
+            "long prompt truncates to 1 line: {right:#?}"
+        );
+        assert_eq!(
+            right[5], "2. second prompt asking for regression tests",
+            "{right:#?}"
+        );
+        assert!(right[6].is_empty(), "gap before latest reply: {right:#?}");
+
+        let hint_index = right
+            .iter()
+            .position(|row| row.contains("ctrl+t"))
+            .unwrap_or_else(|| panic!("missing ctrl+t hint in {right:#?}"));
+        let reply_rows: Vec<&String> = right[7..hint_index]
+            .iter()
+            .filter(|row| !row.is_empty())
+            .collect();
+        assert_eq!(
+            reply_rows.len(),
+            4,
+            "latest reply capped at 4 lines: {right:#?}"
+        );
+        let joined_reply = reply_rows
+            .iter()
+            .map(|s| s.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            !joined_reply.contains("**") && !joined_reply.contains("##"),
+            "reply summary must be plain text: {joined_reply}"
+        );
+        assert!(
+            !joined_reply.contains("earlier reply"),
+            "must show latest reply only: {joined_reply}"
+        );
+        assert!(
+            reply_rows.last().is_some_and(|row| row.ends_with('…')),
+            "clipped reply ends with ellipsis: {reply_rows:#?}"
+        );
+
+        let mut many_parts = Vec::new();
+        for n in 1..=12 {
+            many_parts.push(Part::User(format!("turn {n} prompt")));
+            many_parts.push(Part::Assistant(format!("reply {n}")));
+        }
+        let mut long_resume = picker_with(
+            vec![summary("m1", "/work/app", "many turns", 2, 120)],
+            Some(("m1", many_parts)),
+        );
+        let lines = long_resume.render(114, 16, &theme);
+        assert_eq!(lines.len(), 16);
+        let right: Vec<String> = lines
+            .iter()
+            .filter_map(|line| {
+                let full = line_text(line);
+                full.split_once('│')
+                    .map(|(_, right)| right.trim().to_owned())
+            })
+            .collect();
+        assert!(
+            right.iter().any(|row| row.starts_with("1. turn 1")),
+            "{right:#?}"
+        );
+        assert!(
+            right.iter().any(|row| row.contains("more prompt")),
+            "{right:#?}"
+        );
+        assert!(
+            right.iter().any(|row| row.contains("reply 12")),
+            "{right:#?}"
+        );
+        assert!(right.iter().any(|row| row.contains("ctrl+t")), "{right:#?}");
+    }
+
+    #[test]
+    fn wide_layout_has_symmetrical_margins_42_58_split_and_single_line_rows() {
+        let theme = test_theme();
+        let mut resume = picker_with(
+            vec![
+                summary("a1", "/work/app", "fix login", 5, 120),
+                summary("b2", "/work/app", "write release notes", 120, 240),
+            ],
+            Some((
+                "a1",
+                vec![
+                    Part::User("fix login".into()),
+                    Part::Assistant("Done.".into()),
+                ],
+            )),
+        );
+        let width = 114;
+        let lines = resume.render(width, 20, &theme);
+        assert_eq!(lines.len(), 20);
+
+        assert_eq!(wrap::width(line_text(&lines[1]).trim_end()), width - 2);
+        assert_eq!(wrap::width(line_text(&lines[19]).trim_end()), width - 2);
+
+        let left_cols = width * 42 / 100;
+        let first_session_line = &lines[3];
+        let first_text = line_text(first_session_line);
+        let (left_part, right_part) = first_text.split_once('│').expect("wide split divider");
+        assert_eq!(wrap::width(left_part), left_cols);
+        assert!(left_part.starts_with("  › fix login"));
+        assert!(
+            left_part.ends_with("5m ago  "),
+            "2 spaces before │: {left_part:?}"
+        );
+        assert!(
+            right_part.starts_with("  fix login"),
+            "2 spaces after │: {right_part:?}"
+        );
+
+        let second_text = line_text(&lines[4]);
+        let (second_left, _) = second_text.split_once('│').expect("second row divider");
+        assert!(second_left.starts_with("    write release notes"));
+        assert!(second_left.ends_with("2h ago  "), "{second_left:?}");
+
+        let divider_row = line_text(&lines[5]);
+        assert_eq!(
+            wrap::width(divider_row.trim_end()),
+            width - 2,
+            "right pane rule keeps 2-cell right margin: {divider_row:?}"
+        );
+
+        let selected_bg = theme.selection().bg;
+        let mut col = 0;
+        let mut highlighted = Vec::new();
+        for span in &first_session_line.spans {
+            let w = wrap::width(&span.content);
+            if span.style.bg == selected_bg && selected_bg.is_some() {
+                highlighted.push(col..col + w);
+            }
+            col += w;
+        }
+        assert_eq!(
+            highlighted.first().map(|r| r.start),
+            Some(1),
+            "1-cell left outer margin before highlight: {highlighted:?}"
+        );
+        assert_eq!(
+            highlighted.last().map(|r| r.end),
+            Some(left_cols - 1),
+            "1-cell right outer margin before │: {highlighted:?}"
+        );
+    }
+
+    #[test]
+    fn tool_only_session_falls_back_to_activity_summary_and_ctrl_t_opens_full_transcript() {
+        let theme = test_theme();
+        let parts = vec![
+            Part::User("run tests".into()),
+            Part::Call {
+                name: "bash".into(),
+                arguments: serde_json::json!({"command": "cargo test"}),
+            },
+            Part::Output("all passed".into()),
+        ];
+        let mut resume = picker_with(
+            vec![summary("t1", "/work/app", "run tests", 3, 10)],
+            Some(("t1", parts)),
+        );
+        let right: Vec<String> = resume
+            .render(114, 18, &theme)
+            .iter()
+            .filter_map(|line| {
+                line_text(line)
+                    .split_once('│')
+                    .map(|(_, r)| r.trim().to_owned())
+            })
+            .collect();
+        assert!(right.iter().any(|row| row == "1. run tests"), "{right:#?}");
+        assert!(
+            right.iter().any(|row| row == "◦ Ran 1 command"),
+            "tool-only fallback summary: {right:#?}"
+        );
+        assert!(right.iter().any(|row| row.contains("ctrl+t")), "{right:#?}");
+
+        resume.key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
+        let full: Vec<String> = resume
+            .render(114, 18, &theme)
+            .iter()
+            .map(|line| line_text(line).trim_end().to_owned())
+            .collect();
+        assert!(
+            full[0].starts_with("── Transcript · run tests "),
+            "{full:#?}"
+        );
+        assert!(full.iter().any(|row| row == "› run tests"), "{full:#?}");
+        assert!(
+            full.iter().any(|row| row == "◦ Ran cargo test"),
+            "{full:#?}"
+        );
+        assert!(full.iter().any(|row| row == "  all passed"), "{full:#?}");
+        assert_eq!(
+            wrap::width(full[17].trim_end()),
+            112,
+            "full hints 2-cell right margin"
+        );
     }
 }

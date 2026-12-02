@@ -2069,12 +2069,14 @@ fn resume_picker_filters_sorts_and_switches_to_the_chosen_session() {
     let rows = page(&mut app, 20);
     assert!(rows[0].starts_with("── Resume ") && rows[0].ends_with(" 2 sessions ──"));
     assert!(
-        rows[1].ends_with("Scope ● This folder  ○ All    Sort ● Updated  ○ Created"),
+        rows[1].ends_with("Scope This folder  All    Sort Updated  Created"),
         "{rows:#?}"
     );
     let first = at(&rows, "fix the login form").unwrap_or_default();
-    assert!(rows[first].starts_with("  › fix the login form"));
-    assert!(rows[first + 1].starts_with("    5m ago "), "{rows:#?}");
+    assert!(
+        rows[first].starts_with("  › fix the login form") && rows[first].contains("5m ago  │"),
+        "{rows:#?}"
+    );
     assert!(row(&rows, "write release notes").starts_with("    write"));
     assert!(rows.iter().any(|r| r.ends_with("1 / 2")));
 
@@ -2090,7 +2092,10 @@ fn resume_picker_filters_sorts_and_switches_to_the_chosen_session() {
     app.key(key(KeyCode::Tab));
     app.key(key(KeyCode::Right));
     let rows = page(&mut app, 20);
-    assert!(rows[1].ends_with("Sort ○ Updated  ● Created"), "{rows:#?}");
+    assert!(
+        rows[1].ends_with("Sort Updated  Created") && !rows[1].contains('●'),
+        "{rows:#?}"
+    );
     assert!(
         at(&rows, "write release notes") < at(&rows, "fix the login form"),
         "newest created first"
@@ -2130,7 +2135,7 @@ fn resume_picker_filters_sorts_and_switches_to_the_chosen_session() {
     let chosen = at(&rows, "tune the build").unwrap_or_default();
     assert!(
         rows[chosen].starts_with("  › tune the build")
-            && rows[chosen + 1].starts_with("    elsewhere · 1m ago "),
+            && rows[chosen].contains("elsewhere · 1m ago  │"),
         "{rows:#?}"
     );
 
@@ -2214,9 +2219,9 @@ fn startup_picker_previews_read_only_and_leaving_starts_a_new_session() {
     );
     let rows = page(&mut app, 30);
     for expected in [
-        "  › fix the login form",
-        "    ◦ Explored 1 file",
+        "  1. fix the login form",
         "  • Done: validated the email.",
+        "  ctrl+t to view full conversation",
     ] {
         assert!(rows.contains(&expected.to_owned()), "{expected}: {rows:#?}");
     }
@@ -2436,7 +2441,9 @@ fn resume_layouts() {
                     },
                     Part::Output("14 passed".into()),
                     Part::Compaction("earlier work".into()),
-                    Part::Assistant("Done: the form now checks the email.".into()),
+                    Part::Assistant("Added email validation.".into()),
+                    Part::User("add regression tests for empty passwords".into()),
+                    Part::Assistant("Done: the form now checks the email and tests pass.".into()),
                 ]),
             },
         );
