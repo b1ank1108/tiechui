@@ -2,6 +2,13 @@
 
 use std::path::Path;
 
+pub(crate) fn read_only_unit(unit: &crate::bash::Unit) -> bool {
+    match unit.read_only {
+        Some(value) => value,
+        None => unit.argv.as_deref().is_some_and(read_only),
+    }
+}
+
 pub(crate) fn read_only(argv: &[String]) -> bool {
     let Some((head, args)) = argv.split_first() else {
         return false;
@@ -41,7 +48,7 @@ pub(crate) fn read_only(argv: &[String]) -> bool {
             )
         }),
         Some("git") => git(args),
-        _ => false,
+        _ => crate::powershell::is_read_only_argv(argv),
     }
 }
 
@@ -115,6 +122,8 @@ mod tests {
             "git log --oneline -5",
             "git config --get user.name",
             "git stash list",
+            "Get-Content README.md",
+            "Get-Location",
         ] {
             assert!(check(command), "{command}");
         }
@@ -142,6 +151,9 @@ mod tests {
             "git commit -m x",
             "tree -o out",
             "python3 -c print(1)",
+            "Get-Content Env:PATH",
+            "Get-Content *.env",
+            "powershell -EncodedCommand abc",
         ] {
             assert!(!check(command), "{command}");
         }

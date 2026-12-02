@@ -3376,3 +3376,295 @@ async fn broad_bash_allow_still_gates_unresolved_writes_when_write_paths_are_gua
     );
     assert_eq!(f_open.asks(), 0);
 }
+
+#[tokio::test]
+async fn powershell_read_only_cmdlets_and_wrappers_fast_pass_and_enforce_path_rules() {
+    let f = Fixture::new(None);
+    for command in [
+        "Get-Content README.md",
+        "get-content 'README.md'",
+        r#"Get-Content -Path ".\README.md" -TotalCount 20"#,
+        r"Get-Content -LiteralPath src\lib.rs -Raw",
+        "Get-ChildItem",
+        "Get-ChildItem -Path src -Recurse -File",
+        r"Get-ChildItem src\*.rs",
+        "Get-Item Cargo.toml",
+        r#"Select-String -Pattern "TODO" -Path README.md"#,
+        r#"Select-String "foo.*" README.md"#,
+        r#"Get-Content README.md | Select-String "TODO""#,
+        "Test-Path Cargo.toml",
+        "Get-Location",
+        "Resolve-Path README.md",
+        r#"Get-Date -Format "yyyy-MM-dd""#,
+        "Get-ChildItem src | Measure-Object",
+        "Get-ChildItem src | Sort-Object Name | Select-Object -First 5 Name",
+        "[System.IO.File]::ReadAllText('README.md')",
+        r#"powershell -NoProfile -Command "Get-Content README.md""#,
+        r#"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "Get-ChildItem""#,
+        r#"pwsh -c "Get-Location""#,
+        r"pwsh.exe -NoLogo -NoProfile -c 'Get-Content README.md | Select-String TODO'",
+        r#"pwsh -NoProfile -Command "Test-Path Cargo.toml""#,
+        r#"pwsh -NoProfile -Command "git status""#,
+        "Get-Content .env",
+    ] {
+        assert_eq!(f.bash(command).await, BeforeToolCall::Allow, "{command}");
+    }
+    assert_eq!(f.asks(), 0);
+
+    for outside in [
+        "Get-Content ../outside.txt",
+        r"Get-ChildItem ..\outside\*.rs",
+        r#"powershell -NoProfile -Command "Get-Content ../outside.txt""#,
+        "[System.IO.File]::ReadAllText('../outside.txt')",
+    ] {
+        let before = f.asks();
+        let reason = denied(f.bash(outside).await);
+        assert!(
+            reason.contains("'external_directory_read'"),
+            "{outside}: {reason}"
+        );
+        assert_eq!(f.asks(), before + 1, "{outside}");
+    }
+
+    let f_deny_path = Fixture::new(Some(json!([allow(), rule("path", "*.env", "deny")])));
+    for command in [
+        "Get-Content .env",
+        r"Get-Content .\.env",
+        r#"powershell -NoProfile -Command "Get-Content .env""#,
+    ] {
+        let reason = denied(f_deny_path.bash(command).await);
+        assert!(
+            reason.contains("Denied by policy") && reason.contains("'path_read'"),
+            "{command}: {reason}"
+        );
+    }
+    assert_eq!(f_deny_path.asks(), 0);
+
+    let f_deny_ps = Fixture::new(Some(json!([rule("bash", "powershell *", "deny")])));
+    let reason = denied(
+        f_deny_ps
+            .bash(r#"powershell -NoProfile -Command "Get-Content README.md""#)
+            .await,
+    );
+    assert!(reason.contains("Denied by policy"), "{reason}");
+    assert_eq!(f_deny_ps.asks(), 0);
+
+    let mut f_invalid = Fixture::new(None);
+    let module = PermissionsModule::with_requester(
+        f_invalid.cwd.clone(),
+        f_invalid.home.clone(),
+        f_invalid.prompter.clone(),
+    );
+    let mut config = ModuleConfig::default();
+    config.permissions.project_invalid = true;
+    f_invalid.registry = Registry::from_modules(&[&module], &config).unwrap();
+    for command in [
+        "Get-Content README.md",
+        r#"pwsh -NoProfile -Command "Get-Content README.md""#,
+    ] {
+        let before = f_invalid.asks();
+        denied(f_invalid.bash(command).await);
+        assert_eq!(f_invalid.asks(), before + 1, "{command}");
+    }
+}
+
+#[tokio::test]
+async fn powershell_dangerous_syntax_and_bypasses_fail_closed() {
+    let f = Fixture::new(None);
+    for command in [
+        "Get-Content Env:PATH",
+        "Get-ChildItem Env:",
+        r"Get-ChildItem HKLM:\SOFTWARE",
+        r"Get-Item HKCU:\Software",
+        r"Get-ChildItem Cert:\CurrentUser\My",
+        "Get-Item Function:prompt",
+        "Get-Item Alias:ls",
+        "Get-Item Variable:HOME",
+        r"Get-ChildItem WSMan:\localhost",
+        r"Get-Content FileSystem::C:\README.md",
+        "Get-Content README.md:secret",
+        "Get-Content C:relative.txt",
+        r#"pwsh -NoProfile -Command "Get-Content Env:PATH""#,
+        r"Get-Content \\host\share\file.txt",
+        "Get-Content //host/share/file.txt",
+        r"Get-ChildItem \\server\share",
+        r#"pwsh -NoProfile -Command "Get-Content \\host\share\file.txt""#,
+        "Get-Content @params",
+        "Get-ChildItem @args",
+        r#"pwsh -NoProfile -Command "Get-Content @params""#,
+        "Get-ChildItem | Where-Object { $_.Length -gt 0 }",
+        "Get-ChildItem | ForEach-Object { $_.Name }",
+        "Get-ChildItem | ? { $_.Name -like '*.rs' }",
+        "Get-ChildItem | % { $_.FullName }",
+        "Get-ChildItem | where Name -eq foo",
+        "Get-ChildItem | foreach Name",
+        "& Get-Content README.md",
+        r". .\script.ps1",
+        "Get-Content $(echo README.md)",
+        "Get-Content @(README.md)",
+        "Get-Content $path",
+        r#"Get-Content "$path""#,
+        r#"Invoke-Expression "Get-Location""#,
+        r#"iex "Get-Location""#,
+        "Invoke-Command -ScriptBlock { Get-Location }",
+        "icm { Get-Location }",
+        "Start-Process notepad",
+        "saps notepad",
+        "Get-Content *.env",
+        "Get-Content -Path foo*",
+        "Get-Content -Path:*.env",
+        "Get-Content ?.env",
+        "Get-Content [a-z].env",
+        "Select-String secret *",
+        "Select-String -Pattern secret -Path *.env",
+        r#"pwsh -NoProfile -Command "Get-Content *.env""#,
+        r#"pwsh -NoProfile -Command "cat *.env""#,
+        "Get-Content 'README.md",
+        r#"Get-Content "README.md"#,
+        "Get-Content `README.md",
+        "G`et-Content README.md",
+        r#"Get-Content "a`nb""#,
+        "Get-Help -Online",
+        "Get-Help -Onl",
+        "Get-Help \u{2013}Online",
+        "Get-Content -Wait README.md",
+        "Get-Content -Stream secret README.md",
+        "Get-Location -PSDrive Env",
+        r#"pwsh -NoProfile -Command "rg secret ../outside""#,
+        r#"pwsh -NoProfile -Command "git diff --no-index a ../outside""#,
+        r#"FOO=1 pwsh -NoProfile -Command "Get-Location""#,
+        "powershell -EncodedCommand ZQBjAGgAbwAgAGgAaQA=",
+        "powershell -enc ZQBjAGgAbwAgAGgAaQA=",
+        "pwsh -e ZQBjAGgAbwAgAGgAaQA=",
+        "pwsh -File script.ps1",
+        "pwsh -Command -",
+        "pwsh -c -",
+        r#"pwsh -WorkingDirectory .. -Command "Get-Location""#,
+        r#"pwsh -NoExit -Command "Get-Location""#,
+        "pwsh",
+        "Get-ChildItem | Remove-Item",
+        "Get-Content README.md | Out-File copy.txt",
+        "Get-Content README.md | Set-Content copy.txt",
+        "Get-Content README.md > copy.txt",
+        "Get-Content README.md >> copy.txt",
+        "Get-Content README.md 2> err.txt",
+        "Get-Content README.md *> all.txt",
+        r#"powershell -NoProfile -Command "Get-Content README.md" > out.txt"#,
+        "Get-Content README.md; Get-Location",
+    ] {
+        let before = f.asks();
+        denied(f.bash(command).await);
+        assert!(f.asks() > before, "{command} must require approval");
+    }
+}
+
+#[tokio::test]
+async fn powershell_write_delete_and_redirection_targets_hit_protected_path() {
+    let f = Fixture::new(Some(json!([allow()])));
+    for safe in [
+        "Get-Content .env",
+        "Get-ChildItem .git",
+        "Copy-Item .env copy.txt",
+        r"Copy-Item -Path .\.env -Destination copy.txt",
+        r"cpi .git\config copy.txt",
+        r#"powershell -NoProfile -Command "Get-Content .env""#,
+        "printf '%s' 'Remove-Item .env is just text'",
+    ] {
+        assert_eq!(f.bash(safe).await, BeforeToolCall::Allow, "{safe}");
+    }
+    assert_eq!(f.asks(), 0);
+
+    for command in [
+        "Remove-Item .env",
+        r"Remove-Item -Path .\.env -Force",
+        r"Remove-Item -LiteralPath '.git\config'",
+        "ri .env",
+        r"del .\.env",
+        "rd .git",
+        "erase .env",
+        "Copy-Item a.txt .git/config",
+        r"Copy-Item a.txt .git\config",
+        r"Copy-Item -Path a.txt -Destination '.git\config'",
+        "cpi a.txt .env",
+        "Move-Item a.txt .tiechui/config.toml",
+        r"Move-Item a.txt .tiechui\config.toml",
+        "Move-Item .env backup.txt",
+        "mi .env backup.txt",
+        "Set-Content -Path .env -Value x",
+        r#"Set-Content .git/config "x""#,
+        r"Set-Content -Path:.\.env -Value x",
+        "sc .env x",
+        r#"Add-Content .env "KEY=1""#,
+        r#"ac -LiteralPath .\.env -Value "KEY=1""#,
+        "Out-File .bashrc",
+        "Get-Content a.txt | Out-File -FilePath .bashrc",
+        "New-Item -Path .env -ItemType File",
+        "New-Item -Path .git -Name hook -ItemType File",
+        "ni .env",
+        "Clear-Content .env",
+        r"clc .\.env",
+        "Rename-Item -Path a.txt -NewName .env",
+        "Rename-Item -Path .env -NewName a.txt",
+        "rni a.txt .env",
+        r#"pwsh -Command "echo hi > .env""#,
+        r#"pwsh -NoProfile -Command "Remove-Item .\.env""#,
+        r#"powershell -NoProfile -Command "Copy-Item a.txt .git\config""#,
+        r#"pwsh -Command "rm .env""#,
+        "Write-Output hi >> .env",
+        "Write-Output hi 2> .env",
+        "Write-Output hi *> .env",
+        r"Write-Output hi 1>> .\.env",
+        "Get-Content a | ForEach-Object { $_ } > .env",
+        r#"pwsh -NoProfile -Command "Get-Content a | ForEach-Object { $_ } > .env""#,
+        r"Get-Content a | ForEach-Object { Remove-Item .\.env }",
+        r#"Get-Content a; Set-Content .git\config "x""#,
+        "Set-Location .git; Remove-Item config",
+        r#"Set-Content "C:\Users\alice\.env" "x""#,
+        "Remove-Item a.txt, .env",
+        "Remove-Item \u{2013}Path .\\.env",
+        "Get-Content \u{201C}a\u{201D}; Remove-Item .env",
+        r"echo hi > .\.env",
+        "env -C .git Remove-Item config",
+        r#"bash -c 'pwsh -Command "Remove-Item .env"'"#,
+    ] {
+        let f = Fixture::new(Some(json!([allow()])));
+        let reason = denied(f.bash(command).await);
+        assert!(reason.contains("'protected_path'"), "{command}: {reason}");
+        assert_eq!(f.asks(), 1, "{command}");
+    }
+
+    let f_deny_inner = Fixture::new(Some(json!([
+        allow(),
+        rule("bash", "Remove-Item *", "deny")
+    ])));
+    let reason = denied(
+        f_deny_inner
+            .bash(r#"pwsh -Command "Remove-Item .env""#)
+            .await,
+    );
+    assert!(reason.contains("Denied by policy"), "{reason}");
+    assert_eq!(f_deny_inner.asks(), 0);
+
+    let f_default = Fixture::new(None);
+    let reason = denied(
+        f_default
+            .bash("Get-Content a | ForEach-Object { $_ } > .env")
+            .await,
+    );
+    assert!(reason.contains("'protected_path'"), "{reason}");
+    assert_eq!(f_default.asks(), 1);
+
+    let f_unresolved = Fixture::new(Some(json!([allow()])));
+    denied(
+        f_unresolved
+            .bash(r#"pwsh -Command "Get-Content a > $out""#)
+            .await,
+    );
+    assert_eq!(f_unresolved.asks(), 1);
+    assert_eq!(
+        f_unresolved.prompter.requests.lock().unwrap()[0]
+            .matched_pattern
+            .as_deref(),
+        Some("<unresolved-write-redirect>")
+    );
+}

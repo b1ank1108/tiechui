@@ -11,6 +11,8 @@ pub(crate) struct Unit {
     pub wrapper: bool,
     /// Decoded words; absent when a word is dynamic or variables are assigned inline.
     pub argv: Option<Vec<String>>,
+    /// Explicit read-only verdict from PowerShell inspection; `None` defers to POSIX `readonly`.
+    pub read_only: Option<bool>,
 }
 
 #[derive(Default)]
@@ -66,6 +68,16 @@ impl Inspector<'_> {
             return Err(ToolError(
                 "Permission shell inspection limit reached".into(),
             ));
+        }
+        if crate::powershell::looks_like_powershell(source) {
+            return crate::powershell::inspect_standalone(
+                source,
+                cwd,
+                self.home,
+                self.cancel,
+                &mut self.program,
+                depth,
+            );
         }
         let mut progress = |_: &tree_sitter::ParseState| self.cancel.is_cancelled();
         let tree = self
@@ -150,7 +162,25 @@ impl Inspector<'_> {
         if is_safe_redirect_sink(op, &value, write) {
             return Ok(());
         }
-        self.path(&value, cwd, if write { "write" } else { "read" })
+        self.emit_redirect_path(dest, source, &value, cwd, write)
+    }
+
+    fn emit_redirect_path(
+        &mut self,
+        dest: Option<Node<'_>>,
+        source: &str,
+        value: &str,
+        cwd: &Path,
+        write: bool,
+    ) -> Result<(), ToolError> {
+        let direction = if write { "write" } else { "read" };
+        self.path(value, cwd, direction)?;
+        if let Some(alias) = dest.and_then(|child| {
+            crate::powershell::windows_path_alias(node_text(child, source), value)
+        }) {
+            self.path(&alias, cwd, direction)?;
+        }
+        Ok(())
     }
 
     fn path(&mut self, value: &str, cwd: &Path, direction: &'static str) -> Result<(), ToolError> {
@@ -211,6 +241,9 @@ impl Inspector<'_> {
         let Some(first) = words.first() else {
             return Ok(());
         };
+        if self.try_nested_powershell(typed, cwd, depth)? {
+            return Ok(());
+        }
         let head = command_head(first);
         let values = unit_values(first, head, &words[1..], typed);
         let payload = payload_index(head, words);
@@ -223,25 +256,80 @@ impl Inspector<'_> {
             values,
             wrapper,
             argv,
+            read_only: crate::powershell::is_wrapper_name(head).then_some(false),
         });
 
-        self.expand_wrapper(head, words, inline, payload, cwd, depth)?;
+        let meta = CommandMeta {
+            head,
+            inline,
+            payload,
+            has_env,
+        };
+        self.expand_wrapper(&meta, words, cwd, depth)?;
         if skips_outer_operands(head, inline) {
             return Ok(());
         }
         self.extract_operands(head, &words[1..], cwd)
     }
 
+    fn try_nested_powershell(
+        &mut self,
+        typed: &str,
+        cwd: &Path,
+        depth: usize,
+    ) -> Result<bool, ToolError> {
+        if depth == 0 || !crate::powershell::looks_like_powershell(typed) {
+            return Ok(false);
+        }
+        crate::powershell::inspect_standalone(
+            typed,
+            cwd,
+            self.home,
+            self.cancel,
+            &mut self.program,
+            depth,
+        )?;
+        Ok(true)
+    }
+
+    fn expand_powershell_wrapper(
+        &mut self,
+        words: &[Word],
+        cwd: &Path,
+        depth: usize,
+        has_env: bool,
+    ) -> Result<(), ToolError> {
+        let unit_index = self.program.units.len().saturating_sub(1);
+        let pairs: Vec<(&str, Option<&str>)> = words
+            .iter()
+            .map(|w| (w.raw.as_str(), w.value.as_deref()))
+            .collect();
+        let read_only = crate::powershell::inspect_wrapper_words(
+            &pairs,
+            cwd,
+            self.home,
+            self.cancel,
+            &mut self.program,
+            depth,
+            has_env,
+        )?;
+        if let Some(unit) = self.program.units.get_mut(unit_index) {
+            unit.read_only = Some(read_only);
+        }
+        Ok(())
+    }
+
     fn expand_wrapper(
         &mut self,
-        head: &str,
+        meta: &CommandMeta<'_>,
         words: &[Word],
-        inline: Option<usize>,
-        payload: Option<usize>,
         cwd: &mut PathBuf,
         depth: usize,
     ) -> Result<(), ToolError> {
-        if head == "eval" {
+        if crate::powershell::is_wrapper_name(meta.head) {
+            return self.expand_powershell_wrapper(words, cwd, depth, meta.has_env);
+        }
+        if meta.head == "eval" {
             let text = words[1..]
                 .iter()
                 .map(|w| w.value.as_deref().unwrap_or(&w.raw))
@@ -249,13 +337,13 @@ impl Inspector<'_> {
                 .join(" ");
             return self.parse(&text, cwd, depth + 1);
         }
-        if head == "find" {
+        if meta.head == "find" {
             return self.expand_find(&words[1..], cwd, depth);
         }
-        if let Some(text) = inline.and_then(|at| words.get(at)?.value.as_deref()) {
+        if let Some(text) = meta.inline.and_then(|at| words.get(at)?.value.as_deref()) {
             return self.parse(text, cwd, depth + 1);
         }
-        self.expand_outer_wrapper(head, words, payload, cwd, depth)
+        self.expand_outer_wrapper(meta.head, words, meta.payload, cwd, depth)
     }
 
     fn expand_outer_wrapper(
@@ -471,7 +559,11 @@ fn is_safe_redirect_sink(op: &str, value: &str, write: bool) -> bool {
 }
 
 fn is_wrapper(head: &str, words: &[Word], payload: Option<usize>, inline: Option<usize>) -> bool {
-    payload.is_some() || inline.is_some() || head == "eval" || has_find_exec(head, words)
+    payload.is_some()
+        || inline.is_some()
+        || head == "eval"
+        || has_find_exec(head, words)
+        || crate::powershell::is_wrapper_name(head)
 }
 
 fn has_find_exec(head: &str, words: &[Word]) -> bool {
@@ -485,7 +577,9 @@ fn has_find_exec(head: &str, words: &[Word]) -> bool {
 }
 
 fn skips_outer_operands(head: &str, inline: Option<usize>) -> bool {
-    matches!(head, "command" | "exec" | "env" | "sudo" | "xargs" | "eval") || inline.is_some()
+    matches!(head, "command" | "exec" | "env" | "sudo" | "xargs" | "eval")
+        || inline.is_some()
+        || crate::powershell::is_wrapper_name(head)
 }
 
 fn git_global_flag_step(word: &Word) -> Option<usize> {
@@ -1374,6 +1468,13 @@ fn uniq_operands(args: &[Word]) -> Vec<(&str, &'static str)> {
         out.push((output, "write"));
     }
     out
+}
+
+struct CommandMeta<'a> {
+    head: &'a str,
+    inline: Option<usize>,
+    payload: Option<usize>,
+    has_env: bool,
 }
 
 struct Word {
