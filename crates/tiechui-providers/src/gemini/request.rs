@@ -61,7 +61,10 @@ fn encode_unmapped_off_thinking(model: &ModelConfig) -> Option<Value> {
             .and_then(|map| map.get(&ThinkingLevel::Off)),
         Some(ThinkingLevelValue::Unsupported(_))
     );
-    (model.thinking == Thinking::Budget && !off_unsupported).then(|| {
+    (model.thinking == Thinking::Budget
+        && !off_unsupported
+        && !crate::presets::is_gemini_2_5_pro(&model.id))
+    .then(|| {
         json!({
             "includeThoughts": false,
             "thinkingBudget": 0,

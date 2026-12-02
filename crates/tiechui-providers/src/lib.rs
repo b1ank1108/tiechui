@@ -20,7 +20,7 @@ use tiechui_model::{ModelCapabilities, ModelId, ModelRequest, ReasoningLevel, St
 use tokio_util::sync::CancellationToken;
 
 pub use error::{ErrorKind, ProviderError};
-pub use presets::{ModelPreset, model_preset};
+pub use presets::{ModelPreset, apply_wire_defaults, default_thinking_for_wire, model_preset};
 pub use thinking::offered;
 use transport::client_builder;
 
@@ -185,6 +185,16 @@ pub async fn list_models(
     }
 }
 
+/// For a `google-gemini` exact `#` endpoint that names a model in its path, returns that canonical model id.
+pub fn bound_exact_model(config: &ProviderConfig) -> Option<String> {
+    if config.wire != Wire::GoogleGemini {
+        return None;
+    }
+    gemini::Endpoint::parse(config.base_url.as_deref())
+        .ok()
+        .and_then(|endpoint| endpoint.bound_model().map(str::to_owned))
+}
+
 async fn list_gemini_models(
     config: &ProviderConfig,
     network: &NetworkConfig,
@@ -198,7 +208,7 @@ async fn list_gemini_models(
     let key = api_key(config)?;
     let builder = client_builder().timeout(std::time::Duration::from_secs(30));
     let client = client(network, builder).map_err(|e| redact_error(network, e))?;
-    gemini::list_models(endpoint.auth(), url, &key, client, cancel)
+    gemini::list_models(&endpoint, url, &key, client, cancel)
         .await
         .map_err(|e| redact_error(network, e))
 }

@@ -127,28 +127,10 @@ pub(crate) async fn run(paths: &ConfigPaths) -> Result<Option<String>, String> {
             tiechui_providers::list_models(&config, &network, &cancel),
         )
         .await;
-        let Some(ids) = (match listed {
-            Ok(ids) if !ids.is_empty() => {
-                let body = vec![format!(
-                    "{} models at {url}. Space checks several; the first is selected. Type to \
-                     search, or enter an id that is not listed.",
-                    ids.len()
-                )];
-                search("Models", body, ids)?
-            }
-            listed => {
-                let reason = match listed {
-                    Err(error) => format!("The models could not be listed: {error}"),
-                    Ok(_) => "The service lists no models.".into(),
-                };
-                text("Model id", vec![reason], "", false, |id| {
-                    Ok::<_, &str>(vec![id.to_owned()])
-                })?
-            }
-        }) else {
+        let Some(ids) = select_models(&config, &url, listed)? else {
             return Ok(None);
         };
-        let Some(models) = declare_models(&ids)? else {
+        let Some(models) = declare_models(wire, &ids)? else {
             return Ok(None);
         };
         config.models = models;
@@ -267,7 +249,6 @@ fn save(
     config: &ProviderConfig,
     model: &str,
 ) -> Result<(), String> {
-    let quote = |text: &str| toml::Value::from(text).to_string();
     let wire = toml::Value::try_from(config.wire).map_err(|e| e.to_string())?;
     let mut table = format!("[{name}]\nwire = {wire}\n");
     for (key, value) in [
@@ -276,25 +257,11 @@ fn save(
         ("api_key_env", config.api_key_env.as_deref()),
     ] {
         if let Some(value) = value {
-            table += &format!("{key} = {}\n", quote(value));
+            table += &format!("{key} = {}\n", toml::Value::from(value));
         }
     }
     for declared in &config.models {
-        table += &format!(
-            "\n[[{name}.models]]\nid = {}\ncontext_window = {}\nmax_output = {}\nreasoning = {}\n",
-            quote(&declared.id),
-            declared.context_window,
-            declared.max_output,
-            declared.reasoning,
-        );
-        if let Some(levels) = declared
-            .thinking_levels
-            .as_ref()
-            .filter(|levels| !levels.is_empty())
-        {
-            table += &format!("thinking_levels = {}\n", format_thinking_levels(levels));
-        }
-        table += &format!("images = {}\n", declared.images);
+        append_model_table(&mut table, name, declared)?;
     }
     let file = paths.providers();
     tiechui_config::add_provider(&file, name, &table).map_err(|e| e.to_string())?;
@@ -307,7 +274,87 @@ fn save(
     tiechui_config::save_preference(&paths.user, "model", model.into()).map_err(|e| e.to_string())
 }
 
-fn declare_models(ids: &[String]) -> Result<Option<Vec<ModelConfig>>, String> {
+fn append_model_table(
+    table: &mut String,
+    name: &str,
+    declared: &ModelConfig,
+) -> Result<(), String> {
+    *table += &format!(
+        "\n[[{name}.models]]\nid = {}\ncontext_window = {}\nmax_output = {}\nreasoning = {}\n",
+        toml::Value::from(declared.id.as_str()),
+        declared.context_window,
+        declared.max_output,
+        declared.reasoning,
+    );
+    if declared.thinking != tiechui_config::Thinking::default() {
+        let thinking = toml::Value::try_from(declared.thinking).map_err(|e| e.to_string())?;
+        *table += &format!("thinking = {thinking}\n");
+    }
+    if let Some(levels) = declared
+        .thinking_levels
+        .as_ref()
+        .filter(|levels| !levels.is_empty())
+    {
+        *table += &format!("thinking_levels = {}\n", format_thinking_levels(levels));
+    }
+    *table += &format!("images = {}\n", declared.images);
+    Ok(())
+}
+
+fn select_models(
+    config: &ProviderConfig,
+    url: &str,
+    listed: Result<Vec<String>, tiechui_providers::ProviderError>,
+) -> Result<Option<Vec<String>>, String> {
+    if let Some(bound) = tiechui_providers::bound_exact_model(config) {
+        return select_bound_model(url, bound, listed);
+    }
+    let single_only = config.wire == Wire::GoogleGemini && url.ends_with('#');
+    match listed {
+        Ok(ids) if !ids.is_empty() => {
+            let body = model_list_body(url, ids.len(), single_only);
+            search("Models", body, ids, !single_only)
+        }
+        listed => {
+            let reason = match listed {
+                Err(error) => format!("The models could not be listed: {error}"),
+                Ok(_) => "The service lists no models.".into(),
+            };
+            text("Model id", vec![reason], "", false, |id| {
+                Ok::<_, &str>(vec![id.to_owned()])
+            })
+        }
+    }
+}
+
+fn select_bound_model(
+    url: &str,
+    bound: String,
+    listed: Result<Vec<String>, tiechui_providers::ProviderError>,
+) -> Result<Option<Vec<String>>, String> {
+    let mut body = Vec::new();
+    if let Err(error) = listed {
+        body.push(format!("The models could not be listed: {error}"));
+    }
+    body.push(format!("Exact endpoint {url} is bound to model {bound}."));
+    Ok(choose("Models", body, vec![bound.clone()])?.map(|_| vec![bound]))
+}
+
+fn model_list_body(url: &str, count: usize, single_only: bool) -> Vec<String> {
+    if single_only {
+        vec![format!(
+            "{count} models at {url}. An exact # Gemini endpoint serves one model. Type to \
+             search, or enter an id that is not listed."
+        )]
+    } else {
+        vec![format!(
+            "{count} models at {url}. Space checks several; the first is selected. Type to \
+             search, or enter an id that is not listed."
+        )]
+    }
+}
+
+fn declare_models(wire: Wire, ids: &[String]) -> Result<Option<Vec<ModelConfig>>, String> {
     let resolved: Vec<(&str, Option<tiechui_providers::ModelPreset>)> = ids
         .iter()
         .map(|id| (id.as_str(), tiechui_providers::model_preset(id)))
@@ -320,7 +367,7 @@ fn declare_models(ids: &[String]) -> Result<Option<Vec<ModelConfig>>, String> {
         return Ok(Some(
             resolved
                 .into_iter()
-                .filter_map(|(id, preset)| Some(preset?.to_model_config(id)))
+                .filter_map(|(id, preset)| Some(preset?.to_model_config_for_wire(id, wire)))
                 .collect(),
         ));
     }
@@ -335,23 +382,35 @@ fn declare_models(ids: &[String]) -> Result<Option<Vec<ModelConfig>>, String> {
         resolved
             .into_iter()
             .map(|(id, preset)| match preset {
-                Some(preset) => preset.to_model_config(id),
-                None => ModelConfig {
-                    id: id.to_owned(),
-                    cache_retention: Default::default(),
-                    prices: None,
-                    fallback_models: Vec::new(),
-                    context_window,
-                    max_output,
-                    reasoning,
-                    thinking: Default::default(),
-                    thinking_levels: None,
-                    compat: None,
-                    images: false,
-                },
+                Some(preset) => preset.to_model_config_for_wire(id, wire),
+                None => manual_model_config(id, wire, context_window, max_output, reasoning),
             })
             .collect(),
     ))
+}
+
+fn manual_model_config(
+    id: &str,
+    wire: Wire,
+    context_window: u64,
+    max_output: u64,
+    reasoning: bool,
+) -> ModelConfig {
+    let mut model = ModelConfig {
+        id: id.to_owned(),
+        cache_retention: Default::default(),
+        prices: None,
+        fallback_models: Vec::new(),
+        context_window,
+        max_output,
+        reasoning,
+        thinking: Default::default(),
+        thinking_levels: None,
+        compat: None,
+        images: false,
+    };
+    tiechui_providers::apply_wire_defaults(&mut model, wire);
+    model
 }
 
 fn prompt_capabilities(subject: &str) -> Result<Option<(u64, u64, bool)>, String> {
@@ -509,6 +568,7 @@ fn search(
     title: &str,
     body: Vec<String>,
     choices: Vec<String>,
+    multiple: bool,
 ) -> Result<Option<Vec<String>>, String> {
     let question = Question {
         title: title.into(),
@@ -519,12 +579,14 @@ fn search(
             text: String::new(),
             secret: false,
         }),
-        multiple: true,
+        multiple,
     };
     Ok(match ask(&question).map_err(|e| e.to_string())? {
+        Answer::Choice(index) => Some(vec![question.choices[index].clone()]),
         Answer::Choices(indices) => Some(
             indices
                 .into_iter()
+                .take(if multiple { usize::MAX } else { 1 })
                 .map(|index| question.choices[index].clone())
                 .collect(),
         ),
@@ -621,6 +683,8 @@ mod tests {
     struct RecordedQuestion {
         title: String,
         body: Vec<String>,
+        choices: Vec<String>,
+        multiple: bool,
     }
 
     thread_local! {
@@ -633,6 +697,8 @@ mod tests {
             asked.borrow_mut().push(RecordedQuestion {
                 title: question.title.clone(),
                 body: question.body.clone(),
+                choices: question.choices.clone(),
+                multiple: question.multiple,
             });
         });
         let (expected_title, answer) = SCRIPT.with(|script| {
@@ -700,6 +766,35 @@ mod tests {
         }
     }
 
+    async fn run_scripted_setup(
+        format_choice: usize,
+        url: String,
+        key: &str,
+        extra_steps: impl IntoIterator<Item = (&'static str, Answer)>,
+    ) -> (
+        Option<String>,
+        Vec<RecordedQuestion>,
+        String,
+        ProviderConfig,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(&dir);
+        let mut steps = vec![
+            ("Welcome to Tiechui", Answer::Choice(format_choice)),
+            ("API address", Answer::Text(url)),
+            ("API key", Answer::Choice(0)),
+            ("API key", Answer::Text(key.into())),
+        ];
+        steps.extend(extra_steps);
+        script_answers(steps);
+        let selected = run(&paths).await.unwrap();
+        let asked = take_asked();
+        let raw = std::fs::read_to_string(paths.providers()).unwrap();
+        let mut loaded = tiechui_config::load_providers(&paths.providers()).unwrap();
+        let local = loaded.remove("local").unwrap();
+        (selected, asked, raw, local)
+    }
+
     async fn run_custom_setup(
         catalog: &[&str],
         key: &str,
@@ -713,23 +808,8 @@ mod tests {
         Box<dyn tiechui_providers::ModelProvider>,
     ) {
         let server = mock_gateway(catalog).await;
-        let dir = tempfile::tempdir().unwrap();
-        let paths = test_paths(&dir);
-        let mut steps = vec![
-            ("Welcome to Tiechui", Answer::Choice(1)),
-            ("API address", Answer::Text(server.uri())),
-            ("API key", Answer::Choice(0)),
-            ("API key", Answer::Text(key.into())),
-            ("Models", Answer::Choices(picks)),
-        ];
-        steps.extend(extra_steps);
-        script_answers(steps);
-
-        let selected = run(&paths).await.unwrap();
-        let asked = take_asked();
-        let raw = std::fs::read_to_string(paths.providers()).unwrap();
-        let mut loaded = tiechui_config::load_providers(&paths.providers()).unwrap();
-        let local = loaded.remove("local").unwrap();
+        let steps = std::iter::once(("Models", Answer::Choices(picks))).chain(extra_steps);
+        let (selected, asked, raw, local) = run_scripted_setup(1, server.uri(), key, steps).await;
         let provider =
             tiechui_providers::from_config("local", &local, &NetworkConfig::default()).unwrap();
         (selected, asked, raw, local, provider)
@@ -909,5 +989,181 @@ mod tests {
         assert!(raw.contains("wire = \"google-gemini\""), "{raw}");
         let loaded = tiechui_config::load_providers(&paths.providers()).unwrap();
         assert_eq!(loaded["local"].wire, Wire::GoogleGemini);
+    }
+
+    async fn mock_gemini_server(models: &[&str]) -> MockServer {
+        let server = MockServer::start().await;
+        let listed: Vec<serde_json::Value> = models
+            .iter()
+            .map(|id| serde_json::json!({ "name": format!("models/{id}") }))
+            .collect();
+        Mock::given(method("GET"))
+            .and(path("/v1beta/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "models": listed,
+            })))
+            .mount(&server)
+            .await;
+        for id in models {
+            Mock::given(method("POST"))
+                .and(path(format!("/v1beta/models/{id}:streamGenerateContent")))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("content-type", "text/event-stream")
+                        .set_body_string(
+                            "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"OK\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":2,\"candidatesTokenCount\":1}}\n\n",
+                        ),
+                )
+                .mount(&server)
+                .await;
+        }
+        server
+    }
+
+    fn gemini_test_request(model: &str, reasoning: Option<ReasoningLevel>) -> ModelRequest {
+        ModelRequest {
+            disable_cache: true,
+            short_cache: false,
+            temporary_tail: 0,
+            cache_key: None,
+            input_tokens: None,
+            model: ModelId(model.into()),
+            messages: vec![Message {
+                role: Role::User,
+                content: vec![Content::Text {
+                    text: "Hi".into(),
+                    opaque: None,
+                }],
+                opaque: None,
+            }],
+            tools: Vec::new(),
+            forbid_tools: false,
+            max_output: None,
+            reasoning,
+        }
+    }
+
+    #[tokio::test]
+    async fn google_gemini_setup_saves_adaptive_thinking_and_roundtrips_real_requests() {
+        let server = mock_gemini_server(&["gemini-4-argon", "gemini-2.5-pro"]).await;
+        let (selected, _, raw, local) = run_scripted_setup(
+            3,
+            server.uri(),
+            "gem-key",
+            [("Models", Answer::Choices(vec![1, 0]))],
+        )
+        .await;
+        assert_eq!(selected.as_deref(), Some("local/gemini-4-argon"));
+        assert!(raw.contains("thinking = \"adaptive\""), "{raw}");
+        assert!(
+            raw.contains("thinking_levels = { off = false, minimal = false }"),
+            "{raw}"
+        );
+
+        let received = server.received_requests().await.unwrap();
+        let probe_body: serde_json::Value =
+            serde_json::from_slice(&received.last().unwrap().body).unwrap();
+        assert_eq!(
+            probe_body["generationConfig"]["thinkingConfig"],
+            serde_json::json!({"includeThoughts": true, "thinkingLevel": "LOW"})
+        );
+        assert!(
+            probe_body["generationConfig"]["thinkingConfig"]
+                .get("thinkingBudget")
+                .is_none()
+        );
+
+        assert_eq!(local.models[0].id, "gemini-4-argon");
+        assert_eq!(local.models[0].thinking, tiechui_config::Thinking::Adaptive);
+        assert_eq!(local.models[1].id, "gemini-2.5-pro");
+        assert_eq!(local.models[1].thinking, tiechui_config::Thinking::Budget);
+
+        let provider =
+            tiechui_providers::from_config("local", &local, &NetworkConfig::default()).unwrap();
+
+        for (model_id, level) in [
+            ("local/gemini-4-argon", Some(ReasoningLevel::Medium)),
+            ("local/gemini-4-argon", None),
+            ("local/gemini-2.5-pro", None),
+        ] {
+            let _ = provider
+                .stream(
+                    gemini_test_request(model_id, level),
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap()
+                .collect::<Vec<_>>()
+                .await;
+        }
+
+        let all_requests = server.received_requests().await.unwrap();
+        let posts: Vec<serde_json::Value> = all_requests
+            .iter()
+            .filter(|req| req.method == wiremock::http::Method::POST)
+            .map(|req| serde_json::from_slice(&req.body).unwrap())
+            .collect();
+        assert_eq!(posts.len(), 4);
+        assert_eq!(
+            posts[1]["generationConfig"]["thinkingConfig"],
+            serde_json::json!({"includeThoughts": true, "thinkingLevel": "MEDIUM"})
+        );
+        assert!(
+            posts[1]["generationConfig"]["thinkingConfig"]
+                .get("thinkingBudget")
+                .is_none()
+        );
+        assert!(posts[2]["generationConfig"].get("thinkingConfig").is_none());
+        assert!(posts[3]["generationConfig"].get("thinkingConfig").is_none());
+    }
+
+    #[tokio::test]
+    async fn google_gemini_setup_manual_gemini_4_gets_adaptive_thinking() {
+        let server = mock_gemini_server(&["gemini-4-custom"]).await;
+        let (selected, _, raw, local) = run_scripted_setup(
+            3,
+            server.uri(),
+            "gem-key",
+            [
+                ("Models", Answer::Choices(vec![0])),
+                ("Context window", Answer::Text("1m".into())),
+                ("Max output", Answer::Text("64k".into())),
+                ("Reasoning", Answer::Choice(0)),
+            ],
+        )
+        .await;
+        assert_eq!(selected.as_deref(), Some("local/gemini-4-custom"));
+        assert!(raw.contains("thinking = \"adaptive\""), "{raw}");
+        assert_eq!(local.models[0].thinking, tiechui_config::Thinking::Adaptive);
+    }
+
+    #[tokio::test]
+    async fn google_gemini_setup_exact_hash_restricts_to_bound_or_single_model() {
+        let server = mock_gemini_server(&["gemini-2.5-flash", "gemini-2.5-pro"]).await;
+        let bound_url = format!(
+            "{}/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse#",
+            server.uri()
+        );
+        let (selected, asked, _, _) =
+            run_scripted_setup(3, bound_url, "gem-key", [("Models", Answer::Choice(0))]).await;
+        assert_eq!(selected.as_deref(), Some("local/gemini-2.5-pro"));
+        let model_q = asked.iter().find(|q| q.title == "Models").unwrap();
+        assert_eq!(model_q.choices, ["gemini-2.5-pro"]);
+        assert!(!model_q.multiple);
+
+        let exact_models_url = format!("{}/v1beta/models#", server.uri());
+        let (selected2, asked2, _, _) = run_scripted_setup(
+            3,
+            exact_models_url,
+            "gem-key",
+            [
+                ("Models", Answer::Choice(0)),
+                ("The check failed", Answer::Choice(0)),
+            ],
+        )
+        .await;
+        assert_eq!(selected2.as_deref(), Some("local/gemini-2.5-flash"));
+        let model_q2 = asked2.iter().find(|q| q.title == "Models").unwrap();
+        assert!(!model_q2.multiple);
     }
 }

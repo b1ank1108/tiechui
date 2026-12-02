@@ -23,6 +23,7 @@ use crate::{ErrorKind, ModelProvider, ProviderError};
 
 pub(crate) const ROOT: &str = "https://generativelanguage.googleapis.com";
 const MODELS_PAGE_SIZE: &str = "1000";
+const MAX_MODEL_PAGES: usize = 50;
 const MAX_ERROR_BYTES: usize = 64 * 1024;
 
 fn invalid(message: &str) -> ProviderError {
@@ -66,6 +67,7 @@ pub(crate) struct Endpoint {
     base: Url,
     exact: bool,
     auth: AuthKind,
+    bound_model: Option<String>,
 }
 
 impl Endpoint {
@@ -77,18 +79,18 @@ impl Endpoint {
         };
         let mut url = Url::parse(raw).map_err(|_| invalid("invalid provider base URL"))?;
         validate_base_url(&url, exact)?;
-        if !exact {
-            normalize_base_path(&mut url);
-        }
-        let auth = if is_vertex_endpoint(&url) {
-            AuthKind::Bearer
+        let bound_model = if exact {
+            parse_exact_stream_path(url.path())?.map(|(_, id)| id)
         } else {
-            AuthKind::ApiKey
+            normalize_base_path(&mut url);
+            None
         };
+        let auth = select_auth(&url);
         Ok(Self {
             base: url,
             exact,
             auth,
+            bound_model,
         })
     }
 
@@ -96,15 +98,53 @@ impl Endpoint {
         self.auth
     }
 
+    pub(crate) fn is_exact(&self) -> bool {
+        self.exact
+    }
+
+    pub(crate) fn bound_model(&self) -> Option<&str> {
+        self.bound_model.as_deref()
+    }
+
+    pub(crate) fn validate_configured_models(
+        &self,
+        models: &[tiechui_config::ModelConfig],
+    ) -> Result<(), ProviderError> {
+        if self.is_exact() && models.len() > 1 {
+            return Err(invalid(
+                "exact # gemini endpoint cannot be shared by multiple models",
+            ));
+        }
+        for model in models {
+            validate_model_id(&model.id)?;
+            self.check_bound_model(&model.id)?;
+        }
+        Ok(())
+    }
+
+    fn check_bound_model(&self, model_id: &str) -> Result<(), ProviderError> {
+        if let Some(bound) = self.bound_model()
+            && canonical_model_id(model_id) != bound
+        {
+            return Err(invalid(
+                "exact # gemini endpoint is bound to a different model",
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn stream_url(&self, model_id: &str) -> Result<Url, ProviderError> {
-        validate_model_id(model_id)?;
+        let (collection, segment) = parse_model_resource(model_id)?;
+        self.check_bound_model(model_id)?;
         if self.exact {
             return Ok(self.base.clone());
         }
-        let model_path = resource_model_path(model_id);
         let mut url = self.base.clone();
         let root = url.path().trim_end_matches('/').to_owned();
-        url.set_path(&format!("{root}/{model_path}:streamGenerateContent"));
+        url.set_path(&format!(
+            "{root}/{collection}/{segment}:streamGenerateContent"
+        ));
+        verify_stream_path(url.path(), &root, collection)?;
         url.set_query(Some("alt=sse"));
         Ok(url)
     }
@@ -113,6 +153,9 @@ impl Endpoint {
         let mut url = self.base.clone();
         if self.exact {
             derive_exact_models_path(&mut url)?;
+        } else if is_vertex_endpoint(&url) {
+            let path = vertex_models_path(url.path());
+            url.set_path(&path);
         } else {
             let root = url.path().trim_end_matches('/').to_owned();
             url.set_path(&format!("{root}/models"));
@@ -174,17 +217,89 @@ fn is_vertex_endpoint(url: &Url) -> bool {
     url.host_str().is_some_and(is_vertex_host) || has_publishers_google(url.path())
 }
 
+fn is_vertex_express(url: &Url) -> bool {
+    url.host_str() == Some("aiplatform.googleapis.com")
+        && has_publishers_google(url.path())
+        && !url.path().contains("/projects/")
+}
+
+fn select_auth(url: &Url) -> AuthKind {
+    if is_vertex_endpoint(url) && !is_vertex_express(url) {
+        AuthKind::Bearer
+    } else {
+        AuthKind::ApiKey
+    }
+}
+
+fn is_version_segment(segment: &str) -> bool {
+    matches!(segment, "v1" | "v1beta1" | "v1beta" | "v1alpha")
+}
+
+fn publishers_google_index(segments: &[&str]) -> Option<usize> {
+    segments
+        .windows(2)
+        .position(|pair| pair == ["publishers", "google"])
+}
+
+fn vertex_prefix_len(segments: &[&str]) -> usize {
+    if let Some(pub_idx) = publishers_google_index(segments) {
+        let anchor = segments[..pub_idx]
+            .iter()
+            .position(|seg| *seg == "projects")
+            .unwrap_or(pub_idx);
+        return if anchor > 0 && is_version_segment(segments[anchor - 1]) {
+            anchor - 1
+        } else {
+            anchor
+        };
+    }
+    if segments.last().is_some_and(|seg| is_version_segment(seg)) {
+        segments.len() - 1
+    } else {
+        segments.len()
+    }
+}
+
+fn vertex_models_path(path: &str) -> String {
+    let segments: Vec<&str> = path.split('/').filter(|seg| !seg.is_empty()).collect();
+    let prefix = &segments[..vertex_prefix_len(&segments)];
+    if prefix.is_empty() {
+        "/v1beta1/publishers/google/models".to_owned()
+    } else {
+        format!("/{}/v1beta1/publishers/google/models", prefix.join("/"))
+    }
+}
+
+fn parse_exact_stream_path(path: &str) -> Result<Option<(&str, String)>, ProviderError> {
+    let Some(stem) = path.strip_suffix(":streamGenerateContent") else {
+        return Ok(None);
+    };
+    let Some((before_seg, seg)) = stem.rsplit_once('/') else {
+        return Ok(None);
+    };
+    let (prefix, candidate) = if let Some(prefix) = before_seg.strip_suffix("/models") {
+        (prefix, seg.to_owned())
+    } else if let Some(prefix) = before_seg.strip_suffix("/tunedModels") {
+        (prefix, format!("tunedModels/{seg}"))
+    } else {
+        return Ok(None);
+    };
+    validate_model_id(&candidate)?;
+    Ok(Some((prefix, candidate)))
+}
+
 fn derive_exact_models_path(url: &mut Url) -> Result<(), ProviderError> {
     let path = url.path().to_owned();
     if path.ends_with("/models") {
         return Ok(());
     }
-    if let Some(stem) = path.strip_suffix(":streamGenerateContent")
-        && let Some((prefix, model_seg)) = stem.rsplit_once("/models/")
-        && !model_seg.is_empty()
-        && !model_seg.contains('/')
-    {
-        url.set_path(&format!("{prefix}/models"));
+    if let Some((prefix, _)) = parse_exact_stream_path(&path)? {
+        let derived = if is_vertex_endpoint(url) {
+            vertex_models_path(prefix)
+        } else {
+            format!("{prefix}/models")
+        };
+        url.set_path(&derived);
         return Ok(());
     }
     Err(invalid(
@@ -193,27 +308,45 @@ fn derive_exact_models_path(url: &mut Url) -> Result<(), ProviderError> {
 }
 
 fn is_forbidden_model_char(ch: char) -> bool {
-    ch.is_whitespace() || ch.is_control() || matches!(ch, '?' | '#' | '\\')
+    ch.is_whitespace() || ch.is_control() || matches!(ch, '/' | '?' | '#' | '\\' | '%' | ':')
 }
 
-fn is_valid_segment(segment: &str) -> bool {
-    !segment.is_empty() && segment != "."
+fn parse_model_resource(id: &str) -> Result<(&'static str, &str), ProviderError> {
+    let (collection, segment) = if let Some(seg) = id.strip_prefix("models/") {
+        ("models", seg)
+    } else if let Some(seg) = id.strip_prefix("tunedModels/") {
+        ("tunedModels", seg)
+    } else {
+        ("models", id)
+    };
+    if segment.is_empty()
+        || segment == "."
+        || segment.contains("..")
+        || segment.chars().any(is_forbidden_model_char)
+    {
+        return Err(invalid("invalid gemini model id"));
+    }
+    Ok((collection, segment))
 }
 
 fn validate_model_id(id: &str) -> Result<(), ProviderError> {
-    let invalid_chars = id.contains("..") || id.chars().any(is_forbidden_model_char);
-    if invalid_chars || !id.split('/').all(is_valid_segment) {
+    parse_model_resource(id).map(|_| ())
+}
+
+fn canonical_model_id(id: &str) -> &str {
+    id.strip_prefix("models/").unwrap_or(id)
+}
+
+fn verify_stream_path(path: &str, root: &str, collection: &str) -> Result<(), ProviderError> {
+    let expected_prefix = format!("{root}/{collection}/");
+    let valid = path
+        .strip_prefix(&expected_prefix)
+        .and_then(|rest| rest.strip_suffix(":streamGenerateContent"))
+        .is_some_and(|mid| !mid.is_empty() && !mid.contains('/'));
+    if !valid {
         return Err(invalid("invalid gemini model id"));
     }
     Ok(())
-}
-
-fn resource_model_path(model_id: &str) -> String {
-    if model_id.starts_with("models/") || model_id.starts_with("tunedModels/") {
-        model_id.to_owned()
-    } else {
-        format!("models/{model_id}")
-    }
 }
 
 async fn race_cancel<T>(
@@ -239,21 +372,71 @@ async fn fetch_json(
     Ok((status, delay, body))
 }
 
-fn parse_model_list(body: &Value) -> Result<Vec<String>, ProviderError> {
+struct ModelListPage {
+    ids: Vec<String>,
+    next_page_token: Option<String>,
+}
+
+fn strip_model_resource_prefix(name: &str) -> &str {
+    name.strip_prefix("publishers/google/models/")
+        .or_else(|| name.strip_prefix("models/"))
+        .unwrap_or(name)
+}
+
+fn parse_model_list_page(body: &Value) -> Result<ModelListPage, ProviderError> {
     let entries = body
         .get("models")
         .and_then(Value::as_array)
+        .or_else(|| body.get("publisherModels").and_then(Value::as_array))
         .ok_or_else(|| ProviderError::stream("the models response is not a list"))?;
-    let mut ids: Vec<String> = entries
+    let ids = entries
         .iter()
         .filter_map(|entry| entry.get("name")?.as_str())
-        .map(|name| name.strip_prefix("models/").unwrap_or(name))
+        .map(strip_model_resource_prefix)
         .filter(|name| !name.is_empty())
         .map(str::to_owned)
         .collect();
-    ids.sort();
-    ids.dedup();
-    Ok(ids)
+    let next_page_token = body
+        .get("nextPageToken")
+        .and_then(Value::as_str)
+        .filter(|token| !token.is_empty())
+        .map(str::to_owned);
+    Ok(ModelListPage {
+        ids,
+        next_page_token,
+    })
+}
+
+fn page_url(base: &Url, page_token: Option<&str>) -> Url {
+    let mut url = base.clone();
+    {
+        let mut query = url.query_pairs_mut();
+        query.clear().append_pair("pageSize", MODELS_PAGE_SIZE);
+        if let Some(token) = page_token {
+            query.append_pair("pageToken", token);
+        }
+    }
+    url
+}
+
+async fn fetch_model_page(
+    auth: AuthKind,
+    header_value: &HeaderValue,
+    url: Url,
+    client: &Client,
+    cancel: &CancellationToken,
+) -> Result<ModelListPage, ProviderError> {
+    if cancel.is_cancelled() {
+        return Err(ProviderError::cancelled());
+    }
+    let outgoing = client
+        .get(url)
+        .header(auth.header_name(), header_value.clone());
+    let (status, delay, body) = fetch_json(outgoing, cancel).await?;
+    if !status.is_success() {
+        return Err(stream::classify_error(Some(status.as_u16()), &body, delay));
+    }
+    parse_model_list_page(&body)
 }
 
 fn is_json_response(response: &Response) -> bool {
@@ -311,19 +494,48 @@ fn collect_call_ids(messages: &[Message]) -> BTreeSet<String> {
 }
 
 pub(crate) async fn list_models(
-    auth: AuthKind,
-    url: Url,
+    endpoint: &Endpoint,
+    base_url: Url,
     key: &str,
     client: Client,
     cancel: &CancellationToken,
 ) -> Result<Vec<String>, ProviderError> {
-    let header_value = auth.header_value(key)?;
-    let outgoing = client.get(url).header(auth.header_name(), header_value);
-    let (status, delay, body) = fetch_json(outgoing, cancel).await?;
-    if !status.is_success() {
-        return Err(stream::classify_error(Some(status.as_u16()), &body, delay));
+    let header_value = endpoint.auth().header_value(key)?;
+    if let Some(bound) = endpoint.bound_model() {
+        fetch_model_page(
+            endpoint.auth(),
+            &header_value,
+            page_url(&base_url, None),
+            &client,
+            cancel,
+        )
+        .await?;
+        return Ok(vec![bound.to_owned()]);
     }
-    parse_model_list(&body)
+    let mut ids = Vec::new();
+    let mut seen_tokens = BTreeSet::new();
+    let mut next_token: Option<String> = None;
+    for _ in 0..MAX_MODEL_PAGES {
+        let page = fetch_model_page(
+            endpoint.auth(),
+            &header_value,
+            page_url(&base_url, next_token.as_deref()),
+            &client,
+            cancel,
+        )
+        .await?;
+        ids.extend(page.ids);
+        let Some(token) = page.next_page_token else {
+            break;
+        };
+        if !seen_tokens.insert(token.clone()) {
+            break;
+        }
+        next_token = Some(token);
+    }
+    ids.sort();
+    ids.dedup();
+    Ok(ids)
 }
 
 pub(crate) struct Gemini {
@@ -340,9 +552,7 @@ impl Gemini {
         client: Client,
     ) -> Result<Self, ProviderError> {
         let endpoint = Endpoint::parse(config.base_url.as_deref())?;
-        for model in &config.models {
-            validate_model_id(&model.id)?;
-        }
+        endpoint.validate_configured_models(&config.models)?;
         let mut transport_config = config.clone();
         transport_config.base_url = None;
         let transport = Transport::new(

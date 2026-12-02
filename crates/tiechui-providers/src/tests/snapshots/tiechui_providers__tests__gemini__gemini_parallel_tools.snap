@@ -89,11 +89,7 @@ expression: body
     }
   ],
   "generationConfig": {
-    "maxOutputTokens": 65536,
-    "thinkingConfig": {
-      "includeThoughts": false,
-      "thinkingBudget": 0
-    }
+    "maxOutputTokens": 65536
   },
   "tools": [
     {

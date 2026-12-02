@@ -120,7 +120,7 @@ fn endpoint_urls_handle_default_versions_vertex_gateways_and_exact_hash() {
         (
             "https://us-central1-aiplatform.googleapis.com/v1beta1",
             "https://us-central1-aiplatform.googleapis.com/v1beta1/models/gemini-2.5-pro:streamGenerateContent?alt=sse",
-            "https://us-central1-aiplatform.googleapis.com/v1beta1/models?pageSize=1000",
+            "https://us-central1-aiplatform.googleapis.com/v1beta1/publishers/google/models?pageSize=1000",
             AuthKind::Bearer,
         ),
         (
@@ -144,25 +144,49 @@ fn endpoint_urls_handle_default_versions_vertex_gateways_and_exact_hash() {
         (
             "https://us-central1-aiplatform.googleapis.com/v1/projects/demo/locations/us-central1/publishers/google",
             "https://us-central1-aiplatform.googleapis.com/v1/projects/demo/locations/us-central1/publishers/google/models/gemini-2.5-pro:streamGenerateContent?alt=sse",
-            "https://us-central1-aiplatform.googleapis.com/v1/projects/demo/locations/us-central1/publishers/google/models?pageSize=1000",
+            "https://us-central1-aiplatform.googleapis.com/v1beta1/publishers/google/models?pageSize=1000",
             AuthKind::Bearer,
         ),
         (
             "https://aiplatform.googleapis.com/v1beta1/projects/demo/locations/global/publishers/google/",
             "https://aiplatform.googleapis.com/v1beta1/projects/demo/locations/global/publishers/google/models/gemini-2.5-pro:streamGenerateContent?alt=sse",
-            "https://aiplatform.googleapis.com/v1beta1/projects/demo/locations/global/publishers/google/models?pageSize=1000",
+            "https://aiplatform.googleapis.com/v1beta1/publishers/google/models?pageSize=1000",
             AuthKind::Bearer,
+        ),
+        (
+            "https://aiplatform.googleapis.com/v1/projects/demo/locations/global/publishers/google",
+            "https://aiplatform.googleapis.com/v1/projects/demo/locations/global/publishers/google/models/gemini-2.5-pro:streamGenerateContent?alt=sse",
+            "https://aiplatform.googleapis.com/v1beta1/publishers/google/models?pageSize=1000",
+            AuthKind::Bearer,
+        ),
+        (
+            "https://aiplatform.googleapis.com/v1/publishers/google",
+            "https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-pro:streamGenerateContent?alt=sse",
+            "https://aiplatform.googleapis.com/v1beta1/publishers/google/models?pageSize=1000",
+            AuthKind::ApiKey,
+        ),
+        (
+            "https://aiplatform.googleapis.com/v1beta1/publishers/google",
+            "https://aiplatform.googleapis.com/v1beta1/publishers/google/models/gemini-2.5-pro:streamGenerateContent?alt=sse",
+            "https://aiplatform.googleapis.com/v1beta1/publishers/google/models?pageSize=1000",
+            AuthKind::ApiKey,
         ),
         (
             "https://custom.aiplatform.googleapis.com/v1",
             "https://custom.aiplatform.googleapis.com/v1/models/gemini-2.5-pro:streamGenerateContent?alt=sse",
-            "https://custom.aiplatform.googleapis.com/v1/models?pageSize=1000",
+            "https://custom.aiplatform.googleapis.com/v1beta1/publishers/google/models?pageSize=1000",
             AuthKind::Bearer,
         ),
         (
             "https://proxy.example/vertex/v1/projects/p/locations/l/publishers/google",
             "https://proxy.example/vertex/v1/projects/p/locations/l/publishers/google/models/gemini-2.5-pro:streamGenerateContent?alt=sse",
-            "https://proxy.example/vertex/v1/projects/p/locations/l/publishers/google/models?pageSize=1000",
+            "https://proxy.example/vertex/v1beta1/publishers/google/models?pageSize=1000",
+            AuthKind::Bearer,
+        ),
+        (
+            "https://proxy.example/vertex/v1/publishers/google",
+            "https://proxy.example/vertex/v1/publishers/google/models/gemini-2.5-pro:streamGenerateContent?alt=sse",
+            "https://proxy.example/vertex/v1beta1/publishers/google/models?pageSize=1000",
             AuthKind::Bearer,
         ),
         (
@@ -226,6 +250,30 @@ fn endpoint_urls_handle_default_versions_vertex_gateways_and_exact_hash() {
         exact_custom.models_url().unwrap_err().kind,
         ErrorKind::InvalidRequest
     );
+
+    let exact_express = Endpoint::parse(Some(
+        "https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-pro:streamGenerateContent?alt=sse#",
+    ))
+    .unwrap();
+    assert_eq!(exact_express.auth(), AuthKind::ApiKey);
+    assert_eq!(
+        exact_express.stream_url("gemini-2.5-pro").unwrap().as_str(),
+        "https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
+    );
+    assert_eq!(
+        exact_express.models_url().unwrap().as_str(),
+        "https://aiplatform.googleapis.com/v1beta1/publishers/google/models?pageSize=1000"
+    );
+
+    let exact_vertex = Endpoint::parse(Some(
+        "https://us-central1-aiplatform.googleapis.com/v1/projects/demo/locations/us-central1/publishers/google/models/gemini-2.5-pro:streamGenerateContent?alt=sse#",
+    ))
+    .unwrap();
+    assert_eq!(exact_vertex.auth(), AuthKind::Bearer);
+    assert_eq!(
+        exact_vertex.models_url().unwrap().as_str(),
+        "https://us-central1-aiplatform.googleapis.com/v1beta1/publishers/google/models?pageSize=1000"
+    );
 }
 
 #[test]
@@ -240,6 +288,9 @@ fn invalid_urls_and_model_ids_are_rejected() {
         "https://gateway.example/a#b",
         "https://gateway.example/#a/b#",
         "https://gateway.example/a##",
+        "https://gateway.example/v1beta/models/%2e%2e:streamGenerateContent#",
+        "https://gateway.example/v1beta/models/gemini:evil:streamGenerateContent#",
+        "https://gateway.example/v1beta/models/:streamGenerateContent#",
     ] {
         let err = Endpoint::parse(Some(bad_url)).unwrap_err();
         assert_eq!(err.kind, ErrorKind::InvalidRequest, "{bad_url}");
@@ -256,6 +307,16 @@ fn invalid_urls_and_model_ids_are_rejected() {
         "/gemini-2.5-pro",
         "gemini-2.5-pro/",
         "models//gemini-2.5-pro",
+        "models/a/b",
+        "tunedModels/a/b",
+        "other/gemini-2.5-pro",
+        "%2e%2e",
+        "%2f",
+        "..%2fadmin",
+        "models/%2e%2e/secret",
+        "models/%2e%2e",
+        "gemini:evil",
+        "models/gemini:evil",
         "gemini..pro",
         "gemini?alt=sse",
         "gemini#frag",
@@ -324,6 +385,30 @@ async fn stream_request_selects_auth_header_and_validates_before_stub() {
     assert!(bearer_header.is_sensitive());
     assert!(req.headers().get("x-goog-api-key").is_none());
 
+    let express = gemini_provider(Some(
+        "https://aiplatform.googleapis.com/v1/publishers/google",
+    ));
+    let req = express
+        .build_stream_request("gemini-2.5-pro", &body)
+        .unwrap()
+        .build()
+        .unwrap();
+    let express_key = req.headers().get("x-goog-api-key").unwrap();
+    assert_eq!(express_key, "fixture-key");
+    assert!(express_key.is_sensitive());
+    assert!(req.headers().get("authorization").is_none());
+
+    let express_exact = gemini_provider(Some(
+        "https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-pro:streamGenerateContent?alt=sse#",
+    ));
+    let req = express_exact
+        .build_stream_request("gemini-2.5-pro", &body)
+        .unwrap()
+        .build()
+        .unwrap();
+    assert_eq!(req.headers().get("x-goog-api-key").unwrap(), "fixture-key");
+    assert!(req.headers().get("authorization").is_none());
+
     let cancel = CancellationToken::new();
     cancel.cancel();
     assert_eq!(
@@ -342,6 +427,69 @@ async fn stream_request_selects_auth_header_and_validates_before_stub() {
         studio
             .stream(bad, CancellationToken::new())
             .await
+            .err()
+            .unwrap()
+            .kind,
+        ErrorKind::InvalidRequest
+    );
+}
+
+#[test]
+fn exact_hash_endpoint_enforces_bound_model_and_single_model_limit() {
+    let bound_url =
+        "https://gateway.example/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse#";
+    let ep = Endpoint::parse(Some(bound_url)).unwrap();
+    assert!(ep.is_exact());
+    assert_eq!(ep.bound_model(), Some("gemini-2.5-pro"));
+    assert!(ep.stream_url("gemini-2.5-pro").is_ok());
+    assert!(ep.stream_url("models/gemini-2.5-pro").is_ok());
+    assert_eq!(
+        ep.stream_url("gemini-2.5-flash").unwrap_err().kind,
+        ErrorKind::InvalidRequest
+    );
+
+    let mut wrong_model = gemini_config(Some(bound_url));
+    wrong_model.models[0].id = "gemini-2.5-flash".into();
+    let client = crate::client_builder().no_proxy().build().unwrap();
+    assert_eq!(
+        Gemini::new("google", &wrong_model, "fixture-key", client)
+            .err()
+            .unwrap()
+            .kind,
+        ErrorKind::InvalidRequest
+    );
+
+    let mut prefixed_same = gemini_config(Some(bound_url));
+    prefixed_same.models[0].id = "models/gemini-2.5-pro".into();
+    let client = crate::client_builder().no_proxy().build().unwrap();
+    assert!(Gemini::new("google", &prefixed_same, "fixture-key", client).is_ok());
+
+    let tuned_url =
+        "https://gateway.example/v1beta/tunedModels/custom-1:streamGenerateContent?alt=sse#";
+    let tuned_ep = Endpoint::parse(Some(tuned_url)).unwrap();
+    assert!(tuned_ep.is_exact());
+    assert_eq!(tuned_ep.bound_model(), Some("tunedModels/custom-1"));
+    assert!(tuned_ep.stream_url("tunedModels/custom-1").is_ok());
+    assert_eq!(
+        tuned_ep.stream_url("custom-1").unwrap_err().kind,
+        ErrorKind::InvalidRequest
+    );
+
+    let opaque_url = "https://gateway.example/custom/stream#";
+    let opaque_ep = Endpoint::parse(Some(opaque_url)).unwrap();
+    assert!(opaque_ep.is_exact());
+    assert_eq!(opaque_ep.bound_model(), None);
+    let one_model = gemini_config(Some(opaque_url));
+    let client = crate::client_builder().no_proxy().build().unwrap();
+    assert!(Gemini::new("google", &one_model, "fixture-key", client).is_ok());
+
+    let mut two_models = gemini_config(Some(opaque_url));
+    let mut second = two_models.models[0].clone();
+    second.id = "gemini-2.5-flash".into();
+    two_models.models.push(second);
+    let client = crate::client_builder().no_proxy().build().unwrap();
+    assert_eq!(
+        Gemini::new("google", &two_models, "fixture-key", client)
             .err()
             .unwrap()
             .kind,
@@ -369,15 +517,14 @@ async fn list_models_strips_prefix_sorts_dedups_and_selects_auth_header() {
         .mount(&server)
         .await;
     Mock::given(method("GET"))
-        .and(path(
-            "/v1/projects/demo/locations/us-central1/publishers/google/models",
-        ))
+        .and(path("/v1beta1/publishers/google/models"))
         .and(query_param("pageSize", "1000"))
         .and(header("authorization", "Bearer fixture-key"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "models": [
-                {"name": "models/gemini-3-pro"},
-                {"name": "models/gemini-2.5-pro"}
+            "publisherModels": [
+                {"name": "publishers/google/models/gemini-3-pro"},
+                {"name": "publishers/google/models/gemini-2.5-pro"},
+                {"name": "publishers/google/models/"}
             ]
         })))
         .mount(&server)
@@ -420,7 +567,14 @@ async fn list_models_strips_prefix_sorts_dedups_and_selects_auth_header() {
         list("/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse#")
             .await
             .unwrap(),
-        ["gemini-2.5-flash", "gemini-2.5-pro", "tunedModels/custom-1"]
+        ["gemini-2.5-pro"]
+    );
+    assert_eq!(
+        list("/denied/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse#")
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::Auth
     );
     assert_eq!(
         list("/v1beta/models#").await.unwrap(),
@@ -461,11 +615,148 @@ async fn list_models_strips_prefix_sorts_dedups_and_selects_auth_header() {
     );
 }
 
+fn query_page_token(req: &wiremock::Request) -> Option<String> {
+    req.url
+        .query_pairs()
+        .find_map(|(k, v)| (k == "pageToken").then(|| v.into_owned()))
+}
+
+#[tokio::test]
+async fn list_models_paginates_next_page_token_for_studio_and_vertex() {
+    let server = MockServer::start().await;
+    let studio_page = AtomicUsize::new(0);
+    Mock::given(method("GET"))
+        .and(path("/studio/v1beta/models"))
+        .and(query_param("pageSize", "1000"))
+        .and(header("x-goog-api-key", "fixture-key"))
+        .respond_with(move |req: &wiremock::Request| {
+            let page = studio_page.fetch_add(1, Ordering::SeqCst);
+            match (page, query_page_token(req).as_deref()) {
+                (0, None) => ResponseTemplate::new(200).set_body_json(json!({
+                    "models": [{"name": "models/gemini-3-flash"}, {"name": "models/gemini-2.5-pro"}],
+                    "nextPageToken": "tok+2/a=b&c"
+                })),
+                (1, Some("tok+2/a=b&c")) => ResponseTemplate::new(200).set_body_json(json!({
+                    "models": [{"name": "models/gemini-2.5-flash"}, {"name": "models/gemini-2.5-pro"}],
+                    "nextPageToken": "tok_3"
+                })),
+                (2, Some("tok_3")) => ResponseTemplate::new(200).set_body_json(json!({
+                    "models": [{"name": "models/gemini-4-argon"}]
+                })),
+                other => panic!("unexpected studio page request: {other:?}"),
+            }
+        })
+        .expect(3)
+        .mount(&server)
+        .await;
+
+    let vertex_page = AtomicUsize::new(0);
+    Mock::given(method("GET"))
+        .and(path("/vertex/v1beta1/publishers/google/models"))
+        .and(query_param("pageSize", "1000"))
+        .and(header("authorization", "Bearer fixture-key"))
+        .respond_with(move |req: &wiremock::Request| {
+            let page = vertex_page.fetch_add(1, Ordering::SeqCst);
+            match (page, query_page_token(req).as_deref()) {
+                (0, None) => ResponseTemplate::new(200).set_body_json(json!({
+                    "publisherModels": [{"name": "publishers/google/models/gemini-4-pro"}],
+                    "nextPageToken": "v_page_2"
+                })),
+                (1, Some("v_page_2")) => ResponseTemplate::new(200).set_body_json(json!({
+                    "publisherModels": [
+                        {"name": "publishers/google/models/gemini-2.5-pro"},
+                        {"name": "publishers/google/models/gemini-4-pro"}
+                    ]
+                })),
+                other => panic!("unexpected vertex page request: {other:?}"),
+            }
+        })
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    let mut studio_cfg = gemini_config(Some(&format!("{}/studio", server.uri())));
+    studio_cfg.api_key = Some(ApiKey("fixture-key".into()));
+    studio_cfg.models.clear();
+    assert_eq!(
+        crate::list_models(&studio_cfg, &Default::default(), &CancellationToken::new())
+            .await
+            .unwrap(),
+        [
+            "gemini-2.5-flash",
+            "gemini-2.5-pro",
+            "gemini-3-flash",
+            "gemini-4-argon"
+        ]
+    );
+
+    let mut vertex_cfg = gemini_config(Some(&format!(
+        "{}/vertex/v1/projects/demo/locations/us-central1/publishers/google",
+        server.uri()
+    )));
+    vertex_cfg.api_key = Some(ApiKey("fixture-key".into()));
+    vertex_cfg.models.clear();
+    assert_eq!(
+        crate::list_models(&vertex_cfg, &Default::default(), &CancellationToken::new())
+            .await
+            .unwrap(),
+        ["gemini-2.5-pro", "gemini-4-pro"]
+    );
+
+    let loop_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1beta/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "models": [{"name": "models/gemini-2.5-flash"}],
+            "nextPageToken": "repeat_forever"
+        })))
+        .expect(2)
+        .mount(&loop_server)
+        .await;
+    let mut loop_cfg = gemini_config(Some(&loop_server.uri()));
+    loop_cfg.api_key = Some(ApiKey("fixture-key".into()));
+    loop_cfg.models.clear();
+    assert_eq!(
+        crate::list_models(&loop_cfg, &Default::default(), &CancellationToken::new())
+            .await
+            .unwrap(),
+        ["gemini-2.5-flash"]
+    );
+
+    let cancel_server = MockServer::start().await;
+    let cancel = CancellationToken::new();
+    let cancel_in_mock = cancel.clone();
+    Mock::given(method("GET"))
+        .and(path("/v1beta/models"))
+        .respond_with(move |_: &wiremock::Request| {
+            cancel_in_mock.cancel();
+            ResponseTemplate::new(200).set_body_json(json!({
+                "models": [{"name": "models/gemini-2.5-flash"}],
+                "nextPageToken": "page_2"
+            }))
+        })
+        .expect(1)
+        .mount(&cancel_server)
+        .await;
+    let mut cancel_cfg = gemini_config(Some(&cancel_server.uri()));
+    cancel_cfg.api_key = Some(ApiKey("fixture-key".into()));
+    cancel_cfg.models.clear();
+    assert_eq!(
+        crate::list_models(&cancel_cfg, &Default::default(), &cancel)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::Cancelled
+    );
+}
+
 #[test]
 fn first_turn_encodes_system_images_tools_and_forbid_tools() {
     let mut cfg = gemini_config(None);
     let model = &mut cfg.models[0];
+    model.id = "gemini-2.5-flash".into();
     let mut req = gemini_request();
+    req.model = ModelId("google/gemini-2.5-flash".into());
     req.messages = vec![
         message(
             Role::System,
@@ -659,6 +950,22 @@ fn thinking_config_covers_budget_adaptive_mappings_and_refit() {
     let model = &mut cfg.models[0];
     model.max_output = 32_000;
 
+    for pro_id in [
+        "gemini-2.5-pro",
+        "models/gemini-2.5-pro",
+        "gemini-2.5-pro-preview-05-06",
+    ] {
+        model.id = pro_id.into();
+        let pro_off_body = crate::gemini::request::encode(&gemini_request(), model).unwrap();
+        assert!(
+            pro_off_body["generationConfig"]
+                .get("thinkingConfig")
+                .is_none(),
+            "{pro_id} must omit thinkingConfig on unmapped off"
+        );
+    }
+
+    model.id = "gemini-2.5-flash".into();
     let body = crate::gemini::request::encode(&gemini_request(), model).unwrap();
     assert_eq!(
         body["generationConfig"]["thinkingConfig"],
@@ -813,6 +1120,126 @@ fn thinking_config_covers_budget_adaptive_mappings_and_refit() {
             .get("thinkingConfig")
             .is_none()
     );
+}
+
+#[test]
+fn gemini_wire_defaults_cover_v4_v3_v25_and_leave_other_wires_unchanged() {
+    use ReasoningLevel as R;
+
+    let argon = crate::model_preset("gemini-4-argon").unwrap();
+    let argon_gem = argon.to_model_config_for_wire("gemini-4-argon", Wire::GoogleGemini);
+    assert_eq!(argon_gem.thinking, Thinking::Adaptive);
+    assert_eq!(
+        crate::offered(&argon_gem),
+        [
+            None,
+            Some(R::Minimal),
+            Some(R::Low),
+            Some(R::Medium),
+            Some(R::High),
+        ]
+    );
+    for other_wire in [
+        Wire::AnthropicMessages,
+        Wire::OpenaiCompletions,
+        Wire::OpenaiResponses,
+    ] {
+        assert_eq!(
+            argon.to_model_config_for_wire("gemini-4-argon", other_wire),
+            argon.to_model_config("gemini-4-argon"),
+            "{other_wire:?} must stay unchanged"
+        );
+    }
+
+    for g3_pro in [
+        "gemini-3-pro",
+        "gemini-3.1-pro",
+        "gemini-3.5-pro",
+        "models/gemini-3.1-pro-preview",
+    ] {
+        let preset = crate::model_preset(g3_pro).unwrap();
+        let cfg = preset.to_model_config_for_wire(g3_pro, Wire::GoogleGemini);
+        assert_eq!(cfg.thinking, Thinking::Adaptive, "{g3_pro}");
+        assert_eq!(
+            crate::offered(&cfg),
+            [Some(R::Low), Some(R::Medium), Some(R::High)],
+            "{g3_pro}"
+        );
+        assert_eq!(
+            preset.to_model_config_for_wire(g3_pro, Wire::OpenaiCompletions),
+            preset.to_model_config(g3_pro),
+            "{g3_pro} on OpenAI must stay unchanged"
+        );
+    }
+
+    let g3_flash = crate::model_preset("gemini-3-flash")
+        .unwrap()
+        .to_model_config_for_wire("gemini-3-flash", Wire::GoogleGemini);
+    assert_eq!(g3_flash.thinking, Thinking::Adaptive);
+    assert_eq!(
+        crate::offered(&g3_flash),
+        [
+            None,
+            Some(R::Minimal),
+            Some(R::Low),
+            Some(R::Medium),
+            Some(R::High),
+        ]
+    );
+
+    let g25_pro = crate::model_preset("gemini-2.5-pro")
+        .unwrap()
+        .to_model_config_for_wire("gemini-2.5-pro", Wire::GoogleGemini);
+    assert_eq!(g25_pro.thinking, Thinking::Budget);
+    assert_eq!(
+        crate::offered(&g25_pro),
+        [Some(R::Low), Some(R::Medium), Some(R::High)]
+    );
+
+    let g25_flash = crate::model_preset("gemini-2.5-flash")
+        .unwrap()
+        .to_model_config_for_wire("gemini-2.5-flash", Wire::GoogleGemini);
+    assert_eq!(g25_flash.thinking, Thinking::Budget);
+    assert!(crate::offered(&g25_flash).contains(&None));
+
+    assert_eq!(
+        crate::default_thinking_for_wire("gemini-4-custom", Wire::GoogleGemini),
+        Thinking::Adaptive
+    );
+    assert_eq!(
+        crate::default_thinking_for_wire("google/gemini-3-pro-exp", Wire::GoogleGemini),
+        Thinking::Adaptive
+    );
+    assert_eq!(
+        crate::default_thinking_for_wire("gemini-2.5-pro-custom", Wire::GoogleGemini),
+        Thinking::Budget
+    );
+    assert_eq!(
+        crate::default_thinking_for_wire("gemini-4-custom", Wire::OpenaiCompletions),
+        Thinking::Budget
+    );
+
+    let mut manual_25_pro = gemini_config(None).models.remove(0);
+    manual_25_pro.id = "gemini-2.5-pro-custom".into();
+    manual_25_pro.thinking_levels = None;
+    crate::apply_wire_defaults(&mut manual_25_pro, Wire::GoogleGemini);
+    assert_eq!(manual_25_pro.thinking, Thinking::Budget);
+    assert_eq!(
+        crate::offered(&manual_25_pro),
+        [Some(R::Low), Some(R::Medium), Some(R::High)]
+    );
+
+    let mut bound_cfg = gemini_config(Some(
+        "https://gateway.example/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse#",
+    ));
+    assert_eq!(
+        crate::bound_exact_model(&bound_cfg).as_deref(),
+        Some("gemini-2.5-pro")
+    );
+    bound_cfg.wire = Wire::OpenaiCompletions;
+    assert_eq!(crate::bound_exact_model(&bound_cfg), None);
+    let opaque_cfg = gemini_config(Some("https://gateway.example/custom/stream#"));
+    assert_eq!(crate::bound_exact_model(&opaque_cfg), None);
 }
 
 #[test]
