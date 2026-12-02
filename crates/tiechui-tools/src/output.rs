@@ -12,8 +12,310 @@ pub const DEFAULT_MAX_LINES: usize = 2000;
 pub const DEFAULT_MAX_BYTES: usize = 50 * 1024;
 pub const STRUCTURED_MAX_BYTES: usize = 1024 * 1024;
 pub const LOG_LIMIT: usize = 64 * 1024 * 1024;
+pub const MAX_HELD_LINE_BYTES: usize = 8 * 1024;
 const MAX_JSON_EQ_DEPTH: usize = 64;
 const MAX_EXACT_F64: f64 = 9_007_199_254_740_992.0;
+const UTF8_BOM: &[u8] = &[0xef, 0xbb, 0xbf];
+
+pub type FallbackDecodeFn = fn(&[u8]) -> Option<String>;
+pub type DbcsLeadFn = fn(u8) -> bool;
+
+/// Platform or test-supplied ANSI fallback codec for lines containing invalid UTF-8.
+#[derive(Clone, Copy)]
+pub struct FallbackCodec {
+    decode: FallbackDecodeFn,
+    is_lead_byte: Option<DbcsLeadFn>,
+}
+
+impl FallbackCodec {
+    pub const fn new(decode: FallbackDecodeFn, is_lead_byte: Option<DbcsLeadFn>) -> Self {
+        Self {
+            decode,
+            is_lead_byte,
+        }
+    }
+}
+
+/// Streaming UTF-8-first line-fallback decoder.
+///
+/// Strips a leading UTF-8 BOM at start of stream only. Valid UTF-8 lines always decode as UTF-8;
+/// only lines with invalid UTF-8 bytes fall back to the configured ANSI codec (or UTF-8 lossy).
+pub struct FallbackDecoder {
+    pending: Vec<u8>,
+    at_start: bool,
+    fallback: Option<FallbackCodec>,
+}
+
+impl Default for FallbackDecoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FallbackDecoder {
+    pub fn new() -> Self {
+        Self::with_fallback(platform_fallback_codec())
+    }
+
+    pub fn with_fallback(fallback: Option<FallbackCodec>) -> Self {
+        Self {
+            pending: Vec::new(),
+            at_start: true,
+            fallback,
+        }
+    }
+
+    pub fn pending_bytes(&self) -> usize {
+        self.pending.len()
+    }
+
+    pub fn push(&mut self, data: &[u8]) -> String {
+        if data.is_empty() {
+            return String::new();
+        }
+        self.pending.extend_from_slice(data);
+        self.consume_start_bom();
+        if self.pending.is_empty() {
+            return String::new();
+        }
+        let mut out = String::new();
+        if self.fallback.is_none() {
+            let cut = complete_utf8_len(&self.pending);
+            if cut > 0 {
+                out.push_str(&String::from_utf8_lossy(&self.pending[..cut]));
+                self.pending.drain(..cut);
+            }
+            return out;
+        }
+        self.drain_fallback_chunks(&mut out);
+        out
+    }
+
+    pub fn finish(&mut self) -> String {
+        self.consume_start_bom();
+        self.at_start = false;
+        if self.pending.is_empty() {
+            return String::new();
+        }
+        let rest = std::mem::take(&mut self.pending);
+        let mut out = String::new();
+        decode_segment(&rest, self.fallback, &mut out);
+        out
+    }
+
+    fn consume_start_bom(&mut self) {
+        if !self.at_start || self.pending.is_empty() {
+            return;
+        }
+        if self.pending.starts_with(UTF8_BOM) {
+            self.pending.drain(..UTF8_BOM.len());
+            self.at_start = false;
+        } else if !UTF8_BOM.starts_with(&self.pending) {
+            self.at_start = false;
+        }
+    }
+
+    fn drain_fallback_chunks(&mut self, out: &mut String) {
+        let mut consumed = 0;
+        if let Some(last_break) = last_line_break(&self.pending) {
+            let end = last_break + 1;
+            decode_lines(&self.pending[..end], self.fallback, out);
+            consumed = end;
+        }
+        let ascii = leading_ascii_len(&self.pending[consumed..]);
+        if ascii > 0 {
+            decode_segment(
+                &self.pending[consumed..consumed + ascii],
+                self.fallback,
+                out,
+            );
+            consumed += ascii;
+        }
+        let rest = &self.pending[consumed..];
+        if rest.len() > MAX_HELD_LINE_BYTES {
+            let cut = safe_cut(rest, self.fallback);
+            decode_segment(&rest[..cut], self.fallback, out);
+            consumed += cut;
+        }
+        if consumed > 0 {
+            self.pending.drain(..consumed);
+        }
+    }
+}
+
+fn decode_bytes(bytes: &[u8], fallback: Option<FallbackCodec>, strip_bom: bool) -> String {
+    let mut decoder = FallbackDecoder {
+        pending: Vec::new(),
+        at_start: strip_bom,
+        fallback,
+    };
+    let mut out = decoder.push(bytes);
+    out.push_str(&decoder.finish());
+    out
+}
+
+fn decode_lines(lines: &[u8], fallback: Option<FallbackCodec>, out: &mut String) {
+    if let Ok(valid) = std::str::from_utf8(lines) {
+        out.push_str(valid);
+        return;
+    }
+    for segment in lines.split_inclusive(|&byte| byte == b'\n' || byte == b'\r') {
+        decode_segment(segment, fallback, out);
+    }
+}
+
+fn decode_segment(segment: &[u8], fallback: Option<FallbackCodec>, out: &mut String) {
+    if let Ok(valid) = std::str::from_utf8(segment) {
+        out.push_str(valid);
+        return;
+    }
+    if let Some(codec) = fallback
+        && let Some(decoded) = (codec.decode)(segment)
+    {
+        out.push_str(&decoded);
+        return;
+    }
+    out.push_str(&String::from_utf8_lossy(segment));
+}
+
+fn last_line_break(bytes: &[u8]) -> Option<usize> {
+    bytes
+        .iter()
+        .rposition(|&byte| byte == b'\n' || byte == b'\r')
+}
+
+fn leading_ascii_len(bytes: &[u8]) -> usize {
+    bytes.iter().take_while(|&&byte| byte < 0x80).count()
+}
+
+fn complete_utf8_len(bytes: &[u8]) -> usize {
+    let mut offset = bytes.len().saturating_sub(3);
+    while offset < bytes.len() && (bytes[offset] & 0xc0) == 0x80 {
+        offset += 1;
+    }
+    while offset < bytes.len() {
+        match std::str::from_utf8(&bytes[offset..]) {
+            Ok(_) => return bytes.len(),
+            Err(error) => {
+                offset += error.valid_up_to();
+                match error.error_len() {
+                    Some(length) => offset += length,
+                    None => return offset,
+                }
+            }
+        }
+    }
+    bytes.len()
+}
+
+fn head_cut_offset(head: &[u8], fallback: Option<FallbackCodec>) -> usize {
+    let tail_start = last_line_break(head).map_or(0, |idx| idx + 1);
+    tail_start + safe_cut(&head[tail_start..], fallback)
+}
+
+fn safe_cut(bytes: &[u8], fallback: Option<FallbackCodec>) -> usize {
+    let utf8_end = complete_utf8_len(bytes);
+    if utf8_end > 0 && std::str::from_utf8(&bytes[..utf8_end]).is_ok() {
+        return utf8_end;
+    }
+    match fallback.and_then(|codec| codec.is_lead_byte) {
+        Some(is_lead) => dbcs_complete_len(bytes, is_lead),
+        None => utf8_end,
+    }
+}
+
+fn dbcs_complete_len(bytes: &[u8], is_lead: DbcsLeadFn) -> usize {
+    let mut index = 0;
+    while index < bytes.len() {
+        index += if is_lead(bytes[index]) { 2 } else { 1 };
+    }
+    if index > bytes.len() {
+        bytes.len() - 1
+    } else {
+        bytes.len()
+    }
+}
+
+fn tail_start_offset(tail: &[u8], has_fallback: bool) -> usize {
+    let first_line_end = tail
+        .iter()
+        .position(|&byte| byte == b'\n' || byte == b'\r')
+        .unwrap_or(tail.len());
+    let first_line = &tail[..first_line_end];
+    let skip = first_line
+        .iter()
+        .take(3)
+        .take_while(|&&byte| byte & 0xc0 == 0x80)
+        .count();
+    if skip > 0 && std::str::from_utf8(&first_line[skip..]).is_ok() {
+        return skip;
+    }
+    if has_fallback {
+        return 0;
+    }
+    tail.iter()
+        .position(|byte| byte & 0xc0 != 0x80)
+        .unwrap_or(tail.len())
+}
+
+fn bounded_tail(text: &str, max_bytes: usize) -> String {
+    let mut start = text.len().saturating_sub(max_bytes);
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    text[start..].to_owned()
+}
+
+fn read_head_tail(
+    file: &mut File,
+    size: usize,
+    max_bytes: usize,
+) -> io::Result<(Vec<u8>, Vec<u8>)> {
+    let head_bytes = max_bytes / 2;
+    let tail_bytes = max_bytes - head_bytes;
+    let mut head = vec![0; head_bytes];
+    let mut tail = vec![0; tail_bytes];
+    file.read_exact(&mut head)?;
+    file.seek(SeekFrom::Start((size - tail_bytes) as u64))?;
+    file.read_exact(&mut tail)?;
+    Ok((head, tail))
+}
+
+#[cfg(windows)]
+fn platform_fallback_codec() -> Option<FallbackCodec> {
+    let code_page = tiechui_exec::windows_ansi_code_page();
+    if code_page == 0 || code_page == tiechui_exec::WINDOWS_CP_UTF8 {
+        return None;
+    }
+    Some(FallbackCodec::new(
+        tiechui_exec::decode_windows_ansi,
+        dbcs_lead_fn(code_page),
+    ))
+}
+
+#[cfg(not(windows))]
+fn platform_fallback_codec() -> Option<FallbackCodec> {
+    None
+}
+
+#[cfg(windows)]
+fn dbcs_lead_fn(code_page: u32) -> Option<DbcsLeadFn> {
+    match code_page {
+        932 => Some(is_shift_jis_lead_byte),
+        936 | 949 | 950 => Some(is_cjk_dbcs_lead_byte),
+        _ => None,
+    }
+}
+
+#[cfg(windows)]
+fn is_shift_jis_lead_byte(byte: u8) -> bool {
+    (0x81..=0x9f).contains(&byte) || (0xe0..=0xfc).contains(&byte)
+}
+
+#[cfg(windows)]
+fn is_cjk_dbcs_lead_byte(byte: u8) -> bool {
+    (0x81..=0xfe).contains(&byte)
+}
 
 #[derive(Debug, Clone, Copy)]
 pub enum Policy {
@@ -227,10 +529,9 @@ impl Snapshot {
 
 pub struct OutputAccumulator {
     raw: Vec<u8>,
-    pending: Vec<u8>,
+    decoder: FallbackDecoder,
     tail: String,
     tail_at_boundary: bool,
-    decoded_started: bool,
     total_bytes: usize,
     completed_lines: usize,
     last_line_bytes: usize,
@@ -248,12 +549,15 @@ impl Default for OutputAccumulator {
 
 impl OutputAccumulator {
     pub fn new() -> Self {
+        Self::with_fallback(platform_fallback_codec())
+    }
+
+    pub fn with_fallback(fallback: Option<FallbackCodec>) -> Self {
         Self {
             raw: Vec::new(),
-            pending: Vec::new(),
+            decoder: FallbackDecoder::with_fallback(fallback),
             tail: String::new(),
             tail_at_boundary: true,
-            decoded_started: false,
             total_bytes: 0,
             completed_lines: 0,
             last_line_bytes: 0,
@@ -295,7 +599,8 @@ impl OutputAccumulator {
                 "Cannot append to a finished output accumulator",
             ));
         }
-        self.decode(data, false);
+        let text = self.decoder.push(data);
+        self.record_decoded(&text);
         if self.spill.is_none()
             && (self.raw.len() + data.len() > DEFAULT_MAX_BYTES || self.is_truncated())
         {
@@ -312,43 +617,9 @@ impl OutputAccumulator {
         Ok(())
     }
 
-    fn decode(&mut self, data: &[u8], finish: bool) {
-        self.pending.extend_from_slice(data);
-        let mut text = String::new();
-        let mut consumed = 0;
-        while consumed < self.pending.len() {
-            match std::str::from_utf8(&self.pending[consumed..]) {
-                Ok(valid) => {
-                    text.push_str(valid);
-                    consumed = self.pending.len();
-                }
-                Err(error) => {
-                    let valid_end = consumed + error.valid_up_to();
-                    // valid_up_to always delimits valid UTF-8.
-                    if let Ok(valid) = std::str::from_utf8(&self.pending[consumed..valid_end]) {
-                        text.push_str(valid);
-                    }
-                    consumed = valid_end;
-                    match error.error_len() {
-                        Some(length) => {
-                            text.push('\u{fffd}');
-                            consumed += length;
-                        }
-                        None if finish => {
-                            text.push('\u{fffd}');
-                            consumed = self.pending.len();
-                        }
-                        None => break,
-                    }
-                }
-            }
-        }
-        self.pending.drain(..consumed);
-        if !text.is_empty() && !self.decoded_started {
-            self.decoded_started = true;
-            if text.starts_with('\u{feff}') {
-                text.remove(0);
-            }
+    fn record_decoded(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
         }
         self.total_bytes += text.len();
         self.completed_lines += text.bytes().filter(|&b| b == b'\n').count();
@@ -356,7 +627,7 @@ impl OutputAccumulator {
             Some(at) => text.len() - at - 1,
             None => self.last_line_bytes + text.len(),
         };
-        self.tail.push_str(&text);
+        self.tail.push_str(text);
         if self.tail.len() > DEFAULT_MAX_BYTES * 4 {
             let mut start = self.tail.len() - DEFAULT_MAX_BYTES * 2;
             while !self.tail.is_char_boundary(start) {
@@ -388,7 +659,8 @@ impl OutputAccumulator {
 
     pub fn finish(&mut self) -> io::Result<()> {
         if !self.finished {
-            self.decode(&[], true);
+            let text = self.decoder.finish();
+            self.record_decoded(&text);
             self.finished = true;
             if self.is_truncated() {
                 self.spill()?;
@@ -430,69 +702,33 @@ impl OutputAccumulator {
 
     pub fn full_output(&mut self, max_bytes: usize) -> io::Result<(String, bool)> {
         if !self.log_complete() {
-            let (_, text) = self.retained();
-            let mut start = text.len().saturating_sub(max_bytes);
-            while !text.is_char_boundary(start) {
-                start += 1;
-            }
-            return Ok((text[start..].to_owned(), true));
+            return Ok((bounded_tail(self.retained().1, max_bytes), true));
         }
+        let fallback = self.decoder.fallback;
         let Some((file, _)) = &mut self.spill else {
-            return Ok((decode_full(&self.raw), false));
+            return Ok((decode_bytes(&self.raw, fallback, true), false));
         };
         let size = file.metadata()?.len() as usize;
         file.seek(SeekFrom::Start(0))?;
         if size <= max_bytes {
             let mut bytes = Vec::with_capacity(size);
             file.read_to_end(&mut bytes)?;
-            return Ok((decode_full(&bytes), false));
+            return Ok((decode_bytes(&bytes, fallback, true), false));
         }
-        let head_bytes = max_bytes / 2;
-        let tail_bytes = max_bytes - head_bytes;
-        let mut head = vec![0; head_bytes];
-        let mut tail = vec![0; tail_bytes];
-        file.read_exact(&mut head)?;
-        file.seek(SeekFrom::Start((size - tail_bytes) as u64))?;
-        file.read_exact(&mut tail)?;
-        let mut head_end = head.len();
-        // Streaming TextDecoder holds an incomplete final code point back.
-        if let Err(error) = std::str::from_utf8(&head) {
-            let mut offset = error.valid_up_to();
-            while offset < head.len() {
-                match std::str::from_utf8(&head[offset..]) {
-                    Ok(_) => break,
-                    Err(error) => {
-                        offset += error.valid_up_to();
-                        match error.error_len() {
-                            Some(length) => offset += length,
-                            None => {
-                                head_end = offset;
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        let tail_start = tail
-            .iter()
-            .position(|byte| byte & 0xc0 != 0x80)
-            .unwrap_or(tail.len());
+        let (head, tail) = read_head_tail(file, size, max_bytes)?;
+        let head = head.strip_prefix(UTF8_BOM).unwrap_or(&head);
+        let head_end = head_cut_offset(head, fallback);
+        let tail_start = tail_start_offset(&tail, fallback.is_some());
         Ok((
             format!(
                 "{}\n\n[... {} bytes omitted ...]\n\n{}",
-                decode_full(&head[..head_end]),
+                decode_bytes(&head[..head_end], fallback, false),
                 size - max_bytes,
-                decode_full(&tail[tail_start..])
+                decode_bytes(&tail[tail_start..], fallback, false)
             ),
             true,
         ))
     }
-}
-
-fn decode_full(bytes: &[u8]) -> String {
-    let text = String::from_utf8_lossy(bytes);
-    text.strip_prefix('\u{feff}').unwrap_or(&text).to_string()
 }
 
 /// Compares two JSON values for semantic equivalence, ignoring object key order

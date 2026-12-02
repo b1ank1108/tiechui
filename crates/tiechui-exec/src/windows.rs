@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 use tokio::process::{Child, Command};
 use windows_sys::Win32::Foundation::HANDLE;
+use windows_sys::Win32::Globalization::{CP_UTF8 as WIN32_CP_UTF8, GetACP, MultiByteToWideChar};
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
@@ -20,6 +21,57 @@ use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
 unsafe extern "system" {
     // Resumes every thread of a process created with CREATE_SUSPENDED.
     fn NtResumeProcess(process: HANDLE) -> i32;
+}
+
+pub(crate) const CP_UTF8: u32 = WIN32_CP_UTF8;
+
+pub(crate) fn ansi_code_page() -> u32 {
+    // SAFETY: `GetACP` has no preconditions and returns the process ANSI code page.
+    unsafe { GetACP() }
+}
+
+pub(crate) fn decode_ansi(bytes: &[u8]) -> Option<String> {
+    let code_page = ansi_code_page();
+    if code_page == 0 || code_page == CP_UTF8 {
+        return None;
+    }
+    decode_code_page(code_page, bytes)
+}
+
+pub(crate) fn decode_code_page(code_page: u32, bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() {
+        return Some(String::new());
+    }
+    let input_len = i32::try_from(bytes.len()).ok()?;
+    // SAFETY: `bytes.as_ptr()` is valid for `input_len` bytes; null output queries required UTF-16 units.
+    let required = unsafe {
+        MultiByteToWideChar(
+            code_page,
+            0,
+            bytes.as_ptr(),
+            input_len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    let buf_len = usize::try_from(required).ok().filter(|&len| len > 0)?;
+    let mut wide = vec![0u16; buf_len];
+    // SAFETY: `bytes.as_ptr()` has `input_len` bytes and `wide` has `required` UTF-16 slots.
+    let written = unsafe {
+        MultiByteToWideChar(
+            code_page,
+            0,
+            bytes.as_ptr(),
+            input_len,
+            wide.as_mut_ptr(),
+            required,
+        )
+    };
+    let written_len = usize::try_from(written)
+        .ok()
+        .filter(|&len| len > 0 && len <= wide.len())?;
+    wide.truncate(written_len);
+    Some(String::from_utf16_lossy(&wide))
 }
 
 /// Git for Windows bash; WSL's System32 bash runs a different filesystem view and is skipped.
@@ -99,9 +151,18 @@ pub struct Tree {
     armed: bool,
 }
 
+fn apply_default_env(command: &mut std::process::Command) {
+    let inherited: Vec<OsString> = std::env::vars_os().map(|(key, _)| key).collect();
+    crate::execute::apply_windows_python_io_encoding_default(
+        command,
+        inherited.iter().map(OsString::as_os_str),
+    );
+}
+
 impl Tree {
     pub fn spawn(command: &mut Command) -> io::Result<(Child, Self)> {
         let job = job()?;
+        apply_default_env(command.as_std_mut());
         let mut child = command
             .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED)
             .spawn()?;
@@ -121,6 +182,7 @@ impl Tree {
     ) -> io::Result<(std::process::Child, Self)> {
         use std::os::windows::process::CommandExt;
         let job = job()?;
+        apply_default_env(command);
         let mut child = command
             .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED)
             .spawn()?;
@@ -267,5 +329,47 @@ mod tests {
         let programs = root.path().as_os_str();
         assert_eq!(resolve(None, None, Some(programs)), Some(git_bash));
         assert_eq!(resolve(None, None, None), None);
+    }
+
+    #[test]
+    fn win32_code_page_decoder_handles_empty_gbk_cp1252_and_invalid_cp() {
+        assert_eq!(decode_code_page(936, b""), Some(String::new()));
+        assert_eq!(
+            decode_code_page(936, b"\xc4\xe3\xba\xc3"),
+            Some("你好".into())
+        );
+        assert_eq!(decode_code_page(1252, b"caf\xe9"), Some("café".into()));
+        assert_eq!(decode_code_page(0xffff_fffe, b"abc"), None);
+    }
+
+    #[test]
+    fn apply_default_env_respects_explicit_override_and_removal() {
+        use std::ffi::OsStr;
+
+        fn python_io_entries(command: &std::process::Command) -> Vec<(&OsStr, Option<&OsStr>)> {
+            command
+                .get_envs()
+                .filter(|(k, _)| {
+                    k.to_string_lossy()
+                        .eq_ignore_ascii_case(crate::execute::PYTHONIOENCODING_ENV)
+                })
+                .collect()
+        }
+
+        let mut overridden = std::process::Command::new("cmd.exe");
+        overridden.env("pythonioencoding", "gbk");
+        apply_default_env(&mut overridden);
+        assert_eq!(
+            python_io_entries(&overridden),
+            vec![(OsStr::new("pythonioencoding"), Some(OsStr::new("gbk")))]
+        );
+
+        let mut removed = std::process::Command::new("cmd.exe");
+        removed.env_remove("PYTHONIOENCODING");
+        apply_default_env(&mut removed);
+        assert_eq!(
+            python_io_entries(&removed),
+            vec![(OsStr::new("PYTHONIOENCODING"), None)]
+        );
     }
 }

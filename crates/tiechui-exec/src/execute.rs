@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::io;
 use std::path::Path;
 use std::process::Stdio;
@@ -10,6 +11,56 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::sys;
+
+pub const PYTHONIOENCODING_ENV: &str = "PYTHONIOENCODING";
+pub const DEFAULT_PYTHONIOENCODING: &str = "utf-8:surrogateescape";
+
+fn is_python_io_encoding_key(key: &OsStr) -> bool {
+    key.to_str()
+        .is_some_and(|name| name.eq_ignore_ascii_case(PYTHONIOENCODING_ENV))
+}
+
+/// Returns `true` when `PYTHONIOENCODING` is neither present in `inherited` nor explicitly
+/// configured or removed in `overrides` (ASCII case-insensitive).
+pub fn should_default_python_io_encoding<'a, 'b>(
+    inherited: impl IntoIterator<Item = &'a OsStr>,
+    overrides: impl IntoIterator<Item = (&'b OsStr, Option<&'b OsStr>)>,
+) -> bool {
+    if overrides
+        .into_iter()
+        .any(|(key, _)| is_python_io_encoding_key(key))
+    {
+        return false;
+    }
+    !inherited.into_iter().any(is_python_io_encoding_key)
+}
+
+/// Applies the Windows default `PYTHONIOENCODING=utf-8:surrogateescape` to `command` when
+/// neither `inherited` nor `command`'s explicit environment overrides configure or remove it.
+pub fn apply_windows_python_io_encoding_default<'a>(
+    command: &mut std::process::Command,
+    inherited: impl IntoIterator<Item = &'a OsStr>,
+) {
+    if should_default_python_io_encoding(inherited, command.get_envs()) {
+        command.env(PYTHONIOENCODING_ENV, DEFAULT_PYTHONIOENCODING);
+    }
+}
+
+#[cfg(windows)]
+pub const WINDOWS_CP_UTF8: u32 = crate::sys::CP_UTF8;
+
+/// Returns the active Windows ANSI code page (`GetACP`).
+#[cfg(windows)]
+pub fn windows_ansi_code_page() -> u32 {
+    crate::sys::ansi_code_page()
+}
+
+/// Decodes `bytes` using the active Windows ANSI code page (`GetACP` + `MultiByteToWideChar`).
+/// Returns `None` when the active code page is UTF-8 (`65001`), zero, or conversion fails.
+#[cfg(windows)]
+pub fn decode_windows_ansi(bytes: &[u8]) -> Option<String> {
+    crate::sys::decode_ansi(bytes)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopReason {
