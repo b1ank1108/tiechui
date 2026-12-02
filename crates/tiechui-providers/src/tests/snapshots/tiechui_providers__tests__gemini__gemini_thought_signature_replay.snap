@@ -17,12 +17,12 @@ expression: body
         {
           "text": "Plan first.",
           "thought": true,
-          "thoughtSignature": "sig_thought"
+          "thoughtSignature": "c2lnLXRoaW5r"
         },
         {
           "text": "",
           "thought": true,
-          "thoughtSignature": "sig_empty_thought"
+          "thoughtSignature": "c2lnLWVtcHR5LXRoaW5r"
         },
         {
           "functionCall": {
@@ -31,7 +31,7 @@ expression: body
             },
             "name": "read"
           },
-          "thoughtSignature": "sig_call_1"
+          "thoughtSignature": "c2lnLWNhbGwtMQ=="
         },
         {
           "functionCall": {
@@ -69,11 +69,11 @@ expression: body
       "parts": [
         {
           "text": "Done.",
-          "thoughtSignature": "sig_text"
+          "thoughtSignature": "c2lnLXRleHQ="
         },
         {
           "text": "",
-          "thoughtSignature": "sig_empty_text"
+          "thoughtSignature": "c2lnLWVtcHR5LXRleHQ="
         }
       ],
       "role": "model"

@@ -16,7 +16,9 @@ pub mod testing;
 use async_trait::async_trait;
 use futures::{StreamExt, stream::BoxStream};
 use tiechui_config::{NetworkConfig, ProviderConfig, Wire};
-use tiechui_model::{ModelCapabilities, ModelId, ModelRequest, ReasoningLevel, StreamEvent, Usage};
+use tiechui_model::{
+    ModelCapabilities, ModelId, ModelRequest, OpaqueData, ReasoningLevel, StreamEvent, Usage,
+};
 use tokio_util::sync::CancellationToken;
 
 pub use error::{ErrorKind, ProviderError};
@@ -70,6 +72,12 @@ pub trait ModelProvider: Send + Sync {
     /// Whether disabling reasoning on a warm-cache request invalidates cached message prefixes.
     fn warm_cache_preserves_thinking(&self, _model: &ModelId) -> bool {
         false
+    }
+
+    /// Replay marker placed on a foreign model's tool call when the target wire requires
+    /// migrating unsigned current-turn calls.
+    fn foreign_tool_call_opaque(&self, _model: &ModelId) -> Option<OpaqueData> {
+        None
     }
 
     async fn stream(
@@ -151,6 +159,9 @@ impl ModelProvider for RedactedProvider {
     }
     fn warm_cache_preserves_thinking(&self, model: &ModelId) -> bool {
         self.inner.warm_cache_preserves_thinking(model)
+    }
+    fn foreign_tool_call_opaque(&self, model: &ModelId) -> Option<OpaqueData> {
+        self.inner.foreign_tool_call_opaque(model)
     }
     async fn stream(
         &self,

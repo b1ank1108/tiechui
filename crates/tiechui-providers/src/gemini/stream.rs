@@ -1,5 +1,4 @@
 use std::collections::BTreeSet;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -10,14 +9,34 @@ use tiechui_model::{Content, OpaqueData, StopReason, StreamEvent, ToolCall, Usag
 use crate::transport::Decoder;
 use crate::{ErrorKind, ProviderError};
 
+static NEXT_ATTEMPT: AtomicU64 = AtomicU64::new(1);
+
 const MAX_ERROR_MESSAGE_CHARS: usize = 2048;
 
 const TERMINAL_BILLING_PATTERNS: &[&str] = &[
-    "billing",
+    "billing not enabled",
+    "billing_disabled",
+    "billing disabled",
+    "billing account disabled",
     "insufficient_quota",
     "monthly usage limit reached",
     "available balance",
     "out of budget",
+];
+
+const RATE_QUOTA_MARKERS: &[&str] = &[
+    "perminute",
+    "per_minute",
+    "per-minute",
+    "per minute",
+    "persecond",
+    "per_second",
+    "per-second",
+    "per second",
+    "perday",
+    "per_day",
+    "per-day",
+    "per day",
 ];
 
 const CONTEXT_OVERFLOW_PATTERNS: &[&str] = &[
@@ -134,18 +153,136 @@ fn is_transient(status: Option<u16>, code: Option<u16>, rpc: &str) -> bool {
     is_transient_http(status) || is_transient_http(code) || TRANSIENT_RPC_STATUSES.contains(&rpc)
 }
 
-fn classify_kind(status: Option<u16>, error: &Value, message: &str) -> ErrorKind {
+#[derive(Default)]
+struct ErrorDetails {
+    has_retry_info: bool,
+    retry_delay: Option<Duration>,
+    error_reason: Option<String>,
+    has_rate_quota_failure: bool,
+}
+
+fn parse_nanos(frac: &str) -> Option<u32> {
+    if frac.is_empty() {
+        return Some(0);
+    }
+    if !frac.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut nanos = 0u32;
+    let mut scale = 100_000_000u32;
+    for byte in frac.bytes().take(9) {
+        nanos += u32::from(byte - b'0') * scale;
+        scale /= 10;
+    }
+    Some(nanos)
+}
+
+fn parse_seconds_duration(raw: &str) -> Option<Duration> {
+    let (whole, frac) = raw.split_once('.').unwrap_or((raw, ""));
+    if whole.is_empty() || !whole.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let secs: u64 = whole.parse().ok()?;
+    let nanos = parse_nanos(frac)?;
+    Some(Duration::new(secs, nanos))
+}
+
+fn parse_retry_delay(raw: &str) -> Option<Duration> {
+    let trimmed = raw.trim();
+    if let Some(ms) = trimmed.strip_suffix("ms") {
+        let millis: u64 = ms.trim().parse().ok()?;
+        return Some(Duration::from_millis(millis));
+    }
+    parse_seconds_duration(trimmed.strip_suffix('s')?.trim())
+}
+
+fn is_rate_quota_violation(violation: &Value) -> bool {
+    ["quotaId", "description", "subject", "quotaMetric"]
+        .into_iter()
+        .filter_map(|field| violation.get(field).and_then(Value::as_str))
+        .any(|text| {
+            let lower = text.to_ascii_lowercase();
+            RATE_QUOTA_MARKERS
+                .iter()
+                .any(|marker| lower.contains(marker))
+        })
+}
+
+fn apply_error_detail(details: &mut ErrorDetails, item: &Value) {
+    let Some(kind) = item.get("@type").and_then(Value::as_str) else {
+        return;
+    };
+    if kind.ends_with("google.rpc.RetryInfo") {
+        details.has_retry_info = true;
+        details.retry_delay = details.retry_delay.or_else(|| {
+            item.get("retryDelay")
+                .and_then(Value::as_str)
+                .and_then(parse_retry_delay)
+        });
+    } else if kind.ends_with("google.rpc.ErrorInfo") {
+        details.error_reason = details.error_reason.take().or_else(|| {
+            item.get("reason")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        });
+    } else if kind.ends_with("google.rpc.QuotaFailure")
+        && item
+            .get("violations")
+            .and_then(Value::as_array)
+            .is_some_and(|violations| violations.iter().any(is_rate_quota_violation))
+    {
+        details.has_rate_quota_failure = true;
+    }
+}
+
+fn parse_error_details(error: &Value) -> ErrorDetails {
+    let mut details = ErrorDetails::default();
+    let Some(items) = error.get("details").and_then(Value::as_array) else {
+        return details;
+    };
+    for item in items {
+        apply_error_detail(&mut details, item);
+    }
+    details
+}
+
+fn is_auth_error(
+    status: Option<u16>,
+    code: Option<u16>,
+    rpc: &str,
+    details: &ErrorDetails,
+) -> bool {
+    is_auth(status, code, rpc) || details.error_reason.as_deref() == Some("API_KEY_INVALID")
+}
+
+fn classify_rate_limit(error: &Value, message: &str, details: &ErrorDetails) -> ErrorKind {
+    if details.has_retry_info {
+        return ErrorKind::RateLimit;
+    }
+    let terminal_reason = matches!(
+        details.error_reason.as_deref(),
+        Some("BILLING_DISABLED" | "ACCOUNT_SUSPENDED")
+    );
+    if terminal_reason || (!details.has_rate_quota_failure && is_terminal_billing(error, message)) {
+        ErrorKind::InvalidRequest
+    } else {
+        ErrorKind::RateLimit
+    }
+}
+
+fn classify_kind(
+    status: Option<u16>,
+    error: &Value,
+    message: &str,
+    details: &ErrorDetails,
+) -> ErrorKind {
     let code = numeric_code(error);
     let rpc = error.get("status").and_then(Value::as_str).unwrap_or("");
-    if is_auth(status, code, rpc) {
+    if is_auth_error(status, code, rpc, details) {
         return ErrorKind::Auth;
     }
     if is_rate_limit(status, code, rpc) {
-        return if is_terminal_billing(error, message) {
-            ErrorKind::InvalidRequest
-        } else {
-            ErrorKind::RateLimit
-        };
+        return classify_rate_limit(error, message, details);
     }
     if is_overflow_code(status, code, error) || is_overflow_message(status, code, rpc, message) {
         return ErrorKind::ContextOverflow;
@@ -166,14 +303,15 @@ pub(crate) fn classify_error(
 ) -> ProviderError {
     let error = unwrap_error(body);
     let message = extract_message(error, status);
-    let kind = classify_kind(status, error, &message);
+    let details = parse_error_details(error);
+    let kind = classify_kind(status, error, &message, &details);
     ProviderError {
         kind,
         message: tiechui_config::redact_proxy_secrets(&message)
             .chars()
             .take(MAX_ERROR_MESSAGE_CHARS)
             .collect(),
-        retry_after,
+        retry_after: retry_after.or(details.retry_delay),
     }
 }
 
@@ -208,7 +346,6 @@ struct Part {
 
 #[derive(Deserialize)]
 struct FunctionCallPart {
-    id: Option<String>,
     name: Option<String>,
     args: Option<Value>,
 }
@@ -234,6 +371,27 @@ impl WireUsage {
             || self.candidates_token_count.is_some()
             || self.thoughts_token_count.is_some()
             || self.cached_content_token_count.is_some()
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+struct RawUsage {
+    prompt_token_count: Option<u64>,
+    candidates_token_count: Option<u64>,
+    thoughts_token_count: Option<u64>,
+    cached_content_token_count: Option<u64>,
+}
+
+impl RawUsage {
+    fn merge(&mut self, incoming: WireUsage) {
+        self.prompt_token_count = incoming.prompt_token_count.or(self.prompt_token_count);
+        self.candidates_token_count = incoming
+            .candidates_token_count
+            .or(self.candidates_token_count);
+        self.thoughts_token_count = incoming.thoughts_token_count.or(self.thoughts_token_count);
+        self.cached_content_token_count = incoming
+            .cached_content_token_count
+            .or(self.cached_content_token_count);
     }
 
     fn neutral(self) -> Usage {
@@ -266,16 +424,17 @@ struct OpenBlock {
     kind: BlockKind,
     index: u32,
     text: String,
-    opaque: Option<OpaqueData>,
 }
 
 pub(crate) struct State {
     used_call_ids: BTreeSet<String>,
-    next_call_seq: Arc<AtomicU64>,
+    attempt: u64,
+    next_call_seq: u64,
     next_index: u32,
     open: Option<OpenBlock>,
     has_tool_calls: bool,
     reason: Option<StopReason>,
+    raw_usage: RawUsage,
     usage: Usage,
     usage_update: Option<Usage>,
     usage_seen: bool,
@@ -310,7 +469,7 @@ fn block_reason(feedback: Option<PromptFeedback>) -> Option<String> {
 fn map_finish_reason(reason: &str) -> Result<StopReason, ProviderError> {
     match reason {
         "STOP" => Ok(StopReason::EndTurn),
-        "MAX_TOKENS" => Ok(StopReason::Length),
+        "MAX_TOKENS" | "CONTINUATION" => Ok(StopReason::Length),
         _ => Err(ProviderError::new(
             ErrorKind::InvalidRequest,
             format!("response blocked by gemini: {reason}"),
@@ -318,15 +477,35 @@ fn map_finish_reason(reason: &str) -> Result<StopReason, ProviderError> {
     }
 }
 
+fn text_content(kind: BlockKind, text: String, opaque: Option<OpaqueData>) -> Content {
+    match kind {
+        BlockKind::Thinking => Content::Thinking {
+            text,
+            redacted: false,
+            opaque,
+        },
+        BlockKind::Text => Content::Text { text, opaque },
+    }
+}
+
+fn text_delta(kind: BlockKind, index: u32, delta: String) -> StreamEvent {
+    match kind {
+        BlockKind::Thinking => StreamEvent::ThinkingDelta { index, delta },
+        BlockKind::Text => StreamEvent::TextDelta { index, delta },
+    }
+}
+
 impl State {
-    pub(crate) fn new(existing_call_ids: BTreeSet<String>, next_call_seq: Arc<AtomicU64>) -> Self {
+    pub(crate) fn new(existing_call_ids: BTreeSet<String>) -> Self {
         Self {
             used_call_ids: existing_call_ids,
-            next_call_seq,
+            attempt: NEXT_ATTEMPT.fetch_add(1, Ordering::Relaxed),
+            next_call_seq: 0,
             next_index: 0,
             open: None,
             has_tool_calls: false,
             reason: None,
+            raw_usage: RawUsage::default(),
             usage: Usage::default(),
             usage_update: None,
             usage_seen: false,
@@ -337,7 +516,8 @@ impl State {
     fn record_usage(&mut self, usage: Option<WireUsage>) {
         if let Some(usage) = usage.filter(WireUsage::has_counts) {
             self.usage_seen = true;
-            self.usage = usage.neutral();
+            self.raw_usage.merge(usage);
+            self.usage = self.raw_usage.neutral();
             self.usage_update = Some(self.usage);
         }
     }
@@ -346,20 +526,9 @@ impl State {
         let Some(block) = self.open.take() else {
             return;
         };
-        let content = match block.kind {
-            BlockKind::Thinking => Content::Thinking {
-                text: block.text,
-                redacted: false,
-                opaque: block.opaque,
-            },
-            BlockKind::Text => Content::Text {
-                text: block.text,
-                opaque: block.opaque,
-            },
-        };
         events.push(StreamEvent::ContentComplete {
             index: block.index,
-            content,
+            content: text_content(block.kind, block.text, None),
         });
     }
 
@@ -369,15 +538,10 @@ impl State {
         index
     }
 
-    fn allocate_call_id(&mut self, incoming: Option<String>) -> String {
-        if let Some(id) = incoming.filter(|id| !id.is_empty())
-            && self.used_call_ids.insert(id.clone())
-        {
-            return id;
-        }
+    fn allocate_call_id(&mut self) -> String {
         loop {
-            let seq = self.next_call_seq.fetch_add(1, Ordering::Relaxed) + 1;
-            let candidate = format!("call_gemini_{seq}");
+            self.next_call_seq += 1;
+            let candidate = format!("call_gemini_{}_{}", self.attempt, self.next_call_seq);
             if self.used_call_ids.insert(candidate.clone()) {
                 return candidate;
             }
@@ -406,6 +570,24 @@ impl State {
         Ok(())
     }
 
+    fn emit_signed_text_part(
+        &mut self,
+        kind: BlockKind,
+        text: String,
+        sig: OpaqueData,
+        events: &mut Vec<StreamEvent>,
+    ) {
+        self.flush_open(events);
+        let index = self.alloc_index();
+        if !text.is_empty() {
+            events.push(text_delta(kind, index, text.clone()));
+        }
+        events.push(StreamEvent::ContentComplete {
+            index,
+            content: text_content(kind, text, Some(sig)),
+        });
+    }
+
     fn decode_text_part(
         &mut self,
         kind: BlockKind,
@@ -413,6 +595,10 @@ impl State {
         sig: Option<OpaqueData>,
         events: &mut Vec<StreamEvent>,
     ) {
+        if let Some(sig) = sig {
+            self.emit_signed_text_part(kind, text, sig, events);
+            return;
+        }
         if self.open.as_ref().is_some_and(|block| block.kind != kind) {
             self.flush_open(events);
         }
@@ -424,24 +610,11 @@ impl State {
                 kind,
                 index,
                 text: String::new(),
-                opaque: None,
             })
         };
         if !text.is_empty() {
             block.text.push_str(&text);
-            events.push(match kind {
-                BlockKind::Thinking => StreamEvent::ThinkingDelta {
-                    index: block.index,
-                    delta: text,
-                },
-                BlockKind::Text => StreamEvent::TextDelta {
-                    index: block.index,
-                    delta: text,
-                },
-            });
-        }
-        if sig.is_some() {
-            block.opaque = sig;
+            events.push(text_delta(kind, block.index, text));
         }
     }
 
@@ -462,7 +635,7 @@ impl State {
                 "tool-call arguments must be an object",
             ));
         }
-        let id = self.allocate_call_id(call.id);
+        let id = self.allocate_call_id();
         let index = self.alloc_index();
         self.has_tool_calls = true;
         events.push(StreamEvent::ToolCallStart {
@@ -506,6 +679,27 @@ impl State {
         }
         Ok(events)
     }
+
+    fn ready_to_finish(&self) -> bool {
+        self.reason.is_some() && self.usage_seen && !self.usage.partial
+    }
+
+    fn finalize(&mut self, events: &mut Vec<StreamEvent>) -> Result<(), ProviderError> {
+        let mut reason = self
+            .reason
+            .ok_or_else(|| ProviderError::stream("stream ended before completion"))?;
+        self.flush_open(events);
+        if reason == StopReason::EndTurn && self.has_tool_calls {
+            reason = StopReason::ToolUse;
+        }
+        self.usage.partial |= !self.usage_seen;
+        events.push(StreamEvent::Finish {
+            reason,
+            usage: self.usage,
+        });
+        self.finished = true;
+        Ok(())
+    }
 }
 
 fn parse_chunk(data: &str, delay: Option<Duration>) -> Result<Chunk, ProviderError> {
@@ -530,36 +724,28 @@ impl Decoder for State {
     ) -> Result<Vec<StreamEvent>, ProviderError> {
         let chunk = parse_chunk(data, delay)?;
         self.record_usage(chunk.usage_metadata);
-        let Some(candidate) = chunk.candidates.into_iter().flatten().next() else {
-            if let Some(reason) = block_reason(chunk.prompt_feedback) {
-                return Err(ProviderError::new(
-                    ErrorKind::InvalidRequest,
-                    format!("prompt blocked: {reason}"),
-                ));
-            }
-            return Ok(Vec::new());
+        let mut events = if let Some(candidate) = chunk.candidates.into_iter().flatten().next() {
+            self.decode_candidate(candidate)?
+        } else if let Some(reason) = block_reason(chunk.prompt_feedback) {
+            return Err(ProviderError::new(
+                ErrorKind::InvalidRequest,
+                format!("prompt blocked: {reason}"),
+            ));
+        } else {
+            Vec::new()
         };
-        self.decode_candidate(candidate)
+        if !self.finished && self.ready_to_finish() {
+            self.finalize(&mut events)?;
+        }
+        Ok(events)
     }
 
     fn eof(&mut self) -> Result<Vec<StreamEvent>, ProviderError> {
         if self.finished {
             return Ok(Vec::new());
         }
-        let mut reason = self
-            .reason
-            .ok_or_else(|| ProviderError::stream("stream ended before completion"))?;
         let mut events = Vec::new();
-        self.flush_open(&mut events);
-        if reason == StopReason::EndTurn && self.has_tool_calls {
-            reason = StopReason::ToolUse;
-        }
-        self.usage.partial |= !self.usage_seen;
-        events.push(StreamEvent::Finish {
-            reason,
-            usage: self.usage,
-        });
-        self.finished = true;
+        self.finalize(&mut events)?;
         Ok(events)
     }
 

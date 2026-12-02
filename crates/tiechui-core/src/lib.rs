@@ -1919,6 +1919,9 @@ impl SessionActor {
                 &self.model,
                 provider.capabilities(&self.model.model).images,
                 provider.error_tool_images(),
+                provider
+                    .foreign_tool_call_opaque(&self.model.model)
+                    .as_ref(),
                 |id| provider.normalize_tool_call_id(id),
             )
         } else {

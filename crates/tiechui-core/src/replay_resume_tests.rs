@@ -338,8 +338,11 @@ fn assert_encoded_tool_results(
                     (r["name"].as_str().unwrap(), text)
                 })
                 .collect();
-            let expected_gemini: Vec<_> =
-                expected.iter().map(|(_, text)| ("read", *text)).collect();
+            let expected_gemini: Vec<_> = if name == "systems-and-orphans" {
+                vec![("read", "contents a"), ("read", "contents b")]
+            } else {
+                expected.iter().map(|(_, text)| ("read", *text)).collect()
+            };
             assert_eq!(results, expected_gemini, "{name}: {body}");
             if synthetic_error {
                 assert!(responses.last().unwrap()["response"].get("error").is_some());
@@ -371,11 +374,13 @@ async fn interrupted_disk_sessions_encode_on_each_wire() {
             ),
         ] {
             let (_temp, store) = load(name);
+            let target = fixture_model();
             let messages = replay::prepare(
                 store.build_context_with_origins(&HashSet::new()),
-                &fixture_model(),
+                &target,
                 true,
                 adapter.error_tool_images(),
+                adapter.foreign_tool_call_opaque(&target.model).as_ref(),
                 |id| adapter.normalize_tool_call_id(id),
             );
             if name == "systems-and-orphans" {
@@ -404,11 +409,13 @@ async fn error_images_follow_all_results_on_each_wire() {
     for wire in ENCODERS {
         let adapter = provider(wire, "http://127.0.0.1:1");
         let (_temp, store) = load("error-images");
+        let target = fixture_model();
         let messages = replay::prepare(
             store.build_context_with_origins(&HashSet::new()),
-            &fixture_model(),
+            &target,
             true,
             adapter.error_tool_images(),
+            adapter.foreign_tool_call_opaque(&target.model).as_ref(),
             |id| adapter.normalize_tool_call_id(id),
         );
         let body = encode(wire, messages).await;
@@ -457,7 +464,7 @@ async fn error_images_follow_all_results_on_each_wire() {
                 assert_eq!(messages.len(), 3);
                 assert_eq!(messages[2]["role"], "user");
                 let parts = messages[2]["parts"].as_array().unwrap();
-                assert_eq!(parts.len(), 4);
+                assert_eq!(parts.len(), 5);
                 assert_eq!(parts[0]["functionResponse"]["name"], "read");
                 assert_eq!(
                     parts[0]["functionResponse"]["response"]["error"],
@@ -468,36 +475,92 @@ async fn error_images_follow_all_results_on_each_wire() {
                     parts[1]["functionResponse"]["response"]["output"],
                     "contents b"
                 );
-                assert_eq!(parts[2]["inlineData"]["mimeType"], "image/png");
+                assert_eq!(
+                    parts[2]["text"],
+                    "Attached image(s) from function response #1 (read):"
+                );
                 assert_eq!(parts[3]["inlineData"]["mimeType"], "image/png");
+                assert_eq!(parts[4]["inlineData"]["mimeType"], "image/png");
             }
         }
     }
 }
 
+fn gemini_preset_provider(model_id: &str, base: &str) -> Arc<dyn ModelProvider> {
+    let model = tiechui_providers::model_preset(model_id)
+        .unwrap()
+        .to_model_config_for_wire(model_id, Wire::GoogleGemini);
+    tiechui_providers::testing::provider(
+        "google",
+        &ProviderConfig {
+            wire: Wire::GoogleGemini,
+            base_url: Some(base.into()),
+            api_key: None,
+            api_key_env: None,
+            compat: Default::default(),
+            models: vec![model],
+        },
+    )
+    .unwrap()
+    .into()
+}
+
+async fn encode_gemini_preset(model_id: &str, messages: Vec<Message>) -> serde_json::Value {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(plain(Wire::GoogleGemini), "text/event-stream"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let events: Vec<_> = gemini_preset_provider(model_id, &server.uri())
+        .stream(
+            ModelRequest {
+                disable_cache: false,
+                short_cache: false,
+                temporary_tail: 0,
+                cache_key: None,
+                input_tokens: None,
+                model: ModelId(format!("google/{model_id}")),
+                messages,
+                tools: vec![],
+                forbid_tools: false,
+                reasoning: None,
+                max_output: None,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    assert!(events.iter().all(Result::is_ok));
+    serde_json::from_slice(&server.received_requests().await.unwrap()[0].body).unwrap()
+}
+
 #[tokio::test]
 async fn gemini_thought_signatures_survive_same_model_replay_and_strip_across_models() {
-    let adapter = provider(Wire::GoogleGemini, "http://127.0.0.1:1");
-    let origin = fixture_model();
-    let other = ModelRef {
-        provider: "other".into(),
-        model: ModelId("other/model".into()),
+    let origin = ModelRef {
+        provider: "google".into(),
+        model: ModelId("google/gemini-2.5-pro".into()),
     };
+    let g25 = gemini_preset_provider("gemini-2.5-pro", "http://127.0.0.1:1");
     let assistant_blocks = vec![
         Content::Thinking {
             text: "plan".into(),
             redacted: false,
-            opaque: Some(OpaqueData("sig-think".into())),
+            opaque: Some(OpaqueData("c2lnLXRoaW5r".into())),
         },
         Content::Text {
             text: "checking".into(),
-            opaque: Some(OpaqueData("sig-text".into())),
+            opaque: Some(OpaqueData("c2lnLXRleHQ=".into())),
         },
         Content::ToolCall(ToolCall {
             id: "call_gemini_1".into(),
             name: "read".into(),
             arguments: json!({"path": "a.txt"}),
-            opaque: Some(OpaqueData("sig-call".into())),
+            opaque: Some(OpaqueData("c2lnLWNhbGw=".into())),
         }),
     ];
     let history = vec![
@@ -538,22 +601,34 @@ async fn gemini_thought_signatures_survive_same_model_replay_and_strip_across_mo
         history.clone(),
         &origin,
         true,
-        adapter.error_tool_images(),
-        |id| adapter.normalize_tool_call_id(id),
+        g25.error_tool_images(),
+        g25.foreign_tool_call_opaque(&origin.model).as_ref(),
+        |id| g25.normalize_tool_call_id(id),
     );
     assert_eq!(same_messages[1].content, assistant_blocks);
-    let same_body = encode(Wire::GoogleGemini, same_messages).await;
+    let same_body = encode_gemini_preset("gemini-2.5-pro", same_messages).await;
     let same_parts = same_body["contents"][1]["parts"].as_array().unwrap();
     assert_eq!(same_parts.len(), 3);
     assert_eq!(same_parts[0]["thought"], true);
-    assert_eq!(same_parts[0]["thoughtSignature"], "sig-think");
-    assert_eq!(same_parts[1]["thoughtSignature"], "sig-text");
-    assert_eq!(same_parts[2]["thoughtSignature"], "sig-call");
+    assert_eq!(same_parts[0]["thoughtSignature"], "c2lnLXRoaW5r");
+    assert_eq!(same_parts[1]["thoughtSignature"], "c2lnLXRleHQ=");
+    assert_eq!(same_parts[2]["thoughtSignature"], "c2lnLWNhbGw=");
 
-    let cross_messages =
-        replay::prepare(history, &other, true, adapter.error_tool_images(), |id| {
-            adapter.normalize_tool_call_id(id)
-        });
+    let g25_flash = gemini_preset_provider("gemini-2.5-flash", "http://127.0.0.1:1");
+    let flash_ref = ModelRef {
+        provider: "google".into(),
+        model: ModelId("google/gemini-2.5-flash".into()),
+    };
+    let cross_messages = replay::prepare(
+        history,
+        &flash_ref,
+        true,
+        g25_flash.error_tool_images(),
+        g25_flash
+            .foreign_tool_call_opaque(&flash_ref.model)
+            .as_ref(),
+        |id| g25_flash.normalize_tool_call_id(id),
+    );
     assert_eq!(
         cross_messages[1].content,
         vec![
@@ -569,11 +644,155 @@ async fn gemini_thought_signatures_survive_same_model_replay_and_strip_across_mo
             }),
         ]
     );
-    let cross_body = encode(Wire::GoogleGemini, cross_messages).await;
+    let cross_body = encode_gemini_preset("gemini-2.5-flash", cross_messages).await;
     let cross_parts = cross_body["contents"][1]["parts"].as_array().unwrap();
     assert_eq!(cross_parts.len(), 2);
     assert!(!cross_body.to_string().contains("thoughtSignature"));
-    assert!(!cross_body.to_string().contains("sig-"));
+    assert!(!cross_body.to_string().contains("c2ln"));
+}
+
+#[tokio::test]
+async fn mid_tool_turn_switch_to_gemini_3_and_4_migrates_only_first_current_turn_call() {
+    let foreign = ModelRef {
+        provider: "anthropic".into(),
+        model: ModelId("anthropic/claude-sonnet-4-6".into()),
+    };
+    let history = vec![
+        (
+            Message {
+                role: Role::User,
+                content: vec![text_content("earlier turn".into())],
+                opaque: None,
+            },
+            None,
+            None,
+        ),
+        (
+            Message {
+                role: Role::Assistant,
+                content: vec![Content::ToolCall(ToolCall {
+                    id: "old_1".into(),
+                    name: "read".into(),
+                    arguments: json!({"path": "old.txt"}),
+                    opaque: Some(OpaqueData("Zm9yZWlnbi1vbGQ=".into())),
+                })],
+                opaque: None,
+            },
+            Some(foreign.clone()),
+            Some(StopReason::ToolUse),
+        ),
+        (
+            Message {
+                role: Role::Tool,
+                content: vec![Content::ToolResult(ToolResult {
+                    call_id: "old_1".into(),
+                    content: vec![text_content("old data".into())],
+                    is_error: false,
+                })],
+                opaque: None,
+            },
+            None,
+            None,
+        ),
+        (
+            Message {
+                role: Role::Assistant,
+                content: vec![text_content("completed earlier turn".into())],
+                opaque: None,
+            },
+            Some(foreign.clone()),
+            Some(StopReason::EndTurn),
+        ),
+        (
+            Message {
+                role: Role::User,
+                content: vec![text_content("current turn".into())],
+                opaque: None,
+            },
+            None,
+            None,
+        ),
+        (
+            Message {
+                role: Role::Assistant,
+                content: vec![
+                    Content::Thinking {
+                        text: "foreign thoughts".into(),
+                        redacted: false,
+                        opaque: Some(OpaqueData("Zm9yZWlnbi10aGluaw==".into())),
+                    },
+                    Content::Text {
+                        text: "calling tools".into(),
+                        opaque: Some(OpaqueData("Zm9yZWlnbi10ZXh0".into())),
+                    },
+                    Content::ToolCall(ToolCall {
+                        id: "cur_1".into(),
+                        name: "read".into(),
+                        arguments: json!({"path": "a.txt"}),
+                        opaque: Some(OpaqueData("Zm9yZWlnbi1jMQ==".into())),
+                    }),
+                    Content::ToolCall(ToolCall {
+                        id: "cur_2".into(),
+                        name: "read".into(),
+                        arguments: json!({"path": "b.txt"}),
+                        opaque: Some(OpaqueData("Zm9yZWlnbi1jMg==".into())),
+                    }),
+                ],
+                opaque: None,
+            },
+            Some(foreign),
+            Some(StopReason::ToolUse),
+        ),
+        (
+            Message {
+                role: Role::Tool,
+                content: vec![
+                    Content::ToolResult(ToolResult {
+                        call_id: "cur_1".into(),
+                        content: vec![text_content("a data".into())],
+                        is_error: false,
+                    }),
+                    Content::ToolResult(ToolResult {
+                        call_id: "cur_2".into(),
+                        content: vec![text_content("b data".into())],
+                        is_error: false,
+                    }),
+                ],
+                opaque: None,
+            },
+            None,
+            None,
+        ),
+    ];
+
+    for target_id in ["gemini-3-pro", "gemini-4-argon"] {
+        let adapter = gemini_preset_provider(target_id, "http://127.0.0.1:1");
+        let target_ref = ModelRef {
+            provider: "google".into(),
+            model: ModelId(format!("google/{target_id}")),
+        };
+        let prepared = replay::prepare(
+            history.clone(),
+            &target_ref,
+            true,
+            adapter.error_tool_images(),
+            adapter.foreign_tool_call_opaque(&target_ref.model).as_ref(),
+            |id| adapter.normalize_tool_call_id(id),
+        );
+        let body = encode_gemini_preset(target_id, prepared).await;
+        let contents = body["contents"].as_array().unwrap();
+        assert!(contents[1]["parts"][0].get("thoughtSignature").is_none());
+        let current_parts = contents[5]["parts"].as_array().unwrap();
+        assert_eq!(current_parts.len(), 3);
+        assert_eq!(current_parts[0], json!({"text": "calling tools"}));
+        assert_eq!(
+            current_parts[1]["thoughtSignature"],
+            "skip_thought_signature_validator"
+        );
+        assert!(current_parts[2].get("thoughtSignature").is_none());
+        assert!(!body.to_string().contains("Zm9yZWlnbi"));
+        assert!(!body.to_string().contains("foreign thoughts"));
+    }
 }
 
 fn config(adapter: Arc<dyn ModelProvider>) -> SessionConfig {
@@ -1467,11 +1686,13 @@ async fn edit_and_write_details_survive_resume_but_never_enter_requests() {
     }
     for wire in WIRES {
         let adapter = provider(wire, "http://127.0.0.1:1");
+        let target = fixture_model();
         let messages = replay::prepare(
             store.build_context_with_origins(&HashSet::new()),
-            &fixture_model(),
+            &target,
             true,
             adapter.error_tool_images(),
+            adapter.foreign_tool_call_opaque(&target.model).as_ref(),
             |id| adapter.normalize_tool_call_id(id),
         );
         let body = encode(wire, messages).await;

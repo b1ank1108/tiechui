@@ -32,12 +32,6 @@ const WIRES: [Wire; 4] = [
     Wire::GoogleGemini,
 ];
 
-const TERMINAL_MARKER_WIRES: [Wire; 3] = [
-    Wire::AnthropicMessages,
-    Wire::OpenaiCompletions,
-    Wire::OpenaiResponses,
-];
-
 const RESPONSES_PREFIX: &str = "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"message\"}}\n\ndata: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"Hello\"}\n\n";
 const GEMINI_PREFIX: &str = "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Hello\"}]}}]}\n\n";
 
@@ -254,7 +248,7 @@ async fn both_wires_bound_silent_headers_and_body_reads() {
 
 #[tokio::test]
 async fn both_wires_finish_at_the_terminal_marker_without_socket_eof() {
-    for wire in TERMINAL_MARKER_WIRES {
+    for wire in WIRES {
         let server = StalledServer::start(Some(fixture(wire))).await;
         let provider = adapter(
             wire,

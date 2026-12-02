@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-use tiechui_model::{Content, Message, Role, StopReason, ToolResult};
+use tiechui_model::{Content, Message, OpaqueData, Role, StopReason, ToolResult};
 use tiechui_session::ModelRef;
 
 const USER_IMAGE: &str = "(image omitted: model does not support images)";
@@ -15,6 +15,7 @@ pub fn prepare(
     current: &ModelRef,
     images: bool,
     error_images: bool,
+    foreign_call_opaque: Option<&OpaqueData>,
     normalize: impl Fn(&str) -> String,
 ) -> Vec<Message> {
     let mut ids = HashMap::new();
@@ -38,7 +39,7 @@ pub fn prepare(
                             Content::Thinking { .. } => None,
                             Content::Text { text, .. } => Some(Content::Text { text, opaque: None }),
                             Content::ToolCall(mut call) => {
-                                call.opaque = None;
+                                call.opaque = foreign_call_opaque.cloned();
                                 let id = normalize(&call.id);
                                 if id != call.id {
                                     ids.insert(std::mem::replace(&mut call.id, id.clone()), id);
@@ -291,6 +292,7 @@ mod tests {
             &current,
             true,
             true,
+            None,
             normalize,
         );
         let mut expected = assistant();
@@ -308,6 +310,7 @@ mod tests {
             &model("a"),
             true,
             true,
+            None,
             normalize,
         );
         assert_eq!(
@@ -325,10 +328,32 @@ mod tests {
                 ],
             )
         );
-        let Content::ToolResult(result) = &out[1].content[0] else {
+        let Content::ToolResult(tool_res) = &out[1].content[0] else {
             panic!("tool result expected");
         };
-        assert_eq!(result.call_id, "call_1");
+        assert_eq!(tool_res.call_id, "call_1");
+
+        let marker = OpaqueData("foreign_marker".into());
+        let marked = prepare(
+            vec![
+                (assistant(), Some(model("b")), None),
+                (result(), None, None),
+            ],
+            &model("a"),
+            true,
+            true,
+            Some(&marker),
+            normalize,
+        );
+        assert_eq!(
+            marked[0].content[1],
+            Content::ToolCall(ToolCall {
+                id: "call_1".into(),
+                name: "read".into(),
+                arguments: json!({}),
+                opaque: Some(marker),
+            })
+        );
     }
 
     #[test]
@@ -341,10 +366,10 @@ mod tests {
         ];
         let current = model("a");
         assert_eq!(
-            prepare(history.clone(), &current, true, true, normalize)[0],
+            prepare(history.clone(), &current, true, true, None, normalize)[0],
             user
         );
-        let out = prepare(history, &current, false, true, normalize);
+        let out = prepare(history, &current, false, true, None, normalize);
         assert_eq!(out[0].content, [text(USER_IMAGE), text("look")]);
         let Content::ToolResult(result) = &out[2].content[0] else {
             panic!("tool result expected");

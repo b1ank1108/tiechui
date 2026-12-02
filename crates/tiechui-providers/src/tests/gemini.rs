@@ -893,7 +893,7 @@ fn parallel_tool_calls_omit_ids_and_merge_consecutive_tool_results() {
 
     assert_eq!(contents[2]["role"], "user");
     let tool_parts = contents[2]["parts"].as_array().unwrap();
-    assert_eq!(tool_parts.len(), 4);
+    assert_eq!(tool_parts.len(), 5);
     assert_eq!(
         tool_parts[0],
         json!({"functionResponse": {"name": "read", "response": {"output": "Image loaded"}}})
@@ -908,6 +908,10 @@ fn parallel_tool_calls_omit_ids_and_merge_consecutive_tool_results() {
     );
     assert_eq!(
         tool_parts[3],
+        json!({"text": "Attached image(s) from function response #1 (read):"})
+    );
+    assert_eq!(
+        tool_parts[4],
         json!({"inlineData": {"mimeType": "image/png", "data": "Zml4dHVyZQ=="}})
     );
     for fr in &tool_parts[..3] {
@@ -934,6 +938,7 @@ fn parallel_tool_calls_omit_ids_and_merge_consecutive_tool_results() {
             "role": "user",
             "parts": [
                 {"functionResponse": {"name": "read", "response": {"error": "(see attached image)"}}},
+                {"text": "Attached image(s) from function response #1 (read):"},
                 {"inlineData": {"mimeType": "image/png", "data": "Zml4dHVyZQ=="}}
             ]
         })
@@ -942,6 +947,166 @@ fn parallel_tool_calls_omit_ids_and_merge_consecutive_tool_results() {
     model.images = false;
     let err = crate::gemini::request::encode(&img_only_err, model).unwrap_err();
     assert_eq!(err.kind, ErrorKind::InvalidRequest);
+}
+
+#[test]
+fn parallel_same_name_tool_results_are_reordered_to_match_call_slots() {
+    let model = &gemini_config(None).models[0];
+    let mut req = gemini_request();
+    req.tools = vec![tool("read")];
+    req.messages.extend([
+        message(
+            Role::Assistant,
+            vec![
+                call("call_1", "one.txt"),
+                call("call_2", "two.txt"),
+                call("call_3", "three.txt"),
+            ],
+        ),
+        message(
+            Role::Tool,
+            vec![tool_result("call_3", vec![text("output_3")], false)],
+        ),
+        message(
+            Role::Tool,
+            vec![
+                tool_result("call_1", vec![text("output_1")], false),
+                tool_result("call_2", vec![text("output_2")], false),
+            ],
+        ),
+    ]);
+
+    let body = crate::gemini::request::encode(&req, model).unwrap();
+    assert_eq!(
+        body["contents"][2],
+        json!({
+            "role": "user",
+            "parts": [
+                {"functionResponse": {"name": "read", "response": {"output": "output_1"}}},
+                {"functionResponse": {"name": "read", "response": {"output": "output_2"}}},
+                {"functionResponse": {"name": "read", "response": {"output": "output_3"}}}
+            ]
+        })
+    );
+}
+
+#[test]
+fn tool_result_images_nest_for_gemini_3_and_group_by_slot_for_gemini_2_5() {
+    let img_a = Content::Image {
+        mime_type: "image/png".into(),
+        data: "QQ==".into(),
+    };
+    let img_b = Content::Image {
+        mime_type: "image/jpeg".into(),
+        data: "Qg==".into(),
+    };
+    let img_c = Content::Image {
+        mime_type: "image/webp".into(),
+        data: "Qw==".into(),
+    };
+
+    let mut req = gemini_request();
+    req.tools = vec![tool("screenshot"), tool("read")];
+    req.messages.extend([
+        message(
+            Role::Assistant,
+            vec![
+                Content::ToolCall(ToolCall {
+                    id: "call_1".into(),
+                    name: "screenshot".into(),
+                    arguments: json!({"target": "main"}),
+                    opaque: None,
+                }),
+                call("call_2", "diagram.webp"),
+            ],
+        ),
+        message(
+            Role::Tool,
+            vec![tool_result(
+                "call_2",
+                vec![text("loaded diagram"), img_c.clone()],
+                false,
+            )],
+        ),
+        message(
+            Role::Tool,
+            vec![tool_result(
+                "call_1",
+                vec![text("captured two"), img_a.clone(), img_b.clone()],
+                false,
+            )],
+        ),
+    ]);
+
+    let mut g3 = gemini_config(None).models.remove(0);
+    g3.id = "gemini-3-pro".into();
+    g3.thinking = Thinking::Adaptive;
+    let g3_body = crate::gemini::request::encode(&req, &g3).unwrap();
+    assert_eq!(
+        g3_body["contents"][2],
+        json!({
+            "role": "user",
+            "parts": [
+                {
+                    "functionResponse": {
+                        "name": "screenshot",
+                        "response": {"output": "captured two"},
+                        "parts": [
+                            {"inlineData": {"mimeType": "image/png", "data": "QQ=="}},
+                            {"inlineData": {"mimeType": "image/jpeg", "data": "Qg=="}}
+                        ]
+                    }
+                },
+                {
+                    "functionResponse": {
+                        "name": "read",
+                        "response": {"output": "loaded diagram"},
+                        "parts": [
+                            {"inlineData": {"mimeType": "image/webp", "data": "Qw=="}}
+                        ]
+                    }
+                }
+            ]
+        })
+    );
+
+    let g25 = &gemini_config(None).models[0];
+    let g25_body = crate::gemini::request::encode(&req, g25).unwrap();
+    assert_eq!(
+        g25_body["contents"][2],
+        json!({
+            "role": "user",
+            "parts": [
+                {"functionResponse": {"name": "screenshot", "response": {"output": "captured two"}}},
+                {"functionResponse": {"name": "read", "response": {"output": "loaded diagram"}}},
+                {"text": "Attached image(s) from function response #1 (screenshot):"},
+                {"inlineData": {"mimeType": "image/png", "data": "QQ=="}},
+                {"inlineData": {"mimeType": "image/jpeg", "data": "Qg=="}},
+                {"text": "Attached image(s) from function response #2 (read):"},
+                {"inlineData": {"mimeType": "image/webp", "data": "Qw=="}}
+            ]
+        })
+    );
+
+    let mut second_only = gemini_request();
+    second_only.messages.extend([
+        message(
+            Role::Assistant,
+            vec![call("c1", "text.txt"), call("c2", "pic.png")],
+        ),
+        message(
+            Role::Tool,
+            vec![
+                tool_result("c1", vec![text("plain")], false),
+                tool_result("c2", vec![text("pic"), img_a], false),
+            ],
+        ),
+    ]);
+    let second_only_body = crate::gemini::request::encode(&second_only, g25).unwrap();
+    assert_eq!(
+        second_only_body["contents"][2]["parts"][2],
+        json!({"text": "Attached image(s) from function response #2 (read):"})
+    );
 }
 
 #[test]
@@ -1123,6 +1288,66 @@ fn thinking_config_covers_budget_adaptive_mappings_and_refit() {
 }
 
 #[test]
+fn gemini_2_5_budget_clamping_respects_model_minimums_and_falls_back_to_auto() {
+    let mut cfg = gemini_config(None);
+    let model = &mut cfg.models[0];
+    model.max_output = 65_536;
+
+    model.id = "gemini-2.5-pro".into();
+    model.context_window = 5198;
+    let mut req = gemini_request();
+    req.messages = vec![message(Role::User, vec![text("1234567")])];
+    req.reasoning = Some(ReasoningLevel::High);
+    let pro_tight = crate::gemini::request::encode(&req, model).unwrap();
+    assert_eq!(pro_tight["generationConfig"]["maxOutputTokens"], 1100);
+    assert_eq!(
+        pro_tight["generationConfig"]["thinkingConfig"],
+        json!({"includeThoughts": true, "thinkingBudget": -1})
+    );
+
+    model.context_window = 6098;
+    let pro_ok = crate::gemini::request::encode(&req, model).unwrap();
+    assert_eq!(pro_ok["generationConfig"]["maxOutputTokens"], 2000);
+    assert_eq!(
+        pro_ok["generationConfig"]["thinkingConfig"],
+        json!({"includeThoughts": true, "thinkingBudget": 976})
+    );
+
+    model.id = "gemini-2.5-flash-lite".into();
+    model.context_window = 5298;
+    let lite_tight = crate::gemini::request::encode(&req, model).unwrap();
+    assert_eq!(lite_tight["generationConfig"]["maxOutputTokens"], 1200);
+    assert_eq!(
+        lite_tight["generationConfig"]["thinkingConfig"],
+        json!({"includeThoughts": true, "thinkingBudget": -1})
+    );
+
+    model.context_window = 1_000_000;
+    model.thinking_levels = Some(BTreeMap::from([
+        (L::Low, V::Wire("100".into())),
+        (L::High, V::Wire("50000".into())),
+    ]));
+    req.reasoning = Some(ReasoningLevel::Low);
+    let lite_floor = crate::gemini::request::encode(&req, model).unwrap();
+    assert_eq!(
+        lite_floor["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+        512
+    );
+    req.reasoning = Some(ReasoningLevel::High);
+    let lite_cap = crate::gemini::request::encode(&req, model).unwrap();
+    assert_eq!(
+        lite_cap["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+        24_576
+    );
+    model.id = "gemini-2.5-pro".into();
+    let pro_cap = crate::gemini::request::encode(&req, model).unwrap();
+    assert_eq!(
+        pro_cap["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+        32_768
+    );
+}
+
+#[test]
 fn gemini_wire_defaults_cover_v4_v3_v25_and_leave_other_wires_unchanged() {
     use ReasoningLevel as R;
 
@@ -1254,12 +1479,12 @@ fn thought_signature_round_trips_on_thinking_text_and_parallel_tool_calls() {
                 Content::Thinking {
                     text: "Plan first.".into(),
                     redacted: false,
-                    opaque: Some(OpaqueData("sig_thought".into())),
+                    opaque: Some(OpaqueData("c2lnLXRoaW5r".into())),
                 },
                 Content::Thinking {
                     text: String::new(),
                     redacted: false,
-                    opaque: Some(OpaqueData("sig_empty_thought".into())),
+                    opaque: Some(OpaqueData("c2lnLWVtcHR5LXRoaW5r".into())),
                 },
                 Content::Thinking {
                     text: "   ".into(),
@@ -1270,7 +1495,7 @@ fn thought_signature_round_trips_on_thinking_text_and_parallel_tool_calls() {
                     id: "call_1".into(),
                     name: "read".into(),
                     arguments: json!({"path": "a.txt"}),
-                    opaque: Some(OpaqueData("sig_call_1".into())),
+                    opaque: Some(OpaqueData("c2lnLWNhbGwtMQ==".into())),
                 }),
                 Content::ToolCall(ToolCall {
                     id: "call_2".into(),
@@ -1292,11 +1517,11 @@ fn thought_signature_round_trips_on_thinking_text_and_parallel_tool_calls() {
             vec![
                 Content::Text {
                     text: "Done.".into(),
-                    opaque: Some(OpaqueData("sig_text".into())),
+                    opaque: Some(OpaqueData("c2lnLXRleHQ=".into())),
                 },
                 Content::Text {
                     text: String::new(),
-                    opaque: Some(OpaqueData("sig_empty_text".into())),
+                    opaque: Some(OpaqueData("c2lnLWVtcHR5LXRleHQ=".into())),
                 },
             ],
         ),
@@ -1309,9 +1534,9 @@ fn thought_signature_round_trips_on_thinking_text_and_parallel_tool_calls() {
         json!({
             "role": "model",
             "parts": [
-                {"thought": true, "text": "Plan first.", "thoughtSignature": "sig_thought"},
-                {"thought": true, "text": "", "thoughtSignature": "sig_empty_thought"},
-                {"functionCall": {"name": "read", "args": {"path": "a.txt"}}, "thoughtSignature": "sig_call_1"},
+                {"thought": true, "text": "Plan first.", "thoughtSignature": "c2lnLXRoaW5r"},
+                {"thought": true, "text": "", "thoughtSignature": "c2lnLWVtcHR5LXRoaW5r"},
+                {"functionCall": {"name": "read", "args": {"path": "a.txt"}}, "thoughtSignature": "c2lnLWNhbGwtMQ=="},
                 {"functionCall": {"name": "read", "args": {"path": "b.txt"}}}
             ]
         })
@@ -1321,18 +1546,40 @@ fn thought_signature_round_trips_on_thinking_text_and_parallel_tool_calls() {
         json!({
             "role": "model",
             "parts": [
-                {"text": "Done.", "thoughtSignature": "sig_text"},
-                {"text": "", "thoughtSignature": "sig_empty_text"}
+                {"text": "Done.", "thoughtSignature": "c2lnLXRleHQ="},
+                {"text": "", "thoughtSignature": "c2lnLWVtcHR5LXRleHQ="}
             ]
         })
     );
     insta::assert_json_snapshot!("gemini_thought_signature_replay", body);
 
+    let mut explicit_skip = gemini_request();
+    explicit_skip.messages.extend([
+        message(
+            Role::Assistant,
+            vec![Content::ToolCall(ToolCall {
+                id: "call_skip".into(),
+                name: "read".into(),
+                arguments: json!({"path": "a.txt"}),
+                opaque: Some(OpaqueData("skip_thought_signature_validator".into())),
+            })],
+        ),
+        message(
+            Role::Tool,
+            vec![tool_result("call_skip", vec![text("ok")], false)],
+        ),
+    ]);
+    let skip_body = crate::gemini::request::encode(&explicit_skip, model).unwrap();
+    assert_eq!(
+        skip_body["contents"][1]["parts"][0]["thoughtSignature"],
+        "skip_thought_signature_validator"
+    );
+
     for bad_assistant in [
         vec![Content::Thinking {
             text: "x".into(),
             redacted: true,
-            opaque: Some(OpaqueData("redacted".into())),
+            opaque: Some(OpaqueData("c2lnLXRoaW5r".into())),
         }],
         vec![Content::Thinking {
             text: "x".into(),
@@ -1349,6 +1596,53 @@ fn thought_signature_round_trips_on_thinking_text_and_parallel_tool_calls() {
             arguments: json!({"path": "a"}),
             opaque: Some(OpaqueData(String::new())),
         })],
+        vec![Content::Text {
+            text: "x".into(),
+            opaque: Some(OpaqueData(
+                r#"{"google":{"thought_signature":"AY89a19H"}}"#.into(),
+            )),
+        }],
+        vec![Content::Thinking {
+            text: "x".into(),
+            redacted: false,
+            opaque: Some(OpaqueData("bad sig!".into())),
+        }],
+        vec![Content::Text {
+            text: "x".into(),
+            opaque: Some(OpaqueData("===".into())),
+        }],
+        vec![Content::Text {
+            text: "x".into(),
+            opaque: Some(OpaqueData("a+b-".into())),
+        }],
+        vec![Content::Text {
+            text: "x".into(),
+            opaque: Some(OpaqueData("skip_thought_signature_validator".into())),
+        }],
+        vec![Content::Thinking {
+            text: "x".into(),
+            redacted: false,
+            opaque: Some(OpaqueData("skip_thought_signature_validator".into())),
+        }],
+        vec![Content::Text {
+            text: "x".into(),
+            opaque: Some(OpaqueData(
+                crate::gemini::request::FOREIGN_TOOL_CALL_MARKER.into(),
+            )),
+        }],
+        vec![Content::Thinking {
+            text: "x".into(),
+            redacted: false,
+            opaque: Some(OpaqueData(
+                crate::gemini::request::FOREIGN_TOOL_CALL_MARKER.into(),
+            )),
+        }],
+        vec![Content::ToolCall(ToolCall {
+            id: "c2".into(),
+            name: "read".into(),
+            arguments: json!({"path": "a"}),
+            opaque: Some(OpaqueData("bad sig!".into())),
+        })],
     ] {
         let mut bad = gemini_request();
         bad.messages.push(message(Role::Assistant, bad_assistant));
@@ -1359,6 +1653,122 @@ fn thought_signature_round_trips_on_thinking_text_and_parallel_tool_calls() {
             ErrorKind::InvalidRequest
         );
     }
+}
+
+#[test]
+fn foreign_tool_call_marker_migrates_only_first_call_per_current_turn_step() {
+    let mut cfg = gemini_config(None);
+    cfg.models = vec![
+        crate::model_preset("gemini-2.5-pro")
+            .unwrap()
+            .to_model_config_for_wire("gemini-2.5-pro", Wire::GoogleGemini),
+        crate::model_preset("gemini-3-pro")
+            .unwrap()
+            .to_model_config_for_wire("gemini-3-pro", Wire::GoogleGemini),
+        crate::model_preset("gemini-4-argon")
+            .unwrap()
+            .to_model_config_for_wire("gemini-4-argon", Wire::GoogleGemini),
+        ModelConfig {
+            id: "custom-adaptive".into(),
+            context_window: 128_000,
+            max_output: 8192,
+            reasoning: true,
+            thinking: Thinking::Adaptive,
+            thinking_levels: None,
+            compat: None,
+            images: true,
+            prices: None,
+            cache_retention: CacheRetention::Short,
+            fallback_models: vec![],
+        },
+    ];
+    let client = crate::client_builder().no_proxy().build().unwrap();
+    let provider = Gemini::new("google", &cfg, "fixture-key", client).unwrap();
+    let marker = OpaqueData(crate::gemini::request::FOREIGN_TOOL_CALL_MARKER.into());
+    assert_eq!(
+        provider.foreign_tool_call_opaque(&ModelId("google/gemini-2.5-pro".into())),
+        None
+    );
+    assert_eq!(
+        provider.foreign_tool_call_opaque(&ModelId("google/gemini-3-pro".into())),
+        Some(marker.clone())
+    );
+    assert_eq!(
+        provider.foreign_tool_call_opaque(&ModelId("google/gemini-4-argon".into())),
+        Some(marker.clone())
+    );
+    assert_eq!(
+        provider.foreign_tool_call_opaque(&ModelId("google/custom-adaptive".into())),
+        Some(marker.clone())
+    );
+
+    let foreign_call = |id: &str, path: &str| {
+        Content::ToolCall(ToolCall {
+            id: id.into(),
+            name: "read".into(),
+            arguments: json!({"path": path}),
+            opaque: Some(marker.clone()),
+        })
+    };
+    let mut req = gemini_request();
+    req.messages = vec![
+        message(Role::User, vec![text("turn 1")]),
+        message(
+            Role::Assistant,
+            vec![foreign_call("t1_a", "1.txt"), foreign_call("t1_b", "2.txt")],
+        ),
+        message(
+            Role::Tool,
+            vec![
+                tool_result("t1_a", vec![text("1")], false),
+                tool_result("t1_b", vec![text("2")], false),
+            ],
+        ),
+        message(Role::Assistant, vec![text("turn 1 done")]),
+        message(Role::User, vec![text("turn 2")]),
+        message(
+            Role::Assistant,
+            vec![
+                text("step 1"),
+                foreign_call("t2_a", "a.txt"),
+                foreign_call("t2_b", "b.txt"),
+            ],
+        ),
+        message(
+            Role::Tool,
+            vec![
+                tool_result("t2_a", vec![text("a")], false),
+                tool_result("t2_b", vec![text("b")], false),
+            ],
+        ),
+        message(
+            Role::Assistant,
+            vec![foreign_call("t2_c", "c.txt"), foreign_call("t2_d", "d.txt")],
+        ),
+        message(
+            Role::Tool,
+            vec![
+                tool_result("t2_c", vec![text("c")], false),
+                tool_result("t2_d", vec![text("d")], false),
+            ],
+        ),
+    ];
+
+    let body = crate::gemini::request::encode(&req, &cfg.models[1]).unwrap();
+    let contents = body["contents"].as_array().unwrap();
+    assert!(contents[1]["parts"][0].get("thoughtSignature").is_none());
+    assert!(contents[1]["parts"][1].get("thoughtSignature").is_none());
+    assert!(contents[5]["parts"][0].get("thoughtSignature").is_none());
+    assert_eq!(
+        contents[5]["parts"][1]["thoughtSignature"],
+        "skip_thought_signature_validator"
+    );
+    assert!(contents[5]["parts"][2].get("thoughtSignature").is_none());
+    assert_eq!(
+        contents[7]["parts"][0]["thoughtSignature"],
+        "skip_thought_signature_validator"
+    );
+    assert!(contents[7]["parts"][1].get("thoughtSignature").is_none());
 }
 
 #[test]
@@ -1631,20 +2041,20 @@ async fn thinking_text_and_parallel_function_calls_preserve_thought_signatures()
             "candidates": [{"content": {"role": "model", "parts": [{"text": "Step 1. ", "thought": true}]}}]
         })),
         sse_data(json!({
-            "candidates": [{"content": {"role": "model", "parts": [{"text": "Step 2.", "thought": true, "thoughtSignature": "sig_think"}]}}]
+            "candidates": [{"content": {"role": "model", "parts": [{"text": "Step 2.", "thought": true, "thoughtSignature": "c2lnLXRoaW5r"}]}}]
         })),
         sse_data(json!({
             "candidates": [{"content": {"role": "model", "parts": [{"text": "Calling tools."}]}}]
         })),
         sse_data(json!({
-            "candidates": [{"content": {"role": "model", "parts": [{"text": "", "thoughtSignature": "sig_text_tail"}]}}]
+            "candidates": [{"content": {"role": "model", "parts": [{"text": "", "thoughtSignature": "c2lnLXRleHQtMQ=="}]}}]
         })),
         sse_data(json!({
             "candidates": [{
                 "content": {
                     "role": "model",
                     "parts": [
-                        {"functionCall": {"name": "read", "args": {"path": "a.txt"}}, "thoughtSignature": "sig_fc1"},
+                        {"functionCall": {"name": "read", "args": {"path": "a.txt"}}, "thoughtSignature": "c2lnLWZjMQ=="},
                         {"functionCall": {"name": "ping"}}
                     ]
                 },
@@ -1655,6 +2065,22 @@ async fn thinking_text_and_parallel_function_calls_preserve_thought_signatures()
     );
 
     let events = collect_sse(&stream, gemini_request()).await;
+    let call_ids: Vec<String> = events
+        .iter()
+        .filter_map(|event| match event {
+            Ok(StreamEvent::ContentComplete {
+                content: Content::ToolCall(call),
+                ..
+            }) => Some(call.id.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(call_ids.len(), 2);
+    let prefix = call_ids[0]
+        .strip_suffix("_1")
+        .unwrap_or_else(|| panic!("expected _1 suffix: {}", call_ids[0]));
+    assert!(prefix.starts_with("call_gemini_"), "{prefix}");
+    assert_eq!(call_ids[1], format!("{prefix}_2"));
     assert_eq!(
         events,
         vec![
@@ -1662,21 +2088,43 @@ async fn thinking_text_and_parallel_function_calls_preserve_thought_signatures()
                 index: 0,
                 delta: "Step 1. ".into(),
             }),
-            Ok(StreamEvent::ThinkingDelta {
-                index: 0,
-                delta: "Step 2.".into(),
-            }),
             Ok(StreamEvent::ContentComplete {
                 index: 0,
                 content: Content::Thinking {
-                    text: "Step 1. Step 2.".into(),
+                    text: "Step 1. ".into(),
                     redacted: false,
-                    opaque: Some(OpaqueData("sig_think".into())),
+                    opaque: None,
+                },
+            }),
+            Ok(StreamEvent::ThinkingDelta {
+                index: 1,
+                delta: "Step 2.".into(),
+            }),
+            Ok(StreamEvent::ContentComplete {
+                index: 1,
+                content: Content::Thinking {
+                    text: "Step 2.".into(),
+                    redacted: false,
+                    opaque: Some(OpaqueData("c2lnLXRoaW5r".into())),
                 },
             }),
             Ok(StreamEvent::TextDelta {
-                index: 1,
+                index: 2,
                 delta: "Calling tools.".into(),
+            }),
+            Ok(StreamEvent::ContentComplete {
+                index: 2,
+                content: Content::Text {
+                    text: "Calling tools.".into(),
+                    opaque: None,
+                },
+            }),
+            Ok(StreamEvent::ContentComplete {
+                index: 3,
+                content: Content::Text {
+                    text: String::new(),
+                    opaque: Some(OpaqueData("c2lnLXRleHQtMQ==".into())),
+                },
             }),
             Ok(StreamEvent::Usage {
                 usage: Usage {
@@ -1685,44 +2133,37 @@ async fn thinking_text_and_parallel_function_calls_preserve_thought_signatures()
                     ..Usage::default()
                 },
             }),
-            Ok(StreamEvent::ContentComplete {
-                index: 1,
-                content: Content::Text {
-                    text: "Calling tools.".into(),
-                    opaque: Some(OpaqueData("sig_text_tail".into())),
-                },
-            }),
             Ok(StreamEvent::ToolCallStart {
-                index: 2,
-                id: "call_gemini_1".into(),
+                index: 4,
+                id: call_ids[0].clone(),
                 name: "read".into(),
             }),
             Ok(StreamEvent::ToolCallArgumentsDelta {
-                index: 2,
+                index: 4,
                 delta: r#"{"path":"a.txt"}"#.into(),
             }),
             Ok(StreamEvent::ContentComplete {
-                index: 2,
+                index: 4,
                 content: Content::ToolCall(ToolCall {
-                    id: "call_gemini_1".into(),
+                    id: call_ids[0].clone(),
                     name: "read".into(),
                     arguments: json!({"path": "a.txt"}),
-                    opaque: Some(OpaqueData("sig_fc1".into())),
+                    opaque: Some(OpaqueData("c2lnLWZjMQ==".into())),
                 }),
             }),
             Ok(StreamEvent::ToolCallStart {
-                index: 3,
-                id: "call_gemini_2".into(),
+                index: 5,
+                id: call_ids[1].clone(),
                 name: "ping".into(),
             }),
             Ok(StreamEvent::ToolCallArgumentsDelta {
-                index: 3,
+                index: 5,
                 delta: "{}".into(),
             }),
             Ok(StreamEvent::ContentComplete {
-                index: 3,
+                index: 5,
                 content: Content::ToolCall(ToolCall {
-                    id: "call_gemini_2".into(),
+                    id: call_ids[1].clone(),
                     name: "ping".into(),
                     arguments: json!({}),
                     opaque: None,
@@ -1739,6 +2180,38 @@ async fn thinking_text_and_parallel_function_calls_preserve_thought_signatures()
         ]
     );
 
+    let decoded_blocks: Vec<Content> = events
+        .into_iter()
+        .filter_map(|event| match event.unwrap() {
+            StreamEvent::ContentComplete { content, .. } => Some(content),
+            _ => None,
+        })
+        .collect();
+    let mut replay_req = gemini_request();
+    replay_req
+        .messages
+        .push(message(Role::Assistant, decoded_blocks));
+    replay_req.messages.push(message(
+        Role::Tool,
+        vec![
+            tool_result(&call_ids[0], vec![text("a")], false),
+            tool_result(&call_ids[1], vec![text("b")], false),
+        ],
+    ));
+    let reencoded =
+        crate::gemini::request::encode(&replay_req, &gemini_config(None).models[0]).unwrap();
+    assert_eq!(
+        reencoded["contents"][1]["parts"],
+        json!([
+            {"thought": true, "text": "Step 1. "},
+            {"thought": true, "text": "Step 2.", "thoughtSignature": "c2lnLXRoaW5r"},
+            {"text": "Calling tools."},
+            {"text": "", "thoughtSignature": "c2lnLXRleHQtMQ=="},
+            {"functionCall": {"name": "read", "args": {"path": "a.txt"}}, "thoughtSignature": "c2lnLWZjMQ=="},
+            {"functionCall": {"name": "ping", "args": {}}}
+        ])
+    );
+
     let trailing_empty_sig = format!(
         "{}{}",
         sse_data(json!({
@@ -1746,7 +2219,7 @@ async fn thinking_text_and_parallel_function_calls_preserve_thought_signatures()
         })),
         sse_data(json!({
             "candidates": [{
-                "content": {"role": "model", "parts": [{"text": "", "thoughtSignature": "sig_empty_text"}]},
+                "content": {"role": "model", "parts": [{"text": "", "thoughtSignature": "c2lnLWVtcHR5"}]},
                 "finishReason": "STOP"
             }],
             "usageMetadata": {"promptTokenCount": 5, "candidatesTokenCount": 1}
@@ -1763,13 +2236,13 @@ async fn thinking_text_and_parallel_function_calls_preserve_thought_signatures()
         index: 1,
         content: Content::Text {
             text: String::new(),
-            opaque: Some(OpaqueData("sig_empty_text".into())),
+            opaque: Some(OpaqueData("c2lnLWVtcHR5".into())),
         },
     })));
 
     let signed_text_is_not_thinking = sse_data(json!({
         "candidates": [{
-            "content": {"role": "model", "parts": [{"text": "Plain answer.", "thoughtSignature": "sig_plain"}]},
+            "content": {"role": "model", "parts": [{"text": "Plain answer.", "thoughtSignature": "c2lnLXBsYWlu"}]},
             "finishReason": "STOP"
         }],
         "usageMetadata": {"promptTokenCount": 4, "candidatesTokenCount": 2}
@@ -1785,9 +2258,44 @@ async fn thinking_text_and_parallel_function_calls_preserve_thought_signatures()
         index: 0,
         content: Content::Text {
             text: "Plain answer.".into(),
-            opaque: Some(OpaqueData("sig_plain".into())),
+            opaque: Some(OpaqueData("c2lnLXBsYWlu".into())),
         },
     })));
+
+    for expected_parts in [
+        json!([
+            {"text": "Answer"},
+            {"text": "", "thoughtSignature": "c2lnMQ=="}
+        ]),
+        json!([
+            {"text": "A", "thoughtSignature": "c2lnMQ=="},
+            {"text": "B", "thoughtSignature": "c2lnMg=="}
+        ]),
+        json!([
+            {"thought": true, "text": "T1", "thoughtSignature": "c2lnMQ=="},
+            {"thought": true, "text": "T2", "thoughtSignature": "c2lnMg=="}
+        ]),
+    ] {
+        let sse = sse_data(json!({
+            "candidates": [{
+                "content": {"role": "model", "parts": expected_parts},
+                "finishReason": "STOP"
+            }],
+            "usageMetadata": {"promptTokenCount": 4, "candidatesTokenCount": 2}
+        }));
+        let blocks: Vec<Content> = collect_sse(&sse, gemini_request())
+            .await
+            .into_iter()
+            .filter_map(|event| match event.unwrap() {
+                StreamEvent::ContentComplete { content, .. } => Some(content),
+                _ => None,
+            })
+            .collect();
+        let mut req = gemini_request();
+        req.messages.push(message(Role::Assistant, blocks));
+        let encoded = crate::gemini::request::encode(&req, &gemini_config(None).models[0]).unwrap();
+        assert_eq!(encoded["contents"][1]["parts"], expected_parts);
+    }
 }
 
 #[tokio::test]
@@ -1838,13 +2346,16 @@ async fn call_id_synthesis_avoids_collisions_across_turns_and_duplicates() {
             _ => None,
         })
         .collect();
+    assert_eq!(ids.len(), 4);
+    let prefix = ids[0].strip_suffix("_1").unwrap();
+    assert!(prefix.starts_with("call_gemini_"));
     assert_eq!(
         ids,
         [
-            "call_gemini_3",
-            "call_gemini_4",
-            "fresh_id",
-            "call_gemini_5"
+            format!("{prefix}_1"),
+            format!("{prefix}_2"),
+            format!("{prefix}_3"),
+            format!("{prefix}_4"),
         ]
     );
     assert!(matches!(
@@ -1864,7 +2375,7 @@ async fn retry_after_omitted_partial_tool_call_does_not_reuse_call_id() {
             "content": {
                 "role": "model",
                 "parts": [
-                    {"functionCall": {"name": "read", "args": {"path": "a.txt"}}}
+                    {"functionCall": {"id": "same_upstream_id", "name": "read", "args": {"path": "a.txt"}}}
                 ]
             }
         }]
@@ -1874,7 +2385,7 @@ async fn retry_after_omitted_partial_tool_call_does_not_reuse_call_id() {
             "content": {
                 "role": "model",
                 "parts": [
-                    {"functionCall": {"name": "read", "args": {"path": "a.txt"}}}
+                    {"functionCall": {"id": "same_upstream_id", "name": "read", "args": {"path": "a.txt"}}}
                 ]
             },
             "finishReason": "STOP"
@@ -1898,7 +2409,6 @@ async fn retry_after_omitted_partial_tool_call_does_not_reuse_call_id() {
         .mount(&server)
         .await;
 
-    let provider = gemini_provider(Some(&server.uri()));
     let mut req = gemini_request();
     req.tools = vec![tool("read")];
     let tool_call_ids = |events: &[Result<StreamEvent, ProviderError>]| -> Vec<String> {
@@ -1914,25 +2424,32 @@ async fn retry_after_omitted_partial_tool_call_does_not_reuse_call_id() {
             .collect()
     };
 
-    let attempt1: Vec<_> = provider
+    let attempt1: Vec<_> = gemini_provider(Some(&server.uri()))
         .stream(req.clone(), CancellationToken::new())
         .await
         .unwrap()
         .collect()
         .await;
-    assert_eq!(tool_call_ids(&attempt1), ["call_gemini_1"]);
+    let ids1 = tool_call_ids(&attempt1);
+    assert_eq!(ids1.len(), 1);
+    assert!(ids1[0].starts_with("call_gemini_"));
+    assert_ne!(ids1[0], "same_upstream_id");
     assert_eq!(
         attempt1.last().unwrap().as_ref().unwrap_err().kind,
         ErrorKind::TransientNetwork
     );
 
-    let attempt2: Vec<_> = provider
+    let attempt2: Vec<_> = gemini_provider(Some(&server.uri()))
         .stream(req, CancellationToken::new())
         .await
         .unwrap()
         .collect()
         .await;
-    assert_eq!(tool_call_ids(&attempt2), ["call_gemini_2"]);
+    let ids2 = tool_call_ids(&attempt2);
+    assert_eq!(ids2.len(), 1);
+    assert!(ids2[0].starts_with("call_gemini_"));
+    assert_ne!(ids2[0], "same_upstream_id");
+    assert_ne!(ids1[0], ids2[0]);
     assert!(matches!(
         attempt2.last(),
         Some(Ok(StreamEvent::Finish {
@@ -2026,6 +2543,122 @@ async fn finish_reasons_refusals_and_prompt_feedback_preserve_usage_order() {
     let err = events[1].as_ref().unwrap_err();
     assert_eq!(err.kind, ErrorKind::InvalidRequest);
     assert!(err.message.contains("prompt blocked: SAFETY"), "{err}");
+
+    let continuation = format!(
+        "{}{}",
+        sse_data(json!({
+            "candidates": [{"content": {"role": "model", "parts": [{"text": "Part 1 "}]}}]
+        })),
+        sse_data(json!({
+            "candidates": [{
+                "content": {"role": "model", "parts": [{"text": "Part 2"}]},
+                "finishReason": "CONTINUATION"
+            }],
+            "usageMetadata": {"promptTokenCount": 14, "candidatesTokenCount": 6}
+        }))
+    );
+    let events = collect_sse(&continuation, gemini_request()).await;
+    assert!(events.contains(&Ok(StreamEvent::ContentComplete {
+        index: 0,
+        content: text("Part 1 Part 2"),
+    })));
+    assert!(matches!(
+        events.last(),
+        Some(Ok(StreamEvent::Finish {
+            reason: StopReason::Length,
+            ..
+        }))
+    ));
+}
+
+#[tokio::test]
+async fn sparse_usage_chunks_merge_fields_and_keep_alive_streams_finish_without_eof() {
+    use super::streams::StalledServer;
+
+    let sparse = format!(
+        "{}{}",
+        sse_data(json!({
+            "candidates": [{"content": {"role": "model", "parts": [{"text": "Hi"}]}}],
+            "usageMetadata": {"promptTokenCount": 100, "cachedContentTokenCount": 20}
+        })),
+        sse_data(json!({
+            "candidates": [{"content": {"role": "model", "parts": [{"text": "!"}]}, "finishReason": "STOP"}],
+            "usageMetadata": {"candidatesTokenCount": 5, "thoughtsTokenCount": 3}
+        }))
+    );
+    let events = collect_sse(&sparse, gemini_request()).await;
+    assert_eq!(
+        events.last(),
+        Some(&Ok(StreamEvent::Finish {
+            reason: StopReason::EndTurn,
+            usage: Usage {
+                partial: false,
+                input: 80,
+                output: 8,
+                cache_read: 20,
+                reasoning: 3,
+                ..Usage::default()
+            },
+        }))
+    );
+
+    let stalled_immediate = StalledServer::start(Some(PLAIN)).await;
+    let events: Vec<_> = tokio::time::timeout(Duration::from_secs(1), async {
+        gemini_provider(Some(&stalled_immediate.base))
+            .stream(gemini_request(), CancellationToken::new())
+            .await
+            .unwrap()
+            .collect()
+            .await
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        events.last(),
+        Some(Ok(StreamEvent::Finish {
+            reason: StopReason::EndTurn,
+            usage: Usage { partial: false, .. }
+        }))
+    ));
+
+    let trailing_usage = format!(
+        "{}{}{}",
+        sse_data(json!({
+            "candidates": [],
+            "usageMetadata": {"promptTokenCount": 18}
+        })),
+        sse_data(json!({
+            "candidates": [{"content": {"role": "model", "parts": [{"text": "Done"}]}, "finishReason": "STOP"}]
+        })),
+        sse_data(json!({
+            "candidates": [],
+            "usageMetadata": {"candidatesTokenCount": 6, "cachedContentTokenCount": 8}
+        }))
+    );
+    let stalled_trailing = StalledServer::start(Some(&trailing_usage)).await;
+    let events: Vec<_> = tokio::time::timeout(Duration::from_secs(1), async {
+        gemini_provider(Some(&stalled_trailing.base))
+            .stream(gemini_request(), CancellationToken::new())
+            .await
+            .unwrap()
+            .collect()
+            .await
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        events.last(),
+        Some(&Ok(StreamEvent::Finish {
+            reason: StopReason::EndTurn,
+            usage: Usage {
+                partial: false,
+                input: 10,
+                output: 6,
+                cache_read: 8,
+                ..Usage::default()
+            },
+        }))
+    );
 }
 
 #[tokio::test]
@@ -2308,6 +2941,107 @@ async fn http_and_in_stream_gemini_errors_classify_accurately() {
     let fallback = crate::gemini::stream::classify_error(None, &json!({}), None);
     assert_eq!(fallback.kind, ErrorKind::InvalidRequest);
     assert_eq!(fallback.message, "provider request failed");
+
+    let cli_rate_limit_body = json!({
+        "error": {
+            "code": 429,
+            "message": "You exceeded your current quota, please check your plan and billing details.",
+            "status": "RESOURCE_EXHAUSTED",
+            "details": [
+                {
+                    "@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                    "violations": [{
+                        "quotaId": "GenerateRequestsPerMinutePerProjectPerModel-FreeTier",
+                        "description": "Quota exceeded for requests per minute"
+                    }]
+                },
+                {
+                    "@type": "type.googleapis.com/google.rpc.RetryInfo",
+                    "retryDelay": "12.5s"
+                }
+            ]
+        }
+    });
+
+    let rate_http_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(429).set_body_json(cli_rate_limit_body.clone()))
+        .expect(1)
+        .mount(&rate_http_server)
+        .await;
+    let http_err = gemini_provider(Some(&rate_http_server.uri()))
+        .stream(gemini_request(), CancellationToken::new())
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(http_err.kind, ErrorKind::RateLimit);
+    assert_eq!(http_err.retry_after, Some(Duration::from_millis(12_500)));
+
+    let rate_sse_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(sse_data(cli_rate_limit_body), "text/event-stream"),
+        )
+        .expect(1)
+        .mount(&rate_sse_server)
+        .await;
+    let sse_events: Vec<_> = gemini_provider(Some(&rate_sse_server.uri()))
+        .stream(gemini_request(), CancellationToken::new())
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    let sse_err = sse_events.last().unwrap().as_ref().unwrap_err();
+    assert_eq!(sse_err.kind, ErrorKind::RateLimit);
+    assert_eq!(sse_err.retry_after, Some(Duration::from_millis(12_500)));
+
+    let billing_disabled = crate::gemini::stream::classify_error(
+        Some(429),
+        &json!({
+            "error": {
+                "code": 429,
+                "status": "RESOURCE_EXHAUSTED",
+                "message": "Request denied",
+                "details": [{
+                    "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                    "reason": "BILLING_DISABLED"
+                }]
+            }
+        }),
+        None,
+    );
+    assert_eq!(billing_disabled.kind, ErrorKind::InvalidRequest);
+
+    let billing_not_enabled = crate::gemini::stream::classify_error(
+        Some(429),
+        &json!({
+            "error": {
+                "code": 429,
+                "status": "RESOURCE_EXHAUSTED",
+                "message": "Billing not enabled for this project"
+            }
+        }),
+        None,
+    );
+    assert_eq!(billing_not_enabled.kind, ErrorKind::InvalidRequest);
+
+    let api_key_invalid = crate::gemini::stream::classify_error(
+        Some(400),
+        &json!({
+            "error": {
+                "code": 400,
+                "status": "INVALID_ARGUMENT",
+                "message": "API key not valid. Please pass a valid API key.",
+                "details": [{
+                    "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                    "reason": "API_KEY_INVALID"
+                }]
+            }
+        }),
+        None,
+    );
+    assert_eq!(api_key_invalid.kind, ErrorKind::Auth);
 }
 
 #[tokio::test]
@@ -2318,8 +3052,8 @@ async fn two_turn_round_trip_replays_signatures_and_merged_function_responses_wi
             "content": {
                 "role": "model",
                 "parts": [
-                    {"text": "Need both files.", "thought": true, "thoughtSignature": "sig-t1-think"},
-                    {"functionCall": {"name": "read", "args": {"path": "alpha.txt"}}, "thoughtSignature": "sig-t1-call"},
+                    {"text": "Need both files.", "thought": true, "thoughtSignature": "c2lnLXQxLXRoaW5r"},
+                    {"functionCall": {"name": "read", "args": {"path": "alpha.txt"}}, "thoughtSignature": "c2lnLXQxLWNhbGw="},
                     {"functionCall": {"name": "stat", "args": {"path": "beta.txt"}}}
                 ]
             },
@@ -2331,7 +3065,7 @@ async fn two_turn_round_trip_replays_signatures_and_merged_function_responses_wi
         "candidates": [{
             "content": {
                 "role": "model",
-                "parts": [{"text": "Alpha and beta checked.", "thoughtSignature": "sig-t2-final"}]
+                "parts": [{"text": "Alpha and beta checked.", "thoughtSignature": "c2lnLXQyLWZpbmFs"}]
             },
             "finishReason": "STOP"
         }],
@@ -2387,21 +3121,24 @@ async fn two_turn_round_trip_replays_signatures_and_merged_function_responses_wi
             _ => None,
         })
         .collect();
-    assert_eq!(call_ids, ["call_gemini_1", "call_gemini_2"]);
+    assert_eq!(call_ids.len(), 2);
+    let prefix = call_ids[0].strip_suffix("_1").unwrap();
+    assert!(prefix.starts_with("call_gemini_"));
+    assert_eq!(call_ids[1], format!("{prefix}_2"));
 
     req.messages
         .push(message(Role::Assistant, assistant_content));
     req.messages.push(message(
         Role::Tool,
         vec![tool_result(
-            "call_gemini_1",
+            &call_ids[0],
             vec![text("alpha contents")],
             false,
         )],
     ));
     req.messages.push(message(
         Role::Tool,
-        vec![tool_result("call_gemini_2", vec![text("beta meta")], false)],
+        vec![tool_result(&call_ids[1], vec![text("beta meta")], false)],
     ));
 
     let turn2_events: Vec<_> = provider
@@ -2414,7 +3151,7 @@ async fn two_turn_round_trip_replays_signatures_and_merged_function_responses_wi
         index: 0,
         content: Content::Text {
             text: "Alpha and beta checked.".into(),
-            opaque: Some(OpaqueData("sig-t2-final".into())),
+            opaque: Some(OpaqueData("c2lnLXQyLWZpbmFs".into())),
         },
     })));
     assert!(matches!(
@@ -2435,8 +3172,8 @@ async fn two_turn_round_trip_replays_signatures_and_merged_function_responses_wi
         json!({
             "role": "model",
             "parts": [
-                {"thought": true, "text": "Need both files.", "thoughtSignature": "sig-t1-think"},
-                {"functionCall": {"name": "read", "args": {"path": "alpha.txt"}}, "thoughtSignature": "sig-t1-call"},
+                {"thought": true, "text": "Need both files.", "thoughtSignature": "c2lnLXQxLXRoaW5r"},
+                {"functionCall": {"name": "read", "args": {"path": "alpha.txt"}}, "thoughtSignature": "c2lnLXQxLWNhbGw="},
                 {"functionCall": {"name": "stat", "args": {"path": "beta.txt"}}}
             ]
         })

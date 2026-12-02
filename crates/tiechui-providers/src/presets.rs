@@ -66,8 +66,22 @@ fn gemini_thinking_for_bare(bare: &str) -> Thinking {
     }
 }
 
+pub(crate) fn gemini_major(id: &str) -> Option<u32> {
+    gemini_major_version(&normalized_gemini_name(id))
+}
+
 pub(crate) fn is_gemini_2_5_pro(id: &str) -> bool {
     is_gemini_2_5_pro_bare(&normalized_gemini_name(id))
+}
+
+pub(crate) fn is_gemini_2_5_flash_lite(id: &str) -> bool {
+    is_gemini_2_5_flash_lite_bare(&normalized_gemini_name(id))
+}
+
+pub(crate) fn is_gemini_2_5_flash(id: &str) -> bool {
+    let bare = normalized_gemini_name(id);
+    (bare == "gemini-2.5-flash" || bare.starts_with("gemini-2.5-flash-"))
+        && !is_gemini_2_5_flash_lite_bare(&bare)
 }
 
 fn normalized_gemini_name(id: &str) -> String {
@@ -99,6 +113,10 @@ fn is_gemini_3_pro(bare: &str) -> bool {
 
 fn is_gemini_2_5_pro_bare(bare: &str) -> bool {
     bare == "gemini-2.5-pro" || bare.starts_with("gemini-2.5-pro-")
+}
+
+fn is_gemini_2_5_flash_lite_bare(bare: &str) -> bool {
+    bare == "gemini-2.5-flash-lite" || bare.starts_with("gemini-2.5-flash-lite-")
 }
 
 fn disallow_off_and_minimal(model: &mut ModelConfig) {

@@ -71,6 +71,9 @@ expression: body
           }
         },
         {
+          "text": "Attached image(s) from function response #1 (read):"
+        },
+        {
           "inlineData": {
             "data": "Zml4dHVyZQ==",
             "mimeType": "image/png"

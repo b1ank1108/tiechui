@@ -3,8 +3,6 @@ pub(crate) mod stream;
 
 use std::collections::BTreeSet;
 use std::future::Future;
-use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
 use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
@@ -13,7 +11,8 @@ use reqwest::{Client, RequestBuilder, Response, StatusCode, Url, header::HeaderV
 use serde_json::Value;
 use tiechui_config::ProviderConfig;
 use tiechui_model::{
-    Content, Message, ModelCapabilities, ModelId, ModelRequest, ReasoningLevel, StreamEvent, Usage,
+    Content, Message, ModelCapabilities, ModelId, ModelRequest, OpaqueData, ReasoningLevel,
+    StreamEvent, Usage,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -541,7 +540,6 @@ pub(crate) async fn list_models(
 pub(crate) struct Gemini {
     transport: Transport,
     endpoint: Endpoint,
-    next_call_seq: Arc<AtomicU64>,
 }
 
 impl Gemini {
@@ -567,7 +565,6 @@ impl Gemini {
         Ok(Self {
             transport,
             endpoint,
-            next_call_seq: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -604,7 +601,7 @@ impl ModelProvider for Gemini {
         let (response, delay) = send_stream(outgoing, &cancel).await?;
         Ok(crate::transport::stream(
             response,
-            stream::State::new(existing_call_ids, Arc::clone(&self.next_call_seq)),
+            stream::State::new(existing_call_ids),
             delay,
             cancel,
         ))
@@ -628,5 +625,11 @@ impl ModelProvider for Gemini {
 
     fn thinking_levels(&self, model: &ModelId) -> Vec<Option<ReasoningLevel>> {
         self.transport.thinking_levels(model)
+    }
+
+    fn foreign_tool_call_opaque(&self, model: &ModelId) -> Option<OpaqueData> {
+        let config = self.transport.model(model).ok()?;
+        request::requires_thought_signature_migration(config)
+            .then(|| OpaqueData(request::FOREIGN_TOOL_CALL_MARKER.to_owned()))
     }
 }
