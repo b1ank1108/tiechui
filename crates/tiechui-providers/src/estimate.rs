@@ -47,7 +47,7 @@ fn decode_base64_window(raw: &[u8], byte_offset: usize, len: usize) -> Option<Ve
     let b64_start = block_start.checked_mul(4)?;
     let byte_end = byte_offset.checked_add(len)?;
     let b64_end = byte_end.div_ceil(3).checked_mul(4)?;
-    if b64_end > raw.len() {
+    if b64_end > raw.len() || raw[b64_start..b64_end].iter().any(u8::is_ascii_whitespace) {
         return None;
     }
     let decoded = STANDARD.decode(&raw[b64_start..b64_end]).ok()?;
@@ -66,7 +66,7 @@ fn is_jpeg_sof_marker(marker: u8) -> bool {
 }
 
 fn jpeg_dimensions_from_base64(raw: &[u8]) -> Option<(u32, u32)> {
-    if !raw.starts_with(b"/9j/") || raw.iter().any(u8::is_ascii_whitespace) {
+    if !raw.starts_with(b"/9j/") {
         return None;
     }
     let mut offset = 2usize;
@@ -296,5 +296,14 @@ mod tests {
         jpeg[sof_pos + 7..sof_pos + 9].copy_from_slice(&100u16.to_be_bytes());
         let small_hdr = image_message(STANDARD.encode(&jpeg));
         assert_eq!(messages([&small_hdr]), 14);
+
+        // Trailing whitespace after SOF does not break bounded window scanning, while
+        // whitespace inside a scanned marker window falls back conservatively.
+        let mut tail_ws = STANDARD.encode(&jpeg);
+        tail_ws.push_str("\n   AAAA");
+        assert_eq!(messages([&image_message(tail_ws)]), 14);
+
+        let header_ws = format!("/9j/\n{}", &STANDARD.encode(&jpeg)[4..]);
+        assert_eq!(messages([&image_message(header_ws)]), FALLBACK_IMAGE_TOKENS);
     }
 }

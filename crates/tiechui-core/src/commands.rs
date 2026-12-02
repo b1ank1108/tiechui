@@ -594,7 +594,7 @@ impl SessionActor {
                 Some(request) = self.commands_rx.recv() => self.command_request(request).await,
                 message = interactions::next(&mut self.inbox) => self.interaction(message),
                 submission = self.ops.recv() => match submission {
-                    Some(submission) if self.accepts(&submission) => match submission.op {
+                    Some(submission) if self.accept_submission(&submission) => match submission.op {
                         Op::ApprovalResponse { approval_id, turn_id, decision } => {
                             self.answer_prompt(&approval_id, turn_id.as_ref(), decision);
                         }

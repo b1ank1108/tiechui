@@ -98,29 +98,29 @@ impl LoopTrip {
     }
 }
 
+struct StreamedBlock {
+    len: usize,
+    hasher: Sha256,
+    baseline: Option<UnitRun>,
+}
+
 #[derive(Default)]
 pub(crate) struct LoopGuard {
     thinking: UnitRun,
     text: UnitRun,
     visible_output: bool,
-    streamed_blocks: HashMap<(Track, u32), String>,
+    streamed_blocks: HashMap<(Track, u32), StreamedBlock>,
 }
 
 impl LoopGuard {
     pub fn feed(&mut self, event: &StreamEvent) -> Option<LoopTrip> {
         match event {
             StreamEvent::ThinkingDelta { index, delta } => {
-                self.streamed_blocks
-                    .entry((Track::Thinking, *index))
-                    .or_default()
-                    .push_str(delta);
+                self.record_streamed_delta(Track::Thinking, *index, delta);
                 self.feed_track(Track::Thinking, delta)
             }
             StreamEvent::TextDelta { index, delta } => {
-                self.streamed_blocks
-                    .entry((Track::Text, *index))
-                    .or_default()
-                    .push_str(delta);
+                self.record_streamed_delta(Track::Text, *index, delta);
                 if !delta.trim().is_empty() {
                     self.visible_output = true;
                 }
@@ -134,6 +134,32 @@ impl LoopGuard {
             StreamEvent::ResponseModel { .. }
             | StreamEvent::Usage { .. }
             | StreamEvent::Finish { .. } => None,
+        }
+    }
+
+    fn record_streamed_delta(&mut self, track: Track, index: u32, delta: &str) {
+        let key = (track, index);
+        if !self.streamed_blocks.contains_key(&key) {
+            let track_has_other = self
+                .streamed_blocks
+                .keys()
+                .any(|&(t, idx)| t == track && idx != index);
+            let baseline = (!track_has_other).then(|| match track {
+                Track::Thinking => self.thinking.clone(),
+                Track::Text => self.text.clone(),
+            });
+            self.streamed_blocks.insert(
+                key,
+                StreamedBlock {
+                    len: 0,
+                    hasher: Sha256::new(),
+                    baseline,
+                },
+            );
+        }
+        if let Some(block) = self.streamed_blocks.get_mut(&key) {
+            block.len += delta.len();
+            block.hasher.update(delta.as_bytes());
         }
     }
 
@@ -157,23 +183,49 @@ impl LoopGuard {
     }
 
     fn feed_complete_track(&mut self, track: Track, index: u32, text: &str) -> Option<LoopTrip> {
-        let Some(prefix) = self.streamed_blocks.remove(&(track, index)) else {
-            return self.feed_track(track, text);
+        let Some(block) = self.streamed_blocks.remove(&(track, index)) else {
+            let trip = self.feed_track(track, text);
+            return trip.or_else(|| self.flush_track_boundary(track));
         };
-        if text == prefix {
-            return None;
+        let prefix_hash: [u8; 32] = block.hasher.finalize().into();
+        let same_prefix = text.len() >= block.len
+            && text.is_char_boundary(block.len)
+            && Sha256::digest(&text.as_bytes()[..block.len]).as_slice() == prefix_hash;
+        if same_prefix {
+            if text.len() == block.len {
+                return self.flush_track_boundary(track);
+            }
+            let suffix = &text[block.len..];
+            let trip = self.feed_track(track, suffix);
+            return trip.or_else(|| self.flush_track_boundary(track));
         }
-        if let Some(suffix) = text.strip_prefix(&prefix) {
-            return self.feed_track(track, suffix);
+
+        let track_has_other = self.streamed_blocks.keys().any(|&(t, _)| t == track);
+        if let Some(baseline) = block.baseline
+            && !track_has_other
+        {
+            match track {
+                Track::Thinking => self.thinking = baseline,
+                Track::Text => self.text = baseline,
+            }
+            let trip = self.feed_track(track, text);
+            return trip.or_else(|| self.flush_track_boundary(track));
         }
+
         let mut fresh = UnitRun::default();
         if let Some(trip) = fresh.add(text) {
             return Some(self.make_trip(track, trip));
         }
-        if !prefix.contains('\n') && text.len() <= UNIT_MOST {
-            return self.feed_track(track, text);
-        }
-        None
+        let trip = self.feed_track(track, text);
+        trip.or_else(|| self.flush_track_boundary(track))
+    }
+
+    fn flush_track_boundary(&mut self, track: Track) -> Option<LoopTrip> {
+        let unit_trip = match track {
+            Track::Thinking => self.thinking.flush_pending(),
+            Track::Text => self.text.flush_pending(),
+        }?;
+        Some(self.make_trip(track, unit_trip))
     }
 
     fn feed_track(&mut self, track: Track, delta: &str) -> Option<LoopTrip> {
@@ -207,12 +259,14 @@ struct UnitTrip {
     samples: Vec<String>,
 }
 
+#[derive(Clone)]
 struct UnitCount {
     count: usize,
     text: String,
     first_seen: usize,
 }
 
+#[derive(Clone)]
 struct UnitRun {
     cur: String,
     cur_chars: usize,
@@ -278,7 +332,22 @@ impl UnitRun {
         None
     }
 
+    fn flush_pending(&mut self) -> Option<UnitTrip> {
+        if self.cur_chars == 0 {
+            return None;
+        }
+        self.end_unit(true)
+    }
+
     fn finish_long_segment(&mut self) -> Option<UnitTrip> {
+        if is_exempt_base64(&self.cur, self.in_base64_uri) {
+            self.cur.clear();
+            self.cur_chars = 0;
+            self.stop = false;
+            self.lettered = false;
+            self.run_on = 0;
+            return None;
+        }
         if let Some(words) = run_on_words(&self.cur, self.in_base64_uri) {
             self.run_on += 1;
             if self.run_on >= RUN_ON_UNITS {
@@ -383,19 +452,41 @@ fn is_base64_segment(s: &str) -> bool {
     !s.is_empty() && s.chars().all(is_base64_char)
 }
 
-fn is_marked_base64_segment(s: &str) -> bool {
-    s.len() >= UNIT_MOST
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
-        && s.bytes().any(|b| b == b'+' || b == b'/')
-        && s.bytes().any(|b| b.is_ascii_alphanumeric())
+fn is_bare_base64_segment(s: &str) -> bool {
+    if s.len() < UNIT_MOST {
+        return false;
+    }
+    let bytes = s.as_bytes();
+    let trimmed = bytes
+        .strip_suffix(b"==")
+        .or_else(|| bytes.strip_suffix(b"="))
+        .unwrap_or(bytes);
+    if trimmed.is_empty()
+        || !trimmed
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
+    {
+        return false;
+    }
+    if bytes.iter().any(|&b| b == b'+' || b == b'/')
+        && trimmed.iter().any(u8::is_ascii_alphanumeric)
+    {
+        return true;
+    }
+    // Standard Base64 encoding of all-zero binary data produces continuous uppercase 'A's.
+    (bytes.len().is_multiple_of(4) || trimmed.len() < bytes.len())
+        && trimmed.iter().all(|&b| b == b'A')
+}
+
+fn is_exempt_base64(s: &str, in_base64_uri: bool) -> bool {
+    (in_base64_uri && is_base64_segment(s)) || is_bare_base64_segment(s)
 }
 
 fn run_on_words(s: &str, in_base64_uri: bool) -> Option<Vec<String>> {
     if !has_visible_char(s) {
         return None;
     }
-    if (in_base64_uri && is_base64_segment(s)) || is_marked_base64_segment(s) {
+    if is_exempt_base64(s, in_base64_uri) {
         return None;
     }
     let chars: Vec<char> = s.chars().collect();
@@ -973,6 +1064,53 @@ mod tests {
             .expect("rewritten authoritative completion should trigger");
         assert_eq!(trip.track, Track::Thinking);
         assert!(trip.pre_commit_thinking);
+
+        // Two blocks each rewriting a short prefix into 150 repeated sentences must accumulate to 300 and trigger.
+        let mut cross_block = LoopGuard::default();
+        assert!(cross_block.feed(&text_delta(0, "draft one.\n")).is_none());
+        assert!(
+            cross_block
+                .feed(&StreamEvent::ContentComplete {
+                    index: 0,
+                    content: Content::Text {
+                        text: "Repeat across blocks.\n".repeat(150),
+                        opaque: None,
+                    },
+                })
+                .is_none()
+        );
+        assert!(cross_block.feed(&text_delta(1, "draft two.\n")).is_none());
+        let cross_trip = cross_block
+            .feed(&StreamEvent::ContentComplete {
+                index: 1,
+                content: Content::Text {
+                    text: "Repeat across blocks.\n".repeat(150),
+                    opaque: None,
+                },
+            })
+            .expect("cross-block rewritten completions must accumulate and trigger");
+        assert_eq!(cross_trip.track, Track::Text);
+
+        // Rewriting a single block's 150 streamed sentences with a minor edit must NOT double-count to 300.
+        let mut no_double = LoopGuard::default();
+        let base_150 = "Single block repeat.\n".repeat(150);
+        assert!(no_double.feed(&text_delta(0, base_150)).is_none());
+        let tweaked_150 = format!(
+            "single block repeat.\n{}",
+            "Single block repeat.\n".repeat(149)
+        );
+        assert!(
+            no_double
+                .feed(&StreamEvent::ContentComplete {
+                    index: 0,
+                    content: Content::Text {
+                        text: tweaked_150,
+                        opaque: None,
+                    },
+                })
+                .is_none(),
+            "single-block rewrite must replace prior streamed prefix instead of double-counting"
+        );
     }
 
     #[test]
@@ -1027,6 +1165,30 @@ mod tests {
         let mut uri_guard = LoopGuard::default();
         let data_uri = format!("data:image/png;base64,{}\n", "A".repeat(20_000));
         assert!(uri_guard.feed(&text_delta(0, data_uri)).is_none());
+
+        // Bare all-zero Base64 payloads (continuous uppercase 'A's, multiple of 4 or '='-padded) are allowed.
+        let mut bare_zero = LoopGuard::default();
+        assert!(bare_zero.feed(&text_delta(0, "A".repeat(20_000))).is_none());
+        let mut bare_zero_padded = LoopGuard::default();
+        assert!(
+            bare_zero_padded
+                .feed(&text_delta(0, format!("{}==\n", "A".repeat(20_002))))
+                .is_none()
+        );
+        let mut huge_bare_zero = LoopGuard::default();
+        assert!(
+            huge_bare_zero
+                .feed(&text_delta(0, "A".repeat(300_000)))
+                .is_none()
+        );
+
+        // Lowercase runaway 'a's are NOT treated as all-zero Base64 and still trigger.
+        let mut lower_runaway = LoopGuard::default();
+        assert!(
+            lower_runaway
+                .feed(&text_delta(0, "a".repeat(UNIT_MOST * RUN_ON_UNITS + 64)))
+                .is_some()
+        );
 
         // Raw single-line low-entropy Base64 containing '+'/'/' is allowed.
         let mut b64_guard = LoopGuard::default();

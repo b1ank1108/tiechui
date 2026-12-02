@@ -416,6 +416,52 @@ fn is_non_media_param(param: &str) -> bool {
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParamRoot {
+    Messages,
+    HoistedSystem,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ParamImageTarget {
+    root: ParamRoot,
+    message_index: usize,
+    block_index: usize,
+    tool_content_index: Option<usize>,
+}
+
+fn parse_param_image_target(param: &str) -> Option<ParamImageTarget> {
+    let lower = param.trim().to_ascii_lowercase();
+    let tokens: Vec<&str> = lower
+        .split(['.', '[', ']'])
+        .filter(|tok| !tok.is_empty())
+        .collect();
+    if tokens.len() < 4 {
+        return None;
+    }
+    let root = match tokens[0] {
+        "messages" => ParamRoot::Messages,
+        "input" | "contents" => ParamRoot::HoistedSystem,
+        _ => return None,
+    };
+    let message_index = tokens[1].parse::<usize>().ok()?;
+    if !matches!(tokens[2], "content" | "parts") {
+        return None;
+    }
+    let block_index = tokens[3].parse::<usize>().ok()?;
+    let tool_content_index = if tokens.get(4).copied() == Some("content") {
+        tokens.get(5).and_then(|s| s.parse::<usize>().ok())
+    } else {
+        None
+    };
+    Some(ParamImageTarget {
+        root,
+        message_index,
+        block_index,
+        tool_content_index,
+    })
+}
+
 fn is_image_input_param(param: &str) -> bool {
     let lower = param.trim().to_ascii_lowercase();
     !lower.is_empty()
@@ -649,9 +695,11 @@ struct OmittedImage {
 #[derive(Debug, Default)]
 pub(crate) struct MediaFallbackState {
     bound_model: Option<ModelRef>,
+    has_leading_system: bool,
     stage: u8,
     omissions: HashMap<ImageSlot, OmittedImage>,
     last_stage_omitted: Vec<OmittedImage>,
+    last_failed_other_fingerprints: Vec<String>,
     last_sent: Vec<OutboundImage>,
     learned_count_limit: Option<usize>,
     count_limit_exceeded_again: bool,
@@ -676,6 +724,7 @@ impl MediaFallbackState {
             self.reset_slots();
         }
         self.bound_model = Some(model.clone());
+        self.has_leading_system = messages.first().is_some_and(|msg| msg.role == Role::System);
         let images = collect_outbound_images(messages);
         if images.is_empty() {
             self.last_sent.clear();
@@ -730,11 +779,18 @@ impl MediaFallbackState {
         let Some(rejection) = classify_media_rejection(error) else {
             return false;
         };
+        let target_param = error.param.as_deref().and_then(parse_param_image_target);
         let selected = match rejection {
             MediaRejection::Content {
                 reason,
                 normalized_reason,
-            } => self.select_content_omissions(&reason, normalized_reason, model, cache),
+            } => self.select_content_omissions(
+                &reason,
+                normalized_reason,
+                target_param,
+                model,
+                cache,
+            ),
             MediaRejection::CountLimit { limit, reason } => {
                 self.select_count_omissions(limit, &reason)
             }
@@ -746,6 +802,19 @@ impl MediaFallbackState {
             .iter()
             .map(|(_, omitted)| omitted.clone())
             .collect();
+        self.last_failed_other_fingerprints = self
+            .last_sent
+            .iter()
+            .filter(|img| {
+                !self
+                    .last_stage_omitted
+                    .iter()
+                    .any(|omitted| omitted.fingerprint == img.fingerprint)
+            })
+            .map(|img| img.fingerprint.clone())
+            .collect();
+        self.last_failed_other_fingerprints.sort();
+        self.last_failed_other_fingerprints.dedup();
         for (slot, omitted) in selected {
             self.omissions.insert(slot, omitted);
         }
@@ -753,27 +822,55 @@ impl MediaFallbackState {
         true
     }
 
+    fn match_param_target(&self, target: ParamImageTarget) -> Option<&OutboundImage> {
+        let shift = usize::from(self.has_leading_system);
+        let primary_msg = match target.root {
+            ParamRoot::HoistedSystem => target.message_index.checked_add(shift)?,
+            ParamRoot::Messages => target.message_index,
+        };
+        let find_at = |msg_idx: usize| {
+            self.last_sent.iter().find(|img| {
+                img.slot.message_index == msg_idx
+                    && img.slot.block_index == target.block_index
+                    && img.slot.tool_content_index == target.tool_content_index
+            })
+        };
+        find_at(primary_msg).or_else(|| {
+            if target.root == ParamRoot::Messages && self.has_leading_system {
+                target.message_index.checked_add(1).and_then(find_at)
+            } else {
+                None
+            }
+        })
+    }
+
     fn select_content_omissions(
         &self,
         reason: &str,
         normalized_reason: &'static str,
+        target_param: Option<ParamImageTarget>,
         model: &ModelRef,
         cache: &RejectedMediaCache,
     ) -> Vec<(ImageSlot, OmittedImage)> {
+        let targeted = target_param.and_then(|target| self.match_param_target(target));
         let unaccepted: Vec<&OutboundImage> = self
             .last_sent
             .iter()
             .filter(|img| cache.verdict(model, &img.fingerprint) != Some(MediaVerdict::Accepted))
             .collect();
-        let chosen: Vec<&OutboundImage> = match self.stage {
-            0 => unaccepted
-                .last()
-                .copied()
-                .or_else(|| self.last_sent.last())
-                .into_iter()
-                .collect(),
-            1 if !unaccepted.is_empty() => unaccepted,
-            _ => self.last_sent.iter().collect(),
+        let chosen: Vec<&OutboundImage> = if let Some(img) = targeted {
+            vec![img]
+        } else {
+            match self.stage {
+                0 => unaccepted
+                    .last()
+                    .copied()
+                    .or_else(|| self.last_sent.last())
+                    .into_iter()
+                    .collect(),
+                1 if !unaccepted.is_empty() => unaccepted,
+                _ => self.last_sent.iter().collect(),
+            }
         };
         chosen
             .into_iter()
@@ -868,7 +965,21 @@ impl MediaFallbackState {
             matches!(omitted.kind, OmissionKind::Content { .. })
                 && omitted.fingerprint == first.fingerprint
         });
-        single_fingerprint.then(|| (first.fingerprint.clone(), normalized_reason))
+        if !single_fingerprint {
+            return None;
+        }
+        let target_still_sent = self
+            .last_sent
+            .iter()
+            .any(|img| img.fingerprint == first.fingerprint);
+        if target_still_sent {
+            return None;
+        }
+        let all_other_failed_still_present = self
+            .last_failed_other_fingerprints
+            .iter()
+            .all(|fp| self.last_sent.iter().any(|img| img.fingerprint == *fp));
+        all_other_failed_still_present.then(|| (first.fingerprint.clone(), normalized_reason))
     }
 }
 
@@ -1719,5 +1830,96 @@ mod tests {
         let mut req_b = vec![user(vec![image("image/png", "MODEL_A_BAD")])];
         assert_eq!(fb2.prepare_outbound(&mut req_b, &m2, &cache), 0);
         assert_eq!(count_images(&req_b), 1);
+    }
+
+    #[test]
+    fn external_removal_of_other_image_blocks_global_lru_attribution() {
+        let cache = RejectedMediaCache::new(16);
+        let m = model("mock", "vision");
+        let rejection = err(ErrorKind::InvalidRequest, "Could not decode image");
+
+        let mut fb = MediaFallbackState::default();
+        let mut req1 = vec![user(vec![
+            image("image/png", "BAD_FIRST"),
+            image("image/png", "GOOD_SECOND"),
+        ])];
+        fb.prepare_outbound(&mut req1, &m, &cache);
+        assert!(fb.advance_on_rejection(&rejection, &m, &cache));
+
+        // Before retry, an external extension replaces BAD_FIRST with text while GOOD_SECOND
+        // stays at slot 1 and gets stripped by stage 0. The retry succeeds with 0 images,
+        // so GOOD_SECOND must NOT be poisoned in global LRU.
+        let mut req2 = vec![user(vec![
+            text("extension removed BAD_FIRST"),
+            image("image/png", "GOOD_SECOND"),
+        ])];
+        assert_eq!(fb.prepare_outbound(&mut req2, &m, &cache), 1);
+        assert_eq!(count_images(&req2), 0);
+        fb.record_success(&m, &cache);
+        assert_eq!(
+            cache.verdict(&m, &image_fingerprint("image/png", "GOOD_SECOND")),
+            None,
+            "GOOD_SECOND must not be globally cached rejected when BAD_FIRST disappeared"
+        );
+    }
+
+    #[test]
+    fn structured_error_param_targets_named_image_instead_of_last_image() {
+        let cache = RejectedMediaCache::new(16);
+        let m = model("mock", "vision");
+
+        // Leading system message + user message with 2 images (block 0 BAD, block 1 GOOD).
+        let base = vec![
+            Message {
+                role: Role::System,
+                content: vec![text("sys")],
+                opaque: None,
+            },
+            user(vec![
+                image("image/png", "FIRST_BAD"),
+                image("image/png", "SECOND_GOOD"),
+            ]),
+        ];
+
+        // OpenAI Chat format: messages[1].content[0].image_url points to FIRST_BAD.
+        let mut fb = MediaFallbackState::default();
+        let mut r1 = base.clone();
+        fb.prepare_outbound(&mut r1, &m, &cache);
+        let targeted_err = ProviderError::new(ErrorKind::InvalidRequest, "Invalid image")
+            .with_param("messages[1].content[0].image_url");
+        assert!(fb.advance_on_rejection(&targeted_err, &m, &cache));
+
+        let mut r2 = base.clone();
+        assert_eq!(fb.prepare_outbound(&mut r2, &m, &cache), 1);
+        assert!(matches!(r2[1].content[0], Content::Text { .. }));
+        assert!(matches!(
+            &r2[1].content[1],
+            Content::Image { data, .. } if data == "SECOND_GOOD"
+        ));
+        fb.record_success(&m, &cache);
+        assert!(matches!(
+            cache.verdict(&m, &image_fingerprint("image/png", "FIRST_BAD")),
+            Some(MediaVerdict::Rejected { .. })
+        ));
+        assert_eq!(
+            cache.verdict(&m, &image_fingerprint("image/png", "SECOND_GOOD")),
+            Some(MediaVerdict::Accepted)
+        );
+
+        // Responses / hoisted-system format: input[0].content[0].image_url skips system message and targets FIRST_BAD.
+        let cache2 = RejectedMediaCache::new(16);
+        let mut fb2 = MediaFallbackState::default();
+        let mut r3 = base.clone();
+        fb2.prepare_outbound(&mut r3, &m, &cache2);
+        let responses_err = ProviderError::new(ErrorKind::InvalidRequest, "Invalid image")
+            .with_param("input[0].content[0].image_url");
+        assert!(fb2.advance_on_rejection(&responses_err, &m, &cache2));
+        let mut r4 = base;
+        assert_eq!(fb2.prepare_outbound(&mut r4, &m, &cache2), 1);
+        assert!(matches!(r4[1].content[0], Content::Text { .. }));
+        assert!(matches!(
+            &r4[1].content[1],
+            Content::Image { data, .. } if data == "SECOND_GOOD"
+        ));
     }
 }

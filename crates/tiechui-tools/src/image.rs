@@ -25,6 +25,8 @@ pub const DEFAULT_MAX_SINGLE_DECODE_BYTES: u64 = 256 * 1024 * 1024;
 pub const DEFAULT_MAX_TOTAL_DECODE_BYTES: u64 = 512 * 1024 * 1024;
 
 const HEADER_INSPECT_MAX_ALLOC_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_JPEG_HEADER_MARKERS: usize = 512;
+const LANCZOS_INTERMEDIATE_BPP: u64 = 16;
 const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const JPEG_QUALITIES: [u8; 4] = [80, 70, 55, 40];
 
@@ -347,9 +349,9 @@ fn estimated_peak_decode_bytes_for_target(
     let resize_peak = if auto_resize {
         let (fw, fh) = fit_dimensions(ow, oh);
         if (fw, fh) != (ow, oh) {
-            let inter_w = u64::from(fw).saturating_mul(u64::from(oh));
-            let inter_h = u64::from(ow).saturating_mul(u64::from(fh));
-            let intermediate = inter_w.max(inter_h).saturating_mul(working_bpp);
+            let intermediate = u64::from(ow)
+                .saturating_mul(u64::from(fh))
+                .saturating_mul(LANCZOS_INTERMEDIATE_BPP);
             let fitted = u64::from(fw)
                 .saturating_mul(u64::from(fh))
                 .saturating_mul(working_bpp);
@@ -359,10 +361,9 @@ fn estimated_peak_decode_bytes_for_target(
         } else {
             let sw = ((f64::from(ow) * 0.75).floor() as u32).max(1);
             let sh = ((f64::from(oh) * 0.75).floor() as u32).max(1);
-            let inter = u64::from(sw)
-                .saturating_mul(u64::from(oh))
-                .max(u64::from(ow).saturating_mul(u64::from(sh)))
-                .saturating_mul(working_bpp);
+            let inter = u64::from(ow)
+                .saturating_mul(u64::from(sh))
+                .saturating_mul(LANCZOS_INTERMEDIATE_BPP);
             let shrunk = u64::from(sw)
                 .saturating_mul(u64::from(sh))
                 .saturating_mul(working_bpp);
@@ -565,10 +566,130 @@ fn check_webp_metadata_bounds(bytes: &[u8]) -> Result<(), ImageError> {
     Ok(())
 }
 
+struct ParsedJpegHeader {
+    width: u32,
+    height: u32,
+    color_type: ColorType,
+    orientation: Orientation,
+}
+
+fn is_jpeg_sof_marker(marker: u8) -> bool {
+    matches!(
+        marker,
+        0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+    )
+}
+
+fn parse_jpeg_header(bytes: &[u8]) -> Result<ParsedJpegHeader, ImageError> {
+    if !bytes.starts_with(&[0xFF, 0xD8]) {
+        return Err(ImageError::InvalidImage("invalid JPEG header".into()));
+    }
+    let mut offset = 2usize;
+    let mut sof: Option<(u32, u32, ColorType)> = None;
+    let mut orientation: Option<Orientation> = None;
+
+    for _ in 0..MAX_JPEG_HEADER_MARKERS {
+        if offset + 1 >= bytes.len() || bytes[offset] != 0xFF {
+            break;
+        }
+        let mut fill = 0usize;
+        while offset + 1 < bytes.len() && bytes[offset + 1] == 0xFF {
+            fill += 1;
+            if fill > 16 {
+                return Err(ImageError::InvalidImage(
+                    "malformed JPEG marker fill".into(),
+                ));
+            }
+            offset += 1;
+        }
+        if offset + 1 >= bytes.len() {
+            break;
+        }
+        let marker = bytes[offset + 1];
+        if matches!(marker, 0x01 | 0xD0..=0xD8) {
+            offset += 2;
+            continue;
+        }
+        if matches!(marker, 0xD9 | 0xDA) {
+            break;
+        }
+        if offset + 4 > bytes.len() {
+            break;
+        }
+        let seg_len = usize::from(u16::from_be_bytes([bytes[offset + 2], bytes[offset + 3]]));
+        if seg_len < 2 {
+            return Err(ImageError::InvalidImage(
+                "invalid JPEG segment length".into(),
+            ));
+        }
+        let payload_start = offset + 4;
+        let Some(next) = offset.checked_add(2).and_then(|v| v.checked_add(seg_len)) else {
+            return Err(ImageError::InvalidImage(
+                "JPEG segment length overflow".into(),
+            ));
+        };
+        if next > bytes.len() {
+            return Err(ImageError::InvalidImage("truncated JPEG segment".into()));
+        }
+        let payload = &bytes[payload_start..next];
+
+        if marker == 0xE1
+            && orientation.is_none()
+            && payload.starts_with(b"Exif\0\0")
+            && (payload.len() as u64) <= HEADER_INSPECT_MAX_ALLOC_BYTES
+        {
+            orientation = Orientation::from_exif_chunk(&payload[6..]);
+        } else if is_jpeg_sof_marker(marker) && sof.is_none() {
+            if payload.len() < 6 {
+                return Err(ImageError::InvalidImage("truncated JPEG SOF marker".into()));
+            }
+            let precision = payload[0];
+            let height = u32::from(u16::from_be_bytes([payload[1], payload[2]]));
+            let width = u32::from(u16::from_be_bytes([payload[3], payload[4]]));
+            let components = payload[5];
+            if width == 0 || height == 0 {
+                return Err(ImageError::InvalidImage(
+                    "JPEG frame has zero dimension".into(),
+                ));
+            }
+            let color_type = match (components, precision > 8) {
+                (1, false) => ColorType::L8,
+                (1, true) => ColorType::L16,
+                (3, false) => ColorType::Rgb8,
+                (3, true) => ColorType::Rgb16,
+                (4, false) => ColorType::Rgba8,
+                (4, true) => ColorType::Rgba16,
+                _ => {
+                    return Err(ImageError::InvalidImage(format!(
+                        "unsupported JPEG component count {components}"
+                    )));
+                }
+            };
+            sof = Some((width, height, color_type));
+        }
+
+        offset = next;
+    }
+
+    let (width, height, color_type) =
+        sof.ok_or_else(|| ImageError::InvalidImage("JPEG header missing SOF dimensions".into()))?;
+    Ok(ParsedJpegHeader {
+        width,
+        height,
+        color_type,
+        orientation: orientation.unwrap_or(Orientation::NoTransforms),
+    })
+}
+
 /// Reads image dimensions from the header only, without decoding pixel buffers.
 pub fn inspect_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     if let Some(dims) = png_ihdr_dimensions(bytes) {
         return Some(dims);
+    }
+    if bytes.starts_with(&[0xFF, 0xD8]) {
+        return parse_jpeg_header(bytes)
+            .ok()
+            .map(|header| (header.width, header.height));
     }
     let mut reader = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
@@ -615,6 +736,27 @@ fn inspect_header(
     gate: &ImageDecodeGate,
     auto_resize: bool,
 ) -> Result<ImageHeader, ImageError> {
+    if mime == "image/jpeg" {
+        let jpeg = parse_jpeg_header(bytes)?;
+        let overhead = decoder_overhead_for_gate(gate).saturating_add(bytes.len() as u64);
+        let peak_bytes = estimated_peak_decode_bytes_for_target(
+            jpeg.width,
+            jpeg.height,
+            jpeg.color_type,
+            jpeg.orientation,
+            auto_resize,
+            false,
+        )
+        .saturating_add(overhead);
+        gate.validate_budget(jpeg.width, jpeg.height, peak_bytes)?;
+        return Ok(ImageHeader {
+            width: jpeg.width,
+            height: jpeg.height,
+            orientation: jpeg.orientation,
+            peak_bytes,
+        });
+    }
+
     check_webp_metadata_bounds(bytes)?;
     let mut reader = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
@@ -871,11 +1013,49 @@ fn fit_dimensions(width: u32, height: u32) -> (u32, u32) {
     (w, h)
 }
 
+fn premultiply_alpha_in_place(image: &mut DynamicImage) {
+    if let DynamicImage::ImageRgba8(buf) = image {
+        for px in buf.pixels_mut() {
+            let a = u16::from(px[3]);
+            if a == 0 {
+                px[0] = 0;
+                px[1] = 0;
+                px[2] = 0;
+            } else if a < 255 {
+                px[0] = ((u16::from(px[0]) * a + 127) / 255) as u8;
+                px[1] = ((u16::from(px[1]) * a + 127) / 255) as u8;
+                px[2] = ((u16::from(px[2]) * a + 127) / 255) as u8;
+            }
+        }
+    }
+}
+
+fn unpremultiply_alpha_in_place(image: &mut DynamicImage) {
+    if let DynamicImage::ImageRgba8(buf) = image {
+        for px in buf.pixels_mut() {
+            let a = u16::from(px[3]);
+            if a == 0 {
+                px[0] = 0;
+                px[1] = 0;
+                px[2] = 0;
+            } else if a < 255 {
+                let half = a / 2;
+                px[0] = ((u16::from(px[0]) * 255 + half) / a).min(255) as u8;
+                px[1] = ((u16::from(px[1]) * 255 + half) / a).min(255) as u8;
+                px[2] = ((u16::from(px[2]) * 255 + half) / a).min(255) as u8;
+            }
+        }
+    }
+}
+
 fn encode_fit_loop(
     mut image: DynamicImage,
     cancel: Option<&CancellationToken>,
 ) -> Result<EncodedCandidate, ImageError> {
     let transparent = has_transparency(&image);
+    if transparent {
+        premultiply_alpha_in_place(&mut image);
+    }
     let (orig_w, orig_h) = (image.width(), image.height());
     let (mut w, mut h) = fit_dimensions(orig_w, orig_h);
     if (w, h) != (orig_w, orig_h) {
@@ -887,10 +1067,19 @@ fn encode_fit_loop(
     loop {
         check_cancel(cancel)?;
         let candidate = if (w, h) == (base_w, base_h) {
-            Cow::Borrowed(&image)
+            if transparent {
+                let mut unpre = image.clone();
+                unpremultiply_alpha_in_place(&mut unpre);
+                Cow::Owned(unpre)
+            } else {
+                Cow::Borrowed(&image)
+            }
         } else {
-            let resized = image.resize_exact(w, h, FilterType::Lanczos3);
+            let mut resized = image.resize_exact(w, h, FilterType::Lanczos3);
             check_cancel(cancel)?;
+            if transparent {
+                unpremultiply_alpha_in_place(&mut resized);
+            }
             Cow::Owned(resized)
         };
         let allow_jpeg = !transparent || (w == 1 && h == 1);
@@ -1404,6 +1593,78 @@ mod tests {
     }
 
     #[test]
+    fn jpeg_header_probe_is_zero_copy_and_lanczos_peak_rejects_6000x6000_rgb8() {
+        let peak_6000 = estimated_peak_decode_bytes(
+            6000,
+            6000,
+            ColorType::Rgb8,
+            Orientation::NoTransforms,
+            true,
+        );
+        assert!(
+            peak_6000 > DEFAULT_MAX_SINGLE_DECODE_BYTES,
+            "6000x6000 RGB8 Lanczos peak ({peak_6000}) must exceed 256 MiB single-image budget"
+        );
+
+        // Build a JPEG with APP1 EXIF orientation=6, SOF0 6000x6000 RGB8, SOS, and 4 MiB trailing dummy bytes.
+        let mut jpeg = vec![0xFF, 0xD8];
+        let mut exif = Vec::new();
+        exif.extend_from_slice(b"Exif\0\0");
+        exif.extend_from_slice(b"MM\0\x2a\0\0\0\x08");
+        exif.extend_from_slice(&1u16.to_be_bytes());
+        exif.extend_from_slice(&0x0112u16.to_be_bytes());
+        exif.extend_from_slice(&3u16.to_be_bytes());
+        exif.extend_from_slice(&1u32.to_be_bytes());
+        exif.extend_from_slice(&6u16.to_be_bytes());
+        exif.extend_from_slice(&0u16.to_be_bytes());
+        exif.extend_from_slice(&0u32.to_be_bytes());
+        jpeg.extend_from_slice(&[0xFF, 0xE1]);
+        jpeg.extend_from_slice(&((exif.len() + 2) as u16).to_be_bytes());
+        jpeg.extend_from_slice(&exif);
+
+        jpeg.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x11, 0x08]);
+        jpeg.extend_from_slice(&6000u16.to_be_bytes());
+        jpeg.extend_from_slice(&6000u16.to_be_bytes());
+        jpeg.extend_from_slice(&[0x03, 0x01, 0x11, 0x00, 0x02, 0x11, 0x00, 0x03, 0x11, 0x00]);
+        jpeg.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00]);
+        jpeg.resize(jpeg.len() + 4 * 1024 * 1024, 0x00);
+
+        let parsed = parse_jpeg_header(&jpeg).unwrap();
+        assert_eq!((parsed.width, parsed.height), (6000, 6000));
+        assert_eq!(parsed.color_type, ColorType::Rgb8);
+        assert_eq!(parsed.orientation, Orientation::Rotate90);
+        assert_eq!(inspect_dimensions(&jpeg), Some((6000, 6000)));
+
+        let gate = ImageDecodeGate::new(
+            DEFAULT_MAX_TOTAL_DECODE_BYTES,
+            DEFAULT_MAX_SINGLE_DECODE_BYTES,
+        );
+        let err = process_image_bytes(
+            jpeg,
+            None,
+            ProcessOptions {
+                gate: &gate,
+                ..ProcessOptions::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ImageError::TooLargeToDecode {
+                    width: 6000,
+                    height: 6000,
+                    estimated_bytes,
+                    limit_bytes,
+                } if estimated_bytes > DEFAULT_MAX_SINGLE_DECODE_BYTES
+                    && limit_bytes == DEFAULT_MAX_SINGLE_DECODE_BYTES
+            ),
+            "expected 6000x6000 RGB8 Lanczos peak rejection, got {err:?}"
+        );
+        assert_eq!(gate.active_bytes(), 0);
+    }
+
+    #[test]
     fn transparent_image_preserves_alpha_and_white_composite_never_exposes_hidden_rgb() {
         let mut rgba = RgbaImage::new(3, 1);
         rgba.put_pixel(0, 0, image::Rgba([255, 0, 0, 0]));
@@ -1456,6 +1717,43 @@ mod tests {
         assert_eq!(
             corner[3], 0,
             "transparent corner must keep alpha=0: {corner:?}"
+        );
+
+        // Premultiplied Lanczos resize must never bleed hidden red [255, 0, 0, 0] into adjacent solid blue edges.
+        let mut edge = RgbaImage::new(2200, 64);
+        for y in 0..64 {
+            for x in 0..2200 {
+                let px = if x < 1100 {
+                    image::Rgba([255, 0, 0, 0])
+                } else {
+                    image::Rgba([0, 0, 255, 255])
+                };
+                edge.put_pixel(x, y, px);
+            }
+        }
+        let mut edge_png = Cursor::new(Vec::new());
+        DynamicImage::ImageRgba8(edge)
+            .write_to(&mut edge_png, ImageFormat::Png)
+            .unwrap();
+        let resized =
+            process_image_bytes(edge_png.into_inner(), None, ProcessOptions::default()).unwrap();
+        assert_eq!(resized.mime_type, "image/png");
+        let resized_rgba = image::load_from_memory(&resized.bytes)
+            .unwrap()
+            .into_rgba8();
+        let mut saw_semitransparent = false;
+        for px in resized_rgba.pixels() {
+            if px[3] > 0 && px[3] < 255 {
+                saw_semitransparent = true;
+            }
+            assert_eq!(
+                px[0], 0,
+                "hidden transparent red leaked into resized pixel: {px:?}"
+            );
+        }
+        assert!(
+            saw_semitransparent,
+            "expected at least one semi-transparent boundary pixel after Lanczos resize"
         );
     }
 
@@ -1543,26 +1841,49 @@ mod tests {
 
     #[test]
     fn cancellation_aborts_during_encoding_and_releases_gate_permit() {
+        use std::sync::Arc;
+
         let cancel = CancellationToken::new();
-        cancel.cancel();
-        let img = RgbImage::from_pixel(32, 32, Rgb([10, 20, 30]));
+        let gate = Arc::new(ImageDecodeGate::new(
+            DEFAULT_MAX_TOTAL_DECODE_BYTES,
+            DEFAULT_MAX_SINGLE_DECODE_BYTES,
+        ));
+        let (w, h) = (2200u32, 1200u32);
+        let mut img: RgbImage = ImageBuffer::new(w, h);
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        for px in img.pixels_mut() {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            *px = Rgb([(seed >> 56) as u8, (seed >> 48) as u8, (seed >> 40) as u8]);
+        }
         let mut bmp = Cursor::new(Vec::new());
         DynamicImage::ImageRgb8(img)
             .write_to(&mut bmp, ImageFormat::Bmp)
             .unwrap();
-        let gate = ImageDecodeGate::new(
-            DEFAULT_MAX_TOTAL_DECODE_BYTES,
-            DEFAULT_MAX_SINGLE_DECODE_BYTES,
+        let bytes = bmp.into_inner();
+        let worker_cancel = cancel.clone();
+        let worker_gate = gate.clone();
+        let handle = std::thread::spawn(move || {
+            process_image_bytes(
+                bytes,
+                Some(&worker_cancel),
+                ProcessOptions {
+                    gate: &worker_gate,
+                    ..ProcessOptions::default()
+                },
+            )
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while gate.active_bytes() == 0 && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert!(
+            gate.active_bytes() > 0,
+            "worker must acquire decode gate permit before cancellation"
         );
-        let err = process_image_bytes(
-            bmp.into_inner(),
-            Some(&cancel),
-            ProcessOptions {
-                gate: &gate,
-                ..ProcessOptions::default()
-            },
-        )
-        .unwrap_err();
+        cancel.cancel();
+
+        let err = handle.join().unwrap().unwrap_err();
         assert_eq!(err, ImageError::Cancelled);
         assert_eq!(gate.active_bytes(), 0);
     }

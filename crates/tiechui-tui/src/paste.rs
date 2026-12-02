@@ -17,10 +17,12 @@ const MACOS_TEXT_PREFIX: &[u8] = b"TEXT\n";
 
 const MACOS_CLIPBOARD_SCRIPT: &str = r#"ObjC.import("AppKit");
 ObjC.import("Foundation");
+ObjC.import("ImageIO");
 (function() {
   var pb = $.NSPasteboard.generalPasteboard;
   var out = $.NSFileHandle.fileHandleWithStandardOutput;
   var sanitizeSurrogates = function(s) {
+    if (!/[\uD800-\uDFFF]/.test(s)) return s;
     var clean = "";
     for (var i = 0; i < s.length; i++) {
       var c = s.charCodeAt(i);
@@ -49,6 +51,8 @@ ObjC.import("Foundation");
     }
   };
   var maxBytes = 52428800;
+  var maxSingleDecodeBytes = 268435456;
+  var maxDecodePixels = 67108864;
   var imageTypes = ["public.png", "public.jpeg", "com.compuserve.gif", "org.webmproject.webp", "com.microsoft.bmp"];
   for (var i = 0; i < imageTypes.length; i++) {
     var data = pb.dataForType(imageTypes[i]);
@@ -77,15 +81,25 @@ ObjC.import("Foundation");
   if (tiff && !tiff.isNil()) {
     var tiffLen = Number(tiff.length);
     if (tiffLen > 0 && tiffLen <= maxBytes) {
-      var rep = $.NSBitmapImageRep.imageRepWithData(tiff);
-      if (rep && !rep.isNil()) {
-        var png = rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $({}));
-        if (png && !png.isNil()) {
-          var pngLen = Number(png.length);
-          if (pngLen > 0 && pngLen <= maxBytes) {
-            writeStr("IMAGE\n");
-            out.writeData(png);
-            return;
+      var src = $.CGImageSourceCreateWithData(tiff, $());
+      var rawProps = src ? $.CGImageSourceCopyPropertiesAtIndex(src, 0, $()) : null;
+      var props = rawProps ? ObjC.castRefToObject(rawProps) : null;
+      var w = (props && !props.isNil()) ? Number(ObjC.unwrap(props.objectForKey("PixelWidth"))) : 0;
+      var h = (props && !props.isNil()) ? Number(ObjC.unwrap(props.objectForKey("PixelHeight"))) : 0;
+      var depth = (props && !props.isNil()) ? (Number(ObjC.unwrap(props.objectForKey("Depth"))) || 8) : 8;
+      var bpp = Math.max(4, Math.ceil(depth / 8) * 4);
+      var pixels = w * h;
+      if (isFinite(w) && isFinite(h) && w > 0 && h > 0 && pixels <= maxDecodePixels && pixels * bpp <= maxSingleDecodeBytes) {
+        var rep = $.NSBitmapImageRep.imageRepWithData(tiff);
+        if (rep && !rep.isNil()) {
+          var png = rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $({}));
+          if (png && !png.isNil()) {
+            var pngLen = Number(png.length);
+            if (pngLen > 0 && pngLen <= maxBytes) {
+              writeStr("IMAGE\n");
+              out.writeData(png);
+              return;
+            }
           }
         }
       }
@@ -502,17 +516,38 @@ mod tests {
 
     #[test]
     fn macos_script_max_bytes_matches_default_limit_and_covers_tiff() {
-        let expected = format!("var maxBytes = {DEFAULT_MAX_SOURCE_BYTES};");
-        assert!(MACOS_CLIPBOARD_SCRIPT.contains(&expected));
+        use tiechui_tools::image::DEFAULT_MAX_SINGLE_DECODE_BYTES;
+        let expected_bytes = format!("var maxBytes = {DEFAULT_MAX_SOURCE_BYTES};");
+        let expected_single =
+            format!("var maxSingleDecodeBytes = {DEFAULT_MAX_SINGLE_DECODE_BYTES};");
+        let expected_pixels = format!(
+            "var maxDecodePixels = {};",
+            DEFAULT_MAX_SINGLE_DECODE_BYTES / 4
+        );
+        assert!(MACOS_CLIPBOARD_SCRIPT.contains(&expected_bytes));
+        assert!(MACOS_CLIPBOARD_SCRIPT.contains(&expected_single));
+        assert!(MACOS_CLIPBOARD_SCRIPT.contains(&expected_pixels));
         assert!(MACOS_CLIPBOARD_SCRIPT.contains("url.isFileURL"));
         assert!(MACOS_CLIPBOARD_SCRIPT.contains("public.tiff"));
         assert!(MACOS_CLIPBOARD_SCRIPT.contains("dataUsingEncodingAllowLossyConversion"));
+        assert!(MACOS_CLIPBOARD_SCRIPT.contains("if (!/[\\uD800-\\uDFFF]/.test(s)) return s;"));
         let file_pos = MACOS_CLIPBOARD_SCRIPT.find("public.file-url").unwrap();
         let tiff_pos = MACOS_CLIPBOARD_SCRIPT.find("public.tiff").unwrap();
+        let props_pos = MACOS_CLIPBOARD_SCRIPT
+            .find("CGImageSourceCopyPropertiesAtIndex")
+            .unwrap();
+        let rep_pos = MACOS_CLIPBOARD_SCRIPT
+            .find("NSBitmapImageRep.imageRepWithData")
+            .unwrap();
         let text_pos = MACOS_CLIPBOARD_SCRIPT
             .find("public.utf8-plain-text")
             .unwrap();
-        assert!(file_pos < tiff_pos && tiff_pos < text_pos);
+        assert!(
+            file_pos < tiff_pos
+                && tiff_pos < props_pos
+                && props_pos < rep_pos
+                && rep_pos < text_pos
+        );
     }
 
     #[tokio::test]
@@ -572,16 +607,44 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
+    fn minimal_tiff_header(width: u32, height: u32) -> Vec<u8> {
+        let mut out = Vec::with_capacity(98);
+        out.extend_from_slice(b"II");
+        out.extend_from_slice(&42u16.to_le_bytes());
+        out.extend_from_slice(&8u32.to_le_bytes());
+        let entries: [(u16, u16, u32, u32); 7] = [
+            (256, 4, 1, width),
+            (257, 4, 1, height),
+            (258, 3, 1, 8),
+            (259, 3, 1, 1),
+            (262, 3, 1, 2),
+            (277, 3, 1, 3),
+            (278, 4, 1, height),
+        ];
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        for (tag, typ, count, val) in entries {
+            out.extend_from_slice(&tag.to_le_bytes());
+            out.extend_from_slice(&typ.to_le_bytes());
+            out.extend_from_slice(&count.to_le_bytes());
+            out.extend_from_slice(&val.to_le_bytes());
+        }
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out
+    }
+
+    #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn macos_jxa_probe_handles_png_tiff_file_url_fallback_and_lone_surrogates() {
         async fn run_isolated_probe(setup_js: &str) -> Vec<u8> {
             let probe_body = MACOS_CLIPBOARD_SCRIPT
                 .replacen("$.NSPasteboard.generalPasteboard", "testPb", 1)
                 .replace("ObjC.import(\"AppKit\");", "")
-                .replace("ObjC.import(\"Foundation\");", "");
+                .replace("ObjC.import(\"Foundation\");", "")
+                .replace("ObjC.import(\"ImageIO\");", "");
             let harness = format!(
                 r#"ObjC.import("AppKit");
 ObjC.import("Foundation");
+ObjC.import("ImageIO");
 var testPb = $.NSPasteboard.pasteboardWithUniqueName;
 try {{
   testPb.clearContents;
@@ -661,10 +724,12 @@ try {{
         let probe_body = MACOS_CLIPBOARD_SCRIPT
             .replacen("$.NSPasteboard.generalPasteboard", "stubPb", 1)
             .replace("ObjC.import(\"AppKit\");", "")
-            .replace("ObjC.import(\"Foundation\");", "");
+            .replace("ObjC.import(\"Foundation\");", "")
+            .replace("ObjC.import(\"ImageIO\");", "");
         let surrogate_harness = format!(
             r#"ObjC.import("AppKit");
 ObjC.import("Foundation");
+ObjC.import("ImageIO");
 var stubPb = {{
   dataForType: function() {{ return null; }},
   stringForType: function(t) {{
@@ -681,8 +746,21 @@ var stubPb = {{
         .await
         .unwrap();
         assert_eq!(
-            parse_macos_clipboard(surrogate_out, cancel).await,
+            parse_macos_clipboard(surrogate_out, cancel.clone()).await,
             Some(Clipboard::Text("hello \u{FFFD} world".into()))
+        );
+
+        // 7. Oversized TIFF pixel dimensions are rejected via ImageIO header before NSBitmapImageRep
+        let bomb_tiff_b64 = STANDARD.encode(minimal_tiff_header(20_000, 20_000));
+        let bomb_out = run_isolated_probe(&format!(
+            r#"var bombTiff = $.NSData.alloc.initWithBase64EncodedStringOptions("{bomb_tiff_b64}", 0);
+  testPb.setDataForType(bombTiff, "public.tiff");
+  testPb.setStringForType("oversized tiff skipped", "public.utf8-plain-text");"#
+        ))
+        .await;
+        assert_eq!(
+            parse_macos_clipboard(bomb_out, cancel).await,
+            Some(Clipboard::Text("oversized tiff skipped".into()))
         );
     }
 }

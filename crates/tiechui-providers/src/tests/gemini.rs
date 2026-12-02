@@ -2597,6 +2597,9 @@ async fn finish_reasons_refusals_and_prompt_feedback_preserve_usage_order() {
         let err = events[1].as_ref().unwrap_err();
         assert_eq!(err.kind, ErrorKind::InvalidRequest, "{reason}");
         assert!(err.message.contains(reason), "{reason}: {err}");
+        let expected_terminal = (reason != "MALFORMED_FUNCTION_CALL")
+            .then_some(crate::TerminalRejection::ContentPolicy);
+        assert_eq!(err.terminal_rejection, expected_terminal, "{reason}");
     }
 
     let prompt_blocked = sse_data(json!({
@@ -3579,4 +3582,45 @@ async fn two_turn_round_trip_replays_signatures_and_merged_function_responses_wi
             ]
         })
     );
+}
+
+#[test]
+fn gemini_403_billing_disabled_beats_auth_and_clears_retry_after() {
+    let body = json!({
+        "error": {
+            "code": 403,
+            "message": "This API method requires billing to be enabled.",
+            "status": "PERMISSION_DENIED",
+            "details": [
+                {
+                    "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                    "reason": "BILLING_DISABLED"
+                },
+                {
+                    "@type": "type.googleapis.com/google.rpc.RetryInfo",
+                    "retryDelay": "30s"
+                }
+            ]
+        }
+    });
+    let err = crate::gemini::stream::classify_error(Some(403), &body, Some(Duration::from_secs(5)));
+    assert_eq!(err.kind, ErrorKind::InvalidRequest);
+    assert_eq!(
+        err.terminal_rejection,
+        Some(crate::TerminalRejection::SpendLimit)
+    );
+    assert_eq!(err.retry_after, None);
+    assert_eq!(err.code.as_deref(), Some("BILLING_DISABLED"));
+
+    // Plain 403 permission denied without a billing/spend ErrorInfo stays Auth.
+    let plain_403 = json!({
+        "error": {
+            "code": 403,
+            "message": "The caller does not have permission",
+            "status": "PERMISSION_DENIED"
+        }
+    });
+    let auth_err = crate::gemini::stream::classify_error(Some(403), &plain_403, None);
+    assert_eq!(auth_err.kind, ErrorKind::Auth);
+    assert_eq!(auth_err.terminal_rejection, None);
 }

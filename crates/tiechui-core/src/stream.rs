@@ -39,6 +39,9 @@ impl RequestOutcome {
     }
 }
 
+pub(crate) const MAX_PRE_COMMIT_BUFFERED_EVENTS: usize = 2048;
+pub(crate) const MAX_PRE_COMMIT_BUFFERED_BYTES: usize = 256 * 1024;
+
 pub(crate) struct StreamState {
     pub response: Response,
     pub guard: LoopGuard,
@@ -46,6 +49,8 @@ pub(crate) struct StreamState {
     pub accounted: Option<(String, Usage)>,
     pub reported: Option<Usage>,
     pub buffering_pre_commit: bool,
+    pub buffer_cap_exceeded: bool,
+    pub buffered_bytes: usize,
     pub buffered_events: Vec<StreamEvent>,
 }
 
@@ -58,6 +63,8 @@ impl StreamState {
             accounted: None,
             reported: None,
             buffering_pre_commit: buffer_pre_commit,
+            buffer_cap_exceeded: false,
+            buffered_bytes: 0,
             buffered_events: Vec::new(),
         }
     }
@@ -68,6 +75,28 @@ impl StreamState {
             .map(|(_, usage)| *usage)
             .or(self.reported)
             .unwrap_or_else(partial_usage)
+    }
+}
+
+pub(crate) fn stream_event_buffered_bytes(event: &StreamEvent) -> usize {
+    match event {
+        StreamEvent::ThinkingDelta { delta, .. }
+        | StreamEvent::TextDelta { delta, .. }
+        | StreamEvent::ToolCallArgumentsDelta { delta, .. } => delta.len(),
+        StreamEvent::ToolCallStart { id, name, .. } => id.len() + name.len(),
+        StreamEvent::ContentComplete { content, .. } => match content {
+            Content::Text { text, opaque } => text.len() + opaque.as_ref().map_or(0, |o| o.0.len()),
+            Content::Thinking { text, opaque, .. } => {
+                text.len() + opaque.as_ref().map_or(0, |o| o.0.len())
+            }
+            Content::Image { mime_type, data } => mime_type.len() + data.len(),
+            Content::ToolCall(call) => {
+                call.id.len() + call.name.len() + call.opaque.as_ref().map_or(0, |o| o.0.len())
+            }
+            Content::ToolResult(res) => res.call_id.len(),
+        },
+        StreamEvent::ResponseModel { model } => model.0.len(),
+        StreamEvent::Usage { .. } | StreamEvent::Finish { .. } => 0,
     }
 }
 

@@ -316,8 +316,13 @@ pub(crate) fn classify_error(
     if err_code.is_none() {
         err_code = details.error_reason.clone();
     }
-    let (kind, terminal_rejection, retry_after) = if is_auth_error(status, code_num, rpc, &details)
-    {
+    let (kind, terminal_rejection, retry_after) = if details.has_terminal_reason {
+        (
+            ErrorKind::InvalidRequest,
+            Some(TerminalRejection::SpendLimit),
+            None,
+        )
+    } else if is_auth_error(status, code_num, rpc, &details) {
         (ErrorKind::Auth, None, retry_after.or(details.retry_delay))
     } else if let Some(terminal) = classify_terminal(status, code_num, error, &message, &details) {
         (ErrorKind::InvalidRequest, Some(terminal), None)
@@ -493,15 +498,36 @@ fn block_reason(feedback: Option<PromptFeedback>) -> Option<String> {
         .filter(|reason| !reason.is_empty() && reason != "BLOCK_REASON_UNSPECIFIED")
 }
 
+fn is_content_policy_finish_reason(reason: &str) -> bool {
+    matches!(
+        reason,
+        "SAFETY"
+            | "RECITATION"
+            | "BLOCKLIST"
+            | "PROHIBITED_CONTENT"
+            | "SPII"
+            | "IMAGE_SAFETY"
+            | "IMAGE_PROHIBITED_CONTENT"
+            | "IMAGE_RECITATION"
+            | "LANGUAGE"
+    )
+}
+
 fn map_finish_reason(reason: &str) -> Result<StopReason, ProviderError> {
     match reason {
         "STOP" => Ok(StopReason::EndTurn),
         "MAX_TOKENS" | "CONTINUATION" => Ok(StopReason::Length),
-        _ => Err(ProviderError::new(
-            ErrorKind::InvalidRequest,
-            format!("response blocked by gemini: {reason}"),
-        )
-        .with_terminal_rejection(TerminalRejection::ContentPolicy)),
+        _ => {
+            let err = ProviderError::new(
+                ErrorKind::InvalidRequest,
+                format!("response blocked by gemini: {reason}"),
+            );
+            if is_content_policy_finish_reason(reason) {
+                Err(err.with_terminal_rejection(TerminalRejection::ContentPolicy))
+            } else {
+                Err(err)
+            }
+        }
     }
 }
 

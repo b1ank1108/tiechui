@@ -21,7 +21,10 @@ mod validation;
 
 pub use interactions::{Inbox, Interactions};
 pub use retry::{BoundedRetry, RetryPolicy};
-pub use state::{EventBus, SessionProjection, SessionState, is_btw_settled};
+pub use state::{
+    EventBus, SessionProjection, SessionState, SubmissionReceipt, SubmissionReceiptGuard,
+    is_btw_settled,
+};
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::future::Future;
@@ -243,7 +246,7 @@ impl SessionActor {
         Arc<SessionState>,
     ) {
         let (submissions, ops) = mpsc::channel(64);
-        let (events, receiver, state) = EventBus::new(1024);
+        let (events, receiver, state) = EventBus::new_with_receipts(1024);
         let (updates_tx, updates) = mpsc::unbounded_channel();
         let (commands_tx, commands_rx) = mpsc::unbounded_channel();
         let registry = Arc::new(std::mem::take(&mut config.registry));
@@ -847,7 +850,7 @@ impl SessionActor {
             let Some(submission) = submission else {
                 break;
             };
-            if !self.accepts(&submission) {
+            if !self.accept_submission(&submission) {
                 continue;
             }
             match submission.op {
@@ -940,6 +943,18 @@ impl SessionActor {
 
     fn accepts(&self, submission: &Submission) -> bool {
         submission.thread_id == self.thread && submission.epoch == self.epoch
+    }
+
+    fn accept_submission(&self, submission: &Submission) -> bool {
+        if self.accepts(submission) {
+            self.events
+                .resolve_receipt(&submission.id, SubmissionReceipt::Accepted);
+            true
+        } else {
+            self.events
+                .resolve_receipt(&submission.id, SubmissionReceipt::EpochMismatch);
+            false
+        }
     }
 
     async fn control(&mut self, submission: Submission) -> Result<(), String> {
@@ -1173,8 +1188,26 @@ impl SessionActor {
 
     async fn busy(&mut self, submission: Submission) -> Result<(), String> {
         if !self.accepts(&submission) {
+            self.events
+                .resolve_receipt(&submission.id, SubmissionReceipt::EpochMismatch);
             return Ok(());
         }
+        if self.navigation.is_some()
+            && matches!(
+                submission.op,
+                Op::UserInput { .. }
+                    | Op::CommandInput { .. }
+                    | Op::Compact { .. }
+                    | Op::RunShell { .. }
+                    | Op::Retry
+            )
+        {
+            self.events
+                .resolve_receipt(&submission.id, SubmissionReceipt::EpochMismatch);
+            return Ok(());
+        }
+        self.events
+            .resolve_receipt(&submission.id, SubmissionReceipt::Accepted);
         if matches!(submission.op, Op::UserInput { .. }) && self.retry_wake.is_some() {
             self.cancel.cancel();
         }
@@ -1670,6 +1703,16 @@ impl SessionActor {
         tools: &[tiechui_model::ToolSpec],
         system: Option<&Message>,
     ) -> Result<ProjectionCacheKey, String> {
+        self.projection_key_for_model(now, tools, system, &self.model)
+    }
+
+    fn projection_key_for_model(
+        &self,
+        now: std::time::Instant,
+        tools: &[tiechui_model::ToolSpec],
+        system: Option<&Message>,
+        model: &ModelRef,
+    ) -> Result<ProjectionCacheKey, String> {
         let store = self.store()?;
         let leaf = store
             .current_leaf()
@@ -1678,7 +1721,7 @@ impl SessionActor {
         Ok(ProjectionCacheKey {
             epoch: self.epoch,
             leaf,
-            model: self.model.clone(),
+            model: model.clone(),
             tools_fingerprint: inspection::tools_fingerprint(tools),
             system_hash: estimate::messages_hash(system.map(std::slice::from_ref).unwrap_or(&[])),
             cache_cold: self.is_cache_cold(now),
@@ -1903,8 +1946,9 @@ impl SessionActor {
         tools: &[tiechui_model::ToolSpec],
         system_text: &str,
         cache_cold: bool,
+        model: &ModelRef,
     ) -> Result<ProjectedHistory, String> {
-        let window = self.model_info(&self.model).context_window;
+        let window = self.model_info(model).context_window;
         let mut temporary = Vec::new();
         let mut projected = false;
         for projection in self.registry.clone().projections() {
@@ -1934,6 +1978,7 @@ impl SessionActor {
         system: Option<&Message>,
         system_text: &str,
         allow_project: bool,
+        model: &ModelRef,
     ) -> Result<ProjectedHistory, String> {
         if self.registry.projections().is_empty() {
             return Ok((
@@ -1942,7 +1987,7 @@ impl SessionActor {
                 false,
             ));
         }
-        let key = self.projection_key(now, tools, system)?;
+        let key = self.projection_key_for_model(now, tools, system, model)?;
         if let Some(reused) = self.try_reuse_projection(&key, allow_project)? {
             return Ok(reused);
         }
@@ -1951,9 +1996,9 @@ impl SessionActor {
             return Ok((history, Vec::new(), false));
         }
         let (history, temporary, projected) = self
-            .run_projections(history, tools, system_text, key.cache_cold)
+            .run_projections(history, tools, system_text, key.cache_cold, model)
             .await?;
-        let post_key = self.projection_key(now, tools, system)?;
+        let post_key = self.projection_key_for_model(now, tools, system, model)?;
         self.cached_projection = Some(CachedProjection {
             key: post_key,
             history: history.clone(),
@@ -1968,6 +2013,18 @@ impl SessionActor {
         now: std::time::Instant,
         allow_project: bool,
     ) -> Result<PreparedRequest, String> {
+        let model = self.model.clone();
+        self.prepare_request_view_for_model(now, allow_project, &model)
+            .await
+    }
+
+    async fn prepare_request_view_for_model(
+        &mut self,
+        now: std::time::Instant,
+        allow_project: bool,
+        target_model: &ModelRef,
+    ) -> Result<PreparedRequest, String> {
+        let provider = self.config.providers.get(&target_model.provider).cloned();
         let tools = self.visible_tools();
         let system = self.system_message();
         let assembled_system = system.is_some();
@@ -1979,16 +2036,23 @@ impl SessionActor {
             });
         let system_text = wire_system.clone().unwrap_or_default();
         let (history, temporary, projected) = self
-            .project_history(now, &tools, system.as_ref(), &system_text, allow_project)
+            .project_history(
+                now,
+                &tools,
+                system.as_ref(),
+                &system_text,
+                allow_project,
+                target_model,
+            )
             .await?;
-        let mut messages = if let Some(provider) = self.config.providers.get(&self.model.provider) {
+        let mut messages = if let Some(provider) = provider.as_ref() {
             replay::prepare(
                 history,
-                &self.model,
-                provider.capabilities(&self.model.model).images,
+                target_model,
+                provider.capabilities(&target_model.model).images,
                 provider.error_tool_images(),
                 provider
-                    .foreign_tool_call_opaque(&self.model.model)
+                    .foreign_tool_call_opaque(&target_model.model)
                     .as_ref(),
                 |id| provider.normalize_tool_call_id(id),
             )
@@ -2010,7 +2074,7 @@ impl SessionActor {
         let anchor_ctx = estimate::AnchorContext {
             store: self.store()?,
             excluded: &self.excluded,
-            model: &self.model,
+            model: target_model,
             prefix,
             projected,
             durable_messages: &messages[..durable],
@@ -2156,7 +2220,9 @@ impl SessionActor {
                 "unknown provider",
             )));
         };
-        let mut view = self.prepare_request_view(now, true).await?;
+        let mut view = self
+            .prepare_request_view_for_model(now, true, requested_model)
+            .await?;
         let durable_prefix = self
             .can_capture_fork_snapshot()
             .then(|| view.messages[usize::from(view.assembled_system)..view.durable].to_vec());
@@ -2209,6 +2275,7 @@ impl SessionActor {
             return;
         }
         state.buffering_pre_commit = false;
+        state.buffered_bytes = 0;
         let buffered = std::mem::take(&mut state.buffered_events);
         for event in buffered {
             self.stream_delta(&event);
@@ -2248,10 +2315,14 @@ impl SessionActor {
         let silent_thinking_retry = matches!(
             &outcome,
             stream::RequestOutcome::LoopDetected(trip)
-                if buffer_pre_commit_thinking && trip.pre_commit_thinking && !self.cancel.is_cancelled()
+                if buffer_pre_commit_thinking
+                    && !state.buffer_cap_exceeded
+                    && trip.pre_commit_thinking
+                    && !self.cancel.is_cancelled()
         );
         if silent_thinking_retry {
             state.buffered_events.clear();
+            state.buffered_bytes = 0;
             state.buffering_pre_commit = false;
             self.stream_items.clear();
             self.stream_order.clear();
@@ -2312,18 +2383,35 @@ impl SessionActor {
                 Ok(None)
             }
             event => {
-                if let Some(trip) = state.guard.feed(&event) {
+                if let Some(mut trip) = state.guard.feed(&event) {
+                    if state.buffer_cap_exceeded {
+                        trip.pre_commit_thinking = false;
+                    }
                     request_cancel.cancel();
                     return Ok(Some(stream::RequestOutcome::LoopDetected(trip)));
                 }
+                let is_empty_thinking_delta =
+                    matches!(&event, StreamEvent::ThinkingDelta { delta, .. } if delta.is_empty());
                 if state.buffering_pre_commit {
                     if state.guard.has_visible_output() {
                         self.flush_buffered_stream_events(state);
                         self.stream_delta(&event);
-                    } else {
-                        state.buffered_events.push(event.clone());
+                    } else if !is_empty_thinking_delta {
+                        let event_bytes = stream::stream_event_buffered_bytes(&event);
+                        let over_events =
+                            state.buffered_events.len() >= stream::MAX_PRE_COMMIT_BUFFERED_EVENTS;
+                        let over_bytes = state.buffered_bytes.saturating_add(event_bytes)
+                            > stream::MAX_PRE_COMMIT_BUFFERED_BYTES;
+                        if over_events || over_bytes {
+                            state.buffer_cap_exceeded = true;
+                            self.flush_buffered_stream_events(state);
+                            self.stream_delta(&event);
+                        } else {
+                            state.buffered_bytes += event_bytes;
+                            state.buffered_events.push(event.clone());
+                        }
                     }
-                } else {
+                } else if !is_empty_thinking_delta {
                     self.stream_delta(&event);
                 }
                 state.response.apply(event);

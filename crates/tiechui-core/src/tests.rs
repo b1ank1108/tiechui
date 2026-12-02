@@ -4819,3 +4819,381 @@ async fn mid_flight_set_model_records_media_verdicts_under_originating_model() {
     assert_eq!(cache.verdict(&origin("b"), &fp), None);
     h.stop().await;
 }
+
+#[tokio::test]
+async fn terminal_rejection_skips_auto_compaction_even_when_compaction_enabled_and_over_threshold()
+{
+    for terminal in [
+        ProviderError::new(ErrorKind::InvalidRequest, "Invalid image")
+            .with_code("content_policy_violation")
+            .with_terminal_rejection(tiechui_providers::TerminalRejection::ContentPolicy),
+        ProviderError::new(ErrorKind::InvalidRequest, "Project spend limit exceeded")
+            .with_terminal_rejection(tiechui_providers::TerminalRejection::SpendLimit),
+    ] {
+        // FakeProvider context_window is 10_000; set reserve_tokens = 9_990 so
+        // auto_compact(false) WILL trigger as soon as prior usage/history exceeds 10 tokens.
+        let mut h = Harness::with_compaction(
+            vec![
+                answer("prior assistant reply"),
+                Script {
+                    error: Some(terminal.clone()),
+                    steps: VecDeque::new(),
+                },
+                answer("## Goal\nUnexpected compaction summary"),
+            ],
+            Arc::new(BoundedRetry {
+                max_retries: 2,
+                initial_delay: Duration::ZERO,
+                max_delay: Duration::ZERO,
+            }),
+            json!({"type":"object"}),
+            |_| {},
+            tiechui_plugin_api::CompactionConfig {
+                enabled: true,
+                reserve_tokens: 9_990,
+                keep_recent_tokens: 1,
+                ..Default::default()
+            },
+        )
+        .await;
+
+        let big_user = "prior context word ".repeat(80);
+        h.input(&big_user, InputDelivery::Steer).await;
+        h.request().await;
+        h.end(TurnStatus::Completed).await;
+
+        h.send(Op::UserInput {
+            content: vec![
+                InputContent::Text {
+                    text: "analyze this".into(),
+                },
+                InputContent::Image {
+                    mime_type: "image/png".into(),
+                    data: "TERMINAL_WITH_COMPACT_IMG".into(),
+                },
+            ],
+            delivery: InputDelivery::Steer,
+        })
+        .await;
+        let _req = h.request().await;
+        h.end(TurnStatus::Failed).await;
+        assert!(
+            h.requests.try_recv().is_err(),
+            "terminal rejection ({terminal}) must not trigger retry, media fallback, or auto-compaction"
+        );
+        h.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn empty_thinking_deltas_do_not_exhaust_buffer_and_buffer_cap_flushes_and_disables_silent_retry()
+ {
+    // Part 1: 3000 empty ThinkingDeltas followed by a repeating thinking loop still silently retries
+    // without leaking thinking events.
+    let mut empty_flood_events: Vec<StreamEvent> = (0..3_000)
+        .map(|_| StreamEvent::ThinkingDelta {
+            index: 0,
+            delta: String::new(),
+        })
+        .collect();
+    for _ in 0..loop_guard::LOOP_WINDOW + 10 {
+        empty_flood_events.push(StreamEvent::ThinkingDelta {
+            index: 0,
+            delta: "让我再确认一下。".into(),
+        });
+    }
+    empty_flood_events.push(finish(StopReason::EndTurn));
+
+    let mut h1 = Harness::with_retry(
+        vec![
+            Script::events(empty_flood_events),
+            answer("clean answer after empty-delta flood"),
+        ],
+        Arc::new(BoundedRetry {
+            max_retries: 0,
+            initial_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+        }),
+    )
+    .await;
+    h1.input("start", InputDelivery::Steer).await;
+    let _r1 = h1.request().await;
+    let _r2 = h1.request().await;
+    let events = Mutex::new(Vec::new());
+    h1.until(|ev| {
+        events.lock().unwrap().push(ev.clone());
+        matches!(
+            ev,
+            EventKind::TurnCompleted { turn } if turn.status == TurnStatus::Completed
+        )
+    })
+    .await;
+    let leaked_thinking = events.lock().unwrap().iter().any(|ev| {
+        matches!(
+            ev,
+            EventKind::ItemStarted {
+                item: Item::Known(KnownItem::Thinking { .. }),
+                ..
+            } | EventKind::ItemCompleted {
+                item: Item::Known(KnownItem::Thinking { .. }),
+                ..
+            }
+        )
+    });
+    assert!(
+        !leaked_thinking,
+        "empty thinking deltas must not overflow silent-retry buffer"
+    );
+    h1.stop().await;
+
+    // Part 2: Exceeding MAX_PRE_COMMIT_BUFFERED_BYTES with distinct non-looping thinking deltas
+    // flushes immediately and disables silent retry if a thinking loop then occurs.
+    let pad = "x".repeat(1000);
+    let mut over_cap_events: Vec<StreamEvent> = (0..280)
+        .map(|i| StreamEvent::ThinkingDelta {
+            index: 0,
+            delta: format!("Unique thinking step {i}: {pad}.\n"),
+        })
+        .collect();
+    for _ in 0..loop_guard::LOOP_WINDOW + 10 {
+        over_cap_events.push(StreamEvent::ThinkingDelta {
+            index: 0,
+            delta: "Stuck loop after cap.\n".into(),
+        });
+    }
+    over_cap_events.push(finish(StopReason::EndTurn));
+
+    let mut h2 = Harness::with_retry(
+        vec![Script::events(over_cap_events), answer("should never run")],
+        Arc::new(BoundedRetry {
+            max_retries: 0,
+            initial_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+        }),
+    )
+    .await;
+    h2.input("overflow buffer", InputDelivery::Steer).await;
+    let _r1 = h2.request().await;
+    let events2 = Mutex::new(Vec::new());
+    h2.until(|ev| {
+        events2.lock().unwrap().push(ev.clone());
+        matches!(
+            ev,
+            EventKind::TurnCompleted { turn } if turn.status == TurnStatus::Failed
+        )
+    })
+    .await;
+    assert!(
+        h2.requests.try_recv().is_err(),
+        "once pre-commit thinking buffer hits cap and flushes, silent retry must be disabled"
+    );
+    let flushed_thinking = events2.lock().unwrap().iter().any(|ev| {
+        matches!(
+            ev,
+            EventKind::ItemStarted {
+                item: Item::Known(KnownItem::Thinking { .. }),
+                ..
+            }
+        )
+    });
+    assert!(
+        flushed_thinking,
+        "exceeding pre-commit thinking buffer cap must flush thinking events"
+    );
+    h2.stop().await;
+}
+
+#[tokio::test]
+async fn set_model_during_async_projection_keeps_replay_consistent_with_requested_model() {
+    struct SelectiveVisionProvider {
+        inner: FakeProvider,
+    }
+
+    #[async_trait]
+    impl ModelProvider for SelectiveVisionProvider {
+        fn capabilities(&self, model: &ModelId) -> ModelCapabilities {
+            ModelCapabilities {
+                context_window: 10_000,
+                max_output: 1_000,
+                reasoning: true,
+                images: model.0 == "a",
+            }
+        }
+
+        async fn stream(
+            &self,
+            request: ModelRequest,
+            cancel: CancellationToken,
+        ) -> Result<BoxStream<'static, Result<StreamEvent, ProviderError>>, ProviderError> {
+            self.inner.stream(request, cancel).await
+        }
+    }
+
+    struct PausingProjection {
+        entered: Mutex<Option<oneshot::Sender<()>>>,
+        release: Mutex<Option<oneshot::Receiver<()>>>,
+    }
+
+    #[async_trait]
+    impl tiechui_plugin_api::RequestProjection for PausingProjection {
+        async fn project(
+            &self,
+            _ctx: tiechui_plugin_api::ProjectionContext,
+            _cancel: CancellationToken,
+        ) -> Result<Option<tiechui_plugin_api::ProjectedRequest>, ToolError> {
+            let entered = self.entered.lock().unwrap().take();
+            let release = self.release.lock().unwrap().take();
+            if let Some(tx) = entered {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = release {
+                let _ = rx.await;
+            }
+            Ok(None)
+        }
+    }
+
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel();
+    let projection = Arc::new(PausingProjection {
+        entered: Mutex::new(Some(entered_tx)),
+        release: Mutex::new(Some(release_rx)),
+    });
+
+    let options = HarnessOptions::temp(Arc::new(BoundedRetry {
+        max_retries: 0,
+        initial_delay: Duration::ZERO,
+        max_delay: Duration::ZERO,
+    }));
+    let mut h = Harness::spawn_with_provider(
+        options,
+        |requests| {
+            Arc::new(SelectiveVisionProvider {
+                inner: FakeProvider {
+                    scripts: Mutex::new(VecDeque::from([
+                        answer("vision model a saw image"),
+                        answer("non-vision model b reply"),
+                    ])),
+                    requests,
+                },
+            })
+        },
+        move |registry, _| {
+            registry.register_projection(projection);
+        },
+    )
+    .await;
+
+    h.send(Op::UserInput {
+        content: vec![
+            InputContent::Text {
+                text: "describe".into(),
+            },
+            InputContent::Image {
+                mime_type: "image/png".into(),
+                data: "SNAPSHOT_VISION_IMG".into(),
+            },
+        ],
+        delivery: InputDelivery::Steer,
+    })
+    .await;
+
+    entered_rx.await.unwrap();
+    // Switch active model from vision model 'a' to non-vision model 'b' mid-projection.
+    h.send(Op::SetModel {
+        provider: "fake".into(),
+        model: "b".into(),
+    })
+    .await;
+    h.until(|event| {
+        matches!(
+            event,
+            EventKind::SessionUpdated { model, .. } if model.id == "b"
+        )
+    })
+    .await;
+    let _ = release_tx.send(());
+
+    let r1 = h.request().await;
+    assert_eq!(r1.model, ModelId("a".into()));
+    let has_image = r1.messages.iter().any(|m| {
+        m.content
+            .iter()
+            .any(|c| matches!(c, Content::Image { data, .. } if data == "SNAPSHOT_VISION_IMG"))
+    });
+    assert!(
+        has_image,
+        "request sent to vision model a must keep image even though SetModel switched to non-vision b during projection"
+    );
+    h.end(TurnStatus::Completed).await;
+
+    // Subsequent turn runs on non-vision model b and replaces image with text placeholder.
+    h.input("next", InputDelivery::Steer).await;
+    let r2 = h.request().await;
+    assert_eq!(r2.model, ModelId("b".into()));
+    let r2_has_image = r2
+        .messages
+        .iter()
+        .any(|m| m.content.iter().any(|c| matches!(c, Content::Image { .. })));
+    assert!(!r2_has_image);
+    h.end(TurnStatus::Completed).await;
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn actor_resolves_epoch_mismatch_receipt_when_branch_beats_stale_submission() {
+    let mut h = Harness::new(vec![answer("first turn")]).await;
+    h.input("turn one", InputDelivery::Steer).await;
+    h.request().await;
+    h.end(TurnStatus::Completed).await;
+
+    let entry_id = h.thread.0.clone();
+
+    // Send Op::Branch to advance epoch 0 -> 1, followed immediately by a stale epoch-0 submission.
+    let branch_id = SubmissionId("branch-sub".into());
+    let branch_receipt = h
+        .handle
+        .state
+        .register_receipt(branch_id.clone())
+        .expect("native SessionActor must track receipts");
+    h.handle
+        .submissions
+        .send(Submission {
+            id: branch_id,
+            thread_id: h.thread.clone(),
+            epoch: SessionEpoch(0),
+            op: Op::Branch { entry_id },
+        })
+        .await
+        .unwrap();
+
+    let stale_id = SubmissionId("stale-after-branch".into());
+    let stale_receipt = h
+        .handle
+        .state
+        .register_receipt(stale_id.clone())
+        .expect("native SessionActor must track receipts");
+    h.handle
+        .submissions
+        .send(Submission {
+            id: stale_id,
+            thread_id: h.thread.clone(),
+            epoch: SessionEpoch(0),
+            op: Op::UserInput {
+                content: vec![InputContent::Text {
+                    text: "stale input".into(),
+                }],
+                delivery: InputDelivery::FollowUp,
+            },
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(branch_receipt.recv().await, SubmissionReceipt::Accepted);
+    assert_eq!(stale_receipt.recv().await, SubmissionReceipt::EpochMismatch);
+    assert!(
+        h.requests.try_recv().is_err(),
+        "stale epoch submission must not start a turn"
+    );
+    h.stop().await;
+}

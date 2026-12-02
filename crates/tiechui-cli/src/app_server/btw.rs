@@ -411,4 +411,57 @@ mod tests {
         assert!(rx.try_recv().is_err());
         assert!(rx_new.try_recv().is_err());
     }
+
+    #[tokio::test]
+    async fn btw_ask_returns_epoch_error_without_hanging_when_actor_rejects_after_precheck() {
+        let home = tempfile::tempdir().unwrap();
+        let server = Arc::new(Server::new(home.path().to_owned()));
+        let thread = ThreadId("btw-actor-race".into());
+
+        let (tx, mut rx) = mpsc::channel(4);
+        let (bus, _events_rx, state) = tiechui_core::EventBus::new_with_receipts(16);
+        let projection = Arc::new(Mutex::new(Projection::default()));
+        lock(&projection).set_epoch(SessionEpoch(1));
+        let (_, started) = watch::channel(Some(SessionEpoch(1)));
+        let live = Live::native_with_state_for_test(
+            home.path().join("s.jsonl"),
+            home.path().to_path_buf(),
+            tx,
+            state,
+            projection,
+            started,
+        );
+        lock(&server.sessions).insert(thread.clone(), live);
+
+        let actor = tokio::spawn(async move {
+            let sub = rx.recv().await.unwrap();
+            assert_eq!(sub.epoch, SessionEpoch(1));
+            bus.resolve_receipt(&sub.id, tiechui_core::SubmissionReceipt::EpochMismatch);
+        });
+
+        let (captured_live, captured_epoch) = server.live_with_epoch(&thread).unwrap();
+        let res = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            ask_with_normalizer(
+                &server,
+                &thread,
+                captured_live,
+                captured_epoch,
+                vec![InputContent::Image {
+                    mime_type: "image/png".into(),
+                    data: PNG_1X1_B64.into(),
+                }],
+                super::super::media::normalize_input_content,
+            ),
+        )
+        .await
+        .expect("btw/ask must not hang when actor rejects stale epoch");
+        actor.await.unwrap();
+        let err = match res {
+            Ok(_) => panic!("expected stale epoch error"),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, -32602);
+        assert!(err.message.contains("epoch"), "{}", err.message);
+    }
 }

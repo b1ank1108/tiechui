@@ -746,6 +746,7 @@ impl SessionActor {
         error: &ProviderError,
     ) -> Result<TurnSettlement, String> {
         if error.kind != ErrorKind::ContextOverflow
+            && !error.is_terminal_rejection()
             && let Some(message) = self.auto_compact(false).await?
         {
             self.emit(EventKind::Error { message });

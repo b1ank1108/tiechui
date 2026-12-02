@@ -287,6 +287,8 @@ fn transient_rate_limits_preserve_rate_limit_kind_and_retry_after() {
         "This request would exceed your organization's rate limit of 40,000 input tokens per minute.",
         "Too many requests. Please try again later.",
         "Concurrency limit exceeded for this API key.",
+        "Hard limit of 60 requests per minute",
+        "Hard limit reached: 100000 tokens per minute",
     ];
     let delay = Some(Duration::from_secs(3));
     for message in cases {
@@ -294,6 +296,7 @@ fn transient_rate_limits_preserve_rate_limit_kind_and_retry_after() {
         let error = classify(Some(429), &body, delay);
         assert_eq!(error.kind, ErrorKind::RateLimit, "{message}");
         assert_eq!(error.retry_after, delay, "{message}");
+        assert_eq!(error.terminal_rejection, None, "{message}");
     }
 }
 

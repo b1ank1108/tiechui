@@ -252,6 +252,24 @@ impl Live {
         projection: Arc<Mutex<Projection>>,
         started: watch::Receiver<Option<SessionEpoch>>,
     ) -> Arc<Self> {
+        Self::native_with_state_for_test(
+            path,
+            cwd,
+            submissions,
+            SessionState::empty(),
+            projection,
+            started,
+        )
+    }
+
+    fn native_with_state_for_test(
+        path: PathBuf,
+        cwd: PathBuf,
+        submissions: mpsc::Sender<Submission>,
+        state: Arc<SessionState>,
+        projection: Arc<Mutex<Projection>>,
+        started: watch::Receiver<Option<SessionEpoch>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             path,
             cwd,
@@ -259,7 +277,7 @@ impl Live {
             capabilities: RuntimeCapabilities::native(),
             submissions,
             shutdown: CancellationToken::new(),
-            state: SessionState::empty(),
+            state,
             projection,
             applied: Arc::new(Notify::new()),
             started,
@@ -2364,7 +2382,7 @@ impl Server {
         track: bool,
     ) -> Result<SubmissionId, rpc::Error> {
         let id = SubmissionId(format!("app-{}", self.next.fetch_add(1, Ordering::Relaxed)));
-        let epoch = if let Some(expected) = expected_epoch {
+        let (epoch, receipt) = if let Some(expected) = expected_epoch {
             let sessions = lock(&self.sessions);
             let same_live = sessions
                 .get(thread)
@@ -2380,16 +2398,20 @@ impl Server {
             if proj.epoch() != expected {
                 return Err(invalid("session epoch changed while processing request"));
             }
+            let receipt = live.state.register_receipt(id.clone());
             if track {
                 proj.track_submission(id.clone());
             }
-            expected
+            (expected, receipt)
         } else {
             let mut proj = lock(&live.projection);
+            let receipt = track
+                .then(|| live.state.register_receipt(id.clone()))
+                .flatten();
             if track {
                 proj.track_submission(id.clone());
             }
-            proj.epoch()
+            (proj.epoch(), receipt)
         };
         if live
             .submissions
@@ -2406,6 +2428,28 @@ impl Server {
                 lock(&live.projection).untrack_submission(&id);
             }
             return Err(internal("session ended"));
+        }
+        if let Some(receipt) = receipt {
+            let outcome = tokio::select! {
+                biased;
+                _ = live.shutdown.cancelled() => tiechui_core::SubmissionReceipt::Closed,
+                res = receipt.recv() => res,
+            };
+            match outcome {
+                tiechui_core::SubmissionReceipt::Accepted => {}
+                tiechui_core::SubmissionReceipt::EpochMismatch => {
+                    if track {
+                        lock(&live.projection).untrack_submission(&id);
+                    }
+                    return Err(invalid("session epoch changed while processing request"));
+                }
+                tiechui_core::SubmissionReceipt::Closed => {
+                    if track {
+                        lock(&live.projection).untrack_submission(&id);
+                    }
+                    return Err(internal("session ended"));
+                }
+            }
         }
         Ok(id)
     }
@@ -4996,5 +5040,55 @@ pub(super) mod tests {
             .unwrap();
         let sub = rx_new.try_recv().unwrap();
         assert_eq!(sub.epoch, SessionEpoch(2));
+    }
+
+    #[tokio::test]
+    async fn submit_returns_epoch_error_when_actor_rejects_stale_epoch_after_precheck() {
+        use tiechui_protocol::{InputContent, InputDelivery};
+        const PNG_1X1_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+
+        let home = tempfile::tempdir().unwrap();
+        let server = Arc::new(Server::new(home.path().to_owned()));
+        let thread = ThreadId("t-actor-race".into());
+
+        let (tx, mut rx) = mpsc::channel(4);
+        let (bus, _events_rx, state) = tiechui_core::EventBus::new_with_receipts(16);
+        let projection = Arc::new(Mutex::new(Projection::default()));
+        lock(&projection).set_epoch(SessionEpoch(1));
+        let (_, started) = watch::channel(Some(SessionEpoch(1)));
+        let live = Live::native_with_state_for_test(
+            home.path().join("s.jsonl"),
+            home.path().to_path_buf(),
+            tx,
+            state,
+            projection,
+            started,
+        );
+        lock(&server.sessions).insert(thread.clone(), live);
+
+        // Simulate an actor that already advanced its epoch via Branch after app_server's
+        // pre-send projection check passed, so it resolves the submission as EpochMismatch.
+        let actor = tokio::spawn(async move {
+            let sub = rx.recv().await.unwrap();
+            assert_eq!(sub.epoch, SessionEpoch(1));
+            bus.resolve_receipt(&sub.id, tiechui_core::SubmissionReceipt::EpochMismatch);
+        });
+
+        let err = server
+            .submit(
+                &thread,
+                Op::UserInput {
+                    content: vec![InputContent::Image {
+                        mime_type: "image/png".into(),
+                        data: PNG_1X1_B64.into(),
+                    }],
+                    delivery: InputDelivery::FollowUp,
+                },
+            )
+            .await
+            .unwrap_err();
+        actor.await.unwrap();
+        assert_eq!(err.code, -32602);
+        assert!(err.message.contains("epoch"), "{}", err.message);
     }
 }
