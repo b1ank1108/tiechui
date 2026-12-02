@@ -198,6 +198,15 @@ class Packaging(unittest.TestCase):
             release.unpack(tampered)
         self.assertEqual(set(release.unpack(older)[1]), set(release.NAMES))
 
+    def test_pinned_ripgrep_assets_cover_release_targets(self):
+        self.assertEqual(release.RIPGREP, "16.0.0")
+        self.assertEqual(set(release.RIPGREP_ASSETS), set(release.NPM))
+        for target, size, checksum in release.RIPGREP_ASSETS.values():
+            self.assertTrue(target)
+            self.assertIsInstance(size, int)
+            self.assertGreater(size, 0)
+            self.assertRegex(checksum, r"^[0-9a-f]{64}$")
+
     def test_ripgrep_comes_from_a_verified_cache_or_download(self):
         payload = io.BytesIO()
         with tarfile.open(fileobj=payload, mode="w:gz") as archive:
