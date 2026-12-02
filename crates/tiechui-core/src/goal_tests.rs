@@ -187,7 +187,14 @@ async fn queued_user_input_precedes_continuation_after_a_fully_settled_turn() {
         tool("get_goal", json!({})),
         Script {
             error: None,
-            steps: VecDeque::from([Step::Wait(wait), Step::Event(finish(StopReason::EndTurn))]),
+            steps: VecDeque::from([
+                Step::Wait(wait),
+                Step::Event(StreamEvent::TextDelta {
+                    index: 0,
+                    delta: "ok".into(),
+                }),
+                Step::Event(finish(StopReason::EndTurn)),
+            ]),
         },
         answer("queued input"),
         answer("defer"),
@@ -428,7 +435,14 @@ async fn pause_command_during_execution_settles_time_without_cancelling_the_curr
     let (release, wait) = oneshot::channel();
     let mut h = harness(vec![Script {
         error: None,
-        steps: VecDeque::from([Step::Wait(wait), Step::Event(finish(StopReason::EndTurn))]),
+        steps: VecDeque::from([
+            Step::Wait(wait),
+            Step::Event(StreamEvent::TextDelta {
+                index: 0,
+                delta: "ok".into(),
+            }),
+            Step::Event(finish(StopReason::EndTurn)),
+        ]),
     }])
     .await;
     command(&mut h, "task").await;

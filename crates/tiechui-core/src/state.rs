@@ -1,16 +1,16 @@
 //! Authoritative folded session state shared between session actors and `app-server`
 //! so a lagged broadcast consumer can rebuild its projection without missing events.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde_json::Value;
 use tiechui_protocol::app::LiveState;
 use tiechui_protocol::{
     ApprovalId, BTW_EVENT, BtwEvent, BtwView, Event, EventKind, Item, ItemId, KnownItem,
-    SessionEpoch, TokenUsage, Turn, TurnId,
+    SessionEpoch, SubmissionId, TokenUsage, Turn, TurnId,
 };
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, oneshot};
 
 #[derive(Default, Clone)]
 pub struct SessionProjection {
@@ -363,9 +363,40 @@ pub fn is_btw_settled(kind: &EventKind) -> bool {
         )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubmissionReceipt {
+    Accepted,
+    EpochMismatch,
+    Rejected(&'static str),
+    Closed,
+}
+
+pub struct SubmissionReceiptGuard {
+    state: Arc<SessionState>,
+    id: SubmissionId,
+    rx: Option<oneshot::Receiver<SubmissionReceipt>>,
+}
+
+impl SubmissionReceiptGuard {
+    pub async fn recv(mut self) -> SubmissionReceipt {
+        let Some(rx) = self.rx.take() else {
+            return SubmissionReceipt::Closed;
+        };
+        rx.await.unwrap_or(SubmissionReceipt::Closed)
+    }
+}
+
+impl Drop for SubmissionReceiptGuard {
+    fn drop(&mut self) {
+        self.state.lock().receipts.remove(&self.id);
+    }
+}
+
 struct StateInner {
     projection: SessionProjection,
     sender: Option<broadcast::Sender<Event>>,
+    tracks_receipts: bool,
+    receipts: HashMap<SubmissionId, oneshot::Sender<SubmissionReceipt>>,
 }
 
 /// Authoritative session projection synchronized with the actor's broadcast sender.
@@ -379,6 +410,8 @@ impl SessionState {
             inner: Mutex::new(StateInner {
                 projection: SessionProjection::default(),
                 sender: None,
+                tracks_receipts: false,
+                receipts: HashMap::new(),
             }),
         })
     }
@@ -389,6 +422,25 @@ impl SessionState {
 
     pub fn watermark(&self) -> (u64, u64) {
         self.lock().projection.watermark()
+    }
+
+    /// Registers a submission receipt if this session actor tracks submission acknowledgements.
+    pub fn register_receipt(self: &Arc<Self>, id: SubmissionId) -> Option<SubmissionReceiptGuard> {
+        let mut inner = self.lock();
+        if !inner.tracks_receipts {
+            return None;
+        }
+        let (tx, rx) = oneshot::channel();
+        if inner.sender.is_none() {
+            let _ = tx.send(SubmissionReceipt::Closed);
+        } else {
+            inner.receipts.insert(id.clone(), tx);
+        }
+        Some(SubmissionReceiptGuard {
+            state: Arc::clone(self),
+            id,
+            rx: Some(rx),
+        })
     }
 
     /// Returns a linearizable projection snapshot together with a fresh broadcast receiver
@@ -409,11 +461,26 @@ pub struct EventBus {
 
 impl EventBus {
     pub fn new(capacity: usize) -> (Self, broadcast::Receiver<Event>, Arc<SessionState>) {
+        Self::create(capacity, false)
+    }
+
+    pub fn new_with_receipts(
+        capacity: usize,
+    ) -> (Self, broadcast::Receiver<Event>, Arc<SessionState>) {
+        Self::create(capacity, true)
+    }
+
+    fn create(
+        capacity: usize,
+        tracks_receipts: bool,
+    ) -> (Self, broadcast::Receiver<Event>, Arc<SessionState>) {
         let (sender, receiver) = broadcast::channel(capacity);
         let state = Arc::new(SessionState {
             inner: Mutex::new(StateInner {
                 projection: SessionProjection::default(),
                 sender: Some(sender),
+                tracks_receipts,
+                receipts: HashMap::new(),
             }),
         });
         (
@@ -432,10 +499,21 @@ impl EventBus {
             let _ = sender.send(event);
         }
     }
+
+    pub fn resolve_receipt(&self, id: &SubmissionId, receipt: SubmissionReceipt) {
+        let tx = self.state.lock().receipts.remove(id);
+        if let Some(tx) = tx {
+            let _ = tx.send(receipt);
+        }
+    }
 }
 
 impl Drop for EventBus {
     fn drop(&mut self) {
-        self.state.lock().sender = None;
+        let mut inner = self.state.lock();
+        inner.sender = None;
+        for (_, tx) in inner.receipts.drain() {
+            let _ = tx.send(SubmissionReceipt::Closed);
+        }
     }
 }

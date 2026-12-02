@@ -1,6 +1,7 @@
 //! Tool contracts, stable registration, and concurrency scheduling.
 
 pub mod bash;
+pub mod image;
 pub mod output;
 
 pub use bash::BashTool;

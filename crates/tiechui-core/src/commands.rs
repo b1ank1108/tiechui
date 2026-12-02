@@ -594,15 +594,40 @@ impl SessionActor {
                 Some(request) = self.commands_rx.recv() => self.command_request(request).await,
                 message = interactions::next(&mut self.inbox) => self.interaction(message),
                 submission = self.ops.recv() => match submission {
-                    Some(submission) if self.accepts(&submission) => match submission.op {
-                        Op::ApprovalResponse { approval_id, turn_id, decision } => {
-                            self.answer_prompt(&approval_id, turn_id.as_ref(), decision);
+                    Some(submission) => {
+                        if !self.accepts(&submission) {
+                            self.events
+                                .resolve_receipt(&submission.id, SubmissionReceipt::EpochMismatch);
+                        } else {
+                            match submission.op {
+                                Op::ApprovalResponse {
+                                    approval_id,
+                                    turn_id,
+                                    decision,
+                                } => {
+                                    self.events
+                                        .resolve_receipt(&submission.id, SubmissionReceipt::Accepted);
+                                    self.answer_prompt(&approval_id, turn_id.as_ref(), decision);
+                                }
+                                Op::InputState { blocked } => {
+                                    self.events
+                                        .resolve_receipt(&submission.id, SubmissionReceipt::Accepted);
+                                    self.input_blocked = blocked;
+                                }
+                                _ => {
+                                    const BLOCKED: &str = "Finish or cancel the open command before sending input or changing the session.";
+                                    self.events.resolve_receipt(
+                                        &submission.id,
+                                        SubmissionReceipt::Rejected(BLOCKED),
+                                    );
+                                    self.emit(EventKind::Error {
+                                        message: BLOCKED.into(),
+                                    });
+                                }
+                            }
                         }
-                        Op::InputState { blocked } => self.input_blocked = blocked,
-                        _ => self.emit(EventKind::Error { message: "Finish or cancel the open command before sending input or changing the session.".into() }),
-                    },
+                    }
                     None => { cancel.cancel(); self.closing = true; break Err(ToolError("Session closed".into())); }
-                    _ => {}
                 },
                 result = &mut work => break result,
             }

@@ -1199,6 +1199,8 @@ async fn both_wires_retry_http_classes_limits_and_interrupt_wait() {
             (400, "context_length_exceeded", "0"),
             (429, "insufficient_quota", "0"),
             (429, "rate_limit_error", "61000"),
+            (429, "org_limit_exceeded", "1000"),
+            (429, "content_policy_violation", "1000"),
         ] {
             let server = MockServer::start().await;
             responses(
@@ -1718,20 +1720,12 @@ async fn revised_usage_replaces_earlier_snapshot_in_live_and_restored_totals() {
         reasoning: 4,
         ..Default::default()
     };
-    let mut h = Harness::new(vec![Script::events(vec![
-        StreamEvent::Usage {
-            usage: Usage::default(),
-        },
-        StreamEvent::Usage { usage: first },
-        StreamEvent::Usage {
-            usage: Usage::default(),
-        },
-        StreamEvent::Usage { usage: first },
-        StreamEvent::Usage { usage: final_usage },
-        StreamEvent::Finish {
-            reason: StopReason::EndTurn,
-            usage: Usage::default(),
-        },
+    let mut h = Harness::new(vec![usage_done_script([
+        Usage::default(),
+        first,
+        Usage::default(),
+        first,
+        final_usage,
     ])])
     .await;
     h.input("task", InputDelivery::Steer).await;
@@ -1767,18 +1761,25 @@ async fn revised_usage_replaces_earlier_snapshot_in_live_and_restored_totals() {
     h.stop().await;
 }
 
+fn usage_done_script(usages: impl IntoIterator<Item = Usage>) -> Script {
+    let mut events: Vec<StreamEvent> = usages
+        .into_iter()
+        .map(|usage| StreamEvent::Usage { usage })
+        .collect();
+    events.push(StreamEvent::ContentComplete {
+        index: 0,
+        content: text_content("done".into()),
+    });
+    events.push(StreamEvent::Finish {
+        reason: StopReason::EndTurn,
+        usage: Usage::default(),
+    });
+    Script::events(events)
+}
+
 #[tokio::test]
 async fn all_zero_usage_creates_no_accounting_or_usage_event() {
-    let mut h = Harness::new(vec![Script::events(vec![
-        StreamEvent::Usage {
-            usage: Usage::default(),
-        },
-        StreamEvent::Finish {
-            reason: StopReason::EndTurn,
-            usage: Usage::default(),
-        },
-    ])])
-    .await;
+    let mut h = Harness::new(vec![usage_done_script([Usage::default()])]).await;
     h.input("task", InputDelivery::Steer).await;
     h.end(TurnStatus::Completed).await;
     assert!(

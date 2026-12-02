@@ -15,12 +15,13 @@ pub(super) struct ActorOverrides {
     pub tools: Option<Vec<tiechui_model::ToolSpec>>,
     pub cache_key: Option<String>,
     pub is_child: bool,
+    pub media_cache: Option<Arc<media_retry::RejectedMediaCache>>,
 }
 
 pub(super) struct WireRequest {
     pub system: Option<String>,
     pub tools: Vec<tiechui_model::ToolSpec>,
-    pub messages: Vec<Message>,
+    pub durable_messages: Vec<Message>,
     pub cache_key: Option<String>,
 }
 
@@ -133,6 +134,7 @@ pub(super) struct Runner {
     pub thinking: Option<ReasoningLevel>,
     pub retry: Arc<dyn RetryPolicy>,
     pub fork_snapshot: Arc<std::sync::Mutex<Option<Arc<ForkSnapshot>>>>,
+    pub media_cache: Arc<media_retry::RejectedMediaCache>,
 }
 
 fn strip_provider<'a>(provider: &str, model: &'a tiechui_model::ModelId) -> &'a str {
@@ -280,7 +282,7 @@ fn seed_fork_store(
     seed_fork_messages(
         store,
         &snapshot.model,
-        &snapshot.wire.messages,
+        &snapshot.wire.durable_messages,
         &snapshot.assistant,
         cancel,
     )
@@ -495,6 +497,7 @@ impl Runner {
             short_cache: true,
             overrides: ActorOverrides {
                 is_child: true,
+                media_cache: Some(self.media_cache.clone()),
                 ..ActorOverrides::default()
             },
         })
@@ -546,6 +549,7 @@ impl Runner {
                 tools: Some(config.tools),
                 cache_key: config.cache_key,
                 is_child: true,
+                media_cache: Some(self.media_cache.clone()),
             },
         })
     }

@@ -7,7 +7,7 @@ use tiechui_model::{Content, OpaqueData, StopReason, StreamEvent, ToolCall, Usag
 
 use crate::error::classify;
 use crate::transport::Decoder;
-use crate::{ErrorKind, ProviderError};
+use crate::{ErrorKind, ProviderError, TerminalRejection};
 
 #[derive(Deserialize)]
 struct TokenDetails {
@@ -335,7 +335,8 @@ impl Decoder for State {
                     Some("content_filter") => Err(ProviderError::new(
                         ErrorKind::InvalidRequest,
                         "provider refused to complete the response",
-                    )),
+                    )
+                    .with_terminal_rejection(TerminalRejection::ContentPolicy)),
                     _ => Err(ProviderError::stream("unrecognized incomplete reason")),
                 };
             }

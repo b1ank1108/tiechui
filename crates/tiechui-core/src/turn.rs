@@ -8,7 +8,10 @@ use tiechui_providers::{ErrorKind, ProviderError};
 use tiechui_session::{EntryKind, ModelRef};
 use tokio_util::sync::CancellationToken;
 
-use super::compaction::CompactOutcome;
+use super::compaction::{AutoCompactStop, CompactOutcome};
+use super::loop_guard::LoopTrip;
+use super::media_retry::{MAX_MEDIA_FALLBACK_STAGES, MediaFallbackState};
+use super::stream::{AttemptOutput, RequestOutcome};
 use super::{
     RetryPolicy, SessionActor, notification_history, provider_error, text_content, tool_calls,
 };
@@ -31,19 +34,131 @@ pub(super) struct TurnLoopState {
 struct RequestResponse {
     message: Message,
     reason: StopReason,
+    requested_model: ModelRef,
     origin: ModelRef,
     usage: Usage,
     reasoning: Option<ReasoningLevel>,
 }
 
-struct RetryAttemptState {
+const MAX_ABNORMAL_COMPLETION_RETRIES: u32 = 2;
+
+const THINKING_CONVERGENCE_HINT: &str = "Your previous attempt used the entire output token budget on internal reasoning without producing a visible response or tool call. Keep reasoning brief and directly provide the final answer or required tool call now.";
+
+/// Step-scoped recovery budgets consumed across the current model step.
+///
+/// Overflow compaction never resets these counters. Policy `max_retries` bounds
+/// transient backoff retries (including empty/thinking-only abnormal completions,
+/// capped at 2). Structural recoveries—1 pre-commit thinking-loop silent retry and
+/// up to 3 outbound media-degradation retries—use fixed per-step caps independent
+/// of transient `max_retries` (so `max_retries = 0` disables transient/abnormal
+/// retries while preserving bounded loop and media self-healing).
+#[derive(Default)]
+struct StepRecoveryBudget {
     retries: u32,
     ambiguous_retried: bool,
+    abnormal_retries: u32,
+    thinking_loop_retried: bool,
+    media_fallback_retries: u8,
+}
+
+/// Request-copy state tied to the current message layout; reset when compaction rewrites messages.
+#[derive(Default)]
+struct RequestSlotState {
+    convergence_hint: Option<&'static str>,
+    media_fallback: MediaFallbackState,
+}
+
+#[derive(Default)]
+struct RetryAttemptState {
+    budget: StepRecoveryBudget,
+    slots: RequestSlotState,
 }
 
 enum RequestErrorFlow {
     RetryNow,
     Settle(TurnSettlement),
+}
+
+enum RequestAttemptFlow {
+    Done(RequestResponse),
+    RetryNow,
+    Settle(TurnSettlement),
+}
+
+impl From<RequestErrorFlow> for RequestAttemptFlow {
+    fn from(flow: RequestErrorFlow) -> Self {
+        match flow {
+            RequestErrorFlow::RetryNow => Self::RetryNow,
+            RequestErrorFlow::Settle(settlement) => Self::Settle(settlement),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AbnormalCompletion {
+    EmptyEndTurn,
+    PureThinkingMaxTokens,
+}
+
+fn has_visible_text_or_tool_call(message: &Message) -> bool {
+    message.content.iter().any(|part| match part {
+        Content::Text { text, .. } => !text.trim().is_empty(),
+        Content::ToolCall(_) => true,
+        _ => false,
+    })
+}
+
+fn has_thinking(message: &Message, usage: Usage) -> bool {
+    usage.reasoning > 0
+        || message.content.iter().any(|part| match part {
+            Content::Thinking {
+                text,
+                redacted,
+                opaque,
+            } => *redacted || !text.trim().is_empty() || opaque.is_some(),
+            _ => false,
+        })
+}
+
+fn classify_abnormal_completion(
+    message: &Message,
+    reason: StopReason,
+    usage: Usage,
+) -> Option<AbnormalCompletion> {
+    if has_visible_text_or_tool_call(message) {
+        return None;
+    }
+    match reason {
+        StopReason::EndTurn => Some(AbnormalCompletion::EmptyEndTurn),
+        StopReason::Length if has_thinking(message, usage) => {
+            Some(AbnormalCompletion::PureThinkingMaxTokens)
+        }
+        _ => None,
+    }
+}
+
+fn abnormal_completion_error(kind: AbnormalCompletion) -> ProviderError {
+    let message = match kind {
+        AbnormalCompletion::EmptyEndTurn => "empty response",
+        AbnormalCompletion::PureThinkingMaxTokens => {
+            "response exhausted output budget during reasoning"
+        }
+    };
+    provider_error(ErrorKind::TransientNetwork, message)
+}
+
+fn decide_abnormal_retry_delay(
+    error: &ProviderError,
+    retries: u32,
+    abnormal_retries: u32,
+    manual_retry: bool,
+    cancelled: bool,
+    policy: &dyn RetryPolicy,
+) -> Option<Duration> {
+    if manual_retry || cancelled || abnormal_retries >= MAX_ABNORMAL_COMPLETION_RETRIES {
+        return None;
+    }
+    policy.delay(error, retries)
 }
 
 /// Pure retry-delay decision for a failed model request.
@@ -54,7 +169,10 @@ pub(super) fn decide_retry_delay(
     ambiguous_retried: bool,
     policy: &dyn RetryPolicy,
 ) -> Option<Duration> {
-    if manual_retry || (error.kind == ErrorKind::AmbiguousRequest && ambiguous_retried) {
+    if error.is_terminal_rejection()
+        || manual_retry
+        || (error.kind == ErrorKind::AmbiguousRequest && ambiguous_retried)
+    {
         return None;
     }
     if !matches!(
@@ -128,9 +246,17 @@ impl SessionActor {
                 return Ok(ControlFlow::Break(self.cancelled_or_completed()));
             }
         }
-        if let Some(message) = self.auto_compact(true).await? {
-            self.emit(EventKind::Error { message });
-            return Ok(ControlFlow::Break(TurnSettlement::Completed));
+        if let Some(stop) = self.auto_compact(true).await? {
+            return match stop {
+                AutoCompactStop::Stopped(message) => {
+                    self.emit(EventKind::Error { message });
+                    Ok(ControlFlow::Break(TurnSettlement::Completed))
+                }
+                AutoCompactStop::Terminal(message) => {
+                    self.runtime(RuntimeEvent::Failure(message.clone())).await?;
+                    Ok(ControlFlow::Break(TurnSettlement::Failed(message)))
+                }
+            };
         }
         Ok(ControlFlow::Continue(TurnLoopState {
             manual_retry,
@@ -191,50 +317,162 @@ impl SessionActor {
         &mut self,
         state: &mut TurnLoopState,
     ) -> Result<ControlFlow<TurnSettlement, RequestResponse>, String> {
-        let mut attempt = RetryAttemptState {
-            retries: 0,
-            ambiguous_retried: false,
-        };
+        let mut attempt = RetryAttemptState::default();
         loop {
-            let context_len = self.turn_context.len();
-            if let Some(settlement) = self.run_before_request().await? {
-                return Ok(ControlFlow::Break(settlement));
-            }
-            let (message, outcome, origin, usage, reasoning) = self.execute_model_request().await?;
-            // Request-time context is refreshed on recovery, not accumulated.
-            self.turn_context.truncate(context_len);
-            match outcome {
-                Ok(reason) => {
-                    self.record_request_success(&origin, usage, state);
-                    return Ok(ControlFlow::Continue(RequestResponse {
-                        message,
-                        reason,
-                        origin,
-                        usage,
-                        reasoning,
-                    }));
-                }
-                Err(error) => {
-                    match self
-                        .handle_request_error(
-                            message,
-                            origin,
-                            usage,
-                            reasoning,
-                            error,
-                            state,
-                            &mut attempt,
-                        )
-                        .await?
-                    {
-                        RequestErrorFlow::RetryNow => {}
-                        RequestErrorFlow::Settle(settlement) => {
-                            return Ok(ControlFlow::Break(settlement));
-                        }
-                    }
+            match self.run_request_attempt(state, &mut attempt).await? {
+                RequestAttemptFlow::Done(response) => return Ok(ControlFlow::Continue(response)),
+                RequestAttemptFlow::RetryNow => {}
+                RequestAttemptFlow::Settle(settlement) => {
+                    return Ok(ControlFlow::Break(settlement));
                 }
             }
         }
+    }
+
+    async fn run_request_attempt(
+        &mut self,
+        state: &mut TurnLoopState,
+        attempt: &mut RetryAttemptState,
+    ) -> Result<RequestAttemptFlow, String> {
+        let (output, outcome) = match self.execute_attempt_with_request_context(attempt).await? {
+            ControlFlow::Continue(result) => result,
+            ControlFlow::Break(settlement) => return Ok(RequestAttemptFlow::Settle(settlement)),
+        };
+        match outcome {
+            RequestOutcome::Finished(reason) => {
+                self.handle_request_completion(
+                    RequestResponse {
+                        message: output.message,
+                        reason,
+                        requested_model: output.requested_model,
+                        origin: output.origin,
+                        usage: output.usage,
+                        reasoning: output.reasoning,
+                    },
+                    state,
+                    attempt,
+                )
+                .await
+            }
+            RequestOutcome::LoopDetected(trip) => {
+                self.handle_loop_detected(output, trip, state, attempt)
+                    .await
+            }
+            RequestOutcome::Error(error) => Ok(self
+                .handle_request_error(output, error, state, attempt)
+                .await?
+                .into()),
+        }
+    }
+
+    async fn execute_attempt_with_request_context(
+        &mut self,
+        attempt: &mut RetryAttemptState,
+    ) -> Result<ControlFlow<TurnSettlement, (AttemptOutput, RequestOutcome)>, String> {
+        let turn_context_len = self.turn_context.len();
+        if let Some(settlement) = self.run_before_request().await? {
+            self.turn_context.truncate(turn_context_len);
+            return Ok(ControlFlow::Break(settlement));
+        }
+        if let Some(hint) = attempt.slots.convergence_hint {
+            self.turn_context.push(hint.into());
+        }
+        let buffer_pre_commit_thinking =
+            !attempt.budget.thinking_loop_retried && !self.cancel.is_cancelled();
+        let response = self
+            .execute_model_request(
+                &mut attempt.slots.media_fallback,
+                buffer_pre_commit_thinking,
+            )
+            .await;
+        self.turn_context.truncate(turn_context_len);
+        Ok(ControlFlow::Continue(response?))
+    }
+
+    async fn handle_request_completion(
+        &mut self,
+        response: RequestResponse,
+        state: &mut TurnLoopState,
+        attempt: &mut RetryAttemptState,
+    ) -> Result<RequestAttemptFlow, String> {
+        let Some(kind) =
+            classify_abnormal_completion(&response.message, response.reason, response.usage)
+        else {
+            self.record_request_success(
+                &response.requested_model,
+                &response.origin,
+                response.usage,
+                state,
+                &attempt.slots.media_fallback,
+            );
+            return Ok(RequestAttemptFlow::Done(response));
+        };
+        let error = abnormal_completion_error(kind);
+        let Some(delay) = decide_abnormal_retry_delay(
+            &error,
+            attempt.budget.retries,
+            attempt.budget.abnormal_retries,
+            state.manual_retry,
+            self.cancel.is_cancelled(),
+            self.config.retry.as_ref(),
+        ) else {
+            self.clear_fork_snapshot();
+            let cancelled = self.cancel.is_cancelled();
+            self.audit_partial(
+                response.message,
+                response.origin,
+                response.usage,
+                response.reasoning,
+                cancelled,
+            )
+            .await?;
+            if cancelled {
+                return Ok(RequestAttemptFlow::Settle(TurnSettlement::Interrupted));
+            }
+            self.record_error_recovery_state(&error).await?;
+            return Ok(RequestAttemptFlow::Settle(
+                self.fail_request_error(&error).await?,
+            ));
+        };
+        self.clear_fork_snapshot();
+        self.audit_partial(
+            response.message,
+            response.origin,
+            response.usage,
+            response.reasoning,
+            false,
+        )
+        .await?;
+        attempt.budget.abnormal_retries += 1;
+        if kind == AbnormalCompletion::PureThinkingMaxTokens {
+            attempt.slots.convergence_hint = Some(THINKING_CONVERGENCE_HINT);
+        }
+        Ok(self
+            .wait_retry_backoff(&error, delay, attempt)
+            .await?
+            .into())
+    }
+
+    async fn handle_loop_detected(
+        &mut self,
+        output: AttemptOutput,
+        trip: LoopTrip,
+        state: &mut TurnLoopState,
+        attempt: &mut RetryAttemptState,
+    ) -> Result<RequestAttemptFlow, String> {
+        if trip.pre_commit_thinking
+            && !attempt.budget.thinking_loop_retried
+            && !self.cancel.is_cancelled()
+        {
+            attempt.budget.thinking_loop_retried = true;
+            self.clear_fork_snapshot();
+            return Ok(RequestAttemptFlow::RetryNow);
+        }
+        let error = provider_error(ErrorKind::InvalidRequest, &trip.error_message());
+        Ok(self
+            .handle_request_error(output, error, state, attempt)
+            .await?
+            .into())
     }
 
     async fn run_before_request(&mut self) -> Result<Option<TurnSettlement>, String> {
@@ -254,19 +492,19 @@ impl SessionActor {
 
     async fn execute_model_request(
         &mut self,
-    ) -> Result<
-        (
-            Message,
-            Result<StopReason, ProviderError>,
-            ModelRef,
-            Usage,
-            Option<ReasoningLevel>,
-        ),
-        String,
-    > {
-        let (message, mut outcome, origin, usage, reasoning) = self.request(Instant::now()).await?;
-        if self.should_treat_length_as_overflow(&origin, &outcome, usage) {
-            outcome = Err(provider_error(
+        media_fallback: &mut MediaFallbackState,
+        buffer_pre_commit_thinking: bool,
+    ) -> Result<(AttemptOutput, RequestOutcome), String> {
+        let (output, mut outcome) = self
+            .request_attempt(Instant::now(), media_fallback, buffer_pre_commit_thinking)
+            .await?;
+        if self.should_treat_length_as_overflow(
+            &output.origin,
+            &output.message,
+            &outcome,
+            output.usage,
+        ) {
+            outcome = RequestOutcome::Error(provider_error(
                 ErrorKind::ContextOverflow,
                 "Truncated response",
             ));
@@ -276,22 +514,27 @@ impl SessionActor {
                 "{}-{}-request-{}",
                 self.thread.0, self.epoch.0, self.request_sequence
             ),
-            usage: Some(usage),
-            tools: outcome.is_ok() && !tool_calls(&message).is_empty(),
+            usage: Some(output.usage),
+            tools: outcome.is_ok() && !tool_calls(&output.message).is_empty(),
         })
         .await?;
-        Ok((message, outcome, origin, usage, reasoning))
+        Ok((output, outcome))
     }
 
     fn should_treat_length_as_overflow(
         &self,
         origin: &ModelRef,
-        outcome: &Result<StopReason, ProviderError>,
+        message: &Message,
+        outcome: &RequestOutcome,
         usage: Usage,
     ) -> bool {
         self.config.compaction.enabled
             && *origin == self.model
-            && matches!(outcome, Ok(StopReason::Length))
+            && outcome.is_length()
+            && !matches!(
+                classify_abnormal_completion(message, StopReason::Length, usage),
+                Some(AbnormalCompletion::PureThinkingMaxTokens)
+            )
             && self
                 .config
                 .providers
@@ -303,10 +546,13 @@ impl SessionActor {
 
     fn record_request_success(
         &mut self,
+        requested_model: &ModelRef,
         origin: &ModelRef,
         usage: Usage,
         state: &mut TurnLoopState,
+        media_fallback: &MediaFallbackState,
     ) {
+        media_fallback.record_success(requested_model, &self.media_cache);
         if usage.cache_read > 0 || usage.cache_write > 0 {
             self.touch_cache(origin.clone(), Instant::now());
         }
@@ -315,30 +561,71 @@ impl SessionActor {
         state.manual_retry = false;
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn handle_request_error(
         &mut self,
-        message: Message,
-        origin: ModelRef,
-        usage: Usage,
-        reasoning: Option<ReasoningLevel>,
+        output: AttemptOutput,
         error: ProviderError,
         state: &mut TurnLoopState,
         attempt: &mut RetryAttemptState,
     ) -> Result<RequestErrorFlow, String> {
         self.clear_fork_snapshot();
-        let same_model = origin == self.model;
+        let same_model = output.requested_model == self.model && output.origin == self.model;
+        let same_requested_model = output.requested_model == self.model;
+        let output_empty = output.message.content.is_empty();
         let cancelled = error.kind == ErrorKind::Cancelled || self.cancel.is_cancelled();
-        self.audit_partial(message, origin, usage, reasoning, cancelled)
-            .await?;
+        self.audit_partial(
+            output.message,
+            output.origin,
+            output.usage,
+            output.reasoning,
+            cancelled,
+        )
+        .await?;
         if let Some(flow) = self
             .try_overflow_recovery(&error, same_model, state, attempt)
             .await?
         {
             return Ok(flow);
         }
+        if let Some(flow) = self.try_media_fallback(
+            &error,
+            &output.requested_model,
+            same_requested_model,
+            output_empty,
+            attempt,
+        ) {
+            return Ok(flow);
+        }
         self.record_error_recovery_state(&error).await?;
         self.resolve_retry_or_fail(&error, state, attempt).await
+    }
+
+    fn try_media_fallback(
+        &self,
+        error: &ProviderError,
+        requested_model: &ModelRef,
+        same_requested_model: bool,
+        output_empty: bool,
+        attempt: &mut RetryAttemptState,
+    ) -> Option<RequestErrorFlow> {
+        if error.is_terminal_rejection()
+            || !output_empty
+            || !same_requested_model
+            || self.cancel.is_cancelled()
+            || attempt.budget.media_fallback_retries >= MAX_MEDIA_FALLBACK_STAGES
+        {
+            return None;
+        }
+        if attempt.slots.media_fallback.advance_on_rejection(
+            error,
+            requested_model,
+            &self.media_cache,
+        ) {
+            attempt.budget.media_fallback_retries += 1;
+            Some(RequestErrorFlow::RetryNow)
+        } else {
+            None
+        }
     }
 
     async fn resolve_retry_or_fail(
@@ -352,9 +639,9 @@ impl SessionActor {
         }
         if let Some(delay) = decide_retry_delay(
             error,
-            attempt.retries,
+            attempt.budget.retries,
             state.manual_retry,
-            attempt.ambiguous_retried,
+            attempt.budget.ambiguous_retried,
             self.config.retry.as_ref(),
         ) {
             return self.wait_retry_backoff(error, delay, attempt).await;
@@ -371,13 +658,18 @@ impl SessionActor {
     ) -> Option<RequestErrorFlow> {
         match outcome {
             CompactOutcome::Compacted => {
-                attempt.retries = 0;
-                attempt.ambiguous_retried = false;
+                // Only reset slot/prompt state tied to the rewritten message layout;
+                // step-scoped recovery budgets remain consumed across compaction.
+                attempt.slots.convergence_hint = None;
+                attempt.slots.media_fallback.reset_slots();
                 Some(RequestErrorFlow::RetryNow)
             }
             CompactOutcome::Stopped(message) => {
                 self.emit(EventKind::Error { message });
                 Some(RequestErrorFlow::Settle(TurnSettlement::Completed))
+            }
+            CompactOutcome::Terminal(message) => {
+                Some(RequestErrorFlow::Settle(TurnSettlement::Failed(message)))
             }
             CompactOutcome::NotCompacted => None,
         }
@@ -402,7 +694,11 @@ impl SessionActor {
         }
         state.overflow_retried = true;
         let outcome = self.compact(CompactionReason::Overflow, None, true).await?;
-        Ok(self.settle_overflow_compaction(outcome, attempt))
+        let flow = self.settle_overflow_compaction(outcome, attempt);
+        if let Some(RequestErrorFlow::Settle(TurnSettlement::Failed(ref message))) = flow {
+            self.runtime(RuntimeEvent::Failure(message.clone())).await?;
+        }
+        Ok(flow)
     }
 
     fn emit_overflow_recovery_failed(&self, error_message: &str) {
@@ -437,9 +733,9 @@ impl SessionActor {
         delay: Duration,
         attempt: &mut RetryAttemptState,
     ) -> Result<RequestErrorFlow, String> {
-        attempt.ambiguous_retried |= error.kind == ErrorKind::AmbiguousRequest;
-        attempt.retries += 1;
-        self.retry_event(attempt.retries, Some(delay), &error.message);
+        attempt.budget.ambiguous_retried |= error.kind == ErrorKind::AmbiguousRequest;
+        attempt.budget.retries += 1;
+        self.retry_event(attempt.budget.retries, Some(delay), &error.message);
         let cancel = self.cancel.clone();
         let wake = CancellationToken::new();
         self.retry_wake = Some(wake.clone());
@@ -456,7 +752,7 @@ impl SessionActor {
         if self.cancel.is_cancelled() {
             return Ok(RequestErrorFlow::Settle(TurnSettlement::Interrupted));
         }
-        self.retry_event(attempt.retries, None, &error.message);
+        self.retry_event(attempt.budget.retries, None, &error.message);
         Ok(RequestErrorFlow::RetryNow)
     }
 
@@ -465,8 +761,12 @@ impl SessionActor {
         error: &ProviderError,
     ) -> Result<TurnSettlement, String> {
         if error.kind != ErrorKind::ContextOverflow
-            && let Some(message) = self.auto_compact(false).await?
+            && !error.is_terminal_rejection()
+            && let Some(stop) = self.auto_compact(false).await?
         {
+            let message = match stop {
+                AutoCompactStop::Stopped(msg) | AutoCompactStop::Terminal(msg) => msg,
+            };
             self.emit(EventKind::Error { message });
         }
         let message = error.to_string();
@@ -530,12 +830,20 @@ impl SessionActor {
             }
             return Ok(None);
         }
-        if let Some(message) = self
+        if let Some(stop) = self
             .auto_compact(has_tools && self.steering.is_empty())
             .await?
         {
-            self.emit(EventKind::Error { message });
-            return Ok(Some(TurnSettlement::Completed));
+            return match stop {
+                AutoCompactStop::Stopped(message) => {
+                    self.emit(EventKind::Error { message });
+                    Ok(Some(TurnSettlement::Completed))
+                }
+                AutoCompactStop::Terminal(message) => {
+                    self.runtime(RuntimeEvent::Failure(message.clone())).await?;
+                    Ok(Some(TurnSettlement::Failed(message)))
+                }
+            };
         }
         Ok(self
             .cancel
@@ -696,6 +1004,147 @@ mod tests {
         let overflow = provider_error(ErrorKind::ContextOverflow, "too big");
         assert_eq!(
             decide_retry_delay(&overflow, 0, false, false, &policy),
+            None
+        );
+        let terminal = ProviderError::new(ErrorKind::RateLimit, "limit")
+            .with_terminal_rejection(tiechui_providers::TerminalRejection::SpendLimit);
+        assert_eq!(
+            decide_retry_delay(&terminal, 0, false, false, &policy),
+            None
+        );
+    }
+
+    fn assistant_message(content: Vec<Content>) -> Message {
+        Message {
+            role: Role::Assistant,
+            content,
+            opaque: None,
+        }
+    }
+
+    #[test]
+    fn classify_abnormal_completion_distinguishes_empty_and_pure_thinking_cases() {
+        let zero = Usage::default();
+        let hidden_reasoning = Usage {
+            output: 1000,
+            reasoning: 1000,
+            ..Usage::default()
+        };
+        let empty = assistant_message(vec![]);
+        let whitespace = assistant_message(vec![text_content(" \n\t ".into())]);
+        let thinking = assistant_message(vec![Content::Thinking {
+            text: "reasoning".into(),
+            redacted: false,
+            opaque: None,
+        }]);
+        let redacted = assistant_message(vec![Content::Thinking {
+            text: String::new(),
+            redacted: true,
+            opaque: None,
+        }]);
+        let encrypted_opaque = assistant_message(vec![Content::Thinking {
+            text: String::new(),
+            redacted: false,
+            opaque: Some(tiechui_model::OpaqueData("encrypted_blob".into())),
+        }]);
+        let visible = assistant_message(vec![text_content("answer".into())]);
+        let thinking_and_text = assistant_message(vec![
+            Content::Thinking {
+                text: "reasoning".into(),
+                redacted: false,
+                opaque: None,
+            },
+            text_content("partial".into()),
+        ]);
+        let tool = assistant_message(vec![Content::ToolCall(tiechui_model::ToolCall {
+            id: "c1".into(),
+            name: "read".into(),
+            arguments: serde_json::json!({}),
+            opaque: None,
+        })]);
+
+        assert_eq!(
+            classify_abnormal_completion(&empty, StopReason::EndTurn, zero),
+            Some(AbnormalCompletion::EmptyEndTurn)
+        );
+        assert_eq!(
+            classify_abnormal_completion(&whitespace, StopReason::EndTurn, zero),
+            Some(AbnormalCompletion::EmptyEndTurn)
+        );
+        assert_eq!(
+            classify_abnormal_completion(&thinking, StopReason::EndTurn, zero),
+            Some(AbnormalCompletion::EmptyEndTurn)
+        );
+        assert_eq!(
+            classify_abnormal_completion(&visible, StopReason::EndTurn, zero),
+            None
+        );
+        assert_eq!(
+            classify_abnormal_completion(&tool, StopReason::EndTurn, zero),
+            None
+        );
+        assert_eq!(
+            classify_abnormal_completion(&thinking, StopReason::Length, zero),
+            Some(AbnormalCompletion::PureThinkingMaxTokens)
+        );
+        assert_eq!(
+            classify_abnormal_completion(&redacted, StopReason::Length, zero),
+            Some(AbnormalCompletion::PureThinkingMaxTokens)
+        );
+        assert_eq!(
+            classify_abnormal_completion(&encrypted_opaque, StopReason::Length, zero),
+            Some(AbnormalCompletion::PureThinkingMaxTokens)
+        );
+        assert_eq!(
+            classify_abnormal_completion(&empty, StopReason::Length, hidden_reasoning),
+            Some(AbnormalCompletion::PureThinkingMaxTokens)
+        );
+        assert_eq!(
+            classify_abnormal_completion(&empty, StopReason::Length, zero),
+            None
+        );
+        assert_eq!(
+            classify_abnormal_completion(&thinking_and_text, StopReason::Length, hidden_reasoning),
+            None
+        );
+        assert_eq!(
+            classify_abnormal_completion(&tool, StopReason::Length, hidden_reasoning),
+            None
+        );
+    }
+
+    #[test]
+    fn decide_abnormal_retry_delay_enforces_cap_manual_cancel_and_policy_budget() {
+        let policy = AlwaysRetry;
+        let error = abnormal_completion_error(AbnormalCompletion::EmptyEndTurn);
+        assert_eq!(
+            decide_abnormal_retry_delay(&error, 0, 0, false, false, &policy),
+            Some(Duration::from_millis(50))
+        );
+        assert_eq!(
+            decide_abnormal_retry_delay(&error, 1, 1, false, false, &policy),
+            Some(Duration::from_millis(50))
+        );
+        assert_eq!(
+            decide_abnormal_retry_delay(&error, 2, 2, false, false, &policy),
+            None
+        );
+        assert_eq!(
+            decide_abnormal_retry_delay(&error, 0, 0, true, false, &policy),
+            None
+        );
+        assert_eq!(
+            decide_abnormal_retry_delay(&error, 0, 0, false, true, &policy),
+            None
+        );
+
+        let zero = crate::BoundedRetry {
+            max_retries: 0,
+            initial_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+        };
+        assert_eq!(
+            decide_abnormal_retry_delay(&error, 0, 0, false, false, &zero),
             None
         );
     }

@@ -26,13 +26,19 @@ impl tiechui_plugin_api::LifecycleInterceptor for ChangingPrompt {
 
 #[tokio::test]
 async fn request_time_context_stays_in_ephemeral_tail_and_preserves_prefix_cache() {
-    let second = Script::events(vec![StreamEvent::Finish {
-        reason: StopReason::EndTurn,
-        usage: Usage {
-            input: 200,
-            ..Default::default()
+    let second = Script::events(vec![
+        StreamEvent::ContentComplete {
+            index: 0,
+            content: text_content("two".into()),
         },
-    }]);
+        StreamEvent::Finish {
+            reason: StopReason::EndTurn,
+            usage: Usage {
+                input: 200,
+                ..Default::default()
+            },
+        },
+    ]);
     let mut harness = Harness::with_contributions(
         vec![answer("one"), second],
         Arc::new(BoundedRetry::default()),
@@ -106,13 +112,19 @@ impl tiechui_plugin_api::ContextProvider for ChangingSystem {
 
 #[tokio::test]
 async fn system_prefix_change_resets_cache_attribution() {
-    let second = Script::events(vec![StreamEvent::Finish {
-        reason: StopReason::EndTurn,
-        usage: Usage {
-            input: 200,
-            ..Default::default()
+    let second = Script::events(vec![
+        StreamEvent::ContentComplete {
+            index: 0,
+            content: text_content("two".into()),
         },
-    }]);
+        StreamEvent::Finish {
+            reason: StopReason::EndTurn,
+            usage: Usage {
+                input: 200,
+                ..Default::default()
+            },
+        },
+    ]);
     let mut harness = Harness::with_contributions(
         vec![answer("one"), second],
         Arc::new(BoundedRetry::default()),

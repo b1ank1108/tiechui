@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use tiechui_model::{Content, ModelId, OpaqueData, StopReason, StreamEvent, ToolCall, Usage};
 
 use crate::error::classify;
-use crate::{ErrorKind, ProviderError};
+use crate::{ErrorKind, ProviderError, TerminalRejection};
 
 #[derive(Deserialize, Default)]
 struct WireUsage {
@@ -400,7 +400,8 @@ impl State {
                             return Err(ProviderError::new(
                                 ErrorKind::InvalidRequest,
                                 "provider refused to complete the response",
-                            ));
+                            )
+                            .with_terminal_rejection(TerminalRejection::ContentPolicy));
                         }
                         _ => return Err(ProviderError::stream("unrecognized stop reason")),
                     });

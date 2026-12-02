@@ -7,7 +7,7 @@ use tiechui_model::{Content, OpaqueData, StopReason, StreamEvent, ToolCall, Usag
 
 use crate::error::classify;
 use crate::transport::Decoder;
-use crate::{ErrorKind, ProviderError};
+use crate::{ErrorKind, ProviderError, TerminalRejection};
 
 #[derive(Default, Deserialize)]
 struct Chunk {
@@ -26,6 +26,7 @@ struct Choice {
 #[derive(Default, Deserialize)]
 struct Delta {
     content: Option<String>,
+    refusal: Option<String>,
     reasoning_content: Option<String>,
     reasoning: Option<String>,
     reasoning_text: Option<String>,
@@ -233,6 +234,7 @@ impl Decoder for State {
         }
         if let Some(delta) = choice.delta {
             let has_content = delta.content.as_ref().is_some_and(|text| !text.is_empty())
+                || delta.refusal.as_ref().is_some_and(|text| !text.is_empty())
                 || delta
                     .reasoning_content
                     .as_ref()
@@ -275,7 +277,11 @@ impl Decoder for State {
                     delta: text,
                 });
             }
-            if let Some(text) = delta.content.filter(|text| !text.is_empty()) {
+            for text in [delta.content, delta.refusal]
+                .into_iter()
+                .flatten()
+                .filter(|text| !text.is_empty())
+            {
                 let index = *self.text.get_or_insert_with(|| {
                     self.blocks.push(Block::Text(String::new()));
                     self.blocks.len() - 1
@@ -378,7 +384,8 @@ impl Decoder for State {
                     return Err(ProviderError::new(
                         ErrorKind::InvalidRequest,
                         "provider refused to complete the response",
-                    ));
+                    )
+                    .with_terminal_rejection(TerminalRejection::ContentPolicy));
                 }
                 _ => return Err(ProviderError::stream("unrecognized stop reason")),
             });

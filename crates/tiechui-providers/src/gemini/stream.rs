@@ -7,22 +7,11 @@ use serde_json::{Value, json};
 use tiechui_model::{Content, OpaqueData, StopReason, StreamEvent, ToolCall, Usage};
 
 use crate::transport::Decoder;
-use crate::{ErrorKind, ProviderError};
+use crate::{ErrorKind, ProviderError, TerminalRejection};
 
 static NEXT_ATTEMPT: AtomicU64 = AtomicU64::new(1);
 
 const MAX_ERROR_MESSAGE_CHARS: usize = 2048;
-
-const TERMINAL_BILLING_PATTERNS: &[&str] = &[
-    "billing not enabled",
-    "billing_disabled",
-    "billing disabled",
-    "billing account disabled",
-    "insufficient_quota",
-    "monthly usage limit reached",
-    "available balance",
-    "out of budget",
-];
 
 const RATE_QUOTA_MARKERS: &[&str] = &[
     "perminute",
@@ -104,18 +93,6 @@ fn is_rate_limit(status: Option<u16>, code: Option<u16>, rpc: &str) -> bool {
     status == Some(429) || code == Some(429) || rpc == "RESOURCE_EXHAUSTED"
 }
 
-fn is_terminal_billing(error: &Value, message: &str) -> bool {
-    let combined = format!(
-        "{} {} {message}",
-        error.get("type").and_then(Value::as_str).unwrap_or(""),
-        error.get("code").and_then(Value::as_str).unwrap_or(""),
-    )
-    .to_ascii_lowercase();
-    TERMINAL_BILLING_PATTERNS
-        .iter()
-        .any(|pattern| combined.contains(pattern))
-}
-
 fn is_overflow_code(status: Option<u16>, code: Option<u16>, error: &Value) -> bool {
     status == Some(413)
         || code == Some(413)
@@ -154,6 +131,7 @@ fn is_transient(status: Option<u16>, code: Option<u16>, rpc: &str) -> bool {
 #[derive(Default)]
 struct ErrorDetails {
     retry_delay: Option<Duration>,
+    error_reason: Option<String>,
     has_invalid_api_key: bool,
     has_terminal_reason: bool,
     has_daily_quota_failure: bool,
@@ -209,9 +187,16 @@ fn apply_error_info(details: &mut ErrorDetails, item: &Value) {
     let Some(reason) = item.get("reason").and_then(Value::as_str) else {
         return;
     };
+    if details.error_reason.is_none() && !reason.trim().is_empty() {
+        details.error_reason = Some(reason.trim().chars().take(128).collect());
+    }
     match reason {
         "API_KEY_INVALID" => details.has_invalid_api_key = true,
-        "BILLING_DISABLED" | "BILLING_NOT_ENABLED" | "ACCOUNT_SUSPENDED" => {
+        "BILLING_DISABLED"
+        | "BILLING_NOT_ENABLED"
+        | "ACCOUNT_SUSPENDED"
+        | "SPEND_LIMIT_EXCEEDED"
+        | "BUDGET_EXCEEDED" => {
             details.has_terminal_reason = true;
         }
         _ => {}
@@ -268,30 +253,42 @@ fn is_auth_error(
     is_auth(status, code, rpc) || details.has_invalid_api_key
 }
 
-fn classify_rate_limit(error: &Value, message: &str, details: &ErrorDetails) -> ErrorKind {
-    if details.has_terminal_reason || details.has_daily_quota_failure {
-        return ErrorKind::InvalidRequest;
-    }
-    if !details.has_rate_quota_failure && is_terminal_billing(error, message) {
-        ErrorKind::InvalidRequest
-    } else {
-        ErrorKind::RateLimit
-    }
-}
-
-fn classify_kind(
+fn classify_terminal(
     status: Option<u16>,
+    code: Option<u16>,
     error: &Value,
     message: &str,
     details: &ErrorDetails,
-) -> ErrorKind {
-    let code = numeric_code(error);
-    let rpc = error.get("status").and_then(Value::as_str).unwrap_or("");
-    if is_auth_error(status, code, rpc, details) {
-        return ErrorKind::Auth;
+) -> Option<TerminalRejection> {
+    let explicit_rate_quota = details.has_rate_quota_failure
+        && !details.has_daily_quota_failure
+        && !details.has_terminal_reason;
+    if details.has_terminal_reason
+        || details.has_daily_quota_failure
+        || status == Some(402)
+        || code == Some(402)
+    {
+        return Some(TerminalRejection::SpendLimit);
     }
+    let effective_status = status.or(code);
+    if crate::error::classify_content_policy(effective_status, error, message) {
+        return Some(TerminalRejection::ContentPolicy);
+    }
+    if !explicit_rate_quota {
+        return crate::error::classify_terminal_rejection(effective_status, error, message, false);
+    }
+    None
+}
+
+fn classify_non_terminal_kind(
+    status: Option<u16>,
+    code: Option<u16>,
+    rpc: &str,
+    error: &Value,
+    message: &str,
+) -> ErrorKind {
     if is_rate_limit(status, code, rpc) {
-        return classify_rate_limit(error, message, details);
+        return ErrorKind::RateLimit;
     }
     if is_overflow_code(status, code, error) || is_overflow_message(status, code, rpc, message) {
         return ErrorKind::ContextOverflow;
@@ -313,14 +310,39 @@ pub(crate) fn classify_error(
     let error = unwrap_error(body);
     let message = extract_message(error, status);
     let details = parse_error_details(error);
-    let kind = classify_kind(status, error, &message, &details);
+    let code_num = numeric_code(error);
+    let rpc = error.get("status").and_then(Value::as_str).unwrap_or("");
+    let (mut err_code, param) = crate::error::extract_code_and_param(error);
+    if err_code.is_none() {
+        err_code = details.error_reason.clone();
+    }
+    let (kind, terminal_rejection, retry_after) = if details.has_terminal_reason {
+        (
+            ErrorKind::InvalidRequest,
+            Some(TerminalRejection::SpendLimit),
+            None,
+        )
+    } else if is_auth_error(status, code_num, rpc, &details) {
+        (ErrorKind::Auth, None, retry_after.or(details.retry_delay))
+    } else if let Some(terminal) = classify_terminal(status, code_num, error, &message, &details) {
+        (ErrorKind::InvalidRequest, Some(terminal), None)
+    } else {
+        (
+            classify_non_terminal_kind(status, code_num, rpc, error, &message),
+            None,
+            retry_after.or(details.retry_delay),
+        )
+    };
     ProviderError {
         kind,
         message: tiechui_config::redact_proxy_secrets(&message)
             .chars()
             .take(MAX_ERROR_MESSAGE_CHARS)
             .collect(),
-        retry_after: retry_after.or(details.retry_delay),
+        retry_after,
+        terminal_rejection,
+        code: err_code,
+        param,
     }
 }
 
@@ -476,14 +498,36 @@ fn block_reason(feedback: Option<PromptFeedback>) -> Option<String> {
         .filter(|reason| !reason.is_empty() && reason != "BLOCK_REASON_UNSPECIFIED")
 }
 
+fn is_content_policy_finish_reason(reason: &str) -> bool {
+    matches!(
+        reason,
+        "SAFETY"
+            | "RECITATION"
+            | "BLOCKLIST"
+            | "PROHIBITED_CONTENT"
+            | "SPII"
+            | "IMAGE_SAFETY"
+            | "IMAGE_PROHIBITED_CONTENT"
+            | "IMAGE_RECITATION"
+            | "LANGUAGE"
+    )
+}
+
 fn map_finish_reason(reason: &str) -> Result<StopReason, ProviderError> {
     match reason {
         "STOP" => Ok(StopReason::EndTurn),
         "MAX_TOKENS" | "CONTINUATION" => Ok(StopReason::Length),
-        _ => Err(ProviderError::new(
-            ErrorKind::InvalidRequest,
-            format!("response blocked by gemini: {reason}"),
-        )),
+        _ => {
+            let err = ProviderError::new(
+                ErrorKind::InvalidRequest,
+                format!("response blocked by gemini: {reason}"),
+            );
+            if is_content_policy_finish_reason(reason) {
+                Err(err.with_terminal_rejection(TerminalRejection::ContentPolicy))
+            } else {
+                Err(err)
+            }
+        }
     }
 }
 
@@ -759,7 +803,8 @@ impl Decoder for State {
             return Err(ProviderError::new(
                 ErrorKind::InvalidRequest,
                 format!("prompt blocked: {reason}"),
-            ));
+            )
+            .with_terminal_rejection(TerminalRejection::ContentPolicy));
         } else {
             Vec::new()
         };

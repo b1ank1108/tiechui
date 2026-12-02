@@ -19,6 +19,7 @@ mod btw_tests;
 mod client;
 mod hooks;
 mod mcp;
+mod media;
 #[cfg(test)]
 mod multi_client_tests;
 mod projection;
@@ -251,6 +252,24 @@ impl Live {
         projection: Arc<Mutex<Projection>>,
         started: watch::Receiver<Option<SessionEpoch>>,
     ) -> Arc<Self> {
+        Self::native_with_state_for_test(
+            path,
+            cwd,
+            submissions,
+            SessionState::empty(),
+            projection,
+            started,
+        )
+    }
+
+    fn native_with_state_for_test(
+        path: PathBuf,
+        cwd: PathBuf,
+        submissions: mpsc::Sender<Submission>,
+        state: Arc<SessionState>,
+        projection: Arc<Mutex<Projection>>,
+        started: watch::Receiver<Option<SessionEpoch>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             path,
             cwd,
@@ -258,7 +277,7 @@ impl Live {
             capabilities: RuntimeCapabilities::native(),
             submissions,
             shutdown: CancellationToken::new(),
-            state: SessionState::empty(),
+            state,
             projection,
             applied: Arc::new(Notify::new()),
             started,
@@ -1415,6 +1434,17 @@ impl Server {
             .ok_or_else(|| invalid(format!("session {} is not open", thread.0)))
     }
 
+    fn live_with_epoch(&self, thread: &ThreadId) -> Result<(Arc<Live>, SessionEpoch), rpc::Error> {
+        let sessions = lock(&self.sessions);
+        let live = sessions
+            .get(thread)
+            .filter(|live| !live.shutdown.is_cancelled())
+            .cloned()
+            .ok_or_else(|| invalid(format!("session {} is not open", thread.0)))?;
+        let epoch = lock(&live.projection).epoch();
+        Ok((live, epoch))
+    }
+
     fn by_path(&self, path: &Path) -> Option<(ThreadId, Arc<Live>)> {
         lock(&self.sessions)
             .iter()
@@ -2275,7 +2305,7 @@ impl Server {
     async fn sync_input_state(
         &self,
         thread: &ThreadId,
-        live: &Live,
+        live: &Arc<Live>,
     ) -> Result<Option<SubmissionId>, rpc::Error> {
         let _guard = live.input_sync.lock().await;
         let mut last = None;
@@ -2297,34 +2327,91 @@ impl Server {
     }
 
     async fn submit(&self, thread: &ThreadId, op: Op) -> Result<SubmitResult, rpc::Error> {
-        let live = self.live(thread)?;
-        let id = self.send_submission(thread, &live, op, false).await?;
+        let (live, expected_epoch) = self.live_with_epoch(thread)?;
+        self.submit_with_normalizer(thread, live, expected_epoch, op, media::normalize_op)
+            .await
+    }
+
+    async fn submit_with_normalizer<F, Fut>(
+        &self,
+        thread: &ThreadId,
+        live: Arc<Live>,
+        expected_epoch: SessionEpoch,
+        op: Op,
+        normalize: F,
+    ) -> Result<SubmitResult, rpc::Error>
+    where
+        F: FnOnce(Op, CancellationToken) -> Fut,
+        Fut: std::future::Future<Output = Result<Op, rpc::Error>>,
+    {
+        let op = normalize(op, live.shutdown.child_token()).await?;
+        let id = self
+            .send_submission_at_epoch(thread, &live, Some(expected_epoch), op, false)
+            .await?;
         Ok(SubmitResult { submission_id: id })
     }
 
     async fn submit_tracked(
         &self,
         thread: &ThreadId,
-        live: &Live,
+        live: &Arc<Live>,
+        expected_epoch: Option<SessionEpoch>,
         op: Op,
     ) -> Result<SubmissionId, rpc::Error> {
-        self.send_submission(thread, live, op, true).await
+        self.send_submission_at_epoch(thread, live, expected_epoch, op, true)
+            .await
     }
 
     async fn send_submission(
         &self,
         thread: &ThreadId,
-        live: &Live,
+        live: &Arc<Live>,
+        op: Op,
+        track: bool,
+    ) -> Result<SubmissionId, rpc::Error> {
+        self.send_submission_at_epoch(thread, live, None, op, track)
+            .await
+    }
+
+    async fn send_submission_at_epoch(
+        &self,
+        thread: &ThreadId,
+        live: &Arc<Live>,
+        expected_epoch: Option<SessionEpoch>,
         op: Op,
         track: bool,
     ) -> Result<SubmissionId, rpc::Error> {
         let id = SubmissionId(format!("app-{}", self.next.fetch_add(1, Ordering::Relaxed)));
-        let epoch = {
+        let (epoch, receipt) = if let Some(expected) = expected_epoch {
+            let sessions = lock(&self.sessions);
+            let same_live = sessions
+                .get(thread)
+                .is_some_and(|active| Arc::ptr_eq(active, live) && !active.shutdown.is_cancelled());
+            if !same_live {
+                return Err(if live.shutdown.is_cancelled() {
+                    internal("session ended")
+                } else {
+                    invalid("session changed while processing request")
+                });
+            }
             let mut proj = lock(&live.projection);
+            if proj.epoch() != expected {
+                return Err(invalid("session epoch changed while processing request"));
+            }
+            let receipt = live.state.register_receipt(id.clone());
             if track {
                 proj.track_submission(id.clone());
             }
-            proj.epoch()
+            (expected, receipt)
+        } else {
+            let mut proj = lock(&live.projection);
+            let receipt = track
+                .then(|| live.state.register_receipt(id.clone()))
+                .flatten();
+            if track {
+                proj.track_submission(id.clone());
+            }
+            (proj.epoch(), receipt)
         };
         if live
             .submissions
@@ -2341,6 +2428,34 @@ impl Server {
                 lock(&live.projection).untrack_submission(&id);
             }
             return Err(internal("session ended"));
+        }
+        if let Some(receipt) = receipt {
+            let outcome = tokio::select! {
+                biased;
+                res = receipt.recv() => res,
+                _ = live.shutdown.cancelled() => tiechui_core::SubmissionReceipt::Closed,
+            };
+            match outcome {
+                tiechui_core::SubmissionReceipt::Accepted => {}
+                tiechui_core::SubmissionReceipt::EpochMismatch => {
+                    if track {
+                        lock(&live.projection).untrack_submission(&id);
+                    }
+                    return Err(invalid("session epoch changed while processing request"));
+                }
+                tiechui_core::SubmissionReceipt::Rejected(message) => {
+                    if track {
+                        lock(&live.projection).untrack_submission(&id);
+                        return Err(invalid(message));
+                    }
+                }
+                tiechui_core::SubmissionReceipt::Closed => {
+                    if track {
+                        lock(&live.projection).untrack_submission(&id);
+                    }
+                    return Err(internal("session ended"));
+                }
+            }
         }
         Ok(id)
     }
@@ -4796,5 +4911,239 @@ pub(super) mod tests {
         let moved = move_session_to_trash(&home, &session_path, &cancel).unwrap();
         assert!(moved.is_file());
         assert!(!home.join("state").join("ptc").exists());
+    }
+
+    #[tokio::test]
+    async fn submit_rejects_stale_image_when_branch_epoch_or_live_changes_during_normalization() {
+        use tiechui_protocol::{InputContent, InputDelivery};
+        const PNG_1X1_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+
+        let home = tempfile::tempdir().unwrap();
+        let server = Arc::new(Server::new(home.path().to_owned()));
+        let thread = ThreadId("t-branch-race".into());
+
+        let (tx, mut rx) = mpsc::channel(4);
+        let projection = Arc::new(Mutex::new(Projection::default()));
+        lock(&projection).set_epoch(SessionEpoch(1));
+        let (_, started) = watch::channel(Some(SessionEpoch(1)));
+        let live = Live::native_for_test(
+            home.path().join("s.jsonl"),
+            home.path().to_path_buf(),
+            tx,
+            projection.clone(),
+            started,
+        );
+        lock(&server.sessions).insert(thread.clone(), live.clone());
+
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let (captured_live, captured_epoch) = server.live_with_epoch(&thread).unwrap();
+        assert_eq!(captured_epoch, SessionEpoch(1));
+
+        let server_task = server.clone();
+        let thread_task = thread.clone();
+        let entered_task = entered.clone();
+        let release_task = release.clone();
+        let op = Op::UserInput {
+            content: vec![InputContent::Image {
+                mime_type: "image/png".into(),
+                data: PNG_1X1_B64.into(),
+            }],
+            delivery: InputDelivery::FollowUp,
+        };
+        let handle = tokio::spawn(async move {
+            server_task
+                .submit_with_normalizer(
+                    &thread_task,
+                    captured_live,
+                    captured_epoch,
+                    op,
+                    move |op, cancel| async move {
+                        entered_task.notify_one();
+                        release_task.notified().await;
+                        media::normalize_op(op, cancel).await
+                    },
+                )
+                .await
+        });
+
+        entered.notified().await;
+        // Concurrent branch switch advances epoch while normalization is in flight.
+        lock(&projection).set_epoch(SessionEpoch(2));
+        release.notify_one();
+
+        let err = handle.await.unwrap().unwrap_err();
+        assert_eq!(err.code, -32602);
+        assert!(err.message.contains("epoch"), "{}", err.message);
+        assert!(rx.try_recv().is_err(), "stale submission must not enqueue");
+
+        // Concurrent reload swaps Live in server.sessions even if the new Live keeps epoch 2.
+        let (tx_new, mut rx_new) = mpsc::channel(4);
+        let proj_new = Arc::new(Mutex::new(Projection::default()));
+        lock(&proj_new).set_epoch(SessionEpoch(2));
+        let (_, started_new) = watch::channel(Some(SessionEpoch(2)));
+        let live_new = Live::native_for_test(
+            home.path().join("s.jsonl"),
+            home.path().to_path_buf(),
+            tx_new,
+            proj_new,
+            started_new,
+        );
+
+        let entered2 = Arc::new(Notify::new());
+        let release2 = Arc::new(Notify::new());
+        let (captured_live2, captured_epoch2) = server.live_with_epoch(&thread).unwrap();
+        assert_eq!(captured_epoch2, SessionEpoch(2));
+        let server_task2 = server.clone();
+        let thread_task2 = thread.clone();
+        let entered_task2 = entered2.clone();
+        let release_task2 = release2.clone();
+        let op2 = Op::UserInput {
+            content: vec![InputContent::Image {
+                mime_type: "image/png".into(),
+                data: PNG_1X1_B64.into(),
+            }],
+            delivery: InputDelivery::FollowUp,
+        };
+        let handle2 = tokio::spawn(async move {
+            server_task2
+                .submit_with_normalizer(
+                    &thread_task2,
+                    captured_live2,
+                    captured_epoch2,
+                    op2,
+                    move |op, cancel| async move {
+                        entered_task2.notify_one();
+                        release_task2.notified().await;
+                        media::normalize_op(op, cancel).await
+                    },
+                )
+                .await
+        });
+
+        entered2.notified().await;
+        lock(&server.sessions).insert(thread.clone(), live_new);
+        release2.notify_one();
+
+        let err2 = handle2.await.unwrap().unwrap_err();
+        assert!(err2.message.contains("changed"), "{}", err2.message);
+        assert!(rx.try_recv().is_err());
+        assert!(rx_new.try_recv().is_err());
+
+        // When Live and epoch stay unchanged, submission succeeds at the captured epoch.
+        server
+            .submit(
+                &thread,
+                Op::UserInput {
+                    content: vec![InputContent::Image {
+                        mime_type: "image/png".into(),
+                        data: PNG_1X1_B64.into(),
+                    }],
+                    delivery: InputDelivery::FollowUp,
+                },
+            )
+            .await
+            .unwrap();
+        let sub = rx_new.try_recv().unwrap();
+        assert_eq!(sub.epoch, SessionEpoch(2));
+    }
+
+    #[tokio::test]
+    async fn submit_returns_epoch_error_when_actor_rejects_stale_epoch_after_precheck() {
+        use tiechui_protocol::{InputContent, InputDelivery};
+        const PNG_1X1_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+
+        let home = tempfile::tempdir().unwrap();
+        let server = Arc::new(Server::new(home.path().to_owned()));
+        let thread = ThreadId("t-actor-race".into());
+
+        let (tx, mut rx) = mpsc::channel(4);
+        let (bus, _events_rx, state) = tiechui_core::EventBus::new_with_receipts(16);
+        let projection = Arc::new(Mutex::new(Projection::default()));
+        lock(&projection).set_epoch(SessionEpoch(1));
+        let (_, started) = watch::channel(Some(SessionEpoch(1)));
+        let live = Live::native_with_state_for_test(
+            home.path().join("s.jsonl"),
+            home.path().to_path_buf(),
+            tx,
+            state,
+            projection,
+            started,
+        );
+        lock(&server.sessions).insert(thread.clone(), live);
+
+        // Simulate an actor that already advanced its epoch via Branch after app_server's
+        // pre-send projection check passed, so it resolves the submission as EpochMismatch.
+        let actor = tokio::spawn(async move {
+            let sub = rx.recv().await.unwrap();
+            assert_eq!(sub.epoch, SessionEpoch(1));
+            bus.resolve_receipt(&sub.id, tiechui_core::SubmissionReceipt::EpochMismatch);
+        });
+
+        let err = server
+            .submit(
+                &thread,
+                Op::UserInput {
+                    content: vec![InputContent::Image {
+                        mime_type: "image/png".into(),
+                        data: PNG_1X1_B64.into(),
+                    }],
+                    delivery: InputDelivery::FollowUp,
+                },
+            )
+            .await
+            .unwrap_err();
+        actor.await.unwrap();
+        assert_eq!(err.code, -32602);
+        assert!(err.message.contains("epoch"), "{}", err.message);
+    }
+
+    #[tokio::test]
+    async fn submit_preserves_ready_accepted_receipt_even_when_shutdown_is_cancelled() {
+        use tiechui_protocol::{InputContent, InputDelivery};
+        const PNG_1X1_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+
+        let home = tempfile::tempdir().unwrap();
+        let server = Arc::new(Server::new(home.path().to_owned()));
+        let thread = ThreadId("t-accepted-then-shutdown".into());
+
+        let (tx, mut rx) = mpsc::channel(4);
+        let (bus, _events_rx, state) = tiechui_core::EventBus::new_with_receipts(16);
+        let projection = Arc::new(Mutex::new(Projection::default()));
+        lock(&projection).set_epoch(SessionEpoch(1));
+        let (_, started) = watch::channel(Some(SessionEpoch(1)));
+        let live = Live::native_with_state_for_test(
+            home.path().join("s.jsonl"),
+            home.path().to_path_buf(),
+            tx,
+            state,
+            projection,
+            started,
+        );
+        let shutdown = live.shutdown.clone();
+        lock(&server.sessions).insert(thread.clone(), live);
+
+        let actor = tokio::spawn(async move {
+            let sub = rx.recv().await.unwrap();
+            // Resolve Accepted and cancel shutdown before yielding so both select! arms are ready.
+            bus.resolve_receipt(&sub.id, tiechui_core::SubmissionReceipt::Accepted);
+            shutdown.cancel();
+        });
+
+        let accepted_id = server
+            .submit(
+                &thread,
+                Op::UserInput {
+                    content: vec![InputContent::Image {
+                        mime_type: "image/png".into(),
+                        data: PNG_1X1_B64.into(),
+                    }],
+                    delivery: InputDelivery::FollowUp,
+                },
+            )
+            .await
+            .expect("ready Accepted receipt must win over concurrent shutdown cancellation");
+        actor.await.unwrap();
+        assert!(!accepted_id.submission_id.0.is_empty());
     }
 }

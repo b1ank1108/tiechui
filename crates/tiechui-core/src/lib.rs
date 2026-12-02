@@ -7,6 +7,8 @@ mod estimate;
 mod inspection;
 mod interactions;
 mod interception;
+mod loop_guard;
+mod media_retry;
 mod notification_history;
 mod replay;
 mod retry;
@@ -19,7 +21,10 @@ mod validation;
 
 pub use interactions::{Inbox, Interactions};
 pub use retry::{BoundedRetry, RetryPolicy};
-pub use state::{EventBus, SessionProjection, SessionState, is_btw_settled};
+pub use state::{
+    EventBus, SessionProjection, SessionState, SubmissionReceipt, SubmissionReceiptGuard,
+    is_btw_settled,
+};
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::future::Future;
@@ -27,6 +32,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use futures::StreamExt;
+use futures::stream::BoxStream;
 use tiechui_model::{
     Content, Message, ModelRequest, ReasoningLevel, Role, StopReason, StreamEvent, ToolCall,
     ToolResult, Usage,
@@ -181,6 +187,7 @@ pub struct SessionActor {
     fork_snapshot: Arc<std::sync::Mutex<Option<Arc<actors::ForkSnapshot>>>>,
     last_wire_request: Option<Arc<actors::WireRequest>>,
     overrides: actors::ActorOverrides,
+    media_cache: Arc<media_retry::RejectedMediaCache>,
 }
 
 impl SessionActor {
@@ -209,6 +216,24 @@ impl SessionActor {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn spawn_with_media_cache(
+        store: SessionStore,
+        config: SessionConfig,
+        media_cache: Arc<media_retry::RejectedMediaCache>,
+        shutdown: CancellationToken,
+    ) -> SessionHandle {
+        Self::spawn_with_overrides(
+            store,
+            config,
+            actors::ActorOverrides {
+                media_cache: Some(media_cache),
+                ..actors::ActorOverrides::default()
+            },
+            shutdown,
+        )
+    }
+
     fn new(
         store: SessionStore,
         mut config: SessionConfig,
@@ -221,7 +246,7 @@ impl SessionActor {
         Arc<SessionState>,
     ) {
         let (submissions, ops) = mpsc::channel(64);
-        let (events, receiver, state) = EventBus::new(1024);
+        let (events, receiver, state) = EventBus::new_with_receipts(1024);
         let (updates_tx, updates) = mpsc::unbounded_channel();
         let (commands_tx, commands_rx) = mpsc::unbounded_channel();
         let registry = Arc::new(std::mem::take(&mut config.registry));
@@ -290,6 +315,10 @@ impl SessionActor {
             breaker: compaction::Breaker::default(),
             fork_snapshot: Arc::default(),
             last_wire_request: None,
+            media_cache: overrides
+                .media_cache
+                .clone()
+                .unwrap_or_else(media_retry::process_cache),
             overrides,
         };
         (actor, submissions, receiver, state)
@@ -470,6 +499,7 @@ impl SessionActor {
             thinking: self.requested,
             retry: self.config.retry.clone(),
             fork_snapshot: self.fork_snapshot.clone(),
+            media_cache: self.media_cache.clone(),
         });
         for client in self.registry.actor_clients() {
             client.bind(runner.clone());
@@ -820,7 +850,7 @@ impl SessionActor {
             let Some(submission) = submission else {
                 break;
             };
-            if !self.accepts(&submission) {
+            if !self.accept_submission(&submission) {
                 continue;
             }
             match submission.op {
@@ -876,7 +906,9 @@ impl SessionActor {
                 self.emit(EventKind::Error { message });
                 TurnStatus::Failed
             }
-            compaction::CompactOutcome::NotCompacted => TurnStatus::Failed,
+            compaction::CompactOutcome::NotCompacted | compaction::CompactOutcome::Terminal(_) => {
+                TurnStatus::Failed
+            }
         };
         self.complete(status).await;
         if let Some(navigation) = self.navigation.take() {
@@ -913,6 +945,18 @@ impl SessionActor {
 
     fn accepts(&self, submission: &Submission) -> bool {
         submission.thread_id == self.thread && submission.epoch == self.epoch
+    }
+
+    fn accept_submission(&self, submission: &Submission) -> bool {
+        if self.accepts(submission) {
+            self.events
+                .resolve_receipt(&submission.id, SubmissionReceipt::Accepted);
+            true
+        } else {
+            self.events
+                .resolve_receipt(&submission.id, SubmissionReceipt::EpochMismatch);
+            false
+        }
     }
 
     async fn control(&mut self, submission: Submission) -> Result<(), String> {
@@ -1146,8 +1190,26 @@ impl SessionActor {
 
     async fn busy(&mut self, submission: Submission) -> Result<(), String> {
         if !self.accepts(&submission) {
+            self.events
+                .resolve_receipt(&submission.id, SubmissionReceipt::EpochMismatch);
             return Ok(());
         }
+        if self.navigation.is_some()
+            && matches!(
+                submission.op,
+                Op::UserInput { .. }
+                    | Op::CommandInput { .. }
+                    | Op::Compact { .. }
+                    | Op::RunShell { .. }
+                    | Op::Retry
+            )
+        {
+            self.events
+                .resolve_receipt(&submission.id, SubmissionReceipt::EpochMismatch);
+            return Ok(());
+        }
+        self.events
+            .resolve_receipt(&submission.id, SubmissionReceipt::Accepted);
         if matches!(submission.op, Op::UserInput { .. }) && self.retry_wake.is_some() {
             self.cancel.cancel();
         }
@@ -1643,6 +1705,16 @@ impl SessionActor {
         tools: &[tiechui_model::ToolSpec],
         system: Option<&Message>,
     ) -> Result<ProjectionCacheKey, String> {
+        self.projection_key_for_model(now, tools, system, &self.model)
+    }
+
+    fn projection_key_for_model(
+        &self,
+        now: std::time::Instant,
+        tools: &[tiechui_model::ToolSpec],
+        system: Option<&Message>,
+        model: &ModelRef,
+    ) -> Result<ProjectionCacheKey, String> {
         let store = self.store()?;
         let leaf = store
             .current_leaf()
@@ -1651,7 +1723,7 @@ impl SessionActor {
         Ok(ProjectionCacheKey {
             epoch: self.epoch,
             leaf,
-            model: self.model.clone(),
+            model: model.clone(),
             tools_fingerprint: inspection::tools_fingerprint(tools),
             system_hash: estimate::messages_hash(system.map(std::slice::from_ref).unwrap_or(&[])),
             cache_cold: self.is_cache_cold(now),
@@ -1876,8 +1948,9 @@ impl SessionActor {
         tools: &[tiechui_model::ToolSpec],
         system_text: &str,
         cache_cold: bool,
+        model: &ModelRef,
     ) -> Result<ProjectedHistory, String> {
-        let window = self.model_info(&self.model).context_window;
+        let window = self.model_info(model).context_window;
         let mut temporary = Vec::new();
         let mut projected = false;
         for projection in self.registry.clone().projections() {
@@ -1907,6 +1980,7 @@ impl SessionActor {
         system: Option<&Message>,
         system_text: &str,
         allow_project: bool,
+        model: &ModelRef,
     ) -> Result<ProjectedHistory, String> {
         if self.registry.projections().is_empty() {
             return Ok((
@@ -1915,7 +1989,7 @@ impl SessionActor {
                 false,
             ));
         }
-        let key = self.projection_key(now, tools, system)?;
+        let key = self.projection_key_for_model(now, tools, system, model)?;
         if let Some(reused) = self.try_reuse_projection(&key, allow_project)? {
             return Ok(reused);
         }
@@ -1924,9 +1998,9 @@ impl SessionActor {
             return Ok((history, Vec::new(), false));
         }
         let (history, temporary, projected) = self
-            .run_projections(history, tools, system_text, key.cache_cold)
+            .run_projections(history, tools, system_text, key.cache_cold, model)
             .await?;
-        let post_key = self.projection_key(now, tools, system)?;
+        let post_key = self.projection_key_for_model(now, tools, system, model)?;
         self.cached_projection = Some(CachedProjection {
             key: post_key,
             history: history.clone(),
@@ -1941,6 +2015,18 @@ impl SessionActor {
         now: std::time::Instant,
         allow_project: bool,
     ) -> Result<PreparedRequest, String> {
+        let model = self.model.clone();
+        self.prepare_request_view_for_model(now, allow_project, &model)
+            .await
+    }
+
+    async fn prepare_request_view_for_model(
+        &mut self,
+        now: std::time::Instant,
+        allow_project: bool,
+        target_model: &ModelRef,
+    ) -> Result<PreparedRequest, String> {
+        let provider = self.config.providers.get(&target_model.provider).cloned();
         let tools = self.visible_tools();
         let system = self.system_message();
         let assembled_system = system.is_some();
@@ -1952,16 +2038,23 @@ impl SessionActor {
             });
         let system_text = wire_system.clone().unwrap_or_default();
         let (history, temporary, projected) = self
-            .project_history(now, &tools, system.as_ref(), &system_text, allow_project)
+            .project_history(
+                now,
+                &tools,
+                system.as_ref(),
+                &system_text,
+                allow_project,
+                target_model,
+            )
             .await?;
-        let mut messages = if let Some(provider) = self.config.providers.get(&self.model.provider) {
+        let mut messages = if let Some(provider) = provider.as_ref() {
             replay::prepare(
                 history,
-                &self.model,
-                provider.capabilities(&self.model.model).images,
+                target_model,
+                provider.capabilities(&target_model.model).images,
                 provider.error_tool_images(),
                 provider
-                    .foreign_tool_call_opaque(&self.model.model)
+                    .foreign_tool_call_opaque(&target_model.model)
                     .as_ref(),
                 |id| provider.normalize_tool_call_id(id),
             )
@@ -1983,7 +2076,7 @@ impl SessionActor {
         let anchor_ctx = estimate::AnchorContext {
             store: self.store()?,
             excluded: &self.excluded,
-            model: &self.model,
+            model: target_model,
             prefix,
             projected,
             durable_messages: &messages[..durable],
@@ -2012,6 +2105,7 @@ impl SessionActor {
         })
     }
 
+    #[cfg(test)]
     async fn request(
         &mut self,
         now: std::time::Instant,
@@ -2025,28 +2119,116 @@ impl SessionActor {
         ),
         String,
     > {
-        let mut origin = self.model.clone();
+        let mut media_fallback = media_retry::MediaFallbackState::default();
+        let (output, outcome) = self
+            .request_attempt(now, &mut media_fallback, false)
+            .await?;
+        let result = match outcome {
+            stream::RequestOutcome::Finished(reason) => Ok(reason),
+            stream::RequestOutcome::LoopDetected(trip) => Err(provider_error(
+                ErrorKind::InvalidRequest,
+                &trip.error_message(),
+            )),
+            stream::RequestOutcome::Error(error) => Err(error),
+        };
+        Ok((
+            output.message,
+            result,
+            output.origin,
+            output.usage,
+            output.reasoning,
+        ))
+    }
+
+    async fn request_attempt(
+        &mut self,
+        now: std::time::Instant,
+        media_fallback: &mut media_retry::MediaFallbackState,
+        buffer_pre_commit_thinking: bool,
+    ) -> Result<(stream::AttemptOutput, stream::RequestOutcome), String> {
+        let requested_model = self.model.clone();
         let reasoning = self.thinking;
         self.request_sequence += 1;
         self.stream_items.clear();
         self.stream_order.clear();
-        let mut response = stream::Response::default();
-        let Some(provider) = self.config.providers.get(&self.model.provider).cloned() else {
-            return Ok((
-                response.message(),
-                Err(provider_error(
-                    ErrorKind::InvalidRequest,
-                    "unknown provider",
-                )),
-                origin,
-                Usage {
-                    partial: true,
-                    ..Usage::default()
-                },
+        let request_cancel = self.cancel.child_token();
+        let stream = match self
+            .open_request_stream(
+                now,
+                &requested_model,
                 reasoning,
-            ));
+                request_cancel.clone(),
+                media_fallback,
+            )
+            .await?
+        {
+            Ok(stream) => stream,
+            Err(error) => {
+                return Ok((
+                    stream::AttemptOutput {
+                        message: stream::Response::default().message(),
+                        requested_model: requested_model.clone(),
+                        origin: requested_model,
+                        usage: stream::partial_usage(),
+                        reasoning,
+                    },
+                    stream::RequestOutcome::Error(error),
+                ));
+            }
         };
-        let view = self.prepare_request_view(now, true).await?;
+        self.consume_request_stream(
+            stream,
+            request_cancel,
+            requested_model,
+            reasoning,
+            buffer_pre_commit_thinking,
+        )
+        .await
+    }
+
+    fn apply_outbound_media_fallback(
+        &self,
+        view: &mut PreparedRequest,
+        requested_model: &ModelRef,
+        media_fallback: &mut media_retry::MediaFallbackState,
+    ) {
+        let omitted =
+            media_fallback.prepare_outbound(&mut view.messages, requested_model, &self.media_cache);
+        if omitted > 0 {
+            view.meta.durable_hash = estimate::messages_hash(&view.messages[..view.durable]);
+            view.meta.tail_tokens =
+                tiechui_providers::estimate::messages(&view.messages[view.durable..]);
+            view.input_tokens = tiechui_providers::estimate::input(&view.messages, &view.tools);
+        }
+    }
+
+    async fn open_request_stream(
+        &mut self,
+        now: std::time::Instant,
+        requested_model: &ModelRef,
+        reasoning: Option<ReasoningLevel>,
+        request_cancel: CancellationToken,
+        media_fallback: &mut media_retry::MediaFallbackState,
+    ) -> Result<Result<BoxStream<'static, Result<StreamEvent, ProviderError>>, ProviderError>, String>
+    {
+        let Some(provider) = self
+            .config
+            .providers
+            .get(&requested_model.provider)
+            .cloned()
+        else {
+            return Ok(Err(provider_error(
+                ErrorKind::InvalidRequest,
+                "unknown provider",
+            )));
+        };
+        let mut view = self
+            .prepare_request_view_for_model(now, true, requested_model)
+            .await?;
+        let durable_prefix = self
+            .can_capture_fork_snapshot()
+            .then(|| view.messages[usize::from(view.assembled_system)..view.durable].to_vec());
+        self.apply_outbound_media_fallback(&mut view, requested_model, media_fallback);
         self.request_meta = view.meta;
         self.last_request = Some(self.observe_request(
             &view.messages[usize::from(view.assembled_system)..],
@@ -2058,11 +2240,11 @@ impl SessionActor {
             .cache_key
             .clone()
             .or_else(|| Some(self.thread.0.clone()));
-        self.last_wire_request = self.can_capture_fork_snapshot().then(|| {
+        self.last_wire_request = durable_prefix.map(|durable_messages| {
             Arc::new(actors::WireRequest {
                 system: view.wire_system,
                 tools: view.tools.clone(),
-                messages: view.messages[usize::from(view.assembled_system)..view.durable].to_vec(),
+                durable_messages,
                 cache_key: cache_key.clone(),
             })
         });
@@ -2072,80 +2254,178 @@ impl SessionActor {
             temporary_tail: view.temporary_tail,
             cache_key,
             input_tokens: Some(view.input_tokens),
-            model: self.model.model.clone(),
+            model: requested_model.model.clone(),
             messages: view.messages,
             tools: view.tools,
             forbid_tools: false,
             max_output: None,
             reasoning,
         };
-        let cancel = self.cancel.clone();
-        let stream = self.drive(async move { tokio::select! {
-            biased;
-            _ = cancel.cancelled() => Err(provider_error(ErrorKind::Cancelled, "request cancelled")),
-            stream = provider.stream(request, cancel.clone()) => stream,
-        } }).await?;
-        let mut stream = match stream {
-            Ok(stream) => stream,
-            Err(error) => {
-                return Ok((
-                    response.message(),
-                    Err(error),
-                    origin,
-                    Usage {
-                        partial: true,
-                        ..Usage::default()
-                    },
-                    reasoning,
-                ));
-            }
-        };
-        let mut accounted = None;
-        let mut reported = None;
-        let result = loop {
-            let cancel = self.cancel.clone();
-            let next = self.drive(async { tokio::select! {
+        let open_cancel = request_cancel.clone();
+        self.drive(async move {
+            tokio::select! {
                 biased;
-                _ = cancel.cancelled() => Some(Err(provider_error(ErrorKind::Cancelled, "request cancelled"))),
-                event = stream.next() => event,
-            } }).await?;
-            match next {
-                Some(Ok(StreamEvent::Finish { reason, usage })) => {
-                    reported = Some(usage);
-                    self.record_usage(usage, &origin, &mut accounted).await?;
-                    break match reason {
-                        StopReason::Cancelled => {
-                            Err(provider_error(ErrorKind::Cancelled, "request cancelled"))
-                        }
-                        StopReason::Error => Err(provider_error(
-                            ErrorKind::InvalidRequest,
-                            "provider ended with an error",
-                        )),
-                        _ => Ok(reason),
-                    };
-                }
-                Some(Ok(StreamEvent::ResponseModel { model })) => {
-                    origin.model = model;
-                }
-                Some(Ok(StreamEvent::Usage { usage })) => {
-                    reported = Some(usage);
-                    self.record_usage(usage, &origin, &mut accounted).await?;
-                }
-                Some(Ok(event)) => {
-                    self.stream_delta(&event);
-                    response.apply(event);
-                    self.stream_order = response.indices();
-                }
-                Some(Err(error)) => break Err(error),
-                None => {
-                    break Err(provider_error(
-                        ErrorKind::TransientNetwork,
-                        "stream ended without finish",
-                    ));
-                }
+                _ = open_cancel.cancelled() => Err(provider_error(ErrorKind::Cancelled, "request cancelled")),
+                stream = provider.stream(request, open_cancel.clone()) => stream,
+            }
+        })
+        .await
+    }
+
+    fn flush_buffered_stream_events(&mut self, state: &mut stream::StreamState) {
+        if !state.buffering_pre_commit {
+            return;
+        }
+        state.buffering_pre_commit = false;
+        state.buffered_bytes = 0;
+        let buffered = std::mem::take(&mut state.buffered_events);
+        for event in buffered {
+            self.stream_delta(&event);
+        }
+        self.stream_order = state.response.indices();
+    }
+
+    async fn consume_request_stream(
+        &mut self,
+        mut stream: BoxStream<'static, Result<StreamEvent, ProviderError>>,
+        request_cancel: CancellationToken,
+        requested_model: ModelRef,
+        reasoning: Option<ReasoningLevel>,
+        buffer_pre_commit_thinking: bool,
+    ) -> Result<(stream::AttemptOutput, stream::RequestOutcome), String> {
+        let mut state =
+            stream::StreamState::new(requested_model.clone(), buffer_pre_commit_thinking);
+        let outcome = loop {
+            let cancel = self.cancel.clone();
+            let next = self
+                .drive(async {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => Some(Err(provider_error(ErrorKind::Cancelled, "request cancelled"))),
+                        event = stream.next() => event,
+                    }
+                })
+                .await?;
+            if let Some(outcome) = self
+                .apply_stream_step(next, &request_cancel, &mut state)
+                .await?
+            {
+                break outcome;
             }
         };
-        if let Some((_, usage)) = &accounted
+        drop(stream);
+        let silent_thinking_retry = matches!(
+            &outcome,
+            stream::RequestOutcome::LoopDetected(trip)
+                if buffer_pre_commit_thinking
+                    && !state.buffer_cap_exceeded
+                    && trip.pre_commit_thinking
+                    && !self.cancel.is_cancelled()
+        );
+        if silent_thinking_retry {
+            state.buffered_events.clear();
+            state.buffered_bytes = 0;
+            state.buffering_pre_commit = false;
+            self.stream_items.clear();
+            self.stream_order.clear();
+        } else {
+            self.flush_buffered_stream_events(&mut state);
+        }
+        self.emit_accounted_usage(&state.accounted);
+        let usage = state.usage();
+        Ok((
+            stream::AttemptOutput {
+                message: state.response.message(),
+                requested_model,
+                origin: state.origin,
+                usage,
+                reasoning,
+            },
+            outcome,
+        ))
+    }
+
+    async fn apply_stream_step(
+        &mut self,
+        next: Option<Result<StreamEvent, ProviderError>>,
+        request_cancel: &CancellationToken,
+        state: &mut stream::StreamState,
+    ) -> Result<Option<stream::RequestOutcome>, String> {
+        match next {
+            Some(Ok(event)) => self.handle_stream_event(event, request_cancel, state).await,
+            Some(Err(error)) => Ok(Some(stream::RequestOutcome::Error(error))),
+            None => Ok(Some(stream::RequestOutcome::Error(provider_error(
+                ErrorKind::TransientNetwork,
+                "stream ended without finish",
+            )))),
+        }
+    }
+
+    async fn handle_stream_event(
+        &mut self,
+        event: StreamEvent,
+        request_cancel: &CancellationToken,
+        state: &mut stream::StreamState,
+    ) -> Result<Option<stream::RequestOutcome>, String> {
+        match event {
+            StreamEvent::Finish { reason, usage } => {
+                state.reported = Some(usage);
+                self.record_usage(usage, &state.origin, &mut state.accounted)
+                    .await?;
+                Ok(Some(stream::finish_outcome(reason)))
+            }
+            StreamEvent::ResponseModel { model } => {
+                state.origin.model = model;
+                Ok(None)
+            }
+            StreamEvent::Usage { usage } => {
+                state.reported = Some(usage);
+                self.record_usage(usage, &state.origin, &mut state.accounted)
+                    .await?;
+                Ok(None)
+            }
+            StreamEvent::ThinkingDelta { delta, .. } if delta.is_empty() => Ok(None),
+            event => {
+                if let Some(mut trip) = state.guard.feed(&event) {
+                    if state.buffer_cap_exceeded {
+                        trip.pre_commit_thinking = false;
+                    }
+                    request_cancel.cancel();
+                    return Ok(Some(stream::RequestOutcome::LoopDetected(trip)));
+                }
+                if state.buffering_pre_commit {
+                    if state.guard.has_visible_output() {
+                        self.flush_buffered_stream_events(state);
+                        self.stream_delta(&event);
+                    } else {
+                        let event_bytes = stream::stream_event_buffered_bytes(&event);
+                        let over_events =
+                            state.buffered_events.len() >= stream::MAX_PRE_COMMIT_BUFFERED_EVENTS;
+                        let over_bytes = state.buffered_bytes.saturating_add(event_bytes)
+                            > stream::MAX_PRE_COMMIT_BUFFERED_BYTES;
+                        if over_events || over_bytes {
+                            state.buffer_cap_exceeded = true;
+                            self.flush_buffered_stream_events(state);
+                            self.stream_delta(&event);
+                        } else {
+                            state.buffered_bytes += event_bytes;
+                            state.buffered_events.push(event.clone());
+                        }
+                    }
+                } else {
+                    self.stream_delta(&event);
+                }
+                state.response.apply(event);
+                if !state.buffering_pre_commit {
+                    self.stream_order = state.response.indices();
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    fn emit_accounted_usage(&self, accounted: &Option<(String, Usage)>) {
+        if let Some((_, usage)) = accounted
             && let Some(turn) = &self.turn
         {
             self.emit(EventKind::TokenUsageUpdated {
@@ -2155,19 +2435,6 @@ impl SessionActor {
                 turn_total: Some(tokens(self.turn_total)),
             });
         }
-        Ok((
-            response.message(),
-            result,
-            origin,
-            accounted
-                .map(|(_, usage)| usage)
-                .or(reported)
-                .unwrap_or(Usage {
-                    partial: true,
-                    ..Usage::default()
-                }),
-            reasoning,
-        ))
     }
 
     async fn record_usage(
@@ -2853,11 +3120,7 @@ impl SessionActor {
 }
 
 fn provider_error(kind: ErrorKind, message: &str) -> ProviderError {
-    ProviderError {
-        kind,
-        message: message.into(),
-        retry_after: None,
-    }
+    ProviderError::new(kind, message)
 }
 fn thinking_level(level: ThinkingLevel) -> Option<ReasoningLevel> {
     match level {

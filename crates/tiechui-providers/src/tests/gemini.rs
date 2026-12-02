@@ -2597,6 +2597,9 @@ async fn finish_reasons_refusals_and_prompt_feedback_preserve_usage_order() {
         let err = events[1].as_ref().unwrap_err();
         assert_eq!(err.kind, ErrorKind::InvalidRequest, "{reason}");
         assert!(err.message.contains(reason), "{reason}: {err}");
+        let expected_terminal = (reason != "MALFORMED_FUNCTION_CALL")
+            .then_some(crate::TerminalRejection::ContentPolicy);
+        assert_eq!(err.terminal_rejection, expected_terminal, "{reason}");
     }
 
     let prompt_blocked = sse_data(json!({
@@ -3032,7 +3035,15 @@ async fn http_and_in_stream_gemini_errors_classify_accurately() {
             .err()
             .unwrap_or_else(|| panic!("status {status} body {body} should fail"));
         assert_eq!(err.kind, expected_kind, "status {status} body {body}");
-        assert_eq!(err.retry_after, Some(Duration::from_secs(3)));
+        let expected_retry = if err.is_terminal_rejection() {
+            None
+        } else {
+            Some(Duration::from_secs(3))
+        };
+        assert_eq!(
+            err.retry_after, expected_retry,
+            "status {status} body {body}"
+        );
     }
 
     for (sse_err, expected_kind, expected_msg) in [
@@ -3289,13 +3300,7 @@ async fn terminal_billing_and_daily_quota_errors_outrank_retry_info_on_http_and_
             ]
         }
     });
-    assert_http_and_sse_error_kind(
-        429,
-        billing_with_retry,
-        ErrorKind::InvalidRequest,
-        Some(Duration::from_secs(5)),
-    )
-    .await;
+    assert_http_and_sse_error_kind(429, billing_with_retry, ErrorKind::InvalidRequest, None).await;
 
     let daily_quota_with_retry = json!({
         "error": {
@@ -3317,13 +3322,8 @@ async fn terminal_billing_and_daily_quota_errors_outrank_retry_info_on_http_and_
             ]
         }
     });
-    assert_http_and_sse_error_kind(
-        429,
-        daily_quota_with_retry,
-        ErrorKind::InvalidRequest,
-        Some(Duration::from_secs(4)),
-    )
-    .await;
+    assert_http_and_sse_error_kind(429, daily_quota_with_retry, ErrorKind::InvalidRequest, None)
+        .await;
 
     let mixed_daily_and_minute_with_retry = json!({
         "error": {
@@ -3353,7 +3353,59 @@ async fn terminal_billing_and_daily_quota_errors_outrank_retry_info_on_http_and_
         429,
         mixed_daily_and_minute_with_retry,
         ErrorKind::InvalidRequest,
-        Some(Duration::from_secs(2)),
+        None,
+    )
+    .await;
+
+    let spend_limit_with_retry = json!({
+        "error": {
+            "code": 429,
+            "status": "RESOURCE_EXHAUSTED",
+            "message": "Project spend limit exceeded",
+            "details": [{
+                "@type": "type.googleapis.com/google.rpc.RetryInfo",
+                "retryDelay": "6s"
+            }]
+        }
+    });
+    assert_http_and_sse_error_kind(429, spend_limit_with_retry, ErrorKind::InvalidRequest, None)
+        .await;
+
+    let content_policy_with_retry = json!({
+        "error": {
+            "code": 400,
+            "status": "INVALID_ARGUMENT",
+            "message": "Request blocked by safety filter",
+            "details": [{
+                "@type": "type.googleapis.com/google.rpc.RetryInfo",
+                "retryDelay": "3s"
+            }]
+        }
+    });
+    assert_http_and_sse_error_kind(
+        400,
+        content_policy_with_retry,
+        ErrorKind::InvalidRequest,
+        None,
+    )
+    .await;
+
+    let safety_overloaded = json!({
+        "error": {
+            "code": 503,
+            "status": "UNAVAILABLE",
+            "message": "safety system temporarily overloaded",
+            "details": [{
+                "@type": "type.googleapis.com/google.rpc.RetryInfo",
+                "retryDelay": "3s"
+            }]
+        }
+    });
+    assert_http_and_sse_error_kind(
+        503,
+        safety_overloaded,
+        ErrorKind::Overloaded,
+        Some(Duration::from_secs(3)),
     )
     .await;
 
@@ -3530,4 +3582,45 @@ async fn two_turn_round_trip_replays_signatures_and_merged_function_responses_wi
             ]
         })
     );
+}
+
+#[test]
+fn gemini_403_billing_disabled_beats_auth_and_clears_retry_after() {
+    let body = json!({
+        "error": {
+            "code": 403,
+            "message": "This API method requires billing to be enabled.",
+            "status": "PERMISSION_DENIED",
+            "details": [
+                {
+                    "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                    "reason": "BILLING_DISABLED"
+                },
+                {
+                    "@type": "type.googleapis.com/google.rpc.RetryInfo",
+                    "retryDelay": "30s"
+                }
+            ]
+        }
+    });
+    let err = crate::gemini::stream::classify_error(Some(403), &body, Some(Duration::from_secs(5)));
+    assert_eq!(err.kind, ErrorKind::InvalidRequest);
+    assert_eq!(
+        err.terminal_rejection,
+        Some(crate::TerminalRejection::SpendLimit)
+    );
+    assert_eq!(err.retry_after, None);
+    assert_eq!(err.code.as_deref(), Some("BILLING_DISABLED"));
+
+    // Plain 403 permission denied without a billing/spend ErrorInfo stays Auth.
+    let plain_403 = json!({
+        "error": {
+            "code": 403,
+            "message": "The caller does not have permission",
+            "status": "PERMISSION_DENIED"
+        }
+    });
+    let auth_err = crate::gemini::stream::classify_error(Some(403), &plain_403, None);
+    assert_eq!(auth_err.kind, ErrorKind::Auth);
+    assert_eq!(auth_err.terminal_rejection, None);
 }
