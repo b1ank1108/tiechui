@@ -318,7 +318,7 @@ async fn list_http_tools_sends_static_headers_and_environment_bearer_token() {
     assert_eq!(list["servers"][0]["tools"][0], "mcp__http__echo");
 }
 
-async fn mount_oauth_mock() -> wiremock::MockServer {
+async fn mount_oauth_mock_with_token_expect(expected_tokens: u64) -> wiremock::MockServer {
     use serde_json::json;
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
@@ -354,10 +354,14 @@ async fn mount_oauth_mock() -> wiremock::MockServer {
         .respond_with(ResponseTemplate::new(200).set_body_json(
             json!({"access_token":"cli-fake-token","token_type":"Bearer","expires_in":3600}),
         ))
-        .expect(1)
+        .expect(expected_tokens)
         .mount(&server)
         .await;
     server
+}
+
+async fn mount_oauth_mock() -> wiremock::MockServer {
+    mount_oauth_mock_with_token_expect(1).await
 }
 
 fn prepare_oauth_profile(base: &str) -> tempfile::TempDir {
@@ -462,6 +466,33 @@ async fn oauth_login_no_browser_manual_paste_retries_mismatch_writes_0600_and_pa
         );
     }
 
+    // Oversized line (> 16 KiB) and invalid UTF-8 line must both recover cleanly.
+    let mut oversized = vec![b'x'; 20 * 1024];
+    oversized.push(b'\n');
+    stdin.write_all(&oversized).await.unwrap();
+    stdin.flush().await.unwrap();
+    let err_line = tokio::time::timeout(std::time::Duration::from_secs(10), stderr.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("expected length prompt on stderr");
+    assert!(
+        err_line.to_ascii_lowercase().contains("length"),
+        "expected length hint, got: {err_line}"
+    );
+
+    stdin.write_all(&[0xff, 0xfe, b'\n']).await.unwrap();
+    stdin.flush().await.unwrap();
+    let err_line = tokio::time::timeout(std::time::Duration::from_secs(10), stderr.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("expected utf-8 prompt on stderr");
+    assert!(
+        err_line.to_ascii_lowercase().contains("utf-8"),
+        "expected utf-8 hint, got: {err_line}"
+    );
+
     let mut valid_callback = reqwest::Url::parse(&fields["redirect_uri"]).unwrap();
     valid_callback.query_pairs_mut().extend_pairs([
         ("code", "fixture-code"),
@@ -518,6 +549,7 @@ async fn oauth_login_no_browser_manual_paste_retries_mismatch_writes_0600_and_pa
             0o600
         );
     }
+    tiechui_config::private::open_read(&token_path).unwrap();
 
     let list = run(temp.path(), temp.path(), &["mcp", "list", "--json"]);
     let list_json: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
@@ -610,4 +642,156 @@ async fn oauth_login_loopback_succeeds_with_eof_stdin_and_open_stdin_without_han
             "loopback login with stdin={stdin_mode} failed: {status:?}"
         );
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn oauth_login_suppresses_tty_echo_on_paste_and_restores_on_exit_and_cancel() {
+    use std::ffi::CStr;
+    use std::io::{Read, Write};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::process::Stdio;
+
+    let open_pty = || -> (OwnedFd, OwnedFd) {
+        let master_fd = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY) };
+        assert!(master_fd >= 0, "posix_openpt failed");
+        let master = unsafe { OwnedFd::from_raw_fd(master_fd) };
+        assert_eq!(unsafe { libc::grantpt(master.as_raw_fd()) }, 0);
+        assert_eq!(unsafe { libc::unlockpt(master.as_raw_fd()) }, 0);
+        let name_ptr = unsafe { libc::ptsname(master.as_raw_fd()) };
+        assert!(!name_ptr.is_null());
+        let slave_path = unsafe { CStr::from_ptr(name_ptr) }.to_owned();
+        let slave_fd = unsafe { libc::open(slave_path.as_ptr(), libc::O_RDWR | libc::O_NOCTTY) };
+        assert!(slave_fd >= 0, "open slave pty failed");
+        let slave = unsafe { OwnedFd::from_raw_fd(slave_fd) };
+        let flags = unsafe { libc::fcntl(master.as_raw_fd(), libc::F_GETFL) };
+        assert_eq!(
+            unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) },
+            0
+        );
+        (master, slave)
+    };
+
+    let echo_enabled = |fd: libc::c_int| -> bool {
+        let mut term = std::mem::MaybeUninit::<libc::termios>::zeroed();
+        assert_eq!(unsafe { libc::tcgetattr(fd, term.as_mut_ptr()) }, 0);
+        let term = unsafe { term.assume_init() };
+        (term.c_lflag & libc::ECHO) != 0
+    };
+
+    let read_until = |master: &OwnedFd, needle: &str| -> String {
+        let mut collected = String::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut file = std::fs::File::from(master.try_clone().unwrap());
+        let mut buf = [0u8; 4096];
+        while std::time::Instant::now() < deadline {
+            match file.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    collected.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    if collected.contains(needle) {
+                        return collected;
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(err) => panic!("pty read error: {err}"),
+            }
+        }
+        panic!("timed out waiting for '{needle}' in PTY output: {collected:?}");
+    };
+
+    // 1. Successful manual paste hides the pasted authorization code and restores ECHO.
+    let server = mount_oauth_mock().await;
+    let temp = prepare_oauth_profile(&server.uri());
+    let (master, slave) = open_pty();
+    assert!(echo_enabled(slave.as_raw_fd()));
+
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_chui"))
+        .env_clear()
+        .envs(env_support::windows_env())
+        .env("HOME", temp.path())
+        .env("TIECHUI_HOME", temp.path())
+        .current_dir(temp.path())
+        .args(["mcp", "login", "fixture", "--no-browser"])
+        .stdin(Stdio::from(slave.try_clone().unwrap()))
+        .stdout(Stdio::from(slave.try_clone().unwrap()))
+        .stderr(Stdio::from(slave.try_clone().unwrap()))
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+
+    let prompt_out = read_until(&master, "press Enter");
+    assert!(
+        !echo_enabled(slave.as_raw_fd()),
+        "ECHO must be disabled while waiting"
+    );
+    let auth_line = prompt_out
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("http://"))
+        .expect("authorization URL line in PTY output");
+    let url = reqwest::Url::parse(auth_line).unwrap();
+    let fields: std::collections::BTreeMap<_, _> = url.query_pairs().into_owned().collect();
+    let mut valid_callback = reqwest::Url::parse(&fields["redirect_uri"]).unwrap();
+    valid_callback.query_pairs_mut().extend_pairs([
+        ("code", "SECRET_CLI_PTY_CODE"),
+        ("state", fields["state"].as_str()),
+    ]);
+
+    let mut master_writer = std::fs::File::from(master.try_clone().unwrap());
+    master_writer
+        .write_all(format!("{valid_callback}\n").as_bytes())
+        .unwrap();
+    master_writer.flush().unwrap();
+
+    let status = tokio::time::timeout(std::time::Duration::from_secs(10), child.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(status.success(), "PTY login failed: {status:?}");
+    let tail_out = read_until(&master, "Logged in to MCP server fixture.");
+    assert!(
+        !tail_out.contains("SECRET_CLI_PTY_CODE"),
+        "authorization code leaked to PTY output: {tail_out:?}"
+    );
+    assert!(
+        echo_enabled(slave.as_raw_fd()),
+        "ECHO must be restored after successful login"
+    );
+
+    // 2. Cancellation via SIGINT also restores ECHO.
+    let server2 = mount_oauth_mock_with_token_expect(0).await;
+    let temp2 = prepare_oauth_profile(&server2.uri());
+    let (master2, slave2) = open_pty();
+    assert!(echo_enabled(slave2.as_raw_fd()));
+
+    let mut child2 = tokio::process::Command::new(env!("CARGO_BIN_EXE_chui"))
+        .env_clear()
+        .envs(env_support::windows_env())
+        .env("HOME", temp2.path())
+        .env("TIECHUI_HOME", temp2.path())
+        .current_dir(temp2.path())
+        .args(["mcp", "login", "fixture", "--no-browser"])
+        .stdin(Stdio::from(slave2.try_clone().unwrap()))
+        .stdout(Stdio::from(slave2.try_clone().unwrap()))
+        .stderr(Stdio::from(slave2.try_clone().unwrap()))
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+
+    let _ = read_until(&master2, "press Enter");
+    assert!(!echo_enabled(slave2.as_raw_fd()));
+    let pid = child2.id().unwrap() as i32;
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGINT) }, 0);
+    let status2 = tokio::time::timeout(std::time::Duration::from_secs(10), child2.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!status2.success());
+    assert!(
+        echo_enabled(slave2.as_raw_fd()),
+        "ECHO must be restored after SIGINT cancellation"
+    );
 }

@@ -46,6 +46,12 @@ pub fn apply_windows_python_io_encoding_default<'a>(
     }
 }
 
+/// Applies the Windows default `PYTHONIOENCODING` to a command whose inherited environment
+/// was cleared via `Command::env_clear()`.
+pub fn apply_windows_python_io_encoding_default_cleared(command: &mut std::process::Command) {
+    apply_windows_python_io_encoding_default(command, std::iter::empty());
+}
+
 #[cfg(windows)]
 pub const WINDOWS_CP_UTF8: u32 = crate::sys::CP_UTF8;
 

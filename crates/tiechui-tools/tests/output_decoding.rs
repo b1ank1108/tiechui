@@ -112,8 +112,8 @@ fn fallback_decoder_flushes_unterminated_lines_over_8kib_without_breaking_chars(
     utf8_bytes.extend_from_slice(&"中".as_bytes()[..2]);
     let mut decoder = FallbackDecoder::with_fallback(Some(mock_gbk_codec()));
     let flushed = decoder.push(&utf8_bytes);
-    assert_eq!(flushed, "中".repeat(2731));
-    assert_eq!(decoder.pending_bytes(), 2);
+    assert_eq!(flushed, "中".repeat(2730));
+    assert_eq!(decoder.pending_bytes(), 5);
     let tail = decoder.push(&"中".as_bytes()[2..]);
     let end = decoder.finish();
     assert_eq!(format!("{flushed}{tail}{end}"), "中".repeat(2732));
@@ -195,4 +195,101 @@ fn output_accumulator_streaming_and_full_output_share_fallback_decoding_contract
     assert!(capped.ends_with("你好\n中文🐈\n"));
     drop(spilled);
     std::fs::remove_file(snap.full_output_path.unwrap()).unwrap();
+}
+
+#[test]
+fn ambiguous_over_8kib_gbk_line_is_chunk_invariant_and_matches_full_output() {
+    let mut line = Vec::with_capacity(8195);
+    for _ in 0..4095 {
+        line.extend_from_slice(&[0xc2, 0xa1]);
+    }
+    line.extend_from_slice(&[0xe4, 0xb8, 0xb5, 0xce, b'\n']);
+    assert_eq!(line.len(), 8195);
+
+    let decode_with_splits = |splits: &[usize]| -> String {
+        let mut decoder = FallbackDecoder::with_fallback(Some(mock_gbk_codec()));
+        let mut out = String::new();
+        let mut start = 0;
+        for &end in splits {
+            out.push_str(&decoder.push(&line[start..end]));
+            start = end;
+        }
+        out.push_str(&decoder.push(&line[start..]));
+        out.push_str(&decoder.finish());
+        out
+    };
+
+    let whole = decode_with_splits(&[]);
+    assert!(
+        whole.ends_with("涓滴\n"),
+        "expected GBK tail '涓滴\\n', got suffix {:?}",
+        &whole[whole.len().saturating_sub(24)..]
+    );
+    assert_eq!(decode_with_splits(&[8193]), whole, "8193+2 split");
+    assert_eq!(decode_with_splits(&[8192]), whole, "8192+3 split");
+    assert_eq!(decode_with_splits(&[8190, 8193]), whole, "8190+3+2 split");
+    assert_eq!(
+        decode_with_splits(&[4096, 8193]),
+        whole,
+        "4096+4097+2 split"
+    );
+
+    let mut byte_by_byte = FallbackDecoder::with_fallback(Some(mock_gbk_codec()));
+    let mut out_1 = String::new();
+    for &b in &line {
+        out_1.push_str(&byte_by_byte.push(&[b]));
+    }
+    out_1.push_str(&byte_by_byte.finish());
+    assert_eq!(out_1, whole, "1-byte chunks");
+
+    let mut acc = OutputAccumulator::with_fallback(Some(mock_gbk_codec()));
+    acc.append(&line[..8193]).unwrap();
+    acc.append(&line[8193..]).unwrap();
+    acc.finish().unwrap();
+    assert_eq!(acc.snapshot().truncation.content, whole);
+    assert_eq!(
+        acc.full_output(STRUCTURED_MAX_BYTES).unwrap(),
+        (whole, false)
+    );
+}
+
+#[test]
+fn structured_truncation_tail_preserves_dbcs_lead_and_trail_boundaries() {
+    for (pair, expected_char, label) in [
+        ([0x81u8, 0x41u8], '丂', "trail-byte-0x41"),
+        ([0xadu8, 0xe6u8], '误', "lead-byte-0xad"),
+    ] {
+        let mut raw = Vec::with_capacity(60_000);
+        for _ in 0..30_000 {
+            raw.extend_from_slice(&pair);
+        }
+        let mut acc = OutputAccumulator::with_fallback(Some(mock_gbk_codec()));
+        acc.append(&raw).unwrap();
+        acc.finish().unwrap();
+        let spill_path = acc.snapshot().full_output_path.unwrap();
+
+        for max_bytes in [1000usize, 1001, 1002, 1003, 1004, 1005] {
+            let (text, truncated) = acc.full_output(max_bytes).unwrap();
+            assert!(truncated, "{label} max_bytes={max_bytes}");
+            let (head, rest) = text.split_once("\n\n[... ").unwrap();
+            let (_, tail) = rest.split_once(" ...]\n\n").unwrap();
+            assert!(!head.is_empty(), "{label} max_bytes={max_bytes}");
+            assert!(!tail.is_empty(), "{label} max_bytes={max_bytes}");
+            assert!(
+                head.chars().all(|c| c == expected_char),
+                "{label} max_bytes={max_bytes}: corrupted head {head:?}"
+            );
+            assert!(
+                tail.chars().all(|c| c == expected_char),
+                "{label} max_bytes={max_bytes}: corrupted tail {tail:?}"
+            );
+            assert!(
+                !tail.contains('A') && !tail.contains('\u{fffd}'),
+                "{label} max_bytes={max_bytes}: unexpected char in tail {tail:?}"
+            );
+        }
+
+        drop(acc);
+        std::fs::remove_file(spill_path).unwrap();
+    }
 }

@@ -4,9 +4,10 @@ use std::sync::Arc;
 use clap::ArgMatches;
 use tiechui_module_mcp::{
     DeclineElicitation, McpModule,
-    oauth::{CallbackError, CallbackHandle, Login, OAuthStore},
+    oauth::{CallbackError, CallbackHandle, Login, MAX_CALLBACK_URL_BYTES, OAuthStore},
 };
 use tiechui_plugin_api::CancellationToken;
+use tiechui_tools::exec::StdinEchoGuard;
 
 fn has_nonempty_env(lookup: &impl Fn(&str) -> Option<String>, key: &str) -> bool {
     lookup(key).is_some_and(|value| !value.trim().is_empty())
@@ -39,21 +40,88 @@ fn write_login_prompt(
     name: &str,
     authorization_url: &str,
     manual_mode: bool,
+    manual_paste_available: bool,
 ) -> Result<(), String> {
-    if manual_mode {
+    if !manual_paste_available {
+        if manual_mode {
+            writeln!(
+                out,
+                "No local browser mode (--no-browser / remote session). Open this URL in a browser on your local machine to authorize {name}:\n{authorization_url}\nWarning: manual stdin callback paste is unavailable; waiting for the local loopback callback only."
+            )
+            .map_err(|e| e.to_string())?;
+        } else {
+            writeln!(
+                out,
+                "Authorize {name} by opening this URL in your browser:\n{authorization_url}\nWarning: manual stdin callback paste is unavailable; waiting for the local loopback callback only."
+            )
+            .map_err(|e| e.to_string())?;
+        }
+    } else if manual_mode {
         writeln!(
             out,
-            "No local browser mode (--no-browser / remote session). Open this URL in a browser on your local machine to authorize {name}:\n{authorization_url}\nAfter authorizing, paste the full redirect URL here and press Enter (or wait for the local callback):"
+            "No local browser mode (--no-browser / remote session). Open this URL in a browser on your local machine to authorize {name}:\n{authorization_url}\nAfter authorizing, paste the full redirect URL here and press Enter (input hidden on TTY; or wait for the local callback):"
         )
         .map_err(|e| e.to_string())?;
     } else {
         writeln!(
             out,
-            "Authorize {name} by opening this URL in your browser:\n{authorization_url}\nWaiting for callback (you can also paste the full redirect URL here and press Enter):"
+            "Authorize {name} by opening this URL in your browser:\n{authorization_url}\nWaiting for callback (you can also paste the full redirect URL here and press Enter; input hidden on TTY):"
         )
         .map_err(|e| e.to_string())?;
     }
     out.flush().map_err(|e| e.to_string())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum BoundedLine {
+    Eof,
+    Line(String),
+    TooLong,
+    InvalidUtf8,
+}
+
+fn read_bounded_line(reader: &mut impl BufRead, max_bytes: usize) -> std::io::Result<BoundedLine> {
+    let mut buf = Vec::new();
+    let mut too_long = false;
+    let mut saw_any = false;
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(chunk) => chunk,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        if available.is_empty() {
+            if !saw_any {
+                return Ok(BoundedLine::Eof);
+            }
+            break;
+        }
+        saw_any = true;
+        let (consume_len, found_newline) = match available.iter().position(|&b| b == b'\n') {
+            Some(pos) => (pos + 1, true),
+            None => (available.len(), false),
+        };
+        if !too_long {
+            let slice = &available[..consume_len];
+            if buf.len() + slice.len() > max_bytes {
+                too_long = true;
+                buf.clear();
+            } else {
+                buf.extend_from_slice(slice);
+            }
+        }
+        reader.consume(consume_len);
+        if found_newline {
+            break;
+        }
+    }
+    if too_long {
+        return Ok(BoundedLine::TooLong);
+    }
+    match String::from_utf8(buf) {
+        Ok(line) => Ok(BoundedLine::Line(line)),
+        Err(_) => Ok(BoundedLine::InvalidUtf8),
+    }
 }
 
 fn read_callback_lines(
@@ -61,13 +129,38 @@ fn read_callback_lines(
     handle: &CallbackHandle,
     err_out: &mut impl Write,
 ) {
-    let mut line = String::new();
+    let max_line_bytes = MAX_CALLBACK_URL_BYTES + 2;
     loop {
-        line.clear();
-        let Ok(count) = reader.read_line(&mut line) else {
+        if handle.is_consumed() {
             break;
+        }
+        let line = match read_bounded_line(&mut reader, max_line_bytes) {
+            Ok(BoundedLine::Eof) | Err(_) => break,
+            Ok(BoundedLine::TooLong) => {
+                if handle.is_consumed() {
+                    break;
+                }
+                let _ = writeln!(
+                    err_out,
+                    "Invalid callback URL: input exceeds maximum length. Paste the full redirect URL and press Enter:"
+                );
+                let _ = err_out.flush();
+                continue;
+            }
+            Ok(BoundedLine::InvalidUtf8) => {
+                if handle.is_consumed() {
+                    break;
+                }
+                let _ = writeln!(
+                    err_out,
+                    "Invalid callback URL: input must be valid UTF-8. Paste the full redirect URL and press Enter:"
+                );
+                let _ = err_out.flush();
+                continue;
+            }
+            Ok(BoundedLine::Line(line)) => line,
         };
-        if count == 0 || handle.is_consumed() {
+        if handle.is_consumed() {
             break;
         }
         let trimmed = line.trim();
@@ -87,14 +180,15 @@ fn read_callback_lines(
     }
 }
 
-fn spawn_stdin_callback_reader(handle: CallbackHandle) {
-    let _ = std::thread::Builder::new()
+fn spawn_stdin_callback_reader(handle: CallbackHandle) -> std::io::Result<()> {
+    std::thread::Builder::new()
         .name("mcp-oauth-stdin".into())
         .spawn(move || {
             let stdin = std::io::stdin();
             let mut stderr = std::io::stderr();
             read_callback_lines(stdin.lock(), &handle, &mut stderr);
-        });
+        })
+        .map(|_| ())
 }
 
 async fn run_login(
@@ -111,12 +205,33 @@ async fn run_login(
     let login = Login::begin(store, &scopes, cancel)
         .await
         .map_err(|e| e.to_string())?;
+    let mut echo_guard = StdinEchoGuard::suppress();
+    let manual_paste_available = match spawn_stdin_callback_reader(login.callback_handle()) {
+        Ok(()) => true,
+        Err(err) => {
+            drop(echo_guard.take());
+            let mut stderr = std::io::stderr().lock();
+            let _ = writeln!(
+                stderr,
+                "Warning: could not start manual callback reader ({err}); waiting for local loopback callback."
+            );
+            let _ = stderr.flush();
+            false
+        }
+    };
     {
         let mut stdout = std::io::stdout().lock();
-        write_login_prompt(&mut stdout, name, &login.authorization_url, manual_mode)?;
+        write_login_prompt(
+            &mut stdout,
+            name,
+            &login.authorization_url,
+            manual_mode,
+            manual_paste_available,
+        )?;
     }
-    spawn_stdin_callback_reader(login.callback_handle());
-    login.finish(cancel).await.map_err(|e| e.to_string())?;
+    let finished = login.finish(cancel).await;
+    drop(echo_guard);
+    finished.map_err(|e| e.to_string())?;
     writeln!(std::io::stdout().lock(), "Logged in to MCP server {name}.").map_err(|e| e.to_string())
 }
 
@@ -248,5 +363,54 @@ mod tests {
             lookup_from(&[("WAYLAND_DISPLAY", "wayland-0")])
         ));
         assert!(!is_remote_or_headless_env(false, lookup_from(&[])));
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn read_bounded_line_caps_length_recovers_from_invalid_utf8_and_handles_eof() {
+        let mut input = Vec::new();
+        input.extend_from_slice(&[b'a'; 64]);
+        input.push(b'\n');
+        input.extend_from_slice(&[0xff, 0xfe, b'\n']);
+        input.extend_from_slice(b"http://127.0.0.1:8080/callback/ok?code=1&state=2\r\n");
+
+        let mut cursor = std::io::Cursor::new(input);
+        assert_eq!(
+            read_bounded_line(&mut cursor, 56).unwrap(),
+            BoundedLine::TooLong
+        );
+        assert_eq!(
+            read_bounded_line(&mut cursor, 56).unwrap(),
+            BoundedLine::InvalidUtf8
+        );
+        assert_eq!(
+            read_bounded_line(&mut cursor, 56).unwrap(),
+            BoundedLine::Line("http://127.0.0.1:8080/callback/ok?code=1&state=2\r\n".into())
+        );
+        assert_eq!(
+            read_bounded_line(&mut cursor, 56).unwrap(),
+            BoundedLine::Eof
+        );
+
+        let mut unterminated_long = std::io::Cursor::new(vec![b'x'; 200]);
+        assert_eq!(
+            read_bounded_line(&mut unterminated_long, 32).unwrap(),
+            BoundedLine::TooLong
+        );
+        assert_eq!(
+            read_bounded_line(&mut unterminated_long, 32).unwrap(),
+            BoundedLine::Eof
+        );
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn login_prompt_updates_message_when_manual_paste_is_unavailable() {
+        let mut out = Vec::new();
+        write_login_prompt(&mut out, "demo", "https://example.test/auth", true, false).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("https://example.test/auth"));
+        assert!(text.contains("manual stdin callback paste is unavailable"));
+        assert!(!text.contains("paste the full redirect URL here"));
     }
 }

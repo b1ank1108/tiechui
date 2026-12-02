@@ -57,21 +57,142 @@ fn git(args: &[String]) -> bool {
     let Some((command, args)) = args.split_first() else {
         return false;
     };
-    let unsafe_output = flagged(args, "", &["--output", "--ext-diff", "--textconv"]);
+    let unsafe_output = flagged(
+        args,
+        "",
+        &[
+            "--output",
+            "--ext-diff",
+            "--textconv",
+            "--pathspec-from-file",
+        ],
+    );
     match command.as_str() {
-        "status" | "diff" | "log" | "show" | "blame" | "ls-files" | "rev-parse" | "rev-list"
-        | "describe" | "cat-file" | "for-each-ref" | "merge-base" | "shortlog" => !unsafe_output,
-        "grep" => !unsafe_output && !flagged(args, "O", &["--open-files-in-pager"]),
+        "status" | "rev-parse" | "rev-list" | "describe" | "for-each-ref" | "merge-base" => {
+            !unsafe_output
+        }
+        "cat-file" => {
+            !unsafe_output && !flagged(args, "", &["--filters", "--batch", "--batch-check"])
+        }
+        "diff" => !unsafe_output && !flagged(args, "O", &["--no-index"]),
+        "log" | "show" | "shortlog" => !unsafe_output && !flagged(args, "O", &[]),
+        "blame" => !unsafe_output && !flagged(args, "", &["--contents", "--ignore-revs-file"]),
+        "ls-files" => {
+            !unsafe_output && !flagged(args, "X", &["--exclude-from", "--exclude-per-directory"])
+        }
+        "grep" => {
+            !unsafe_output
+                && !flagged(
+                    args,
+                    "Of",
+                    &[
+                        "--open-files-in-pager",
+                        "--file",
+                        "--no-index",
+                        "--untracked",
+                    ],
+                )
+        }
         "worktree" => args.first().is_some_and(|a| a == "list"),
         "stash" => args.first().is_some_and(|a| a == "list" || a == "show") && !unsafe_output,
-        "config" => args.first().is_some_and(|a| {
-            matches!(
-                a.as_str(),
-                "--get" | "--get-all" | "--get-regexp" | "--list" | "-l"
-            )
-        }),
+        "config" => git_config_read_only(args),
         _ => false,
     }
+}
+
+fn git_config_read_only(args: &[String]) -> bool {
+    let Some(first) = args.first() else {
+        return false;
+    };
+    if !matches!(
+        first.as_str(),
+        "--get" | "--get-all" | "--get-regexp" | "--list" | "-l"
+    ) {
+        return false;
+    }
+    if flagged(
+        args,
+        "e",
+        &[
+            "--global",
+            "--system",
+            "--blob",
+            "--worktree",
+            "--includes",
+            "--edit",
+            "--unset",
+            "--unset-all",
+            "--add",
+            "--replace-all",
+            "--rename-section",
+            "--remove-section",
+            "--set",
+            "--set-all",
+        ],
+    ) {
+        return false;
+    }
+    let mut file_count = 0usize;
+    let mut at = 0;
+    while let Some(arg) = args.get(at) {
+        if arg == "--" {
+            return true;
+        }
+        if matches!(
+            arg.as_str(),
+            "--get"
+                | "--get-all"
+                | "--get-regexp"
+                | "--list"
+                | "-l"
+                | "--local"
+                | "--no-includes"
+                | "--null"
+                | "-z"
+                | "--name-only"
+                | "--show-origin"
+                | "--show-scope"
+                | "--bool"
+                | "--int"
+                | "--bool-or-int"
+                | "--path"
+                | "--expiry-date"
+                | "--fixed-value"
+                | "--all"
+        ) {
+            at += 1;
+        } else if let Some(val) = arg
+            .strip_prefix("--file=")
+            .or_else(|| (arg.starts_with("-f") && arg.len() > 2).then(|| &arg[2..]))
+        {
+            if val.is_empty() || val == "-" {
+                return false;
+            }
+            file_count += 1;
+            at += 1;
+        } else if matches!(arg.as_str(), "-f" | "--file") {
+            let Some(val) = args.get(at + 1) else {
+                return false;
+            };
+            if val.is_empty() || val == "-" || val.starts_with('-') {
+                return false;
+            }
+            file_count += 1;
+            at += 2;
+        } else if matches!(arg.as_str(), "--type" | "--default") {
+            if args.get(at + 1).is_none() {
+                return false;
+            }
+            at += 2;
+        } else if arg.starts_with("--type=") || arg.starts_with("--default=") {
+            at += 1;
+        } else if arg.starts_with('-') {
+            return false;
+        } else {
+            at += 1;
+        }
+    }
+    file_count <= 1
 }
 
 /// Whether a short flag (also inside a cluster) or a long flag, including any
@@ -145,6 +266,20 @@ mod tests {
             "git log --ext-diff",
             "git grep -O needle",
             "git config user.name x",
+            "git config --list --global",
+            "git config --list --system",
+            "git config --list --blob HEAD:.gitmodules",
+            "git config --list --worktree",
+            "git config --list --glob",
+            "git config --list --sys",
+            "git config --list -f -",
+            "git config --list -f",
+            "git diff --no-index a b",
+            "git diff -O orderfile",
+            "git grep -f patterns.txt needle",
+            "git blame --contents other.txt a.txt",
+            "git ls-files -X excludes.txt",
+            "git log --pathspec-from-file=paths.txt",
             "git stash drop",
             "git commit -m x",
             "tree -o out",
@@ -168,12 +303,20 @@ mod tests {
             let program = crate::bash::inspect(command, &root, &root, &cancel).unwrap();
             !program.units.is_empty() && program.units.iter().all(super::read_only_unit)
         };
-        for command in ["Get-Content README.md", "Get-Location"] {
+        for command in [
+            r#"pwsh -NoProfile -Command "Get-Content README.md""#,
+            r#"pwsh -NoProfile -Command "Get-Location""#,
+            r#"powershell -NoProfile -Command "Get-Content README.md""#,
+        ] {
             assert!(inspect_ro(command), "{command}");
         }
         for command in [
-            "Get-Content Env:PATH",
-            "Get-Content *.env",
+            "Get-Content README.md",
+            "Get-Location",
+            "Write-Output \u{2018}$(echo pwned)\u{2019}",
+            r#"./pwsh -NoProfile -Command "Get-Location""#,
+            r#"pwsh -NoProfile -Command "Get-Content Env:PATH""#,
+            r#"pwsh -NoProfile -Command "Get-Content *.env""#,
             "powershell -EncodedCommand abc",
             r"G\et-Content README.md",
             "c=Get-Content; $c README.md",

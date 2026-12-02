@@ -78,33 +78,28 @@ impl Inspector<'_> {
     }
 
     fn parse(&mut self, source: &str, cwd: &Path, depth: usize) -> Result<(), ToolError> {
+        let mut cwd_state = BashCwd::new(cwd);
+        self.parse_with_cwd(source, &mut cwd_state, depth)
+    }
+
+    fn parse_with_cwd(
+        &mut self,
+        source: &str,
+        cwd: &mut BashCwd,
+        depth: usize,
+    ) -> Result<(), ToolError> {
         self.check_limits(source, depth)?;
-        let ps = crate::powershell::looks_like_powershell(source);
-        if ps {
-            let outcome = crate::powershell::inspect_standalone(
-                source,
-                cwd,
-                self.home,
-                self.cancel,
-                &mut self.program,
-                depth,
-            )?;
-            if outcome.read_only {
-                return Ok(());
-            }
-            self.inspect_fallbacks(outcome.fallbacks, depth)?;
-        }
-        self.inspect_posix(source, cwd, depth, ps)
+        self.inspect_posix(source, cwd, depth)
     }
 
     fn inspect_fallbacks(
         &mut self,
-        fallbacks: Vec<(String, PathBuf)>,
+        fallbacks: Vec<crate::powershell::FallbackCommand>,
         depth: usize,
     ) -> Result<(), ToolError> {
-        for (payload, inner_cwd) in fallbacks {
-            self.check_limits(&payload, depth + 1)?;
-            self.inspect_posix(&payload, &inner_cwd, depth + 1, true)?;
+        for fallback in fallbacks {
+            let mut inner_cwd = BashCwd::from_optional(fallback.cwd, fallback.base);
+            self.parse_with_cwd(&fallback.payload, &mut inner_cwd, depth + 1)?;
         }
         Ok(())
     }
@@ -112,9 +107,8 @@ impl Inspector<'_> {
     fn inspect_posix(
         &mut self,
         source: &str,
-        cwd: &Path,
+        cwd: &mut BashCwd,
         depth: usize,
-        skip_ps: bool,
     ) -> Result<(), ToolError> {
         let mut progress = |_: &tree_sitter::ParseState| self.cancel.is_cancelled();
         let tree = self
@@ -126,8 +120,7 @@ impl Inspector<'_> {
             )
             .ok_or_else(|| ToolError("Permission shell parser unavailable".into()))?;
         self.program.unresolved |= tree.root_node().has_error();
-        let mut cwd = cwd.to_owned();
-        self.walk(tree.root_node(), source, &mut cwd, depth, skip_ps)?;
+        self.walk(tree.root_node(), source, cwd, depth)?;
         Ok(())
     }
 
@@ -135,9 +128,8 @@ impl Inspector<'_> {
         &mut self,
         node: Node<'_>,
         source: &str,
-        cwd: &mut PathBuf,
+        cwd: &mut BashCwd,
         depth: usize,
-        skip_ps: bool,
     ) -> Result<(), ToolError> {
         super::check(self.cancel)?;
         match node.kind() {
@@ -150,18 +142,94 @@ impl Inspector<'_> {
                     }
                 }
             }
-            "command" => self.command(node, source, cwd, depth, skip_ps)?,
+            "command" => self.command(node, source, cwd, depth)?,
             "file_redirect" => self.file_redirect(node, source, cwd)?,
+            "subshell" | "command_substitution" => {
+                let mut sub_cwd = cwd.clone();
+                let mut cursor = node.walk();
+                for child in node.named_children(&mut cursor) {
+                    self.walk(child, source, &mut sub_cwd, depth)?;
+                }
+                return Ok(());
+            }
+            "list" => return self.walk_list(node, source, cwd, depth),
+            "if_statement"
+            | "while_statement"
+            | "for_statement"
+            | "c_style_for_statement"
+            | "case_statement"
+            | "function_definition"
+            | "pipeline" => {
+                let before = cwd.clone();
+                let mut cursor = node.walk();
+                for child in node.named_children(&mut cursor) {
+                    self.walk(child, source, cwd, depth)?;
+                }
+                if *cwd != before {
+                    cwd.mark_unknown();
+                }
+                return Ok(());
+            }
             _ => {}
         }
         let mut cursor = node.walk();
         for child in node.named_children(&mut cursor) {
-            self.walk(child, source, cwd, depth, skip_ps)?;
+            self.walk(child, source, cwd, depth)?;
         }
         Ok(())
     }
 
-    fn file_redirect(&mut self, node: Node<'_>, source: &str, cwd: &Path) -> Result<(), ToolError> {
+    fn walk_list(
+        &mut self,
+        node: Node<'_>,
+        source: &str,
+        cwd: &mut BashCwd,
+        depth: usize,
+    ) -> Result<(), ToolError> {
+        let mut cursor = node.walk();
+        let is_or = node
+            .children(&mut cursor)
+            .any(|child| !child.is_named() && node_text(child, source) == "||");
+        let mut cursor = node.walk();
+        let children: Vec<_> = node.named_children(&mut cursor).collect();
+        if children.len() != 2 {
+            let before = cwd.clone();
+            for child in children {
+                self.walk(child, source, cwd, depth)?;
+            }
+            if *cwd != before {
+                cwd.mark_unknown();
+            }
+            return Ok(());
+        }
+        if is_or {
+            let before = cwd.clone();
+            self.walk(children[0], source, cwd, depth)?;
+            let mut right_cwd = before.clone();
+            if *cwd != before {
+                right_cwd.mark_unknown();
+            }
+            self.walk(children[1], source, &mut right_cwd, depth)?;
+            if *cwd != before || right_cwd != before {
+                cwd.mark_unknown();
+            }
+        } else {
+            self.walk(children[0], source, cwd, depth)?;
+            let after_left = cwd.clone();
+            self.walk(children[1], source, cwd, depth)?;
+            if *cwd != after_left {
+                cwd.mark_unknown();
+            }
+        }
+        Ok(())
+    }
+
+    fn file_redirect(
+        &mut self,
+        node: Node<'_>,
+        source: &str,
+        cwd: &BashCwd,
+    ) -> Result<(), ToolError> {
         let op_node = redirect_operator(node, source);
         let op = op_node
             .map(|child| node_text(child, source))
@@ -208,7 +276,7 @@ impl Inspector<'_> {
         dest: Option<Node<'_>>,
         source: &str,
         value: &str,
-        cwd: &Path,
+        cwd: &BashCwd,
         write: bool,
     ) -> Result<(), ToolError> {
         let direction = if write { "write" } else { "read" };
@@ -221,13 +289,32 @@ impl Inspector<'_> {
         Ok(())
     }
 
-    fn path(&mut self, value: &str, cwd: &Path, direction: &'static str) -> Result<(), ToolError> {
+    fn path(
+        &mut self,
+        value: &str,
+        cwd: &BashCwd,
+        direction: &'static str,
+    ) -> Result<(), ToolError> {
+        let resolved_cwd = match &cwd.current {
+            Some(dir) => dir.as_path(),
+            None if is_absolute_or_home(value) => cwd.base.as_path(),
+            None => {
+                if direction == "write" {
+                    self.program.unresolved_write = true;
+                }
+                return Ok(());
+            }
+        };
         if self.program.paths.len() >= 8192 {
             return Err(ToolError("Permission shell path limit reached".into()));
         }
-        self.program
-            .paths
-            .push(Access::new(value, cwd, self.home, None, direction)?);
+        self.program.paths.push(Access::new(
+            value,
+            resolved_cwd,
+            self.home,
+            None,
+            direction,
+        )?);
         Ok(())
     }
 
@@ -235,9 +322,8 @@ impl Inspector<'_> {
         &mut self,
         node: Node<'_>,
         source: &str,
-        cwd: &mut PathBuf,
+        cwd: &mut BashCwd,
         depth: usize,
-        skip_ps: bool,
     ) -> Result<(), ToolError> {
         let mut cursor = node.walk();
         let has_env = node
@@ -261,24 +347,16 @@ impl Inspector<'_> {
             return Ok(());
         }
         let typed = node_text(node, source);
-        let ps_scan = if skip_ps {
-            PsScan::AlreadyInspected
-        } else if typed != source {
-            PsScan::TryNested
-        } else {
-            PsScan::NotPowershell
-        };
-        self.words(&words, typed, cwd, depth, has_env, ps_scan)
+        self.words(&words, typed, cwd, depth, has_env)
     }
 
     fn words(
         &mut self,
         words: &[Word],
         typed: &str,
-        cwd: &mut PathBuf,
+        cwd: &mut BashCwd,
         depth: usize,
         has_env: bool,
-        ps_scan: PsScan,
     ) -> Result<(), ToolError> {
         super::check(self.cancel)?;
         if depth >= 32 || self.program.units.len() >= 8192 {
@@ -289,11 +367,6 @@ impl Inspector<'_> {
         let Some(first) = words.first() else {
             return Ok(());
         };
-        let NestedPs::Continue { ps_inspected } =
-            self.try_nested_powershell(ps_scan, typed, cwd, depth)?
-        else {
-            return Ok(());
-        };
         let head = command_head(first);
         let meta = CommandMeta {
             head,
@@ -301,48 +374,24 @@ impl Inspector<'_> {
             payload: payload_index(head, words),
             has_env,
         };
-        self.program
-            .units
-            .push(build_command_unit(first, words, typed, &meta));
+        self.program.units.push(build_command_unit(
+            first,
+            words,
+            typed,
+            &meta,
+            cwd.current.is_some(),
+        ));
         self.expand_wrapper(&meta, words, cwd, depth)?;
         if skips_outer_operands(head, meta.inline) {
             return Ok(());
         }
-        self.extract_operands(head, words, cwd, ps_inspected)
-    }
-
-    fn try_nested_powershell(
-        &mut self,
-        ps_scan: PsScan,
-        typed: &str,
-        cwd: &Path,
-        depth: usize,
-    ) -> Result<NestedPs, ToolError> {
-        if !matches!(ps_scan, PsScan::TryNested) || !crate::powershell::looks_like_powershell(typed)
-        {
-            return Ok(NestedPs::Continue {
-                ps_inspected: matches!(ps_scan, PsScan::AlreadyInspected),
-            });
-        }
-        let outcome = crate::powershell::inspect_standalone(
-            typed,
-            cwd,
-            self.home,
-            self.cancel,
-            &mut self.program,
-            depth,
-        )?;
-        if outcome.read_only {
-            return Ok(NestedPs::ReadOnly);
-        }
-        self.inspect_fallbacks(outcome.fallbacks, depth)?;
-        Ok(NestedPs::Continue { ps_inspected: true })
+        self.extract_operands(head, words, cwd)
     }
 
     fn expand_powershell_wrapper(
         &mut self,
         words: &[Word],
-        cwd: &Path,
+        cwd: &BashCwd,
         depth: usize,
         has_env: bool,
     ) -> Result<(), ToolError> {
@@ -350,7 +399,8 @@ impl Inspector<'_> {
         let pairs = word_pairs(words);
         let outcome = crate::powershell::inspect_wrapper_words(
             &pairs,
-            cwd,
+            cwd.current.as_deref(),
+            &cwd.base,
             self.home,
             self.cancel,
             &mut self.program,
@@ -367,7 +417,7 @@ impl Inspector<'_> {
         &mut self,
         meta: &CommandMeta<'_>,
         words: &[Word],
-        cwd: &mut PathBuf,
+        cwd: &mut BashCwd,
         depth: usize,
     ) -> Result<(), ToolError> {
         if crate::powershell::is_wrapper_name(meta.head) {
@@ -379,13 +429,14 @@ impl Inspector<'_> {
                 .map(|w| w.value.as_deref().unwrap_or(&w.raw))
                 .collect::<Vec<_>>()
                 .join(" ");
-            return self.parse(&text, cwd, depth + 1);
+            return self.parse_with_cwd(&text, cwd, depth + 1);
         }
         if meta.head == "find" {
             return self.expand_find(&words[1..], cwd, depth);
         }
         if let Some(text) = meta.inline.and_then(|at| words.get(at)?.value.as_deref()) {
-            return self.parse(text, cwd, depth + 1);
+            let mut inner_cwd = cwd.clone();
+            return self.parse_with_cwd(text, &mut inner_cwd, depth + 1);
         }
         self.expand_outer_wrapper(meta.head, words, meta.payload, cwd, depth)
     }
@@ -395,7 +446,7 @@ impl Inspector<'_> {
         head: &str,
         words: &[Word],
         payload: Option<usize>,
-        cwd: &mut PathBuf,
+        cwd: &mut BashCwd,
         depth: usize,
     ) -> Result<(), ToolError> {
         let limit = payload.unwrap_or(words.len());
@@ -413,23 +464,16 @@ impl Inspector<'_> {
         } else {
             &mut inner_cwd
         };
-        self.words(
-            &words[at..],
-            &text,
-            target_cwd,
-            depth + 1,
-            false,
-            PsScan::TryNested,
-        )
+        self.words(&words[at..], &text, target_cwd, depth + 1, false)
     }
 
     fn wrapper_cwd(
         &mut self,
         head: &str,
         prefix: &[Word],
-        cwd: &Path,
-    ) -> Result<PathBuf, ToolError> {
-        let mut inner = cwd.to_owned();
+        cwd: &BashCwd,
+    ) -> Result<BashCwd, ToolError> {
+        let mut inner = cwd.clone();
         let Some(short) = wrapper_chdir_short(head) else {
             return Ok(inner);
         };
@@ -447,7 +491,7 @@ impl Inspector<'_> {
         Ok(inner)
     }
 
-    fn expand_find(&mut self, args: &[Word], cwd: &Path, depth: usize) -> Result<(), ToolError> {
+    fn expand_find(&mut self, args: &[Word], cwd: &BashCwd, depth: usize) -> Result<(), ToolError> {
         let clauses = find_exec_clauses(args);
         if clauses.is_empty() {
             return Ok(());
@@ -464,44 +508,40 @@ impl Inspector<'_> {
             if clause.exec_dir {
                 for root in &roots {
                     let mut root_cwd = self.find_exec_cwd(root, cwd)?;
-                    self.words(
-                        clause.words,
-                        &text,
-                        &mut root_cwd,
-                        depth + 1,
-                        false,
-                        PsScan::TryNested,
-                    )?;
+                    self.words(clause.words, &text, &mut root_cwd, depth + 1, false)?;
                 }
             } else {
-                let mut clause_cwd = cwd.to_owned();
-                self.words(
-                    clause.words,
-                    &text,
-                    &mut clause_cwd,
-                    depth + 1,
-                    false,
-                    PsScan::TryNested,
-                )?;
+                let mut clause_cwd = cwd.clone();
+                self.words(clause.words, &text, &mut clause_cwd, depth + 1, false)?;
             }
         }
         Ok(())
     }
 
-    fn find_exec_cwd(&self, root: &str, cwd: &Path) -> Result<PathBuf, ToolError> {
-        let mut dir = Access::new(root, cwd, self.home, None, "read")?.lexical;
+    fn find_exec_cwd(&self, root: &str, cwd: &BashCwd) -> Result<BashCwd, ToolError> {
+        let mut out = cwd.clone();
+        let base = match &cwd.current {
+            Some(dir) => dir.as_path(),
+            None if is_absolute_or_home(root) => cwd.base.as_path(),
+            None => {
+                out.mark_unknown();
+                return Ok(out);
+            }
+        };
+        let mut dir = Access::new(root, base, self.home, None, "read")?.lexical;
         if dir.is_file()
             && let Some(parent) = dir.parent()
         {
             dir = parent.to_owned();
         }
-        Ok(dir)
+        out.set_known(dir);
+        Ok(out)
     }
 
     fn emit_operand(
         &mut self,
         value: &str,
-        cwd: &Path,
+        cwd: &BashCwd,
         direction: &'static str,
     ) -> Result<(), ToolError> {
         if value.is_empty()
@@ -520,8 +560,7 @@ impl Inspector<'_> {
         &mut self,
         head: &str,
         words: &[Word],
-        cwd: &mut PathBuf,
-        ps_inspected: bool,
+        cwd: &mut BashCwd,
     ) -> Result<(), ToolError> {
         let args = &words[1..];
         if head == "git" {
@@ -530,24 +569,77 @@ impl Inspector<'_> {
         for (value, direction) in command_operands(head, args) {
             self.emit_operand(value, cwd, direction)?;
         }
-        if matches!(head, "cd" | "pushd")
-            && let Some(path) = positional_args(args, "", &[]).into_iter().flatten().next()
-        {
-            *cwd = Access::new(path, cwd, self.home, None, "read")?.lexical;
+        match head {
+            "cd" => self.apply_bash_cd(args, cwd)?,
+            "pushd" => self.apply_bash_pushd(args, cwd)?,
+            "popd" => self.apply_bash_popd(args, cwd),
+            _ => {}
         }
-        let pairs = word_pairs(words);
-        crate::powershell::extract_decoded_command(
-            head,
-            &pairs,
-            cwd,
-            self.home,
-            &mut self.program,
-            ps_inspected,
-        )
+        Ok(())
     }
 
-    fn git_operands(&mut self, args: &[Word], cwd: &Path) -> Result<(), ToolError> {
-        let mut git_cwd = cwd.to_owned();
+    fn apply_bash_cd(&self, args: &[Word], cwd: &mut BashCwd) -> Result<(), ToolError> {
+        let mut pos = Vec::new();
+        let mut literal = false;
+        for word in args {
+            let token = word.value.as_deref().unwrap_or(&word.raw);
+            if !literal && token == "--" {
+                literal = true;
+            } else if !literal && is_cd_flag(token) {
+                continue;
+            } else {
+                pos.push(word.value.as_deref());
+            }
+        }
+        if pos.is_empty() {
+            cwd.set_known(self.home.to_owned());
+        } else if pos.len() == 1
+            && let Some(dir) = pos[0]
+            && dir != "-"
+        {
+            cwd.chdir(dir, self.home)?;
+        } else {
+            cwd.mark_unknown();
+        }
+        Ok(())
+    }
+
+    fn apply_bash_pushd(&self, args: &[Word], cwd: &mut BashCwd) -> Result<(), ToolError> {
+        let mut pos = Vec::new();
+        let mut literal = false;
+        for word in args {
+            let token = word.value.as_deref().unwrap_or(&word.raw);
+            if !literal && token == "--" {
+                literal = true;
+            } else if !literal && (token == "-n" || is_dir_stack_index(token)) {
+                cwd.mark_unknown();
+                return Ok(());
+            } else {
+                pos.push(word.value.as_deref());
+            }
+        }
+        if pos.is_empty() {
+            cwd.swap_top();
+        } else if pos.len() == 1
+            && let Some(dir) = pos[0]
+        {
+            cwd.pushd(dir, self.home)?;
+        } else {
+            cwd.mark_unknown();
+        }
+        Ok(())
+    }
+
+    fn apply_bash_popd(&self, args: &[Word], cwd: &mut BashCwd) {
+        if args.is_empty() {
+            cwd.popd();
+        } else {
+            cwd.mark_unknown();
+        }
+    }
+
+    fn git_operands(&mut self, args: &[Word], cwd: &BashCwd) -> Result<(), ToolError> {
+        let mut git_cwd = cwd.clone();
         let Some((sub, rest)) = self.scan_git_globals(args, &mut git_cwd)? else {
             return Ok(());
         };
@@ -560,7 +652,7 @@ impl Inspector<'_> {
     fn scan_git_globals<'b>(
         &mut self,
         args: &'b [Word],
-        git_cwd: &mut PathBuf,
+        git_cwd: &mut BashCwd,
     ) -> Result<Option<(&'b str, &'b [Word])>, ToolError> {
         let mut at = 0;
         while at < args.len() {
@@ -584,14 +676,108 @@ impl Inspector<'_> {
     fn apply_chdir(
         &mut self,
         dir: Option<&str>,
-        target_cwd: &mut PathBuf,
+        target_cwd: &mut BashCwd,
     ) -> Result<(), ToolError> {
         if let Some(dir) = dir {
             self.emit_operand(dir, target_cwd, "read")?;
-            *target_cwd = target_cwd.join(crate::policy::expand_home(dir, self.home));
+            target_cwd.chdir(dir, self.home)?;
+        } else {
+            target_cwd.mark_unknown();
         }
         Ok(())
     }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct BashCwd {
+    base: PathBuf,
+    current: Option<PathBuf>,
+    stack: Vec<Option<PathBuf>>,
+}
+
+impl BashCwd {
+    fn new(cwd: &Path) -> Self {
+        Self {
+            base: cwd.to_owned(),
+            current: Some(cwd.to_owned()),
+            stack: Vec::new(),
+        }
+    }
+
+    fn from_optional(current: Option<PathBuf>, base: PathBuf) -> Self {
+        Self {
+            base,
+            current,
+            stack: Vec::new(),
+        }
+    }
+
+    fn mark_unknown(&mut self) {
+        self.current = None;
+        self.stack.clear();
+    }
+
+    fn set_known(&mut self, dir: PathBuf) {
+        self.current = Some(dir);
+    }
+
+    fn chdir(&mut self, path: &str, home: &Path) -> Result<(), ToolError> {
+        let resolved_base = match &self.current {
+            Some(dir) => dir.as_path(),
+            None if is_absolute_or_home(path) => self.base.as_path(),
+            None => return Ok(()),
+        };
+        self.current = Some(Access::new(path, resolved_base, home, None, "read")?.lexical);
+        Ok(())
+    }
+
+    fn pushd(&mut self, path: &str, home: &Path) -> Result<(), ToolError> {
+        self.stack.push(self.current.clone());
+        self.chdir(path, home)
+    }
+
+    fn popd(&mut self) {
+        if let Some(saved) = self.stack.pop() {
+            self.current = saved;
+        } else {
+            self.mark_unknown();
+        }
+    }
+
+    fn swap_top(&mut self) {
+        if let Some(top) = self.stack.pop() {
+            let prev = std::mem::replace(&mut self.current, top);
+            self.stack.push(prev);
+        } else {
+            self.mark_unknown();
+        }
+    }
+}
+
+fn is_cd_flag(token: &str) -> bool {
+    token.strip_prefix('-').is_some_and(|rest| {
+        !rest.is_empty() && rest.chars().all(|c| matches!(c, 'L' | 'P' | 'e' | '@'))
+    })
+}
+
+fn is_dir_stack_index(token: &str) -> bool {
+    token
+        .strip_prefix(['+', '-'])
+        .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
+}
+
+fn is_absolute_or_home(value: &str) -> bool {
+    value.starts_with('/')
+        || value == "~"
+        || value.starts_with("~/")
+        || value.starts_with("~\\")
+        || {
+            let bytes = value.as_bytes();
+            bytes.len() >= 3
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && matches!(bytes[2], b'/' | b'\\')
+        }
 }
 
 fn redirect_operator<'a>(node: Node<'a>, source: &str) -> Option<Node<'a>> {
@@ -1366,6 +1552,7 @@ fn find_predicate_operands<'a>(
 
 fn git_subcommand_operands<'a>(sub: &str, args: &'a [Word]) -> Vec<(&'a str, &'static str)> {
     let mut out = git_output_flags(sub, args);
+    out.extend(git_read_input_flags(sub, args));
     match sub {
         "diff" if has_flag_before_ddash(args, "--no-index") => {
             out.extend(
@@ -1413,6 +1600,64 @@ fn git_subcommand_operands<'a>(sub: &str, args: &'a [Word]) -> Vec<(&'a str, &'s
         _ => {}
     }
     out
+}
+
+fn git_read_input_flags<'a>(sub: &str, args: &'a [Word]) -> Vec<(&'a str, &'static str)> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while let Some(word) = args.get(at) {
+        if word.value.as_deref() == Some("--") {
+            break;
+        }
+        if let Some((step, path)) = flag_value(args, at, None, Some("pathspec-from-file")) {
+            if let Some(path) = path {
+                out.push((path, "read"));
+            }
+            at += step;
+            continue;
+        }
+        let matched = match sub {
+            "config" => flag_value(args, at, Some(('f', "f")), Some("file"))
+                .or_else(|| git_long_prefix_flag_value(args, at, "file", 3)),
+            "grep" => flag_value(args, at, Some(('f', "efmABC")), Some("file")),
+            "blame" => flag_value(args, at, None, Some("contents"))
+                .or_else(|| flag_value(args, at, None, Some("ignore-revs-file"))),
+            "ls-files" => flag_value(args, at, Some(('X', "X")), Some("exclude-from"))
+                .or_else(|| flag_value(args, at, None, Some("exclude-per-directory"))),
+            "diff" | "log" | "show" | "shortlog" => flag_value(args, at, Some(('O', "O")), None),
+            _ => None,
+        };
+        if let Some((step, path)) = matched {
+            if let Some(path) = path {
+                out.push((path, "read"));
+            }
+            at += step;
+        } else {
+            at += 1;
+        }
+    }
+    out
+}
+
+fn git_long_prefix_flag_value<'a>(
+    args: &'a [Word],
+    at: usize,
+    canonical: &str,
+    min_prefix: usize,
+) -> Option<(usize, Option<&'a str>)> {
+    let token = args.get(at)?.value.as_deref()?;
+    let rest = token.strip_prefix("--")?;
+    let (name, inline) = match rest.split_once('=') {
+        Some((n, v)) => (n, Some(v)),
+        None => (rest, None),
+    };
+    if name.len() < min_prefix || !canonical.starts_with(name) {
+        return None;
+    }
+    match inline {
+        Some(v) => Some((1, Some(v))),
+        None => Some((2, args.get(at + 1).and_then(|w| w.value.as_deref()))),
+    }
 }
 
 fn git_output_flags<'a>(sub: &str, args: &'a [Word]) -> Vec<(&'a str, &'static str)> {
@@ -1545,18 +1790,6 @@ fn uniq_operands(args: &[Word]) -> Vec<(&str, &'static str)> {
     out
 }
 
-#[derive(Clone, Copy)]
-enum PsScan {
-    AlreadyInspected,
-    TryNested,
-    NotPowershell,
-}
-
-enum NestedPs {
-    Continue { ps_inspected: bool },
-    ReadOnly,
-}
-
 struct CommandMeta<'a> {
     head: &'a str,
     inline: Option<usize>,
@@ -1569,13 +1802,19 @@ struct Word {
     value: Option<String>,
 }
 
-fn build_command_unit(first: &Word, words: &[Word], typed: &str, meta: &CommandMeta<'_>) -> Unit {
+fn build_command_unit(
+    first: &Word,
+    words: &[Word],
+    typed: &str,
+    meta: &CommandMeta<'_>,
+    cwd_known: bool,
+) -> Unit {
     let values = unit_values(first, meta.head, &words[1..], typed);
     let wrapper = is_wrapper(meta.head, words, meta.payload, meta.inline);
     let argv: Option<Vec<String>> = (!meta.has_env)
         .then(|| words.iter().map(|w| w.value.clone()).collect())
         .flatten();
-    let read_only = if crate::powershell::is_wrapper_name(meta.head) {
+    let read_only = if !cwd_known || crate::powershell::is_wrapper_name(meta.head) {
         ReadOnlyVerdict::Explicit(false)
     } else {
         ReadOnlyVerdict::DeferToPosix

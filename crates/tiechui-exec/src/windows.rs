@@ -8,8 +8,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 use tokio::process::{Child, Command};
-use windows_sys::Win32::Foundation::HANDLE;
+use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Globalization::{CP_UTF8 as WIN32_CP_UTF8, GetACP, MultiByteToWideChar};
+use windows_sys::Win32::System::Console::{
+    ENABLE_ECHO_INPUT, GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE, SetConsoleMode,
+};
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
@@ -158,9 +161,8 @@ fn apply_default_env(command: &mut std::process::Command) {
 }
 
 impl Tree {
-    pub fn spawn(command: &mut Command) -> io::Result<(Child, Self)> {
+    fn spawn_prepared(command: &mut Command) -> io::Result<(Child, Self)> {
         let job = job()?;
-        apply_default_env(command.as_std_mut());
         let mut child = command
             .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED)
             .spawn()?;
@@ -174,13 +176,22 @@ impl Tree {
         Ok((child, Self { job, armed: true }))
     }
 
-    /// Blocking variant for synchronous callers outside a runtime.
-    pub fn spawn_std(
+    pub fn spawn(command: &mut Command) -> io::Result<(Child, Self)> {
+        apply_default_env(command.as_std_mut());
+        Self::spawn_prepared(command)
+    }
+
+    /// Spawns a command whose inherited environment was cleared via `Command::env_clear()`.
+    pub fn spawn_cleared(command: &mut Command) -> io::Result<(Child, Self)> {
+        crate::execute::apply_windows_python_io_encoding_default_cleared(command.as_std_mut());
+        Self::spawn_prepared(command)
+    }
+
+    fn spawn_std_prepared(
         command: &mut std::process::Command,
     ) -> io::Result<(std::process::Child, Self)> {
         use std::os::windows::process::CommandExt;
         let job = job()?;
-        apply_default_env(command);
         let mut child = command
             .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED)
             .spawn()?;
@@ -189,6 +200,22 @@ impl Tree {
             return Err(error);
         }
         Ok((child, Self { job, armed: true }))
+    }
+
+    /// Blocking variant for synchronous callers outside a runtime.
+    pub fn spawn_std(
+        command: &mut std::process::Command,
+    ) -> io::Result<(std::process::Child, Self)> {
+        apply_default_env(command);
+        Self::spawn_std_prepared(command)
+    }
+
+    /// Blocking variant for commands whose inherited environment was cleared via `Command::env_clear()`.
+    pub fn spawn_std_cleared(
+        command: &mut std::process::Command,
+    ) -> io::Result<(std::process::Child, Self)> {
+        crate::execute::apply_windows_python_io_encoding_default_cleared(command);
+        Self::spawn_std_prepared(command)
     }
 
     /// Windows has no graceful group signal; the job is terminated.
@@ -221,6 +248,43 @@ impl Drop for Tree {
         if self.armed {
             let _ = self.kill();
         }
+    }
+}
+
+/// Disables console input echo while alive, restoring the previous console mode on drop.
+pub struct StdinEchoGuard {
+    handle: HANDLE,
+    original: u32,
+}
+
+// SAFETY: Standard input console handles are process-global kernel handles safe to restore on drop.
+unsafe impl Send for StdinEchoGuard {}
+
+impl StdinEchoGuard {
+    pub fn suppress() -> Option<Self> {
+        // SAFETY: `GetStdHandle` has no memory-safety preconditions on `STD_INPUT_HANDLE`.
+        let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let mut original = 0u32;
+        // SAFETY: `handle` is non-null; `GetConsoleMode` returns 0 for pipes or non-console handles.
+        if unsafe { GetConsoleMode(handle, &mut original) } == 0 {
+            return None;
+        }
+        let updated = original & !ENABLE_ECHO_INPUT;
+        // SAFETY: `handle` is a valid console input handle.
+        if unsafe { SetConsoleMode(handle, updated) } == 0 {
+            return None;
+        }
+        Some(Self { handle, original })
+    }
+}
+
+impl Drop for StdinEchoGuard {
+    fn drop(&mut self) {
+        // SAFETY: Restoring the previously queried console mode on the same stdin handle.
+        let _ = unsafe { SetConsoleMode(self.handle, self.original) };
     }
 }
 

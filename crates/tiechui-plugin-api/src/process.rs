@@ -132,21 +132,16 @@ impl ProcessGroup {
         env: &BTreeMap<String, String>,
     ) -> Result<Self, ToolError> {
         let spawn = |command: &Path| {
-            let mut process = Command::new(command);
-            process
-                .args(args)
-                .current_dir(cwd)
-                .env_clear()
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .kill_on_drop(true);
-            // Only a small default environment plus explicitly requested variables pass through.
-            for (key, value) in collect_child_env(std::env::vars_os(), env_vars, env, cfg!(windows))
-            {
-                process.env(key, value);
-            }
-            tiechui_tools::exec::Tree::spawn(&mut process)
+            let mut process = build_process_command(
+                command,
+                args,
+                cwd,
+                std::env::vars_os(),
+                env_vars,
+                env,
+                cfg!(windows),
+            );
+            tiechui_tools::exec::Tree::spawn_cleared(&mut process)
         };
         let spawned = spawn(command);
         #[cfg(windows)]
@@ -281,6 +276,38 @@ fn upsert_child_env(
     } else {
         out.push((key, value));
     }
+}
+
+fn build_process_command<K, V>(
+    command: &Path,
+    args: &[String],
+    cwd: &Path,
+    host_env: impl IntoIterator<Item = (K, V)>,
+    env_vars: &[String],
+    env: &BTreeMap<String, String>,
+    windows: bool,
+) -> Command
+where
+    K: Into<std::ffi::OsString>,
+    V: Into<std::ffi::OsString>,
+{
+    let mut process = Command::new(command);
+    process
+        .args(args)
+        .current_dir(cwd)
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    // Only a small default environment plus explicitly requested variables pass through.
+    for (key, value) in collect_child_env(host_env, env_vars, env, windows) {
+        process.env(key, value);
+    }
+    if windows {
+        tiechui_tools::exec::apply_windows_python_io_encoding_default_cleared(process.as_std_mut());
+    }
+    process
 }
 
 fn collect_child_env<K, V>(
@@ -606,5 +633,90 @@ mod tests {
         );
         assert!(lookup("OPENAI_API_KEY").is_empty());
         assert!(lookup("UNLISTED_VAR").is_empty());
+    }
+
+    #[tokio::test]
+    async fn cleared_windows_child_injects_python_io_encoding_even_when_host_has_unforwarded_key() {
+        let mut host = vec![
+            ("PATH", std::env::var("PATH").unwrap_or_default()),
+            ("PythonIOEncoding", "gbk".into()),
+        ];
+        if let Ok(sysroot) = std::env::var("SystemRoot") {
+            host.push(("SystemRoot", sysroot));
+        }
+        #[cfg(unix)]
+        let (bin, args): (&Path, Vec<String>) = (
+            Path::new("/bin/sh"),
+            vec![
+                "-c".into(),
+                "printf '%s' \"${PYTHONIOENCODING-__UNSET__}\"".into(),
+            ],
+        );
+        #[cfg(windows)]
+        let (bin, args): (&Path, Vec<String>) = (
+            Path::new("cmd.exe"),
+            vec!["/D".into(), "/C".into(), "echo %PYTHONIOENCODING%".into()],
+        );
+        let temp = tempfile::tempdir().unwrap();
+
+        let mut unforwarded = build_process_command(
+            bin,
+            &args,
+            temp.path(),
+            host.clone(),
+            &[],
+            &BTreeMap::new(),
+            true,
+        );
+        let out = unforwarded.output().await.unwrap();
+        assert!(out.status.success());
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap().trim(),
+            tiechui_tools::exec::DEFAULT_PYTHONIOENCODING
+        );
+
+        let forwarded = build_process_command(
+            bin,
+            &args,
+            temp.path(),
+            host.clone(),
+            &["PYTHONIOENCODING".into()],
+            &BTreeMap::new(),
+            true,
+        );
+        let forwarded_entries: Vec<_> = forwarded
+            .as_std()
+            .get_envs()
+            .filter(|(k, _)| {
+                k.to_string_lossy()
+                    .eq_ignore_ascii_case(tiechui_tools::exec::PYTHONIOENCODING_ENV)
+            })
+            .collect();
+        assert_eq!(forwarded_entries.len(), 1);
+        assert_eq!(forwarded_entries[0].1.and_then(|v| v.to_str()), Some("gbk"));
+
+        let explicit = BTreeMap::from([("pythonioencoding".into(), "cp936".into())]);
+        let overridden = build_process_command(
+            bin,
+            &args,
+            temp.path(),
+            host,
+            &["PYTHONIOENCODING".into()],
+            &explicit,
+            true,
+        );
+        let overridden_entries: Vec<_> = overridden
+            .as_std()
+            .get_envs()
+            .filter(|(k, _)| {
+                k.to_string_lossy()
+                    .eq_ignore_ascii_case(tiechui_tools::exec::PYTHONIOENCODING_ENV)
+            })
+            .collect();
+        assert_eq!(overridden_entries.len(), 1);
+        assert_eq!(
+            overridden_entries[0].1.and_then(|v| v.to_str()),
+            Some("cp936")
+        );
     }
 }

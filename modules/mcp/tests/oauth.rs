@@ -23,7 +23,7 @@ use std::{
 };
 use tiechui_module_mcp::{
     DeclineElicitation, McpModule, ServerState,
-    oauth::{CallbackError, Login, OAuthStore},
+    oauth::{CallbackError, Login, MAX_CALLBACK_URL_BYTES, OAuthStore},
 };
 use tiechui_plugin_api::{
     CancellationToken, McpOrigin, McpServerConfig, McpServerDefinition, Module, ModuleConfig,
@@ -228,6 +228,7 @@ async fn login_refresh_rotation_permissions_status_transport_and_logout() {
             0o600
         );
     }
+    tiechui_plugin_api::private::open_read(&f.token_path()).unwrap();
     f.expire(true);
     assert_eq!(f.store().status(), "expired");
     let store = f.store();
@@ -511,6 +512,7 @@ async fn manual_callback_rejects_invalid_inputs_recoverably_then_succeeds_with_0
             0o600
         );
     }
+    tiechui_plugin_api::private::open_read(&f.token_path()).unwrap();
 }
 
 #[tokio::test]
@@ -562,8 +564,9 @@ async fn manual_callback_reports_oauth_error_and_issuer_mismatch() {
         &callback,
         &[
             ("state", state.as_str()),
+            ("iss", f.server.base.as_str()),
             ("error", "access_denied"),
-            ("error_description", "User declined consent"),
+            ("error_description", "SECRET_LEAKED_CODE_98765"),
         ],
     );
     handle.submit_callback_url(denied.as_str()).unwrap();
@@ -574,9 +577,68 @@ async fn manual_callback_reports_oauth_error_and_issuer_mismatch() {
     let err = login.finish(&cancel).await.unwrap_err().0;
     assert!(err.contains("denied"), "{err}");
     assert!(err.contains("access_denied"), "{err}");
-    assert!(err.contains("User declined consent"), "{err}");
+    assert!(
+        !err.contains("SECRET_LEAKED_CODE_98765"),
+        "error_description must never be echoed: {err}"
+    );
     assert_eq!(f.server.exchanges.load(Ordering::SeqCst), 0);
     assert_eq!(f.store().status(), "logged_out");
+
+    // Unknown error identifiers must not be echoed either.
+    let f_unknown = Fixture::new().await;
+    let (login_u, callback_u) = f_unknown.begin().await;
+    let state_u = callback_u
+        .query_pairs()
+        .find(|(k, _)| k == "state")
+        .unwrap()
+        .1
+        .into_owned();
+    let unknown_err = with_query_pairs(
+        &callback_u,
+        &[
+            ("state", state_u.as_str()),
+            ("iss", f_unknown.server.base.as_str()),
+            ("error", "SECRET_CODE_IN_ERROR_PARAM"),
+        ],
+    );
+    login_u.submit_callback_url(unknown_err.as_str()).unwrap();
+    let err = login_u.finish(&cancel).await.unwrap_err().0;
+    assert!(err.contains("denied"), "{err}");
+    assert!(!err.contains("SECRET_CODE_IN_ERROR_PARAM"), "{err}");
+
+    // Issuer validation runs BEFORE handling error callbacks (manual and loopback).
+    for (via_loopback, wrong_iss) in [
+        (false, None),
+        (false, Some("http://127.0.0.1:1")),
+        (true, None),
+        (true, Some("http://127.0.0.1:1")),
+    ] {
+        let f_iss = Fixture::new().await;
+        let (login_i, callback_i) = f_iss.begin().await;
+        let state_i = callback_i
+            .query_pairs()
+            .find(|(k, _)| k == "state")
+            .unwrap()
+            .1
+            .into_owned();
+        let mut pairs = vec![("state", state_i.as_str()), ("error", "access_denied")];
+        if let Some(iss) = wrong_iss {
+            pairs.push(("iss", iss));
+        }
+        let forged_err = with_query_pairs(&callback_i, &pairs);
+        let err = if via_loopback {
+            let (res, _) = tokio::join!(login_i.finish(&cancel), reqwest::get(forged_err));
+            res.unwrap_err().0
+        } else {
+            login_i.submit_callback_url(forged_err.as_str()).unwrap();
+            login_i.finish(&cancel).await.unwrap_err().0
+        };
+        assert!(
+            err.contains("issuer mismatch"),
+            "via_loopback={via_loopback} wrong_iss={wrong_iss:?}: {err}"
+        );
+        assert_eq!(f_iss.server.exchanges.load(Ordering::SeqCst), 0);
+    }
 
     let f2 = Fixture::new().await;
     let (login2, callback2) = f2.begin().await;
@@ -598,4 +660,139 @@ async fn manual_callback_reports_oauth_error_and_issuer_mismatch() {
     let err = login2.finish(&cancel).await.unwrap_err().0;
     assert!(err.contains("issuer mismatch"), "{err}");
     assert_eq!(f2.server.exchanges.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn manual_callback_binds_registered_endpoint_rejects_userinfo_fragment_and_oversized_url() {
+    let f = Fixture::new().await;
+    let cancel = CancellationToken::new();
+    let (login, callback) = f.begin().await;
+    let handle = login.callback_handle();
+    let waiter_cancel = cancel.clone();
+    let waiter = tokio::spawn(async move { login.finish(&waiter_cancel).await });
+
+    let mut wrong_port = callback.clone();
+    let other_port = callback.port().unwrap().wrapping_add(1).max(1025);
+    wrong_port.set_port(Some(other_port)).unwrap();
+    assert!(matches!(
+        handle.submit_callback_url(wrong_port.as_str()),
+        Err(CallbackError::Invalid(_))
+    ));
+
+    let mut wrong_host = callback.clone();
+    wrong_host.set_host(Some("localhost")).unwrap();
+    assert!(matches!(
+        handle.submit_callback_url(wrong_host.as_str()),
+        Err(CallbackError::Invalid(_))
+    ));
+
+    let mut wrong_scheme = callback.clone();
+    wrong_scheme.set_scheme("https").unwrap();
+    assert!(matches!(
+        handle.submit_callback_url(wrong_scheme.as_str()),
+        Err(CallbackError::Invalid(_))
+    ));
+
+    let mut with_userinfo = callback.clone();
+    with_userinfo.set_username("alice").unwrap();
+    with_userinfo.set_password(Some("secret")).unwrap();
+    assert!(matches!(
+        handle.submit_callback_url(with_userinfo.as_str()),
+        Err(CallbackError::Invalid(_))
+    ));
+
+    let mut with_fragment = callback.clone();
+    with_fragment.set_fragment(Some("frag"));
+    assert!(matches!(
+        handle.submit_callback_url(with_fragment.as_str()),
+        Err(CallbackError::Invalid(_))
+    ));
+
+    let oversized = format!("{callback}&pad={}", "a".repeat(MAX_CALLBACK_URL_BYTES));
+    assert!(matches!(
+        handle.submit_callback_url(&oversized),
+        Err(CallbackError::Invalid(_))
+    ));
+
+    // Many distinct extra query keys complete in linear time without triggering O(n^2).
+    let mut many_keys = callback.clone();
+    {
+        let mut pairs = many_keys.query_pairs_mut();
+        for idx in 0..800 {
+            pairs.append_pair(&format!("k{idx}"), "1");
+        }
+    }
+    assert!(many_keys.as_str().len() <= MAX_CALLBACK_URL_BYTES);
+    handle.submit_callback_url(many_keys.as_str()).unwrap();
+    waiter.await.unwrap().unwrap();
+    assert_eq!(f.server.exchanges.load(Ordering::SeqCst), 1);
+    tiechui_plugin_api::private::open_read(&f.token_path()).unwrap();
+}
+
+#[tokio::test]
+async fn concurrent_manual_and_loopback_callbacks_consume_once_and_exchange_once() {
+    let cancel = CancellationToken::new();
+    for _ in 0..5 {
+        let f = Fixture::new().await;
+        let (login, callback) = f.begin().await;
+        let handle = login.callback_handle();
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+
+        let finish_cancel = cancel.clone();
+        let finish_task = tokio::spawn(async move { login.finish(&finish_cancel).await });
+
+        let b1 = Arc::clone(&barrier);
+        let manual_url = callback.to_string();
+        let manual_task = tokio::spawn(async move {
+            b1.wait().await;
+            handle.submit_callback_url(&manual_url)
+        });
+
+        let b2 = Arc::clone(&barrier);
+        let loopback_url = callback.clone();
+        let loopback_task = tokio::spawn(async move {
+            b2.wait().await;
+            reqwest::get(loopback_url).await
+        });
+
+        let (finish_res, manual_res, loopback_res) =
+            tokio::join!(finish_task, manual_task, loopback_task);
+        finish_res.unwrap().unwrap();
+        let manual_res = manual_res.unwrap();
+        let loopback_res = loopback_res.unwrap();
+
+        assert_eq!(f.server.exchanges.load(Ordering::SeqCst), 1);
+        match manual_res {
+            Ok(()) => {
+                if let Ok(resp) = loopback_res {
+                    assert_eq!(resp.status(), StatusCode::CONFLICT);
+                }
+            }
+            Err(CallbackError::Consumed) => {
+                assert!(loopback_res.unwrap().status().is_success());
+            }
+            Err(other) => panic!("unexpected manual result: {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn cancelled_login_rejects_subsequent_manual_submissions_on_old_handle() {
+    let f = Fixture::new().await;
+    let (login, callback) = f.begin().await;
+    let handle = login.callback_handle();
+    let cancel = CancellationToken::new();
+    let waiter_cancel = cancel.clone();
+    let waiter = tokio::spawn(async move { login.finish(&waiter_cancel).await });
+
+    cancel.cancel();
+    let err = waiter.await.unwrap().unwrap_err().0;
+    assert!(err.contains("aborted"), "{err}");
+    assert!(handle.is_consumed());
+    assert_eq!(
+        handle.submit_callback_url(callback.as_str()),
+        Err(CallbackError::Consumed)
+    );
+    assert_eq!(f.server.exchanges.load(Ordering::SeqCst), 0);
+    assert_eq!(f.store().status(), "logged_out");
 }
