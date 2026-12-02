@@ -25,7 +25,7 @@ use crate::history::InputHistory;
 use crate::mentions::{self, Index, Match};
 use crate::pager::Pager;
 use crate::paste;
-use crate::paste_burst::{FlushResult, PasteBurst};
+use crate::paste_burst::PasteBurst;
 use crate::prompt::Prompt;
 use crate::resume::{self, Loaded, Resume};
 use crate::select::{self, Select};
@@ -1291,20 +1291,12 @@ impl App {
     }
 
     pub fn flush_paste_burst(&mut self, now: Instant) -> bool {
-        match self.paste_burst.flush_if_due(now) {
-            FlushResult::Paste(text) => {
-                self.burst_started_help = false;
-                self.apply_unbracketed_paste(&text);
-                true
-            }
-            FlushResult::Typed(ch) => {
-                self.burst_started_help = false;
-                self.composer.insert(ch.encode_utf8(&mut [0; 4]));
-                self.refresh_popups();
-                true
-            }
-            FlushResult::None => false,
-        }
+        let Some(text) = self.paste_burst.flush_if_due(now) else {
+            return false;
+        };
+        self.burst_started_help = false;
+        self.apply_unbracketed_paste(&text);
+        true
     }
 
     pub(super) fn flush_paste_burst_immediately(&mut self) {
@@ -2834,7 +2826,6 @@ impl App {
         self.selection.clear();
         self.flush_paste_burst_immediately();
         self.paste_burst.clear_after_explicit_paste();
-        self.burst_started_help = false;
         if self.theme_picker.is_some() {
             for ch in text.chars().filter(|ch| !ch.is_control()) {
                 self.key_inner(

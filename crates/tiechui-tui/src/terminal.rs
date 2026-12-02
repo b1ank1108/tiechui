@@ -244,7 +244,7 @@ pub fn has_primary_device_attributes(bytes: &[u8]) -> bool {
 #[cfg(unix)]
 mod probe_unix {
     use std::io::{self, Write};
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+    use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
     use std::time::{Duration, Instant};
 
     use super::{has_primary_device_attributes, parse_alternate_scroll_report};
@@ -252,41 +252,38 @@ mod probe_unix {
     const MAX_PROBE_BYTES: usize = 1024;
     const PROBE_TIMEOUT: Duration = Duration::from_millis(150);
 
-    struct NonBlockingFd {
-        fd: RawFd,
+    struct NonBlockingFd<'a> {
+        fd: BorrowedFd<'a>,
         original_flags: libc::c_int,
     }
 
-    impl NonBlockingFd {
-        fn new(fd: RawFd) -> io::Result<Self> {
-            // SAFETY: querying file status flags on a valid open file descriptor.
-            let original_flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    impl<'a> NonBlockingFd<'a> {
+        fn new(fd: BorrowedFd<'a>) -> io::Result<Self> {
+            let raw = fd.as_raw_fd();
+            let original_flags = unsafe { libc::fcntl(raw, libc::F_GETFL) };
             if original_flags == -1 {
                 return Err(io::Error::last_os_error());
             }
-            // SAFETY: setting O_NONBLOCK on the same valid descriptor; Drop restores original_flags.
-            if unsafe { libc::fcntl(fd, libc::F_SETFL, original_flags | libc::O_NONBLOCK) } == -1 {
+            if unsafe { libc::fcntl(raw, libc::F_SETFL, original_flags | libc::O_NONBLOCK) } == -1 {
                 return Err(io::Error::last_os_error());
             }
             Ok(Self { fd, original_flags })
         }
     }
 
-    impl Drop for NonBlockingFd {
+    impl Drop for NonBlockingFd<'_> {
         fn drop(&mut self) {
-            // SAFETY: restoring previously saved file status flags on the still-open descriptor.
-            let _ = unsafe { libc::fcntl(self.fd, libc::F_SETFL, self.original_flags) };
+            let _ = unsafe { libc::fcntl(self.fd.as_raw_fd(), libc::F_SETFL, self.original_flags) };
         }
     }
 
-    fn poll_readable(fd: RawFd, timeout: Duration) -> io::Result<bool> {
+    fn poll_readable(fd: BorrowedFd<'_>, timeout: Duration) -> io::Result<bool> {
         let mut pfd = libc::pollfd {
-            fd,
+            fd: fd.as_raw_fd(),
             events: libc::POLLIN,
             revents: 0,
         };
         let timeout_ms = timeout.as_millis().min(libc::c_int::MAX as u128) as libc::c_int;
-        // SAFETY: polling a single valid libc::pollfd entry.
         let result = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
         if result > 0 {
             return Ok((pfd.revents & libc::POLLIN) != 0);
@@ -301,12 +298,12 @@ mod probe_unix {
         Err(error)
     }
 
-    fn read_available(fd: RawFd, buf: &mut Vec<u8>) -> io::Result<bool> {
+    fn read_available(guard: &NonBlockingFd<'_>, buf: &mut Vec<u8>) -> io::Result<bool> {
         let mut chunk = [0_u8; 256];
         while buf.len() < MAX_PROBE_BYTES {
             let max_read = chunk.len().min(MAX_PROBE_BYTES - buf.len());
-            // SAFETY: reading into `chunk` within its bounds from a valid non-blocking descriptor.
-            let count = unsafe { libc::read(fd, chunk.as_mut_ptr().cast(), max_read) };
+            let count =
+                unsafe { libc::read(guard.fd.as_raw_fd(), chunk.as_mut_ptr().cast(), max_read) };
             if count > 0 {
                 buf.extend_from_slice(&chunk[..count as usize]);
                 continue;
@@ -329,17 +326,17 @@ mod probe_unix {
     /// Queries DECRQM `?1007` followed by DA1 (`CSI c`) as a barrier so unsupported terminals
     /// return without waiting for `timeout`.
     pub fn probe_alternate_scroll_fd(
-        fd: RawFd,
+        fd: BorrowedFd<'_>,
         out: &mut impl Write,
         timeout: Duration,
     ) -> Option<bool> {
-        let _guard = NonBlockingFd::new(fd).ok()?;
+        let guard = NonBlockingFd::new(fd).ok()?;
         out.write_all(b"\x1b[?1007$p\x1b[c").ok()?;
         out.flush().ok()?;
         let deadline = Instant::now() + timeout;
         let mut buf = Vec::new();
         loop {
-            let keep_reading = read_available(fd, &mut buf).ok()?;
+            let keep_reading = read_available(&guard, &mut buf).ok()?;
             if has_primary_device_attributes(&buf) || !keep_reading {
                 break;
             }
@@ -352,14 +349,8 @@ mod probe_unix {
     }
 
     pub fn probe_alternate_scroll(out: &mut impl Write) -> Option<bool> {
-        // SAFETY: duplicating STDIN_FILENO; OwnedFd closes the duplicate on drop.
-        let dup_fd = unsafe { libc::dup(libc::STDIN_FILENO) };
-        if dup_fd == -1 {
-            return None;
-        }
-        // SAFETY: dup_fd is a freshly allocated valid file descriptor owned solely here.
-        let owned = unsafe { OwnedFd::from_raw_fd(dup_fd) };
-        probe_alternate_scroll_fd(owned.as_raw_fd(), out, PROBE_TIMEOUT)
+        let owned = io::stdin().as_fd().try_clone_to_owned().ok()?;
+        probe_alternate_scroll_fd(owned.as_fd(), out, PROBE_TIMEOUT)
     }
 }
 

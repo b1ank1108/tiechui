@@ -35,8 +35,9 @@ class Screen:
     This deliberately does not model terminal width-reflow or font/color rendering.
     Alternate screen saves the main buffer and cursor; 3J erases scrollback only.
     """
-    def __init__(self, columns=100, rows=32, background="dark"):
+    def __init__(self, columns=100, rows=32, background="dark", alt_scroll_initial=None):
         self.background = background
+        self.alt_scroll_initial = alt_scroll_initial
         self.columns, self.rows = columns, rows
         self.cells = self.blank()
         self.row = self.col = 0
@@ -74,6 +75,12 @@ class Screen:
             self.replies.append(ESC + "[?0u")
         elif final == "c":
             self.replies.append(ESC + "[?1;2c")
+        elif params == "?1007$" and final == "p":
+            if self.alt_scroll_initial is not None:
+                self.replies.append(
+                    ESC + ("[?1007;1$y" if self.alt_scroll_initial else "[?1007;2$y")
+                )
+            return
         elif params.startswith("?"):
             if params == "?2026":
                 self.updating = final == "h"
@@ -258,9 +265,9 @@ class Mock:
 
 
 class Session:
-    def __init__(self, fixture, *args):
+    def __init__(self, fixture, *args, alt_scroll_initial=None):
         self.fixture = fixture
-        self.screen = Screen(background=fixture.background)
+        self.screen = Screen(background=fixture.background, alt_scroll_initial=alt_scroll_initial)
         self.master, slave = pty.openpty()
         self.original_termios = termios.tcgetattr(slave)
         self.resize(100, 32)
@@ -369,8 +376,8 @@ class Fixture:
                                       '{id = "%s", context_window = 10000, max_output = 512}' % model
                                       for model in self.mock.models)), encoding="utf-8")
 
-    def start(self, *args):
-        session = Session(self, *args)
+    def start(self, *args, alt_scroll_initial=None):
+        session = Session(self, *args, alt_scroll_initial=alt_scroll_initial)
         session.wait("── Resume ──" if "--resume" in args else "alpha")
         return session
 
@@ -2018,6 +2025,36 @@ def unbracketed_paste_steer(f):
     s.exit()
 
 
+def exit_restore(f):
+    s = f.start(alt_scroll_initial=True)
+    s.wait("›")
+    before_exit = len(s.raw)
+    s.check(b"\x1b[?1007$p" in s.raw, "Missing DECRQM ?1007 query")
+    s.check(b"\x1b[?1007l" in s.raw[:before_exit], "Missing ?1007l disable before exit")
+    s.exit()
+    s.pump(0.05)
+    last_disable = s.raw.rfind(b"\x1b[?1007l")
+    last_enable = s.raw.rfind(b"\x1b[?1007h")
+    s.check(last_disable != -1 and last_enable > last_disable,
+            "Exit did not restore ?1007h after last ?1007l")
+    s.check(re.search(rb"\x1b\[[0-9]* ?q", s.raw) is None,
+            "Unexpected DECSCUSR cursor shape sequence when initial ?1007 was enabled")
+
+    s2 = f.start(alt_scroll_initial=False)
+    s2.wait("›")
+    before_exit = len(s2.raw)
+    s2.check(b"\x1b[?1007$p" in s2.raw, "Missing DECRQM ?1007 query")
+    s2.check(b"\x1b[?1007l" in s2.raw[:before_exit], "Missing ?1007l disable before exit")
+    s2.exit()
+    s2.pump(0.05)
+    s2.check(b"\x1b[?1007l" in s2.raw[before_exit:],
+             "Exit did not restore ?1007l when initial ?1007 was disabled")
+    s2.check(b"\x1b[?1007h" not in s2.raw,
+             "Unexpected ?1007h emitted when initial ?1007 was disabled")
+    s2.check(re.search(rb"\x1b\[[0-9]* ?q", s2.raw) is None,
+             "Unexpected DECSCUSR cursor shape sequence when initial ?1007 was disabled")
+
+
 CASES = {
     "fullscreen": (fullscreen, lambda: [Reply("\n".join("FULL_ROW_%02d" % n for n in range(70)) + "\nFULL_HOLD", hold=True, tail=" FULL_DONE")]),
     "inline": (inline, lambda: [Reply("INLINE_DONE")]),
@@ -2089,6 +2126,7 @@ CASES = {
         Reply("STEER_ACK_HOLD\n", hold=True),
         Reply("READY_TO_REWIND"),
     ]),
+    "exit-restore": (exit_restore, lambda: []),
     "ctrl-enter-send": (ctrl_enter_send, lambda: [
         Reply("IDLE_MAIN_DONE"),
         Reply("SIDE_HOLD", hold=True, tail=" IDLE_SIDE_DONE"),

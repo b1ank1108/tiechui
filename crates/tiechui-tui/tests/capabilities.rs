@@ -273,7 +273,7 @@ fn cursor_shape_preserves_host_shape_by_default_and_resets_only_when_overridden(
 #[cfg(unix)]
 #[test]
 fn alternate_scroll_probe_reads_decrpm_before_da1_without_waiting_on_unsupported_terminals() {
-    use std::os::fd::AsRawFd;
+    use std::os::fd::AsFd;
     use std::os::unix::net::UnixStream;
     use tiechui_tui::terminal::probe_alternate_scroll_fd;
 
@@ -287,7 +287,7 @@ fn alternate_scroll_probe_reads_decrpm_before_da1_without_waiting_on_unsupported
         let mut query = Vec::new();
         let start = Instant::now();
         let probed =
-            probe_alternate_scroll_fd(reader.as_raw_fd(), &mut query, Duration::from_millis(500));
+            probe_alternate_scroll_fd(reader.as_fd(), &mut query, Duration::from_millis(500));
         assert_eq!(query, b"\x1b[?1007$p\x1b[c");
         assert_eq!(probed, expected);
         assert!(

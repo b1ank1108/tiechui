@@ -578,7 +578,6 @@ fn spawn_preference_saves(
 #[cfg(unix)]
 fn discard_os_stdin_typeahead() {
     if io::stdin().is_terminal() {
-        // SAFETY: TCIFLUSH drops unread terminal input on stdin after a rewind/fork boundary.
         unsafe {
             libc::tcflush(libc::STDIN_FILENO, libc::TCIFLUSH);
         }

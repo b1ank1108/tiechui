@@ -1,4 +1,3 @@
-"""Exercise install.sh controlling-tty lookup and launch behavior offline."""
 import fcntl
 import os
 from pathlib import Path

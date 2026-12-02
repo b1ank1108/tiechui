@@ -605,7 +605,7 @@ impl App {
     }
 
     fn handle_burst_plain_char(&mut self, ch: char, now: Instant) -> KeyRoute {
-        match self.paste_burst.on_plain_char_no_hold(now) {
+        match self.paste_burst.on_plain_char(now) {
             None => {
                 self.burst_started_help = ch == '?' && self.composer.is_empty();
                 KeyRoute::Pass
@@ -617,9 +617,7 @@ impl App {
                 self.refresh_popups();
                 KeyRoute::Handled(Exit::Running)
             }
-            Some(CharDecision::BufferAppend)
-            | Some(CharDecision::BeginBufferFromPending)
-            | Some(CharDecision::RetainFirstChar) => {
+            Some(CharDecision::BufferAppend) => {
                 self.paste_burst.append_char_to_buffer(ch, now);
                 KeyRoute::Handled(Exit::Running)
             }

@@ -1,5 +1,3 @@
-//! Bounded MRU usage history for slash commands with atomic persistence.
-
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};

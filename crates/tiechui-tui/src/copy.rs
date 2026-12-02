@@ -1,5 +1,3 @@
-//! OSC 52 clipboard requests, with a UTF-8 payload budget and multiplexer passthrough.
-
 use base64::{Engine, engine::general_purpose::STANDARD};
 
 use crate::capabilities::Osc52Target;

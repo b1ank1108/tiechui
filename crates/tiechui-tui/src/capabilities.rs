@@ -1,10 +1,7 @@
-//! Centralized terminal identity, multiplexer, color, clipboard, and input capabilities.
-
 use crate::palette::ColorLevel;
 
 const GHOSTTY_TERM: &str = "xterm-ghostty";
 
-/// Known terminal emulator categories inferred from environment metadata.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TerminalName {
     AppleTerminal,
@@ -26,7 +23,6 @@ pub enum TerminalName {
     Unknown,
 }
 
-/// Active terminal multiplexer inferred from environment metadata.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Multiplexer {
     Tmux,
@@ -34,10 +30,8 @@ pub enum Multiplexer {
     Zellij,
 }
 
-/// Framing used to deliver OSC 52 clipboard requests to the attached terminal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Osc52Target {
-    /// Emit plain OSC 52 directly to stdout.
     Direct,
     /// Emit plain OSC 52 followed by a tmux DCS passthrough sequence.
     Tmux,
@@ -45,7 +39,6 @@ pub enum Osc52Target {
     Screen,
 }
 
-/// Preferred clipboard delivery policy for the active terminal session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClipboardMode {
     /// Local session where native clipboard and terminal belong to the same host.
@@ -57,7 +50,6 @@ pub enum ClipboardMode {
     PreferOsc52,
 }
 
-/// Snapshot of terminal capabilities derived from environment variables.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TerminalCapabilities {
     terminal: TerminalName,
@@ -72,12 +64,10 @@ pub struct TerminalCapabilities {
 }
 
 impl TerminalCapabilities {
-    /// Detects capabilities from the current process environment.
     pub fn detect() -> Self {
         Self::from_env_with(&|key| std::env::var(key).ok())
     }
 
-    /// Detects capabilities using an injectable environment lookup.
     pub fn from_env_with(env: &dyn Fn(&str) -> Option<String>) -> Self {
         let env = Env(env);
         let multiplexer = detect_multiplexer(&env);

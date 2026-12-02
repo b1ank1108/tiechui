@@ -172,7 +172,6 @@ pub struct ArgumentChoice {
 pub struct ArgumentCompletion {
     pub command: String,
     pub range: Range<usize>,
-    pub prefix: String,
     pub choices: Vec<ArgumentChoice>,
 }
 
@@ -384,7 +383,6 @@ pub fn argument_completion(
     (!choices.is_empty()).then(|| ArgumentCompletion {
         command: name.to_owned(),
         range,
-        prefix: prefix.to_owned(),
         choices,
     })
 }
