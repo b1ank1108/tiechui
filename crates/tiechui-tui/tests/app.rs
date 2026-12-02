@@ -3624,3 +3624,354 @@ fn selection_preserves_highlight_on_alt_angle_and_ctrl_home_end_jumps() {
         assert!(app.main_frame().1.is_some());
     }
 }
+
+#[test]
+fn resume_picker_mouse_interaction_and_ctrl_t_selection_isolation() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+    let listed = sessions();
+    let mut everywhere = sessions();
+    everywhere.push(summary("c3", "/elsewhere/site", "tune the build", 1, 1));
+
+    let mut app = app_with(
+        114,
+        Options {
+            cwd: "/work/app".into(),
+            ..options()
+        },
+    );
+    app.resize(114, 24);
+    app.event(event(started(vec![])));
+    app.take_submissions();
+    typed(&mut app, "/resume");
+    app.key(key(KeyCode::Enter));
+    let (generation, asked) = reads(&mut app);
+    assert_eq!(asked, [Read::List { all: false }]);
+    app.loaded(
+        generation,
+        Loaded::List {
+            all: false,
+            sessions: Ok(listed),
+        },
+    );
+    let mut long_parts = vec![
+        Part::User("fix the login form".into()),
+        Part::Assistant("LOGIN_REPLY_TOKEN verified email checks.".into()),
+    ];
+    for idx in 0..24 {
+        long_parts.push(Part::User(format!("FULL_LINE_{idx:02}_TOKEN prompt text")));
+        long_parts.push(Part::Assistant(format!("FULL_ANSWER_{idx:02}_TOKEN reply")));
+    }
+    app.loaded(
+        generation,
+        Loaded::Preview {
+            path: "/sessions/a1.jsonl".into(),
+            parts: Ok(long_parts),
+        },
+    );
+    let _ = app.take_reads();
+
+    let rows = page(&mut app, 24);
+    let col_of = |row: &str, needle: &str| -> u16 {
+        let byte = row
+            .find(needle)
+            .unwrap_or_else(|| panic!("missing {needle:?} in {row:?}"));
+        row[..byte].chars().count() as u16
+    };
+    let row_of = |rows: &[String], needle: &str| -> u16 {
+        rows.iter()
+            .position(|r| r.contains(needle))
+            .unwrap_or_else(|| panic!("missing {needle:?} in {rows:#?}")) as u16
+    };
+    let list_row_of = |rows: &[String], title: &str| -> u16 {
+        rows.iter()
+            .position(|r| r.trim_start().trim_start_matches("› ").starts_with(title))
+            .unwrap_or_else(|| panic!("missing list row {title:?} in {rows:#?}")) as u16
+    };
+    let click = |app: &mut App, column: u16, row: u16, now: Instant| {
+        app.mouse_at(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            },
+            now,
+        );
+        app.mouse_at(
+            MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            },
+            now,
+        );
+    };
+
+    let t0 = Instant::now();
+    let b2_row = list_row_of(&rows, "write release notes");
+    click(&mut app, 6, b2_row, t0);
+    let (_, asked) = reads(&mut app);
+    assert_eq!(asked, [Read::Preview("/sessions/b2.jsonl".into())]);
+    app.loaded(
+        generation,
+        Loaded::Preview {
+            path: "/sessions/b2.jsonl".into(),
+            parts: Ok(vec![
+                Part::User("write release notes".into()),
+                Part::Assistant("RELEASE_REPLY_TOKEN drafted changelog.".into()),
+            ]),
+        },
+    );
+    let after_click = page(&mut app, 24);
+    assert!(
+        after_click
+            .iter()
+            .any(|line| line.starts_with("  › write release notes")),
+        "{after_click:#?}"
+    );
+    assert!(
+        after_click
+            .iter()
+            .any(|line| line.contains("RELEASE_REPLY_TOKEN")),
+        "{after_click:#?}"
+    );
+
+    let this_col = col_of(&after_click[1], "This folder");
+    let all_col = col_of(&after_click[1], "All");
+    let updated_col = col_of(&after_click[1], "Updated");
+    let created_col = col_of(&after_click[1], "Created");
+
+    click(&mut app, created_col, 1, t0 + Duration::from_millis(500));
+    let sorted = page(&mut app, 24);
+    assert!(
+        list_row_of(&sorted, "write release notes") < list_row_of(&sorted, "fix the login form"),
+        "{sorted:#?}"
+    );
+
+    click(&mut app, updated_col, 1, t0 + Duration::from_millis(600));
+    let resorted = page(&mut app, 24);
+    assert!(
+        list_row_of(&resorted, "fix the login form")
+            < list_row_of(&resorted, "write release notes"),
+        "{resorted:#?}"
+    );
+
+    click(&mut app, all_col, 1, t0 + Duration::from_millis(700));
+    let (_, asked) = reads(&mut app);
+    assert_eq!(asked, [Read::List { all: true }]);
+    app.loaded(
+        generation,
+        Loaded::List {
+            all: true,
+            sessions: Ok(everywhere),
+        },
+    );
+    let all_rows = page(&mut app, 24);
+    assert!(all_rows[0].contains("all folders"), "{all_rows:#?}");
+    assert!(
+        all_rows.iter().any(|line| line.contains("tune the build")),
+        "{all_rows:#?}"
+    );
+
+    click(&mut app, this_col, 1, t0 + Duration::from_millis(800));
+    let local_rows = page(&mut app, 24);
+    assert!(local_rows[0].contains("/work/app"), "{local_rows:#?}");
+
+    app.mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: 10,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        },
+        t0 + Duration::from_millis(900),
+    );
+    let scrolled_up = page(&mut app, 24);
+    assert!(
+        scrolled_up
+            .iter()
+            .any(|line| line.starts_with("  › fix the login form")),
+        "{scrolled_up:#?}"
+    );
+    assert!(
+        scrolled_up
+            .iter()
+            .any(|line| line.contains("FULL_ANSWER_23_TOKEN")),
+        "{scrolled_up:#?}"
+    );
+
+    let old_b2_row = list_row_of(&scrolled_up, "write release notes");
+    let _ = app.take_reads();
+    app.key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
+    click(&mut app, all_col, 1, t0 + Duration::from_millis(1000));
+    click(&mut app, 6, old_b2_row, t0 + Duration::from_millis(1050));
+    assert!(
+        app.take_switch().is_none(),
+        "Ctrl+T must not resume on old row coords"
+    );
+    assert!(
+        app.take_reads().is_none(),
+        "Ctrl+T must not trigger scope loads"
+    );
+
+    let full_rows = page(&mut app, 24);
+    assert!(
+        full_rows[0].starts_with("── Transcript · fix the login form"),
+        "{full_rows:#?}"
+    );
+    assert!(full_rows[23].contains("1 / "), "{full_rows:#?}");
+
+    click(&mut app, all_col, 1, t0 + Duration::from_millis(1200));
+    click(&mut app, 6, old_b2_row, t0 + Duration::from_millis(1250));
+    click(&mut app, 6, old_b2_row, t0 + Duration::from_millis(1300));
+    assert!(app.take_switch().is_none());
+    assert!(app.take_reads().is_none());
+    let _ = app.take_copy();
+    let still_full = page(&mut app, 24);
+    assert!(
+        still_full[0].starts_with("── Transcript · "),
+        "{still_full:#?}"
+    );
+
+    app.mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 10,
+            row: 6,
+            modifiers: KeyModifiers::NONE,
+        },
+        t0 + Duration::from_millis(1350),
+    );
+    let scrolled_full = page(&mut app, 24);
+    assert!(scrolled_full[23].contains("4 / "), "{scrolled_full:#?}");
+
+    let target_row = row_of(&scrolled_full, "FULL_LINE_");
+    let token_start = col_of(&scrolled_full[target_row as usize], "FULL_LINE_");
+    let token_end = token_start + "FULL_LINE_00_TOKEN".len() as u16;
+    for (kind, col) in [
+        (MouseEventKind::Down(MouseButton::Left), token_start),
+        (MouseEventKind::Drag(MouseButton::Left), token_end),
+        (MouseEventKind::Up(MouseButton::Left), token_end),
+    ] {
+        app.mouse_at(
+            MouseEvent {
+                kind,
+                column: col,
+                row: target_row,
+                modifiers: KeyModifiers::NONE,
+            },
+            t0 + Duration::from_millis(1400),
+        );
+    }
+    let copied = app.take_copy().expect("Ctrl+T drag-select must copy");
+    assert!(
+        copied.starts_with("FULL_LINE_") && copied.ends_with("_TOKEN"),
+        "{copied:?}"
+    );
+
+    app.mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: 10,
+            row: 6,
+            modifiers: KeyModifiers::NONE,
+        },
+        t0 + Duration::from_millis(1500),
+    );
+    let _ = page(&mut app, 24);
+    assert!(app.take_copy().is_none());
+
+    app.key(key(KeyCode::Esc));
+    let back_list = page(&mut app, 24);
+    assert!(back_list[0].starts_with("── Resume "), "{back_list:#?}");
+
+    let b2_row = list_row_of(&back_list, "write release notes");
+    click(&mut app, 6, b2_row, t0 + Duration::from_millis(2000));
+    click(&mut app, 6, b2_row, t0 + Duration::from_millis(2500));
+    assert!(
+        app.take_switch().is_none(),
+        "clicks > 400ms apart must not resume"
+    );
+    assert!(app.pager_frame(24).is_some());
+
+    click(&mut app, 6, b2_row, t0 + Duration::from_millis(2700));
+    assert!(app.pager_frame(24).is_none());
+    assert_eq!(
+        app.take_switch(),
+        Some((Target::Resume("/sessions/b2.jsonl".into()), SessionEpoch(1)))
+    );
+}
+
+#[test]
+fn resume_picker_narrow_stacked_header_clicks_scope_sort_and_rows() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+    let mut app = app_with(
+        60,
+        Options {
+            cwd: "/work/app".into(),
+            ..options()
+        },
+    );
+    app.resize(60, 20);
+    app.event(event(started(vec![])));
+    app.take_submissions();
+    typed(&mut app, "/resume");
+    app.key(key(KeyCode::Enter));
+    let (generation, _) = reads(&mut app);
+    app.loaded(
+        generation,
+        Loaded::List {
+            all: false,
+            sessions: Ok(sessions()),
+        },
+    );
+    let _ = app.take_reads();
+
+    let rows = page(&mut app, 20);
+    assert!(
+        rows[2].contains("Scope This folder  All    Sort Updated  Created"),
+        "{rows:#?}"
+    );
+    let created_col = rows[2].find("Created").expect("Created on row 2") as u16;
+    let t0 = Instant::now();
+    app.mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: created_col,
+            row: 2,
+            modifiers: KeyModifiers::NONE,
+        },
+        t0,
+    );
+    let sorted = page(&mut app, 20);
+    assert!(
+        sorted[4].contains("write release notes") && sorted[5].contains("fix the login form"),
+        "{sorted:#?}"
+    );
+
+    app.mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 8,
+            row: 4,
+            modifiers: KeyModifiers::NONE,
+        },
+        t0 + Duration::from_millis(500),
+    );
+    app.mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 8,
+            row: 4,
+            modifiers: KeyModifiers::NONE,
+        },
+        t0 + Duration::from_millis(650),
+    );
+    assert_eq!(
+        app.take_switch(),
+        Some((Target::Resume("/sessions/b2.jsonl".into()), SessionEpoch(1)))
+    );
+}

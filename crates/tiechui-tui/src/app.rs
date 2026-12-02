@@ -1945,7 +1945,9 @@ impl App {
         } else if self.context_panel.is_some() {
             Some(4 | (self.context_epoch << 3))
         } else {
-            self.resume.as_ref().map(|_| 5 | (self.generation << 3))
+            self.resume
+                .as_ref()
+                .map(|resume| 5 | (u64::from(resume.full_view()) << 3) | (self.generation << 4))
         }
     }
 
@@ -2194,6 +2196,10 @@ impl App {
     }
 
     pub fn mouse(&mut self, event: crossterm::event::MouseEvent) {
+        self.mouse_at(event, Instant::now());
+    }
+
+    pub fn mouse_at(&mut self, event: crossterm::event::MouseEvent, now: Instant) {
         self.sync_selection_surface();
         let Some(surface) = self.active_surface() else {
             self.follow.hide();
@@ -2201,10 +2207,10 @@ impl App {
         };
         self.pointer = Some((usize::from(event.row), usize::from(event.column)));
         match surface {
-            crate::selection::Surface::Doc(source) => self.mouse_doc(event, source),
+            crate::selection::Surface::Doc(source) => self.mouse_doc(event, source, now),
             crate::selection::Surface::Panel(id) => {
                 self.follow.hide();
-                self.mouse_panel(id, event);
+                self.mouse_panel(id, event, now);
             }
         }
     }
@@ -2318,13 +2324,13 @@ impl App {
         &mut self,
         event: crossterm::event::MouseEvent,
         source: crate::selection::DocSource,
+        now: Instant,
     ) {
         use crate::selection::{DocSource, MouseAction};
         use crossterm::event::{MouseButton, MouseEventKind};
         if self.handle_follow_mouse(event, source) {
             return;
         }
-        let now = Instant::now();
         let action = match source {
             DocSource::Main => self.mouse_main_doc(event, now),
             DocSource::Pager => {
@@ -2364,7 +2370,39 @@ impl App {
         }
     }
 
-    fn mouse_panel(&mut self, id: u64, event: crossterm::event::MouseEvent) {
+    fn handle_resume_mouse(&mut self, event: crossterm::event::MouseEvent, now: Instant) -> bool {
+        let Some(resume) = &mut self.resume else {
+            return false;
+        };
+        let resume::MouseOutcome::Handled(outcome) = resume.mouse(event, now) else {
+            return false;
+        };
+        self.selection.clear();
+        self.composer.reset_escape();
+        if let resume::Outcome::Pick(path) = outcome {
+            self.resume = None;
+            self.switch = Some(Target::Resume(path));
+        }
+        true
+    }
+
+    fn handle_panel_direct_mouse(
+        &mut self,
+        id: u64,
+        event: crossterm::event::MouseEvent,
+        now: Instant,
+    ) -> bool {
+        if let Some(panel) = &mut self.context_panel
+            && !panel.text_view()
+        {
+            self.selection.clear();
+            panel.mouse(event);
+            return true;
+        }
+        id & 7 == 5 && self.handle_resume_mouse(event, now)
+    }
+
+    fn mouse_panel(&mut self, id: u64, event: crossterm::event::MouseEvent, now: Instant) {
         use crossterm::event::MouseEventKind;
         if matches!(
             event.kind,
@@ -2372,16 +2410,12 @@ impl App {
         ) {
             self.selection.clear();
         }
-        if let Some(panel) = &mut self.context_panel
-            && !panel.text_view()
-        {
-            self.selection.clear();
-            panel.mouse(event);
+        if self.handle_panel_direct_mouse(id, event, now) {
             return;
         }
         let event = match self
             .selection
-            .panel_mouse(id, event, Instant::now(), self.copy_on_select)
+            .panel_mouse(id, event, now, self.copy_on_select)
         {
             crate::selection::MouseAction::Handled => return,
             crate::selection::MouseAction::Click(clicked) => clicked,

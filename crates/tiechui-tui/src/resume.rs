@@ -5,8 +5,9 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui_core::style::{Color, Modifier, Style};
 use ratatui_core::text::{Line, Span};
 use serde_json::Value;
@@ -24,12 +25,54 @@ use crate::{markdown, wrap};
 const SPLIT: usize = 100;
 const MARGIN: usize = 2;
 const REPLY_LINES: usize = 4;
+const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(400);
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     Open,
     Pick(PathBuf),
     Cancel,
     Quit,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MouseOutcome {
+    Pass,
+    Handled(Outcome),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Control {
+    ThisFolder,
+    All,
+    Updated,
+    Created,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HitTarget {
+    Control(Control),
+    Row(PathBuf),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HitRegion {
+    row: usize,
+    start: usize,
+    end: usize,
+    target: HitTarget,
+}
+
+impl HitRegion {
+    fn contains(&self, row: usize, column: usize) -> bool {
+        self.row == row && (self.start..self.end).contains(&column)
+    }
+}
+
+struct Toolbar {
+    spans: Vec<Span<'static>>,
+    width: usize,
+    controls: [(Control, usize, usize); 4],
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,6 +171,9 @@ pub struct Resume {
     lines: usize,
     error: Option<String>,
     reads: Vec<Read>,
+    hits: Vec<HitRegion>,
+    last_click: Option<(PathBuf, Instant)>,
+    pressed_hit: bool,
 }
 
 impl Drop for Resume {
@@ -169,12 +215,19 @@ impl Resume {
             lines: 0,
             error: None,
             reads: vec![Read::List { all: false }],
+            hits: Vec::new(),
+            last_click: None,
+            pressed_hit: false,
         }
     }
 
     /// Cancelled when the picker closes.
     pub fn cancel(&self) -> CancellationToken {
         self.cancel.clone()
+    }
+
+    pub fn full_view(&self) -> bool {
+        self.full.is_some()
     }
 
     pub fn take_reads(&mut self) -> Vec<Read> {
@@ -189,6 +242,7 @@ impl Resume {
                     Ok(sessions) => {
                         self.lists[usize::from(all)] = Some(sessions);
                         if all == self.all {
+                            self.last_click = None;
                             self.reconcile(true);
                             self.follow();
                         }
@@ -278,26 +332,55 @@ impl Resume {
         }
     }
 
-    fn toggle_option(&mut self) {
+    fn request_list(&mut self, all: bool) {
+        let scope = usize::from(all);
+        if self.lists[scope].is_none() && !self.loading[scope] {
+            self.loading[scope] = true;
+            self.reads.push(Read::List { all });
+        }
+    }
+
+    fn set_scope(&mut self, all: bool) {
+        self.sort_focused = false;
+        self.error = None;
+        if self.all == all {
+            self.request_list(all);
+            return;
+        }
         self.touched = true;
         let path = self.current().map(|s| s.path.clone());
-        if self.sort_focused {
-            self.created = !self.created;
-        } else {
-            self.all = !self.all;
-            let scope = usize::from(self.all);
-            if self.lists[scope].is_none() && !self.loading[scope] {
-                self.loading[scope] = true;
-                self.reads.push(Read::List { all: self.all });
-            }
-        }
-        self.error = None;
+        self.all = all;
+        self.request_list(all);
         self.refilter(true, path);
         self.top = 0;
+        self.follow();
+    }
+
+    fn set_sort(&mut self, created: bool) {
+        self.sort_focused = true;
+        self.error = None;
+        if self.created == created {
+            return;
+        }
+        self.touched = true;
+        let path = self.current().map(|s| s.path.clone());
+        self.created = created;
+        self.refilter(true, path);
+        self.top = 0;
+        self.follow();
+    }
+
+    fn toggle_option(&mut self) {
+        if self.sort_focused {
+            self.set_sort(!self.created);
+        } else {
+            self.set_scope(!self.all);
+        }
     }
 
     pub fn paste(&mut self, text: &str) {
         if self.full.is_none() {
+            self.last_click = None;
             self.query.paste(text);
             self.reconcile(false);
             self.follow();
@@ -309,6 +392,8 @@ impl Resume {
         if control && key.code == KeyCode::Char('c') {
             return Outcome::Quit;
         }
+        self.last_click = None;
+        self.pressed_hit = false;
         self.error = None;
         if key.code == KeyCode::Esc {
             if self.full.take().is_none() {
@@ -319,6 +404,8 @@ impl Resume {
                 self.query.clear();
                 self.reconcile(true);
                 self.follow();
+            } else {
+                self.lines = 0;
             }
             return Outcome::Open;
         }
@@ -361,6 +448,8 @@ impl Resume {
                     self.request(&full.path.clone());
                     self.full = Some(full);
                     self.scroll = 0;
+                    self.lines = 0;
+                    self.hits.clear();
                 }
             }
             KeyCode::Up => self.select(self.selected.saturating_sub(1)),
@@ -387,8 +476,118 @@ impl Resume {
         self.selected = index;
     }
 
+    fn hit_at(&self, row: usize, column: usize) -> Option<HitTarget> {
+        self.hits
+            .iter()
+            .find(|region| region.contains(row, column))
+            .map(|region| region.target.clone())
+    }
+
+    pub fn mouse(&mut self, event: MouseEvent, now: Instant) -> MouseOutcome {
+        match event.kind {
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                self.pressed_hit = false;
+                self.last_click = None;
+                self.error = None;
+                self.wheel(event.kind == MouseEventKind::ScrollUp);
+                MouseOutcome::Handled(Outcome::Open)
+            }
+            MouseEventKind::Down(MouseButton::Left) => self.left_down(event, now),
+            MouseEventKind::Drag(MouseButton::Left) if self.pressed_hit => {
+                MouseOutcome::Handled(Outcome::Open)
+            }
+            MouseEventKind::Up(MouseButton::Left) if self.pressed_hit => {
+                self.pressed_hit = false;
+                MouseOutcome::Handled(Outcome::Open)
+            }
+            MouseEventKind::Down(_) => {
+                self.pressed_hit = false;
+                self.last_click = None;
+                MouseOutcome::Pass
+            }
+            _ => MouseOutcome::Pass,
+        }
+    }
+
+    fn left_down(&mut self, event: MouseEvent, now: Instant) -> MouseOutcome {
+        let target = (self.full.is_none() && !event.modifiers.contains(KeyModifiers::SHIFT))
+            .then(|| self.hit_at(usize::from(event.row), usize::from(event.column)))
+            .flatten();
+        let Some(target) = target else {
+            self.pressed_hit = false;
+            self.last_click = None;
+            return MouseOutcome::Pass;
+        };
+        self.pressed_hit = true;
+        self.error = None;
+        match target {
+            HitTarget::Control(control) => {
+                self.last_click = None;
+                self.activate_control(control);
+                MouseOutcome::Handled(Outcome::Open)
+            }
+            HitTarget::Row(path) => MouseOutcome::Handled(self.click_row(path, now)),
+        }
+    }
+
+    fn activate_control(&mut self, control: Control) {
+        match control {
+            Control::ThisFolder => self.set_scope(false),
+            Control::All => self.set_scope(true),
+            Control::Updated => self.set_sort(false),
+            Control::Created => self.set_sort(true),
+        }
+    }
+
+    fn click_row(&mut self, path: PathBuf, now: Instant) -> Outcome {
+        let list = self.list();
+        let Some(index) = self.filtered.iter().position(|i| list[*i].path == path) else {
+            self.last_click = None;
+            return Outcome::Open;
+        };
+        self.select(index);
+        self.follow();
+        let double = self.last_click.as_ref().is_some_and(|(last, at)| {
+            *last == path && now.saturating_duration_since(*at) <= DOUBLE_CLICK_WINDOW
+        });
+        if double {
+            self.last_click = None;
+            return Outcome::Pick(path);
+        }
+        self.last_click = Some((path, now));
+        Outcome::Open
+    }
+
+    fn wheel(&mut self, up: bool) {
+        if let Some(full) = &self.full {
+            if full.ready {
+                if up {
+                    self.scroll = self.scroll.saturating_sub(3);
+                } else {
+                    self.scroll = self.scroll.saturating_add(3);
+                    if self.lines > 0 {
+                        self.scroll = self.scroll.min(self.lines.saturating_sub(self.height));
+                    }
+                }
+            }
+            return;
+        }
+        if self.filtered.is_empty() {
+            return;
+        }
+        let last = self.filtered.len().saturating_sub(1);
+        let next = if up {
+            self.selected.saturating_sub(1)
+        } else {
+            (self.selected + 1).min(last)
+        };
+        self.select(next);
+        self.follow();
+    }
+
     /// Exactly `rows` lines, or fewer on the smallest terminals.
     pub fn render(&mut self, width: usize, rows: usize, theme: &Theme) -> Vec<Line<'static>> {
+        self.hits.clear();
         let width = width.max(1);
         let inner = width.saturating_sub(MARGIN).max(1);
         let title = self.rule(width, theme);
@@ -407,10 +606,14 @@ impl Resume {
             ));
         }
         if self.full.is_none() {
-            body.extend(self.header_rows(inner, room, theme));
+            let header_row = 1 + body.len();
+            let header = self.header_rows(header_row, inner, room, theme);
+            body.extend(header);
         }
         let height = room.saturating_sub(body.len()).max(1);
         self.height = height;
+        let list_row = 1 + body.len();
+        let body_end = 1 + room;
         let rest = match &self.full {
             Some(full) if !full.ready => vec![Line::from(vec![
                 Span::raw("  "),
@@ -426,7 +629,7 @@ impl Resume {
                 Span::raw("  "),
                 Span::styled(self.empty_label(), theme.dim),
             ])],
-            None => self.sessions(height, width, theme),
+            None => self.sessions(height, width, list_row, body_end, theme),
         };
         body.extend(rest);
         body.resize(room, Line::default());
@@ -444,18 +647,74 @@ impl Resume {
         }
     }
 
-    fn header_rows(&self, inner: usize, room: usize, theme: &Theme) -> Vec<Line<'static>> {
+    fn record_toolbar_hits(
+        &mut self,
+        row: usize,
+        origin: usize,
+        limit: usize,
+        controls: &[(Control, usize, usize); 4],
+    ) {
+        for &(control, start, end) in controls {
+            let col_start = origin + start;
+            let col_end = (origin + end).min(limit);
+            if col_start < col_end {
+                self.hits.push(HitRegion {
+                    row,
+                    start: col_start,
+                    end: col_end,
+                    target: HitTarget::Control(control),
+                });
+            }
+        }
+    }
+
+    fn record_row_hits(
+        &mut self,
+        first_row: usize,
+        body_end: usize,
+        col_end: usize,
+        paths: Vec<PathBuf>,
+    ) {
+        for (offset, path) in paths.into_iter().enumerate() {
+            let row = first_row + offset;
+            if row >= body_end {
+                break;
+            }
+            self.hits.push(HitRegion {
+                row,
+                start: 0,
+                end: col_end,
+                target: HitTarget::Row(path),
+            });
+        }
+    }
+
+    fn header_rows(
+        &mut self,
+        row: usize,
+        inner: usize,
+        room: usize,
+        theme: &Theme,
+    ) -> Vec<Line<'static>> {
         let mut rows = Vec::new();
         let toolbar = self.toolbar(theme);
-        let toolbar_width: usize = toolbar.iter().map(|span| wrap::width(&span.content)).sum();
-        if inner >= toolbar_width + 24 {
-            let search = self.search(inner - toolbar_width - 2, theme);
-            rows.push(sheet::split(search, toolbar, inner));
+        if inner >= toolbar.width + 24 {
+            let search = self.search(inner - toolbar.width - 2, theme);
+            let origin = inner - toolbar.width;
+            self.record_toolbar_hits(row, origin, inner, &toolbar.controls);
+            rows.push(sheet::split(search, toolbar.spans, inner));
         } else {
             rows.push(wrap::fit(self.search(inner, theme), inner, true));
             if room >= 8 {
                 let mut line = vec![Span::raw("  ")];
-                line.extend(toolbar);
+                line.extend(toolbar.spans);
+                let total = 2 + toolbar.width;
+                let limit = if total > inner {
+                    inner.saturating_sub(1)
+                } else {
+                    inner
+                };
+                self.record_toolbar_hits(row + 1, 2, limit, &toolbar.controls);
                 rows.push(wrap::fit(line, inner, true));
             }
         }
@@ -563,34 +822,55 @@ impl Resume {
     }
 
     /// `Scope This folder  All    Sort Updated  Created`, the focused group's label in the accent.
-    fn toolbar(&self, theme: &Theme) -> Vec<Span<'static>> {
-        let mut spans = toolbar_group(
+    fn toolbar(&self, theme: &Theme) -> Toolbar {
+        let (mut spans, scope_controls, mut col) = toolbar_group(
             "Scope",
-            ["This folder", "All"],
+            [("This folder", Control::ThisFolder), ("All", Control::All)],
             self.all,
             !self.sort_focused,
             theme,
+            0,
         );
         spans.push(Span::raw("    "));
-        spans.extend(toolbar_group(
+        col += 4;
+        let (sort_spans, sort_controls, width) = toolbar_group(
             "Sort",
-            ["Updated", "Created"],
+            [("Updated", Control::Updated), ("Created", Control::Created)],
             self.created,
             self.sort_focused,
             theme,
-        ));
-        spans
+            col,
+        );
+        spans.extend(sort_spans);
+        Toolbar {
+            spans,
+            width,
+            controls: [
+                scope_controls[0],
+                scope_controls[1],
+                sort_controls[0],
+                sort_controls[1],
+            ],
+        }
     }
 
     /// The list beside the selected session on wide terminals, above its summary otherwise.
-    fn sessions(&mut self, height: usize, width: usize, theme: &Theme) -> Vec<Line<'static>> {
+    fn sessions(
+        &mut self,
+        height: usize,
+        width: usize,
+        list_row: usize,
+        body_end: usize,
+        theme: &Theme,
+    ) -> Vec<Line<'static>> {
         if width >= SPLIT && height >= 6 {
-            return self.columns(height, width, theme);
+            return self.columns(height, width, list_row, body_end, theme);
         }
         let pane = height >= 9;
         let reserve = if pane { height / 2 } else { 0 };
         let shown = self.scroll_to(height.saturating_sub(reserve), 1);
         let visible = self.visible(shown);
+        let paths: Vec<PathBuf> = visible.iter().map(|s| s.path.clone()).collect();
         let folders = self.narrow_folders(&visible, width);
         let folder_width = folders
             .iter()
@@ -624,6 +904,7 @@ impl Resume {
             let preview_rows = height.saturating_sub(shown + 2);
             lines.extend(self.narrow_preview(width, preview_rows, theme));
         }
+        self.record_row_hits(list_row, body_end, width, paths);
         lines
     }
 
@@ -687,13 +968,21 @@ impl Resume {
     }
 
     /// Single compact row per session on the left (42%); the selected one's summary on the right (58%).
-    fn columns(&mut self, height: usize, width: usize, theme: &Theme) -> Vec<Line<'static>> {
+    fn columns(
+        &mut self,
+        height: usize,
+        width: usize,
+        list_row: usize,
+        body_end: usize,
+        theme: &Theme,
+    ) -> Vec<Line<'static>> {
         let left = width * 42 / 100;
         let right = width.saturating_sub(left + 5).max(1);
         let content_width = left.saturating_sub(4).max(1);
         let shown = self.scroll_to(height, 1);
-        let rows: Vec<Line<'static>> = self
-            .visible(shown)
+        let visible = self.visible(shown);
+        let paths: Vec<PathBuf> = visible.iter().map(|s| s.path.clone()).collect();
+        let rows: Vec<Line<'static>> = visible
             .into_iter()
             .enumerate()
             .map(|(offset, session)| {
@@ -710,6 +999,7 @@ impl Resume {
             })
             .collect();
         let detail = self.detail(right, height, theme);
+        self.record_row_hits(list_row, body_end, left, paths);
         (0..height)
             .map(|index| {
                 let mut line = rows
@@ -994,29 +1284,37 @@ fn turns(parts: &[Part]) -> Vec<Turn<'_>> {
 
 fn toolbar_group(
     label: &str,
-    options: [&'static str; 2],
+    options: [(&'static str, Control); 2],
     active: bool,
     focused: bool,
     theme: &Theme,
-) -> Vec<Span<'static>> {
+    offset: usize,
+) -> (Vec<Span<'static>>, [(Control, usize, usize); 2], usize) {
     let label_style = if focused {
         theme.accent.add_modifier(Modifier::BOLD)
     } else {
         theme.dim
     };
-    let mut spans = vec![Span::styled(format!("{label} "), label_style)];
-    for (index, option) in options.into_iter().enumerate() {
+    let prefix = format!("{label} ");
+    let mut col = offset + wrap::width(&prefix);
+    let mut spans = vec![Span::styled(prefix, label_style)];
+    let mut rects = [(options[0].1, 0, 0), (options[1].1, 0, 0)];
+    for (index, (option, control)) in options.into_iter().enumerate() {
         if index > 0 {
             spans.push(Span::raw("  "));
+            col += 2;
         }
         let style = if (index == 1) == active {
             Style::default().add_modifier(Modifier::BOLD)
         } else {
             theme.dim
         };
+        let width = wrap::width(option);
+        rects[index] = (control, col, col + width);
+        col += width;
         spans.push(Span::styled(option, style));
     }
-    spans
+    (spans, rects, col)
 }
 
 fn narrow_meta(
@@ -1955,5 +2253,448 @@ Extra trailing paragraph that must be clipped out of the four-line summary.";
             112,
             "full hints 2-cell right margin"
         );
+    }
+
+    fn mouse(kind: MouseEventKind, column: usize, row: usize) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column: column as u16,
+            row: row as u16,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    fn span_col(line: &Line<'_>, needle: &str) -> (usize, usize) {
+        let mut col = 0;
+        for span in &line.spans {
+            let width = wrap::width(&span.content);
+            if span.content.as_ref() == needle {
+                return (col, col + width);
+            }
+            col += width;
+        }
+        panic!("missing span {needle:?} in {line:?}");
+    }
+
+    #[test]
+    fn wide_and_narrow_hit_coordinates_match_rendered_controls_and_rows() {
+        let theme = test_theme();
+        let mut resume = picker_with(
+            vec![
+                summary("a1", "/work/app", "fix login", 5, 120),
+                summary("b2", "/work/app", "write release notes", 120, 240),
+            ],
+            None,
+        );
+
+        let wide = resume.render(114, 20, &theme);
+        for (label, expected) in [
+            ("This folder", Control::ThisFolder),
+            ("All", Control::All),
+            ("Updated", Control::Updated),
+            ("Created", Control::Created),
+        ] {
+            let (start, end) = span_col(&wide[1], label);
+            assert_eq!(
+                resume.hit_at(1, start),
+                Some(HitTarget::Control(expected)),
+                "{label} start col {start}"
+            );
+            assert_eq!(
+                resume.hit_at(1, end - 1),
+                Some(HitTarget::Control(expected)),
+                "{label} end-1 col {}",
+                end - 1
+            );
+            assert_ne!(
+                resume.hit_at(1, start - 1),
+                Some(HitTarget::Control(expected)),
+                "{label} before start"
+            );
+            assert_ne!(
+                resume.hit_at(1, end),
+                Some(HitTarget::Control(expected)),
+                "{label} at end"
+            );
+        }
+
+        let left_cols = 114 * 42 / 100;
+        assert_eq!(
+            resume.hit_at(3, 0),
+            Some(HitTarget::Row("/sessions/a1.jsonl".into()))
+        );
+        assert_eq!(
+            resume.hit_at(3, left_cols - 1),
+            Some(HitTarget::Row("/sessions/a1.jsonl".into()))
+        );
+        assert_eq!(resume.hit_at(3, left_cols), None, "divider is not a row");
+        assert_eq!(
+            resume.hit_at(3, left_cols + 4),
+            None,
+            "right pane is not a row"
+        );
+        assert_eq!(
+            resume.hit_at(4, 5),
+            Some(HitTarget::Row("/sessions/b2.jsonl".into()))
+        );
+        assert_eq!(resume.hit_at(5, 5), None, "empty area below list");
+
+        let narrow = resume.render(60, 20, &theme);
+        for (label, expected) in [
+            ("This folder", Control::ThisFolder),
+            ("All", Control::All),
+            ("Updated", Control::Updated),
+            ("Created", Control::Created),
+        ] {
+            let (start, end) = span_col(&narrow[2], label);
+            assert_eq!(
+                resume.hit_at(2, start),
+                Some(HitTarget::Control(expected)),
+                "narrow {label} start"
+            );
+            assert_eq!(
+                resume.hit_at(2, end - 1),
+                Some(HitTarget::Control(expected)),
+                "narrow {label} end-1"
+            );
+        }
+        assert_eq!(
+            resume.hit_at(4, 0),
+            Some(HitTarget::Row("/sessions/a1.jsonl".into()))
+        );
+        assert_eq!(
+            resume.hit_at(4, 59),
+            Some(HitTarget::Row("/sessions/a1.jsonl".into()))
+        );
+        assert_eq!(
+            resume.hit_at(5, 30),
+            Some(HitTarget::Row("/sessions/b2.jsonl".into()))
+        );
+        assert_eq!(
+            resume.hit_at(6, 5),
+            None,
+            "narrow preview area is not a row"
+        );
+
+        let truncated = resume.render(40, 14, &theme);
+        assert!(line_text(&truncated[2]).contains("This folder"));
+        assert!(line_text(&truncated[2]).contains("All"));
+        assert!(!line_text(&truncated[2]).contains("Created"));
+        for col in 0..40 {
+            assert_ne!(
+                resume.hit_at(2, col),
+                Some(HitTarget::Control(Control::Created)),
+                "truncated-away Created control must not have a hit box at col {col}"
+            );
+        }
+
+        resume.loaded(Loaded::List {
+            all: false,
+            sessions: Err("disk error".into()),
+        });
+        let errored = resume.render(114, 20, &theme);
+        let (all_start, _) = span_col(&errored[2], "All");
+        assert_eq!(resume.hit_at(1, all_start), None);
+        assert_eq!(
+            resume.hit_at(2, all_start),
+            Some(HitTarget::Control(Control::All))
+        );
+        assert_eq!(
+            resume.hit_at(4, 4),
+            Some(HitTarget::Row("/sessions/a1.jsonl".into()))
+        );
+    }
+
+    #[test]
+    fn single_click_selects_and_double_click_resumes_within_400ms() {
+        let theme = test_theme();
+        let t0 = Instant::now();
+        let mut resume = picker_with(
+            vec![
+                summary("a1", "/work/app", "fix login", 5, 120),
+                summary("b2", "/work/app", "write release notes", 120, 240),
+            ],
+            None,
+        );
+        resume.take_reads();
+        resume.render(114, 20, &theme);
+
+        assert_eq!(
+            resume.mouse(mouse(MouseEventKind::Down(MouseButton::Left), 6, 4), t0),
+            MouseOutcome::Handled(Outcome::Open)
+        );
+        assert_eq!(resume.selected, 1);
+        assert_eq!(
+            resume.take_reads(),
+            vec![Read::Preview("/sessions/b2.jsonl".into())]
+        );
+        assert_eq!(
+            resume.mouse(
+                mouse(MouseEventKind::Drag(MouseButton::Left), 12, 4),
+                t0 + Duration::from_millis(20)
+            ),
+            MouseOutcome::Handled(Outcome::Open)
+        );
+        assert_eq!(
+            resume.mouse(
+                mouse(MouseEventKind::Up(MouseButton::Left), 12, 4),
+                t0 + Duration::from_millis(30)
+            ),
+            MouseOutcome::Handled(Outcome::Open)
+        );
+
+        resume.loaded(Loaded::Preview {
+            path: "/sessions/b2.jsonl".into(),
+            parts: Ok(vec![Part::User("write release notes".into())]),
+        });
+        assert_eq!(
+            resume.mouse(
+                mouse(MouseEventKind::Down(MouseButton::Left), 6, 4),
+                t0 + Duration::from_millis(400)
+            ),
+            MouseOutcome::Handled(Outcome::Pick("/sessions/b2.jsonl".into()))
+        );
+
+        let mut slow = picker_with(
+            vec![
+                summary("a1", "/work/app", "fix login", 5, 120),
+                summary("b2", "/work/app", "write release notes", 120, 240),
+            ],
+            None,
+        );
+        slow.render(114, 20, &theme);
+        assert_eq!(
+            slow.mouse(mouse(MouseEventKind::Down(MouseButton::Left), 6, 4), t0),
+            MouseOutcome::Handled(Outcome::Open)
+        );
+        assert_eq!(
+            slow.mouse(
+                mouse(MouseEventKind::Down(MouseButton::Left), 6, 4),
+                t0 + Duration::from_millis(401)
+            ),
+            MouseOutcome::Handled(Outcome::Open)
+        );
+        assert_eq!(
+            slow.mouse(
+                mouse(MouseEventKind::Down(MouseButton::Left), 6, 4),
+                t0 + Duration::from_millis(600)
+            ),
+            MouseOutcome::Handled(Outcome::Pick("/sessions/b2.jsonl".into()))
+        );
+
+        let mut switched = picker_with(
+            vec![
+                summary("a1", "/work/app", "fix login", 5, 120),
+                summary("b2", "/work/app", "write release notes", 120, 240),
+            ],
+            None,
+        );
+        switched.render(114, 20, &theme);
+        assert_eq!(
+            switched.mouse(mouse(MouseEventKind::Down(MouseButton::Left), 6, 3), t0),
+            MouseOutcome::Handled(Outcome::Open)
+        );
+        assert_eq!(
+            switched.mouse(
+                mouse(MouseEventKind::Down(MouseButton::Left), 6, 4),
+                t0 + Duration::from_millis(100)
+            ),
+            MouseOutcome::Handled(Outcome::Open)
+        );
+        assert_eq!(switched.selected, 1);
+
+        assert_eq!(
+            switched.mouse(
+                mouse(MouseEventKind::Down(MouseButton::Left), 70, 4),
+                t0 + Duration::from_millis(150)
+            ),
+            MouseOutcome::Pass
+        );
+        assert_eq!(
+            switched.mouse(
+                mouse(MouseEventKind::Down(MouseButton::Left), 6, 4),
+                t0 + Duration::from_millis(200)
+            ),
+            MouseOutcome::Handled(Outcome::Open),
+            "clicking outside must clear pending double-click"
+        );
+    }
+
+    #[test]
+    fn clicking_scope_and_sort_controls_switches_mode_and_focus() {
+        let theme = test_theme();
+        let t0 = Instant::now();
+        let mut resume = picker_with(
+            vec![
+                summary("a1", "/work/app", "fix login", 5, 3 * 1440),
+                summary("b2", "/work/app", "write release notes", 120, 2),
+            ],
+            None,
+        );
+        resume.take_reads();
+        let lines = resume.render(114, 20, &theme);
+        let (this_col, _) = span_col(&lines[1], "This folder");
+        let (all_col, _) = span_col(&lines[1], "All");
+        let (updated_col, _) = span_col(&lines[1], "Updated");
+        let (created_col, _) = span_col(&lines[1], "Created");
+
+        resume.mouse(mouse(MouseEventKind::Down(MouseButton::Left), 6, 3), t0);
+        assert_eq!(
+            resume.mouse(
+                mouse(MouseEventKind::Down(MouseButton::Left), created_col, 1),
+                t0 + Duration::from_millis(50)
+            ),
+            MouseOutcome::Handled(Outcome::Open)
+        );
+        assert!(resume.created);
+        assert!(resume.sort_focused);
+        assert_eq!(
+            resume.list()[resume.filtered[0]].id,
+            "b2",
+            "newest created first"
+        );
+        assert_eq!(
+            resume.current().map(|s| s.id.as_str()),
+            Some("a1"),
+            "selected session preserved across sort switch"
+        );
+
+        let after_sort = resume.render(114, 20, &theme);
+        assert!(line_text(&after_sort[4]).contains("fix login"));
+        assert_eq!(
+            resume.mouse(
+                mouse(MouseEventKind::Down(MouseButton::Left), 6, 4),
+                t0 + Duration::from_millis(120)
+            ),
+            MouseOutcome::Handled(Outcome::Open),
+            "toolbar click must clear pending double-click"
+        );
+
+        resume.mouse(
+            mouse(MouseEventKind::Down(MouseButton::Left), updated_col, 1),
+            t0 + Duration::from_millis(200),
+        );
+        assert!(!resume.created);
+        assert!(resume.sort_focused);
+        assert_eq!(resume.list()[resume.filtered[0]].id, "a1");
+
+        resume.mouse(
+            mouse(MouseEventKind::Down(MouseButton::Left), all_col, 1),
+            t0 + Duration::from_millis(250),
+        );
+        assert!(resume.all);
+        assert!(!resume.sort_focused);
+        assert_eq!(resume.take_reads(), vec![Read::List { all: true }]);
+
+        resume.loaded(Loaded::List {
+            all: true,
+            sessions: Ok(vec![summary("c3", "/elsewhere/site", "tune build", 1, 1)]),
+        });
+        resume.render(114, 20, &theme);
+        resume.mouse(
+            mouse(MouseEventKind::Down(MouseButton::Left), this_col, 1),
+            t0 + Duration::from_millis(300),
+        );
+        assert!(!resume.all);
+        assert!(!resume.sort_focused);
+        assert_eq!(resume.list()[resume.filtered[0]].id, "a1");
+    }
+
+    #[test]
+    fn wheel_moves_selection_in_list_and_scrolls_full_transcript() {
+        let theme = test_theme();
+        let t0 = Instant::now();
+        let long_parts: Vec<Part> = (0..30)
+            .map(|n| Part::User(format!("prompt line {n}")))
+            .collect();
+        let mut resume = picker_with(
+            vec![
+                summary("a1", "/work/app", "first", 1, 10),
+                summary("b2", "/work/app", "second", 2, 20),
+                summary("c3", "/work/app", "third", 3, 30),
+            ],
+            Some(("a1", long_parts)),
+        );
+        resume.take_reads();
+        resume.render(114, 14, &theme);
+
+        assert_eq!(
+            resume.mouse(mouse(MouseEventKind::ScrollDown, 10, 5), t0),
+            MouseOutcome::Handled(Outcome::Open)
+        );
+        assert_eq!(resume.selected, 1);
+        assert_eq!(
+            resume.take_reads(),
+            vec![Read::Preview("/sessions/b2.jsonl".into())]
+        );
+
+        resume.mouse(mouse(MouseEventKind::ScrollDown, 10, 5), t0);
+        assert_eq!(resume.selected, 2);
+        resume.mouse(mouse(MouseEventKind::ScrollUp, 10, 5), t0);
+        assert_eq!(resume.selected, 1);
+        resume.mouse(mouse(MouseEventKind::ScrollUp, 10, 5), t0);
+        assert_eq!(resume.selected, 0);
+
+        resume.key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
+        resume.render(114, 14, &theme);
+        assert_eq!(resume.scroll, 0);
+        assert_eq!(
+            resume.mouse(mouse(MouseEventKind::ScrollDown, 10, 5), t0),
+            MouseOutcome::Handled(Outcome::Open)
+        );
+        assert_eq!(resume.scroll, 3);
+        resume.mouse(mouse(MouseEventKind::ScrollUp, 10, 5), t0);
+        assert_eq!(resume.scroll, 0);
+    }
+
+    #[test]
+    fn entering_ctrl_t_invalidates_hitboxes_before_and_after_render() {
+        let theme = test_theme();
+        let t0 = Instant::now();
+        let mut resume = picker_with(
+            vec![
+                summary("a1", "/work/app", "fix login", 5, 120),
+                summary("b2", "/work/app", "write release notes", 120, 240),
+            ],
+            Some(("a1", vec![Part::User("fix login".into())])),
+        );
+        let lines = resume.render(114, 20, &theme);
+        let (all_col, _) = span_col(&lines[1], "All");
+        resume.take_reads();
+
+        resume.key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
+        assert_eq!(
+            resume.mouse(
+                mouse(MouseEventKind::Down(MouseButton::Left), all_col, 1),
+                t0
+            ),
+            MouseOutcome::Pass,
+            "old toolbar hitbox must be invalidated before next render"
+        );
+        assert_eq!(
+            resume.mouse(mouse(MouseEventKind::Down(MouseButton::Left), 6, 4), t0),
+            MouseOutcome::Pass,
+            "old row hitbox must be invalidated before next render"
+        );
+        assert!(!resume.all);
+        assert_eq!(resume.selected, 0);
+        assert!(resume.take_reads().is_empty());
+
+        resume.render(114, 20, &theme);
+        assert_eq!(
+            resume.mouse(
+                mouse(MouseEventKind::Down(MouseButton::Left), all_col, 1),
+                t0
+            ),
+            MouseOutcome::Pass,
+            "toolbar hitbox must stay empty while in Ctrl+T"
+        );
+        assert_eq!(
+            resume.mouse(mouse(MouseEventKind::Down(MouseButton::Left), 6, 4), t0),
+            MouseOutcome::Pass,
+            "row hitbox must stay empty while in Ctrl+T"
+        );
+        assert!(!resume.all);
+        assert_eq!(resume.selected, 0);
     }
 }
