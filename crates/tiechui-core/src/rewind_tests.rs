@@ -369,6 +369,7 @@ async fn interrupted_restore_is_offered_directly_after_restart_and_cancel_keeps_
     let (id, _) = panel(&mut h, RewindPage::Recovery).await;
     h.send(Op::ApprovalResponse {
         approval_id: id,
+        turn_id: None,
         decision: ApprovalDecision::Cancel,
     })
     .await;
@@ -383,6 +384,7 @@ async fn interrupted_restore_is_offered_directly_after_restart_and_cancel_keeps_
     let (id, _) = panel(&mut h, RewindPage::Recovery).await;
     h.send(Op::ApprovalResponse {
         approval_id: id,
+        turn_id: None,
         decision: ApprovalDecision::Accept {
             content: Some(json!({"action":"recover"})),
         },
@@ -412,6 +414,7 @@ async fn panel(h: &mut Harness, page: RewindPage) -> (ApprovalId, RewindPanel) {
 async fn choose(h: &mut Harness, id: ApprovalId, row: &RewindRow, action: &str) {
     h.send(Op::ApprovalResponse {
         approval_id: id,
+        turn_id: None,
         decision: ApprovalDecision::Accept {
             content: Some(
                 json!({"session_id":row.session_id,"entry_id":row.entry_id,"action":action}),

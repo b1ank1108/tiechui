@@ -363,6 +363,7 @@ async fn main_questions_block_idle_work_until_answered() {
     quiet(&mut h).await;
     h.send(Op::ApprovalResponse {
         approval_id,
+        turn_id: None,
         decision: ApprovalDecision::Cancel,
     })
     .await;
@@ -476,6 +477,7 @@ async fn rewind_preview_freezes_without_mutation_and_confirmation_pauses_old_goa
     h.send(Op::InputState { blocked: true }).await;
     h.send(Op::ApprovalResponse {
         approval_id: id,
+        turn_id: None,
         decision: ApprovalDecision::Cancel,
     })
     .await;
@@ -493,6 +495,7 @@ async fn rewind_preview_freezes_without_mutation_and_confirmation_pauses_old_goa
     let row = &panel.rows[0];
     h.send(Op::ApprovalResponse {
         approval_id: id,
+        turn_id: None,
         decision: ApprovalDecision::Accept {
             content: Some(
                 json!({"action": "preview","session_id":row.session_id,"entry_id":row.entry_id}),
@@ -501,7 +504,14 @@ async fn rewind_preview_freezes_without_mutation_and_confirmation_pauses_old_goa
     })
     .await;
     let (approval_id, _) = rewind_panel(&mut h, RewindPage::Actions).await;
-    h.send(Op::ApprovalResponse { approval_id, decision: ApprovalDecision::Accept { content: Some(json!({"action":"conversation","session_id":row.session_id,"entry_id":row.entry_id})) } }).await;
+    h.send(Op::ApprovalResponse {
+        approval_id,
+        turn_id: None,
+        decision: ApprovalDecision::Accept {
+            content: Some(json!({"action":"conversation","session_id":row.session_id,"entry_id":row.entry_id})),
+        },
+    })
+    .await;
     h.epoch = h
         .until(|e| matches!(e, EventKind::CommandOutput { name, .. } if name == "rewind"))
         .await

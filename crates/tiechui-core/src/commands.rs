@@ -100,7 +100,11 @@ impl CommandHost for Host {
             epoch: self.epoch.unwrap_or(SessionEpoch(0)),
             scope: ExecutionScope {
                 thread_id: ThreadId(self.branch.session_id.clone()),
-                turn_id: TurnId(format!("command-{scope}")),
+                turn_id: if scope.starts_with("side-") {
+                    TurnId(scope.to_owned())
+                } else {
+                    TurnId(format!("command-{scope}"))
+                },
             },
             origin: Default::default(),
         };
@@ -174,6 +178,7 @@ impl CommandHost for Host {
         self.send(Request::Prompt(interactions::Message::Ask(Box::new(
             interactions::Prompt {
                 id: id.clone(),
+                turn_id: None,
                 request,
                 reply,
             },
@@ -363,12 +368,12 @@ impl SessionActor {
             Request::Apply(effect, reply) => {
                 let _ = reply.send(self.effect(effect).await.map_err(ToolError));
             }
-            Request::Prompt(message) => self.interaction(Some(message)),
+            Request::Prompt(message) => self.enqueue_prompt(message, false),
             Request::Update(id, request) => {
                 self.prompts.update(&id, request.clone());
-                if self.shown().as_ref() == Some(&id) {
+                if let Some(head) = self.prompts.head().filter(|prompt| prompt.id == id) {
                     self.emit(EventKind::ApprovalRequested {
-                        turn_id: None,
+                        turn_id: head.turn_id.clone(),
                         approval_id: id,
                         request,
                     });
@@ -528,12 +533,16 @@ impl SessionActor {
                             interactions::Message::Ask(prompt) => { owned.insert(prompt.id.clone()); }
                             interactions::Message::Withdraw(id) => { owned.remove(id); }
                         }
-                        self.interaction(Some(message));
+                        self.enqueue_prompt(message, false);
                     }
                     Some(Request::Update(id, request)) => {
                         self.prompts.update(&id, request.clone());
-                        if self.shown().as_ref() == Some(&id) {
-                            self.emit(EventKind::ApprovalRequested { turn_id: None, approval_id: id, request });
+                        if let Some(head) = self.prompts.head().filter(|prompt| prompt.id == id) {
+                            self.emit(EventKind::ApprovalRequested {
+                                turn_id: head.turn_id.clone(),
+                                approval_id: id,
+                                request,
+                            });
                         }
                     }
                     Some(Request::Apply(effect, reply)) => { let _ = reply.send(self.effect(effect).await.map_err(ToolError)); }
@@ -543,8 +552,8 @@ impl SessionActor {
                 message = interactions::next(&mut self.inbox) => self.interaction(message),
                 submission = self.ops.recv() => match submission {
                     Some(submission) if self.accepts(&submission) => match submission.op {
-                        Op::ApprovalResponse { approval_id, decision } => {
-                            let shown = self.shown(); self.prompts.answer(&approval_id, decision); self.publish_prompts(shown);
+                        Op::ApprovalResponse { approval_id, turn_id, decision } => {
+                            self.answer_prompt(&approval_id, turn_id.as_ref(), decision);
                         }
                         Op::InputState { blocked } => self.input_blocked = blocked,
                         _ => self.emit(EventKind::Error { message: "Finish or cancel the open command before sending input or changing the session.".into() }),

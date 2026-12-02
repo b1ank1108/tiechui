@@ -9,7 +9,7 @@ use tiechui_plugin_api::serde_json::{Value, json};
 use tiechui_plugin_api::{
     CancellationToken, PermissionMode, SharedPermissionMode, ToolError, async_trait,
 };
-use tiechui_protocol::{ApprovalDecision, ApprovalRequest, FilePreview};
+use tiechui_protocol::{ApprovalDecision, ApprovalRequest, FilePreview, TurnId};
 
 pub(crate) struct Requester(pub Interactions);
 
@@ -28,13 +28,14 @@ impl Prompts {
 impl tiechui_module_ask::QuestionRequester for Prompts {
     async fn request(
         &self,
+        turn_id: Option<TurnId>,
         questions: Vec<tiechui_protocol::Question>,
         cancel: CancellationToken,
     ) -> Result<Option<Value>, ToolError> {
         Ok(
             match self
                 .interactions
-                .ask(ApprovalRequest::Questions { questions }, cancel)
+                .ask_for_turn(turn_id, ApprovalRequest::Questions { questions }, cancel)
                 .await
             {
                 Some(ApprovalDecision::Accept { content }) => content,
@@ -51,6 +52,7 @@ impl ApprovalRequester for Requester {
         request: Request,
         cancel: CancellationToken,
     ) -> Result<Decision, ToolError> {
+        let turn_id = request.turn_id;
         let preview = tiechui_module_editing::preview(&request.call, &request.cwd)
             .map(|(before, after)| Box::new(FilePreview { before, after }));
         let request = ApprovalRequest::Permission {
@@ -65,16 +67,18 @@ impl ApprovalRequester for Requester {
             session_patterns: request.session_patterns,
             preview,
         };
-        Ok(match self.0.ask(request, cancel).await {
-            Some(ApprovalDecision::AllowOnce) => Decision::AllowOnce,
-            Some(ApprovalDecision::AllowSession { both_directions }) => {
-                Decision::AllowSession { both_directions }
-            }
-            Some(ApprovalDecision::Deny { reason }) => Decision::Deny { reason },
-            _ => Decision::Deny {
-                reason: Some("Approval cancelled.".into()),
+        Ok(
+            match self.0.ask_for_turn(Some(turn_id), request, cancel).await {
+                Some(ApprovalDecision::AllowOnce) => Decision::AllowOnce,
+                Some(ApprovalDecision::AllowSession { both_directions }) => {
+                    Decision::AllowSession { both_directions }
+                }
+                Some(ApprovalDecision::Deny { reason }) => Decision::Deny { reason },
+                _ => Decision::Deny {
+                    reason: Some("Approval cancelled.".into()),
+                },
             },
-        })
+        )
     }
 }
 
@@ -192,9 +196,9 @@ mod tests {
                     .expect("approval event timeout")
                     .expect("event stream open");
                 if let EventKind::ApprovalRequested {
+                    turn_id,
                     approval_id,
                     request,
-                    ..
                 } = event.event
                 {
                     self.handle
@@ -205,6 +209,7 @@ mod tests {
                             epoch: SessionEpoch(0),
                             op: Op::ApprovalResponse {
                                 approval_id,
+                                turn_id,
                                 decision,
                             },
                         })
@@ -320,6 +325,7 @@ mod tests {
         let question = tokio::spawn(async move {
             QuestionRequester::request(
                 prompts.as_ref(),
+                Some(TurnId("turn-1".into())),
                 vec![Question {
                     id: "q1".into(),
                     header: "Target".into(),
@@ -370,6 +376,7 @@ mod tests {
                 requester.as_ref(),
                 Request {
                     actor: None,
+                    turn_id: TurnId("turn-1".into()),
                     call: tiechui_model::ToolCall {
                         id: "c1".into(),
                         name: "bash".into(),

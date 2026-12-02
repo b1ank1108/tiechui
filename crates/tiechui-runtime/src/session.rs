@@ -576,11 +576,12 @@ mod turn_state {
 
         pub(super) fn emit_approval_requested(
             &self,
+            turn_id: Option<TurnId>,
             approval_id: ApprovalId,
             request: ApprovalRequest,
         ) {
             self.emit(EventKind::ApprovalRequested {
-                turn_id: self.turn_id(),
+                turn_id,
                 approval_id,
                 request,
             });
@@ -734,7 +735,7 @@ struct Session {
     starting_turn: Option<StartingTurn>,
     pending_turn_start: Option<(u64, TurnId)>,
     pending_steers: VecDeque<PendingSteer>,
-    approvals: Vec<String>,
+    approvals: Vec<(String, Option<TurnId>)>,
     context: Option<TokenUsage>,
     total: TokenUsage,
     interrupt_at: Option<Instant>,
@@ -1169,8 +1170,9 @@ impl Session {
             Op::Interrupt { .. } | Op::InterruptIdle => self.interrupt().await,
             Op::ApprovalResponse {
                 approval_id,
+                turn_id,
                 decision,
-            } => self.answer(approval_id, decision).await,
+            } => self.answer(approval_id, turn_id, decision).await,
             Op::Retract { submission_ids } => self.retract(&submission_ids).await,
             Op::InputState { .. } | Op::ClearDraft | Op::Reload => Ok(()),
             _ => self.handle_gated_op(submission).await,
@@ -1471,11 +1473,27 @@ impl Session {
     async fn answer(
         &mut self,
         approval_id: ApprovalId,
+        turn_id: Option<TurnId>,
         decision: ApprovalDecision,
     ) -> Result<(), String> {
-        let Some(index) = self.approvals.iter().position(|id| *id == approval_id.0) else {
+        let Some(index) = self
+            .approvals
+            .iter()
+            .position(|(id, _)| *id == approval_id.0)
+        else {
             return Ok(());
         };
+        let expected = &self.approvals[index].1;
+        if let Some(provided) = &turn_id
+            && expected.as_ref() != Some(provided)
+        {
+            let expected = expected.as_ref().map_or("none", |turn| turn.0.as_str());
+            self.turns.emit_error(format!(
+                "Approval {} belongs to turn {expected}, not {}",
+                approval_id.0, provided.0
+            ));
+            return Ok(());
+        }
         self.approvals.remove(index);
         if let Err(error) = self.backend.answer_approval(&approval_id.0, decision).await {
             self.turns.emit_error(error);
@@ -1485,7 +1503,7 @@ impl Session {
     }
 
     async fn cancel_approvals(&mut self, decision: ApprovalDecision) {
-        for id in std::mem::take(&mut self.approvals) {
+        for (id, _) in std::mem::take(&mut self.approvals) {
             let _ = self.backend.answer_approval(&id, decision.clone()).await;
             self.turns.emit_approval_resolved(ApprovalId(id));
         }
@@ -1641,7 +1659,11 @@ impl Session {
     }
 
     fn withdraw_approval(&mut self, id: String) {
-        if let Some(index) = self.approvals.iter().position(|pending| *pending == id) {
+        if let Some(index) = self
+            .approvals
+            .iter()
+            .position(|(pending, _)| *pending == id)
+        {
             self.approvals.remove(index);
             self.turns.emit_approval_resolved(ApprovalId(id));
         }
@@ -1701,8 +1723,10 @@ impl Session {
 
     async fn approval(&mut self, id: String, request: ApprovalRequest) -> Result<(), String> {
         self.ensure_turn(DerivedReason::Approval).await?;
-        self.approvals.push(id.clone());
-        self.turns.emit_approval_requested(ApprovalId(id), request);
+        let turn_id = self.turns.turn_id();
+        self.approvals.push((id.clone(), turn_id.clone()));
+        self.turns
+            .emit_approval_requested(turn_id, ApprovalId(id), request);
         Ok(())
     }
 
@@ -2935,6 +2959,7 @@ mod tests {
 
         h.submit(Op::ApprovalResponse {
             approval_id: ApprovalId("ext-appr-1".into()),
+            turn_id: None,
             decision: ApprovalDecision::AllowOnce,
         })
         .await;
@@ -2997,6 +3022,7 @@ mod tests {
             .await;
         h.submit(Op::ApprovalResponse {
             approval_id: ApprovalId("ap-pending".into()),
+            turn_id: None,
             decision: ApprovalDecision::AllowOnce,
         })
         .await;
@@ -3677,5 +3703,80 @@ mod tests {
 
         reopen_shutdown.cancel();
         let _ = reopened.handle.task.await;
+    }
+
+    #[tokio::test]
+    async fn approval_response_with_mismatched_turn_id_errors_without_settling() {
+        let mut h = harness(Steered::Accepted, RuntimeCapabilities::minimal(), WINDOW).await;
+        h.input("go", InputDelivery::FollowUp).await;
+        let started_events = h.until(started).await;
+        let EventKind::TurnStarted { turn } = started_events.last().unwrap() else {
+            unreachable!()
+        };
+        let active_turn = turn.id.clone();
+
+        h.backend
+            .send(BackendEvent::Approval {
+                id: "ap-mismatch".into(),
+                request: ApprovalRequest::Information {
+                    title: "confirm".into(),
+                    text: "allow?".into(),
+                },
+            })
+            .await
+            .unwrap();
+        let asked = h
+            .until(|kind| matches!(kind, EventKind::ApprovalRequested { .. }))
+            .await;
+        assert!(matches!(
+            asked.last().unwrap(),
+            EventKind::ApprovalRequested {
+                turn_id: Some(turn_id),
+                approval_id,
+                ..
+            } if turn_id == &active_turn && approval_id.0 == "ap-mismatch"
+        ));
+
+        h.submit(Op::ApprovalResponse {
+            approval_id: ApprovalId("ap-mismatch".into()),
+            turn_id: Some(TurnId("stale-turn".into())),
+            decision: ApprovalDecision::AllowOnce,
+        })
+        .await;
+        let err = h
+            .until(|kind| matches!(kind, EventKind::Error { message } if message.contains("ap-mismatch")))
+            .await;
+        assert!(matches!(
+            err.last().unwrap(),
+            EventKind::Error { message } if message.contains(&active_turn.0) && message.contains("stale-turn")
+        ));
+        assert!(
+            !h.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|call| call == "answer ap-mismatch")
+        );
+
+        h.submit(Op::ApprovalResponse {
+            approval_id: ApprovalId("ap-mismatch".into()),
+            turn_id: Some(active_turn),
+            decision: ApprovalDecision::AllowOnce,
+        })
+        .await;
+        h.until(|kind| matches!(kind, EventKind::ApprovalResolved { approval_id } if approval_id.0 == "ap-mismatch"))
+            .await;
+        assert_eq!(
+            h.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|call| *call == "answer ap-mismatch")
+                .count(),
+            1
+        );
+
+        h.shutdown.cancel();
+        let _ = h.task.await;
     }
 }

@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 pub use crate::bot_groups::*;
 use crate::{
     ApprovalDecision, ApprovalId, Event, InputContent, Op, RuntimeCapabilities, SubmissionId,
-    ThinkingLevel, ThreadId,
+    ThinkingLevel, ThreadId, TurnId,
 };
 
 pub use crate::bot_worktree::*;
@@ -1172,6 +1172,9 @@ pub struct BtwModelParams {
 pub struct ApprovalParams {
     pub thread_id: ThreadId,
     pub approval_id: ApprovalId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub turn_id: Option<TurnId>,
     pub decision: ApprovalDecision,
 }
 

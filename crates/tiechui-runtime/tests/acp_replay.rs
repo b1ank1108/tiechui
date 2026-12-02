@@ -546,6 +546,7 @@ async fn permission_requests_and_form_elicitation_round_trip_decisions() {
     session
         .submit(Op::ApprovalResponse {
             approval_id: id1,
+            turn_id: None,
             decision: ApprovalDecision::AllowSession {
                 both_directions: false,
             },
@@ -564,6 +565,7 @@ async fn permission_requests_and_form_elicitation_round_trip_decisions() {
     session
         .submit(Op::ApprovalResponse {
             approval_id: id2,
+            turn_id: None,
             decision: ApprovalDecision::Deny {
                 reason: Some("no".into()),
             },
@@ -588,6 +590,7 @@ async fn permission_requests_and_form_elicitation_round_trip_decisions() {
     session
         .submit(Op::ApprovalResponse {
             approval_id: id3,
+            turn_id: None,
             decision: ApprovalDecision::Accept {
                 content: Some(json!({
                     "env": "staging",
@@ -817,6 +820,7 @@ async fn dialect_hooks_support_question_conversion_subagents_and_error_notices()
     session
         .submit(Op::ApprovalResponse {
             approval_id: aid1,
+            turn_id: None,
             decision: ApprovalDecision::Accept {
                 content: Some(json!({
                     "answers": { &questions[0].id: { "answers": ["Vitest"] } }
@@ -840,6 +844,7 @@ async fn dialect_hooks_support_question_conversion_subagents_and_error_notices()
     session
         .submit(Op::ApprovalResponse {
             approval_id: aid2,
+            turn_id: None,
             decision: ApprovalDecision::Accept {
                 content: Some(json!({
                     "answers": { &qs2[0].id: { "answers": ["Deno custom"] } }

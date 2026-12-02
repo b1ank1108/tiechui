@@ -238,6 +238,32 @@ impl Harness {
         .await
     }
 
+    async fn with_interactions(
+        scripts: Vec<Script>,
+        retry: Arc<dyn RetryPolicy>,
+        schema: serde_json::Value,
+        configure: impl FnOnce(&mut Registry, &Interactions),
+    ) -> Self {
+        let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let home = root.path().join("home");
+        let cwd = root.path().to_path_buf();
+        Self::with_workspace_inner(
+            root,
+            home,
+            cwd,
+            scripts,
+            retry,
+            schema,
+            configure,
+            tiechui_plugin_api::CompactionConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            Default::default(),
+        )
+        .await
+    }
+
     async fn with_compaction(
         scripts: Vec<Script>,
         retry: Arc<dyn RetryPolicy>,
@@ -255,7 +281,7 @@ impl Harness {
             scripts,
             retry,
             schema,
-            configure,
+            move |registry, _| configure(registry),
             compaction,
             Default::default(),
         )
@@ -278,7 +304,7 @@ impl Harness {
             scripts,
             retry,
             json!({"type":"object"}),
-            configure,
+            move |registry, _| configure(registry),
             tiechui_plugin_api::CompactionConfig {
                 enabled: false,
                 ..Default::default()
@@ -302,7 +328,7 @@ impl Harness {
             scripts,
             Arc::new(BoundedRetry::default()),
             json!({"type":"object"}),
-            configure,
+            move |registry, _| configure(registry),
             tiechui_plugin_api::CompactionConfig {
                 enabled: false,
                 ..Default::default()
@@ -320,7 +346,7 @@ impl Harness {
         scripts: Vec<Script>,
         retry: Arc<dyn RetryPolicy>,
         schema: serde_json::Value,
-        configure: impl FnOnce(&mut Registry),
+        configure: impl FnOnce(&mut Registry, &Interactions),
         compaction: tiechui_plugin_api::CompactionConfig,
         session: tiechui_plugin_api::SessionBudgetConfig,
     ) -> Self {
@@ -359,8 +385,8 @@ impl Harness {
             "base\n".into(),
             "tool guidance".into(),
         ])));
-        configure(&mut registry);
         let (interactions, inbox) = Interactions::new();
+        configure(&mut registry, &interactions);
         let config = SessionConfig {
             compaction,
             session,
@@ -1822,6 +1848,7 @@ async fn prompts_show_one_at_a_time_and_end_when_withdrawn_answered_or_reset() {
     for approval_id in ["approval-2", "approval-1"] {
         h.send(Op::ApprovalResponse {
             approval_id: ApprovalId(approval_id.into()),
+            turn_id: None,
             decision: ApprovalDecision::Accept { content: None },
         })
         .await;

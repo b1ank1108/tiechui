@@ -2685,3 +2685,14 @@ async fn custom_tiechui_home_handles_unicode_nfc_nfd_and_workspace_isolation() {
         BeforeToolCall::Allow
     );
 }
+
+#[tokio::test]
+async fn approval_request_propagates_turn_id_from_execution_scope() {
+    let f = Fixture::new(Some(json!([])));
+    let mut ctx = f.context();
+    ctx.scope.turn_id = TurnId("side-42".into());
+    denied(f.call_ctx("write", json!({"path": "out.txt"}), ctx).await);
+    let requests = f.prompter.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].turn_id, TurnId("side-42".into()));
+}

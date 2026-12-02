@@ -17,7 +17,10 @@ use tiechui_plugin_api::{
     BeforeToolCall, BranchView, CancellationToken, Module, ModuleConfig,
     PermissionAction as Action, PermissionMode, Registry, RuntimeEvent, RuntimeExtension,
     RuntimeOutput, SharedPermissionMode, ToolContext, ToolError, ToolInterceptor, async_trait,
-    model::ToolCall, protocol::PERMISSION_MODE_EVENT, serde_json, tools::CustomSessionEntry,
+    model::ToolCall,
+    protocol::{PERMISSION_MODE_EVENT, TurnId},
+    serde_json,
+    tools::CustomSessionEntry,
 };
 
 use path::Access;
@@ -38,6 +41,7 @@ pub enum HeadlessPolicy {
 #[derive(Debug, Clone)]
 pub struct ApprovalRequest {
     pub actor: Option<String>,
+    pub turn_id: TurnId,
     pub call: ToolCall,
     pub surface: String,
     /// What the rule was matched against, such as the command or the paths.
@@ -671,6 +675,7 @@ impl Permissions {
             }
             let request = ApprovalRequest {
                 actor: self.actor.clone(),
+                turn_id: ctx.scope.turn_id.clone(),
                 call: call.clone(),
                 surface: gate.surface.clone(),
                 values: gate.values.clone(),

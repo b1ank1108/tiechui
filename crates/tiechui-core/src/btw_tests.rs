@@ -322,3 +322,248 @@ async fn stopping_a_side_tool_settles_it_and_keeps_tool_pairs_for_followup() {
     side(&mut h, |view| !view.busy).await;
     h.stop().await;
 }
+
+struct InteractiveRequester {
+    interactions: Interactions,
+    requested: tokio::sync::mpsc::UnboundedSender<String>,
+}
+
+#[async_trait]
+impl tiechui_module_permissions::ApprovalRequester for InteractiveRequester {
+    async fn request(
+        &self,
+        request: tiechui_module_permissions::ApprovalRequest,
+        cancel: CancellationToken,
+    ) -> Result<tiechui_module_permissions::ApprovalDecision, ToolError> {
+        let _ = self.requested.send(request.call.id.clone());
+        let turn_id = request.turn_id;
+        let prompt = ApprovalRequest::Permission {
+            actor: request.actor.map(String::into_boxed_str),
+            call_id: request.call.id,
+            tool: request.call.name,
+            arguments: request.call.arguments,
+            surface: request.surface,
+            values: request.values,
+            matched_pattern: request.matched_pattern,
+            origin: request.origin,
+            session_patterns: request.session_patterns,
+            preview: None,
+        };
+        Ok(
+            match self
+                .interactions
+                .ask_for_turn(Some(turn_id), prompt, cancel)
+                .await
+            {
+                Some(ApprovalDecision::AllowOnce) => {
+                    tiechui_module_permissions::ApprovalDecision::AllowOnce
+                }
+                Some(ApprovalDecision::Deny { reason }) => {
+                    tiechui_module_permissions::ApprovalDecision::Deny { reason }
+                }
+                _ => tiechui_module_permissions::ApprovalDecision::Deny {
+                    reason: Some("Approval cancelled.".into()),
+                },
+            },
+        )
+    }
+}
+
+#[tokio::test]
+async fn interrupting_main_turn_preserves_side_approval_and_side_turn_id() {
+    use tiechui_module_permissions::PermissionsModule;
+
+    let root = tempfile::tempdir().unwrap();
+    let (req_tx, mut req_rx) = mpsc::unbounded_channel();
+    let mut config = ModuleConfig::default();
+    config.permissions.rules = Some(
+        serde_json::from_value(json!([{"surface":"probe","pattern":"*","action":"ask"}])).unwrap(),
+    );
+    let mut h = Harness::with_interactions(
+        vec![
+            reply(vec![call("main_probe")]),
+            reply(vec![call("side_probe")]),
+            answer("SIDE_APPROVED"),
+        ],
+        Arc::new(BoundedRetry::default()),
+        json!({"type":"object"}),
+        |registry, interactions| {
+            tiechui_module_btw::BtwModule
+                .register(registry, &config)
+                .unwrap();
+            let permissions = PermissionsModule::with_requester(
+                root.path().into(),
+                root.path().into(),
+                Arc::new(InteractiveRequester {
+                    interactions: interactions.clone(),
+                    requested: req_tx,
+                }),
+            );
+            permissions.register(registry, &config).unwrap();
+        },
+    )
+    .await;
+
+    h.input("MAIN_CALL", InputDelivery::FollowUp).await;
+    let main_turn = h.started_turn().await;
+    h.request().await;
+    let first_call = req_rx.recv().await.unwrap();
+    assert_eq!(first_call, "main_probe");
+    let main_ev = h
+        .until(|e| matches!(e, EventKind::ApprovalRequested { .. }))
+        .await;
+    let EventKind::ApprovalRequested {
+        turn_id: main_prompt_turn,
+        approval_id: main_approval,
+        ..
+    } = main_ev.event
+    else {
+        unreachable!()
+    };
+    assert_eq!(main_prompt_turn, Some(main_turn.clone()));
+
+    command(&mut h, "SIDE_CALL").await;
+    let opened = side(&mut h, |v| v.busy).await;
+    let side_turn = TurnId(opened.id.clone());
+    h.request().await;
+    let second_call = req_rx.recv().await.unwrap();
+    assert!(second_call.starts_with(&format!("command-{}-", opened.id)));
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    h.send(Op::Interrupt {
+        turn_id: main_turn.clone(),
+    })
+    .await;
+    let resolved = h
+        .until(|e| matches!(e, EventKind::ApprovalResolved { approval_id } if *approval_id == main_approval))
+        .await;
+    assert!(matches!(
+        resolved.event,
+        EventKind::ApprovalResolved { approval_id } if approval_id == main_approval
+    ));
+
+    let side_ev = tokio::time::timeout(
+        Duration::from_secs(2),
+        h.until(|e| matches!(e, EventKind::ApprovalRequested { .. })),
+    )
+    .await
+    .expect("side approval must survive main turn interrupt");
+    let EventKind::ApprovalRequested {
+        turn_id: side_prompt_turn,
+        approval_id: side_approval,
+        ..
+    } = side_ev.event
+    else {
+        unreachable!()
+    };
+    assert_eq!(side_prompt_turn, Some(side_turn.clone()));
+
+    h.end(TurnStatus::Interrupted).await;
+
+    h.send(Op::ApprovalResponse {
+        approval_id: side_approval.clone(),
+        turn_id: Some(main_turn.clone()),
+        decision: ApprovalDecision::AllowOnce,
+    })
+    .await;
+    let err_ev = h
+        .until(|e| matches!(e, EventKind::Error { message } if message.contains(&side_approval.0)))
+        .await;
+    assert!(
+        matches!(&err_ev.event, EventKind::Error { message } if message.contains(&side_turn.0) && message.contains(&main_turn.0))
+    );
+    assert_eq!(h.tool.runs.load(Ordering::SeqCst), 0);
+
+    h.send(Op::ApprovalResponse {
+        approval_id: side_approval,
+        turn_id: Some(side_turn),
+        decision: ApprovalDecision::AllowOnce,
+    })
+    .await;
+    let done = side(&mut h, |v| !v.busy).await;
+    assert!(done.messages.last().unwrap().text.contains("SIDE_APPROVED"));
+    assert_eq!(h.tool.runs.load(Ordering::SeqCst), 1);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn interrupting_main_turn_queued_behind_side_head_keeps_side_head_pending() {
+    use tiechui_module_permissions::PermissionsModule;
+
+    let root = tempfile::tempdir().unwrap();
+    let (req_tx, mut req_rx) = mpsc::unbounded_channel();
+    let mut config = ModuleConfig::default();
+    config.permissions.rules = Some(
+        serde_json::from_value(json!([{"surface":"probe","pattern":"*","action":"ask"}])).unwrap(),
+    );
+    let mut h = Harness::with_interactions(
+        vec![
+            reply(vec![call("side_probe")]),
+            reply(vec![call("main_probe")]),
+            answer("SIDE_HEAD_OK"),
+        ],
+        Arc::new(BoundedRetry::default()),
+        json!({"type":"object"}),
+        |registry, interactions| {
+            tiechui_module_btw::BtwModule
+                .register(registry, &config)
+                .unwrap();
+            let permissions = PermissionsModule::with_requester(
+                root.path().into(),
+                root.path().into(),
+                Arc::new(InteractiveRequester {
+                    interactions: interactions.clone(),
+                    requested: req_tx,
+                }),
+            );
+            permissions.register(registry, &config).unwrap();
+        },
+    )
+    .await;
+
+    command(&mut h, "SIDE_FIRST").await;
+    let opened = side(&mut h, |v| v.busy).await;
+    let side_turn = TurnId(opened.id.clone());
+    h.request().await;
+    let first_call = req_rx.recv().await.unwrap();
+    assert!(first_call.starts_with(&format!("command-{}-", opened.id)));
+    let side_ev = h
+        .until(|e| matches!(e, EventKind::ApprovalRequested { .. }))
+        .await;
+    let EventKind::ApprovalRequested {
+        turn_id: side_prompt_turn,
+        approval_id: side_approval,
+        ..
+    } = side_ev.event
+    else {
+        unreachable!()
+    };
+    assert_eq!(side_prompt_turn, Some(side_turn.clone()));
+
+    h.input("MAIN_SECOND", InputDelivery::FollowUp).await;
+    let main_turn = h.started_turn().await;
+    h.request().await;
+    assert_eq!(req_rx.recv().await.unwrap(), "main_probe");
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    h.send(Op::Interrupt {
+        turn_id: main_turn.clone(),
+    })
+    .await;
+    h.end(TurnStatus::Interrupted).await;
+    assert!(!h.seen.iter().any(|ev| matches!(
+        &ev.event,
+        EventKind::ApprovalResolved { approval_id } if approval_id == &side_approval
+    )));
+
+    h.send(Op::ApprovalResponse {
+        approval_id: side_approval,
+        turn_id: Some(side_turn),
+        decision: ApprovalDecision::AllowOnce,
+    })
+    .await;
+    let done = side(&mut h, |v| !v.busy).await;
+    assert!(done.messages.last().unwrap().text.contains("SIDE_HEAD_OK"));
+    assert_eq!(h.tool.runs.load(Ordering::SeqCst), 1);
+    h.stop().await;
+}

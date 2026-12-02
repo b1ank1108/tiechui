@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use serde_json::Value;
 use tiechui_protocol::app::LiveState;
 use tiechui_protocol::{
-    ApprovalId, ApprovalRequest, BTW_EVENT, BtwEvent, BtwView, Event, EventKind, Item, ItemId,
-    KnownItem, SessionEpoch, TokenUsage, Turn, TurnId,
+    ApprovalId, BTW_EVENT, BtwEvent, BtwView, Event, EventKind, Item, ItemId, KnownItem,
+    SessionEpoch, TokenUsage, Turn, TurnId,
 };
 use tokio::sync::broadcast;
 
@@ -108,27 +108,14 @@ impl SessionProjection {
         }
     }
 
-    pub fn normalize_event(&self, event: &mut Event) {
-        let EventKind::ApprovalRequested {
-            turn_id, request, ..
-        } = &mut event.event
-        else {
-            return;
-        };
-        if let ApprovalRequest::Permission { call_id, .. } = request
-            && let Some(side_turn) = side_turn_from_call_id(call_id)
-        {
-            *turn_id = Some(side_turn);
-        } else if turn_id.is_none()
-            && self.turn.is_empty()
-            && matches!(
-                request,
-                ApprovalRequest::Questions { .. } | ApprovalRequest::Elicitation { .. }
-            )
-            && let Some(side_id) = &self.side_busy_id
-        {
-            *turn_id = Some(TurnId(side_id.clone()));
-        }
+    pub fn pending_approval_turn(&self, approval_id: &ApprovalId) -> Option<Option<&TurnId>> {
+        self.approvals
+            .iter()
+            .find(|(id, _)| id == approval_id)
+            .map(|(_, event)| match &event.event {
+                EventKind::ApprovalRequested { turn_id, .. } => turn_id.as_ref(),
+                _ => None,
+            })
     }
 
     pub fn apply(&mut self, event: &Event) {
@@ -361,15 +348,6 @@ fn upsert_usage_event(events: &mut Vec<Event>, turn_id: &TurnId, event: Event) {
     }
 }
 
-fn side_turn_from_call_id(call_id: &str) -> Option<TurnId> {
-    let rest = call_id.strip_prefix("command-side-")?;
-    let digits_len = rest.bytes().take_while(u8::is_ascii_digit).count();
-    if digits_len == 0 || rest.as_bytes().get(digits_len) != Some(&b'-') {
-        return None;
-    }
-    Some(TurnId(format!("side-{}", &rest[..digits_len])))
-}
-
 pub fn is_btw_settled(kind: &EventKind) -> bool {
     let EventKind::Extension { name, data } = kind else {
         return false;
@@ -449,9 +427,7 @@ impl EventBus {
 
     pub fn emit(&self, event: Event) {
         let mut inner = self.state.lock();
-        let mut normalized = event.clone();
-        inner.projection.normalize_event(&mut normalized);
-        inner.projection.apply(&normalized);
+        inner.projection.apply(&event);
         if let Some(sender) = &inner.sender {
             let _ = sender.send(event);
         }

@@ -1004,12 +1004,9 @@ impl SessionActor {
             }),
             Op::ApprovalResponse {
                 approval_id,
+                turn_id,
                 decision,
-            } => {
-                let shown = self.shown();
-                self.prompts.answer(&approval_id, decision);
-                self.publish_prompts(shown);
-            }
+            } => self.answer_prompt(&approval_id, turn_id.as_ref(), decision),
             Op::Interrupt { .. } | Op::UserInput { .. } | Op::Compact { .. } => {}
         }
         self.submission = previous;
@@ -1156,7 +1153,7 @@ impl SessionActor {
                 if self.turn.as_ref().is_some_and(|turn| &turn.id == turn_id) {
                     self.cancel.cancel();
                     let shown = self.shown();
-                    self.prompts.clear();
+                    self.prompts.clear_turn(turn_id);
                     self.publish_prompts(shown);
                 }
             }
@@ -1208,13 +1205,34 @@ impl SessionActor {
         }
     }
 
+    fn answer_prompt(
+        &mut self,
+        approval_id: &ApprovalId,
+        turn_id: Option<&TurnId>,
+        decision: ApprovalDecision,
+    ) {
+        let shown = self.shown();
+        match self.prompts.answer(approval_id, turn_id, decision) {
+            Ok(()) => self.publish_prompts(shown),
+            Err(message) => self.emit(EventKind::Error { message }),
+        }
+    }
+
+    fn enqueue_prompt(&mut self, mut message: interactions::Message, bind_turn: bool) {
+        if bind_turn
+            && let interactions::Message::Ask(prompt) = &mut message
+            && prompt.turn_id.is_none()
+        {
+            prompt.turn_id = self.turn.as_ref().map(|turn| turn.id.clone());
+        }
+        let shown = self.shown();
+        self.prompts.apply(message);
+        self.publish_prompts(shown);
+    }
+
     fn interaction(&mut self, message: Option<interactions::Message>) {
         match message {
-            Some(message) => {
-                let shown = self.shown();
-                self.prompts.apply(message);
-                self.publish_prompts(shown);
-            }
+            Some(message) => self.enqueue_prompt(message, true),
             None => self.inbox = None,
         }
     }
@@ -1234,7 +1252,7 @@ impl SessionActor {
         }
         if let Some(prompt) = head {
             self.emit(EventKind::ApprovalRequested {
-                turn_id: self.turn.as_ref().map(|turn| turn.id.clone()),
+                turn_id: prompt.turn_id.clone(),
                 approval_id: prompt.id.clone(),
                 request: prompt.request.clone(),
             });
