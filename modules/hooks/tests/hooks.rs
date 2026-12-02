@@ -1314,3 +1314,120 @@ async fn stop_and_pre_compact_on_failure_block_stop_and_cancel_while_ignore_cont
         .unwrap();
     assert!(matches!(outcome, CompactionOutcome::Continue));
 }
+
+#[tokio::test]
+async fn pending_tool_outcomes_are_scoped_to_turn_and_cleared_on_lifecycle_boundaries() {
+    let f = Fixture::new();
+    std::fs::write(
+        f.home.join("hooks.json"),
+        json!({"hooks": {
+            "PreToolUse": [{"hooks": [{
+                "type": "command",
+                "command": "python3",
+                "args": ["-c", "import json, sys; d = json.load(sys.stdin); print(json.dumps({'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'additionalContext': 'ctx-' + d['turn_id']}}))"]
+            }]}],
+            "PostToolUse": [{"hooks": [{
+                "type": "command",
+                "command": "python3",
+                "args": ["-c", "import json, sys; d = json.load(sys.stdin); sys.stderr.write('stop-' + d['turn_id']); sys.exit(1)"],
+                "onFailure": "block"
+            }]}]
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    let hooks = f.load(false);
+    let mut registry = Registry::default();
+    hooks
+        .register(&mut registry, &ModuleConfig::default())
+        .unwrap();
+    let tool = &registry.interceptors()[0].interceptor;
+    let lifecycle = &registry.lifecycle_interceptors()[0];
+    let tool_out = tiechui_plugin_api::ToolOutput::text("ok");
+
+    let ctx_for = |turn_id: &str| {
+        let mut ctx = f.ctx();
+        ctx.scope.turn_id = TurnId(turn_id.into());
+        ctx
+    };
+    let life_for = |turn_id: &str| {
+        let mut ctx = f.lifecycle();
+        ctx.turn_id = turn_id.into();
+        ctx
+    };
+
+    tool.before(&call(), ctx_for("turn-1")).await.unwrap();
+    tool.after(&call(), &tool_out, ctx_for("turn-1"))
+        .await
+        .unwrap();
+    let mismatched = lifecycle
+        .on_event(
+            &LifecycleEvent::BeforeRequest,
+            &life_for("turn-2"),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(mismatched.context.is_empty(), "{:?}", mismatched.context);
+    assert!(mismatched.stop.is_none(), "{:?}", mismatched.stop);
+
+    tool.before(&call(), ctx_for("turn-1")).await.unwrap();
+    tool.after(&call(), &tool_out, ctx_for("turn-1"))
+        .await
+        .unwrap();
+    tool.after(&call(), &tool_out, ctx_for("turn-2"))
+        .await
+        .unwrap();
+    let replaced = lifecycle
+        .on_event(
+            &LifecycleEvent::BeforeRequest,
+            &life_for("turn-2"),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(replaced.context.is_empty(), "{:?}", replaced.context);
+    assert!(
+        replaced
+            .stop
+            .as_deref()
+            .is_some_and(|msg| msg.contains("stop-turn-2") && !msg.contains("stop-turn-1")),
+        "{:?}",
+        replaced.stop
+    );
+
+    for boundary in [
+        LifecycleEvent::SessionStart { resumed: false },
+        LifecycleEvent::UserInput {
+            content: vec![InputContent::Text {
+                text: "next".into(),
+            }],
+        },
+        LifecycleEvent::BeforeStop {
+            active: false,
+            last_message: Some("done".into()),
+        },
+        LifecycleEvent::SessionEnd,
+    ] {
+        tool.before(&call(), ctx_for("turn-1")).await.unwrap();
+        tool.after(&call(), &tool_out, ctx_for("turn-1"))
+            .await
+            .unwrap();
+        lifecycle
+            .on_event(&boundary, &life_for("turn-1"), CancellationToken::new())
+            .await
+            .unwrap();
+        let after_boundary = lifecycle
+            .on_event(
+                &LifecycleEvent::BeforeRequest,
+                &life_for("turn-1"),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            after_boundary.context.is_empty() && after_boundary.stop.is_none(),
+            "boundary={boundary:?}: {after_boundary:?}"
+        );
+    }
+}

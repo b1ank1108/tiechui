@@ -357,6 +357,17 @@ impl SessionActor {
         Ok(())
     }
 
+    fn update_prompt(&mut self, id: ApprovalId, request: ApprovalRequest) {
+        self.prompts.update(&id, request.clone());
+        if let Some(head) = self.prompts.head().filter(|prompt| prompt.id == id) {
+            self.emit(EventKind::ApprovalRequested {
+                turn_id: head.turn_id.clone(),
+                approval_id: id,
+                request,
+            });
+        }
+    }
+
     pub(super) async fn command_request(&mut self, request: Request) {
         let Request::Scoped(epoch, request) = request else {
             return;
@@ -369,16 +380,7 @@ impl SessionActor {
                 let _ = reply.send(self.effect(effect).await.map_err(ToolError));
             }
             Request::Prompt(message) => self.enqueue_prompt(message, false),
-            Request::Update(id, request) => {
-                self.prompts.update(&id, request.clone());
-                if let Some(head) = self.prompts.head().filter(|prompt| prompt.id == id) {
-                    self.emit(EventKind::ApprovalRequested {
-                        turn_id: head.turn_id.clone(),
-                        approval_id: id,
-                        request,
-                    });
-                }
-            }
+            Request::Update(id, request) => self.update_prompt(id, request),
             Request::Finished(name, result) => match result {
                 Ok(text) => self.emit(EventKind::CommandOutput { name, text }),
                 Err(error) => self.emit(EventKind::Error { message: error.0 }),
@@ -535,16 +537,7 @@ impl SessionActor {
                         }
                         self.enqueue_prompt(message, false);
                     }
-                    Some(Request::Update(id, request)) => {
-                        self.prompts.update(&id, request.clone());
-                        if let Some(head) = self.prompts.head().filter(|prompt| prompt.id == id) {
-                            self.emit(EventKind::ApprovalRequested {
-                                turn_id: head.turn_id.clone(),
-                                approval_id: id,
-                                request,
-                            });
-                        }
-                    }
+                    Some(Request::Update(id, request)) => self.update_prompt(id, request),
                     Some(Request::Apply(effect, reply)) => { let _ = reply.send(self.effect(effect).await.map_err(ToolError)); }
                     None => break Err(ToolError("Command closed".into())),
                 },

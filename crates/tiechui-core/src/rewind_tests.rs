@@ -361,34 +361,16 @@ async fn interrupted_restore_is_offered_directly_after_restart_and_cancel_keeps_
     let plan = store.plan(&["one".into()], &cancel).unwrap();
     drop(store.restore(&plan, &cancel).unwrap());
     restart(&mut h, directory).await;
-    h.send(Op::RunCommand {
-        name: "rewind".into(),
-        arguments: String::new(),
-    })
-    .await;
-    let (id, _) = panel(&mut h, RewindPage::Recovery).await;
-    h.send(Op::ApprovalResponse {
-        approval_id: id,
-        turn_id: None,
-        decision: ApprovalDecision::Cancel,
-    })
-    .await;
+    answer_recovery(&mut h, ApprovalDecision::Cancel).await;
     h.until(|event| matches!(event, EventKind::CommandOutput { .. }))
         .await;
     assert!(store.pending().unwrap());
-    h.send(Op::RunCommand {
-        name: "rewind".into(),
-        arguments: String::new(),
-    })
-    .await;
-    let (id, _) = panel(&mut h, RewindPage::Recovery).await;
-    h.send(Op::ApprovalResponse {
-        approval_id: id,
-        turn_id: None,
-        decision: ApprovalDecision::Accept {
+    answer_recovery(
+        &mut h,
+        ApprovalDecision::Accept {
             content: Some(json!({"action":"recover"})),
         },
-    })
+    )
     .await;
     h.until(|event| matches!(event, EventKind::CommandOutput { text, .. } if text.contains("Files recovered"))).await;
     assert_eq!(
@@ -397,6 +379,21 @@ async fn interrupted_restore_is_offered_directly_after_restart_and_cancel_keeps_
     );
     assert!(!store.pending().unwrap());
     h.stop().await;
+}
+
+async fn answer_recovery(h: &mut Harness, decision: ApprovalDecision) {
+    h.send(Op::RunCommand {
+        name: "rewind".into(),
+        arguments: String::new(),
+    })
+    .await;
+    let (id, _) = panel(h, RewindPage::Recovery).await;
+    h.send(Op::ApprovalResponse {
+        approval_id: id,
+        turn_id: None,
+        decision,
+    })
+    .await;
 }
 
 async fn panel(h: &mut Harness, page: RewindPage) -> (ApprovalId, RewindPanel) {

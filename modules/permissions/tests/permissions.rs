@@ -2687,6 +2687,84 @@ async fn custom_tiechui_home_handles_unicode_nfc_nfd_and_workspace_isolation() {
 }
 
 #[tokio::test]
+async fn nfc_tiechui_home_scratch_allows_nfd_interior_write_and_still_protects_nfd_state() {
+    let base = tempfile::tempdir().unwrap();
+    let root = base.path().canonicalize().unwrap();
+    let user_home = root.join("user-home");
+    let nfc_home = root.join("Caf\u{00e9}-home");
+    let nfd_home = root.join("Cafe\u{0301}-home");
+    let scratch = nfc_home.join("scratch/default");
+    std::fs::create_dir_all(&user_home).unwrap();
+    std::fs::create_dir_all(&scratch).unwrap();
+
+    let prompter = Arc::new(Prompter::default());
+    let module = PermissionsModule::with_requester(scratch.clone(), user_home, prompter.clone())
+        .with_tiechui_home(nfc_home)
+        .with_mode(PermissionMode::Rules);
+    let config = rules(json!([
+        rule("write", "*", "allow"),
+        rule("external_directory_write", "*", "deny"),
+    ]));
+    let registry = Registry::from_modules(&[&module], &config).unwrap();
+    let interceptor = &registry.interceptors()[0].interceptor;
+
+    let interior = ToolCall {
+        id: "nfd-interior".into(),
+        name: "write".into(),
+        arguments: json!({"path": nfd_home.join("scratch/default/note.txt")}),
+        opaque: None,
+    };
+    assert_eq!(
+        interceptor
+            .before(&interior, test_ctx(&scratch, "nfc-scratch"))
+            .await
+            .unwrap(),
+        BeforeToolCall::Allow
+    );
+    assert_eq!(prompter.requests.lock().unwrap().len(), 0);
+
+    let state_write = ToolCall {
+        id: "nfd-state".into(),
+        name: "write".into(),
+        arguments: json!({"path": nfd_home.join("state/pwn.txt")}),
+        opaque: None,
+    };
+    let state_reason = denied(
+        interceptor
+            .before(&state_write, test_ctx(&scratch, "nfc-scratch"))
+            .await
+            .unwrap(),
+    );
+    assert!(
+        state_reason.contains("'protected_path'")
+            || state_reason.contains("'external_directory_write'"),
+        "{state_reason}"
+    );
+    let state_prompter = Arc::new(Prompter::default());
+    let state_module = PermissionsModule::with_requester(
+        scratch.clone(),
+        root.join("user-home"),
+        state_prompter.clone(),
+    )
+    .with_tiechui_home(root.join("Caf\u{00e9}-home"))
+    .with_mode(PermissionMode::Auto);
+    let state_registry =
+        Registry::from_modules(&[&state_module], &rules(json!([allow()]))).unwrap();
+    let auto_state_reason = denied(
+        state_registry.interceptors()[0]
+            .interceptor
+            .before(&state_write, test_ctx(&scratch, "nfc-scratch-auto"))
+            .await
+            .unwrap(),
+    );
+    assert!(
+        auto_state_reason.contains("'protected_path'"),
+        "{auto_state_reason}"
+    );
+    assert_eq!(state_prompter.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn approval_request_propagates_turn_id_from_execution_scope() {
     let f = Fixture::new(Some(json!([])));
     let mut ctx = f.context();

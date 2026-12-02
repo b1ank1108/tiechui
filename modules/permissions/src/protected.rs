@@ -94,7 +94,7 @@ pub(crate) fn protected(
     if access.direction == "read" {
         return false;
     }
-    let inside_root = access.canonical.starts_with(root);
+    let inside_root = crate::path::starts_with_nfc(&access.canonical, root);
     [&access.lexical, &access.canonical]
         .into_iter()
         .any(|candidate| matches_candidate(candidate, inside_root, root, cwd, tiechui_homes))
@@ -143,10 +143,10 @@ fn scoped(
     if !isolatable(root, tiechui_homes) {
         return Scoped::Unscoped;
     }
-    if let Ok(rel) = path.strip_prefix(root) {
+    if let Some(rel) = crate::path::strip_prefix_nfc(path, root) {
         return Scoped::Relative {
             base: NormalizedPath::from_path(root),
-            rel: rel.to_owned(),
+            rel,
         };
     }
     if inside_root && let Some((base, rel)) = symlinked_relative(path, root, cwd, tiechui_homes) {
@@ -166,21 +166,26 @@ fn symlinked_relative(
 ) -> Option<(PathBuf, PathBuf)> {
     let cwd = crate::path::normalize(cwd);
     let real = crate::path::canonical(&cwd).ok()?;
-    let cwd_rel = real.strip_prefix(root).ok()?;
-    let lexical_root = strip_suffix(&cwd, cwd_rel)?;
-    if crate::path::canonical(&lexical_root).ok().as_deref() != Some(root)
+    let cwd_rel = crate::path::strip_prefix_nfc(&real, root)?;
+    let lexical_root = strip_suffix(&cwd, &cwd_rel)?;
+    if !crate::path::canonical(&lexical_root)
+        .ok()
+        .is_some_and(|resolved| crate::path::path_eq_nfc(&resolved, root))
         || !isolatable(&lexical_root, tiechui_homes)
     {
         return None;
     }
-    let rel = path.strip_prefix(&lexical_root).ok()?.to_owned();
+    let rel = crate::path::strip_prefix_nfc(path, &lexical_root)?;
     Some((lexical_root, rel))
 }
 
 fn strip_suffix(path: &Path, suffix: &Path) -> Option<PathBuf> {
     let mut parts = path.components();
     for tail in suffix.components().rev() {
-        if parts.next_back() != Some(tail) {
+        if !parts
+            .next_back()
+            .is_some_and(|part| crate::path::component_eq_nfc(part, tail))
+        {
             return None;
         }
     }
@@ -447,6 +452,41 @@ mod tests {
                 Access::new("escape/state/pwn.txt", &work, &root, Some("write"), "write").unwrap();
             assert!(protected(&via_escape, &work, &work, &homes));
         }
+
+        let nfc_home = root.join("Caf\u{00e9}-home");
+        let nfd_home = root.join("Cafe\u{0301}-home");
+        let nfc_scratch = nfc_home.join("scratch/default");
+        std::fs::create_dir_all(&nfc_scratch).unwrap();
+        let nfc_homes = tiechui_homes(Some(&nfc_home), &nfc_scratch);
+        let nfd_interior = Access::new(
+            nfd_home.join("scratch/default/note.txt").to_str().unwrap(),
+            &nfc_scratch,
+            &root,
+            Some("write"),
+            "write",
+        )
+        .unwrap();
+        assert!(!nfd_interior.outside(&nfc_scratch, &nfc_scratch));
+        assert!(!protected(
+            &nfd_interior,
+            &nfc_scratch,
+            &nfc_scratch,
+            &nfc_homes
+        ));
+        let nfd_state = Access::new(
+            nfd_home.join("state/pwn.txt").to_str().unwrap(),
+            &nfc_scratch,
+            &root,
+            Some("write"),
+            "write",
+        )
+        .unwrap();
+        assert!(protected(
+            &nfd_state,
+            &nfc_scratch,
+            &nfc_scratch,
+            &nfc_homes
+        ));
     }
 
     #[test]

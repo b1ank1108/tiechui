@@ -159,25 +159,11 @@ impl PermissionsModule {
         child.actor = Some("Child default".into());
         child.register(registry, config)
     }
-    pub fn headless(cwd: PathBuf, home: PathBuf, policy: HeadlessPolicy) -> Self {
-        Self {
-            policy_source: home.join(".tiechui/config.toml").display().to_string(),
-            project_source: "not loaded".into(),
-            recent: Arc::new(Mutex::new(std::collections::VecDeque::new())),
-            actor: None,
-            cwd,
-            home,
-            tiechui_home: None,
-            requester: Arc::new(policy),
-            headless: Some(policy),
-            mode: SharedPermissionMode::default(),
-        }
-    }
-
-    pub fn with_requester(
+    fn new(
         cwd: PathBuf,
         home: PathBuf,
         requester: Arc<dyn ApprovalRequester>,
+        headless: Option<HeadlessPolicy>,
     ) -> Self {
         Self {
             policy_source: home.join(".tiechui/config.toml").display().to_string(),
@@ -188,9 +174,21 @@ impl PermissionsModule {
             home,
             tiechui_home: None,
             requester,
-            headless: None,
+            headless,
             mode: SharedPermissionMode::default(),
         }
+    }
+
+    pub fn headless(cwd: PathBuf, home: PathBuf, policy: HeadlessPolicy) -> Self {
+        Self::new(cwd, home, Arc::new(policy), Some(policy))
+    }
+
+    pub fn with_requester(
+        cwd: PathBuf,
+        home: PathBuf,
+        requester: Arc<dyn ApprovalRequester>,
+    ) -> Self {
+        Self::new(cwd, home, requester, None)
     }
 }
 

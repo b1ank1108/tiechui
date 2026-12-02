@@ -61,8 +61,45 @@ fn push_unique(values: &mut Vec<String>, candidate: String) {
     }
 }
 
+pub(crate) fn component_eq_nfc(left: Component<'_>, right: Component<'_>) -> bool {
+    if left == right {
+        return true;
+    }
+    match (left, right) {
+        (Component::Normal(a), Component::Normal(b)) => a
+            .to_str()
+            .zip(b.to_str())
+            .is_some_and(|(a, b)| a.nfc().eq(b.nfc())),
+        (Component::Prefix(a), Component::Prefix(b)) => a
+            .as_os_str()
+            .to_str()
+            .zip(b.as_os_str().to_str())
+            .is_some_and(|(a, b)| a.nfc().eq(b.nfc())),
+        _ => false,
+    }
+}
+
+pub(crate) fn strip_prefix_nfc(path: &Path, base: &Path) -> Option<PathBuf> {
+    let mut path_parts = path.components();
+    for base_part in base.components() {
+        let part = path_parts.next()?;
+        if !component_eq_nfc(part, base_part) {
+            return None;
+        }
+    }
+    Some(path_parts.as_path().to_owned())
+}
+
+pub(crate) fn starts_with_nfc(path: &Path, base: &Path) -> bool {
+    strip_prefix_nfc(path, base).is_some()
+}
+
+pub(crate) fn path_eq_nfc(left: &Path, right: &Path) -> bool {
+    strip_prefix_nfc(left, right).is_some_and(|rest| rest.components().next().is_none())
+}
+
 fn push_relative(values: &mut Vec<String>, path: &Path, base: &Path) {
-    if let Ok(relative) = path.strip_prefix(base) {
+    if let Some(relative) = strip_prefix_nfc(path, base) {
         push_unique(values, relative.to_string_lossy().into_owned());
     }
 }
@@ -139,9 +176,9 @@ impl Access {
     /// whose spelling may run through a symlink.
     pub fn outside(&self, root: &Path, cwd: &Path) -> bool {
         let real = canonical(cwd).unwrap_or_else(|_| cwd.to_owned());
-        !(self.lexical.starts_with(cwd) || self.lexical.starts_with(&real))
-            || !self.canonical.starts_with(&real)
-            || !self.canonical.starts_with(root)
+        !(starts_with_nfc(&self.lexical, cwd) || starts_with_nfc(&self.lexical, &real))
+            || !starts_with_nfc(&self.canonical, &real)
+            || !starts_with_nfc(&self.canonical, root)
     }
 
     pub fn session_pattern(&self) -> String {

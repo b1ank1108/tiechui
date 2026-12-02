@@ -218,16 +218,17 @@ fn write_providers(home: &Path, main_uri: &str, side_uri: &str) {
     std::fs::write(home.join("config.toml"), "model = \"alpha/main\"\n").unwrap();
 }
 
-fn parse_btw_event(msg: &Value, thread_id: &ThreadId) -> Option<BtwEvent> {
+fn parse_session_event(msg: &Value, thread_id: &ThreadId) -> Option<EventKind> {
     if msg.get("method") != Some(&json!("session/event")) {
         return None;
     }
     let event: tiechui_protocol::app::SessionEvent =
         serde_json::from_value(msg["params"].clone()).ok()?;
-    if &event.event.thread_id != thread_id {
-        return None;
-    }
-    match event.event.event {
+    (&event.event.thread_id == thread_id).then_some(event.event.event)
+}
+
+fn parse_btw_event(msg: &Value, thread_id: &ThreadId) -> Option<BtwEvent> {
+    match parse_session_event(msg, thread_id)? {
         EventKind::Extension { name, data } if name == BTW_EVENT => {
             serde_json::from_value(data).ok()
         }
@@ -1097,6 +1098,244 @@ async fn verify_image_input_deferred_reload_and_disabled_module(
         .await;
 }
 
+async fn wait_turn_started(client: &mut TestClient, thread_id: &ThreadId) -> TurnId {
+    client
+        .wait_matching("main turn_started", |msg| {
+            match parse_session_event(msg, thread_id)? {
+                EventKind::TurnStarted { turn } => Some(turn.id),
+                _ => None,
+            }
+        })
+        .await
+}
+
+#[derive(Default)]
+struct InterruptIsolation {
+    main_resolved: bool,
+    main_interrupted: bool,
+    side_approval: Option<(ApprovalId, Option<TurnId>)>,
+}
+
+impl InterruptIsolation {
+    fn done(&self) -> bool {
+        self.main_resolved && self.main_interrupted && self.side_approval.is_some()
+    }
+
+    fn record(&mut self, ev: EventKind, main_turn: &TurnId, main_approval: &ApprovalId) {
+        match ev {
+            EventKind::ApprovalResolved { approval_id } if &approval_id == main_approval => {
+                self.main_resolved = true;
+            }
+            EventKind::TurnCompleted { turn }
+                if &turn.id == main_turn && turn.status == TurnStatus::Interrupted =>
+            {
+                self.main_interrupted = true;
+            }
+            EventKind::ApprovalRequested {
+                turn_id,
+                approval_id,
+                request: ApprovalRequest::Permission { tool, .. },
+            } if tool == "write" && &approval_id != main_approval => {
+                self.side_approval = Some((approval_id, turn_id));
+            }
+            _ => {}
+        }
+    }
+}
+
+async fn wait_interrupt_isolation(
+    client: &mut TestClient,
+    thread_id: &ThreadId,
+    main_turn: &TurnId,
+    main_approval: &ApprovalId,
+) -> (ApprovalId, Option<TurnId>) {
+    let mut state = InterruptIsolation::default();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !state.done() {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for interrupt isolation: main_resolved={}, main_interrupted={}, side_approval={:?}",
+            state.main_resolved,
+            state.main_interrupted,
+            state.side_approval
+        );
+        let ev = client
+            .wait_matching("interrupt isolation event", |msg| {
+                parse_session_event(msg, thread_id)
+            })
+            .await;
+        state.record(ev, main_turn, main_approval);
+    }
+    state.side_approval.unwrap()
+}
+
+async fn verify_turn_mismatch_rejected(
+    client: &mut TestClient,
+    thread_id: &ThreadId,
+    side_approval_id: &ApprovalId,
+    main_turn: &TurnId,
+    side_turn: &TurnId,
+    side_path: &Path,
+) {
+    let mismatch_err = client
+        .call(
+            "turn/approve",
+            json!({
+                "thread_id": thread_id,
+                "approval_id": side_approval_id,
+                "turn_id": main_turn,
+                "decision": { "kind": "allow_once" }
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(mismatch_err["code"], -32602, "{mismatch_err}");
+    let err_msg = mismatch_err["message"].as_str().unwrap_or_default();
+    assert!(
+        err_msg.contains(&side_turn.0) && err_msg.contains(&main_turn.0),
+        "{mismatch_err}"
+    );
+    assert!(!side_path.exists());
+
+    let snap_after_rpc_err: Snapshot = client
+        .call_ok("session/snapshot", json!({ "thread_id": thread_id }))
+        .await;
+    assert!(snap_after_rpc_err.events.iter().any(|ev| matches!(
+        &ev.event,
+        EventKind::ApprovalRequested { turn_id, approval_id, .. }
+            if approval_id == side_approval_id && turn_id.as_ref() == Some(side_turn)
+    )));
+
+    let _: Value = client
+        .call_ok(
+            "session/submit",
+            json!({
+                "thread_id": thread_id,
+                "op": {
+                    "kind": "approval_response",
+                    "approval_id": side_approval_id,
+                    "turn_id": main_turn,
+                    "decision": { "kind": "allow_once" }
+                }
+            }),
+        )
+        .await;
+    let submit_err = client
+        .wait_matching(
+            "approval turn mismatch error event",
+            |msg| match parse_session_event(msg, thread_id)? {
+                EventKind::Error { message } if message.contains(&side_approval_id.0) => {
+                    Some(message)
+                }
+                _ => None,
+            },
+        )
+        .await;
+    assert!(
+        submit_err.contains(&side_turn.0) && submit_err.contains(&main_turn.0),
+        "{submit_err}"
+    );
+    assert!(!side_path.exists());
+}
+
+async fn verify_side_questions_carry_side_turn_id(
+    client: &mut TestClient,
+    live_sse: &LiveSseServer,
+    thread_id: &ThreadId,
+    side_turn: &TurnId,
+) {
+    let (main_slow_arrived, main_slow_release) =
+        live_sse.add_gated("main-slow-for-ask", &sse_chat("main-slow-done"));
+    let (_, side_ask_release) = live_sse.add_gated(
+        "side-ask-question",
+        &sse_tool_call(
+            "call_side_ask",
+            "request_user_input",
+            &json!({
+                "questions": [{
+                    "id": "env",
+                    "header": "Env",
+                    "question": "Which env?",
+                    "options": [
+                        { "label": "dev", "description": "Development" },
+                        { "label": "prod", "description": "Production" }
+                    ]
+                }]
+            }),
+        ),
+    );
+    side_ask_release.notify_one();
+    let (_, side_ask_done_release) =
+        live_sse.add_gated("call_side_ask", &sse_chat("side-ask-completed"));
+    side_ask_done_release.notify_one();
+
+    client.drain_notices();
+    let _: Value = client
+        .call_ok(
+            "session/submit",
+            json!({
+                "thread_id": thread_id,
+                "op": {
+                    "kind": "user_input",
+                    "delivery": "follow_up",
+                    "content": [{ "kind": "text", "text": "main-slow-for-ask" }]
+                }
+            }),
+        )
+        .await;
+    wait_signal(&main_slow_arrived, "main slow turn for side ask").await;
+
+    let _: BtwView = client
+        .call_ok(
+            "btw/ask",
+            json!({
+                "thread_id": thread_id,
+                "content": [{ "kind": "text", "text": "side-ask-question" }]
+            }),
+        )
+        .await;
+    let (ask_approval_id, ask_turn_id) = client
+        .wait_matching(
+            "side questions approval_requested",
+            |msg| match parse_session_event(msg, thread_id)? {
+                EventKind::ApprovalRequested {
+                    turn_id,
+                    approval_id,
+                    request: ApprovalRequest::Questions { .. },
+                } => Some((approval_id, turn_id)),
+                _ => None,
+            },
+        )
+        .await;
+    assert_eq!(ask_turn_id.as_ref(), Some(side_turn));
+
+    let _: Value = client
+        .call_ok(
+            "turn/approve",
+            json!({
+                "thread_id": thread_id,
+                "approval_id": ask_approval_id,
+                "turn_id": side_turn,
+                "decision": {
+                    "kind": "accept",
+                    "content": { "answers": { "env": { "answers": ["dev"] } } }
+                }
+            }),
+        )
+        .await;
+    let ask_done = wait_btw_idle(client, thread_id).await;
+    assert!(
+        ask_done
+            .messages
+            .last()
+            .unwrap()
+            .text
+            .contains("side-ask-completed")
+    );
+    main_slow_release.notify_one();
+    client.wait_turn_completed(thread_id).await;
+}
+
 #[tokio::test]
 async fn btw_concurrent_approvals_isolate_interrupt_and_validate_turn_id() {
     let Some(home) = isolated_home_child(
@@ -1161,22 +1400,7 @@ async fn btw_concurrent_approvals_isolate_interrupt_and_validate_turn_id() {
             }),
         )
         .await;
-    let main_turn = client
-        .wait_matching("main turn_started", |msg| {
-            if msg.get("method") != Some(&json!("session/event")) {
-                return None;
-            }
-            let ev: tiechui_protocol::app::SessionEvent =
-                serde_json::from_value(msg["params"].clone()).ok()?;
-            if ev.event.thread_id != thread_id {
-                return None;
-            }
-            match ev.event.event {
-                EventKind::TurnStarted { turn } => Some(turn.id),
-                _ => None,
-            }
-        })
-        .await;
+    let main_turn = wait_turn_started(&mut client, &thread_id).await;
     let (main_approval, main_prompt_turn) = wait_side_approval(&mut client, &thread_id).await;
     assert_eq!(main_prompt_turn, Some(main_turn.clone()));
 
@@ -1220,115 +1444,20 @@ async fn btw_concurrent_approvals_isolate_interrupt_and_validate_turn_id() {
             }),
         )
         .await;
-
-    let mut main_resolved = false;
-    let mut main_interrupted = false;
-    let mut side_approval: Option<(ApprovalId, Option<TurnId>)> = None;
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !(main_resolved && main_interrupted && side_approval.is_some()) {
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for interrupt isolation: main_resolved={main_resolved}, main_interrupted={main_interrupted}, side_approval={side_approval:?}"
-        );
-        let ev: EventKind = client
-            .wait_matching("interrupt isolation event", |msg| {
-                if msg.get("method") != Some(&json!("session/event")) {
-                    return None;
-                }
-                let ev: tiechui_protocol::app::SessionEvent =
-                    serde_json::from_value(msg["params"].clone()).ok()?;
-                (ev.event.thread_id == thread_id).then_some(ev.event.event)
-            })
-            .await;
-        match ev {
-            EventKind::ApprovalResolved { approval_id } if approval_id == main_approval => {
-                main_resolved = true;
-            }
-            EventKind::TurnCompleted { turn }
-                if turn.id == main_turn && turn.status == TurnStatus::Interrupted =>
-            {
-                main_interrupted = true;
-            }
-            EventKind::ApprovalRequested {
-                turn_id,
-                approval_id,
-                request: ApprovalRequest::Permission { tool, .. },
-            } if tool == "write" && approval_id != main_approval => {
-                side_approval = Some((approval_id, turn_id));
-            }
-            _ => {}
-        }
-    }
-    let (side_approval_id, side_prompt_turn) = side_approval.unwrap();
+    let (side_approval_id, side_prompt_turn) =
+        wait_interrupt_isolation(&mut client, &thread_id, &main_turn, &main_approval).await;
     assert_eq!(side_prompt_turn, Some(side_turn.clone()));
     assert!(!main_path.exists());
 
-    let mismatch_err = client
-        .call(
-            "turn/approve",
-            json!({
-                "thread_id": thread_id,
-                "approval_id": side_approval_id,
-                "turn_id": main_turn,
-                "decision": { "kind": "allow_once" }
-            }),
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(mismatch_err["code"], -32602, "{mismatch_err}");
-    let err_msg = mismatch_err["message"].as_str().unwrap_or_default();
-    assert!(
-        err_msg.contains(&side_turn.0) && err_msg.contains(&main_turn.0),
-        "{mismatch_err}"
-    );
-    assert!(!side_path.exists());
-
-    let snap_after_rpc_err: Snapshot = client
-        .call_ok("session/snapshot", json!({ "thread_id": thread_id }))
-        .await;
-    assert!(snap_after_rpc_err.events.iter().any(|ev| matches!(
-        &ev.event,
-        EventKind::ApprovalRequested { turn_id, approval_id, .. }
-            if approval_id == &side_approval_id && turn_id == &Some(side_turn.clone())
-    )));
-
-    let _: Value = client
-        .call_ok(
-            "session/submit",
-            json!({
-                "thread_id": thread_id,
-                "op": {
-                    "kind": "approval_response",
-                    "approval_id": side_approval_id,
-                    "turn_id": main_turn,
-                    "decision": { "kind": "allow_once" }
-                }
-            }),
-        )
-        .await;
-    let submit_err = client
-        .wait_matching("approval turn mismatch error event", |msg| {
-            if msg.get("method") != Some(&json!("session/event")) {
-                return None;
-            }
-            let ev: tiechui_protocol::app::SessionEvent =
-                serde_json::from_value(msg["params"].clone()).ok()?;
-            if ev.event.thread_id != thread_id {
-                return None;
-            }
-            match ev.event.event {
-                EventKind::Error { message } if message.contains(&side_approval_id.0) => {
-                    Some(message)
-                }
-                _ => None,
-            }
-        })
-        .await;
-    assert!(
-        submit_err.contains(&side_turn.0) && submit_err.contains(&main_turn.0),
-        "{submit_err}"
-    );
-    assert!(!side_path.exists());
+    verify_turn_mismatch_rejected(
+        &mut client,
+        &thread_id,
+        &side_approval_id,
+        &main_turn,
+        &side_turn,
+        &side_path,
+    )
+    .await;
 
     let _: Value = client
         .call_ok(
@@ -1355,103 +1484,7 @@ async fn btw_concurrent_approvals_isolate_interrupt_and_validate_turn_id() {
     );
     assert!(!main_path.exists());
 
-    let (main_slow_arrived, main_slow_release) =
-        live_sse.add_gated("main-slow-for-ask", &sse_chat("main-slow-done"));
-    let (_, side_ask_release) = live_sse.add_gated(
-        "side-ask-question",
-        &sse_tool_call(
-            "call_side_ask",
-            "request_user_input",
-            &json!({
-                "questions": [{
-                    "id": "env",
-                    "header": "Env",
-                    "question": "Which env?",
-                    "options": [
-                        { "label": "dev", "description": "Development" },
-                        { "label": "prod", "description": "Production" }
-                    ]
-                }]
-            }),
-        ),
-    );
-    side_ask_release.notify_one();
-    let (_, side_ask_done_release) =
-        live_sse.add_gated("call_side_ask", &sse_chat("side-ask-completed"));
-    side_ask_done_release.notify_one();
-
-    client.drain_notices();
-    let _: Value = client
-        .call_ok(
-            "session/submit",
-            json!({
-                "thread_id": thread_id,
-                "op": {
-                    "kind": "user_input",
-                    "delivery": "follow_up",
-                    "content": [{ "kind": "text", "text": "main-slow-for-ask" }]
-                }
-            }),
-        )
-        .await;
-    wait_signal(&main_slow_arrived, "main slow turn for side ask").await;
-
-    let _: BtwView = client
-        .call_ok(
-            "btw/ask",
-            json!({
-                "thread_id": thread_id,
-                "content": [{ "kind": "text", "text": "side-ask-question" }]
-            }),
-        )
-        .await;
-    let (ask_approval_id, ask_turn_id) = client
-        .wait_matching("side questions approval_requested", |msg| {
-            if msg.get("method") != Some(&json!("session/event")) {
-                return None;
-            }
-            let ev: tiechui_protocol::app::SessionEvent =
-                serde_json::from_value(msg["params"].clone()).ok()?;
-            if ev.event.thread_id != thread_id {
-                return None;
-            }
-            match ev.event.event {
-                EventKind::ApprovalRequested {
-                    turn_id,
-                    approval_id,
-                    request: ApprovalRequest::Questions { .. },
-                } => Some((approval_id, turn_id)),
-                _ => None,
-            }
-        })
-        .await;
-    assert_eq!(ask_turn_id, Some(side_turn.clone()));
-
-    let _: Value = client
-        .call_ok(
-            "turn/approve",
-            json!({
-                "thread_id": thread_id,
-                "approval_id": ask_approval_id,
-                "turn_id": side_turn,
-                "decision": {
-                    "kind": "accept",
-                    "content": { "answers": { "env": { "answers": ["dev"] } } }
-                }
-            }),
-        )
-        .await;
-    let ask_done = wait_btw_idle(&mut client, &thread_id).await;
-    assert!(
-        ask_done
-            .messages
-            .last()
-            .unwrap()
-            .text
-            .contains("side-ask-completed")
-    );
-    main_slow_release.notify_one();
-    client.wait_turn_completed(&thread_id).await;
+    verify_side_questions_carry_side_turn_id(&mut client, &live_sse, &thread_id, &side_turn).await;
 
     let _: Value = client
         .call_ok("session/close", json!({ "thread_id": thread_id }))

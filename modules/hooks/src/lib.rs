@@ -73,6 +73,31 @@ pub struct HooksModule {
     pub diagnostics: Vec<String>,
 }
 
+#[derive(Default)]
+struct PendingOutcome {
+    turn_id: Option<String>,
+    outcome: Outcome,
+}
+
+impl PendingOutcome {
+    fn for_turn(&mut self, turn_id: &str) -> &mut Outcome {
+        if self.turn_id.as_deref() != Some(turn_id) {
+            self.turn_id = Some(turn_id.to_owned());
+            self.outcome = Outcome::default();
+        }
+        &mut self.outcome
+    }
+
+    fn take_for_turn(&mut self, turn_id: &str) -> Outcome {
+        let taken = std::mem::take(self);
+        if taken.turn_id.as_deref() == Some(turn_id) {
+            taken.outcome
+        } else {
+            Outcome::default()
+        }
+    }
+}
+
 struct Runtime {
     hooks: Vec<Hook>,
     permission_mode: tiechui_plugin_api::SharedPermissionMode,
@@ -80,7 +105,7 @@ struct Runtime {
     tasks: Mutex<JoinSet<Outcome>>,
     limit: Arc<Semaphore>,
     shutdown: CancellationToken,
-    pending: Mutex<Outcome>,
+    pending: Mutex<PendingOutcome>,
 }
 
 impl HooksModule {
@@ -106,7 +131,7 @@ impl HooksModule {
                 tasks: Mutex::new(JoinSet::new()),
                 limit: Arc::new(Semaphore::new(8)),
                 shutdown: CancellationToken::new(),
-                pending: Mutex::new(Outcome::default()),
+                pending: Mutex::new(PendingOutcome::default()),
             }),
             diagnostics,
         })
@@ -312,6 +337,34 @@ impl Runtime {
         input["tool_input"] = call.arguments.clone();
         Ok(input)
     }
+    fn clear_pending(&self) -> Result<(), ToolError> {
+        *self
+            .pending
+            .lock()
+            .map_err(|_| ToolError("Hook context unavailable".into()))? = PendingOutcome::default();
+        Ok(())
+    }
+
+    fn drain_before_request(&self, turn_id: &str) -> Result<LifecycleOutcome, ToolError> {
+        let mut pending = self
+            .pending
+            .lock()
+            .map_err(|_| ToolError("Hook context unavailable".into()))?
+            .take_for_turn(turn_id);
+        let mut tasks = self
+            .tasks
+            .lock()
+            .map_err(|_| ToolError("Hook task state unavailable".into()))?;
+        while let Some(Ok(outcome)) = tasks.try_join_next() {
+            merge(&mut pending, outcome);
+        }
+        Ok(LifecycleOutcome {
+            context: pending.context,
+            stop: pending.stop,
+            block: None,
+            diagnostics: pending.diagnostics,
+        })
+    }
 }
 
 async fn execute(hook: &Hook, input: &str, cwd: &Path, cancel: CancellationToken) -> Outcome {
@@ -371,6 +424,7 @@ impl ToolInterceptor for Runtime {
         self.pending
             .lock()
             .map_err(|_| ToolError("Hook context unavailable".into()))?
+            .for_turn(&ctx.scope.turn_id.0)
             .context
             .extend(outcome.context);
         Ok(if let Some(reason) = outcome.block {
@@ -408,6 +462,7 @@ impl ToolInterceptor for Runtime {
             self.pending
                 .lock()
                 .map_err(|_| ToolError("Hook context unavailable".into()))?
+                .for_turn(&ctx.scope.turn_id.0)
                 .stop
                 .get_or_insert(reason);
         }
@@ -460,25 +515,10 @@ impl LifecycleInterceptor for Runtime {
             .lock()
             .map_err(|_| ToolError("Hook context unavailable".into()))? = Some(ctx.clone());
         if matches!(event, LifecycleEvent::BeforeRequest) {
-            let mut pending = std::mem::take(
-                &mut *self
-                    .pending
-                    .lock()
-                    .map_err(|_| ToolError("Hook context unavailable".into()))?,
-            );
-            let mut tasks = self
-                .tasks
-                .lock()
-                .map_err(|_| ToolError("Hook task state unavailable".into()))?;
-            while let Some(Ok(outcome)) = tasks.try_join_next() {
-                merge(&mut pending, outcome);
-            }
-            return Ok(LifecycleOutcome {
-                context: pending.context,
-                stop: pending.stop,
-                block: None,
-                diagnostics: pending.diagnostics,
-            });
+            return self.drain_before_request(&ctx.turn_id);
+        }
+        if !matches!(event, LifecycleEvent::BeforeCompaction { .. }) {
+            self.clear_pending()?;
         }
         let mut input = self.input(ctx);
         let (event, matcher) = match event {

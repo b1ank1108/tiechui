@@ -71,8 +71,10 @@ bound and exact complete decoded totals. There is no second display
 truncator in this module.
 
 Mutations serialize per resolved file even when called directly outside the
-scheduler. Reads/searches are Shared; edits/writes are Exclusive. A file read
-is optional, but existing observations must remain fresh. Full observations
+scheduler. Reads/searches are Shared; edits/writes are Exclusive. Overwriting an
+existing regular file with `write` requires a prior session `read` or `write`
+observation; creating a new file does not, `edit` does not require a prior read,
+and existing observations must remain fresh. Full observations
 compare logical SHA-256 content; partial observations compare identity, size,
 mtime and ctime. Recovery uses only unique, freshly observed representations
 of line prefixes/escapes. Replacement strings are never unescaped. Normal
