@@ -182,7 +182,7 @@ pub struct App {
     picker: Option<StatusPicker>,
     select: Option<Select>,
     /// The session's open request; activity is paused while it awaits an answer.
-    prompt: Option<(ApprovalId, Prompt)>,
+    prompt: Option<(ApprovalId, Option<TurnId>, Prompt)>,
     models: Vec<ModelInfo>,
     save: Option<StatusLineConfig>,
     git: Git,
@@ -922,13 +922,13 @@ impl App {
                 self.session.total = total;
             }
             EventKind::ApprovalRequested {
+                turn_id,
                 approval_id,
                 request,
-                ..
             } => {
                 self.composer.reset_escape();
                 if let tiechui_protocol::ApprovalRequest::Rewind { panel } = &request
-                    && let Some((id, Prompt::Rewind(prompt))) = &mut self.prompt
+                    && let Some((id, _, Prompt::Rewind(prompt))) = &mut self.prompt
                     && *id == approval_id
                 {
                     prompt.update(panel.clone());
@@ -936,7 +936,7 @@ impl App {
                 }
                 self.close_prompt(now);
                 let prompt = Prompt::new(request, &self.cwd, self.home.as_deref());
-                self.prompt = Some((approval_id, prompt));
+                self.prompt = Some((approval_id, turn_id, prompt));
                 self.paused.get_or_insert(now);
             }
             EventKind::ApprovalResolved { approval_id }
@@ -2872,7 +2872,7 @@ impl App {
             resume.paste(&paste::normalize(text));
             return;
         }
-        if let Some((_, prompt)) = &mut self.prompt {
+        if let Some((_, _, prompt)) = &mut self.prompt {
             prompt.paste(&paste::normalize(text));
             return;
         }
@@ -3038,7 +3038,7 @@ impl App {
         if self.side_visible
             && let Some(mut side) = self.side.take()
         {
-            let main_status = if matches!(&self.prompt, Some((_, Prompt::Permission(_)))) {
+            let main_status = if matches!(&self.prompt, Some((_, _, Prompt::Permission(_)))) {
                 "needs approval"
             } else if self.prompt.is_some() {
                 "needs input"
@@ -3391,7 +3391,7 @@ impl App {
             ));
             return (lines, None);
         }
-        if let Some((_, prompt)) = &mut self.prompt {
+        if let Some((_, _, prompt)) = &mut self.prompt {
             let top = lines.len();
             let (rows, cursor) = prompt.render(self.width, self.height, &self.theme);
             lines.extend(rows);

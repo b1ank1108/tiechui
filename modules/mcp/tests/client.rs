@@ -3,18 +3,20 @@
 
 mod support;
 
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tiechui_module_mcp::{DeclineElicitation, McpModule, ServerState, tool_name};
+use tiechui_module_mcp::{
+    DeclineElicitation, ElicitationHandler, McpModule, ServerState, tool_name,
+};
 use tiechui_plugin_api::model::{Content, ToolCall};
 use tiechui_plugin_api::protocol::{SessionEpoch, ThreadId, TurnId};
 use tiechui_plugin_api::serde_json::{Value, json};
 use tiechui_plugin_api::tools::ExecutionScope;
 use tiechui_plugin_api::{
     CancellationToken, McpOrigin, McpServerConfig, McpServerDefinition, Module, ModuleConfig,
-    Registry, ToolContext,
+    Registry, ToolContext, ToolError, async_trait,
 };
 
 fn definition(name: &str, delay: u64) -> McpServerDefinition {
@@ -863,4 +865,100 @@ async fn stdio_mcp_disk_cache_lazy_startup_and_drift_refresh() {
     drop(reg3);
     drop(mod3);
     cancel3.cancel();
+}
+
+#[tokio::test]
+async fn elicitation_propagates_unique_in_flight_turn_id_and_omits_ambiguous_turns() {
+    type RecordedElicitation = (String, Option<TurnId>);
+    struct RecordingElicitation(Arc<Mutex<Vec<RecordedElicitation>>>);
+
+    #[async_trait]
+    impl ElicitationHandler for RecordingElicitation {
+        async fn elicit(
+            &self,
+            server: &str,
+            turn_id: Option<TurnId>,
+            _: Value,
+            _: CancellationToken,
+        ) -> Result<Value, ToolError> {
+            self.0.lock().unwrap().push((server.to_owned(), turn_id));
+            Ok(json!({"action": "accept"}))
+        }
+    }
+
+    let (addr, handler, http) = spawn_http_mcp_server().await;
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let mut def = definition("elicit-http", 0);
+    def.config.command = None;
+    def.config.url = Some(format!("http://{addr}/mcp"));
+    def.config.tool_timeout_sec = Some(5.0);
+
+    let cancel = CancellationToken::new();
+    let module = McpModule::start(
+        vec![def],
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")),
+        false,
+        cancel.clone(),
+        Arc::new(RecordingElicitation(recorded.clone())),
+    );
+    let mut registry = Registry::default();
+    module
+        .register(&mut registry, &ModuleConfig::default())
+        .unwrap();
+    ready(&module).await;
+    assert_eq!(module.statuses()[0].state, ServerState::Ready);
+
+    let run_with_turn = |name: &str, turn: &str, call_cancel: CancellationToken| {
+        let tool = registry.tools().get(name).unwrap();
+        let mut ctx = context(call_cancel);
+        ctx.scope.turn_id = TurnId(turn.into());
+        let call = ToolCall {
+            id: format!("call-{turn}"),
+            name: name.into(),
+            arguments: json!({}),
+            opaque: None,
+        };
+        async move { tool.run(call, ctx).await }
+    };
+
+    let output = run_with_turn("mcp__elicit_http__elicit", "side-1", cancel.clone())
+        .await
+        .unwrap();
+    assert!(matches!(&output.content[0], Content::Text { text, .. } if text == "Accept"));
+    assert_eq!(
+        *recorded.lock().unwrap(),
+        vec![("elicit-http".into(), Some(TurnId("side-1".into())))]
+    );
+
+    let wait_cancel = CancellationToken::new();
+    let calls_before = handler.calls.load(Ordering::SeqCst);
+    let wait_task = tokio::spawn(run_with_turn(
+        "mcp__elicit_http__wait",
+        "main-1",
+        wait_cancel.clone(),
+    ));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while handler.calls.load(Ordering::SeqCst) == calls_before {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let output = run_with_turn("mcp__elicit_http__elicit", "side-1", cancel.clone())
+        .await
+        .unwrap();
+    assert!(matches!(&output.content[0], Content::Text { text, .. } if text == "Accept"));
+    assert_eq!(
+        *recorded.lock().unwrap(),
+        vec![
+            ("elicit-http".into(), Some(TurnId("side-1".into()))),
+            ("elicit-http".into(), None),
+        ]
+    );
+
+    wait_cancel.cancel();
+    let _ = wait_task.await.unwrap();
+    cancel.cancel();
+    http.abort();
 }

@@ -470,7 +470,7 @@ impl App {
     }
 
     fn dispatch_prompt_key(&mut self, key: KeyEvent, now: Instant) -> Exit {
-        let Some((approval_id, prompt)) = &mut self.prompt else {
+        let Some((approval_id, turn_id, prompt)) = &mut self.prompt else {
             return Exit::Running;
         };
         let is_rewind = matches!(prompt, Prompt::Rewind(_));
@@ -480,6 +480,7 @@ impl App {
             prompt::Outcome::Interrupt(decision) => (decision, true),
         };
         let approval_id = approval_id.clone();
+        let turn_id = turn_id.clone();
         let discard = is_rewind && is_rewind_commit_decision(&decision);
         self.close_prompt(now);
         if discard {
@@ -487,10 +488,14 @@ impl App {
         }
         self.send(Op::ApprovalResponse {
             approval_id,
+            turn_id: turn_id.clone(),
             decision,
         });
-        if interrupt && let Some(turn_id) = self.turn.clone() {
-            self.send(Op::Interrupt { turn_id });
+        if interrupt
+            && let Some(main_turn) = self.turn.clone()
+            && turn_id.as_ref().is_none_or(|id| id == &main_turn)
+        {
+            self.send(Op::Interrupt { turn_id: main_turn });
         }
         Exit::Running
     }

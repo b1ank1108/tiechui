@@ -601,11 +601,16 @@ async fn exec_worktree_approve(
         )
     })?;
     let approval_id = resolve_pending_approval_id(&live, params.approval_id)?;
+    let turn_id = lock(&live.projection)
+        .pending_approval_turn(&approval_id)
+        .flatten()
+        .cloned();
     let submitted = server
         .submit(
             &target_thread,
             Op::ApprovalResponse {
                 approval_id: approval_id.clone(),
+                turn_id,
                 decision: ApprovalDecision::Deny {
                     reason: Some(reason),
                 },

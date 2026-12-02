@@ -2079,6 +2079,7 @@ async fn warm_summary_reuses_prefix_forbids_tools_disables_thinking_and_falls_ba
             .compact(CompactionReason::Manual, Some("keep paths".into()), false)
             .await
             .unwrap()
+            .is_compacted()
     );
     let warm_req = rx.recv().await.unwrap();
     assert!(!warm_req.disable_cache);
@@ -2100,6 +2101,7 @@ async fn warm_summary_reuses_prefix_forbids_tools_disables_thinking_and_falls_ba
             .compact(CompactionReason::Manual, None, false)
             .await
             .unwrap()
+            .is_compacted()
     );
     let overflow_warm = rx.recv().await.unwrap();
     assert!(overflow_warm.forbid_tools && !overflow_warm.disable_cache);
@@ -2171,6 +2173,7 @@ async fn warm_summary_falls_back_when_projection_rewrites_prefix() {
             .compact(CompactionReason::Manual, None, false)
             .await
             .unwrap()
+            .is_compacted()
     );
     let summary_req = rx.recv().await.unwrap();
     assert!(summary_req.disable_cache);
@@ -2442,6 +2445,7 @@ async fn warm_summary_handles_uncached_projection_fold_barriers_ambiguous_errors
             .compact(CompactionReason::Manual, None, false)
             .await
             .unwrap()
+            .is_compacted()
     );
     let fallback_miss = rx1.recv().await.unwrap();
     assert!(fallback_miss.disable_cache && fallback_miss.tools.is_empty());
@@ -2475,6 +2479,7 @@ async fn warm_summary_handles_uncached_projection_fold_barriers_ambiguous_errors
             .compact(CompactionReason::Manual, None, false)
             .await
             .unwrap()
+            .is_compacted()
     );
     let fallback_barrier = rx2.recv().await.unwrap();
     assert!(fallback_barrier.disable_cache && fallback_barrier.tools.is_empty());
@@ -2531,6 +2536,7 @@ async fn warm_summary_handles_uncached_projection_fold_barriers_ambiguous_errors
             .compact(CompactionReason::Manual, None, false)
             .await
             .unwrap()
+            .is_compacted()
     );
     let warm_anth_req = rx3.recv().await.unwrap();
     assert!(warm_anth_req.forbid_tools && !warm_anth_req.disable_cache);

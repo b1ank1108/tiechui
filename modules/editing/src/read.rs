@@ -14,7 +14,7 @@ use crate::{
     EditingState, check,
     mutation::{open_nofollow, read_all},
     read_path,
-    state::version,
+    state::{ContentHash, RecordKind, version},
     string,
 };
 
@@ -46,6 +46,31 @@ pub(crate) fn open_regular(path: &Path) -> Result<Take<File>, ToolError> {
 
 fn read_bytes(path: &Path, cancel: &CancellationToken) -> Result<Vec<u8>, ToolError> {
     read_all(&mut open_regular(path)?, cancel)
+}
+
+fn read_image(
+    path: &Path,
+    mime: &str,
+    window: bool,
+    cancel: &CancellationToken,
+    state: &EditingState,
+    auto_resize_images: bool,
+) -> Result<ToolOutput, ToolError> {
+    if window {
+        return Err(ToolError(
+            "Character windows apply only to text files.".into(),
+        ));
+    }
+    let generation = state.generation();
+    let before = version(path)?;
+    let bytes = read_bytes(path, cancel)?;
+    let hash = ContentHash::raw(&bytes);
+    let output = crate::image::read(bytes, mime, cancel, auto_resize_images)?;
+    let after = version(path)?;
+    if before == after {
+        state.record_raw(after, hash, generation);
+    }
+    Ok(output)
 }
 
 // Keep only incomplete UTF-8 between reads, matching Node's replacement decoder.
@@ -121,13 +146,7 @@ pub(crate) fn run(
     let mut prefix = [0; 4100];
     let n = open_regular(&path)?.read(&mut prefix)?;
     if let Some(mime) = crate::image::mime(&prefix[..n]) {
-        if window {
-            return Err(ToolError(
-                "Character windows apply only to text files.".into(),
-            ));
-        }
-        let bytes = read_bytes(&path, &ctx.cancel)?;
-        return crate::image::read(bytes, mime, &ctx.cancel, auto_resize_images);
+        return read_image(&path, mime, window, &ctx.cancel, state, auto_resize_images);
     }
     let generation = state.generation();
     let before = version(&path)?;
@@ -235,7 +254,15 @@ pub(crate) fn run(
     };
     let after = version(&path)?;
     if before == after {
-        state.record(after, &view, generation, full, Some(call.id), true);
+        state.record(
+            after,
+            &view,
+            generation,
+            RecordKind::Read {
+                call_id: call.id,
+                full,
+            },
+        );
     }
     let mut output = ToolOutput::text(text.clone());
     output.structured_content = Some(Value::String(text));

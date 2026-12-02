@@ -4736,27 +4736,37 @@ async fn malformed_bash_args_session_supports_turn_changes_and_rewind() {
         out.push_str("data: [DONE]\n\n");
         ResponseTemplate::new(200).set_body_raw(out, "text/event-stream")
     };
+    let replies = [
+        vec![
+            json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"bad_bash","type":"function","function":{"name":"bash","arguments":"{\"command\":123,\"timeout\":5}"}}]},"finish_reason":null}]}),
+            json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}),
+        ],
+        vec![
+            json!({"choices":[{"index":0,"delta":{"content":"recovered"},"finish_reason":null}]}),
+            json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+        ],
+        vec![
+            json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"good_read","type":"function","function":{"name":"read","arguments":"{\"path\":\"hello.txt\"}"}}]},"finish_reason":null}]}),
+            json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}),
+        ],
+        vec![
+            json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"good_write","type":"function","function":{"name":"write","arguments":"{\"path\":\"hello.txt\",\"content\":\"after\\n\"}"}}]},"finish_reason":null}]}),
+            json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}),
+        ],
+        vec![
+            json!({"choices":[{"index":0,"delta":{"content":"done"},"finish_reason":null}]}),
+            json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+        ],
+    ];
     let seq = std::sync::atomic::AtomicUsize::new(0);
     Mock::given(method("POST"))
         .respond_with(move |_: &wiremock::Request| {
-            match seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
-                0 => sse(vec![
-                    json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"bad_bash","type":"function","function":{"name":"bash","arguments":"{\"command\":123,\"timeout\":5}"}}]},"finish_reason":null}]}),
-                    json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}),
-                ]),
-                1 => sse(vec![
-                    json!({"choices":[{"index":0,"delta":{"content":"recovered"},"finish_reason":null}]}),
-                    json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
-                ]),
-                2 => sse(vec![
-                    json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"good_write","type":"function","function":{"name":"write","arguments":"{\"path\":\"hello.txt\",\"content\":\"after\\n\"}"}}]},"finish_reason":null}]}),
-                    json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}),
-                ]),
-                _ => sse(vec![
-                    json!({"choices":[{"index":0,"delta":{"content":"done"},"finish_reason":null}]}),
-                    json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
-                ]),
-            }
+            let idx = seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let body = replies
+                .get(idx)
+                .unwrap_or_else(|| replies.last().unwrap())
+                .clone();
+            sse(body)
         })
         .mount(&mock)
         .await;

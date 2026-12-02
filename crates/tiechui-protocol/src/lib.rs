@@ -268,6 +268,9 @@ pub enum Op {
     Reload,
     ApprovalResponse {
         approval_id: ApprovalId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "typescript", ts(optional = nullable))]
+        turn_id: Option<TurnId>,
         decision: ApprovalDecision,
     },
     /// Removes inputs that are still queued; consumed ones are left alone.

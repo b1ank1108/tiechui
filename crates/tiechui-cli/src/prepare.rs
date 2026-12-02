@@ -434,7 +434,9 @@ fn build_permissions(
         };
         PermissionsModule::headless(cwd.to_path_buf(), user_home, policy)
     };
-    permissions.with_sources(&paths.user, paths.project.as_deref(), trusted)
+    permissions
+        .with_sources(&paths.user, paths.project.as_deref(), trusted)
+        .with_tiechui_home(home.to_path_buf())
 }
 
 fn load_config(
