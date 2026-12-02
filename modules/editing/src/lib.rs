@@ -109,6 +109,13 @@ impl Tool for FileTool {
     fn spec(&self) -> &ToolSpec {
         &self.spec
     }
+    fn preflight(&self, call: &ToolCall, ctx: &ToolContext) -> Result<(), ToolError> {
+        if self.spec.name == "write" {
+            mutation::preflight(call, ctx, &self.state)
+        } else {
+            Ok(())
+        }
+    }
     fn concurrency(&self, _: &Value) -> Concurrency {
         if matches!(self.spec.name.as_str(), "write" | "edit") {
             Concurrency::Exclusive

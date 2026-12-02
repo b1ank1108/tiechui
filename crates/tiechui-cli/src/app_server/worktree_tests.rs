@@ -438,6 +438,7 @@ async fn worktree_session_snapshot_rewind_restores_bash_and_manual_edits_while_h
     let (_mock, mut client) = setup_mock_server_and_client(
         &home,
         vec![
+            sse_tool_calls(&[("call-t1-read", "read", json!({ "path": "keep.txt" }))]),
             sse_tool_calls(&[(
                 "call-t1",
                 "write",
@@ -801,6 +802,7 @@ async fn worktree_missing_snapshot_falls_back_to_patch_rewind_with_reason() {
         &home,
         vec![
             sse_chat("turn 1 ok"),
+            sse_tool_calls(&[("call-r", "read", json!({ "path": "tracked.txt" }))]),
             sse_tool_calls(&[
                 (
                     "call-w",
@@ -919,6 +921,7 @@ async fn project_root_session_uses_patch_rewind_with_commands_and_turn_undo_stay
         &home,
         vec![
             sse_chat("root turn 1"),
+            sse_tool_calls(&[("r-r2", "read", json!({ "path": "p2.txt" }))]),
             sse_tool_calls(&[
                 (
                     "r-w2",
@@ -945,6 +948,7 @@ async fn project_root_session_uses_patch_rewind_with_commands_and_turn_undo_stay
                 ),
             ]),
             sse_chat("root turn 3"),
+            sse_tool_calls(&[("wt-r1", "read", json!({ "path": "wt_tracked.txt" }))]),
             sse_tool_calls(&[
                 (
                     "wt-w1",
@@ -2130,6 +2134,7 @@ async fn checkpoint_refs_isolate_forks_clean_on_trash_rewind_and_orphan_sweep() 
     let (_mock, mut client) = setup_mock_server_and_client(
         &home,
         vec![
+            sse_tool_calls(&[("call-p1-r", "read", json!({ "path": "a.txt" }))]),
             sse_tool_calls(&[(
                 "call-p1",
                 "write",
@@ -2142,6 +2147,7 @@ async fn checkpoint_refs_isolate_forks_clean_on_trash_rewind_and_orphan_sweep() 
                 json!({ "command": "printf 'parent-t2\\n' > b.txt" }),
             )]),
             sse_chat("parent turn 2"),
+            sse_tool_calls(&[("call-s1-r", "read", json!({ "path": "a.txt" }))]),
             sse_tool_calls(&[(
                 "call-s1",
                 "write",
@@ -2386,6 +2392,7 @@ async fn autocrlf_true_app_server_carry_snapshot_rewind_and_turn_undo_keep_exact
     let (_mock, mut client) = setup_mock_server_and_client(
         &home,
         vec![
+            sse_tool_calls(&[("call-eol-1-r", "read", json!({ "path": "keep.txt" }))]),
             sse_tool_calls(&[(
                 "call-eol-1",
                 "write",

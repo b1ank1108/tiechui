@@ -3941,6 +3941,7 @@ async fn fork_snapshot_truncates_ephemeral_tail_and_clears_after_execute_and_com
             .compact(CompactionReason::Manual, None, false)
             .await
             .unwrap()
+            .is_compacted()
     );
     assert!(actor.last_wire_request.is_none());
     assert!(actor.fork_snapshot.lock().unwrap().is_none());

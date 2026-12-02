@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use rmcp::model::{
@@ -12,6 +12,7 @@ use rmcp::transport::{
 use rmcp::{ClientHandler, Peer};
 use tiechui_plugin_api::model::{ToolCall, ToolSpec};
 use tiechui_plugin_api::process::{ProcessGroup, deadline, seconds};
+use tiechui_plugin_api::protocol::TurnId;
 use tiechui_plugin_api::serde_json::{self, Value, json};
 use tiechui_plugin_api::{
     CancellationToken, Concurrency, McpServerDefinition, Tool, ToolContext, ToolError, ToolOutput,
@@ -26,6 +27,7 @@ pub trait ElicitationHandler: Send + Sync {
     async fn elicit(
         &self,
         server: &str,
+        turn_id: Option<TurnId>,
         request: Value,
         cancel: CancellationToken,
     ) -> Result<Value, ToolError>;
@@ -34,14 +36,57 @@ pub trait ElicitationHandler: Send + Sync {
 pub struct DeclineElicitation;
 #[async_trait]
 impl ElicitationHandler for DeclineElicitation {
-    async fn elicit(&self, _: &str, _: Value, _: CancellationToken) -> Result<Value, ToolError> {
+    async fn elicit(
+        &self,
+        _: &str,
+        _: Option<TurnId>,
+        _: Value,
+        _: CancellationToken,
+    ) -> Result<Value, ToolError> {
         Ok(json!({"action":"decline"}))
+    }
+}
+
+fn unique_active_turn(active_turns: &Mutex<Vec<TurnId>>) -> Option<TurnId> {
+    let turns = active_turns.lock().unwrap_or_else(|e| e.into_inner());
+    let first = turns.first()?;
+    turns
+        .iter()
+        .all(|turn| turn == first)
+        .then(|| first.clone())
+}
+
+struct ActiveTurnGuard {
+    active_turns: Arc<Mutex<Vec<TurnId>>>,
+    turn_id: TurnId,
+}
+
+impl ActiveTurnGuard {
+    fn push(active_turns: Arc<Mutex<Vec<TurnId>>>, turn_id: TurnId) -> Self {
+        active_turns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(turn_id.clone());
+        Self {
+            active_turns,
+            turn_id,
+        }
+    }
+}
+
+impl Drop for ActiveTurnGuard {
+    fn drop(&mut self) {
+        let mut turns = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = turns.iter().rposition(|turn| turn == &self.turn_id) {
+            turns.swap_remove(pos);
+        }
     }
 }
 
 struct Handler {
     server: String,
     elicitation: Arc<dyn ElicitationHandler>,
+    active_turns: Arc<Mutex<Vec<TurnId>>>,
 }
 impl ClientHandler for Handler {
     fn get_info(&self) -> ClientConfig {
@@ -58,10 +103,11 @@ impl ClientHandler for Handler {
         request: ElicitRequestParams,
         context: RequestContext<RoleClient>,
     ) -> Result<ElicitResult, rmcp::ErrorData> {
+        let turn_id = unique_active_turn(&self.active_turns);
         let request = serde_json::to_value(request).unwrap_or(Value::Null);
         let response = tokio::select! {
             _ = context.ct.cancelled() => None,
-            result = self.elicitation.elicit(&self.server, request, context.ct.clone()) => result.ok(),
+            result = self.elicitation.elicit(&self.server, turn_id, request, context.ct.clone()) => result.ok(),
         };
         Ok(response
             .and_then(|v| serde_json::from_value(v).ok())
@@ -185,10 +231,12 @@ async fn connect_and_discover(
     let name = definition.name.clone();
     let startup_timeout = seconds(definition.config.startup_timeout_sec, 10.0)?;
     let tool_timeout = seconds(definition.config.tool_timeout_sec, 60.0)?;
+    let active_turns = inner.active_turns(&name);
     let startup = async {
         let handler = Handler {
             server: name,
             elicitation,
+            active_turns,
         };
         let (service, group) = connect(
             inner,
@@ -500,6 +548,8 @@ impl Tool for McpTool {
             .ok_or_else(|| ToolError("MCP session ended".into()))?;
         let (peer, readable_resources, timeout) =
             ensure_connected(&inner, &self.server, Some(&self.cached_tool), &ctx.cancel).await?;
+        let _active_turn =
+            ActiveTurnGuard::push(inner.active_turns(&self.server), ctx.scope.turn_id);
         let result = request(
             &peer,
             "tools/call",
@@ -510,5 +560,34 @@ impl Tool for McpTool {
         )
         .await?;
         crate::output::convert(&self.server, &self.tool, result, readable_resources)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn active_turn_guard_resolves_only_single_unique_turn_id() {
+        let turns = Arc::new(Mutex::new(Vec::new()));
+        assert_eq!(unique_active_turn(&turns), None);
+
+        let side_a = ActiveTurnGuard::push(turns.clone(), TurnId("side-1".into()));
+        assert_eq!(unique_active_turn(&turns), Some(TurnId("side-1".into())));
+
+        let side_b = ActiveTurnGuard::push(turns.clone(), TurnId("side-1".into()));
+        assert_eq!(unique_active_turn(&turns), Some(TurnId("side-1".into())));
+
+        let main = ActiveTurnGuard::push(turns.clone(), TurnId("main-1".into()));
+        assert_eq!(unique_active_turn(&turns), None);
+
+        drop(main);
+        assert_eq!(unique_active_turn(&turns), Some(TurnId("side-1".into())));
+
+        drop(side_a);
+        assert_eq!(unique_active_turn(&turns), Some(TurnId("side-1".into())));
+
+        drop(side_b);
+        assert_eq!(unique_active_turn(&turns), None);
     }
 }
