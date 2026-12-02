@@ -404,11 +404,12 @@ impl ToolInterceptor for Runtime {
             )
             .await?;
         audit(&ctx, Event::PostToolUse, &outcome)?;
-        if outcome.stop.is_some() {
+        if let Some(reason) = outcome.stop {
             self.pending
                 .lock()
                 .map_err(|_| ToolError("Hook context unavailable".into()))?
-                .stop = outcome.stop;
+                .stop
+                .get_or_insert(reason);
         }
         if outcome.context.is_empty() {
             return Ok(None);

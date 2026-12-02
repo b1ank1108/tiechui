@@ -717,8 +717,10 @@ impl SessionActor {
             thread_id: self.thread.clone(),
             epoch: self.epoch,
         });
-        self.lifecycle(LifecycleEvent::SessionEnd, CancellationToken::new())
-            .await?;
+        if !self.overrides.is_child {
+            self.lifecycle(LifecycleEvent::SessionEnd, CancellationToken::new())
+                .await?;
+        }
         result
     }
 

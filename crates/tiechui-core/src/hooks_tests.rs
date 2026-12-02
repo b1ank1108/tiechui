@@ -451,3 +451,199 @@ async fn dynamic_turn_context_stays_in_ephemeral_tail_and_preserves_anthropic_pr
         .collect();
     assert_hook_cache_bodies(&bodies);
 }
+
+#[tokio::test]
+async fn child_actor_skips_session_end_while_parent_actor_fires_it() {
+    struct RecordSessionEnd(Arc<AtomicUsize>);
+    #[async_trait]
+    impl tiechui_plugin_api::LifecycleInterceptor for RecordSessionEnd {
+        async fn on_event(
+            &self,
+            event: &LifecycleEvent,
+            _: &LifecycleContext,
+            _: CancellationToken,
+        ) -> Result<LifecycleOutcome, ToolError> {
+            if matches!(event, LifecycleEvent::SessionEnd) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(LifecycleOutcome::default())
+        }
+    }
+
+    for (is_child, expected_ends) in [(true, 0), (false, 1)] {
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let home = dir.path().join("home");
+        let cwd = dir.path().join("work");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        let store = SessionStore::create(&home, &cwd, &CancellationToken::new()).unwrap();
+        let (req_tx, _req_rx) = mpsc::unbounded_channel();
+        let provider: Arc<dyn ModelProvider> = Arc::new(FakeProvider {
+            scripts: Mutex::new(VecDeque::new()),
+            requests: req_tx,
+        });
+        let ends = Arc::new(AtomicUsize::new(0));
+        let mut registry = Registry::default();
+        registry.register_lifecycle_interceptor(Arc::new(RecordSessionEnd(ends.clone())));
+        let shutdown = CancellationToken::new();
+        let mut handle = SessionActor::spawn_with_overrides(
+            store,
+            SessionConfig {
+                compaction: Default::default(),
+                session: Default::default(),
+                model: ModelRef {
+                    provider: "fake".into(),
+                    model: ModelId("fake/a".into()),
+                },
+                thinking: None,
+                providers: BTreeMap::from([("fake".into(), provider)]),
+                registry,
+                retry: Arc::new(BoundedRetry::default()),
+                interactions: None,
+                epoch: SessionEpoch(0),
+                short_cache: is_child,
+            },
+            actors::ActorOverrides {
+                is_child,
+                ..actors::ActorOverrides::default()
+            },
+            shutdown.clone(),
+        );
+        while !matches!(
+            tokio::time::timeout(Duration::from_secs(5), handle.events.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .event,
+            EventKind::CommandsUpdated { .. }
+        ) {}
+        shutdown.cancel();
+        handle.task.await.unwrap().unwrap();
+        assert_eq!(
+            ends.load(Ordering::SeqCst),
+            expected_ends,
+            "is_child={is_child}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn post_tool_use_on_failure_block_stops_turn_before_next_model_request() {
+    for (on_failure, expect_stop) in [("block", true), ("ignore", false)] {
+        let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let cwd = root.path().canonicalize().unwrap();
+        let home = cwd.join("TIECHUI_HOME");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::write(
+            home.join("hooks.json"),
+            json!({"hooks": {"PostToolUse": [{"hooks": [{
+                "type": "command",
+                "command": "python3",
+                "args": ["-c", "import sys; sys.stderr.write('post-guard-boom'); sys.exit(1)"],
+                "onFailure": on_failure
+            }]}]}})
+            .to_string(),
+        )
+        .unwrap();
+        let module = HooksModule::load(
+            &cwd,
+            &home,
+            false,
+            Default::default(),
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        let mut h = Harness::with_contributions(
+            vec![reply(vec![call("after-call")]), answer("second-turn-reply")],
+            Arc::new(BoundedRetry::default()),
+            json!({"type":"object","properties":{"value":{"type":"string"}},"required":["value"]}),
+            |registry| module.register(registry, &ModuleConfig::default()).unwrap(),
+        )
+        .await;
+        h.input("run tool", InputDelivery::FollowUp).await;
+        h.request().await;
+        if !expect_stop {
+            h.request().await;
+        }
+        h.end(TurnStatus::Completed).await;
+        assert_eq!(h.tool.runs.load(Ordering::SeqCst), 1);
+        assert!(h.requests.try_recv().is_err(), "on_failure={on_failure}");
+        let saw_error = h.seen.iter().any(|event| {
+            matches!(&event.event, EventKind::Error { message } if message.contains("post-guard-boom"))
+        });
+        assert_eq!(saw_error, expect_stop, "on_failure={on_failure}");
+        let snapshot = h.snapshot().await;
+        let has_stop_audit = snapshot.entries().iter().any(|entry| {
+            matches!(
+                &entry.kind,
+                EntryKind::Custom { kind, data }
+                    if kind == "hooks.result"
+                        && data["event"] == "post_tool_use"
+                        && data["stop"]
+                            .as_str()
+                            .is_some_and(|s| s.contains("post-guard-boom"))
+            )
+        });
+        assert_eq!(has_stop_audit, expect_stop, "on_failure={on_failure}");
+        h.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn stop_hook_on_failure_block_prevents_continuation_even_with_blocking_peer() {
+    for (on_failure, expect_second_request) in [("block", false), ("ignore", true)] {
+        let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let cwd = root.path().canonicalize().unwrap();
+        let home = cwd.join("TIECHUI_HOME");
+        std::fs::create_dir(&home).unwrap();
+        let marker = cwd.join("continued.flag");
+        let peer_continue = format!(
+            "import json, pathlib, sys; p = pathlib.Path({:?}); \
+             (p.write_text('1'), print(json.dumps({{'decision': 'block', 'reason': 'keep going'}}))) \
+             if not p.exists() else None",
+            marker.to_str().unwrap()
+        );
+        std::fs::write(
+            home.join("hooks.json"),
+            json!({"hooks": {"Stop": [{"hooks": [
+                {"type": "command", "command": "python3", "args": ["-c", peer_continue]},
+                {
+                    "type": "command",
+                    "command": "python3",
+                    "args": ["-c", "import sys; sys.stderr.write('stop-guard-boom'); sys.exit(1)"],
+                    "onFailure": on_failure
+                }
+            ]}]}})
+            .to_string(),
+        )
+        .unwrap();
+        let module = HooksModule::load(
+            &cwd,
+            &home,
+            false,
+            Default::default(),
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        let mut h = Harness::with_contributions(
+            vec![answer("first"), answer("second")],
+            Arc::new(BoundedRetry::default()),
+            json!({"type":"object"}),
+            |registry| module.register(registry, &ModuleConfig::default()).unwrap(),
+        )
+        .await;
+        h.input("hello", InputDelivery::FollowUp).await;
+        h.request().await;
+        if expect_second_request {
+            let second = h.request().await;
+            assert!(format!("{:?}", second.messages).contains("keep going"));
+        }
+        h.end(TurnStatus::Completed).await;
+        assert!(h.requests.try_recv().is_err(), "on_failure={on_failure}");
+        let saw_error = h.seen.iter().any(|event| {
+            matches!(&event.event, EventKind::Error { message } if message.contains("stop-guard-boom"))
+        });
+        assert_eq!(saw_error, !expect_second_request, "on_failure={on_failure}");
+        h.stop().await;
+    }
+}

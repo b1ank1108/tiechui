@@ -238,7 +238,8 @@ impl SessionActor {
             .lifecycle(LifecycleEvent::BeforeRequest, self.cancel.clone())
             .await?;
         self.turn_context.extend(outcome.context);
-        if outcome.stop.is_some() {
+        if let Some(message) = outcome.stop {
+            self.emit(EventKind::Error { message });
             return Ok(Some(TurnSettlement::Completed));
         }
         if self.cancel.is_cancelled() {
@@ -560,9 +561,11 @@ impl SessionActor {
         if self.cancel.is_cancelled() {
             return Ok(ControlFlow::Break(TurnSettlement::Interrupted));
         }
-        if outcome.stop.is_none()
-            && let Some(reason) = outcome.block
-        {
+        if let Some(message) = outcome.stop {
+            self.emit(EventKind::Error { message });
+            return Ok(ControlFlow::Break(TurnSettlement::Completed));
+        }
+        if let Some(reason) = outcome.block {
             if let Some(budget_reason) = self.budget_exceeded(state.tool_steps, state.turn_started)
             {
                 return Ok(ControlFlow::Break(TurnSettlement::BudgetExceeded(
