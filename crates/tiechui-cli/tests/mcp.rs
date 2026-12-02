@@ -317,3 +317,297 @@ async fn list_http_tools_sends_static_headers_and_environment_bearer_token() {
     assert_eq!(list["servers"][0]["state"], "ready", "{list}");
     assert_eq!(list["servers"][0]["tools"][0], "mcp__http__echo");
 }
+
+async fn mount_oauth_mock() -> wiremock::MockServer {
+    use serde_json::json;
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{method, path},
+    };
+    let server = MockServer::start().await;
+    let base = server.uri();
+    Mock::given(method("GET"))
+        .and(path("/.well-known/oauth-protected-resource/mcp"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            json!({"resource":format!("{base}/mcp"), "authorization_servers":[base]}),
+        ))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/.well-known/oauth-authorization-server"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "issuer": base,
+            "authorization_endpoint": format!("{base}/authorize"),
+            "token_endpoint": format!("{base}/token"),
+            "registration_endpoint": format!("{base}/register"),
+            "code_challenge_methods_supported": ["S256"]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/register"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"client_id":"cli-fixture"})))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            json!({"access_token":"cli-fake-token","token_type":"Bearer","expires_in":3600}),
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    server
+}
+
+fn prepare_oauth_profile(base: &str) -> tempfile::TempDir {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/mcp-cli-tests");
+    std::fs::create_dir_all(&root).unwrap();
+    let temp = tempfile::tempdir_in(root).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    std::fs::write(
+        temp.path().join("config.toml"),
+        format!("[mcp_servers.fixture]\nurl = '{base}/mcp'\nenabled = false\n"),
+    )
+    .unwrap();
+    temp
+}
+
+#[tokio::test]
+async fn oauth_login_no_browser_manual_paste_retries_mismatch_writes_0600_and_passes_doctor() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let server = mount_oauth_mock().await;
+    let temp = prepare_oauth_profile(&server.uri());
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_chui"))
+        .env_clear()
+        .envs(env_support::windows_env())
+        .env("HOME", temp.path())
+        .env("TIECHUI_HOME", temp.path())
+        .current_dir(temp.path())
+        .args(["mcp", "login", "fixture", "--no-browser"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut stderr = BufReader::new(child.stderr.take().unwrap()).lines();
+
+    let mut banner = Vec::new();
+    let auth_url = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while let Some(line) = stdout.next_line().await.unwrap() {
+            if line.starts_with("http://") {
+                return line;
+            }
+            banner.push(line);
+        }
+        panic!("login did not print authorization URL");
+    })
+    .await
+    .unwrap();
+    assert!(
+        banner
+            .iter()
+            .any(|line| line.to_ascii_lowercase().contains("no-browser")
+                || line.to_ascii_lowercase().contains("remote")),
+        "expected remote/no-browser guidance in banner: {banner:?}"
+    );
+
+    let url = reqwest::Url::parse(&auth_url).unwrap();
+    let fields: std::collections::BTreeMap<_, _> = url.query_pairs().into_owned().collect();
+    let mut wrong_path = reqwest::Url::parse(&fields["redirect_uri"]).unwrap();
+    wrong_path.set_path("/callback/wrong");
+    wrong_path.query_pairs_mut().extend_pairs([
+        ("code", "fixture-code"),
+        ("state", fields["state"].as_str()),
+    ]);
+
+    let mut wrong_state = reqwest::Url::parse(&fields["redirect_uri"]).unwrap();
+    wrong_state
+        .query_pairs_mut()
+        .extend_pairs([("code", "fixture-code"), ("state", "wrong-state")]);
+
+    let mut missing_code = reqwest::Url::parse(&fields["redirect_uri"]).unwrap();
+    missing_code
+        .query_pairs_mut()
+        .extend_pairs([("state", fields["state"].as_str())]);
+
+    for (invalid_input, expected_hint) in [
+        ("not-a-url".to_owned(), "invalid"),
+        (wrong_path.to_string(), "path"),
+        (wrong_state.to_string(), "state"),
+        (missing_code.to_string(), "code"),
+    ] {
+        stdin
+            .write_all(format!("{invalid_input}\n").as_bytes())
+            .await
+            .unwrap();
+        stdin.flush().await.unwrap();
+        let err_line = tokio::time::timeout(std::time::Duration::from_secs(10), stderr.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .expect("expected mismatch prompt on stderr");
+        assert!(
+            err_line.to_ascii_lowercase().contains(expected_hint),
+            "expected '{expected_hint}' in stderr prompt, got: {err_line}"
+        );
+    }
+
+    let mut valid_callback = reqwest::Url::parse(&fields["redirect_uri"]).unwrap();
+    valid_callback.query_pairs_mut().extend_pairs([
+        ("code", "fixture-code"),
+        ("state", fields["state"].as_str()),
+    ]);
+    stdin
+        .write_all(format!("{valid_callback}\n").as_bytes())
+        .await
+        .unwrap();
+    stdin.flush().await.unwrap();
+
+    let status = tokio::time::timeout(std::time::Duration::from_secs(10), child.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(status.success(), "chui mcp login failed: {status:?}");
+    drop(stdin);
+
+    let token_requests: Vec<_> = server
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|req| req.url.path() == "/token")
+        .collect();
+    assert_eq!(token_requests.len(), 1);
+    let token_body = String::from_utf8(token_requests[0].body.clone()).unwrap();
+    let token_fields: std::collections::BTreeMap<_, _> =
+        reqwest::Url::parse(&format!("http://localhost/?{token_body}"))
+            .unwrap()
+            .query_pairs()
+            .into_owned()
+            .collect();
+    assert_eq!(token_fields["grant_type"], "authorization_code");
+    assert_eq!(token_fields["code"], "fixture-code");
+    assert_eq!(token_fields["redirect_uri"], fields["redirect_uri"]);
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use sha2::{Digest, Sha256};
+    assert_eq!(
+        URL_SAFE_NO_PAD.encode(Sha256::digest(token_fields["code_verifier"].as_bytes())),
+        fields["code_challenge"]
+    );
+
+    let token_path = std::fs::read_dir(temp.path().join("mcp-oauth"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|p| p.extension().is_some_and(|ext| ext == "json"))
+        .expect("credential file should exist");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&token_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    let list = run(temp.path(), temp.path(), &["mcp", "list", "--json"]);
+    let list_json: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
+    assert_eq!(list_json["servers"][0]["oauth"], "authenticated");
+
+    let doctor = Command::new(env!("CARGO_BIN_EXE_chui"))
+        .env_clear()
+        .envs(env_support::windows_env())
+        .env("HOME", temp.path())
+        .env("TIECHUI_HOME", temp.path())
+        .args(["doctor", "--profile"])
+        .arg(temp.path())
+        .output()
+        .unwrap();
+    let doctor_out = String::from_utf8_lossy(&doctor.stdout);
+    let doctor_err = String::from_utf8_lossy(&doctor.stderr);
+    assert!(
+        doctor.status.success() && doctor_out.contains("Doctor: OK"),
+        "doctor failed: status={:?}\nstdout:\n{doctor_out}\nstderr:\n{doctor_err}",
+        doctor.status
+    );
+}
+
+#[tokio::test]
+async fn oauth_login_loopback_succeeds_with_eof_stdin_and_open_stdin_without_hanging() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    for (stdin_mode, ssh_env) in [("null", false), ("open", true)] {
+        let server = mount_oauth_mock().await;
+        let temp = prepare_oauth_profile(&server.uri());
+        let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_chui"));
+        cmd.env_clear()
+            .envs(env_support::windows_env())
+            .env("HOME", temp.path())
+            .env("TIECHUI_HOME", temp.path())
+            .current_dir(temp.path())
+            .args(["mcp", "login", "fixture"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        if ssh_env {
+            cmd.env("SSH_CONNECTION", "127.0.0.1 12345 127.0.0.1 22");
+        }
+        if stdin_mode == "null" {
+            cmd.stdin(std::process::Stdio::null());
+        } else {
+            cmd.stdin(std::process::Stdio::piped());
+        }
+        let mut child = cmd.spawn().unwrap();
+        let _keep_stdin_open = child.stdin.take();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap()).lines();
+
+        let mut banner = Vec::new();
+        let auth_url = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while let Some(line) = stdout.next_line().await.unwrap() {
+                if line.starts_with("http://") {
+                    return line;
+                }
+                banner.push(line);
+            }
+            panic!("login did not print authorization URL");
+        })
+        .await
+        .unwrap();
+        if ssh_env {
+            assert!(
+                banner
+                    .iter()
+                    .any(|line| line.to_ascii_lowercase().contains("remote")
+                        || line.to_ascii_lowercase().contains("no-browser")),
+                "expected remote guidance under SSH_CONNECTION: {banner:?}"
+            );
+        }
+
+        let url = reqwest::Url::parse(&auth_url).unwrap();
+        let fields: std::collections::BTreeMap<_, _> = url.query_pairs().into_owned().collect();
+        let mut callback = reqwest::Url::parse(&fields["redirect_uri"]).unwrap();
+        callback.query_pairs_mut().extend_pairs([
+            ("code", "fixture-code"),
+            ("state", fields["state"].as_str()),
+        ]);
+        assert!(reqwest::get(callback).await.unwrap().status().is_success());
+
+        let status = tokio::time::timeout(std::time::Duration::from_secs(10), child.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            status.success(),
+            "loopback login with stdin={stdin_mode} failed: {status:?}"
+        );
+    }
+}
