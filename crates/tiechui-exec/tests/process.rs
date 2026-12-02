@@ -7,7 +7,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
-use tiechui_exec::{StopReason, execute_with_env};
+use tiechui_exec::{PYTHONIOENCODING_ENV, StopReason, execute_with_env};
 use tokio_util::sync::CancellationToken;
 
 #[test]
@@ -136,6 +136,31 @@ fn process_fixture() {
             tiechui_exec::resolve_shell().unwrap(),
             std::path::PathBuf::from(std::env::var_os("TIECHUI_EXPECTED_SHELL").unwrap())
         );
+        return;
+    }
+    if role == "no_pythonioencoding" {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut output = Vec::new();
+        let result = rt
+            .block_on(execute_with_env(
+                Path::new("/bin/bash"),
+                "printf '%s' \"${PYTHONIOENCODING-__UNSET__}\"",
+                Path::new("/"),
+                &BTreeMap::new(),
+                Some(Duration::from_secs(3)),
+                CancellationToken::new(),
+                || {},
+                |bytes| {
+                    output.extend_from_slice(bytes);
+                    Ok(())
+                },
+            ))
+            .unwrap();
+        assert_eq!(result.reason, StopReason::Exited);
+        assert_eq!(output, b"__UNSET__");
         return;
     }
     let mode = std::env::var("TIECHUI_PROCESS_MODE").unwrap();
@@ -339,4 +364,15 @@ async fn callback_error_cleans_up_root() {
     let pid = pid.unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+}
+
+#[tokio::test]
+async fn unix_execute_with_env_does_not_inject_pythonioencoding_when_unset() {
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "process_fixture", "--nocapture"])
+        .env("TIECHUI_PROCESS_FIXTURE", "no_pythonioencoding")
+        .env_remove(PYTHONIOENCODING_ENV)
+        .status()
+        .unwrap();
+    assert!(status.success());
 }

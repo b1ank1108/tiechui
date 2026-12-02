@@ -1,9 +1,10 @@
 //! Profile-local OAuth authorization code flow for Streamable HTTP servers.
+use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::fs::{self, File, TryLockError};
-#[cfg(unix)]
-use std::io::Read;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -15,7 +16,8 @@ use tiechui_plugin_api::{
     serde_json::{self, Value, json},
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::oneshot;
 
 fn error(message: impl ToString) -> ToolError {
     ToolError(message.to_string())
@@ -67,6 +69,19 @@ mod tests {
                 .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
         );
         Ok(())
+    }
+
+    #[test]
+    fn oauth_denied_error_uses_only_known_codes_and_never_echoes_description() {
+        let denied = format_oauth_denied("access_denied");
+        assert_eq!(denied.0, "OAuth authorization was denied (access_denied)");
+        let trimmed = format_oauth_denied("  invalid_scope\r\n");
+        assert_eq!(trimmed.0, "OAuth authorization was denied (invalid_scope)");
+        let unknown = format_oauth_denied("secret-code-leak-123");
+        assert_eq!(unknown.0, "OAuth authorization was denied");
+        assert!(!unknown.0.contains("secret-code-leak-123"));
+        let empty = format_oauth_denied("");
+        assert_eq!(empty.0, "OAuth authorization was denied");
     }
 }
 
@@ -263,8 +278,10 @@ impl OAuthStore {
     }
 
     fn load(&self) -> Result<Option<Credentials>, ToolError> {
-        match fs::read(&self.path) {
-            Ok(bytes) => {
+        match tiechui_plugin_api::private::open_read(&self.path) {
+            Ok(mut file) => {
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes)?;
                 let stored: Credentials = serde_json::from_slice(&bytes)
                     .map_err(|_| error("Invalid MCP OAuth token file"))?;
                 if stored.server_url != self.url {
@@ -282,20 +299,27 @@ impl OAuthStore {
             .path
             .parent()
             .ok_or_else(|| error("Missing OAuth directory"))?;
-        tiechui_plugin_api::private::create_dir_all(directory)?;
-        let mut file = tempfile::NamedTempFile::new_in(directory)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.as_file()
-                .set_permissions(fs::Permissions::from_mode(0o600))?;
+        let file_name = self
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| error("Missing OAuth token filename"))?;
+        let bytes =
+            serde_json::to_vec(credentials).map_err(|_| error("Cannot serialize OAuth tokens"))?;
+        let dir = tiechui_plugin_api::private::PrivateDir::open_or_create_root(directory)?;
+        let (mut file, tmp_name) = create_private_temp(&dir, file_name)?;
+        let persist = (|| -> std::io::Result<()> {
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            drop(file);
+            dir.rename_entry(&tmp_name, file_name)?;
+            dir.sync()?;
+            Ok(())
+        })();
+        if let Err(err) = persist {
+            let _ = dir.unlink_file(OsStr::new(&tmp_name));
+            return Err(err.into());
         }
-        file.write_all(
-            &serde_json::to_vec(credentials).map_err(|_| error("Cannot serialize OAuth tokens"))?,
-        )?;
-        file.as_file().sync_all()?;
-        file.persist(&self.path)
-            .map_err(|_| error("Cannot persist OAuth tokens"))?;
         Ok(())
     }
 
@@ -431,17 +455,376 @@ fn url_form(fields: &[(&str, &str)]) -> String {
     url.query().unwrap_or_default().to_owned()
 }
 
-pub struct Login {
-    pub authorization_url: String,
-    listener: TcpListener,
-    callback_path: String,
-    redirect_uri: String,
+fn create_private_temp(
+    dir: &tiechui_plugin_api::private::PrivateDir,
+    file_name: &str,
+) -> Result<(File, String), ToolError> {
+    for _ in 0..8 {
+        let name = format!(".{file_name}.tmp.{}", random()?);
+        match dir.create_temp(&name) {
+            Ok(file) => return Ok((file, name)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Err(error("Cannot allocate temporary OAuth token file"))
+}
+
+pub const MAX_CALLBACK_URL_BYTES: usize = 16 * 1024;
+
+const KNOWN_OAUTH_ERRORS: &[&str] = &[
+    "invalid_request",
+    "unauthorized_client",
+    "access_denied",
+    "unsupported_response_type",
+    "invalid_scope",
+    "server_error",
+    "temporarily_unavailable",
+    "invalid_target",
+    "interaction_required",
+    "login_required",
+    "consent_required",
+    "account_selection_required",
+];
+
+const BAD_REQUEST: &[u8] =
+    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+const CONFLICT: &[u8] = b"HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+const OK_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 30\r\nConnection: close\r\n\r\nLogged in. Close this window.\r\n";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CallbackError {
+    Invalid(String),
+    Consumed,
+}
+
+impl std::fmt::Display for CallbackError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid(reason) => f.write_str(reason),
+            Self::Consumed => f.write_str("OAuth login attempt has already finished"),
+        }
+    }
+}
+
+impl std::error::Error for CallbackError {}
+
+#[derive(Clone)]
+pub struct CallbackHandle {
+    gate: Arc<AttemptGate>,
+}
+
+impl CallbackHandle {
+    pub fn submit_callback_url(&self, raw: &str) -> Result<(), CallbackError> {
+        self.gate.submit_manual(raw)
+    }
+
+    pub fn is_consumed(&self) -> bool {
+        self.gate.is_consumed()
+    }
+}
+
+enum CallbackOutcome {
+    Code {
+        code: String,
+        loopback_socket: Option<TcpStream>,
+    },
+    Error(ToolError),
+}
+
+struct QueryParams(HashMap<String, String>);
+
+impl QueryParams {
+    fn from_url(url: &Url) -> Option<Self> {
+        let mut map = HashMap::new();
+        for (key, value) in url.query_pairs() {
+            if map.insert(key.into_owned(), value.into_owned()).is_some() {
+                return None;
+            }
+        }
+        Some(Self(map))
+    }
+
+    fn get(&self, key: &str) -> Option<&str> {
+        self.0.get(key).map(String::as_str)
+    }
+}
+
+fn format_oauth_denied(err: &str) -> ToolError {
+    let trimmed = err.trim();
+    if KNOWN_OAUTH_ERRORS.contains(&trimmed) {
+        error(format!("OAuth authorization was denied ({trimmed})"))
+    } else {
+        error("OAuth authorization was denied")
+    }
+}
+
+struct AttemptGate {
+    redirect_uri: Url,
     state: String,
+    issuer: String,
+    iss_supported: bool,
+    delivery: Mutex<Option<oneshot::Sender<CallbackOutcome>>>,
+}
+
+impl AttemptGate {
+    fn is_consumed(&self) -> bool {
+        let guard = self.delivery.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().is_none_or(oneshot::Sender::is_closed)
+    }
+
+    fn deliver(&self, outcome: CallbackOutcome) -> Result<(), CallbackOutcome> {
+        let sender = {
+            let mut guard = self.delivery.lock().unwrap_or_else(|e| e.into_inner());
+            guard.take()
+        };
+        match sender {
+            Some(tx) => tx.send(outcome),
+            None => Err(outcome),
+        }
+    }
+
+    fn issuer_mismatch(&self, params: &QueryParams) -> bool {
+        params.get("iss").is_some_and(|iss| iss != self.issuer)
+            || (self.iss_supported && params.get("iss").is_none())
+    }
+
+    fn validate_base(&self, url: &Url) -> Result<QueryParams, String> {
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err("Callback URL must not include credentials".into());
+        }
+        if url.fragment().is_some() {
+            return Err("Callback URL must not include a fragment".into());
+        }
+        if url.scheme() != self.redirect_uri.scheme()
+            || url.host() != self.redirect_uri.host()
+            || url.port_or_known_default() != self.redirect_uri.port_or_known_default()
+        {
+            return Err("Callback URL endpoint does not match this login attempt".into());
+        }
+        if url.path() != self.redirect_uri.path() {
+            return Err("Callback URL path does not match this login attempt".into());
+        }
+        let params = QueryParams::from_url(url)
+            .ok_or_else(|| "Callback URL contains duplicate query parameters".to_owned())?;
+        if params.get("state") != Some(self.state.as_str()) {
+            return Err("Callback URL state does not match this login attempt".into());
+        }
+        Ok(params)
+    }
+
+    fn evaluate_manual(&self, params: &QueryParams) -> Result<CallbackOutcome, CallbackError> {
+        let code = params.get("code").filter(|s| !s.is_empty());
+        let err = params.get("error");
+        if err.is_none() && code.is_none() {
+            return Err(CallbackError::Invalid(
+                "Callback URL is missing the authorization code".into(),
+            ));
+        }
+        if self.issuer_mismatch(params) {
+            return Ok(CallbackOutcome::Error(error(
+                "OAuth callback issuer mismatch",
+            )));
+        }
+        if let Some(err) = err {
+            return Ok(CallbackOutcome::Error(format_oauth_denied(err)));
+        }
+        let Some(code) = code else {
+            return Err(CallbackError::Invalid(
+                "Callback URL is missing the authorization code".into(),
+            ));
+        };
+        Ok(CallbackOutcome::Code {
+            code: code.to_owned(),
+            loopback_socket: None,
+        })
+    }
+
+    fn evaluate_loopback(
+        &self,
+        params: &QueryParams,
+        socket: TcpStream,
+    ) -> (CallbackOutcome, Option<TcpStream>) {
+        if self.issuer_mismatch(params) {
+            return (
+                CallbackOutcome::Error(error("OAuth callback issuer mismatch")),
+                Some(socket),
+            );
+        }
+        if let Some(err) = params.get("error") {
+            return (
+                CallbackOutcome::Error(format_oauth_denied(err)),
+                Some(socket),
+            );
+        }
+        match params.get("code").filter(|s| !s.is_empty()) {
+            Some(code) => (
+                CallbackOutcome::Code {
+                    code: code.to_owned(),
+                    loopback_socket: Some(socket),
+                },
+                None,
+            ),
+            None => (
+                CallbackOutcome::Error(error("OAuth callback has no code")),
+                Some(socket),
+            ),
+        }
+    }
+
+    fn submit_manual(&self, raw: &str) -> Result<(), CallbackError> {
+        if self.is_consumed() {
+            return Err(CallbackError::Consumed);
+        }
+        if raw.len() > MAX_CALLBACK_URL_BYTES {
+            return Err(CallbackError::Invalid(
+                "Callback URL exceeds maximum length".into(),
+            ));
+        }
+        let url = Url::parse(raw.trim())
+            .map_err(|_| CallbackError::Invalid("Invalid callback URL".into()))?;
+        let params = self.validate_base(&url).map_err(CallbackError::Invalid)?;
+        let outcome = self.evaluate_manual(&params)?;
+        self.deliver(outcome).map_err(|_| CallbackError::Consumed)
+    }
+}
+
+enum LoopbackRead {
+    Drop,
+    BadRequest,
+    Url(Url),
+}
+
+async fn read_loopback_request(socket: &mut TcpStream, port: u16) -> LoopbackRead {
+    let mut request = Vec::new();
+    let read = async {
+        while request.len() <= 8192 && !request.ends_with(b"\r\n\r\n") {
+            request.push(socket.read_u8().await?);
+        }
+        Ok::<_, std::io::Error>(())
+    };
+    if !matches!(
+        tokio::time::timeout(Duration::from_secs(2), read).await,
+        Ok(Ok(()))
+    ) {
+        return LoopbackRead::Drop;
+    }
+    if request.len() > 8192 {
+        return LoopbackRead::BadRequest;
+    }
+    let text = String::from_utf8_lossy(&request);
+    let target = text
+        .lines()
+        .next()
+        .and_then(|line| line.strip_prefix("GET "))
+        .and_then(|line| line.split(' ').next())
+        .filter(|target| target.starts_with('/'));
+    match target.and_then(|t| Url::parse(&format!("http://127.0.0.1:{port}{t}")).ok()) {
+        Some(url) => LoopbackRead::Url(url),
+        None => LoopbackRead::BadRequest,
+    }
+}
+
+async fn accept_loopback(listener: &TcpListener, gate: &AttemptGate) -> Result<(), ToolError> {
+    let port = listener.local_addr()?.port();
+    loop {
+        let (mut socket, _) = listener.accept().await?;
+        let url = match read_loopback_request(&mut socket, port).await {
+            LoopbackRead::Drop => continue,
+            LoopbackRead::BadRequest => {
+                let _ = socket.write_all(BAD_REQUEST).await;
+                continue;
+            }
+            LoopbackRead::Url(url) => url,
+        };
+        let Ok(params) = gate.validate_base(&url) else {
+            let _ = socket.write_all(BAD_REQUEST).await;
+            continue;
+        };
+        let (outcome, early_socket) = gate.evaluate_loopback(&params, socket);
+        if let Some(mut socket) = early_socket {
+            let _ = socket.write_all(BAD_REQUEST).await;
+        }
+        if let Err(CallbackOutcome::Code {
+            loopback_socket: Some(mut socket),
+            ..
+        }) = gate.deliver(outcome)
+        {
+            let _ = socket.write_all(CONFLICT).await;
+        }
+        return Ok(());
+    }
+}
+
+async fn wait_for_callback(
+    listener: TcpListener,
+    gate: &AttemptGate,
+    mut rx: oneshot::Receiver<CallbackOutcome>,
+) -> Result<CallbackOutcome, ToolError> {
+    tokio::select! {
+        biased;
+        outcome = &mut rx => outcome.map_err(|_| error("OAuth login channel closed")),
+        accept_result = accept_loopback(&listener, gate) => {
+            accept_result?;
+            rx.await.map_err(|_| error("OAuth login channel closed"))
+        }
+    }
+}
+
+struct ExchangeContext {
+    redirect_uri: String,
     verifier: String,
     client_id: String,
     metadata: Metadata,
     store: OAuthStore,
     http: Client,
+}
+
+async fn complete_outcome(
+    outcome: CallbackOutcome,
+    ctx: &ExchangeContext,
+    cancel: &CancellationToken,
+) -> Result<(), ToolError> {
+    let (code, loopback_socket) = match outcome {
+        CallbackOutcome::Code {
+            code,
+            loopback_socket,
+        } => (code, loopback_socket),
+        CallbackOutcome::Error(err) => return Err(err),
+    };
+    let _lock = ctx.store.lock(cancel).await?;
+    let tokens = exchange(
+        &ctx.http,
+        &ctx.metadata.token_endpoint,
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", &code),
+            ("redirect_uri", &ctx.redirect_uri),
+            ("client_id", &ctx.client_id),
+            ("code_verifier", &ctx.verifier),
+            ("resource", &ctx.store.url),
+        ],
+    )
+    .await?;
+    ctx.store.save(&Credentials {
+        server_url: ctx.store.url.clone(),
+        issuer: ctx.metadata.issuer.clone(),
+        client_id: ctx.client_id.clone(),
+        tokens,
+        received_at: now(),
+    })?;
+    if let Some(mut socket) = loopback_socket {
+        socket.write_all(OK_RESPONSE).await?;
+    }
+    Ok(())
+}
+
+pub struct Login {
+    pub authorization_url: String,
+    listener: TcpListener,
+    gate: Arc<AttemptGate>,
+    rx: oneshot::Receiver<CallbackOutcome>,
+    exchange: ExchangeContext,
 }
 
 impl Login {
@@ -459,6 +842,8 @@ impl Login {
                 "http://127.0.0.1:{}{callback_path}",
                 listener.local_addr()?.port()
             );
+            let parsed_redirect_uri =
+                Url::parse(&redirect_uri).map_err(|_| error("Invalid OAuth redirect URI"))?;
             let endpoint = metadata.registration_endpoint.as_deref().ok_or_else(|| {
                 error("OAuth server does not support dynamic client registration")
             })?;
@@ -496,17 +881,27 @@ impl Login {
                 ("resource", &store.url),
                 ("scope", &scopes),
             ]);
+            let (tx, rx) = oneshot::channel();
+            let gate = Arc::new(AttemptGate {
+                redirect_uri: parsed_redirect_uri,
+                state,
+                issuer: metadata.issuer.clone(),
+                iss_supported: metadata.authorization_response_iss_parameter_supported,
+                delivery: Mutex::new(Some(tx)),
+            });
             Ok(Self {
                 authorization_url: authorization_url.into(),
                 listener,
-                callback_path,
-                redirect_uri,
-                state,
-                verifier,
-                client_id,
-                metadata,
-                store,
-                http,
+                gate,
+                rx,
+                exchange: ExchangeContext {
+                    redirect_uri,
+                    verifier,
+                    client_id,
+                    metadata,
+                    store,
+                    http,
+                },
             })
         };
         tokio::select! {
@@ -516,96 +911,34 @@ impl Login {
         }
     }
 
+    pub fn callback_handle(&self) -> CallbackHandle {
+        CallbackHandle {
+            gate: Arc::clone(&self.gate),
+        }
+    }
+
+    pub fn submit_callback_url(&self, raw: &str) -> Result<(), CallbackError> {
+        self.gate.submit_manual(raw)
+    }
+
     pub async fn finish(self, cancel: &CancellationToken) -> Result<(), ToolError> {
-        let operation = async {
-            loop {
-                let (mut socket, _) = self.listener.accept().await?;
-                let mut request = Vec::new();
-                let read = async {
-                    while request.len() <= 8192 && !request.ends_with(b"\r\n\r\n") {
-                        request.push(socket.read_u8().await?);
-                    }
-                    Ok::<_, std::io::Error>(())
-                };
-                if !matches!(
-                    tokio::time::timeout(Duration::from_secs(2), read).await,
-                    Ok(Ok(()))
-                ) {
-                    continue;
-                }
-                let request = String::from_utf8_lossy(&request);
-                let target = request
-                    .lines()
-                    .next()
-                    .and_then(|line| line.strip_prefix("GET "))
-                    .and_then(|line| line.split(' ').next());
-                let callback =
-                    target.and_then(|target| Url::parse(&format!("http://127.0.0.1{target}")).ok());
-                let pairs = callback
-                    .as_ref()
-                    .map(|url| url.query_pairs().into_owned().collect::<Vec<_>>())
-                    .unwrap_or_default();
-                let get = |key: &str| {
-                    pairs
-                        .iter()
-                        .find(|(k, _)| k == key)
-                        .map(|(_, v)| v.as_str())
-                };
-                let duplicate = pairs
-                    .iter()
-                    .enumerate()
-                    .any(|(i, (key, _))| pairs[..i].iter().any(|(k, _)| k == key));
-                let valid = request.len() <= 8192
-                    && !duplicate
-                    && callback
-                        .as_ref()
-                        .is_some_and(|url| url.path() == self.callback_path)
-                    && get("state") == Some(self.state.as_str());
-                if !valid {
-                    socket.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await?;
-                    continue;
-                }
-                if get("error").is_some() {
-                    return Err(error("OAuth authorization was denied"));
-                }
-                if get("iss").is_some_and(|issuer| issuer != self.metadata.issuer)
-                    || (self.metadata.authorization_response_iss_parameter_supported
-                        && get("iss").is_none())
-                {
-                    return Err(error("OAuth callback issuer mismatch"));
-                }
-                let code = get("code")
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| error("OAuth callback has no code"))?;
-                let _lock = self.store.lock(cancel).await?;
-                let tokens = exchange(
-                    &self.http,
-                    &self.metadata.token_endpoint,
-                    &[
-                        ("grant_type", "authorization_code"),
-                        ("code", code),
-                        ("redirect_uri", &self.redirect_uri),
-                        ("client_id", &self.client_id),
-                        ("code_verifier", &self.verifier),
-                        ("resource", &self.store.url),
-                    ],
-                )
-                .await?;
-                self.store.save(&Credentials {
-                    server_url: self.store.url.clone(),
-                    issuer: self.metadata.issuer.clone(),
-                    client_id: self.client_id.clone(),
-                    tokens,
-                    received_at: now(),
-                })?;
-                socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 30\r\nConnection: close\r\n\r\nLogged in. Close this window.\r\n").await?;
-                return Ok(());
-            }
+        let Login {
+            listener,
+            gate,
+            rx,
+            exchange,
+            ..
+        } = self;
+        let operation = async move {
+            let outcome = wait_for_callback(listener, &gate, rx).await?;
+            complete_outcome(outcome, &exchange, cancel).await
         };
         tokio::select! {
             biased;
             _ = cancel.cancelled() => Err(error("Operation aborted")),
-            result = tokio::time::timeout(Duration::from_secs(300), operation) => result.map_err(|_| error("OAuth login timed out"))?,
+            result = tokio::time::timeout(Duration::from_secs(300), operation) => {
+                result.map_err(|_| error("OAuth login timed out"))?
+            }
         }
     }
 }

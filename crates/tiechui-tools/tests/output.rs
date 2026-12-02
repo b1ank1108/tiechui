@@ -158,7 +158,7 @@ fn structured_output_keeps_head_tail_and_skips_split_codepoints() {
     assert_eq!(
         full,
         format!(
-            "{}\n\n[... 10 bytes omitted ...]\n\n{}",
+            "{}\n\n[... 16 bytes omitted ...]\n\n{}",
             "🐈".repeat(131071),
             "🐈".repeat(131071)
         )

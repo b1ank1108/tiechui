@@ -8,7 +8,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 use tokio::process::{Child, Command};
-use windows_sys::Win32::Foundation::HANDLE;
+use windows_sys::Win32::Foundation::{ERROR_INVALID_HANDLE, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Globalization::{CP_UTF8 as WIN32_CP_UTF8, GetACP, MultiByteToWideChar};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_TYPE_PIPE, FileNameInfo, GetFileInformationByHandleEx, GetFileType,
+};
+use windows_sys::Win32::System::Console::{
+    ENABLE_ECHO_INPUT, GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE, SetConsoleMode,
+};
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
@@ -20,6 +27,55 @@ use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
 unsafe extern "system" {
     // Resumes every thread of a process created with CREATE_SUSPENDED.
     fn NtResumeProcess(process: HANDLE) -> i32;
+}
+
+pub(crate) const CP_UTF8: u32 = WIN32_CP_UTF8;
+
+pub(crate) fn ansi_code_page() -> u32 {
+    unsafe { GetACP() }
+}
+
+pub(crate) fn decode_ansi(bytes: &[u8]) -> Option<String> {
+    let code_page = ansi_code_page();
+    if code_page == 0 || code_page == CP_UTF8 {
+        return None;
+    }
+    decode_code_page(code_page, bytes)
+}
+
+pub(crate) fn decode_code_page(code_page: u32, bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() {
+        return Some(String::new());
+    }
+    let input_len = i32::try_from(bytes.len()).ok()?;
+    // SAFETY: `bytes.as_ptr()` is valid for `input_len` bytes; null output queries required UTF-16 units.
+    let required = unsafe {
+        MultiByteToWideChar(
+            code_page,
+            0,
+            bytes.as_ptr(),
+            input_len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    let buf_len = usize::try_from(required).ok().filter(|&len| len > 0)?;
+    let mut wide = vec![0u16; buf_len];
+    let written = unsafe {
+        MultiByteToWideChar(
+            code_page,
+            0,
+            bytes.as_ptr(),
+            input_len,
+            wide.as_mut_ptr(),
+            required,
+        )
+    };
+    let written_len = usize::try_from(written)
+        .ok()
+        .filter(|&len| len > 0 && len <= wide.len())?;
+    wide.truncate(written_len);
+    Some(String::from_utf16_lossy(&wide))
 }
 
 /// Git for Windows bash; WSL's System32 bash runs a different filesystem view and is skipped.
@@ -99,8 +155,16 @@ pub struct Tree {
     armed: bool,
 }
 
+fn apply_default_env(command: &mut std::process::Command) {
+    let inherited: Vec<OsString> = std::env::vars_os().map(|(key, _)| key).collect();
+    crate::execute::apply_windows_python_io_encoding_default(
+        command,
+        inherited.iter().map(OsString::as_os_str),
+    );
+}
+
 impl Tree {
-    pub fn spawn(command: &mut Command) -> io::Result<(Child, Self)> {
+    fn spawn_prepared(command: &mut Command) -> io::Result<(Child, Self)> {
         let job = job()?;
         let mut child = command
             .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED)
@@ -115,8 +179,24 @@ impl Tree {
         Ok((child, Self { job, armed: true }))
     }
 
-    /// Blocking variant for synchronous callers outside a runtime.
-    pub fn spawn_std(
+    pub fn spawn(command: &mut Command) -> io::Result<(Child, Self)> {
+        apply_default_env(command.as_std_mut());
+        Self::spawn_prepared(command)
+    }
+
+    /// Spawns a command whose inherited environment was cleared via `Command::env_clear()`.
+    pub fn spawn_cleared(
+        command: &mut Command,
+        policy: crate::PythonIoEncodingPolicy,
+    ) -> io::Result<(Child, Self)> {
+        crate::execute::apply_windows_python_io_encoding_default_cleared(
+            command.as_std_mut(),
+            policy,
+        );
+        Self::spawn_prepared(command)
+    }
+
+    fn spawn_std_prepared(
         command: &mut std::process::Command,
     ) -> io::Result<(std::process::Child, Self)> {
         use std::os::windows::process::CommandExt;
@@ -129,6 +209,31 @@ impl Tree {
             return Err(error);
         }
         Ok((child, Self { job, armed: true }))
+    }
+
+    /// Blocking variant for synchronous callers outside a runtime.
+    pub fn spawn_std(
+        command: &mut std::process::Command,
+    ) -> io::Result<(std::process::Child, Self)> {
+        apply_default_env(command);
+        Self::spawn_std_prepared(command)
+    }
+
+    /// Blocking variant for commands whose inherited environment was cleared via `Command::env_clear()`.
+    pub fn spawn_std_cleared(
+        command: &mut std::process::Command,
+        policy: crate::PythonIoEncodingPolicy,
+    ) -> io::Result<(std::process::Child, Self)> {
+        crate::execute::apply_windows_python_io_encoding_default_cleared(command, policy);
+        Self::spawn_std_prepared(command)
+    }
+
+    /// Blocking variant that preserves `ClearedCommand`'s tracked `PYTHONIOENCODING` policy.
+    pub fn spawn_std_cleared_command(
+        command: &mut crate::ClearedCommand,
+    ) -> io::Result<(std::process::Child, Self)> {
+        let policy = command.policy();
+        Self::spawn_std_cleared(command.as_command_mut(), policy)
     }
 
     /// Windows has no graceful group signal; the job is terminated.
@@ -161,6 +266,89 @@ impl Drop for Tree {
         if self.armed {
             let _ = self.kill();
         }
+    }
+}
+
+/// Disables console input echo while alive, restoring the previous console mode on drop.
+pub struct StdinEchoGuard {
+    handle: HANDLE,
+    original: u32,
+}
+
+// SAFETY: Standard input console handles are process-global kernel handles safe to restore on drop.
+unsafe impl Send for StdinEchoGuard {}
+
+fn is_msys_or_cygwin_pty_pipe(handle: HANDLE) -> bool {
+    // SAFETY: `handle` is a valid non-null stdin handle queried from `GetStdHandle`.
+    if unsafe { GetFileType(handle) } != FILE_TYPE_PIPE {
+        return false;
+    }
+    #[repr(C)]
+    struct FileNameInfoBuf {
+        file_name_length: u32,
+        file_name: [u16; 1024],
+    }
+    let mut info = FileNameInfoBuf {
+        file_name_length: 0,
+        file_name: [0; 1024],
+    };
+    let buf_size = u32::try_from(std::mem::size_of::<FileNameInfoBuf>()).unwrap_or(u32::MAX);
+    // SAFETY: `info` matches `FILE_NAME_INFO` layout (u32 byte length followed by UTF-16 buffer)
+    // and `buf_size` equals its exact size in bytes.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(handle, FileNameInfo, (&raw mut info).cast(), buf_size)
+    };
+    if ok != 0 {
+        let units = ((info.file_name_length as usize) / 2).min(info.file_name.len());
+        let pipe_name = String::from_utf16_lossy(&info.file_name[..units]);
+        return crate::execute::is_msys_or_cygwin_pty_pipe_name(&pipe_name);
+    }
+    crate::execute::is_msys_or_cygwin_pty_env(|key| std::env::var(key).ok())
+}
+
+impl StdinEchoGuard {
+    /// Suppresses echo when stdin is a console handle.
+    ///
+    /// Returns `Ok(None)` when stdin is not a console (e.g. a redirected pipe or file),
+    /// `Ok(Some(guard))` when echo was disabled, and `Err(err)` when stdin is an interactive
+    /// terminal (including an MSYS/Cygwin PTY pipe) whose echo could not be disabled.
+    pub fn suppress() -> io::Result<Option<Self>> {
+        // SAFETY: `GetStdHandle` has no memory-safety preconditions on `STD_INPUT_HANDLE`.
+        let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+        if handle.is_null() {
+            return Ok(None);
+        }
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        let mut original = 0u32;
+        // SAFETY: `handle` is non-null; `GetConsoleMode` returns 0 with `ERROR_INVALID_HANDLE` for pipes/files.
+        if unsafe { GetConsoleMode(handle, &mut original) } == 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(ERROR_INVALID_HANDLE as i32) {
+                if is_msys_or_cygwin_pty_pipe(handle) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "cannot disable terminal echo on MSYS/Cygwin PTY pipe",
+                    ));
+                }
+                return Ok(None);
+            }
+            return Err(err);
+        }
+        let updated = original & !ENABLE_ECHO_INPUT;
+        // SAFETY: `handle` is a valid console input handle.
+        if unsafe { SetConsoleMode(handle, updated) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Some(Self { handle, original }))
+    }
+}
+
+impl Drop for StdinEchoGuard {
+    fn drop(&mut self) {
+        // SAFETY: Restoring the previously queried console mode on the same stdin handle.
+        let _ = unsafe { SetConsoleMode(self.handle, self.original) };
     }
 }
 
@@ -267,5 +455,47 @@ mod tests {
         let programs = root.path().as_os_str();
         assert_eq!(resolve(None, None, Some(programs)), Some(git_bash));
         assert_eq!(resolve(None, None, None), None);
+    }
+
+    #[test]
+    fn win32_code_page_decoder_handles_empty_gbk_cp1252_and_invalid_cp() {
+        assert_eq!(decode_code_page(936, b""), Some(String::new()));
+        assert_eq!(
+            decode_code_page(936, b"\xc4\xe3\xba\xc3"),
+            Some("你好".into())
+        );
+        assert_eq!(decode_code_page(1252, b"caf\xe9"), Some("café".into()));
+        assert_eq!(decode_code_page(0xffff_fffe, b"abc"), None);
+    }
+
+    #[test]
+    fn apply_default_env_respects_explicit_override_and_removal() {
+        use std::ffi::OsStr;
+
+        fn python_io_entries(command: &std::process::Command) -> Vec<(&OsStr, Option<&OsStr>)> {
+            command
+                .get_envs()
+                .filter(|(k, _)| {
+                    k.to_string_lossy()
+                        .eq_ignore_ascii_case(crate::execute::PYTHONIOENCODING_ENV)
+                })
+                .collect()
+        }
+
+        let mut overridden = std::process::Command::new("cmd.exe");
+        overridden.env("pythonioencoding", "gbk");
+        apply_default_env(&mut overridden);
+        assert_eq!(
+            python_io_entries(&overridden),
+            vec![(OsStr::new("pythonioencoding"), Some(OsStr::new("gbk")))]
+        );
+
+        let mut removed = std::process::Command::new("cmd.exe");
+        removed.env_remove("PYTHONIOENCODING");
+        apply_default_env(&mut removed);
+        assert_eq!(
+            python_io_entries(&removed),
+            vec![(OsStr::new("PYTHONIOENCODING"), None)]
+        );
     }
 }
