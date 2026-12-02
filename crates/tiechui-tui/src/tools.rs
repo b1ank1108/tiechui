@@ -1,12 +1,14 @@
 //! Tool activity cells: Explored and Maintained context groups, Ran / Updated / Called,
 //! previews and running state.
 
+use std::borrow::Cow;
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use ratatui_core::style::{Modifier, Style};
 use ratatui_core::text::{Line, Span};
 use serde_json::Value;
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::activity;
 use crate::cells::Fold;
@@ -215,30 +217,162 @@ pub fn groups(tools: &[Tool]) -> Vec<Range<usize>> {
     groups
 }
 
-/// Removes terminal control sequences so tool output cannot move the cursor or recolor.
-pub fn plain(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '\x1b' => {
-                if chars.next_if_eq(&'[').is_some() {
-                    while chars.next().is_some_and(|c| !('@'..='~').contains(&c)) {}
-                } else if chars.next_if_eq(&']').is_some() {
-                    while let Some(c) = chars.next() {
-                        if c == '\x07' || (c == '\x1b' && chars.next_if_eq(&'\\').is_some()) {
-                            break;
-                        }
-                    }
-                } else {
-                    chars.next();
-                }
+fn strip_osc(row: &str) -> Cow<'_, str> {
+    if !row.contains("\x1b]") {
+        return Cow::Borrowed(row);
+    }
+    let mut out = String::with_capacity(row.len());
+    let mut pos = 0;
+    while let Some(rel) = row[pos..].find("\x1b]") {
+        out.push_str(&row[pos..pos + rel]);
+        let mut cursor = pos + rel + 2;
+        let bytes = row.as_bytes();
+        while cursor < bytes.len() {
+            if bytes[cursor] == b'\x07' {
+                cursor += 1;
+                break;
             }
-            '\t' => out.push_str("    "),
-            '\r' => {}
-            c if c == '\n' || !c.is_control() => out.push(c),
-            _ => {}
+            if bytes[cursor] == b'\x1b' && bytes.get(cursor + 1) == Some(&b'\\') {
+                cursor += 2;
+                break;
+            }
+            cursor += 1;
         }
+        pos = cursor;
+    }
+    out.push_str(&row[pos..]);
+    Cow::Owned(out)
+}
+
+fn scan_escape(text: &str, start: usize) -> (&str, usize) {
+    let bytes = text.as_bytes();
+    if bytes.get(start + 1) == Some(&b'[') {
+        let mut end = start + 2;
+        while end < bytes.len() && !(0x40..=0x7E).contains(&bytes[end]) {
+            end += 1;
+        }
+        if end < bytes.len() {
+            end += 1;
+        }
+        return (&text[start..end], end);
+    }
+    let mut end = start + 1;
+    while end < bytes.len() && (0x20..=0x2F).contains(&bytes[end]) {
+        end += 1;
+    }
+    if let Some(ch) = text[end..].chars().next() {
+        end += ch.len_utf8();
+    }
+    (&text[start..end], end)
+}
+
+fn ascii_write(write: &str, covered: usize) -> Option<(usize, String, bool)> {
+    if !write.is_ascii() || write.bytes().any(|b| b.is_ascii_control()) {
+        return None;
+    }
+    Some((
+        write.len(),
+        write.get(covered..).unwrap_or_default().to_owned(),
+        false,
+    ))
+}
+
+fn push_visible_chunk(
+    chunk: &str,
+    covered: usize,
+    before_clear: bool,
+    column: &mut usize,
+    pending_blanks: &mut usize,
+    suffix: &mut String,
+) {
+    for grapheme in chunk.graphemes(true) {
+        let (text, width) = if grapheme == "\t" {
+            ("    ", 4)
+        } else if grapheme.starts_with(char::is_control) {
+            continue;
+        } else {
+            (grapheme, wrap::width(grapheme))
+        };
+        if !before_clear {
+            if *column >= covered {
+                if *pending_blanks > 0 {
+                    suffix.extend(std::iter::repeat_n(' ', *pending_blanks));
+                    *pending_blanks = 0;
+                }
+                suffix.push_str(text);
+            } else if *column + width > covered {
+                suffix.extend(std::iter::repeat_n(' ', *column + width - covered));
+            }
+        }
+        *column += width;
+    }
+}
+
+fn compose_write(write: &str, covered: usize) -> (usize, String, bool) {
+    if let Some(fast) = ascii_write(write, covered) {
+        return fast;
+    }
+    let last_clear = write.rfind("\x1b[2K");
+    let mut pos = 0;
+    let mut column = 0;
+    let mut pending_blanks = 0;
+    let mut erased = false;
+    let mut suffix = String::new();
+    while pos < write.len() {
+        let esc = write[pos..].find('\x1b').map_or(write.len(), |i| pos + i);
+        if esc > pos {
+            let before_clear = last_clear.is_some_and(|clear| pos < clear);
+            push_visible_chunk(
+                &write[pos..esc],
+                covered,
+                before_clear,
+                &mut column,
+                &mut pending_blanks,
+                &mut suffix,
+            );
+        }
+        if esc == write.len() {
+            break;
+        }
+        let (seq, next) = scan_escape(write, esc);
+        if seq == "\x1b[2K" && last_clear == Some(esc) {
+            erased = true;
+            pending_blanks = column.saturating_sub(covered);
+        } else if matches!(seq, "\x1b[K" | "\x1b[0K") && last_clear.is_none_or(|clear| esc > clear)
+        {
+            erased = true;
+        }
+        pos = next;
+    }
+    (column, suffix, erased)
+}
+
+fn compose_output_line(row: &str, out: &mut String) {
+    let row = strip_osc(row.trim_end_matches('\r'));
+    let mut covered = 0;
+    for write in row.rsplit('\r') {
+        let (column, suffix, erased) = compose_write(write, covered);
+        if column > covered && !suffix.is_empty() {
+            out.push_str(&suffix);
+            covered = column;
+        }
+        if erased {
+            break;
+        }
+    }
+}
+
+/// Removes terminal control sequences and resolves `\r` / `\x1b[2K` progress rewrites per line.
+pub fn plain(text: &str) -> String {
+    if !text.contains(['\x1b', '\r', '\t']) && !text.chars().any(|c| c != '\n' && c.is_control()) {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    for (index, row) in text.split('\n').enumerate() {
+        if index > 0 {
+            out.push('\n');
+        }
+        compose_output_line(row, &mut out);
     }
     out
 }
@@ -1486,5 +1620,60 @@ mod tests {
             plain("\x1b[31mred\x1b[0m\r\n\x1b]0;title\x07ok\tz"),
             "red\nok    z"
         );
+    }
+
+    #[test]
+    fn carriage_returns_erase_sequences_and_wide_half_cell_overwrites_compose_lines() {
+        assert_eq!(plain("\rProgress 10%\rProgress 100%"), "Progress 100%");
+        assert_eq!(plain("Progress 100%\rProgress 10%"), "Progress 10%%");
+        assert_eq!(plain("Progress 100%\r\x1b[2KProgress 10%"), "Progress 10%");
+        assert_eq!(plain("Downloading 100%\r\x1b[2KDone"), "Done");
+        assert_eq!(plain("abcdef\rXY\x1b[2K!"), "  !");
+        assert_eq!(plain("abcdef\rXY\x1b[2K!\r@"), "@ !");
+        assert_eq!(plain("Downloading 100%\r\x1b[2K"), "");
+        assert_eq!(plain("XY\x1b[2K"), "");
+        assert_eq!(plain("abcdef\rXY\x1b[K"), "XY");
+        assert_eq!(plain("abcdef\r\x1b[0K100%"), "100%");
+        assert_eq!(plain("abcdef\r"), "abcdef");
+        assert_eq!(plain("line1\r\nline2\r\n"), "line1\nline2\n");
+        assert_eq!(
+            plain("\x1b[33mProgress 10%\x1b[0m\r\x1b[32mProgress 100%\x1b[0m"),
+            "Progress 100%"
+        );
+
+        assert_eq!(plain("界ok\r!"), "! ok");
+        assert_eq!(plain("界\u{301}ok\r!"), "! ok");
+        assert_eq!(plain("a界b\rXX"), "XX b");
+        assert_eq!(plain("界界\ra界"), "a界 ");
+        assert_eq!(plain("a界b\rXXX"), "XXXb");
+        assert_eq!(plain("🚀ok\r!"), "! ok");
+        assert_eq!(plain("👨‍👩‍👧‍👦ok\r!"), "! ok");
+        assert_eq!(plain("👨‍👩‍👧‍👦ok\rXY"), "XYok");
+        assert_eq!(plain("\tabc\rXY"), "XY  abc");
+    }
+
+    #[test]
+    fn bash_progress_output_overwrites_in_live_history_and_transcript_views() {
+        let mut live = tool("bash", json!({"command": "download"}), None);
+        live.started = Some(Instant::now());
+        live.partial = Some(json!({
+            "content": [{"kind": "text", "text": "\rProgress 10%\rProgress 50%"}]
+        }));
+        let view = View::Live {
+            phase: Duration::ZERO,
+            now: Instant::now(),
+        };
+        let live_rows = rows(&[live], view);
+        assert_eq!(live_rows[1..], ["  └ Progress 50%"]);
+
+        let done = tool(
+            "bash",
+            json!({"command": "download"}),
+            Some(("\rProgress 10%\rProgress 100%\n", false)),
+        );
+        for view in [View::History, View::Transcript] {
+            let rendered = rows(std::slice::from_ref(&done), view);
+            assert_eq!(rendered[1..], ["  └ Progress 100%"]);
+        }
     }
 }

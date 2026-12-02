@@ -52,18 +52,21 @@ mod windows_tests;
 
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{
     DisableBracketedPaste, EnableBracketedPaste, Event as TermEvent, EventStream,
-    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    KeyboardEnhancementFlags, MouseEvent, MouseEventKind, PopKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode, size, supports_keyboard_enhancement};
-use futures::StreamExt;
 use futures::future::LocalBoxFuture;
+use futures::{Stream, StreamExt};
 use tiechui_protocol::{Event, Op, SessionEpoch, Submission};
 use tokio::sync::{broadcast, mpsc};
 
@@ -318,7 +321,7 @@ async fn session(
     let mut canvas = render::Canvas::default();
     let reflow_cap = capabilities.reflow_cap();
     let osc52_target = capabilities.osc52_target();
-    let mut keys = EventStream::new();
+    let mut keys = EventBatcher::new(EventStream::new());
     let mut replies = terminal::ReplyFilter::default();
     let mut switching: Option<LocalBoxFuture<'static, Result<Opened, String>>> = None;
     // Fast enough for the working shimmer's two-second sweep.
@@ -476,40 +479,25 @@ async fn session(
         tokio::select! {
             _ = search_tick.tick(), if app.searching() => app.search_step(),
             _ = autoscroll_tick.tick(), if app.autoscrolling() => { app.autoscroll_tick(); },
-            key = keys.next() => match key {
-                Some(Ok(TermEvent::Key(key))) => {
-                    let (keys, colors) = replies.key(key);
-                    if let Some((foreground, background)) = colors { app.colors(foreground, background); }
-                    for key in keys {
-                    if key.code == crossterm::event::KeyCode::Char('v') && key.modifiers == crossterm::event::KeyModifiers::CONTROL && key.kind != crossterm::event::KeyEventKind::Release {
-                        if let Some(ticket) = app.clipboard_ticket() {
-                            let pasted = pasted.clone();
-                            let cancel = clipboard_cancel.child_token();
-                            tokio::spawn(async move { let content = paste::clipboard(cancel).await; let _ = pasted.send((ticket, content)).await; });
-                        }
-                        continue;
+            input = keys.next() => match input {
+                Some(Ok(input)) => {
+                    let mut ui = TermUi {
+                        out,
+                        screen: &mut screen,
+                        canvas: &mut canvas,
+                        height: &mut height,
+                        mouse: &mut mouse,
+                    };
+                    if !handle_terminal_input(
+                        input,
+                        &mut app,
+                        &mut replies,
+                        &pasted,
+                        &clipboard_cancel,
+                        &mut ui,
+                    )? {
+                        break 'session;
                     }
-                    match app.key(key) {
-                    Exit::Running => {}
-                    Exit::Quit => break 'session,
-                    Exit::Suspend => {
-                        if !app.fullscreen() { screen.clear(out)?; }
-                        restore();
-                        suspend();
-                        setup(out, app.fullscreen(), false)?;
-                        canvas.invalidate();
-                        mouse = false;
-                    }
-                    } }
-                },
-                Some(Ok(TermEvent::FocusLost)) => app.focus(false),
-                Some(Ok(TermEvent::FocusGained)) => app.focus(true),
-                Some(Ok(TermEvent::Paste(text))) => app.paste(&text),
-                Some(Ok(TermEvent::Mouse(event))) => app.mouse(event),
-                Some(Ok(TermEvent::Resize(columns, rows))) => {
-                    height = usize::from(rows);
-                    app.resize(usize::from(columns), height);
-                    canvas.invalidate();
                 }
                 Some(Err(error)) => return Err(error),
                 None => break,
@@ -558,3 +546,470 @@ fn suspend() {
 
 #[cfg(not(unix))]
 fn suspend() {}
+
+const MAX_WHEEL_BATCH: usize = 64;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TerminalInput {
+    Event(TermEvent),
+    Wheel { event: MouseEvent, count: usize },
+}
+
+fn is_wheel(kind: MouseEventKind) -> bool {
+    matches!(kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown)
+}
+
+fn same_wheel(a: MouseEvent, b: MouseEvent) -> bool {
+    is_wheel(a.kind) && a.kind == b.kind && a.modifiers == b.modifiers
+}
+
+struct EventBatcher<S> {
+    inner: S,
+    pending: Option<Option<io::Result<TermEvent>>>,
+}
+
+struct TermUi<'a> {
+    out: &'a mut io::Stdout,
+    screen: &'a mut Screen,
+    canvas: &'a mut render::Canvas,
+    height: &'a mut usize,
+    mouse: &'a mut bool,
+}
+
+fn dispatch_wheel(app: &mut App, event: MouseEvent, count: usize) {
+    for _ in 0..count {
+        app.mouse(event);
+    }
+}
+
+fn is_ctrl_v(key: crossterm::event::KeyEvent) -> bool {
+    key.code == crossterm::event::KeyCode::Char('v')
+        && key.modifiers == crossterm::event::KeyModifiers::CONTROL
+        && key.kind != crossterm::event::KeyEventKind::Release
+}
+
+fn suspend_session(app: &App, ui: &mut TermUi<'_>) -> io::Result<()> {
+    if !app.fullscreen() {
+        ui.screen.clear(ui.out)?;
+    }
+    restore();
+    suspend();
+    setup(ui.out, app.fullscreen(), false)?;
+    ui.canvas.invalidate();
+    *ui.mouse = false;
+    Ok(())
+}
+
+fn handle_key_event(
+    key: crossterm::event::KeyEvent,
+    app: &mut App,
+    replies: &mut terminal::ReplyFilter,
+    pasted: &mpsc::Sender<(app::PasteTicket, Option<paste::Clipboard>)>,
+    clipboard_cancel: &tokio_util::sync::CancellationToken,
+    ui: &mut TermUi<'_>,
+) -> io::Result<bool> {
+    let (keys, colors) = replies.key(key);
+    if let Some((foreground, background)) = colors {
+        app.colors(foreground, background);
+    }
+    for key in keys {
+        if is_ctrl_v(key) {
+            if let Some(ticket) = app.clipboard_ticket() {
+                let pasted = pasted.clone();
+                let cancel = clipboard_cancel.child_token();
+                tokio::spawn(async move {
+                    let content = paste::clipboard(cancel).await;
+                    let _ = pasted.send((ticket, content)).await;
+                });
+            }
+            continue;
+        }
+        match app.key(key) {
+            Exit::Running => {}
+            Exit::Quit => return Ok(false),
+            Exit::Suspend => suspend_session(app, ui)?,
+        }
+    }
+    Ok(true)
+}
+
+fn handle_terminal_input(
+    input: TerminalInput,
+    app: &mut App,
+    replies: &mut terminal::ReplyFilter,
+    pasted: &mpsc::Sender<(app::PasteTicket, Option<paste::Clipboard>)>,
+    clipboard_cancel: &tokio_util::sync::CancellationToken,
+    ui: &mut TermUi<'_>,
+) -> io::Result<bool> {
+    match input {
+        TerminalInput::Wheel { event, count } => dispatch_wheel(app, event, count),
+        TerminalInput::Event(TermEvent::Key(key)) => {
+            return handle_key_event(key, app, replies, pasted, clipboard_cancel, ui);
+        }
+        TerminalInput::Event(TermEvent::FocusLost) => app.focus(false),
+        TerminalInput::Event(TermEvent::FocusGained) => app.focus(true),
+        TerminalInput::Event(TermEvent::Paste(text)) => app.paste(&text),
+        TerminalInput::Event(TermEvent::Mouse(event)) => app.mouse(event),
+        TerminalInput::Event(TermEvent::Resize(columns, rows)) => {
+            *ui.height = usize::from(rows);
+            app.resize(usize::from(columns), *ui.height);
+            ui.canvas.invalidate();
+        }
+    }
+    Ok(true)
+}
+
+impl<S> EventBatcher<S> {
+    fn new(inner: S) -> Self {
+        Self {
+            inner,
+            pending: None,
+        }
+    }
+}
+
+impl<S> EventBatcher<S>
+where
+    S: Stream<Item = io::Result<TermEvent>> + Unpin,
+{
+    fn take_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<io::Result<TermEvent>>> {
+        match self.pending.take() {
+            Some(item) => Poll::Ready(item),
+            None => Pin::new(&mut self.inner).poll_next(cx),
+        }
+    }
+
+    fn drain_wheel(&mut self, cx: &mut Context<'_>, mut wheel: MouseEvent) -> (MouseEvent, usize) {
+        let mut count = 1;
+        while count < MAX_WHEEL_BATCH {
+            match Pin::new(&mut self.inner).poll_next(cx) {
+                Poll::Ready(Some(Ok(TermEvent::Mouse(next)))) if same_wheel(wheel, next) => {
+                    wheel = next;
+                    count += 1;
+                }
+                Poll::Ready(other) => {
+                    self.pending = Some(other);
+                    break;
+                }
+                Poll::Pending => break,
+            }
+        }
+        (wheel, count)
+    }
+}
+
+impl<S> Stream for EventBatcher<S>
+where
+    S: Stream<Item = io::Result<TermEvent>> + Unpin,
+{
+    type Item = io::Result<TerminalInput>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let first = match self.take_next(cx) {
+            Poll::Ready(item) => item,
+            Poll::Pending => return Poll::Pending,
+        };
+        let item = match first {
+            Some(Ok(TermEvent::Mouse(event))) if is_wheel(event.kind) => {
+                let (event, count) = self.drain_wheel(cx, event);
+                Some(Ok(TerminalInput::Wheel { event, count }))
+            }
+            Some(Ok(event)) => Some(Ok(TerminalInput::Event(event))),
+            Some(Err(error)) => Some(Err(error)),
+            None => None,
+        };
+        Poll::Ready(item)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton};
+    use std::collections::VecDeque;
+
+    struct MockStream {
+        polls: VecDeque<Poll<Option<io::Result<TermEvent>>>>,
+    }
+
+    impl MockStream {
+        fn new(polls: Vec<Poll<Option<io::Result<TermEvent>>>>) -> Self {
+            Self {
+                polls: polls.into(),
+            }
+        }
+    }
+
+    impl Stream for MockStream {
+        type Item = io::Result<TermEvent>;
+
+        fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            self.polls.pop_front().unwrap_or(Poll::Ready(None))
+        }
+    }
+
+    fn wheel(kind: MouseEventKind, col: u16, row: u16, modifiers: KeyModifiers) -> TermEvent {
+        TermEvent::Mouse(MouseEvent {
+            kind,
+            column: col,
+            row,
+            modifiers,
+        })
+    }
+
+    fn ready(event: TermEvent) -> Poll<Option<io::Result<TermEvent>>> {
+        Poll::Ready(Some(Ok(event)))
+    }
+
+    fn poll_once(
+        batcher: &mut EventBatcher<MockStream>,
+    ) -> Poll<Option<io::Result<TerminalInput>>> {
+        let waker = futures::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        Pin::new(batcher).poll_next(&mut cx)
+    }
+
+    #[test]
+    fn coalesces_consecutive_same_direction_wheel_events_and_stops_at_pending() {
+        let first = wheel(MouseEventKind::ScrollUp, 5, 10, KeyModifiers::NONE);
+        let second = wheel(MouseEventKind::ScrollUp, 6, 11, KeyModifiers::NONE);
+        let third = wheel(MouseEventKind::ScrollUp, 7, 12, KeyModifiers::NONE);
+        let fourth = wheel(MouseEventKind::ScrollUp, 8, 13, KeyModifiers::NONE);
+        let mut batcher = EventBatcher::new(MockStream::new(vec![
+            ready(first),
+            ready(second),
+            ready(third.clone()),
+            Poll::Pending,
+            ready(fourth.clone()),
+        ]));
+
+        let batch = poll_once(&mut batcher);
+        let TermEvent::Mouse(expected_third) = third else {
+            unreachable!()
+        };
+        assert!(matches!(
+            batch,
+            Poll::Ready(Some(Ok(TerminalInput::Wheel { event, count: 3 }))) if event == expected_third
+        ));
+
+        let next = poll_once(&mut batcher);
+        let TermEvent::Mouse(expected_fourth) = fourth else {
+            unreachable!()
+        };
+        assert!(matches!(
+            next,
+            Poll::Ready(Some(Ok(TerminalInput::Wheel { event, count: 1 }))) if event == expected_fourth
+        ));
+    }
+
+    #[test]
+    fn flushes_separately_on_direction_modifier_key_click_or_drag_boundaries() {
+        let up = wheel(MouseEventKind::ScrollUp, 10, 5, KeyModifiers::NONE);
+        let shift_up = wheel(MouseEventKind::ScrollUp, 10, 5, KeyModifiers::SHIFT);
+        let down = wheel(MouseEventKind::ScrollDown, 10, 5, KeyModifiers::NONE);
+        let key = TermEvent::Key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        let drag = TermEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: 12,
+            row: 6,
+            modifiers: KeyModifiers::NONE,
+        });
+        let click = TermEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 1,
+            row: 1,
+            modifiers: KeyModifiers::NONE,
+        });
+
+        let mut batcher = EventBatcher::new(MockStream::new(vec![
+            ready(click.clone()),
+            ready(up.clone()),
+            ready(up.clone()),
+            ready(shift_up.clone()),
+            ready(down.clone()),
+            ready(down.clone()),
+            ready(down.clone()),
+            ready(drag.clone()),
+            ready(up.clone()),
+            ready(key.clone()),
+        ]));
+
+        let mut out = Vec::new();
+        while let Poll::Ready(Some(Ok(item))) = poll_once(&mut batcher) {
+            out.push(item);
+        }
+
+        let TermEvent::Mouse(up_m) = up else {
+            unreachable!()
+        };
+        let TermEvent::Mouse(shift_up_m) = shift_up else {
+            unreachable!()
+        };
+        let TermEvent::Mouse(down_m) = down else {
+            unreachable!()
+        };
+        assert_eq!(
+            out,
+            vec![
+                TerminalInput::Event(click),
+                TerminalInput::Wheel {
+                    event: up_m,
+                    count: 2
+                },
+                TerminalInput::Wheel {
+                    event: shift_up_m,
+                    count: 1
+                },
+                TerminalInput::Wheel {
+                    event: down_m,
+                    count: 3
+                },
+                TerminalInput::Event(drag),
+                TerminalInput::Wheel {
+                    event: up_m,
+                    count: 1
+                },
+                TerminalInput::Event(key),
+            ]
+        );
+    }
+
+    #[test]
+    fn bounds_wheel_batch_size_and_preserves_trailing_error_and_eof() {
+        let up = wheel(MouseEventKind::ScrollUp, 4, 4, KeyModifiers::NONE);
+        let mut polls: Vec<_> = (0..MAX_WHEEL_BATCH + 5)
+            .map(|_| ready(up.clone()))
+            .collect();
+        polls.push(Poll::Ready(Some(Err(io::Error::other("boom")))));
+        polls.push(Poll::Ready(None));
+        let mut batcher = EventBatcher::new(MockStream::new(polls));
+
+        assert!(matches!(
+            poll_once(&mut batcher),
+            Poll::Ready(Some(Ok(TerminalInput::Wheel { count, .. }))) if count == MAX_WHEEL_BATCH
+        ));
+        assert!(matches!(
+            poll_once(&mut batcher),
+            Poll::Ready(Some(Ok(TerminalInput::Wheel { count: 5, .. })))
+        ));
+        assert!(matches!(
+            poll_once(&mut batcher),
+            Poll::Ready(Some(Err(error))) if error.to_string() == "boom"
+        ));
+        assert!(matches!(poll_once(&mut batcher), Poll::Ready(None)));
+    }
+
+    #[test]
+    fn coalesced_wheel_burst_scrolls_and_preserves_drag_selection_in_app() {
+        use tiechui_protocol::{EventKind, Item, ItemId, KnownItem, Thread, ThreadId, TurnId};
+
+        let mut app = App::new(
+            Theme::fixture(crate::palette::ColorLevel::TrueColor, false),
+            80,
+            Options::default(),
+        );
+        app.resize(80, 24);
+        let body = (0..90)
+            .map(|i| format!("WHEEL_ROW_{i:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for kind in [
+            EventKind::ThreadStarted {
+                thread: Thread {
+                    id: ThreadId("t".into()),
+                    epoch: SessionEpoch(0),
+                    turns: vec![],
+                },
+                replay: false,
+            },
+            EventKind::ItemCompleted {
+                turn_id: TurnId("turn1".into()),
+                item: Item::Known(KnownItem::AssistantMessage {
+                    id: ItemId("a1".into()),
+                    text: body,
+                }),
+            },
+        ] {
+            app.event(Event {
+                submission_id: None,
+                thread_id: ThreadId("t".into()),
+                epoch: SessionEpoch(0),
+                event: kind,
+            });
+        }
+        let render = |app: &mut App| -> String {
+            app.main_frame()
+                .0
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let initial = render(&mut app);
+        assert!(initial.contains("WHEEL_ROW_89") && !initial.contains("WHEEL_ROW_00"));
+
+        let up = wheel(MouseEventKind::ScrollUp, 15, 10, KeyModifiers::NONE);
+        let burst: Vec<_> = (0..20).map(|_| ready(up.clone())).collect();
+        let mut batcher = EventBatcher::new(MockStream::new(burst));
+        let mut batches = 0;
+        while let Poll::Ready(Some(Ok(input))) = poll_once(&mut batcher) {
+            batches += 1;
+            if let TerminalInput::Wheel { event, count } = input {
+                assert_eq!(count, 20);
+                dispatch_wheel(&mut app, event, count);
+            }
+        }
+        assert_eq!(batches, 1);
+        let scrolled = render(&mut app);
+        assert!(!scrolled.contains("WHEEL_ROW_89"));
+
+        let down = wheel(MouseEventKind::ScrollDown, 15, 10, KeyModifiers::NONE);
+        dispatch_wheel(
+            &mut app,
+            match down {
+                TermEvent::Mouse(m) => m,
+                _ => unreachable!(),
+            },
+            25,
+        );
+        let bottom = render(&mut app);
+        let row89 = bottom
+            .lines()
+            .position(|l| l.contains("WHEEL_ROW_89"))
+            .expect("WHEEL_ROW_89 visible");
+        let press = TermEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 20,
+            row: row89 as u16,
+            modifiers: KeyModifiers::NONE,
+        });
+        let release = TermEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: 2,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        });
+        let mut drag_polls = vec![ready(press)];
+        drag_polls.extend((0..10).map(|_| ready(up.clone())));
+        drag_polls.push(ready(release));
+        let mut drag_batcher = EventBatcher::new(MockStream::new(drag_polls));
+        let mut step = 0;
+        while let Poll::Ready(Some(Ok(input))) = poll_once(&mut drag_batcher) {
+            step += 1;
+            match input {
+                TerminalInput::Wheel { event, count } => {
+                    assert_eq!(count, 10);
+                    dispatch_wheel(&mut app, event, count);
+                    assert!(app.take_copy().is_none(), "no copy before release");
+                }
+                TerminalInput::Event(TermEvent::Mouse(event)) => app.mouse(event),
+                _ => unreachable!(),
+            }
+            let _ = render(&mut app);
+        }
+        assert_eq!(step, 3);
+        let copied = app.take_copy().expect("copied cross-screen selection");
+        assert!(copied.contains("WHEEL_ROW_89"), "{copied}");
+        assert!(copied.lines().count() > 20, "{copied}");
+    }
+}

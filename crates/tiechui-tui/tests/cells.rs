@@ -401,3 +401,17 @@ fn folds_dark() {
 fn folds_light() {
     insta::assert_snapshot!(folds(&Theme::fixture(ColorLevel::TrueColor, true), 80));
 }
+
+#[test]
+fn info_cell_composes_carriage_return_and_erase_sequences() {
+    let theme = Theme::fixture(ColorLevel::TrueColor, false);
+    let cell = Cell::Info {
+        title: "/check".into(),
+        text: "Step 1\n\rProgress 10%\rProgress 100%\nDownloading 50%\r\x1b[2KDone".into(),
+    };
+    let rendered = dump(&cell.lines(80, &theme));
+    assert!(rendered.contains("Progress 100%"), "{rendered}");
+    assert!(!rendered.contains("Progress 10%"), "{rendered}");
+    assert!(rendered.contains("Done"), "{rendered}");
+    assert!(!rendered.contains("Downloading 50%"), "{rendered}");
+}

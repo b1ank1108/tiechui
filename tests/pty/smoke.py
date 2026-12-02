@@ -1864,6 +1864,50 @@ def diagnostics_disabled(f):
     s.exit()
 
 
+def wheel_progress(f):
+    (f.cwd / "progress.sh").write_text(
+        "printf '\\rProgress 10%%'\nsleep 0.15\nprintf '\\rProgress 100%%\\n'\n",
+        encoding="utf-8",
+    )
+    f.config.write_text(
+        f.config.read_text(encoding="utf-8")
+        + '\n[[permissions.rules]]\nsurface="*"\npattern="*"\naction="allow"\n',
+        encoding="utf-8",
+    )
+    s = f.start()
+    s.command("scroll burst", "BURST_ROW_89")
+    s.check("BURST_ROW_00" not in s.screen.text(), "Initial viewport already showed top row")
+
+    before_up = len(s.raw)
+    started = time.monotonic()
+    s.send("\x1b[<64;20;10M" * 20)
+    s.wait("esc latest", absent="BURST_ROW_89", timeout=3)
+    s.pump(0.15)
+    elapsed_up = time.monotonic() - started
+    frames_up = s.raw[before_up:].count(b"\x1b[?2026h")
+    s.check(elapsed_up < 2.0, "20 wheel-up burst stalled: %.2fs" % elapsed_up)
+    s.check(frames_up < 10, "20 wheel-up burst was not coalesced (%d frames)" % frames_up)
+    s.check("BURST_ROW_25" in s.screen.text(), "20 wheel-up burst did not scroll ~60 rows")
+
+    s.send("\x1b[<65;20;10M" * 25)
+    s.wait("BURST_ROW_89", absent="esc latest", timeout=3)
+
+    s.command("run progress", "PROGRESS_DONE")
+    s.wait("Progress 100%", absent="Progress 10%")
+    screen = s.screen.text()
+    s.check("  └ Progress 100%" in screen, "Final progress line missing")
+    s.check("Progress 10%" not in screen, "Stale 10% progress residue remained")
+
+    s.send("\x0f")
+    s.wait("T R A N S C R I P T")
+    transcript = s.screen.text()
+    s.check("  └ Progress 100%" in transcript, "Transcript missing final progress line")
+    s.check("Progress 10%" not in transcript, "Transcript kept stale 10% progress residue")
+    s.send("q")
+    s.wait("PROGRESS_DONE", absent="T R A N S C R I P T")
+    s.exit()
+
+
 CASES = {
     "fullscreen": (fullscreen, lambda: [Reply("\n".join("FULL_ROW_%02d" % n for n in range(70)) + "\nFULL_HOLD", hold=True, tail=" FULL_DONE")]),
     "inline": (inline, lambda: [Reply("INLINE_DONE")]),
@@ -1924,6 +1968,11 @@ CASES = {
     "selection-copy": (selection_copy, lambda: [Reply("COPY_ON_RELEASE"), Reply("COPY_ON_RELEASE")]),
     "selection-copy-config": (selection_copy_config, lambda: [Reply("COPY_CONFIG_TEXT"), Reply("COPY_NEW_TEXT")]),
     "selection-scroll": (selection_scroll, lambda: [Reply("\n".join("SCROLL_ROW_%02d_END" % n for n in range(60)))]),
+    "wheel-progress": (wheel_progress, lambda: [
+        Reply("\n".join("BURST_ROW_%02d" % n for n in range(90))),
+        Reply(tools=[("bash", {"command": "sh progress.sh"})]),
+        Reply("PROGRESS_DONE"),
+    ]),
     "ctrl-enter-send": (ctrl_enter_send, lambda: [
         Reply("IDLE_MAIN_DONE"),
         Reply("SIDE_HOLD", hold=True, tail=" IDLE_SIDE_DONE"),
