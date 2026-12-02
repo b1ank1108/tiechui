@@ -158,6 +158,7 @@ pub struct LifecycleContext {
 #[derive(Debug, Clone)]
 pub enum LifecycleEvent {
     BeforeRequest,
+    BeforeSideRequest,
     SessionStart {
         resumed: bool,
     },
@@ -190,6 +191,10 @@ pub trait LifecycleInterceptor: Send + Sync {
         ctx: &LifecycleContext,
         cancel: CancellationToken,
     ) -> Result<LifecycleOutcome, ToolError>;
+
+    fn pending_stop(&self, _turn_id: &str, _take: bool) -> Result<Option<String>, ToolError> {
+        Ok(None)
+    }
 }
 
 #[async_trait]

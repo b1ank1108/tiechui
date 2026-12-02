@@ -37,7 +37,7 @@ fn setup_initializes_console_modes() -> io::Result<()> {
     // Cover initial startup, mouse capture changes, and setup after restoration.
     for fullscreen in [fullscreen, !fullscreen, fullscreen] {
         let result = (|| -> io::Result<()> {
-            super::setup(&mut out, fullscreen)?;
+            super::setup(&mut out, fullscreen, super::SetupProbe::Probe)?;
             assert!(is_raw_mode_enabled()?);
             let mut mouse_output = Vec::new();
             super::MOUSE.enable(&mut mouse_output)?;

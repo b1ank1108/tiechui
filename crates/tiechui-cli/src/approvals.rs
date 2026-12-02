@@ -9,7 +9,7 @@ use tiechui_plugin_api::serde_json::{Value, json};
 use tiechui_plugin_api::{
     CancellationToken, PermissionMode, SharedPermissionMode, ToolError, async_trait,
 };
-use tiechui_protocol::{ApprovalDecision, ApprovalRequest, FilePreview};
+use tiechui_protocol::{ApprovalDecision, ApprovalRequest, FilePreview, TurnId};
 
 pub(crate) struct Requester(pub Interactions);
 
@@ -28,13 +28,14 @@ impl Prompts {
 impl tiechui_module_ask::QuestionRequester for Prompts {
     async fn request(
         &self,
+        turn_id: Option<TurnId>,
         questions: Vec<tiechui_protocol::Question>,
         cancel: CancellationToken,
     ) -> Result<Option<Value>, ToolError> {
         Ok(
             match self
                 .interactions
-                .ask(ApprovalRequest::Questions { questions }, cancel)
+                .ask_for_turn(turn_id, ApprovalRequest::Questions { questions }, cancel)
                 .await
             {
                 Some(ApprovalDecision::Accept { content }) => content,
@@ -51,6 +52,7 @@ impl ApprovalRequester for Requester {
         request: Request,
         cancel: CancellationToken,
     ) -> Result<Decision, ToolError> {
+        let turn_id = request.turn_id;
         let preview = tiechui_module_editing::preview(&request.call, &request.cwd)
             .map(|(before, after)| Box::new(FilePreview { before, after }));
         let request = ApprovalRequest::Permission {
@@ -65,16 +67,18 @@ impl ApprovalRequester for Requester {
             session_patterns: request.session_patterns,
             preview,
         };
-        Ok(match self.0.ask(request, cancel).await {
-            Some(ApprovalDecision::AllowOnce) => Decision::AllowOnce,
-            Some(ApprovalDecision::AllowSession { both_directions }) => {
-                Decision::AllowSession { both_directions }
-            }
-            Some(ApprovalDecision::Deny { reason }) => Decision::Deny { reason },
-            _ => Decision::Deny {
-                reason: Some("Approval cancelled.".into()),
+        Ok(
+            match self.0.ask_for_turn(Some(turn_id), request, cancel).await {
+                Some(ApprovalDecision::AllowOnce) => Decision::AllowOnce,
+                Some(ApprovalDecision::AllowSession { both_directions }) => {
+                    Decision::AllowSession { both_directions }
+                }
+                Some(ApprovalDecision::Deny { reason }) => Decision::Deny { reason },
+                _ => Decision::Deny {
+                    reason: Some("Approval cancelled.".into()),
+                },
             },
-        })
+        )
     }
 }
 
@@ -83,6 +87,7 @@ impl ElicitationHandler for Prompts {
     async fn elicit(
         &self,
         server: &str,
+        turn_id: Option<TurnId>,
         request: Value,
         cancel: CancellationToken,
     ) -> Result<Value, ToolError> {
@@ -93,14 +98,20 @@ impl ElicitationHandler for Prompts {
             server: server.into(),
             request,
         };
-        Ok(match self.interactions.ask(request, cancel).await {
-            Some(ApprovalDecision::Accept {
-                content: Some(content),
-            }) => json!({"action": "accept", "content": content}),
-            Some(ApprovalDecision::Accept { content: None }) => json!({"action": "accept"}),
-            Some(ApprovalDecision::Decline) => json!({"action": "decline"}),
-            _ => json!({"action": "cancel"}),
-        })
+        Ok(
+            match self
+                .interactions
+                .ask_for_turn(turn_id, request, cancel)
+                .await
+            {
+                Some(ApprovalDecision::Accept {
+                    content: Some(content),
+                }) => json!({"action": "accept", "content": content}),
+                Some(ApprovalDecision::Accept { content: None }) => json!({"action": "accept"}),
+                Some(ApprovalDecision::Decline) => json!({"action": "decline"}),
+                _ => json!({"action": "cancel"}),
+            },
+        )
     }
 }
 
@@ -185,16 +196,19 @@ mod tests {
             harness
         }
 
-        async fn answer(&mut self, decision: ApprovalDecision) -> ApprovalRequest {
+        async fn answer(
+            &mut self,
+            decision: ApprovalDecision,
+        ) -> (Option<TurnId>, ApprovalRequest) {
             loop {
                 let event = tokio::time::timeout(Duration::from_secs(2), self.handle.events.recv())
                     .await
                     .expect("approval event timeout")
                     .expect("event stream open");
                 if let EventKind::ApprovalRequested {
+                    turn_id,
                     approval_id,
                     request,
-                    ..
                 } = event.event
                 {
                     self.handle
@@ -205,12 +219,13 @@ mod tests {
                             epoch: SessionEpoch(0),
                             op: Op::ApprovalResponse {
                                 approval_id,
+                                turn_id: turn_id.clone(),
                                 decision,
                             },
                         })
                         .await
                         .expect("send approval response");
-                    return request;
+                    return (turn_id, request);
                 }
             }
         }
@@ -238,8 +253,12 @@ mod tests {
 
         let declined = tokio::time::timeout(
             Duration::from_millis(200),
-            h.prompts
-                .elicit("srv", json!({"message": "API token?"}), cancel.clone()),
+            h.prompts.elicit(
+                "srv",
+                Some(TurnId("side-1".into())),
+                json!({"message": "API token?"}),
+                cancel.clone(),
+            ),
         )
         .await
         .expect("yolo elicitation should not block on interactions")
@@ -252,15 +271,21 @@ mod tests {
         let ask_cancel = cancel.clone();
         let asked = tokio::spawn(async move {
             prompts
-                .elicit("srv", json!({"message": "Name?"}), ask_cancel)
+                .elicit(
+                    "srv",
+                    Some(TurnId("side-1".into())),
+                    json!({"message": "Name?"}),
+                    ask_cancel,
+                )
                 .await
                 .expect("elicit result")
         });
-        let seen = h
+        let (seen_turn, seen) = h
             .answer(ApprovalDecision::Accept {
                 content: Some(json!({"name": "ada"})),
             })
             .await;
+        assert_eq!(seen_turn, Some(TurnId("side-1".into())));
         assert!(matches!(
             seen,
             ApprovalRequest::Elicitation { ref server, .. } if server == "srv"
@@ -274,6 +299,7 @@ mod tests {
             .prompts
             .elicit(
                 "srv",
+                None,
                 json!({"mode": "url", "url": "https://example.com"}),
                 cancel.clone(),
             )
@@ -287,11 +313,12 @@ mod tests {
         let auto_cancel = cancel.clone();
         let auto_asked = tokio::spawn(async move {
             prompts
-                .elicit("srv", json!({"message": "Confirm?"}), auto_cancel)
+                .elicit("srv", None, json!({"message": "Confirm?"}), auto_cancel)
                 .await
                 .expect("auto elicit result")
         });
-        let seen = h.answer(ApprovalDecision::Decline).await;
+        let (seen_turn, seen) = h.answer(ApprovalDecision::Decline).await;
+        assert_eq!(seen_turn, None);
         assert!(matches!(seen, ApprovalRequest::Elicitation { .. }));
         assert_eq!(auto_asked.await.unwrap(), json!({"action": "decline"}));
 
@@ -299,7 +326,7 @@ mod tests {
         let switched_back = tokio::time::timeout(
             Duration::from_millis(200),
             h.prompts
-                .elicit("srv", json!({"message": "Again?"}), cancel),
+                .elicit("srv", None, json!({"message": "Again?"}), cancel),
         )
         .await
         .expect("elicitation after switching back to yolo should not block")
@@ -320,6 +347,7 @@ mod tests {
         let question = tokio::spawn(async move {
             QuestionRequester::request(
                 prompts.as_ref(),
+                Some(TurnId("turn-1".into())),
                 vec![Question {
                     id: "q1".into(),
                     header: "Target".into(),
@@ -332,11 +360,12 @@ mod tests {
             .await
             .expect("question result")
         });
-        let seen = h
+        let (seen_turn, seen) = h
             .answer(ApprovalDecision::Accept {
                 content: Some(json!({"answers": {"q1": {"answers": ["staging"]}}})),
             })
             .await;
+        assert_eq!(seen_turn, Some(TurnId("turn-1".into())));
         assert!(matches!(seen, ApprovalRequest::Questions { .. }));
         assert_eq!(
             question.await.unwrap(),
@@ -354,7 +383,7 @@ mod tests {
             .await
             .expect("project confirmation result")
         });
-        let seen = h
+        let (_, seen) = h
             .answer(ApprovalDecision::Accept {
                 content: Some(json!({"answers": {"project-agents": {"answers": ["Run"]}}})),
             })
@@ -370,6 +399,7 @@ mod tests {
                 requester.as_ref(),
                 Request {
                     actor: None,
+                    turn_id: TurnId("turn-1".into()),
                     call: tiechui_model::ToolCall {
                         id: "c1".into(),
                         name: "bash".into(),
@@ -388,7 +418,8 @@ mod tests {
             .await
             .expect("approval result")
         });
-        let seen = h.answer(ApprovalDecision::AllowOnce).await;
+        let (seen_turn, seen) = h.answer(ApprovalDecision::AllowOnce).await;
+        assert_eq!(seen_turn, Some(TurnId("turn-1".into())));
         assert!(matches!(seen, ApprovalRequest::Permission { .. }));
         assert!(matches!(approval.await.unwrap(), Decision::AllowOnce));
 

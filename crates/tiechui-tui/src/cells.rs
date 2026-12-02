@@ -221,7 +221,7 @@ impl Cell {
                     &[Span::styled("• ", theme.dim)],
                     &[Span::raw("  ")],
                 );
-                for row in text.lines() {
+                for row in tools::plain(text).lines() {
                     lines.extend(wrap(
                         &[Span::styled(row.to_owned(), theme.dim)],
                         width,

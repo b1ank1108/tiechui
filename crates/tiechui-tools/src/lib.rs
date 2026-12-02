@@ -162,6 +162,10 @@ pub trait Tool: Send + Sync {
     fn read_only(&self) -> bool {
         false
     }
+    /// Read-only guard run after policy checks and before interactive approval.
+    fn preflight(&self, _call: &ToolCall, _ctx: &ToolContext) -> Result<(), ToolError> {
+        Ok(())
+    }
     fn concurrency(&self, input: &Value) -> Concurrency;
     async fn run(&self, call: ToolCall, ctx: ToolContext) -> Result<ToolOutput, ToolError>;
 }

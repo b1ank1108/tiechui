@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use tiechui_plugin_api::{PermissionAction as Action, PermissionRule, PermissionsConfig};
+use unicode_normalization::UnicodeNormalization;
 
 #[derive(Clone, Debug)]
 pub(crate) struct Rule {
@@ -191,26 +192,58 @@ pub(crate) fn compose(config: &PermissionsConfig) -> Vec<Rule> {
     rules
 }
 
+fn rule_matches(rule: &Rule, surface: &str, values: &[String], home: &Path) -> bool {
+    wildcard(&rule.surface, surface)
+        && values.iter().any(|value| {
+            let pattern = expand_home(&rule.pattern, home);
+            if cfg!(windows) && is_path(surface) {
+                wildcard(
+                    &pattern.replace('/', "\\").to_lowercase(),
+                    &value.replace('/', "\\").to_lowercase(),
+                )
+            } else {
+                wildcard(&pattern, value)
+            }
+        })
+}
+
 pub(crate) fn evaluate(surface: &str, values: &[String], rules: &[Rule], home: &Path) -> Rule {
     rules
         .iter()
         .rev()
-        .find(|rule| {
-            wildcard(&rule.surface, surface)
-                && values.iter().any(|value| {
-                    let pattern = expand_home(&rule.pattern, home);
-                    if cfg!(windows) && is_path(surface) {
-                        wildcard(
-                            &pattern.replace('/', "\\").to_lowercase(),
-                            &value.replace('/', "\\").to_lowercase(),
-                        )
-                    } else {
-                        wildcard(&pattern, value)
-                    }
-                })
-        })
+        .find(|rule| rule_matches(rule, surface, values, home))
         .cloned()
         .unwrap_or_else(|| Rule::new(surface, "*", Action::Ask, "builtin"))
+}
+
+pub(crate) fn evaluate_with_conservative(
+    surface: &str,
+    values: &[String],
+    conservative: &[String],
+    rules: &[Rule],
+    home: &Path,
+) -> Rule {
+    let primary = evaluate(surface, values, rules, home);
+    if conservative.is_empty() {
+        return primary;
+    }
+    let Some(extra) = rules
+        .iter()
+        .rev()
+        .find(|rule| {
+            rule.action != Action::Allow
+                && rule.surface != "*"
+                && rule_matches(rule, surface, conservative, home)
+        })
+        .cloned()
+    else {
+        return primary;
+    };
+    if extra.action > primary.action || (extra.action == primary.action && primary.surface == "*") {
+        extra
+    } else {
+        primary
+    }
 }
 
 fn is_path(surface: &str) -> bool {
@@ -232,19 +265,31 @@ pub(crate) fn expand_home(value: &str, home: &Path) -> String {
 }
 
 pub(crate) fn wildcard(pattern: &str, value: &str) -> bool {
-    if let Some(base) = pattern.strip_suffix(" *")
-        && wildcard(base, value)
-    {
-        return true;
+    let pattern: Vec<_> = pattern.nfc().collect();
+    let value: Vec<_> = value.nfc().collect();
+    let mut candidate = pattern.as_slice();
+    loop {
+        if wildcard_chars(candidate, &value) {
+            return true;
+        }
+        let Some(base) = candidate.strip_suffix(&[' ', '*']) else {
+            return false;
+        };
+        candidate = base;
     }
-    let pattern: Vec<_> = pattern.chars().collect();
-    let value: Vec<_> = value.chars().collect();
+}
+
+fn char_matches(pattern: &[char], index: usize, target: char) -> bool {
+    matches!(pattern.get(index), Some(&'?')) || pattern.get(index) == Some(&target)
+}
+
+fn wildcard_chars(pattern: &[char], value: &[char]) -> bool {
     let (mut p, mut v, mut star, mut retry) = (0, 0, None, 0);
     while v < value.len() {
-        if p < pattern.len() && (pattern[p] == '?' || pattern[p] == value[v]) {
+        if char_matches(pattern, p, value[v]) {
             p += 1;
             v += 1;
-        } else if p < pattern.len() && pattern[p] == '*' {
+        } else if pattern.get(p) == Some(&'*') {
             star = Some(p);
             p += 1;
             retry = v;
@@ -256,8 +301,5 @@ pub(crate) fn wildcard(pattern: &str, value: &str) -> bool {
             return false;
         }
     }
-    while p < pattern.len() && pattern[p] == '*' {
-        p += 1;
-    }
-    p == pattern.len()
+    pattern[p..].iter().all(|ch| *ch == '*')
 }

@@ -17,13 +17,15 @@ use tiechui_protocol::{
 };
 
 use crate::activity::{self, elapsed};
-use crate::commands::{self, Action, Builtin, Command};
+use crate::command_usage::{self, CommandUsage};
+use crate::commands::{self, Action, ArgumentCompletion, Builtin, Command};
 use crate::composer::{self, Composer, Draft};
 use crate::header::Header;
 use crate::history::InputHistory;
 use crate::mentions::{self, Index, Match};
 use crate::pager::Pager;
 use crate::paste;
+use crate::paste_burst::PasteBurst;
 use crate::prompt::Prompt;
 use crate::resume::{self, Loaded, Resume};
 use crate::select::{self, Select};
@@ -35,8 +37,8 @@ use crate::transcript::Transcript;
 use crate::wrap;
 use crate::{Options, Target};
 
-/// Keys closer together than this belong to a paste from a terminal without bracketed paste.
-const BURST_GAP: Duration = Duration::from_millis(8);
+const STEER_INTERRUPT_GUARD_WINDOW: Duration = Duration::from_secs(3);
+const STEER_INTERRUPT_NOTICE: &str = "Message received. Ignored one interrupt.";
 const MARKER: &str = "› ";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,14 +150,18 @@ pub struct App {
     drafts: HashMap<SubmissionId, (Draft, bool)>,
     backfills: VecDeque<Backfill>,
     interrupting: bool,
+    pending_steers: HashSet<SubmissionId>,
+    steer_interrupt_guard: Option<Instant>,
+    discard_typeahead: bool,
     armed: Option<Armed>,
     notice: Option<String>,
     stash: Option<Draft>,
     inputs: InputHistory,
+    command_usage: CommandUsage,
     browsing: Option<(usize, u64)>,
     help: bool,
     jump: Option<bool>,
-    burst: Option<(Instant, usize)>,
+    paste_burst: PasteBurst,
     mention: Option<Mention>,
     dismissed: Option<(usize, String)>,
     index: Option<Index>,
@@ -176,7 +182,7 @@ pub struct App {
     picker: Option<StatusPicker>,
     select: Option<Select>,
     /// The session's open request; activity is paused while it awaits an answer.
-    prompt: Option<(ApprovalId, Prompt)>,
+    prompt: Option<(ApprovalId, Option<TurnId>, Prompt)>,
     models: Vec<ModelInfo>,
     save: Option<StatusLineConfig>,
     git: Git,
@@ -187,6 +193,8 @@ pub struct App {
     menu: Option<Menu>,
     /// The draft whose menu Esc closed; it stays closed until the draft changes.
     menu_dismissed: Option<String>,
+    arg_menu: Option<ArgMenu>,
+    arg_menu_dismissed: Option<String>,
     trust: Option<String>,
     quit: bool,
     resume: Option<Resume>,
@@ -207,6 +215,11 @@ struct Menu {
     selected: usize,
 }
 
+struct ArgMenu {
+    completion: ArgumentCompletion,
+    selected: usize,
+}
+
 /// What the session reports about itself, for the status line.
 #[derive(Default)]
 struct Session {
@@ -221,12 +234,7 @@ struct Session {
 
 /// Terminals where Alt+↑ is usually taken advertise Shift+← instead; both always work.
 pub fn queue_hint(env: &dyn Fn(&str) -> Option<String>) -> &'static str {
-    let program = env("TERM_PROGRAM").unwrap_or_default();
-    if env("TMUX").is_some() || ["Apple_Terminal", "WarpTerminal", "vscode"].contains(&&*program) {
-        "shift+left"
-    } else {
-        "alt+up"
-    }
+    crate::capabilities::TerminalCapabilities::from_env_with(env).queue_hint()
 }
 
 fn now_ms() -> u64 {
@@ -264,7 +272,7 @@ const SHORTCUTS: [(&str, &str); 13] = [
     ("alt+s", "stash or restore the draft"),
     ("↑ / ↓", "browse input history"),
     ("@", "mention a file"),
-    ("ctrl+-", "undo"),
+    ("ctrl+-", "undo (ctrl+shift+z / alt+shift+z redo)"),
     ("ctrl+c", "clear; twice to quit"),
     ("ctrl+d", "quit when empty"),
     ("ctrl+z", "suspend"),
@@ -290,6 +298,12 @@ impl App {
         {
             theme.syntax = entry.theme;
         }
+        let command_usage = options
+            .history
+            .as_deref()
+            .and_then(command_usage::path_from_history)
+            .map(CommandUsage::load)
+            .unwrap_or_default();
         let (inputs, warning) = options.history.map(InputHistory::load).unwrap_or_default();
         let transcript = Transcript::new(theme.clone(), width);
         Self {
@@ -349,14 +363,18 @@ impl App {
             drafts: HashMap::new(),
             backfills: VecDeque::new(),
             interrupting: false,
+            pending_steers: HashSet::new(),
+            steer_interrupt_guard: None,
+            discard_typeahead: false,
             armed: None,
             notice: warning,
             stash: None,
             inputs,
+            command_usage,
             browsing: None,
             help: false,
             jump: None,
-            burst: None,
+            paste_burst: PasteBurst::default(),
             mention: None,
             dismissed: None,
             index: None,
@@ -386,6 +404,8 @@ impl App {
             commands: commands::catalog(&[]),
             menu: None,
             menu_dismissed: None,
+            arg_menu: None,
+            arg_menu_dismissed: None,
             trust: None,
             quit: false,
             resume: options
@@ -603,6 +623,8 @@ impl App {
         self.drafts.clear();
         self.backfills.clear();
         self.interrupting = false;
+        self.clear_steer_guard();
+        self.paste_burst.clear_after_explicit_paste();
         self.prompt = None;
         self.select = None;
         self.pager = None;
@@ -617,6 +639,8 @@ impl App {
         self.side = None;
         self.side_visible = false;
         self.menu = None;
+        self.arg_menu = None;
+        self.arg_menu_dismissed = None;
         self.session = Session::default();
         self.models.clear();
         self.commands = commands::catalog(&[]);
@@ -752,44 +776,14 @@ impl App {
         {
             self.print_header();
         }
+        let submission_id = event.submission_id;
         match event.event {
             EventKind::ThreadStarted { thread, replay } => {
-                self.side = None;
-                self.side_visible = false;
-                self.agents = None;
-                self.agents_visible = false;
-                self.agent_indicator = None;
-                self.agent_pending = false;
-                self.shells = None;
-                self.shells_visible = false;
-                self.shell_indicator = None;
-                self.composer.reset_escape();
-                let first = std::mem::take(&mut self.fresh) | self.thread.is_none();
-                self.thread = Some((thread.id, thread.epoch));
-                if first && std::mem::take(&mut self.banner_due) {
-                    self.transcript.hold_header();
-                }
-                if first || replay {
-                    self.transcript.replay(&thread.turns, now);
-                }
-                self.session.compacted = thread
-                    .turns
-                    .iter()
-                    .flat_map(|turn| &turn.items)
-                    .rev()
-                    .find_map(|item| match item {
-                        Item::Known(item) => Some(item),
-                        _ => None,
-                    })
-                    .is_some_and(|item| matches!(item, KnownItem::Compaction { .. }));
-                if first {
-                    for op in std::mem::take(&mut self.startup) {
-                        self.send(op);
-                    }
-                }
+                self.on_thread_started(thread, replay, now);
             }
             EventKind::TurnStarted { turn } => {
                 self.composer.reset_escape();
+                self.clear_steer_guard();
                 self.compaction = None;
                 self.retry_waiting = false;
                 self.retry_countdown = None;
@@ -801,17 +795,14 @@ impl App {
             EventKind::ItemStarted {
                 item: Item::Known(item),
                 ..
-            } => self.transcript.started(item, now),
+            } => {
+                self.note_steer_item_receipt(submission_id.as_ref(), &item, now);
+                self.transcript.started(item, now);
+            }
             EventKind::ItemDelta { item_id, delta, .. } => self.transcript.delta(&item_id, &delta),
-            EventKind::ItemCompleted { item, .. } => match item {
-                Item::Known(item) => {
-                    if matches!(item, KnownItem::Compaction { .. }) {
-                        self.session.compacted = true;
-                    }
-                    self.transcript.completed(item, now);
-                }
-                Item::Custom { .. } => self.transcript.custom_completed(&item),
-            },
+            EventKind::ItemCompleted { item, .. } => {
+                self.on_item_completed(submission_id.as_ref(), item, now);
+            }
             EventKind::TurnCompleted { turn } => {
                 self.release_index();
                 self.retry_waiting = false;
@@ -823,6 +814,7 @@ impl App {
                 let worked = self.started.take().map(|started| now - started);
                 self.turn = None;
                 self.interrupting = false;
+                self.clear_steer_guard();
                 self.session.last = Some(turn.status);
                 // Tools may have committed or switched branches.
                 if self.git_fields.is_some_and(GitFields::any) {
@@ -921,6 +913,7 @@ impl App {
                 self.session.compacted &= context.is_none();
                 self.session.context = context;
                 self.session.total = total;
+                self.refresh_arg_menu();
                 self.print_header();
             }
             EventKind::TokenUsageUpdated { last, total, .. } => {
@@ -929,13 +922,13 @@ impl App {
                 self.session.total = total;
             }
             EventKind::ApprovalRequested {
+                turn_id,
                 approval_id,
                 request,
-                ..
             } => {
                 self.composer.reset_escape();
                 if let tiechui_protocol::ApprovalRequest::Rewind { panel } = &request
-                    && let Some((id, Prompt::Rewind(prompt))) = &mut self.prompt
+                    && let Some((id, _, Prompt::Rewind(prompt))) = &mut self.prompt
                     && *id == approval_id
                 {
                     prompt.update(panel.clone());
@@ -943,7 +936,7 @@ impl App {
                 }
                 self.close_prompt(now);
                 let prompt = Prompt::new(request, &self.cwd, self.home.as_deref());
-                self.prompt = Some((approval_id, prompt));
+                self.prompt = Some((approval_id, turn_id, prompt));
                 self.paused.get_or_insert(now);
             }
             EventKind::ApprovalResolved { approval_id }
@@ -957,23 +950,12 @@ impl App {
             EventKind::QueueUpdated {
                 steering,
                 follow_up,
-            } => {
-                let live: HashSet<&SubmissionId> = steering
-                    .iter()
-                    .chain(&follow_up)
-                    .map(|input| &input.submission_id)
-                    .collect();
-                self.drafts.retain(|id, (_, seen)| {
-                    if live.contains(id) {
-                        *seen = true;
-                    }
-                    live.contains(id) || !*seen
-                });
-                self.steering = steering;
-                self.follow_up = follow_up;
-            }
+            } => self.on_queue_updated(steering, follow_up, now),
             EventKind::InputRetracted { inputs } => self.backfill(&inputs),
-            EventKind::ModelsUpdated { models } => self.models = models,
+            EventKind::ModelsUpdated { models } => {
+                self.models = models;
+                self.refresh_arg_menu();
+            }
             EventKind::ResourcesUpdated { resources } => {
                 self.resources = resources;
                 self.refresh_mention();
@@ -986,6 +968,7 @@ impl App {
                     .map(|index| self.commands[*index].info.name.clone());
                 self.commands = commands::catalog(&commands);
                 self.refresh_menu();
+                self.refresh_arg_menu();
                 if let (Some(name), Some(menu)) = (chosen, &mut self.menu)
                     && let Some(at) = menu
                         .matches
@@ -998,7 +981,10 @@ impl App {
             EventKind::ComposerRestored { content } if self.composer.is_empty() => {
                 self.refill(content)
             }
-            EventKind::ComposerRefilled { content } => self.refill(content),
+            EventKind::ComposerRefilled { content } => {
+                self.clear_typeahead();
+                self.refill(content);
+            }
             EventKind::DraftImagesDetached => {
                 self.composer.detach_images();
                 self.saved_refill = false;
@@ -1040,6 +1026,14 @@ impl App {
             }
             EventKind::Extension { name, data } if name == "module.notice" => {
                 self.notice = data.as_str().map(str::to_owned);
+            }
+            EventKind::Extension { name, data }
+                if matches!(
+                    name.as_str(),
+                    "rewind.closed" | "fork.closed" | "fork.completed"
+                ) =>
+            {
+                self.on_transition_extension(&name, &data);
             }
             EventKind::Extension { name, data } if name == tiechui_protocol::SUBAGENTS_EVENT => {
                 self.on_subagents_event(data, now);
@@ -1117,6 +1111,214 @@ impl App {
             EventKind::Error { message } => self.transcript.error(message),
             _ => {}
         }
+    }
+
+    fn on_thread_started(&mut self, thread: tiechui_protocol::Thread, replay: bool, now: Instant) {
+        let switched_branch =
+            replay || self.thread.as_ref().is_some_and(|(id, _)| *id != thread.id);
+        if switched_branch {
+            self.clear_typeahead();
+        }
+        self.clear_steer_guard();
+        self.reset_thread_panels();
+        self.composer.reset_escape();
+        let first = std::mem::take(&mut self.fresh) | self.thread.is_none();
+        self.thread = Some((thread.id, thread.epoch));
+        if first && std::mem::take(&mut self.banner_due) {
+            self.transcript.hold_header();
+        }
+        if first || replay {
+            self.transcript.replay(&thread.turns, now);
+        }
+        self.session.compacted = Self::last_item_is_compaction(&thread.turns);
+        if first {
+            for op in std::mem::take(&mut self.startup) {
+                self.send(op);
+            }
+        }
+    }
+
+    fn reset_thread_panels(&mut self) {
+        self.side = None;
+        self.side_visible = false;
+        self.agents = None;
+        self.agents_visible = false;
+        self.agent_indicator = None;
+        self.agent_pending = false;
+        self.shells = None;
+        self.shells_visible = false;
+        self.shell_indicator = None;
+    }
+
+    fn last_item_is_compaction(turns: &[tiechui_protocol::Turn]) -> bool {
+        turns
+            .iter()
+            .flat_map(|turn| &turn.items)
+            .rev()
+            .find_map(|item| match item {
+                Item::Known(item) => Some(item),
+                _ => None,
+            })
+            .is_some_and(|item| matches!(item, KnownItem::Compaction { .. }))
+    }
+
+    fn on_item_completed(
+        &mut self,
+        submission_id: Option<&SubmissionId>,
+        item: Item,
+        now: Instant,
+    ) {
+        match item {
+            Item::Known(item) => {
+                self.note_steer_item_receipt(submission_id, &item, now);
+                if matches!(item, KnownItem::Compaction { .. }) {
+                    self.session.compacted = true;
+                }
+                self.transcript.completed(item, now);
+            }
+            Item::Custom { .. } => self.transcript.custom_completed(&item),
+        }
+    }
+
+    fn on_queue_updated(
+        &mut self,
+        steering: Vec<QueuedInput>,
+        follow_up: Vec<QueuedInput>,
+        now: Instant,
+    ) {
+        let live: HashSet<&SubmissionId> = steering
+            .iter()
+            .chain(&follow_up)
+            .map(|input| &input.submission_id)
+            .collect();
+        self.drafts.retain(|id, (_, seen)| {
+            if live.contains(id) {
+                *seen = true;
+            }
+            live.contains(id) || !*seen
+        });
+        self.track_steer_queue_transition(&steering, &follow_up, now);
+        self.steering = steering;
+        self.follow_up = follow_up;
+    }
+
+    fn track_steer_queue_transition(
+        &mut self,
+        next_steering: &[QueuedInput],
+        next_follow_up: &[QueuedInput],
+        now: Instant,
+    ) {
+        if !self.running() {
+            return;
+        }
+        for input in next_steering {
+            self.pending_steers.insert(input.submission_id.clone());
+        }
+        for input in next_follow_up {
+            self.pending_steers.remove(&input.submission_id);
+        }
+        if !next_steering.is_empty() {
+            self.steer_interrupt_guard = None;
+            return;
+        }
+        let mut acknowledged = false;
+        for previous in &self.steering {
+            acknowledged |= self.pending_steers.remove(&previous.submission_id);
+        }
+        if acknowledged && !self.interrupting {
+            self.steer_interrupt_guard = Some(now + STEER_INTERRUPT_GUARD_WINDOW);
+        }
+    }
+
+    fn note_steer_item_receipt(
+        &mut self,
+        submission_id: Option<&SubmissionId>,
+        item: &KnownItem,
+        now: Instant,
+    ) {
+        if !self.running()
+            || self.interrupting
+            || !self.steering.is_empty()
+            || !matches!(item, KnownItem::UserMessage { .. })
+        {
+            return;
+        }
+        if let Some(id) = submission_id
+            && self.pending_steers.remove(id)
+        {
+            self.steer_interrupt_guard = Some(now + STEER_INTERRUPT_GUARD_WINDOW);
+        }
+    }
+
+    fn clear_steer_guard(&mut self) {
+        self.pending_steers.clear();
+        self.steer_interrupt_guard = None;
+    }
+
+    pub(super) fn steer_interrupt_guard_active(&self, now: Instant) -> bool {
+        self.steer_interrupt_guard.is_some_and(|until| now <= until)
+    }
+
+    pub(super) fn try_ignore_steer_interrupt(&mut self, now: Instant) -> bool {
+        if !self.steer_interrupt_guard_active(now) {
+            self.steer_interrupt_guard = None;
+            return false;
+        }
+        self.steer_interrupt_guard = None;
+        self.notice = Some(STEER_INTERRUPT_NOTICE.into());
+        true
+    }
+
+    fn on_transition_extension(&mut self, name: &str, data: &serde_json::Value) {
+        let committed = name != "rewind.closed"
+            || data.get("committed").and_then(serde_json::Value::as_bool) == Some(true);
+        if committed {
+            self.clear_typeahead();
+        }
+    }
+
+    pub(super) fn clear_typeahead(&mut self) {
+        self.paste_burst.clear_after_explicit_paste();
+        self.jump = None;
+        self.armed = None;
+        self.composer.reset_escape();
+        self.discard_typeahead = true;
+    }
+
+    pub fn take_discard_typeahead(&mut self) -> bool {
+        std::mem::take(&mut self.discard_typeahead)
+    }
+
+    pub fn discard_typeahead_pending(&self) -> bool {
+        self.discard_typeahead
+    }
+
+    pub fn has_pending_paste_burst(&self) -> bool {
+        self.paste_burst.is_active()
+    }
+
+    pub fn flush_paste_burst(&mut self, now: Instant) -> bool {
+        let Some(text) = self.paste_burst.flush_if_due(now) else {
+            return false;
+        };
+        self.apply_unbracketed_paste(&text);
+        true
+    }
+
+    pub(super) fn flush_paste_burst_immediately(&mut self) {
+        if let Some(text) = self.paste_burst.flush_before_modified_input() {
+            self.apply_unbracketed_paste(&text);
+        }
+    }
+
+    pub(super) fn apply_unbracketed_paste(&mut self, text: &str) {
+        let normalized = paste::normalize(text);
+        if composer::should_collapse(&normalized) {
+            self.composer.insert_paste(&normalized);
+        } else if !normalized.is_empty() {
+            self.composer.insert(&normalized);
+        }
+        self.refresh_popups();
     }
 
     fn on_subagents_event(&mut self, data: serde_json::Value, now: Instant) {
@@ -1202,6 +1404,7 @@ impl App {
         self.resource_picker = None;
         self.clear_saved_refill();
         self.refilled = false;
+        self.command_usage.record(&name);
         self.run_command(name, action, arguments);
         true
     }
@@ -1256,6 +1459,10 @@ impl App {
         }
         let id = self.send(Op::UserInput { content, delivery });
         if running {
+            if delivery == InputDelivery::Steer {
+                self.pending_steers.insert(id.clone());
+                self.steer_interrupt_guard = None;
+            }
             self.drafts.insert(id, (draft, false));
         }
         if let Some(stash) = self.stash.take() {
@@ -1430,16 +1637,24 @@ impl App {
                 text.push("? on an empty draft shows the keyboard shortcuts".into());
                 self.transcript.info("Commands".into(), text.join("\n"));
             }
-            Action::Module if name == "permissions" && arguments.is_empty() => {
-                self.choose(
-                    "Permissions",
-                    String::new(),
-                    select::permissions(self.permission),
-                    "",
-                );
-            }
-            Action::Module => self.pick(Op::RunCommand { name, arguments }),
+            Action::Module => self.run_module_command(name, arguments),
         }
+    }
+
+    fn run_module_command(&mut self, name: String, arguments: String) {
+        if name == "permissions" && arguments.is_empty() {
+            self.choose(
+                "Permissions",
+                String::new(),
+                select::permissions(self.permission),
+                "",
+            );
+            return;
+        }
+        if name == "fork" {
+            self.clear_typeahead();
+        }
+        self.pick(Op::RunCommand { name, arguments });
     }
 
     fn close_prompt(&mut self, now: Instant) {
@@ -1511,13 +1726,118 @@ impl App {
             return;
         }
         self.menu_dismissed = None;
-        let matches = commands::search(&self.commands, query);
+        let matches = commands::search_ranked(&self.commands, query, &self.command_usage);
         let selected = self
             .menu
             .as_ref()
             .map_or(0, |menu| menu.selected)
             .min(matches.len().saturating_sub(1));
         self.menu = Some(Menu { matches, selected });
+    }
+
+    pub(super) fn refresh_popups(&mut self) {
+        self.refresh_mention();
+        self.refresh_menu();
+        self.refresh_arg_menu();
+    }
+
+    pub(super) fn refresh_arg_menu(&mut self) {
+        let text = self.composer.text();
+        let recalled = self
+            .browsing
+            .is_some_and(|(_, revision)| revision == self.composer.revision());
+        if self.menu.is_some() || self.mention.is_some() || recalled {
+            self.arg_menu = None;
+            if self.arg_menu_dismissed.as_deref() != Some(text) {
+                self.arg_menu_dismissed = None;
+            }
+            return;
+        }
+        if self.arg_menu_dismissed.as_deref() == Some(text) {
+            self.arg_menu = None;
+            return;
+        }
+        self.arg_menu_dismissed = None;
+        let levels = self
+            .session
+            .model
+            .as_ref()
+            .map(|model| model.thinking_levels.as_slice());
+        let Some(completion) = commands::argument_completion(
+            &self.commands,
+            text,
+            self.composer.cursor(),
+            &self.models,
+            levels,
+        ) else {
+            self.arg_menu = None;
+            return;
+        };
+        let previous = self
+            .arg_menu
+            .as_ref()
+            .and_then(|menu| menu.completion.choices.get(menu.selected))
+            .map(|choice| choice.value.as_str());
+        let selected = previous
+            .and_then(|value| completion.choices.iter().position(|c| c.value == value))
+            .unwrap_or(0);
+        self.arg_menu = Some(ArgMenu {
+            completion,
+            selected,
+        });
+    }
+
+    fn accept_arg_menu(&mut self) -> Option<Exit> {
+        let menu = self.arg_menu.take()?;
+        let choice = menu.completion.choices.get(menu.selected)?;
+        self.composer
+            .replace_text(menu.completion.range, &choice.value);
+        self.arg_menu_dismissed = Some(self.composer.text().to_owned());
+        Some(Exit::Running)
+    }
+
+    fn move_arg_menu(&mut self, key: &KeyEvent) -> bool {
+        let Some(menu) = self.arg_menu.as_mut() else {
+            return false;
+        };
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        let count = menu.completion.choices.len().max(1);
+        if key.code == KeyCode::Up || (control && key.code == KeyCode::Char('p')) {
+            menu.selected = (menu.selected + count - 1) % count;
+            true
+        } else if key.code == KeyCode::Down || (control && key.code == KeyCode::Char('n')) {
+            menu.selected = (menu.selected + 1) % count;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn run_arg_menu(&mut self) -> Option<Exit> {
+        self.accept_arg_menu()?;
+        self.submit(InputDelivery::FollowUp);
+        Some(if std::mem::take(&mut self.quit) {
+            Exit::Quit
+        } else {
+            Exit::Running
+        })
+    }
+
+    fn arg_menu_key(&mut self, key: &KeyEvent) -> Option<Exit> {
+        self.arg_menu.as_ref()?;
+        if self.move_arg_menu(key) {
+            return Some(Exit::Running);
+        }
+        match key.code {
+            KeyCode::Tab if key.modifiers.is_empty() => self.accept_arg_menu(),
+            KeyCode::Enter if key.modifiers.is_empty() => self.run_arg_menu(),
+            KeyCode::Esc => {
+                self.arg_menu_dismissed = Some(self.composer.text().to_owned());
+                self.arg_menu = None;
+                Some(Exit::Running)
+            }
+            _ => None,
+        }
     }
 
     /// Menu keys come before queueing: Tab completes, Enter runs the selection.
@@ -1577,6 +1897,9 @@ impl App {
 
     fn retract(&mut self, submission_ids: Vec<SubmissionId>, mode: Backfill) {
         if !submission_ids.is_empty() {
+            for id in &submission_ids {
+                self.pending_steers.remove(id);
+            }
             self.send(Op::Retract { submission_ids });
             self.backfills.push_back(mode);
         }
@@ -1589,19 +1912,26 @@ impl App {
             .collect()
     }
 
+    fn escape_running(&mut self, now: Instant) {
+        if self.interrupting {
+            let ids = [Self::ids(&self.steering), Self::ids(&self.follow_up)].concat();
+            self.retract(ids, Backfill::Merge);
+            return;
+        }
+        if self.try_ignore_steer_interrupt(now) {
+            return;
+        }
+        if self.steering.is_empty() {
+            self.retract(Self::ids(&self.follow_up), Backfill::Merge);
+        }
+        self.interrupt();
+    }
+
     /// The `input.md` Esc rules: pending steering is applied by interrupting; without it the
     /// follow-ups come back to the draft; a second Esc while waiting restores the steering too.
     fn escape(&mut self, armed: Option<Armed>, now: Instant) {
         if self.running() {
-            if self.interrupting {
-                let ids = [Self::ids(&self.steering), Self::ids(&self.follow_up)].concat();
-                self.retract(ids, Backfill::Merge);
-            } else if !self.steering.is_empty() {
-                self.interrupt();
-            } else {
-                self.retract(Self::ids(&self.follow_up), Backfill::Merge);
-                self.interrupt();
-            }
+            self.escape_running(now);
         } else if self.composer.text().trim_start().starts_with('!') {
             self.composer.clear();
             self.browsing = None;
@@ -2335,6 +2665,7 @@ impl App {
         self.composer.restore_parts(&text, images, &self.resources);
         self.browsing = None;
         self.refresh_menu();
+        self.refresh_arg_menu();
     }
     fn clear_saved_refill(&mut self) {
         if std::mem::take(&mut self.saved_refill) {
@@ -2356,7 +2687,7 @@ impl App {
         if key.code != KeyCode::Esc || !ready {
             self.composer.reset_escape();
         }
-        if self.should_interrupt_idle_goal(modal, selecting, key) {
+        if self.should_interrupt_idle_goal(modal, selecting, key, now) {
             self.send(Op::InterruptIdle);
         }
         let images = self.composer.image_count();
@@ -2503,13 +2834,14 @@ impl App {
             Some(paste::Clipboard::Text(text)) => self.paste(&text),
             None => self.notice = Some("Clipboard has no supported image or text".into()),
         }
-        self.refresh_mention();
-        self.refresh_menu();
+        self.refresh_popups();
     }
 
     /// Bracketed paste: normalized, image paths become attachments, long text collapses.
     pub fn paste(&mut self, text: &str) {
         self.selection.clear();
+        self.flush_paste_burst_immediately();
+        self.paste_burst.clear_after_explicit_paste();
         if self.theme_picker.is_some() {
             for ch in text.chars().filter(|ch| !ch.is_control()) {
                 self.key_inner(
@@ -2540,7 +2872,7 @@ impl App {
             resume.paste(&paste::normalize(text));
             return;
         }
-        if let Some((_, prompt)) = &mut self.prompt {
+        if let Some((_, _, prompt)) = &mut self.prompt {
             prompt.paste(&paste::normalize(text));
             return;
         }
@@ -2556,13 +2888,12 @@ impl App {
         } else if !text.is_empty() {
             self.composer.insert(&text);
         }
-        self.refresh_mention();
-        self.refresh_menu();
+        self.refresh_popups();
     }
 
     fn composer_rows(&self) -> usize {
         let rows = (self.height / 2).max(1);
-        if self.menu.is_some() || self.mention.is_some() {
+        if self.menu.is_some() || self.arg_menu.is_some() || self.mention.is_some() {
             rows.min(
                 (self.height * 2 / 3)
                     .max(8)
@@ -2707,7 +3038,7 @@ impl App {
         if self.side_visible
             && let Some(mut side) = self.side.take()
         {
-            let main_status = if matches!(&self.prompt, Some((_, Prompt::Permission(_)))) {
+            let main_status = if matches!(&self.prompt, Some((_, _, Prompt::Permission(_)))) {
                 "needs approval"
             } else if self.prompt.is_some() {
                 "needs input"
@@ -3060,7 +3391,7 @@ impl App {
             ));
             return (lines, None);
         }
-        if let Some((_, prompt)) = &mut self.prompt {
+        if let Some((_, _, prompt)) = &mut self.prompt {
             let top = lines.len();
             let (rows, cursor) = prompt.render(self.width, self.height, &self.theme);
             lines.extend(rows);
@@ -3113,79 +3444,7 @@ impl App {
             + usize::from(self.retry_countdown.is_some())
             + usize::from(self.composer.escape_pending());
         let menu_height = budget.saturating_sub(rendered.lines.len() + footer);
-        if let Some(menu) = &self.menu {
-            lines.extend(commands::popup(
-                &self.commands,
-                &menu.matches,
-                menu.selected,
-                self.composer
-                    .text()
-                    .trim_start()
-                    .strip_prefix('/')
-                    .unwrap_or_default(),
-                self.width,
-                menu_height,
-                &self.theme,
-            ));
-        } else if let Some(mention) = &self.mention {
-            let files = !mention.skills && self.resource_picker.is_none();
-            let loading = files
-                && ((self.index_state != IndexState::Idle && self.index.is_none())
-                    || self.index.as_ref().is_some_and(Index::pending));
-            let warning = self
-                .index
-                .as_ref()
-                .filter(|_| files)
-                .and_then(|index| index.warning.as_deref());
-            let status = if let Some(warning) = warning {
-                warning.into()
-            } else if loading {
-                format!(
-                    "Scanning… {} paths",
-                    self.index.as_ref().map_or(0, Index::discovered)
-                )
-            } else if mention.matches.is_empty() {
-                if mention.skills {
-                    "No matching skills"
-                } else {
-                    "No matches"
-                }
-                .into()
-            } else if mention.skills {
-                mention
-                    .matches
-                    .get(mention.selected)
-                    .and_then(|m| m.resource.as_ref())
-                    .map_or(String::new(), |r| {
-                        format!("{} · {}", r.description, r.path.as_deref().unwrap_or(""))
-                    })
-            } else {
-                let resources = mention
-                    .matches
-                    .iter()
-                    .filter(|m| m.resource.is_some())
-                    .count();
-                format!(
-                    "{} matches",
-                    resources
-                        + self
-                            .index
-                            .as_ref()
-                            .filter(|_| files)
-                            .map_or(0, Index::match_count)
-                )
-            };
-            lines.extend(mentions::popup(
-                &mention.matches,
-                mention.selected,
-                mention.skills,
-                self.search_mode,
-                &status,
-                self.width,
-                menu_height,
-                &self.theme,
-            ));
-        }
+        lines.extend(self.render_popup(menu_height));
         lines.push(self.rule(rendered.above, "↑"));
         let top = lines.len();
         lines.extend(rendered.lines);
@@ -3223,24 +3482,11 @@ impl App {
                 &[Span::raw("  ")],
             ));
         }
-        if self.menu.is_none() && self.mention.is_none() && self.help {
+        if self.menu.is_none() && self.arg_menu.is_none() && self.mention.is_none() && self.help {
             lines.extend(self.help_lines());
         }
         // An open menu takes the status line's row for its keys.
-        let keys: Option<&[(&str, &str)]> = match (&self.menu, &self.mention) {
-            (Some(_), _) => Some(&[("tab", "complete"), ("enter", "run"), ("esc", "close")]),
-            (_, Some(mention)) if mention.skills => {
-                Some(&[("tab/enter", "insert"), ("esc", "close")])
-            }
-            (_, Some(_)) => Some(&[
-                ("tab", "open/complete"),
-                ("enter", "insert"),
-                ("shift+tab", "filter"),
-                ("esc", "close"),
-            ]),
-            _ => None,
-        };
-        lines.push(match keys {
+        lines.push(match self.popup_hints() {
             Some(pairs) => sheet::hints(&self.theme, pairs, None, self.width),
             None => status::line(&self.status_line, &self.snapshot(), self.width, &self.theme),
         });
@@ -3257,5 +3503,119 @@ impl App {
         }
         let (row, column) = rendered.cursor;
         (lines, Some((top + row, column)))
+    }
+
+    fn popup_hints(&self) -> Option<&'static [(&'static str, &'static str)]> {
+        if self.menu.is_some() || self.arg_menu.is_some() {
+            Some(&[("tab", "complete"), ("enter", "run"), ("esc", "close")])
+        } else if let Some(mention) = &self.mention {
+            if mention.skills {
+                Some(&[("tab/enter", "insert"), ("esc", "close")])
+            } else {
+                Some(&[
+                    ("tab", "open/complete"),
+                    ("enter", "insert"),
+                    ("shift+tab", "filter"),
+                    ("esc", "close"),
+                ])
+            }
+        } else {
+            None
+        }
+    }
+
+    fn render_popup(&self, menu_height: usize) -> Vec<Line<'static>> {
+        if let Some(menu) = &self.menu {
+            return commands::popup(
+                &self.commands,
+                &menu.matches,
+                menu.selected,
+                self.composer
+                    .text()
+                    .trim_start()
+                    .strip_prefix('/')
+                    .unwrap_or_default(),
+                self.width,
+                menu_height,
+                &self.theme,
+            );
+        }
+        if let Some(arg_menu) = &self.arg_menu {
+            return commands::argument_popup(
+                &arg_menu.completion,
+                arg_menu.selected,
+                self.width,
+                menu_height,
+                &self.theme,
+            );
+        }
+        if let Some(mention) = &self.mention {
+            return self.render_mention_popup(mention, menu_height);
+        }
+        Vec::new()
+    }
+
+    fn mention_popup_status(&self, mention: &Mention, files: bool) -> String {
+        let loading = files
+            && ((self.index_state != IndexState::Idle && self.index.is_none())
+                || self.index.as_ref().is_some_and(Index::pending));
+        let warning = self
+            .index
+            .as_ref()
+            .filter(|_| files)
+            .and_then(|index| index.warning.as_deref());
+        if let Some(warning) = warning {
+            warning.into()
+        } else if loading {
+            format!(
+                "Scanning… {} paths",
+                self.index.as_ref().map_or(0, Index::discovered)
+            )
+        } else if mention.matches.is_empty() {
+            if mention.skills {
+                "No matching skills"
+            } else {
+                "No matches"
+            }
+            .into()
+        } else if mention.skills {
+            mention
+                .matches
+                .get(mention.selected)
+                .and_then(|m| m.resource.as_ref())
+                .map_or(String::new(), |r| {
+                    format!("{} · {}", r.description, r.path.as_deref().unwrap_or(""))
+                })
+        } else {
+            let resources = mention
+                .matches
+                .iter()
+                .filter(|m| m.resource.is_some())
+                .count();
+            format!(
+                "{} matches",
+                resources
+                    + self
+                        .index
+                        .as_ref()
+                        .filter(|_| files)
+                        .map_or(0, Index::match_count)
+            )
+        }
+    }
+
+    fn render_mention_popup(&self, mention: &Mention, menu_height: usize) -> Vec<Line<'static>> {
+        let files = !mention.skills && self.resource_picker.is_none();
+        let status = self.mention_popup_status(mention, files);
+        mentions::popup(
+            &mention.matches,
+            mention.selected,
+            mention.skills,
+            self.search_mode,
+            &status,
+            self.width,
+            menu_height,
+            &self.theme,
+        )
     }
 }

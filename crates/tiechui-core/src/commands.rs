@@ -26,7 +26,19 @@ struct Host {
     session_path: Option<PathBuf>,
     lifetime: CancellationToken,
 }
+fn scope_turn_id(scope: &str) -> String {
+    if scope.starts_with("side-") {
+        scope.to_owned()
+    } else {
+        format!("command-{scope}")
+    }
+}
+
 impl Host {
+    fn is_aborted(&self, cancel: &CancellationToken) -> bool {
+        cancel.is_cancelled() || self.lifetime.is_cancelled()
+    }
+
     fn send(&self, request: Request) -> Result<(), ToolError> {
         let request = match self.epoch {
             Some(epoch) => Request::Scoped(epoch, Box::new(request)),
@@ -64,7 +76,7 @@ impl CommandHost for Host {
         mut call: ToolCall,
         cancel: CancellationToken,
     ) -> Result<ToolOutput, ToolError> {
-        if cancel.is_cancelled() || self.lifetime.is_cancelled() {
+        if self.is_aborted(&cancel) {
             return Err(ToolError("Operation aborted".into()));
         }
         call.id = format!("command-{scope}-{}", call.id);
@@ -102,7 +114,7 @@ impl CommandHost for Host {
             epoch: self.epoch.unwrap_or(SessionEpoch(0)),
             scope: ExecutionScope {
                 thread_id: ThreadId(self.branch.session_id.clone()),
-                turn_id: TurnId(format!("command-{scope}")),
+                turn_id: TurnId(scope_turn_id(scope)),
             },
             origin: Default::default(),
         };
@@ -161,6 +173,41 @@ impl CommandHost for Host {
             .boxed())
     }
 
+    async fn before_request(
+        &self,
+        scope: &str,
+        cancel: CancellationToken,
+    ) -> Result<tiechui_plugin_api::LifecycleOutcome, ToolError> {
+        if self.is_aborted(&cancel) {
+            return Err(ToolError("Operation aborted".into()));
+        }
+        let ctx = tiechui_plugin_api::LifecycleContext {
+            session_id: self.branch.session_id.clone(),
+            turn_id: scope_turn_id(scope),
+            cwd: self.branch.cwd.clone(),
+            transcript_path: None,
+            model: self
+                .model
+                .as_ref()
+                .map(|m| m.model.id.clone())
+                .unwrap_or_default(),
+        };
+        let mut merged = tiechui_plugin_api::LifecycleOutcome::default();
+        for interceptor in self.registry.lifecycle_interceptors() {
+            if self.is_aborted(&cancel) {
+                return Err(ToolError("Operation aborted".into()));
+            }
+            let out = interceptor
+                .on_event(&LifecycleEvent::BeforeSideRequest, &ctx, cancel.clone())
+                .await?;
+            merged.context.extend(out.context);
+            merged.diagnostics.extend(out.diagnostics);
+            merged.stop = merged.stop.or(out.stop);
+            merged.block = merged.block.or(out.block);
+        }
+        Ok(merged)
+    }
+
     async fn ask(
         &self,
         request: ApprovalRequest,
@@ -176,6 +223,8 @@ impl CommandHost for Host {
         self.send(Request::Prompt(interactions::Message::Ask(Box::new(
             interactions::Prompt {
                 id: id.clone(),
+                turn_id: None,
+                bind_active_turn: false,
                 request,
                 reply,
             },
@@ -354,6 +403,17 @@ impl SessionActor {
         Ok(())
     }
 
+    fn update_prompt(&mut self, id: ApprovalId, request: ApprovalRequest) {
+        self.prompts.update(&id, request.clone());
+        if let Some(head) = self.prompts.head().filter(|prompt| prompt.id == id) {
+            self.emit(EventKind::ApprovalRequested {
+                turn_id: head.turn_id.clone(),
+                approval_id: id,
+                request,
+            });
+        }
+    }
+
     pub(super) async fn command_request(&mut self, request: Request) {
         let Request::Scoped(epoch, request) = request else {
             return;
@@ -365,17 +425,8 @@ impl SessionActor {
             Request::Apply(effect, reply) => {
                 let _ = reply.send(self.effect(effect).await.map_err(ToolError));
             }
-            Request::Prompt(message) => self.interaction(Some(message)),
-            Request::Update(id, request) => {
-                self.prompts.update(&id, request.clone());
-                if self.shown().as_ref() == Some(&id) {
-                    self.emit(EventKind::ApprovalRequested {
-                        turn_id: None,
-                        approval_id: id,
-                        request,
-                    });
-                }
-            }
+            Request::Prompt(message) => self.enqueue_prompt(message),
+            Request::Update(id, request) => self.update_prompt(id, request),
             Request::Finished(name, result) => match result {
                 Ok(text) => self.emit(EventKind::CommandOutput { name, text }),
                 Err(error) => self.emit(EventKind::Error { message: error.0 }),
@@ -534,14 +585,9 @@ impl SessionActor {
                             interactions::Message::Ask(prompt) => { owned.insert(prompt.id.clone()); }
                             interactions::Message::Withdraw(id) => { owned.remove(id); }
                         }
-                        self.interaction(Some(message));
+                        self.enqueue_prompt(message);
                     }
-                    Some(Request::Update(id, request)) => {
-                        self.prompts.update(&id, request.clone());
-                        if self.shown().as_ref() == Some(&id) {
-                            self.emit(EventKind::ApprovalRequested { turn_id: None, approval_id: id, request });
-                        }
-                    }
+                    Some(Request::Update(id, request)) => self.update_prompt(id, request),
                     Some(Request::Apply(effect, reply)) => { let _ = reply.send(self.effect(effect).await.map_err(ToolError)); }
                     None => break Err(ToolError("Command closed".into())),
                 },
@@ -549,8 +595,8 @@ impl SessionActor {
                 message = interactions::next(&mut self.inbox) => self.interaction(message),
                 submission = self.ops.recv() => match submission {
                     Some(submission) if self.accepts(&submission) => match submission.op {
-                        Op::ApprovalResponse { approval_id, decision } => {
-                            let shown = self.shown(); self.prompts.answer(&approval_id, decision); self.publish_prompts(shown);
+                        Op::ApprovalResponse { approval_id, turn_id, decision } => {
+                            self.answer_prompt(&approval_id, turn_id.as_ref(), decision);
                         }
                         Op::InputState { blocked } => self.input_blocked = blocked,
                         _ => self.emit(EventKind::Error { message: "Finish or cancel the open command before sending input or changing the session.".into() }),

@@ -85,6 +85,13 @@ pub trait CommandHost: Send + Sync {
     ) -> Result<ModelStream, ToolError> {
         Err(ToolError("Model calls are unavailable".into()))
     }
+    async fn before_request(
+        &self,
+        _scope: &str,
+        _cancel: CancellationToken,
+    ) -> Result<crate::LifecycleOutcome, ToolError> {
+        Ok(crate::LifecycleOutcome::default())
+    }
     async fn ask(
         &self,
         request: ApprovalRequest,

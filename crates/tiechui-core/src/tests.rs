@@ -238,6 +238,32 @@ impl Harness {
         .await
     }
 
+    async fn with_interactions(
+        scripts: Vec<Script>,
+        retry: Arc<dyn RetryPolicy>,
+        schema: serde_json::Value,
+        configure: impl FnOnce(&mut Registry, &Interactions),
+    ) -> Self {
+        let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let home = root.path().join("home");
+        let cwd = root.path().to_path_buf();
+        Self::with_workspace_inner(
+            root,
+            home,
+            cwd,
+            scripts,
+            retry,
+            schema,
+            configure,
+            tiechui_plugin_api::CompactionConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            Default::default(),
+        )
+        .await
+    }
+
     async fn with_compaction(
         scripts: Vec<Script>,
         retry: Arc<dyn RetryPolicy>,
@@ -255,7 +281,7 @@ impl Harness {
             scripts,
             retry,
             schema,
-            configure,
+            move |registry, _| configure(registry),
             compaction,
             Default::default(),
         )
@@ -278,7 +304,7 @@ impl Harness {
             scripts,
             retry,
             json!({"type":"object"}),
-            configure,
+            move |registry, _| configure(registry),
             tiechui_plugin_api::CompactionConfig {
                 enabled: false,
                 ..Default::default()
@@ -302,7 +328,7 @@ impl Harness {
             scripts,
             Arc::new(BoundedRetry::default()),
             json!({"type":"object"}),
-            configure,
+            move |registry, _| configure(registry),
             tiechui_plugin_api::CompactionConfig {
                 enabled: false,
                 ..Default::default()
@@ -320,7 +346,7 @@ impl Harness {
         scripts: Vec<Script>,
         retry: Arc<dyn RetryPolicy>,
         schema: serde_json::Value,
-        configure: impl FnOnce(&mut Registry),
+        configure: impl FnOnce(&mut Registry, &Interactions),
         compaction: tiechui_plugin_api::CompactionConfig,
         session: tiechui_plugin_api::SessionBudgetConfig,
     ) -> Self {
@@ -359,8 +385,8 @@ impl Harness {
             "base\n".into(),
             "tool guidance".into(),
         ])));
-        configure(&mut registry);
         let (interactions, inbox) = Interactions::new();
+        configure(&mut registry, &interactions);
         let config = SessionConfig {
             compaction,
             session,
@@ -1797,31 +1823,37 @@ async fn prompts_show_one_at_a_time_and_end_when_withdrawn_answered_or_reset() {
     for pending in [&mut first, &mut second, &mut third] {
         assert!(futures::poll!(pending).is_pending());
     }
-    let shown = async |h: &mut Harness| {
-        let event = h
-            .until(|event| {
-                matches!(
-                    event,
-                    EventKind::ApprovalRequested { .. } | EventKind::ApprovalResolved { .. }
-                )
-            })
-            .await;
-        match event.event {
-            EventKind::ApprovalRequested {
-                approval_id,
-                request: ApprovalRequest::Elicitation { request, .. },
-                turn_id: None,
-            } => format!("shown {} {}", approval_id.0, request["message"]),
-            EventKind::ApprovalResolved { approval_id } => format!("resolved {}", approval_id.0),
-            other => format!("{other:?}"),
-        }
+    let next_prompt = async |h: &mut Harness| {
+        h.until(|event| {
+            matches!(
+                event,
+                EventKind::ApprovalRequested { .. } | EventKind::ApprovalResolved { .. }
+            )
+        })
+        .await
+        .event
     };
-    assert_eq!(shown(&mut h).await, "shown approval-1 \"first\"");
+    let EventKind::ApprovalRequested {
+        approval_id: first_id,
+        request: ApprovalRequest::Elicitation { request, .. },
+        turn_id: None,
+    } = next_prompt(&mut h).await
+    else {
+        panic!("expected first elicitation prompt");
+    };
+    assert_eq!(request["message"], "first");
+    let prefix = first_id
+        .0
+        .strip_suffix("-1")
+        .expect("approval id ends with -1")
+        .to_owned();
+    let second_id = ApprovalId(format!("{prefix}-2"));
     withdrawn.cancel();
     assert_eq!(second.await, None);
-    for approval_id in ["approval-2", "approval-1"] {
+    for approval_id in [second_id, first_id.clone()] {
         h.send(Op::ApprovalResponse {
-            approval_id: ApprovalId(approval_id.into()),
+            approval_id,
+            turn_id: None,
             decision: ApprovalDecision::Accept { content: None },
         })
         .await;
@@ -1830,11 +1862,30 @@ async fn prompts_show_one_at_a_time_and_end_when_withdrawn_answered_or_reset() {
         first.await,
         Some(ApprovalDecision::Accept { content: None })
     );
-    assert_eq!(shown(&mut h).await, "resolved approval-1");
-    assert_eq!(shown(&mut h).await, "shown approval-3 \"third\"");
+    assert_eq!(
+        next_prompt(&mut h).await,
+        EventKind::ApprovalResolved {
+            approval_id: first_id
+        }
+    );
+    let EventKind::ApprovalRequested {
+        approval_id: third_id,
+        request: ApprovalRequest::Elicitation { request, .. },
+        turn_id: None,
+    } = next_prompt(&mut h).await
+    else {
+        panic!("expected third elicitation prompt");
+    };
+    assert_eq!(request["message"], "third");
+    assert_eq!(third_id.0, format!("{prefix}-3"));
     h.send(Op::Reload).await;
     assert_eq!(third.await, Some(ApprovalDecision::Cancel));
-    assert_eq!(shown(&mut h).await, "resolved approval-3");
+    assert_eq!(
+        next_prompt(&mut h).await,
+        EventKind::ApprovalResolved {
+            approval_id: third_id
+        }
+    );
     h.stop().await;
 }
 
@@ -3052,4 +3103,314 @@ async fn legacy_native_session_replays_turn_models_from_assistant_messages() {
     assert_eq!(models, vec![Some("mock-model"), Some("mock-model-2")]);
     shutdown.cancel();
     let _ = handle.task.await;
+}
+
+#[tokio::test]
+async fn rules_mode_preflights_blind_write_before_approval_without_existence_oracle() {
+    use tiechui_module_permissions::{
+        ApprovalDecision, ApprovalRequest, ApprovalRequester, PermissionsModule,
+    };
+    use tiechui_plugin_api::{Module, ModuleConfig, PermissionMode};
+
+    struct CountingRequester {
+        surfaces: Mutex<Vec<String>>,
+        allow: Mutex<bool>,
+    }
+
+    #[async_trait]
+    impl ApprovalRequester for CountingRequester {
+        async fn request(
+            &self,
+            request: ApprovalRequest,
+            _: CancellationToken,
+        ) -> Result<ApprovalDecision, ToolError> {
+            self.surfaces.lock().unwrap().push(request.surface);
+            if *self.allow.lock().unwrap() {
+                Ok(ApprovalDecision::AllowOnce)
+            } else {
+                Ok(ApprovalDecision::Deny { reason: None })
+            }
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let cwd = root.path().join("work");
+    let home = root.path().join("home");
+    let tiechui_home = root.path().join("custom-home");
+    std::fs::create_dir_all(&cwd).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&tiechui_home).unwrap();
+
+    let existing = cwd.join("existing.txt");
+    let denied = cwd.join("denied.txt");
+    let env_file = cwd.join(".env");
+    let home_config = tiechui_home.join("config.toml");
+    let outside = root.path().join("outside.txt");
+    std::fs::write(&existing, "original\n").unwrap();
+    std::fs::write(&denied, "original\n").unwrap();
+    std::fs::write(&env_file, "SECRET=1\n").unwrap();
+    std::fs::write(&home_config, "x = 1\n").unwrap();
+    std::fs::write(&outside, "outside\n").unwrap();
+
+    let requester = Arc::new(CountingRequester {
+        surfaces: Mutex::new(Vec::new()),
+        allow: Mutex::new(false),
+    });
+
+    let mut registry = Registry::default();
+    tiechui_module_editing::EditingModule
+        .register(&mut registry, &ModuleConfig::default())
+        .unwrap();
+    let mut config = ModuleConfig::default();
+    config.permissions.project_rules = serde_json::from_value(json!([
+        {"surface":"path_write","pattern":"denied.txt","action":"deny"}
+    ]))
+    .unwrap();
+    PermissionsModule::with_requester(cwd.clone(), home, requester.clone())
+        .with_mode(PermissionMode::Rules)
+        .with_tiechui_home(&tiechui_home)
+        .register(&mut registry, &config)
+        .unwrap();
+
+    let registry = Arc::new(registry);
+    let scheduler = Arc::new(ToolScheduler::default());
+    let ctx = ToolContext {
+        invoker: Some(Arc::new(interception::Invoker {
+            registry: registry.clone(),
+            scheduler: scheduler.clone(),
+            model: None,
+            providers: BTreeMap::new(),
+            session_path: None,
+        })),
+        branch: Default::default(),
+        parent_session: None,
+        cwd: cwd.clone(),
+        cancel: CancellationToken::new(),
+        updates: Arc::new(|_| {}),
+        append_entry: Arc::new(|_| Ok(())),
+        epoch: SessionEpoch(0),
+        scope: ExecutionScope {
+            thread_id: ThreadId("preflight-test".into()),
+            turn_id: TurnId("turn-1".into()),
+        },
+        origin: Default::default(),
+    };
+
+    let call = |id: &str, name: &str, arguments: serde_json::Value| ToolCall {
+        id: id.into(),
+        name: name.into(),
+        arguments,
+        opaque: None,
+    };
+    let output_text = |output: &ToolOutput| -> String {
+        match output.content.first() {
+            Some(Content::Text { text, .. }) => text.clone(),
+            other => panic!("expected text content, got {other:?}"),
+        }
+    };
+
+    let out = interception::execute_call(
+        &registry,
+        &scheduler,
+        call(
+            "blind",
+            "write",
+            json!({"path":"existing.txt","content":"clobber"}),
+        ),
+        ctx.clone(),
+    )
+    .await;
+    assert!(out.is_error);
+    assert!(
+        output_text(&out).contains("File has not been read yet"),
+        "{}",
+        output_text(&out)
+    );
+    assert!(requester.surfaces.lock().unwrap().is_empty());
+    assert_eq!(std::fs::read_to_string(&existing).unwrap(), "original\n");
+
+    let out = interception::execute_call(
+        &registry,
+        &scheduler,
+        call(
+            "hard-deny",
+            "write",
+            json!({"path":"denied.txt","content":"clobber"}),
+        ),
+        ctx.clone(),
+    )
+    .await;
+    assert!(out.is_error);
+    assert!(
+        output_text(&out).contains("Denied by policy"),
+        "{}",
+        output_text(&out)
+    );
+    assert!(requester.surfaces.lock().unwrap().is_empty());
+    assert_eq!(std::fs::read_to_string(&denied).unwrap(), "original\n");
+
+    for (id, path, expected_surface, file, expected_disk) in [
+        ("env", ".env", "protected_path", &env_file, "SECRET=1\n"),
+        (
+            "home-cfg",
+            home_config.to_str().unwrap(),
+            "protected_path",
+            &home_config,
+            "x = 1\n",
+        ),
+        (
+            "outside",
+            "../outside.txt",
+            "external_directory_write",
+            &outside,
+            "outside\n",
+        ),
+    ] {
+        requester.surfaces.lock().unwrap().clear();
+        let out = interception::execute_call(
+            &registry,
+            &scheduler,
+            call(id, "write", json!({"path":path,"content":"clobber"})),
+            ctx.clone(),
+        )
+        .await;
+        assert!(out.is_error);
+        let text = output_text(&out);
+        assert!(
+            !text.contains("File has not been read yet"),
+            "{id} leaked existence: {text}"
+        );
+        assert_eq!(
+            *requester.surfaces.lock().unwrap(),
+            vec![expected_surface.to_string()],
+            "{id}"
+        );
+        assert_eq!(std::fs::read_to_string(file).unwrap(), expected_disk);
+    }
+
+    requester.surfaces.lock().unwrap().clear();
+    *requester.allow.lock().unwrap() = true;
+    let out = interception::execute_call(
+        &registry,
+        &scheduler,
+        call(
+            "new",
+            "write",
+            json!({"path":"new.txt","content":"created"}),
+        ),
+        ctx.clone(),
+    )
+    .await;
+    assert!(!out.is_error, "{}", output_text(&out));
+    assert_eq!(
+        *requester.surfaces.lock().unwrap(),
+        vec!["write".to_string()]
+    );
+    assert_eq!(
+        std::fs::read_to_string(cwd.join("new.txt")).unwrap(),
+        "created"
+    );
+
+    requester.surfaces.lock().unwrap().clear();
+    let out = interception::execute_call(
+        &registry,
+        &scheduler,
+        call("read", "read", json!({"path":"existing.txt"})),
+        ctx.clone(),
+    )
+    .await;
+    assert!(!out.is_error, "{}", output_text(&out));
+    assert!(requester.surfaces.lock().unwrap().is_empty());
+
+    let out = interception::execute_call(
+        &registry,
+        &scheduler,
+        call(
+            "write-after-read",
+            "write",
+            json!({"path":"existing.txt","content":"updated\n"}),
+        ),
+        ctx,
+    )
+    .await;
+    assert!(!out.is_error, "{}", output_text(&out));
+    assert_eq!(
+        *requester.surfaces.lock().unwrap(),
+        vec!["write".to_string()]
+    );
+    assert_eq!(std::fs::read_to_string(&existing).unwrap(), "updated\n");
+}
+
+#[tokio::test]
+async fn explicit_none_turn_prompt_survives_main_interrupt_and_rejects_main_turn_id() {
+    let (_release, wait) = oneshot::channel();
+    let mut h = Harness::new(vec![Script {
+        error: None,
+        steps: vec![Step::Wait(wait)].into(),
+    }])
+    .await;
+    h.input("main-task", InputDelivery::FollowUp).await;
+    let main_turn = h.started_turn().await;
+    h.request().await;
+
+    let interactions = h.interactions.clone();
+    let mut elicit = Box::pin(interactions.ask_for_turn(
+        None,
+        ApprovalRequest::Elicitation {
+            server: "srv".into(),
+            request: json!({"message": "Ambiguous?"}),
+        },
+        CancellationToken::new(),
+    ));
+    assert!(futures::poll!(&mut elicit).is_pending());
+
+    let asked = h
+        .until(|ev| matches!(ev, EventKind::ApprovalRequested { .. }))
+        .await;
+    let EventKind::ApprovalRequested {
+        turn_id,
+        approval_id,
+        ..
+    } = asked.event
+    else {
+        unreachable!()
+    };
+    assert_eq!(turn_id, None);
+
+    h.send(Op::Interrupt {
+        turn_id: main_turn.clone(),
+    })
+    .await;
+    h.end(TurnStatus::Interrupted).await;
+    assert!(futures::poll!(&mut elicit).is_pending());
+    assert!(!h.seen.iter().any(|ev| matches!(
+        &ev.event,
+        EventKind::ApprovalResolved { approval_id: resolved } if resolved == &approval_id
+    )));
+
+    h.send(Op::ApprovalResponse {
+        approval_id: approval_id.clone(),
+        turn_id: Some(main_turn.clone()),
+        decision: ApprovalDecision::Accept { content: None },
+    })
+    .await;
+    let err = h
+        .until(|ev| matches!(ev, EventKind::Error { message } if message.contains(&approval_id.0)))
+        .await;
+    assert!(
+        matches!(&err.event, EventKind::Error { message } if message.contains("none") && message.contains(&main_turn.0))
+    );
+    assert!(futures::poll!(&mut elicit).is_pending());
+
+    let expected = ApprovalDecision::Accept {
+        content: Some(json!({"ok": true})),
+    };
+    h.send(Op::ApprovalResponse {
+        approval_id,
+        turn_id: None,
+        decision: expected.clone(),
+    })
+    .await;
+    assert_eq!(elicit.await, Some(expected));
+    h.stop().await;
 }

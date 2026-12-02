@@ -7,6 +7,7 @@ mod runner;
 pub use config::{Handler, Hook, OnFailure, approve, edit, trust};
 pub use output::Outcome;
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -80,7 +81,7 @@ struct Runtime {
     tasks: Mutex<JoinSet<Outcome>>,
     limit: Arc<Semaphore>,
     shutdown: CancellationToken,
-    pending: Mutex<Outcome>,
+    pending: Mutex<BTreeMap<String, Outcome>>,
 }
 
 impl HooksModule {
@@ -106,7 +107,7 @@ impl HooksModule {
                 tasks: Mutex::new(JoinSet::new()),
                 limit: Arc::new(Semaphore::new(8)),
                 shutdown: CancellationToken::new(),
-                pending: Mutex::new(Outcome::default()),
+                pending: Mutex::new(BTreeMap::new()),
             }),
             diagnostics,
         })
@@ -312,6 +313,68 @@ impl Runtime {
         input["tool_input"] = call.arguments.clone();
         Ok(input)
     }
+    fn take_pending_for_turn(&self, turn_id: &str) -> Result<LifecycleOutcome, ToolError> {
+        let pending = self
+            .pending
+            .lock()
+            .map_err(|_| ToolError("Hook context unavailable".into()))?
+            .remove(turn_id)
+            .unwrap_or_default();
+        Ok(LifecycleOutcome {
+            context: pending.context,
+            stop: pending.stop,
+            block: None,
+            diagnostics: pending.diagnostics,
+        })
+    }
+
+    fn drain_before_request(&self, turn_id: &str) -> Result<LifecycleOutcome, ToolError> {
+        let mut pending = self
+            .pending
+            .lock()
+            .map_err(|_| ToolError("Hook context unavailable".into()))?
+            .remove(turn_id)
+            .unwrap_or_default();
+        let mut tasks = self
+            .tasks
+            .lock()
+            .map_err(|_| ToolError("Hook task state unavailable".into()))?;
+        while let Some(Ok(outcome)) = tasks.try_join_next() {
+            merge(&mut pending, outcome);
+        }
+        Ok(LifecycleOutcome {
+            context: pending.context,
+            stop: pending.stop,
+            block: None,
+            diagnostics: pending.diagnostics,
+        })
+    }
+
+    fn update_pending_for_event(
+        &self,
+        event: &LifecycleEvent,
+        turn_id: &str,
+    ) -> Result<(), ToolError> {
+        let mut pending = self
+            .pending
+            .lock()
+            .map_err(|_| ToolError("Hook context unavailable".into()))?;
+        match event {
+            LifecycleEvent::SessionStart { .. } | LifecycleEvent::SessionEnd => pending.clear(),
+            LifecycleEvent::BeforeStop { .. } => {
+                pending.remove(turn_id);
+            }
+            LifecycleEvent::UserInput { .. } => {
+                pending.retain(|id, _| {
+                    id == turn_id || id.starts_with("side-") || id.starts_with("command-")
+                });
+            }
+            LifecycleEvent::BeforeCompaction { .. }
+            | LifecycleEvent::BeforeRequest
+            | LifecycleEvent::BeforeSideRequest => {}
+        }
+        Ok(())
+    }
 }
 
 async fn execute(hook: &Hook, input: &str, cwd: &Path, cancel: CancellationToken) -> Outcome {
@@ -368,11 +431,15 @@ impl ToolInterceptor for Runtime {
             )
             .await?;
         audit(&ctx, Event::PreToolUse, &outcome)?;
-        self.pending
-            .lock()
-            .map_err(|_| ToolError("Hook context unavailable".into()))?
-            .context
-            .extend(outcome.context);
+        if !outcome.context.is_empty() {
+            self.pending
+                .lock()
+                .map_err(|_| ToolError("Hook context unavailable".into()))?
+                .entry(ctx.scope.turn_id.0.clone())
+                .or_default()
+                .context
+                .extend(outcome.context);
+        }
         Ok(if let Some(reason) = outcome.block {
             BeforeToolCall::Deny(reason)
         } else if let Some(input) = outcome.updated_input {
@@ -404,11 +471,14 @@ impl ToolInterceptor for Runtime {
             )
             .await?;
         audit(&ctx, Event::PostToolUse, &outcome)?;
-        if outcome.stop.is_some() {
+        if let Some(reason) = outcome.stop {
             self.pending
                 .lock()
                 .map_err(|_| ToolError("Hook context unavailable".into()))?
-                .stop = outcome.stop;
+                .entry(ctx.scope.turn_id.0.clone())
+                .or_default()
+                .stop
+                .get_or_insert(reason);
         }
         if outcome.context.is_empty() {
             return Ok(None);
@@ -446,6 +516,17 @@ impl ApprovalInterceptor for Runtime {
     }
 }
 
+fn prompt_text(content: &[InputContent]) -> String {
+    content
+        .iter()
+        .filter_map(|part| match part {
+            InputContent::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[async_trait]
 impl LifecycleInterceptor for Runtime {
     async fn on_event(
@@ -454,34 +535,22 @@ impl LifecycleInterceptor for Runtime {
         ctx: &LifecycleContext,
         cancel: CancellationToken,
     ) -> Result<LifecycleOutcome, ToolError> {
+        if matches!(event, LifecycleEvent::BeforeSideRequest) {
+            return self.take_pending_for_turn(&ctx.turn_id);
+        }
         *self
             .context
             .lock()
             .map_err(|_| ToolError("Hook context unavailable".into()))? = Some(ctx.clone());
         if matches!(event, LifecycleEvent::BeforeRequest) {
-            let mut pending = std::mem::take(
-                &mut *self
-                    .pending
-                    .lock()
-                    .map_err(|_| ToolError("Hook context unavailable".into()))?,
-            );
-            let mut tasks = self
-                .tasks
-                .lock()
-                .map_err(|_| ToolError("Hook task state unavailable".into()))?;
-            while let Some(Ok(outcome)) = tasks.try_join_next() {
-                merge(&mut pending, outcome);
-            }
-            return Ok(LifecycleOutcome {
-                context: pending.context,
-                stop: pending.stop,
-                block: None,
-                diagnostics: pending.diagnostics,
-            });
+            return self.drain_before_request(&ctx.turn_id);
         }
+        self.update_pending_for_event(event, &ctx.turn_id)?;
         let mut input = self.input(ctx);
         let (event, matcher) = match event {
-            LifecycleEvent::BeforeRequest => unreachable!("handled above"),
+            LifecycleEvent::BeforeRequest | LifecycleEvent::BeforeSideRequest => {
+                unreachable!("handled above")
+            }
             LifecycleEvent::SessionStart { resumed } => {
                 input.as_object_mut().map(|map| map.remove("turn_id"));
                 let source = if *resumed { "resume" } else { "startup" };
@@ -489,16 +558,7 @@ impl LifecycleInterceptor for Runtime {
                 (Event::SessionStart, Some(source))
             }
             LifecycleEvent::UserInput { content } => {
-                input["prompt"] = json!(
-                    content
-                        .iter()
-                        .filter_map(|part| match part {
-                            InputContent::Text { text } => Some(text.as_str()),
-                            _ => None,
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                );
+                input["prompt"] = json!(prompt_text(content));
                 (Event::UserPromptSubmit, None)
             }
             LifecycleEvent::BeforeCompaction { automatic } => {
@@ -539,6 +599,26 @@ impl LifecycleInterceptor for Runtime {
             diagnostics: outcome.diagnostics,
         })
     }
+
+    fn pending_stop(&self, turn_id: &str, take: bool) -> Result<Option<String>, ToolError> {
+        let mut pending = self
+            .pending
+            .lock()
+            .map_err(|_| ToolError("Hook context unavailable".into()))?;
+        if take {
+            let stop = pending
+                .get_mut(turn_id)
+                .and_then(|outcome| outcome.stop.take());
+            if stop.is_some() {
+                pending.remove(turn_id);
+            }
+            Ok(stop)
+        } else {
+            Ok(pending
+                .get(turn_id)
+                .and_then(|outcome| outcome.stop.clone()))
+        }
+    }
 }
 
 #[async_trait]
@@ -558,8 +638,8 @@ impl tiechui_plugin_api::Compactor for Runtime {
                 cancel,
             )
             .await?;
-        Ok(if outcome.stop.is_some() || outcome.block.is_some() {
-            tiechui_plugin_api::CompactionOutcome::Cancel
+        Ok(if let Some(reason) = outcome.stop.or(outcome.block) {
+            tiechui_plugin_api::CompactionOutcome::Stop(reason)
         } else {
             tiechui_plugin_api::CompactionOutcome::Continue
         })

@@ -155,6 +155,7 @@ pub struct Composer {
     escape: Option<std::time::Instant>,
     draft: Draft,
     undo: Vec<Draft>,
+    redo: Vec<Draft>,
     last_edit: Option<Edit>,
     kills: Vec<Fragment>,
     /// Range of the last yank and which kill it came from, for yank-pop.
@@ -240,6 +241,7 @@ impl Composer {
     pub fn clear(&mut self) -> Draft {
         let draft = std::mem::take(&mut self.draft);
         self.undo.clear();
+        self.redo.clear();
         self.last_edit = None;
         self.yanked = None;
         self.changed();
@@ -261,24 +263,67 @@ impl Composer {
         self.column = None;
     }
 
+    fn push_history(stack: &mut Vec<Draft>, draft: Draft) {
+        stack.push(draft);
+        if stack.len() > UNDO_LIMIT {
+            stack.remove(0);
+        }
+    }
+
     fn checkpoint(&mut self, edit: Edit) {
         if !(edit == Edit::Typing && self.last_edit == Some(Edit::Typing)) {
-            self.undo.push(self.draft.clone());
-            if self.undo.len() > UNDO_LIMIT {
-                self.undo.remove(0);
-            }
+            Self::push_history(&mut self.undo, self.draft.clone());
         }
+        self.redo.clear();
         self.last_edit = Some(edit);
         self.yanked = None;
     }
 
     pub fn undo(&mut self) {
         if let Some(draft) = self.undo.pop() {
-            self.draft = draft;
+            let current = std::mem::replace(&mut self.draft, draft);
+            Self::push_history(&mut self.redo, current);
             self.last_edit = None;
             self.yanked = None;
             self.changed();
         }
+    }
+
+    pub fn redo(&mut self) {
+        if let Some(draft) = self.redo.pop() {
+            let current = std::mem::replace(&mut self.draft, draft);
+            Self::push_history(&mut self.undo, current);
+            self.last_edit = None;
+            self.yanked = None;
+            self.changed();
+        }
+    }
+
+    /// Retroactively removes up to `chars` plain characters immediately before the cursor
+    /// (never crossing atomic elements) and folds away the redundant typing undo checkpoint.
+    pub fn take_retro_prefix(&mut self, chars: usize) -> Option<String> {
+        if chars == 0 || self.draft.cursor == 0 {
+            return None;
+        }
+        let cursor = self.draft.cursor;
+        let start = self.text()[..cursor]
+            .char_indices()
+            .rev()
+            .nth(chars - 1)
+            .map_or(0, |(idx, _)| idx);
+        let touches_element = self
+            .elements()
+            .iter()
+            .any(|e| e.range.start < cursor && e.range.end > start);
+        if touches_element || start == cursor {
+            return None;
+        }
+        let removed = self.replace(start..cursor, Fragment::default());
+        if self.undo.last() == Some(&self.draft) {
+            self.undo.pop();
+        }
+        self.last_edit = None;
+        Some(removed.text)
     }
 
     fn elements(&self) -> &[Element] {
@@ -1140,6 +1185,48 @@ mod tests {
         assert_eq!(c.text(), "ab");
         c.undo();
         assert_eq!(c.text(), "");
+    }
+
+    #[test]
+    fn redo_restores_undone_steps_elements_and_clears_on_new_edit() {
+        let mut c = Composer::default();
+        c.redo();
+        assert_eq!(c.text(), "");
+        let rev0 = c.revision();
+        c.undo();
+        assert_eq!(c.revision(), rev0);
+
+        for ch in ["a", "b", " ", "c"] {
+            c.insert(ch);
+        }
+        c.insert_paste(&"x".repeat(1001));
+        c.undo();
+        assert_eq!(c.text(), "ab c");
+        c.undo();
+        assert_eq!(c.text(), "ab ");
+        c.undo();
+        assert_eq!(c.text(), "ab");
+        assert_eq!(c.cursor(), 2);
+
+        c.redo();
+        assert_eq!(c.text(), "ab ");
+        assert_eq!(c.cursor(), 3);
+        c.redo();
+        assert_eq!(c.text(), "ab c");
+        assert_eq!(c.cursor(), 4);
+        c.redo();
+        assert_eq!(c.text(), "ab c[Pasted Content 1001 chars]");
+        assert_eq!(c.submission().0, format!("ab c{}", "x".repeat(1001)));
+
+        let rev_top = c.revision();
+        c.redo();
+        assert_eq!(c.revision(), rev_top);
+
+        c.undo();
+        assert_eq!(c.text(), "ab c");
+        c.insert("!");
+        c.redo();
+        assert_eq!(c.text(), "ab c!");
     }
 
     #[test]

@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tiechui_plugin_api::model::ToolSpec;
 use tiechui_plugin_api::process::{KillHandle, ProcessGroup};
-use tiechui_plugin_api::protocol::CommandInfo;
+use tiechui_plugin_api::protocol::{CommandInfo, TurnId};
 use tiechui_plugin_api::tools::ToolSource;
 use tiechui_plugin_api::{
     CancellationToken, Command, McpOrigin, McpServerDefinition, Module, ModuleConfig,
@@ -66,6 +66,7 @@ struct Server {
     tools: Vec<rmcp::model::Tool>,
     resources: bool,
     timeout: Duration,
+    active_turns: Arc<Mutex<Vec<TurnId>>>,
 }
 
 struct Inner {
@@ -78,6 +79,15 @@ struct Inner {
 }
 
 impl Inner {
+    pub(crate) fn active_turns(&self, name: &str) -> Arc<Mutex<Vec<TurnId>>> {
+        self.servers
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(name)
+            .map(|server| server.active_turns.clone())
+            .unwrap_or_default()
+    }
+
     pub(crate) fn track_group(self: &Arc<Self>, group: &mut ProcessGroup) {
         let id = self.next_group_id.fetch_add(1, Ordering::Relaxed);
         self.live_groups
@@ -662,6 +672,7 @@ fn register_server(
             tools,
             resources,
             timeout,
+            active_turns: Arc::new(Mutex::new(Vec::new())),
         },
     );
     drop(servers);
