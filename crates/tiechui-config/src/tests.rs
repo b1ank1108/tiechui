@@ -2199,3 +2199,176 @@ fn compaction_cold_threshold_ratio_defaults_off_and_validates_bounds() {
         assert_eq!(err.key, "compaction", "{invalid}: {err}");
     }
 }
+
+#[test]
+fn google_gemini_wire_round_trips_and_loads_alongside_existing_wires() {
+    for (wire, json) in [
+        (Wire::AnthropicMessages, "\"anthropic-messages\""),
+        (Wire::OpenaiCompletions, "\"openai-completions\""),
+        (Wire::OpenaiResponses, "\"openai-responses\""),
+        (Wire::GoogleGemini, "\"google-gemini\""),
+    ] {
+        assert_eq!(serde_json::to_string(&wire).unwrap(), json);
+        assert_eq!(serde_json::from_str::<Wire>(json).unwrap(), wire);
+    }
+
+    let source = r#"
+[anthropic]
+wire = "anthropic-messages"
+api_key_env = "ANTHROPIC_API_KEY"
+
+[openai]
+wire = "openai-completions"
+base_url = "https://openai.invalid/v1"
+api_key_env = "OPENAI_API_KEY"
+
+[responses]
+wire = "openai-responses"
+api_key_env = "OPENAI_API_KEY"
+
+[studio]
+wire = "google-gemini"
+base_url = "https://generativelanguage.googleapis.com"
+api_key_env = "GEMINI_API_KEY"
+[[studio.models]]
+id = "gemini-2.5-pro"
+context_window = 1000000
+max_output = 65536
+reasoning = true
+thinking = "budget"
+images = true
+
+[vertex]
+wire = "google-gemini"
+base_url = "https://us-central1-aiplatform.googleapis.com/v1/projects/demo/locations/us-central1/publishers/google"
+api_key_env = "VERTEX_TOKEN"
+[[vertex.models]]
+id = "gemini-3-pro"
+context_window = 1000000
+max_output = 65536
+reasoning = true
+thinking = "adaptive"
+images = true
+[vertex.models.thinking_levels]
+minimal = "minimal"
+low = "low"
+high = "high"
+xhigh = false
+
+[gateway]
+wire = "google-gemini"
+base_url = "https://gateway.invalid/v1beta"
+api_key = "sanitized-gemini-key"
+
+[default-gemini]
+wire = "google-gemini"
+api_key_env = "GOOGLE_API_KEY"
+"#;
+
+    let loaded = providers(source).unwrap();
+    assert_eq!(loaded["anthropic"].wire, Wire::AnthropicMessages);
+    assert_eq!(loaded["openai"].wire, Wire::OpenaiCompletions);
+    assert_eq!(loaded["responses"].wire, Wire::OpenaiResponses);
+
+    let studio = &loaded["studio"];
+    assert_eq!(studio.wire, Wire::GoogleGemini);
+    assert_eq!(
+        studio.base_url.as_deref(),
+        Some("https://generativelanguage.googleapis.com")
+    );
+    assert_eq!(studio.api_key_env.as_deref(), Some("GEMINI_API_KEY"));
+    assert_eq!(studio.models[0].thinking, Thinking::Budget);
+    assert!(studio.models[0].reasoning);
+    assert!(studio.models[0].images);
+
+    let vertex = &loaded["vertex"];
+    assert_eq!(vertex.wire, Wire::GoogleGemini);
+    assert_eq!(
+        vertex.base_url.as_deref(),
+        Some(
+            "https://us-central1-aiplatform.googleapis.com/v1/projects/demo/locations/us-central1/publishers/google"
+        )
+    );
+    assert_eq!(vertex.models[0].thinking, Thinking::Adaptive);
+    assert_eq!(
+        vertex.models[0].thinking_levels.as_ref().unwrap()[&ThinkingLevel::Xhigh],
+        ThinkingLevelValue::Unsupported(UnsupportedLevel)
+    );
+
+    let gateway = &loaded["gateway"];
+    assert_eq!(gateway.wire, Wire::GoogleGemini);
+    assert_eq!(
+        gateway.base_url.as_deref(),
+        Some("https://gateway.invalid/v1beta")
+    );
+    assert_eq!(
+        gateway.api_key().unwrap().as_deref(),
+        Some("sanitized-gemini-key")
+    );
+    assert!(!format!("{gateway:?}").contains("sanitized-gemini-key"));
+
+    let default_gemini = &loaded["default-gemini"];
+    assert_eq!(default_gemini.wire, Wire::GoogleGemini);
+    assert_eq!(default_gemini.base_url, None);
+    assert_eq!(
+        default_gemini.api_key_env.as_deref(),
+        Some("GOOGLE_API_KEY")
+    );
+
+    let round_trip: BTreeMap<String, ProviderConfig> =
+        toml::from_str(&toml::to_string(&loaded).unwrap()).unwrap();
+    assert_eq!(round_trip, loaded);
+
+    let temp = temp_dir();
+    let saved_path = temp.path().join("providers.toml");
+    save_provider(
+        &saved_path,
+        "gemini",
+        "google-gemini",
+        Some("https://generativelanguage.googleapis.com"),
+        Some("sanitized-inline"),
+    )
+    .unwrap();
+    assert_eq!(
+        load_providers(&saved_path).unwrap()["gemini"].wire,
+        Wire::GoogleGemini
+    );
+
+    let schema = serde_json::to_value(providers_schema()).unwrap();
+    assert_eq!(
+        schema["definitions"]["Wire"]["enum"],
+        serde_json::json!([
+            "anthropic-messages",
+            "openai-completions",
+            "openai-responses",
+            "google-gemini",
+        ])
+    );
+}
+
+#[test]
+fn google_gemini_provider_validation_enforces_keys_and_rejects_fallbacks() {
+    for (body, key, fragment) in [
+        (
+            "api_key = 'sanitized-key'\napi_key_env = 'GEMINI_API_KEY'\n",
+            "gemini.api_key",
+            "not both",
+        ),
+        ("api_key = ''\n", "gemini.api_key", "must not be empty"),
+        (
+            "api_key_env = '$GEMINI_API_KEY'\n",
+            "gemini.api_key_env",
+            "environment variable",
+        ),
+        (
+            "models = [{ id = 'main', context_window = 10000, max_output = 1000, fallback_models = ['backup'] }, { id = 'backup', context_window = 10000, max_output = 1000 }]\n",
+            "gemini.models[0].fallback_models",
+            "Anthropic",
+        ),
+    ] {
+        let error = providers(&format!("[gemini]\nwire = 'google-gemini'\n{body}")).unwrap_err();
+        assert_eq!(error.key, key, "{error}");
+        assert!(error.message.contains(fragment), "{error}");
+        assert!(!error.to_string().contains("sanitized-key"));
+    }
+}

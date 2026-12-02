@@ -6,6 +6,7 @@ async fn output_clamps_at_context_edge_and_refits_thinking() {
         Wire::AnthropicMessages,
         Wire::OpenaiCompletions,
         Wire::OpenaiResponses,
+        Wire::GoogleGemini,
     ] {
         for (window, reasoning, expected, budget) in [
             (5000, None, 902, 0),
@@ -19,6 +20,7 @@ async fn output_clamps_at_context_edge_and_refits_thinking() {
                 Wire::AnthropicMessages => (PLAIN, "max_tokens"),
                 Wire::OpenaiCompletions => (super::openai::PLAIN, "max_completion_tokens"),
                 Wire::OpenaiResponses => (super::responses::PLAIN, "max_output_tokens"),
+                Wire::GoogleGemini => (super::gemini::PLAIN, "maxOutputTokens"),
             };
             Mock::given(method("POST"))
                 .respond_with(ResponseTemplate::new(200).set_body_raw(fixture, "text/event-stream"))
@@ -38,6 +40,9 @@ async fn output_clamps_at_context_edge_and_refits_thinking() {
                 Wire::OpenaiResponses => Box::new(
                     crate::responses::Responses::new("fixture", &config, "fixture-key", client)
                         .unwrap(),
+                ),
+                Wire::GoogleGemini => Box::new(
+                    crate::gemini::Gemini::new("fixture", &config, "fixture-key", client).unwrap(),
                 ),
             };
             let request = ModelRequest {
@@ -62,9 +67,18 @@ async fn output_clamps_at_context_edge_and_refits_thinking() {
             assert!(events.iter().all(Result::is_ok));
             let body: Value =
                 serde_json::from_slice(&server.received_requests().await.unwrap()[0].body).unwrap();
-            assert_eq!(body[field], expected);
+            let actual_max = match wire {
+                Wire::GoogleGemini => &body["generationConfig"][field],
+                _ => &body[field],
+            };
+            assert_eq!(*actual_max, expected);
             if wire == Wire::AnthropicMessages && reasoning.is_some() {
                 assert_eq!(body["thinking"]["budget_tokens"], budget);
+            } else if wire == Wire::GoogleGemini && reasoning.is_some() {
+                assert_eq!(
+                    body["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+                    budget
+                );
             }
         }
     }

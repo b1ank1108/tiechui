@@ -1,0 +1,115 @@
+---
+source: crates/tiechui-providers/src/tests/gemini.rs
+expression: body
+---
+{
+  "contents": [
+    {
+      "parts": [
+        {
+          "text": "Hello"
+        }
+      ],
+      "role": "user"
+    },
+    {
+      "parts": [
+        {
+          "text": "Plan first.",
+          "thought": true,
+          "thoughtSignature": "c2lnLXRoaW5r"
+        },
+        {
+          "text": "",
+          "thought": true,
+          "thoughtSignature": "c2lnLWVtcHR5LXRoaW5r"
+        },
+        {
+          "functionCall": {
+            "args": {
+              "path": "a.txt"
+            },
+            "name": "read"
+          },
+          "thoughtSignature": "c2lnLWNhbGwtMQ=="
+        },
+        {
+          "functionCall": {
+            "args": {
+              "path": "b.txt"
+            },
+            "name": "read"
+          }
+        }
+      ],
+      "role": "model"
+    },
+    {
+      "parts": [
+        {
+          "functionResponse": {
+            "name": "read",
+            "response": {
+              "output": "alpha"
+            }
+          }
+        },
+        {
+          "functionResponse": {
+            "name": "read",
+            "response": {
+              "output": "beta"
+            }
+          }
+        }
+      ],
+      "role": "user"
+    },
+    {
+      "parts": [
+        {
+          "text": "Done.",
+          "thoughtSignature": "c2lnLXRleHQ="
+        },
+        {
+          "text": "",
+          "thoughtSignature": "c2lnLWVtcHR5LXRleHQ="
+        }
+      ],
+      "role": "model"
+    },
+    {
+      "parts": [
+        {
+          "text": "Next"
+        }
+      ],
+      "role": "user"
+    }
+  ],
+  "generationConfig": {
+    "maxOutputTokens": 65536
+  },
+  "tools": [
+    {
+      "functionDeclarations": [
+        {
+          "description": "read a file",
+          "name": "read",
+          "parametersJsonSchema": {
+            "additionalProperties": false,
+            "properties": {
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path"
+            ],
+            "type": "object"
+          }
+        }
+      ]
+    }
+  ]
+}

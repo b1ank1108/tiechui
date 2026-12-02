@@ -2,6 +2,7 @@
 
 mod conformance;
 mod errors;
+mod gemini;
 mod openai;
 mod presets;
 mod recovery;

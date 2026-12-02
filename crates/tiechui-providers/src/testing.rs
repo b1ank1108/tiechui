@@ -186,6 +186,12 @@ pub fn provider(
             "fixture-key",
             client,
         )?)),
+        tiechui_config::Wire::GoogleGemini => Ok(Box::new(crate::gemini::Gemini::new(
+            name,
+            config,
+            "fixture-key",
+            client,
+        )?)),
     }
 }
 
@@ -194,18 +200,38 @@ pub fn tool_definitions(
     wire: tiechui_config::Wire,
     body: &serde_json::Value,
 ) -> Result<Vec<tiechui_model::ToolSpec>, serde_json::Error> {
-    body["tools"].as_array().into_iter().flatten().map(|tool| {
-        let value = match wire {
-            tiechui_config::Wire::AnthropicMessages => serde_json::json!({
-                "name": tool["name"], "description": tool["description"], "input_schema": tool["input_schema"]
-            }),
-            tiechui_config::Wire::OpenaiCompletions => serde_json::json!({
-                "name": tool["function"]["name"], "description": tool["function"]["description"], "input_schema": tool["function"]["parameters"]
-            }),
-            tiechui_config::Wire::OpenaiResponses => serde_json::json!({
-                "name": tool["name"], "description": tool["description"], "input_schema": tool["parameters"]
-            }),
-        };
-        serde_json::from_value(value)
-    }).collect()
+    let tools: Vec<&serde_json::Value> = match wire {
+        tiechui_config::Wire::GoogleGemini => body["tools"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|group| {
+                group["functionDeclarations"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+            })
+            .collect(),
+        _ => body["tools"].as_array().into_iter().flatten().collect(),
+    };
+    tools
+        .into_iter()
+        .map(|tool| {
+            let value = match wire {
+                tiechui_config::Wire::AnthropicMessages => serde_json::json!({
+                    "name": tool["name"], "description": tool["description"], "input_schema": tool["input_schema"]
+                }),
+                tiechui_config::Wire::OpenaiCompletions => serde_json::json!({
+                    "name": tool["function"]["name"], "description": tool["function"]["description"], "input_schema": tool["function"]["parameters"]
+                }),
+                tiechui_config::Wire::OpenaiResponses => serde_json::json!({
+                    "name": tool["name"], "description": tool["description"], "input_schema": tool["parameters"]
+                }),
+                tiechui_config::Wire::GoogleGemini => serde_json::json!({
+                    "name": tool["name"], "description": tool["description"], "input_schema": tool["parametersJsonSchema"]
+                }),
+            };
+            serde_json::from_value(value)
+        })
+        .collect()
 }
