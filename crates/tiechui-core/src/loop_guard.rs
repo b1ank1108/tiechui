@@ -1,0 +1,886 @@
+use std::collections::{HashMap, HashSet};
+
+use tiechui_model::{Content, StreamEvent};
+
+pub(crate) const LOOP_WINDOW: usize = 256;
+const LOOP_DISTINCT: usize = 16;
+const UNIT_MOST: usize = 4096;
+const UNIT_KEPT: usize = 256;
+const RUN_ON_UNITS: usize = 3;
+const RUN_ON_DISTINCT: usize = 8;
+const RUN_ON_KEEP_MIN: usize = UNIT_MOST / 8;
+const MAX_PERIOD: usize = 64;
+const SAMPLE_MAX_CHARS: usize = 40;
+const ERROR_MAX_SAMPLES: usize = 6;
+
+const ASCII_STOPS: &str = ".!?";
+const CJK_STOPS: &str = "。！？；";
+const UNIT_TAIL_CHARS: &str = ".!?。！？,，;；:：…";
+
+const PICTOGRAPH_RANGES: &[(u32, u32)] = &[
+    (0x203C, 0x203C),
+    (0x2049, 0x2049),
+    (0x2122, 0x2122),
+    (0x2139, 0x2139),
+    (0x2194, 0x2199),
+    (0x21A9, 0x21AA),
+    (0x231A, 0x231B),
+    (0x2328, 0x2328),
+    (0x23CF, 0x23CF),
+    (0x23E9, 0x23F3),
+    (0x23F8, 0x23FA),
+    (0x24C2, 0x24C2),
+    (0x25AA, 0x25AB),
+    (0x25B6, 0x25B6),
+    (0x25C0, 0x25C0),
+    (0x25FB, 0x25FE),
+    (0x2600, 0x26FF),
+    (0x2700, 0x27BF),
+    (0x2934, 0x2935),
+    (0x2B05, 0x2B07),
+    (0x2B1B, 0x2B1C),
+    (0x2B50, 0x2B50),
+    (0x2B55, 0x2B55),
+    (0x3030, 0x3030),
+    (0x303D, 0x303D),
+    (0x3297, 0x3297),
+    (0x3299, 0x3299),
+    (0x1F000, 0x1FAFF),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Track {
+    Thinking,
+    Text,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoopKind {
+    Window { distinct: usize },
+    RunOn,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LoopTrip {
+    track: Track,
+    kind: LoopKind,
+    window: usize,
+    samples: Vec<String>,
+    pub pre_commit_thinking: bool,
+}
+
+impl LoopTrip {
+    pub fn error_message(&self) -> String {
+        let track = match self.track {
+            Track::Thinking => "reasoning",
+            Track::Text => "text",
+        };
+        let mut quoted: Vec<String> = self
+            .samples
+            .iter()
+            .take(ERROR_MAX_SAMPLES)
+            .map(|unit| serde_json::to_string(unit).unwrap_or_else(|_| format!("{unit:?}")))
+            .collect();
+        if self.samples.len() > ERROR_MAX_SAMPLES {
+            quoted.push("…".into());
+        }
+        let sample_list = quoted.join(" ");
+        match self.kind {
+            LoopKind::RunOn => format!(
+                "Repetition loop detected in model {track}; stream aborted (last {} characters repeated without a break: {sample_list}).",
+                self.window
+            ),
+            LoopKind::Window { distinct } => format!(
+                "Repetition loop detected in model {track}; stream aborted (last {} lines/sentences fell within {distinct} repeated units: {sample_list}).",
+                self.window
+            ),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct LoopGuard {
+    thinking: UnitRun,
+    text: UnitRun,
+    visible_output: bool,
+    streamed_indices: HashSet<u32>,
+}
+
+impl LoopGuard {
+    pub fn feed(&mut self, event: &StreamEvent) -> Option<LoopTrip> {
+        match event {
+            StreamEvent::ThinkingDelta { index, delta } => {
+                self.streamed_indices.insert(*index);
+                self.feed_track(Track::Thinking, delta)
+            }
+            StreamEvent::TextDelta { index, delta } => {
+                self.streamed_indices.insert(*index);
+                if !delta.trim().is_empty() {
+                    self.visible_output = true;
+                }
+                self.feed_track(Track::Text, delta)
+            }
+            StreamEvent::ToolCallStart { .. } | StreamEvent::ToolCallArgumentsDelta { .. } => {
+                self.visible_output = true;
+                None
+            }
+            StreamEvent::ContentComplete { index, content } => self.feed_complete(*index, content),
+            StreamEvent::ResponseModel { .. }
+            | StreamEvent::Usage { .. }
+            | StreamEvent::Finish { .. } => None,
+        }
+    }
+
+    fn feed_complete(&mut self, index: u32, content: &Content) -> Option<LoopTrip> {
+        match content {
+            Content::Thinking { text, .. } => (!self.streamed_indices.contains(&index))
+                .then(|| self.feed_track(Track::Thinking, text))
+                .flatten(),
+            Content::Text { text, .. } => {
+                if !text.trim().is_empty() {
+                    self.visible_output = true;
+                }
+                (!self.streamed_indices.contains(&index))
+                    .then(|| self.feed_track(Track::Text, text))
+                    .flatten()
+            }
+            Content::ToolCall(_) => {
+                self.visible_output = true;
+                None
+            }
+            Content::Image { .. } | Content::ToolResult(_) => None,
+        }
+    }
+
+    fn feed_track(&mut self, track: Track, delta: &str) -> Option<LoopTrip> {
+        let unit_trip = match track {
+            Track::Thinking => self.thinking.add(delta),
+            Track::Text => self.text.add(delta),
+        }?;
+        Some(LoopTrip {
+            track,
+            kind: unit_trip.kind,
+            window: unit_trip.window,
+            samples: unit_trip.samples,
+            pre_commit_thinking: track == Track::Thinking && !self.visible_output,
+        })
+    }
+
+    #[cfg(test)]
+    pub fn has_visible_output(&self) -> bool {
+        self.visible_output
+    }
+}
+
+struct UnitTrip {
+    kind: LoopKind,
+    window: usize,
+    samples: Vec<String>,
+}
+
+struct UnitCount {
+    count: usize,
+    text: String,
+    first_seen: usize,
+}
+
+struct UnitRun {
+    cur: String,
+    cur_chars: usize,
+    stop: bool,
+    lettered: bool,
+    ring: Vec<Option<String>>,
+    total: usize,
+    counts: HashMap<String, UnitCount>,
+    run_on: usize,
+}
+
+impl Default for UnitRun {
+    fn default() -> Self {
+        Self {
+            cur: String::new(),
+            cur_chars: 0,
+            stop: false,
+            lettered: false,
+            ring: vec![None; LOOP_WINDOW],
+            total: 0,
+            counts: HashMap::new(),
+            run_on: 0,
+        }
+    }
+}
+
+impl UnitRun {
+    fn add(&mut self, delta: &str) -> Option<UnitTrip> {
+        for c in delta.chars() {
+            if let Some(trip) = self.push_char(c) {
+                return Some(trip);
+            }
+        }
+        None
+    }
+
+    fn push_char(&mut self, c: char) -> Option<UnitTrip> {
+        if c == '\n' || (self.stop && c.is_whitespace()) {
+            return self.end_unit();
+        }
+        self.cur.push(c);
+        self.cur_chars += 1;
+        if ASCII_STOPS.contains(c) {
+            self.stop = self.lettered;
+        } else if CJK_STOPS.contains(c) {
+            return self.end_unit();
+        } else {
+            self.stop = false;
+            self.lettered |= c.is_alphabetic();
+        }
+        if self.cur_chars >= UNIT_MOST {
+            return self.finish_long_segment();
+        }
+        None
+    }
+
+    fn finish_long_segment(&mut self) -> Option<UnitTrip> {
+        if let Some(words) = run_on_words(&self.cur) {
+            self.run_on += 1;
+            if self.run_on >= RUN_ON_UNITS {
+                return Some(UnitTrip {
+                    kind: LoopKind::RunOn,
+                    window: self.run_on * UNIT_MOST,
+                    samples: words,
+                });
+            }
+        } else {
+            self.run_on = 0;
+        }
+        self.end_unit()
+    }
+
+    fn end_unit(&mut self) -> Option<UnitTrip> {
+        let raw = std::mem::take(&mut self.cur);
+        let raw_chars = self.cur_chars;
+        self.cur_chars = 0;
+        self.stop = false;
+        self.lettered = false;
+        if raw_chars < UNIT_MOST
+            && self.run_on > 0
+            && (raw_chars < RUN_ON_KEEP_MIN || run_on_words(&raw).is_none())
+        {
+            self.run_on = 0;
+        }
+        let key = unit_key(&raw)?;
+        let slot = self.total % LOOP_WINDOW;
+        if self.total >= LOOP_WINDOW {
+            self.evict_slot(slot);
+        }
+        self.record_slot(slot, key, &raw);
+        self.check_window()
+    }
+
+    fn evict_slot(&mut self, slot: usize) {
+        let Some(old_key) = self.ring[slot].take() else {
+            return;
+        };
+        let remove = if let Some(entry) = self.counts.get_mut(&old_key) {
+            entry.count -= 1;
+            entry.count == 0
+        } else {
+            false
+        };
+        if remove {
+            self.counts.remove(&old_key);
+        }
+    }
+
+    fn record_slot(&mut self, slot: usize, key: String, raw: &str) {
+        self.ring[slot] = Some(key.clone());
+        let first_seen = self.total;
+        let entry = self.counts.entry(key).or_insert_with(|| UnitCount {
+            count: 0,
+            text: truncate_sample(raw, SAMPLE_MAX_CHARS),
+            first_seen,
+        });
+        entry.count += 1;
+        self.total += 1;
+    }
+
+    fn check_window(&self) -> Option<UnitTrip> {
+        if self.total < LOOP_WINDOW || self.counts.len() > LOOP_DISTINCT {
+            return None;
+        }
+        let mut entries: Vec<&UnitCount> = self.counts.values().collect();
+        entries.sort_by(|a, b| {
+            b.count
+                .cmp(&a.count)
+                .then_with(|| a.first_seen.cmp(&b.first_seen))
+        });
+        Some(UnitTrip {
+            kind: LoopKind::Window {
+                distinct: self.counts.len(),
+            },
+            window: LOOP_WINDOW,
+            samples: entries
+                .into_iter()
+                .map(|entry| entry.text.clone())
+                .collect(),
+        })
+    }
+}
+
+fn run_on_words(s: &str) -> Option<Vec<String>> {
+    let worded = has_word_or_emoji(s);
+    if !worded && (has_letter_or_digit(s) || !has_visible_char(s)) {
+        return None;
+    }
+    let chars: Vec<char> = s.chars().collect();
+    if let Some(sample) = repeating_period(&chars) {
+        return Some(vec![sample]);
+    }
+    if !worded {
+        return None;
+    }
+    low_diversity_tokens(s, chars.len())
+}
+
+fn repeating_period(chars: &[char]) -> Option<String> {
+    let len = chars.len();
+    for period in 1..=MAX_PERIOD {
+        if 4 * period > len {
+            break;
+        }
+        if (period..len).all(|i| chars[i] == chars[i - period]) {
+            let sample_len = (3 * period).min(len);
+            let sample: String = chars[..sample_len].iter().collect();
+            return Some(truncate_sample(&sample, SAMPLE_MAX_CHARS));
+        }
+    }
+    None
+}
+
+fn low_diversity_tokens(s: &str, char_len: usize) -> Option<Vec<String>> {
+    let lower = s.to_lowercase();
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    let mut words = 0usize;
+    let mut current = String::new();
+    for c in lower.chars() {
+        if is_word_char(c) {
+            current.push(c);
+            continue;
+        }
+        if !flush_token(&mut current, &mut counts, &mut words) {
+            return None;
+        }
+        if is_pictograph(c) && !record_token(c.to_string(), &mut counts, &mut words) {
+            return None;
+        }
+    }
+    if !flush_token(&mut current, &mut counts, &mut words) || words.saturating_mul(32) < char_len {
+        return None;
+    }
+    let mut entries: Vec<(String, usize)> = counts.into_iter().collect();
+    entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    Some(entries.into_iter().map(|(word, _)| word).collect())
+}
+
+fn flush_token(
+    current: &mut String,
+    counts: &mut HashMap<String, usize>,
+    words: &mut usize,
+) -> bool {
+    if current.is_empty() {
+        return true;
+    }
+    let token = std::mem::take(current);
+    record_token(token, counts, words)
+}
+
+fn record_token(token: String, counts: &mut HashMap<String, usize>, words: &mut usize) -> bool {
+    *words += 1;
+    *counts.entry(token).or_insert(0) += 1;
+    counts.len() <= RUN_ON_DISTINCT
+}
+
+fn unit_key(raw: &str) -> Option<String> {
+    let trimmed = raw
+        .trim()
+        .trim_end_matches(|c: char| c.is_whitespace() || UNIT_TAIL_CHARS.contains(c));
+    if !has_word_or_emoji(trimmed) {
+        return None;
+    }
+    Some(normalize_key(trimmed))
+}
+
+fn normalize_key(s: &str) -> String {
+    let mut out = String::new();
+    let mut chars = 0usize;
+    let mut pending_space = false;
+    for c in s.to_lowercase().chars() {
+        if c.is_whitespace() {
+            pending_space = !out.is_empty();
+            continue;
+        }
+        if pending_space {
+            if chars >= UNIT_KEPT {
+                break;
+            }
+            out.push(' ');
+            chars += 1;
+            pending_space = false;
+        }
+        if chars >= UNIT_KEPT {
+            break;
+        }
+        out.push(c);
+        chars += 1;
+    }
+    out
+}
+
+fn truncate_sample(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    let mut iter = trimmed.chars();
+    let mut prefix: String = iter.by_ref().take(max_chars).collect();
+    if iter.next().is_some() {
+        prefix.push('…');
+    }
+    prefix
+}
+
+fn has_word_or_emoji(s: &str) -> bool {
+    has_word(s) || s.chars().any(is_pictograph)
+}
+
+fn has_word(s: &str) -> bool {
+    let mut letters = false;
+    let mut digits = false;
+    for c in s.chars() {
+        if is_word_char(c) {
+            letters |= c.is_alphabetic();
+            digits |= c.is_numeric();
+            continue;
+        }
+        if letters && !digits {
+            return true;
+        }
+        letters = false;
+        digits = false;
+    }
+    letters && !digits
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+fn has_letter_or_digit(s: &str) -> bool {
+    s.chars().any(char::is_alphanumeric)
+}
+
+fn has_visible_char(s: &str) -> bool {
+    s.chars().any(|c| !c.is_whitespace())
+}
+
+fn is_pictograph(c: char) -> bool {
+    let cp = c as u32;
+    PICTOGRAPH_RANGES
+        .iter()
+        .any(|&(lo, hi)| (lo..=hi).contains(&cp))
+}
+
+#[cfg(test)]
+mod tests {
+    use tiechui_model::{Content, ToolCall};
+
+    use super::*;
+
+    fn thinking_delta(index: u32, delta: impl Into<String>) -> StreamEvent {
+        StreamEvent::ThinkingDelta {
+            index,
+            delta: delta.into(),
+        }
+    }
+
+    fn text_delta(index: u32, delta: impl Into<String>) -> StreamEvent {
+        StreamEvent::TextDelta {
+            index,
+            delta: delta.into(),
+        }
+    }
+
+    #[test]
+    fn normal_long_rust_and_ts_code_does_not_trigger() {
+        let mut guard = LoopGuard::default();
+        for i in 0..400 {
+            let rust_line = format!(
+                "pub fn compute_step_{i}(input_{i}: usize) -> usize {{\n    let value_{i} = input_{i}.wrapping_mul({});\n    value_{i}.saturating_add({})\n}}\n",
+                i + 3,
+                i + 7
+            );
+            assert!(guard.feed(&text_delta(0, rust_line)).is_none());
+            let ts_line = format!(
+                "export const handler_{i} = (req_{i}: RequestContext_{i}): number => {{\n  return req_{i}.offset + {i};\n}};\n"
+            );
+            assert!(guard.feed(&thinking_delta(1, ts_line)).is_none());
+        }
+    }
+
+    #[test]
+    fn numeric_tables_and_braces_do_not_trigger() {
+        let mut guard = LoopGuard::default();
+        for i in 0..500 {
+            let row = format!(
+                "| {i} | {:.2} | 0x{:08x} | v{} |\n",
+                i as f64 * 1.5,
+                i * 17,
+                i % 4
+            );
+            assert!(guard.feed(&text_delta(0, row)).is_none());
+        }
+        for _ in 0..400 {
+            assert!(
+                guard
+                    .feed(&text_delta(0, "{\n}\n---\n0x00 0x01\n"))
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn base64_and_minified_json_payloads_do_not_trigger() {
+        let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut single_line = String::with_capacity(20_000);
+        for _ in 0..20_000 {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let idx = ((state >> 32) as usize) % alphabet.len();
+            single_line.push(alphabet[idx] as char);
+        }
+        let mut guard = LoopGuard::default();
+        assert!(guard.feed(&text_delta(0, single_line.clone())).is_none());
+
+        let mut wrapped = String::new();
+        for chunk in single_line.as_bytes().chunks(76) {
+            wrapped.push_str(std::str::from_utf8(chunk).unwrap());
+            wrapped.push('\n');
+        }
+        let mut wrapped_guard = LoopGuard::default();
+        assert!(wrapped_guard.feed(&text_delta(0, wrapped)).is_none());
+
+        let mut json_line = String::from("[");
+        for i in 0..1_200 {
+            if i > 0 {
+                json_line.push(',');
+            }
+            json_line.push_str(&format!(
+                r#"{{"record_{i}":"item_{i}","kind":"entry_{}","count":{i}}}"#,
+                i % 37
+            ));
+        }
+        json_line.push(']');
+        assert!(json_line.len() > UNIT_MOST * RUN_ON_UNITS);
+        let mut json_guard = LoopGuard::default();
+        assert!(json_guard.feed(&text_delta(0, json_line)).is_none());
+    }
+
+    #[test]
+    fn unbroken_brainfuck_does_not_trigger_run_on_marks() {
+        let mut state: u64 = 0x1234_5678_9abc_def0;
+        let ops = b"+-<>[].,";
+        let mut program = String::with_capacity(UNIT_MOST * 4);
+        for _ in 0..(UNIT_MOST * 4) {
+            state = state
+                .wrapping_mul(2862933555777941757)
+                .wrapping_add(3037000493);
+            let ch = ops[((state >> 40) as usize) % ops.len()] as char;
+            program.push(if ch == '.' { '+' } else { ch });
+        }
+        let mut guard = LoopGuard::default();
+        assert!(guard.feed(&text_delta(0, program)).is_none());
+    }
+
+    #[test]
+    fn mixed_thinking_and_text_below_window_does_not_trigger() {
+        let mut guard = LoopGuard::default();
+        for _ in 0..200 {
+            assert!(guard.feed(&thinking_delta(0, "先再确认一遍。")).is_none());
+            assert!(guard.feed(&text_delta(1, "Checking again. ")).is_none());
+        }
+        assert!(guard.has_visible_output());
+    }
+
+    #[test]
+    fn triggers_on_300_repeated_chinese_sentences_at_window_boundary() {
+        let mut guard = LoopGuard::default();
+        let mut triggered_at = None;
+        for i in 1..=300 {
+            let sentence = match i % 4 {
+                0 => "让我再确认一下。",
+                1 => "再仔细检查一下；",
+                2 => "等一下再想想！",
+                _ => "是不是哪里漏了？",
+            };
+            if let Some(trip) = guard.feed(&thinking_delta(0, sentence)) {
+                triggered_at = Some((i, trip));
+                break;
+            }
+        }
+        let (index, trip) = triggered_at.expect("Chinese repetition should trigger");
+        assert_eq!(index, LOOP_WINDOW);
+        assert_eq!(trip.track, Track::Thinking);
+        assert_eq!(trip.kind, LoopKind::Window { distinct: 4 });
+        assert_eq!(trip.window, LOOP_WINDOW);
+        assert!(trip.pre_commit_thinking);
+        assert!(trip.error_message().contains("Repetition loop detected"));
+    }
+
+    #[test]
+    fn triggers_on_300_repeated_english_sentences_at_window_boundary() {
+        let mut guard = LoopGuard::default();
+        let mut triggered_at = None;
+        for i in 1..=300 {
+            let sentence = match i % 3 {
+                0 => "Now. ",
+                1 => "Let me write. ",
+                _ => "Wait! ",
+            };
+            if let Some(trip) = guard.feed(&text_delta(0, sentence)) {
+                triggered_at = Some((i, trip));
+                break;
+            }
+        }
+        let (index, trip) = triggered_at.expect("English repetition should trigger");
+        assert_eq!(index, LOOP_WINDOW);
+        assert_eq!(trip.track, Track::Text);
+        assert_eq!(trip.kind, LoopKind::Window { distinct: 3 });
+        assert!(!trip.pre_commit_thinking);
+        assert!(trip.error_message().contains("text"));
+    }
+
+    #[test]
+    fn triggers_on_run_on_repeating_phrase_without_breaks() {
+        let mut guard = LoopGuard::default();
+        let phrase = "repeatloop ";
+        let mut total_chars = 0usize;
+        let mut trip = None;
+        while total_chars < UNIT_MOST * (RUN_ON_UNITS + 1) {
+            total_chars += phrase.chars().count();
+            if let Some(found) = guard.feed(&text_delta(0, phrase)) {
+                trip = Some(found);
+                break;
+            }
+        }
+        let trip = trip.expect("unbroken repeating phrase should trigger run-on detector");
+        assert_eq!(trip.track, Track::Text);
+        assert_eq!(trip.kind, LoopKind::RunOn);
+        assert_eq!(trip.window, UNIT_MOST * RUN_ON_UNITS);
+        assert!(total_chars >= UNIT_MOST * RUN_ON_UNITS);
+        assert!(total_chars < UNIT_MOST * RUN_ON_UNITS + 64);
+    }
+
+    #[test]
+    fn triggers_on_run_on_low_diversity_non_periodic_chunks() {
+        let words = ["wait", "check", "think", "retry", "verify"];
+        let mut state: u64 = 42;
+        let mut text = String::new();
+        while text.chars().count() < UNIT_MOST * (RUN_ON_UNITS + 1) {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let word = words[((state >> 33) as usize) % words.len()];
+            text.push_str(word);
+            text.push(' ');
+        }
+        let mut guard = LoopGuard::default();
+        let trip = guard
+            .feed(&thinking_delta(0, text))
+            .expect("low-diversity unbroken stream should trigger");
+        assert_eq!(trip.track, Track::Thinking);
+        assert_eq!(trip.kind, LoopKind::RunOn);
+        assert!(trip.pre_commit_thinking);
+    }
+
+    #[test]
+    fn triggers_on_run_on_repeated_marks_and_emoji() {
+        let mut mark_guard = LoopGuard::default();
+        let marks = "⇒ ".repeat(UNIT_MOST * 2);
+        let mark_trip = mark_guard
+            .feed(&text_delta(0, marks))
+            .expect("repeated marks should trigger");
+        assert_eq!(mark_trip.kind, LoopKind::RunOn);
+
+        let mut emoji_guard = LoopGuard::default();
+        let emojis = "🤯".repeat(UNIT_MOST * RUN_ON_UNITS + 10);
+        let emoji_trip = emoji_guard
+            .feed(&text_delta(0, emojis))
+            .expect("repeated emoji should trigger");
+        assert_eq!(emoji_trip.kind, LoopKind::RunOn);
+    }
+
+    #[test]
+    fn thinking_loop_after_visible_text_or_tool_call_is_not_pre_commit() {
+        let mut after_text = LoopGuard::default();
+        assert!(after_text.feed(&text_delta(0, "   \n ")).is_none());
+        assert!(!after_text.has_visible_output());
+        assert!(after_text.feed(&text_delta(0, "Hello")).is_none());
+        assert!(after_text.has_visible_output());
+        let trip = after_text
+            .feed(&thinking_delta(1, "Wait. ".repeat(LOOP_WINDOW + 10)))
+            .expect("thinking loop should trigger");
+        assert_eq!(trip.track, Track::Thinking);
+        assert!(!trip.pre_commit_thinking);
+
+        let mut after_tool = LoopGuard::default();
+        assert!(
+            after_tool
+                .feed(&StreamEvent::ToolCallStart {
+                    index: 0,
+                    id: "call-1".into(),
+                    name: "read".into(),
+                })
+                .is_none()
+        );
+        assert!(after_tool.has_visible_output());
+        let trip = after_tool
+            .feed(&thinking_delta(1, "再确认一下。".repeat(LOOP_WINDOW + 10)))
+            .expect("thinking loop after tool call should trigger");
+        assert!(!trip.pre_commit_thinking);
+    }
+
+    #[test]
+    fn content_complete_does_not_double_count_streamed_block_but_checks_unstreamed_block() {
+        let mut guard = LoopGuard::default();
+        let repeated = "Repeat sentence. ".repeat(150);
+        assert!(guard.feed(&text_delta(0, repeated.clone())).is_none());
+        assert!(
+            guard
+                .feed(&StreamEvent::ContentComplete {
+                    index: 0,
+                    content: Content::Text {
+                        text: repeated,
+                        opaque: None,
+                    },
+                })
+                .is_none()
+        );
+
+        let mut unstreamed = LoopGuard::default();
+        let trip = unstreamed
+            .feed(&StreamEvent::ContentComplete {
+                index: 2,
+                content: Content::Text {
+                    text: "Loop again. ".repeat(LOOP_WINDOW + 5),
+                    opaque: None,
+                },
+            })
+            .expect("unstreamed ContentComplete loop should trigger");
+        assert_eq!(trip.track, Track::Text);
+        assert!(!trip.pre_commit_thinking);
+
+        let mut tool_complete = LoopGuard::default();
+        assert!(
+            tool_complete
+                .feed(&StreamEvent::ContentComplete {
+                    index: 0,
+                    content: Content::ToolCall(ToolCall {
+                        id: "c1".into(),
+                        name: "read".into(),
+                        arguments: serde_json::json!({}),
+                        opaque: None,
+                    }),
+                })
+                .is_none()
+        );
+        assert!(tool_complete.has_visible_output());
+    }
+
+    #[test]
+    fn normalizes_whitespace_case_and_trailing_punctuation() {
+        let mut guard = LoopGuard::default();
+        let variants = [
+            "  Wait   a  moment... \n",
+            "wait a moment!\n",
+            "WAIT   A MOMENT；",
+            "Wait a moment？",
+        ];
+        let mut trip = None;
+        for i in 0..300 {
+            if let Some(found) = guard.feed(&text_delta(0, variants[i % variants.len()])) {
+                trip = Some((i + 1, found));
+                break;
+            }
+        }
+        let (index, trip) = trip.expect("normalized variants should collapse to 1 unit");
+        assert_eq!(index, LOOP_WINDOW);
+        assert_eq!(trip.kind, LoopKind::Window { distinct: 1 });
+    }
+
+    #[test]
+    fn sliding_window_evicts_old_unique_sentences_and_enforces_distinct_threshold() {
+        let mut guard = LoopGuard::default();
+        for i in 0..100 {
+            assert!(
+                guard
+                    .feed(&thinking_delta(0, format!("Unique setup sentence {i}.\n")))
+                    .is_none()
+            );
+        }
+        let mut triggered_at = None;
+        for i in 1..=300 {
+            if let Some(trip) = guard.feed(&thinking_delta(0, "Repeating thought.\n")) {
+                triggered_at = Some((i, trip));
+                break;
+            }
+        }
+        let (repeat_count, trip) = triggered_at.expect("should trigger once unique prefix evicts");
+        assert_eq!(repeat_count, LOOP_WINDOW - LOOP_DISTINCT + 1);
+        assert_eq!(
+            trip.kind,
+            LoopKind::Window {
+                distinct: LOOP_DISTINCT
+            }
+        );
+
+        let mut seventeen = LoopGuard::default();
+        for i in 0..400 {
+            let line = format!("Distinct phrase variant {}.\n", i % (LOOP_DISTINCT + 1));
+            assert!(seventeen.feed(&text_delta(0, line)).is_none());
+        }
+
+        let mut sixteen = LoopGuard::default();
+        let mut triggered = false;
+        for i in 0..300 {
+            let line = format!("Distinct phrase variant {}.\n", i % LOOP_DISTINCT);
+            if sixteen.feed(&text_delta(0, line)).is_some() {
+                triggered = true;
+                break;
+            }
+        }
+        assert!(triggered);
+    }
+
+    #[test]
+    fn triggers_on_chinese_run_on_without_punctuation_and_ignores_decimal_breaks() {
+        let mut decimal_guard = LoopGuard::default();
+        for i in 0..300 {
+            let line = format!(
+                "{i}. Version 1.{i}.0 value {:.2} foo.bar.baz\n",
+                i as f64 + 0.5
+            );
+            assert!(decimal_guard.feed(&text_delta(0, line)).is_none());
+        }
+
+        let mut cjk_run_on = LoopGuard::default();
+        let phrase = "再确认一下";
+        let mut trip = None;
+        for _ in 0..3_000 {
+            if let Some(found) = cjk_run_on.feed(&thinking_delta(0, phrase)) {
+                trip = Some(found);
+                break;
+            }
+        }
+        let trip = trip.expect("unbroken Chinese run-on should trigger");
+        assert_eq!(trip.track, Track::Thinking);
+        assert_eq!(trip.kind, LoopKind::RunOn);
+        assert!(trip.pre_commit_thinking);
+    }
+}

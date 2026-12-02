@@ -3536,7 +3536,10 @@ async fn subagent_result_is_approval_exempt_in_rules_mode_and_works_after_resume
     use tiechui_module_permissions::{HeadlessPolicy, PermissionsModule};
 
     let root = tempfile::tempdir().unwrap();
-    let big_output = "B".repeat(52 * 1024);
+    let big_output: String = (0..1_600)
+        .map(|i| format!("BBBB line-{i:04} payload-item-{:06}\n", i * 37))
+        .collect();
+    assert!(big_output.len() > 52 * 1024);
     let (release_child, wait_child) = oneshot::channel();
     let mut base = harness(vec![], root.path()).await;
     let cwd = base._root.path().to_path_buf();

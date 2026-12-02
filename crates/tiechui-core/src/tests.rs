@@ -3645,3 +3645,348 @@ async fn abnormal_completion_retries_share_retry_budget_and_honor_zero_max() {
     assert_eq!(scheduled, 3);
     shared.stop().await;
 }
+
+struct LoopProbeStream {
+    events: VecDeque<StreamEvent>,
+    yielded: Arc<AtomicUsize>,
+    cancel_tx: Option<oneshot::Sender<CancellationToken>>,
+}
+
+struct LoopProbeProvider {
+    streams: Mutex<VecDeque<LoopProbeStream>>,
+    requests: mpsc::UnboundedSender<ModelRequest>,
+}
+
+#[async_trait]
+impl ModelProvider for LoopProbeProvider {
+    fn capabilities(&self, _: &ModelId) -> ModelCapabilities {
+        ModelCapabilities {
+            context_window: 10000,
+            max_output: 1000,
+            reasoning: true,
+            images: true,
+        }
+    }
+
+    fn thinking_levels(&self, _: &ModelId) -> Vec<Option<ReasoningLevel>> {
+        std::iter::once(None)
+            .chain(ReasoningLevel::ALL.map(Some))
+            .collect()
+    }
+
+    async fn stream(
+        &self,
+        request: ModelRequest,
+        cancel: CancellationToken,
+    ) -> Result<BoxStream<'static, Result<StreamEvent, ProviderError>>, ProviderError> {
+        self.requests.send(request).unwrap();
+        let mut plan = self
+            .streams
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("unexpected model request");
+        if let Some(tx) = plan.cancel_tx.take() {
+            let _ = tx.send(cancel);
+        }
+        Ok(Box::pin(futures::stream::unfold(
+            (plan.events, plan.yielded),
+            |(mut events, yielded)| async move {
+                let event = events.pop_front()?;
+                yielded.fetch_add(1, Ordering::SeqCst);
+                Some((Ok(event), (events, yielded)))
+            },
+        )))
+    }
+}
+
+async fn harness_with_loop_streams(
+    streams: Vec<LoopProbeStream>,
+    retry: Arc<dyn RetryPolicy>,
+) -> Harness {
+    let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let home = root.path().join("home");
+    let cwd = root.path().to_path_buf();
+    let store = tokio::task::spawn_blocking(move || {
+        SessionStore::create(&home, &cwd, &CancellationToken::new()).unwrap()
+    })
+    .await
+    .unwrap();
+    let path = store.path().to_owned();
+    let thread = ThreadId(store.header().id.clone());
+    let (requests_tx, requests) = mpsc::unbounded_channel();
+    let provider: Arc<dyn ModelProvider> = Arc::new(LoopProbeProvider {
+        streams: Mutex::new(streams.into()),
+        requests: requests_tx,
+    });
+    let (started_tx, started) = mpsc::unbounded_channel();
+    let (finished_tx, finished) = mpsc::unbounded_channel();
+    let (late_tx, late_sent) = mpsc::unbounded_channel();
+    let tool = Arc::new(TestTool {
+        spec: ToolSpec {
+            name: "probe".into(),
+            description: "Offline test tool".into(),
+            input_schema: json!({"type": "object"}),
+        },
+        gates: Mutex::new(HashMap::new()),
+        started: started_tx,
+        finished: finished_tx,
+        runs: AtomicUsize::new(0),
+        arguments: Mutex::new(vec![]),
+        late: Mutex::new(None),
+        late_sent: late_tx,
+    });
+    let mut registry = Registry::default();
+    registry.register_tool(tool.clone()).unwrap();
+    let (interactions, inbox) = Interactions::new();
+    let config = SessionConfig {
+        compaction: tiechui_plugin_api::CompactionConfig {
+            enabled: false,
+            ..Default::default()
+        },
+        session: Default::default(),
+        model: origin("a"),
+        thinking: None,
+        providers: BTreeMap::from([("fake".into(), provider)]),
+        registry,
+        retry,
+        interactions: Some(inbox),
+        epoch: SessionEpoch(0),
+        short_cache: false,
+    };
+    let shutdown = CancellationToken::new();
+    let handle = SessionActor::spawn(store, config, shutdown.clone());
+    let mut harness = Harness {
+        _root: root,
+        handle,
+        requests,
+        tool,
+        started,
+        finished,
+        late_sent,
+        thread,
+        epoch: SessionEpoch(0),
+        path,
+        seen: vec![],
+        shutdown,
+        next: 0,
+        interactions,
+    };
+    harness
+        .until(|event| matches!(event, EventKind::ThreadStarted { .. }))
+        .await;
+    harness
+}
+
+fn counted_loop_stream(
+    thinking: bool,
+    chunks: usize,
+    yielded: Arc<AtomicUsize>,
+    cancel_tx: Option<oneshot::Sender<CancellationToken>>,
+) -> LoopProbeStream {
+    let mut events = VecDeque::with_capacity(chunks + 1);
+    for _ in 0..chunks {
+        let event = if thinking {
+            StreamEvent::ThinkingDelta {
+                index: 0,
+                delta: "让我再检查一下。".into(),
+            }
+        } else {
+            StreamEvent::TextDelta {
+                index: 0,
+                delta: "Repeat this sentence. ".into(),
+            }
+        };
+        events.push_back(event);
+    }
+    events.push_back(finish(StopReason::EndTurn));
+    LoopProbeStream {
+        events,
+        yielded,
+        cancel_tx,
+    }
+}
+
+fn normal_answer_stream(text: &str) -> LoopProbeStream {
+    LoopProbeStream {
+        events: VecDeque::from([
+            StreamEvent::TextDelta {
+                index: 0,
+                delta: text.into(),
+            },
+            finish(StopReason::EndTurn),
+        ]),
+        yielded: Arc::new(AtomicUsize::new(0)),
+        cancel_tx: None,
+    }
+}
+
+#[tokio::test]
+async fn pure_thinking_loop_silently_retries_once_and_aborts_stream_early() {
+    let yielded = Arc::new(AtomicUsize::new(0));
+    let (cancel_tx, cancel_rx) = oneshot::channel();
+    let mut h = harness_with_loop_streams(
+        vec![
+            counted_loop_stream(true, 1_000, Arc::clone(&yielded), Some(cancel_tx)),
+            normal_answer_stream("recovered after thinking loop"),
+        ],
+        Arc::new(BoundedRetry {
+            max_retries: 0,
+            initial_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+        }),
+    )
+    .await;
+    h.input("solve carefully", InputDelivery::Steer).await;
+    let r1 = h.request().await;
+    let r2 = h.request().await;
+    h.end(TurnStatus::Completed).await;
+    assert!(h.requests.try_recv().is_err());
+
+    let request_cancel = cancel_rx.await.unwrap();
+    assert!(request_cancel.is_cancelled());
+    assert_eq!(yielded.load(Ordering::SeqCst), loop_guard::LOOP_WINDOW);
+    assert_eq!(r1.messages, r2.messages);
+    assert!(
+        !serde_json::to_string(&r2.messages)
+            .unwrap()
+            .contains("让我再检查一下")
+    );
+    assert!(!h.seen.iter().any(|event| matches!(
+        event.event,
+        EventKind::Error { .. } | EventKind::RequestRetry { .. }
+    )));
+    assert!(h.seen.iter().any(|event| matches!(
+        &event.event,
+        EventKind::ItemCompleted {
+            item: Item::Known(KnownItem::AssistantMessage { text, .. }),
+            ..
+        } if text == "recovered after thinking loop"
+    )));
+    assert_event_items(&h.seen);
+    h.valid_transcript().await;
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn pure_thinking_loop_caps_silent_retry_at_one_and_fails_on_second_loop() {
+    let first_yielded = Arc::new(AtomicUsize::new(0));
+    let second_yielded = Arc::new(AtomicUsize::new(0));
+    let mut h = harness_with_loop_streams(
+        vec![
+            counted_loop_stream(true, 600, Arc::clone(&first_yielded), None),
+            counted_loop_stream(true, 600, Arc::clone(&second_yielded), None),
+        ],
+        Arc::new(BoundedRetry {
+            max_retries: 3,
+            initial_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+        }),
+    )
+    .await;
+    h.input("loop twice", InputDelivery::Steer).await;
+    h.request().await;
+    h.request().await;
+    h.end(TurnStatus::Failed).await;
+    assert!(h.requests.try_recv().is_err());
+    assert_eq!(
+        first_yielded.load(Ordering::SeqCst),
+        loop_guard::LOOP_WINDOW
+    );
+    assert_eq!(
+        second_yielded.load(Ordering::SeqCst),
+        loop_guard::LOOP_WINDOW
+    );
+    assert!(h.seen.iter().any(|event| matches!(
+        &event.event,
+        EventKind::Error { message }
+            if message.contains("Repetition loop detected") && message.contains("reasoning")
+    )));
+    assert_event_items(&h.seen);
+    h.valid_transcript().await;
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn text_loop_aborts_immediately_without_retrying() {
+    let yielded = Arc::new(AtomicUsize::new(0));
+    let (cancel_tx, cancel_rx) = oneshot::channel();
+    let mut h = harness_with_loop_streams(
+        vec![counted_loop_stream(
+            false,
+            1_000,
+            Arc::clone(&yielded),
+            Some(cancel_tx),
+        )],
+        Arc::new(BoundedRetry {
+            max_retries: 3,
+            initial_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+        }),
+    )
+    .await;
+    h.input("write text", InputDelivery::Steer).await;
+    h.request().await;
+    h.end(TurnStatus::Failed).await;
+    assert!(h.requests.try_recv().is_err());
+
+    let request_cancel = cancel_rx.await.unwrap();
+    assert!(request_cancel.is_cancelled());
+    assert_eq!(yielded.load(Ordering::SeqCst), loop_guard::LOOP_WINDOW);
+    assert!(h.seen.iter().any(|event| matches!(
+        &event.event,
+        EventKind::Error { message }
+            if message.contains("Repetition loop detected") && message.contains("text")
+    )));
+    assert!(
+        !h.seen
+            .iter()
+            .any(|event| matches!(event.event, EventKind::RequestRetry { .. }))
+    );
+    assert_event_items(&h.seen);
+    h.valid_transcript().await;
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn thinking_loop_after_visible_text_fails_without_silent_retry() {
+    let yielded = Arc::new(AtomicUsize::new(0));
+    let mut events = VecDeque::new();
+    events.push_back(StreamEvent::TextDelta {
+        index: 0,
+        delta: "Visible prefix before thinking loops.".into(),
+    });
+    for _ in 0..600 {
+        events.push_back(StreamEvent::ThinkingDelta {
+            index: 1,
+            delta: "Wait. ".into(),
+        });
+    }
+    events.push_back(finish(StopReason::EndTurn));
+    let mut h = harness_with_loop_streams(
+        vec![LoopProbeStream {
+            events,
+            yielded: Arc::clone(&yielded),
+            cancel_tx: None,
+        }],
+        Arc::new(BoundedRetry {
+            max_retries: 3,
+            initial_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+        }),
+    )
+    .await;
+    h.input("mixed output", InputDelivery::Steer).await;
+    h.request().await;
+    h.end(TurnStatus::Failed).await;
+    assert!(h.requests.try_recv().is_err());
+    assert_eq!(yielded.load(Ordering::SeqCst), loop_guard::LOOP_WINDOW + 1);
+    assert!(h.seen.iter().any(|event| matches!(
+        &event.event,
+        EventKind::Error { message }
+            if message.contains("Repetition loop detected") && message.contains("reasoning")
+    )));
+    assert_event_items(&h.seen);
+    h.valid_transcript().await;
+    h.stop().await;
+}

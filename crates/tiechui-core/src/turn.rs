@@ -9,6 +9,8 @@ use tiechui_session::{EntryKind, ModelRef};
 use tokio_util::sync::CancellationToken;
 
 use super::compaction::CompactOutcome;
+use super::loop_guard::LoopTrip;
+use super::stream::{AttemptOutput, RequestOutcome};
 use super::{
     RetryPolicy, SessionActor, notification_history, provider_error, text_content, tool_calls,
 };
@@ -44,6 +46,7 @@ struct RetryAttemptState {
     retries: u32,
     ambiguous_retried: bool,
     abnormal_retries: u32,
+    thinking_loop_retried: bool,
     convergence_hint: Option<&'static str>,
 }
 
@@ -277,6 +280,7 @@ impl SessionActor {
             retries: 0,
             ambiguous_retried: false,
             abnormal_retries: 0,
+            thinking_loop_retried: false,
             convergence_hint: None,
         };
         loop {
@@ -302,26 +306,38 @@ impl SessionActor {
         if let Some(hint) = attempt.convergence_hint {
             self.turn_context.push(hint.into());
         }
-        let (message, outcome, origin, usage, reasoning) = self.execute_model_request().await?;
+        let (output, outcome) = self.execute_model_request().await?;
         // Request-time context is refreshed on recovery, not accumulated.
         self.turn_context.truncate(context_len);
         match outcome {
-            Ok(reason) => {
+            RequestOutcome::Finished(reason) => {
                 self.handle_request_completion(
                     RequestResponse {
-                        message,
+                        message: output.message,
                         reason,
-                        origin,
-                        usage,
-                        reasoning,
+                        origin: output.origin,
+                        usage: output.usage,
+                        reasoning: output.reasoning,
                     },
                     state,
                     attempt,
                 )
                 .await
             }
-            Err(error) => Ok(self
-                .handle_request_error(message, origin, usage, reasoning, error, state, attempt)
+            RequestOutcome::LoopDetected(trip) => {
+                self.handle_loop_detected(output, trip, state, attempt)
+                    .await
+            }
+            RequestOutcome::Error(error) => Ok(self
+                .handle_request_error(
+                    output.message,
+                    output.origin,
+                    output.usage,
+                    output.reasoning,
+                    error,
+                    state,
+                    attempt,
+                )
                 .await?
                 .into()),
         }
@@ -368,6 +384,42 @@ impl SessionActor {
             .into())
     }
 
+    async fn handle_loop_detected(
+        &mut self,
+        output: AttemptOutput,
+        trip: LoopTrip,
+        state: &mut TurnLoopState,
+        attempt: &mut RetryAttemptState,
+    ) -> Result<RequestAttemptFlow, String> {
+        if trip.pre_commit_thinking && !attempt.thinking_loop_retried && !self.cancel.is_cancelled()
+        {
+            attempt.thinking_loop_retried = true;
+            self.clear_fork_snapshot();
+            self.audit_partial(
+                output.message,
+                output.origin,
+                output.usage,
+                output.reasoning,
+                false,
+            )
+            .await?;
+            return Ok(RequestAttemptFlow::RetryNow);
+        }
+        let error = provider_error(ErrorKind::InvalidRequest, &trip.error_message());
+        Ok(self
+            .handle_request_error(
+                output.message,
+                output.origin,
+                output.usage,
+                output.reasoning,
+                error,
+                state,
+                attempt,
+            )
+            .await?
+            .into())
+    }
+
     async fn run_before_request(&mut self) -> Result<Option<TurnSettlement>, String> {
         let outcome = self
             .lifecycle(LifecycleEvent::BeforeRequest, self.cancel.clone())
@@ -383,21 +435,15 @@ impl SessionActor {
         Ok(None)
     }
 
-    async fn execute_model_request(
-        &mut self,
-    ) -> Result<
-        (
-            Message,
-            Result<StopReason, ProviderError>,
-            ModelRef,
-            Usage,
-            Option<ReasoningLevel>,
-        ),
-        String,
-    > {
-        let (message, mut outcome, origin, usage, reasoning) = self.request(Instant::now()).await?;
-        if self.should_treat_length_as_overflow(&origin, &message, &outcome, usage) {
-            outcome = Err(provider_error(
+    async fn execute_model_request(&mut self) -> Result<(AttemptOutput, RequestOutcome), String> {
+        let (output, mut outcome) = self.request_attempt(Instant::now()).await?;
+        if self.should_treat_length_as_overflow(
+            &output.origin,
+            &output.message,
+            &outcome,
+            output.usage,
+        ) {
+            outcome = RequestOutcome::Error(provider_error(
                 ErrorKind::ContextOverflow,
                 "Truncated response",
             ));
@@ -407,23 +453,23 @@ impl SessionActor {
                 "{}-{}-request-{}",
                 self.thread.0, self.epoch.0, self.request_sequence
             ),
-            usage: Some(usage),
-            tools: outcome.is_ok() && !tool_calls(&message).is_empty(),
+            usage: Some(output.usage),
+            tools: outcome.is_ok() && !tool_calls(&output.message).is_empty(),
         })
         .await?;
-        Ok((message, outcome, origin, usage, reasoning))
+        Ok((output, outcome))
     }
 
     fn should_treat_length_as_overflow(
         &self,
         origin: &ModelRef,
         message: &Message,
-        outcome: &Result<StopReason, ProviderError>,
+        outcome: &RequestOutcome,
         usage: Usage,
     ) -> bool {
         self.config.compaction.enabled
             && *origin == self.model
-            && matches!(outcome, Ok(StopReason::Length))
+            && outcome.is_length()
             && !matches!(
                 classify_abnormal_completion(message, StopReason::Length),
                 Some(AbnormalCompletion::PureThinkingMaxTokens)
@@ -510,6 +556,7 @@ impl SessionActor {
                 attempt.retries = 0;
                 attempt.ambiguous_retried = false;
                 attempt.abnormal_retries = 0;
+                attempt.thinking_loop_retried = false;
                 attempt.convergence_hint = None;
                 Some(RequestErrorFlow::RetryNow)
             }
