@@ -45,6 +45,11 @@ fn text(output: &ToolOutput) -> &str {
 
 #[tokio::test]
 async fn result_text_for_empty_nonzero_signal_and_binary_output() {
+    #[cfg(windows)]
+    let binary_expected = tiechui_exec::decode_windows_ansi(b"\xff\xe2\x82")
+        .unwrap_or_else(|| "\u{fffd}\u{fffd}".into());
+    #[cfg(not(windows))]
+    let binary_expected = String::from("\u{fffd}\u{fffd}");
     for (command, expected, code) in [
         ("true", "(no output)", 0),
         ("printf 'out\\n'; printf 'err\\n' >&2", "out\nerr\n", 0),
@@ -54,7 +59,7 @@ async fn result_text_for_empty_nonzero_signal_and_binary_output() {
             "partial\n\nCommand exited with code 2",
             2,
         ),
-        ("printf '\\377\\342\\202'", "��", 0),
+        ("printf '\\377\\342\\202'", binary_expected.as_str(), 0),
         (
             "kill -TERM $$",
             "(no output)\n\nCommand exited with code 143",
