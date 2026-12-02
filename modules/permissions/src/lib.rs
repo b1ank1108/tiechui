@@ -6,6 +6,7 @@ mod classifier;
 mod diagnostics;
 mod path;
 mod policy;
+mod powershell;
 mod protected;
 mod readonly;
 
@@ -587,7 +588,7 @@ impl Permissions {
                     && gate.rule.action == Action::Ask
                     && gate.rule.origin != "fail-closed"
                     && !writes
-                    && unit.argv.as_deref().is_some_and(readonly::read_only)
+                    && readonly::read_only_unit(unit)
                 {
                     gate.rule = Rule::new("bash", "<read-only>", Action::Allow, "builtin");
                 }
