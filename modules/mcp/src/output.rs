@@ -2,10 +2,8 @@ use std::io::Write;
 
 use base64::Engine;
 use tiechui_plugin_api::model::Content;
-use tiechui_plugin_api::serde_json::{self, Map, Number, Value, json};
+use tiechui_plugin_api::serde_json::{self, Value, json};
 use tiechui_plugin_api::{ToolError, ToolOutput};
-
-const MAX_JSON_EQ_DEPTH: usize = 64;
 
 fn text(value: impl Into<String>) -> Content {
     Content::Text {
@@ -212,82 +210,6 @@ pub(super) fn convert(
     Ok(output)
 }
 
-fn is_neg_zero(number: &Number) -> bool {
-    number
-        .as_f64()
-        .is_some_and(|f| f == 0.0 && f.is_sign_negative())
-}
-
-fn int_eq_float(int: i128, float: f64) -> bool {
-    let truncated = float as i128;
-    truncated == int && (truncated as f64) == float
-}
-
-fn numbers_equal(left: &Number, right: &Number) -> bool {
-    if is_neg_zero(left) != is_neg_zero(right) {
-        return false;
-    }
-    match (left.as_i128(), right.as_i128()) {
-        (Some(a), Some(b)) => a == b,
-        (Some(a), None) => right.as_f64().is_some_and(|b| int_eq_float(a, b)),
-        (None, Some(b)) => left.as_f64().is_some_and(|a| int_eq_float(b, a)),
-        (None, None) => left
-            .as_f64()
-            .zip(right.as_f64())
-            .is_some_and(|(a, b)| a == b),
-    }
-}
-
-fn arrays_equivalent(left: &[Value], right: &[Value], depth: usize) -> bool {
-    left.len() == right.len()
-        && left
-            .iter()
-            .zip(right)
-            .all(|(a, b)| json_equivalent(a, b, depth))
-}
-
-fn objects_equivalent(left: &Map<String, Value>, right: &Map<String, Value>, depth: usize) -> bool {
-    left.len() == right.len()
-        && left.iter().all(|(k, v)| {
-            right
-                .get(k)
-                .is_some_and(|other| json_equivalent(v, other, depth))
-        })
-}
-
-fn json_equivalent(left: &Value, right: &Value, depth: usize) -> bool {
-    let Some(next) = depth.checked_sub(1) else {
-        return false;
-    };
-    match (left, right) {
-        (Value::Null, Value::Null) => true,
-        (Value::Bool(a), Value::Bool(b)) => a == b,
-        (Value::String(a), Value::String(b)) => a == b,
-        (Value::Number(a), Value::Number(b)) => numbers_equal(a, b),
-        (Value::Array(a), Value::Array(b)) => arrays_equivalent(a, b, next),
-        (Value::Object(a), Value::Object(b)) => objects_equivalent(a, b, next),
-        _ => false,
-    }
-}
-
-fn is_equivalent_text_fallback(structured: &Value, content: &Value) -> bool {
-    let Some([block]) = content.as_array().map(Vec::as_slice) else {
-        return false;
-    };
-    let Some(fields) = block.as_object() else {
-        return false;
-    };
-    if fields.len() != 2 || fields.get("type").and_then(Value::as_str) != Some("text") {
-        return false;
-    }
-    let Some(raw) = fields.get("text").and_then(Value::as_str) else {
-        return false;
-    };
-    serde_json::from_str::<Value>(raw)
-        .ok()
-        .is_some_and(|parsed| json_equivalent(structured, &parsed, MAX_JSON_EQ_DEPTH))
-}
-
 fn deduplicate_fallback_content(result: &mut Value) {
     let Some(object) = result.as_object_mut() else {
         return;
@@ -302,7 +224,9 @@ fn deduplicate_fallback_content(result: &mut Value) {
         .get("structuredContent")
         .filter(|v| !v.is_null())
         .zip(object.get("content"))
-        .is_some_and(|(structured, content)| is_equivalent_text_fallback(structured, content));
+        .is_some_and(|(structured, content)| {
+            tiechui_plugin_api::tools::output::is_equivalent_text_fallback(structured, content)
+        });
     if equivalent {
         object.remove("content");
     }

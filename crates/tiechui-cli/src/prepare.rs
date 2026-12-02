@@ -531,6 +531,7 @@ fn register_builtin_modules(
     if env.bot_host.is_some() {
         crate::bot::register_bot_approval_interceptor(registry);
     }
+    let ptc = tiechui_module_ptc::PtcModule::for_home(&env.home);
     let modules: [&dyn Module; 13] = [
         &compaction,
         &tiechui_module_btw::BtwModule,
@@ -539,7 +540,7 @@ fn register_builtin_modules(
         &rewind,
         &tiechui_module_context::ContextModule,
         &tiechui_module_tool_search::ToolSearchModule,
-        &tiechui_module_ptc::PtcModule,
+        &ptc,
         &ask,
         &tiechui_module_exec::ExecModule { background: true },
         &tiechui_module_editing::EditingModule,

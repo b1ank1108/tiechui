@@ -3098,25 +3098,45 @@ fn is_settled_event(kind: &EventKind) -> bool {
     ) || projection::is_btw_settled(kind)
 }
 
+fn trash_session_identity(path: &Path, cancel: &CancellationToken) -> Option<(String, PathBuf)> {
+    #[cfg(feature = "workspace")]
+    {
+        turns::session_identity(path, cancel)
+    }
+    #[cfg(not(feature = "workspace"))]
+    {
+        if cancel.is_cancelled() {
+            return None;
+        }
+        let header = tiechui_session::read_header(path).ok()?;
+        Some((header.id, header.cwd))
+    }
+}
+
 fn move_session_to_trash(
     home: &Path,
     path: &Path,
     cancel: &CancellationToken,
 ) -> Result<PathBuf, String> {
     let rewind = turns::storage_of(home, path, cancel);
+    let session_identity = trash_session_identity(path, cancel);
     #[cfg(feature = "workspace")]
-    let checkpoint_target = turns::session_identity(path, cancel).and_then(|(session_id, cwd)| {
+    let checkpoint_target = session_identity.as_ref().and_then(|(session_id, cwd)| {
         let repo_root = if cwd.is_dir() {
-            Some(cwd)
+            Some(cwd.clone())
         } else {
-            tiechui_workspace::worktree_project_root(home, &cwd)
+            tiechui_workspace::worktree_project_root(home, cwd)
         };
-        repo_root.map(|root| (session_id, root))
+        repo_root.map(|root| (session_id.clone(), root))
     });
     let moved = tiechui_session::trash(home, path).map_err(|e| e.to_string())?;
     if let Some(rewind) = rewind {
         std::fs::rename(&rewind, moved.with_extension("rewind"))
             .map_err(|e| format!("{}: {e}", rewind.display()))?;
+    }
+    if let Some((session_id, _)) = &session_identity {
+        tiechui_module_ptc::remove_session_store_for_home(home, session_id)
+            .map_err(|e| e.to_string())?;
     }
     #[cfg(feature = "workspace")]
     if let Some((session_id, repo_root)) = checkpoint_target {
@@ -4609,5 +4629,53 @@ pub(super) mod tests {
         assert!(!extra_changes.reverted);
 
         client.close().await;
+    }
+
+    #[test]
+    fn move_session_to_trash_removes_ptc_store_and_tolerates_missing_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        let cancel = CancellationToken::new();
+
+        let with_ptc = SessionStore::create(&home, &work, &cancel).unwrap();
+        let with_ptc_id = with_ptc.header().id.clone();
+        let with_ptc_path = with_ptc.path().to_path_buf();
+        drop(with_ptc);
+
+        let sibling = SessionStore::create(&home, &work, &cancel).unwrap();
+        let sibling_id = sibling.header().id.clone();
+        drop(sibling);
+
+        let without_ptc = SessionStore::create(&home, &work, &cancel).unwrap();
+        let without_ptc_path = without_ptc.path().to_path_buf();
+        drop(without_ptc);
+
+        let ptc_root = home.join("state").join("ptc");
+        let with_ptc_dir = ptc_root.join(&with_ptc_id);
+        let sibling_dir = ptc_root.join(&sibling_id);
+        std::fs::create_dir_all(&with_ptc_dir).unwrap();
+        std::fs::create_dir_all(&sibling_dir).unwrap();
+        std::fs::write(
+            with_ptc_dir.join("store.jsonl"),
+            "{\"op\":\"set\",\"key\":\"k\",\"value\":1}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            sibling_dir.join("store.jsonl"),
+            "{\"op\":\"set\",\"key\":\"k\",\"value\":2}\n",
+        )
+        .unwrap();
+
+        let moved = move_session_to_trash(&home, &with_ptc_path, &cancel).unwrap();
+        assert!(moved.is_file());
+        assert!(!with_ptc_dir.exists());
+        assert!(sibling_dir.join("store.jsonl").is_file());
+
+        let moved_without = move_session_to_trash(&home, &without_ptc_path, &cancel).unwrap();
+        assert!(moved_without.is_file());
+        assert!(sibling_dir.join("store.jsonl").is_file());
     }
 }

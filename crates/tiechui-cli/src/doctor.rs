@@ -401,6 +401,17 @@ fn check_ptc_state_dir(
     Ok(())
 }
 
+fn check_ptc_lock_file(path: &Path, meta: &fs::Metadata, findings: &mut Vec<String>) -> Result<()> {
+    if !meta.is_file() {
+        findings.push(format!(
+            "{}: expected a regular profile file",
+            path.display()
+        ));
+        return Ok(());
+    }
+    mode(path, 0o600, findings)
+}
+
 fn check_ptc_session_slot(
     path: &Path,
     findings: &mut Vec<String>,
@@ -411,6 +422,10 @@ fn check_ptc_session_slot(
         findings.push(format!("{}: symlink is not checked", path.display()));
         return Ok(());
     }
+    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    if name == ".lock" {
+        return check_ptc_lock_file(path, &meta, findings);
+    }
     if !meta.is_dir() {
         findings.push(format!(
             "{}: unexpected file in state/ptc directory",
@@ -418,7 +433,6 @@ fn check_ptc_session_slot(
         ));
         return Ok(());
     }
-    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
     if tiechui_module_ptc::validate_session_id(name).is_err() {
         findings.push(format!(
             "{}: invalid PTC session directory name",
@@ -769,6 +783,56 @@ mod tests {
             findings
                 .iter()
                 .any(|f| f.contains("symlink is not checked")),
+            "{findings:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn doctor_validates_ptc_state_lock_file() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("profile");
+        let state = profile.join("state");
+        let ptc = state.join("ptc");
+        make_dir_0700(&profile);
+        make_dir_0700(&state);
+        make_dir_0700(&ptc);
+
+        let lock = ptc.join(".lock");
+        write_file_0600(&lock, "");
+        let cancel = CancellationToken::new();
+        let (findings, _) = inspect(root.path(), false, &profile, &cancel).unwrap();
+        assert!(findings.is_empty(), "{findings:?}");
+
+        fs::set_permissions(&lock, fs::Permissions::from_mode(0o644)).unwrap();
+        let (findings, _) = inspect(root.path(), false, &profile, &cancel).unwrap();
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.contains("expected permissions 0600")),
+            "{findings:?}"
+        );
+
+        fs::remove_file(&lock).unwrap();
+        let outside = root.path().join("outside.lock");
+        write_file_0600(&outside, "");
+        symlink(&outside, &lock).unwrap();
+        let (findings, _) = inspect(root.path(), false, &profile, &cancel).unwrap();
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.contains("symlink is not checked")),
+            "{findings:?}"
+        );
+
+        fs::remove_file(&lock).unwrap();
+        make_dir_0700(&lock);
+        let (findings, _) = inspect(root.path(), false, &profile, &cancel).unwrap();
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.contains("expected a regular profile file")),
             "{findings:?}"
         );
     }

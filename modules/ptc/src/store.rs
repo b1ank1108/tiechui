@@ -1,13 +1,14 @@
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, TryLockError};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use tiechui_plugin_api::{
-    ToolError,
+    ToolError, private,
     serde_json::{self, Map, Value, json},
 };
 
@@ -16,6 +17,10 @@ pub(crate) const MAX_VALUE_BYTES: usize = 2 * 1024 * 1024;
 pub(crate) const MAX_SESSION_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SESSION_ID_BYTES: usize = 128;
 const STORE_FILENAME: &str = "store.jsonl";
+const LOCK_FILENAME: &str = ".lock";
+const TEMP_PREFIX: &str = ".store.tmp.";
+const LOCK_TIMEOUT: Duration = Duration::from_secs(2);
+const LOCK_RETRY_DELAY: Duration = Duration::from_millis(20);
 
 static STORE_LOCK: Mutex<()> = Mutex::new(());
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -48,6 +53,8 @@ impl SessionStore {
         let line = encode_set_record(key, &value)?;
         let state_root = self.resolve_root()?;
         let _guard = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        ensure_state_root(&state_root)?;
+        let _file_lock = acquire_state_lock(&state_root)?;
         persist_set(&state_root, &self.session_id, key, value, &line)
     }
 
@@ -56,7 +63,11 @@ impl SessionStore {
         validate_key(key)?;
         let state_root = self.resolve_root()?;
         let _guard = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(store_file) = existing_store_file(&state_root, &self.session_id)? else {
+        let Some((_file_lock, session_dir)) = lock_existing_session(&state_root, &self.session_id)?
+        else {
+            return Ok(None);
+        };
+        let Some(store_file) = existing_store_file_in(&session_dir)? else {
             return Ok(None);
         };
         let parsed = read_and_parse(&store_file, false)?;
@@ -71,7 +82,11 @@ impl SessionStore {
         validate_session_id(&self.session_id)?;
         let state_root = self.resolve_root()?;
         let _guard = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(store_file) = existing_store_file(&state_root, &self.session_id)? else {
+        let Some((_file_lock, session_dir)) = lock_existing_session(&state_root, &self.session_id)?
+        else {
+            return Ok(Vec::new());
+        };
+        let Some(store_file) = existing_store_file_in(&session_dir)? else {
             return Ok(Vec::new());
         };
         let parsed = read_and_parse(&store_file, false)?;
@@ -83,13 +98,36 @@ impl SessionStore {
         validate_key(key)?;
         let state_root = self.resolve_root()?;
         let _guard = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        persist_delete(&state_root, &self.session_id, key)
+        let Some((_file_lock, session_dir)) = lock_existing_session(&state_root, &self.session_id)?
+        else {
+            return Ok(false);
+        };
+        persist_delete(&state_root, &self.session_id, &session_dir, key)
     }
 }
 
 fn serialize_json_value(value: &Value) -> Result<String, ToolError> {
     serde_json::to_string(value)
         .map_err(|err| ToolError(format!("Failed to serialize stored value: {err}")))
+}
+
+fn write_mutation(
+    session_dir: &Path,
+    store_file: &Path,
+    parsed: &ParsedStore,
+    line: &str,
+) -> Result<(), ToolError> {
+    let projected = parsed.valid_prefix_len.saturating_add(line.len() as u64);
+    if projected <= MAX_SESSION_BYTES as u64 {
+        append_line(
+            store_file,
+            parsed.valid_prefix_len,
+            parsed.needs_repair,
+            line.as_bytes(),
+        )
+    } else {
+        compact_write(session_dir, store_file, &parsed.entries)
+    }
 }
 
 fn persist_set(
@@ -101,45 +139,33 @@ fn persist_set(
 ) -> Result<(), ToolError> {
     let existing = existing_store_file(state_root, session_id)?;
     let session_dir = ensure_session_dir(state_root, session_id)?;
+    sweep_stale_temps(&session_dir)?;
     let store_file = session_dir.join(STORE_FILENAME);
     let mut parsed = match existing {
         Some(path) => read_and_parse(&path, false)?,
         None => ParsedStore::default(),
     };
-    let projected = parsed.valid_prefix_len.saturating_add(line.len() as u64);
-    if projected <= MAX_SESSION_BYTES as u64 {
-        append_line(
-            &store_file,
-            parsed.valid_prefix_len,
-            parsed.needs_repair,
-            line.as_bytes(),
-        )
-    } else {
-        parsed.entries.insert(key.to_owned(), value);
-        compact_write(&session_dir, &store_file, &parsed.entries)
-    }
+    parsed.entries.insert(key.to_owned(), value);
+    write_mutation(&session_dir, &store_file, &parsed, line)
 }
 
-fn persist_delete(state_root: &Path, session_id: &str, key: &str) -> Result<bool, ToolError> {
-    let Some(store_file) = existing_store_file(state_root, session_id)? else {
+fn persist_delete(
+    state_root: &Path,
+    session_id: &str,
+    session_dir: &Path,
+    key: &str,
+) -> Result<bool, ToolError> {
+    let Some(store_file) = existing_store_file_in(session_dir)? else {
         return Ok(false);
     };
     let mut parsed = read_and_parse(&store_file, false)?;
     if parsed.entries.remove(key).is_none() {
         return Ok(false);
     }
+    let session_dir = ensure_session_dir(state_root, session_id)?;
+    sweep_stale_temps(&session_dir)?;
     let line = encode_del_record(key)?;
-    let projected = parsed.valid_prefix_len.saturating_add(line.len() as u64);
-    if projected <= MAX_SESSION_BYTES as u64 {
-        append_line(
-            &store_file,
-            parsed.valid_prefix_len,
-            parsed.needs_repair,
-            line.as_bytes(),
-        )?;
-    } else {
-        compact_write(&state_root.join(session_id), &store_file, &parsed.entries)?;
-    }
+    write_mutation(&session_dir, &store_file, &parsed, &line)?;
     Ok(true)
 }
 
@@ -169,7 +195,7 @@ pub fn validate_store_file(path: &Path) -> Result<(), ToolError> {
 pub fn remove_session_store(state_root: &Path, session_id: &str) -> Result<(), ToolError> {
     validate_session_id(session_id)?;
     let _guard = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(session_dir) = existing_session_dir(state_root, session_id)? else {
+    let Some((_file_lock, session_dir)) = lock_existing_session(state_root, session_id)? else {
         return Ok(());
     };
     remove_session_dir_contents(&session_dir)?;
@@ -223,8 +249,11 @@ pub(crate) fn resolve_state_root_from(
     cwd: impl FnOnce() -> io::Result<PathBuf>,
 ) -> Result<PathBuf, ToolError> {
     let home = match tiechui_home {
-        Some(value) if !value.is_empty() => resolve_relative_home(PathBuf::from(value), cwd)?,
-        _ => user_home
+        Some(value) if value.is_empty() => {
+            return Err(ToolError("TIECHUI_HOME must not be empty".into()));
+        }
+        Some(value) => resolve_relative_home(PathBuf::from(value), cwd)?,
+        None => user_home
             .ok_or_else(|| ToolError("Unable to resolve TIECHUI_HOME or home directory".into()))?
             .join(".tiechui"),
     };
@@ -542,17 +571,63 @@ fn verify_root_ancestors(state_root: &Path) -> Result<bool, ToolError> {
     verify_dir_slot(state_root)
 }
 
-fn existing_store_file(state_root: &Path, session_id: &str) -> Result<Option<PathBuf>, ToolError> {
-    let Some(session_dir) = existing_session_dir(state_root, session_id)? else {
-        return Ok(None);
-    };
+fn existing_store_file_in(session_dir: &Path) -> Result<Option<PathBuf>, ToolError> {
     let store_file = session_dir.join(STORE_FILENAME);
     Ok(verify_file_slot(&store_file)?.then_some(store_file))
 }
 
+fn existing_store_file(state_root: &Path, session_id: &str) -> Result<Option<PathBuf>, ToolError> {
+    let Some(session_dir) = existing_session_dir(state_root, session_id)? else {
+        return Ok(None);
+    };
+    existing_store_file_in(&session_dir)
+}
+
+fn lock_existing_session(
+    state_root: &Path,
+    session_id: &str,
+) -> Result<Option<(File, PathBuf)>, ToolError> {
+    if existing_session_dir(state_root, session_id)?.is_none() {
+        return Ok(None);
+    }
+    let lock = acquire_state_lock(state_root)?;
+    Ok(existing_session_dir(state_root, session_id)?.map(|dir| (lock, dir)))
+}
+
+fn acquire_state_lock(state_root: &Path) -> Result<File, ToolError> {
+    let lock_path = state_root.join(LOCK_FILENAME);
+    let file = private::open_lock(&lock_path).map_err(|err| {
+        ToolError(format!(
+            "Failed to open PTC store lock {}: {err}",
+            lock_path.display()
+        ))
+    })?;
+    let deadline = Instant::now() + LOCK_TIMEOUT;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(LOCK_RETRY_DELAY);
+            }
+            Err(TryLockError::WouldBlock) => {
+                return Err(ToolError(format!(
+                    "PTC store is locked ({}); another process may be accessing it",
+                    lock_path.display()
+                )));
+            }
+            Err(TryLockError::Error(err)) => {
+                return Err(ToolError(format!(
+                    "Failed to lock PTC store {}: {err}",
+                    lock_path.display()
+                )));
+            }
+        }
+    }
+}
+
 fn ensure_private_dir(path: &Path) -> Result<(), ToolError> {
     verify_dir_slot(path)?;
-    tiechui_plugin_api::private::create_dir_all(path).map_err(|err| {
+    private::create_dir_all(path).map_err(|err| {
         ToolError(format!(
             "Failed to create private PTC store directory {}: {err}",
             path.display()
@@ -560,14 +635,48 @@ fn ensure_private_dir(path: &Path) -> Result<(), ToolError> {
     })
 }
 
-fn ensure_session_dir(state_root: &Path, session_id: &str) -> Result<PathBuf, ToolError> {
+fn ensure_state_root(state_root: &Path) -> Result<(), ToolError> {
     if let Some(state_dir) = state_parent(state_root) {
         ensure_private_dir(state_dir)?;
     }
-    ensure_private_dir(state_root)?;
+    ensure_private_dir(state_root)
+}
+
+fn ensure_session_dir(state_root: &Path, session_id: &str) -> Result<PathBuf, ToolError> {
+    ensure_state_root(state_root)?;
     let session_dir = state_root.join(session_id);
     ensure_private_dir(&session_dir)?;
     Ok(session_dir)
+}
+
+fn sweep_stale_temps(session_dir: &Path) -> Result<(), ToolError> {
+    let entries = fs::read_dir(session_dir).map_err(|err| {
+        ToolError(format!(
+            "Failed to list PTC session directory {}: {err}",
+            session_dir.display()
+        ))
+    })?;
+    for entry in entries {
+        let entry =
+            entry.map_err(|err| ToolError(format!("Failed to read PTC session entry: {err}")))?;
+        let is_temp = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with(TEMP_PREFIX));
+        if !is_temp {
+            continue;
+        }
+        let path = entry.path();
+        if verify_file_slot(&path)? {
+            fs::remove_file(&path).map_err(|err| {
+                ToolError(format!(
+                    "Failed to remove stale PTC temp file {}: {err}",
+                    path.display()
+                ))
+            })?;
+        }
+    }
+    Ok(())
 }
 
 fn append_line(
@@ -651,12 +760,9 @@ impl Drop for TempFileGuard {
 fn create_private_temp(session_dir: &Path) -> Result<(File, PathBuf), ToolError> {
     for _ in 0..64 {
         let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let candidate = session_dir.join(format!(".store.tmp.{}.{seq}", std::process::id()));
-        match open_temp_nofollow(&candidate) {
-            Ok(file) => {
-                enforce_private_file_mode(&file)?;
-                return Ok((file, candidate));
-            }
+        let candidate = session_dir.join(format!("{TEMP_PREFIX}{}.{seq}", std::process::id()));
+        match private::create_temp(&candidate) {
+            Ok(file) => return Ok((file, candidate)),
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(err) => {
                 return Err(ToolError(format!(
@@ -670,146 +776,20 @@ fn create_private_temp(session_dir: &Path) -> Result<(File, PathBuf), ToolError>
     ))
 }
 
-fn open_temp_nofollow(path: &Path) -> io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-        if o_nofollow() != 0 {
-            options.custom_flags(o_nofollow());
-        }
-    }
-    options.open(path)
-}
-
 fn open_read_nofollow(path: &Path) -> Result<File, ToolError> {
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        if o_nofollow() != 0 {
-            options.custom_flags(o_nofollow());
-        }
-    }
-    let file = options.open(path).map_err(|err| {
+    private::open_read(path).map_err(|err| {
         ToolError(format!(
             "Failed to open PTC store {}: {err}",
-            path.display()
-        ))
-    })?;
-    let meta = file.metadata().map_err(|err| {
-        ToolError(format!(
-            "Failed to stat PTC store {}: {err}",
-            path.display()
-        ))
-    })?;
-    if !meta.is_file() {
-        return Err(ToolError(format!(
-            "PTC store path is not a regular file: {}",
-            path.display()
-        )));
-    }
-    Ok(file)
-}
-
-fn open_write_nofollow(path: &Path) -> Result<File, ToolError> {
-    tiechui_plugin_api::private::open_lock(path).map_err(|err| {
-        ToolError(format!(
-            "Failed to open PTC store for writing {}: {err}",
             path.display()
         ))
     })
 }
 
-#[cfg(unix)]
-fn enforce_private_file_mode(file: &File) -> Result<(), ToolError> {
-    use std::os::unix::fs::PermissionsExt;
-    file.set_permissions(fs::Permissions::from_mode(0o600))
-        .map_err(|err| ToolError(format!("Failed to set PTC store permissions: {err}")))
-}
-
-#[cfg(not(unix))]
-fn enforce_private_file_mode(_file: &File) -> Result<(), ToolError> {
-    Ok(())
-}
-
-// Kernel O_NOFOLLOW values by Unix target so this crate does not need a direct libc dependency.
-#[cfg(unix)]
-const fn o_nofollow() -> i32 {
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    ))]
-    {
-        0x0100
-    }
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        any(
-            target_arch = "arm",
-            target_arch = "aarch64",
-            target_arch = "m68k",
-            target_arch = "powerpc",
-            target_arch = "powerpc64"
-        )
-    ))]
-    {
-        0x8000
-    }
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        any(
-            target_arch = "x86",
-            target_arch = "x86_64",
-            target_arch = "riscv32",
-            target_arch = "riscv64",
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_arch = "s390x",
-            target_arch = "sparc",
-            target_arch = "sparc64",
-            target_arch = "loongarch64"
-        )
-    ))]
-    {
-        0x20000
-    }
-    #[cfg(not(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly",
-        all(
-            any(target_os = "linux", target_os = "android"),
-            any(
-                target_arch = "arm",
-                target_arch = "aarch64",
-                target_arch = "m68k",
-                target_arch = "powerpc",
-                target_arch = "powerpc64",
-                target_arch = "x86",
-                target_arch = "x86_64",
-                target_arch = "riscv32",
-                target_arch = "riscv64",
-                target_arch = "mips",
-                target_arch = "mips64",
-                target_arch = "s390x",
-                target_arch = "sparc",
-                target_arch = "sparc64",
-                target_arch = "loongarch64"
-            )
-        )
-    )))]
-    {
-        0
-    }
+fn open_write_nofollow(path: &Path) -> Result<File, ToolError> {
+    private::open_lock(path).map_err(|err| {
+        ToolError(format!(
+            "Failed to open PTC store for writing {}: {err}",
+            path.display()
+        ))
+    })
 }

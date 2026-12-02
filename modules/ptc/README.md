@@ -1,6 +1,6 @@
 # Programmatic tool calls
 
-The module adds `run_code` and is enabled by default; set `[modules] ptc = false` to remove it. It leaves the other tool definitions visible.
+The module adds `run_code` and is enabled by default; set `[modules] ptc = false` to remove it. It leaves the other tool definitions visible and appends TypeScript call signatures (`ALL_TOOLS`) for visible programmatic tools to the `run_code` description. Deferred tools stay hidden from the signature block until discovered through `tool_search`.
 
 `code` is an async JavaScript function body (up to 64 KiB UTF-8). `description` optionally supplies the activity title. `timeout` optionally limits wall-clock time to 1–3600 seconds. Return a string or JSON value; `console.log` captures additional text.
 
@@ -12,9 +12,11 @@ return await Promise.all(paths.map(async path => {
 }));
 ```
 
-File, search, shell and MCP tools are callable by their real names, including deferred MCP tools. Each call uses the host's validation, permissions, hooks, scheduler and settlement. Errors reject with an `Error` carrying a `tool` property; caught failures still appear in the final summary. Control tools and other tools without programmatic support are rejected.
+File, search, shell, and MCP tools are callable by their real names, including deferred MCP tools. Each call uses the host's validation, permissions, hooks, scheduler, and settlement. Non-MCP tools and plain-text MCP responses resolve to strings. Successful MCP responses with `structuredContent` resolve directly to JavaScript values; when `content` contains only a single text block whose JSON matches `structuredContent`, the duplicate text copy is omitted, while non-equivalent `content` is preserved alongside `structuredContent`. Errors reject with an `Error` carrying a `tool` property; caught failures still appear in the final summary. Control tools and other tools without programmatic support are rejected.
 
 Each run uses a fresh QuickJS runtime on a dedicated thread, with a 64 MiB heap, 1 MiB JS stack and 30 seconds of JavaScript execution time. Waiting for tools or approval does not consume that time budget. There is no filesystem, network, module loader, `require`, or timer API. `rquickjs` embeds the engine without an external runtime; building its C sources requires a C compiler.
+
+Programs can persist JSON values across `run_code` calls in the same session with `store(key, value)`, `load(key)`, `storeKeys()`, and `storeDelete(key)`. Entries live in `$TIECHUI_HOME/state/ptc/<session_id>/store.jsonl` (directories `0700`, files `0600`, serialized by `state/ptc/.lock`) with caps of 256 bytes per key, 2 MiB per value, and 8 MiB per session. Sessions are isolated from one another, and trashing a session removes its store directory.
 
 At most 200 child calls are accepted, with four in flight; the host serializes writes and other exclusive calls. Child text is limited to 1 MiB, including image placeholders; an oversized result reports that execution already happened. Console capture is limited to 16 KiB. Final output uses the shared output truncation and full-output file mechanism. `ProgramRun` details retain child identities, bounded argument strings, states and errors for live display and replay.
 

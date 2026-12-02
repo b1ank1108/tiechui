@@ -13,11 +13,12 @@ pub(crate) struct Children {
 }
 impl Children {
     fn base_registry(&self) -> Result<Registry, ToolError> {
+        let ptc = tiechui_module_ptc::PtcModule::for_home(&self.home);
         let mut registry = Registry::from_modules(
             &[
                 &tiechui_module_exec::ExecModule { background: false },
                 &tiechui_module_tool_search::ToolSearchModule,
-                &tiechui_module_ptc::PtcModule,
+                &ptc,
             ],
             &self.config,
         )?;

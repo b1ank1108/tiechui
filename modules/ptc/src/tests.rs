@@ -128,7 +128,7 @@ impl Harness {
         let temp = TestTempDir::new();
         let store_root = temp.path().join("state").join("ptc");
         let mut registry = Registry::default();
-        PtcModule
+        PtcModule::default()
             .register(&mut registry, &ModuleConfig::default())
             .unwrap();
         let active = Arc::new(AtomicUsize::new(0));
@@ -216,10 +216,11 @@ fn record(output: &ToolOutput) -> ProgramRun {
 #[test]
 fn module_is_on_by_default_and_wrapper_is_neither_deferred_nor_programmatic() {
     let mut config = ModuleConfig::default();
-    let registry = Registry::from_modules(&[&PtcModule], &config).unwrap();
+    let module = PtcModule::default();
+    let registry = Registry::from_modules(&[&module], &config).unwrap();
     assert!(registry.tools().get("run_code").is_some());
     config.modules.insert("ptc".into(), false);
-    let registry = Registry::from_modules(&[&PtcModule], &config).unwrap();
+    let registry = Registry::from_modules(&[&module], &config).unwrap();
     assert!(registry.tools().get("run_code").is_none());
     let h = Harness::new();
     assert!(!h.tool.programmatic());
@@ -913,13 +914,16 @@ fn default_state_root_resolution_handles_env_and_fallbacks() {
     .unwrap();
     assert_eq!(rel, PathBuf::from("/work/rel-profile/state/ptc"));
 
-    let empty_env = store::resolve_state_root_from(
+    let empty_err = store::resolve_state_root_from(
         Some(OsString::from("")),
         Some(PathBuf::from("/users/home")),
         || Ok(PathBuf::from("/work")),
     )
-    .unwrap();
-    assert_eq!(empty_env, PathBuf::from("/users/home/.tiechui/state/ptc"));
+    .unwrap_err();
+    assert!(
+        empty_err.0.contains("TIECHUI_HOME must not be empty"),
+        "{empty_err}"
+    );
 
     let fallback = store::resolve_state_root_from(None, Some(PathBuf::from("/users/home")), || {
         Ok(PathBuf::from("/work"))
@@ -928,6 +932,143 @@ fn default_state_root_resolution_handles_env_and_fallbacks() {
     assert_eq!(fallback, PathBuf::from("/users/home/.tiechui/state/ptc"));
 
     assert!(store::resolve_state_root_from(None, None, || Ok(PathBuf::from("/work"))).is_err());
+}
+
+#[tokio::test]
+async fn store_file_lock_serializes_access_and_times_out_when_held() {
+    let mut h = Harness::new();
+    h.tool.budget = JS_BUDGET;
+    assert!(!h.run("store('k', 1);").await.is_error);
+
+    let lock_path = h.state_root().join(".lock");
+    assert!(lock_path.is_file());
+
+    let held = tiechui_plugin_api::private::open_lock(&lock_path).unwrap();
+    held.try_lock().unwrap();
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(120));
+        drop(held);
+    });
+    let started = Instant::now();
+    let read_res = h.run("return load('k');").await;
+    releaser.join().unwrap();
+    assert!(!read_res.is_error, "{read_res:?}");
+    assert!(output::text(&read_res).starts_with("1\n"));
+    assert!(started.elapsed() >= Duration::from_millis(100));
+
+    let held = tiechui_plugin_api::private::open_lock(&lock_path).unwrap();
+    held.try_lock().unwrap();
+    let direct = store::SessionStore::new(Some(h.state_root()), "test".into());
+    let err = direct.set("k", "2").unwrap_err();
+    assert!(err.0.contains("locked"), "{err}");
+    drop(held);
+}
+
+#[tokio::test]
+async fn store_sweeps_stale_temp_files_on_write_and_refuses_temp_symlinks() {
+    let mut h = Harness::new();
+    h.tool.budget = JS_BUDGET;
+    assert!(!h.run("store('k1', 1);").await.is_error);
+
+    let session_dir = h.state_root().join("test");
+    let stale_set = session_dir.join(".store.tmp.99999.0");
+    fs::write(&stale_set, "partial").unwrap();
+    assert!(!h.run("store('k2', 2);").await.is_error);
+    assert!(!stale_set.exists());
+
+    let stale_del = session_dir.join(".store.tmp.99999.1");
+    fs::write(&stale_del, "partial").unwrap();
+    assert!(!h.run("storeDelete('k2');").await.is_error);
+    assert!(!stale_del.exists());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let outside = TestTempDir::new();
+        let target = outside.path().join("keep.txt");
+        fs::write(&target, "untouched").unwrap();
+        let temp_link = session_dir.join(".store.tmp.99999.2");
+        symlink(&target, &temp_link).unwrap();
+        assert!(h.run("store('k3', 3);").await.is_error);
+        assert!(target.exists());
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn store_delete_tightens_loosened_session_dir_and_file_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut h = Harness::new();
+    h.tool.budget = JS_BUDGET;
+    assert!(!h.run("store('k', 1);").await.is_error);
+
+    let ptc_dir = h.state_root();
+    let session_dir = ptc_dir.join("test");
+    let store_file = session_dir.join("store.jsonl");
+    fs::set_permissions(&ptc_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&session_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&store_file, fs::Permissions::from_mode(0o644)).unwrap();
+
+    let res = h.run("return storeDelete('k');").await;
+    assert!(!res.is_error, "{res:?}");
+    assert!(output::text(&res).starts_with("true\n"));
+    for dir in [&ptc_dir, &session_dir] {
+        let mode = fs::symlink_metadata(dir).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o700, "dir {}", dir.display());
+    }
+    let file_mode = fs::symlink_metadata(&store_file)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o7777;
+    assert_eq!(file_mode, 0o600);
+}
+
+#[tokio::test]
+async fn ptc_module_for_home_routes_store_to_explicit_home() {
+    let temp = TestTempDir::new();
+    let mut registry = Registry::default();
+    PtcModule::for_home(temp.path())
+        .register(&mut registry, &ModuleConfig::default())
+        .unwrap();
+    let run_code = registry.tools().get("run_code").unwrap();
+    let ctx = ToolContext {
+        invoker: Some(Arc::new(Invoker { registry })),
+        branch: Default::default(),
+        parent_session: None,
+        cwd: ".".into(),
+        cancel: CancellationToken::new(),
+        updates: Arc::new(|_| {}),
+        append_entry: Arc::new(|_| Ok(())),
+        epoch: SessionEpoch(1),
+        scope: ExecutionScope {
+            thread_id: ThreadId("explicit-home".into()),
+            turn_id: TurnId("turn".into()),
+        },
+        origin: Default::default(),
+    };
+    let output = run_code
+        .run(
+            ToolCall {
+                id: "call".into(),
+                name: "run_code".into(),
+                arguments: json!({"code": "store('k', 7); return load('k');"}),
+                opaque: None,
+            },
+            ctx,
+        )
+        .await
+        .unwrap();
+    assert!(!output.is_error, "{output:?}");
+    assert!(output::text(&output).starts_with("7\n"));
+    assert!(
+        temp.path()
+            .join("state")
+            .join("ptc")
+            .join("explicit-home")
+            .join("store.jsonl")
+            .is_file()
+    );
 }
 
 #[tokio::test]
@@ -975,7 +1116,7 @@ fn harness_with_tools(extra: Vec<Arc<dyn Tool>>) -> Harness {
     let temp = TestTempDir::new();
     let store_root = temp.path().join("state").join("ptc");
     let mut registry = Registry::default();
-    PtcModule
+    PtcModule::default()
         .register(&mut registry, &ModuleConfig::default())
         .unwrap();
     for tool in extra {
@@ -1837,14 +1978,15 @@ fn signatures_enforce_per_tool_and_total_catalog_byte_caps() {
 #[test]
 fn signatures_transform_wires_ptc_module_respects_deferral_and_filters_control_tools() {
     let mut config = ModuleConfig::default();
-    let enabled = Registry::from_modules(&[&PtcModule], &config).unwrap();
+    let module = PtcModule::default();
+    let enabled = Registry::from_modules(&[&module], &config).unwrap();
     assert_eq!(enabled.tool_transforms().len(), 1);
     let raw_run_code = enabled.tools().get("run_code").unwrap();
     let raw_desc = &raw_run_code.spec().description;
     assert!(!raw_desc.contains("Available programmatic tools (ALL_TOOLS):"));
 
     config.modules.insert("ptc".into(), false);
-    let disabled = Registry::from_modules(&[&PtcModule], &config).unwrap();
+    let disabled = Registry::from_modules(&[&module], &config).unwrap();
     assert!(disabled.tool_transforms().is_empty());
 
     let read = sig_tool(

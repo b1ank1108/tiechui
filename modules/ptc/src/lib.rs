@@ -10,7 +10,7 @@ pub use store::{
     remove_session_store, remove_session_store_for_home, validate_session_id, validate_store_file,
 };
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tiechui_plugin_api::{
@@ -29,7 +29,18 @@ const JS_BUDGET: Duration = Duration::from_secs(30);
 const MAX_CALLS: usize = 200;
 const MAX_RESULT: usize = 1024 * 1024;
 
-pub struct PtcModule;
+#[derive(Default)]
+pub struct PtcModule {
+    store_root: Option<PathBuf>,
+}
+
+impl PtcModule {
+    pub fn for_home(home: &Path) -> Self {
+        Self {
+            store_root: Some(home.join("state").join("ptc")),
+        }
+    }
+}
 
 impl Module for PtcModule {
     fn id(&self) -> &str {
@@ -50,7 +61,7 @@ impl Module for PtcModule {
                 }),
             },
             budget: JS_BUDGET,
-            store_root: None,
+            store_root: self.store_root.clone(),
         }))
     }
 }

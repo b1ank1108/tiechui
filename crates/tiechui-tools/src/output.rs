@@ -5,11 +5,13 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 
 use serde::Serialize;
+use serde_json::{Map, Number, Value};
 
 pub const DEFAULT_MAX_LINES: usize = 2000;
 pub const DEFAULT_MAX_BYTES: usize = 50 * 1024;
 pub const STRUCTURED_MAX_BYTES: usize = 1024 * 1024;
 pub const LOG_LIMIT: usize = 64 * 1024 * 1024;
+const MAX_JSON_EQ_DEPTH: usize = 64;
 
 #[derive(Debug, Clone, Copy)]
 pub enum Policy {
@@ -489,4 +491,117 @@ impl OutputAccumulator {
 fn decode_full(bytes: &[u8]) -> String {
     let text = String::from_utf8_lossy(bytes);
     text.strip_prefix('\u{feff}').unwrap_or(&text).to_string()
+}
+
+/// Compares two JSON values for semantic equivalence, ignoring object key order
+/// and exact integer/float differences while distinguishing `-0.0` from `0` and
+/// preserving large integer precision. Returns `false` above the nesting cap.
+pub fn json_equivalent(left: &Value, right: &Value) -> bool {
+    json_equivalent_at(left, right, MAX_JSON_EQ_DEPTH)
+}
+
+/// Reports whether an MCP `content` array consists of a single plain text block
+/// whose JSON parses as semantically equivalent to `structured`.
+pub fn is_equivalent_text_fallback(structured: &Value, content: &Value) -> bool {
+    let Some([block]) = content.as_array().map(Vec::as_slice) else {
+        return false;
+    };
+    let Some(fields) = block.as_object() else {
+        return false;
+    };
+    if fields.len() != 2 || fields.get("type").and_then(Value::as_str) != Some("text") {
+        return false;
+    }
+    fields
+        .get("text")
+        .and_then(Value::as_str)
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .is_some_and(|parsed| json_equivalent(structured, &parsed))
+}
+
+fn is_neg_zero(number: &Number) -> bool {
+    number
+        .as_f64()
+        .is_some_and(|f| f == 0.0 && f.is_sign_negative())
+}
+
+fn int_eq_float(int: i128, float: f64) -> bool {
+    let truncated = float as i128;
+    truncated == int && (truncated as f64) == float
+}
+
+fn numbers_equal(left: &Number, right: &Number) -> bool {
+    if is_neg_zero(left) != is_neg_zero(right) {
+        return false;
+    }
+    match (left.as_i128(), right.as_i128()) {
+        (Some(a), Some(b)) => a == b,
+        (Some(a), None) => right.as_f64().is_some_and(|b| int_eq_float(a, b)),
+        (None, Some(b)) => left.as_f64().is_some_and(|a| int_eq_float(b, a)),
+        (None, None) => left
+            .as_f64()
+            .zip(right.as_f64())
+            .is_some_and(|(a, b)| a == b),
+    }
+}
+
+fn arrays_equivalent(left: &[Value], right: &[Value], depth: usize) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right)
+            .all(|(a, b)| json_equivalent_at(a, b, depth))
+}
+
+fn objects_equivalent(left: &Map<String, Value>, right: &Map<String, Value>, depth: usize) -> bool {
+    left.len() == right.len()
+        && left.iter().all(|(k, v)| {
+            right
+                .get(k)
+                .is_some_and(|other| json_equivalent_at(v, other, depth))
+        })
+}
+
+fn json_equivalent_at(left: &Value, right: &Value, depth: usize) -> bool {
+    let Some(next) = depth.checked_sub(1) else {
+        return false;
+    };
+    match (left, right) {
+        (Value::Null, Value::Null) => true,
+        (Value::Bool(a), Value::Bool(b)) => a == b,
+        (Value::String(a), Value::String(b)) => a == b,
+        (Value::Number(a), Value::Number(b)) => numbers_equal(a, b),
+        (Value::Array(a), Value::Array(b)) => arrays_equivalent(a, b, next),
+        (Value::Object(a), Value::Object(b)) => objects_equivalent(a, b, next),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod json_eq_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn json_equivalent_and_text_fallback_handle_edge_cases() {
+        assert!(json_equivalent(
+            &json!({"b": 2, "a": [1, true, null]}),
+            &json!({"a": [1.0, true, null], "b": 2})
+        ));
+        assert!(!json_equivalent(&json!(-0.0), &json!(0)));
+        assert!(!json_equivalent(&json!(-0.0), &json!(0.0)));
+        assert!(!json_equivalent(
+            &json!(9_007_199_254_740_993_u64),
+            &json!(9_007_199_254_740_992.0)
+        ));
+        assert!(is_equivalent_text_fallback(
+            &json!({"items": [1, 2]}),
+            &json!([{"type": "text", "text": " { \"items\": [1.0, 2] } "}])
+        ));
+        assert!(!is_equivalent_text_fallback(
+            &json!({"items": [1, 2]}),
+            &json!([{"type": "text", "text": "{\"items\":[1,2]}", "extra": true}])
+        ));
+    }
 }

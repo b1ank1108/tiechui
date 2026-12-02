@@ -2,11 +2,9 @@ use tiechui_plugin_api::{
     ToolError, ToolOutput,
     model::Content,
     protocol::{ProgramCallState, ProgramRun},
-    serde_json::{self, Map, Number, Value, json},
-    tools::output::OutputAccumulator,
+    serde_json::{self, Value, json},
+    tools::output::{OutputAccumulator, is_equivalent_text_fallback},
 };
-
-const MAX_JSON_DEPTH: usize = 64;
 
 pub(super) fn text(output: &ToolOutput) -> String {
     output
@@ -78,68 +76,7 @@ fn has_non_equivalent_content(structured: &Value, content: &Value) -> bool {
     if blocks.is_empty() {
         return false;
     }
-    !single_text_matches(structured, blocks)
-}
-
-fn single_text_matches(structured: &Value, blocks: &[Value]) -> bool {
-    let [single] = blocks else {
-        return false;
-    };
-    let Some(entry) = single.as_object() else {
-        return false;
-    };
-    if entry.len() != 2 || entry.get("type").and_then(Value::as_str) != Some("text") {
-        return false;
-    }
-    entry
-        .get("text")
-        .and_then(Value::as_str)
-        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-        .is_some_and(|parsed| values_match(structured, &parsed, MAX_JSON_DEPTH))
-}
-
-fn number_matches(lhs: &Number, rhs: &Number) -> bool {
-    let is_neg_zero = |n: &Number| n.as_f64().is_some_and(|f| f == 0.0 && f.is_sign_negative());
-    if is_neg_zero(lhs) != is_neg_zero(rhs) {
-        return false;
-    }
-    match (lhs.as_i128(), rhs.as_i128()) {
-        (Some(a), Some(b)) => a == b,
-        (Some(a), None) => rhs.as_f64().is_some_and(|b| int_matches_float(a, b)),
-        (None, Some(b)) => lhs.as_f64().is_some_and(|a| int_matches_float(b, a)),
-        (None, None) => lhs.as_f64() == rhs.as_f64(),
-    }
-}
-
-fn int_matches_float(int: i128, float: f64) -> bool {
-    let truncated = float as i128;
-    truncated == int && (truncated as f64) == float
-}
-
-fn slices_match(lhs: &[Value], rhs: &[Value], depth: usize) -> bool {
-    lhs.len() == rhs.len() && lhs.iter().zip(rhs).all(|(x, y)| values_match(x, y, depth))
-}
-
-fn maps_match(lhs: &Map<String, Value>, rhs: &Map<String, Value>, depth: usize) -> bool {
-    lhs.len() == rhs.len()
-        && lhs
-            .iter()
-            .all(|(k, v)| rhs.get(k).is_some_and(|rv| values_match(v, rv, depth)))
-}
-
-fn values_match(lhs: &Value, rhs: &Value, depth: usize) -> bool {
-    let Some(next) = depth.checked_sub(1) else {
-        return false;
-    };
-    match (lhs, rhs) {
-        (Value::Null, Value::Null) => true,
-        (Value::Bool(a), Value::Bool(b)) => a == b,
-        (Value::String(a), Value::String(b)) => a == b,
-        (Value::Number(a), Value::Number(b)) => number_matches(a, b),
-        (Value::Array(a), Value::Array(b)) => slices_match(a, b, next),
-        (Value::Object(a), Value::Object(b)) => maps_match(a, b, next),
-        _ => false,
-    }
+    !is_equivalent_text_fallback(structured, content)
 }
 
 fn shorten(text: &str, limit: usize) -> String {
