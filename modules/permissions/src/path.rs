@@ -46,6 +46,48 @@ pub(crate) fn canonical(path: &Path) -> Result<PathBuf, ToolError> {
     }
 }
 
+fn normalize_whitespace(text: &str) -> String {
+    text.chars()
+        .map(|c| match c {
+            '\u{a0}' | '\u{2000}'..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}' => ' ',
+            _ => c,
+        })
+        .collect()
+}
+
+fn push_unique(values: &mut Vec<String>, candidate: String) {
+    if !values.contains(&candidate) {
+        values.push(candidate);
+    }
+}
+
+fn push_relative(values: &mut Vec<String>, path: &Path, base: &Path) {
+    if let Ok(relative) = path.strip_prefix(base) {
+        push_unique(values, relative.to_string_lossy().into_owned());
+    }
+}
+
+fn collect_values(lexical: &Path, canonical: &Path, spelling: &str, cwd: &Path) -> Vec<String> {
+    let real_cwd = self::canonical(cwd).ok();
+    let mut values = Vec::new();
+    push_unique(&mut values, lexical.to_string_lossy().into_owned());
+    push_unique(&mut values, canonical.to_string_lossy().into_owned());
+    for path in [lexical, canonical] {
+        push_relative(&mut values, path, cwd);
+        if let Some(real) = &real_cwd {
+            push_relative(&mut values, path, real);
+        }
+    }
+    if !Path::new(spelling).is_absolute() {
+        push_unique(&mut values, spelling.to_owned());
+    }
+    let normalized: Vec<String> = values.iter().map(|v| normalize_whitespace(v)).collect();
+    for value in normalized {
+        push_unique(&mut values, value);
+    }
+    values
+}
+
 impl Access {
     pub fn new(
         raw: &str,
@@ -56,15 +98,7 @@ impl Access {
     ) -> Result<Self, ToolError> {
         let mut spelling = raw.to_owned();
         if tool.is_some() {
-            spelling = spelling
-                .chars()
-                .map(|c| match c {
-                    '\u{a0}' | '\u{2000}'..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}' => {
-                        ' '
-                    }
-                    _ => c,
-                })
-                .collect();
+            spelling = normalize_whitespace(&spelling);
             spelling = spelling.strip_prefix('@').unwrap_or(&spelling).into();
         }
         if spelling.starts_with("file://") {
@@ -92,20 +126,7 @@ impl Access {
             }
         }
         let canonical = canonical(&lexical)?;
-        let mut values = vec![
-            lexical.to_string_lossy().into_owned(),
-            canonical.to_string_lossy().into_owned(),
-        ];
-        for path in [&lexical, &canonical] {
-            if let Ok(relative) = path.strip_prefix(cwd) {
-                values.push(relative.to_string_lossy().into_owned());
-            }
-        }
-        // Preserve relative rules even when the spelling crosses the cwd boundary.
-        if !Path::new(&spelling).is_absolute() {
-            values.push(spelling);
-        }
-        values.dedup();
+        let values = collect_values(&lexical, &canonical, &spelling, cwd);
         Ok(Self {
             values,
             lexical,

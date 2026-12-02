@@ -1,6 +1,7 @@
 use std::path::{Component, Path, PathBuf};
 
 use tiechui_plugin_api::PermissionAction as Action;
+use unicode_normalization::UnicodeNormalization;
 
 use crate::path::Access;
 use crate::policy::Rule;
@@ -28,40 +29,152 @@ const INTERPRETERS: [&str; 21] = [
     "bash", "sh", "zsh", "fish", "ssh", "eval", "exec", "env", "xargs", "sudo",
 ];
 
-pub(crate) fn protected(access: &Access, root: &Path, cwd: &Path) -> bool {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NormalizedPath {
+    prefix: Option<String>,
+    has_root: bool,
+    parts: Vec<String>,
+}
+
+impl NormalizedPath {
+    pub(crate) fn from_path(path: &Path) -> Self {
+        let mut prefix = None;
+        let mut has_root = false;
+        let mut parts = Vec::new();
+        for part in path.components() {
+            match part {
+                Component::Prefix(p) => {
+                    prefix = Some(nfc_lower(&p.as_os_str().to_string_lossy()));
+                }
+                Component::RootDir => has_root = true,
+                Component::Normal(p) => parts.push(nfc_lower(&p.to_string_lossy())),
+                Component::CurDir | Component::ParentDir => {}
+            }
+        }
+        Self {
+            prefix,
+            has_root,
+            parts,
+        }
+    }
+
+    fn strip_prefix<'a>(&'a self, base: &Self) -> Option<&'a [String]> {
+        if self.has_root != base.has_root
+            || self.prefix != base.prefix
+            || self.parts.len() < base.parts.len()
+        {
+            return None;
+        }
+        (self.parts[..base.parts.len()] == base.parts[..])
+            .then_some(&self.parts[base.parts.len()..])
+    }
+}
+
+pub(crate) fn tiechui_homes(home: Option<&Path>, cwd: &Path) -> Vec<NormalizedPath> {
+    let Some(home) = home else {
+        return Vec::new();
+    };
+    let lexical = crate::path::normalize(&cwd.join(home));
+    let mut roots = vec![NormalizedPath::from_path(&lexical)];
+    if let Ok(canonical) = crate::path::canonical(&lexical) {
+        let normalized = NormalizedPath::from_path(&canonical);
+        if !roots.contains(&normalized) {
+            roots.push(normalized);
+        }
+    }
+    roots
+}
+
+pub(crate) fn protected(
+    access: &Access,
+    root: &Path,
+    cwd: &Path,
+    tiechui_homes: &[NormalizedPath],
+) -> bool {
     if access.direction == "read" {
         return false;
     }
     let inside_root = access.canonical.starts_with(root);
     [&access.lexical, &access.canonical]
         .into_iter()
-        .any(|candidate| matches(&scoped(candidate, inside_root, root, cwd)))
+        .any(|candidate| matches_candidate(candidate, inside_root, root, cwd, tiechui_homes))
 }
 
-fn scoped(path: &Path, inside_root: bool, root: &Path, cwd: &Path) -> PathBuf {
-    if !isolatable(root) {
-        return path.to_owned();
+enum Scoped {
+    Relative { base: NormalizedPath, rel: PathBuf },
+    Unscoped,
+}
+
+fn matches_candidate(
+    candidate: &Path,
+    inside_root: bool,
+    root: &Path,
+    cwd: &Path,
+    tiechui_homes: &[NormalizedPath],
+) -> bool {
+    let scoped = scoped(candidate, inside_root, root, cwd, tiechui_homes);
+    let check_path = match &scoped {
+        Scoped::Relative { rel, .. } => rel.as_path(),
+        Scoped::Unscoped => candidate,
+    };
+    if matches(check_path) {
+        return true;
+    }
+    if tiechui_homes.is_empty() {
+        return false;
+    }
+    let normalized = NormalizedPath::from_path(candidate);
+    tiechui_homes.iter().any(|home| {
+        let isolated = matches!(
+            &scoped,
+            Scoped::Relative { base, .. } if is_strict_ancestor(home, base)
+        );
+        !isolated && matches_tiechui_home(&normalized, home)
+    })
+}
+
+fn scoped(
+    path: &Path,
+    inside_root: bool,
+    root: &Path,
+    cwd: &Path,
+    tiechui_homes: &[NormalizedPath],
+) -> Scoped {
+    if !isolatable(root, tiechui_homes) {
+        return Scoped::Unscoped;
     }
     if let Ok(rel) = path.strip_prefix(root) {
-        return rel.to_owned();
+        return Scoped::Relative {
+            base: NormalizedPath::from_path(root),
+            rel: rel.to_owned(),
+        };
     }
-    if inside_root && let Some(rel) = symlinked_relative(path, root, cwd) {
-        return rel;
+    if inside_root && let Some((base, rel)) = symlinked_relative(path, root, cwd, tiechui_homes) {
+        return Scoped::Relative {
+            base: NormalizedPath::from_path(&base),
+            rel,
+        };
     }
-    path.to_owned()
+    Scoped::Unscoped
 }
 
-fn symlinked_relative(path: &Path, root: &Path, cwd: &Path) -> Option<PathBuf> {
+fn symlinked_relative(
+    path: &Path,
+    root: &Path,
+    cwd: &Path,
+    tiechui_homes: &[NormalizedPath],
+) -> Option<(PathBuf, PathBuf)> {
     let cwd = crate::path::normalize(cwd);
     let real = crate::path::canonical(&cwd).ok()?;
     let cwd_rel = real.strip_prefix(root).ok()?;
     let lexical_root = strip_suffix(&cwd, cwd_rel)?;
     if crate::path::canonical(&lexical_root).ok().as_deref() != Some(root)
-        || !isolatable(&lexical_root)
+        || !isolatable(&lexical_root, tiechui_homes)
     {
         return None;
     }
-    path.strip_prefix(&lexical_root).ok().map(Path::to_owned)
+    let rel = path.strip_prefix(&lexical_root).ok()?.to_owned();
+    Some((lexical_root, rel))
 }
 
 fn strip_suffix(path: &Path, suffix: &Path) -> Option<PathBuf> {
@@ -74,35 +187,67 @@ fn strip_suffix(path: &Path, suffix: &Path) -> Option<PathBuf> {
     Some(parts.as_path().to_owned())
 }
 
+fn nfc_lower(text: &str) -> String {
+    text.nfc()
+        .collect::<String>()
+        .to_lowercase()
+        .nfc()
+        .collect()
+}
+
+fn is_strict_ancestor(ancestor: &NormalizedPath, path: &NormalizedPath) -> bool {
+    path.strip_prefix(ancestor)
+        .is_some_and(|rest| !rest.is_empty())
+}
+
+fn is_tiechui_exempt(child: Option<&str>) -> bool {
+    matches!(child, Some("worktrees" | "plans"))
+}
+
+fn matches_tiechui_home(candidate: &NormalizedPath, home: &NormalizedPath) -> bool {
+    candidate
+        .strip_prefix(home)
+        .is_some_and(|rest| !is_tiechui_exempt(rest.first().map(String::as_str)))
+}
+
 fn config_git_dir(parts: &[String]) -> bool {
     parts
         .windows(2)
         .any(|pair| pair[0] == ".config" && pair[1] == "git")
 }
 
-fn isolatable(root: &Path) -> bool {
-    let parts = normal_parts(root);
+fn tiechui_state_dir(parts: &[String]) -> bool {
+    parts
+        .windows(2)
+        .any(|pair| pair[0] == ".tiechui" && pair[1] == "state")
+}
+
+fn isolatable(root: &Path, tiechui_homes: &[NormalizedPath]) -> bool {
+    let normalized = NormalizedPath::from_path(root);
+    let parts = &normalized.parts;
     !parts
         .iter()
         .any(|part| matches!(part.as_str(), ".git" | ".husky" | ".vscode" | ".idea"))
-        && !config_git_dir(&parts)
+        && !config_git_dir(parts)
+        && !tiechui_state_dir(parts)
         && !parts
             .last()
             .is_some_and(|last| DIRECTORIES.contains(&last.as_str()))
-}
-
-fn normal_parts(path: &Path) -> Vec<String> {
-    path.components()
-        .filter_map(|part| match part {
-            Component::Normal(part) => Some(part.to_string_lossy().to_lowercase()),
-            _ => None,
+        && !tiechui_homes.iter().any(|home| {
+            normalized
+                .strip_prefix(home)
+                .is_some_and(|rest| rest.is_empty() || rest[0] == "state")
         })
-        .collect()
 }
 
 fn exempted(parent: &str, child: Option<&String>) -> bool {
-    matches!(parent, ".claude" | ".agents" | ".tiechui")
-        && child.is_some_and(|next| matches!(next.as_str(), "worktrees" | "plans" | "state"))
+    match parent {
+        ".tiechui" => is_tiechui_exempt(child.map(String::as_str)),
+        ".claude" | ".agents" => {
+            child.is_some_and(|next| matches!(next.as_str(), "worktrees" | "plans" | "state"))
+        }
+        _ => false,
+    }
 }
 
 fn sensitive_file(name: &str) -> bool {
@@ -112,7 +257,7 @@ fn sensitive_file(name: &str) -> bool {
 }
 
 fn matches(path: &Path) -> bool {
-    let parts = normal_parts(path);
+    let parts = NormalizedPath::from_path(path).parts;
     let directory = parts.iter().enumerate().any(|(at, part)| {
         DIRECTORIES.contains(&part.as_str()) && !exempted(part, parts.get(at + 1))
     });
@@ -153,6 +298,8 @@ mod tests {
             "/w/.env",
             "/w/.env.local",
             "/w/.vscode",
+            "/w/.tiechui/state/rewind/snapshot.json",
+            "/w/.tiechui/state/test.txt",
         ] {
             assert!(matches(Path::new(path)), "{path}");
         }
@@ -167,7 +314,6 @@ mod tests {
             "/w/.agents/state/cache.json",
             "/w/.tiechui/worktrees/feature/src/lib.rs",
             "/w/.tiechui/plans/plan.md",
-            "/w/.tiechui/state/rewind/snapshot.json",
             "/w/.env.example",
             "/w/.github/workflows/ci.yml",
             "/w/env",
@@ -185,7 +331,7 @@ mod tests {
         std::fs::create_dir_all(&skill).unwrap();
         let check = |raw: &str, root: &Path, direction: &'static str| {
             let access = Access::new(raw, root, &home, Some("write"), direction).unwrap();
-            protected(&access, root, root)
+            protected(&access, root, root, &[])
         };
         assert!(!check("SKILL.md", &skill, "write"));
         assert!(!check(".env", &skill, "read"));
@@ -195,6 +341,10 @@ mod tests {
 
         let claude_root = home.join(".claude");
         assert!(check("settings.json", &claude_root, "write"));
+
+        let tiechui_state = home.join(".tiechui/state/rewind");
+        std::fs::create_dir_all(&tiechui_state).unwrap();
+        assert!(check("snap.json", &tiechui_state, "write"));
 
         let git_sub = home.join("repo/.git/modules/sub");
         std::fs::create_dir_all(&git_sub).unwrap();
@@ -224,7 +374,7 @@ mod tests {
                 "write",
             )
             .unwrap();
-            assert!(protected(&access, &dotfiles, &linked_claude));
+            assert!(protected(&access, &dotfiles, &linked_claude, &[]));
 
             let direct_claude = home.join("direct-home/.claude");
             std::fs::create_dir_all(direct_claude.parent().unwrap()).unwrap();
@@ -232,7 +382,70 @@ mod tests {
             std::os::unix::fs::symlink(&dotfiles, &direct_claude).unwrap();
             let sub_cwd = direct_claude.join("sub");
             let access = Access::new("note.json", &sub_cwd, &home, Some("write"), "write").unwrap();
-            assert!(protected(&access, &dotfiles, &sub_cwd));
+            assert!(protected(&access, &dotfiles, &sub_cwd, &[]));
+        }
+    }
+
+    #[test]
+    fn dynamic_tiechui_home_matches_symlinks_nfc_and_ignores_matching_relative_suffix() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let work = root.join("work");
+        let custom = root.join("custom-home");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&custom).unwrap();
+        let homes = tiechui_homes(Some(&custom), &work);
+
+        let check = |raw: &str, cwd: &Path, root: &Path| {
+            let access = Access::new(raw, cwd, root, Some("write"), "write").unwrap();
+            protected(&access, root, cwd, &homes)
+        };
+        assert!(check(
+            custom.join("config.toml").to_str().unwrap(),
+            &work,
+            &work
+        ));
+        assert!(check(
+            custom.join("state/test.txt").to_str().unwrap(),
+            &work,
+            &work
+        ));
+        assert!(check(custom.to_str().unwrap(), &work, &work));
+        assert!(!check(
+            custom.join("plans/p.md").to_str().unwrap(),
+            &work,
+            &work
+        ));
+        assert!(!check(
+            custom.join("worktrees/proj/lib.rs").to_str().unwrap(),
+            &work,
+            &work
+        ));
+        let suffix_like = work
+            .join(custom.strip_prefix("/").unwrap_or(&custom))
+            .join("f.txt");
+        assert!(!check(suffix_like.to_str().unwrap(), &work, &work));
+
+        #[cfg(unix)]
+        {
+            let linked_home = root.join("linked-home");
+            std::os::unix::fs::symlink(&custom, &linked_home).unwrap();
+            let linked_homes = tiechui_homes(Some(&linked_home), &work);
+            let via_real = Access::new(
+                custom.join("config.toml").to_str().unwrap(),
+                &work,
+                &root,
+                Some("write"),
+                "write",
+            )
+            .unwrap();
+            assert!(protected(&via_real, &work, &work, &linked_homes));
+
+            let escape = work.join("escape");
+            std::os::unix::fs::symlink(&custom, &escape).unwrap();
+            let via_escape =
+                Access::new("escape/state/pwn.txt", &work, &root, Some("write"), "write").unwrap();
+            assert!(protected(&via_escape, &work, &work, &homes));
         }
     }
 

@@ -1323,6 +1323,7 @@ async fn protected_paths_ask_in_rules_and_auto_and_pass_in_yolo_unless_denied() 
             ("write", json!({"path":".git/hooks/pre-commit"})),
             ("edit", json!({"path":".ENV"})),
             ("write", json!({"path":f.home.join(".zshrc")})),
+            ("write", json!({"path":".tiechui/state/rewind/snap.json"})),
             (
                 "bash",
                 json!({"command":"printf x >> .claude/settings.json"}),
@@ -1331,13 +1332,14 @@ async fn protected_paths_ask_in_rules_and_auto_and_pass_in_yolo_unless_denied() 
             let reason = denied(f.call(tool, arguments).await);
             assert!(reason.contains("'protected_path'"), "{reason}");
         }
-        assert_eq!(f.asks(), 4, "{mode:?}");
+        assert_eq!(f.asks(), 5, "{mode:?}");
         for (tool, arguments) in [
             ("read", json!({"path":".env"})),
             ("write", json!({"path":".env.example"})),
             ("write", json!({"path":".claude/worktrees/a/src/lib.rs"})),
             ("write", json!({"path":".agents/plans/plan.md"})),
-            ("write", json!({"path":".tiechui/state/rewind/snap.json"})),
+            ("write", json!({"path":".tiechui/worktrees/a/src/lib.rs"})),
+            ("write", json!({"path":".tiechui/plans/plan.md"})),
             ("bash", json!({"command":"cat .git/config"})),
         ] {
             // Auto ignores the catch-all allow for bash and has no classifier here.
@@ -2320,4 +2322,366 @@ async fn bot_session_list_and_read_are_safe_while_send_and_stop_require_approval
         BeforeToolCall::Allow
     );
     assert_eq!(yolo.asks(), 0);
+}
+
+#[tokio::test]
+async fn unicode_nfc_and_nfd_paths_match_rules_across_write_edit_and_bash() {
+    let nfc = "Caf\u{00e9}";
+    let nfd = "Cafe\u{0301}";
+    assert_ne!(nfc, nfd);
+
+    for (rule_dir, input_dir) in [(nfc, nfd), (nfd, nfc)] {
+        let f = Fixture::new(Some(json!([
+            allow(),
+            rule("path", &format!("{rule_dir}/*"), "deny"),
+        ])));
+        let target = format!("{input_dir}/a.txt");
+        for (tool, args) in [
+            ("write", json!({"path": &target, "content": "x"})),
+            (
+                "edit",
+                json!({"path": &target, "edits": [{"oldText": "a", "newText": "b"}]}),
+            ),
+            ("bash", json!({"command": format!("printf hi > {target}")})),
+            ("bash", json!({"command": format!("touch {target}")})),
+        ] {
+            let reason = denied(f.call(tool, args).await);
+            assert!(
+                reason.contains("Denied by policy"),
+                "{rule_dir} vs {input_dir} ({tool}): {reason}"
+            );
+        }
+        assert_eq!(f.asks(), 0);
+
+        let f = Fixture::new(Some(json!([
+            allow(),
+            rule("write", &format!("{rule_dir}/*"), "deny"),
+            rule("edit", &format!("{rule_dir}/*"), "deny"),
+            rule("bash", &format!("cat {rule_dir}/*"), "deny"),
+        ])));
+        for (tool, args) in [
+            ("write", json!({"path": &target, "content": "x"})),
+            (
+                "edit",
+                json!({"path": &target, "edits": [{"oldText": "a", "newText": "b"}]}),
+            ),
+            ("bash", json!({"command": format!("cat {target}")})),
+        ] {
+            let reason = denied(f.call(tool, args).await);
+            assert!(
+                reason.contains("Denied by policy"),
+                "surface-specific {rule_dir} vs {input_dir} ({tool}): {reason}"
+            );
+        }
+        assert_eq!(f.asks(), 0);
+    }
+}
+
+#[tokio::test]
+async fn bash_extracted_paths_normalize_unicode_whitespace() {
+    let f = Fixture::new(Some(json!([
+        allow(),
+        rule("path_write", "secret file.txt", "deny"),
+        rule("path_write", "my dir/*", "deny"),
+    ])));
+    for command in [
+        "printf hi > 'secret\u{00a0}file.txt'",
+        "touch 'secret\u{202f}file.txt'",
+        "touch 'my\u{3000}dir/a.txt'",
+    ] {
+        let reason = denied(f.bash(command).await);
+        assert!(reason.contains("Denied by policy"), "{command}: {reason}");
+    }
+    assert_eq!(f.asks(), 0);
+
+    #[cfg(unix)]
+    {
+        let f = Fixture::new(Some(json!([allow(), rule("path_write", "*.env", "deny")])));
+        let secret = f.cwd.join("target.env");
+        std::fs::write(&secret, "k=v\n").unwrap();
+        let link = f.cwd.join("alias\u{00a0}link");
+        std::os::unix::fs::symlink(&secret, &link).unwrap();
+        let reason = denied(f.bash("printf hi > 'alias\u{00a0}link'").await);
+        assert!(reason.contains("Denied by policy"), "{reason}");
+        assert_eq!(f.asks(), 0);
+    }
+}
+
+fn test_ctx(cwd: &std::path::Path, thread: &str) -> ToolContext {
+    ToolContext {
+        invoker: None,
+        branch: Default::default(),
+        parent_session: None,
+        cwd: cwd.to_path_buf(),
+        cancel: CancellationToken::new(),
+        updates: Arc::new(|_| {}),
+        append_entry: Arc::new(|_| Ok(())),
+        epoch: SessionEpoch(0),
+        scope: ExecutionScope {
+            thread_id: ThreadId(thread.into()),
+            turn_id: TurnId("t1".into()),
+        },
+        origin: Default::default(),
+    }
+}
+
+#[tokio::test]
+async fn custom_tiechui_home_protects_config_and_state_and_preserves_exemptions_and_children() {
+    let base = tempfile::tempdir().unwrap();
+    let root = base.path().canonicalize().unwrap();
+    let work = root.join("work");
+    let user_home = root.join("user-home");
+    let custom_home = root.join("custom-home");
+    let sibling_home = root.join("custom-home-other");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::create_dir_all(&user_home).unwrap();
+    std::fs::create_dir_all(&custom_home).unwrap();
+    std::fs::create_dir_all(&sibling_home).unwrap();
+
+    for mode in [PermissionMode::Rules, PermissionMode::Auto] {
+        let prompter = Arc::new(Prompter::default());
+        let module =
+            PermissionsModule::with_requester(work.clone(), user_home.clone(), prompter.clone())
+                .with_tiechui_home(custom_home.clone())
+                .with_mode(mode);
+        let registry = Registry::from_modules(&[&module], &rules(json!([allow()]))).unwrap();
+        let interceptor = &registry.interceptors()[0].interceptor;
+        let run = |name: &str, arguments: Value| {
+            let interceptor = interceptor.clone();
+            let call = ToolCall {
+                id: name.into(),
+                name: name.into(),
+                arguments,
+                opaque: None,
+            };
+            let ctx = test_ctx(&work, "custom-home");
+            async move { interceptor.before(&call, ctx).await }
+        };
+
+        for (tool, args) in [
+            ("write", json!({"path": custom_home.join("config.toml")})),
+            ("edit", json!({"path": custom_home.join("state/test.txt")})),
+            (
+                "bash",
+                json!({"command": format!("printf hi > '{}'", custom_home.join("state/out.txt").display())}),
+            ),
+        ] {
+            let reason = denied(run(tool, args).await.unwrap());
+            assert!(
+                reason.contains("'protected_path'"),
+                "{mode:?} {tool}: {reason}"
+            );
+        }
+        assert_eq!(prompter.requests.lock().unwrap().len(), 3, "{mode:?}");
+
+        for (tool, args) in [
+            ("read", json!({"path": custom_home.join("config.toml")})),
+            ("read", json!({"path": custom_home.join("state/test.txt")})),
+            ("write", json!({"path": custom_home.join("plans/p.md")})),
+            (
+                "write",
+                json!({"path": custom_home.join("worktrees/proj/src/lib.rs")}),
+            ),
+            ("write", json!({"path": sibling_home.join("config.toml")})),
+        ] {
+            assert_eq!(
+                run(tool, args.clone()).await.unwrap(),
+                BeforeToolCall::Allow,
+                "{mode:?} {tool} {args}"
+            );
+        }
+
+        let env_in_plans = denied(
+            run("write", json!({"path": custom_home.join("plans/.env")}))
+                .await
+                .unwrap(),
+        );
+        assert!(env_in_plans.contains("'protected_path'"), "{env_in_plans}");
+    }
+
+    let prompter = Arc::new(Prompter::default());
+    let parent_module =
+        PermissionsModule::with_requester(work.clone(), user_home.clone(), prompter.clone())
+            .with_tiechui_home(custom_home.clone());
+    let config = rules(json!([allow()]));
+    let mut named_child = Registry::default();
+    let mut default_child = Registry::default();
+    parent_module
+        .register_child(&mut named_child, &config, &custom_home, true, "worker")
+        .unwrap();
+    parent_module
+        .register_default_child(&mut default_child, &config)
+        .unwrap();
+    for (label, registry) in [("named", &named_child), ("default", &default_child)] {
+        let call = ToolCall {
+            id: label.into(),
+            name: "write".into(),
+            arguments: json!({"path": custom_home.join("state/child.txt")}),
+            opaque: None,
+        };
+        let reason = denied(
+            registry.interceptors()[0]
+                .interceptor
+                .before(&call, test_ctx(&work, &format!("child-{label}")))
+                .await
+                .unwrap(),
+        );
+        assert!(reason.contains("'protected_path'"), "{label}: {reason}");
+    }
+}
+
+#[tokio::test]
+async fn custom_tiechui_home_handles_unicode_nfc_nfd_and_workspace_isolation() {
+    let base = tempfile::tempdir().unwrap();
+    let root = base.path().canonicalize().unwrap();
+    let work = root.join("work");
+    let user_home = root.join("user-home");
+    let nfc_home = root.join("Caf\u{00e9}-home");
+    let nfd_home = root.join("Cafe\u{0301}-home");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::create_dir_all(&user_home).unwrap();
+    std::fs::create_dir_all(&nfc_home).unwrap();
+
+    for (configured, target_base) in [(&nfc_home, &nfd_home), (&nfd_home, &nfc_home)] {
+        let prompter = Arc::new(Prompter::default());
+        let module =
+            PermissionsModule::with_requester(work.clone(), user_home.clone(), prompter.clone())
+                .with_tiechui_home(configured.clone());
+        let registry = Registry::from_modules(&[&module], &rules(json!([allow()]))).unwrap();
+        let call = ToolCall {
+            id: "nfc".into(),
+            name: "write".into(),
+            arguments: json!({"path": target_base.join("config.toml")}),
+            opaque: None,
+        };
+        let reason = denied(
+            registry.interceptors()[0]
+                .interceptor
+                .before(&call, test_ctx(&work, "nfc-home"))
+                .await
+                .unwrap(),
+        );
+        assert!(reason.contains("'protected_path'"), "{reason}");
+    }
+
+    let custom_home = root.join("profile-home");
+    let scratch = custom_home.join("scratch/default");
+    let worktree = custom_home.join("worktrees/proj/wt1");
+    let state_dir = custom_home.join("state/rewind");
+    std::fs::create_dir_all(&scratch).unwrap();
+    std::fs::create_dir_all(&worktree).unwrap();
+    std::fs::create_dir_all(&state_dir).unwrap();
+
+    let run_in = |cwd: &std::path::Path, target: &str| {
+        let cwd = cwd.to_path_buf();
+        let user_home = user_home.clone();
+        let custom_home = custom_home.clone();
+        let target = target.to_owned();
+        async move {
+            let prompter = Arc::new(Prompter::default());
+            let module = PermissionsModule::with_requester(cwd.clone(), user_home, prompter)
+                .with_tiechui_home(custom_home)
+                .with_mode(PermissionMode::Auto);
+            let registry = Registry::from_modules(&[&module], &rules(json!([allow()]))).unwrap();
+            let call = ToolCall {
+                id: "iso".into(),
+                name: "write".into(),
+                arguments: json!({"path": target}),
+                opaque: None,
+            };
+            registry.interceptors()[0]
+                .interceptor
+                .before(&call, test_ctx(&cwd, "iso"))
+                .await
+                .unwrap()
+        }
+    };
+
+    assert_eq!(run_in(&scratch, "notes.txt").await, BeforeToolCall::Allow);
+    assert_eq!(
+        run_in(&scratch, "../../plans/p.md").await,
+        BeforeToolCall::Allow
+    );
+    for escape in [".env", "../../config.toml", "../../state/test.txt"] {
+        let reason = denied(run_in(&scratch, escape).await);
+        assert!(
+            reason.contains("'protected_path'"),
+            "scratch {escape}: {reason}"
+        );
+    }
+
+    assert_eq!(run_in(&worktree, "src/lib.rs").await, BeforeToolCall::Allow);
+    for escape in [
+        ".git/hooks/pre-commit",
+        "../../../config.toml",
+        "../../../state/test.txt",
+    ] {
+        let reason = denied(run_in(&worktree, escape).await);
+        assert!(
+            reason.contains("'protected_path'"),
+            "worktree {escape}: {reason}"
+        );
+    }
+
+    assert_eq!(
+        run_in(&custom_home, "plans/p.md").await,
+        BeforeToolCall::Allow
+    );
+    assert_eq!(
+        run_in(&custom_home, "worktrees/a/lib.rs").await,
+        BeforeToolCall::Allow
+    );
+    for sensitive in ["config.toml", "state/test.txt"] {
+        let reason = denied(run_in(&custom_home, sensitive).await);
+        assert!(
+            reason.contains("'protected_path'"),
+            "direct home {sensitive}: {reason}"
+        );
+    }
+
+    let state_reason = denied(run_in(&state_dir, "snap.json").await);
+    assert!(
+        state_reason.contains("'protected_path'"),
+        "state dir: {state_reason}"
+    );
+
+    let nested_home = work.join("nested-home");
+    std::fs::create_dir_all(&nested_home).unwrap();
+    let prompter = Arc::new(Prompter::default());
+    let module = PermissionsModule::with_requester(work.clone(), user_home, prompter)
+        .with_tiechui_home(nested_home.clone())
+        .with_mode(PermissionMode::Auto);
+    let registry = Registry::from_modules(&[&module], &rules(json!([allow()]))).unwrap();
+    let nested_deny = denied(
+        registry.interceptors()[0]
+            .interceptor
+            .before(
+                &ToolCall {
+                    id: "nested".into(),
+                    name: "write".into(),
+                    arguments: json!({"path": "nested-home/config.toml"}),
+                    opaque: None,
+                },
+                test_ctx(&work, "nested"),
+            )
+            .await
+            .unwrap(),
+    );
+    assert!(nested_deny.contains("'protected_path'"), "{nested_deny}");
+    assert_eq!(
+        registry.interceptors()[0]
+            .interceptor
+            .before(
+                &ToolCall {
+                    id: "nested-plans".into(),
+                    name: "write".into(),
+                    arguments: json!({"path": "nested-home/plans/p.md"}),
+                    opaque: None,
+                },
+                test_ctx(&work, "nested"),
+            )
+            .await
+            .unwrap(),
+        BeforeToolCall::Allow
+    );
 }

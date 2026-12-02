@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use tiechui_plugin_api::{PermissionAction as Action, PermissionRule, PermissionsConfig};
+use unicode_normalization::UnicodeNormalization;
 
 #[derive(Clone, Debug)]
 pub(crate) struct Rule {
@@ -232,19 +233,31 @@ pub(crate) fn expand_home(value: &str, home: &Path) -> String {
 }
 
 pub(crate) fn wildcard(pattern: &str, value: &str) -> bool {
-    if let Some(base) = pattern.strip_suffix(" *")
-        && wildcard(base, value)
-    {
-        return true;
+    let pattern: Vec<_> = pattern.nfc().collect();
+    let value: Vec<_> = value.nfc().collect();
+    let mut candidate = pattern.as_slice();
+    loop {
+        if wildcard_chars(candidate, &value) {
+            return true;
+        }
+        let Some(base) = candidate.strip_suffix(&[' ', '*']) else {
+            return false;
+        };
+        candidate = base;
     }
-    let pattern: Vec<_> = pattern.chars().collect();
-    let value: Vec<_> = value.chars().collect();
+}
+
+fn char_matches(pattern: &[char], index: usize, target: char) -> bool {
+    matches!(pattern.get(index), Some(&'?')) || pattern.get(index) == Some(&target)
+}
+
+fn wildcard_chars(pattern: &[char], value: &[char]) -> bool {
     let (mut p, mut v, mut star, mut retry) = (0, 0, None, 0);
     while v < value.len() {
-        if p < pattern.len() && (pattern[p] == '?' || pattern[p] == value[v]) {
+        if char_matches(pattern, p, value[v]) {
             p += 1;
             v += 1;
-        } else if p < pattern.len() && pattern[p] == '*' {
+        } else if pattern.get(p) == Some(&'*') {
             star = Some(p);
             p += 1;
             retry = v;
@@ -256,8 +269,5 @@ pub(crate) fn wildcard(pattern: &str, value: &str) -> bool {
             return false;
         }
     }
-    while p < pattern.len() && pattern[p] == '*' {
-        p += 1;
-    }
-    p == pattern.len()
+    pattern[p..].iter().all(|ch| *ch == '*')
 }

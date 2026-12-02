@@ -85,6 +85,7 @@ pub struct PermissionsModule {
     actor: Option<String>,
     cwd: PathBuf,
     home: PathBuf,
+    tiechui_home: Option<PathBuf>,
     requester: Arc<dyn ApprovalRequester>,
     headless: Option<HeadlessPolicy>,
     mode: SharedPermissionMode,
@@ -106,6 +107,10 @@ impl PermissionsModule {
         } else {
             "not loaded (untrusted)".into()
         };
+        self
+    }
+    pub fn with_tiechui_home(mut self, tiechui_home: impl Into<PathBuf>) -> Self {
+        self.tiechui_home = Some(tiechui_home.into());
         self
     }
     fn project_agent_policy(&self, name: &str) -> Option<PathBuf> {
@@ -158,6 +163,7 @@ impl PermissionsModule {
             actor: None,
             cwd,
             home,
+            tiechui_home: None,
             requester: Arc::new(policy),
             headless: Some(policy),
             mode: SharedPermissionMode::default(),
@@ -176,6 +182,7 @@ impl PermissionsModule {
             actor: None,
             cwd,
             home,
+            tiechui_home: None,
             requester,
             headless: None,
             mode: SharedPermissionMode::default(),
@@ -201,11 +208,14 @@ impl Module for PermissionsModule {
         {
             rule.validate().map_err(|e| ToolError(e.into()))?;
         }
+        let cwd = path::canonical(&self.cwd)?;
+        let tiechui_homes = protected::tiechui_homes(self.tiechui_home.as_deref(), &cwd);
         let permissions = Arc::new(Permissions {
             actor: self.actor.clone(),
             rules: policy::compose(&config.permissions),
-            cwd: path::canonical(&self.cwd)?,
+            cwd,
             home: self.home.clone(),
+            tiechui_homes,
             requester: self.requester.clone(),
             approvals: registry.approval_interceptors().to_vec(),
             headless: self.headless,
@@ -301,6 +311,7 @@ struct Permissions {
     rules: Vec<Rule>,
     cwd: PathBuf,
     home: PathBuf,
+    tiechui_homes: Vec<protected::NormalizedPath>,
     requester: Arc<dyn ApprovalRequester>,
     approvals: Vec<Arc<dyn tiechui_plugin_api::ApprovalInterceptor>>,
     headless: Option<HeadlessPolicy>,
@@ -344,7 +355,7 @@ impl Permissions {
     }
 
     fn access_gates(&self, access: &Access, cwd: &Path, gates: &mut Vec<Gate>, tool: Option<&str>) {
-        if protected::protected(access, &self.cwd, cwd) {
+        if protected::protected(access, &self.cwd, cwd, &self.tiechui_homes) {
             let mut gate = self.gate(
                 "protected_path",
                 access.values.clone(),
