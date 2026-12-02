@@ -8,6 +8,7 @@ mod inspection;
 mod interactions;
 mod interception;
 mod loop_guard;
+mod media_retry;
 mod notification_history;
 mod replay;
 mod retry;
@@ -183,6 +184,7 @@ pub struct SessionActor {
     fork_snapshot: Arc<std::sync::Mutex<Option<Arc<actors::ForkSnapshot>>>>,
     last_wire_request: Option<Arc<actors::WireRequest>>,
     overrides: actors::ActorOverrides,
+    media_cache: Arc<media_retry::RejectedMediaCache>,
 }
 
 impl SessionActor {
@@ -202,6 +204,25 @@ impl SessionActor {
         shutdown: CancellationToken,
     ) -> SessionHandle {
         let (actor, submissions, receiver, state) = Self::new(store, config, overrides, shutdown);
+        let task = tokio::spawn(actor.run());
+        SessionHandle {
+            submissions,
+            events: receiver,
+            state,
+            task,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn spawn_with_media_cache(
+        store: SessionStore,
+        config: SessionConfig,
+        media_cache: Arc<media_retry::RejectedMediaCache>,
+        shutdown: CancellationToken,
+    ) -> SessionHandle {
+        let (mut actor, submissions, receiver, state) =
+            Self::new(store, config, actors::ActorOverrides::default(), shutdown);
+        actor.media_cache = media_cache;
         let task = tokio::spawn(actor.run());
         SessionHandle {
             submissions,
@@ -293,6 +314,7 @@ impl SessionActor {
             fork_snapshot: Arc::default(),
             last_wire_request: None,
             overrides,
+            media_cache: media_retry::process_cache(),
         };
         (actor, submissions, receiver, state)
     }
@@ -2028,7 +2050,8 @@ impl SessionActor {
         ),
         String,
     > {
-        let (output, outcome) = self.request_attempt(now).await?;
+        let mut media_fallback = media_retry::MediaFallbackState::default();
+        let (output, outcome) = self.request_attempt(now, &mut media_fallback).await?;
         let result = match outcome {
             stream::RequestOutcome::Finished(reason) => Ok(reason),
             stream::RequestOutcome::LoopDetected(trip) => Err(provider_error(
@@ -2049,6 +2072,7 @@ impl SessionActor {
     async fn request_attempt(
         &mut self,
         now: std::time::Instant,
+        media_fallback: &mut media_retry::MediaFallbackState,
     ) -> Result<(stream::AttemptOutput, stream::RequestOutcome), String> {
         let origin = self.model.clone();
         let reasoning = self.thinking;
@@ -2057,7 +2081,7 @@ impl SessionActor {
         self.stream_order.clear();
         let request_cancel = self.cancel.child_token();
         let stream = match self
-            .open_request_stream(now, reasoning, request_cancel.clone())
+            .open_request_stream(now, reasoning, request_cancel.clone(), media_fallback)
             .await?
         {
             Ok(stream) => stream,
@@ -2077,11 +2101,27 @@ impl SessionActor {
             .await
     }
 
+    fn apply_outbound_media_fallback(
+        &self,
+        view: &mut PreparedRequest,
+        media_fallback: &mut media_retry::MediaFallbackState,
+    ) {
+        let omitted =
+            media_fallback.prepare_outbound(&mut view.messages, &self.model, &self.media_cache);
+        if omitted > 0 {
+            view.meta.durable_hash = estimate::messages_hash(&view.messages[..view.durable]);
+            view.meta.tail_tokens =
+                tiechui_providers::estimate::messages(&view.messages[view.durable..]);
+            view.input_tokens = tiechui_providers::estimate::input(&view.messages, &view.tools);
+        }
+    }
+
     async fn open_request_stream(
         &mut self,
         now: std::time::Instant,
         reasoning: Option<ReasoningLevel>,
         request_cancel: CancellationToken,
+        media_fallback: &mut media_retry::MediaFallbackState,
     ) -> Result<Result<BoxStream<'static, Result<StreamEvent, ProviderError>>, ProviderError>, String>
     {
         let Some(provider) = self.config.providers.get(&self.model.provider).cloned() else {
@@ -2090,7 +2130,8 @@ impl SessionActor {
                 "unknown provider",
             )));
         };
-        let view = self.prepare_request_view(now, true).await?;
+        let mut view = self.prepare_request_view(now, true).await?;
+        self.apply_outbound_media_fallback(&mut view, media_fallback);
         self.request_meta = view.meta;
         self.last_request = Some(self.observe_request(
             &view.messages[usize::from(view.assembled_system)..],

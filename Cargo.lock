@@ -3136,6 +3136,7 @@ dependencies = [
  "libc",
  "rmcp",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "tiechui-config",
  "tiechui-model",

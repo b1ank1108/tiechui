@@ -3990,3 +3990,452 @@ async fn thinking_loop_after_visible_text_fails_without_silent_retry() {
     h.valid_transcript().await;
     h.stop().await;
 }
+
+struct ImageReadTool {
+    spec: ToolSpec,
+    mime_type: String,
+    data: String,
+}
+
+#[async_trait]
+impl Tool for ImageReadTool {
+    fn spec(&self) -> &ToolSpec {
+        &self.spec
+    }
+
+    fn concurrency(&self, _: &serde_json::Value) -> Concurrency {
+        Concurrency::Shared
+    }
+
+    async fn run(&self, _: ToolCall, _: ToolContext) -> Result<ToolOutput, ToolError> {
+        Ok(ToolOutput {
+            content: vec![
+                text_content(format!("Read image file [{}]", self.mime_type)),
+                Content::Image {
+                    mime_type: self.mime_type.clone(),
+                    data: self.data.clone(),
+                },
+            ],
+            ..Default::default()
+        })
+    }
+}
+
+async fn harness_with_media_cache(
+    scripts: Vec<Script>,
+    media_cache: Arc<media_retry::RejectedMediaCache>,
+    configure: impl FnOnce(&mut Registry),
+) -> Harness {
+    let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let home = root.path().join("home");
+    let cwd = root.path().to_path_buf();
+    let store = tokio::task::spawn_blocking(move || {
+        SessionStore::create(&home, &cwd, &CancellationToken::new()).unwrap()
+    })
+    .await
+    .unwrap();
+    let path = store.path().to_owned();
+    let thread = ThreadId(store.header().id.clone());
+    let (requests_tx, requests) = mpsc::unbounded_channel();
+    let provider: Arc<dyn ModelProvider> = Arc::new(FakeProvider {
+        scripts: Mutex::new(scripts.into()),
+        requests: requests_tx,
+    });
+    let (started_tx, started) = mpsc::unbounded_channel();
+    let (finished_tx, finished) = mpsc::unbounded_channel();
+    let (late_tx, late_sent) = mpsc::unbounded_channel();
+    let tool = Arc::new(TestTool {
+        spec: ToolSpec {
+            name: "probe".into(),
+            description: "Offline test tool".into(),
+            input_schema: json!({"type": "object"}),
+        },
+        gates: Mutex::new(HashMap::new()),
+        started: started_tx,
+        finished: finished_tx,
+        runs: AtomicUsize::new(0),
+        arguments: Mutex::new(vec![]),
+        late: Mutex::new(None),
+        late_sent: late_tx,
+    });
+    let mut registry = Registry::default();
+    registry.register_tool(tool.clone()).unwrap();
+    configure(&mut registry);
+    let (interactions, inbox) = Interactions::new();
+    let config = SessionConfig {
+        compaction: tiechui_plugin_api::CompactionConfig {
+            enabled: false,
+            ..Default::default()
+        },
+        session: Default::default(),
+        model: origin("a"),
+        thinking: None,
+        providers: BTreeMap::from([("fake".into(), provider)]),
+        registry,
+        retry: Arc::new(BoundedRetry {
+            max_retries: 0,
+            initial_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+        }),
+        interactions: Some(inbox),
+        epoch: SessionEpoch(0),
+        short_cache: false,
+    };
+    let shutdown = CancellationToken::new();
+    let handle = SessionActor::spawn_with_media_cache(store, config, media_cache, shutdown.clone());
+    let mut harness = Harness {
+        _root: root,
+        handle,
+        requests,
+        tool,
+        started,
+        finished,
+        late_sent,
+        thread,
+        epoch: SessionEpoch(0),
+        path,
+        seen: vec![],
+        shutdown,
+        next: 0,
+        interactions,
+    };
+    harness
+        .until(|event| matches!(event, EventKind::ThreadStarted { .. }))
+        .await;
+    harness
+}
+
+fn count_request_images(request: &ModelRequest) -> usize {
+    request
+        .messages
+        .iter()
+        .map(|msg| {
+            msg.content
+                .iter()
+                .map(|part| match part {
+                    Content::Image { .. } => 1,
+                    Content::ToolResult(result) => result
+                        .content
+                        .iter()
+                        .filter(|inner| matches!(inner, Content::Image { .. }))
+                        .count(),
+                    _ => 0,
+                })
+                .sum::<usize>()
+        })
+        .sum()
+}
+
+fn script_error(kind: ErrorKind, message: &str) -> Script {
+    Script {
+        error: Some(provider_error(kind, message)),
+        steps: VecDeque::new(),
+    }
+}
+
+fn script_text(text: &str) -> Script {
+    Script::events(vec![
+        StreamEvent::TextDelta {
+            index: 0,
+            delta: text.into(),
+        },
+        finish(StopReason::EndTurn),
+    ])
+}
+
+#[tokio::test]
+async fn media_fallback_recovers_single_bad_user_image_caches_for_round_two_and_keeps_disk_jsonl() {
+    let cache = Arc::new(media_retry::RejectedMediaCache::new(32));
+    let mut h = harness_with_media_cache(
+        vec![
+            script_error(
+                ErrorKind::InvalidRequest,
+                "Invalid image data: could not decode image",
+            ),
+            script_text("recovered turn 1"),
+            script_text("turn 2 proactive ok"),
+        ],
+        Arc::clone(&cache),
+        |_| {},
+    )
+    .await;
+
+    h.send(Op::UserInput {
+        content: vec![
+            InputContent::Text {
+                text: "inspect this image".into(),
+            },
+            InputContent::Image {
+                mime_type: "image/png".into(),
+                data: "BAD_IMG_USER_1".into(),
+            },
+        ],
+        delivery: InputDelivery::Steer,
+    })
+    .await;
+
+    let r1 = h.request().await;
+    let r2 = h.request().await;
+    h.end(TurnStatus::Completed).await;
+    assert_eq!(count_request_images(&r1), 1);
+    assert_eq!(count_request_images(&r2), 0);
+    assert!(
+        serde_json::to_string(&r2.messages)
+            .unwrap()
+            .contains("Image omitted")
+    );
+    assert!(h.requests.try_recv().is_err());
+
+    h.input("follow up question", InputDelivery::Steer).await;
+    let r3 = h.request().await;
+    h.end(TurnStatus::Completed).await;
+    assert!(h.requests.try_recv().is_err());
+    assert_eq!(count_request_images(&r3), 0);
+    assert!(
+        serde_json::to_string(&r3.messages)
+            .unwrap()
+            .contains("previously rejected by provider")
+    );
+
+    let disk_jsonl = std::fs::read_to_string(&h.path).unwrap();
+    assert!(disk_jsonl.contains("\"kind\":\"image\""));
+    assert!(disk_jsonl.contains("BAD_IMG_USER_1"));
+    assert!(!disk_jsonl.contains("Image omitted"));
+    h.valid_transcript().await;
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn media_fallback_strips_nested_tool_result_image_with_path_and_preserves_jsonl() {
+    let cache = Arc::new(media_retry::RejectedMediaCache::new(32));
+    let mut h = harness_with_media_cache(
+        vec![
+            Script::events(vec![
+                StreamEvent::ToolCallStart {
+                    index: 0,
+                    id: "call-read-1".into(),
+                    name: "read".into(),
+                },
+                StreamEvent::ToolCallArgumentsDelta {
+                    index: 0,
+                    delta: r#"{"path":"images/corrupt.png"}"#.into(),
+                },
+                finish(StopReason::ToolUse),
+            ]),
+            script_error(ErrorKind::InvalidRequest, "Could not process image"),
+            script_text("tool image fallback succeeded"),
+        ],
+        cache,
+        |registry| {
+            registry
+                .register_tool(Arc::new(ImageReadTool {
+                    spec: ToolSpec {
+                        name: "read".into(),
+                        description: "Read test image".into(),
+                        input_schema: json!({
+                            "type": "object",
+                            "properties": { "path": { "type": "string" } },
+                            "required": ["path"]
+                        }),
+                    },
+                    mime_type: "image/png".into(),
+                    data: "BAD_TOOL_PNG".into(),
+                }))
+                .unwrap();
+        },
+    )
+    .await;
+
+    h.input("read the broken image", InputDelivery::Steer).await;
+    let r1 = h.request().await;
+    let r2 = h.request().await;
+    let r3 = h.request().await;
+    h.end(TurnStatus::Completed).await;
+    assert!(h.requests.try_recv().is_err());
+
+    assert_eq!(count_request_images(&r1), 0);
+    assert_eq!(count_request_images(&r2), 1);
+    assert_eq!(count_request_images(&r3), 0);
+    let r3_json = serde_json::to_string(&r3.messages).unwrap();
+    assert!(r3_json.contains("images/corrupt.png"), "r3={r3_json}");
+    assert!(r3_json.contains("Could not process image"), "r3={r3_json}");
+
+    let disk_jsonl = std::fs::read_to_string(&h.path).unwrap();
+    assert!(disk_jsonl.contains("\"kind\":\"image\""));
+    assert!(disk_jsonl.contains("BAD_TOOL_PNG"));
+    assert!(!disk_jsonl.contains("Image omitted"));
+    h.valid_transcript().await;
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn media_fallback_escalates_across_multiple_images_when_earlier_image_is_bad() {
+    let cache = Arc::new(media_retry::RejectedMediaCache::new(32));
+    let mut h = harness_with_media_cache(
+        vec![
+            script_error(
+                ErrorKind::InvalidRequest,
+                "Invalid image data: decode error",
+            ),
+            script_error(
+                ErrorKind::InvalidRequest,
+                "Invalid image data: decode error",
+            ),
+            script_text("recovered after 2 stages"),
+        ],
+        cache,
+        |_| {},
+    )
+    .await;
+
+    h.send(Op::UserInput {
+        content: vec![
+            InputContent::Text {
+                text: "check both images".into(),
+            },
+            InputContent::Image {
+                mime_type: "image/png".into(),
+                data: "EARLIER_BAD".into(),
+            },
+            InputContent::Image {
+                mime_type: "image/png".into(),
+                data: "LATER_GOOD".into(),
+            },
+        ],
+        delivery: InputDelivery::Steer,
+    })
+    .await;
+
+    let r1 = h.request().await;
+    let r2 = h.request().await;
+    let r3 = h.request().await;
+    h.end(TurnStatus::Completed).await;
+    assert!(h.requests.try_recv().is_err());
+
+    assert_eq!(count_request_images(&r1), 2);
+    assert_eq!(count_request_images(&r2), 1);
+    assert!(
+        serde_json::to_string(&r2.messages)
+            .unwrap()
+            .contains("EARLIER_BAD")
+    );
+    assert_eq!(count_request_images(&r3), 0);
+    h.valid_transcript().await;
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn media_fallback_ignores_non_media_invalid_request_errors() {
+    let cache = Arc::new(media_retry::RejectedMediaCache::new(32));
+    let mut h = harness_with_media_cache(
+        vec![script_error(
+            ErrorKind::InvalidRequest,
+            "invalid tool schema",
+        )],
+        cache,
+        |_| {},
+    )
+    .await;
+
+    h.send(Op::UserInput {
+        content: vec![
+            InputContent::Text {
+                text: "look".into(),
+            },
+            InputContent::Image {
+                mime_type: "image/png".into(),
+                data: "VALID_IMG".into(),
+            },
+        ],
+        delivery: InputDelivery::Steer,
+    })
+    .await;
+
+    let r1 = h.request().await;
+    h.end(TurnStatus::Failed).await;
+    assert_eq!(count_request_images(&r1), 1);
+    assert!(h.requests.try_recv().is_err());
+    h.valid_transcript().await;
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn media_fallback_handles_too_many_images_without_poisoning_valid_fingerprints() {
+    let cache = Arc::new(media_retry::RejectedMediaCache::new(32));
+    let mut h = harness_with_media_cache(
+        vec![
+            script_error(
+                ErrorKind::InvalidRequest,
+                "Too many images in request: 3 > 1",
+            ),
+            script_text("accepted with newest image"),
+        ],
+        Arc::clone(&cache),
+        |_| {},
+    )
+    .await;
+
+    h.send(Op::UserInput {
+        content: vec![
+            InputContent::Text {
+                text: "compare three".into(),
+            },
+            InputContent::Image {
+                mime_type: "image/png".into(),
+                data: "VALID_1".into(),
+            },
+            InputContent::Image {
+                mime_type: "image/png".into(),
+                data: "VALID_2".into(),
+            },
+            InputContent::Image {
+                mime_type: "image/png".into(),
+                data: "VALID_3".into(),
+            },
+        ],
+        delivery: InputDelivery::Steer,
+    })
+    .await;
+
+    let r1 = h.request().await;
+    let r2 = h.request().await;
+    h.end(TurnStatus::Completed).await;
+    assert!(h.requests.try_recv().is_err());
+
+    assert_eq!(count_request_images(&r1), 3);
+    assert_eq!(count_request_images(&r2), 1);
+    let r2_json = serde_json::to_string(&r2.messages).unwrap();
+    assert!(r2_json.contains("VALID_3"));
+    assert!(r2_json.contains("Earlier image omitted"));
+
+    let model = origin("a");
+    assert_eq!(
+        cache.verdict(
+            &model,
+            &media_retry::image_fingerprint("image/png", "VALID_1")
+        ),
+        None
+    );
+    assert_eq!(
+        cache.verdict(
+            &model,
+            &media_retry::image_fingerprint("image/png", "VALID_2")
+        ),
+        None
+    );
+    assert_eq!(
+        cache.verdict(
+            &model,
+            &media_retry::image_fingerprint("image/png", "VALID_3")
+        ),
+        Some(media_retry::MediaVerdict::Accepted)
+    );
+    assert_eq!(cache.count_limit(&model), Some(1));
+
+    let disk_jsonl = std::fs::read_to_string(&h.path).unwrap();
+    assert!(disk_jsonl.contains("VALID_1"));
+    assert!(disk_jsonl.contains("VALID_2"));
+    assert!(disk_jsonl.contains("VALID_3"));
+    h.valid_transcript().await;
+    h.stop().await;
+}

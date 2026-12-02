@@ -10,6 +10,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::compaction::CompactOutcome;
 use super::loop_guard::LoopTrip;
+use super::media_retry::MediaFallbackState;
 use super::stream::{AttemptOutput, RequestOutcome};
 use super::{
     RetryPolicy, SessionActor, notification_history, provider_error, text_content, tool_calls,
@@ -48,6 +49,7 @@ struct RetryAttemptState {
     abnormal_retries: u32,
     thinking_loop_retried: bool,
     convergence_hint: Option<&'static str>,
+    media_fallback: MediaFallbackState,
 }
 
 enum RequestErrorFlow {
@@ -282,6 +284,7 @@ impl SessionActor {
             abnormal_retries: 0,
             thinking_loop_retried: false,
             convergence_hint: None,
+            media_fallback: MediaFallbackState::default(),
         };
         loop {
             match self.run_request_attempt(state, &mut attempt).await? {
@@ -306,7 +309,9 @@ impl SessionActor {
         if let Some(hint) = attempt.convergence_hint {
             self.turn_context.push(hint.into());
         }
-        let (output, outcome) = self.execute_model_request().await?;
+        let (output, outcome) = self
+            .execute_model_request(&mut attempt.media_fallback)
+            .await?;
         // Request-time context is refreshed on recovery, not accumulated.
         self.turn_context.truncate(context_len);
         match outcome {
@@ -350,7 +355,12 @@ impl SessionActor {
         attempt: &mut RetryAttemptState,
     ) -> Result<RequestAttemptFlow, String> {
         let Some(kind) = classify_abnormal_completion(&response.message, response.reason) else {
-            self.record_request_success(&response.origin, response.usage, state);
+            self.record_request_success(
+                &response.origin,
+                response.usage,
+                state,
+                &attempt.media_fallback,
+            );
             return Ok(RequestAttemptFlow::Done(response));
         };
         let error = abnormal_completion_error(kind);
@@ -362,7 +372,12 @@ impl SessionActor {
             self.cancel.is_cancelled(),
             self.config.retry.as_ref(),
         ) else {
-            self.record_request_success(&response.origin, response.usage, state);
+            self.record_request_success(
+                &response.origin,
+                response.usage,
+                state,
+                &attempt.media_fallback,
+            );
             return Ok(RequestAttemptFlow::Done(response));
         };
         self.clear_fork_snapshot();
@@ -435,8 +450,11 @@ impl SessionActor {
         Ok(None)
     }
 
-    async fn execute_model_request(&mut self) -> Result<(AttemptOutput, RequestOutcome), String> {
-        let (output, mut outcome) = self.request_attempt(Instant::now()).await?;
+    async fn execute_model_request(
+        &mut self,
+        media_fallback: &mut MediaFallbackState,
+    ) -> Result<(AttemptOutput, RequestOutcome), String> {
+        let (output, mut outcome) = self.request_attempt(Instant::now(), media_fallback).await?;
         if self.should_treat_length_as_overflow(
             &output.origin,
             &output.message,
@@ -488,7 +506,9 @@ impl SessionActor {
         origin: &ModelRef,
         usage: Usage,
         state: &mut TurnLoopState,
+        media_fallback: &MediaFallbackState,
     ) {
+        media_fallback.record_success(&self.model, &self.media_cache);
         if usage.cache_read > 0 || usage.cache_write > 0 {
             self.touch_cache(origin.clone(), Instant::now());
         }
@@ -510,6 +530,7 @@ impl SessionActor {
     ) -> Result<RequestErrorFlow, String> {
         self.clear_fork_snapshot();
         let same_model = origin == self.model;
+        let output_empty = message.content.is_empty();
         let cancelled = error.kind == ErrorKind::Cancelled || self.cancel.is_cancelled();
         self.audit_partial(message, origin, usage, reasoning, cancelled)
             .await?;
@@ -519,8 +540,26 @@ impl SessionActor {
         {
             return Ok(flow);
         }
+        if let Some(flow) = self.try_media_fallback(&error, output_empty, attempt) {
+            return Ok(flow);
+        }
         self.record_error_recovery_state(&error).await?;
         self.resolve_retry_or_fail(&error, state, attempt).await
+    }
+
+    fn try_media_fallback(
+        &self,
+        error: &ProviderError,
+        output_empty: bool,
+        attempt: &mut RetryAttemptState,
+    ) -> Option<RequestErrorFlow> {
+        if !output_empty || self.cancel.is_cancelled() {
+            return None;
+        }
+        attempt
+            .media_fallback
+            .advance_on_rejection(error, &self.model, &self.media_cache)
+            .then_some(RequestErrorFlow::RetryNow)
     }
 
     async fn resolve_retry_or_fail(
@@ -558,6 +597,7 @@ impl SessionActor {
                 attempt.abnormal_retries = 0;
                 attempt.thinking_loop_retried = false;
                 attempt.convergence_hint = None;
+                attempt.media_fallback.reset();
                 Some(RequestErrorFlow::RetryNow)
             }
             CompactOutcome::Stopped(message) => {
