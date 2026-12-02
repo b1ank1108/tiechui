@@ -1,11 +1,89 @@
 use std::collections::BTreeMap;
 
-use tiechui_model::{Content, Message, Role, StreamEvent, ToolCall};
+use tiechui_model::{
+    Content, Message, ReasoningLevel, Role, StopReason, StreamEvent, ToolCall, Usage,
+};
+use tiechui_providers::{ErrorKind, ProviderError};
+use tiechui_session::ModelRef;
+
+use super::loop_guard::{LoopGuard, LoopTrip};
+use super::provider_error;
 
 #[derive(Default)]
 pub(crate) struct Response {
     blocks: BTreeMap<u32, Content>,
     arguments: BTreeMap<u32, String>,
+}
+
+pub(crate) struct AttemptOutput {
+    pub message: Message,
+    pub origin: ModelRef,
+    pub usage: Usage,
+    pub reasoning: Option<ReasoningLevel>,
+}
+
+pub(crate) enum RequestOutcome {
+    Finished(StopReason),
+    LoopDetected(LoopTrip),
+    Error(ProviderError),
+}
+
+impl RequestOutcome {
+    pub fn is_ok(&self) -> bool {
+        matches!(self, Self::Finished(_))
+    }
+
+    pub fn is_length(&self) -> bool {
+        matches!(self, Self::Finished(StopReason::Length))
+    }
+}
+
+pub(crate) struct StreamState {
+    pub response: Response,
+    pub guard: LoopGuard,
+    pub origin: ModelRef,
+    pub accounted: Option<(String, Usage)>,
+    pub reported: Option<Usage>,
+}
+
+impl StreamState {
+    pub fn new(origin: ModelRef) -> Self {
+        Self {
+            response: Response::default(),
+            guard: LoopGuard::default(),
+            origin,
+            accounted: None,
+            reported: None,
+        }
+    }
+
+    pub fn usage(&self) -> Usage {
+        self.accounted
+            .as_ref()
+            .map(|(_, usage)| *usage)
+            .or(self.reported)
+            .unwrap_or_else(partial_usage)
+    }
+}
+
+pub(crate) fn partial_usage() -> Usage {
+    Usage {
+        partial: true,
+        ..Usage::default()
+    }
+}
+
+pub(crate) fn finish_outcome(reason: StopReason) -> RequestOutcome {
+    match reason {
+        StopReason::Cancelled => {
+            RequestOutcome::Error(provider_error(ErrorKind::Cancelled, "request cancelled"))
+        }
+        StopReason::Error => RequestOutcome::Error(provider_error(
+            ErrorKind::InvalidRequest,
+            "provider ended with an error",
+        )),
+        other => RequestOutcome::Finished(other),
+    }
 }
 
 impl Response {

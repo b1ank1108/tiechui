@@ -7,6 +7,7 @@ mod estimate;
 mod inspection;
 mod interactions;
 mod interception;
+mod loop_guard;
 mod notification_history;
 mod replay;
 mod retry;
@@ -27,6 +28,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use futures::StreamExt;
+use futures::stream::BoxStream;
 use tiechui_model::{
     Content, Message, ModelRequest, ReasoningLevel, Role, StopReason, StreamEvent, ToolCall,
     ToolResult, Usage,
@@ -2012,6 +2014,7 @@ impl SessionActor {
         })
     }
 
+    #[cfg(test)]
     async fn request(
         &mut self,
         now: std::time::Instant,
@@ -2025,26 +2028,67 @@ impl SessionActor {
         ),
         String,
     > {
-        let mut origin = self.model.clone();
+        let (output, outcome) = self.request_attempt(now).await?;
+        let result = match outcome {
+            stream::RequestOutcome::Finished(reason) => Ok(reason),
+            stream::RequestOutcome::LoopDetected(trip) => Err(provider_error(
+                ErrorKind::InvalidRequest,
+                &trip.error_message(),
+            )),
+            stream::RequestOutcome::Error(error) => Err(error),
+        };
+        Ok((
+            output.message,
+            result,
+            output.origin,
+            output.usage,
+            output.reasoning,
+        ))
+    }
+
+    async fn request_attempt(
+        &mut self,
+        now: std::time::Instant,
+    ) -> Result<(stream::AttemptOutput, stream::RequestOutcome), String> {
+        let origin = self.model.clone();
         let reasoning = self.thinking;
         self.request_sequence += 1;
         self.stream_items.clear();
         self.stream_order.clear();
-        let mut response = stream::Response::default();
+        let request_cancel = self.cancel.child_token();
+        let stream = match self
+            .open_request_stream(now, reasoning, request_cancel.clone())
+            .await?
+        {
+            Ok(stream) => stream,
+            Err(error) => {
+                return Ok((
+                    stream::AttemptOutput {
+                        message: stream::Response::default().message(),
+                        origin,
+                        usage: stream::partial_usage(),
+                        reasoning,
+                    },
+                    stream::RequestOutcome::Error(error),
+                ));
+            }
+        };
+        self.consume_request_stream(stream, request_cancel, origin, reasoning)
+            .await
+    }
+
+    async fn open_request_stream(
+        &mut self,
+        now: std::time::Instant,
+        reasoning: Option<ReasoningLevel>,
+        request_cancel: CancellationToken,
+    ) -> Result<Result<BoxStream<'static, Result<StreamEvent, ProviderError>>, ProviderError>, String>
+    {
         let Some(provider) = self.config.providers.get(&self.model.provider).cloned() else {
-            return Ok((
-                response.message(),
-                Err(provider_error(
-                    ErrorKind::InvalidRequest,
-                    "unknown provider",
-                )),
-                origin,
-                Usage {
-                    partial: true,
-                    ..Usage::default()
-                },
-                reasoning,
-            ));
+            return Ok(Err(provider_error(
+                ErrorKind::InvalidRequest,
+                "unknown provider",
+            )));
         };
         let view = self.prepare_request_view(now, true).await?;
         self.request_meta = view.meta;
@@ -2079,73 +2123,111 @@ impl SessionActor {
             max_output: None,
             reasoning,
         };
-        let cancel = self.cancel.clone();
-        let stream = self.drive(async move { tokio::select! {
-            biased;
-            _ = cancel.cancelled() => Err(provider_error(ErrorKind::Cancelled, "request cancelled")),
-            stream = provider.stream(request, cancel.clone()) => stream,
-        } }).await?;
-        let mut stream = match stream {
-            Ok(stream) => stream,
-            Err(error) => {
-                return Ok((
-                    response.message(),
-                    Err(error),
-                    origin,
-                    Usage {
-                        partial: true,
-                        ..Usage::default()
-                    },
-                    reasoning,
-                ));
-            }
-        };
-        let mut accounted = None;
-        let mut reported = None;
-        let result = loop {
-            let cancel = self.cancel.clone();
-            let next = self.drive(async { tokio::select! {
+        let open_cancel = request_cancel.clone();
+        self.drive(async move {
+            tokio::select! {
                 biased;
-                _ = cancel.cancelled() => Some(Err(provider_error(ErrorKind::Cancelled, "request cancelled"))),
-                event = stream.next() => event,
-            } }).await?;
-            match next {
-                Some(Ok(StreamEvent::Finish { reason, usage })) => {
-                    reported = Some(usage);
-                    self.record_usage(usage, &origin, &mut accounted).await?;
-                    break match reason {
-                        StopReason::Cancelled => {
-                            Err(provider_error(ErrorKind::Cancelled, "request cancelled"))
-                        }
-                        StopReason::Error => Err(provider_error(
-                            ErrorKind::InvalidRequest,
-                            "provider ended with an error",
-                        )),
-                        _ => Ok(reason),
-                    };
-                }
-                Some(Ok(StreamEvent::ResponseModel { model })) => {
-                    origin.model = model;
-                }
-                Some(Ok(StreamEvent::Usage { usage })) => {
-                    reported = Some(usage);
-                    self.record_usage(usage, &origin, &mut accounted).await?;
-                }
-                Some(Ok(event)) => {
-                    self.stream_delta(&event);
-                    response.apply(event);
-                    self.stream_order = response.indices();
-                }
-                Some(Err(error)) => break Err(error),
-                None => {
-                    break Err(provider_error(
-                        ErrorKind::TransientNetwork,
-                        "stream ended without finish",
-                    ));
-                }
+                _ = open_cancel.cancelled() => Err(provider_error(ErrorKind::Cancelled, "request cancelled")),
+                stream = provider.stream(request, open_cancel.clone()) => stream,
+            }
+        })
+        .await
+    }
+
+    async fn consume_request_stream(
+        &mut self,
+        mut stream: BoxStream<'static, Result<StreamEvent, ProviderError>>,
+        request_cancel: CancellationToken,
+        origin: ModelRef,
+        reasoning: Option<ReasoningLevel>,
+    ) -> Result<(stream::AttemptOutput, stream::RequestOutcome), String> {
+        let mut state = stream::StreamState::new(origin);
+        let outcome = loop {
+            let cancel = self.cancel.clone();
+            let next = self
+                .drive(async {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => Some(Err(provider_error(ErrorKind::Cancelled, "request cancelled"))),
+                        event = stream.next() => event,
+                    }
+                })
+                .await?;
+            if let Some(outcome) = self
+                .apply_stream_step(next, &request_cancel, &mut state)
+                .await?
+            {
+                break outcome;
             }
         };
-        if let Some((_, usage)) = &accounted
+        drop(stream);
+        self.emit_accounted_usage(&state.accounted);
+        let usage = state.usage();
+        Ok((
+            stream::AttemptOutput {
+                message: state.response.message(),
+                origin: state.origin,
+                usage,
+                reasoning,
+            },
+            outcome,
+        ))
+    }
+
+    async fn apply_stream_step(
+        &mut self,
+        next: Option<Result<StreamEvent, ProviderError>>,
+        request_cancel: &CancellationToken,
+        state: &mut stream::StreamState,
+    ) -> Result<Option<stream::RequestOutcome>, String> {
+        match next {
+            Some(Ok(event)) => self.handle_stream_event(event, request_cancel, state).await,
+            Some(Err(error)) => Ok(Some(stream::RequestOutcome::Error(error))),
+            None => Ok(Some(stream::RequestOutcome::Error(provider_error(
+                ErrorKind::TransientNetwork,
+                "stream ended without finish",
+            )))),
+        }
+    }
+
+    async fn handle_stream_event(
+        &mut self,
+        event: StreamEvent,
+        request_cancel: &CancellationToken,
+        state: &mut stream::StreamState,
+    ) -> Result<Option<stream::RequestOutcome>, String> {
+        match event {
+            StreamEvent::Finish { reason, usage } => {
+                state.reported = Some(usage);
+                self.record_usage(usage, &state.origin, &mut state.accounted)
+                    .await?;
+                Ok(Some(stream::finish_outcome(reason)))
+            }
+            StreamEvent::ResponseModel { model } => {
+                state.origin.model = model;
+                Ok(None)
+            }
+            StreamEvent::Usage { usage } => {
+                state.reported = Some(usage);
+                self.record_usage(usage, &state.origin, &mut state.accounted)
+                    .await?;
+                Ok(None)
+            }
+            event => {
+                if let Some(trip) = state.guard.feed(&event) {
+                    request_cancel.cancel();
+                    return Ok(Some(stream::RequestOutcome::LoopDetected(trip)));
+                }
+                self.stream_delta(&event);
+                state.response.apply(event);
+                self.stream_order = state.response.indices();
+                Ok(None)
+            }
+        }
+    }
+
+    fn emit_accounted_usage(&self, accounted: &Option<(String, Usage)>) {
+        if let Some((_, usage)) = accounted
             && let Some(turn) = &self.turn
         {
             self.emit(EventKind::TokenUsageUpdated {
@@ -2155,19 +2237,6 @@ impl SessionActor {
                 turn_total: Some(tokens(self.turn_total)),
             });
         }
-        Ok((
-            response.message(),
-            result,
-            origin,
-            accounted
-                .map(|(_, usage)| usage)
-                .or(reported)
-                .unwrap_or(Usage {
-                    partial: true,
-                    ..Usage::default()
-                }),
-            reasoning,
-        ))
     }
 
     async fn record_usage(
