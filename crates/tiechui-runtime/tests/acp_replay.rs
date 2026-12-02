@@ -546,6 +546,7 @@ async fn permission_requests_and_form_elicitation_round_trip_decisions() {
     session
         .submit(Op::ApprovalResponse {
             approval_id: id1,
+            turn_id: None,
             decision: ApprovalDecision::AllowSession {
                 both_directions: false,
             },
@@ -564,6 +565,7 @@ async fn permission_requests_and_form_elicitation_round_trip_decisions() {
     session
         .submit(Op::ApprovalResponse {
             approval_id: id2,
+            turn_id: None,
             decision: ApprovalDecision::Deny {
                 reason: Some("no".into()),
             },
@@ -588,6 +590,7 @@ async fn permission_requests_and_form_elicitation_round_trip_decisions() {
     session
         .submit(Op::ApprovalResponse {
             approval_id: id3,
+            turn_id: None,
             decision: ApprovalDecision::Accept {
                 content: Some(json!({
                     "env": "staging",
@@ -817,6 +820,7 @@ async fn dialect_hooks_support_question_conversion_subagents_and_error_notices()
     session
         .submit(Op::ApprovalResponse {
             approval_id: aid1,
+            turn_id: None,
             decision: ApprovalDecision::Accept {
                 content: Some(json!({
                     "answers": { &questions[0].id: { "answers": ["Vitest"] } }
@@ -840,6 +844,7 @@ async fn dialect_hooks_support_question_conversion_subagents_and_error_notices()
     session
         .submit(Op::ApprovalResponse {
             approval_id: aid2,
+            turn_id: None,
             decision: ApprovalDecision::Accept {
                 content: Some(json!({
                     "answers": { &qs2[0].id: { "answers": ["Deno custom"] } }
@@ -903,6 +908,16 @@ async fn dialect_hooks_support_question_conversion_subagents_and_error_notices()
     session.close().await;
 }
 
+fn started_turn_id(events: &[EventKind]) -> TurnId {
+    events
+        .iter()
+        .find_map(|event| match event {
+            EventKind::TurnStarted { turn } => Some(turn.id.clone()),
+            _ => None,
+        })
+        .expect("TurnStarted event")
+}
+
 #[tokio::test]
 async fn interrupt_sends_session_cancel_withdraws_pending_approval_and_completes_interrupted() {
     let rig = AcpRig::new();
@@ -953,7 +968,7 @@ async fn interrupt_sends_session_cancel_withdraws_pending_approval_and_completes
 
     session
         .submit(Op::Interrupt {
-            turn_id: TurnId("any".into()),
+            turn_id: started_turn_id(&asked),
         })
         .await;
 
@@ -1787,9 +1802,10 @@ async fn crash_closes_channel_and_subagents_errors_and_mode_switches_settle_clea
     assert!(!unsupported_mode.is_empty());
 
     session.send_text("turn 1").await;
-    session
+    let t1_started = session
         .until(|e| matches!(e, EventKind::ItemCompleted { item, .. } if SubagentStatus::from_item(item).is_some_and(|s| s.state == SubagentState::Running)))
         .await;
+    let t1_id = started_turn_id(&t1_started);
 
     session
         .submit(Op::RunCommand {
@@ -1802,11 +1818,7 @@ async fn crash_closes_channel_and_subagents_errors_and_mode_switches_settle_clea
         .await;
     assert!(!active_reject.is_empty());
 
-    session
-        .submit(Op::Interrupt {
-            turn_id: TurnId("any".into()),
-        })
-        .await;
+    session.submit(Op::Interrupt { turn_id: t1_id }).await;
     let t1_done = session
         .until(|e| matches!(e, EventKind::TurnCompleted { .. }))
         .await;

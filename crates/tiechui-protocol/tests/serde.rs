@@ -185,6 +185,7 @@ fn operation_variants() {
         Op::Reload,
         Op::ApprovalResponse {
             approval_id: ApprovalId("approval-1".into()),
+            turn_id: None,
             decision: ApprovalDecision::AllowOnce,
         },
     ];
@@ -919,5 +920,115 @@ fn initialize_protocol_window_types_round_trip_and_preserve_legacy_defaults() {
     assert_eq!(
         check_protocol_compatibility(4, 4, 3, 2),
         Err(ProtocolIncompatibleReason::ServerTooOld)
+    );
+}
+
+#[test]
+fn approval_response_and_params_support_optional_turn_id() {
+    use tiechui_protocol::app::ApprovalParams;
+
+    let with_turn = Op::ApprovalResponse {
+        approval_id: ApprovalId("approval-1".into()),
+        turn_id: Some(TurnId("side-1".into())),
+        decision: ApprovalDecision::AllowOnce,
+    };
+    assert_eq!(
+        round_trip(&with_turn),
+        json!({
+            "kind": "approval_response",
+            "approval_id": "approval-1",
+            "turn_id": "side-1",
+            "decision": { "kind": "allow_once" }
+        })
+    );
+
+    let legacy_op: Op = serde_json::from_value(json!({
+        "kind": "approval_response",
+        "approval_id": "approval-1",
+        "decision": { "kind": "allow_once" }
+    }))
+    .expect("legacy approval_response without turn_id deserializes");
+    assert_eq!(
+        legacy_op,
+        Op::ApprovalResponse {
+            approval_id: ApprovalId("approval-1".into()),
+            turn_id: None,
+            decision: ApprovalDecision::AllowOnce,
+        }
+    );
+    assert!(round_trip(&legacy_op).get("turn_id").is_none());
+
+    let params_with_turn = ApprovalParams {
+        thread_id: ThreadId("thread-1".into()),
+        approval_id: ApprovalId("approval-2".into()),
+        turn_id: Some(TurnId("turn-1".into())),
+        decision: ApprovalDecision::Deny {
+            reason: Some("no".into()),
+        },
+    };
+    assert_eq!(
+        round_trip(&params_with_turn),
+        json!({
+            "thread_id": "thread-1",
+            "approval_id": "approval-2",
+            "turn_id": "turn-1",
+            "decision": { "kind": "deny", "reason": "no" }
+        })
+    );
+
+    let legacy_params: ApprovalParams = serde_json::from_value(json!({
+        "thread_id": "thread-1",
+        "approval_id": "approval-2",
+        "decision": { "kind": "allow_once" }
+    }))
+    .expect("legacy ApprovalParams without turn_id deserializes");
+    assert_eq!(legacy_params.turn_id, None);
+    assert!(round_trip(&legacy_params).get("turn_id").is_none());
+}
+
+#[test]
+fn approval_response_and_params_accept_explicit_null_turn_id() {
+    use tiechui_protocol::app::ApprovalParams;
+
+    let op: Op = serde_json::from_value(json!({
+        "kind": "approval_response",
+        "approval_id": "approval-1",
+        "turn_id": null,
+        "decision": { "kind": "allow_once" }
+    }))
+    .expect("approval_response with null turn_id deserializes");
+    assert_eq!(
+        op,
+        Op::ApprovalResponse {
+            approval_id: ApprovalId("approval-1".into()),
+            turn_id: None,
+            decision: ApprovalDecision::AllowOnce,
+        }
+    );
+    assert!(round_trip(&op).get("turn_id").is_none());
+
+    let params: ApprovalParams = serde_json::from_value(json!({
+        "thread_id": "thread-1",
+        "approval_id": "approval-2",
+        "turn_id": null,
+        "decision": { "kind": "allow_once" }
+    }))
+    .expect("ApprovalParams with null turn_id deserializes");
+    assert_eq!(params.turn_id, None);
+    assert!(round_trip(&params).get("turn_id").is_none());
+}
+
+#[cfg(feature = "typescript")]
+#[test]
+fn approval_turn_id_typescript_declaration_is_optional_and_nullable() {
+    use ts_rs::{Config, TS};
+
+    let cfg = Config::default();
+    let op_decl = Op::decl(&cfg);
+    assert!(op_decl.contains("turn_id?: TurnId | null"), "{op_decl}");
+    let params_decl = tiechui_protocol::app::ApprovalParams::decl(&cfg);
+    assert!(
+        params_decl.contains("turn_id?: TurnId | null"),
+        "{params_decl}"
     );
 }

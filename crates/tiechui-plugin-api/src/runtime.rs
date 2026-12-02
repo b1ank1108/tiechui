@@ -24,6 +24,7 @@ pub enum RuntimeEvent {
     Failure(String),
     Settled(TurnStatus),
     Interrupt,
+    InterruptTurn(crate::protocol::TurnId),
     Extension {
         name: String,
         data: Value,

@@ -615,6 +615,7 @@ async fn bot_groups_concurrent_approvals_and_atomic_stop() {
 
     let approve_op = Op::ApprovalResponse {
         approval_id: approval_id_a,
+        turn_id: None,
         decision: ApprovalDecision::AllowOnce,
     };
     let _: Value = client

@@ -71,10 +71,18 @@ bound and exact complete decoded totals. There is no second display
 truncator in this module.
 
 Mutations serialize per resolved file even when called directly outside the
-scheduler. Reads/searches are Shared; edits/writes are Exclusive. A file read
-is optional, but existing observations must remain fresh. Full observations
-compare logical SHA-256 content; partial observations compare identity, size,
-mtime and ctime. Recovery uses only unique, freshly observed representations
+scheduler. Reads/searches are Shared; edits/writes are Exclusive. Overwriting an
+existing regular file with `write` requires prior overwrite eligibility from a
+session `read` (text or image) or `write`; creating a new file does not. `edit`
+does not require a prior read and does not grant overwrite eligibility; it
+updates the change-detection snapshot while inheriting any existing overwrite
+eligibility. Existing observations must remain fresh: on Unix every observation
+checks resolved target path and file identity (`dev`/`ino`), full text
+observations compare logical SHA-256 content, image observations compare
+raw-byte SHA-256 content, and partial observations compare identity, size, mtime
+and ctime. `write` also implements `Tool::preflight` so interactive policy gates
+reject blind overwrites before prompting without revealing protected or
+out-of-workspace paths. Recovery uses only unique, freshly observed representations
 of line prefixes/escapes. Replacement strings are never unescaped. Normal
 exact/fuzzy matching and uniqueness checks always take precedence.
 

@@ -18,6 +18,13 @@ pub(crate) struct Program {
     pub units: Vec<Unit>,
     pub paths: Vec<Access>,
     pub unresolved: bool,
+    pub unresolved_write: bool,
+}
+
+impl Program {
+    pub(crate) fn has_write(&self) -> bool {
+        self.unresolved_write || self.paths.iter().any(|access| access.direction == "write")
+    }
 }
 
 pub(crate) fn inspect(
@@ -94,31 +101,7 @@ impl Inspector<'_> {
                 }
             }
             "command" => self.command(node, source, cwd, depth)?,
-            "file_redirect" => {
-                let text = node_text(node, source);
-                let write = text.contains('>');
-                let mut cursor = node.walk();
-                for child in node.named_children(&mut cursor) {
-                    if matches!(
-                        child.kind(),
-                        "word"
-                            | "string"
-                            | "raw_string"
-                            | "concatenation"
-                            | "simple_expansion"
-                            | "expansion"
-                    ) && let Some(value) = decode(node_text(child, source), &self.variables)
-                        && !value.is_empty()
-                        && !matches!(
-                            value.as_str(),
-                            "-" | "/dev/null" | "/dev/stdout" | "/dev/stderr"
-                        )
-                        && !(text.contains("&") && value.chars().all(|c| c.is_ascii_digit()))
-                    {
-                        self.path(&value, cwd, if write { "write" } else { "read" })?;
-                    }
-                }
-            }
+            "file_redirect" => self.file_redirect(node, source, cwd)?,
             _ => {}
         }
         let mut cursor = node.walk();
@@ -126,6 +109,48 @@ impl Inspector<'_> {
             self.walk(child, source, cwd, depth)?;
         }
         Ok(())
+    }
+
+    fn file_redirect(&mut self, node: Node<'_>, source: &str, cwd: &Path) -> Result<(), ToolError> {
+        let op_node = redirect_operator(node, source);
+        let op = op_node
+            .map(|child| node_text(child, source))
+            .unwrap_or_else(|| node_text(node, source));
+        let mut cursor = node.walk();
+        let destinations: Vec<_> = node
+            .children_by_field_name("destination", &mut cursor)
+            .collect();
+        if matches!(op, ">&-" | "<&-") && destinations.is_empty() {
+            return Ok(());
+        }
+        let write = op.contains('>');
+        let dest = match destinations.as_slice() {
+            [only] => Some(*only),
+            _ => None,
+        };
+        let adjacent_dash = matches!(op, ">&-" | "<&-")
+            && op_node
+                .zip(dest)
+                .is_some_and(|(op_node, dest)| op_node.end_byte() == dest.start_byte());
+        let decoded = dest
+            .filter(|child| is_decodable_redirect_target(child.kind()))
+            .and_then(|child| decode(node_text(child, source), &self.variables))
+            .filter(|value| !value.is_empty())
+            .map(|value| {
+                if adjacent_dash {
+                    format!("-{value}")
+                } else {
+                    value
+                }
+            });
+        let Some(value) = decoded else {
+            self.program.unresolved_write |= write;
+            return Ok(());
+        };
+        if is_safe_redirect_sink(op, &value, write) {
+            return Ok(());
+        }
+        self.path(&value, cwd, if write { "write" } else { "read" })
     }
 
     fn path(&mut self, value: &str, cwd: &Path, direction: &'static str) -> Result<(), ToolError> {
@@ -400,10 +425,49 @@ impl Inspector<'_> {
     ) -> Result<(), ToolError> {
         if let Some(dir) = dir {
             self.emit_operand(dir, target_cwd, "read")?;
-            *target_cwd = Access::new(dir, target_cwd, self.home, None, "read")?.lexical;
+            *target_cwd = target_cwd.join(crate::policy::expand_home(dir, self.home));
         }
         Ok(())
     }
+}
+
+fn redirect_operator<'a>(node: Node<'a>, source: &str) -> Option<Node<'a>> {
+    let mut cursor = node.walk();
+    node.children(&mut cursor)
+        .filter(|child| !child.is_named())
+        .find(|child| {
+            let op = node_text(*child, source);
+            op.contains('>') || op.contains('<')
+        })
+}
+
+fn is_fd_target(value: &str) -> bool {
+    if value == "-" {
+        return true;
+    }
+    let digits = value.strip_suffix('-').unwrap_or(value);
+    !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())
+}
+
+fn is_decodable_redirect_target(kind: &str) -> bool {
+    matches!(
+        kind,
+        "word"
+            | "number"
+            | "file_descriptor"
+            | "string"
+            | "raw_string"
+            | "concatenation"
+            | "simple_expansion"
+            | "expansion"
+    )
+}
+
+fn is_safe_redirect_sink(op: &str, value: &str, write: bool) -> bool {
+    let fd_op = if write { ">&" } else { "<&" };
+    (op == fd_op && is_fd_target(value))
+        || matches!(value, "/dev/null" | "/dev/stdout" | "/dev/stderr")
+        || (!write && value == "/dev/stdin")
 }
 
 fn is_wrapper(head: &str, words: &[Word], payload: Option<usize>, inline: Option<usize>) -> bool {
@@ -1457,4 +1521,94 @@ fn decode(text: &str, variables: &BTreeMap<String, String>) -> Option<String> {
         }
     }
     quote.is_none().then_some(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_program(command: &str) -> Program {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        inspect(command, &root, &root, &CancellationToken::new()).unwrap()
+    }
+
+    #[test]
+    fn redirects_distinguish_fd_dups_safe_sinks_literal_writes_and_unresolved_writes() {
+        for safe in [
+            "cat a.txt 2>&1",
+            "cat a.txt >&2",
+            "cat a.txt 2>&-",
+            "cat a.txt >&-",
+            "cat a.txt >& -",
+            "cat a.txt 2>&1-",
+            "cat a.txt 2>/dev/null",
+            "cat a.txt >/dev/null",
+            "cat a.txt &>/dev/null",
+            "cat a.txt >/dev/stdout",
+            "cat a.txt 2>/dev/stderr",
+        ] {
+            let p = parse_program(safe);
+            assert!(!p.has_write(), "{safe}: unexpected write");
+            assert!(!p.unresolved_write, "{safe}: unexpected unresolved_write");
+            assert!(!p.unresolved, "{safe}: unexpected unresolved");
+        }
+
+        for unresolved in [
+            r#"cat a.txt > "$OUT""#,
+            r#"cat a.txt >> "${DIR}/x""#,
+            r#"cat a.txt > "$(echo x)""#,
+            r#"cat a.txt > $(echo x)"#,
+            r#"cat a.txt &> "$LOG""#,
+            r#"cat a.txt &>> "$LOG""#,
+            r#"cat a.txt >| "$OUT""#,
+            r#"cat a.txt >& "$OUT""#,
+            r#"cat a.txt >&-"$OUT""#,
+            r#"cat a.txt >&-$(echo x)"#,
+            r#"cat a.txt >&-"""#,
+            r#"cat a.txt > >(tee out.txt)"#,
+            r#"cat a.txt 2> "$ERR""#,
+            r#"cat a.txt > """#,
+        ] {
+            let p = parse_program(unresolved);
+            assert!(p.has_write(), "{unresolved}: must mark write");
+            assert!(
+                p.unresolved_write,
+                "{unresolved}: must mark unresolved_write (unresolved={})",
+                p.unresolved
+            );
+        }
+
+        for literal_write in [
+            "cat a.txt > out.txt",
+            "cat a.txt &> 1",
+            "cat a.txt >& out.txt",
+            "cat a.txt > -",
+            "cat a.txt >&-foo",
+            "cat a.txt >&-1",
+            "cat a.txt >& -foo",
+            r#"cat a.txt >&"-foo""#,
+        ] {
+            let p = parse_program(literal_write);
+            assert!(p.has_write(), "{literal_write}: must mark write");
+            assert!(
+                p.paths.iter().any(|a| a.direction == "write"),
+                "{literal_write}: must extract write path"
+            );
+        }
+
+        let dash_foo = parse_program("cat a.txt >&-foo");
+        assert!(
+            dash_foo
+                .paths
+                .iter()
+                .any(|a| a.direction == "write" && a.lexical.ends_with("-foo"))
+        );
+
+        let rw = parse_program(r#"cat a.txt <> "$OUT""#);
+        assert!(
+            rw.unresolved_write,
+            "rw redirect must mark unresolved_write"
+        );
+    }
 }

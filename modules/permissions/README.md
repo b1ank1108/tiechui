@@ -75,14 +75,19 @@ and approval reviewers. It comes from user `permissions.mode`, then `--mode` or
 | `yolo` | Approve remaining asks (`outcome = "approved"`, `source = "yolo"`), including explicit `ask` rules and `protected_path`. Deny `fail-closed` rules without prompting, and decline MCP elicitations in the CLI host. |
 
 Writes to protected paths ask in `rules` and `auto` unless an explicit user
-`protected_path` rule allows them (any scope may deny): `.git`, `.agents`,
-`.claude`, `.tiechui`, `.vscode`, `.idea`, `.gitconfig`, `.gitmodules`, shell
-profiles, `.mcp.json`, `.ripgreprc`, and `.env` / `.env.*` (not `.env.example`,
-`.env.sample`, `.env.template`). The `worktrees`, `plans`, and `state`
-subdirectories under `.claude`, `.agents`, and `.tiechui` are exempt, and
-workspace-interior accesses ignore ancestor directory names above `root` unless
-`root` itself is inside `.git`, `.vscode`, or `.idea`, or is a protected
-directory root. In `yolo`,
+`protected_path` rule allows them (any scope may deny): `.git`, `.husky`,
+`.agents`, `.claude`, `.tiechui`, `.vscode`, `.idea`, `~/.config/git`, the
+session's resolved `$TIECHUI_HOME` (even when not named `.tiechui`),
+`.gitconfig`, `.gitmodules`, shell profiles, `.mcp.json`, `.ripgreprc`, and
+`.env` / `.env.*` (not `.env.example`, `.env.sample`, `.env.template`). Rule
+patterns, candidate paths, and protected path components are normalized to
+Unicode NFC before matching. The `worktrees`, `plans`, and `state`
+subdirectories under `.claude` and `.agents` are exempt; under `.tiechui` and
+`$TIECHUI_HOME`, only `worktrees` and `plans` are exempt while `state` remains
+protected. Workspace-interior accesses ignore ancestor directory names above
+`root` unless `root` itself is inside `.git`, `.husky`, `.vscode`, `.idea`,
+`.config/git`, `.tiechui/state`, or `$TIECHUI_HOME/state`, or is a protected
+directory root or `$TIECHUI_HOME`. In `yolo`,
 remaining `ask` gates (including explicit `ask` rules and `protected_path`) are
 approved (`outcome = "approved"`, `source = "yolo"`), `fail-closed` rules from
 invalid project config are denied without prompting (`Invalid project permission

@@ -2188,7 +2188,7 @@ impl Server {
         thread: &ThreadId,
         projection: &Mutex<Projection>,
         ready: &watch::Sender<Option<SessionEpoch>>,
-        mut event: Event,
+        event: Event,
     ) {
         let settled = is_settled_event(&event.event);
         #[cfg(feature = "workspace")]
@@ -2208,7 +2208,6 @@ impl Server {
         let hook_event = worktree_hook.then(|| event.event.clone());
         let (dropped_clients, title_texts) = {
             let mut projection = lock(projection);
-            projection.normalize_event(&mut event);
             let title_texts = projection.take_initial_title_trigger(&event);
             let seq = projection.apply(&event);
             let epoch = projection.take_ready(&event);

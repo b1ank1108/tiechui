@@ -1524,6 +1524,7 @@ fn answered(app: &mut App) -> Vec<Op> {
 fn response(id: &str, decision: ApprovalDecision) -> Op {
     Op::ApprovalResponse {
         approval_id: ApprovalId(id.into()),
+        turn_id: Some(TurnId("turn".into())),
         decision,
     }
 }
@@ -1557,6 +1558,22 @@ fn permission_prompts_answer_once_for_the_session_or_with_a_reason() {
                 both_directions: false
             }
         )]
+    );
+    app.event(event(EventKind::ApprovalRequested {
+        turn_id: Some(TurnId("side-3".into())),
+        approval_id: ApprovalId("a-side".into()),
+        request: bash("rm -rf side-tmp"),
+    }));
+    app.key(key(KeyCode::Esc));
+    assert_eq!(
+        answered(&mut app),
+        [Op::ApprovalResponse {
+            approval_id: ApprovalId("a-side".into()),
+            turn_id: Some(TurnId("side-3".into())),
+            decision: ApprovalDecision::Deny {
+                reason: Some("Approval cancelled.".into()),
+            },
+        }]
     );
     assert!(text(&app.live().0).iter().any(|r| r.trim_end() == "›"));
 

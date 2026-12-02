@@ -7,7 +7,7 @@ use tiechui_module_btw::{BtwRpcError, BtwRpcOp, prepare_rpc};
 use tiechui_protocol::app::{
     ApprovalParams, BtwAskParams, BtwModelParams, BtwOpenParams, ThreadParams,
 };
-use tiechui_protocol::{BtwView, Op, ThreadId, rpc};
+use tiechui_protocol::{ApprovalId, BtwView, Op, ThreadId, TurnId, rpc};
 
 use super::projection::Projection;
 use super::{Live, Reply, Server, internal, invalid, lock, parse, value};
@@ -39,13 +39,39 @@ pub(super) async fn handle(server: &Arc<Server>, method: &str, params: Value) ->
     }
 }
 
+fn check_approval_turn(
+    projection: &Projection,
+    approval_id: &ApprovalId,
+    provided: &TurnId,
+) -> Result<(), rpc::Error> {
+    let Some(expected) = projection.pending_approval_turn(approval_id) else {
+        return Err(invalid(format!(
+            "approval {} is no longer pending (turn {})",
+            approval_id.0, provided.0
+        )));
+    };
+    if expected != Some(provided) {
+        let expected = expected.map_or("none", |turn| turn.0.as_str());
+        return Err(invalid(format!(
+            "approval {} belongs to turn {expected}, not {}",
+            approval_id.0, provided.0
+        )));
+    }
+    Ok(())
+}
+
 async fn approve(server: &Server, params: Value) -> Reply {
     let p: ApprovalParams = parse(params)?;
+    if let Some(provided) = &p.turn_id {
+        let live = server.live(&p.thread_id)?;
+        check_approval_turn(&lock(&live.projection), &p.approval_id, provided)?;
+    }
     server
         .submit(
             &p.thread_id,
             Op::ApprovalResponse {
                 approval_id: p.approval_id,
+                turn_id: p.turn_id,
                 decision: p.decision,
             },
         )
