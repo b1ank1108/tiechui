@@ -629,6 +629,53 @@ impl Permissions {
         Ok(gates)
     }
 
+    async fn preflight_denial(
+        &self,
+        gate: &Gate,
+        call: &ToolCall,
+        ctx: &ToolContext,
+    ) -> Result<Option<String>, ToolError> {
+        if gate.surface != call.name || gate.rule.origin == "fail-closed" {
+            return Ok(None);
+        }
+        let Some(tool) = ctx
+            .invoker
+            .as_ref()
+            .and_then(|invoker| invoker.get(&call.name))
+        else {
+            return Ok(None);
+        };
+        let preflight_call = call.clone();
+        let preflight_ctx = ctx.clone();
+        let task =
+            tokio::task::spawn_blocking(move || tool.preflight(&preflight_call, &preflight_ctx));
+        let result = tokio::select! {
+            biased;
+            _ = ctx.cancel.cancelled() => return Err(ToolError("Permission request cancelled.".into())),
+            result = task => result.map_err(|error| ToolError(error.to_string()))?,
+        };
+        Ok(result.err().map(|error| error.0))
+    }
+
+    async fn review_approvals(
+        &self,
+        call: &ToolCall,
+        ctx: &ToolContext,
+    ) -> Result<Option<tiechui_plugin_api::ApprovalVerdict>, ToolError> {
+        let mut verdict = None;
+        for reviewer in &self.approvals {
+            check(&ctx.cancel)?;
+            if let Some(review) = reviewer.review(call, ctx.clone()).await? {
+                let denied = matches!(review, tiechui_plugin_api::ApprovalVerdict::Deny(_));
+                verdict = Some(review);
+                if denied {
+                    break;
+                }
+            }
+        }
+        Ok(verdict)
+    }
+
     async fn decide(
         &self,
         call: &ToolCall,
@@ -724,6 +771,9 @@ impl Permissions {
             }) {
                 continue;
             }
+            if let Some(reason) = self.preflight_denial(gate, call, ctx).await? {
+                return Ok(BeforeToolCall::Deny(reason));
+            }
             let request = ApprovalRequest {
                 actor: self.actor.clone(),
                 turn_id: ctx.scope.turn_id.clone(),
@@ -735,17 +785,7 @@ impl Permissions {
                 session_patterns: gate.patterns.clone(),
                 cwd: ctx.cwd.clone(),
             };
-            let mut verdict = None;
-            for reviewer in &self.approvals {
-                check(&ctx.cancel)?;
-                if let Some(review) = reviewer.review(call, ctx.clone()).await? {
-                    let denied = matches!(review, tiechui_plugin_api::ApprovalVerdict::Deny(_));
-                    verdict = Some(review);
-                    if denied {
-                        break;
-                    }
-                }
-            }
+            let verdict = self.review_approvals(call, ctx).await?;
             let settled = gate.surface != "protected_path" && gate.rule.origin != "fail-closed";
             let mut source = "approval";
             let decision = if let Some(verdict) = verdict {

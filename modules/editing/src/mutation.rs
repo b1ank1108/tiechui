@@ -10,7 +10,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     EditingState, check, edit, resolve,
-    state::{stamp, version},
+    state::{RecordKind, stamp, version},
     string,
 };
 
@@ -380,6 +380,32 @@ fn sync_directory(path: &Path) -> std::io::Result<()> {
 fn sync_directory(_: &Path) -> std::io::Result<()> {
     Ok(())
 }
+pub(crate) fn preflight(
+    call: &ToolCall,
+    ctx: &ToolContext,
+    state: &EditingState,
+) -> Result<(), ToolError> {
+    let Some(path) = call.arguments["path"]
+        .as_str()
+        .and_then(|display| resolve(display, &ctx.cwd).ok())
+    else {
+        return Ok(());
+    };
+    let Some(target) = fs::symlink_metadata(&path)
+        .ok()
+        .and_then(|_| fs::canonicalize(&path).ok())
+    else {
+        return Ok(());
+    };
+    if !fs::symlink_metadata(&target).is_ok_and(|meta| meta.is_file()) {
+        return Ok(());
+    }
+    match version(&path) {
+        Ok(ver) => state.check_overwrite_eligible(&ver),
+        Err(_) => Ok(()),
+    }
+}
+
 pub(crate) fn run(
     call: ToolCall,
     ctx: ToolContext,
@@ -412,7 +438,7 @@ pub(crate) fn run(
     })?;
     let generation = state.generation();
     let views = if let Some(bytes) = &snapshot.bytes {
-        state.check(&version(&path)?, &String::from_utf8_lossy(bytes), !is_edit)?
+        state.check(&version(&path)?, bytes, !is_edit)?
     } else {
         Vec::new()
     };
@@ -446,9 +472,7 @@ pub(crate) fn run(
             version,
             &String::from_utf8_lossy(&bytes),
             generation,
-            true,
-            None,
-            !is_edit,
+            RecordKind::for_mutation(is_edit),
         ),
         Err(_) => state.clear(),
     }

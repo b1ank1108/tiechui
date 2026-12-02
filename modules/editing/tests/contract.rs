@@ -376,6 +376,9 @@ async fn symlinks_hardlinks_executable_bits_and_queues_preserve_the_file() {
     assert_eq!(fs::metadata(cwd.join("a")).unwrap().mode() & 0o777, 0o750);
     fs::hard_link(cwd.join("a"), cwd.join("hard")).unwrap();
     let ino = fs::metadata(cwd.join("a")).unwrap().ino();
+    run(&registry, &ctx, "read", json!({"path":"a"}))
+        .await
+        .unwrap();
     run(
         &registry,
         &ctx,
@@ -881,6 +884,28 @@ async fn write_requires_prior_observation_for_existing_files_only() {
     )
     .await
     .unwrap();
+    let err = run(
+        &registry,
+        &ctx,
+        "write",
+        json!({"path":"edited.txt","content":"rewritten\n"}),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.0.contains("not been read"), "{}", err.0);
+    assert_eq!(fs::read_to_string(&edited).unwrap(), "after\n");
+
+    run(&registry, &ctx, "read", json!({"path":"edited.txt"}))
+        .await
+        .unwrap();
+    run(
+        &registry,
+        &ctx,
+        "edit",
+        json!({"path":"edited.txt","edits":[{"oldText":"after","newText":"edited again"}]}),
+    )
+    .await
+    .unwrap();
     run(
         &registry,
         &ctx,
@@ -951,4 +976,173 @@ async fn write_tracks_observation_across_symlink_aliases() {
     .unwrap_err();
     assert!(err.0.contains("changed since it was read"), "{}", err.0);
     assert_eq!(fs::read_to_string(&real).unwrap(), "external\n");
+
+    let unread_real = cwd.join("unread-real.txt");
+    fs::write(&unread_real, "before\n").unwrap();
+    symlink("unread-real.txt", cwd.join("unread-alias.txt")).unwrap();
+    run(
+        &registry,
+        &ctx,
+        "edit",
+        json!({"path":"unread-alias.txt","edits":[{"oldText":"before","newText":"after"}]}),
+    )
+    .await
+    .unwrap();
+    for target in ["unread-alias.txt", "unread-real.txt"] {
+        let err = run(
+            &registry,
+            &ctx,
+            "write",
+            json!({"path":target,"content":"clobber"}),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.0.contains("not been read"), "{target}: {}", err.0);
+    }
+    assert_eq!(fs::read_to_string(&unread_real).unwrap(), "after\n");
+
+    run(&registry, &ctx, "read", json!({"path":"unread-alias.txt"}))
+        .await
+        .unwrap();
+    run(
+        &registry,
+        &ctx,
+        "edit",
+        json!({"path":"unread-real.txt","edits":[{"oldText":"after","newText":"via-real"}]}),
+    )
+    .await
+    .unwrap();
+    run(
+        &registry,
+        &ctx,
+        "write",
+        json!({"path":"unread-real.txt","content":"overwritten\n"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(fs::read_to_string(&unread_real).unwrap(), "overwritten\n");
+}
+
+#[tokio::test]
+async fn image_read_grants_write_eligibility_and_detects_raw_byte_changes() {
+    let directory = tempfile::tempdir().unwrap();
+    let cwd = directory.path();
+    let mut registry = ToolRegistry::default();
+    register(&mut registry).unwrap();
+    let ctx = context(cwd);
+    let png = STANDARD
+        .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aCuoAAAAASUVORK5CYII=")
+        .unwrap();
+
+    let first = cwd.join("pic.png");
+    fs::write(&first, &png).unwrap();
+    let err = run(
+        &registry,
+        &ctx,
+        "write",
+        json!({"path":"pic.png","content":"blind"}),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.0.contains("not been read"), "{}", err.0);
+    assert_eq!(fs::read(&first).unwrap(), png);
+
+    run(&registry, &ctx, "read", json!({"path":"pic.png"}))
+        .await
+        .unwrap();
+    run(
+        &registry,
+        &ctx,
+        "write",
+        json!({"path":"pic.png","content":"replaced"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(fs::read_to_string(&first).unwrap(), "replaced");
+
+    let second = cwd.join("pic-modified.png");
+    fs::write(&second, &png).unwrap();
+    run(&registry, &ctx, "read", json!({"path":"pic-modified.png"}))
+        .await
+        .unwrap();
+    let mut modified = png.clone();
+    modified.push(0xff);
+    fs::write(&second, &modified).unwrap();
+    let err = run(
+        &registry,
+        &ctx,
+        "write",
+        json!({"path":"pic-modified.png","content":"clobber"}),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.0.contains("changed since it was read"), "{}", err.0);
+    assert_eq!(fs::read(&second).unwrap(), modified);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn recreated_file_with_identical_content_loses_overwrite_eligibility() {
+    use std::os::unix::fs::MetadataExt;
+    let directory = tempfile::tempdir().unwrap();
+    let cwd = directory.path();
+    let mut registry = ToolRegistry::default();
+    register(&mut registry).unwrap();
+    let ctx = context(cwd);
+
+    let path = cwd.join("a.txt");
+    fs::write(&path, "same\n").unwrap();
+    let ino_before = fs::metadata(&path).unwrap().ino();
+    run(&registry, &ctx, "read", json!({"path":"a.txt"}))
+        .await
+        .unwrap();
+
+    let replacement = cwd.join("replacement.txt");
+    fs::write(&replacement, "same\n").unwrap();
+    fs::rename(&replacement, &path).unwrap();
+    let ino_after = fs::metadata(&path).unwrap().ino();
+    assert_ne!(ino_before, ino_after);
+
+    let err = run(
+        &registry,
+        &ctx,
+        "write",
+        json!({"path":"a.txt","content":"clobber\n"}),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.0.contains("changed since it was read"), "{}", err.0);
+    assert_eq!(fs::read_to_string(&path).unwrap(), "same\n");
+
+    let err = run(
+        &registry,
+        &ctx,
+        "edit",
+        json!({"path":"a.txt","edits":[{"oldText":"same","newText":"changed"}]}),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.0.contains("changed since it was read"), "{}", err.0);
+    assert_eq!(fs::read_to_string(&path).unwrap(), "same\n");
+
+    run(&registry, &ctx, "read", json!({"path":"a.txt"}))
+        .await
+        .unwrap();
+    run(
+        &registry,
+        &ctx,
+        "write",
+        json!({"path":"a.txt","content":"v1\n"}),
+    )
+    .await
+    .unwrap();
+    run(
+        &registry,
+        &ctx,
+        "write",
+        json!({"path":"a.txt","content":"v2\n"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "v2\n");
 }

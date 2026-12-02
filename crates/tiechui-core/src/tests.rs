@@ -3080,3 +3080,238 @@ async fn legacy_native_session_replays_turn_models_from_assistant_messages() {
     shutdown.cancel();
     let _ = handle.task.await;
 }
+
+#[tokio::test]
+async fn rules_mode_preflights_blind_write_before_approval_without_existence_oracle() {
+    use tiechui_module_permissions::{
+        ApprovalDecision, ApprovalRequest, ApprovalRequester, PermissionsModule,
+    };
+    use tiechui_plugin_api::{Module, ModuleConfig, PermissionMode};
+
+    struct CountingRequester {
+        surfaces: Mutex<Vec<String>>,
+        allow: Mutex<bool>,
+    }
+
+    #[async_trait]
+    impl ApprovalRequester for CountingRequester {
+        async fn request(
+            &self,
+            request: ApprovalRequest,
+            _: CancellationToken,
+        ) -> Result<ApprovalDecision, ToolError> {
+            self.surfaces.lock().unwrap().push(request.surface);
+            if *self.allow.lock().unwrap() {
+                Ok(ApprovalDecision::AllowOnce)
+            } else {
+                Ok(ApprovalDecision::Deny { reason: None })
+            }
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let cwd = root.path().join("work");
+    let home = root.path().join("home");
+    let tiechui_home = root.path().join("custom-home");
+    std::fs::create_dir_all(&cwd).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&tiechui_home).unwrap();
+
+    let existing = cwd.join("existing.txt");
+    let denied = cwd.join("denied.txt");
+    let env_file = cwd.join(".env");
+    let home_config = tiechui_home.join("config.toml");
+    let outside = root.path().join("outside.txt");
+    std::fs::write(&existing, "original\n").unwrap();
+    std::fs::write(&denied, "original\n").unwrap();
+    std::fs::write(&env_file, "SECRET=1\n").unwrap();
+    std::fs::write(&home_config, "x = 1\n").unwrap();
+    std::fs::write(&outside, "outside\n").unwrap();
+
+    let requester = Arc::new(CountingRequester {
+        surfaces: Mutex::new(Vec::new()),
+        allow: Mutex::new(false),
+    });
+
+    let mut registry = Registry::default();
+    tiechui_module_editing::EditingModule
+        .register(&mut registry, &ModuleConfig::default())
+        .unwrap();
+    let mut config = ModuleConfig::default();
+    config.permissions.project_rules = serde_json::from_value(json!([
+        {"surface":"path_write","pattern":"denied.txt","action":"deny"}
+    ]))
+    .unwrap();
+    PermissionsModule::with_requester(cwd.clone(), home, requester.clone())
+        .with_mode(PermissionMode::Rules)
+        .with_tiechui_home(&tiechui_home)
+        .register(&mut registry, &config)
+        .unwrap();
+
+    let registry = Arc::new(registry);
+    let scheduler = Arc::new(ToolScheduler::default());
+    let ctx = ToolContext {
+        invoker: Some(Arc::new(interception::Invoker {
+            registry: registry.clone(),
+            scheduler: scheduler.clone(),
+            model: None,
+            providers: BTreeMap::new(),
+        })),
+        branch: Default::default(),
+        parent_session: None,
+        cwd: cwd.clone(),
+        cancel: CancellationToken::new(),
+        updates: Arc::new(|_| {}),
+        append_entry: Arc::new(|_| Ok(())),
+        epoch: SessionEpoch(0),
+        scope: ExecutionScope {
+            thread_id: ThreadId("preflight-test".into()),
+            turn_id: TurnId("turn-1".into()),
+        },
+        origin: Default::default(),
+    };
+
+    let call = |id: &str, name: &str, arguments: serde_json::Value| ToolCall {
+        id: id.into(),
+        name: name.into(),
+        arguments,
+        opaque: None,
+    };
+    let output_text = |output: &ToolOutput| -> String {
+        match output.content.first() {
+            Some(Content::Text { text, .. }) => text.clone(),
+            other => panic!("expected text content, got {other:?}"),
+        }
+    };
+
+    let out = interception::execute_call(
+        &registry,
+        &scheduler,
+        call(
+            "blind",
+            "write",
+            json!({"path":"existing.txt","content":"clobber"}),
+        ),
+        ctx.clone(),
+    )
+    .await;
+    assert!(out.is_error);
+    assert!(
+        output_text(&out).contains("File has not been read yet"),
+        "{}",
+        output_text(&out)
+    );
+    assert!(requester.surfaces.lock().unwrap().is_empty());
+    assert_eq!(std::fs::read_to_string(&existing).unwrap(), "original\n");
+
+    let out = interception::execute_call(
+        &registry,
+        &scheduler,
+        call(
+            "hard-deny",
+            "write",
+            json!({"path":"denied.txt","content":"clobber"}),
+        ),
+        ctx.clone(),
+    )
+    .await;
+    assert!(out.is_error);
+    assert!(
+        output_text(&out).contains("Denied by policy"),
+        "{}",
+        output_text(&out)
+    );
+    assert!(requester.surfaces.lock().unwrap().is_empty());
+    assert_eq!(std::fs::read_to_string(&denied).unwrap(), "original\n");
+
+    for (id, path, expected_surface, file, expected_disk) in [
+        ("env", ".env", "protected_path", &env_file, "SECRET=1\n"),
+        (
+            "home-cfg",
+            home_config.to_str().unwrap(),
+            "protected_path",
+            &home_config,
+            "x = 1\n",
+        ),
+        (
+            "outside",
+            "../outside.txt",
+            "external_directory_write",
+            &outside,
+            "outside\n",
+        ),
+    ] {
+        requester.surfaces.lock().unwrap().clear();
+        let out = interception::execute_call(
+            &registry,
+            &scheduler,
+            call(id, "write", json!({"path":path,"content":"clobber"})),
+            ctx.clone(),
+        )
+        .await;
+        assert!(out.is_error);
+        let text = output_text(&out);
+        assert!(
+            !text.contains("File has not been read yet"),
+            "{id} leaked existence: {text}"
+        );
+        assert_eq!(
+            *requester.surfaces.lock().unwrap(),
+            vec![expected_surface.to_string()],
+            "{id}"
+        );
+        assert_eq!(std::fs::read_to_string(file).unwrap(), expected_disk);
+    }
+
+    requester.surfaces.lock().unwrap().clear();
+    *requester.allow.lock().unwrap() = true;
+    let out = interception::execute_call(
+        &registry,
+        &scheduler,
+        call(
+            "new",
+            "write",
+            json!({"path":"new.txt","content":"created"}),
+        ),
+        ctx.clone(),
+    )
+    .await;
+    assert!(!out.is_error, "{}", output_text(&out));
+    assert_eq!(
+        *requester.surfaces.lock().unwrap(),
+        vec!["write".to_string()]
+    );
+    assert_eq!(
+        std::fs::read_to_string(cwd.join("new.txt")).unwrap(),
+        "created"
+    );
+
+    requester.surfaces.lock().unwrap().clear();
+    let out = interception::execute_call(
+        &registry,
+        &scheduler,
+        call("read", "read", json!({"path":"existing.txt"})),
+        ctx.clone(),
+    )
+    .await;
+    assert!(!out.is_error, "{}", output_text(&out));
+    assert!(requester.surfaces.lock().unwrap().is_empty());
+
+    let out = interception::execute_call(
+        &registry,
+        &scheduler,
+        call(
+            "write-after-read",
+            "write",
+            json!({"path":"existing.txt","content":"updated\n"}),
+        ),
+        ctx,
+    )
+    .await;
+    assert!(!out.is_error, "{}", output_text(&out));
+    assert_eq!(
+        *requester.surfaces.lock().unwrap(),
+        vec!["write".to_string()]
+    );
+    assert_eq!(std::fs::read_to_string(&existing).unwrap(), "updated\n");
+}

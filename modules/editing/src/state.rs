@@ -58,8 +58,100 @@ pub(crate) fn version(path: &Path) -> Result<Version, ToolError> {
 fn logical(text: &str) -> String {
     lf(text.strip_prefix('\u{feff}').unwrap_or(text))
 }
-fn hash(text: &str) -> Vec<u8> {
-    Sha256::digest(text.as_bytes()).to_vec()
+fn hash_bytes(bytes: &[u8]) -> Vec<u8> {
+    Sha256::digest(bytes).to_vec()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ContentHash {
+    Logical(Vec<u8>),
+    Raw(Vec<u8>),
+}
+
+impl ContentHash {
+    fn logical(text: &str) -> Self {
+        Self::Logical(hash_bytes(text.as_bytes()))
+    }
+    pub(crate) fn raw(bytes: &[u8]) -> Self {
+        Self::Raw(hash_bytes(bytes))
+    }
+    fn matches(&self, raw_bytes: &[u8]) -> bool {
+        match self {
+            Self::Logical(expected) => {
+                let text = logical(&String::from_utf8_lossy(raw_bytes));
+                *expected == hash_bytes(text.as_bytes())
+            }
+            Self::Raw(expected) => *expected == hash_bytes(raw_bytes),
+        }
+    }
+}
+
+pub(crate) enum RecordKind {
+    Read { call_id: String, full: bool },
+    Write,
+    Edit,
+}
+
+impl RecordKind {
+    pub(crate) fn for_mutation(is_edit: bool) -> Self {
+        if is_edit { Self::Edit } else { Self::Write }
+    }
+}
+
+fn not_read_error(path: &Path) -> ToolError {
+    ToolError(format!(
+        "File has not been read yet: {}. No changes were written. Call read on the file before overwriting it with write.",
+        path.display()
+    ))
+}
+
+fn identity_changed(old: &Version, current: &Version) -> bool {
+    if old.target != current.target {
+        return true;
+    }
+    #[cfg(unix)]
+    if old.stamp.get(..2) != current.stamp.get(..2) {
+        return true;
+    }
+    false
+}
+
+fn is_stale(old: &Observation, version: &Version, bytes: &[u8]) -> bool {
+    if identity_changed(&old.version, version) {
+        return true;
+    }
+    match &old.hash {
+        Some(expected) => !expected.matches(bytes),
+        None => old.version.stamp != version.stamp,
+    }
+}
+
+fn trim_views(views: &mut Vec<View>, text: String, call_id: Option<String>, retain: bool) {
+    if retain && !text.is_empty() && text.encode_utf16().count() <= 128_000 {
+        views.retain(|v| v.text != text);
+        views.push(View { text, call_id });
+    }
+    while views
+        .iter()
+        .map(|v| v.text.encode_utf16().count())
+        .sum::<usize>()
+        > 128_000
+    {
+        views.remove(0);
+    }
+}
+
+fn prune_files(files: &mut VecDeque<Observation>) {
+    while files.len() > 128
+        || files
+            .iter()
+            .flat_map(|o| &o.views)
+            .map(|v| v.text.encode_utf16().count())
+            .sum::<usize>()
+            > 1_000_000
+    {
+        files.pop_front();
+    }
 }
 
 struct View {
@@ -69,7 +161,8 @@ struct View {
 struct Observation {
     version: Version,
     views: Vec<View>,
-    hash: Option<Vec<u8>>,
+    hash: Option<ContentHash>,
+    can_overwrite: bool,
 }
 #[derive(Default)]
 struct Inner {
@@ -89,13 +182,51 @@ impl Inner {
                     .find(|o| o.version.target == version.target)
             })
     }
+
+    fn take_key(&mut self, key: &Path) -> Option<Observation> {
+        self.files
+            .iter()
+            .position(|o| o.version.key == key)
+            .and_then(|at| self.files.remove(at))
+    }
+
+    fn finish_record(
+        &mut self,
+        version: Version,
+        views: Vec<View>,
+        hash: Option<ContentHash>,
+        old_can_overwrite: bool,
+        mutated: bool,
+        grants_overwrite: bool,
+    ) {
+        let inherited = old_can_overwrite
+            || self
+                .files
+                .iter()
+                .any(|o| o.version.target == version.target && o.can_overwrite);
+        refresh_target_aliases(
+            &mut self.files,
+            &version,
+            hash.as_ref(),
+            mutated,
+            grants_overwrite,
+        );
+        self.files.push_back(Observation {
+            version,
+            views,
+            hash,
+            can_overwrite: grants_overwrite || inherited,
+        });
+        prune_files(&mut self.files);
+    }
 }
 
 fn refresh_target_aliases(
     files: &mut VecDeque<Observation>,
     version: &Version,
-    new_hash: Option<&[u8]>,
+    new_hash: Option<&ContentHash>,
     mutated: bool,
+    grants_overwrite: bool,
 ) {
     for other in files.iter_mut() {
         if other.version.target != version.target {
@@ -105,15 +236,18 @@ fn refresh_target_aliases(
             || other.version.stamp != version.stamp
             || other
                 .hash
-                .as_deref()
+                .as_ref()
                 .zip(new_hash)
                 .is_some_and(|(a, b)| a != b);
         if changed {
             other.version.stamp = version.stamp.clone();
             other.views.clear();
-            other.hash = new_hash.map(ToOwned::to_owned);
+            other.hash = new_hash.cloned();
         } else if other.hash.is_none() {
-            other.hash = new_hash.map(ToOwned::to_owned);
+            other.hash = new_hash.cloned();
+        }
+        if grants_overwrite {
+            other.can_overwrite = true;
         }
     }
 }
@@ -147,87 +281,73 @@ impl EditingState {
             .unwrap_or_else(|e| e.into_inner())
             .generation
     }
-    pub(crate) fn record(
-        &self,
-        version: Version,
-        text: &str,
-        generation: u64,
-        full: bool,
-        call_id: Option<String>,
-        retain: bool,
-    ) {
-        let mutated = call_id.is_none();
+    pub(crate) fn record(&self, version: Version, text: &str, generation: u64, kind: RecordKind) {
+        let (call_id, full, retain, mutated, grants_overwrite) = match kind {
+            RecordKind::Read { call_id, full } => (Some(call_id), full, true, false, true),
+            RecordKind::Write => (None, true, true, true, true),
+            RecordKind::Edit => (None, true, false, true, false),
+        };
         let text = logical(text);
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if generation != inner.generation {
             return;
         }
-        let old = inner
-            .files
-            .iter()
-            .position(|o| o.version.key == version.key)
-            .and_then(|at| inner.files.remove(at));
+        let old = inner.take_key(&version.key);
+        let old_can_overwrite = old
+            .as_ref()
+            .is_some_and(|o| o.version.target == version.target && o.can_overwrite);
         let mut views = old
             .filter(|o| o.version == version)
             .map(|o| o.views)
             .unwrap_or_default();
-        if retain && !text.is_empty() && text.encode_utf16().count() <= 128_000 {
-            views.retain(|v| v.text != text);
-            views.push(View {
-                text: text.clone(),
-                call_id,
-            });
-        }
-        while views
-            .iter()
-            .map(|v| v.text.encode_utf16().count())
-            .sum::<usize>()
-            > 128_000
-        {
-            views.remove(0);
-        }
-        let new_hash = full.then(|| hash(&text));
-        refresh_target_aliases(&mut inner.files, &version, new_hash.as_deref(), mutated);
-        inner.files.push_back(Observation {
+        let new_hash = full.then(|| ContentHash::logical(&text));
+        trim_views(&mut views, text, call_id, retain);
+        inner.finish_record(
             version,
             views,
-            hash: new_hash,
-        });
-        while inner.files.len() > 128
-            || inner
-                .files
-                .iter()
-                .flat_map(|o| &o.views)
-                .map(|v| v.text.encode_utf16().count())
-                .sum::<usize>()
-                > 1_000_000
+            new_hash,
+            old_can_overwrite,
+            mutated,
+            grants_overwrite,
+        );
+    }
+    pub(crate) fn record_raw(&self, version: Version, hash: ContentHash, generation: u64) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if generation != inner.generation {
+            return;
+        }
+        let _ = inner.take_key(&version.key);
+        inner.finish_record(version, Vec::new(), Some(hash), false, false, true);
+    }
+    pub(crate) fn check_overwrite_eligible(&self, version: &Version) -> Result<(), ToolError> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner
+            .find_observation(version)
+            .is_some_and(|old| old.can_overwrite)
         {
-            inner.files.pop_front();
+            Ok(())
+        } else {
+            Err(not_read_error(&version.key))
         }
     }
     pub(crate) fn check(
         &self,
         version: &Version,
-        text: &str,
-        require_observation: bool,
+        bytes: &[u8],
+        require_overwrite: bool,
     ) -> Result<Vec<String>, ToolError> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let Some(old) = inner.find_observation(version) else {
-            return if require_observation {
-                Err(ToolError(format!(
-                    "File has not been read yet: {}. No changes were written. Call read on the file before overwriting it with write.",
-                    version.key.display()
-                )))
+            return if require_overwrite {
+                Err(not_read_error(&version.key))
             } else {
                 Ok(Vec::new())
             };
         };
-        if old.version.target != version.target
-            || old.hash.as_ref().map_or_else(
-                || old.version.stamp != version.stamp,
-                |h| *h != hash(&logical(text)),
-            )
-        {
+        if require_overwrite && !old.can_overwrite {
+            return Err(not_read_error(&version.key));
+        }
+        if is_stale(old, version, bytes) {
             return Err(ToolError(format!(
                 "File changed since it was read: {}. No changes were written. Read the current region and retry.",
                 version.key.display()
@@ -255,19 +375,20 @@ mod tests {
             version.clone(),
             "first\nsecond",
             generation,
-            true,
-            Some("old".into()),
-            true,
+            RecordKind::Read {
+                call_id: "old".into(),
+                full: true,
+            },
         );
         assert!(
             state
-                .check(&version, "different", false)
+                .check(&version, b"different", false)
                 .unwrap()
                 .is_empty()
         );
         assert!(
             state
-                .check(&version, "different", true)
+                .check(&version, b"different", true)
                 .unwrap_err()
                 .0
                 .contains("not been read")
@@ -277,33 +398,35 @@ mod tests {
             version.clone(),
             "first\nsecond",
             generation,
-            true,
-            Some("old".into()),
-            true,
+            RecordKind::Read {
+                call_id: "old".into(),
+                full: true,
+            },
         );
         state.record(
             version.clone(),
             "first\nsecond",
             generation,
-            true,
-            Some("new".into()),
-            true,
+            RecordKind::Read {
+                call_id: "new".into(),
+                full: true,
+            },
         );
         state.retain_visible_reads(&BTreeMap::from([("new".into(), "first\nsecond".into())]));
         assert_eq!(
-            state.check(&version, "first\nsecond", true).unwrap(),
+            state.check(&version, b"first\nsecond", true).unwrap(),
             ["first\nsecond"]
         );
         state.retain_visible_reads(&BTreeMap::new());
         assert!(
             state
-                .check(&version, "first\nsecond", true)
+                .check(&version, b"first\nsecond", true)
                 .unwrap()
                 .is_empty()
         );
         assert!(
             state
-                .check(&version, "changed", true)
+                .check(&version, b"changed", true)
                 .unwrap_err()
                 .0
                 .contains("changed since it was read")
