@@ -789,7 +789,6 @@ impl Resume {
         )
     }
 
-    /// `Search` and the query with a block cursor, or a dim placeholder while empty.
     fn search(&self, width: usize, theme: &Theme) -> Vec<Span<'static>> {
         if self.query.text().is_empty() {
             return vec![
@@ -821,7 +820,6 @@ impl Resume {
         ]
     }
 
-    /// `Scope This folder  All    Sort Updated  Created`, the focused group's label in the accent.
     fn toolbar(&self, theme: &Theme) -> Toolbar {
         let (mut spans, scope_controls, mut col) = toolbar_group(
             "Scope",
@@ -854,7 +852,6 @@ impl Resume {
         }
     }
 
-    /// The list beside the selected session on wide terminals, above its summary otherwise.
     fn sessions(
         &mut self,
         height: usize,
@@ -967,7 +964,6 @@ impl Resume {
         lines
     }
 
-    /// Single compact row per session on the left (42%); the selected one's summary on the right (58%).
     fn columns(
         &mut self,
         height: usize,
@@ -1119,7 +1115,6 @@ impl Resume {
         meta.join(" · ")
     }
 
-    /// The selected session's title, deduplicated metadata, then prompt outline and latest reply.
     fn detail(&self, width: usize, rows: usize, theme: &Theme) -> Vec<Line<'static>> {
         let Some(session) = self.current() else {
             return Vec::new();
@@ -1147,7 +1142,6 @@ impl Resume {
         lines
     }
 
-    /// Numbered prompt outline and plain-text summary of the latest assistant reply.
     fn digest(&self, path: &Path, width: usize, rows: usize, theme: &Theme) -> Vec<Line<'static>> {
         if rows == 0 {
             return Vec::new();
@@ -1207,7 +1201,9 @@ impl Resume {
                 ),
                 Part::Call { name, arguments } => (
                     Span::styled("◦ ", theme.dim),
-                    vec![Line::from(tools::summary(&call(name, arguments)))],
+                    vec![Line::from(tools::summary(&finished_tool_call(
+                        name, arguments,
+                    )))],
                     false,
                     true,
                 ),
@@ -1483,7 +1479,7 @@ fn tally_activity(parts: &[Part]) -> (Vec<ActivityTally>, bool) {
     for part in parts {
         match part {
             Part::Call { name, arguments } => {
-                let (verb, noun) = tools::tally(&call(name, arguments));
+                let (verb, noun) = tools::tally(&finished_tool_call(name, arguments));
                 match counts
                     .iter_mut()
                     .find(|entry| entry.verb == verb && entry.noun == noun)
@@ -1552,6 +1548,18 @@ fn reply_summary_lines(reply: &str, width: usize, theme: &Theme) -> Vec<Line<'st
     clip(lines, REPLY_LINES, width)
 }
 
+fn starts_summary_block(tag: &pulldown_cmark::Tag<'_>) -> bool {
+    matches!(
+        tag,
+        pulldown_cmark::Tag::Paragraph
+            | pulldown_cmark::Tag::Heading { .. }
+            | pulldown_cmark::Tag::List(_)
+            | pulldown_cmark::Tag::CodeBlock(_)
+            | pulldown_cmark::Tag::BlockQuote(_)
+            | pulldown_cmark::Tag::Table(_)
+    )
+}
+
 fn ends_summary_line(end: pulldown_cmark::TagEnd) -> bool {
     matches!(
         end,
@@ -1561,6 +1569,15 @@ fn ends_summary_line(end: pulldown_cmark::TagEnd) -> bool {
             | pulldown_cmark::TagEnd::CodeBlock
             | pulldown_cmark::TagEnd::TableRow
     )
+}
+
+fn flushes_summary_line(event: &pulldown_cmark::Event<'_>) -> bool {
+    match event {
+        pulldown_cmark::Event::HardBreak => true,
+        pulldown_cmark::Event::Start(tag) => starts_summary_block(tag),
+        pulldown_cmark::Event::End(end) => ends_summary_line(*end),
+        _ => false,
+    }
 }
 
 fn push_summary_line(lines: &mut Vec<String>, current: &mut String) {
@@ -1592,8 +1609,7 @@ fn markdown_plain(text: &str) -> Vec<String> {
                 append_summary_text(&mut lines, &mut current, &part);
             }
             Event::SoftBreak | Event::End(TagEnd::TableCell) => current.push(' '),
-            Event::HardBreak => push_summary_line(&mut lines, &mut current),
-            Event::End(end) if ends_summary_line(end) => {
+            other if flushes_summary_line(&other) => {
                 push_summary_line(&mut lines, &mut current);
             }
             _ => {}
@@ -1644,8 +1660,7 @@ fn compose_digest(
     lines
 }
 
-/// A finished call, as the tool cells describe one.
-fn call(name: &str, arguments: &Value) -> Tool {
+fn finished_tool_call(name: &str, arguments: &Value) -> Tool {
     let mut tool = Tool::new(String::new(), name.to_owned(), arguments.clone());
     tool.output = Some(Value::Null);
     tool
@@ -2127,6 +2142,15 @@ Extra trailing paragraph that must be clipped out of the four-line summary.";
             "{right:#?}"
         );
         assert!(right.iter().any(|row| row.contains("ctrl+t")), "{right:#?}");
+    }
+
+    #[test]
+    fn markdown_plain_flushes_tight_nested_lists_and_code_blocks() {
+        let md = "- parent\n  - child\n- run:\n  ```sh\n  echo hi\n  ```";
+        assert_eq!(
+            markdown_plain(md),
+            vec!["parent", "child", "run:", "echo hi"]
+        );
     }
 
     #[test]

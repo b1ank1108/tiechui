@@ -1098,10 +1098,30 @@ mod tests {
         assert!(app.prompt.is_none());
     }
 
-    #[test]
-    fn empty_plain_enter_does_not_follow_during_double_esc_countdown() {
+    fn scrolled_app(prefix: &str) -> App {
         let mut app = test_app();
         app.resize(80, 16);
+        app.event(Event {
+            submission_id: None,
+            thread_id: ThreadId("t1".into()),
+            epoch: SessionEpoch(0),
+            event: EventKind::ItemCompleted {
+                turn_id: TurnId("turn-1".into()),
+                item: Item::Known(KnownItem::AssistantMessage {
+                    id: ItemId("m1".into()),
+                    text: (0..40).map(|n| format!("{prefix}_{n:02}\n")).collect(),
+                }),
+            },
+        });
+        app.main_frame();
+        app.key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
+        assert!(!app.main_view.following());
+        app
+    }
+
+    #[test]
+    fn empty_plain_enter_does_not_follow_during_double_esc_countdown() {
+        let mut app = scrolled_app("LINE");
         app.event(Event {
             submission_id: None,
             thread_id: ThreadId("t1".into()),
@@ -1115,21 +1135,6 @@ mod tests {
                 }],
             },
         });
-        app.event(Event {
-            submission_id: None,
-            thread_id: ThreadId("t1".into()),
-            epoch: SessionEpoch(0),
-            event: EventKind::ItemCompleted {
-                turn_id: TurnId("turn-1".into()),
-                item: Item::Known(KnownItem::AssistantMessage {
-                    id: ItemId("m1".into()),
-                    text: (0..40).map(|n| format!("LINE_{n:02}\n")).collect(),
-                }),
-            },
-        });
-        app.main_frame();
-        app.key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
-        assert!(!app.main_view.following());
 
         let now = Instant::now();
         assert!(!app.composer.escape(now));
@@ -1151,31 +1156,18 @@ mod tests {
 
     #[test]
     fn esc_while_scrolled_away_does_not_interrupt_idle_goal() {
-        let mut app = test_app();
-        app.resize(80, 16);
+        let mut app = scrolled_app("GOAL");
         app.goal_status = Some("Goal running".into());
-        app.event(Event {
-            submission_id: None,
-            thread_id: ThreadId("t1".into()),
-            epoch: SessionEpoch(0),
-            event: EventKind::ItemCompleted {
-                turn_id: TurnId("turn-1".into()),
-                item: Item::Known(KnownItem::AssistantMessage {
-                    id: ItemId("m1".into()),
-                    text: (0..40).map(|n| format!("GOAL_{n:02}\n")).collect(),
-                }),
-            },
-        });
-        app.main_frame();
-        app.key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
-        assert!(!app.main_view.following());
 
         app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(app.main_view.following());
         assert!(app.take_submissions().is_empty());
 
         app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        let ops: Vec<_> = app.take_submissions().into_iter().map(|s| s.op).collect();
-        assert!(ops.iter().any(|op| matches!(op, Op::InterruptIdle)));
+        assert!(
+            app.take_submissions()
+                .iter()
+                .any(|submission| matches!(submission.op, Op::InterruptIdle))
+        );
     }
 }

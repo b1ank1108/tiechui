@@ -1,5 +1,3 @@
-//! Centered clickable "Back to bottom" pill control for the fullscreen main transcript.
-
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui_core::style::Modifier;
 use ratatui_core::text::{Line, Span};
