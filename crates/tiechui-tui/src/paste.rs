@@ -12,7 +12,6 @@ const RAW_IMAGE_LIMIT: u64 = DEFAULT_MAX_SOURCE_BYTES as u64;
 const MACOS_IMAGE_PREFIX: &[u8] = b"IMAGE\n";
 const MACOS_TEXT_PREFIX: &[u8] = b"TEXT\n";
 
-// Single-invocation JXA probe avoids spawning separate osascript processes per pasteboard flavor.
 const MACOS_CLIPBOARD_SCRIPT: &str = r#"ObjC.import("AppKit");
 ObjC.import("Foundation");
 (function() {
@@ -234,8 +233,10 @@ async fn clipboard_unix_text(cancel: &CancellationToken) -> Option<Clipboard> {
     None
 }
 
-/// Platform helpers only. Tests inject command output and never call the real clipboard.
 pub async fn clipboard(cancel: CancellationToken) -> Option<Clipboard> {
+    if cfg!(test) {
+        unreachable!("tests must not call the real clipboard");
+    }
     if cfg!(target_os = "macos") {
         let (program, args) = macos_probe_command();
         let bytes = output(program, &args, &cancel).await?;
@@ -255,47 +256,15 @@ mod tests {
     use super::*;
 
     const PNG_1X1_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+    const PIXEL_BOMB_20000X20000_PNG_B64: &str =
+        "iVBORw0KGgoAAAANSUhEUgAATiAAAE4gCAIAAABsEtFuAAAAAklEQVR4AewaftI=";
 
     fn png_1x1_bytes() -> Vec<u8> {
         STANDARD.decode(PNG_1X1_B64).unwrap()
     }
 
-    fn crc32(bytes: &[u8]) -> u32 {
-        let mut crc = 0xffff_ffffu32;
-        for &b in bytes {
-            crc ^= u32::from(b);
-            for _ in 0..8 {
-                crc = if crc & 1 != 0 {
-                    (crc >> 1) ^ 0xedb8_8320
-                } else {
-                    crc >> 1
-                };
-            }
-        }
-        !crc
-    }
-
-    fn png_chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(12 + data.len());
-        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-        out.extend_from_slice(kind);
-        out.extend_from_slice(data);
-        let mut crc_input = Vec::with_capacity(4 + data.len());
-        crc_input.extend_from_slice(kind);
-        crc_input.extend_from_slice(data);
-        out.extend_from_slice(&crc32(&crc_input).to_be_bytes());
-        out
-    }
-
-    fn header_only_png(width: u32, height: u32) -> Vec<u8> {
-        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
-        let mut ihdr = Vec::with_capacity(13);
-        ihdr.extend_from_slice(&width.to_be_bytes());
-        ihdr.extend_from_slice(&height.to_be_bytes());
-        ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
-        bytes.extend_from_slice(&png_chunk(b"IHDR", &ihdr));
-        bytes.extend_from_slice(&png_chunk(b"IDAT", &[0x78, 0x01]));
-        bytes
+    fn pixel_bomb_png_bytes() -> Vec<u8> {
+        STANDARD.decode(PIXEL_BOMB_20000X20000_PNG_B64).unwrap()
     }
 
     fn noisy_bmp(width: u32, height: u32) -> Vec<u8> {
@@ -362,7 +331,7 @@ mod tests {
         );
 
         let mut bomb_payload = MACOS_IMAGE_PREFIX.to_vec();
-        bomb_payload.extend_from_slice(&header_only_png(20_000, 20_000));
+        bomb_payload.extend_from_slice(&pixel_bomb_png_bytes());
         assert_eq!(
             parse_macos_clipboard(bomb_payload, cancel.clone()).await,
             None
@@ -406,7 +375,7 @@ mod tests {
         let png = png_1x1_bytes();
         std::fs::write(dir.path().join("截图 1.png"), &png).unwrap();
         std::fs::write(dir.path().join("fake.png"), b"not an image").unwrap();
-        std::fs::write(dir.path().join("bomb.png"), header_only_png(20_000, 20_000)).unwrap();
+        std::fs::write(dir.path().join("bomb.png"), pixel_bomb_png_bytes()).unwrap();
 
         let big_bmp = noisy_bmp(2200, 1200);
         assert!(big_bmp.len() > 5 * 1024 * 1024);

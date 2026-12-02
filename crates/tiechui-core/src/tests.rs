@@ -172,6 +172,40 @@ impl Tool for TestTool {
     }
 }
 
+struct HarnessOptions {
+    root: TempDir,
+    home: PathBuf,
+    cwd: PathBuf,
+    retry: Arc<dyn RetryPolicy>,
+    schema: serde_json::Value,
+    compaction: tiechui_plugin_api::CompactionConfig,
+    session: tiechui_plugin_api::SessionBudgetConfig,
+    default_context: bool,
+    media_cache: Option<Arc<media_retry::RejectedMediaCache>>,
+}
+
+impl HarnessOptions {
+    fn temp(retry: Arc<dyn RetryPolicy>) -> Self {
+        let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let home = root.path().join("home");
+        let cwd = root.path().to_path_buf();
+        Self {
+            root,
+            home,
+            cwd,
+            retry,
+            schema: json!({"type": "object"}),
+            compaction: tiechui_plugin_api::CompactionConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            session: Default::default(),
+            default_context: false,
+            media_cache: None,
+        }
+    }
+}
+
 struct Harness {
     _root: TempDir,
     handle: SessionHandle,
@@ -350,6 +384,45 @@ impl Harness {
         compaction: tiechui_plugin_api::CompactionConfig,
         session: tiechui_plugin_api::SessionBudgetConfig,
     ) -> Self {
+        Self::spawn_with_provider(
+            HarnessOptions {
+                root,
+                home,
+                cwd,
+                retry,
+                schema,
+                compaction,
+                session,
+                default_context: true,
+                media_cache: None,
+            },
+            |requests| {
+                Arc::new(FakeProvider {
+                    scripts: Mutex::new(scripts.into()),
+                    requests,
+                })
+            },
+            configure,
+        )
+        .await
+    }
+
+    async fn spawn_with_provider(
+        options: HarnessOptions,
+        make_provider: impl FnOnce(mpsc::UnboundedSender<ModelRequest>) -> Arc<dyn ModelProvider>,
+        configure: impl FnOnce(&mut Registry, &Interactions),
+    ) -> Self {
+        let HarnessOptions {
+            root,
+            home,
+            cwd,
+            retry,
+            schema,
+            compaction,
+            session,
+            default_context,
+            media_cache,
+        } = options;
         let store = tokio::task::spawn_blocking(move || {
             SessionStore::create(&home, &cwd, &CancellationToken::new()).unwrap()
         })
@@ -358,10 +431,7 @@ impl Harness {
         let path = store.path().to_owned();
         let thread = ThreadId(store.header().id.clone());
         let (requests_tx, requests) = mpsc::unbounded_channel();
-        let provider = Arc::new(FakeProvider {
-            scripts: Mutex::new(scripts.into()),
-            requests: requests_tx,
-        });
+        let provider = make_provider(requests_tx);
         let (started_tx, started) = mpsc::unbounded_channel();
         let (finished_tx, finished) = mpsc::unbounded_channel();
         let (late_tx, late_sent) = mpsc::unbounded_channel();
@@ -381,10 +451,12 @@ impl Harness {
         });
         let mut registry = Registry::default();
         registry.register_tool(tool.clone()).unwrap();
-        registry.register_context_provider(Arc::new(StaticContext(vec![
-            "base\n".into(),
-            "tool guidance".into(),
-        ])));
+        if default_context {
+            registry.register_context_provider(Arc::new(StaticContext(vec![
+                "base\n".into(),
+                "tool guidance".into(),
+            ])));
+        }
         let (interactions, inbox) = Interactions::new();
         configure(&mut registry, &interactions);
         let config = SessionConfig {
@@ -392,7 +464,7 @@ impl Harness {
             session,
             model: origin("a"),
             thinking: None,
-            providers: BTreeMap::from([("fake".into(), provider as Arc<dyn ModelProvider>)]),
+            providers: BTreeMap::from([("fake".into(), provider)]),
             registry,
             retry,
             interactions: Some(inbox),
@@ -400,7 +472,12 @@ impl Harness {
             short_cache: false,
         };
         let shutdown = CancellationToken::new();
-        let handle = SessionActor::spawn(store, config, shutdown.clone());
+        let handle = match media_cache {
+            Some(cache) => {
+                SessionActor::spawn_with_media_cache(store, config, cache, shutdown.clone())
+            }
+            None => SessionActor::spawn(store, config, shutdown.clone()),
+        };
         let mut harness = Self {
             _root: root,
             handle,
@@ -480,6 +557,16 @@ impl Harness {
 
     async fn request(&mut self) -> ModelRequest {
         recv(&mut self.requests).await
+    }
+
+    async fn finish_completed_requests<const N: usize>(&mut self) -> [ModelRequest; N] {
+        let mut requests = Vec::with_capacity(N);
+        for _ in 0..N {
+            requests.push(self.request().await);
+        }
+        self.end(TurnStatus::Completed).await;
+        assert!(self.requests.try_recv().is_err());
+        requests.try_into().unwrap()
     }
 
     fn gate_tool(&self, id: &str) -> oneshot::Sender<()> {
@@ -3568,11 +3655,7 @@ async fn pure_thinking_max_tokens_retries_with_ephemeral_convergence_hint() {
     )
     .await;
     h.input("solve this", InputDelivery::Steer).await;
-    let r1 = h.request().await;
-    let r2 = h.request().await;
-    let r3 = h.request().await;
-    h.end(TurnStatus::Completed).await;
-    assert!(h.requests.try_recv().is_err());
+    let [r1, r2, r3] = h.finish_completed_requests().await;
     assert_event_items(&h.seen);
 
     let r1_json = serde_json::to_string(&r1.messages).unwrap();
@@ -3704,78 +3787,28 @@ async fn harness_with_loop_streams(
     streams: Vec<LoopProbeStream>,
     retry: Arc<dyn RetryPolicy>,
 ) -> Harness {
-    let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
-    let home = root.path().join("home");
-    let cwd = root.path().to_path_buf();
-    let store = tokio::task::spawn_blocking(move || {
-        SessionStore::create(&home, &cwd, &CancellationToken::new()).unwrap()
-    })
+    Harness::spawn_with_provider(
+        HarnessOptions::temp(retry),
+        |requests| {
+            Arc::new(LoopProbeProvider {
+                streams: Mutex::new(streams.into()),
+                requests,
+            })
+        },
+        |_, _| {},
+    )
     .await
-    .unwrap();
-    let path = store.path().to_owned();
-    let thread = ThreadId(store.header().id.clone());
-    let (requests_tx, requests) = mpsc::unbounded_channel();
-    let provider: Arc<dyn ModelProvider> = Arc::new(LoopProbeProvider {
-        streams: Mutex::new(streams.into()),
-        requests: requests_tx,
-    });
-    let (started_tx, started) = mpsc::unbounded_channel();
-    let (finished_tx, finished) = mpsc::unbounded_channel();
-    let (late_tx, late_sent) = mpsc::unbounded_channel();
-    let tool = Arc::new(TestTool {
-        spec: ToolSpec {
-            name: "probe".into(),
-            description: "Offline test tool".into(),
-            input_schema: json!({"type": "object"}),
-        },
-        gates: Mutex::new(HashMap::new()),
-        started: started_tx,
-        finished: finished_tx,
-        runs: AtomicUsize::new(0),
-        arguments: Mutex::new(vec![]),
-        late: Mutex::new(None),
-        late_sent: late_tx,
-    });
-    let mut registry = Registry::default();
-    registry.register_tool(tool.clone()).unwrap();
-    let (interactions, inbox) = Interactions::new();
-    let config = SessionConfig {
-        compaction: tiechui_plugin_api::CompactionConfig {
-            enabled: false,
-            ..Default::default()
-        },
-        session: Default::default(),
-        model: origin("a"),
-        thinking: None,
-        providers: BTreeMap::from([("fake".into(), provider)]),
-        registry,
-        retry,
-        interactions: Some(inbox),
-        epoch: SessionEpoch(0),
-        short_cache: false,
-    };
-    let shutdown = CancellationToken::new();
-    let handle = SessionActor::spawn(store, config, shutdown.clone());
-    let mut harness = Harness {
-        _root: root,
-        handle,
-        requests,
-        tool,
-        started,
-        finished,
-        late_sent,
-        thread,
-        epoch: SessionEpoch(0),
-        path,
-        seen: vec![],
-        shutdown,
-        next: 0,
-        interactions,
-    };
-    harness
-        .until(|event| matches!(event, EventKind::ThreadStarted { .. }))
-        .await;
-    harness
+}
+
+async fn assert_loop_failure(h: Harness, channel: &str) {
+    assert!(h.seen.iter().any(|event| matches!(
+        &event.event,
+        EventKind::Error { message }
+            if message.contains("Repetition loop detected") && message.contains(channel)
+    )));
+    assert_event_items(&h.seen);
+    h.valid_transcript().await;
+    h.stop().await;
 }
 
 fn counted_loop_stream(
@@ -3897,14 +3930,7 @@ async fn pure_thinking_loop_caps_silent_retry_at_one_and_fails_on_second_loop() 
         second_yielded.load(Ordering::SeqCst),
         loop_guard::LOOP_WINDOW
     );
-    assert!(h.seen.iter().any(|event| matches!(
-        &event.event,
-        EventKind::Error { message }
-            if message.contains("Repetition loop detected") && message.contains("reasoning")
-    )));
-    assert_event_items(&h.seen);
-    h.valid_transcript().await;
-    h.stop().await;
+    assert_loop_failure(h, "reasoning").await;
 }
 
 #[tokio::test]
@@ -3933,19 +3959,12 @@ async fn text_loop_aborts_immediately_without_retrying() {
     let request_cancel = cancel_rx.await.unwrap();
     assert!(request_cancel.is_cancelled());
     assert_eq!(yielded.load(Ordering::SeqCst), loop_guard::LOOP_WINDOW);
-    assert!(h.seen.iter().any(|event| matches!(
-        &event.event,
-        EventKind::Error { message }
-            if message.contains("Repetition loop detected") && message.contains("text")
-    )));
     assert!(
         !h.seen
             .iter()
             .any(|event| matches!(event.event, EventKind::RequestRetry { .. }))
     );
-    assert_event_items(&h.seen);
-    h.valid_transcript().await;
-    h.stop().await;
+    assert_loop_failure(h, "text").await;
 }
 
 #[tokio::test]
@@ -3981,14 +4000,7 @@ async fn thinking_loop_after_visible_text_fails_without_silent_retry() {
     h.end(TurnStatus::Failed).await;
     assert!(h.requests.try_recv().is_err());
     assert_eq!(yielded.load(Ordering::SeqCst), loop_guard::LOOP_WINDOW + 1);
-    assert!(h.seen.iter().any(|event| matches!(
-        &event.event,
-        EventKind::Error { message }
-            if message.contains("Repetition loop detected") && message.contains("reasoning")
-    )));
-    assert_event_items(&h.seen);
-    h.valid_transcript().await;
-    h.stop().await;
+    assert_loop_failure(h, "reasoning").await;
 }
 
 struct ImageReadTool {
@@ -4026,83 +4038,23 @@ async fn harness_with_media_cache(
     media_cache: Arc<media_retry::RejectedMediaCache>,
     configure: impl FnOnce(&mut Registry),
 ) -> Harness {
-    let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
-    let home = root.path().join("home");
-    let cwd = root.path().to_path_buf();
-    let store = tokio::task::spawn_blocking(move || {
-        SessionStore::create(&home, &cwd, &CancellationToken::new()).unwrap()
-    })
+    let mut options = HarnessOptions::temp(Arc::new(BoundedRetry {
+        max_retries: 0,
+        initial_delay: Duration::ZERO,
+        max_delay: Duration::ZERO,
+    }));
+    options.media_cache = Some(media_cache);
+    Harness::spawn_with_provider(
+        options,
+        |requests| {
+            Arc::new(FakeProvider {
+                scripts: Mutex::new(scripts.into()),
+                requests,
+            })
+        },
+        |registry, _| configure(registry),
+    )
     .await
-    .unwrap();
-    let path = store.path().to_owned();
-    let thread = ThreadId(store.header().id.clone());
-    let (requests_tx, requests) = mpsc::unbounded_channel();
-    let provider: Arc<dyn ModelProvider> = Arc::new(FakeProvider {
-        scripts: Mutex::new(scripts.into()),
-        requests: requests_tx,
-    });
-    let (started_tx, started) = mpsc::unbounded_channel();
-    let (finished_tx, finished) = mpsc::unbounded_channel();
-    let (late_tx, late_sent) = mpsc::unbounded_channel();
-    let tool = Arc::new(TestTool {
-        spec: ToolSpec {
-            name: "probe".into(),
-            description: "Offline test tool".into(),
-            input_schema: json!({"type": "object"}),
-        },
-        gates: Mutex::new(HashMap::new()),
-        started: started_tx,
-        finished: finished_tx,
-        runs: AtomicUsize::new(0),
-        arguments: Mutex::new(vec![]),
-        late: Mutex::new(None),
-        late_sent: late_tx,
-    });
-    let mut registry = Registry::default();
-    registry.register_tool(tool.clone()).unwrap();
-    configure(&mut registry);
-    let (interactions, inbox) = Interactions::new();
-    let config = SessionConfig {
-        compaction: tiechui_plugin_api::CompactionConfig {
-            enabled: false,
-            ..Default::default()
-        },
-        session: Default::default(),
-        model: origin("a"),
-        thinking: None,
-        providers: BTreeMap::from([("fake".into(), provider)]),
-        registry,
-        retry: Arc::new(BoundedRetry {
-            max_retries: 0,
-            initial_delay: Duration::ZERO,
-            max_delay: Duration::ZERO,
-        }),
-        interactions: Some(inbox),
-        epoch: SessionEpoch(0),
-        short_cache: false,
-    };
-    let shutdown = CancellationToken::new();
-    let handle = SessionActor::spawn_with_media_cache(store, config, media_cache, shutdown.clone());
-    let mut harness = Harness {
-        _root: root,
-        handle,
-        requests,
-        tool,
-        started,
-        finished,
-        late_sent,
-        thread,
-        epoch: SessionEpoch(0),
-        path,
-        seen: vec![],
-        shutdown,
-        next: 0,
-        interactions,
-    };
-    harness
-        .until(|event| matches!(event, EventKind::ThreadStarted { .. }))
-        .await;
-    harness
 }
 
 fn count_request_images(request: &ModelRequest) -> usize {
@@ -4247,11 +4199,7 @@ async fn media_fallback_strips_nested_tool_result_image_with_path_and_preserves_
     .await;
 
     h.input("read the broken image", InputDelivery::Steer).await;
-    let r1 = h.request().await;
-    let r2 = h.request().await;
-    let r3 = h.request().await;
-    h.end(TurnStatus::Completed).await;
-    assert!(h.requests.try_recv().is_err());
+    let [r1, r2, r3] = h.finish_completed_requests().await;
 
     assert_eq!(count_request_images(&r1), 0);
     assert_eq!(count_request_images(&r2), 1);
@@ -4306,11 +4254,7 @@ async fn media_fallback_escalates_across_multiple_images_when_earlier_image_is_b
     })
     .await;
 
-    let r1 = h.request().await;
-    let r2 = h.request().await;
-    let r3 = h.request().await;
-    h.end(TurnStatus::Completed).await;
-    assert!(h.requests.try_recv().is_err());
+    let [r1, r2, r3] = h.finish_completed_requests().await;
 
     assert_eq!(count_request_images(&r1), 2);
     assert_eq!(count_request_images(&r2), 1);

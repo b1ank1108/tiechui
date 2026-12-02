@@ -1375,15 +1375,17 @@ mod tests {
         assert!(!fallback.advance_on_rejection(&rejection, &m, &cache));
     }
 
+    fn numbered_png_messages(count: usize) -> Vec<Message> {
+        (1..=count)
+            .map(|i| user(vec![image("image/png", &format!("IMG_{i}"))]))
+            .collect()
+    }
+
     #[test]
     fn count_limit_fallback_strips_oldest_without_poisoning_fingerprints() {
         let cache = RejectedMediaCache::new(16);
         let m = model("mock", "alpha");
-        let original = vec![
-            user(vec![image("image/png", "IMG_1")]),
-            user(vec![image("image/png", "IMG_2")]),
-            user(vec![image("image/png", "IMG_3")]),
-        ];
+        let original = numbered_png_messages(3);
         let rejection = err(
             ErrorKind::InvalidRequest,
             "Too many images in request: 3 > 1",
@@ -1425,13 +1427,7 @@ mod tests {
     fn unnumbered_count_limit_escalates_within_three_stages_without_caching_limit() {
         let cache = RejectedMediaCache::new(16);
         let m = model("mock", "alpha");
-        let original = vec![
-            user(vec![image("image/png", "IMG_1")]),
-            user(vec![image("image/png", "IMG_2")]),
-            user(vec![image("image/png", "IMG_3")]),
-            user(vec![image("image/png", "IMG_4")]),
-            user(vec![image("image/png", "IMG_5")]),
-        ];
+        let original = numbered_png_messages(5);
         let rejection = err(ErrorKind::InvalidRequest, "Too many images in request");
         let mut fallback = MediaFallbackState::default();
 

@@ -6,36 +6,39 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use image::ImageReader;
 use tiechui_model::{Content, Message, ModelRequest, ToolSpec};
 
-// UTF-16 heuristic: 3.5 chars/token; image fallback equals 4800 chars (1372 tokens).
+const UTF16_CHARS_PER_TOKEN_NUMERATOR: u64 = 7;
+const UTF16_CHARS_PER_TOKEN_DENOMINATOR: u64 = 2;
 const FALLBACK_IMAGE_CHARS: u64 = 4800;
-const FALLBACK_IMAGE_TOKENS: u64 = (FALLBACK_IMAGE_CHARS * 2).div_ceil(7);
+const FALLBACK_IMAGE_TOKENS: u64 = utf16_chars_to_tokens(FALLBACK_IMAGE_CHARS);
 const MAX_IMAGE_DIMENSION: u32 = 2000;
 const PIXELS_PER_TOKEN: u64 = 750;
-// Bounded header prefix (multiple of 4 Base64 chars -> 131,070 decoded bytes) avoids full decode.
-const MAX_HEADER_BASE64_BYTES: usize = 174_760;
+const MAX_HEADER_BASE64_BYTES: usize = (128 * 1024 / 3) * 4;
+const _: () = assert!(MAX_HEADER_BASE64_BYTES.is_multiple_of(4));
+
+const fn utf16_chars_to_tokens(utf16_chars: u64) -> u64 {
+    (utf16_chars * UTF16_CHARS_PER_TOKEN_DENOMINATOR).div_ceil(UTF16_CHARS_PER_TOKEN_NUMERATOR)
+}
 
 fn chars(text: &str) -> u64 {
     text.encode_utf16().count() as u64
 }
 
 fn image_dimensions_from_base64(data: &str) -> Option<(u32, u32)> {
-    let trimmed = data.trim();
-    if trimmed.is_empty() {
+    let raw = data.trim().as_bytes();
+    if raw.is_empty() {
         return None;
     }
-    let raw = trimmed.as_bytes();
-    let prefix = if raw.len() > MAX_HEADER_BASE64_BYTES {
-        &raw[..MAX_HEADER_BASE64_BYTES]
-    } else {
-        raw
-    };
-    let bytes = STANDARD.decode(prefix).ok()?;
+    let bytes = STANDARD
+        .decode(&raw[..raw.len().min(MAX_HEADER_BASE64_BYTES)])
+        .ok()?;
     let mut reader = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .ok()?;
     reader.no_limits();
-    let (width, height) = reader.into_dimensions().ok()?;
-    (width > 0 && height > 0).then_some((width, height))
+    reader
+        .into_dimensions()
+        .ok()
+        .filter(|&(w, h)| w > 0 && h > 0)
 }
 
 fn tokens_for_dimensions(width: u32, height: u32) -> u64 {
@@ -81,7 +84,7 @@ pub fn messages<'a>(messages: impl IntoIterator<Item = &'a Message>) -> u64 {
         .into_iter()
         .map(|message| {
             let (text_chars, img_tokens) = accumulate_content(&message.content);
-            (text_chars * 2).div_ceil(7) + img_tokens
+            utf16_chars_to_tokens(text_chars) + img_tokens
         })
         .sum()
 }
@@ -89,11 +92,9 @@ pub fn messages<'a>(messages: impl IntoIterator<Item = &'a Message>) -> u64 {
 pub fn input(messages: &[Message], tools: &[ToolSpec]) -> u64 {
     let mut input = self::messages(messages);
     for tool in tools {
-        input += ((chars(&tool.name)
-            + chars(&tool.description)
-            + chars(&tool.input_schema.to_string()))
-            * 2)
-        .div_ceil(7);
+        input += utf16_chars_to_tokens(
+            chars(&tool.name) + chars(&tool.description) + chars(&tool.input_schema.to_string()),
+        );
     }
     input
 }
@@ -117,43 +118,8 @@ mod tests {
 
     use super::*;
 
-    fn crc32(bytes: &[u8]) -> u32 {
-        let mut crc = 0xffff_ffffu32;
-        for &b in bytes {
-            crc ^= u32::from(b);
-            for _ in 0..8 {
-                crc = if crc & 1 != 0 {
-                    (crc >> 1) ^ 0xedb8_8320
-                } else {
-                    crc >> 1
-                };
-            }
-        }
-        !crc
-    }
-
-    fn png_chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(12 + data.len());
-        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-        out.extend_from_slice(kind);
-        out.extend_from_slice(data);
-        let mut crc_input = Vec::with_capacity(4 + data.len());
-        crc_input.extend_from_slice(kind);
-        crc_input.extend_from_slice(data);
-        out.extend_from_slice(&crc32(&crc_input).to_be_bytes());
-        out
-    }
-
-    fn header_only_png_b64(width: u32, height: u32) -> String {
-        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
-        let mut ihdr = Vec::with_capacity(13);
-        ihdr.extend_from_slice(&width.to_be_bytes());
-        ihdr.extend_from_slice(&height.to_be_bytes());
-        ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
-        bytes.extend_from_slice(&png_chunk(b"IHDR", &ihdr));
-        bytes.extend_from_slice(&png_chunk(b"IDAT", &[0x78, 0x01]));
-        STANDARD.encode(bytes)
-    }
+    const TRUNCATED_2000X2000_PNG_B64: &str =
+        "iVBORw0KGgoAAAANSUhEUgAAB9AAAAfQCAIAAAAVWlMuAAAAAklEQVR4AewaftI=";
 
     fn solid_png_b64(width: u32, height: u32) -> String {
         let img = ImageBuffer::from_pixel(width, height, Rgb([40u8, 120, 200]));
@@ -186,7 +152,7 @@ mod tests {
 
     #[test]
     fn estimate_reads_header_only_without_pixel_decode_and_handles_tool_results() {
-        let truncated_2000 = header_only_png_b64(2000, 2000);
+        let truncated_2000 = TRUNCATED_2000X2000_PNG_B64.to_owned();
         assert!(image::load_from_memory(&STANDARD.decode(&truncated_2000).unwrap()).is_err());
 
         let msg = Message {

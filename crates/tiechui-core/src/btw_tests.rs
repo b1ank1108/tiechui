@@ -41,10 +41,8 @@ async fn side(h: &mut Harness, predicate: impl Fn(&BtwView) -> bool) -> BtwView 
     };
     view
 }
-#[tokio::test]
-async fn side_runs_during_main_stream_and_share_is_one_custom_message_for_next_request() {
-    let (release, wait) = oneshot::channel();
-    let main = Script {
+fn waited_done_script(wait: oneshot::Receiver<()>) -> Script {
+    Script {
         error: None,
         steps: VecDeque::from([
             Step::Wait(wait),
@@ -54,7 +52,12 @@ async fn side_runs_during_main_stream_and_share_is_one_custom_message_for_next_r
             }),
             Step::Event(finish(StopReason::EndTurn)),
         ]),
-    };
+    }
+}
+#[tokio::test]
+async fn side_runs_during_main_stream_and_share_is_one_custom_message_for_next_request() {
+    let (release, wait) = oneshot::channel();
+    let main = waited_done_script(wait);
     let mut h = harness(vec![main, answer("SIDE_ANSWER"), answer("NEXT_MAIN")]).await;
     h.input("MAIN_CONTEXT", InputDelivery::FollowUp).await;
     let main_turn = h.started_turn().await;
@@ -116,17 +119,7 @@ async fn side_runs_during_main_stream_and_share_is_one_custom_message_for_next_r
 async fn stopping_and_epoch_navigation_discard_only_side_state() {
     let (release, wait) = oneshot::channel();
     let (_side_release, side_wait) = oneshot::channel();
-    let main = Script {
-        error: None,
-        steps: VecDeque::from([
-            Step::Wait(wait),
-            Step::Event(StreamEvent::TextDelta {
-                index: 0,
-                delta: "MAIN_DONE".into(),
-            }),
-            Step::Event(finish(StopReason::EndTurn)),
-        ]),
-    };
+    let main = waited_done_script(wait);
     let held = Script {
         error: None,
         steps: VecDeque::from([
@@ -176,17 +169,7 @@ async fn stopping_and_epoch_navigation_discard_only_side_state() {
 #[tokio::test]
 async fn side_tools_edit_and_read_shared_files_without_adding_to_main_history() {
     let (release, wait) = oneshot::channel();
-    let main = Script {
-        error: None,
-        steps: VecDeque::from([
-            Step::Wait(wait),
-            Step::Event(StreamEvent::TextDelta {
-                index: 0,
-                delta: "MAIN_DONE".into(),
-            }),
-            Step::Event(finish(StopReason::EndTurn)),
-        ]),
-    };
+    let main = waited_done_script(wait);
     let tool = |id: &str, name: &str, arguments| {
         Content::ToolCall(ToolCall {
             id: id.into(),

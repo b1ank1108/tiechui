@@ -16,19 +16,14 @@ use tokio_util::sync::CancellationToken;
 
 /// Maximum width or height after auto-resizing.
 pub const MAX_DIMENSION: u32 = 2000;
-/// Maximum Base64 payload length (4.5 MiB) accepted for inline images.
 pub const MAX_BASE64_BYTES: usize = 4_718_592;
-/// Default safety cap on raw encoded source bytes before decoding.
 pub const DEFAULT_MAX_SOURCE_BYTES: usize = 50 * 1024 * 1024;
-/// Default maximum estimated decoded RGBA bytes for a single image (256 MiB).
 pub const DEFAULT_MAX_SINGLE_DECODE_BYTES: u64 = 256 * 1024 * 1024;
-/// Default maximum concurrent decoded RGBA bytes across all active decodes (512 MiB).
 pub const DEFAULT_MAX_TOTAL_DECODE_BYTES: u64 = 512 * 1024 * 1024;
 
 const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const JPEG_QUALITIES: [u8; 4] = [80, 70, 55, 40];
 
-/// Errors produced while validating, gating, decoding, or re-encoding images.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImageError {
     Cancelled,
@@ -89,7 +84,6 @@ struct GateState {
     waiters: VecDeque<u64>,
 }
 
-/// Process-wide concurrent memory budget for image pixel decodes.
 pub struct ImageDecodeGate {
     max_total_bytes: u64,
     max_single_bytes: u64,
@@ -112,7 +106,6 @@ impl Drop for DecodePermit<'_> {
 }
 
 impl ImageDecodeGate {
-    /// Creates a gate bounding both total concurrent decoded bytes and single-image decoded bytes.
     pub fn new(max_total_bytes: u64, max_single_bytes: u64) -> Self {
         Self {
             max_total_bytes,
@@ -250,7 +243,6 @@ pub fn base64_encoded_len(raw_len: usize) -> usize {
     raw_len.div_ceil(3).saturating_mul(4)
 }
 
-/// Options controlling image validation, resizing, and memory gating.
 #[derive(Clone, Copy)]
 pub struct ProcessOptions<'a> {
     pub auto_resize: bool,
@@ -268,7 +260,6 @@ impl Default for ProcessOptions<'static> {
     }
 }
 
-/// Normalized image bytes and metadata returned by [`process_image_bytes`] / [`process_image_base64`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessedImage {
     pub mime_type: &'static str,
@@ -727,7 +718,6 @@ mod tests {
         JpegEncoder::new_with_quality(&mut raw, 95)
             .encode_image(img)
             .unwrap();
-        // Minimal TIFF-in-APP1 EXIF segment carrying tag 0x0112 (Orientation).
         let mut exif = Vec::new();
         exif.extend_from_slice(b"Exif\0\0");
         exif.extend_from_slice(b"MM");

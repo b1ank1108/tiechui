@@ -302,18 +302,10 @@ impl SessionActor {
         state: &mut TurnLoopState,
         attempt: &mut RetryAttemptState,
     ) -> Result<RequestAttemptFlow, String> {
-        let context_len = self.turn_context.len();
-        if let Some(settlement) = self.run_before_request().await? {
-            return Ok(RequestAttemptFlow::Settle(settlement));
-        }
-        if let Some(hint) = attempt.convergence_hint {
-            self.turn_context.push(hint.into());
-        }
-        let (output, outcome) = self
-            .execute_model_request(&mut attempt.media_fallback)
-            .await?;
-        // Request-time context is refreshed on recovery, not accumulated.
-        self.turn_context.truncate(context_len);
+        let (output, outcome) = match self.execute_attempt_with_request_context(attempt).await? {
+            ControlFlow::Continue(result) => result,
+            ControlFlow::Break(settlement) => return Ok(RequestAttemptFlow::Settle(settlement)),
+        };
         match outcome {
             RequestOutcome::Finished(reason) => {
                 self.handle_request_completion(
@@ -346,6 +338,25 @@ impl SessionActor {
                 .await?
                 .into()),
         }
+    }
+
+    async fn execute_attempt_with_request_context(
+        &mut self,
+        attempt: &mut RetryAttemptState,
+    ) -> Result<ControlFlow<TurnSettlement, (AttemptOutput, RequestOutcome)>, String> {
+        let turn_context_len = self.turn_context.len();
+        if let Some(settlement) = self.run_before_request().await? {
+            self.turn_context.truncate(turn_context_len);
+            return Ok(ControlFlow::Break(settlement));
+        }
+        if let Some(hint) = attempt.convergence_hint {
+            self.turn_context.push(hint.into());
+        }
+        let response = self
+            .execute_model_request(&mut attempt.media_fallback)
+            .await;
+        self.turn_context.truncate(turn_context_len);
+        Ok(ControlFlow::Continue(response?))
     }
 
     async fn handle_request_completion(

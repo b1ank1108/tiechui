@@ -1,5 +1,3 @@
-//! Normalizes `InputContent::Image` payloads arriving on `app-server` RPC endpoints.
-
 use tiechui_protocol::{BtwAction, InputContent, Op, rpc};
 use tiechui_tools::image::{ImageError, ProcessOptions, process_image_base64};
 use tokio_util::sync::CancellationToken;
@@ -79,75 +77,21 @@ mod tests {
     use super::*;
 
     const PNG_1X1_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+    const PIXEL_BOMB_20000X20000_PNG_B64: &str =
+        "iVBORw0KGgoAAAANSUhEUgAATiAAAE4gCAIAAABsEtFuAAAAAklEQVR4AewaftI=";
+    const BMP_2200X1200_HEADER_B64: &str =
+        "Qk222XgAAAAAADYAAAAoAAAAmAgAALAEAAABABgAAAAAAIDZeAATCwAAEwsAAAAAAAAAAAAA";
 
-    fn crc32(bytes: &[u8]) -> u32 {
-        let mut crc = 0xffff_ffffu32;
-        for &b in bytes {
-            crc ^= u32::from(b);
-            for _ in 0..8 {
-                crc = if crc & 1 != 0 {
-                    (crc >> 1) ^ 0xedb8_8320
-                } else {
-                    crc >> 1
-                };
-            }
-        }
-        !crc
-    }
-
-    fn png_chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(12 + data.len());
-        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-        out.extend_from_slice(kind);
-        out.extend_from_slice(data);
-        let mut crc_input = Vec::with_capacity(4 + data.len());
-        crc_input.extend_from_slice(kind);
-        crc_input.extend_from_slice(data);
-        out.extend_from_slice(&crc32(&crc_input).to_be_bytes());
-        out
-    }
-
-    fn header_only_png_b64(width: u32, height: u32) -> String {
-        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
-        let mut ihdr = Vec::with_capacity(13);
-        ihdr.extend_from_slice(&width.to_be_bytes());
-        ihdr.extend_from_slice(&height.to_be_bytes());
-        ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
-        bytes.extend_from_slice(&png_chunk(b"IHDR", &ihdr));
-        bytes.extend_from_slice(&png_chunk(b"IDAT", &[0x78, 0x01]));
-        STANDARD.encode(bytes)
-    }
-
-    fn noisy_bmp_b64(width: u32, height: u32) -> String {
-        let row_bytes = (width as usize * 3).next_multiple_of(4);
-        let pixel_bytes = row_bytes * height as usize;
-        let file_size = 54 + pixel_bytes;
-        let mut out = Vec::with_capacity(file_size);
-        out.extend_from_slice(b"BM");
-        out.extend_from_slice(&(file_size as u32).to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes());
-        out.extend_from_slice(&54u32.to_le_bytes());
-        out.extend_from_slice(&40u32.to_le_bytes());
-        out.extend_from_slice(&(width as i32).to_le_bytes());
-        out.extend_from_slice(&(height as i32).to_le_bytes());
-        out.extend_from_slice(&1u16.to_le_bytes());
-        out.extend_from_slice(&24u16.to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes());
-        out.extend_from_slice(&(pixel_bytes as u32).to_le_bytes());
-        out.extend_from_slice(&2835i32.to_le_bytes());
-        out.extend_from_slice(&2835i32.to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes());
-        let mut seed = 0x0123_4567_89ab_cdefu64;
-        let pad = row_bytes - width as usize * 3;
-        for _ in 0..height {
-            for _ in 0..width {
-                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
-                out.push((seed >> 56) as u8);
-                out.push((seed >> 48) as u8);
-                out.push((seed >> 40) as u8);
-            }
-            out.extend(std::iter::repeat_n(0u8, pad));
+    fn oversized_bmp_b64() -> String {
+        let mut out = STANDARD.decode(BMP_2200X1200_HEADER_B64).unwrap();
+        let pixels = 2200 * 1200;
+        out.reserve(pixels * 3);
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        for _ in 0..pixels {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            out.extend_from_slice(&state.to_le_bytes()[..3]);
         }
         STANDARD.encode(out)
     }
@@ -155,7 +99,7 @@ mod tests {
     #[tokio::test]
     async fn normalize_op_compresses_oversized_images_and_rejects_pixel_bombs() {
         let cancel = CancellationToken::new();
-        let big_b64 = noisy_bmp_b64(2200, 1200);
+        let big_b64 = oversized_bmp_b64();
         assert!(big_b64.len() > MAX_BASE64_BYTES);
 
         let op = Op::UserInput {
@@ -186,7 +130,7 @@ mod tests {
         let bomb_op = Op::UserInput {
             content: vec![InputContent::Image {
                 mime_type: "image/png".into(),
-                data: header_only_png_b64(20_000, 20_000),
+                data: PIXEL_BOMB_20000X20000_PNG_B64.into(),
             }],
             delivery: InputDelivery::FollowUp,
         };
