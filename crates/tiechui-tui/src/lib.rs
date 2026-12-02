@@ -67,7 +67,7 @@ use crossterm::event::{
     PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
-use crossterm::terminal::{disable_raw_mode, enable_raw_mode, size, supports_keyboard_enhancement};
+use crossterm::terminal::{disable_raw_mode, enable_raw_mode, size};
 use futures::future::LocalBoxFuture;
 use futures::{Stream, StreamExt};
 use tiechui_protocol::{Event, Op, SessionEpoch, Submission};
@@ -180,10 +180,18 @@ impl Default for Options {
 
 static ENHANCED: AtomicBool = AtomicBool::new(false);
 static ALT_ENHANCED: AtomicBool = AtomicBool::new(false);
+static KEYBOARD_ENHANCED_SUPPORTED: AtomicBool = AtomicBool::new(false);
 static ALTERNATE: AtomicBool = AtomicBool::new(false);
 static MOUSE: terminal::MouseCapture = terminal::MouseCapture::new();
 static ALTERNATE_SCROLL: terminal::AlternateScroll = terminal::AlternateScroll::new();
 static CURSOR_SHAPE: terminal::CursorShape = terminal::CursorShape::new();
+
+#[derive(Clone, Copy)]
+enum SetupProbe {
+    Probe,
+    Skip,
+    Reuse,
+}
 
 fn alternate(out: &mut impl Write, enter: bool) -> io::Result<()> {
     if ALTERNATE.swap(enter, Ordering::SeqCst) != enter {
@@ -219,11 +227,24 @@ fn restore() {
     let _ = disable_raw_mode();
 }
 
-fn setup(out: &mut impl Write, fullscreen: bool, probe_scroll: bool) -> io::Result<()> {
-    enable_raw_mode()?;
-    if probe_scroll {
-        ALTERNATE_SCROLL.set_initial(terminal::probe_alternate_scroll(out));
+fn apply_startup_probe(out: &mut impl Write, mode: SetupProbe) {
+    match mode {
+        SetupProbe::Probe => {
+            let probe = terminal::probe_startup(out);
+            ALTERNATE_SCROLL.set_initial(probe.alternate_scroll);
+            KEYBOARD_ENHANCED_SUPPORTED.store(probe.keyboard_enhancement, Ordering::SeqCst);
+        }
+        SetupProbe::Skip => {
+            ALTERNATE_SCROLL.set_initial(None);
+            KEYBOARD_ENHANCED_SUPPORTED.store(false, Ordering::SeqCst);
+        }
+        SetupProbe::Reuse => {}
     }
+}
+
+fn setup(out: &mut impl Write, fullscreen: bool, mode: SetupProbe) -> io::Result<()> {
+    enable_raw_mode()?;
+    apply_startup_probe(out, mode);
     if fullscreen {
         alternate(out, true)?;
     }
@@ -233,13 +254,10 @@ fn setup(out: &mut impl Write, fullscreen: bool, probe_scroll: bool) -> io::Resu
         crossterm::event::EnableFocusChange
     )?;
     // Disambiguated keys make Shift+Enter, Alt combinations and a lone Esc reliable.
-    if supports_keyboard_enhancement().unwrap_or(false) {
+    if KEYBOARD_ENHANCED_SUPPORTED.load(Ordering::SeqCst) {
         enhance(out)?;
-        if fullscreen {
-            ALT_ENHANCED.store(true, Ordering::SeqCst);
-        } else {
-            ENHANCED.store(true, Ordering::SeqCst);
-        }
+        let flag = if fullscreen { &ALT_ENHANCED } else { &ENHANCED };
+        flag.store(true, Ordering::SeqCst);
     }
     Ok(())
 }
@@ -279,9 +297,13 @@ pub async fn run(client: Option<Client>, host: Host, options: Options) -> io::Re
         previous(info);
     }));
     let capabilities = TerminalCapabilities::detect();
-    let probe_scroll = capabilities.terminal() != TerminalName::Dumb;
+    let probe = if capabilities.terminal() == TerminalName::Dumb {
+        SetupProbe::Skip
+    } else {
+        SetupProbe::Probe
+    };
     let mut out = io::stdout();
-    let result = match setup(&mut out, !options.no_alt_screen, probe_scroll) {
+    let result = match setup(&mut out, !options.no_alt_screen, probe) {
         Ok(()) => session(client, host, options, capabilities, &mut out).await,
         Err(error) => Err(error),
     };
@@ -646,7 +668,7 @@ fn suspend_session(app: &App, ui: &mut TermUi<'_>) -> io::Result<()> {
     }
     restore();
     suspend();
-    setup(ui.out, app.fullscreen(), false)?;
+    setup(ui.out, app.fullscreen(), SetupProbe::Reuse)?;
     ui.canvas.invalidate();
     *ui.mouse = false;
     Ok(())

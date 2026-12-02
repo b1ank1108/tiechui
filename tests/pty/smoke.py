@@ -1876,6 +1876,7 @@ def wheel_progress(f):
         "printf '\\rProgress 10%%'\nsleep 0.15\nprintf '\\rProgress 100%%\\n'\n",
         encoding="utf-8",
     )
+    (f.cwd / "cha_progress.log").write_bytes(b"Loading 10%\x1b[2K\x1b[1GLoaded 100%\n")
     f.config.write_text(
         f.config.read_text(encoding="utf-8")
         + '\n[[permissions.rules]]\nsurface="*"\npattern="*"\naction="allow"\n',
@@ -1910,6 +1911,9 @@ def wheel_progress(f):
     transcript = s.screen.text()
     s.check("  └ Progress 100%" in transcript, "Transcript missing final progress line")
     s.check("Progress 10%" not in transcript, "Transcript kept stale 10% progress residue")
+    s.check("  └ Loaded 100%" in transcript, "Transcript missing CHA column-1 rewrite line")
+    s.check("  └  Loaded 100%" not in transcript, "Transcript CHA rewrite left leading spaces")
+    s.check("Loading 10%" not in transcript, "Transcript kept stale Loading 10% residue")
     s.send("q")
     s.wait("PROGRESS_DONE", absent="T R A N S C R I P T")
     s.exit()
@@ -2026,33 +2030,41 @@ def unbracketed_paste_steer(f):
 
 
 def exit_restore(f):
+    probe = b"\x1b[?u\x1b[?1007$p\x1b[c"
+
+    def check_common(session, label):
+        session.check(probe in session.raw, "Missing combined startup probe (%s)" % label)
+        session.check(session.raw.count(b"\x1b[?u") == 1,
+                      "Expected a single Kitty keyboard probe (%s)" % label)
+        session.check(session.raw.count(b"\x1b[?1007$p") == 1,
+                      "Expected a single DECRQM ?1007 probe (%s)" % label)
+        session.check("keyboard" in session.screen.queries,
+                      "Keyboard enhancement query was not observed (%s)" % label)
+        session.check(re.search(rb"\x1b\[[0-9]* ?q", session.raw) is None,
+                      "Unexpected DECSCUSR cursor shape sequence (%s)" % label)
+
     s = f.start(alt_scroll_initial=True)
     s.wait("›")
     before_exit = len(s.raw)
-    s.check(b"\x1b[?1007$p" in s.raw, "Missing DECRQM ?1007 query")
     s.check(b"\x1b[?1007l" in s.raw[:before_exit], "Missing ?1007l disable before exit")
     s.exit()
     s.pump(0.05)
+    check_common(s, "enabled")
     last_disable = s.raw.rfind(b"\x1b[?1007l")
     last_enable = s.raw.rfind(b"\x1b[?1007h")
-    s.check(last_disable != -1 and last_enable > last_disable,
+    s.check(last_disable != -1 and last_enable > last_disable and b"\x1b[?1007h" in s.raw[before_exit:],
             "Exit did not restore ?1007h after last ?1007l")
-    s.check(re.search(rb"\x1b\[[0-9]* ?q", s.raw) is None,
-            "Unexpected DECSCUSR cursor shape sequence when initial ?1007 was enabled")
 
-    s2 = f.start(alt_scroll_initial=False)
-    s2.wait("›")
-    before_exit = len(s2.raw)
-    s2.check(b"\x1b[?1007$p" in s2.raw, "Missing DECRQM ?1007 query")
-    s2.check(b"\x1b[?1007l" in s2.raw[:before_exit], "Missing ?1007l disable before exit")
-    s2.exit()
-    s2.pump(0.05)
-    s2.check(b"\x1b[?1007l" in s2.raw[before_exit:],
-             "Exit did not restore ?1007l when initial ?1007 was disabled")
-    s2.check(b"\x1b[?1007h" not in s2.raw,
-             "Unexpected ?1007h emitted when initial ?1007 was disabled")
-    s2.check(re.search(rb"\x1b\[[0-9]* ?q", s2.raw) is None,
-             "Unexpected DECSCUSR cursor shape sequence when initial ?1007 was disabled")
+    for initial, label in [(False, "disabled"), (None, "unknown")]:
+        s2 = f.start(alt_scroll_initial=initial)
+        s2.wait("›")
+        s2.exit()
+        s2.pump(0.05)
+        check_common(s2, label)
+        s2.check(b"\x1b[?1007l" not in s2.raw,
+                 "Unexpected ?1007l emitted when initial ?1007 was %s" % label)
+        s2.check(b"\x1b[?1007h" not in s2.raw,
+                 "Unexpected ?1007h emitted when initial ?1007 was %s" % label)
 
 
 CASES = {
@@ -2117,7 +2129,10 @@ CASES = {
     "selection-scroll": (selection_scroll, lambda: [Reply("\n".join("SCROLL_ROW_%02d_END" % n for n in range(60)))]),
     "wheel-progress": (wheel_progress, lambda: [
         Reply("\n".join("BURST_ROW_%02d" % n for n in range(90))),
-        Reply(tools=[("bash", {"command": "sh progress.sh"})]),
+        Reply(tools=[
+            ("bash", {"command": "sh progress.sh"}),
+            ("read", {"path": "cha_progress.log"}),
+        ]),
         Reply("PROGRESS_DONE"),
     ]),
     "slash-mru-args": (slash_mru_args, lambda: []),

@@ -332,10 +332,9 @@ fn supports_direct_truecolor(terminal: TerminalName) -> bool {
 fn explicit_or_ghostty_truecolor(
     env: &Env<'_>,
     term: &str,
-    force: Option<&str>,
+    has_force: bool,
     forced_basic: bool,
 ) -> bool {
-    let has_force = force.is_some_and(|value| !value.is_empty());
     // SSH forwards TERM=xterm-ghostty without COLORTERM; check TERM itself rather than
     // inherited outer variables when a multiplexer may advertise a narrower palette.
     has_explicit_truecolor(env, term)
@@ -348,14 +347,15 @@ fn supports_truecolor(
     terminal: TerminalName,
     multiplexer: Option<Multiplexer>,
     term: &str,
-    force: Option<&str>,
+    has_force: bool,
 ) -> bool {
     let forced_basic = clicolor_forced(env);
-    if explicit_or_ghostty_truecolor(env, term, force, forced_basic) {
+    if explicit_or_ghostty_truecolor(env, term, has_force, forced_basic) {
         return true;
     }
     let restricted_mux = matches!(multiplexer, Some(Multiplexer::Tmux | Multiplexer::Screen));
-    !restricted_mux
+    !has_force
+        && !restricted_mux
         && terminal != TerminalName::Herdr
         && !forced_basic
         && supports_direct_truecolor(terminal)
@@ -366,15 +366,15 @@ fn detect_color_level(
     terminal: TerminalName,
     multiplexer: Option<Multiplexer>,
 ) -> ColorLevel {
-    let force = env.var("FORCE_COLOR");
+    let force = env.non_empty("FORCE_COLOR");
     let term = env.lower("TERM");
     if let Some(level) = forced_color_level(env, force.as_deref(), &term) {
         return level;
     }
-    if supports_truecolor(env, terminal, multiplexer, &term, force.as_deref()) {
+    let has_force = force.is_some();
+    if supports_truecolor(env, terminal, multiplexer, &term, has_force) {
         return ColorLevel::TrueColor;
     }
-    let has_force = force.as_deref().is_some_and(|value| !value.is_empty());
     let term_256 = ["256", "direct", "kitty", "tmux", "screen"]
         .iter()
         .any(|hint| term.contains(hint));

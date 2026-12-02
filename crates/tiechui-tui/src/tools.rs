@@ -347,10 +347,41 @@ fn compose_write(write: &str, covered: usize) -> (usize, String, bool) {
     (column, suffix, erased)
 }
 
+fn column_zero_reset_len(bytes: &[u8]) -> usize {
+    if bytes.starts_with(b"\r") {
+        1
+    } else if bytes.starts_with(b"\x1b[G") {
+        3
+    } else if bytes.starts_with(b"\x1b[1G") {
+        4
+    } else {
+        0
+    }
+}
+
+fn split_column_zero_writes(row: &str) -> Vec<&str> {
+    let bytes = row.as_bytes();
+    let mut writes = Vec::new();
+    let mut start = 0;
+    let mut pos = 0;
+    while pos < bytes.len() {
+        let reset = column_zero_reset_len(&bytes[pos..]);
+        if reset > 0 {
+            writes.push(&row[start..pos]);
+            pos += reset;
+            start = pos;
+        } else {
+            pos += 1;
+        }
+    }
+    writes.push(&row[start..]);
+    writes
+}
+
 fn compose_output_line(row: &str, out: &mut String) {
-    let row = strip_osc(row.trim_end_matches('\r'));
+    let row = strip_osc(row);
     let mut covered = 0;
-    for write in row.rsplit('\r') {
+    for write in split_column_zero_writes(&row).into_iter().rev() {
         let (column, suffix, erased) = compose_write(write, covered);
         if column > covered && !suffix.is_empty() {
             out.push_str(&suffix);
@@ -362,7 +393,7 @@ fn compose_output_line(row: &str, out: &mut String) {
     }
 }
 
-/// Removes terminal control sequences and resolves `\r` / `\x1b[2K` progress rewrites per line.
+/// Removes terminal control sequences and resolves `\r`, `\x1b[1G`, `\x1b[G`, and `\x1b[2K` progress rewrites per line.
 pub fn plain(text: &str) -> String {
     if !text.contains(['\x1b', '\r', '\t']) && !text.chars().any(|c| c != '\n' && c.is_control()) {
         return text.to_owned();
@@ -1650,6 +1681,20 @@ mod tests {
         assert_eq!(plain("👨‍👩‍👧‍👦ok\r!"), "! ok");
         assert_eq!(plain("👨‍👩‍👧‍👦ok\rXY"), "XYok");
         assert_eq!(plain("\tabc\rXY"), "XY  abc");
+
+        assert_eq!(
+            plain("Loading...\x1b[2K\x1b[1GProgress 100%"),
+            "Progress 100%"
+        );
+        assert_eq!(
+            plain("Loading...\x1b[2K\x1b[GProgress 100%"),
+            "Progress 100%"
+        );
+        assert_eq!(plain("Loading...\x1b[1G\x1b[2KDone"), "Done");
+        assert_eq!(plain("Loading...\x1b[GDone"), "Doneing...");
+        assert_eq!(plain("abcdef\x1b[1G"), "abcdef");
+        assert_eq!(plain("Downloading\r\x1b[2K\x1b[1G"), "");
+        assert_eq!(plain("界ok\x1b[1G!"), "! ok");
     }
 
     #[test]

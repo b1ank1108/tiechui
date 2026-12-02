@@ -42,7 +42,7 @@ controlling_tty() {
         fi
         return 1
     fi
-    if ( : </dev/tty ) 2>/dev/null; then
+    if ( : <>/dev/tty ) 2>/dev/null; then
         printf '/dev/tty\n'
         return 0
     fi

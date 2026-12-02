@@ -10,7 +10,8 @@ use tiechui_tui::capabilities::{
 };
 use tiechui_tui::palette::ColorLevel;
 use tiechui_tui::terminal::{
-    AlternateScroll, CursorShape, has_primary_device_attributes, parse_alternate_scroll_report,
+    AlternateScroll, CursorShape, StartupProbe, has_primary_device_attributes,
+    parse_alternate_scroll_report, parse_keyboard_enhancement_report,
 };
 
 fn caps(pairs: &[(&str, &str)]) -> TerminalCapabilities {
@@ -67,6 +68,22 @@ fn ghostty_over_ssh_upgrades_to_truecolor_without_colorterm_and_respects_overrid
     assert_eq!(
         caps(&[("TERM", "xterm-ghostty"), ("NO_COLOR", "")]).color_level(),
         ColorLevel::Unknown
+    );
+    assert_eq!(
+        caps(&[("FORCE_COLOR", ""), ("NO_COLOR", "")]).color_level(),
+        ColorLevel::Unknown
+    );
+    assert_eq!(
+        caps(&[("FORCE_COLOR", ""), ("TERM", "dumb")]).color_level(),
+        ColorLevel::Unknown
+    );
+    assert_eq!(
+        caps(&[("FORCE_COLOR", "true"), ("TERM_PROGRAM", "kitty")]).color_level(),
+        ColorLevel::Ansi256
+    );
+    assert_eq!(
+        caps(&[("FORCE_COLOR", "true"), ("TERM", "xterm-ghostty")]).color_level(),
+        ColorLevel::Ansi256
     );
 
     assert_eq!(
@@ -211,6 +228,18 @@ fn alternate_scroll_parses_decrpm_and_restores_initial_state_on_exit() -> io::Re
         Some(false)
     );
     assert_eq!(parse_alternate_scroll_report(b"\x1b[?1;2c"), None);
+    assert!(parse_keyboard_enhancement_report(b"\x1b[?0u"));
+    assert!(parse_keyboard_enhancement_report(b"\x1b[?7u"));
+    assert!(parse_keyboard_enhancement_report(
+        b"\x1b[?1;2c\x1b[?15u\x1b[?1007;1$y"
+    ));
+    assert!(!parse_keyboard_enhancement_report(b"\x1b[?u"));
+    assert!(!parse_keyboard_enhancement_report(b"\x1b[?1;2u"));
+    assert!(!parse_keyboard_enhancement_report(b"\x1b[?1;2c"));
+    let mut overlong = b"\x1b[?".to_vec();
+    overlong.extend(std::iter::repeat_n(b'1', 64));
+    overlong.push(b'u');
+    assert!(!parse_keyboard_enhancement_report(&overlong));
     assert!(has_primary_device_attributes(b"\x1b[?1007;1$y\x1b[?62;22c"));
     assert!(!has_primary_device_attributes(b"\x1b[?1007;1$y"));
 
@@ -220,20 +249,24 @@ fn alternate_scroll_parses_decrpm_and_restores_initial_state_on_exit() -> io::Re
     untouched.restore(&mut out)?;
     assert!(out.is_empty());
 
-    for (initial, expected_restore) in [
-        (Some(true), b"\x1b[?1007h".as_slice()),
-        (Some(false), b"\x1b[?1007l".as_slice()),
-        (None, b"\x1b[?1007l".as_slice()),
-    ] {
+    let enabled = AlternateScroll::new();
+    enabled.set_initial(Some(true));
+    let mut bytes = Vec::new();
+    enabled.disable(&mut bytes)?;
+    assert_eq!(bytes, b"\x1b[?1007l");
+    bytes.clear();
+    enabled.restore(&mut bytes)?;
+    assert_eq!(bytes, b"\x1b[?1007h");
+    bytes.clear();
+    enabled.restore(&mut bytes)?;
+    assert!(bytes.is_empty());
+
+    for initial in [Some(false), None] {
         let mode = AlternateScroll::new();
         mode.set_initial(initial);
         let mut bytes = Vec::new();
         mode.disable(&mut bytes)?;
-        assert_eq!(bytes, b"\x1b[?1007l");
-        bytes.clear();
-        mode.restore(&mut bytes)?;
-        assert_eq!(bytes, expected_restore);
-        bytes.clear();
+        assert!(bytes.is_empty());
         mode.restore(&mut bytes)?;
         assert!(bytes.is_empty());
     }
@@ -294,27 +327,50 @@ fn cursor_shape_preserves_host_shape_by_default_and_resets_only_when_overridden(
 
 #[cfg(unix)]
 #[test]
-fn alternate_scroll_probe_reads_decrpm_before_da1_without_waiting_on_unsupported_terminals() {
+fn startup_probe_combines_keyboard_and_alternate_scroll_behind_one_da1_barrier() {
     use std::os::fd::AsFd;
     use std::os::unix::net::UnixStream;
-    use tiechui_tui::terminal::probe_alternate_scroll_fd;
+    use tiechui_tui::terminal::probe_startup_fd;
 
     for (reply, expected) in [
-        (b"\x1b[?1007;1$y\x1b[?1;2c".as_slice(), Some(true)),
-        (b"\x1b[?1007;2$y\x1b[?62;1;2c".as_slice(), Some(false)),
-        (b"\x1b[?1;2c".as_slice(), None),
+        (
+            b"\x1b[?0u\x1b[?1007;1$y\x1b[?62;22c".as_slice(),
+            StartupProbe {
+                alternate_scroll: Some(true),
+                keyboard_enhancement: true,
+            },
+        ),
+        (
+            b"\x1b[?1007;2$y\x1b[?1;2c".as_slice(),
+            StartupProbe {
+                alternate_scroll: Some(false),
+                keyboard_enhancement: false,
+            },
+        ),
+        (
+            b"\x1b[?7u\x1b[?1;2c".as_slice(),
+            StartupProbe {
+                alternate_scroll: None,
+                keyboard_enhancement: true,
+            },
+        ),
     ] {
         let (reader, mut peer) = UnixStream::pair().unwrap();
         peer.write_all(reply).unwrap();
         let mut query = Vec::new();
         let start = Instant::now();
-        let probed =
-            probe_alternate_scroll_fd(reader.as_fd(), &mut query, Duration::from_millis(500));
-        assert_eq!(query, b"\x1b[?1007$p\x1b[c");
+        let probed = probe_startup_fd(reader.as_fd(), &mut query, Duration::from_millis(500));
+        assert_eq!(query, b"\x1b[?u\x1b[?1007$p\x1b[c");
         assert_eq!(probed, expected);
         assert!(
             start.elapsed() < Duration::from_millis(200),
             "DA1 barrier should end the probe immediately"
         );
     }
+
+    let (reader, _peer) = UnixStream::pair().unwrap();
+    let mut query = Vec::new();
+    let probed = probe_startup_fd(reader.as_fd(), &mut query, Duration::from_millis(30));
+    assert_eq!(query, b"\x1b[?u\x1b[?1007$p\x1b[c");
+    assert_eq!(probed, StartupProbe::default());
 }

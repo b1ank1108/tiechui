@@ -1,7 +1,7 @@
 //! Terminal setup and the OSC 10/11 color query.
 
 use std::io::{self, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use crossterm::cursor::SetCursorStyle;
 use crossterm::event::{DisableMouseCapture, EnableMouseCapture};
@@ -134,27 +134,38 @@ pub fn reflow_cap(env: &dyn Fn(&str) -> Option<String>) -> usize {
     crate::capabilities::TerminalCapabilities::from_env_with(env).reflow_cap()
 }
 
+const SCROLL_UNKNOWN: u8 = 0;
+const SCROLL_DISABLED: u8 = 1;
+const SCROLL_ENABLED: u8 = 2;
+
 /// Tracks DEC private mode `?1007` (alternate scroll) so exit restores the terminal's initial state.
 #[derive(Default)]
 pub struct AlternateScroll {
-    initial_enabled: AtomicBool,
+    initial: AtomicU8,
     dirty: AtomicBool,
 }
 
 impl AlternateScroll {
     pub const fn new() -> Self {
         Self {
-            initial_enabled: AtomicBool::new(false),
+            initial: AtomicU8::new(SCROLL_UNKNOWN),
             dirty: AtomicBool::new(false),
         }
     }
 
     pub fn set_initial(&self, enabled: Option<bool>) {
-        self.initial_enabled
-            .store(enabled.unwrap_or(false), Ordering::Relaxed);
+        let state = match enabled {
+            Some(true) => SCROLL_ENABLED,
+            Some(false) => SCROLL_DISABLED,
+            None => SCROLL_UNKNOWN,
+        };
+        self.initial.store(state, Ordering::Relaxed);
     }
 
     pub fn disable(&self, out: &mut impl Write) -> io::Result<()> {
+        if self.initial.load(Ordering::Relaxed) != SCROLL_ENABLED {
+            return Ok(());
+        }
         self.dirty.store(true, Ordering::Relaxed);
         out.write_all(b"\x1b[?1007l")?;
         out.flush()
@@ -164,12 +175,7 @@ impl AlternateScroll {
         if !self.dirty.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let sequence: &[u8] = if self.initial_enabled.load(Ordering::Relaxed) {
-            b"\x1b[?1007h"
-        } else {
-            b"\x1b[?1007l"
-        };
-        out.write_all(sequence)?;
+        out.write_all(b"\x1b[?1007h")?;
         out.flush()?;
         self.dirty.store(false, Ordering::Relaxed);
         Ok(())
@@ -209,6 +215,12 @@ impl CursorShape {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StartupProbe {
+    pub alternate_scroll: Option<bool>,
+    pub keyboard_enhancement: bool,
+}
+
 /// Parses a DECRPM response (`CSI ? 1007 ; Ps $ y`) for alternate scroll mode.
 pub fn parse_alternate_scroll_report(bytes: &[u8]) -> Option<bool> {
     bytes.windows(11).find_map(|window| match window {
@@ -218,8 +230,7 @@ pub fn parse_alternate_scroll_report(bytes: &[u8]) -> Option<bool> {
     })
 }
 
-/// Returns whether `bytes` contains a primary device attributes (`CSI ? ... c`) reply.
-pub fn has_primary_device_attributes(bytes: &[u8]) -> bool {
+fn has_csi_private_reply(bytes: &[u8], final_byte: u8, allow_semicolon: bool) -> bool {
     const MAX_CSI_PARAMS: usize = 64;
     bytes.windows(3).enumerate().any(|(idx, prefix)| {
         if prefix != b"\x1b[?" {
@@ -229,15 +240,25 @@ pub fn has_primary_device_attributes(bytes: &[u8]) -> bool {
         let Some(end) = rest
             .iter()
             .take(MAX_CSI_PARAMS)
-            .position(|byte| *byte == b'c')
+            .position(|byte| *byte == final_byte)
         else {
             return false;
         };
         end > 0
             && rest[..end]
                 .iter()
-                .all(|byte| byte.is_ascii_digit() || *byte == b';')
+                .all(|byte| byte.is_ascii_digit() || (allow_semicolon && *byte == b';'))
     })
+}
+
+/// Returns whether `bytes` contains a Kitty keyboard protocol query reply (`CSI ? <flags> u`).
+pub fn parse_keyboard_enhancement_report(bytes: &[u8]) -> bool {
+    has_csi_private_reply(bytes, b'u', false)
+}
+
+/// Returns whether `bytes` contains a primary device attributes (`CSI ? ... c`) reply.
+pub fn has_primary_device_attributes(bytes: &[u8]) -> bool {
+    has_csi_private_reply(bytes, b'c', true)
 }
 
 #[cfg(unix)]
@@ -246,10 +267,13 @@ mod probe_unix {
     use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
     use std::time::{Duration, Instant};
 
-    use super::{has_primary_device_attributes, parse_alternate_scroll_report};
+    use super::{
+        StartupProbe, has_primary_device_attributes, parse_alternate_scroll_report,
+        parse_keyboard_enhancement_report,
+    };
 
     const MAX_PROBE_BYTES: usize = 1024;
-    const PROBE_TIMEOUT: Duration = Duration::from_millis(150);
+    const PROBE_TIMEOUT: Duration = Duration::from_millis(250);
 
     struct NonBlockingFd<'a> {
         fd: BorrowedFd<'a>,
@@ -322,20 +346,18 @@ mod probe_unix {
         Ok(false)
     }
 
-    /// Queries DECRQM `?1007` followed by DA1 (`CSI c`) as a barrier so unsupported terminals
-    /// return without waiting for `timeout`.
-    pub fn probe_alternate_scroll_fd(
+    fn read_probe_bytes(
         fd: BorrowedFd<'_>,
         out: &mut impl Write,
         timeout: Duration,
-    ) -> Option<bool> {
-        let guard = NonBlockingFd::new(fd).ok()?;
-        out.write_all(b"\x1b[?1007$p\x1b[c").ok()?;
-        out.flush().ok()?;
+    ) -> io::Result<Vec<u8>> {
+        let guard = NonBlockingFd::new(fd)?;
+        out.write_all(b"\x1b[?u\x1b[?1007$p\x1b[c")?;
+        out.flush()?;
         let deadline = Instant::now() + timeout;
         let mut buf = Vec::new();
         loop {
-            let keep_reading = read_available(&guard, &mut buf).ok()?;
+            let keep_reading = read_available(&guard, &mut buf)?;
             if has_primary_device_attributes(&buf) || !keep_reading {
                 break;
             }
@@ -344,21 +366,41 @@ mod probe_unix {
                 break;
             }
         }
-        parse_alternate_scroll_report(&buf)
+        Ok(buf)
     }
 
-    pub fn probe_alternate_scroll(out: &mut impl Write) -> Option<bool> {
-        let owned = io::stdin().as_fd().try_clone_to_owned().ok()?;
-        probe_alternate_scroll_fd(owned.as_fd(), out, PROBE_TIMEOUT)
+    /// Queries Kitty keyboard support and DECRQM `?1007` behind a single DA1 (`CSI c`) barrier.
+    pub fn probe_startup_fd(
+        fd: BorrowedFd<'_>,
+        out: &mut impl Write,
+        timeout: Duration,
+    ) -> StartupProbe {
+        let Ok(buf) = read_probe_bytes(fd, out, timeout) else {
+            return StartupProbe::default();
+        };
+        StartupProbe {
+            alternate_scroll: parse_alternate_scroll_report(&buf),
+            keyboard_enhancement: parse_keyboard_enhancement_report(&buf),
+        }
+    }
+
+    pub fn probe_startup(out: &mut impl Write) -> StartupProbe {
+        match io::stdin().as_fd().try_clone_to_owned() {
+            Ok(owned) => probe_startup_fd(owned.as_fd(), out, PROBE_TIMEOUT),
+            Err(_) => StartupProbe::default(),
+        }
     }
 }
 
 #[cfg(unix)]
-pub use probe_unix::{probe_alternate_scroll, probe_alternate_scroll_fd};
+pub use probe_unix::{probe_startup, probe_startup_fd};
 
 #[cfg(not(unix))]
-pub fn probe_alternate_scroll(_out: &mut impl Write) -> Option<bool> {
-    None
+pub fn probe_startup(_out: &mut impl Write) -> StartupProbe {
+    StartupProbe {
+        alternate_scroll: None,
+        keyboard_enhancement: crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false),
+    }
 }
 
 /// Parses `rgb:R/G/B` with 1–4 hex digits per channel, as xterm reports.
