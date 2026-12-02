@@ -3,6 +3,7 @@
 mod anthropic;
 mod error;
 pub mod estimate;
+mod gemini;
 mod openai;
 mod presets;
 mod responses;
@@ -86,20 +87,8 @@ pub fn from_config(
 ) -> Result<Box<dyn ModelProvider>, ProviderError> {
     let key = api_key(config)?;
     let client = client(network, client_builder()).map_err(|e| redact_error(network, e))?;
-    let provider: Box<dyn ModelProvider> = match config.wire {
-        Wire::AnthropicMessages => Box::new(
-            anthropic::Anthropic::new(name, config, &key, client)
-                .map_err(|e| redact_error(network, e))?,
-        ),
-        Wire::OpenaiCompletions => Box::new(
-            openai::Openai::new(name, config, &key, client)
-                .map_err(|e| redact_error(network, e))?,
-        ),
-        Wire::OpenaiResponses => Box::new(
-            responses::Responses::new(name, config, &key, client)
-                .map_err(|e| redact_error(network, e))?,
-        ),
-    };
+    let provider =
+        build_provider(name, config, &key, client).map_err(|e| redact_error(network, e))?;
     if network
         .proxy
         .as_deref()
@@ -111,6 +100,24 @@ pub fn from_config(
         }))
     } else {
         Ok(provider)
+    }
+}
+
+fn build_provider(
+    name: &str,
+    config: &ProviderConfig,
+    key: &str,
+    client: reqwest::Client,
+) -> Result<Box<dyn ModelProvider>, ProviderError> {
+    match config.wire {
+        Wire::AnthropicMessages => Ok(Box::new(anthropic::Anthropic::new(
+            name, config, key, client,
+        )?)),
+        Wire::OpenaiCompletions => Ok(Box::new(openai::Openai::new(name, config, key, client)?)),
+        Wire::OpenaiResponses => Ok(Box::new(responses::Responses::new(
+            name, config, key, client,
+        )?)),
+        Wire::GoogleGemini => Ok(Box::new(gemini::Gemini::new(name, config, key, client)?)),
     }
 }
 
@@ -168,59 +175,88 @@ pub async fn list_models(
     network: &NetworkConfig,
     cancel: &CancellationToken,
 ) -> Result<Vec<String>, ProviderError> {
-    let config = &models_config(config)?;
+    match config.wire {
+        Wire::GoogleGemini => list_gemini_models(config, network, cancel).await,
+        Wire::AnthropicMessages => list_standard_models(config, "/messages", network, cancel).await,
+        Wire::OpenaiCompletions => {
+            list_standard_models(config, "/chat/completions", network, cancel).await
+        }
+        Wire::OpenaiResponses => list_standard_models(config, "/responses", network, cancel).await,
+    }
+}
+
+async fn list_gemini_models(
+    config: &ProviderConfig,
+    network: &NetworkConfig,
+    cancel: &CancellationToken,
+) -> Result<Vec<String>, ProviderError> {
+    let endpoint = gemini::Endpoint::parse(config.base_url.as_deref())
+        .map_err(|e| redact_error(network, e))?;
+    let url = endpoint
+        .models_url()
+        .map_err(|e| redact_error(network, e))?;
     let key = api_key(config)?;
     let builder = client_builder().timeout(std::time::Duration::from_secs(30));
     let client = client(network, builder).map_err(|e| redact_error(network, e))?;
-    let request = match config.wire {
-        Wire::AnthropicMessages => {
-            let transport = transport::Transport::new(
-                "models",
-                config,
-                &key,
-                client,
-                anthropic::ROOT,
-                "/models",
-                "",
-            )
-            .map_err(|e| redact_error(network, e))?;
-            transport
-                .client
-                .get(transport.endpoint)
-                .header("x-api-key", transport.key)
-                .header("anthropic-version", anthropic::VERSION)
-                .query(&[("limit", "1000")])
-        }
-        Wire::OpenaiCompletions | Wire::OpenaiResponses => {
-            let transport = transport::Transport::new(
-                "models",
-                config,
-                &key,
-                client,
-                openai::ROOT,
-                "/models",
-                "Bearer ",
-            )
-            .map_err(|e| redact_error(network, e))?;
-            transport
-                .client
-                .get(transport.endpoint)
-                .header("authorization", transport.key)
-        }
+    gemini::list_models(endpoint.auth(), url, &key, client, cancel)
+        .await
+        .map_err(|e| redact_error(network, e))
+}
+
+async fn list_standard_models(
+    config: &ProviderConfig,
+    wire_suffix: &str,
+    network: &NetworkConfig,
+    cancel: &CancellationToken,
+) -> Result<Vec<String>, ProviderError> {
+    let config = &models_config(config, wire_suffix)?;
+    let key = api_key(config)?;
+    let builder = client_builder().timeout(std::time::Duration::from_secs(30));
+    let client = client(network, builder).map_err(|e| redact_error(network, e))?;
+    let request = if config.wire == Wire::AnthropicMessages {
+        let transport = transport::Transport::new(
+            "models",
+            config,
+            &key,
+            client,
+            anthropic::ROOT,
+            "/models",
+            "",
+        )
+        .map_err(|e| redact_error(network, e))?;
+        transport
+            .client
+            .get(transport.endpoint)
+            .header("x-api-key", transport.key)
+            .header("anthropic-version", anthropic::VERSION)
+            .query(&[("limit", "1000")])
+    } else {
+        let transport = transport::Transport::new(
+            "models",
+            config,
+            &key,
+            client,
+            openai::ROOT,
+            "/models",
+            "Bearer ",
+        )
+        .map_err(|e| redact_error(network, e))?;
+        transport
+            .client
+            .get(transport.endpoint)
+            .header("authorization", transport.key)
     };
     transport::list(request, cancel)
         .await
         .map_err(|e| redact_error(network, e))
 }
 
-fn models_config(config: &ProviderConfig) -> Result<ProviderConfig, ProviderError> {
+fn models_config(
+    config: &ProviderConfig,
+    wire_suffix: &str,
+) -> Result<ProviderConfig, ProviderError> {
     let mut config = config.clone();
     if let Some(exact) = config.base_url.as_deref().and_then(|u| u.strip_suffix('#')) {
-        let wire_suffix = match config.wire {
-            Wire::AnthropicMessages => "/messages",
-            Wire::OpenaiCompletions => "/chat/completions",
-            Wire::OpenaiResponses => "/responses",
-        };
         let root = exact.strip_suffix(wire_suffix).ok_or_else(|| {
             ProviderError::new(
                 ErrorKind::InvalidRequest,

@@ -14,6 +14,9 @@ fn adapter(config: &ProviderConfig) -> Box<dyn ModelProvider> {
         Wire::OpenaiResponses => Box::new(
             crate::responses::Responses::new("fixture", config, "fixture-key", client).unwrap(),
         ),
+        Wire::GoogleGemini => {
+            Box::new(crate::gemini::Gemini::new("fixture", config, "fixture-key", client).unwrap())
+        }
     }
 }
 
@@ -172,6 +175,7 @@ async fn usage_details_tolerate_unknown_fields_and_preserve_partial_updates() {
                 .replace("\"completion_tokens\":2", "\"completion_tokens\":2,\"completion_tokens_details\":{\"reasoning_tokens\":1,\"future\":true}"),
             Wire::OpenaiResponses => super::responses::PLAIN
                 .replace("\"output_tokens\":2", "\"output_tokens\":2,\"output_tokens_details\":{\"reasoning_tokens\":1,\"future\":true}"),
+            Wire::GoogleGemini => unreachable!("gemini streaming is tested once implemented"),
         };
         let server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -283,6 +287,7 @@ async fn missing_required_usage_fields_are_partial_but_explicit_zero_is_complete
                         "data: {{\"type\":\"response.completed\",\"response\":{{\"usage\":{usage}}}}}\n\n"
                     )
                 }
+                Wire::GoogleGemini => unreachable!("gemini streaming is tested once implemented"),
             };
             let server = MockServer::start().await;
             Mock::given(method("POST"))

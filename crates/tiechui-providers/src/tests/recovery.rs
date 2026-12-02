@@ -19,6 +19,7 @@ async fn output_clamps_at_context_edge_and_refits_thinking() {
                 Wire::AnthropicMessages => (PLAIN, "max_tokens"),
                 Wire::OpenaiCompletions => (super::openai::PLAIN, "max_completion_tokens"),
                 Wire::OpenaiResponses => (super::responses::PLAIN, "max_output_tokens"),
+                Wire::GoogleGemini => unreachable!("gemini streaming is tested once implemented"),
             };
             Mock::given(method("POST"))
                 .respond_with(ResponseTemplate::new(200).set_body_raw(fixture, "text/event-stream"))
@@ -38,6 +39,9 @@ async fn output_clamps_at_context_edge_and_refits_thinking() {
                 Wire::OpenaiResponses => Box::new(
                     crate::responses::Responses::new("fixture", &config, "fixture-key", client)
                         .unwrap(),
+                ),
+                Wire::GoogleGemini => Box::new(
+                    crate::gemini::Gemini::new("fixture", &config, "fixture-key", client).unwrap(),
                 ),
             };
             let request = ModelRequest {

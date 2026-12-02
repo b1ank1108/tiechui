@@ -19,6 +19,9 @@ fn adapter(wire: Wire, base: &str, client: reqwest::Client) -> Box<dyn ModelProv
         Wire::OpenaiResponses => {
             Box::new(Responses::new("fixture", &config, "fixture-key", client).unwrap())
         }
+        Wire::GoogleGemini => {
+            Box::new(crate::gemini::Gemini::new("fixture", &config, "fixture-key", client).unwrap())
+        }
     }
 }
 
@@ -35,6 +38,7 @@ fn fixture(wire: Wire) -> &'static str {
         Wire::AnthropicMessages => PLAIN,
         Wire::OpenaiCompletions => super::openai::PLAIN,
         Wire::OpenaiResponses => super::responses::PLAIN,
+        Wire::GoogleGemini => unreachable!("gemini streaming is tested once implemented"),
     }
 }
 
@@ -103,6 +107,7 @@ async fn both_wires_cancel_stalled_bodies_within_100_ms() {
                 "data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}\n\n"
             }
             Wire::OpenaiResponses => RESPONSES_PREFIX,
+            Wire::GoogleGemini => unreachable!("gemini streaming is tested once implemented"),
         };
         let server = StalledServer::start(Some(prefix)).await;
         let provider = adapter(
@@ -186,6 +191,7 @@ async fn both_wires_bound_silent_headers_and_body_reads() {
                 "data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}\n\n"
             }
             Wire::OpenaiResponses => RESPONSES_PREFIX,
+            Wire::GoogleGemini => unreachable!("gemini streaming is tested once implemented"),
         };
         for body in [None, Some(""), Some(prefix)] {
             let server = StalledServer::start(body).await;
@@ -334,6 +340,7 @@ async fn usage_in_a_refusal_event_is_delivered_before_the_error_on_each_wire() {
             Wire::OpenaiResponses => {
                 "data: {\"type\":\"response.incomplete\",\"response\":{\"incomplete_details\":{\"reason\":\"content_filter\"},\"usage\":{\"input_tokens\":9,\"output_tokens\":2}}}\n\n"
             }
+            Wire::GoogleGemini => unreachable!("gemini streaming is tested once implemented"),
         };
         let server = MockServer::start().await;
         Mock::given(method("POST"))
