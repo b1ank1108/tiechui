@@ -19,6 +19,7 @@ serde_json.workspace = true
 syntect.workspace = true
 tiechui-config.workspace = true
 tiechui-protocol.workspace = true
+tiechui-tools.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 two-face.workspace = true

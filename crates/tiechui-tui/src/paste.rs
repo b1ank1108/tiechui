@@ -2,11 +2,52 @@
 
 use std::path::{Path, PathBuf};
 
-use base64::Engine;
+use tiechui_tools::image::{
+    DEFAULT_MAX_SOURCE_BYTES, ProcessOptions, ProcessedImage, process_image_bytes,
+};
 use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 
-const IMAGE_LIMIT: u64 = 20 * 1024 * 1024;
+const RAW_IMAGE_LIMIT: u64 = DEFAULT_MAX_SOURCE_BYTES as u64;
+const MACOS_IMAGE_PREFIX: &[u8] = b"IMAGE\n";
+const MACOS_TEXT_PREFIX: &[u8] = b"TEXT\n";
+
+// Single-invocation JXA probe avoids spawning separate osascript processes per pasteboard flavor.
+const MACOS_CLIPBOARD_SCRIPT: &str = r#"ObjC.import("AppKit");
+ObjC.import("Foundation");
+(function() {
+  var pb = $.NSPasteboard.generalPasteboard;
+  var out = $.NSFileHandle.fileHandleWithStandardOutput;
+  var writeStr = function(s) {
+    out.writeData($(s).dataUsingEncoding($.NSUTF8StringEncoding));
+  };
+  var maxBytes = 52428800;
+  var imageTypes = ["public.png", "public.jpeg", "com.compuserve.gif", "org.webmproject.webp", "com.microsoft.bmp"];
+  for (var i = 0; i < imageTypes.length; i++) {
+    var data = pb.dataForType(imageTypes[i]);
+    if (data && !data.isNil() && data.length > 0 && data.length <= maxBytes) {
+      writeStr("IMAGE\n");
+      out.writeData(data);
+      return;
+    }
+  }
+  var fileUrl = pb.stringForType("public.file-url");
+  if (fileUrl && !fileUrl.isNil()) {
+    var url = $.NSURL.URLWithString(fileUrl);
+    if (url && !url.isNil()) {
+      var resolved = url.filePathURL;
+      var path = (resolved && !resolved.isNil()) ? resolved.path : url.path;
+      if (path && !path.isNil()) {
+        writeStr("TEXT\n" + ObjC.unwrap(path));
+        return;
+      }
+    }
+  }
+  var text = pb.stringForType("public.utf8-plain-text");
+  if (text && !text.isNil()) {
+    writeStr("TEXT\n" + ObjC.unwrap(text));
+  }
+})();"#;
 
 /// LF line endings, expanded tabs, and no other control characters.
 pub fn normalize(text: &str) -> String {
@@ -58,46 +99,37 @@ fn path(text: &str, cwd: &Path) -> Option<PathBuf> {
     Some(path)
 }
 
-fn mime_type(bytes: &[u8]) -> Option<&'static str> {
-    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        Some("image/png")
-    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
-        Some("image/jpeg")
-    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        Some("image/gif")
-    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        Some("image/webp")
-    } else {
-        None
-    }
-}
-
 /// Reads a pasted image path into `(mime type, base64)`; anything else stays text.
 pub fn image(text: &str, cwd: &Path) -> Option<(String, String)> {
     let path = path(text, cwd)?;
     let metadata = std::fs::metadata(&path).ok()?;
-    if !metadata.is_file() || metadata.len() > IMAGE_LIMIT {
+    if !metadata.is_file() || metadata.len() > RAW_IMAGE_LIMIT {
         return None;
     }
     use std::io::Read;
     let mut bytes = Vec::new();
     std::fs::File::open(&path)
         .ok()?
-        .take(IMAGE_LIMIT + 1)
+        .take(RAW_IMAGE_LIMIT + 1)
         .read_to_end(&mut bytes)
         .ok()?;
-    encoded_image(&bytes)
+    normalize_image_bytes(bytes, None)
 }
 
-fn encoded_image(bytes: &[u8]) -> Option<(String, String)> {
-    if bytes.len() as u64 > IMAGE_LIMIT {
-        return None;
-    }
-    let mime_type = mime_type(bytes)?;
-    Some((
-        mime_type.to_owned(),
-        base64::engine::general_purpose::STANDARD.encode(bytes),
-    ))
+fn normalize_image_bytes(
+    bytes: Vec<u8>,
+    cancel: Option<&CancellationToken>,
+) -> Option<(String, String)> {
+    process_image_bytes(bytes, cancel, ProcessOptions::default())
+        .ok()
+        .map(ProcessedImage::into_mime_and_base64)
+}
+
+async fn normalize_image_async(bytes: Vec<u8>, cancel: CancellationToken) -> Option<Clipboard> {
+    let image = tokio::task::spawn_blocking(move || normalize_image_bytes(bytes, Some(&cancel)))
+        .await
+        .ok()??;
+    Some(Clipboard::Image(image.0, image.1))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -115,80 +147,84 @@ async fn output(program: &str, args: &[&str], cancel: &CancellationToken) -> Opt
         .kill_on_drop(true)
         .spawn()
         .ok()?;
-    let mut stdout = child.stdout.take()?.take(IMAGE_LIMIT * 2 + 100);
+    let max_output = RAW_IMAGE_LIMIT + 64;
+    let mut stdout = child.stdout.take()?.take(max_output);
     let mut bytes = Vec::new();
     tokio::select! {
         biased;
         _ = cancel.cancelled() => None,
-        result = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        result = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             stdout.read_to_end(&mut bytes).await.ok()?;
-            if bytes.len() as u64 >= IMAGE_LIMIT * 2 + 100 { return None; }
+            if bytes.len() as u64 >= max_output { return None; }
             child.wait().await.ok()?.success().then_some(bytes)
         }) => result.ok().flatten(),
     }
 }
 
-fn clipboard_image(bytes: &[u8]) -> Option<Clipboard> {
-    let image = encoded_image(bytes).or_else(|| {
-        let text = std::str::from_utf8(bytes).ok()?.trim();
-        let hex = text.strip_prefix("«data ")?.get(4..)?.strip_suffix('»')?;
-        if hex.len() % 2 != 0 || !hex.is_ascii() {
-            return None;
-        }
-        let bytes = (0..hex.len())
-            .step_by(2)
-            .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).ok())
-            .collect::<Option<Vec<_>>>()?;
-        encoded_image(&bytes)
-    })?;
-    Some(Clipboard::Image(image.0, image.1))
+fn macos_probe_command() -> (&'static str, [&'static str; 4]) {
+    (
+        "osascript",
+        ["-l", "JavaScript", "-e", MACOS_CLIPBOARD_SCRIPT],
+    )
 }
 
-/// Platform helpers only. Tests inject command output and never call the real clipboard.
-pub async fn clipboard(cancel: CancellationToken) -> Option<Clipboard> {
-    let mut commands: Vec<(&str, Vec<&str>)> = Vec::new();
-    if cfg!(target_os = "macos") {
-        commands.extend([
-            ("osascript", vec!["-e", "get the clipboard as «class PNGf»"]),
-            ("osascript", vec!["-e", "get the clipboard as «class JPEG»"]),
-            ("osascript", vec!["-e", "get the clipboard as «class GIFf»"]),
-            ("osascript", vec!["-e", "get the clipboard as «class WEBP»"]),
-        ]);
-    } else {
-        for mime in ["image/png", "image/jpeg", "image/gif", "image/webp"] {
-            commands.push(("wl-paste", vec!["--no-newline", "--type", mime]));
-            commands.push(("xclip", vec!["-selection", "clipboard", "-o", "-t", mime]));
-        }
+async fn parse_macos_clipboard(bytes: Vec<u8>, cancel: CancellationToken) -> Option<Clipboard> {
+    if let Some(rest) = bytes.strip_prefix(MACOS_IMAGE_PREFIX) {
+        return normalize_image_async(rest.to_vec(), cancel).await;
     }
-    for (program, args) in commands {
-        if cancel.is_cancelled() {
-            return None;
-        }
-        if let Some(bytes) = output(program, &args, &cancel).await
-            && let Some(image) = clipboard_image(&bytes)
-        {
-            return Some(image);
-        }
+    if let Some(rest) = bytes.strip_prefix(MACOS_TEXT_PREFIX)
+        && let Ok(text) = String::from_utf8(rest.to_vec())
+        && !text.trim().is_empty()
+    {
+        return Some(Clipboard::Text(text));
     }
-    let commands = if cfg!(target_os = "macos") {
-        vec![
+    None
+}
+
+async fn clipboard_unix(cancel: CancellationToken) -> Option<Clipboard> {
+    if let Some(image) = clipboard_unix_image(&cancel).await {
+        return Some(image);
+    }
+    clipboard_unix_text(&cancel).await
+}
+
+async fn clipboard_unix_image(cancel: &CancellationToken) -> Option<Clipboard> {
+    for mime in [
+        "image/png",
+        "image/jpeg",
+        "image/gif",
+        "image/webp",
+        "image/bmp",
+    ] {
+        for (program, args) in [
+            ("wl-paste", ["--no-newline", "--type", mime].as_slice()),
             (
-                "osascript",
-                vec!["-e", "POSIX path of (the clipboard as alias)"],
+                "xclip",
+                ["-selection", "clipboard", "-o", "-t", mime].as_slice(),
             ),
-            ("pbpaste", vec![]),
-        ]
-    } else {
-        vec![
-            ("wl-paste", vec!["--no-newline"]),
-            ("xclip", vec!["-selection", "clipboard", "-o"]),
-        ]
-    };
-    for (program, args) in commands {
+        ] {
+            if cancel.is_cancelled() {
+                return None;
+            }
+            if let Some(bytes) = output(program, args, cancel).await
+                && let Some(image) = normalize_image_async(bytes, cancel.clone()).await
+            {
+                return Some(image);
+            }
+        }
+    }
+    None
+}
+
+async fn clipboard_unix_text(cancel: &CancellationToken) -> Option<Clipboard> {
+    for (program, args) in [
+        ("wl-paste", ["--no-newline"].as_slice()),
+        ("xclip", ["-selection", "clipboard", "-o"].as_slice()),
+    ] {
         if cancel.is_cancelled() {
             return None;
         }
-        if let Some(bytes) = output(program, &args, &cancel).await
+        if let Some(bytes) = output(program, args, cancel).await
             && let Ok(text) = String::from_utf8(bytes)
             && !text.trim().is_empty()
         {
@@ -198,9 +234,104 @@ pub async fn clipboard(cancel: CancellationToken) -> Option<Clipboard> {
     None
 }
 
+/// Platform helpers only. Tests inject command output and never call the real clipboard.
+pub async fn clipboard(cancel: CancellationToken) -> Option<Clipboard> {
+    if cfg!(target_os = "macos") {
+        let (program, args) = macos_probe_command();
+        let bytes = output(program, &args, &cancel).await?;
+        parse_macos_clipboard(bytes, cancel).await
+    } else {
+        clipboard_unix(cancel).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use tiechui_tools::image::{MAX_BASE64_BYTES, MAX_DIMENSION, inspect_dimensions};
+
     use super::*;
+
+    const PNG_1X1_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+
+    fn png_1x1_bytes() -> Vec<u8> {
+        STANDARD.decode(PNG_1X1_B64).unwrap()
+    }
+
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = 0xffff_ffffu32;
+        for &b in bytes {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xedb8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+
+    fn png_chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(12 + data.len());
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(data);
+        let mut crc_input = Vec::with_capacity(4 + data.len());
+        crc_input.extend_from_slice(kind);
+        crc_input.extend_from_slice(data);
+        out.extend_from_slice(&crc32(&crc_input).to_be_bytes());
+        out
+    }
+
+    fn header_only_png(width: u32, height: u32) -> Vec<u8> {
+        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+        bytes.extend_from_slice(&png_chunk(b"IHDR", &ihdr));
+        bytes.extend_from_slice(&png_chunk(b"IDAT", &[0x78, 0x01]));
+        bytes
+    }
+
+    fn noisy_bmp(width: u32, height: u32) -> Vec<u8> {
+        let row_bytes = (width as usize * 3).next_multiple_of(4);
+        let pixel_bytes = row_bytes * height as usize;
+        let file_size = 54 + pixel_bytes;
+        let mut out = Vec::with_capacity(file_size);
+        out.extend_from_slice(b"BM");
+        out.extend_from_slice(&(file_size as u32).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&54u32.to_le_bytes());
+        out.extend_from_slice(&40u32.to_le_bytes());
+        out.extend_from_slice(&(width as i32).to_le_bytes());
+        out.extend_from_slice(&(height as i32).to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&24u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&(pixel_bytes as u32).to_le_bytes());
+        out.extend_from_slice(&2835i32.to_le_bytes());
+        out.extend_from_slice(&2835i32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+
+        let mut seed = 0xfeed_face_cafe_beefu64;
+        let pad = row_bytes - width as usize * 3;
+        for _ in 0..height {
+            for _ in 0..width {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                out.push((seed >> 56) as u8);
+                out.push((seed >> 48) as u8);
+                out.push((seed >> 40) as u8);
+            }
+            out.extend(std::iter::repeat_n(0u8, pad));
+        }
+        out
+    }
 
     #[test]
     fn normalization_keeps_newlines_and_drops_controls() {
@@ -209,27 +340,45 @@ mod tests {
 
     #[tokio::test]
     async fn clipboard_helpers_validate_images_and_cancel_without_real_clipboard() {
-        for (bytes, mime) in [
-            (b"\x89PNG\r\n\x1a\n".as_slice(), "image/png"),
-            (&[0xff, 0xd8, 0xff], "image/jpeg"),
-            (b"GIF89a", "image/gif"),
-            (b"RIFFabcdWEBP", "image/webp"),
-        ] {
-            let expected = Some(Clipboard::Image(
-                mime.into(),
-                base64::engine::general_purpose::STANDARD.encode(bytes),
-            ));
-            assert_eq!(clipboard_image(bytes), expected);
-            let hex = bytes.iter().map(|b| format!("{b:02X}")).collect::<String>();
-            assert_eq!(
-                clipboard_image(format!("«data PNGf{hex}»\n").as_bytes()),
-                expected
-            );
-        }
-        assert!(clipboard_image(b"not an image").is_none());
-        assert!(clipboard_image("«data PNGfZZ»".as_bytes()).is_none());
-        assert!(encoded_image(&vec![0; IMAGE_LIMIT as usize + 1]).is_none());
         let cancel = CancellationToken::new();
+        let png = png_1x1_bytes();
+        let mut macos_img = MACOS_IMAGE_PREFIX.to_vec();
+        macos_img.extend_from_slice(&png);
+        assert_eq!(
+            parse_macos_clipboard(macos_img, cancel.clone()).await,
+            Some(Clipboard::Image("image/png".into(), PNG_1X1_B64.into()))
+        );
+        assert_eq!(
+            parse_macos_clipboard(b"TEXT\n/tmp/a.png".to_vec(), cancel.clone()).await,
+            Some(Clipboard::Text("/tmp/a.png".into()))
+        );
+        assert_eq!(
+            parse_macos_clipboard(b"TEXT\n   \n".to_vec(), cancel.clone()).await,
+            None
+        );
+        assert_eq!(
+            parse_macos_clipboard(b"IMAGE\nnot an image".to_vec(), cancel.clone()).await,
+            None
+        );
+
+        let mut bomb_payload = MACOS_IMAGE_PREFIX.to_vec();
+        bomb_payload.extend_from_slice(&header_only_png(20_000, 20_000));
+        assert_eq!(
+            parse_macos_clipboard(bomb_payload, cancel.clone()).await,
+            None
+        );
+
+        let (program, args) = macos_probe_command();
+        assert_eq!(program, "osascript");
+        assert_eq!(args[0], "-l");
+        assert_eq!(args[1], "JavaScript");
+        assert_eq!(args[2], "-e");
+        assert!(args[3].contains("public.png"));
+        assert!(args[3].contains("public.file-url"));
+        assert!(args[3].contains("public.utf8-plain-text"));
+
+        assert!(normalize_image_bytes(vec![0; RAW_IMAGE_LIMIT as usize + 1], None).is_none());
+
         let (program, print_args, wait_args) = if cfg!(windows) {
             (
                 "cmd.exe",
@@ -252,10 +401,17 @@ mod tests {
     }
 
     #[test]
-    fn image_paths_accept_quotes_escapes_urls_and_check_signatures() {
+    fn image_paths_accept_quotes_escapes_urls_and_normalize_oversized_images() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("截图 1.png"), b"\x89PNG\r\n\x1a\nrest").unwrap();
+        let png = png_1x1_bytes();
+        std::fs::write(dir.path().join("截图 1.png"), &png).unwrap();
         std::fs::write(dir.path().join("fake.png"), b"not an image").unwrap();
+        std::fs::write(dir.path().join("bomb.png"), header_only_png(20_000, 20_000)).unwrap();
+
+        let big_bmp = noisy_bmp(2200, 1200);
+        assert!(big_bmp.len() > 5 * 1024 * 1024);
+        std::fs::write(dir.path().join("big.bmp"), &big_bmp).unwrap();
+
         for text in [
             "'截图 1.png'",
             "\"截图 1.png\"",
@@ -267,9 +423,18 @@ mod tests {
         ] {
             let (mime, data) = image(text, dir.path()).unwrap();
             assert_eq!(mime, "image/png", "{text}");
-            assert!(data.starts_with("iVBORw0KGg"));
+            assert_eq!(data, PNG_1X1_B64);
         }
+
+        let (mime, data) = image("big.bmp", dir.path()).unwrap();
+        assert!(mime == "image/jpeg" || mime == "image/png", "mime={mime}");
+        assert!(data.len() < MAX_BASE64_BYTES);
+        let decoded = STANDARD.decode(&data).unwrap();
+        let (w, h) = inspect_dimensions(&decoded).unwrap();
+        assert!(w <= MAX_DIMENSION && h <= MAX_DIMENSION, "{w}x{h}");
+
         assert!(image("fake.png", dir.path()).is_none());
+        assert!(image("bomb.png", dir.path()).is_none());
         assert!(image("截图 1.png", dir.path()).is_none());
         assert!(image("a.png\nb.png", dir.path()).is_none());
     }

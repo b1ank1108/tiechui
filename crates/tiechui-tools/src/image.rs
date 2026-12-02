@@ -1,0 +1,906 @@
+//! Shared image sniffing, EXIF orientation normalization, resizing, and decode memory gating.
+
+use std::borrow::Cow;
+use std::collections::VecDeque;
+use std::fmt;
+use std::io::Cursor;
+use std::sync::{Condvar, LazyLock, Mutex};
+use std::time::Duration;
+
+use base64::{Engine, engine::general_purpose::STANDARD};
+use image::codecs::jpeg::JpegEncoder;
+use image::imageops::FilterType;
+use image::metadata::Orientation;
+use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
+use tokio_util::sync::CancellationToken;
+
+/// Maximum width or height after auto-resizing.
+pub const MAX_DIMENSION: u32 = 2000;
+/// Maximum Base64 payload length (4.5 MiB) accepted for inline images.
+pub const MAX_BASE64_BYTES: usize = 4_718_592;
+/// Default safety cap on raw encoded source bytes before decoding.
+pub const DEFAULT_MAX_SOURCE_BYTES: usize = 50 * 1024 * 1024;
+/// Default maximum estimated decoded RGBA bytes for a single image (256 MiB).
+pub const DEFAULT_MAX_SINGLE_DECODE_BYTES: u64 = 256 * 1024 * 1024;
+/// Default maximum concurrent decoded RGBA bytes across all active decodes (512 MiB).
+pub const DEFAULT_MAX_TOTAL_DECODE_BYTES: u64 = 512 * 1024 * 1024;
+
+const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(25);
+const JPEG_QUALITIES: [u8; 4] = [80, 70, 55, 40];
+
+/// Errors produced while validating, gating, decoding, or re-encoding images.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImageError {
+    Cancelled,
+    UnsupportedFormat,
+    InvalidBase64(String),
+    InvalidImage(String),
+    SourceTooLarge {
+        size: usize,
+        limit: usize,
+    },
+    TooLargeToDecode {
+        width: u32,
+        height: u32,
+        estimated_bytes: u64,
+        limit_bytes: u64,
+    },
+    ConvertFailed,
+    ResizeFailed,
+}
+
+impl fmt::Display for ImageError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Cancelled => f.write_str("Operation aborted"),
+            Self::UnsupportedFormat => f.write_str("unsupported image format"),
+            Self::InvalidBase64(err) => write!(f, "invalid base64 image payload: {err}"),
+            Self::InvalidImage(err) => write!(f, "invalid image data: {err}"),
+            Self::SourceTooLarge { size, limit } => {
+                write!(
+                    f,
+                    "image source size {size} bytes exceeds limit {limit} bytes"
+                )
+            }
+            Self::TooLargeToDecode {
+                width,
+                height,
+                estimated_bytes,
+                limit_bytes,
+            } => write!(
+                f,
+                "image dimensions {width}x{height} require {estimated_bytes} decoded bytes, exceeding decode memory limit {limit_bytes} bytes"
+            ),
+            Self::ConvertFailed => {
+                f.write_str("could not convert image to a supported inline format")
+            }
+            Self::ResizeFailed => {
+                f.write_str("could not resize image below the inline image size limit")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ImageError {}
+
+struct GateState {
+    active_bytes: u64,
+    next_ticket: u64,
+    waiters: VecDeque<u64>,
+}
+
+/// Process-wide concurrent memory budget for image pixel decodes.
+pub struct ImageDecodeGate {
+    max_total_bytes: u64,
+    max_single_bytes: u64,
+    state: Mutex<GateState>,
+    changed: Condvar,
+}
+
+/// RAII permit holding reserved decoded-byte budget until pixel buffers are dropped.
+pub struct DecodePermit<'a> {
+    gate: &'a ImageDecodeGate,
+    bytes: u64,
+}
+
+impl Drop for DecodePermit<'_> {
+    fn drop(&mut self) {
+        let mut state = self.gate.lock_state();
+        state.active_bytes = state.active_bytes.saturating_sub(self.bytes);
+        self.gate.changed.notify_all();
+    }
+}
+
+impl ImageDecodeGate {
+    /// Creates a gate bounding both total concurrent decoded bytes and single-image decoded bytes.
+    pub fn new(max_total_bytes: u64, max_single_bytes: u64) -> Self {
+        Self {
+            max_total_bytes,
+            max_single_bytes,
+            state: Mutex::new(GateState {
+                active_bytes: 0,
+                next_ticket: 0,
+                waiters: VecDeque::new(),
+            }),
+            changed: Condvar::new(),
+        }
+    }
+
+    pub fn active_bytes(&self) -> u64 {
+        self.lock_state().active_bytes
+    }
+
+    /// Checks header dimensions against single-image and total memory caps without reserving budget.
+    pub fn validate_dimensions(&self, width: u32, height: u32) -> Result<u64, ImageError> {
+        if width == 0 || height == 0 {
+            return Err(ImageError::InvalidImage("image has zero dimension".into()));
+        }
+        let estimated = estimated_decoded_bytes(width, height);
+        let limit = self.max_single_bytes.min(self.max_total_bytes);
+        if estimated > limit {
+            return Err(ImageError::TooLargeToDecode {
+                width,
+                height,
+                estimated_bytes: estimated,
+                limit_bytes: limit,
+            });
+        }
+        Ok(estimated)
+    }
+
+    /// Reserves estimated RGBA decode memory in arrival order, rejecting oversized images immediately.
+    pub fn acquire(
+        &self,
+        width: u32,
+        height: u32,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<DecodePermit<'_>, ImageError> {
+        let needed = self.validate_dimensions(width, height)?;
+        let mut state = self.lock_state();
+        if state.waiters.is_empty()
+            && state.active_bytes.saturating_add(needed) <= self.max_total_bytes
+        {
+            state.active_bytes = state.active_bytes.saturating_add(needed);
+            return Ok(DecodePermit {
+                gate: self,
+                bytes: needed,
+            });
+        }
+        let ticket = state.next_ticket;
+        state.next_ticket = state.next_ticket.wrapping_add(1);
+        state.waiters.push_back(ticket);
+        self.wait_for_turn(state, ticket, needed, cancel)
+    }
+
+    fn wait_for_turn(
+        &self,
+        mut state: std::sync::MutexGuard<'_, GateState>,
+        ticket: u64,
+        needed: u64,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<DecodePermit<'_>, ImageError> {
+        loop {
+            if is_cancelled(cancel) {
+                remove_waiter(&mut state, ticket);
+                self.changed.notify_all();
+                return Err(ImageError::Cancelled);
+            }
+            if state.waiters.front() == Some(&ticket)
+                && state.active_bytes.saturating_add(needed) <= self.max_total_bytes
+            {
+                state.waiters.pop_front();
+                state.active_bytes = state.active_bytes.saturating_add(needed);
+                self.changed.notify_all();
+                return Ok(DecodePermit {
+                    gate: self,
+                    bytes: needed,
+                });
+            }
+            state = self.wait_step(state, cancel);
+        }
+    }
+
+    fn wait_step<'a>(
+        &self,
+        state: std::sync::MutexGuard<'a, GateState>,
+        cancel: Option<&CancellationToken>,
+    ) -> std::sync::MutexGuard<'a, GateState> {
+        if cancel.is_some() {
+            self.changed
+                .wait_timeout(state, CANCEL_POLL_INTERVAL)
+                .unwrap_or_else(|e| e.into_inner())
+                .0
+        } else {
+            self.changed.wait(state).unwrap_or_else(|e| e.into_inner())
+        }
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, GateState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+fn remove_waiter(state: &mut GateState, ticket: u64) {
+    if let Some(pos) = state.waiters.iter().position(|id| *id == ticket) {
+        state.waiters.remove(pos);
+    }
+}
+
+static DEFAULT_DECODE_GATE: LazyLock<ImageDecodeGate> = LazyLock::new(|| {
+    ImageDecodeGate::new(
+        DEFAULT_MAX_TOTAL_DECODE_BYTES,
+        DEFAULT_MAX_SINGLE_DECODE_BYTES,
+    )
+});
+
+/// Returns the shared process-wide image decode memory gate.
+pub fn default_decode_gate() -> &'static ImageDecodeGate {
+    &DEFAULT_DECODE_GATE
+}
+
+/// Estimates uncompressed RGBA8 memory for an image with the given dimensions.
+pub fn estimated_decoded_bytes(width: u32, height: u32) -> u64 {
+    u64::from(width)
+        .saturating_mul(u64::from(height))
+        .saturating_mul(4)
+}
+
+/// Returns the Base64-encoded length for `raw_len` bytes using standard padded encoding.
+pub fn base64_encoded_len(raw_len: usize) -> usize {
+    raw_len.div_ceil(3).saturating_mul(4)
+}
+
+/// Options controlling image validation, resizing, and memory gating.
+#[derive(Clone, Copy)]
+pub struct ProcessOptions<'a> {
+    pub auto_resize: bool,
+    pub max_source_bytes: Option<usize>,
+    pub gate: &'a ImageDecodeGate,
+}
+
+impl Default for ProcessOptions<'static> {
+    fn default() -> Self {
+        Self {
+            auto_resize: true,
+            max_source_bytes: Some(DEFAULT_MAX_SOURCE_BYTES),
+            gate: default_decode_gate(),
+        }
+    }
+}
+
+/// Normalized image bytes and metadata returned by [`process_image_bytes`] / [`process_image_base64`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessedImage {
+    pub mime_type: &'static str,
+    pub bytes: Vec<u8>,
+    pub original_dimensions: Option<(u32, u32)>,
+    pub output_dimensions: Option<(u32, u32)>,
+    pub converted_from: Option<&'static str>,
+    pub reencoded_for_limit: bool,
+    pub orientation_applied: bool,
+}
+
+impl ProcessedImage {
+    fn passthrough(
+        mime_type: &'static str,
+        bytes: Vec<u8>,
+        dimensions: Option<(u32, u32)>,
+    ) -> Self {
+        Self {
+            mime_type,
+            bytes,
+            original_dimensions: dimensions,
+            output_dimensions: dimensions,
+            converted_from: None,
+            reencoded_for_limit: false,
+            orientation_applied: false,
+        }
+    }
+
+    pub fn into_mime_and_base64(self) -> (String, String) {
+        (self.mime_type.to_owned(), STANDARD.encode(self.bytes))
+    }
+}
+
+/// Sniffs supported inline image formats from magic bytes (JPEG, non-APNG PNG, GIF, WEBP, BMP).
+pub fn sniff_mime(bytes: &[u8]) -> Option<&'static str> {
+    // Reject JPEG-LS (0xFF 0xD8 0xFF 0xF7), which standard decoders and providers do not support.
+    if bytes.starts_with(&[255, 216, 255]) && bytes.get(3) != Some(&247) {
+        return Some("image/jpeg");
+    }
+    if is_non_apng_png(bytes) {
+        return Some("image/png");
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some("image/gif");
+    }
+    if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        return Some("image/webp");
+    }
+    if is_valid_bmp(bytes) {
+        return Some("image/bmp");
+    }
+    None
+}
+
+fn is_non_apng_png(bytes: &[u8]) -> bool {
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR") {
+        return false;
+    }
+    let mut at = 8usize;
+    while at + 8 <= bytes.len() {
+        let Some(len_bytes) = bytes.get(at..at + 4) else {
+            return false;
+        };
+        let Ok(arr) = len_bytes.try_into() else {
+            return false;
+        };
+        let length = u32::from_be_bytes(arr) as usize;
+        let kind = &bytes[at + 4..at + 8];
+        if kind == b"acTL" {
+            return false;
+        }
+        if kind == b"IDAT" {
+            break;
+        }
+        let Some(next) = at.checked_add(length).and_then(|v| v.checked_add(12)) else {
+            return false;
+        };
+        at = next;
+    }
+    true
+}
+
+fn is_valid_bmp(bytes: &[u8]) -> bool {
+    if !bytes.starts_with(b"BM") || bytes.len() < 26 {
+        return false;
+    }
+    let size = u32_le(bytes, 2);
+    let offset = u32_le(bytes, 10);
+    let header = u32_le(bytes, 14);
+    let valid_bounds =
+        (size == 0 || (size >= 26 && offset < size)) && u64::from(offset) >= 14 + u64::from(header);
+    valid_bounds
+        && bmp_planes_and_bits(bytes, header)
+            .is_some_and(|(planes, bits)| planes == 1 && [1, 4, 8, 16, 24, 32].contains(&bits))
+}
+
+fn bmp_planes_and_bits(bytes: &[u8], header: u32) -> Option<(u16, u16)> {
+    if header == 12 {
+        Some((u16_le(bytes, 22), u16_le(bytes, 24)))
+    } else if (40..=124).contains(&header) && bytes.len() >= 30 {
+        Some((u16_le(bytes, 26), u16_le(bytes, 28)))
+    } else {
+        None
+    }
+}
+
+fn u16_le(bytes: &[u8], at: usize) -> u16 {
+    u16::from_le_bytes([bytes[at], bytes[at + 1]])
+}
+
+fn u32_le(bytes: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+}
+
+/// Reads image dimensions from the header only, without decoding pixel buffers.
+pub fn inspect_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    let mut reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    reader.no_limits();
+    let (width, height) = reader.into_dimensions().ok()?;
+    (width > 0 && height > 0).then_some((width, height))
+}
+
+struct ImageHeader {
+    width: u32,
+    height: u32,
+    orientation: Orientation,
+}
+
+impl ImageHeader {
+    fn oriented_dimensions(&self) -> (u32, u32) {
+        if swaps_axes(self.orientation) {
+            (self.height, self.width)
+        } else {
+            (self.width, self.height)
+        }
+    }
+}
+
+fn swaps_axes(orientation: Orientation) -> bool {
+    matches!(
+        orientation,
+        Orientation::Rotate90
+            | Orientation::Rotate270
+            | Orientation::Rotate90FlipH
+            | Orientation::Rotate270FlipH
+    )
+}
+
+fn inspect_header(bytes: &[u8]) -> Result<ImageHeader, ImageError> {
+    let mut reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|err| ImageError::InvalidImage(err.to_string()))?;
+    reader.no_limits();
+    let mut decoder = reader
+        .into_decoder()
+        .map_err(|err| ImageError::InvalidImage(err.to_string()))?;
+    let (width, height) = decoder.dimensions();
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    Ok(ImageHeader {
+        width,
+        height,
+        orientation,
+    })
+}
+
+/// Decodes, gates, applies EXIF orientation, converts BMP, and resizes/re-encodes base64 image data.
+pub fn process_image_base64(
+    base64_data: &str,
+    cancel: Option<&CancellationToken>,
+    options: ProcessOptions<'_>,
+) -> Result<ProcessedImage, ImageError> {
+    check_cancel(cancel)?;
+    let trimmed = base64_data.trim();
+    if let Some(limit) = options.max_source_bytes {
+        let max_encoded = base64_encoded_len(limit);
+        if trimmed.len() > max_encoded {
+            return Err(ImageError::SourceTooLarge {
+                size: trimmed.len() / 4 * 3,
+                limit,
+            });
+        }
+    }
+    let bytes = STANDARD
+        .decode(trimmed)
+        .map_err(|err| ImageError::InvalidBase64(err.to_string()))?;
+    process_image_bytes(bytes, cancel, options)
+}
+
+/// Validates, gates, applies EXIF orientation, converts BMP, and resizes/re-encodes image bytes.
+pub fn process_image_bytes(
+    bytes: Vec<u8>,
+    cancel: Option<&CancellationToken>,
+    options: ProcessOptions<'_>,
+) -> Result<ProcessedImage, ImageError> {
+    check_cancel(cancel)?;
+    check_source_limit(bytes.len(), options.max_source_bytes)?;
+    let mime = sniff_mime(&bytes).ok_or(ImageError::UnsupportedFormat)?;
+    if !options.auto_resize && mime != "image/bmp" {
+        return Ok(ProcessedImage::passthrough(mime, bytes, None));
+    }
+    let header = inspect_header(&bytes)?;
+    options
+        .gate
+        .validate_dimensions(header.width, header.height)?;
+    let oriented = header.oriented_dimensions();
+    if !needs_pixel_decode(mime, &header, bytes.len(), options.auto_resize) {
+        return Ok(ProcessedImage::passthrough(mime, bytes, Some(oriented)));
+    }
+    decode_and_reencode(&bytes, mime, &header, cancel, options)
+}
+
+fn check_source_limit(size: usize, limit: Option<usize>) -> Result<(), ImageError> {
+    if let Some(limit) = limit
+        && size > limit
+    {
+        return Err(ImageError::SourceTooLarge { size, limit });
+    }
+    Ok(())
+}
+
+fn needs_pixel_decode(mime: &str, header: &ImageHeader, raw_len: usize, auto_resize: bool) -> bool {
+    let (w, h) = header.oriented_dimensions();
+    mime == "image/bmp"
+        || header.orientation != Orientation::NoTransforms
+        || (auto_resize && exceeds_inline_limits(w, h, raw_len))
+}
+
+fn decode_and_reencode(
+    bytes: &[u8],
+    mime: &'static str,
+    header: &ImageHeader,
+    cancel: Option<&CancellationToken>,
+    options: ProcessOptions<'_>,
+) -> Result<ProcessedImage, ImageError> {
+    let _permit = options.gate.acquire(header.width, header.height, cancel)?;
+    check_cancel(cancel)?;
+    let image = decode_oriented(bytes, header)?;
+    reencode_decoded(
+        image,
+        mime,
+        header.orientation != Orientation::NoTransforms,
+        options.auto_resize,
+        bytes.len(),
+        cancel,
+    )
+}
+
+fn exceeds_inline_limits(width: u32, height: u32, raw_len: usize) -> bool {
+    width > MAX_DIMENSION
+        || height > MAX_DIMENSION
+        || base64_encoded_len(raw_len) >= MAX_BASE64_BYTES
+}
+
+fn decode_oriented(bytes: &[u8], header: &ImageHeader) -> Result<DynamicImage, ImageError> {
+    let mut reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|err| ImageError::InvalidImage(err.to_string()))?;
+    let mut limits = Limits::default();
+    limits.max_alloc = Some(
+        estimated_decoded_bytes(header.width, header.height)
+            .saturating_mul(4)
+            .max(64 * 1024 * 1024),
+    );
+    reader.limits(limits);
+    let decoder = reader
+        .into_decoder()
+        .map_err(|err| ImageError::InvalidImage(err.to_string()))?;
+    let mut image = DynamicImage::from_decoder(decoder)
+        .map_err(|err| ImageError::InvalidImage(err.to_string()))?;
+    image.apply_orientation(header.orientation);
+    Ok(DynamicImage::ImageRgba8(image.to_rgba8()))
+}
+
+fn reencode_decoded(
+    image: DynamicImage,
+    source_mime: &'static str,
+    orientation_applied: bool,
+    auto_resize: bool,
+    source_len: usize,
+    cancel: Option<&CancellationToken>,
+) -> Result<ProcessedImage, ImageError> {
+    let (width, height) = (image.width(), image.height());
+    let converted_from = (source_mime == "image/bmp").then_some(source_mime);
+    if converted_from.is_some() {
+        let png_bytes = encode_png(&image).ok_or(ImageError::ConvertFailed)?;
+        if !auto_resize || !exceeds_inline_limits(width, height, png_bytes.len()) {
+            return Ok(ProcessedImage {
+                mime_type: "image/png",
+                bytes: png_bytes,
+                original_dimensions: Some((width, height)),
+                output_dimensions: Some((width, height)),
+                converted_from,
+                reencoded_for_limit: false,
+                orientation_applied,
+            });
+        }
+    }
+    let encoded = encode_fit_loop(&image, cancel)?;
+    let (out_w, out_h) = encoded.dimensions;
+    let reencoded_for_limit =
+        (out_w, out_h) != (width, height) || exceeds_inline_limits(width, height, source_len);
+    Ok(ProcessedImage {
+        mime_type: encoded.mime_type,
+        bytes: encoded.bytes,
+        original_dimensions: Some((width, height)),
+        output_dimensions: Some((out_w, out_h)),
+        converted_from,
+        reencoded_for_limit,
+        orientation_applied,
+    })
+}
+
+struct EncodedCandidate {
+    bytes: Vec<u8>,
+    mime_type: &'static str,
+    dimensions: (u32, u32),
+}
+
+fn fit_dimensions(width: u32, height: u32) -> (u32, u32) {
+    let (mut w, mut h) = (width, height);
+    if w > MAX_DIMENSION {
+        h = ((h as f64 * f64::from(MAX_DIMENSION) / w as f64).round() as u32).max(1);
+        w = MAX_DIMENSION;
+    }
+    if h > MAX_DIMENSION {
+        w = ((w as f64 * f64::from(MAX_DIMENSION) / h as f64).round() as u32).max(1);
+        h = MAX_DIMENSION;
+    }
+    (w, h)
+}
+
+fn encode_fit_loop(
+    image: &DynamicImage,
+    cancel: Option<&CancellationToken>,
+) -> Result<EncodedCandidate, ImageError> {
+    let (orig_w, orig_h) = (image.width(), image.height());
+    let (mut w, mut h) = fit_dimensions(orig_w, orig_h);
+    loop {
+        check_cancel(cancel)?;
+        let candidate = if (w, h) == (orig_w, orig_h) {
+            Cow::Borrowed(image)
+        } else {
+            Cow::Owned(image.resize_exact(w, h, FilterType::Lanczos3))
+        };
+        if let Some((bytes, mime_type)) = encode_under_limit(candidate.as_ref(), cancel)? {
+            return Ok(EncodedCandidate {
+                bytes,
+                mime_type,
+                dimensions: (w, h),
+            });
+        }
+        if w == 1 && h == 1 {
+            return Err(ImageError::ResizeFailed);
+        }
+        w = ((w as f64 * 0.75).floor() as u32).max(1);
+        h = ((h as f64 * 0.75).floor() as u32).max(1);
+    }
+}
+
+fn encode_under_limit(
+    image: &DynamicImage,
+    cancel: Option<&CancellationToken>,
+) -> Result<Option<(Vec<u8>, &'static str)>, ImageError> {
+    if let Some(bytes) = encode_png(image)
+        && base64_encoded_len(bytes.len()) < MAX_BASE64_BYTES
+    {
+        return Ok(Some((bytes, "image/png")));
+    }
+    let rgb = image.to_rgb8();
+    for quality in JPEG_QUALITIES {
+        check_cancel(cancel)?;
+        let mut bytes = Vec::new();
+        if JpegEncoder::new_with_quality(&mut bytes, quality)
+            .encode_image(&rgb)
+            .is_ok()
+            && base64_encoded_len(bytes.len()) < MAX_BASE64_BYTES
+        {
+            return Ok(Some((bytes, "image/jpeg")));
+        }
+    }
+    Ok(None)
+}
+
+fn encode_png(image: &DynamicImage) -> Option<Vec<u8>> {
+    let mut bytes = Cursor::new(Vec::new());
+    image.write_to(&mut bytes, ImageFormat::Png).ok()?;
+    Some(bytes.into_inner())
+}
+
+fn is_cancelled(cancel: Option<&CancellationToken>) -> bool {
+    cancel.is_some_and(CancellationToken::is_cancelled)
+}
+
+fn check_cancel(cancel: Option<&CancellationToken>) -> Result<(), ImageError> {
+    if is_cancelled(cancel) {
+        Err(ImageError::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+
+    use image::{ImageBuffer, Rgb, RgbImage};
+
+    use super::*;
+
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = 0xffff_ffffu32;
+        for &b in bytes {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xedb8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+
+    fn png_chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(12 + data.len());
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(data);
+        let mut crc_input = Vec::with_capacity(4 + data.len());
+        crc_input.extend_from_slice(kind);
+        crc_input.extend_from_slice(data);
+        out.extend_from_slice(&crc32(&crc_input).to_be_bytes());
+        out
+    }
+
+    fn header_only_png(width: u32, height: u32) -> Vec<u8> {
+        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+        bytes.extend_from_slice(&png_chunk(b"IHDR", &ihdr));
+        bytes.extend_from_slice(&png_chunk(b"IDAT", &[0x78, 0x01]));
+        bytes
+    }
+
+    fn jpeg_with_exif_orientation(img: &RgbImage, orientation: u16) -> Vec<u8> {
+        let mut raw = Vec::new();
+        JpegEncoder::new_with_quality(&mut raw, 95)
+            .encode_image(img)
+            .unwrap();
+        // Minimal TIFF-in-APP1 EXIF segment carrying tag 0x0112 (Orientation).
+        let mut exif = Vec::new();
+        exif.extend_from_slice(b"Exif\0\0");
+        exif.extend_from_slice(b"MM");
+        exif.extend_from_slice(&42u16.to_be_bytes());
+        exif.extend_from_slice(&8u32.to_be_bytes());
+        exif.extend_from_slice(&1u16.to_be_bytes());
+        exif.extend_from_slice(&0x0112u16.to_be_bytes());
+        exif.extend_from_slice(&3u16.to_be_bytes());
+        exif.extend_from_slice(&1u32.to_be_bytes());
+        exif.extend_from_slice(&orientation.to_be_bytes());
+        exif.extend_from_slice(&0u16.to_be_bytes());
+        exif.extend_from_slice(&0u32.to_be_bytes());
+
+        let mut out = Vec::with_capacity(raw.len() + exif.len() + 4);
+        out.extend_from_slice(&raw[..2]);
+        out.extend_from_slice(&[0xff, 0xe1]);
+        out.extend_from_slice(&((exif.len() + 2) as u16).to_be_bytes());
+        out.extend_from_slice(&exif);
+        out.extend_from_slice(&raw[2..]);
+        out
+    }
+
+    #[test]
+    fn sniff_mime_rejects_apng_and_jpegls_while_accepting_supported_formats() {
+        let valid_png = header_only_png(16, 16);
+        assert_eq!(sniff_mime(&valid_png), Some("image/png"));
+
+        let mut apng = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&1u32.to_be_bytes());
+        ihdr.extend_from_slice(&1u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        apng.extend_from_slice(&png_chunk(b"IHDR", &ihdr));
+        apng.extend_from_slice(&png_chunk(b"acTL", &[0, 0, 0, 2, 0, 0, 0, 0]));
+        assert_eq!(sniff_mime(&apng), None);
+
+        assert_eq!(sniff_mime(&[0xff, 0xd8, 0xff, 0xe0]), Some("image/jpeg"));
+        assert_eq!(sniff_mime(&[0xff, 0xd8, 0xff, 0xf7]), None);
+        assert_eq!(sniff_mime(b"GIF89a"), Some("image/gif"));
+        assert_eq!(sniff_mime(b"RIFF1234WEBP"), Some("image/webp"));
+    }
+
+    #[test]
+    fn inspect_dimensions_reads_header_without_decoding_pixels() {
+        let bomb = header_only_png(20_000, 20_000);
+        assert_eq!(inspect_dimensions(&bomb), Some((20_000, 20_000)));
+    }
+
+    #[test]
+    fn decode_gate_rejects_pixel_bomb_immediately_before_pixel_decode() {
+        let bomb = header_only_png(20_000, 20_000);
+        let err = process_image_bytes(bomb, None, ProcessOptions::default()).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ImageError::TooLargeToDecode {
+                    width: 20_000,
+                    height: 20_000,
+                    ..
+                }
+            ),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn decode_gate_queues_concurrent_callers_within_budget_and_supports_cancel() {
+        let gate = Arc::new(ImageDecodeGate::new(1_000, 800));
+        assert!(matches!(
+            gate.acquire(15, 15, None),
+            Err(ImageError::TooLargeToDecode { .. })
+        ));
+
+        let p1 = gate.acquire(10, 10, None).unwrap();
+        let p2 = gate.acquire(10, 10, None).unwrap();
+        assert_eq!(gate.active_bytes(), 800);
+
+        let acquired = Arc::new(AtomicBool::new(false));
+        let gate_bg = Arc::clone(&gate);
+        let acquired_bg = Arc::clone(&acquired);
+        let handle = thread::spawn(move || {
+            let permit = gate_bg.acquire(10, 10, None).unwrap();
+            acquired_bg.store(true, Ordering::SeqCst);
+            drop(permit);
+        });
+
+        thread::sleep(Duration::from_millis(40));
+        assert!(!acquired.load(Ordering::SeqCst));
+
+        drop(p1);
+        handle.join().unwrap();
+        assert!(acquired.load(Ordering::SeqCst));
+        assert_eq!(gate.active_bytes(), 400);
+
+        let p3 = gate.acquire(10, 10, None).unwrap();
+        assert_eq!(gate.active_bytes(), 800);
+        let cancel = CancellationToken::new();
+        let cancel_bg = cancel.clone();
+        let gate_cancel = Arc::clone(&gate);
+        let cancel_handle =
+            thread::spawn(move || gate_cancel.acquire(10, 10, Some(&cancel_bg)).is_err());
+        thread::sleep(Duration::from_millis(40));
+        cancel.cancel();
+        assert!(cancel_handle.join().unwrap());
+        drop(p2);
+        drop(p3);
+        assert_eq!(gate.active_bytes(), 0);
+    }
+
+    #[test]
+    fn exif_orientation_rotates_even_small_jpeg_and_moves_corner_marker() {
+        let mut img: RgbImage = ImageBuffer::from_pixel(80, 40, Rgb([0, 0, 255]));
+        for y in 0..10 {
+            for x in 0..10 {
+                img.put_pixel(x, y, Rgb([255, 0, 0]));
+            }
+        }
+        let jpeg = jpeg_with_exif_orientation(&img, 6);
+        let processed = process_image_bytes(jpeg, None, ProcessOptions::default()).unwrap();
+        assert!(processed.orientation_applied);
+        assert_eq!(processed.output_dimensions, Some((40, 80)));
+
+        let decoded = image::load_from_memory(&processed.bytes).unwrap().to_rgb8();
+        assert_eq!(decoded.dimensions(), (40, 80));
+        let top_right = decoded.get_pixel(35, 5);
+        assert!(
+            top_right[0] > 200 && top_right[2] < 60,
+            "top_right={top_right:?}"
+        );
+        let top_left = decoded.get_pixel(5, 5);
+        assert!(
+            top_left[2] > 200 && top_left[0] < 60,
+            "top_left={top_left:?}"
+        );
+    }
+
+    #[test]
+    fn oversized_noisy_exif_jpeg_is_rotated_resized_and_compressed_under_limit() {
+        let (w, h) = (2400u32, 1600u32);
+        let mut img: RgbImage = ImageBuffer::new(w, h);
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        for y in 0..h {
+            for x in 0..w {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let r = (seed >> 56) as u8;
+                let g = (seed >> 48) as u8;
+                let b = (seed >> 40) as u8;
+                img.put_pixel(x, y, Rgb([r, g, b]));
+            }
+        }
+        for y in 0..120 {
+            for x in 0..120 {
+                img.put_pixel(x, y, Rgb([255, 0, 0]));
+            }
+        }
+        let jpeg = jpeg_with_exif_orientation(&img, 6);
+        let processed = process_image_bytes(jpeg, None, ProcessOptions::default()).unwrap();
+        assert!(processed.orientation_applied);
+        assert!(processed.reencoded_for_limit);
+        let (out_w, out_h) = processed.output_dimensions.unwrap();
+        assert!(out_w <= MAX_DIMENSION && out_h <= MAX_DIMENSION);
+        assert!(
+            out_h > out_w,
+            "expected portrait after 90 CW rotation, got {out_w}x{out_h}"
+        );
+        assert!(base64_encoded_len(processed.bytes.len()) < MAX_BASE64_BYTES);
+
+        let decoded = image::load_from_memory(&processed.bytes).unwrap().to_rgb8();
+        assert_eq!(decoded.dimensions(), (out_w, out_h));
+        let marker = decoded.get_pixel(out_w - 30, 30);
+        assert!(
+            marker[0] > 200 && marker[1] < 50 && marker[2] < 50,
+            "marker={marker:?}"
+        );
+    }
+}
