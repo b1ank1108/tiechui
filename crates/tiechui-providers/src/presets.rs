@@ -46,7 +46,6 @@ pub fn default_thinking_for_wire(id: &str, wire: Wire) -> Thinking {
     gemini_thinking_for_bare(&normalized_gemini_name(id))
 }
 
-/// Applies wire-specific thinking defaults to `model` without changing other wires.
 pub fn apply_wire_defaults(model: &mut ModelConfig, wire: Wire) {
     if wire != Wire::GoogleGemini {
         return;

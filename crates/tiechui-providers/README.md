@@ -230,32 +230,51 @@ stream error.
 
 `google-gemini` posts to `{base}/models/{model}:streamGenerateContent?alt=sse`
 (or `{base}/{model}:streamGenerateContent?alt=sse` when the model ID already
-starts with `models/` or `tunedModels/`). `base_url` defaults to
+starts with `models/` or `tunedModels/`). Model IDs are validated as a single
+segment (or `models/<seg>` / `tunedModels/<seg>`) and reject percent-encoded
+separators or dot segments. `base_url` defaults to
 `https://generativelanguage.googleapis.com` and appends `/v1beta` unless the
 path already ends with `/v1`, `/v1beta`, `/v1beta1`, `/v1alpha` or contains
 `/publishers/google`. Ending `base_url` with `#` uses the exact URL (allowing
-only `?alt=sse`). Requests send `x-goog-api-key` by default and switch to
-`Authorization: Bearer` when the host is `aiplatform.googleapis.com` (or its
-subdomains or regional `*-aiplatform.googleapis.com` hosts) or the path contains
-`/publishers/google`. `list_models` queries `GET {base}/models?pageSize=1000`,
-strips the `models/` prefix, sorts, and deduplicates model IDs; `#` URLs derive
-`/models` only from paths ending in `/models` or `/models/{id}:streamGenerateContent`.
+only `?alt=sse`), rejects sharing that endpoint across multiple models, and
+enforces that the configured model matches any model named in the path.
+Requests send `x-goog-api-key` for Google AI Studio, standard gateways, and
+official Vertex Express endpoints (`aiplatform.googleapis.com` under
+`/publishers/google` without `/projects/`); standard Vertex endpoints send
+`Authorization: Bearer`. `list_models` paginates via `nextPageToken`, queries
+`GET {base}/models?pageSize=1000` on AI Studio / gateways or
+`GET {prefix}/v1beta1/publishers/google/models?pageSize=1000` on Vertex,
+accepts both `models` and `publisherModels`, strips `publishers/google/models/`
+and `models/`, and sorts and deduplicates results.
 
 System messages fold into `systemInstruction.parts`, user images encode as
 `inlineData`, and tools encode as `tools[0].functionDeclarations` with
 `parametersJsonSchema`. `functionCall` and `functionResponse` parts omit `id`
 to satisfy the Gemini Protobuf schema; consecutive tool results merge into one
-`user` content turn with tool-result images appended after the responses.
+`user` content turn ordered by original `functionCall` slots so same-name
+parallel calls cannot swap. Gemini 3+ models nest tool-result images in each
+`functionResponse.parts`; older models append them after the responses grouped
+by per-call labels.
 Stream decoding accepts `thought: true` thinking parts, text, and
-`functionCall` parts, synthesizes `call_gemini_<n>` IDs with a per-provider
-atomic sequence plus history collision checks, and stores `thoughtSignature` in
-block `opaque` data for verbatim replay on thinking, text, and `functionCall`
-parts. Budget reasoning models emit `generationConfig.thinkingConfig` with
-`thinkingBudget` and disable thinking with `thinkingBudget: 0` when reasoning
-is absent unless `thinking_levels.off = false`; adaptive models emit uppercase
-`thinkingLevel` and omit `thinkingConfig` when reasoning is absent and unmapped.
-`usageMetadata` maps cached prompt tokens to `cache_read` and adds
-`thoughtsTokenCount` to `output` alongside `reasoning`.
+`functionCall` parts, synthesizes attempt-unique `call_gemini_<attempt>_<seq>`
+IDs, treats `thoughtSignature` as a part boundary (preserving standalone empty
+text signature parts without merging or overwriting), and validates Base64
+signatures on outbound replay. When switching mid-tool-turn from another model
+to Gemini 3+ or an adaptive model, `replay::prepare` marks foreign calls and
+the encoder sets `skip_thought_signature_validator` on only the first
+`functionCall` of each current-turn model step. Budget reasoning models emit
+`generationConfig.thinkingConfig` with `thinkingBudget`, clamp positive budgets
+to each Gemini 2.5 model's legal range (falling back to `-1` auto when room is
+below minimum), and disable thinking with `thinkingBudget: 0` when reasoning is
+absent unless `thinking_levels.off = false` or the model is `gemini-2.5-pro`;
+adaptive models emit uppercase `thinkingLevel` and omit `thinkingConfig` when
+reasoning is absent and unmapped. `usageMetadata` merges sparse chunks per
+field, maps cached prompt tokens to `cache_read`, and adds `thoughtsTokenCount`
+to `output` alongside `reasoning`. Streams emit `Finish` immediately once both
+a terminal `finishReason` (`STOP`, `MAX_TOKENS`, or `CONTINUATION` mapped to
+`Length`) and complete usage arrive, without waiting for EOF. `RESOURCE_EXHAUSTED`
+prioritizes `google.rpc.RetryInfo` (propagating `retryDelay`) and
+`ErrorInfo`/`QuotaFailure` before treating an error as terminal billing.
 
 ## Limitations
 
