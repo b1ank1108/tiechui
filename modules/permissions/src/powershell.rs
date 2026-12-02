@@ -149,9 +149,6 @@ const READ_ONLY_SPECS: &[(&[&str], ReadOnlySpec)] = &[
                 "-readcount",
                 "-encoding",
                 "-delimiter",
-                "-filter",
-                "-include",
-                "-exclude",
             ],
             switch_flags: &["-raw", "-force", "-asbytestream"],
         },
@@ -222,14 +219,7 @@ const READ_ONLY_SPECS: &[(&[&str], ReadOnlySpec)] = &[
             kind: ReadOnlyKind::SelectString,
             allow_as_tail: true,
             path_flags: &["-path", "-literalpath", "-lp"],
-            value_flags: &[
-                "-pattern",
-                "-encoding",
-                "-context",
-                "-include",
-                "-exclude",
-                "-culture",
-            ],
+            value_flags: &["-pattern", "-encoding", "-context", "-culture"],
             switch_flags: &[
                 "-simplematch",
                 "-casesensitive",
@@ -500,6 +490,12 @@ struct InspectCtx<'a> {
     program: &'a mut Program,
 }
 
+#[derive(Default)]
+pub(crate) struct WrapperOutcome {
+    pub read_only: bool,
+    pub fallback: Option<(String, PathBuf)>,
+}
+
 pub(crate) fn inspect_standalone(
     command: &str,
     cwd: &Path,
@@ -507,14 +503,13 @@ pub(crate) fn inspect_standalone(
     cancel: &CancellationToken,
     program: &mut Program,
     depth: usize,
-) -> Result<(), ToolError> {
+) -> Result<bool, ToolError> {
     let mut ctx = InspectCtx {
         home,
         cancel,
         program,
     };
-    let _ = inspect_script_with_result(command, cwd, &mut ctx, depth, true)?;
-    Ok(())
+    inspect_script_with_result(command, cwd, &mut ctx, depth, true)
 }
 
 pub(crate) fn inspect_wrapper_words(
@@ -525,7 +520,7 @@ pub(crate) fn inspect_wrapper_words(
     program: &mut Program,
     depth: usize,
     has_env: bool,
-) -> Result<bool, ToolError> {
+) -> Result<WrapperOutcome, ToolError> {
     let mut ctx = InspectCtx {
         home,
         cancel,
@@ -540,19 +535,23 @@ fn inspect_wrapper_ctx(
     ctx: &mut InspectCtx<'_>,
     depth: usize,
     has_env: bool,
-) -> Result<bool, ToolError> {
+) -> Result<WrapperOutcome, ToolError> {
     let Some((_, rest)) = words.split_first() else {
-        return Ok(false);
+        return Ok(WrapperOutcome::default());
     };
     let parsed = parse_wrapper_args(rest);
     let inner_cwd = apply_wrapper_working_dir(&parsed, cwd, ctx)?;
-    let Some(payload) = &parsed.payload else {
-        return Ok(false);
-    };
     let allow_fast_pass = allow_wrapper_fast_pass(&parsed, depth, has_env);
+    let Some(payload) = parsed.payload else {
+        return Ok(WrapperOutcome::default());
+    };
     let inner_ro =
-        inspect_script_with_result(payload, &inner_cwd, ctx, depth + 1, allow_fast_pass)?;
-    Ok(allow_fast_pass && inner_ro)
+        inspect_script_with_result(&payload, &inner_cwd, ctx, depth + 1, allow_fast_pass)?;
+    let read_only = allow_fast_pass && inner_ro;
+    Ok(WrapperOutcome {
+        read_only,
+        fallback: (!read_only).then_some((payload, inner_cwd)),
+    })
 }
 
 fn apply_wrapper_working_dir(
@@ -1411,15 +1410,7 @@ fn step_statement_token(
 }
 
 fn is_script_read_only(parsed: &ParsedScript) -> bool {
-    if parsed.statements.is_empty() {
-        return false;
-    }
-    if parsed.statements.len() == 1
-        && let Some(path) = dotnet_read_all_text_path(&parsed.statements[0].raw)
-    {
-        return validate_path_operand(&path, true).is_some();
-    }
-    if parsed.unsafe_syntax || !parsed.single_pipeline {
+    if parsed.statements.is_empty() || parsed.unsafe_syntax || !parsed.single_pipeline {
         return false;
     }
     parsed
@@ -1482,10 +1473,53 @@ fn native_git_arg(group: &ArgGroup) -> Option<String> {
         return None;
     };
     let lit = word.literal.as_deref()?;
-    if word.has_unsafe || lit == "--no-index" || lit.starts_with('@') || is_unc_path(lit) {
+    if word.has_unsafe
+        || lit.starts_with('@')
+        || is_disallowed_git_flag(lit)
+        || is_external_git_arg(lit)
+    {
         return None;
     }
     Some(lit.to_owned())
+}
+
+fn is_disallowed_git_flag(lit: &str) -> bool {
+    if lit.starts_with("-C") {
+        return true;
+    }
+    let name = lit.split_once('=').map_or(lit, |(flag, _)| flag);
+    name.strip_prefix("--").is_some_and(|long| {
+        !long.is_empty()
+            && ["git-dir", "work-tree", "no-index"]
+                .iter()
+                .any(|flag| flag.starts_with(long))
+    })
+}
+
+fn is_external_git_arg(lit: &str) -> bool {
+    if is_external_git_path(lit) {
+        return true;
+    }
+    if let Some((_, val)) = lit.starts_with('-').then(|| lit.split_once('=')).flatten() {
+        return is_external_git_path(val);
+    }
+    let bytes = lit.as_bytes();
+    bytes.len() > 2
+        && bytes[0] == b'-'
+        && bytes[1].is_ascii_alphabetic()
+        && is_external_git_path(&lit[2..])
+}
+
+fn is_external_git_path(value: &str) -> bool {
+    is_unc_path(value)
+        || value.starts_with(['/', '\\', '~'])
+        || has_windows_drive_prefix(value)
+        || value.split(['/', '\\']).any(|seg| seg == "..")
+}
+
+fn has_windows_drive_prefix(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
 }
 
 fn validate_read_only_args(spec: &ReadOnlySpec, args: &[ArgGroup], is_source: bool) -> bool {

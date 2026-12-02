@@ -61,7 +61,7 @@ struct Inspector<'a> {
 }
 
 impl Inspector<'_> {
-    fn parse(&mut self, source: &str, cwd: &Path, depth: usize) -> Result<(), ToolError> {
+    fn check_limits(&mut self, source: &str, depth: usize) -> Result<(), ToolError> {
         super::check(self.cancel)?;
         self.expansions += 1;
         if depth >= 32 || self.expansions > 256 || source.len() > 256 * 1024 {
@@ -69,16 +69,34 @@ impl Inspector<'_> {
                 "Permission shell inspection limit reached".into(),
             ));
         }
-        if crate::powershell::looks_like_powershell(source) {
-            return crate::powershell::inspect_standalone(
+        Ok(())
+    }
+
+    fn parse(&mut self, source: &str, cwd: &Path, depth: usize) -> Result<(), ToolError> {
+        self.check_limits(source, depth)?;
+        let ps = crate::powershell::looks_like_powershell(source);
+        if ps
+            && crate::powershell::inspect_standalone(
                 source,
                 cwd,
                 self.home,
                 self.cancel,
                 &mut self.program,
                 depth,
-            );
+            )?
+        {
+            return Ok(());
         }
+        self.inspect_posix(source, cwd, depth, ps)
+    }
+
+    fn inspect_posix(
+        &mut self,
+        source: &str,
+        cwd: &Path,
+        depth: usize,
+        skip_ps: bool,
+    ) -> Result<(), ToolError> {
         let mut progress = |_: &tree_sitter::ParseState| self.cancel.is_cancelled();
         let tree = self
             .parser
@@ -90,7 +108,7 @@ impl Inspector<'_> {
             .ok_or_else(|| ToolError("Permission shell parser unavailable".into()))?;
         self.program.unresolved |= tree.root_node().has_error();
         let mut cwd = cwd.to_owned();
-        self.walk(tree.root_node(), source, &mut cwd, depth)?;
+        self.walk(tree.root_node(), source, &mut cwd, depth, skip_ps)?;
         Ok(())
     }
 
@@ -100,6 +118,7 @@ impl Inspector<'_> {
         source: &str,
         cwd: &mut PathBuf,
         depth: usize,
+        skip_ps: bool,
     ) -> Result<(), ToolError> {
         super::check(self.cancel)?;
         match node.kind() {
@@ -112,13 +131,13 @@ impl Inspector<'_> {
                     }
                 }
             }
-            "command" => self.command(node, source, cwd, depth)?,
+            "command" => self.command(node, source, cwd, depth, skip_ps)?,
             "file_redirect" => self.file_redirect(node, source, cwd)?,
             _ => {}
         }
         let mut cursor = node.walk();
         for child in node.named_children(&mut cursor) {
-            self.walk(child, source, cwd, depth)?;
+            self.walk(child, source, cwd, depth, skip_ps)?;
         }
         Ok(())
     }
@@ -199,6 +218,7 @@ impl Inspector<'_> {
         source: &str,
         cwd: &mut PathBuf,
         depth: usize,
+        skip_ps: bool,
     ) -> Result<(), ToolError> {
         let mut cursor = node.walk();
         let has_env = node
@@ -221,7 +241,15 @@ impl Inspector<'_> {
         if words.is_empty() {
             return Ok(());
         }
-        self.words(&words, node_text(node, source), cwd, depth, has_env)
+        let typed = node_text(node, source);
+        self.words(
+            &words,
+            typed,
+            cwd,
+            depth,
+            has_env,
+            !skip_ps && typed != source,
+        )
     }
 
     fn words(
@@ -231,6 +259,7 @@ impl Inspector<'_> {
         cwd: &mut PathBuf,
         depth: usize,
         has_env: bool,
+        allow_ps: bool,
     ) -> Result<(), ToolError> {
         super::check(self.cancel)?;
         if depth >= 32 || self.program.units.len() >= 8192 {
@@ -241,7 +270,7 @@ impl Inspector<'_> {
         let Some(first) = words.first() else {
             return Ok(());
         };
-        if self.try_nested_powershell(typed, cwd, depth)? {
+        if self.try_nested_powershell(allow_ps, typed, cwd, depth)? {
             return Ok(());
         }
         let head = command_head(first);
@@ -274,11 +303,12 @@ impl Inspector<'_> {
 
     fn try_nested_powershell(
         &mut self,
+        allow_ps: bool,
         typed: &str,
         cwd: &Path,
         depth: usize,
     ) -> Result<bool, ToolError> {
-        if depth == 0 || !crate::powershell::looks_like_powershell(typed) {
+        if !allow_ps || !crate::powershell::looks_like_powershell(typed) {
             return Ok(false);
         }
         crate::powershell::inspect_standalone(
@@ -288,8 +318,7 @@ impl Inspector<'_> {
             self.cancel,
             &mut self.program,
             depth,
-        )?;
-        Ok(true)
+        )
     }
 
     fn expand_powershell_wrapper(
@@ -304,7 +333,7 @@ impl Inspector<'_> {
             .iter()
             .map(|w| (w.raw.as_str(), w.value.as_deref()))
             .collect();
-        let read_only = crate::powershell::inspect_wrapper_words(
+        let outcome = crate::powershell::inspect_wrapper_words(
             &pairs,
             cwd,
             self.home,
@@ -314,7 +343,11 @@ impl Inspector<'_> {
             has_env,
         )?;
         if let Some(unit) = self.program.units.get_mut(unit_index) {
-            unit.read_only = Some(read_only);
+            unit.read_only = Some(outcome.read_only);
+        }
+        if let Some((payload, inner_cwd)) = outcome.fallback {
+            self.check_limits(&payload, depth + 1)?;
+            self.inspect_posix(&payload, &inner_cwd, depth + 1, true)?;
         }
         Ok(())
     }
@@ -369,7 +402,7 @@ impl Inspector<'_> {
         } else {
             &mut inner_cwd
         };
-        self.words(&words[at..], &text, target_cwd, depth + 1, false)
+        self.words(&words[at..], &text, target_cwd, depth + 1, false, true)
     }
 
     fn wrapper_cwd(
@@ -413,11 +446,11 @@ impl Inspector<'_> {
             if clause.exec_dir {
                 for root in &roots {
                     let mut root_cwd = self.find_exec_cwd(root, cwd)?;
-                    self.words(clause.words, &text, &mut root_cwd, depth + 1, false)?;
+                    self.words(clause.words, &text, &mut root_cwd, depth + 1, false, true)?;
                 }
             } else {
                 let mut clause_cwd = cwd.to_owned();
-                self.words(clause.words, &text, &mut clause_cwd, depth + 1, false)?;
+                self.words(clause.words, &text, &mut clause_cwd, depth + 1, false, true)?;
             }
         }
         Ok(())

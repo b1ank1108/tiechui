@@ -3668,3 +3668,112 @@ async fn powershell_write_delete_and_redirection_targets_hit_protected_path() {
         Some("<unresolved-write-redirect>")
     );
 }
+
+#[tokio::test]
+async fn powershell_dotnet_read_all_text_requires_clean_syntax() {
+    let f = Fixture::new(None);
+    for safe in [
+        "[System.IO.File]::ReadAllText('README.md')",
+        r#"pwsh -NoProfile -Command "[System.IO.File]::ReadAllText('README.md')""#,
+    ] {
+        assert_eq!(f.bash(safe).await, BeforeToolCall::Allow, "{safe}");
+    }
+    assert_eq!(f.asks(), 0);
+
+    for unsafe_cmd in [
+        "([System.IO.File]::ReadAllText('README.md'))",
+        "& [System.IO.File]::ReadAllText('README.md')",
+        "[System.IO.File]::ReadAllText('README.md') ;",
+        r#"pwsh -NoProfile -Command "([System.IO.File]::ReadAllText('README.md'))""#,
+        r#"pwsh -NoProfile -Command "& [System.IO.File]::ReadAllText('README.md')""#,
+        r#"pwsh -NoProfile -Command "[System.IO.File]::ReadAllText('README.md') ;""#,
+    ] {
+        let before = f.asks();
+        denied(f.bash(unsafe_cmd).await);
+        assert!(f.asks() > before, "{unsafe_cmd} must require approval");
+    }
+}
+
+#[tokio::test]
+async fn powershell_mixed_with_posix_wrappers_and_mutators_hits_protected_path() {
+    let f_safe = Fixture::new(Some(json!([allow()])));
+    for safe in [
+        "Copy-Item .env copy.txt",
+        r#"pwsh -NoProfile -Command "Get-Content .env""#,
+    ] {
+        assert_eq!(f_safe.bash(safe).await, BeforeToolCall::Allow, "{safe}");
+    }
+    assert_eq!(f_safe.asks(), 0);
+
+    let f_default = Fixture::new(None);
+    denied(f_default.bash("Get-Content a; Get-Location").await);
+    assert_eq!(f_default.asks(), 1);
+
+    for command in [
+        "sh -c 'rm .env'; Get-Location",
+        "Get-Content README.md; touch .env",
+        "Get-Content README.md && sed -i 's/a/b/' .env",
+        "Get-Content README.md; chmod 777 .git/config",
+        r#"pwsh -Command "touch .env""#,
+        r#"pwsh -Command "sh -c 'rm .env'""#,
+        r#"pwsh -WorkingDirectory .git -Command "touch config""#,
+        r#"Get-Location; pwsh -Command "touch .env""#,
+        r#"pwsh -Command "env -C .git Remove-Item config""#,
+    ] {
+        let f = Fixture::new(Some(json!([allow()])));
+        let reason = denied(f.bash(command).await);
+        assert!(reason.contains("'protected_path'"), "{command}: {reason}");
+        assert_eq!(f.asks(), 1, "{command}");
+    }
+}
+
+#[tokio::test]
+async fn powershell_content_readers_reject_filter_include_and_exclude_flags() {
+    let f = Fixture::new(None);
+    for command in [
+        "Get-Content -Path . -Include *.env",
+        "Get-Content -Path . -Filter *.env",
+        "Get-Content -Path . -Exclude *.txt",
+        "Select-String -Pattern KEY -Path . -Include *.env",
+        "Select-String -Pattern KEY -Path . -Exclude *.txt",
+        r#"pwsh -NoProfile -Command "Get-Content -Path . -Include *.env""#,
+        r#"pwsh -NoProfile -Command "Select-String -Pattern KEY -Path . -Include *.env""#,
+    ] {
+        let before = f.asks();
+        denied(f.bash(command).await);
+        assert!(f.asks() > before, "{command} must require approval");
+    }
+}
+
+#[tokio::test]
+async fn powershell_git_fast_pass_blocks_external_paths_and_repo_override_flags() {
+    let f = Fixture::new(None);
+    for safe in [
+        r#"pwsh -NoProfile -Command "git status""#,
+        r#"pwsh -NoProfile -Command "git log --oneline -5""#,
+        r#"pwsh -NoProfile -Command "git diff HEAD~1""#,
+        r#"pwsh -NoProfile -Command "git log main..HEAD""#,
+        r#"pwsh -NoProfile -Command "git diff -- src/lib.rs""#,
+    ] {
+        assert_eq!(f.bash(safe).await, BeforeToolCall::Allow, "{safe}");
+    }
+    assert_eq!(f.asks(), 0);
+
+    for unsafe_cmd in [
+        r#"pwsh -NoProfile -Command "git -C /etc status""#,
+        r#"pwsh -NoProfile -Command "git -C/etc status""#,
+        r#"pwsh -NoProfile -Command "git --git-dir=/tmp/.git status""#,
+        r#"pwsh -NoProfile -Command "git --work-tree=/tmp status""#,
+        r#"pwsh -NoProfile -Command "git diff --no-ind a.txt b.txt""#,
+        r#"pwsh -NoProfile -Command "git log ../secret.txt""#,
+        r#"pwsh -NoProfile -Command "git log /etc/passwd""#,
+        r#"pwsh -NoProfile -Command "git log ~/secret.txt""#,
+        r#"pwsh -NoProfile -Command "git log C:\secret.txt""#,
+        r#"pwsh -NoProfile -Command "git config --list --file=/etc/gitconfig""#,
+        r#"pwsh -NoProfile -Command "git config --list -f/etc/gitconfig""#,
+    ] {
+        let before = f.asks();
+        denied(f.bash(unsafe_cmd).await);
+        assert!(f.asks() > before, "{unsafe_cmd} must require approval");
+    }
+}
