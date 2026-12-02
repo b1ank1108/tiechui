@@ -35,6 +35,7 @@ fn turn() -> Turn {
         started_at: 0,
         ended_at: None,
         error: None,
+        model: None,
         id: TurnId("turn-1".into()),
         status: TurnStatus::InProgress,
         items: vec![item()],
@@ -138,6 +139,14 @@ fn questions_and_retry_round_trip() {
     }))
     .expect("legacy turn deserializes");
     assert_eq!(legacy_turn.error, None);
+    assert_eq!(legacy_turn.model, None);
+
+    let modeled = Turn {
+        model: Some("mock-model".into()),
+        ..turn()
+    };
+    assert_eq!(round_trip(&modeled)["model"], "mock-model");
+    assert!(round_trip(&turn()).get("model").is_none());
 
     assert_eq!(round_trip(&Op::Retry), json!({"kind":"retry"}));
     assert_eq!(

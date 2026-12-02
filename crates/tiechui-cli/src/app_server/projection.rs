@@ -156,6 +156,7 @@ mod tests {
             started_at: 1,
             ended_at: None,
             error: None,
+            model: None,
         }
     }
 
@@ -549,6 +550,7 @@ mod tests {
                     started_at: 1,
                     ended_at: None,
                     error: None,
+                    model: None,
                 },
             }));
             p.apply(&event(EventKind::Error {
@@ -562,6 +564,7 @@ mod tests {
                     started_at: 1,
                     ended_at: Some(2),
                     error: Some(message.into()),
+                    model: None,
                 },
             }));
         }
@@ -598,6 +601,7 @@ mod tests {
             started_at: 1,
             ended_at: (status != TurnStatus::InProgress).then_some(2),
             error: None,
+            model: None,
         };
         let model = ModelInfo {
             provider: "fixture".into(),
@@ -756,6 +760,7 @@ mod tests {
             started_at: 1,
             ended_at: (status != TurnStatus::InProgress).then_some(2),
             error: None,
+            model: None,
         };
         let model = ModelInfo {
             provider: "fixture".into(),

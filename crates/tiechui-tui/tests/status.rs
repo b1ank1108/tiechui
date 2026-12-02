@@ -593,6 +593,7 @@ fn turn(status: TurnStatus) -> Turn {
         started_at: 0,
         ended_at: None,
         error: None,
+        model: None,
         id: TurnId("turn".into()),
         status,
         items: Vec::new(),

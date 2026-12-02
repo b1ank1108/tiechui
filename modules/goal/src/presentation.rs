@@ -1,4 +1,15 @@
 use crate::state::{State, Status};
+use serde::Serialize;
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct GoalView {
+    pub objective: String,
+    pub status: Status,
+    pub deferred: bool,
+    pub tokens_used: u64,
+    pub usage_complete: bool,
+    pub time_used_seconds: f64,
+}
 
 fn safe(text: &str) -> String {
     let mut chars = text.chars().peekable();
@@ -67,6 +78,17 @@ pub fn status(state: &State) -> Option<String> {
         Status::Blocked => "Goal stalled (/goal resume)".into(),
         Status::UsageLimited => "Goal hit usage limits (/goal resume)".into(),
         Status::Complete => format!("Goal achieved ({usage})"),
+    })
+}
+pub fn view(state: &State) -> Option<GoalView> {
+    let g = state.goal.as_ref()?;
+    Some(GoalView {
+        objective: g.objective.clone(),
+        status: g.status,
+        deferred: g.status == Status::Active && state.deferred,
+        tokens_used: g.tokens_used,
+        usage_complete: g.usage_complete,
+        time_used_seconds: g.time_used_seconds,
     })
 }
 pub fn summary(state: &State) -> String {

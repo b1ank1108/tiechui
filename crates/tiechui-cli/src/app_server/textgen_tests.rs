@@ -136,6 +136,7 @@ fn completed_turn_event(thread_id: &str, items: Vec<Item>) -> Event {
                 started_at: 1,
                 ended_at: Some(2),
                 error: None,
+                model: None,
             },
         },
     }

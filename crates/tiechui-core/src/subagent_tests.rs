@@ -3872,7 +3872,8 @@ async fn fork_snapshot_truncates_ephemeral_tail_and_clears_after_execute_and_com
         .await
         .unwrap();
     actor.turn_context = vec!["EPHEMERAL_TURN_CONTEXT_SECRET".into()];
-    actor.open_turn(&SubmissionId("sub-1".into()));
+    let turn_model = model_display_id(&actor.model);
+    actor.open_turn(&SubmissionId("sub-1".into()), turn_model);
     actor.turn_context = vec!["EPHEMERAL_TURN_CONTEXT_SECRET".into()];
 
     let (msg, outcome, origin, usage, reasoning) = actor.request(Instant::now()).await.unwrap();

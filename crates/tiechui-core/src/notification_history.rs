@@ -87,8 +87,18 @@ fn settle(
         let nested_ids: Vec<TurnId> = nested.iter().map(|t| t.id.clone()).collect();
         fold_turn_usage(usage, &target_id, &nested_ids);
     }
+    let nested_model = nested.iter().rev().find_map(|t| t.model.clone());
     let turn = &mut turns[pos];
     turn.items.extend(nested.into_iter().flat_map(|t| t.items));
+    if let Some(model) = nested_model {
+        turn.model = Some(model);
+    }
+    if turn.model.is_none() {
+        turn.model = data["model"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+    }
     turn.status = status;
     turn.error = (status == TurnStatus::Failed)
         .then(|| {
@@ -178,5 +188,6 @@ fn new_turn(entry: &Entry, status: TurnStatus, items: Vec<Item>) -> Turn {
         started_at: entry.timestamp,
         ended_at: Some(entry.timestamp),
         error: None,
+        model: None,
     }
 }

@@ -104,19 +104,26 @@ impl Driver for FakeDriver {
             .map_err(|error| format!("{}: {error}", PathBuf::from(&path).display()))?;
         let script: Value = serde_json::from_str(&text)
             .map_err(|error| format!("{}: {error}", PathBuf::from(&path).display()))?;
-        Ok(Box::new(FakeBackend {
+        Ok(backend_for_script(
             script,
-            log: std::env::var_os(LOG_ENV).map(PathBuf::from),
-            events: None,
-            next_turn: 0,
-            next_steer: 1,
-            pending_steers: HashMap::new(),
-            shared: Arc::default(),
-            model: catalogue().remove(0),
-            cwd: PathBuf::new(),
-            env: Vec::new(),
-        }))
+            std::env::var_os(LOG_ENV).map(PathBuf::from),
+        ))
     }
+}
+
+pub(crate) fn backend_for_script(script: Value, log: Option<PathBuf>) -> Box<dyn Backend> {
+    Box::new(FakeBackend {
+        script,
+        log,
+        events: None,
+        next_turn: 0,
+        next_steer: 1,
+        pending_steers: HashMap::new(),
+        shared: Arc::default(),
+        model: catalogue().remove(0),
+        cwd: PathBuf::new(),
+        env: Vec::new(),
+    })
 }
 
 #[derive(Default)]
