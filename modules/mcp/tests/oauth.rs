@@ -23,7 +23,7 @@ use std::{
 };
 use tiechui_module_mcp::{
     DeclineElicitation, McpModule, ServerState,
-    oauth::{Login, OAuthStore},
+    oauth::{CallbackError, Login, OAuthStore},
 };
 use tiechui_plugin_api::{
     CancellationToken, McpOrigin, McpServerConfig, McpServerDefinition, Module, ModuleConfig,
@@ -384,4 +384,218 @@ async fn issuer_bound_callback_rejects_missing_or_wrong_issuer() {
         assert!(result.unwrap_err().0.contains("issuer mismatch"));
         assert_eq!(f.server.exchanges.load(Ordering::SeqCst), 0);
     }
+}
+
+fn with_query_pairs(base: &Url, pairs: &[(&str, &str)]) -> Url {
+    let mut url = base.clone();
+    url.set_query(None);
+    url.query_pairs_mut().extend_pairs(pairs.iter().copied());
+    url
+}
+
+#[tokio::test]
+async fn manual_callback_rejects_invalid_inputs_recoverably_then_succeeds_with_0600_credentials() {
+    let f = Fixture::new().await;
+    let (login, callback) = f.begin().await;
+    let state = callback
+        .query_pairs()
+        .find(|(k, _)| k == "state")
+        .unwrap()
+        .1
+        .into_owned();
+    let handle = login.callback_handle();
+    let cancel = CancellationToken::new();
+    let waiter_cancel = cancel.clone();
+    let waiter = tokio::spawn(async move { login.finish(&waiter_cancel).await });
+
+    assert!(matches!(
+        handle.submit_callback_url("not a valid url"),
+        Err(CallbackError::Invalid(_))
+    ));
+    assert!(matches!(
+        handle.submit_callback_url(&format!(
+            "ftp://127.0.0.1{}?code=fixture-code&state={state}",
+            callback.path()
+        )),
+        Err(CallbackError::Invalid(_))
+    ));
+
+    let mut wrong_path = callback.clone();
+    wrong_path.set_path("/callback/wrong");
+    assert!(matches!(
+        handle.submit_callback_url(wrong_path.as_str()),
+        Err(CallbackError::Invalid(_))
+    ));
+
+    let missing_state = with_query_pairs(&callback, &[("code", "fixture-code")]);
+    assert!(matches!(
+        handle.submit_callback_url(missing_state.as_str()),
+        Err(CallbackError::Invalid(_))
+    ));
+
+    let wrong_state = with_query_pairs(
+        &callback,
+        &[
+            ("code", "fixture-code"),
+            ("state", "wrong-state"),
+            ("iss", f.server.base.as_str()),
+        ],
+    );
+    assert!(matches!(
+        handle.submit_callback_url(wrong_state.as_str()),
+        Err(CallbackError::Invalid(_))
+    ));
+
+    let missing_code = with_query_pairs(
+        &callback,
+        &[("state", state.as_str()), ("iss", f.server.base.as_str())],
+    );
+    assert!(matches!(
+        handle.submit_callback_url(missing_code.as_str()),
+        Err(CallbackError::Invalid(_))
+    ));
+
+    let empty_code = with_query_pairs(
+        &callback,
+        &[
+            ("code", ""),
+            ("state", state.as_str()),
+            ("iss", f.server.base.as_str()),
+        ],
+    );
+    assert!(matches!(
+        handle.submit_callback_url(empty_code.as_str()),
+        Err(CallbackError::Invalid(_))
+    ));
+
+    let duplicate_state = with_query_pairs(
+        &callback,
+        &[
+            ("code", "fixture-code"),
+            ("state", state.as_str()),
+            ("state", state.as_str()),
+        ],
+    );
+    assert!(matches!(
+        handle.submit_callback_url(duplicate_state.as_str()),
+        Err(CallbackError::Invalid(_))
+    ));
+
+    let wrong_state_error = with_query_pairs(
+        &callback,
+        &[("error", "access_denied"), ("state", "wrong-state")],
+    );
+    assert!(matches!(
+        handle.submit_callback_url(wrong_state_error.as_str()),
+        Err(CallbackError::Invalid(_))
+    ));
+
+    assert_eq!(f.server.exchanges.load(Ordering::SeqCst), 0);
+    assert!(!waiter.is_finished());
+
+    let padded = format!("  {callback}\r\n");
+    handle.submit_callback_url(&padded).unwrap();
+    waiter.await.unwrap().unwrap();
+
+    assert_eq!(f.server.exchanges.load(Ordering::SeqCst), 1);
+    assert_eq!(f.store().status(), "authenticated");
+    assert_eq!(
+        f.store().access_token(&cancel).await.unwrap().as_deref(),
+        Some("initial-token")
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(f.token_path()).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+}
+
+#[tokio::test]
+async fn single_consumption_rejects_duplicate_manual_and_loopback_callbacks() {
+    let f = Fixture::new().await;
+    let cancel = CancellationToken::new();
+    let (login, callback) = f.begin().await;
+    let handle = login.callback_handle();
+
+    handle.submit_callback_url(callback.as_str()).unwrap();
+    assert_eq!(
+        handle.submit_callback_url(callback.as_str()),
+        Err(CallbackError::Consumed)
+    );
+    login.finish(&cancel).await.unwrap();
+    assert_eq!(
+        handle.submit_callback_url(callback.as_str()),
+        Err(CallbackError::Consumed)
+    );
+    assert!(reqwest::get(callback).await.is_err());
+    assert_eq!(f.server.exchanges.load(Ordering::SeqCst), 1);
+
+    let f2 = Fixture::new().await;
+    let (login2, callback2) = f2.begin().await;
+    let handle2 = login2.callback_handle();
+    let (result, response) = tokio::join!(login2.finish(&cancel), reqwest::get(callback2.clone()));
+    result.unwrap();
+    assert!(response.unwrap().status().is_success());
+    assert_eq!(
+        handle2.submit_callback_url(callback2.as_str()),
+        Err(CallbackError::Consumed)
+    );
+    assert_eq!(f2.server.exchanges.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn manual_callback_reports_oauth_error_and_issuer_mismatch() {
+    let f = Fixture::new().await;
+    let cancel = CancellationToken::new();
+    let (login, callback) = f.begin().await;
+    let state = callback
+        .query_pairs()
+        .find(|(k, _)| k == "state")
+        .unwrap()
+        .1
+        .into_owned();
+    let handle = login.callback_handle();
+    let denied = with_query_pairs(
+        &callback,
+        &[
+            ("state", state.as_str()),
+            ("error", "access_denied"),
+            ("error_description", "User declined consent"),
+        ],
+    );
+    handle.submit_callback_url(denied.as_str()).unwrap();
+    assert_eq!(
+        handle.submit_callback_url(callback.as_str()),
+        Err(CallbackError::Consumed)
+    );
+    let err = login.finish(&cancel).await.unwrap_err().0;
+    assert!(err.contains("denied"), "{err}");
+    assert!(err.contains("access_denied"), "{err}");
+    assert!(err.contains("User declined consent"), "{err}");
+    assert_eq!(f.server.exchanges.load(Ordering::SeqCst), 0);
+    assert_eq!(f.store().status(), "logged_out");
+
+    let f2 = Fixture::new().await;
+    let (login2, callback2) = f2.begin().await;
+    let state2 = callback2
+        .query_pairs()
+        .find(|(k, _)| k == "state")
+        .unwrap()
+        .1
+        .into_owned();
+    let wrong_issuer = with_query_pairs(
+        &callback2,
+        &[
+            ("code", "fixture-code"),
+            ("state", state2.as_str()),
+            ("iss", "http://127.0.0.1:1"),
+        ],
+    );
+    login2.submit_callback_url(wrong_issuer.as_str()).unwrap();
+    let err = login2.finish(&cancel).await.unwrap_err().0;
+    assert!(err.contains("issuer mismatch"), "{err}");
+    assert_eq!(f2.server.exchanges.load(Ordering::SeqCst), 0);
 }

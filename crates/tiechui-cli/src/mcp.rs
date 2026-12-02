@@ -1,9 +1,124 @@
-use std::io::Write;
+use std::io::{BufRead, Write};
 use std::sync::Arc;
 
 use clap::ArgMatches;
-use tiechui_module_mcp::{DeclineElicitation, McpModule};
+use tiechui_module_mcp::{
+    DeclineElicitation, McpModule,
+    oauth::{CallbackError, CallbackHandle, Login, OAuthStore},
+};
 use tiechui_plugin_api::CancellationToken;
+
+fn has_nonempty_env(lookup: &impl Fn(&str) -> Option<String>, key: &str) -> bool {
+    lookup(key).is_some_and(|value| !value.trim().is_empty())
+}
+
+fn is_remote_or_headless_env(
+    require_display: bool,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> bool {
+    let ssh = ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"]
+        .into_iter()
+        .any(|key| has_nonempty_env(&lookup, key));
+    if ssh {
+        return true;
+    }
+    require_display
+        && !has_nonempty_env(&lookup, "DISPLAY")
+        && !has_nonempty_env(&lookup, "WAYLAND_DISPLAY")
+}
+
+fn prefers_manual_callback(no_browser: bool) -> bool {
+    no_browser
+        || is_remote_or_headless_env(cfg!(all(unix, not(target_os = "macos"))), |key| {
+            std::env::var(key).ok()
+        })
+}
+
+fn write_login_prompt(
+    out: &mut impl Write,
+    name: &str,
+    authorization_url: &str,
+    manual_mode: bool,
+) -> Result<(), String> {
+    if manual_mode {
+        writeln!(
+            out,
+            "No local browser mode (--no-browser / remote session). Open this URL in a browser on your local machine to authorize {name}:\n{authorization_url}\nAfter authorizing, paste the full redirect URL here and press Enter (or wait for the local callback):"
+        )
+        .map_err(|e| e.to_string())?;
+    } else {
+        writeln!(
+            out,
+            "Authorize {name} by opening this URL in your browser:\n{authorization_url}\nWaiting for callback (you can also paste the full redirect URL here and press Enter):"
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    out.flush().map_err(|e| e.to_string())
+}
+
+fn read_callback_lines(
+    mut reader: impl BufRead,
+    handle: &CallbackHandle,
+    err_out: &mut impl Write,
+) {
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let Ok(count) = reader.read_line(&mut line) else {
+            break;
+        };
+        if count == 0 || handle.is_consumed() {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match handle.submit_callback_url(trimmed) {
+            Ok(()) | Err(CallbackError::Consumed) => break,
+            Err(CallbackError::Invalid(reason)) => {
+                let _ = writeln!(
+                    err_out,
+                    "Invalid callback URL: {reason}. Paste the full redirect URL and press Enter:"
+                );
+                let _ = err_out.flush();
+            }
+        }
+    }
+}
+
+fn spawn_stdin_callback_reader(handle: CallbackHandle) {
+    let _ = std::thread::Builder::new()
+        .name("mcp-oauth-stdin".into())
+        .spawn(move || {
+            let stdin = std::io::stdin();
+            let mut stderr = std::io::stderr();
+            read_callback_lines(stdin.lock(), &handle, &mut stderr);
+        });
+}
+
+async fn run_login(
+    name: &str,
+    store: OAuthStore,
+    args: &ArgMatches,
+    cancel: &CancellationToken,
+) -> Result<(), String> {
+    let scopes = args
+        .get_many::<String>("scopes")
+        .map(|s| s.cloned().collect::<Vec<_>>())
+        .unwrap_or_default();
+    let manual_mode = prefers_manual_callback(args.get_flag("no-browser"));
+    let login = Login::begin(store, &scopes, cancel)
+        .await
+        .map_err(|e| e.to_string())?;
+    {
+        let mut stdout = std::io::stdout().lock();
+        write_login_prompt(&mut stdout, name, &login.authorization_url, manual_mode)?;
+    }
+    spawn_stdin_callback_reader(login.callback_handle());
+    login.finish(cancel).await.map_err(|e| e.to_string())?;
+    writeln!(std::io::stdout().lock(), "Logged in to MCP server {name}.").map_err(|e| e.to_string())
+}
 
 pub(crate) async fn run(command: &str, args: &ArgMatches) -> Result<(), String> {
     let (cwd, paths, home) = crate::trust::command_locations(args)?;
@@ -12,7 +127,6 @@ pub(crate) async fn run(command: &str, args: &ArgMatches) -> Result<(), String> 
     let loaded =
         tiechui_config::load(&paths, trusted, &toml::Table::new()).map_err(|e| e.to_string())?;
     if command != "list" {
-        use tiechui_module_mcp::oauth::{Login, OAuthStore};
         let name = args
             .get_one::<String>("server")
             .ok_or("missing server name")?;
@@ -30,28 +144,7 @@ pub(crate) async fn run(command: &str, args: &ArgMatches) -> Result<(), String> 
         let store = OAuthStore::new(&home, name, url, loaded.config.network.clone());
         let operation = async {
             match command {
-                "login" => {
-                    let scopes = args
-                        .get_many::<String>("scopes")
-                        .map(|s| s.cloned().collect::<Vec<_>>())
-                        .unwrap_or_default();
-                    let login = Login::begin(store, &scopes, &cancel)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    {
-                        let mut stdout = std::io::stdout().lock();
-                        writeln!(
-                            stdout,
-                            "Authorize {name} by opening this URL in your browser:\n{}",
-                            login.authorization_url
-                        )
-                        .map_err(|e| e.to_string())?;
-                        stdout.flush().map_err(|e| e.to_string())?;
-                    }
-                    login.finish(&cancel).await.map_err(|e| e.to_string())?;
-                    writeln!(std::io::stdout(), "Logged in to MCP server {name}.")
-                        .map_err(|e| e.to_string())?;
-                }
+                "login" => run_login(name, store, args, &cancel).await?,
                 "logout" => {
                     store.logout(&cancel).await.map_err(|e| e.to_string())?;
                     writeln!(std::io::stdout(), "Logged out of MCP server {name}.")
@@ -113,4 +206,47 @@ pub(crate) async fn run(command: &str, args: &ArgMatches) -> Result<(), String> 
     }
     cancel.cancel();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lookup_from<'a>(vars: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |key| {
+            vars.iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| (*v).to_owned())
+        }
+    }
+
+    #[test]
+    fn detects_ssh_and_headless_linux_environments() {
+        assert!(is_remote_or_headless_env(
+            false,
+            lookup_from(&[("SSH_CONNECTION", "10.0.0.1 1234 10.0.0.2 22")])
+        ));
+        assert!(is_remote_or_headless_env(
+            false,
+            lookup_from(&[("SSH_CLIENT", "10.0.0.1 1234 22")])
+        ));
+        assert!(is_remote_or_headless_env(
+            false,
+            lookup_from(&[("SSH_TTY", "/dev/pts/0")])
+        ));
+        assert!(!is_remote_or_headless_env(
+            false,
+            lookup_from(&[("SSH_TTY", "   ")])
+        ));
+        assert!(is_remote_or_headless_env(true, lookup_from(&[])));
+        assert!(!is_remote_or_headless_env(
+            true,
+            lookup_from(&[("DISPLAY", ":0")])
+        ));
+        assert!(!is_remote_or_headless_env(
+            true,
+            lookup_from(&[("WAYLAND_DISPLAY", "wayland-0")])
+        ));
+        assert!(!is_remote_or_headless_env(false, lookup_from(&[])));
+    }
 }
