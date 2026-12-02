@@ -1146,12 +1146,25 @@ fn update_room_latest_and_title(
 }
 
 #[cfg(feature = "workspace")]
-async fn send(server: &Arc<Server>, params: Value) -> Reply {
-    let params: BotGroupSendParams = parse(params)?;
+async fn parse_send_params(
+    params: Value,
+) -> Result<(BotGroupSendParams, String, bool), rpc::Error> {
+    let mut params: BotGroupSendParams = parse(params)?;
     let (text, has_image) = extract_input_text(&params.content);
     if text.trim().is_empty() && !has_image {
         return Err(invalid("群聊消息不能为空"));
     }
+    params.content = super::media::normalize_input_content(
+        params.content,
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await?;
+    Ok((params, text, has_image))
+}
+
+#[cfg(feature = "workspace")]
+async fn send(server: &Arc<Server>, params: Value) -> Reply {
+    let (params, text, has_image) = parse_send_params(params).await?;
     let group_mutex = server.bot_groups.group_mutex(&params.group_id);
     let _group_guard = group_mutex.lock().await;
     let engine = server.bot_groups.clone();

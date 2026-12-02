@@ -19,6 +19,7 @@ mod btw_tests;
 mod client;
 mod hooks;
 mod mcp;
+mod media;
 #[cfg(test)]
 mod multi_client_tests;
 mod projection;
@@ -2298,6 +2299,7 @@ impl Server {
 
     async fn submit(&self, thread: &ThreadId, op: Op) -> Result<SubmitResult, rpc::Error> {
         let live = self.live(thread)?;
+        let op = media::normalize_op(op, live.shutdown.child_token()).await?;
         let id = self.send_submission(thread, &live, op, false).await?;
         Ok(SubmitResult { submission_id: id })
     }

@@ -9,7 +9,6 @@ license.workspace = true
 [dependencies]
 async-trait.workspace = true
 base64.workspace = true
-image.workspace = true
 ignore.workspace = true
 globset.workspace = true
 serde.workspace = true
@@ -18,13 +17,13 @@ sha2.workspace = true
 similar.workspace = true
 tempfile.workspace = true
 tiechui-plugin-api.workspace = true
+tiechui-tools.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 unicode-normalization.workspace = true
 
 [dev-dependencies]
 tiechui-model.workspace = true
-tiechui-tools.workspace = true
 tiechui-protocol.workspace = true
 
 [target.'cfg(unix)'.dependencies]

@@ -87,7 +87,10 @@ async fn open(server: &Server, params: Value) -> Reply {
 
 async fn ask(server: &Server, params: Value) -> Reply {
     let p: BtwAskParams = parse(params)?;
-    let out = call_btw(server, &p.thread_id, BtwRpcOp::Ask { content: p.content }).await?;
+    let live = server.live(&p.thread_id)?;
+    let content =
+        super::media::normalize_input_content(p.content, live.shutdown.child_token()).await?;
+    let out = call_btw(server, &p.thread_id, BtwRpcOp::Ask { content }).await?;
     require_view(out.view).and_then(value)
 }
 
