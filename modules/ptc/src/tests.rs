@@ -1471,8 +1471,10 @@ fn signatures_snapshot_for_builtin_and_nested_mcp_schemas() {
         }
     });
     assert_eq!(
-        signatures::render_tool_signature("read", &read_schema, false),
-        "tools.read(args: { column?: number; limit?: number; maxChars?: number; offset?: number; path: string }): Promise<string>;"
+        signatures::render_tool_signature("read", &read_schema, false).as_deref(),
+        Some(
+            "tools.read(args: { column?: number; limit?: number; maxChars?: number; offset?: number; path: string }): Promise<string>;"
+        )
     );
 
     let bash_schema = json!({
@@ -1484,8 +1486,8 @@ fn signatures_snapshot_for_builtin_and_nested_mcp_schemas() {
         }
     });
     assert_eq!(
-        signatures::render_tool_signature("bash", &bash_schema, false),
-        "tools.bash(args: { command: string; timeout?: number }): Promise<string>;"
+        signatures::render_tool_signature("bash", &bash_schema, false).as_deref(),
+        Some("tools.bash(args: { command: string; timeout?: number }): Promise<string>;")
     );
 
     let edit_schema = json!({
@@ -1507,8 +1509,10 @@ fn signatures_snapshot_for_builtin_and_nested_mcp_schemas() {
         }
     });
     assert_eq!(
-        signatures::render_tool_signature("edit", &edit_schema, false),
-        "tools.edit(args: { edits: { newText: string; oldText: string }[]; path: string }): Promise<string>;"
+        signatures::render_tool_signature("edit", &edit_schema, false).as_deref(),
+        Some(
+            "tools.edit(args: { edits: { newText: string; oldText: string }[]; path: string }): Promise<string>;"
+        )
     );
 
     let grep_schema = json!({
@@ -1527,8 +1531,10 @@ fn signatures_snapshot_for_builtin_and_nested_mcp_schemas() {
         }
     });
     assert_eq!(
-        signatures::render_tool_signature("grep", &grep_schema, false),
-        "tools.grep(args: { ignoreCase?: boolean; outputMode?: \"content\" | \"files_with_matches\" | \"count\"; pattern: string }): Promise<string>;"
+        signatures::render_tool_signature("grep", &grep_schema, false).as_deref(),
+        Some(
+            "tools.grep(args: { ignoreCase?: boolean; outputMode?: \"content\" | \"files_with_matches\" | \"count\"; pattern: string }): Promise<string>;"
+        )
     );
 
     let ls_schema = json!({
@@ -1539,8 +1545,8 @@ fn signatures_snapshot_for_builtin_and_nested_mcp_schemas() {
         }
     });
     assert_eq!(
-        signatures::render_tool_signature("ls", &ls_schema, false),
-        "tools.ls(args?: { limit?: number; path?: string }): Promise<string>;"
+        signatures::render_tool_signature("ls", &ls_schema, false).as_deref(),
+        Some("tools.ls(args?: { limit?: number; path?: string }): Promise<string>;")
     );
 
     let nested_mcp_schema = json!({
@@ -1583,8 +1589,11 @@ fn signatures_snapshot_for_builtin_and_nested_mcp_schemas() {
         }
     });
     assert_eq!(
-        signatures::render_tool_signature("mcp__demo__query_records", &nested_mcp_schema, true),
-        "tools.mcp__demo__query_records(args: { escaped?: 42; extras?: { fixed?: boolean; [key: string]: string }; filter?: { field: string; op?: \"eq\" | \"neq\" | \"gt\"; value?: string | number | boolean | null }; legacyTuple?: [boolean, null]; merged?: { a: string } & { b?: number }; mode?: \"fast\" | \"full\"; pair?: [string, number]; query: string; tags?: string[] }): Promise<unknown>;"
+        signatures::render_tool_signature("mcp__demo__query_records", &nested_mcp_schema, true)
+            .as_deref(),
+        Some(
+            "tools.mcp__demo__query_records(args: { escaped?: 42; extras?: { fixed?: boolean; [key: string]: string }; filter?: { field: string; op?: \"eq\" | \"neq\" | \"gt\"; value?: string | number | boolean | null }; legacyTuple?: [boolean, null]; merged?: { a: string } & { b?: number }; mode?: \"fast\" | \"full\"; pair?: [string, number]; query: string; tags?: string[] }): Promise<unknown>;"
+        )
     );
 }
 
@@ -1735,7 +1744,7 @@ fn signatures_handle_recursive_refs_deep_nesting_and_diamond_dags() {
         );
     }
     let diamond = json!({"$defs": defs, "$ref": "#/$defs/L7"});
-    let sig = signatures::render_tool_signature("mcp__demo__diamond", &diamond, true);
+    let sig = signatures::render_tool_signature("mcp__demo__diamond", &diamond, true).unwrap();
     assert!(sig.len() <= signatures::MAX_TOOL_BYTES, "len={}", sig.len());
 }
 
@@ -1758,12 +1767,14 @@ fn signatures_quote_special_property_keys_and_tool_names() {
         r#"{ "": null; $valid_1?: number; "123"?: boolean; "a\"b\\c"?: string; "with space"?: number; "x-api-key": string }"#
     );
     assert_eq!(
-        signatures::render_tool_signature("my-tool.v1", &json!({"type": "object"}), false),
-        r#"tools["my-tool.v1"](args?: Record<string, unknown>): Promise<string>;"#
+        signatures::render_tool_signature("my-tool.v1", &json!({"type": "object"}), false)
+            .as_deref(),
+        Some(r#"tools["my-tool.v1"](args?: Record<string, unknown>): Promise<string>;"#)
     );
     assert_eq!(
-        signatures::render_tool_signature("bad \"name\"\\1", &json!({"type": "object"}), true),
-        r#"tools["bad \"name\"\\1"](args?: Record<string, unknown>): Promise<unknown>;"#
+        signatures::render_tool_signature("bad \"name\"\\1", &json!({"type": "object"}), true)
+            .as_deref(),
+        Some(r#"tools["bad \"name\"\\1"](args?: Record<string, unknown>): Promise<unknown>;"#)
     );
 }
 
@@ -1771,8 +1782,8 @@ fn signatures_quote_special_property_keys_and_tool_names() {
 fn signatures_handle_empty_boolean_and_precedence_schemas() {
     assert_eq!(signatures::render_type(&json!({})), "unknown");
     assert_eq!(
-        signatures::render_tool_signature("any_input", &json!({}), false),
-        "tools.any_input(args?: unknown): Promise<string>;"
+        signatures::render_tool_signature("any_input", &json!({}), false).as_deref(),
+        Some("tools.any_input(args?: unknown): Promise<string>;")
     );
     assert_eq!(
         signatures::render_type(&json!({"type": "object"})),
@@ -1851,7 +1862,7 @@ fn signatures_enforce_per_tool_and_total_catalog_byte_caps() {
         );
     }
     let big_schema = json!({"type": "object", "properties": big_props});
-    let bounded = signatures::render_tool_signature("mcp__demo__wide", &big_schema, true);
+    let bounded = signatures::render_tool_signature("mcp__demo__wide", &big_schema, true).unwrap();
     assert_eq!(
         bounded,
         "tools.mcp__demo__wide(args?: Record<string, unknown>): Promise<unknown>;"
@@ -1859,14 +1870,10 @@ fn signatures_enforce_per_tool_and_total_catalog_byte_caps() {
     assert!(bounded.len() <= signatures::MAX_TOOL_BYTES);
 
     let unicode_name = "工具名".repeat(400);
-    let bounded_unicode =
-        signatures::render_tool_signature(&unicode_name, &json!({"type": "object"}), true);
-    assert!(
-        bounded_unicode.len() <= signatures::MAX_TOOL_BYTES,
-        "len={}",
-        bounded_unicode.len()
+    assert_eq!(
+        signatures::render_tool_signature(&unicode_name, &json!({"type": "object"}), true),
+        None
     );
-    assert!(bounded_unicode.ends_with("..."));
 
     let mut rich_props = serde_json::Map::new();
     for i in 0..25 {
@@ -1905,7 +1912,7 @@ fn signatures_enforce_per_tool_and_total_catalog_byte_caps() {
         signatures::MAX_CATALOG_BYTES
     );
     assert!(moderate_added.contains("tools.mcp__demo__tool_00(args: {"));
-    assert!(moderate_added.contains("tools.mcp__demo__tool_27(args?: Record<string, unknown>)"));
+    assert!(moderate_added.contains("tools.mcp__demo__tool_27(args: Record<string, unknown>)"));
 
     let mut massive_callable: Vec<Arc<dyn Tool>> = (0..300)
         .map(|i| {
@@ -2674,4 +2681,309 @@ fn bridge_catches_malformed_structured_reply_into_promise_rejection() {
         "{parsed}"
     );
     assert_eq!(parsed["ok"], json!({ "alive": true }));
+}
+
+#[test]
+fn signatures_memoize_and_bound_thirty_level_diamond_ref_dags() {
+    let mut all_of_defs = serde_json::Map::new();
+    all_of_defs.insert(
+        "L0".into(),
+        json!({"type": "object", "properties": {"leaf": {"type": "string"}}}),
+    );
+    for level in 1..=30 {
+        let prev = format!("#/$defs/L{}", level - 1);
+        all_of_defs.insert(
+            format!("L{level}"),
+            json!({"allOf": [{"$ref": prev}, {"$ref": prev}]}),
+        );
+    }
+    let diamond_all_of = json!({"$defs": all_of_defs, "$ref": "#/$defs/L30"});
+    let started = Instant::now();
+    assert!(!signatures::args_required(&diamond_all_of));
+    let sig = signatures::render_tool_signature("mcp__demo__dag30", &diamond_all_of, true).unwrap();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(100),
+        "30-level allOf diamond took {elapsed:?}"
+    );
+    assert!(sig.len() <= signatures::MAX_TOOL_BYTES, "len={}", sig.len());
+
+    let mut prop_defs = serde_json::Map::new();
+    prop_defs.insert("L0".into(), json!({"type": "string"}));
+    for level in 1..=30 {
+        let prev = format!("#/$defs/L{}", level - 1);
+        prop_defs.insert(
+            format!("L{level}"),
+            json!({
+                "type": "object",
+                "properties": {
+                    "left": {"$ref": prev},
+                    "right": {"$ref": prev}
+                }
+            }),
+        );
+    }
+    let diamond_props = json!({"$defs": prop_defs, "$ref": "#/$defs/L30"});
+    let started = Instant::now();
+    assert!(!signatures::args_required(&diamond_props));
+    let prop_sig =
+        signatures::render_tool_signature("mcp__demo__prop_dag30", &diamond_props, true).unwrap();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(100),
+        "30-level property diamond took {elapsed:?}"
+    );
+    assert!(
+        prop_sig.len() <= signatures::MAX_TOOL_BYTES,
+        "len={}",
+        prop_sig.len()
+    );
+
+    let mut shallow_defs = serde_json::Map::new();
+    shallow_defs.insert(
+        "L0".into(),
+        json!({
+            "type": "object",
+            "required": ["id"],
+            "properties": {"id": {"type": "string"}}
+        }),
+    );
+    for level in 1..=3 {
+        let prev = format!("#/$defs/L{}", level - 1);
+        let branches: Vec<Value> = (0..16).map(|_| json!({"$ref": prev})).collect();
+        shallow_defs.insert(format!("L{level}"), json!({"anyOf": branches}));
+    }
+    let shallow_diamond = json!({"$defs": shallow_defs, "$ref": "#/$defs/L3"});
+    let started = Instant::now();
+    assert!(signatures::args_required(&shallow_diamond));
+    let shallow_sig =
+        signatures::render_tool_signature("mcp__demo__wide_dag", &shallow_diamond, true).unwrap();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(100),
+        "wide shallow diamond took {elapsed:?}"
+    );
+    assert_eq!(
+        shallow_sig,
+        "tools.mcp__demo__wide_dag(args: { id: string }): Promise<unknown>;"
+    );
+}
+
+#[test]
+fn signatures_fail_fast_on_wide_objects_and_preserve_required_marker() {
+    let mut props = serde_json::Map::new();
+    for i in 0..5_000 {
+        props.insert(format!("prop_{i:04}"), json!({"type": "string"}));
+    }
+    let wide_required = json!({
+        "type": "object",
+        "required": ["id"],
+        "properties": props
+    });
+    let started = Instant::now();
+    assert!(signatures::args_required(&wide_required));
+    let sig = signatures::render_tool_signature("mcp__demo__wide5k", &wide_required, true).unwrap();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(100),
+        "5,000-property object took {elapsed:?}"
+    );
+    assert_eq!(
+        sig,
+        "tools.mcp__demo__wide5k(args: Record<string, unknown>): Promise<unknown>;"
+    );
+}
+
+#[test]
+fn signatures_fail_fast_on_huge_enums_and_const_literals() {
+    let huge_enum = json!({
+        "enum": (0..5_000).map(|i| Value::String(format!("v{i}"))).collect::<Vec<_>>()
+    });
+    let started = Instant::now();
+    let enum_sig =
+        signatures::render_tool_signature("mcp__demo__enum5k", &huge_enum, true).unwrap();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(100),
+        "5,000-entry enum took {elapsed:?}"
+    );
+    assert_eq!(
+        enum_sig,
+        "tools.mcp__demo__enum5k(args?: Record<string, unknown>): Promise<unknown>;"
+    );
+
+    let mut huge_const_map = serde_json::Map::new();
+    for i in 0..5_000 {
+        huge_const_map.insert(format!("k_{i:04}"), json!(i));
+    }
+    let huge_const_obj = json!({"const": Value::Object(huge_const_map)});
+    let started = Instant::now();
+    let const_sig =
+        signatures::render_tool_signature("mcp__demo__const5k", &huge_const_obj, true).unwrap();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(100),
+        "5,000-entry const object took {elapsed:?}"
+    );
+    assert_eq!(
+        const_sig,
+        "tools.mcp__demo__const5k(args?: Record<string, unknown>): Promise<unknown>;"
+    );
+
+    let huge_const_array = json!({
+        "type": "object",
+        "required": ["payload"],
+        "properties": {
+            "payload": {"const": (0..5_000).collect::<Vec<_>>()}
+        }
+    });
+    let started = Instant::now();
+    let arr_sig =
+        signatures::render_tool_signature("mcp__demo__const_arr5k", &huge_const_array, true)
+            .unwrap();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(100),
+        "5,000-entry const array took {elapsed:?}"
+    );
+    assert_eq!(
+        arr_sig,
+        "tools.mcp__demo__const_arr5k(args: Record<string, unknown>): Promise<unknown>;"
+    );
+}
+
+#[test]
+fn signatures_preserve_ref_sibling_properties_and_required() {
+    let sibling_required = json!({
+        "$defs": {
+            "Base": {
+                "type": "object",
+                "properties": {"id": {"type": "string"}}
+            }
+        },
+        "$ref": "#/$defs/Base",
+        "required": ["extra"],
+        "properties": {"extra": {"type": "number"}}
+    });
+    assert!(signatures::args_required(&sibling_required));
+    assert_eq!(
+        signatures::render_tool_signature("with_ref_siblings", &sibling_required, false).as_deref(),
+        Some(
+            "tools.with_ref_siblings(args: { id?: string } & { extra: number }): Promise<string>;"
+        )
+    );
+
+    let target_required = json!({
+        "$defs": {
+            "ReqBase": {
+                "type": "object",
+                "required": ["id"],
+                "properties": {"id": {"type": "string"}}
+            }
+        },
+        "$ref": "#/$defs/ReqBase",
+        "properties": {"note": {"type": "string"}}
+    });
+    assert!(signatures::args_required(&target_required));
+    assert_eq!(
+        signatures::render_tool_signature("ref_req_siblings", &target_required, false).as_deref(),
+        Some("tools.ref_req_siblings(args: { id: string } & { note?: string }): Promise<string>;")
+    );
+}
+
+#[test]
+fn signatures_preserve_type_only_and_structural_combinator_siblings() {
+    let str_any_of = json!({
+        "type": "string",
+        "anyOf": [{"const": "a"}, {"const": "b"}]
+    });
+    assert_eq!(
+        signatures::render_type(&str_any_of),
+        "string & (\"a\" | \"b\")"
+    );
+
+    let str_enum_any_of = json!({
+        "type": "string",
+        "anyOf": [{"enum": ["a", "b"]}, {"const": "c"}]
+    });
+    assert_eq!(
+        signatures::render_type(&str_enum_any_of),
+        "string & (\"a\" | \"b\" | \"c\")"
+    );
+
+    let obj_required_any_of = json!({
+        "type": "object",
+        "required": ["x"],
+        "anyOf": [
+            {"properties": {"a": {"type": "string"}}},
+            {"properties": {"b": {"type": "number"}}}
+        ]
+    });
+    assert!(signatures::args_required(&obj_required_any_of));
+    assert_eq!(
+        signatures::render_tool_signature("combo_obj", &obj_required_any_of, false).as_deref(),
+        Some(
+            "tools.combo_obj(args: Record<string, unknown> & ({ a?: string } | { b?: number })): Promise<string>;"
+        )
+    );
+}
+
+#[test]
+fn signatures_omit_unrepresentable_giant_tool_names_cleanly() {
+    let giant_name = "工具名".repeat(400);
+    assert_eq!(
+        signatures::render_tool_signature(&giant_name, &json!({"type": "object"}), true),
+        None
+    );
+
+    let normal = sig_tool(
+        "read",
+        json!({"type": "object", "required": ["path"], "properties": {"path": {"type": "string"}}}),
+        true,
+        None,
+    );
+    let giant = sig_tool(
+        &giant_name,
+        json!({"type": "object"}),
+        true,
+        Some("MCP server: demo"),
+    );
+    let run_code = sig_tool("run_code", json!({"type": "object"}), false, None);
+
+    let callable = vec![normal.clone(), giant.clone(), run_code.clone()];
+    let mut specs: Vec<_> = callable.iter().map(|t| t.spec().clone()).collect();
+    let base_len = run_code.spec().description.len();
+    signatures::SignaturesTransform.transform(&callable, &mut specs);
+    let desc = &specs
+        .iter()
+        .find(|s| s.name == "run_code")
+        .unwrap()
+        .description;
+    let added = &desc[base_len..];
+    assert!(added.len() <= signatures::MAX_CATALOG_BYTES);
+    assert!(
+        added.contains("tools.read(args: { path: string }): Promise<string>;"),
+        "{added}"
+    );
+    assert!(added.contains("// ... +1 more tool"), "{added}");
+    assert!(!added.contains("工具名"), "{added}");
+    assert!(added.ends_with("\n```"), "{added}");
+
+    let giant_only_callable = vec![giant, run_code.clone()];
+    let mut giant_only_specs: Vec<_> = giant_only_callable
+        .iter()
+        .map(|t| t.spec().clone())
+        .collect();
+    signatures::SignaturesTransform.transform(&giant_only_callable, &mut giant_only_specs);
+    let only_desc = &giant_only_specs
+        .iter()
+        .find(|s| s.name == "run_code")
+        .unwrap()
+        .description;
+    let only_added = &only_desc[base_len..];
+    assert!(only_added.len() <= signatures::MAX_CATALOG_BYTES);
+    assert_eq!(
+        only_added,
+        "\n\nAvailable programmatic tools (ALL_TOOLS):\n```ts\n// ... +1 more tool\n```"
+    );
 }
