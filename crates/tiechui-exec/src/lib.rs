@@ -22,4 +22,4 @@ pub use git_bash::{
 };
 #[cfg(windows)]
 pub use sys::signal as bash_signal;
-pub use sys::{Tree, resolve_shell};
+pub use sys::{StdinEchoGuard, Tree, resolve_shell};

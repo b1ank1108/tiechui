@@ -81,9 +81,20 @@ pub fn run(name: &'static str) {
             Command::new("mcp")
                 .about("Inspect MCP servers")
                 .subcommand_required(true)
-                .subcommand(Command::new("login").arg(Arg::new("server").required(true))
-                    .arg(Arg::new("scopes").long("scopes").value_delimiter(','))
-                    .arg(Arg::new("cwd").long("cwd")))
+                .subcommand(
+                    Command::new("login")
+                        .arg(Arg::new("server").required(true))
+                        .arg(Arg::new("scopes").long("scopes").value_delimiter(','))
+                        .arg(
+                            Arg::new("no-browser")
+                                .long("no-browser")
+                                .action(clap::ArgAction::SetTrue)
+                                .help(
+                                    "Do not expect a local browser; print remote manual-paste instructions",
+                                ),
+                        )
+                        .arg(Arg::new("cwd").long("cwd")),
+                )
                 .subcommand(Command::new("logout").arg(Arg::new("server").required(true))
                     .arg(Arg::new("cwd").long("cwd")))
                 .subcommand(
