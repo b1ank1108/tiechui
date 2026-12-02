@@ -204,7 +204,7 @@ fn is_plain_text_modifiers(modifiers: KeyModifiers) -> bool {
 }
 
 fn is_ctrl_redo(ch: char, alt: bool, shift: bool) -> bool {
-    (shift && matches!(ch, 'z' | 'Z' | 'y' | 'Y')) || (alt && matches!(ch, '-' | '_'))
+    (shift && matches!(ch, 'z' | 'Z' | 'y' | 'Y')) || (alt && matches!(ch, '-' | '_' | '7'))
 }
 
 fn is_rewind_commit_decision(decision: &ApprovalDecision) -> bool {
@@ -221,7 +221,7 @@ fn is_rewind_commit_decision(decision: &ApprovalDecision) -> bool {
 }
 
 fn burst_control_char(key: KeyEvent) -> Option<char> {
-    if is_plain_text_modifiers(key.modifiers) {
+    if key.modifiers.is_empty() {
         match key.code {
             KeyCode::Enter => Some('\r'),
             KeyCode::Tab => Some('\t'),
@@ -332,8 +332,7 @@ impl App {
             return Exit::Running;
         }
         if let Some(rule) = self.active_panel_rule() {
-            self.paste_burst.clear_window_after_non_char();
-            self.burst_started_help = false;
+            self.flush_and_clear_paste_burst();
             return (rule.dispatch)(self, key, now);
         }
         if let KeyRoute::Handled(exit) = self.try_viewport_or_panel_shortcut(key) {
@@ -527,11 +526,17 @@ impl App {
         Exit::Running
     }
 
+    fn flush_and_clear_paste_burst(&mut self) {
+        self.flush_paste_burst_immediately();
+        self.paste_burst.clear_window_after_non_char();
+    }
+
     fn try_viewport_or_panel_shortcut(&mut self, key: KeyEvent) -> KeyRoute {
         if self.try_main_view_scroll_key(key) || self.try_open_subagents_shortcut(key) {
             return KeyRoute::Handled(Exit::Running);
         }
         if self.side.is_some() && crate::btw::switch_key(key) {
+            self.flush_and_clear_paste_burst();
             self.side_visible = true;
             return KeyRoute::Handled(Exit::Running);
         }
@@ -548,14 +553,17 @@ impl App {
         }
         match key.code {
             KeyCode::PageUp | KeyCode::PageDown => {
+                self.flush_and_clear_paste_burst();
                 self.main_view.key(key);
                 true
             }
             KeyCode::Home | KeyCode::End if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.flush_and_clear_paste_burst();
                 self.main_view.key(key);
                 true
             }
             KeyCode::Esc if !self.main_view.following() => {
+                self.flush_and_clear_paste_burst();
                 self.main_view.follow();
                 true
             }
@@ -565,10 +573,12 @@ impl App {
 
     fn try_open_subagents_shortcut(&mut self, key: KeyEvent) -> bool {
         if self.composer.is_empty()
+            && !self.paste_burst.is_active()
             && key.modifiers.contains(KeyModifiers::ALT)
             && matches!(key.code, KeyCode::Left | KeyCode::Right)
             && self.commands.iter().any(|c| c.info.name == "subagents")
         {
+            self.flush_and_clear_paste_burst();
             self.send(Op::RunCommand {
                 name: "subagents".into(),
                 arguments: String::new(),
@@ -579,6 +589,10 @@ impl App {
     }
 
     fn try_burst_key(&mut self, key: KeyEvent, now: Instant) -> KeyRoute {
+        if self.jump.is_some() || self.help {
+            self.flush_and_clear_paste_burst();
+            return KeyRoute::Pass;
+        }
         self.flush_paste_burst(now);
         if is_plain_text_modifiers(key.modifiers)
             && let KeyCode::Char(ch) = key.code
@@ -588,30 +602,21 @@ impl App {
         if let Some(ctrl_ch) = burst_control_char(key) {
             return self.handle_burst_control_whitespace(key, ctrl_ch, now);
         }
-        self.flush_paste_burst_immediately();
-        self.paste_burst.clear_window_after_non_char();
-        self.burst_started_help = false;
+        self.flush_and_clear_paste_burst();
         KeyRoute::Pass
     }
 
-    fn take_burst_retro_prefix(&mut self, retro_chars: usize) -> String {
-        if std::mem::take(&mut self.burst_started_help) {
-            self.help = false;
-            return "?".into();
-        }
+    fn take_burst_retro_prefix(&mut self, retro_chars: u16) -> String {
         self.composer
-            .take_retro_prefix(retro_chars)
+            .take_retro_prefix(usize::from(retro_chars))
             .unwrap_or_default()
     }
 
     fn handle_burst_plain_char(&mut self, ch: char, now: Instant) -> KeyRoute {
         match self.paste_burst.on_plain_char(now) {
-            None => {
-                self.burst_started_help = ch == '?' && self.composer.is_empty();
-                KeyRoute::Pass
-            }
+            None => KeyRoute::Pass,
             Some(CharDecision::BeginBuffer { retro_chars }) => {
-                let grabbed = self.take_burst_retro_prefix(usize::from(retro_chars));
+                let grabbed = self.take_burst_retro_prefix(retro_chars);
                 self.paste_burst.begin_with_retro_grabbed(grabbed, now);
                 self.paste_burst.append_char_to_buffer(ch, now);
                 self.refresh_popups();
@@ -633,16 +638,20 @@ impl App {
         if self.paste_burst.append_control_char_if_active(ctrl_ch, now) {
             return KeyRoute::Handled(Exit::Running);
         }
+        if self.has_inline_popup() && key.code == KeyCode::Tab {
+            self.flush_and_clear_paste_burst();
+            return KeyRoute::Pass;
+        }
         let recent = self.paste_burst.recent_plain_char_count(now);
-        if recent > 0 {
-            let grabbed = self.take_burst_retro_prefix(usize::from(recent));
+        if recent >= 2 {
+            let grabbed = self.take_burst_retro_prefix(recent);
             self.paste_burst.begin_with_retro_grabbed(grabbed, now);
             self.paste_burst.append_control_char_if_active(ctrl_ch, now);
             self.refresh_popups();
             return KeyRoute::Handled(Exit::Running);
         }
         if key.code == KeyCode::Enter
-            && is_plain_text_modifiers(key.modifiers)
+            && key.modifiers.is_empty()
             && self
                 .paste_burst
                 .newline_should_insert_instead_of_submit(now)
@@ -652,8 +661,7 @@ impl App {
             self.refresh_popups();
             return KeyRoute::Handled(Exit::Running);
         }
-        self.paste_burst.clear_window_after_non_char();
-        self.burst_started_help = false;
+        self.flush_and_clear_paste_burst();
         KeyRoute::Pass
     }
 

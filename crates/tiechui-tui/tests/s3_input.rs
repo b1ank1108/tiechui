@@ -419,8 +419,7 @@ fn steer_confirmation_swallows_one_interrupt_then_second_interrupts_normally() {
 fn rewind_and_fork_request_typeahead_discard_and_drop_pending_burst() {
     let mut app = ready_app(Options::default());
     let at = Instant::now();
-    app.key_at(key(KeyCode::Char('a')), at);
-    app.key_at(key(KeyCode::Char('b')), at + Duration::from_millis(1));
+    fast_chars(&mut app, "abc", at);
     assert!(app.has_pending_paste_burst());
 
     app.event(Event {
@@ -486,45 +485,27 @@ fn rewind_and_fork_request_typeahead_discard_and_drop_pending_burst() {
 }
 
 #[test]
-fn unbracketed_burst_handles_single_char_enter_crlf_leading_question_and_bracketed_reset() {
+fn unbracketed_burst_handles_crlf_and_bracketed_reset() {
     let mut app = ready_app(Options::default());
     let at = Instant::now();
     app.key_at(key(KeyCode::Char('a')), at);
-    app.key_at(key(KeyCode::Enter), at + Duration::from_millis(1));
+    app.key_at(key(KeyCode::Char('b')), at + Duration::from_millis(1));
+    app.key_at(key(KeyCode::Enter), at + Duration::from_millis(2));
     app.key_at(
         with(KeyCode::Char('j'), KeyModifiers::CONTROL),
-        at + Duration::from_millis(2),
+        at + Duration::from_millis(3),
     );
-    app.key_at(key(KeyCode::Char('b')), at + Duration::from_millis(3));
+    app.key_at(key(KeyCode::Char('c')), at + Duration::from_millis(4));
     assert!(ops(&mut app).is_empty());
-    let flush = at + Duration::from_millis(4) + PasteBurst::recommended_active_flush_delay();
+    let flush = at + Duration::from_millis(5) + PasteBurst::recommended_active_flush_delay();
     assert!(app.flush_paste_burst(flush));
-    assert_eq!(draft(&mut app), ["› a", "  b"]);
+    assert_eq!(draft(&mut app), ["› ab", "  c"]);
 
     let mut app2 = ready_app(Options::default());
-    let at2 = Instant::now();
-    for (i, code) in [
-        KeyCode::Char('?'),
-        KeyCode::Char('h'),
-        KeyCode::Char('i'),
-        KeyCode::Enter,
-        KeyCode::Char('2'),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        app2.key_at(key(code), at2 + Duration::from_millis(i as u64));
-    }
-    app2.flush_paste_burst(
-        at2 + Duration::from_millis(6) + PasteBurst::recommended_active_flush_delay(),
-    );
-    assert_eq!(draft(&mut app2), ["› ?hi", "  2"]);
-
-    let mut app3 = ready_app(Options::default());
-    app3.paste("bracketed");
-    app3.key(key(KeyCode::Enter));
+    app2.paste("bracketed");
+    app2.key(key(KeyCode::Enter));
     assert_eq!(
-        ops(&mut app3),
+        ops(&mut app2),
         [Op::UserInput {
             content: vec![InputContent::Text {
                 text: "bracketed".into()
@@ -741,4 +722,201 @@ fn arg_menu_plain_enter_completes_and_runs_while_ctrl_enter_submits_literally() 
             arguments: "y".into(),
         }]
     );
+}
+
+fn fast_chars(app: &mut App, text: &str, start: Instant) -> Instant {
+    let mut at = start;
+    for ch in text.chars() {
+        app.key_at(key(KeyCode::Char(ch)), at);
+        at += Duration::from_millis(1);
+    }
+    at
+}
+
+#[test]
+fn panel_and_modal_keys_flush_pending_paste_burst_without_leaving_it_active() {
+    let mut app = ready_app(Options::default());
+    let t0 = Instant::now();
+    let after_abc = fast_chars(&mut app, "abc", t0);
+    assert!(app.has_pending_paste_burst());
+
+    app.event(event(EventKind::ApprovalRequested {
+        turn_id: None,
+        approval_id: ApprovalId("appr-1".into()),
+        request: ApprovalRequest::Permission {
+            actor: None,
+            call_id: "call-1".into(),
+            tool: "bash".into(),
+            arguments: serde_json::json!({"command": "echo hi"}),
+            surface: "bash".into(),
+            values: vec!["echo hi".into()],
+            matched_pattern: None,
+            origin: "fixture".into(),
+            session_patterns: vec![],
+            preview: None,
+        },
+    }));
+    app.key_at(key(KeyCode::Esc), after_abc);
+    assert!(!app.has_pending_paste_burst());
+    assert_eq!(draft(&mut app), ["› abc"]);
+
+    app.key(with(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    let t1 = t0 + Duration::from_secs(1);
+    let after_xyz = fast_chars(&mut app, "xyz", t1);
+    assert!(app.has_pending_paste_burst());
+    app.key_at(with(KeyCode::Char('o'), KeyModifiers::CONTROL), after_xyz);
+    assert!(!app.has_pending_paste_burst());
+    app.key_at(key(KeyCode::Esc), after_xyz + Duration::from_millis(10));
+    assert_eq!(draft(&mut app), ["› xyz"]);
+
+    app.key(with(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    app.event(event(EventKind::Extension {
+        name: BTW_EVENT.into(),
+        data: serde_json::to_value(BtwEvent::Update {
+            view: BtwView {
+                id: "side-1".into(),
+                model: model("fixture", "alpha", vec![ThinkingLevel::Off]),
+                thinking: ThinkingLevel::Off,
+                messages: vec![],
+                busy: false,
+                context: None,
+                total: TokenUsage::default(),
+                notice: None,
+            },
+            open: false,
+        })
+        .unwrap(),
+    }));
+    let t2 = t0 + Duration::from_secs(2);
+    let after_btw = fast_chars(&mut app, "btw", t2);
+    assert!(app.has_pending_paste_burst());
+    app.key_at(with(KeyCode::Char('/'), KeyModifiers::CONTROL), after_btw);
+    assert!(!app.has_pending_paste_burst());
+    app.key_at(
+        with(KeyCode::Char('/'), KeyModifiers::CONTROL),
+        after_btw + Duration::from_millis(10),
+    );
+    assert_eq!(draft(&mut app), ["› btw"]);
+}
+
+#[test]
+fn cjk_ime_commit_followed_by_enter_submits_without_inserting_newline() {
+    let mut app = ready_app(Options::default());
+    let t0 = Instant::now();
+    let after_two = fast_chars(&mut app, "你好", t0);
+    assert!(!app.has_pending_paste_burst());
+    app.key_at(key(KeyCode::Enter), after_two + Duration::from_millis(30));
+    assert_eq!(
+        ops(&mut app),
+        [Op::UserInput {
+            content: vec![InputContent::Text {
+                text: "你好".into(),
+            }],
+            delivery: InputDelivery::FollowUp,
+        }]
+    );
+
+    let t1 = t0 + Duration::from_secs(1);
+    let after_four = fast_chars(&mut app, "你好世界", t1);
+    assert!(app.has_pending_paste_burst());
+    app.key_at(key(KeyCode::Enter), after_four + Duration::from_millis(30));
+    assert_eq!(
+        ops(&mut app),
+        [Op::UserInput {
+            content: vec![InputContent::Text {
+                text: "你好世界".into(),
+            }],
+            delivery: InputDelivery::FollowUp,
+        }]
+    );
+}
+
+#[test]
+fn fast_single_char_enter_submits_and_popup_tab_completes() {
+    let mut app = ready_app(Options::default());
+    let t0 = Instant::now();
+    app.key_at(key(KeyCode::Char('y')), t0);
+    app.key_at(key(KeyCode::Enter), t0 + Duration::from_millis(2));
+    assert_eq!(
+        ops(&mut app),
+        [Op::UserInput {
+            content: vec![InputContent::Text { text: "y".into() }],
+            delivery: InputDelivery::FollowUp,
+        }]
+    );
+
+    typed(&mut app, "/thinking ");
+    let t1 = t0 + Duration::from_secs(1);
+    app.key_at(key(KeyCode::Char('h')), t1);
+    app.key_at(key(KeyCode::Tab), t1 + Duration::from_millis(2));
+    assert_eq!(draft(&mut app), ["› /thinking high"]);
+    assert!(ops(&mut app).is_empty());
+
+    app.key(with(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    typed(&mut app, "/thinking ");
+    let t2 = t0 + Duration::from_secs(2);
+    let after_hi = fast_chars(&mut app, "hi", t2);
+    app.key_at(key(KeyCode::Tab), after_hi);
+    assert_eq!(draft(&mut app), ["› /thinking high"]);
+    assert!(ops(&mut app).is_empty());
+}
+
+#[test]
+fn shift_enter_after_fast_chars_inserts_newline_without_arming_burst_window() {
+    let mut app = ready_app(Options::default());
+    let t0 = Instant::now();
+    let after_ab = fast_chars(&mut app, "ab", t0);
+    app.key_at(with(KeyCode::Enter, KeyModifiers::SHIFT), after_ab);
+    assert!(!app.has_pending_paste_burst());
+    assert_eq!(draft(&mut app), ["› ab", ""]);
+
+    app.key_at(key(KeyCode::Enter), after_ab + Duration::from_millis(30));
+    assert_eq!(
+        ops(&mut app),
+        [Op::UserInput {
+            content: vec![InputContent::Text {
+                text: "ab\n".into(),
+            }],
+            delivery: InputDelivery::FollowUp,
+        }]
+    );
+}
+
+#[test]
+fn ctrl_jump_and_help_close_bypass_paste_burst_cleanly() {
+    let mut app = ready_app(Options::default());
+    typed(&mut app, "hello world");
+    app.key(key(KeyCode::Home));
+    let t0 = Instant::now();
+    app.key_at(with(KeyCode::Char(']'), KeyModifiers::CONTROL), t0);
+    app.key_at(key(KeyCode::Char('w')), t0 + Duration::from_millis(1));
+    app.key_at(key(KeyCode::Char('1')), t0 + Duration::from_millis(2));
+    app.key_at(key(KeyCode::Char('2')), t0 + Duration::from_millis(3));
+    app.key_at(key(KeyCode::Char('3')), t0 + Duration::from_millis(4));
+    assert_eq!(draft(&mut app), ["› hello world"]);
+    assert!(app.flush_paste_burst(
+        t0 + Duration::from_millis(5) + PasteBurst::recommended_active_flush_delay()
+    ));
+    assert_eq!(draft(&mut app), ["› hello 123world"]);
+
+    let mut app2 = ready_app(Options::default());
+    let t1 = Instant::now();
+    app2.key_at(key(KeyCode::Char('?')), t1);
+    app2.key_at(key(KeyCode::Char('?')), t1 + Duration::from_millis(50));
+    let after_abc = fast_chars(&mut app2, "abc", t1 + Duration::from_millis(52));
+    app2.flush_paste_burst(after_abc + PasteBurst::recommended_active_flush_delay());
+    assert_eq!(draft(&mut app2), ["› abc"]);
+}
+
+#[test]
+fn ctrl_alt_7_performs_redo_after_undo() {
+    let mut app = ready_app(Options::default());
+    typed(&mut app, "one two");
+    app.key(with(KeyCode::Char('-'), KeyModifiers::CONTROL));
+    assert_eq!(draft(&mut app), ["› one"]);
+    app.key(with(
+        KeyCode::Char('7'),
+        KeyModifiers::CONTROL | KeyModifiers::ALT,
+    ));
+    assert_eq!(draft(&mut app), ["› one two"]);
 }

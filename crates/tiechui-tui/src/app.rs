@@ -162,7 +162,6 @@ pub struct App {
     help: bool,
     jump: Option<bool>,
     paste_burst: PasteBurst,
-    burst_started_help: bool,
     mention: Option<Mention>,
     dismissed: Option<(usize, String)>,
     index: Option<Index>,
@@ -376,7 +375,6 @@ impl App {
             help: false,
             jump: None,
             paste_burst: PasteBurst::default(),
-            burst_started_help: false,
             mention: None,
             dismissed: None,
             index: None,
@@ -627,7 +625,6 @@ impl App {
         self.interrupting = false;
         self.clear_steer_guard();
         self.paste_burst.clear_after_explicit_paste();
-        self.burst_started_help = false;
         self.prompt = None;
         self.select = None;
         self.pager = None;
@@ -1282,7 +1279,6 @@ impl App {
 
     pub(super) fn clear_typeahead(&mut self) {
         self.paste_burst.clear_after_explicit_paste();
-        self.burst_started_help = false;
         self.jump = None;
         self.armed = None;
         self.composer.reset_escape();
@@ -1305,13 +1301,11 @@ impl App {
         let Some(text) = self.paste_burst.flush_if_due(now) else {
             return false;
         };
-        self.burst_started_help = false;
         self.apply_unbracketed_paste(&text);
         true
     }
 
     pub(super) fn flush_paste_burst_immediately(&mut self) {
-        self.burst_started_help = false;
         if let Some(text) = self.paste_burst.flush_before_modified_input() {
             self.apply_unbracketed_paste(&text);
         }

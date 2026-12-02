@@ -45,7 +45,7 @@ impl PasteBurst {
             self.extend_window(now);
             return Some(CharDecision::BufferAppend);
         }
-        if self.consecutive_plain_char_burst >= 2 {
+        if self.consecutive_plain_char_burst >= 3 {
             return Some(CharDecision::BeginBuffer {
                 retro_chars: self.consecutive_plain_char_burst.saturating_sub(1),
             });
@@ -83,7 +83,7 @@ impl PasteBurst {
         }
         let timed_out = self
             .last_plain_char_time
-            .is_some_and(|last| exceeded(now, last, PASTE_BURST_ACTIVE_IDLE_TIMEOUT));
+            .is_none_or(|last| exceeded(now, last, PASTE_BURST_ACTIVE_IDLE_TIMEOUT));
         if timed_out {
             self.flush_pending()
         } else {
@@ -98,7 +98,11 @@ impl PasteBurst {
         self.active = false;
         self.last_plain_char_time = None;
         self.consecutive_plain_char_burst = 0;
-        Some(std::mem::take(&mut self.buffer))
+        let text = std::mem::take(&mut self.buffer);
+        if !text.contains(['\r', '\n']) && (!text.is_ascii() || text.chars().count() < 16) {
+            self.burst_window_until = None;
+        }
+        Some(text)
     }
 
     pub fn flush_before_modified_input(&mut self) -> Option<String> {
@@ -152,7 +156,7 @@ mod tests {
     fn begin_burst(burst: &mut PasteBurst, retro: &str, ch: char, at: Instant) {
         assert_eq!(
             burst.on_plain_char(at),
-            Some(CharDecision::BeginBuffer { retro_chars: 1 })
+            Some(CharDecision::BeginBuffer { retro_chars: 2 })
         );
         burst.begin_with_retro_grabbed(retro.into(), at);
         burst.append_char_to_buffer(ch, at);
@@ -168,28 +172,32 @@ mod tests {
         assert_eq!(burst.flush_if_due(t0 + Duration::from_millis(50)), None);
 
         let t1 = t0 + Duration::from_millis(1);
-        begin_burst(&mut burst, "a", 'b', t1);
+        assert_eq!(burst.on_plain_char(t1), None);
+        assert!(!burst.is_active());
 
         let t2 = t0 + Duration::from_millis(2);
-        assert!(burst.append_control_char_if_active('\r', t2));
-        let t3 = t0 + Duration::from_millis(3);
-        assert_eq!(burst.on_plain_char(t3), Some(CharDecision::BufferAppend));
-        burst.append_char_to_buffer('c', t3);
-        let t4 = t0 + Duration::from_millis(4);
-        assert!(burst.append_control_char_if_active('\n', t4));
-        let t5 = t0 + Duration::from_millis(5);
-        assert!(burst.append_control_char_if_active('\t', t5));
-        let t6 = t0 + Duration::from_millis(6);
-        assert_eq!(burst.on_plain_char(t6), Some(CharDecision::BufferAppend));
-        burst.append_char_to_buffer('d', t6);
+        begin_burst(&mut burst, "ab", 'c', t2);
 
-        assert_eq!(burst.flush_if_due(t6 + Duration::from_millis(4)), None);
-        let flush_at = t6 + PasteBurst::recommended_active_flush_delay();
-        assert_eq!(burst.flush_if_due(flush_at), Some("ab\rc\n\td".into()));
+        let t3 = t0 + Duration::from_millis(3);
+        assert!(burst.append_control_char_if_active('\r', t3));
+        let t4 = t0 + Duration::from_millis(4);
+        assert_eq!(burst.on_plain_char(t4), Some(CharDecision::BufferAppend));
+        burst.append_char_to_buffer('d', t4);
+        let t5 = t0 + Duration::from_millis(5);
+        assert!(burst.append_control_char_if_active('\n', t5));
+        let t6 = t0 + Duration::from_millis(6);
+        assert!(burst.append_control_char_if_active('\t', t6));
+        let t7 = t0 + Duration::from_millis(7);
+        assert_eq!(burst.on_plain_char(t7), Some(CharDecision::BufferAppend));
+        burst.append_char_to_buffer('e', t7);
+
+        assert_eq!(burst.flush_if_due(t7 + Duration::from_millis(4)), None);
+        let flush_at = t7 + PasteBurst::recommended_active_flush_delay();
+        assert_eq!(burst.flush_if_due(flush_at), Some("abc\rd\n\te".into()));
         assert!(!burst.is_active());
         assert!(burst.newline_should_insert_instead_of_submit(flush_at));
         assert!(!burst.newline_should_insert_instead_of_submit(
-            t6 + PASTE_ENTER_SUPPRESS_WINDOW + Duration::from_millis(1)
+            t7 + PASTE_ENTER_SUPPRESS_WINDOW + Duration::from_millis(1)
         ));
     }
 
@@ -210,11 +218,13 @@ mod tests {
         assert_eq!(burst.flush_before_modified_input(), None);
 
         let t1 = t0 + Duration::from_millis(1);
-        begin_burst(&mut burst, "a", 'b', t1);
-        assert_eq!(burst.flush_before_modified_input(), Some("ab".into()));
+        assert_eq!(burst.on_plain_char(t1), None);
+        let t2 = t0 + Duration::from_millis(2);
+        begin_burst(&mut burst, "ab", 'c', t2);
+        assert_eq!(burst.flush_before_modified_input(), Some("abc".into()));
         assert!(!burst.is_active());
         burst.clear_window_after_non_char();
-        assert!(!burst.newline_should_insert_instead_of_submit(t1));
+        assert!(!burst.newline_should_insert_instead_of_submit(t2));
     }
 
     #[test]
@@ -223,17 +233,69 @@ mod tests {
         let t0 = Instant::now();
         assert_eq!(burst.on_plain_char(t0), None);
         let t1 = t0 + Duration::from_millis(1);
-        begin_burst(&mut burst, "a", 'b', t1);
+        assert_eq!(burst.on_plain_char(t1), None);
+        let t2 = t0 + Duration::from_millis(2);
+        begin_burst(&mut burst, "ab", 'c', t2);
 
         burst.clear_after_explicit_paste();
         assert!(!burst.is_active());
         assert_eq!(burst.flush_pending(), None);
-        assert!(!burst.newline_should_insert_instead_of_submit(t1));
+        assert!(!burst.newline_should_insert_instead_of_submit(t2));
 
         let future = t0 + Duration::from_millis(50);
         assert_eq!(burst.on_plain_char(future), None);
         assert_eq!(burst.recent_plain_char_count(t0), 0);
         assert_eq!(burst.on_plain_char(t0), None);
         assert_eq!(burst.flush_if_due(t0), None);
+    }
+
+    #[test]
+    fn flush_if_due_flushes_buffered_text_when_timestamp_cleared() {
+        let mut burst = PasteBurst::default();
+        let t0 = Instant::now();
+        burst.begin_with_retro_grabbed("ab".into(), t0);
+        burst.append_char_to_buffer('c', t0);
+        burst.clear_window_after_non_char();
+        assert!(burst.is_active());
+        assert_eq!(burst.flush_if_due(t0), Some("abc".into()));
+        assert!(!burst.is_active());
+    }
+
+    #[test]
+    fn two_fast_chars_do_not_activate_and_third_activates_with_two_retro_chars() {
+        let mut burst = PasteBurst::default();
+        let t0 = Instant::now();
+        assert_eq!(burst.on_plain_char(t0), None);
+        assert!(!burst.is_active());
+        assert_eq!(burst.on_plain_char(t0 + Duration::from_millis(1)), None);
+        assert!(!burst.is_active());
+        assert_eq!(
+            burst.on_plain_char(t0 + Duration::from_millis(2)),
+            Some(CharDecision::BeginBuffer { retro_chars: 2 })
+        );
+    }
+
+    #[test]
+    fn flush_pending_clears_enter_window_for_cjk_and_short_single_line_only() {
+        let t0 = Instant::now();
+        let flush_at = t0 + PasteBurst::recommended_active_flush_delay();
+
+        for (text, expect_suppress) in [
+            ("你好世界", false),
+            ("今天天气真不错我们一起去公园散步吧好不好", false),
+            ("hello", false),
+            ("0123456789abcdef", true),
+            ("你好\n世界", true),
+        ] {
+            let mut burst = PasteBurst::default();
+            burst.begin_with_retro_grabbed(text.into(), t0);
+            let _ = burst.on_plain_char(t0);
+            assert_eq!(burst.flush_if_due(flush_at), Some(text.into()));
+            assert_eq!(
+                burst.newline_should_insert_instead_of_submit(flush_at),
+                expect_suppress,
+                "unexpected enter suppression for {text:?}"
+            );
+        }
     }
 }
