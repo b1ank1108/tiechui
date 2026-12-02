@@ -212,14 +212,19 @@ fn plain(wire: Wire) -> &'static str {
     }
 }
 
-async fn encode(wire: Wire, messages: Vec<Message>) -> serde_json::Value {
+async fn encode_with(
+    wire: Wire,
+    model: ModelId,
+    make_provider: impl FnOnce(&str) -> Arc<dyn ModelProvider>,
+    messages: Vec<Message>,
+) -> serde_json::Value {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .respond_with(ResponseTemplate::new(200).set_body_raw(plain(wire), "text/event-stream"))
         .expect(1)
         .mount(&server)
         .await;
-    let events: Vec<_> = provider(wire, &server.uri())
+    let events: Vec<_> = make_provider(&server.uri())
         .stream(
             ModelRequest {
                 disable_cache: false,
@@ -227,7 +232,7 @@ async fn encode(wire: Wire, messages: Vec<Message>) -> serde_json::Value {
                 temporary_tail: 0,
                 cache_key: None,
                 input_tokens: None,
-                model: fixture_model().model,
+                model,
                 messages,
                 tools: vec![],
                 forbid_tools: false,
@@ -242,6 +247,28 @@ async fn encode(wire: Wire, messages: Vec<Message>) -> serde_json::Value {
         .await;
     assert!(events.iter().all(Result::is_ok));
     serde_json::from_slice(&server.received_requests().await.unwrap()[0].body).unwrap()
+}
+
+async fn encode(wire: Wire, messages: Vec<Message>) -> serde_json::Value {
+    encode_with(
+        wire,
+        fixture_model().model,
+        |uri| provider(wire, uri),
+        messages,
+    )
+    .await
+}
+
+fn prepare_store(store: &SessionStore, adapter: &dyn ModelProvider) -> Vec<Message> {
+    let target = fixture_model();
+    replay::prepare(
+        store.build_context_with_origins(&HashSet::new()),
+        &target,
+        true,
+        adapter.error_tool_images(),
+        adapter.foreign_tool_call_opaque(&target.model).as_ref(),
+        |id| adapter.normalize_tool_call_id(id),
+    )
 }
 
 fn load(name: &str) -> (tempfile::TempDir, SessionStore) {
@@ -409,15 +436,7 @@ async fn error_images_follow_all_results_on_each_wire() {
     for wire in ENCODERS {
         let adapter = provider(wire, "http://127.0.0.1:1");
         let (_temp, store) = load("error-images");
-        let target = fixture_model();
-        let messages = replay::prepare(
-            store.build_context_with_origins(&HashSet::new()),
-            &target,
-            true,
-            adapter.error_tool_images(),
-            adapter.foreign_tool_call_opaque(&target.model).as_ref(),
-            |id| adapter.normalize_tool_call_id(id),
-        );
+        let messages = prepare_store(&store, adapter.as_ref());
         let body = encode(wire, messages).await;
         let messages = encoded_messages(&body);
         match wire {
@@ -506,37 +525,13 @@ fn gemini_preset_provider(model_id: &str, base: &str) -> Arc<dyn ModelProvider> 
 }
 
 async fn encode_gemini_preset(model_id: &str, messages: Vec<Message>) -> serde_json::Value {
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .respond_with(
-            ResponseTemplate::new(200).set_body_raw(plain(Wire::GoogleGemini), "text/event-stream"),
-        )
-        .expect(1)
-        .mount(&server)
-        .await;
-    let events: Vec<_> = gemini_preset_provider(model_id, &server.uri())
-        .stream(
-            ModelRequest {
-                disable_cache: false,
-                short_cache: false,
-                temporary_tail: 0,
-                cache_key: None,
-                input_tokens: None,
-                model: ModelId(format!("google/{model_id}")),
-                messages,
-                tools: vec![],
-                forbid_tools: false,
-                reasoning: None,
-                max_output: None,
-            },
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap()
-        .collect()
-        .await;
-    assert!(events.iter().all(Result::is_ok));
-    serde_json::from_slice(&server.received_requests().await.unwrap()[0].body).unwrap()
+    encode_with(
+        Wire::GoogleGemini,
+        ModelId(format!("google/{model_id}")),
+        |uri| gemini_preset_provider(model_id, uri),
+        messages,
+    )
+    .await
 }
 
 #[tokio::test]
@@ -1686,15 +1681,7 @@ async fn edit_and_write_details_survive_resume_but_never_enter_requests() {
     }
     for wire in WIRES {
         let adapter = provider(wire, "http://127.0.0.1:1");
-        let target = fixture_model();
-        let messages = replay::prepare(
-            store.build_context_with_origins(&HashSet::new()),
-            &target,
-            true,
-            adapter.error_tool_images(),
-            adapter.foreign_tool_call_opaque(&target.model).as_ref(),
-            |id| adapter.normalize_tool_call_id(id),
-        );
+        let messages = prepare_store(&store, adapter.as_ref());
         let body = encode(wire, messages).await;
         assert!(!body.to_string().contains("\"details\""));
         assert!(!body.to_string().contains("\"diff\""));
