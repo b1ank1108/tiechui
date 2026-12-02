@@ -2566,7 +2566,9 @@ fn main_chat_wheel_and_edge_autoscroll_select_across_screens_without_hint_or_com
         assert!(app.take_copy().is_none());
     }
     let mid_frame = text(&app.main_frame().0).join("\n");
-    assert!(mid_frame.contains("esc latest · pgup/pgdn scroll"));
+    assert!(!mid_frame.contains("MAIN_LINE_44_END"));
+    assert!(!mid_frame.contains("Back to bottom"));
+    assert!(!mid_frame.contains("New activity"));
     send_mouse(
         &mut app,
         MouseEventKind::Up(MouseButton::Left),
@@ -2583,7 +2585,9 @@ fn main_chat_wheel_and_edge_autoscroll_select_across_screens_without_hint_or_com
             .unwrap_or_else(|| panic!("missing {marker} in wheel_copy:\n{wheel_copy}"));
         prev += pos + marker.len();
     }
-    assert!(!wheel_copy.contains("esc latest"));
+    assert!(!wheel_copy.contains("Back to bottom"));
+    assert!(!wheel_copy.contains("New activity"));
+    assert!(!wheel_copy.contains("↓ Bottom"));
     assert!(!wheel_copy.contains("composer draft"));
 
     for ev in answer("later", "STREAMED_AFTER_SELECT") {
@@ -2592,9 +2596,14 @@ fn main_chat_wheel_and_edge_autoscroll_select_across_screens_without_hint_or_com
     app.set_notice("live footer notice".into());
     let frozen_screen = text(&app.main_frame().0).join("\n");
     assert!(!frozen_screen.contains("STREAMED_AFTER_SELECT"));
+    assert!(!frozen_screen.contains("Back to bottom"));
     assert!(frozen_screen.contains("live footer notice"));
     app.key(key(KeyCode::Esc));
-    assert!(text(&app.main_frame().0).join("\n").contains("esc latest"));
+    assert!(
+        text(&app.main_frame().0)
+            .join("\n")
+            .contains("New activity · ↓ Back to bottom · esc")
+    );
     app.key(key(KeyCode::Esc));
     assert!(
         text(&app.main_frame().0)
@@ -2645,7 +2654,9 @@ fn main_chat_wheel_and_edge_autoscroll_select_across_screens_without_hint_or_com
             .unwrap_or_else(|| panic!("missing {marker} in top_copy:\n{top_copy}"));
         prev += pos + marker.len();
     }
-    assert!(!top_copy.contains("esc latest"));
+    assert!(!top_copy.contains("Back to bottom"));
+    assert!(!top_copy.contains("New activity"));
+    assert!(!top_copy.contains("↓ Bottom"));
     assert!(!top_copy.contains("composer draft"));
 
     app.key(key(KeyCode::Esc));
@@ -2692,7 +2703,9 @@ fn main_chat_wheel_and_edge_autoscroll_select_across_screens_without_hint_or_com
         prev += pos + marker.len();
     }
     assert!(bottom_copy[prev..].contains("STREAMED_AFTER_SELECT"));
-    assert!(!bottom_copy.contains("esc latest"));
+    assert!(!bottom_copy.contains("Back to bottom"));
+    assert!(!bottom_copy.contains("New activity"));
+    assert!(!bottom_copy.contains("↓ Bottom"));
     assert!(!bottom_copy.contains("composer draft"));
 }
 
@@ -3043,7 +3056,8 @@ fn single_click_and_new_drag_after_stream_growth_while_frozen_keep_follow_and_co
     assert!(frozen_cursor.is_none());
     assert!(frozen_text.contains("INIT_ROW_19_END"));
     assert!(!frozen_text.contains("GROWN_MAIN_29"));
-    assert!(!frozen_text.contains("esc latest"));
+    assert!(!frozen_text.contains("Back to bottom"));
+    assert!(!frozen_text.contains("New activity"));
 
     let row17 = find_row(&frozen, "INIT_ROW_17_END");
     send_mouse(
@@ -3068,7 +3082,11 @@ fn single_click_and_new_drag_after_stream_growth_while_frozen_keep_follow_and_co
         KeyModifiers::NONE,
     );
     assert_eq!(app.take_copy().as_deref(), Some("INIT_ROW_17_END"));
-    assert!(!text(&app.main_frame().0).join("\n").contains("esc latest"));
+    assert!(
+        !text(&app.main_frame().0)
+            .join("\n")
+            .contains("Back to bottom")
+    );
 
     send_mouse(
         &mut app,
@@ -3088,7 +3106,7 @@ fn single_click_and_new_drag_after_stream_growth_while_frozen_keep_follow_and_co
     let (resumed, resumed_cursor) = app.main_frame();
     let resumed_text = text(&resumed).join("\n");
     assert!(resumed_cursor.is_some());
-    assert!(!resumed_text.contains("esc latest"), "{resumed_text}");
+    assert!(!resumed_text.contains("Back to bottom"), "{resumed_text}");
     assert!(resumed_text.contains("GROWN_MAIN_29"), "{resumed_text}");
 
     app.event(event(completed(call(
@@ -3144,7 +3162,7 @@ fn single_click_and_new_drag_after_stream_growth_while_frozen_keep_follow_and_co
     let (unfolded, unfolded_cursor) = app.main_frame();
     let unfolded_text = text(&unfolded).join("\n");
     assert!(unfolded_cursor.is_some());
-    assert!(!unfolded_text.contains("esc latest"), "{unfolded_text}");
+    assert!(!unfolded_text.contains("Back to bottom"), "{unfolded_text}");
     assert!(unfolded_text.contains("TOOL_3"), "{unfolded_text}");
     assert!(unfolded_text.contains("− Show less"), "{unfolded_text}");
     assert!(
@@ -3269,7 +3287,8 @@ fn main_selection_scrolls_on_page_keys_with_menu_open_and_clears_on_modified_pag
 
     app.key(key(KeyCode::PageUp));
     let scrolled = text(&app.main_frame().0).join("\n");
-    assert!(scrolled.contains("esc latest"), "{scrolled}");
+    assert!(!scrolled.contains("OVERLAY_ROW_29"), "{scrolled}");
+    assert!(!scrolled.contains("Back to bottom"), "{scrolled}");
     app.key(key(KeyCode::Enter));
     assert_eq!(app.take_copy().as_deref(), Some("OVERLAY_ROW_29"));
 

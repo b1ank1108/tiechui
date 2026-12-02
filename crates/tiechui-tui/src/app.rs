@@ -1,5 +1,6 @@
 //! TUI state driven by protocol events and keys; I/O lives in `lib.rs`.
 
+mod follow_control;
 mod key_dispatch;
 
 use std::cmp::Ordering;
@@ -111,6 +112,7 @@ pub struct App {
     fullscreen: bool,
     main_view: Pager,
     main_body_height: usize,
+    follow: follow_control::FollowControl,
     /// The last mouse position, for the control row under it.
     pointer: Option<(usize, usize)>,
     pager: Option<Pager>,
@@ -316,6 +318,7 @@ impl App {
             fullscreen: !options.no_alt_screen,
             main_view: Pager::default(),
             main_body_height: 0,
+            follow: follow_control::FollowControl::default(),
             pointer: None,
             pager: None,
             selection: crate::selection::Selection::default(),
@@ -582,9 +585,11 @@ impl App {
         });
         self.selection.clear();
         self.copy_hint = None;
+        self.follow.hide();
         if target != Target::Reload {
             self.transcript.reset();
             self.main_view = Pager::default();
+            self.follow.reset();
             self.expanded = (0, 0, Vec::new());
             self.banner_due = self.banner;
         }
@@ -634,6 +639,7 @@ impl App {
     ) {
         self.selection.clear();
         self.copy_hint = None;
+        self.follow.reset();
         self.copy_on_select = copy_on_select;
         self.status_line = status_line;
         self.cwd = cwd;
@@ -671,12 +677,14 @@ impl App {
 
     /// A report from work done outside the session, such as `/trust`.
     pub fn command_output(&mut self, name: &str, text: String) {
+        let before = self.transcript.content_revision();
         let title = if name == tiechui_protocol::BTW_SHARE {
             "Shared side answer".into()
         } else {
             format!("/{name}")
         };
         self.transcript.info(title, text);
+        self.note_transcript_activity(before);
     }
 
     fn release_index(&mut self) {
@@ -701,6 +709,7 @@ impl App {
 
     pub fn resize(&mut self, width: usize, height: usize) {
         self.selection.clear();
+        self.follow.hide();
         if self.width != width.max(1) || self.height != height.max(1) {
             self.transcript.schedule_reflow(Instant::now());
         }
@@ -729,6 +738,18 @@ impl App {
     }
 
     pub fn event_at(&mut self, event: Event, now: Instant) {
+        let before = self.transcript.content_revision();
+        let started = matches!(event.event, EventKind::ThreadStarted { .. });
+        self.apply_event(event, now);
+        if started && self.main_view.following() {
+            self.follow.reset();
+        } else {
+            self.note_transcript_activity(before);
+        }
+        self.sync_follow_state();
+    }
+
+    fn apply_event(&mut self, event: Event, now: Instant) {
         if let Some((thread, epoch)) = &self.thread {
             let stale = match event.epoch.0.cmp(&epoch.0) {
                 Ordering::Less => true,
@@ -1196,7 +1217,7 @@ impl App {
             command.action.clone(),
             arguments.to_owned(),
         );
-        self.main_view.follow();
+        self.follow_main_view();
         self.remember(text);
         self.composer.clear();
         self.resource_picker = None;
@@ -1215,7 +1236,7 @@ impl App {
         if command.is_empty() {
             return;
         }
-        self.main_view.follow();
+        self.follow_main_view();
         self.remember(text);
         self.composer.clear();
         self.resource_picker = None;
@@ -1235,7 +1256,7 @@ impl App {
         delivery: InputDelivery,
         interrupt_first: bool,
     ) {
-        self.main_view.follow();
+        self.follow_main_view();
         self.refilled = false;
         self.saved_refill = false;
         self.resource_picker = None;
@@ -1265,7 +1286,7 @@ impl App {
 
     fn submit_with(&mut self, delivery: InputDelivery, interrupt_first: bool) {
         if !interrupt_first {
-            self.main_view.follow();
+            self.follow_main_view();
         }
         if self.thread.is_none() {
             return;
@@ -1299,7 +1320,7 @@ impl App {
         if !self.running() {
             self.submit(InputDelivery::FollowUp);
         } else if !self.steering.is_empty() || !self.follow_up.is_empty() {
-            self.main_view.follow();
+            self.follow_main_view();
             self.interrupt();
         } else {
             self.submit_with(InputDelivery::FollowUp, true);
@@ -2060,6 +2081,7 @@ impl App {
             return false;
         }
         self.selection.apply_autoscroll(new_vp, new_offset);
+        self.sync_follow_state();
         true
     }
 
@@ -2102,15 +2124,82 @@ impl App {
         }
     }
 
+    fn has_bottom_modal(&self) -> bool {
+        self.prompt.is_some()
+            || self.select.is_some()
+            || self.picker.is_some()
+            || self.theme_picker.is_some()
+    }
+
+    fn follow_pill_blocked(&self) -> bool {
+        self.selection.active()
+            || self.menu.is_some()
+            || self.mention.is_some()
+            || self.has_bottom_modal()
+            || self.has_fullscreen_panel()
+    }
+
+    fn follow_pill_visible(&self) -> bool {
+        self.fullscreen
+            && !self.main_view.following()
+            && self.main_body_height > 0
+            && !self.follow_pill_blocked()
+    }
+
+    fn follow_main_view(&mut self) {
+        self.main_view.follow();
+        self.follow.reset();
+    }
+
+    fn sync_follow_state(&mut self) {
+        self.follow.sync_following(self.main_view.following());
+        if !self.follow_pill_visible() {
+            self.follow.hide();
+        }
+    }
+
+    fn note_transcript_activity(&mut self, before: u64) {
+        if self.fullscreen
+            && !self.main_view.following()
+            && self.transcript.content_revision() != before
+        {
+            self.follow.mark_unseen();
+        }
+    }
+
+    fn handle_follow_mouse(
+        &mut self,
+        event: crossterm::event::MouseEvent,
+        source: crate::selection::DocSource,
+    ) -> bool {
+        let visible = source == crate::selection::DocSource::Main && self.follow_pill_visible();
+        match self.follow.mouse(event, visible) {
+            follow_control::MouseOutcome::Pass => false,
+            follow_control::MouseOutcome::Handled => {
+                self.composer.reset_escape();
+                true
+            }
+            follow_control::MouseOutcome::Activate => {
+                self.composer.reset_escape();
+                self.follow_main_view();
+                true
+            }
+        }
+    }
+
     pub fn mouse(&mut self, event: crossterm::event::MouseEvent) {
         self.sync_selection_surface();
         let Some(surface) = self.active_surface() else {
+            self.follow.hide();
             return;
         };
         self.pointer = Some((usize::from(event.row), usize::from(event.column)));
         match surface {
             crate::selection::Surface::Doc(source) => self.mouse_doc(event, source),
-            crate::selection::Surface::Panel(id) => self.mouse_panel(id, event),
+            crate::selection::Surface::Panel(id) => {
+                self.follow.hide();
+                self.mouse_panel(id, event);
+            }
         }
     }
 
@@ -2226,6 +2315,9 @@ impl App {
     ) {
         use crate::selection::{DocSource, MouseAction};
         use crossterm::event::{MouseButton, MouseEventKind};
+        if self.handle_follow_mouse(event, source) {
+            return;
+        }
         let now = Instant::now();
         let action = match source {
             DocSource::Main => self.mouse_main_doc(event, now),
@@ -2251,6 +2343,7 @@ impl App {
             }
             MouseAction::Pass => self.mouse_doc_scroll_pass(event.kind),
         }
+        self.sync_follow_state();
     }
 
     fn panel_wheel_scroll(&mut self, kind: crossterm::event::MouseEventKind) {
@@ -2316,6 +2409,7 @@ impl App {
         self.paste_generation += 1;
         if !focused {
             self.selection.clear();
+            self.follow.hide();
         }
         self.focused = focused;
         self.composer.reset_escape();
@@ -2364,6 +2458,7 @@ impl App {
         if self.composer.image_count() < images {
             self.clear_saved_refill();
         }
+        self.sync_follow_state();
         exit
     }
 
@@ -2521,6 +2616,7 @@ impl App {
         }
         self.composer.reset_escape();
         self.paste_inner(text);
+        self.sync_follow_state();
     }
     fn paste_inner(&mut self, text: &str) {
         if self.agents_visible || self.shells_visible {
@@ -2899,17 +2995,21 @@ impl App {
                 }
                 slice
             };
-        if !self.main_view.following() && available > 0 {
-            body.push(wrap::fit(
-                vec![Span::styled(
-                    "  esc latest · pgup/pgdn scroll",
-                    self.theme.dim,
-                )],
-                self.width,
-                false,
-            ));
-        }
+        self.append_follow_row(&mut body, available);
         body
+    }
+
+    fn append_follow_row(&mut self, body: &mut Vec<Line<'static>>, available: usize) {
+        self.sync_follow_state();
+        if self.main_view.following() || available == 0 {
+            return;
+        }
+        let row = if self.follow_pill_visible() {
+            self.follow.render(available - 1, self.width, &self.theme)
+        } else {
+            Line::default()
+        };
+        body.push(row);
     }
 
     /// The transcript scrolls independently of the bottom input and interaction area.
@@ -2918,10 +3018,7 @@ impl App {
         self.transcript.discard_history();
         let now = Instant::now();
         let (bottom, cursor) = self.bottom(Vec::new(), now);
-        let modal_bottom = self.prompt.is_some()
-            || self.select.is_some()
-            || self.picker.is_some()
-            || self.theme_picker.is_some();
+        let modal_bottom = self.has_bottom_modal();
         let limit = if modal_bottom {
             self.height
         } else {
