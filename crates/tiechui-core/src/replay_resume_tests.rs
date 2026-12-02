@@ -4,10 +4,11 @@ use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
 
 const WIRES: [Wire; 2] = [Wire::AnthropicMessages, Wire::OpenaiCompletions];
 /// The wires whose replayed requests the encoding tests read.
-const ENCODERS: [Wire; 3] = [
+const ENCODERS: [Wire; 4] = [
     Wire::AnthropicMessages,
     Wire::OpenaiCompletions,
     Wire::OpenaiResponses,
+    Wire::GoogleGemini,
 ];
 
 #[tokio::test]
@@ -205,6 +206,9 @@ fn plain(wire: Wire) -> &'static str {
         Wire::OpenaiResponses => {
             include_str!("../../tiechui-providers/tests/fixtures/openai-responses/plain_text.sse")
         }
+        Wire::GoogleGemini => {
+            include_str!("../../tiechui-providers/tests/fixtures/gemini/plain_text.sse")
+        }
     }
 }
 
@@ -256,6 +260,94 @@ fn load(name: &str) -> (tempfile::TempDir, SessionStore) {
     (temp, store)
 }
 
+fn encoded_messages(body: &serde_json::Value) -> &[serde_json::Value] {
+    body["messages"]
+        .as_array()
+        .or(body["input"].as_array())
+        .or(body["contents"].as_array())
+        .unwrap()
+}
+
+fn assert_encoded_tool_results(
+    wire: Wire,
+    name: &str,
+    body: &serde_json::Value,
+    expected: &[(&str, &str)],
+) {
+    let messages = encoded_messages(body);
+    let synthetic_error = matches!(name, "killed-before-result" | "parallel-crash");
+    match wire {
+        Wire::AnthropicMessages => {
+            let results: Vec<_> = messages
+                .iter()
+                .flat_map(|m| m["content"].as_array().unwrap())
+                .filter(|b| b["type"] == "tool_result")
+                .map(|b| {
+                    (
+                        b["tool_use_id"].as_str().unwrap(),
+                        b["content"][0]["text"].as_str().unwrap(),
+                    )
+                })
+                .collect();
+            assert_eq!(results, expected, "{name}: {body}");
+            if synthetic_error {
+                let blocks = messages.last().unwrap()["content"].as_array().unwrap();
+                assert_eq!(blocks.last().unwrap()["is_error"], true);
+            }
+        }
+        Wire::OpenaiCompletions => {
+            let results: Vec<_> = messages
+                .iter()
+                .filter(|m| m["role"] == "tool")
+                .map(|m| {
+                    (
+                        m["tool_call_id"].as_str().unwrap(),
+                        m["content"].as_str().unwrap(),
+                    )
+                })
+                .collect();
+            assert_eq!(results, expected, "{name}: {body}");
+        }
+        Wire::OpenaiResponses => {
+            let results: Vec<_> = messages
+                .iter()
+                .filter(|m| m["type"] == "function_call_output")
+                .map(|m| {
+                    (
+                        m["call_id"].as_str().unwrap(),
+                        m["output"].as_str().unwrap(),
+                    )
+                })
+                .collect();
+            assert_eq!(results, expected, "{name}: {body}");
+        }
+        Wire::GoogleGemini => {
+            let responses: Vec<_> = messages
+                .iter()
+                .flat_map(|m| m["parts"].as_array().unwrap())
+                .filter_map(|p| p.get("functionResponse"))
+                .collect();
+            assert!(responses.iter().all(|r| r.get("id").is_none()));
+            let results: Vec<_> = responses
+                .iter()
+                .map(|r| {
+                    let text = r["response"]["output"]
+                        .as_str()
+                        .or_else(|| r["response"]["error"].as_str())
+                        .unwrap();
+                    (r["name"].as_str().unwrap(), text)
+                })
+                .collect();
+            let expected_gemini: Vec<_> =
+                expected.iter().map(|(_, text)| ("read", *text)).collect();
+            assert_eq!(results, expected_gemini, "{name}: {body}");
+            if synthetic_error {
+                assert!(responses.last().unwrap()["response"].get("error").is_some());
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn interrupted_disk_sessions_encode_on_each_wire() {
     for wire in ENCODERS {
@@ -300,52 +392,9 @@ async fn interrupted_disk_sessions_encode_on_each_wire() {
                 );
             }
             let body = encode(wire, messages).await;
-            let messages = body["messages"]
-                .as_array()
-                .or(body["input"].as_array())
-                .unwrap();
-            let results: Vec<_> = match wire {
-                Wire::AnthropicMessages => messages
-                    .iter()
-                    .flat_map(|m| m["content"].as_array().unwrap())
-                    .filter(|b| b["type"] == "tool_result")
-                    .map(|b| {
-                        (
-                            b["tool_use_id"].as_str().unwrap(),
-                            b["content"][0]["text"].as_str().unwrap(),
-                        )
-                    })
-                    .collect(),
-                Wire::OpenaiCompletions => messages
-                    .iter()
-                    .filter(|m| m["role"] == "tool")
-                    .map(|m| {
-                        (
-                            m["tool_call_id"].as_str().unwrap(),
-                            m["content"].as_str().unwrap(),
-                        )
-                    })
-                    .collect(),
-                Wire::OpenaiResponses => messages
-                    .iter()
-                    .filter(|m| m["type"] == "function_call_output")
-                    .map(|m| {
-                        (
-                            m["call_id"].as_str().unwrap(),
-                            m["output"].as_str().unwrap(),
-                        )
-                    })
-                    .collect(),
-            };
-            assert_eq!(results, expected, "{name}: {body}");
+            assert_encoded_tool_results(wire, name, &body, &expected);
             assert!(!body.to_string().contains("partial"));
             assert!(!body.to_string().contains("orphan result"));
-            if matches!(name, "killed-before-result" | "parallel-crash")
-                && let Wire::AnthropicMessages = wire
-            {
-                let blocks = messages.last().unwrap()["content"].as_array().unwrap();
-                assert_eq!(blocks.last().unwrap()["is_error"], true);
-            }
         }
     }
 }
@@ -363,10 +412,7 @@ async fn error_images_follow_all_results_on_each_wire() {
             |id| adapter.normalize_tool_call_id(id),
         );
         let body = encode(wire, messages).await;
-        let messages = body["messages"]
-            .as_array()
-            .or(body["input"].as_array())
-            .unwrap();
+        let messages = encoded_messages(&body);
         match wire {
             Wire::AnthropicMessages => {
                 assert_eq!(messages.len(), 3);
@@ -407,8 +453,127 @@ async fn error_images_follow_all_results_on_each_wire() {
                 );
                 assert_eq!(messages[4]["output"], "contents b");
             }
+            Wire::GoogleGemini => {
+                assert_eq!(messages.len(), 3);
+                assert_eq!(messages[2]["role"], "user");
+                let parts = messages[2]["parts"].as_array().unwrap();
+                assert_eq!(parts.len(), 4);
+                assert_eq!(parts[0]["functionResponse"]["name"], "read");
+                assert_eq!(
+                    parts[0]["functionResponse"]["response"]["error"],
+                    "failed screenshot"
+                );
+                assert_eq!(parts[1]["functionResponse"]["name"], "read");
+                assert_eq!(
+                    parts[1]["functionResponse"]["response"]["output"],
+                    "contents b"
+                );
+                assert_eq!(parts[2]["inlineData"]["mimeType"], "image/png");
+                assert_eq!(parts[3]["inlineData"]["mimeType"], "image/png");
+            }
         }
     }
+}
+
+#[tokio::test]
+async fn gemini_thought_signatures_survive_same_model_replay_and_strip_across_models() {
+    let adapter = provider(Wire::GoogleGemini, "http://127.0.0.1:1");
+    let origin = fixture_model();
+    let other = ModelRef {
+        provider: "other".into(),
+        model: ModelId("other/model".into()),
+    };
+    let assistant_blocks = vec![
+        Content::Thinking {
+            text: "plan".into(),
+            redacted: false,
+            opaque: Some(OpaqueData("sig-think".into())),
+        },
+        Content::Text {
+            text: "checking".into(),
+            opaque: Some(OpaqueData("sig-text".into())),
+        },
+        Content::ToolCall(ToolCall {
+            id: "call_gemini_1".into(),
+            name: "read".into(),
+            arguments: json!({"path": "a.txt"}),
+            opaque: Some(OpaqueData("sig-call".into())),
+        }),
+    ];
+    let history = vec![
+        (
+            Message {
+                role: Role::User,
+                content: vec![text_content("inspect".into())],
+                opaque: None,
+            },
+            None,
+            None,
+        ),
+        (
+            Message {
+                role: Role::Assistant,
+                content: assistant_blocks.clone(),
+                opaque: None,
+            },
+            Some(origin.clone()),
+            Some(StopReason::ToolUse),
+        ),
+        (
+            Message {
+                role: Role::Tool,
+                content: vec![Content::ToolResult(ToolResult {
+                    call_id: "call_gemini_1".into(),
+                    content: vec![text_content("done".into())],
+                    is_error: false,
+                })],
+                opaque: None,
+            },
+            None,
+            None,
+        ),
+    ];
+
+    let same_messages = replay::prepare(
+        history.clone(),
+        &origin,
+        true,
+        adapter.error_tool_images(),
+        |id| adapter.normalize_tool_call_id(id),
+    );
+    assert_eq!(same_messages[1].content, assistant_blocks);
+    let same_body = encode(Wire::GoogleGemini, same_messages).await;
+    let same_parts = same_body["contents"][1]["parts"].as_array().unwrap();
+    assert_eq!(same_parts.len(), 3);
+    assert_eq!(same_parts[0]["thought"], true);
+    assert_eq!(same_parts[0]["thoughtSignature"], "sig-think");
+    assert_eq!(same_parts[1]["thoughtSignature"], "sig-text");
+    assert_eq!(same_parts[2]["thoughtSignature"], "sig-call");
+
+    let cross_messages =
+        replay::prepare(history, &other, true, adapter.error_tool_images(), |id| {
+            adapter.normalize_tool_call_id(id)
+        });
+    assert_eq!(
+        cross_messages[1].content,
+        vec![
+            Content::Text {
+                text: "checking".into(),
+                opaque: None,
+            },
+            Content::ToolCall(ToolCall {
+                id: "call_gemini_1".into(),
+                name: "read".into(),
+                arguments: json!({"path": "a.txt"}),
+                opaque: None,
+            }),
+        ]
+    );
+    let cross_body = encode(Wire::GoogleGemini, cross_messages).await;
+    let cross_parts = cross_body["contents"][1]["parts"].as_array().unwrap();
+    assert_eq!(cross_parts.len(), 2);
+    assert!(!cross_body.to_string().contains("thoughtSignature"));
+    assert!(!cross_body.to_string().contains("sig-"));
 }
 
 fn config(adapter: Arc<dyn ModelProvider>) -> SessionConfig {
@@ -910,34 +1075,36 @@ impl Tool for CountTool {
     }
 }
 
-#[tokio::test]
-async fn each_wire_recovers_stream_after_completed_tool_batch() {
-    for wire in ENCODERS {
-        let server = MockServer::start().await;
-        let tool_response = match wire {
-            Wire::AnthropicMessages => {
-                "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"once\",\"name\":\"count\",\"input\":{}}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
-            }
-            Wire::OpenaiCompletions => {
-                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"once\",\"function\":{\"name\":\"count\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
-            }
-            Wire::OpenaiResponses => {
-                "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"once\",\"name\":\"count\",\"arguments\":\"{}\"}}\n\ndata: {\"type\":\"response.completed\",\"response\":{}}\n\n"
-            }
-        };
-        let failed = match wire {
-            Wire::AnthropicMessages => plain(wire)
+fn recovery_streams(wire: Wire) -> (&'static str, String) {
+    match wire {
+        Wire::AnthropicMessages => (
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"once\",\"name\":\"count\",\"input\":{}}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+            plain(wire)
                 .split("event: message_delta")
                 .next()
                 .unwrap()
                 .to_owned(),
-            Wire::OpenaiCompletions => {
-                "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n".into()
-            }
-            Wire::OpenaiResponses => {
-                "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"message\"}}\n\ndata: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"partial\"}\n\n".into()
-            }
-        };
+        ),
+        Wire::OpenaiCompletions => (
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"once\",\"function\":{\"name\":\"count\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n".into(),
+        ),
+        Wire::OpenaiResponses => (
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"once\",\"name\":\"count\",\"arguments\":\"{}\"}}\n\ndata: {\"type\":\"response.completed\",\"response\":{}}\n\n",
+            "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"message\"}}\n\ndata: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"partial\"}\n\n".into(),
+        ),
+        Wire::GoogleGemini => (
+            "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"count\",\"args\":{}}}]},\"finishReason\":\"STOP\"}]}\n\n",
+            "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"partial\"}]}}]}\n\n".into(),
+        ),
+    }
+}
+
+#[tokio::test]
+async fn each_wire_recovers_stream_after_completed_tool_batch() {
+    for wire in ENCODERS {
+        let server = MockServer::start().await;
+        let (tool_response, failed) = recovery_streams(wire);
         responses(
             &server,
             vec![tool_response.to_owned(), failed, plain(wire).into()]
@@ -1038,8 +1205,8 @@ async fn both_wires_keep_partial_usage_on_cut_and_cancel_without_counting_finish
                 _ => match wire {
                     Wire::AnthropicMessages => fixture.split("event: message_stop").next().unwrap(),
                     Wire::OpenaiCompletions => fixture.split("data: [DONE]").next().unwrap(),
-                    Wire::OpenaiResponses => {
-                        unreachable!("Responses usage arrives only at completion")
+                    Wire::OpenaiResponses | Wire::GoogleGemini => {
+                        unreachable!("Responses and Gemini usage arrives only at completion")
                     }
                 },
             }
