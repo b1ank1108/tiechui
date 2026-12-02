@@ -178,6 +178,7 @@ enum PipelineOutput {
 enum StageOutputRule {
     Fixed(PipelineOutput),
     PreserveUpstream,
+    PreserveUpstreamIfPiped,
     SelectObject,
     TextIfTextUpstream,
 }
@@ -442,11 +443,11 @@ const READ_ONLY_SPECS: &[(&[&str], ReadOnlySpec)] = &[
         },
     ),
     (
-        &["write-output", "echo"],
+        &["write-output", "echo", "write"],
         ReadOnlySpec {
             kind: ReadOnlyKind::ValueOnly,
             allow_as_tail: false,
-            output: StageOutputRule::Fixed(PipelineOutput::Text),
+            output: StageOutputRule::PreserveUpstreamIfPiped,
             path_flags: &[],
             value_flags: &["-inputobject"],
             switch_flags: &["-noenumerate"],
@@ -547,6 +548,7 @@ pub(crate) struct FallbackCommand {
     pub possible_dirs: Vec<PathBuf>,
     pub base: PathBuf,
     pub path_tainted: bool,
+    pub has_prior_mutation: bool,
 }
 
 pub(crate) struct InspectOutcome {
@@ -568,6 +570,8 @@ struct DirTracker {
     stack: Vec<Option<PathBuf>>,
     ever_changed: bool,
     created_dirs: HashSet<PathBuf>,
+    verified_created_dirs: HashSet<PathBuf>,
+    has_prior_mutation: bool,
     path_tainted: bool,
 }
 
@@ -577,6 +581,7 @@ impl DirTracker {
         possible_dirs: &[PathBuf],
         base: &Path,
         path_tainted: bool,
+        has_prior_mutation: bool,
     ) -> Self {
         Self {
             base: base.to_owned(),
@@ -585,11 +590,13 @@ impl DirTracker {
             stack: Vec::new(),
             ever_changed: false,
             created_dirs: HashSet::new(),
+            verified_created_dirs: HashSet::new(),
+            has_prior_mutation,
             path_tainted,
         }
     }
 
-    fn unknown(base: &Path, path_tainted: bool) -> Self {
+    fn unknown(base: &Path, path_tainted: bool, has_prior_mutation: bool) -> Self {
         Self {
             base: base.to_owned(),
             current: None,
@@ -597,6 +604,8 @@ impl DirTracker {
             stack: Vec::new(),
             ever_changed: true,
             created_dirs: HashSet::new(),
+            verified_created_dirs: HashSet::new(),
+            has_prior_mutation,
             path_tainted,
         }
     }
@@ -614,8 +623,14 @@ impl DirTracker {
         }
     }
 
+    fn record_mutation(&mut self) {
+        self.has_prior_mutation = true;
+        self.verified_created_dirs.clear();
+    }
+
     fn is_verified_dir(&self, lexical: &Path) -> bool {
-        lexical.is_dir() || self.created_dirs.contains(lexical)
+        self.verified_created_dirs.contains(lexical)
+            || (!self.has_prior_mutation && lexical.is_dir())
     }
 
     fn resolve_base<'a>(&'a self, path: &str) -> Option<&'a Path> {
@@ -715,6 +730,19 @@ impl DirTracker {
         }
         Ok(())
     }
+
+    fn record_verified_created_dir(
+        &mut self,
+        normalized: &str,
+        home: &Path,
+    ) -> Result<(), ToolError> {
+        if let Some(base) = self.resolve_base(normalized).map(Path::to_owned) {
+            let lexical = Access::new(normalized, &base, home, None, "write")?.lexical;
+            self.verified_created_dirs.insert(lexical.clone());
+            self.created_dirs.insert(lexical);
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn is_wrapper_name(head: &str) -> bool {
@@ -748,7 +776,7 @@ pub(crate) fn inspect_standalone(
         program,
         fallbacks: Vec::new(),
     };
-    let mut tracker = DirTracker::from_optional(Some(cwd), &[], cwd, false);
+    let mut tracker = DirTracker::from_optional(Some(cwd), &[], cwd, false, false);
     let read_only = inspect_script_with_result(command, &mut tracker, &mut ctx, depth, true)?;
     Ok(InspectOutcome {
         read_only,
@@ -767,6 +795,7 @@ pub(crate) fn inspect_wrapper_words(
     program: &mut Program,
     depth: usize,
     has_env: bool,
+    has_prior_mutation: bool,
 ) -> Result<InspectOutcome, ToolError> {
     let mut ctx = InspectCtx {
         home,
@@ -782,6 +811,7 @@ pub(crate) fn inspect_wrapper_words(
         &mut ctx,
         depth,
         has_env,
+        has_prior_mutation,
     )?;
     Ok(InspectOutcome {
         read_only,
@@ -789,6 +819,7 @@ pub(crate) fn inspect_wrapper_words(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn inspect_wrapper_ctx(
     words: &[(&str, Option<&str>)],
     cwd: Option<&Path>,
@@ -797,13 +828,21 @@ fn inspect_wrapper_ctx(
     ctx: &mut InspectCtx<'_>,
     depth: usize,
     has_env: bool,
+    has_prior_mutation: bool,
 ) -> Result<bool, ToolError> {
     let Some(((head_raw, head_decoded), rest)) = words.split_first() else {
         return Ok(false);
     };
     let parsed = parse_wrapper_args(rest);
-    let mut tracker =
-        apply_wrapper_working_dir(&parsed, cwd, possible_dirs, base_cwd, has_env, ctx)?;
+    let mut tracker = apply_wrapper_working_dir(
+        &parsed,
+        cwd,
+        possible_dirs,
+        base_cwd,
+        has_env,
+        has_prior_mutation,
+        ctx,
+    )?;
     let allow_fast_pass = allow_wrapper_fast_pass(
         &parsed,
         head_raw,
@@ -827,6 +866,7 @@ fn push_fallback(fallbacks: &mut Vec<FallbackCommand>, payload: String, tracker:
         possible_dirs: tracker.possible_dirs.clone(),
         base: tracker.base.clone(),
         path_tainted: tracker.path_tainted,
+        has_prior_mutation: tracker.has_prior_mutation,
     };
     if !fallbacks.contains(&entry) {
         fallbacks.push(entry);
@@ -839,6 +879,7 @@ fn apply_wrapper_working_dir(
     possible_dirs: &[PathBuf],
     base_cwd: &Path,
     path_tainted: bool,
+    has_prior_mutation: bool,
     ctx: &mut InspectCtx<'_>,
 ) -> Result<DirTracker, ToolError> {
     match &parsed.working_dir {
@@ -847,10 +888,21 @@ fn apply_wrapper_working_dir(
             possible_dirs,
             base_cwd,
             path_tainted,
+            has_prior_mutation,
         )),
-        WrapperWorkingDir::Unknown => Ok(DirTracker::unknown(base_cwd, path_tainted)),
+        WrapperWorkingDir::Unknown => Ok(DirTracker::unknown(
+            base_cwd,
+            path_tainted,
+            has_prior_mutation,
+        )),
         WrapperWorkingDir::Known(dir) => {
-            let mut tracker = DirTracker::from_optional(cwd, possible_dirs, base_cwd, path_tainted);
+            let mut tracker = DirTracker::from_optional(
+                cwd,
+                possible_dirs,
+                base_cwd,
+                path_tainted,
+                has_prior_mutation,
+            );
             tracker.chdir(dir, ctx.home, ctx.program, true)?;
             Ok(tracker)
         }
@@ -985,7 +1037,7 @@ fn record_statement(
     });
     if wrapper {
         let pairs = flatten_statement_words(&stmt.args);
-        let _ = inspect_wrapper_ctx(
+        let nested_ro = inspect_wrapper_ctx(
             &pairs,
             tracker.current.as_deref(),
             &tracker.possible_dirs,
@@ -993,12 +1045,17 @@ fn record_statement(
             ctx,
             depth,
             tracker.path_tainted,
+            tracker.has_prior_mutation,
         )?;
+        if !nested_ro {
+            tracker.record_mutation();
+        }
         return Ok(());
     }
     let handled = extract_statement_paths(stmt, head, upstream, tracker, ctx.home, ctx.program)?;
     if !read_only && !handled {
         push_fallback(&mut ctx.fallbacks, stmt.raw.clone(), tracker);
+        tracker.record_mutation();
     }
     Ok(())
 }
@@ -1026,6 +1083,13 @@ fn infer_statement_pipeline_output(
         return Some(match spec.output {
             StageOutputRule::Fixed(kind) => kind,
             StageOutputRule::PreserveUpstream => upstream.unwrap_or(PipelineOutput::OtherObject),
+            StageOutputRule::PreserveUpstreamIfPiped => {
+                if stmt.has_pipe_in {
+                    upstream.unwrap_or(PipelineOutput::OtherObject)
+                } else {
+                    PipelineOutput::Text
+                }
+            }
             StageOutputRule::SelectObject => {
                 let projects = select_object_projects_properties(rest);
                 if upstream == Some(PipelineOutput::Text) && !projects {
@@ -1525,7 +1589,7 @@ fn is_ps_single_quote(c: char) -> bool {
 }
 
 fn is_ps_double_quote(c: char) -> bool {
-    matches!(c, '"' | '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{201F}')
+    matches!(c, '"' | '\u{201C}' | '\u{201D}' | '\u{201E}')
 }
 
 fn is_ps_curly_quote(c: char) -> bool {
@@ -2226,6 +2290,13 @@ fn stage_read_only_output(
         let out = match spec.output {
             StageOutputRule::Fixed(kind) => kind,
             StageOutputRule::PreserveUpstream => upstream.unwrap_or(PipelineOutput::OtherObject),
+            StageOutputRule::PreserveUpstreamIfPiped => {
+                if stmt.has_pipe_in {
+                    upstream.unwrap_or(PipelineOutput::OtherObject)
+                } else {
+                    PipelineOutput::Text
+                }
+            }
             StageOutputRule::SelectObject => {
                 if upstream == Some(PipelineOutput::Text) && !validated.projected_properties {
                     PipelineOutput::Text
@@ -3027,7 +3098,7 @@ fn is_filter_scope_flag(flag_name: &str) -> bool {
 
 fn extract_all_write_paths(
     args: &[ArgGroup],
-    tracker: &DirTracker,
+    tracker: &mut DirTracker,
     home: &Path,
     program: &mut Program,
 ) -> Result<(), ToolError> {
@@ -3068,6 +3139,7 @@ fn extract_all_write_paths(
     for target in &targets {
         emit_write_target(program, target, tracker, home)?;
     }
+    tracker.record_mutation();
     Ok(())
 }
 
@@ -3306,8 +3378,11 @@ fn emit_copy_dest(
         || lexical.is_dir()
         || tracker.created_dirs.contains(&lexical);
     let any_src_maybe_dir = sources.iter().any(|src| src.maybe_dir);
+    if is_move {
+        tracker.record_mutation();
+    }
     if !is_dir_dest {
-        if is_move && any_src_maybe_dir {
+        if any_src_maybe_dir {
             tracker.record_created_dir(&normalized, home)?;
         }
         return Ok(());
@@ -3327,7 +3402,7 @@ fn emit_copy_dest(
             tracker,
             home,
         )?;
-        if is_move && src.maybe_dir {
+        if src.maybe_dir {
             tracker.record_created_dir(&joined, home)?;
         }
     }
@@ -3496,7 +3571,7 @@ fn emit_new_item_targets(
             && names.is_empty()
             && let TargetValue::Literal { value, .. } = root
         {
-            tracker.record_created_dir(&normalize_ps_path(value), home)?;
+            tracker.record_verified_created_dir(&normalize_ps_path(value), home)?;
         }
     }
     for name in names {
@@ -3523,7 +3598,7 @@ fn emit_new_item_name(
     if roots.is_empty() {
         emit_write_target(program, name, tracker, home)?;
         if creates_dir {
-            tracker.record_created_dir(&normalize_ps_path(name_val), home)?;
+            tracker.record_verified_created_dir(&normalize_ps_path(name_val), home)?;
         }
         return Ok(());
     }
@@ -3554,7 +3629,7 @@ fn emit_new_item_name(
             home,
         )?;
         if creates_dir {
-            tracker.record_created_dir(&joined, home)?;
+            tracker.record_verified_created_dir(&joined, home)?;
         }
     }
     Ok(())
@@ -3613,11 +3688,16 @@ fn extract_rename_item(
     if sources.is_empty() || new_names.is_empty() {
         program.unresolved_write = true;
     }
+    let source_dir_flags: Vec<bool> = sources
+        .iter()
+        .map(|src| source_maybe_dir(src, tracker, home))
+        .collect::<Result<_, _>>()?;
+    tracker.record_mutation();
     for src in &sources {
         emit_write_target(program, src, tracker, home)?;
     }
     for name in &new_names {
-        emit_renamed_targets(&sources, name, tracker, home, program)?;
+        emit_renamed_targets(&sources, &source_dir_flags, name, tracker, home, program)?;
     }
     Ok(())
 }
@@ -3640,6 +3720,7 @@ fn source_maybe_dir(
 
 fn emit_renamed_targets(
     sources: &[TargetValue],
+    source_dir_flags: &[bool],
     new_name: &TargetValue,
     tracker: &mut DirTracker,
     home: &Path,
@@ -3662,8 +3743,7 @@ fn emit_renamed_targets(
         tracker.record_created_dir(&normalize_ps_path(name), home)?;
         return Ok(());
     }
-    for src in sources {
-        let maybe_dir = source_maybe_dir(src, tracker, home)?;
+    for (src, &maybe_dir) in sources.iter().zip(source_dir_flags.iter()) {
         let TargetValue::Literal { value: src_val, .. } = src else {
             program.unresolved_write = true;
             tracker.record_created_dir(&normalize_ps_path(name), home)?;
@@ -3838,8 +3918,10 @@ fn extract_git_paths(
         &tracker.possible_dirs,
         &tracker.base,
         tracker.path_tainted,
+        tracker.has_prior_mutation,
     );
     git_cwd.created_dirs = tracker.created_dirs.clone();
+    git_cwd.verified_created_dirs = tracker.verified_created_dirs.clone();
     let mut git_dir: Option<String> = None;
     let mut at = 0;
     let mut sub: Option<String> = None;
@@ -3874,14 +3956,174 @@ fn extract_git_paths(
         return Ok(());
     };
     let rest = &args[at..];
-    extract_git_subcommand_paths(&sub, rest, &git_cwd, git_dir.as_deref(), home, program)
+    if sub == "config" {
+        return extract_git_config_paths(rest, &git_cwd, git_dir.as_deref(), home, program);
+    }
+    extract_git_subcommand_paths(&sub, rest, &git_cwd, home, program)
+}
+
+fn extract_git_config_paths(
+    args: &[ArgGroup],
+    git_cwd: &DirTracker,
+    git_dir: Option<&str>,
+    home: &Path,
+    program: &mut Program,
+) -> Result<(), ToolError> {
+    let mut has_local = false;
+    let mut explicit_files: Vec<Option<&str>> = Vec::new();
+    let mut read_action: Option<bool> = None; // Some(true) = list, Some(false) = get
+    let mut unmodeled_scope = false;
+    let mut saw_write_or_unknown_flag = false;
+    let mut at = 0;
+    let mut saw_ddash = false;
+    while let Some(group) = args.get(at) {
+        let Some(lit) = single_literal_word(group) else {
+            unmodeled_scope = true;
+            saw_write_or_unknown_flag = true;
+            at += 1;
+            continue;
+        };
+        if lit == "--" {
+            saw_ddash = true;
+            at += 1;
+            break;
+        }
+        if !lit.starts_with('-') || lit == "-" {
+            break;
+        }
+        if matches!(lit, "--list" | "-l") {
+            if read_action.is_some() {
+                saw_write_or_unknown_flag = true;
+            }
+            read_action = Some(true);
+            at += 1;
+        } else if matches!(
+            lit,
+            "--get" | "--get-all" | "--get-regexp" | "--get-urlmatch"
+        ) {
+            if read_action.is_some() {
+                saw_write_or_unknown_flag = true;
+            }
+            read_action = Some(false);
+            at += 1;
+        } else if lit == "--local" {
+            has_local = true;
+            at += 1;
+        } else if let Some((step, path)) = git_flag_value(args, at, Some('f'), Some("file"))
+            .or_else(|| git_prefix_flag_value(args, at, "file", 3))
+        {
+            if path.is_none_or(|p| p.is_empty() || p == "-") {
+                unmodeled_scope = true;
+            }
+            explicit_files.push(path);
+            at += step;
+        } else if lit.strip_prefix("--").is_some_and(|name| {
+            let name = name.split('=').next().unwrap_or(name);
+            !name.is_empty()
+                && ["global", "system", "worktree", "blob", "includes"]
+                    .iter()
+                    .any(|flag| flag.starts_with(name))
+        }) {
+            unmodeled_scope = true;
+            at += 1;
+        } else if matches!(lit, "--type" | "--default") {
+            at += 2;
+        } else if matches!(
+            lit,
+            "--no-includes"
+                | "--null"
+                | "-z"
+                | "--name-only"
+                | "--show-origin"
+                | "--show-scope"
+                | "--bool"
+                | "--int"
+                | "--bool-or-int"
+                | "--path"
+                | "--expiry-date"
+                | "--fixed-value"
+                | "--all"
+        ) || lit.starts_with("--type=")
+            || lit.starts_with("--default=")
+        {
+            at += 1;
+        } else {
+            saw_write_or_unknown_flag = true;
+            at += 1;
+        }
+    }
+    let pos_count = args.len().saturating_sub(at);
+    let pos_has_flag = !saw_ddash
+        && args[at..]
+            .iter()
+            .any(|g| single_literal_word(g).is_some_and(|v| v.starts_with('-')));
+    let is_pure_read = !saw_write_or_unknown_flag
+        && !pos_has_flag
+        && match read_action {
+            Some(true) => pos_count == 0,
+            Some(false) => matches!(pos_count, 1..=2),
+            None => false,
+        };
+    for path in explicit_files.iter().flatten() {
+        emit_read_path(program, path, git_cwd, home)?;
+        if !is_pure_read {
+            emit_write_target(
+                program,
+                &TargetValue::Literal {
+                    value: (*path).to_owned(),
+                    literal_path: true,
+                },
+                git_cwd,
+                home,
+            )?;
+        }
+    }
+    if has_local {
+        let norm_git_dir = git_dir.map(normalize_ps_path);
+        let mut candidate_dirs: Vec<&Path> = Vec::new();
+        if let Some(dir) = git_cwd.current.as_deref() {
+            candidate_dirs.push(dir);
+        }
+        for dir in &git_cwd.possible_dirs {
+            if !candidate_dirs.contains(&dir.as_path()) {
+                candidate_dirs.push(dir.as_path());
+            }
+        }
+        let mut unresolved_local = candidate_dirs.is_empty() || git_cwd.has_prior_mutation;
+        for dir in candidate_dirs {
+            match crate::bash::resolve_git_local_config(dir, norm_git_dir.as_deref(), home) {
+                Some(paths) => {
+                    for path in paths {
+                        let display = path.to_string_lossy();
+                        push_access(program, &display, &git_cwd.base, home, "read")?;
+                        if !is_pure_read {
+                            push_access(program, &display, &git_cwd.base, home, "write")?;
+                        }
+                    }
+                }
+                None => unresolved_local = true,
+            }
+        }
+        if unresolved_local {
+            program.unresolved_read = true;
+            if !is_pure_read {
+                program.unresolved_write = true;
+            }
+        }
+    }
+    if unmodeled_scope || (!has_local && explicit_files.is_empty()) {
+        program.unresolved_read = true;
+        if !is_pure_read {
+            program.unresolved_write = true;
+        }
+    }
+    Ok(())
 }
 
 fn extract_git_subcommand_paths(
     sub: &str,
     args: &[ArgGroup],
     git_cwd: &DirTracker,
-    git_dir: Option<&str>,
     home: &Path,
     program: &mut Program,
 ) -> Result<(), ToolError> {
@@ -3889,15 +4131,9 @@ fn extract_git_subcommand_paths(
     let mut after_ddash = false;
     let mut saw_no_index = false;
     let mut grep_has_pattern = false;
-    let mut config_local = false;
-    let mut config_file = false;
-    let mut config_unmodeled = false;
     let mut positionals: Vec<&str> = Vec::new();
     while let Some(group) = args.get(at) {
         let Some(lit) = single_literal_word(group) else {
-            if sub == "config" && !after_ddash {
-                config_unmodeled = true;
-            }
             at += 1;
             continue;
         };
@@ -3907,24 +4143,6 @@ fn extract_git_subcommand_paths(
             continue;
         }
         if !after_ddash {
-            if sub == "config" {
-                if lit == "--local" {
-                    config_local = true;
-                    at += 1;
-                    continue;
-                }
-                if lit.strip_prefix("--").is_some_and(|name| {
-                    let name = name.split('=').next().unwrap_or(name);
-                    !name.is_empty()
-                        && ["global", "system", "worktree", "blob", "includes"]
-                            .iter()
-                            .any(|flag| flag.starts_with(name))
-                }) {
-                    config_unmodeled = true;
-                    at += 1;
-                    continue;
-                }
-            }
             let short_out = matches!(sub, "archive" | "format-patch").then_some('o');
             if let Some((step, path)) =
                 git_flag_value(args, at, short_out, Some("output")).or_else(|| {
@@ -3953,8 +4171,6 @@ fn extract_git_subcommand_paths(
                 lit,
                 &mut saw_no_index,
                 &mut grep_has_pattern,
-                &mut config_file,
-                &mut config_unmodeled,
                 git_cwd,
                 home,
                 program,
@@ -3979,18 +4195,6 @@ fn extract_git_subcommand_paths(
         }
         at += 1;
     }
-    if sub == "config" {
-        if config_local {
-            let config_path = match git_dir {
-                Some(gd) => format!("{}/config", normalize_ps_path(gd).trim_end_matches('/')),
-                None => ".git/config".to_owned(),
-            };
-            emit_read_path(program, &config_path, git_cwd, home)?;
-        }
-        if config_unmodeled || (!config_local && !config_file) {
-            program.unresolved_read = true;
-        }
-    }
     extract_git_positionals(
         sub,
         &positionals,
@@ -4010,8 +4214,6 @@ fn extract_git_subcommand_flag(
     lit: &str,
     saw_no_index: &mut bool,
     grep_has_pattern: &mut bool,
-    config_file: &mut bool,
-    config_unmodeled: &mut bool,
     git_cwd: &DirTracker,
     home: &Path,
     program: &mut Program,
@@ -4036,8 +4238,6 @@ fn extract_git_subcommand_flag(
         }
     }
     let matched = match sub {
-        "config" => git_flag_value(args, at, Some('f'), Some("file"))
-            .or_else(|| git_prefix_flag_value(args, at, "file", 3)),
         "blame" => git_flag_value(args, at, None, Some("contents"))
             .or_else(|| git_flag_value(args, at, None, Some("ignore-revs-file"))),
         "ls-files" => git_flag_value(args, at, Some('X'), Some("exclude-from"))
@@ -4046,12 +4246,6 @@ fn extract_git_subcommand_flag(
         _ => None,
     };
     if let Some((step, path)) = matched {
-        if sub == "config" {
-            *config_file = true;
-            if path.is_none_or(|p| p.is_empty() || p == "-") {
-                *config_unmodeled = true;
-            }
-        }
         if let Some(p) = path {
             emit_read_path(program, p, git_cwd, home)?;
         } else {
@@ -4517,14 +4711,21 @@ fn consume_named_flag_targets(
             (step, vals, false)
         }
         NamedFlagAction::SkipValue => {
-            let step = if inline.is_some() || args.get(at + 1).is_none() {
-                1
+            if inline.is_some_and(|v| !v.is_empty()) {
+                (1, Vec::new(), false)
+            } else if args.get(at + 1).is_some() {
+                (2, Vec::new(), false)
             } else {
-                2
-            };
-            (step, Vec::new(), false)
+                (1, Vec::new(), true)
+            }
         }
-        NamedFlagAction::Switch => (1, Vec::new(), false),
+        NamedFlagAction::Switch => {
+            if inline == Some("") && args.get(at + 1).is_some() {
+                (2, Vec::new(), false)
+            } else {
+                (1, Vec::new(), false)
+            }
+        }
         NamedFlagAction::Unknown => (1, Vec::new(), true),
     }
 }
@@ -4536,7 +4737,9 @@ fn extract_flag_targets(
     literal_path: bool,
 ) -> (usize, Vec<TargetValue>) {
     let mut vals = Vec::new();
-    if let Some(first) = inline {
+    if let Some(first) = inline
+        && (!first.is_empty() || args[at].items.len() > 1)
+    {
         let head = &args[at].items[0];
         if first.is_empty() || head.is_splat() || head.literal.is_none() {
             vals.push(TargetValue::Unresolved);

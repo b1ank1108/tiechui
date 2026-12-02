@@ -88,12 +88,7 @@ impl Tree {
     }
 
     /// Spawns a command whose environment was cleared via `Command::env_clear()`.
-    pub fn spawn_cleared(command: &mut Command) -> io::Result<(Child, Self)> {
-        Self::spawn_cleared_with_policy(command, crate::PythonIoEncodingPolicy::DefaultIfUnset)
-    }
-
-    /// Spawns a cleared-environment command with an explicit `PYTHONIOENCODING` policy.
-    pub fn spawn_cleared_with_policy(
+    pub fn spawn_cleared(
         command: &mut Command,
         _policy: crate::PythonIoEncodingPolicy,
     ) -> io::Result<(Child, Self)> {
@@ -113,16 +108,17 @@ impl Tree {
     /// Blocking variant for commands whose environment was cleared via `Command::env_clear()`.
     pub fn spawn_std_cleared(
         command: &mut std::process::Command,
-    ) -> io::Result<(std::process::Child, Self)> {
-        Self::spawn_std_cleared_with_policy(command, crate::PythonIoEncodingPolicy::DefaultIfUnset)
-    }
-
-    /// Blocking variant for cleared-environment commands with an explicit `PYTHONIOENCODING` policy.
-    pub fn spawn_std_cleared_with_policy(
-        command: &mut std::process::Command,
         _policy: crate::PythonIoEncodingPolicy,
     ) -> io::Result<(std::process::Child, Self)> {
         Self::spawn_std(command)
+    }
+
+    /// Blocking variant that preserves `ClearedCommand`'s tracked `PYTHONIOENCODING` policy.
+    pub fn spawn_std_cleared_command(
+        command: &mut crate::ClearedCommand,
+    ) -> io::Result<(std::process::Child, Self)> {
+        let policy = command.policy();
+        Self::spawn_std_cleared(command.as_command_mut(), policy)
     }
 
     /// Asks the group to stop.

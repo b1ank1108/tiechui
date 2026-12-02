@@ -100,45 +100,44 @@ fn git(args: &[String]) -> bool {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GitConfigReadAction {
+    List,
+    Get,
+}
+
 fn git_config_read_only(args: &[String]) -> bool {
     if args.is_empty() {
         return false;
     }
-    if flagged(
-        args,
-        "e",
-        &[
-            "--global",
-            "--system",
-            "--blob",
-            "--worktree",
-            "--includes",
-            "--edit",
-            "--unset",
-            "--unset-all",
-            "--add",
-            "--replace-all",
-            "--rename-section",
-            "--remove-section",
-            "--set",
-            "--set-all",
-        ],
-    ) {
-        return false;
-    }
-    let mut has_read_action = false;
+    let mut action: Option<GitConfigReadAction> = None;
     let mut has_local = false;
     let mut file_count = 0usize;
     let mut at = 0;
+    let mut saw_ddash = false;
     while let Some(arg) = args.get(at) {
         if arg == "--" {
+            saw_ddash = true;
+            at += 1;
             break;
         }
-        if matches!(
+        if !arg.starts_with('-') || arg == "-" {
+            break;
+        }
+        if matches!(arg.as_str(), "--list" | "-l") {
+            if action.is_some() {
+                return false;
+            }
+            action = Some(GitConfigReadAction::List);
+            at += 1;
+        } else if matches!(
             arg.as_str(),
-            "--get" | "--get-all" | "--get-regexp" | "--list" | "-l"
+            "--get" | "--get-all" | "--get-regexp" | "--get-urlmatch"
         ) {
-            has_read_action = true;
+            if action.is_some() {
+                return false;
+            }
+            action = Some(GitConfigReadAction::Get);
             at += 1;
         } else if arg == "--local" {
             has_local = true;
@@ -185,13 +184,23 @@ fn git_config_read_only(args: &[String]) -> bool {
             at += 2;
         } else if arg.starts_with("--type=") || arg.starts_with("--default=") {
             at += 1;
-        } else if arg.starts_with('-') {
-            return false;
         } else {
-            at += 1;
+            return false;
         }
     }
-    has_read_action && ((has_local && file_count == 0) || (!has_local && file_count == 1))
+    let scope_ok = (has_local && file_count == 0) || (!has_local && file_count == 1);
+    if !scope_ok {
+        return false;
+    }
+    let positionals = &args[at..];
+    if !saw_ddash && positionals.iter().any(|p| p.starts_with('-')) {
+        return false;
+    }
+    match action {
+        Some(GitConfigReadAction::List) => positionals.is_empty(),
+        Some(GitConfigReadAction::Get) => matches!(positionals.len(), 1..=2),
+        None => false,
+    }
 }
 
 /// Whether a short flag (also inside a cluster) or a long flag, including any
@@ -267,6 +276,10 @@ mod tests {
             "git log --ext-diff",
             "git grep -O needle",
             "git config user.name x",
+            "git config --local foo --list",
+            "git config -f custom.cfg key --get",
+            "git config --local --list extra",
+            "git config --get user.name --local",
             "git config --list",
             "git config --get user.name",
             "git config --list --",

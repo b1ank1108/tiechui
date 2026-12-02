@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use tiechui_plugin_api::{CancellationToken, ToolError};
 use tree_sitter::{Node, ParseOptions, Parser};
@@ -104,6 +105,7 @@ impl Inspector<'_> {
                 fallback.possible_dirs,
                 fallback.base,
                 fallback.path_tainted,
+                fallback.has_prior_mutation,
             );
             self.parse_with_cwd(&fallback.payload, &mut inner_cwd, depth + 1)?;
         }
@@ -155,7 +157,9 @@ impl Inspector<'_> {
                     }
                 }
             }
-            "declaration_command" | "unset_command" if declaration_touches_path(node, source) => {
+            "declaration_command" | "unset_command"
+                if declaration_touches_path(node, source, &self.variables) =>
+            {
                 cwd.path_tainted = true;
             }
             "command" => self.command(node, source, cwd, depth)?,
@@ -165,6 +169,9 @@ impl Inspector<'_> {
                 let mut cursor = node.walk();
                 for child in node.named_children(&mut cursor) {
                     self.walk(child, source, &mut sub_cwd, depth)?;
+                }
+                if sub_cwd.has_prior_mutation {
+                    cwd.record_mutation();
                 }
                 return Ok(());
             }
@@ -223,11 +230,15 @@ impl Inspector<'_> {
             self.walk(children[0], source, cwd, depth)?;
             let mut right_cwd = before.clone();
             right_cwd.path_tainted |= cwd.path_tainted;
+            right_cwd.has_prior_mutation |= cwd.has_prior_mutation;
             if cwd.current != before.current || cwd.stack != before.stack {
                 right_cwd.mark_unknown();
             }
             self.walk(children[1], source, &mut right_cwd, depth)?;
             cwd.path_tainted |= right_cwd.path_tainted;
+            if right_cwd.has_prior_mutation {
+                cwd.record_mutation();
+            }
             if cwd.current != before.current
                 || cwd.stack != before.stack
                 || right_cwd.current != before.current
@@ -250,7 +261,7 @@ impl Inspector<'_> {
         &mut self,
         node: Node<'_>,
         source: &str,
-        cwd: &BashCwd,
+        cwd: &mut BashCwd,
     ) -> Result<(), ToolError> {
         let op_node = redirect_operator(node, source);
         let op = op_node
@@ -286,10 +297,16 @@ impl Inspector<'_> {
         let Some(value) = decoded else {
             self.program.unresolved_write |= write;
             self.program.unresolved_read |= !write;
+            if write {
+                cwd.record_mutation();
+            }
             return Ok(());
         };
         if is_safe_redirect_sink(op, &value, write) {
             return Ok(());
+        }
+        if write {
+            cwd.record_mutation();
         }
         self.emit_redirect_path(dest, source, &value, cwd, write)
     }
@@ -414,6 +431,7 @@ impl Inspector<'_> {
             payload: payload_index(head, words),
             has_env,
         };
+        let unit_index = self.program.units.len();
         self.program.units.push(build_command_unit(
             first,
             words,
@@ -423,10 +441,19 @@ impl Inspector<'_> {
             cwd.path_tainted,
         ));
         self.expand_wrapper(&meta, words, cwd, depth)?;
-        if skips_outer_operands(head, meta.inline) {
-            return Ok(());
+        if !skips_outer_operands(head, meta.inline) {
+            self.extract_operands(head, words, cwd)?;
         }
-        self.extract_operands(head, words, cwd)
+        if !matches!(head, "cd" | "pushd" | "popd" | "mkdir")
+            && !self
+                .program
+                .units
+                .get(unit_index)
+                .is_some_and(unit_is_read_only)
+        {
+            cwd.record_mutation();
+        }
+        Ok(())
     }
 
     fn expand_powershell_wrapper(
@@ -448,6 +475,7 @@ impl Inspector<'_> {
             &mut self.program,
             depth,
             has_env || cwd.path_tainted,
+            cwd.has_prior_mutation,
         )?;
         if let Some(unit) = self.program.units.get_mut(unit_index) {
             unit.read_only = ReadOnlyVerdict::Explicit(outcome.read_only);
@@ -491,19 +519,21 @@ impl Inspector<'_> {
         cwd: &mut BashCwd,
         depth: usize,
     ) -> Result<(), ToolError> {
-        let limit = payload.unwrap_or(words.len());
-        let mut inner_cwd = self.wrapper_cwd(head, &words[1..limit], cwd)?;
+        let Some(at) = payload.filter(|at| *at < words.len()) else {
+            if wrapper_chdir_short(head).is_some() {
+                let _ = self.wrapper_cwd(head, &words[1..], cwd)?;
+            }
+            return Ok(());
+        };
+        let mut inner_cwd = self.wrapper_cwd(head, &words[1..at], cwd)?;
         let (env_modifies_path, env_has_assign) = if head == "env" {
-            inspect_env_prefix(&words[1..limit])
+            inspect_env_prefix(&words[1..at])
         } else {
             (false, false)
         };
         if env_modifies_path {
             inner_cwd.path_tainted = true;
         }
-        let Some(at) = payload.filter(|at| *at < words.len()) else {
-            return Ok(());
-        };
         let text = words[at..]
             .iter()
             .map(|w| w.raw.as_str())
@@ -616,11 +646,20 @@ impl Inspector<'_> {
         if head == "git" {
             return self.git_operands(args, cwd);
         }
-        for (value, direction) in command_operands(head, args) {
+        let (operands, unresolved_read) = command_operands_with_unresolved(head, args);
+        if unresolved_read {
+            self.program.unresolved_read = true;
+        }
+        for (value, direction) in operands {
             self.emit_operand(value, cwd, direction)?;
             if head == "mkdir" && direction == "write" {
                 cwd.record_created_dir(value, self.home)?;
             }
+        }
+        if matches!(head, "rm" | "rmdir" | "mv")
+            || (head == "find" && args.iter().any(|w| w.value.as_deref() == Some("-delete")))
+        {
+            cwd.record_mutation();
         }
         match head {
             "cd" => self.apply_bash_cd(args, cwd)?,
@@ -713,28 +752,52 @@ impl Inspector<'_> {
         git_dir: Option<&str>,
     ) -> Result<(), ToolError> {
         let mut has_local = false;
-        let mut has_file = false;
-        let mut unmodeled = false;
+        let mut explicit_files: Vec<Option<&str>> = Vec::new();
+        let mut read_action: Option<bool> = None; // Some(true) = list, Some(false) = get
+        let mut unmodeled_scope = false;
+        let mut saw_write_or_unknown_flag = false;
         let mut at = 0;
+        let mut saw_ddash = false;
         while let Some(word) = args.get(at) {
             let Some(token) = word.value.as_deref() else {
-                unmodeled = true;
+                unmodeled_scope = true;
+                saw_write_or_unknown_flag = true;
                 at += 1;
                 continue;
             };
             if token == "--" {
+                saw_ddash = true;
+                at += 1;
                 break;
             }
-            if token == "--local" {
+            if !token.starts_with('-') || token == "-" {
+                break;
+            }
+            if matches!(token, "--list" | "-l") {
+                if read_action.is_some() {
+                    saw_write_or_unknown_flag = true;
+                }
+                read_action = Some(true);
+                at += 1;
+            } else if matches!(
+                token,
+                "--get" | "--get-all" | "--get-regexp" | "--get-urlmatch"
+            ) {
+                if read_action.is_some() {
+                    saw_write_or_unknown_flag = true;
+                }
+                read_action = Some(false);
+                at += 1;
+            } else if token == "--local" {
                 has_local = true;
                 at += 1;
             } else if let Some((step, path)) = flag_value(args, at, Some(('f', "f")), Some("file"))
                 .or_else(|| git_long_prefix_flag_value(args, at, "file", 3))
             {
-                has_file = true;
                 if path.is_none_or(|p| p.is_empty() || p == "-") {
-                    unmodeled = true;
+                    unmodeled_scope = true;
                 }
+                explicit_files.push(path);
                 at += step;
             } else if matches!(token, "--global" | "--system" | "--worktree" | "--includes")
                 || token.starts_with("--blob")
@@ -746,21 +809,88 @@ impl Inspector<'_> {
                             .any(|flag| flag.starts_with(name))
                 })
             {
-                unmodeled = true;
+                unmodeled_scope = true;
+                at += 1;
+            } else if matches!(token, "--type" | "--default") {
+                at += 2;
+            } else if matches!(
+                token,
+                "--no-includes"
+                    | "--null"
+                    | "-z"
+                    | "--name-only"
+                    | "--show-origin"
+                    | "--show-scope"
+                    | "--bool"
+                    | "--int"
+                    | "--bool-or-int"
+                    | "--path"
+                    | "--expiry-date"
+                    | "--fixed-value"
+                    | "--all"
+            ) || token.starts_with("--type=")
+                || token.starts_with("--default=")
+            {
                 at += 1;
             } else {
+                saw_write_or_unknown_flag = true;
                 at += 1;
             }
         }
-        if has_local {
-            let config_path = match git_dir {
-                Some(gd) => format!("{}/config", gd.trim_end_matches('/')),
-                None => ".git/config".to_owned(),
+        let pos_count = args.len().saturating_sub(at);
+        let pos_has_flag = !saw_ddash
+            && args[at..]
+                .iter()
+                .any(|w| w.value.as_deref().is_some_and(|v| v.starts_with('-')));
+        let is_pure_read = !saw_write_or_unknown_flag
+            && !pos_has_flag
+            && match read_action {
+                Some(true) => pos_count == 0,
+                Some(false) => matches!(pos_count, 1..=2),
+                None => false,
             };
-            self.emit_operand(&config_path, git_cwd, "read")?;
+        if !is_pure_read {
+            for path in explicit_files.iter().flatten() {
+                self.emit_operand(path, git_cwd, "write")?;
+            }
         }
-        if unmodeled || (!has_local && !has_file) {
+        if has_local {
+            let mut candidate_dirs: Vec<&Path> = Vec::new();
+            if let Some(dir) = git_cwd.current.as_deref() {
+                candidate_dirs.push(dir);
+            }
+            for dir in &git_cwd.possible_dirs {
+                if !candidate_dirs.contains(&dir.as_path()) {
+                    candidate_dirs.push(dir.as_path());
+                }
+            }
+            let mut unresolved_local = candidate_dirs.is_empty() || git_cwd.has_prior_mutation;
+            for dir in candidate_dirs {
+                match resolve_git_local_config(dir, git_dir, self.home) {
+                    Some(paths) => {
+                        for path in paths {
+                            let display = path.to_string_lossy();
+                            self.push_access_in(&display, &git_cwd.base, "read")?;
+                            if !is_pure_read {
+                                self.push_access_in(&display, &git_cwd.base, "write")?;
+                            }
+                        }
+                    }
+                    None => unresolved_local = true,
+                }
+            }
+            if unresolved_local {
+                self.program.unresolved_read = true;
+                if !is_pure_read {
+                    self.program.unresolved_write = true;
+                }
+            }
+        }
+        if unmodeled_scope || (!has_local && explicit_files.is_empty()) {
             self.program.unresolved_read = true;
+            if !is_pure_read {
+                self.program.unresolved_write = true;
+            }
         }
         Ok(())
     }
@@ -808,13 +938,101 @@ impl Inspector<'_> {
 
 const MAX_POSSIBLE_DIRS: usize = 4;
 
+fn unit_is_read_only(unit: &Unit) -> bool {
+    match unit.read_only {
+        ReadOnlyVerdict::Explicit(v) => v,
+        ReadOnlyVerdict::DeferToPosix => {
+            unit.argv.as_deref().is_some_and(crate::readonly::read_only)
+        }
+    }
+}
+
+fn read_small_git_pointer(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > 4096 {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let mut buf = String::new();
+    file.take(4096).read_to_string(&mut buf).ok()?;
+    Some(buf.trim().to_owned())
+}
+
+/// Resolves the actual local Git config file(s) for `git config --local`, following
+/// `.git` pointer files and `commondir` in linked worktrees and parent repository lookup.
+pub(crate) fn resolve_git_local_config(
+    start_dir: &Path,
+    git_dir: Option<&str>,
+    home: &Path,
+) -> Option<Vec<PathBuf>> {
+    let dot_git = match git_dir {
+        Some(gd) => Access::new(gd, start_dir, home, None, "read").ok()?.lexical,
+        None => {
+            let mut cursor = Some(start_dir);
+            let mut found = None;
+            while let Some(dir) = cursor {
+                let candidate = dir.join(".git");
+                if candidate.symlink_metadata().is_ok() {
+                    found = Some(candidate);
+                    break;
+                }
+                if dir.join("HEAD").is_file()
+                    && dir.join("config").is_file()
+                    && dir.join("objects").is_dir()
+                {
+                    found = Some(dir.to_owned());
+                    break;
+                }
+                cursor = dir.parent();
+            }
+            found?
+        }
+    };
+    let actual_git_dir = if dot_git.is_dir() {
+        dot_git
+    } else if dot_git.is_file() {
+        let content = read_small_git_pointer(&dot_git)?;
+        let target = content.strip_prefix("gitdir:")?.trim();
+        if target.is_empty() {
+            return None;
+        }
+        let parent = dot_git.parent()?;
+        Access::new(target, parent, home, None, "read")
+            .ok()?
+            .lexical
+    } else {
+        return None;
+    };
+    let commondir_file = actual_git_dir.join("commondir");
+    let common_dir = match commondir_file.symlink_metadata() {
+        Ok(_) => {
+            let rel = read_small_git_pointer(&commondir_file)?;
+            if rel.is_empty() {
+                return None;
+            }
+            Access::new(&rel, &actual_git_dir, home, None, "read")
+                .ok()?
+                .lexical
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => actual_git_dir.clone(),
+        Err(_) => return None,
+    };
+    let mut configs = vec![common_dir.join("config")];
+    if common_dir != actual_git_dir {
+        configs.push(actual_git_dir.join("config.worktree"));
+    }
+    Some(configs)
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct BashCwd {
     base: PathBuf,
     current: Option<PathBuf>,
     possible_dirs: Vec<PathBuf>,
     stack: Vec<Option<PathBuf>>,
-    created_dirs: HashSet<PathBuf>,
+    created_dirs: Rc<HashSet<PathBuf>>,
+    has_prior_mutation: bool,
     path_tainted: bool,
 }
 
@@ -825,7 +1043,8 @@ impl BashCwd {
             current: Some(cwd.to_owned()),
             possible_dirs: Vec::new(),
             stack: Vec::new(),
-            created_dirs: HashSet::new(),
+            created_dirs: Rc::new(HashSet::new()),
+            has_prior_mutation: false,
             path_tainted: false,
         }
     }
@@ -835,13 +1054,15 @@ impl BashCwd {
         possible_dirs: Vec<PathBuf>,
         base: PathBuf,
         path_tainted: bool,
+        has_prior_mutation: bool,
     ) -> Self {
         Self {
             base,
             current,
             possible_dirs,
             stack: Vec::new(),
-            created_dirs: HashSet::new(),
+            created_dirs: Rc::new(HashSet::new()),
+            has_prior_mutation,
             path_tainted,
         }
     }
@@ -870,12 +1091,19 @@ impl BashCwd {
             None => return Ok(()),
         };
         let lexical = Access::new(path, base, home, None, "write")?.lexical;
-        self.created_dirs.insert(lexical);
+        Rc::make_mut(&mut self.created_dirs).insert(lexical);
         Ok(())
     }
 
+    fn record_mutation(&mut self) {
+        self.has_prior_mutation = true;
+        if !self.created_dirs.is_empty() {
+            Rc::make_mut(&mut self.created_dirs).clear();
+        }
+    }
+
     fn is_verified_dir(&self, lexical: &Path) -> bool {
-        lexical.is_dir() || self.created_dirs.contains(lexical)
+        self.created_dirs.contains(lexical) || (!self.has_prior_mutation && lexical.is_dir())
     }
 
     fn chdir(&mut self, path: &str, home: &Path, strict_wrapper: bool) -> Result<(), ToolError> {
@@ -953,14 +1181,32 @@ impl BashCwd {
     }
 }
 
-fn declaration_touches_path(node: Node<'_>, source: &str) -> bool {
+fn declaration_touches_path(
+    node: Node<'_>,
+    source: &str,
+    variables: &BTreeMap<String, String>,
+) -> bool {
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
         let text = node_text(child, source);
-        if text.contains(['$', '`']) {
-            return true;
+        if child.kind() == "variable_assignment" {
+            let lhs = text.split_once('=').map_or(text, |(name, _)| name);
+            let name = lhs.strip_suffix('+').unwrap_or(lhs);
+            if name.eq_ignore_ascii_case("PATH") {
+                return true;
+            }
+            continue;
         }
-        let lhs = text.split_once('=').map_or(text, |(name, _)| name);
+        let Some(decoded) = decode(text, variables) else {
+            return true;
+        };
+        if decoded.starts_with('-') {
+            if decoded.contains('n') {
+                return true;
+            }
+            continue;
+        }
+        let lhs = decoded.split_once('=').map_or(decoded.as_str(), |(n, _)| n);
         let name = lhs.strip_suffix('+').unwrap_or(lhs);
         if name.eq_ignore_ascii_case("PATH") {
             return true;
@@ -1289,49 +1535,83 @@ fn lookup_spec<'a>(
         .map(|(_, short, long)| (*short, *long))
 }
 
-fn command_operands<'a>(head: &str, args: &'a [Word]) -> Vec<(&'a str, &'static str)> {
+fn command_operands_with_unresolved<'a>(
+    head: &str,
+    args: &'a [Word],
+) -> (Vec<(&'a str, &'static str)>, bool) {
     if let Some((short, long)) = lookup_spec(head, SIMPLE_WRITE_SPECS) {
-        return positional_args(args, short, long)
-            .into_iter()
-            .flatten()
-            .map(|p| (p, "write"))
-            .collect();
+        return (
+            positional_args(args, short, long)
+                .into_iter()
+                .flatten()
+                .map(|p| (p, "write"))
+                .collect(),
+            false,
+        );
     }
-    if let Some(out) = structured_write_operands(head, args) {
+    if let Some(out) = structured_write_operands_with_unresolved(head, args) {
         return out;
     }
     if let Some((short, long)) = lookup_spec(head, SIMPLE_READ_SPECS) {
-        return positional_args(args, short, long)
-            .into_iter()
-            .flatten()
-            .map(|p| (p, "read"))
-            .collect();
+        let pos = positional_args(args, short, long);
+        let unresolved_read = !matches!(head, "cd" | "pushd")
+            && (pos.iter().any(Option::is_none) || has_unresolved_read_flag(head, args));
+        return (
+            pos.into_iter().flatten().map(|p| (p, "read")).collect(),
+            unresolved_read,
+        );
     }
-    structured_read_operands(head, args)
+    structured_read_operands_with_unresolved(head, args)
 }
 
-fn structured_write_operands<'a>(
+fn has_unresolved_read_flag(head: &str, args: &[Word]) -> bool {
+    let mut at = 0;
+    while let Some(word) = args.get(at) {
+        if word.value.as_deref() == Some("--") {
+            break;
+        }
+        if word.value.is_none() && word.raw.starts_with('-') && word.raw != "-" {
+            return true;
+        }
+        if head == "wc"
+            && let Some((step, val)) = flag_value(args, at, None, Some("files0-from"))
+        {
+            if val.is_none() {
+                return true;
+            }
+            at += step;
+            continue;
+        }
+        at += 1;
+    }
+    false
+}
+
+fn structured_write_operands_with_unresolved<'a>(
     head: &str,
     args: &'a [Word],
-) -> Option<Vec<(&'a str, &'static str)>> {
+) -> Option<(Vec<(&'a str, &'static str)>, bool)> {
     match head {
-        "chmod" => Some(chmod_operands(args)),
-        "chown" | "chgrp" => Some(chown_operands(args)),
-        "cp" | "mv" | "ln" | "install" => Some(copy_operands(head, args)),
-        "dd" => Some(dd_operands(args)),
-        "sed" => Some(sed_operands(args)),
-        "sort" | "tree" => Some(output_flag_operands(head, args)),
-        "find" => Some(find_operands(args)),
+        "chmod" => Some((chmod_operands(args), false)),
+        "chown" | "chgrp" => Some((chown_operands(args), false)),
+        "cp" | "mv" | "ln" | "install" => Some((copy_operands(head, args), false)),
+        "dd" => Some((dd_operands(args), false)),
+        "sed" => Some(sed_operands_with_unresolved(args)),
+        "sort" | "tree" => Some(output_flag_operands_with_unresolved(head, args)),
+        "find" => Some(find_operands_with_unresolved(args)),
         _ => None,
     }
 }
 
-fn structured_read_operands<'a>(head: &str, args: &'a [Word]) -> Vec<(&'a str, &'static str)> {
+fn structured_read_operands_with_unresolved<'a>(
+    head: &str,
+    args: &'a [Word],
+) -> (Vec<(&'a str, &'static str)>, bool) {
     match head {
-        "grep" | "egrep" | "fgrep" | "rg" => grep_operands(args),
-        "jq" => jq_operands(args),
-        "uniq" => uniq_operands(args),
-        _ => Vec::new(),
+        "grep" | "egrep" | "fgrep" | "rg" => grep_operands_with_unresolved(args),
+        "jq" => jq_operands_with_unresolved(args),
+        "uniq" => uniq_operands_with_unresolved(args),
+        _ => (Vec::new(), false),
     }
 }
 
@@ -1578,21 +1858,32 @@ fn dd_operands(args: &[Word]) -> Vec<(&str, &'static str)> {
     out
 }
 
-fn sed_operands(args: &[Word]) -> Vec<(&str, &'static str)> {
-    let (mut out, mut in_place, mut has_script) = (Vec::new(), false, false);
+fn sed_operands_with_unresolved(args: &[Word]) -> (Vec<(&str, &'static str)>, bool) {
+    let (mut out, mut in_place, mut has_script, mut unresolved_read) =
+        (Vec::new(), false, false, false);
     let pos = walk_flags(args, |at, token| {
-        sed_flag(args, at, token, &mut in_place, &mut has_script, &mut out)
+        sed_flag(
+            args,
+            at,
+            token,
+            &mut in_place,
+            &mut has_script,
+            &mut unresolved_read,
+            &mut out,
+        )
     });
     let dir = if in_place { "write" } else { "read" };
     let skip = usize::from(!has_script);
-    out.extend(
-        pos.into_iter()
-            .filter(|v| *v != Some(""))
-            .skip(skip)
-            .flatten()
-            .map(|p| (p, dir)),
-    );
-    out
+    let targets: Vec<Option<&str>> = pos
+        .into_iter()
+        .filter(|v| *v != Some(""))
+        .skip(skip)
+        .collect();
+    if !in_place && targets.iter().any(Option::is_none) {
+        unresolved_read = true;
+    }
+    out.extend(targets.into_iter().flatten().map(|p| (p, dir)));
+    (out, unresolved_read)
 }
 
 fn sed_flag<'a>(
@@ -1601,6 +1892,7 @@ fn sed_flag<'a>(
     token: &str,
     in_place: &mut bool,
     has_script: &mut bool,
+    unresolved_read: &mut bool,
     out: &mut Vec<(&'a str, &'static str)>,
 ) -> usize {
     if token == "--in-place" || token.starts_with("--in-place=") {
@@ -1615,14 +1907,28 @@ fn sed_flag<'a>(
         *has_script = true;
         if let Some(file) = file {
             out.push((file, "read"));
+        } else {
+            *unresolved_read = true;
         }
         return step;
+    }
+    if args.get(at).is_some_and(|w| w.value.is_none()) {
+        *unresolved_read = true;
+        return 1;
     }
     if let Some(decoded) = args.get(at).and_then(|w| w.value.as_deref())
         && !decoded.starts_with("--")
         && let Some(cluster) = decoded.strip_prefix('-')
     {
-        return sed_short_cluster(args, at, cluster, in_place, has_script, out);
+        return sed_short_cluster(
+            args,
+            at,
+            cluster,
+            in_place,
+            has_script,
+            unresolved_read,
+            out,
+        );
     }
     1
 }
@@ -1633,6 +1939,7 @@ fn sed_short_cluster<'a>(
     cluster: &'a str,
     in_place: &mut bool,
     has_script: &mut bool,
+    unresolved_read: &mut bool,
     out: &mut Vec<(&'a str, &'static str)>,
 ) -> usize {
     for (idx, ch) in cluster.char_indices() {
@@ -1653,6 +1960,8 @@ fn sed_short_cluster<'a>(
                     .or_else(|| args.get(at + 1).and_then(|w| w.value.as_deref()))
                 {
                     out.push((file, "read"));
+                } else {
+                    *unresolved_read = true;
                 }
                 return if tail.is_empty() { 2 } else { 1 };
             }
@@ -1662,7 +1971,10 @@ fn sed_short_cluster<'a>(
     1
 }
 
-fn output_flag_operands<'a>(head: &str, args: &'a [Word]) -> Vec<(&'a str, &'static str)> {
+fn output_flag_operands_with_unresolved<'a>(
+    head: &str,
+    args: &'a [Word],
+) -> (Vec<(&'a str, &'static str)>, bool) {
     let (short_val, stop, long_val): (&str, &str, &[&str]) = if head == "sort" {
         (
             "ktST",
@@ -1678,7 +1990,11 @@ fn output_flag_operands<'a>(head: &str, args: &'a [Word]) -> Vec<(&'a str, &'sta
         ("LPI", "oLPI", &[])
     };
     let mut out = Vec::new();
+    let mut unresolved_read = false;
     let pos = walk_flags(args, |at, token| {
+        if args.get(at).is_some_and(|w| w.value.is_none()) {
+            unresolved_read = true;
+        }
         if let Some((step, path)) = flag_value(args, at, Some(('o', stop)), Some("output")) {
             if let Some(path) = path {
                 out.push((path, "write"));
@@ -1691,8 +2007,11 @@ fn output_flag_operands<'a>(head: &str, args: &'a [Word]) -> Vec<(&'a str, &'sta
             1
         }
     });
+    if pos.iter().any(Option::is_none) {
+        unresolved_read = true;
+    }
     out.extend(pos.into_iter().flatten().map(|p| (p, "read")));
-    out
+    (out, unresolved_read)
 }
 
 struct FindExec<'a> {
@@ -1724,27 +2043,37 @@ fn find_exec_clauses(args: &[Word]) -> Vec<FindExec<'_>> {
     clauses
 }
 
-fn find_operands(args: &[Word]) -> Vec<(&str, &'static str)> {
+fn find_operands_with_unresolved(args: &[Word]) -> (Vec<(&str, &'static str)>, bool) {
     let own = find_own_words(args);
-    let (roots, at) = find_roots(&own);
-    find_predicate_operands(&own[at..], roots)
+    let (roots, at, unresolved_root) = find_roots_with_unresolved(&own);
+    (find_predicate_operands(&own[at..], roots), unresolved_root)
 }
 
 fn find_roots<'a>(own: &[&'a Word]) -> (Vec<&'a str>, usize) {
+    let (roots, at, _) = find_roots_with_unresolved(own);
+    (roots, at)
+}
+
+fn find_roots_with_unresolved<'a>(own: &[&'a Word]) -> (Vec<&'a str>, usize, bool) {
     let mut roots = Vec::new();
+    let mut unresolved = false;
     let mut at = scan_find_options(own, &mut roots);
     while let Some(word) = own.get(at) {
         let token = word.value.as_deref().unwrap_or(&word.raw);
         if token.starts_with('-') || matches!(token, "(" | "!") {
             break;
         }
-        roots.extend(word.value.as_deref());
+        if let Some(val) = word.value.as_deref() {
+            roots.push(val);
+        } else {
+            unresolved = true;
+        }
         at += 1;
     }
-    if roots.is_empty() {
+    if roots.is_empty() && !unresolved {
         roots.push(".");
     }
-    (roots, at)
+    (roots, at, unresolved)
 }
 
 fn scan_find_options<'a>(own: &[&'a Word], roots: &mut Vec<&'a str>) -> usize {
@@ -1973,14 +2302,25 @@ fn git_output_flags<'a>(sub: &str, args: &'a [Word]) -> Vec<(&'a str, &'static s
     out
 }
 
-fn grep_operands(args: &[Word]) -> Vec<(&str, &'static str)> {
-    let (mut out, mut has_pattern) = (Vec::new(), false);
+fn grep_operands_with_unresolved(args: &[Word]) -> (Vec<(&str, &'static str)>, bool) {
+    let (mut out, mut has_pattern, mut unresolved_read) = (Vec::new(), false, false);
     let pos = walk_flags(args, |at, token| {
-        grep_flag(args, at, token, &mut has_pattern, &mut out)
+        grep_flag(
+            args,
+            at,
+            token,
+            &mut has_pattern,
+            &mut unresolved_read,
+            &mut out,
+        )
     });
     let skip = usize::from(!has_pattern);
-    out.extend(pos.into_iter().skip(skip).flatten().map(|p| (p, "read")));
-    out
+    let files: Vec<Option<&str>> = pos.into_iter().skip(skip).collect();
+    if files.iter().any(Option::is_none) {
+        unresolved_read = true;
+    }
+    out.extend(files.into_iter().flatten().map(|p| (p, "read")));
+    (out, unresolved_read)
 }
 
 fn grep_flag<'a>(
@@ -1988,9 +2328,14 @@ fn grep_flag<'a>(
     at: usize,
     token: &str,
     has_pattern: &mut bool,
+    unresolved_read: &mut bool,
     out: &mut Vec<(&'a str, &'static str)>,
 ) -> usize {
     const STOP: &str = "efmABCgtT";
+    if args.get(at).is_some_and(|w| w.value.is_none()) {
+        *unresolved_read = true;
+        return 1;
+    }
     if token == "--files" {
         *has_pattern = true;
         return 1;
@@ -2003,6 +2348,8 @@ fn grep_flag<'a>(
         *has_pattern = true;
         if let Some(file) = file {
             out.push((file, "read"));
+        } else {
+            *unresolved_read = true;
         }
         return step;
     }
@@ -2028,14 +2375,25 @@ fn grep_flag<'a>(
     if takes { 2 } else { 1 }
 }
 
-fn jq_operands(args: &[Word]) -> Vec<(&str, &'static str)> {
-    let (mut out, mut has_filter) = (Vec::new(), false);
+fn jq_operands_with_unresolved(args: &[Word]) -> (Vec<(&str, &'static str)>, bool) {
+    let (mut out, mut has_filter, mut unresolved_read) = (Vec::new(), false, false);
     let pos = walk_flags(args, |at, token| {
-        jq_flag(args, at, token, &mut has_filter, &mut out)
+        jq_flag(
+            args,
+            at,
+            token,
+            &mut has_filter,
+            &mut unresolved_read,
+            &mut out,
+        )
     });
     let skip = usize::from(!has_filter);
-    out.extend(pos.into_iter().skip(skip).flatten().map(|p| (p, "read")));
-    out
+    let files: Vec<Option<&str>> = pos.into_iter().skip(skip).collect();
+    if files.iter().any(Option::is_none) {
+        unresolved_read = true;
+    }
+    out.extend(files.into_iter().flatten().map(|p| (p, "read")));
+    (out, unresolved_read)
 }
 
 fn jq_flag<'a>(
@@ -2043,18 +2401,27 @@ fn jq_flag<'a>(
     at: usize,
     token: &str,
     has_filter: &mut bool,
+    unresolved_read: &mut bool,
     out: &mut Vec<(&'a str, &'static str)>,
 ) -> usize {
+    if args.get(at).is_some_and(|w| w.value.is_none()) {
+        *unresolved_read = true;
+        return 1;
+    }
     if let Some((step, file)) = flag_value(args, at, Some(('f', "fL")), Some("from-file")) {
         *has_filter = true;
         if let Some(file) = file {
             out.push((file, "read"));
+        } else {
+            *unresolved_read = true;
         }
         return step;
     }
     if matches!(token, "--slurpfile" | "--rawfile") {
         if let Some(file) = args.get(at + 2).and_then(|w| w.value.as_deref()) {
             out.push((file, "read"));
+        } else {
+            *unresolved_read = true;
         }
         return 3;
     }
@@ -2067,16 +2434,19 @@ fn jq_flag<'a>(
     1
 }
 
-fn uniq_operands(args: &[Word]) -> Vec<(&str, &'static str)> {
+fn uniq_operands_with_unresolved(args: &[Word]) -> (Vec<(&str, &'static str)>, bool) {
     let pos = positional_args(args, "fsw", &["skip-fields", "skip-chars", "check-chars"]);
     let mut out = Vec::new();
-    if let Some(input) = pos.first().copied().flatten() {
-        out.push((input, "read"));
+    let mut unresolved_read = false;
+    match pos.first().copied() {
+        Some(Some(input)) => out.push((input, "read")),
+        Some(None) => unresolved_read = true,
+        None => {}
     }
     if let Some(output) = pos.get(1).copied().flatten() {
         out.push((output, "write"));
     }
-    out
+    (out, unresolved_read)
 }
 
 struct CommandMeta<'a> {
@@ -2352,6 +2722,28 @@ mod tests {
         assert!(
             rw.unresolved_write,
             "rw redirect must mark unresolved_write"
+        );
+    }
+
+    #[test]
+    fn many_mkdir_statements_inspect_without_quadratic_cwd_cloning() {
+        let mut script = String::with_capacity(8000 * 14);
+        for i in 0..8000 {
+            if i > 0 {
+                script.push('\n');
+            }
+            use std::fmt::Write;
+            let _ = write!(&mut script, "mkdir d{i}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let started = std::time::Instant::now();
+        let program = inspect(&script, &root, &root, &CancellationToken::new()).unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(program.units.len(), 8000);
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "inspecting 8000 mkdir commands took {elapsed:?} (possible O(n^2) regression)"
         );
     }
 }

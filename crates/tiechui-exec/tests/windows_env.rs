@@ -2,10 +2,9 @@ use std::ffi::OsStr;
 use std::process::Command;
 
 use tiechui_exec::{
-    ClearedCommand, DEFAULT_PYTHONIOENCODING, PYTHONIOENCODING_ENV, PythonIoEncodingPolicy,
+    ClearedCommand, DEFAULT_PYTHONIOENCODING, PYTHONIOENCODING_ENV, PythonIoEncodingPolicy, Tree,
     apply_windows_python_io_encoding_default, apply_windows_python_io_encoding_default_cleared,
-    apply_windows_python_io_encoding_default_cleared_with_policy,
-    should_default_python_io_encoding,
+    is_msys_or_cygwin_pty_env, is_msys_or_cygwin_pty_pipe_name, should_default_python_io_encoding,
 };
 
 #[test]
@@ -100,7 +99,10 @@ fn real_child_receives_default_override_or_removal_across_cleared_and_inherited_
     };
 
     let mut cleared_default = make_shell(true);
-    apply_windows_python_io_encoding_default_cleared(&mut cleared_default);
+    apply_windows_python_io_encoding_default_cleared(
+        &mut cleared_default,
+        PythonIoEncodingPolicy::DefaultIfUnset,
+    );
     let out = cleared_default.output().unwrap();
     assert!(out.status.success());
     assert_eq!(
@@ -110,7 +112,10 @@ fn real_child_receives_default_override_or_removal_across_cleared_and_inherited_
 
     let mut cleared_override = make_shell(true);
     cleared_override.env(PYTHONIOENCODING_ENV, "cp936");
-    apply_windows_python_io_encoding_default_cleared(&mut cleared_override);
+    apply_windows_python_io_encoding_default_cleared(
+        &mut cleared_override,
+        PythonIoEncodingPolicy::DefaultIfUnset,
+    );
     let out = cleared_override.output().unwrap();
     assert!(out.status.success());
     assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), "cp936");
@@ -125,7 +130,7 @@ fn real_child_receives_default_override_or_removal_across_cleared_and_inherited_
     // Cleared environment with explicit post-clear removal preserves removal intent (no default injected).
     let mut cleared_removed = make_shell(true);
     cleared_removed.env_remove(PYTHONIOENCODING_ENV);
-    apply_windows_python_io_encoding_default_cleared_with_policy(
+    apply_windows_python_io_encoding_default_cleared(
         &mut cleared_removed,
         PythonIoEncodingPolicy::ExplicitlyRemoved,
     );
@@ -181,4 +186,44 @@ fn real_child_receives_default_override_or_removal_across_cleared_and_inherited_
     let out = tracked_reoverride.into_command().output().unwrap();
     assert!(out.status.success());
     assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), "cp936");
+
+    // Tree::spawn_std_cleared_command preserves ClearedCommand's tracked removal policy.
+    let mut tree_removed = make_cleared_shell();
+    tree_removed
+        .env("PythonIOEncoding", "cp936")
+        .env_remove("PYTHONIOENCODING");
+    tree_removed
+        .as_command_mut()
+        .stdout(std::process::Stdio::piped());
+    let (child, mut tree) = Tree::spawn_std_cleared_command(&mut tree_removed).unwrap();
+    let out = child.wait_with_output().unwrap();
+    tree.disarm().unwrap();
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), "__UNSET__");
+}
+
+#[test]
+fn msys_and_cygwin_pty_detection_distinguishes_pty_pipes_from_regular_pipes() {
+    assert!(is_msys_or_cygwin_pty_pipe_name(
+        r"\msys-1888ae32e00d56aa-pty0-from-master"
+    ));
+    assert!(is_msys_or_cygwin_pty_pipe_name(
+        r"\CYGWIN-dd50a72ab4668b33-PTY1-to-master"
+    ));
+    assert!(!is_msys_or_cygwin_pty_pipe_name(
+        r"\msys-1888ae32e00d56aa-pipe-0x1234"
+    ));
+    assert!(!is_msys_or_cygwin_pty_pipe_name(""));
+    assert!(!is_msys_or_cygwin_pty_pipe_name(r"\regular-named-pipe"));
+
+    assert!(is_msys_or_cygwin_pty_env(
+        |k| (k == "MSYSTEM").then(|| "MINGW64".to_string())
+    ));
+    assert!(is_msys_or_cygwin_pty_env(
+        |k| (k == "CYGWIN").then(|| "nodosfilewarning".to_string())
+    ));
+    assert!(!is_msys_or_cygwin_pty_env(
+        |k| (k == "MSYSTEM").then(|| "   ".to_string())
+    ));
+    assert!(!is_msys_or_cygwin_pty_env(|_| None));
 }

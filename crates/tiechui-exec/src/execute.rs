@@ -57,18 +57,9 @@ pub enum PythonIoEncodingPolicy {
     ExplicitlyRemoved,
 }
 
-/// Applies the Windows default `PYTHONIOENCODING` to a command whose inherited environment
-/// was cleared via `Command::env_clear()`.
-pub fn apply_windows_python_io_encoding_default_cleared(command: &mut std::process::Command) {
-    apply_windows_python_io_encoding_default_cleared_with_policy(
-        command,
-        PythonIoEncodingPolicy::DefaultIfUnset,
-    );
-}
-
 /// Applies the Windows default `PYTHONIOENCODING` to a cleared-environment command while honoring
 /// an explicit post-clear `env_remove("PYTHONIOENCODING")` policy.
-pub fn apply_windows_python_io_encoding_default_cleared_with_policy(
+pub fn apply_windows_python_io_encoding_default_cleared(
     command: &mut std::process::Command,
     policy: PythonIoEncodingPolicy,
 ) {
@@ -84,6 +75,22 @@ pub fn apply_windows_python_io_encoding_default_cleared_with_policy(
         return;
     }
     apply_windows_python_io_encoding_default(command, std::iter::empty());
+}
+
+/// Returns `true` when a Windows named-pipe path from `FileNameInfo` identifies an MSYS/Git Bash
+/// or Cygwin PTY (such as `\msys-<id>-pty0-from-master` or `\cygwin-<id>-pty0-from-master`),
+/// whose terminal echo cannot be suppressed via Win32 console APIs.
+pub fn is_msys_or_cygwin_pty_pipe_name(pipe_name: &str) -> bool {
+    let lower = pipe_name.to_ascii_lowercase();
+    (lower.contains("msys-") || lower.contains("cygwin-")) && lower.contains("-pty")
+}
+
+/// Fallback check when querying a Windows pipe's kernel name fails: returns `true` when the
+/// environment indicates an MSYS/Git Bash/Cygwin session.
+pub fn is_msys_or_cygwin_pty_env(lookup: impl Fn(&str) -> Option<String>) -> bool {
+    ["MSYSTEM", "CYGWIN"]
+        .into_iter()
+        .any(|key| lookup(key).is_some_and(|val| !val.trim().is_empty()))
 }
 
 /// Wrapper around `std::process::Command` with `env_clear()` that preserves explicit
@@ -148,7 +155,7 @@ impl ClearedCommand {
     }
 
     pub fn apply_windows_python_io_encoding_default(&mut self) -> &mut Self {
-        apply_windows_python_io_encoding_default_cleared_with_policy(&mut self.inner, self.policy);
+        apply_windows_python_io_encoding_default_cleared(&mut self.inner, self.policy);
         self
     }
 

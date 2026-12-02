@@ -4446,3 +4446,306 @@ async fn powershell_common_and_unknown_flags_and_renamed_dirs_and_missing_chdir_
     }
     assert_eq!(f_missing_cd.asks(), 0);
 }
+
+#[tokio::test]
+async fn git_config_writes_disguised_as_read_flags_never_fast_pass_and_enforce_write_gates() {
+    let f_default = Fixture::new(None);
+    std::fs::create_dir_all(f_default.cwd.join(".git")).unwrap();
+    std::fs::write(f_default.cwd.join(".git/config"), "[core]\n").unwrap();
+    std::fs::write(f_default.cwd.join("secret.cfg"), "[user]\n").unwrap();
+    for command in [
+        "git config --local foo.bar --list",
+        r#"pwsh -NoProfile -Command "git config --local foo.bar --list""#,
+        "git config -f secret.cfg foo.bar --get",
+        r#"pwsh -NoProfile -Command "git config -f secret.cfg foo.bar --get""#,
+        "git config --local --list extra",
+        "git config --local foo.bar",
+    ] {
+        let before = f_default.asks();
+        denied(f_default.bash(command).await);
+        assert!(
+            f_default.asks() > before,
+            "{command} must not fast-pass as read-only"
+        );
+    }
+
+    for command in [
+        "git config --local foo.bar --list",
+        r#"pwsh -NoProfile -Command "git config --local foo.bar --list""#,
+    ] {
+        let f = Fixture::new(Some(json!([allow()])));
+        std::fs::create_dir_all(f.cwd.join(".git")).unwrap();
+        std::fs::write(f.cwd.join(".git/config"), "[core]\n").unwrap();
+        let reason = denied(f.bash(command).await);
+        assert!(reason.contains("'protected_path'"), "{command}: {reason}");
+        assert_eq!(f.asks(), 1, "{command}");
+    }
+
+    let f_write_deny = Fixture::new(Some(json!([
+        allow(),
+        rule("path_write", "secret.cfg", "deny"),
+    ])));
+    std::fs::write(f_write_deny.cwd.join("secret.cfg"), "[user]\n").unwrap();
+    for command in [
+        "git config -f secret.cfg foo.bar --get",
+        r#"pwsh -NoProfile -Command "git config -f secret.cfg foo.bar --get""#,
+    ] {
+        let reason = denied(f_write_deny.bash(command).await);
+        assert!(
+            reason.contains("Denied by policy") && reason.contains("'path_write'"),
+            "{command}: {reason}"
+        );
+    }
+    assert_eq!(f_write_deny.asks(), 0);
+
+    let f_read_deny = Fixture::new(Some(json!([
+        allow(),
+        rule("path_read", "secret.cfg", "deny"),
+    ])));
+    std::fs::write(f_read_deny.cwd.join("secret.cfg"), "[user]\n").unwrap();
+    for command in [
+        "git config -f secret.cfg foo.bar",
+        r#"pwsh -NoProfile -Command "git config -f secret.cfg foo.bar""#,
+    ] {
+        let reason = denied(f_read_deny.bash(command).await);
+        assert!(
+            reason.contains("Denied by policy") && reason.contains("'path_read'"),
+            "{command}: {reason}"
+        );
+    }
+    assert_eq!(f_read_deny.asks(), 0);
+}
+
+#[tokio::test]
+async fn powershell_u201f_is_not_treated_as_double_quote_delimiter() {
+    let f_default = Fixture::new(None);
+    for command in [
+        "pwsh -NoProfile -Command \"Write-Output \u{201F}hi; Remove-Item .env\u{201F}\"",
+        "pwsh -NoProfile -Command \"Write-Output \u{201F}hi; Remove-Item .env ; \u{201F}\"",
+    ] {
+        let before = f_default.asks();
+        denied(f_default.bash(command).await);
+        assert!(
+            f_default.asks() > before,
+            "{command} must not fast-pass when U+201F wraps a second statement"
+        );
+    }
+
+    for command in [
+        "pwsh -NoProfile -Command \"Write-Output \u{201F}hi; Remove-Item .env ; \u{201F}\"",
+        "pwsh -NoProfile -Command \"Write-Output \u{201F}hi; Remove-Item .env; Write-Output \u{201F}\"",
+    ] {
+        let f = Fixture::new(Some(json!([allow()])));
+        let reason = denied(f.bash(command).await);
+        assert!(
+            reason.contains("'protected_path'"),
+            "{command} must detect Remove-Item .env as protected_path: {reason}"
+        );
+        assert_eq!(f.asks(), 1, "{command}");
+    }
+}
+
+#[tokio::test]
+async fn round3_hardening_quoted_path_write_output_colon_flags_copied_dirs_and_deleted_dirs() {
+    // Quoted or dynamic PATH declarations/unsets must disable read-only fast-pass.
+    let f_path = Fixture::new(None);
+    for command in [
+        r#"export "PATH=/tmp/evil"; pwsh -NoProfile -Command "Get-Location""#,
+        r#"export 'PATH=/tmp/evil'; cat README.md"#,
+        r#"export 'PATH'=/tmp/evil; git status"#,
+        r#"unset "PATH"; cat README.md"#,
+        r#"export "$V=/tmp/evil"; cat README.md"#,
+        r#"declare -n P=PATH; P=/tmp/evil; cat README.md"#,
+    ] {
+        let before = f_path.asks();
+        denied(f_path.bash(command).await);
+        assert!(
+            f_path.asks() > before,
+            "{command} must not fast-pass after quoted/dynamic PATH mutation"
+        );
+    }
+
+    // Write-Output / echo / write preserve upstream FileObject type in PowerShell pipelines.
+    for command in [
+        r#"pwsh -NoProfile -Command "Get-ChildItem | Write-Output | Select-String top-secret""#,
+        r#"pwsh -NoProfile -Command "Get-ChildItem | echo | Select-String top-secret""#,
+        r#"pwsh -NoProfile -Command "Get-ChildItem | write | Select-String top-secret""#,
+        r#"pwsh -NoProfile -Command "Get-ChildItem | Write-Output | Select-Object VersionInfo""#,
+        r#"pwsh -NoProfile -Command "Get-ChildItem | Write-Output | Get-Content""#,
+    ] {
+        let f = Fixture::new(Some(json!([
+            rule("bash", "*", "allow"),
+            rule("path_read", "secret.txt", "deny"),
+        ])));
+        denied(f.bash(command).await);
+        assert_eq!(f.asks(), 1, "{command} must ask despite broad bash allow");
+        assert_eq!(
+            f.prompter.requests.lock().unwrap()[0]
+                .matched_pattern
+                .as_deref(),
+            Some("<unresolved-read-path>"),
+            "{command}"
+        );
+    }
+
+    // Trailing colon with space-separated value (-InformationVariable: iv .env secret) must not shift target.
+    for command in [
+        r#"pwsh -NoProfile -Command "Set-Content -InformationVariable: iv .env secret""#,
+        r#"pwsh -NoProfile -Command "Set-Content -iv: iv .env secret""#,
+        r#"pwsh -NoProfile -Command "Set-Content -Path: .env secret""#,
+        r#"pwsh -NoProfile -Command "Remove-Item -Confirm: \$false .env""#,
+    ] {
+        let f = Fixture::new(Some(json!([allow()])));
+        let reason = denied(f.bash(command).await);
+        assert!(reason.contains("'protected_path'"), "{command}: {reason}");
+        assert_eq!(f.asks(), 1, "{command}");
+    }
+
+    // Prior Copy-Item / Rename-Item creating a directory must keep enforcing dest/file even across intermediate writes.
+    let f_copy = Fixture::new(Some(json!([
+        allow(),
+        rule("path_write", "copied_dir/evil.txt", "deny"),
+    ])));
+    std::fs::create_dir(f_copy.cwd.join("existing_dir")).unwrap();
+    std::fs::write(f_copy.cwd.join("evil.txt"), "x").unwrap();
+    for command in [
+        r#"pwsh -NoProfile -Command "Copy-Item existing_dir copied_dir; Copy-Item evil.txt copied_dir""#,
+        r#"pwsh -NoProfile -Command "Copy-Item existing_dir copied_dir; Remove-Item dummy; Copy-Item evil.txt copied_dir""#,
+        r#"pwsh -NoProfile -Command "Rename-Item existing_dir copied_dir; Set-Content dummy x; Copy-Item evil.txt copied_dir""#,
+    ] {
+        let reason = denied(f_copy.bash(command).await);
+        assert!(
+            reason.contains("Denied by policy") && reason.contains("'path_write'"),
+            "{command}: {reason}"
+        );
+    }
+    assert_eq!(f_copy.asks(), 0);
+
+    // Prior deletion/move invalidates disk is_dir() verification on subsequent cd / Set-Location / Push-Location.
+    let f_del_cd = Fixture::new(Some(json!([
+        rule("bash", "*", "allow"),
+        rule("path_write", "secret.txt", "deny"),
+    ])));
+    std::fs::create_dir(f_del_cd.cwd.join("existing_dir")).unwrap();
+    for command in [
+        "rmdir existing_dir; cd existing_dir; echo pwned > secret.txt",
+        "(rmdir existing_dir); cd existing_dir; echo pwned > secret.txt",
+        "mv existing_dir moved_dir; cd existing_dir; echo pwned > secret.txt",
+        "mkdir sub_tmp; rmdir sub_tmp; cd sub_tmp; echo pwned > secret.txt",
+        r#"rmdir existing_dir; pwsh -NoProfile -Command "Set-Location existing_dir; Set-Content secret.txt pwned""#,
+        r#"pwsh -NoProfile -Command "Remove-Item existing_dir; Set-Location existing_dir; Set-Content secret.txt pwned""#,
+        r#"pwsh -NoProfile -Command "Move-Item existing_dir moved_dir; Push-Location existing_dir; Set-Content secret.txt pwned""#,
+        r#"pwsh -NoProfile -Command "New-Item -ItemType Directory sub_tmp; Remove-Item sub_tmp; Set-Location sub_tmp; Set-Content secret.txt pwned""#,
+    ] {
+        let reason = denied(f_del_cd.bash(command).await);
+        assert!(
+            reason.contains("Denied by policy") && reason.contains("'path_write'"),
+            "{command}: {reason}"
+        );
+    }
+    assert_eq!(f_del_cd.asks(), 0);
+}
+
+#[tokio::test]
+async fn linked_worktree_git_config_local_and_dynamic_bash_read_operands_enforce_gates() {
+    // Linked worktree .git pointer + commondir resolves to the real common config outside the worktree.
+    let outside = tempfile::tempdir().unwrap();
+    let outside_root = outside.path().canonicalize().unwrap();
+    let outside_git = outside_root.join("repo-git");
+    let wt_gitdir = outside_git.join("worktrees/wt1");
+    std::fs::create_dir_all(&wt_gitdir).unwrap();
+    let common_cfg = outside_git.join("config");
+    std::fs::write(&common_cfg, "[core]\n").unwrap();
+    std::fs::write(wt_gitdir.join("commondir"), "../..\n").unwrap();
+
+    let f_wt = Fixture::new(None);
+    std::fs::write(
+        f_wt.cwd.join(".git"),
+        format!("gitdir: {}\n", wt_gitdir.display()),
+    )
+    .unwrap();
+    for command in [
+        "git config --local --list",
+        r#"pwsh -NoProfile -Command "git config --local --list""#,
+    ] {
+        let before = f_wt.asks();
+        let reason = denied(f_wt.bash(command).await);
+        assert!(
+            reason.contains("'external_directory_read'"),
+            "{command}: {reason}"
+        );
+        assert_eq!(f_wt.asks(), before + 1, "{command}");
+    }
+
+    let common_cfg_str = common_cfg.to_string_lossy().to_string();
+    let f_wt_deny = Fixture::new(Some(json!([
+        rule("bash", "*", "allow"),
+        rule("path_read", &common_cfg_str, "deny"),
+    ])));
+    std::fs::write(
+        f_wt_deny.cwd.join(".git"),
+        format!("gitdir: {}\n", wt_gitdir.display()),
+    )
+    .unwrap();
+    for command in [
+        "git config --local --list",
+        r#"pwsh -NoProfile -Command "git config --local --list""#,
+    ] {
+        let reason = denied(f_wt_deny.bash(command).await);
+        assert!(
+            reason.contains("Denied by policy") && reason.contains("'path_read'"),
+            "{command}: {reason}"
+        );
+    }
+    assert_eq!(f_wt_deny.asks(), 0);
+
+    // Malformed .git pointer file or prior mutation must fail closed via <unresolved-read-path>.
+    for command in [
+        "git config --local --list",
+        r#"pwsh -NoProfile -Command "git config --local --list""#,
+    ] {
+        let f_bad = Fixture::new(Some(json!([
+            rule("bash", "*", "allow"),
+            rule("path_read", "secret.txt", "deny"),
+        ])));
+        std::fs::write(f_bad.cwd.join(".git"), "not-a-valid-gitdir-pointer\n").unwrap();
+        denied(f_bad.bash(command).await);
+        assert_eq!(f_bad.asks(), 1, "{command}");
+        assert_eq!(
+            f_bad.prompter.requests.lock().unwrap()[0]
+                .matched_pattern
+                .as_deref(),
+            Some("<unresolved-read-path>"),
+            "{command}"
+        );
+    }
+
+    // Dynamic read operands in Bash must set unresolved_read instead of being dropped.
+    for command in [
+        r#"cd "$DIR"; cat "$FILE""#,
+        r#"cat "$FILE""#,
+        r#"grep secret "$FILE""#,
+        r#"head "$FILE""#,
+        r#"jq . "$FILE""#,
+        r#"sed 's/a/b/' "$FILE""#,
+        r#"uniq "$FILE""#,
+        r#"find "$DIR""#,
+        r#"wc --files0-from="$FILE""#,
+        r#"grep --file="$FILE" foo"#,
+        r#"sort "$FILE""#,
+    ] {
+        let f = Fixture::new(Some(json!([
+            rule("bash", "*", "allow"),
+            rule("path_read", "secret.txt", "deny"),
+        ])));
+        denied(f.bash(command).await);
+        assert_eq!(f.asks(), 1, "{command} must ask despite broad bash allow");
+        assert_eq!(
+            f.prompter.requests.lock().unwrap()[0]
+                .matched_pattern
+                .as_deref(),
+            Some("<unresolved-read-path>"),
+            "{command}"
+        );
+    }
+}

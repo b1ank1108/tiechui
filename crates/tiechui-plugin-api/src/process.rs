@@ -141,7 +141,10 @@ impl ProcessGroup {
                 env,
                 cfg!(windows),
             );
-            tiechui_tools::exec::Tree::spawn_cleared(&mut process)
+            tiechui_tools::exec::Tree::spawn_cleared(
+                &mut process,
+                tiechui_tools::exec::PythonIoEncodingPolicy::DefaultIfUnset,
+            )
         };
         let spawned = spawn(command);
         #[cfg(windows)]
@@ -305,7 +308,10 @@ where
         process.env(key, value);
     }
     if windows {
-        tiechui_tools::exec::apply_windows_python_io_encoding_default_cleared(process.as_std_mut());
+        tiechui_tools::exec::apply_windows_python_io_encoding_default_cleared(
+            process.as_std_mut(),
+            tiechui_tools::exec::PythonIoEncodingPolicy::DefaultIfUnset,
+        );
     }
     process
 }
