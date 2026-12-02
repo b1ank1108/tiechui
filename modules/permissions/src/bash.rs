@@ -6,13 +6,18 @@ use tree_sitter::{Node, ParseOptions, Parser};
 
 use crate::path::Access;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReadOnlyVerdict {
+    Explicit(bool),
+    DeferToPosix,
+}
+
 pub(crate) struct Unit {
     pub values: Vec<String>,
     pub wrapper: bool,
     /// Decoded words; absent when a word is dynamic or variables are assigned inline.
     pub argv: Option<Vec<String>>,
-    /// Explicit read-only verdict from PowerShell inspection; `None` defers to POSIX `readonly`.
-    pub read_only: Option<bool>,
+    pub read_only: ReadOnlyVerdict,
 }
 
 #[derive(Default)]
@@ -75,19 +80,33 @@ impl Inspector<'_> {
     fn parse(&mut self, source: &str, cwd: &Path, depth: usize) -> Result<(), ToolError> {
         self.check_limits(source, depth)?;
         let ps = crate::powershell::looks_like_powershell(source);
-        if ps
-            && crate::powershell::inspect_standalone(
+        if ps {
+            let outcome = crate::powershell::inspect_standalone(
                 source,
                 cwd,
                 self.home,
                 self.cancel,
                 &mut self.program,
                 depth,
-            )?
-        {
-            return Ok(());
+            )?;
+            if outcome.read_only {
+                return Ok(());
+            }
+            self.inspect_fallbacks(outcome.fallbacks, depth)?;
         }
         self.inspect_posix(source, cwd, depth, ps)
+    }
+
+    fn inspect_fallbacks(
+        &mut self,
+        fallbacks: Vec<(String, PathBuf)>,
+        depth: usize,
+    ) -> Result<(), ToolError> {
+        for (payload, inner_cwd) in fallbacks {
+            self.check_limits(&payload, depth + 1)?;
+            self.inspect_posix(&payload, &inner_cwd, depth + 1, true)?;
+        }
+        Ok(())
     }
 
     fn inspect_posix(
@@ -242,14 +261,14 @@ impl Inspector<'_> {
             return Ok(());
         }
         let typed = node_text(node, source);
-        self.words(
-            &words,
-            typed,
-            cwd,
-            depth,
-            has_env,
-            !skip_ps && typed != source,
-        )
+        let ps_scan = if skip_ps {
+            PsScan::AlreadyInspected
+        } else if typed != source {
+            PsScan::TryNested
+        } else {
+            PsScan::NotPowershell
+        };
+        self.words(&words, typed, cwd, depth, has_env, ps_scan)
     }
 
     fn words(
@@ -259,7 +278,7 @@ impl Inspector<'_> {
         cwd: &mut PathBuf,
         depth: usize,
         has_env: bool,
-        allow_ps: bool,
+        ps_scan: PsScan,
     ) -> Result<(), ToolError> {
         super::check(self.cancel)?;
         if depth >= 32 || self.program.units.len() >= 8192 {
@@ -270,55 +289,54 @@ impl Inspector<'_> {
         let Some(first) = words.first() else {
             return Ok(());
         };
-        if self.try_nested_powershell(allow_ps, typed, cwd, depth)? {
+        let NestedPs::Continue { ps_inspected } =
+            self.try_nested_powershell(ps_scan, typed, cwd, depth)?
+        else {
             return Ok(());
-        }
+        };
         let head = command_head(first);
-        let values = unit_values(first, head, &words[1..], typed);
-        let payload = payload_index(head, words);
-        let inline = inline_script_index(head, words);
-        let wrapper = is_wrapper(head, words, payload, inline);
-        let argv: Option<Vec<String>> = (!has_env)
-            .then(|| words.iter().map(|w| w.value.clone()).collect())
-            .flatten();
-        self.program.units.push(Unit {
-            values,
-            wrapper,
-            argv,
-            read_only: crate::powershell::is_wrapper_name(head).then_some(false),
-        });
-
         let meta = CommandMeta {
             head,
-            inline,
-            payload,
+            inline: inline_script_index(head, words),
+            payload: payload_index(head, words),
             has_env,
         };
+        self.program
+            .units
+            .push(build_command_unit(first, words, typed, &meta));
         self.expand_wrapper(&meta, words, cwd, depth)?;
-        if skips_outer_operands(head, inline) {
+        if skips_outer_operands(head, meta.inline) {
             return Ok(());
         }
-        self.extract_operands(head, &words[1..], cwd)
+        self.extract_operands(head, words, cwd, ps_inspected)
     }
 
     fn try_nested_powershell(
         &mut self,
-        allow_ps: bool,
+        ps_scan: PsScan,
         typed: &str,
         cwd: &Path,
         depth: usize,
-    ) -> Result<bool, ToolError> {
-        if !allow_ps || !crate::powershell::looks_like_powershell(typed) {
-            return Ok(false);
+    ) -> Result<NestedPs, ToolError> {
+        if !matches!(ps_scan, PsScan::TryNested) || !crate::powershell::looks_like_powershell(typed)
+        {
+            return Ok(NestedPs::Continue {
+                ps_inspected: matches!(ps_scan, PsScan::AlreadyInspected),
+            });
         }
-        crate::powershell::inspect_standalone(
+        let outcome = crate::powershell::inspect_standalone(
             typed,
             cwd,
             self.home,
             self.cancel,
             &mut self.program,
             depth,
-        )
+        )?;
+        if outcome.read_only {
+            return Ok(NestedPs::ReadOnly);
+        }
+        self.inspect_fallbacks(outcome.fallbacks, depth)?;
+        Ok(NestedPs::Continue { ps_inspected: true })
     }
 
     fn expand_powershell_wrapper(
@@ -329,10 +347,7 @@ impl Inspector<'_> {
         has_env: bool,
     ) -> Result<(), ToolError> {
         let unit_index = self.program.units.len().saturating_sub(1);
-        let pairs: Vec<(&str, Option<&str>)> = words
-            .iter()
-            .map(|w| (w.raw.as_str(), w.value.as_deref()))
-            .collect();
+        let pairs = word_pairs(words);
         let outcome = crate::powershell::inspect_wrapper_words(
             &pairs,
             cwd,
@@ -343,13 +358,9 @@ impl Inspector<'_> {
             has_env,
         )?;
         if let Some(unit) = self.program.units.get_mut(unit_index) {
-            unit.read_only = Some(outcome.read_only);
+            unit.read_only = ReadOnlyVerdict::Explicit(outcome.read_only);
         }
-        if let Some((payload, inner_cwd)) = outcome.fallback {
-            self.check_limits(&payload, depth + 1)?;
-            self.inspect_posix(&payload, &inner_cwd, depth + 1, true)?;
-        }
-        Ok(())
+        self.inspect_fallbacks(outcome.fallbacks, depth)
     }
 
     fn expand_wrapper(
@@ -402,7 +413,14 @@ impl Inspector<'_> {
         } else {
             &mut inner_cwd
         };
-        self.words(&words[at..], &text, target_cwd, depth + 1, false, true)
+        self.words(
+            &words[at..],
+            &text,
+            target_cwd,
+            depth + 1,
+            false,
+            PsScan::TryNested,
+        )
     }
 
     fn wrapper_cwd(
@@ -446,11 +464,25 @@ impl Inspector<'_> {
             if clause.exec_dir {
                 for root in &roots {
                     let mut root_cwd = self.find_exec_cwd(root, cwd)?;
-                    self.words(clause.words, &text, &mut root_cwd, depth + 1, false, true)?;
+                    self.words(
+                        clause.words,
+                        &text,
+                        &mut root_cwd,
+                        depth + 1,
+                        false,
+                        PsScan::TryNested,
+                    )?;
                 }
             } else {
                 let mut clause_cwd = cwd.to_owned();
-                self.words(clause.words, &text, &mut clause_cwd, depth + 1, false, true)?;
+                self.words(
+                    clause.words,
+                    &text,
+                    &mut clause_cwd,
+                    depth + 1,
+                    false,
+                    PsScan::TryNested,
+                )?;
             }
         }
         Ok(())
@@ -487,9 +519,11 @@ impl Inspector<'_> {
     fn extract_operands(
         &mut self,
         head: &str,
-        args: &[Word],
+        words: &[Word],
         cwd: &mut PathBuf,
+        ps_inspected: bool,
     ) -> Result<(), ToolError> {
+        let args = &words[1..];
         if head == "git" {
             return self.git_operands(args, cwd);
         }
@@ -501,7 +535,15 @@ impl Inspector<'_> {
         {
             *cwd = Access::new(path, cwd, self.home, None, "read")?.lexical;
         }
-        Ok(())
+        let pairs = word_pairs(words);
+        crate::powershell::extract_decoded_command(
+            head,
+            &pairs,
+            cwd,
+            self.home,
+            &mut self.program,
+            ps_inspected,
+        )
     }
 
     fn git_operands(&mut self, args: &[Word], cwd: &Path) -> Result<(), ToolError> {
@@ -1503,6 +1545,18 @@ fn uniq_operands(args: &[Word]) -> Vec<(&str, &'static str)> {
     out
 }
 
+#[derive(Clone, Copy)]
+enum PsScan {
+    AlreadyInspected,
+    TryNested,
+    NotPowershell,
+}
+
+enum NestedPs {
+    Continue { ps_inspected: bool },
+    ReadOnly,
+}
+
 struct CommandMeta<'a> {
     head: &'a str,
     inline: Option<usize>,
@@ -1513,6 +1567,32 @@ struct CommandMeta<'a> {
 struct Word {
     raw: String,
     value: Option<String>,
+}
+
+fn build_command_unit(first: &Word, words: &[Word], typed: &str, meta: &CommandMeta<'_>) -> Unit {
+    let values = unit_values(first, meta.head, &words[1..], typed);
+    let wrapper = is_wrapper(meta.head, words, meta.payload, meta.inline);
+    let argv: Option<Vec<String>> = (!meta.has_env)
+        .then(|| words.iter().map(|w| w.value.clone()).collect())
+        .flatten();
+    let read_only = if crate::powershell::is_wrapper_name(meta.head) {
+        ReadOnlyVerdict::Explicit(false)
+    } else {
+        ReadOnlyVerdict::DeferToPosix
+    };
+    Unit {
+        values,
+        wrapper,
+        argv,
+        read_only,
+    }
+}
+
+fn word_pairs(words: &[Word]) -> Vec<(&str, Option<&str>)> {
+    words
+        .iter()
+        .map(|w| (w.raw.as_str(), w.value.as_deref()))
+        .collect()
 }
 
 const PAYLOAD_WRAPPERS: &[&str] = &[

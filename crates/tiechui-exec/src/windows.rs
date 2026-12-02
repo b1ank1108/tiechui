@@ -26,7 +26,6 @@ unsafe extern "system" {
 pub(crate) const CP_UTF8: u32 = WIN32_CP_UTF8;
 
 pub(crate) fn ansi_code_page() -> u32 {
-    // SAFETY: `GetACP` has no preconditions and returns the process ANSI code page.
     unsafe { GetACP() }
 }
 
@@ -56,7 +55,6 @@ pub(crate) fn decode_code_page(code_page: u32, bytes: &[u8]) -> Option<String> {
     };
     let buf_len = usize::try_from(required).ok().filter(|&len| len > 0)?;
     let mut wide = vec![0u16; buf_len];
-    // SAFETY: `bytes.as_ptr()` has `input_len` bytes and `wide` has `required` UTF-16 slots.
     let written = unsafe {
         MultiByteToWideChar(
             code_page,

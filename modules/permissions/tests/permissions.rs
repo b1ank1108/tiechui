@@ -3777,3 +3777,169 @@ async fn powershell_git_fast_pass_blocks_external_paths_and_repo_override_flags(
         assert!(f.asks() > before, "{unsafe_cmd} must require approval");
     }
 }
+
+#[tokio::test]
+async fn powershell_bash_obfuscated_cmdlets_never_bypass_path_or_protected_gates() {
+    let f = Fixture::new(None);
+    for command in [
+        r"G\et-Content ../outside.txt",
+        "c=Get-Content; $c ../outside.txt",
+        "c=Select-String; $c foo ../outside.txt",
+        r"G\et-Content README.md",
+        "c=Get-Content; $c README.md",
+        r#"c=pwsh; $c -Command "Get-Location""#,
+        r#"p\wsh -Command "Get-Location""#,
+    ] {
+        let before = f.asks();
+        denied(f.bash(command).await);
+        assert!(f.asks() > before, "{command} must require approval");
+    }
+
+    for rules_cfg in [
+        json!([rule("path_read", "*.env", "deny")]),
+        json!([allow(), rule("path_read", "*.env", "deny")]),
+    ] {
+        let f_deny = Fixture::new(Some(rules_cfg));
+        for command in [r"G\et-Content .env", "c=Get-Content; $c .env"] {
+            let reason = denied(f_deny.bash(command).await);
+            assert!(
+                reason.contains("Denied by policy") && reason.contains("'path_read'"),
+                "{command}: {reason}"
+            );
+        }
+        assert_eq!(f_deny.asks(), 0);
+    }
+
+    for command in [
+        r"R\emove-Item .env",
+        "c=Remove-Item; $c .env",
+        "Get-Location; c=Remove-Item; $c .env",
+    ] {
+        let f_allow = Fixture::new(Some(json!([allow()])));
+        let reason = denied(f_allow.bash(command).await);
+        assert!(reason.contains("'protected_path'"), "{command}: {reason}");
+        assert_eq!(f_allow.asks(), 1, "{command}");
+    }
+}
+
+#[tokio::test]
+async fn powershell_wrapper_concatenated_bash_quotes_extract_write_targets() {
+    for command in [
+        r#"pwsh -Command "echo"' ; Remove-Item .env; '"x""#,
+        r#"pwsh -Command "echo"' ; touch .env; '"x""#,
+        r#"pwsh -Command "echo $x"' ; Remove-Item .env; '"y""#,
+        r#"pwsh -NoProfile -Command "Remove-Item .\.env""#,
+        r#"pwsh -NoProfile -Command "Copy-Item a.txt .git\config""#,
+    ] {
+        let f = Fixture::new(Some(json!([allow()])));
+        let reason = denied(f.bash(command).await);
+        assert!(reason.contains("'protected_path'"), "{command}: {reason}");
+        assert_eq!(f.asks(), 1, "{command}");
+    }
+}
+
+#[tokio::test]
+async fn powershell_wrapper_unknown_flags_abbreviated_and_inline_command_extract_targets() {
+    for command in [
+        r#"pwsh -SettingsFile foo.json -Command "Remove-Item .env""#,
+        r#"powershell -Version 5.1 -Command "Remove-Item .env""#,
+        r#"pwsh -Comm "Remove-Item .env""#,
+        r#"pwsh -Co "Remove-Item .env""#,
+        r#"pwsh -Com "Remove-Item .env""#,
+        r#"pwsh -Command:"Remove-Item .env""#,
+        r#"pwsh -c:"Remove-Item .env""#,
+    ] {
+        let f = Fixture::new(Some(json!([allow()])));
+        let reason = denied(f.bash(command).await);
+        assert!(reason.contains("'protected_path'"), "{command}: {reason}");
+        assert_eq!(f.asks(), 1, "{command}");
+    }
+
+    let f_default = Fixture::new(None);
+    for command in [
+        r#"pwsh -Comm "Get-Location""#,
+        r#"pwsh -Command:"Get-Location""#,
+        r#"pwsh -c:"Get-Location""#,
+    ] {
+        let before = f_default.asks();
+        denied(f_default.bash(command).await);
+        assert!(f_default.asks() > before, "{command} must require approval");
+    }
+}
+
+#[tokio::test]
+async fn powershell_partially_quoted_and_abbreviated_flags_enforced() {
+    let f_default = Fixture::new(None);
+    for command in [
+        r#"Get-Content -Wa"it" README.md"#,
+        r#"Get-Help -Onl"ine""#,
+        "Get-Help '-Online'",
+        r#"Get-Content -Inc"lude" .env README.md"#,
+    ] {
+        let before = f_default.asks();
+        denied(f_default.bash(command).await);
+        assert!(f_default.asks() > before, "{command} must require approval");
+    }
+
+    let f_safe = Fixture::new(Some(json!([allow()])));
+    assert_eq!(
+        f_safe.bash("Copy-Item .env copy.txt").await,
+        BeforeToolCall::Allow
+    );
+    assert_eq!(f_safe.asks(), 0);
+
+    for command in [
+        r#"Copy-Item -Dest"ination" .git/config -Pa"th" a.txt"#,
+        "Copy-Item -De .git/config a.txt",
+        r#"Set-Content -Val"ue" x -Pa"th" .env"#,
+        "Set-Content -Val x .env",
+        "Out-File -Enc utf8 .env",
+        r#"New-Item -Na"me" .env -ItemType File"#,
+        "New-Item -Na .env -It File",
+    ] {
+        let f = Fixture::new(Some(json!([allow()])));
+        let reason = denied(f.bash(command).await);
+        assert!(reason.contains("'protected_path'"), "{command}: {reason}");
+        assert_eq!(f.asks(), 1, "{command}");
+    }
+}
+
+#[tokio::test]
+async fn powershell_short_read_aliases_do_not_fast_pass_in_posix_bash() {
+    let f = Fixture::new(None);
+    for command in [
+        "sls remove README.md",
+        "gcm erase",
+        "gc README.md",
+        "gi README.md",
+        "gl",
+        "rvpa README.md",
+        "gci",
+        "gm",
+        "ft",
+        "fl",
+    ] {
+        let before = f.asks();
+        denied(f.bash(command).await);
+        assert!(f.asks() > before, "{command} must require approval");
+    }
+}
+
+#[tokio::test]
+async fn powershell_set_location_propagates_cwd_to_posix_and_nested_wrappers() {
+    for command in [
+        "Set-Location .git; touch config",
+        "Set-Location -Path .git; touch config",
+        r"Set-Location .\.git; touch config",
+        "sl .git; touch config",
+        "Push-Location .git; touch config",
+        "chdir .git; touch config",
+        r#"pwsh -Command "Set-Location .git; touch config""#,
+        r#"pwsh -Command "Set-Location .git; pwsh -Command 'touch config'""#,
+    ] {
+        let f = Fixture::new(Some(json!([allow()])));
+        let reason = denied(f.bash(command).await);
+        assert!(reason.contains("'protected_path'"), "{command}: {reason}");
+        assert_eq!(f.asks(), 1, "{command}");
+    }
+}

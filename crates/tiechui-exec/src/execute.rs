@@ -49,14 +49,12 @@ pub fn apply_windows_python_io_encoding_default<'a>(
 #[cfg(windows)]
 pub const WINDOWS_CP_UTF8: u32 = crate::sys::CP_UTF8;
 
-/// Returns the active Windows ANSI code page (`GetACP`).
 #[cfg(windows)]
 pub fn windows_ansi_code_page() -> u32 {
     crate::sys::ansi_code_page()
 }
 
-/// Decodes `bytes` using the active Windows ANSI code page (`GetACP` + `MultiByteToWideChar`).
-/// Returns `None` when the active code page is UTF-8 (`65001`), zero, or conversion fails.
+/// Returns `None` when the active Windows ANSI code page is UTF-8 (`65001`), zero, or conversion fails.
 #[cfg(windows)]
 pub fn decode_windows_ansi(bytes: &[u8]) -> Option<String> {
     crate::sys::decode_ansi(bytes)

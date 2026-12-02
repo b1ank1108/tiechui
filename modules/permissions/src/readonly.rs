@@ -4,8 +4,8 @@ use std::path::Path;
 
 pub(crate) fn read_only_unit(unit: &crate::bash::Unit) -> bool {
     match unit.read_only {
-        Some(value) => value,
-        None => unit.argv.as_deref().is_some_and(read_only),
+        crate::bash::ReadOnlyVerdict::Explicit(value) => value,
+        crate::bash::ReadOnlyVerdict::DeferToPosix => unit.argv.as_deref().is_some_and(read_only),
     }
 }
 
@@ -48,7 +48,7 @@ pub(crate) fn read_only(argv: &[String]) -> bool {
             )
         }),
         Some("git") => git(args),
-        _ => crate::powershell::is_read_only_argv(argv),
+        _ => false,
     }
 }
 
@@ -122,8 +122,6 @@ mod tests {
             "git log --oneline -5",
             "git config --get user.name",
             "git stash list",
-            "Get-Content README.md",
-            "Get-Location",
         ] {
             assert!(check(command), "{command}");
         }
@@ -151,11 +149,36 @@ mod tests {
             "git commit -m x",
             "tree -o out",
             "python3 -c print(1)",
+            "Get-Content README.md",
+            "Get-Location",
             "Get-Content Env:PATH",
             "Get-Content *.env",
             "powershell -EncodedCommand abc",
         ] {
             assert!(!check(command), "{command}");
+        }
+    }
+
+    #[test]
+    fn read_only_unit_uses_powershell_inspection_verdict() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let cancel = tiechui_plugin_api::CancellationToken::new();
+        let inspect_ro = |command: &str| {
+            let program = crate::bash::inspect(command, &root, &root, &cancel).unwrap();
+            !program.units.is_empty() && program.units.iter().all(super::read_only_unit)
+        };
+        for command in ["Get-Content README.md", "Get-Location"] {
+            assert!(inspect_ro(command), "{command}");
+        }
+        for command in [
+            "Get-Content Env:PATH",
+            "Get-Content *.env",
+            "powershell -EncodedCommand abc",
+            r"G\et-Content README.md",
+            "c=Get-Content; $c README.md",
+        ] {
+            assert!(!inspect_ro(command), "{command}");
         }
     }
 }

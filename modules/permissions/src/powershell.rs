@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use tiechui_plugin_api::{CancellationToken, ToolError};
 
-use crate::bash::{Program, Unit};
+use crate::bash::{Program, ReadOnlyVerdict, Unit};
 use crate::path::Access;
 
 const MAX_DEPTH: usize = 32;
@@ -33,9 +33,9 @@ const PATH_FLAGS: &[&str] = &["-path", "-literalpath", "-lp", "-pspath"];
 const FILE_PATH_FLAGS: &[&str] = &["-filepath", "-literalpath", "-lp", "-path", "-pspath"];
 const DEST_FLAGS: &[&str] = &["-destination", "-dest"];
 
-const PS_ONLY_ALIASES: &[&str] = &[
+const PS_STANDALONE_ALIASES: &[&str] = &[
     "ri", "rd", "del", "erase", "cpi", "mi", "sc", "ac", "ni", "clc", "rni", "ren", "copy", "move",
-    "gci", "gc", "gi", "gl", "sls", "rvpa", "gcm", "gm", "iex", "icm", "saps",
+    "si", "sl", "chdir", "iex", "icm", "saps",
 ];
 
 const PS_VERBS: &[&str] = &[
@@ -377,12 +377,13 @@ struct PsWord {
     raw: String,
     literal: Option<String>,
     quoted: bool,
+    starts_quoted: bool,
     has_unsafe: bool,
 }
 
 impl PsWord {
     fn normalized_flag(&self) -> Option<String> {
-        if self.quoted {
+        if self.starts_quoted {
             return None;
         }
         let text = self.literal.as_deref().unwrap_or(&self.raw);
@@ -461,39 +462,16 @@ pub(crate) fn looks_like_powershell(command: &str) -> bool {
     parsed.statements.iter().any(statement_looks_powershell)
 }
 
-pub(crate) fn is_read_only_argv(argv: &[String]) -> bool {
-    let Some((head, rest)) = argv.split_first() else {
-        return false;
-    };
-    if is_wrapper_name(head) {
-        let pairs: Vec<(&str, Option<&str>)> = rest
-            .iter()
-            .map(|s| (s.as_str(), Some(s.as_str())))
-            .collect();
-        let parsed = parse_wrapper_args(&pairs);
-        return parsed.safe_flags
-            && parsed
-                .payload
-                .as_deref()
-                .is_some_and(|script| is_script_read_only(&parse_script(script)));
-    }
-    let raw = argv.join(" ");
-    if !looks_like_powershell(&raw) {
-        return false;
-    }
-    is_script_read_only(&parse_script(&raw))
-}
-
 struct InspectCtx<'a> {
     home: &'a Path,
     cancel: &'a CancellationToken,
     program: &'a mut Program,
+    fallbacks: Vec<(String, PathBuf)>,
 }
 
-#[derive(Default)]
-pub(crate) struct WrapperOutcome {
+pub(crate) struct InspectOutcome {
     pub read_only: bool,
-    pub fallback: Option<(String, PathBuf)>,
+    pub fallbacks: Vec<(String, PathBuf)>,
 }
 
 pub(crate) fn inspect_standalone(
@@ -503,13 +481,18 @@ pub(crate) fn inspect_standalone(
     cancel: &CancellationToken,
     program: &mut Program,
     depth: usize,
-) -> Result<bool, ToolError> {
+) -> Result<InspectOutcome, ToolError> {
     let mut ctx = InspectCtx {
         home,
         cancel,
         program,
+        fallbacks: Vec::new(),
     };
-    inspect_script_with_result(command, cwd, &mut ctx, depth, true)
+    let read_only = inspect_script_with_result(command, cwd, &mut ctx, depth, true)?;
+    Ok(InspectOutcome {
+        read_only,
+        fallbacks: ctx.fallbacks,
+    })
 }
 
 pub(crate) fn inspect_wrapper_words(
@@ -520,13 +503,18 @@ pub(crate) fn inspect_wrapper_words(
     program: &mut Program,
     depth: usize,
     has_env: bool,
-) -> Result<WrapperOutcome, ToolError> {
+) -> Result<InspectOutcome, ToolError> {
     let mut ctx = InspectCtx {
         home,
         cancel,
         program,
+        fallbacks: Vec::new(),
     };
-    inspect_wrapper_ctx(words, cwd, &mut ctx, depth, has_env)
+    let read_only = inspect_wrapper_ctx(words, cwd, &mut ctx, depth, has_env)?;
+    Ok(InspectOutcome {
+        read_only,
+        fallbacks: ctx.fallbacks,
+    })
 }
 
 fn inspect_wrapper_ctx(
@@ -535,23 +523,125 @@ fn inspect_wrapper_ctx(
     ctx: &mut InspectCtx<'_>,
     depth: usize,
     has_env: bool,
-) -> Result<WrapperOutcome, ToolError> {
-    let Some((_, rest)) = words.split_first() else {
-        return Ok(WrapperOutcome::default());
+) -> Result<bool, ToolError> {
+    let Some(((head_raw, _), rest)) = words.split_first() else {
+        return Ok(false);
     };
     let parsed = parse_wrapper_args(rest);
     let inner_cwd = apply_wrapper_working_dir(&parsed, cwd, ctx)?;
-    let allow_fast_pass = allow_wrapper_fast_pass(&parsed, depth, has_env);
+    let allow_fast_pass = allow_wrapper_fast_pass(&parsed, head_raw, depth, has_env);
     let Some(payload) = parsed.payload else {
-        return Ok(WrapperOutcome::default());
+        return Ok(false);
     };
     let inner_ro =
         inspect_script_with_result(&payload, &inner_cwd, ctx, depth + 1, allow_fast_pass)?;
     let read_only = allow_fast_pass && inner_ro;
-    Ok(WrapperOutcome {
-        read_only,
-        fallback: (!read_only).then_some((payload, inner_cwd)),
-    })
+    if !read_only {
+        push_fallback(&mut ctx.fallbacks, payload, inner_cwd);
+    }
+    Ok(read_only)
+}
+
+fn push_fallback(fallbacks: &mut Vec<(String, PathBuf)>, payload: String, cwd: PathBuf) {
+    let entry = (payload, cwd);
+    if !fallbacks.contains(&entry) {
+        fallbacks.push(entry);
+    }
+}
+
+pub(crate) fn extract_decoded_command(
+    head: &str,
+    words: &[(&str, Option<&str>)],
+    cwd: &mut PathBuf,
+    home: &Path,
+    program: &mut Program,
+    ps_inspected: bool,
+) -> Result<(), ToolError> {
+    if matches!(head, "rm" | "rmdir" | "cp" | "mv" | "tee" | "cd" | "pushd") {
+        return Ok(());
+    }
+    let lower = head.to_ascii_lowercase();
+    if let Some(kind) = lookup_write_cmdlet(&lower) {
+        let is_location = matches!(kind, WriteCmdlet::SetLocation);
+        if !is_location && !needs_decoded_extraction(head, words, ps_inspected) {
+            return Ok(());
+        }
+        let groups = decoded_arg_groups(&words[1..], is_location);
+        return dispatch_write_cmdlet(kind, &groups, cwd, home, program);
+    }
+    if is_explicit_ps_read_cmdlet(&lower) && needs_decoded_extraction(head, words, ps_inspected) {
+        let groups = decoded_arg_groups(&words[1..], false);
+        return extract_read_cmdlet_paths(&lower, &groups, cwd, home, program);
+    }
+    Ok(())
+}
+
+fn needs_decoded_extraction(
+    head: &str,
+    words: &[(&str, Option<&str>)],
+    ps_inspected: bool,
+) -> bool {
+    !ps_inspected
+        || !words
+            .first()
+            .is_some_and(|(raw, _)| raw.eq_ignore_ascii_case(head))
+        || words.iter().any(|(raw, _)| raw.contains('$'))
+}
+
+fn is_explicit_ps_read_cmdlet(lower: &str) -> bool {
+    matches!(
+        lower,
+        "get-content"
+            | "get-childitem"
+            | "get-item"
+            | "test-path"
+            | "resolve-path"
+            | "select-string"
+    )
+}
+
+fn decoded_arg_groups(args: &[(&str, Option<&str>)], prefer_alias: bool) -> Vec<ArgGroup> {
+    args.iter()
+        .map(|&(raw, decoded)| decoded_word_group(raw, decoded, prefer_alias))
+        .collect()
+}
+
+fn decoded_word_group(raw: &str, decoded: Option<&str>, prefer_alias: bool) -> ArgGroup {
+    let Some(val) = decoded else {
+        return ArgGroup {
+            items: vec![make_decoded_word(raw, None, true)],
+        };
+    };
+    let alias = (!val.chars().next().is_some_and(is_ps_dash))
+        .then(|| windows_path_alias(raw, val))
+        .flatten();
+    if prefer_alias && let Some(alias) = alias {
+        return ArgGroup {
+            items: vec![make_decoded_word(raw, Some(alias), false)],
+        };
+    }
+    let mut items = vec![make_decoded_word(raw, Some(val.to_owned()), false)];
+    if let Some(alias) = alias {
+        items.push(make_decoded_word(raw, Some(alias), false));
+    }
+    ArgGroup { items }
+}
+
+fn make_decoded_word(raw: &str, literal: Option<String>, has_unsafe: bool) -> PsWord {
+    let starts_quoted = raw
+        .chars()
+        .next()
+        .is_some_and(|c| is_ps_single_quote(c) || is_ps_double_quote(c));
+    let quoted = raw
+        .chars()
+        .any(|c| is_ps_single_quote(c) || is_ps_double_quote(c));
+    PsWord {
+        raw: raw.to_owned(),
+        literal,
+        quoted,
+        starts_quoted,
+        has_unsafe,
+    }
 }
 
 fn apply_wrapper_working_dir(
@@ -568,8 +658,13 @@ fn apply_wrapper_working_dir(
     Ok(inner_cwd)
 }
 
-fn allow_wrapper_fast_pass(parsed: &WrapperParse, depth: usize, has_env: bool) -> bool {
-    !has_env && parsed.safe_flags && parsed.payload_safe && depth == 0
+fn allow_wrapper_fast_pass(
+    parsed: &WrapperParse,
+    head_raw: &str,
+    depth: usize,
+    has_env: bool,
+) -> bool {
+    !has_env && is_wrapper_name(head_raw) && parsed.safe_flags && parsed.payload_safe && depth == 0
 }
 
 pub(crate) fn windows_path_alias(raw: &str, decoded: &str) -> Option<String> {
@@ -660,7 +755,7 @@ fn record_statement(
         values: statement_unit_values(stmt, head),
         wrapper,
         argv: None,
-        read_only: Some(read_only),
+        read_only: ReadOnlyVerdict::Explicit(read_only),
     });
     if wrapper {
         let pairs = flatten_statement_words(&stmt.args);
@@ -704,7 +799,8 @@ fn statement_looks_powershell(stmt: &Statement) -> bool {
     };
     let head = first.literal.as_deref().unwrap_or(&first.raw);
     let lower = head.to_ascii_lowercase();
-    if KNOWN_PS_CMDLETS.contains(&lower.as_str()) || PS_ONLY_ALIASES.contains(&lower.as_str()) {
+    if KNOWN_PS_CMDLETS.contains(&lower.as_str()) || PS_STANDALONE_ALIASES.contains(&lower.as_str())
+    {
         return true;
     }
     is_pascal_case_ps_cmdlet(head)
@@ -782,14 +878,45 @@ fn step_wrapper_arg(
     at: usize,
 ) -> WrapperStep {
     let (raw, decoded) = args[at];
-    let Some((flag, inline_val)) = decoded.and_then(split_wrapper_flag) else {
-        return WrapperStep::Finish(WrapperParse::unsafe_empty(scan.working_dir.take()));
+    let lossy;
+    let token = match decoded {
+        Some(val) => val,
+        None => {
+            scan.safe_flags = false;
+            lossy = unwrap_bash_quotes_lossy(raw);
+            &lossy
+        }
     };
-    match classify_wrapper_flag(&flag) {
+    let Some((flag, inline_val)) = split_wrapper_flag(token) else {
+        return step_wrapper_non_flag(scan);
+    };
+    dispatch_wrapper_flag(scan, args, at, &flag, inline_val, raw)
+}
+
+fn step_wrapper_non_flag(scan: &mut WrapperScan) -> WrapperStep {
+    if scan.safe_flags {
+        WrapperStep::Finish(WrapperParse::unsafe_empty(scan.working_dir.take()))
+    } else {
+        WrapperStep::Advance(1)
+    }
+}
+
+fn dispatch_wrapper_flag(
+    scan: &mut WrapperScan,
+    args: &[(&str, Option<&str>)],
+    at: usize,
+    flag: &str,
+    inline_val: Option<&str>,
+    raw: &str,
+) -> WrapperStep {
+    match classify_wrapper_flag(flag) {
         WrapperFlag::SafeSwitch if inline_val.is_none() => WrapperStep::Advance(1),
         WrapperFlag::SafeValue => match consume_wrapper_value(args, at, inline_val) {
             Some(step) => WrapperStep::Advance(step),
-            None => WrapperStep::Finish(WrapperParse::unsafe_empty(scan.working_dir.take())),
+            None => {
+                scan.safe_flags = false;
+                WrapperStep::Advance(1)
+            }
         },
         WrapperFlag::WorkingDir => {
             scan.safe_flags = false;
@@ -797,17 +924,33 @@ fn step_wrapper_arg(
             scan.working_dir = dir;
             WrapperStep::Advance(step)
         }
-        WrapperFlag::Command if inline_val.is_none() => {
-            let (payload, payload_safe) = extract_command_payload(&args[at + 1..]);
-            WrapperStep::Finish(WrapperParse {
-                safe_flags: scan.safe_flags,
-                payload,
-                payload_safe,
-                working_dir: scan.working_dir.take(),
-            })
+        WrapperFlag::Command => {
+            finish_wrapper_command(scan, flag, inline_val, raw, &args[at + 1..])
         }
-        _ => step_unsafe_wrapper_flag(scan, &flag, raw),
+        _ => step_unsafe_wrapper_flag(scan, flag, raw),
     }
+}
+
+fn finish_wrapper_command(
+    scan: &mut WrapperScan,
+    flag: &str,
+    inline_val: Option<&str>,
+    raw: &str,
+    rest: &[(&str, Option<&str>)],
+) -> WrapperStep {
+    let canonical = matches!(flag, "-c" | "-command")
+        && inline_val.is_none()
+        && !raw.contains(['\'', '"', '\\', '$', '`']);
+    let (payload, payload_safe) = match inline_val {
+        Some(val) => extract_inline_command_payload(val, rest),
+        None => extract_command_payload(rest),
+    };
+    WrapperStep::Finish(WrapperParse {
+        safe_flags: scan.safe_flags && canonical,
+        payload,
+        payload_safe: payload_safe && canonical,
+        working_dir: scan.working_dir.take(),
+    })
 }
 
 fn step_unsafe_wrapper_flag(scan: &mut WrapperScan, flag: &str, raw: &str) -> WrapperStep {
@@ -819,10 +962,8 @@ fn step_unsafe_wrapper_flag(scan: &mut WrapperScan, flag: &str, raw: &str) -> Wr
 }
 
 fn is_terminal_unsafe_wrapper_flag(flag: &str) -> bool {
-    matches!(
-        flag,
-        "-encodedcommand" | "-enc" | "-ec" | "-e" | "-file" | "-f"
-    )
+    flag == "-ec"
+        || (flag.len() >= 2 && ("-encodedcommand".starts_with(flag) || "-file".starts_with(flag)))
 }
 
 fn split_wrapper_flag(token: &str) -> Option<(String, Option<&str>)> {
@@ -845,7 +986,7 @@ fn classify_wrapper_flag(flag: &str) -> WrapperFlag {
         "-executionpolicy" | "-ep" | "-ex" | "-windowstyle" | "-w" | "-outputformat" | "-of"
         | "-inputformat" | "-if" => WrapperFlag::SafeValue,
         "-workingdirectory" | "-wd" => WrapperFlag::WorkingDir,
-        "-command" | "-c" => WrapperFlag::Command,
+        _ if flag.len() >= 2 && "-command".starts_with(flag) => WrapperFlag::Command,
         _ => WrapperFlag::Unsafe,
     }
 }
@@ -877,6 +1018,24 @@ fn consume_wrapper_dir(
     (if dir.is_some() { 2 } else { 1 }, dir)
 }
 
+fn extract_inline_command_payload(
+    val: &str,
+    rest: &[(&str, Option<&str>)],
+) -> (Option<String>, bool) {
+    if rest.is_empty() && (val.is_empty() || val == "-") {
+        return (None, false);
+    }
+    let mut parts = Vec::with_capacity(rest.len() + 1);
+    if !val.is_empty() {
+        parts.push(val.to_owned());
+    }
+    for &(raw, decoded) in rest {
+        let (part, _) = unwrap_shell_word(raw, decoded);
+        parts.push(part);
+    }
+    (Some(parts.join(" ")), false)
+}
+
 fn extract_command_payload(rest: &[(&str, Option<&str>)]) -> (Option<String>, bool) {
     if rest.is_empty() {
         return (None, false);
@@ -895,32 +1054,119 @@ fn extract_command_payload(rest: &[(&str, Option<&str>)]) -> (Option<String>, bo
 }
 
 fn unwrap_shell_word(raw: &str, decoded: Option<&str>) -> (String, bool) {
-    if raw.len() >= 2 && raw.starts_with('\'') && raw.ends_with('\'') {
-        return (raw[1..raw.len() - 1].to_owned(), true);
+    if let Some(val) = decoded {
+        return (val.to_owned(), is_shell_word_safe(raw));
     }
-    if raw.len() >= 2 && raw.starts_with('"') && raw.ends_with('"') {
-        return unwrap_double_quoted_shell_word(&raw[1..raw.len() - 1]);
-    }
-    let safe = !raw.contains(['$', '`', '\\']) && decoded.is_some();
-    (raw.to_owned(), safe)
+    (unwrap_bash_quotes_lossy(raw), false)
 }
 
-fn unwrap_double_quoted_shell_word(inner: &str) -> (String, bool) {
-    let mut out = String::with_capacity(inner.len());
-    let mut chars = inner.chars().peekable();
-    let mut safe = true;
+fn is_shell_word_safe(raw: &str) -> bool {
+    let mut chars = raw.chars().peekable();
+    let mut quote: Option<char> = None;
     while let Some(c) = chars.next() {
-        if c == '\\' && chars.peek() == Some(&'"') {
-            chars.next();
-            out.push('"');
-        } else {
-            if matches!(c, '$' | '`') {
-                safe = false;
-            }
-            out.push(c);
+        if !step_shell_word_safe(c, &mut chars, &mut quote) {
+            return false;
         }
     }
-    (out, safe)
+    quote.is_none()
+}
+
+fn step_shell_word_safe(
+    c: char,
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    quote: &mut Option<char>,
+) -> bool {
+    match *quote {
+        Some('\'') => {
+            if c == '\'' {
+                *quote = None;
+            }
+            true
+        }
+        Some('"') => step_double_quote_safe(c, chars, quote),
+        _ => {
+            if matches!(c, '\'' | '"') {
+                *quote = Some(c);
+                true
+            } else {
+                !matches!(c, '$' | '`' | '\\')
+            }
+        }
+    }
+}
+
+fn step_double_quote_safe(
+    c: char,
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    quote: &mut Option<char>,
+) -> bool {
+    match c {
+        '"' => {
+            *quote = None;
+            true
+        }
+        '$' | '`' => false,
+        '\\' => match chars.peek().copied() {
+            Some('"') => {
+                chars.next();
+                true
+            }
+            Some('$' | '`' | '\\' | '\n') | None => false,
+            Some(_) => true,
+        },
+        _ => true,
+    }
+}
+
+fn unwrap_bash_quotes_lossy(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    let mut quote: Option<char> = None;
+    while let Some(c) = chars.next() {
+        step_lossy_quote_char(c, &mut chars, &mut quote, &mut out);
+    }
+    out
+}
+
+fn step_lossy_quote_char(
+    c: char,
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    quote: &mut Option<char>,
+    out: &mut String,
+) {
+    match *quote {
+        Some('\'') => {
+            if c == '\'' {
+                *quote = None;
+            } else {
+                out.push(c);
+            }
+        }
+        Some('"') => step_lossy_double_quote(c, chars, quote, out),
+        _ => {
+            if matches!(c, '\'' | '"') {
+                *quote = Some(c);
+            } else {
+                out.push(c);
+            }
+        }
+    }
+}
+
+fn step_lossy_double_quote(
+    c: char,
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    quote: &mut Option<char>,
+    out: &mut String,
+) {
+    if c == '"' {
+        *quote = None;
+    } else if c == '\\' && chars.peek() == Some(&'"') {
+        chars.next();
+        out.push('"');
+    } else {
+        out.push(c);
+    }
 }
 
 struct Lexer<'a> {
@@ -1010,6 +1256,7 @@ impl<'a> Lexer<'a> {
             literal: Some(raw.clone()),
             raw,
             quoted: false,
+            starts_quoted: false,
             has_unsafe: false,
         })
     }
@@ -1114,6 +1361,7 @@ impl<'a> Lexer<'a> {
         let start = self.pos;
         let mut lit = Some(String::new());
         let mut quoted = false;
+        let mut starts_quoted = false;
         let mut has_unsafe = false;
         let mut first_char = true;
         while let Some(ch) = self.peek() {
@@ -1122,9 +1370,11 @@ impl<'a> Lexer<'a> {
             }
             if is_ps_single_quote(ch) {
                 quoted = true;
+                starts_quoted |= first_char;
                 self.scan_single_quoted(&mut lit, &mut has_unsafe);
             } else if is_ps_double_quote(ch) {
                 quoted = true;
+                starts_quoted |= first_char;
                 self.scan_double_quoted(&mut lit, &mut has_unsafe);
             } else {
                 self.scan_unquoted_char(ch, first_char, &mut lit, &mut has_unsafe);
@@ -1135,6 +1385,7 @@ impl<'a> Lexer<'a> {
             raw: self.src[start..self.pos].to_owned(),
             literal: lit,
             quoted,
+            starts_quoted,
             has_unsafe,
         }
     }
@@ -1536,6 +1787,9 @@ fn validate_read_only_args(spec: &ReadOnlySpec, args: &[ArgGroup], is_source: bo
             return false;
         }
         if let Some(flag_text) = group.items[0].normalized_flag() {
+            if group.items[0].quoted {
+                return false;
+            }
             let Some(step) = consume_read_only_flag(
                 spec,
                 args,
@@ -1764,7 +2018,10 @@ fn count_validated_paths(
 }
 
 fn is_safe_identifier(value: &str) -> bool {
-    !value.is_empty()
+    let Some(first) = value.chars().next() else {
+        return false;
+    };
+    !is_ps_dash(first)
         && value
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
@@ -2440,6 +2697,59 @@ fn emit_read_operand(
     emit_ps_path(program, &target, cwd, home, "read")
 }
 
+const SHORT_FLAG_PREFIXES: &[(&str, &str)] = &[
+    ("-pa", "-path"),
+    ("-li", "-literalpath"),
+    ("-de", "-destination"),
+    ("-it", "-itemtype"),
+    ("-na", "-name"),
+    ("-va", "-value"),
+    ("-en", "-encoding"),
+    ("-fi", "-filepath"),
+    ("-fi", "-filter"),
+    ("-ne", "-newname"),
+];
+
+enum NamedFlagAction {
+    Target,
+    Skip,
+    Ignore,
+}
+
+fn flag_matches(name: &str, canonical: &str) -> bool {
+    name == canonical
+        || (name.len() >= 4 && canonical.starts_with(name))
+        || SHORT_FLAG_PREFIXES
+            .iter()
+            .any(|&(prefix, target)| name == prefix && canonical == target)
+}
+
+fn flag_matches_any(name: &str, flags: &[&str]) -> bool {
+    flags.iter().any(|&flag| flag_matches(name, flag))
+}
+
+fn is_skip_flag_exact(name: &str, skip_flags: &[&str]) -> bool {
+    skip_flags.contains(&name) || COMMON_VALUE_FLAGS.contains(&name)
+}
+
+fn is_skip_flag_prefix(name: &str, skip_flags: &[&str]) -> bool {
+    flag_matches_any(name, skip_flags) || flag_matches_any(name, COMMON_VALUE_FLAGS)
+}
+
+fn classify_named_flag(name: &str, target_flags: &[&str], skip_flags: &[&str]) -> NamedFlagAction {
+    if target_flags.contains(&name) {
+        NamedFlagAction::Target
+    } else if is_skip_flag_exact(name, skip_flags) {
+        NamedFlagAction::Skip
+    } else if flag_matches_any(name, target_flags) {
+        NamedFlagAction::Target
+    } else if is_skip_flag_prefix(name, skip_flags) {
+        NamedFlagAction::Skip
+    } else {
+        NamedFlagAction::Ignore
+    }
+}
+
 fn consume_named_flag(
     args: &[ArgGroup],
     at: usize,
@@ -2451,18 +2761,18 @@ fn consume_named_flag(
         Some((n, v)) => (n.to_ascii_lowercase(), Some(v)),
         None => (flag_text.to_ascii_lowercase(), None),
     };
-    if target_flags.contains(&name.as_str()) {
-        return extract_flag_values(args, at, inline);
+    match classify_named_flag(&name, target_flags, skip_flags) {
+        NamedFlagAction::Target => extract_flag_values(args, at, inline),
+        NamedFlagAction::Skip => {
+            let step = if inline.is_some() || args.get(at + 1).is_none() {
+                1
+            } else {
+                2
+            };
+            (step, Vec::new())
+        }
+        NamedFlagAction::Ignore => (1, Vec::new()),
     }
-    if skip_flags.contains(&name.as_str()) || COMMON_VALUE_FLAGS.contains(&name.as_str()) {
-        let step = if inline.is_some() || args.get(at + 1).is_none() {
-            1
-        } else {
-            2
-        };
-        return (step, Vec::new());
-    }
-    (1, Vec::new())
 }
 
 fn extract_flag_values(args: &[ArgGroup], at: usize, inline: Option<&str>) -> (usize, Vec<String>) {
