@@ -3113,11 +3113,22 @@ fn trash_session_identity(path: &Path, cancel: &CancellationToken) -> Option<(St
     }
 }
 
+fn is_symlink_path(path: &Path) -> Result<bool, String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => Ok(meta.file_type().is_symlink()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(format!("{}: {err}", path.display())),
+    }
+}
+
 fn move_session_to_trash(
     home: &Path,
     path: &Path,
     cancel: &CancellationToken,
 ) -> Result<PathBuf, String> {
+    if is_symlink_path(path)? {
+        return tiechui_session::trash(home, path).map_err(|e| e.to_string());
+    }
     let rewind = turns::storage_of(home, path, cancel);
     let session_identity = trash_session_identity(path, cancel);
     let ptc_cleanup = match &session_identity {
@@ -3141,8 +3152,13 @@ fn move_session_to_trash(
         std::fs::rename(&rewind, moved.with_extension("rewind"))
             .map_err(|e| format!("{}: {e}", rewind.display()))?;
     }
-    if let Some(cleanup) = ptc_cleanup {
-        let _ = cleanup.commit();
+    if let Some(cleanup) = ptc_cleanup
+        && let Err(error) = cleanup.commit()
+    {
+        eprintln!(
+            "chui app-server: failed to clean up PTC store for {}: {error}",
+            path.display()
+        );
     }
     #[cfg(feature = "workspace")]
     if let Some((session_id, repo_root)) = checkpoint_target {
@@ -4741,5 +4757,45 @@ pub(super) mod tests {
         assert!(session_path.is_file());
         assert!(ptc_dir.join("store.jsonl").is_file());
         assert!(foreign.is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn move_session_to_trash_preserves_target_and_ptc_store_when_trashing_symlink() {
+        use std::os::unix::fs::symlink;
+        let (_root, home, work, cancel) = trash_test_dirs();
+        let (session_id, orig_path) = create_session_file(&home, &work, &cancel);
+        let link_path = orig_path.with_file_name("session-link.jsonl");
+        symlink(&orig_path, &link_path).unwrap();
+
+        let ptc_dir = write_owned_ptc_store(&home, &session_id, &orig_path, 99);
+        std::fs::write(ptc_dir.join(".store.tmp.1234.5"), "stale").unwrap();
+
+        let moved_link = move_session_to_trash(&home, &link_path, &cancel).unwrap();
+        assert!(std::fs::symlink_metadata(&link_path).is_err());
+        assert!(
+            std::fs::symlink_metadata(&moved_link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(orig_path.is_file());
+        assert!(ptc_dir.join("store.jsonl").is_file());
+        assert!(ptc_dir.join(".store.tmp.1234.5").is_file());
+
+        let moved_orig = move_session_to_trash(&home, &orig_path, &cancel).unwrap();
+        assert!(moved_orig.is_file());
+        assert!(!ptc_dir.exists());
+    }
+
+    #[test]
+    fn move_session_to_trash_succeeds_with_shared_state_dir_and_no_ptc_dir() {
+        let (_root, home, work, cancel) = trash_test_dirs();
+        let (_, session_path) = create_session_file(&home, &work, &cancel);
+        std::fs::create_dir_all(home.join("state").join("rewind")).unwrap();
+
+        let moved = move_session_to_trash(&home, &session_path, &cancel).unwrap();
+        assert!(moved.is_file());
+        assert!(!home.join("state").join("ptc").exists());
     }
 }

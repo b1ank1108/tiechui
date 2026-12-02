@@ -44,13 +44,25 @@ impl PrivateDir {
     /// Opens a direct child subdirectory relative to this handle without following links.
     pub fn open_subdir(&self, name: &str) -> io::Result<Option<Self>> {
         self.inner
-            .open_subdir(name)
+            .open_subdir(name, true)
+            .map(|opt| opt.map(|inner| Self { inner }))
+    }
+
+    /// Opens a direct child ancestor subdirectory without requiring a private ACL on the child itself.
+    pub fn open_parent_subdir(&self, name: &str) -> io::Result<Option<Self>> {
+        self.inner
+            .open_subdir(name, false)
             .map(|opt| opt.map(|inner| Self { inner }))
     }
 
     /// Creates or tightens a direct child subdirectory relative to this handle.
     pub fn ensure_subdir(&self, name: &str) -> io::Result<Self> {
         self.inner.ensure_subdir(name).map(|inner| Self { inner })
+    }
+
+    /// Tightens permissions on this already-opened directory handle.
+    pub fn tighten(&self) -> io::Result<()> {
+        self.inner.tighten()
     }
 
     /// Opens an existing regular child file read-only, rejecting symlinks and hardlinks.
@@ -176,7 +188,11 @@ mod platform {
             Ok(Self { file })
         }
 
-        pub(super) fn open_subdir(&self, name: &str) -> io::Result<Option<Self>> {
+        pub(super) fn open_subdir(
+            &self,
+            name: &str,
+            _require_acl: bool,
+        ) -> io::Result<Option<Self>> {
             let c_name = validate_entry_name(OsStr::new(name))?;
             let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
             let Some(file) = openat_optional(self.fd(), &c_name, flags, 0)? else {
@@ -199,6 +215,10 @@ mod platform {
             verify_dir_handle(&file)?;
             tighten(&file, 0o700)?;
             Ok(Self { file })
+        }
+
+        pub(super) fn tighten(&self) -> io::Result<()> {
+            tighten(&self.file, 0o700)
         }
 
         pub(super) fn open_read(&self, name: &str) -> io::Result<Option<File>> {
@@ -589,9 +609,13 @@ mod platform {
             open_and_tighten_dir(path)
         }
 
-        pub(super) fn open_subdir(&self, name: &str) -> io::Result<Option<Self>> {
+        pub(super) fn open_subdir(
+            &self,
+            name: &str,
+            require_acl: bool,
+        ) -> io::Result<Option<Self>> {
             validate_entry_name(OsStr::new(name))?;
-            Self::open_existing(&self.path.join(name), true)
+            Self::open_existing(&self.path.join(name), require_acl)
         }
 
         pub(super) fn ensure_subdir(&self, name: &str) -> io::Result<Self> {
@@ -603,6 +627,10 @@ mod platform {
                 return Err(err);
             }
             open_and_tighten_dir(&child)
+        }
+
+        pub(super) fn tighten(&self) -> io::Result<()> {
+            verify_private_dacl(&self._file)
         }
 
         pub(super) fn open_read(&self, name: &str) -> io::Result<Option<File>> {
@@ -1220,5 +1248,45 @@ mod tests {
         drop(child);
         root.remove_subdir("child").unwrap();
         assert!(!root_path.join("child").exists());
+    }
+
+    #[test]
+    fn open_parent_subdir_allows_shared_ancestor_and_rejects_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        fs::create_dir(&home).unwrap();
+        let home_dir = PrivateDir::open_existing_parent(&home).unwrap().unwrap();
+        assert!(home_dir.open_parent_subdir("state").unwrap().is_none());
+
+        let state = home.join("state");
+        fs::create_dir(&state).unwrap();
+        let state_dir = home_dir.open_parent_subdir("state").unwrap().unwrap();
+        assert!(state_dir.open_subdir("ptc").unwrap().is_none());
+
+        #[cfg(windows)]
+        assert!(home_dir.open_subdir("state").is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+            let outside = dir.path().join("outside");
+            fs::create_dir(&outside).unwrap();
+            symlink(&outside, home.join("linked")).unwrap();
+            assert!(home_dir.open_parent_subdir("linked").is_err());
+
+            let private_root = PrivateDir::open_or_create_root(&dir.path().join("priv")).unwrap();
+            let sub = private_root.ensure_subdir("sub").unwrap();
+            let sub_path = dir.path().join("priv").join("sub");
+            let moved_path = dir.path().join("priv").join("sub-moved");
+            fs::set_permissions(&sub_path, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::rename(&sub_path, &moved_path).unwrap();
+            sub.tighten().unwrap();
+            let mode = fs::symlink_metadata(&moved_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777;
+            assert_eq!(mode, 0o700);
+        }
     }
 }

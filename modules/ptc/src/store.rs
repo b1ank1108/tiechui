@@ -204,9 +204,8 @@ impl SessionStore {
     ) -> Result<(StoreLockGuard, PrivateDir), ToolError> {
         let state_root = self.resolve_root()?;
         let lock_deadline = wait.lock_deadline();
-        let mem = acquire_mem_lock(wait, lock_deadline)?;
         let ptc_dir = ensure_state_root(&state_root)?;
-        let lock = acquire_state_lock(mem, &ptc_dir, &state_root, wait, lock_deadline)?;
+        let lock = acquire_state_lock(&ptc_dir, &state_root, wait, lock_deadline)?;
         wait.check()?;
         Ok((lock, ptc_dir))
     }
@@ -216,15 +215,14 @@ impl SessionStore {
         let owner_path = self.normalized_owner()?;
         let state_root = self.resolve_root()?;
         let lock_deadline = wait.lock_deadline();
-        let mem = acquire_mem_lock(wait, lock_deadline)?;
-        let Some((lock, session_dir)) =
-            lock_existing_session(mem, &state_root, &self.session_id, wait, lock_deadline)?
+        let Some((lock, ptc_dir, session_dir)) =
+            lock_existing_session(&state_root, &self.session_id, wait, lock_deadline)?
         else {
             return Ok(None);
         };
         Ok(Some(LockedSession {
             _lock: lock,
-            state_root,
+            ptc_dir,
             session_dir,
             owner_path,
         }))
@@ -282,7 +280,7 @@ struct PreparedSet {
 
 struct LockedSession {
     _lock: StoreLockGuard,
-    state_root: PathBuf,
+    ptc_dir: PrivateDir,
     session_dir: PrivateDir,
     owner_path: Option<String>,
 }
@@ -335,28 +333,57 @@ fn write_mutation(
     }
 }
 
+struct LoadedSetTarget {
+    session_dir: Option<PrivateDir>,
+    parsed: ParsedStore,
+    is_new_file: bool,
+}
+
 fn load_existing_for_set(
     ptc_dir: &PrivateDir,
     session_id: &str,
-) -> Result<(ParsedStore, bool), ToolError> {
-    let Some(dir) = open_existing_subdir(ptc_dir, session_id)? else {
-        return Ok((ParsedStore::default(), true));
+) -> Result<LoadedSetTarget, ToolError> {
+    let Some(session_dir) = open_existing_subdir(ptc_dir, session_id)? else {
+        return Ok(LoadedSetTarget {
+            session_dir: None,
+            parsed: ParsedStore::default(),
+            is_new_file: true,
+        });
     };
-    match open_store_read(&dir)? {
-        Some(file) => Ok((read_and_parse(&file, false)?, false)),
-        None => Ok((ParsedStore::default(), true)),
-    }
+    let (parsed, is_new_file) = match open_store_read(&session_dir)? {
+        Some(file) => (read_and_parse(&file, false)?, false),
+        None => (ParsedStore::default(), true),
+    };
+    Ok(LoadedSetTarget {
+        session_dir: Some(session_dir),
+        parsed,
+        is_new_file,
+    })
 }
 
 fn persist_set(ptc_dir: &PrivateDir, req: SetRequest<'_>) -> Result<(), ToolError> {
-    let (mut parsed, is_new_file) = load_existing_for_set(ptc_dir, req.session_id)?;
-    verify_store_ownership(req.session_id, &parsed, req.owner_path)?;
+    let target = load_existing_for_set(ptc_dir, req.session_id)?;
+    persist_set_target(ptc_dir, target, req)
+}
+
+fn persist_set_target(
+    ptc_dir: &PrivateDir,
+    mut target: LoadedSetTarget,
+    req: SetRequest<'_>,
+) -> Result<(), ToolError> {
+    verify_store_ownership(req.session_id, &target.parsed, req.owner_path)?;
     req.wait.check()?;
-    let session_dir = ensure_subdir(ptc_dir, req.session_id)?;
+    let session_dir = match target.session_dir {
+        Some(dir) => {
+            tighten_dir(&dir, req.session_id)?;
+            dir
+        }
+        None => ensure_subdir(ptc_dir, req.session_id)?,
+    };
     sweep_stale_temps(&session_dir)?;
-    let payload = prepare_set_payload(&mut parsed, req.owner_path, req.owner_line, req.line);
-    parsed.entries.insert(req.key.to_owned(), req.value);
-    write_mutation(&session_dir, &parsed, &payload, is_new_file)
+    let payload = prepare_set_payload(&mut target.parsed, req.owner_path, req.owner_line, req.line);
+    target.parsed.entries.insert(req.key.to_owned(), req.value);
+    write_mutation(&session_dir, &target.parsed, &payload, target.is_new_file)
 }
 
 fn prepare_set_payload(
@@ -393,20 +420,27 @@ fn persist_delete(
         return Ok(false);
     }
     wait.check()?;
-    write_delete_mutation(&locked.state_root, session_id, &parsed, line)?;
+    write_delete_mutation(
+        &locked.ptc_dir,
+        &locked.session_dir,
+        session_id,
+        &parsed,
+        line,
+    )?;
     Ok(true)
 }
 
 fn write_delete_mutation(
-    state_root: &Path,
+    ptc_dir: &PrivateDir,
+    session_dir: &PrivateDir,
     session_id: &str,
     parsed: &ParsedStore,
     line: &str,
 ) -> Result<(), ToolError> {
-    let ptc_dir = ensure_state_root(state_root)?;
-    let session_dir = ensure_subdir(&ptc_dir, session_id)?;
-    sweep_stale_temps(&session_dir)?;
-    write_mutation(&session_dir, parsed, line, false)
+    tighten_dir(ptc_dir, "ptc")?;
+    tighten_dir(session_dir, session_id)?;
+    sweep_stale_temps(session_dir)?;
+    write_mutation(session_dir, parsed, line, false)
 }
 
 pub fn validate_session_id(session_id: &str) -> Result<(), ToolError> {
@@ -443,10 +477,8 @@ pub fn try_lock_existing_state_for_doctor(ptc_dir: &Path) -> Result<DoctorStateL
     else {
         return Ok(DoctorStateLock::NoLockFile);
     };
-    let mem = match STORE_LOCK.try_lock() {
-        Ok(guard) => guard,
-        Err(std::sync::TryLockError::Poisoned(err)) => err.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => return Ok(DoctorStateLock::Busy),
+    let Some(mem) = try_mem_lock() else {
+        return Ok(DoctorStateLock::Busy);
     };
     match file.try_lock() {
         Ok(()) => Ok(DoctorStateLock::Acquired(DoctorLockGuard {
@@ -474,9 +506,23 @@ pub fn prepare_session_store_cleanup(
     };
     wait.check()?;
     validate_session_id(session_id)?;
+    if is_symlink_path(session_path)? {
+        return Ok(None);
+    }
     let expected_owner = normalize_session_path(session_path)?;
     let state_root = home.join("state").join("ptc");
     prepare_cleanup_inner(&state_root, session_id, Some(&expected_owner), &wait)
+}
+
+fn is_symlink_path(path: &Path) -> Result<bool, ToolError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => Ok(meta.file_type().is_symlink()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(ToolError(format!(
+            "Failed to inspect session path {}: {err}",
+            path.display()
+        ))),
+    }
 }
 
 pub fn remove_session_store(state_root: &Path, session_id: &str) -> Result<(), ToolError> {
@@ -492,29 +538,16 @@ pub fn remove_session_store_for_home(home: &Path, session_id: &str) -> Result<()
     remove_session_store(&home.join("state").join("ptc"), session_id)
 }
 
-fn lock_existing_state_root(
-    state_root: &Path,
-    wait: &StoreWait,
-) -> Result<Option<(StoreLockGuard, PrivateDir)>, ToolError> {
-    let Some(ptc_dir) = open_existing_state_root(state_root)? else {
-        return Ok(None);
-    };
-    let lock_deadline = wait.lock_deadline();
-    let mem = acquire_mem_lock(wait, lock_deadline)?;
-    let lock = acquire_state_lock(mem, &ptc_dir, state_root, wait, lock_deadline)?;
-    Ok(Some((lock, ptc_dir)))
-}
-
 fn prepare_cleanup_inner(
     state_root: &Path,
     session_id: &str,
     expected_owner: Option<&str>,
     wait: &StoreWait,
 ) -> Result<Option<PreparedSessionStoreCleanup>, ToolError> {
-    let Some((lock, ptc_dir)) = lock_existing_state_root(state_root, wait)? else {
-        return Ok(None);
-    };
-    let Some(session_dir) = open_existing_subdir(&ptc_dir, session_id)? else {
+    let lock_deadline = wait.lock_deadline();
+    let Some((lock, ptc_dir, session_dir)) =
+        lock_existing_session(state_root, session_id, wait, lock_deadline)?
+    else {
         return Ok(None);
     };
     let files = inspect_claimed_session_entries(&session_dir)?;
@@ -1027,7 +1060,7 @@ fn open_existing_state_root(state_root: &Path) -> Result<Option<PrivateDir>, Too
         else {
             return Ok(None);
         };
-        let Some(state_dir) = open_existing_subdir(&home_dir, "state")? else {
+        let Some(state_dir) = open_existing_parent_subdir(&home_dir, "state")? else {
             return Ok(None);
         };
         return open_existing_subdir(&state_dir, "ptc");
@@ -1075,10 +1108,29 @@ fn open_existing_subdir(parent: &PrivateDir, name: &str) -> Result<Option<Privat
     })
 }
 
+fn open_existing_parent_subdir(
+    parent: &PrivateDir,
+    name: &str,
+) -> Result<Option<PrivateDir>, ToolError> {
+    parent.open_parent_subdir(name).map_err(|err| {
+        ToolError(format!(
+            "Failed to open PTC directory component '{name}': {err}"
+        ))
+    })
+}
+
 fn ensure_subdir(parent: &PrivateDir, name: &str) -> Result<PrivateDir, ToolError> {
     parent.ensure_subdir(name).map_err(|err| {
         ToolError(format!(
             "Failed to create private PTC directory component '{name}': {err}"
+        ))
+    })
+}
+
+fn tighten_dir(dir: &PrivateDir, name: &str) -> Result<(), ToolError> {
+    dir.tighten().map_err(|err| {
+        ToolError(format!(
+            "Failed to tighten private PTC directory component '{name}': {err}"
         ))
     })
 }
@@ -1089,28 +1141,15 @@ fn open_store_read(session_dir: &PrivateDir) -> Result<Option<File>, ToolError> 
         .map_err(|err| ToolError(format!("Failed to open PTC store: {err}")))
 }
 
-fn acquire_mem_lock(
-    wait: &StoreWait,
-    lock_deadline: Instant,
-) -> Result<MutexGuard<'static, ()>, ToolError> {
-    loop {
-        wait.check_lock_budget(lock_deadline, "in-process lock")?;
-        match STORE_LOCK.try_lock() {
-            Ok(guard) => {
-                wait.check()?;
-                return Ok(guard);
-            }
-            Err(std::sync::TryLockError::Poisoned(err)) => {
-                wait.check()?;
-                return Ok(err.into_inner());
-            }
-            Err(std::sync::TryLockError::WouldBlock) => wait.sleep_step(lock_deadline),
-        }
+fn try_mem_lock() -> Option<MutexGuard<'static, ()>> {
+    match STORE_LOCK.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(std::sync::TryLockError::Poisoned(err)) => Some(err.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
     }
 }
 
 fn acquire_state_lock(
-    mem: MutexGuard<'static, ()>,
     ptc_dir: &PrivateDir,
     state_root: &Path,
     wait: &StoreWait,
@@ -1120,11 +1159,7 @@ fn acquire_state_lock(
     let file = ptc_dir
         .open_read_write(LOCK_FILENAME)
         .map_err(|err| ToolError(format!("Failed to open PTC store lock {lock_label}: {err}")))?;
-    let file = lock_file_handle(file, &lock_label, wait, lock_deadline)?;
-    Ok(StoreLockGuard {
-        _mem: mem,
-        _file: file,
-    })
+    acquire_lock_guard(file, &lock_label, wait, lock_deadline)
 }
 
 fn open_session_lock_file(
@@ -1148,12 +1183,11 @@ fn open_session_lock_file(
 }
 
 fn lock_existing_session(
-    mem: MutexGuard<'static, ()>,
     state_root: &Path,
     session_id: &str,
     wait: &StoreWait,
     lock_deadline: Instant,
-) -> Result<Option<(StoreLockGuard, PrivateDir)>, ToolError> {
+) -> Result<Option<(StoreLockGuard, PrivateDir, PrivateDir)>, ToolError> {
     let Some(ptc_dir) = open_existing_state_root(state_root)? else {
         return Ok(None);
     };
@@ -1161,33 +1195,37 @@ fn lock_existing_session(
     let Some(lock_file) = open_session_lock_file(&ptc_dir, session_id, &lock_label)? else {
         return Ok(None);
     };
-    let file = lock_file_handle(lock_file, &lock_label, wait, lock_deadline)?;
+    let lock = acquire_lock_guard(lock_file, &lock_label, wait, lock_deadline)?;
     let Some(session_dir) = open_existing_subdir(&ptc_dir, session_id)? else {
         return Ok(None);
     };
-    Ok(Some((
-        StoreLockGuard {
-            _mem: mem,
-            _file: file,
-        },
-        session_dir,
-    )))
+    Ok(Some((lock, ptc_dir, session_dir)))
 }
 
-fn lock_file_handle(
+fn acquire_lock_guard(
     file: File,
     lock_label: &str,
     wait: &StoreWait,
     lock_deadline: Instant,
-) -> Result<File, ToolError> {
+) -> Result<StoreLockGuard, ToolError> {
     loop {
         wait.check_lock_budget(lock_deadline, lock_label)?;
+        let Some(mem) = try_mem_lock() else {
+            wait.sleep_step(lock_deadline);
+            continue;
+        };
         match file.try_lock() {
             Ok(()) => {
                 wait.check()?;
-                return Ok(file);
+                return Ok(StoreLockGuard {
+                    _mem: mem,
+                    _file: file,
+                });
             }
-            Err(std::fs::TryLockError::WouldBlock) => wait.sleep_step(lock_deadline),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                drop(mem);
+                wait.sleep_step(lock_deadline);
+            }
             Err(std::fs::TryLockError::Error(err)) => {
                 return Err(ToolError(format!(
                     "Failed to lock PTC store {lock_label}: {err}"
@@ -1345,4 +1383,85 @@ fn create_private_temp(session_dir: &PrivateDir) -> Result<(File, String), ToolE
     Err(ToolError(
         "Failed to allocate unique PTC store temp file".into(),
     ))
+}
+
+#[cfg(all(test, unix))]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::tests::TestTempDir;
+
+    #[test]
+    fn set_and_delete_reuse_verified_session_dir_handle() {
+        let dir = TestTempDir::new();
+        let state_root = dir.path().join("state").join("ptc");
+        let session_path = dir.path().join("sessions").join("orig.jsonl");
+        fs::create_dir_all(session_path.parent().unwrap()).unwrap();
+        fs::write(&session_path, "{}\n").unwrap();
+
+        let store = SessionStore::new(
+            Some(state_root.clone()),
+            "s1".into(),
+            Some(session_path.clone()),
+        );
+        let wait = StoreWait::default();
+        store.set("a", "1", &wait).unwrap();
+
+        let decoy_body = "{\"op\":\"set\",\"key\":\"decoy\",\"value\":999}\n";
+        let orig_dir = state_root.join("s1");
+        let moved_for_set = state_root.join("s1-moved-set");
+        let owner = normalize_session_path(&session_path).unwrap();
+        let set_line = encode_and_verify_set_record("b", &json!(2)).unwrap();
+
+        {
+            let (_lock, ptc_dir) = store.acquire_write_state(&wait).unwrap();
+            let target = load_existing_for_set(&ptc_dir, "s1").unwrap();
+            fs::rename(&orig_dir, &moved_for_set).unwrap();
+            fs::create_dir(&orig_dir).unwrap();
+            fs::write(orig_dir.join(STORE_FILENAME), decoy_body).unwrap();
+
+            let req = SetRequest {
+                session_id: "s1",
+                owner_path: Some(&owner),
+                owner_line: None,
+                key: "b",
+                value: json!(2),
+                line: &set_line,
+                wait: &wait,
+            };
+            persist_set_target(&ptc_dir, target, req).unwrap();
+        }
+
+        assert_eq!(
+            fs::read_to_string(orig_dir.join(STORE_FILENAME)).unwrap(),
+            decoy_body
+        );
+        let updated_file = private::open_read(&moved_for_set.join(STORE_FILENAME)).unwrap();
+        let updated = read_and_parse(&updated_file, true).unwrap();
+        assert_eq!(updated.entries.get("a"), Some(&json!(1)));
+        assert_eq!(updated.entries.get("b"), Some(&json!(2)));
+
+        fs::remove_dir_all(&orig_dir).unwrap();
+        fs::rename(&moved_for_set, &orig_dir).unwrap();
+        let moved_for_del = state_root.join("s1-moved-del");
+        let del_line = encode_and_verify_del_record("a").unwrap();
+
+        {
+            let locked = store.lock_existing(&wait).unwrap().unwrap();
+            fs::rename(&orig_dir, &moved_for_del).unwrap();
+            fs::create_dir(&orig_dir).unwrap();
+            fs::write(orig_dir.join(STORE_FILENAME), decoy_body).unwrap();
+
+            assert!(persist_delete(&locked, "s1", "a", &del_line, &wait).unwrap());
+        }
+
+        assert_eq!(
+            fs::read_to_string(orig_dir.join(STORE_FILENAME)).unwrap(),
+            decoy_body
+        );
+        let after_del_file = private::open_read(&moved_for_del.join(STORE_FILENAME)).unwrap();
+        let after_del = read_and_parse(&after_del_file, true).unwrap();
+        assert!(!after_del.entries.contains_key("a"));
+        assert_eq!(after_del.entries.get("b"), Some(&json!(2)));
+    }
 }

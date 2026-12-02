@@ -18,10 +18,10 @@ use tiechui_plugin_api::{
 
 static TEMP_SEQ: AtomicUsize = AtomicUsize::new(0);
 
-struct TestTempDir(PathBuf);
+pub(crate) struct TestTempDir(PathBuf);
 
 impl TestTempDir {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir =
             std::env::temp_dir().join(format!("tiechui-ptc-test-{}-{seq}", std::process::id()));
@@ -34,7 +34,7 @@ impl TestTempDir {
         }
         Self(dir)
     }
-    fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.0
     }
 }
@@ -2266,6 +2266,60 @@ async fn cleanup_refuses_foreign_entries_and_subdirs_without_partial_deletion() 
         .unwrap();
     prepared.commit().unwrap();
     assert!(!session_dir.exists());
+}
+
+#[tokio::test]
+async fn cleanup_fast_returns_for_shared_state_without_ptc_and_for_symlink_sessions() {
+    let mut h = Harness::new();
+    h.tool.budget = JS_BUDGET;
+    let cancel = CancellationToken::new();
+    let session_path = h.home().join("sessions").join("orig.jsonl");
+    fs::create_dir_all(session_path.parent().unwrap()).unwrap();
+    fs::write(&session_path, "{}\n").unwrap();
+
+    let shared_state = h.home().join("state");
+    fs::create_dir_all(shared_state.join("rewind")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&shared_state, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    assert!(
+        prepare_session_store_cleanup(h.home(), "never-used", &session_path, &cancel)
+            .unwrap()
+            .is_none()
+    );
+    assert!(!h.state_root().exists());
+
+    tiechui_plugin_api::private::create_dir_all(&h.state_root()).unwrap();
+    assert!(
+        prepare_session_store_cleanup(h.home(), "never-used", &session_path, &cancel)
+            .unwrap()
+            .is_none()
+    );
+    assert!(!h.state_root().join(".lock").exists());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        h.set_session("linked-owner");
+        h.set_session_path(Some(session_path.clone()));
+        assert!(!h.run("store('k', 1);").await.is_error);
+
+        let link_path = session_path.with_file_name("alias.jsonl");
+        symlink(&session_path, &link_path).unwrap();
+        assert!(
+            prepare_session_store_cleanup(h.home(), "linked-owner", &link_path, &cancel)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            h.state_root()
+                .join("linked-owner")
+                .join("store.jsonl")
+                .is_file()
+        );
+    }
 }
 
 #[tokio::test]
