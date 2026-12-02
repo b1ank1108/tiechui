@@ -1908,6 +1908,116 @@ def wheel_progress(f):
     s.exit()
 
 
+def slash_mru_args(f):
+    os.chmod(f.home, 0o700)
+    f.providers.write_text(
+        '[fixture]\nwire = "openai-completions"\n'
+        'base_url = "http://127.0.0.1:%d"\napi_key_env = "TC_PTY_FAKE_KEY"\n'
+        'models = [{id = "alpha", context_window = 10000, max_output = 512, reasoning = true}, '
+        '{id = "beta", context_window = 10000, max_output = 512}]\n'
+        % f.mock.server.server_port,
+        encoding="utf-8",
+    )
+    s = f.start()
+    s.send("/")
+    s.wait("Commands")
+    initial_menu = s.screen.text()
+    s.check("› /status " not in initial_menu and "› /status\n" not in initial_menu,
+            "Default / menu should not rank /status first before usage")
+    s.send(ESC)
+    s.send("\x7f")
+    s.wait("alpha", absent="Commands")
+
+    s.draft("/thinking h")
+    s.wait("/thinking arguments")
+    s.send("\t")
+    s.wait("› /thinking high")
+    s.check(not f.mock.requests, "Tab argument completion submitted a model request")
+    s.send("\r")
+    s.wait("alpha (high)")
+
+    s.draft("first ")
+    s.draft("second")
+    s.wait("› first second")
+    s.send("\x1f")
+    s.wait("› first", absent="second")
+    s.send(ESC + "Z")
+    s.wait("› first second")
+    s.send("\x03")
+    s.wait("alpha", absent="first second")
+
+    for _ in range(2):
+        s.command("/status", "User config:")
+    s.send("/")
+    s.wait("Commands")
+    ranked_menu = s.screen.text()
+    s.check(any(line.strip().startswith("› /status") and not line.strip().startswith("› /statusline")
+                for line in ranked_menu.splitlines()),
+            "Expected /status promoted to top of / menu after 2 uses")
+    s.send(ESC)
+    s.send("\x7f")
+    s.wait("alpha", absent="Commands")
+    s.exit()
+
+    usage_file = f.home / "state" / "command-usage.json"
+    if not usage_file.is_file():
+        raise AssertionError("Expected persisted command-usage.json in $TIECHUI_HOME/state/")
+    if (usage_file.stat().st_mode & 0o777) != 0o600:
+        raise AssertionError("Expected 0600 permissions on command-usage.json")
+    doctor = f.cli("doctor", "--profile", str(f.home))
+    doctor_out = doctor.stdout.decode("utf-8", "replace")
+    if "Doctor: OK" not in doctor_out:
+        raise AssertionError("chui doctor did not report Doctor: OK:\n" + doctor_out)
+
+
+def unbracketed_paste_steer(f):
+    (f.cwd / "note.txt").write_text("hello\n", encoding="utf-8")
+    s = f.start()
+    s.send("first line\rsecond line")
+    s.wait("› first line")
+    s.wait("  second line")
+    s.pump(0.15)
+    s.check(not f.mock.requests, "Unbracketed fast two-line input prematurely submitted a turn")
+    s.send("\x1f")
+    s.wait("alpha", absent="first line")
+    s.send(ESC + "Z")
+    s.wait("› first line")
+    s.wait("  second line")
+    s.send("\x03")
+    s.wait("alpha", absent="first line")
+
+    s.command("start slow turn", "STEP_ONE_HOLD")
+    s.draft("redirect steer")
+    s.send("\r")
+    s.wait("Messages to be submitted after next tool call")
+    f.mock.replies[0].release.set()
+    s.wait("STEER_ACK_HOLD", absent="Messages to be submitted after next tool call")
+    s.send(ESC)
+    s.wait("Message received. Ignored one interrupt.")
+    s.pump(0.1)
+    s.check("Conversation interrupted" not in s.screen.text(),
+            "First interrupt after steer confirmation should be ignored")
+    s.send(ESC)
+    s.wait("Conversation interrupted")
+
+    s.command("rewind target", "READY_TO_REWIND")
+    requests_before_rewind = len(f.mock.requests)
+    s.command("/rewind", "Pick a prompt to go back to")
+    s.send("\r")
+    s.wait("Restore conversation")
+    s.send("\rSTALE_TYPEAHEAD\r")
+    s.wait("prompt returned unsent")
+    s.wait("› rewind target")
+    s.pump(0.15)
+    s.check("STALE_TYPEAHEAD" not in s.screen.text(),
+            "Queued typeahead leaked into composer after rewind")
+    s.check(len(f.mock.requests) == requests_before_rewind,
+            "Queued typeahead Enter submitted the rewound prompt")
+    s.send("\x03")
+    s.wait("\n›\n")
+    s.exit()
+
+
 CASES = {
     "fullscreen": (fullscreen, lambda: [Reply("\n".join("FULL_ROW_%02d" % n for n in range(70)) + "\nFULL_HOLD", hold=True, tail=" FULL_DONE")]),
     "inline": (inline, lambda: [Reply("INLINE_DONE")]),
@@ -1972,6 +2082,12 @@ CASES = {
         Reply("\n".join("BURST_ROW_%02d" % n for n in range(90))),
         Reply(tools=[("bash", {"command": "sh progress.sh"})]),
         Reply("PROGRESS_DONE"),
+    ]),
+    "slash-mru-args": (slash_mru_args, lambda: []),
+    "unbracketed-paste-steer": (unbracketed_paste_steer, lambda: [
+        Reply("STEP_ONE_HOLD\n", hold=True, tools=[("read", {"path": "note.txt"})]),
+        Reply("STEER_ACK_HOLD\n", hold=True),
+        Reply("READY_TO_REWIND"),
     ]),
     "ctrl-enter-send": (ctrl_enter_send, lambda: [
         Reply("IDLE_MAIN_DONE"),

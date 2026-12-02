@@ -1,13 +1,14 @@
 use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use tiechui_protocol::{InputDelivery, Op};
+use tiechui_protocol::{ApprovalDecision, InputDelivery, Op};
 
-use super::{App, Armed, BURST_GAP, Exit};
+use super::{App, Armed, Exit};
 use crate::Target;
 use crate::composer::Composer;
 use crate::pager::Pager;
-use crate::prompt;
+use crate::paste_burst::CharDecision;
+use crate::prompt::{self, Prompt};
 use crate::resume;
 use crate::select;
 use crate::status_picker::Outcome as StatusOutcome;
@@ -192,6 +193,47 @@ fn is_ctrl_b(key: KeyEvent) -> bool {
         && !key.modifiers.contains(KeyModifiers::ALT)
 }
 
+fn is_plain_text_modifiers(modifiers: KeyModifiers) -> bool {
+    !modifiers.intersects(
+        KeyModifiers::CONTROL
+            | KeyModifiers::ALT
+            | KeyModifiers::SUPER
+            | KeyModifiers::HYPER
+            | KeyModifiers::META,
+    )
+}
+
+fn is_ctrl_redo(ch: char, alt: bool, shift: bool) -> bool {
+    (shift && matches!(ch, 'z' | 'Z' | 'y' | 'Y')) || (alt && matches!(ch, '-' | '_'))
+}
+
+fn is_rewind_commit_decision(decision: &ApprovalDecision) -> bool {
+    let ApprovalDecision::Accept {
+        content: Some(value),
+    } = decision
+    else {
+        return false;
+    };
+    matches!(
+        value.get("action").and_then(serde_json::Value::as_str),
+        Some("both" | "conversation" | "code" | "recover")
+    )
+}
+
+fn burst_control_char(key: KeyEvent) -> Option<char> {
+    if is_plain_text_modifiers(key.modifiers) {
+        match key.code {
+            KeyCode::Enter => Some('\r'),
+            KeyCode::Tab => Some('\t'),
+            _ => None,
+        }
+    } else if key.code == KeyCode::Char('j') && key.modifiers == KeyModifiers::CONTROL {
+        Some('\n')
+    } else {
+        None
+    }
+}
+
 impl App {
     fn active_panel_rule(&self) -> Option<&'static PanelRule> {
         PANEL_RULES.iter().find(|rule| (rule.is_open)(self))
@@ -223,6 +265,7 @@ impl App {
         PANEL_RULES.iter().any(|rule| (rule.is_flag_set)(self))
             || self.help
             || self.menu.is_some()
+            || self.arg_menu.is_some()
             || self.mention.is_some()
     }
 
@@ -254,13 +297,12 @@ impl App {
         modal: bool,
         selecting: bool,
         key: KeyEvent,
+        now: Instant,
     ) -> bool {
-        !modal
-            && !selecting
-            && self.goal_status.is_some()
-            && (key.code == KeyCode::Esc
-                || (key.code == KeyCode::Char('c')
-                    && key.modifiers.contains(KeyModifiers::CONTROL)))
+        let guarded_steer = self.running() && self.steer_interrupt_guard_active(now);
+        let interrupt_key = key.code == KeyCode::Esc
+            || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL));
+        !modal && !selecting && self.goal_status.is_some() && !guarded_steer && interrupt_key
     }
 
     pub(super) fn dispatch_with_alt_escape(
@@ -290,6 +332,8 @@ impl App {
             return Exit::Running;
         }
         if let Some(rule) = self.active_panel_rule() {
+            self.paste_burst.clear_window_after_non_char();
+            self.burst_started_help = false;
             return (rule.dispatch)(self, key, now);
         }
         if let KeyRoute::Handled(exit) = self.try_viewport_or_panel_shortcut(key) {
@@ -430,13 +474,18 @@ impl App {
         let Some((approval_id, prompt)) = &mut self.prompt else {
             return Exit::Running;
         };
+        let is_rewind = matches!(prompt, Prompt::Rewind(_));
         let (decision, interrupt) = match prompt.key(key) {
             prompt::Outcome::Open => return Exit::Running,
             prompt::Outcome::Answer(decision) => (decision, false),
             prompt::Outcome::Interrupt(decision) => (decision, true),
         };
         let approval_id = approval_id.clone();
+        let discard = is_rewind && is_rewind_commit_decision(&decision);
         self.close_prompt(now);
+        if discard {
+            self.clear_typeahead();
+        }
         self.send(Op::ApprovalResponse {
             approval_id,
             decision,
@@ -489,8 +538,12 @@ impl App {
         KeyRoute::Pass
     }
 
+    fn has_inline_popup(&self) -> bool {
+        self.menu.is_some() || self.arg_menu.is_some() || self.mention.is_some()
+    }
+
     fn try_main_view_scroll_key(&mut self, key: KeyEvent) -> bool {
-        if !self.fullscreen || self.menu.is_some() || self.mention.is_some() {
+        if !self.fullscreen || self.has_inline_popup() {
             return false;
         }
         match key.code {
@@ -526,40 +579,84 @@ impl App {
     }
 
     fn try_burst_key(&mut self, key: KeyEvent, now: Instant) -> KeyRoute {
-        let plain = !key
-            .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
-        let bursting = self
-            .burst
-            .is_some_and(|(last, count)| count >= 2 && now.duration_since(last) < BURST_GAP);
-        if plain && matches!(key.code, KeyCode::Char(_)) {
-            self.record_burst_char(now);
-            return KeyRoute::Pass;
+        self.flush_paste_burst(now);
+        if is_plain_text_modifiers(key.modifiers)
+            && let KeyCode::Char(ch) = key.code
+        {
+            return self.handle_burst_plain_char(ch, now);
         }
-        if bursting && plain && matches!(key.code, KeyCode::Enter | KeyCode::Tab) {
-            self.apply_burst_whitespace(key.code, now);
-            return KeyRoute::Handled(Exit::Running);
+        if let Some(ctrl_ch) = burst_control_char(key) {
+            return self.handle_burst_control_whitespace(key, ctrl_ch, now);
         }
-        self.burst = None;
+        self.flush_paste_burst_immediately();
+        self.paste_burst.clear_window_after_non_char();
+        self.burst_started_help = false;
         KeyRoute::Pass
     }
 
-    fn record_burst_char(&mut self, now: Instant) {
-        self.burst = Some(match self.burst {
-            Some((last, count)) if now.duration_since(last) < BURST_GAP => (now, count + 1),
-            _ => (now, 1),
-        });
+    fn take_burst_retro_prefix(&mut self, retro_chars: usize) -> String {
+        if std::mem::take(&mut self.burst_started_help) {
+            self.help = false;
+            return "?".into();
+        }
+        self.composer
+            .take_retro_prefix(retro_chars)
+            .unwrap_or_default()
     }
 
-    fn apply_burst_whitespace(&mut self, code: KeyCode, now: Instant) {
-        // Inside an unbracketed paste these are text, never submission or queueing.
-        self.burst = self.burst.map(|(_, count)| (now, count));
-        if code == KeyCode::Enter {
-            self.composer.newline();
-        } else {
-            self.composer.insert("    ");
+    fn handle_burst_plain_char(&mut self, ch: char, now: Instant) -> KeyRoute {
+        match self.paste_burst.on_plain_char_no_hold(now) {
+            None => {
+                self.burst_started_help = ch == '?' && self.composer.is_empty();
+                KeyRoute::Pass
+            }
+            Some(CharDecision::BeginBuffer { retro_chars }) => {
+                let grabbed = self.take_burst_retro_prefix(usize::from(retro_chars));
+                self.paste_burst.begin_with_retro_grabbed(grabbed, now);
+                self.paste_burst.append_char_to_buffer(ch, now);
+                self.refresh_popups();
+                KeyRoute::Handled(Exit::Running)
+            }
+            Some(CharDecision::BufferAppend)
+            | Some(CharDecision::BeginBufferFromPending)
+            | Some(CharDecision::RetainFirstChar) => {
+                self.paste_burst.append_char_to_buffer(ch, now);
+                KeyRoute::Handled(Exit::Running)
+            }
         }
-        self.refresh_mention();
+    }
+
+    fn handle_burst_control_whitespace(
+        &mut self,
+        key: KeyEvent,
+        ctrl_ch: char,
+        now: Instant,
+    ) -> KeyRoute {
+        if self.paste_burst.append_control_char_if_active(ctrl_ch, now) {
+            return KeyRoute::Handled(Exit::Running);
+        }
+        let recent = self.paste_burst.recent_plain_char_count(now);
+        if recent > 0 {
+            let grabbed = self.take_burst_retro_prefix(usize::from(recent));
+            self.paste_burst.begin_with_retro_grabbed(grabbed, now);
+            self.paste_burst.append_control_char_if_active(ctrl_ch, now);
+            self.refresh_popups();
+            return KeyRoute::Handled(Exit::Running);
+        }
+        if key.code == KeyCode::Enter
+            && is_plain_text_modifiers(key.modifiers)
+            && self
+                .paste_burst
+                .newline_should_insert_instead_of_submit(now)
+        {
+            self.composer.newline();
+            self.paste_burst.extend_window(now);
+            self.refresh_popups();
+            return KeyRoute::Handled(Exit::Running);
+        }
+        self.paste_burst.clear_window_after_non_char();
+        self.burst_started_help = false;
+        KeyRoute::Pass
     }
 
     fn dispatch_composer_stage(&mut self, key: KeyEvent, now: Instant) -> Exit {
@@ -571,8 +668,7 @@ impl App {
         if let Some(exit) = self.dispatch_composer_key(key, armed, now) {
             return exit;
         }
-        self.refresh_mention();
-        self.refresh_menu();
+        self.refresh_popups();
         if std::mem::take(&mut self.quit) {
             Exit::Quit
         } else {
@@ -586,9 +682,15 @@ impl App {
         }
         if let Some(exit) = self.menu_key(&key) {
             self.refresh_menu();
+            self.refresh_arg_menu();
+            return KeyRoute::Handled(exit);
+        }
+        if let Some(exit) = self.arg_menu_key(&key) {
+            self.refresh_arg_menu();
             return KeyRoute::Handled(exit);
         }
         if self.mention_key(&key).is_some() {
+            self.refresh_arg_menu();
             return KeyRoute::Handled(Exit::Running);
         }
         if is_ctrl_b(key) && self.background_foreground_work() {
@@ -615,7 +717,7 @@ impl App {
         now: Instant,
     ) -> Option<Exit> {
         match key.code {
-            KeyCode::Char(ch) => self.dispatch_char_key(ch, key.modifiers, armed),
+            KeyCode::Char(ch) => self.dispatch_char_key(ch, key.modifiers, armed, now),
             KeyCode::Esc | KeyCode::Enter | KeyCode::Tab => {
                 self.dispatch_submit_or_escape(key, armed, now);
                 None
@@ -641,12 +743,19 @@ impl App {
         ch: char,
         modifiers: KeyModifiers,
         armed: Option<Armed>,
+        now: Instant,
     ) -> Option<Exit> {
         if modifiers.contains(KeyModifiers::CONTROL) {
-            return self.dispatch_ctrl_char(ch, modifiers.contains(KeyModifiers::ALT), armed);
+            let alt = modifiers.contains(KeyModifiers::ALT);
+            let shift = modifiers.contains(KeyModifiers::SHIFT);
+            if is_ctrl_redo(ch, alt, shift) {
+                self.composer.redo();
+                return None;
+            }
+            return self.dispatch_ctrl_char(ch, alt, armed, now);
         }
         if modifiers.contains(KeyModifiers::ALT) {
-            self.dispatch_alt_char(ch);
+            self.dispatch_alt_char(ch, modifiers.contains(KeyModifiers::SHIFT));
             return None;
         }
         if ch == '?' && self.composer.is_empty() {
@@ -657,9 +766,15 @@ impl App {
         None
     }
 
-    fn dispatch_ctrl_char(&mut self, ch: char, alt: bool, armed: Option<Armed>) -> Option<Exit> {
+    fn dispatch_ctrl_char(
+        &mut self,
+        ch: char,
+        alt: bool,
+        armed: Option<Armed>,
+        now: Instant,
+    ) -> Option<Exit> {
         match ch {
-            'c' => self.handle_ctrl_c(armed),
+            'c' => self.handle_ctrl_c(armed, now),
             'd' if self.composer.is_empty() => Some(Exit::Quit),
             'd' => {
                 self.composer.delete_forward();
@@ -685,13 +800,15 @@ impl App {
         }
     }
 
-    fn handle_ctrl_c(&mut self, armed: Option<Armed>) -> Option<Exit> {
+    fn handle_ctrl_c(&mut self, armed: Option<Armed>, now: Instant) -> Option<Exit> {
         if !self.composer.is_empty() {
             self.composer.clear();
             self.browsing = None;
             None
         } else if self.running() {
-            self.interrupt();
+            if !self.try_ignore_steer_interrupt(now) {
+                self.interrupt();
+            }
             None
         } else if armed == Some(Armed::Quit) {
             Some(Exit::Quit)
@@ -718,13 +835,15 @@ impl App {
         }
     }
 
-    fn dispatch_alt_char(&mut self, ch: char) {
+    fn dispatch_alt_char(&mut self, ch: char, shift: bool) {
         match ch {
             'b' => self.composer.word_backward(),
             'f' => self.composer.word_forward(),
             'd' => self.composer.delete_word_forward(),
             'y' => self.composer.yank_pop(),
             's' => self.stash(),
+            'Z' => self.composer.redo(),
+            'z' if shift => self.composer.redo(),
             _ => {}
         }
     }

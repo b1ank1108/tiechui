@@ -6,6 +6,7 @@ mod ask;
 pub mod btw;
 pub mod capabilities;
 pub mod cells;
+pub mod command_usage;
 pub mod commands;
 mod completion;
 pub mod composer;
@@ -24,6 +25,7 @@ pub mod mentions;
 pub mod pager;
 pub mod palette;
 mod paste;
+pub mod paste_burst;
 pub use paste::Clipboard;
 mod permission;
 mod program;
@@ -50,6 +52,7 @@ pub mod wrap;
 #[cfg(all(test, windows))]
 mod windows_tests;
 
+use std::collections::VecDeque;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -330,6 +333,8 @@ async fn session(
     search_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut autoscroll_tick = tokio::time::interval(Duration::from_millis(50));
     autoscroll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut paste_burst_tick = tokio::time::interval(Duration::from_millis(4));
+    paste_burst_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let clipboard_cancel = tokio_util::sync::CancellationToken::new();
     let _clipboard_guard = clipboard_cancel.clone().drop_guard();
     let (pasted, mut pastes) = mpsc::channel(1);
@@ -340,6 +345,7 @@ async fn session(
     let (read, mut reads) = mpsc::channel(8);
     let mut mouse = false;
     'session: loop {
+        flush_typeahead_if_requested(&mut app, &mut keys).await;
         sync_mouse(out, &mut mouse, app.fullscreen() || app.context_open())?;
         if let Some(text) = app.take_copy() {
             let sequence = copy::encode(&text, osc52_target);
@@ -365,51 +371,7 @@ async fn session(
                 let _ = fetched.send((fields, status::git(cwd, fields).await)).await;
             });
         }
-        if let Some(line) = app.take_save() {
-            let services = host.services.clone();
-            let failed = failed.clone();
-            tokio::task::spawn_blocking(move || {
-                if let Err(error) = services.save_status_line(&line) {
-                    let _ = failed.blocking_send(format!("Status line not saved: {error}"));
-                }
-            });
-        }
-        if let Some(name) = app.take_theme_save() {
-            let services = host.services.clone();
-            let failed = failed.clone();
-            tokio::task::spawn_blocking(move || {
-                if let Err(error) = services.save_theme(&name) {
-                    let _ = failed.blocking_send(format!("Theme not saved: {error}"));
-                }
-            });
-        }
-        if let Some(model) = app.take_model_save() {
-            let services = host.services.clone();
-            let failed = failed.clone();
-            tokio::task::spawn_blocking(move || {
-                if let Err(error) = services.save_model(&model) {
-                    let _ = failed.blocking_send(format!("Model not saved: {error}"));
-                }
-            });
-        }
-        if let Some(level) = app.take_thinking_save() {
-            let services = host.services.clone();
-            let failed = failed.clone();
-            tokio::task::spawn_blocking(move || {
-                if let Err(error) = services.save_thinking(&level) {
-                    let _ = failed.blocking_send(format!("Thinking level not saved: {error}"));
-                }
-            });
-        }
-        if let Some(mode) = app.take_permission_mode_save() {
-            let services = host.services.clone();
-            let failed = failed.clone();
-            tokio::task::spawn_blocking(move || {
-                if let Err(error) = services.save_permission_mode(&mode) {
-                    let _ = failed.blocking_send(format!("Permission mode not saved: {error}"));
-                }
-            });
-        }
+        spawn_preference_saves(&mut app, &host.services, &failed);
         // One switch at a time: a later request waits in the app.
         let shown = app.thread().is_some();
         if switching.is_none()
@@ -477,6 +439,9 @@ async fn session(
             }
         }
         tokio::select! {
+            _ = paste_burst_tick.tick(), if app.has_pending_paste_burst() => {
+                app.flush_paste_burst(Instant::now());
+            }
             _ = search_tick.tick(), if app.searching() => app.search_step(),
             _ = autoscroll_tick.tick(), if app.autoscrolling() => { app.autoscroll_tick(); },
             input = keys.next() => match input {
@@ -548,6 +513,90 @@ fn suspend() {
 fn suspend() {}
 
 const MAX_WHEEL_BATCH: usize = 64;
+const MAX_TYPEAHEAD_DRAIN: usize = 256;
+
+fn spawn_save<T: Send + 'static>(
+    value: Option<T>,
+    services: &Arc<dyn Services>,
+    failed: &mpsc::Sender<String>,
+    label: &'static str,
+    save: fn(&dyn Services, &T) -> Result<(), String>,
+) {
+    let Some(value) = value else {
+        return;
+    };
+    let (services, failed) = (services.clone(), failed.clone());
+    tokio::task::spawn_blocking(move || {
+        if let Err(error) = save(services.as_ref(), &value) {
+            let _ = failed.blocking_send(format!("{label} not saved: {error}"));
+        }
+    });
+}
+
+fn spawn_preference_saves(
+    app: &mut App,
+    services: &Arc<dyn Services>,
+    failed: &mpsc::Sender<String>,
+) {
+    spawn_save(
+        app.take_save(),
+        services,
+        failed,
+        "Status line",
+        |svc, line| svc.save_status_line(line),
+    );
+    spawn_save(
+        app.take_theme_save(),
+        services,
+        failed,
+        "Theme",
+        |svc, name| svc.save_theme(name),
+    );
+    spawn_save(
+        app.take_model_save(),
+        services,
+        failed,
+        "Model",
+        |svc, model| svc.save_model(model),
+    );
+    spawn_save(
+        app.take_thinking_save(),
+        services,
+        failed,
+        "Thinking level",
+        |svc, level| svc.save_thinking(level),
+    );
+    spawn_save(
+        app.take_permission_mode_save(),
+        services,
+        failed,
+        "Permission mode",
+        |svc, mode| svc.save_permission_mode(mode),
+    );
+}
+
+#[cfg(unix)]
+fn discard_os_stdin_typeahead() {
+    if io::stdin().is_terminal() {
+        // SAFETY: TCIFLUSH drops unread terminal input on stdin after a rewind/fork boundary.
+        unsafe {
+            libc::tcflush(libc::STDIN_FILENO, libc::TCIFLUSH);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn discard_os_stdin_typeahead() {}
+
+async fn flush_typeahead_if_requested<S>(app: &mut App, keys: &mut EventBatcher<S>)
+where
+    S: Stream<Item = io::Result<TermEvent>> + Unpin,
+{
+    if app.take_discard_typeahead() {
+        discard_os_stdin_typeahead();
+        keys.discard_typeahead().await;
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TerminalInput {
@@ -563,9 +612,13 @@ fn same_wheel(a: MouseEvent, b: MouseEvent) -> bool {
     is_wheel(a.kind) && a.kind == b.kind && a.modifiers == b.modifiers
 }
 
+fn is_typeahead_item(item: &Option<io::Result<TermEvent>>) -> bool {
+    matches!(item, Some(Ok(TermEvent::Key(_) | TermEvent::Paste(_))))
+}
+
 struct EventBatcher<S> {
     inner: S,
-    pending: Option<Option<io::Result<TermEvent>>>,
+    pending: VecDeque<Option<io::Result<TermEvent>>>,
 }
 
 struct TermUi<'a> {
@@ -629,6 +682,9 @@ fn handle_key_event(
             Exit::Quit => return Ok(false),
             Exit::Suspend => suspend_session(app, ui)?,
         }
+        if app.discard_typeahead_pending() {
+            break;
+        }
     }
     Ok(true)
 }
@@ -663,7 +719,7 @@ impl<S> EventBatcher<S> {
     fn new(inner: S) -> Self {
         Self {
             inner,
-            pending: None,
+            pending: VecDeque::new(),
         }
     }
 }
@@ -673,7 +729,7 @@ where
     S: Stream<Item = io::Result<TermEvent>> + Unpin,
 {
     fn take_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<io::Result<TermEvent>>> {
-        match self.pending.take() {
+        match self.pending.pop_front() {
             Some(item) => Poll::Ready(item),
             None => Pin::new(&mut self.inner).poll_next(cx),
         }
@@ -688,13 +744,39 @@ where
                     count += 1;
                 }
                 Poll::Ready(other) => {
-                    self.pending = Some(other);
+                    self.pending.push_front(other);
                     break;
                 }
                 Poll::Pending => break,
             }
         }
         (wheel, count)
+    }
+
+    fn poll_discard_typeahead(&mut self, cx: &mut Context<'_>) {
+        self.pending.retain(|item| !is_typeahead_item(item));
+        for _ in 0..MAX_TYPEAHEAD_DRAIN {
+            match Pin::new(&mut self.inner).poll_next(cx) {
+                Poll::Ready(item) => {
+                    let terminal = matches!(item, None | Some(Err(_)));
+                    if !is_typeahead_item(&item) {
+                        self.pending.push_back(item);
+                    }
+                    if terminal {
+                        break;
+                    }
+                }
+                Poll::Pending => break,
+            }
+        }
+    }
+
+    async fn discard_typeahead(&mut self) {
+        std::future::poll_fn(|cx| {
+            self.poll_discard_typeahead(cx);
+            Poll::Ready(())
+        })
+        .await;
     }
 }
 
@@ -1011,5 +1093,38 @@ mod tests {
         let copied = app.take_copy().expect("copied cross-screen selection");
         assert!(copied.contains("WHEEL_ROW_89"), "{copied}");
         assert!(copied.lines().count() > 20, "{copied}");
+    }
+
+    #[tokio::test]
+    async fn discard_typeahead_drops_queued_keys_and_pastes_while_preserving_focus_and_resize() {
+        let stale_key = TermEvent::Key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        let stale_paste = TermEvent::Paste("queued".into());
+        let focus = TermEvent::FocusLost;
+        let resize = TermEvent::Resize(120, 40);
+        let fresh_key = TermEvent::Key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+
+        let mut batcher = EventBatcher::new(MockStream::new(vec![
+            ready(stale_key),
+            ready(focus.clone()),
+            ready(stale_paste),
+            ready(resize.clone()),
+            Poll::Pending,
+            ready(fresh_key.clone()),
+        ]));
+
+        batcher.discard_typeahead().await;
+
+        assert_eq!(
+            poll_once(&mut batcher).map(|o| o.map(Result::unwrap)),
+            Poll::Ready(Some(TerminalInput::Event(focus)))
+        );
+        assert_eq!(
+            poll_once(&mut batcher).map(|o| o.map(Result::unwrap)),
+            Poll::Ready(Some(TerminalInput::Event(resize)))
+        );
+        assert_eq!(
+            poll_once(&mut batcher).map(|o| o.map(Result::unwrap)),
+            Poll::Ready(Some(TerminalInput::Event(fresh_key)))
+        );
     }
 }
