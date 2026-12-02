@@ -8,6 +8,7 @@ use tiechui_providers::{ErrorKind, ProviderError};
 use tiechui_session::{EntryKind, ModelRef};
 use tokio_util::sync::CancellationToken;
 
+use super::compaction::CompactOutcome;
 use super::{
     RetryPolicy, SessionActor, notification_history, provider_error, text_content, tool_calls,
 };
@@ -127,7 +128,10 @@ impl SessionActor {
                 return Ok(ControlFlow::Break(self.cancelled_or_completed()));
             }
         }
-        self.auto_compact(true).await?;
+        if let Some(message) = self.auto_compact(true).await? {
+            self.emit(EventKind::Error { message });
+            return Ok(ControlFlow::Break(TurnSettlement::Completed));
+        }
         Ok(ControlFlow::Continue(TurnLoopState {
             manual_retry,
             continuation_active: false,
@@ -327,11 +331,11 @@ impl SessionActor {
         let cancelled = error.kind == ErrorKind::Cancelled || self.cancel.is_cancelled();
         self.audit_partial(message, origin, usage, reasoning, cancelled)
             .await?;
-        if self
+        if let Some(flow) = self
             .try_overflow_recovery(&error, same_model, state, attempt)
             .await?
         {
-            return Ok(RequestErrorFlow::RetryNow);
+            return Ok(flow);
         }
         self.record_error_recovery_state(&error).await?;
         self.resolve_retry_or_fail(&error, state, attempt).await
@@ -360,30 +364,45 @@ impl SessionActor {
         ))
     }
 
+    fn settle_overflow_compaction(
+        &mut self,
+        outcome: CompactOutcome,
+        attempt: &mut RetryAttemptState,
+    ) -> Option<RequestErrorFlow> {
+        match outcome {
+            CompactOutcome::Compacted => {
+                attempt.retries = 0;
+                attempt.ambiguous_retried = false;
+                Some(RequestErrorFlow::RetryNow)
+            }
+            CompactOutcome::Stopped(message) => {
+                self.emit(EventKind::Error { message });
+                Some(RequestErrorFlow::Settle(TurnSettlement::Completed))
+            }
+            CompactOutcome::NotCompacted => None,
+        }
+    }
+
     async fn try_overflow_recovery(
         &mut self,
         error: &ProviderError,
         same_model: bool,
         state: &mut TurnLoopState,
         attempt: &mut RetryAttemptState,
-    ) -> Result<bool, String> {
+    ) -> Result<Option<RequestErrorFlow>, String> {
         if error.kind != ErrorKind::ContextOverflow || !same_model {
-            return Ok(false);
+            return Ok(None);
         }
         if state.overflow_retried {
             self.emit_overflow_recovery_failed(&error.message);
-            return Ok(false);
+            return Ok(None);
         }
         if !self.config.compaction.enabled || self.cancel.is_cancelled() {
-            return Ok(false);
+            return Ok(None);
         }
         state.overflow_retried = true;
-        if self.compact(CompactionReason::Overflow, None, true).await? {
-            attempt.retries = 0;
-            attempt.ambiguous_retried = false;
-            return Ok(true);
-        }
-        Ok(false)
+        let outcome = self.compact(CompactionReason::Overflow, None, true).await?;
+        Ok(self.settle_overflow_compaction(outcome, attempt))
     }
 
     fn emit_overflow_recovery_failed(&self, error_message: &str) {
@@ -445,8 +464,10 @@ impl SessionActor {
         &mut self,
         error: &ProviderError,
     ) -> Result<TurnSettlement, String> {
-        if error.kind != ErrorKind::ContextOverflow {
-            self.auto_compact(false).await?;
+        if error.kind != ErrorKind::ContextOverflow
+            && let Some(message) = self.auto_compact(false).await?
+        {
+            self.emit(EventKind::Error { message });
         }
         let message = error.to_string();
         self.runtime(RuntimeEvent::Failure(message.clone())).await?;
@@ -485,8 +506,13 @@ impl SessionActor {
         {
             return Ok(Some(TurnSettlement::BudgetExceeded(reason)));
         }
-        self.auto_compact(has_tools && self.steering.is_empty())
-            .await?;
+        if let Some(message) = self
+            .auto_compact(has_tools && self.steering.is_empty())
+            .await?
+        {
+            self.emit(EventKind::Error { message });
+            return Ok(Some(TurnSettlement::Completed));
+        }
         Ok(self
             .cancel
             .is_cancelled()

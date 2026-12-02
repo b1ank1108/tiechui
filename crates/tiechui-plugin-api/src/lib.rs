@@ -158,6 +158,7 @@ pub struct LifecycleContext {
 #[derive(Debug, Clone)]
 pub enum LifecycleEvent {
     BeforeRequest,
+    BeforeSideRequest,
     SessionStart {
         resumed: bool,
     },

@@ -536,6 +536,51 @@ fn add_usage(total: &mut Usage, usage: Usage) {
         total.cost_nano_usd = Some(total.cost_nano_usd.unwrap_or(0).saturating_add(cost));
     }
 }
+fn append_side_context(request: &mut ModelRequest, context: &[String]) {
+    let extra = context
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    if extra.is_empty() {
+        return;
+    }
+    if let Some(Content::Text { text, .. }) = request
+        .messages
+        .first_mut()
+        .filter(|m| m.role == Role::System)
+        .and_then(|m| m.content.first_mut())
+    {
+        if !text.is_empty() {
+            text.push_str("\n\n");
+        }
+        text.push_str(&extra);
+    }
+}
+
+async fn open_side_stream(
+    host: &dyn CommandHost,
+    id: &str,
+    request: &ModelRequest,
+    cancel: &CancellationToken,
+) -> Result<ModelStream, String> {
+    let outcome = host
+        .before_request(id, cancel.clone())
+        .await
+        .map_err(|error| error.0)?;
+    if let Some(reason) = outcome.stop {
+        return Err(reason);
+    }
+    let mut next_request = request.clone();
+    if !outcome.context.is_empty() {
+        append_side_context(&mut next_request, &outcome.context);
+    }
+    host.model_stream(next_request, cancel.clone())
+        .await
+        .map_err(|error| error.0)
+}
+
 async fn answer(
     state: Arc<Mutex<Option<Thread>>>,
     host: Arc<dyn CommandHost>,
@@ -555,18 +600,15 @@ async fn answer(
         }
         let mut content = BTreeMap::new();
         let mut reason = None;
-        let mut stream = match host.model_stream(request.clone(), cancel.clone()).await {
-            Ok(stream) => Some(stream),
+        let mut stream = match open_side_stream(&*host, &id, &request, &cancel).await {
+            Ok(stream) => stream,
             Err(error) => {
-                failure = Some(error.0);
-                None
+                failure = Some(error);
+                break 'requests;
             }
         };
-        while let Some(stream) = stream.as_mut() {
-            let event = tokio::select! { biased; _ = cancel.cancelled() => break, event = stream.next() => event };
-            let Some(event) = event else {
-                break;
-            };
+        while let Some(event) = tokio::select! { biased; _ = cancel.cancelled() => None, event = stream.next() => event }
+        {
             match event {
                 Ok(StreamEvent::TextDelta { index, delta }) => {
                     blocks.entry(offset + index).or_default().0.push_str(&delta)

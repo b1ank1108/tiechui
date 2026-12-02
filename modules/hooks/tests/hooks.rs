@@ -1278,6 +1278,7 @@ async fn stop_and_pre_compact_on_failure_block_stop_and_cancel_while_ignore_cont
         json!({"type": "command", "command": "python3", "args": ["-c", "import time; time.sleep(10)"], "timeout": 1, "onFailure": "block"}),
         json!({"type": "command", "command": "nonexistent_hook_binary_xyz", "args": [], "onFailure": "block"}),
         json!({"type": "command", "command": "python3", "args": ["-c", "print('{\"decision\":\"block\",\"reason\":\"no\"}')"], "onFailure": "block"}),
+        json!({"type": "command", "command": "python3", "args": ["-c", "print('{\"continue\":false,\"stopReason\":\"halt-compaction\"}')"]}),
     ] {
         f.write(
             &f.home.join("hooks.json"),
@@ -1294,7 +1295,10 @@ async fn stop_and_pre_compact_on_failure_block_stop_and_cancel_while_ignore_cont
             .before_compact(&compaction_context(&f), CancellationToken::new())
             .await
             .unwrap();
-        assert!(matches!(outcome, CompactionOutcome::Cancel));
+        assert!(matches!(
+            outcome,
+            CompactionOutcome::Stop(ref reason) if !reason.trim().is_empty()
+        ));
     }
 
     f.write(
@@ -1360,7 +1364,34 @@ async fn pending_tool_outcomes_are_scoped_to_turn_and_cleared_on_lifecycle_bound
     tool.after(&call(), &tool_out, ctx_for("turn-1"))
         .await
         .unwrap();
-    let mismatched = lifecycle
+    tool.before(&call(), ctx_for("side-1")).await.unwrap();
+    tool.after(&call(), &tool_out, ctx_for("side-1"))
+        .await
+        .unwrap();
+    tool.before(&call(), ctx_for("turn-2")).await.unwrap();
+    tool.after(&call(), &tool_out, ctx_for("turn-2"))
+        .await
+        .unwrap();
+
+    let mut side_life = life_for("side-1");
+    side_life.transcript_path = None;
+    let side_drain = lifecycle
+        .on_event(
+            &LifecycleEvent::BeforeSideRequest,
+            &side_life,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(side_drain.context, vec!["ctx-side-1"]);
+    assert!(
+        side_drain
+            .stop
+            .as_deref()
+            .is_some_and(|msg| msg.contains("stop-side-1"))
+    );
+
+    let turn2_drain = lifecycle
         .on_event(
             &LifecycleEvent::BeforeRequest,
             &life_for("turn-2"),
@@ -1368,66 +1399,217 @@ async fn pending_tool_outcomes_are_scoped_to_turn_and_cleared_on_lifecycle_bound
         )
         .await
         .unwrap();
-    assert!(mismatched.context.is_empty(), "{:?}", mismatched.context);
-    assert!(mismatched.stop.is_none(), "{:?}", mismatched.stop);
+    assert_eq!(turn2_drain.context, vec!["ctx-turn-2"]);
+    assert!(
+        turn2_drain
+            .stop
+            .as_deref()
+            .is_some_and(|msg| msg.contains("stop-turn-2"))
+    );
+
+    let turn1_preserved = lifecycle
+        .on_event(
+            &LifecycleEvent::BeforeRequest,
+            &life_for("turn-1"),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(turn1_preserved.context, vec!["ctx-turn-1"]);
+    assert!(
+        turn1_preserved
+            .stop
+            .as_deref()
+            .is_some_and(|msg| msg.contains("stop-turn-1")),
+        "{:?}",
+        turn1_preserved.stop
+    );
 
     tool.before(&call(), ctx_for("turn-1")).await.unwrap();
     tool.after(&call(), &tool_out, ctx_for("turn-1"))
         .await
         .unwrap();
-    tool.after(&call(), &tool_out, ctx_for("turn-2"))
+    tool.before(&call(), ctx_for("side-1")).await.unwrap();
+    tool.after(&call(), &tool_out, ctx_for("side-1"))
         .await
         .unwrap();
-    let replaced = lifecycle
+    let user_input = LifecycleEvent::UserInput {
+        content: vec![InputContent::Text {
+            text: "steer".into(),
+        }],
+    };
+    lifecycle
+        .on_event(&user_input, &life_for("turn-1"), CancellationToken::new())
+        .await
+        .unwrap();
+    let same_turn = lifecycle
         .on_event(
             &LifecycleEvent::BeforeRequest,
-            &life_for("turn-2"),
+            &life_for("turn-1"),
             CancellationToken::new(),
         )
         .await
         .unwrap();
-    assert!(replaced.context.is_empty(), "{:?}", replaced.context);
+    assert_eq!(same_turn.context, vec!["ctx-turn-1"]);
     assert!(
-        replaced
+        same_turn
             .stop
             .as_deref()
-            .is_some_and(|msg| msg.contains("stop-turn-2") && !msg.contains("stop-turn-1")),
+            .is_some_and(|msg| msg.contains("stop-turn-1")),
         "{:?}",
-        replaced.stop
+        same_turn.stop
+    );
+
+    tool.before(&call(), ctx_for("turn-1")).await.unwrap();
+    tool.after(&call(), &tool_out, ctx_for("turn-1"))
+        .await
+        .unwrap();
+    lifecycle
+        .on_event(&user_input, &life_for("turn-2"), CancellationToken::new())
+        .await
+        .unwrap();
+    let pruned_turn1 = lifecycle
+        .on_event(
+            &LifecycleEvent::BeforeRequest,
+            &life_for("turn-1"),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(pruned_turn1.context.is_empty() && pruned_turn1.stop.is_none());
+    let kept_side = lifecycle
+        .on_event(
+            &LifecycleEvent::BeforeSideRequest,
+            &side_life,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(kept_side.context, vec!["ctx-side-1"]);
+    assert!(
+        kept_side
+            .stop
+            .as_deref()
+            .is_some_and(|msg| msg.contains("stop-side-1"))
+    );
+
+    tool.before(&call(), ctx_for("turn-1")).await.unwrap();
+    tool.after(&call(), &tool_out, ctx_for("turn-1"))
+        .await
+        .unwrap();
+    tool.before(&call(), ctx_for("side-1")).await.unwrap();
+    tool.after(&call(), &tool_out, ctx_for("side-1"))
+        .await
+        .unwrap();
+    lifecycle
+        .on_event(
+            &LifecycleEvent::BeforeStop {
+                active: false,
+                last_message: Some("done".into()),
+            },
+            &life_for("turn-1"),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let stopped_turn1 = lifecycle
+        .on_event(
+            &LifecycleEvent::BeforeRequest,
+            &life_for("turn-1"),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(stopped_turn1.context.is_empty() && stopped_turn1.stop.is_none());
+    let kept_side_after_stop = lifecycle
+        .on_event(
+            &LifecycleEvent::BeforeSideRequest,
+            &side_life,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(kept_side_after_stop.context, vec!["ctx-side-1"]);
+    assert!(
+        kept_side_after_stop
+            .stop
+            .as_deref()
+            .is_some_and(|msg| msg.contains("stop-side-1"))
     );
 
     for boundary in [
         LifecycleEvent::SessionStart { resumed: false },
-        LifecycleEvent::UserInput {
-            content: vec![InputContent::Text {
-                text: "next".into(),
-            }],
-        },
-        LifecycleEvent::BeforeStop {
-            active: false,
-            last_message: Some("done".into()),
-        },
         LifecycleEvent::SessionEnd,
     ] {
         tool.before(&call(), ctx_for("turn-1")).await.unwrap();
         tool.after(&call(), &tool_out, ctx_for("turn-1"))
             .await
             .unwrap();
+        tool.before(&call(), ctx_for("side-1")).await.unwrap();
+        tool.after(&call(), &tool_out, ctx_for("side-1"))
+            .await
+            .unwrap();
         lifecycle
             .on_event(&boundary, &life_for("turn-1"), CancellationToken::new())
             .await
             .unwrap();
-        let after_boundary = lifecycle
-            .on_event(
-                &LifecycleEvent::BeforeRequest,
-                &life_for("turn-1"),
-                CancellationToken::new(),
-            )
-            .await
-            .unwrap();
-        assert!(
-            after_boundary.context.is_empty() && after_boundary.stop.is_none(),
-            "boundary={boundary:?}: {after_boundary:?}"
-        );
+        for turn_id in ["turn-1", "side-1"] {
+            let after_boundary = lifecycle
+                .on_event(
+                    &LifecycleEvent::BeforeRequest,
+                    &life_for(turn_id),
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+            assert!(
+                after_boundary.context.is_empty() && after_boundary.stop.is_none(),
+                "boundary={boundary:?} turn_id={turn_id}: {after_boundary:?}"
+            );
+        }
     }
+}
+
+#[test]
+fn rejects_conflicting_async_and_on_failure_block_at_load_time() {
+    let f = Fixture::new();
+    let project_hooks = f.cwd.join(".agents/hooks.json");
+    std::fs::create_dir_all(project_hooks.parent().unwrap()).unwrap();
+    std::fs::write(
+        &project_hooks,
+        json!({"hooks": {
+            "PostToolUse": [{"hooks": [
+                {"type": "command", "command": "echo bad-post", "async": true, "onFailure": "block"},
+                {"type": "command", "command": "echo good-post", "onFailure": "block"}
+            ]}],
+            "Stop": [{"hooks": [
+                {"type": "command", "command": "echo bad-stop", "async": true, "onFailure": "block"}
+            ]}]
+        }})
+        .to_string(),
+    )
+    .unwrap();
+
+    let loaded = f.load(true);
+    assert_eq!(loaded.hooks().len(), 1, "{:?}", loaded.hooks());
+    assert_eq!(loaded.hooks()[0].command, "echo good-post");
+    assert_eq!(loaded.diagnostics.len(), 2, "{:?}", loaded.diagnostics);
+    for (event_name, diag) in [
+        ("PostToolUse", &loaded.diagnostics[0]),
+        ("Stop", &loaded.diagnostics[1]),
+    ] {
+        assert!(
+            diag.contains(&project_hooks.display().to_string()),
+            "{diag}"
+        );
+        assert!(diag.contains(event_name), "{diag}");
+        assert!(diag.contains("async") && diag.contains("block"), "{diag}");
+    }
+
+    let err = trust(&f.cwd, &f.home, &CancellationToken::new()).unwrap_err();
+    assert!(
+        err.0.contains("PostToolUse") && err.0.contains("Stop"),
+        "{}",
+        err.0
+    );
 }

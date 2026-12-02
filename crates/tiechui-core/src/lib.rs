@@ -825,22 +825,8 @@ impl SessionActor {
             }
             match submission.op {
                 Op::Compact { ref instructions } => {
-                    let instructions = instructions.clone();
-                    self.open_turn(&submission.id, None);
-                    let succeeded = self
-                        .compact(CompactionReason::Manual, instructions, false)
+                    self.run_manual_compact(&submission.id, instructions.clone())
                         .await?;
-                    self.complete(if self.cancel.is_cancelled() {
-                        TurnStatus::Interrupted
-                    } else if succeeded {
-                        TurnStatus::Completed
-                    } else {
-                        TurnStatus::Failed
-                    })
-                    .await;
-                    if let Some(navigation) = self.navigation.take() {
-                        self.control(navigation).await?;
-                    }
                 }
                 Op::Retry => {
                     if let Some(message) = self.retry_blocked() {
@@ -870,6 +856,31 @@ impl SessionActor {
                 }
                 _ => self.control(submission).await?,
             }
+        }
+        Ok(())
+    }
+
+    async fn run_manual_compact(
+        &mut self,
+        submission_id: &SubmissionId,
+        instructions: Option<String>,
+    ) -> Result<(), String> {
+        self.open_turn(submission_id, None);
+        let outcome = self
+            .compact(CompactionReason::Manual, instructions, false)
+            .await?;
+        let status = match outcome {
+            _ if self.cancel.is_cancelled() => TurnStatus::Interrupted,
+            compaction::CompactOutcome::Compacted => TurnStatus::Completed,
+            compaction::CompactOutcome::Stopped(message) => {
+                self.emit(EventKind::Error { message });
+                TurnStatus::Failed
+            }
+            compaction::CompactOutcome::NotCompacted => TurnStatus::Failed,
+        };
+        self.complete(status).await;
+        if let Some(navigation) = self.navigation.take() {
+            self.control(navigation).await?;
         }
         Ok(())
     }

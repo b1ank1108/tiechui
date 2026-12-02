@@ -7,6 +7,7 @@ mod runner;
 pub use config::{Handler, Hook, OnFailure, approve, edit, trust};
 pub use output::Outcome;
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -73,31 +74,6 @@ pub struct HooksModule {
     pub diagnostics: Vec<String>,
 }
 
-#[derive(Default)]
-struct PendingOutcome {
-    turn_id: Option<String>,
-    outcome: Outcome,
-}
-
-impl PendingOutcome {
-    fn for_turn(&mut self, turn_id: &str) -> &mut Outcome {
-        if self.turn_id.as_deref() != Some(turn_id) {
-            self.turn_id = Some(turn_id.to_owned());
-            self.outcome = Outcome::default();
-        }
-        &mut self.outcome
-    }
-
-    fn take_for_turn(&mut self, turn_id: &str) -> Outcome {
-        let taken = std::mem::take(self);
-        if taken.turn_id.as_deref() == Some(turn_id) {
-            taken.outcome
-        } else {
-            Outcome::default()
-        }
-    }
-}
-
 struct Runtime {
     hooks: Vec<Hook>,
     permission_mode: tiechui_plugin_api::SharedPermissionMode,
@@ -105,7 +81,7 @@ struct Runtime {
     tasks: Mutex<JoinSet<Outcome>>,
     limit: Arc<Semaphore>,
     shutdown: CancellationToken,
-    pending: Mutex<PendingOutcome>,
+    pending: Mutex<BTreeMap<String, Outcome>>,
 }
 
 impl HooksModule {
@@ -131,7 +107,7 @@ impl HooksModule {
                 tasks: Mutex::new(JoinSet::new()),
                 limit: Arc::new(Semaphore::new(8)),
                 shutdown: CancellationToken::new(),
-                pending: Mutex::new(PendingOutcome::default()),
+                pending: Mutex::new(BTreeMap::new()),
             }),
             diagnostics,
         })
@@ -337,12 +313,19 @@ impl Runtime {
         input["tool_input"] = call.arguments.clone();
         Ok(input)
     }
-    fn clear_pending(&self) -> Result<(), ToolError> {
-        *self
+    fn take_pending_for_turn(&self, turn_id: &str) -> Result<LifecycleOutcome, ToolError> {
+        let pending = self
             .pending
             .lock()
-            .map_err(|_| ToolError("Hook context unavailable".into()))? = PendingOutcome::default();
-        Ok(())
+            .map_err(|_| ToolError("Hook context unavailable".into()))?
+            .remove(turn_id)
+            .unwrap_or_default();
+        Ok(LifecycleOutcome {
+            context: pending.context,
+            stop: pending.stop,
+            block: None,
+            diagnostics: pending.diagnostics,
+        })
     }
 
     fn drain_before_request(&self, turn_id: &str) -> Result<LifecycleOutcome, ToolError> {
@@ -350,7 +333,8 @@ impl Runtime {
             .pending
             .lock()
             .map_err(|_| ToolError("Hook context unavailable".into()))?
-            .take_for_turn(turn_id);
+            .remove(turn_id)
+            .unwrap_or_default();
         let mut tasks = self
             .tasks
             .lock()
@@ -364,6 +348,32 @@ impl Runtime {
             block: None,
             diagnostics: pending.diagnostics,
         })
+    }
+
+    fn update_pending_for_event(
+        &self,
+        event: &LifecycleEvent,
+        turn_id: &str,
+    ) -> Result<(), ToolError> {
+        let mut pending = self
+            .pending
+            .lock()
+            .map_err(|_| ToolError("Hook context unavailable".into()))?;
+        match event {
+            LifecycleEvent::SessionStart { .. } | LifecycleEvent::SessionEnd => pending.clear(),
+            LifecycleEvent::BeforeStop { .. } => {
+                pending.remove(turn_id);
+            }
+            LifecycleEvent::UserInput { .. } => {
+                pending.retain(|id, _| {
+                    id == turn_id || id.starts_with("side-") || id.starts_with("command-")
+                });
+            }
+            LifecycleEvent::BeforeCompaction { .. }
+            | LifecycleEvent::BeforeRequest
+            | LifecycleEvent::BeforeSideRequest => {}
+        }
+        Ok(())
     }
 }
 
@@ -421,12 +431,15 @@ impl ToolInterceptor for Runtime {
             )
             .await?;
         audit(&ctx, Event::PreToolUse, &outcome)?;
-        self.pending
-            .lock()
-            .map_err(|_| ToolError("Hook context unavailable".into()))?
-            .for_turn(&ctx.scope.turn_id.0)
-            .context
-            .extend(outcome.context);
+        if !outcome.context.is_empty() {
+            self.pending
+                .lock()
+                .map_err(|_| ToolError("Hook context unavailable".into()))?
+                .entry(ctx.scope.turn_id.0.clone())
+                .or_default()
+                .context
+                .extend(outcome.context);
+        }
         Ok(if let Some(reason) = outcome.block {
             BeforeToolCall::Deny(reason)
         } else if let Some(input) = outcome.updated_input {
@@ -462,7 +475,8 @@ impl ToolInterceptor for Runtime {
             self.pending
                 .lock()
                 .map_err(|_| ToolError("Hook context unavailable".into()))?
-                .for_turn(&ctx.scope.turn_id.0)
+                .entry(ctx.scope.turn_id.0.clone())
+                .or_default()
                 .stop
                 .get_or_insert(reason);
         }
@@ -502,6 +516,17 @@ impl ApprovalInterceptor for Runtime {
     }
 }
 
+fn prompt_text(content: &[InputContent]) -> String {
+    content
+        .iter()
+        .filter_map(|part| match part {
+            InputContent::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[async_trait]
 impl LifecycleInterceptor for Runtime {
     async fn on_event(
@@ -510,6 +535,9 @@ impl LifecycleInterceptor for Runtime {
         ctx: &LifecycleContext,
         cancel: CancellationToken,
     ) -> Result<LifecycleOutcome, ToolError> {
+        if matches!(event, LifecycleEvent::BeforeSideRequest) {
+            return self.take_pending_for_turn(&ctx.turn_id);
+        }
         *self
             .context
             .lock()
@@ -517,12 +545,12 @@ impl LifecycleInterceptor for Runtime {
         if matches!(event, LifecycleEvent::BeforeRequest) {
             return self.drain_before_request(&ctx.turn_id);
         }
-        if !matches!(event, LifecycleEvent::BeforeCompaction { .. }) {
-            self.clear_pending()?;
-        }
+        self.update_pending_for_event(event, &ctx.turn_id)?;
         let mut input = self.input(ctx);
         let (event, matcher) = match event {
-            LifecycleEvent::BeforeRequest => unreachable!("handled above"),
+            LifecycleEvent::BeforeRequest | LifecycleEvent::BeforeSideRequest => {
+                unreachable!("handled above")
+            }
             LifecycleEvent::SessionStart { resumed } => {
                 input.as_object_mut().map(|map| map.remove("turn_id"));
                 let source = if *resumed { "resume" } else { "startup" };
@@ -530,16 +558,7 @@ impl LifecycleInterceptor for Runtime {
                 (Event::SessionStart, Some(source))
             }
             LifecycleEvent::UserInput { content } => {
-                input["prompt"] = json!(
-                    content
-                        .iter()
-                        .filter_map(|part| match part {
-                            InputContent::Text { text } => Some(text.as_str()),
-                            _ => None,
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                );
+                input["prompt"] = json!(prompt_text(content));
                 (Event::UserPromptSubmit, None)
             }
             LifecycleEvent::BeforeCompaction { automatic } => {
@@ -599,8 +618,8 @@ impl tiechui_plugin_api::Compactor for Runtime {
                 cancel,
             )
             .await?;
-        Ok(if outcome.stop.is_some() || outcome.block.is_some() {
-            tiechui_plugin_api::CompactionOutcome::Cancel
+        Ok(if let Some(reason) = outcome.stop.or(outcome.block) {
+            tiechui_plugin_api::CompactionOutcome::Stop(reason)
         } else {
             tiechui_plugin_api::CompactionOutcome::Continue
         })

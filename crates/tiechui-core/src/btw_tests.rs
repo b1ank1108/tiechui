@@ -626,3 +626,43 @@ async fn interrupting_side_turn_while_main_idle_cancels_btw_and_withdraws_approv
     assert_eq!(h.tool.runs.load(Ordering::SeqCst), 0);
     h.stop().await;
 }
+
+#[tokio::test]
+async fn side_post_tool_use_on_failure_block_stops_before_next_model_request() {
+    let (_root, _cwd, hooks) = super::hooks_tests::load_hooks(json!({
+        "PostToolUse": [{"hooks": [{
+            "type": "command",
+            "command": "python3",
+            "args": ["-c", "import sys; sys.stderr.write('btw-post-guard-boom'); sys.exit(1)"],
+            "onFailure": "block"
+        }]}]
+    }));
+    let mut h = Harness::with_contributions(
+        vec![reply(vec![call("side_hooked")]), answer("SHOULD_NOT_RUN")],
+        Arc::new(BoundedRetry::default()),
+        json!({"type":"object","properties":{"value":{"type":"string"}},"required":["value"]}),
+        |registry| {
+            tiechui_module_btw::BtwModule
+                .register(registry, &ModuleConfig::default())
+                .unwrap();
+            hooks.register(registry, &ModuleConfig::default()).unwrap();
+        },
+    )
+    .await;
+
+    command(&mut h, "Run the side probe.").await;
+    h.request().await;
+    let settled = side(&mut h, |view| !view.busy).await;
+    let reply_msg = settled.messages.last().unwrap();
+    assert!(!reply_msg.complete, "{reply_msg:?}");
+    assert!(
+        reply_msg
+            .error
+            .as_deref()
+            .is_some_and(|err| err.contains("btw-post-guard-boom")),
+        "{reply_msg:?}"
+    );
+    assert_eq!(h.tool.runs.load(Ordering::SeqCst), 1);
+    assert!(h.requests.try_recv().is_err());
+    h.stop().await;
+}

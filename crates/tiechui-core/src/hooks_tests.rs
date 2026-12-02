@@ -85,7 +85,7 @@ fn quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
-fn load_hooks(hooks: serde_json::Value) -> (tempfile::TempDir, PathBuf, HooksModule) {
+pub(super) fn load_hooks(hooks: serde_json::Value) -> (tempfile::TempDir, PathBuf, HooksModule) {
     let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
     let cwd = root.path().canonicalize().unwrap();
     let home = cwd.join("TIECHUI_HOME");
@@ -666,4 +666,201 @@ async fn post_tool_use_pending_stop_does_not_leak_into_next_turn_after_budget_st
         matches!(&event.event, EventKind::Error { message } if message.contains("stale-turn1-stop"))
     }));
     h.stop().await;
+}
+
+#[tokio::test]
+async fn post_tool_use_on_failure_block_survives_same_turn_steering() {
+    let (_root, _cwd, module) = load_hooks(json!({
+        "PostToolUse": [{"hooks": [{
+            "type": "command",
+            "command": "python3",
+            "args": ["-c", "import sys; sys.stderr.write('steer-post-boom'); sys.exit(1)"],
+            "onFailure": "block"
+        }]}]
+    }));
+    let mut h = hooks_harness(
+        vec![reply(vec![call("steered-call")]), answer("should-not-run")],
+        json!({"type":"object","properties":{"value":{"type":"string"}},"required":["value"]}),
+        &module,
+    )
+    .await;
+    let release = h.gate_tool("steered-call");
+    h.input("run tool", InputDelivery::FollowUp).await;
+    h.request().await;
+    recv(&mut h.started).await;
+    h.input("steer while running", InputDelivery::Steer).await;
+    h.until(
+        |event| matches!(event, EventKind::QueueUpdated { steering, .. } if !steering.is_empty()),
+    )
+    .await;
+    release.send(()).unwrap();
+    h.end(TurnStatus::Completed).await;
+    assert_eq!(h.tool.runs.load(Ordering::SeqCst), 1);
+    assert!(h.requests.try_recv().is_err());
+    assert!(h.seen.iter().any(|event| {
+        matches!(&event.event, EventKind::Error { message } if message.contains("steer-post-boom"))
+    }));
+    h.stop().await;
+}
+
+fn high_usage_tool_step(id: &str) -> Script {
+    Script::events(vec![
+        StreamEvent::ContentComplete {
+            index: 0,
+            content: call(id),
+        },
+        StreamEvent::Finish {
+            reason: StopReason::ToolUse,
+            usage: Usage {
+                input: 9500,
+                output: 20,
+                ..Default::default()
+            },
+        },
+    ])
+}
+
+async fn threshold_compaction_harness(
+    scripts: Vec<Script>,
+    configure: impl FnOnce(&mut Registry),
+) -> Harness {
+    Harness::with_compaction(
+        scripts,
+        Arc::new(BoundedRetry {
+            max_retries: 0,
+            initial_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+        }),
+        json!({"type":"object","properties":{"value":{"type":"string"}},"required":["value"]}),
+        configure,
+        tiechui_plugin_api::CompactionConfig {
+            enabled: true,
+            reserve_tokens: 1000,
+            keep_recent_tokens: 30,
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+async fn seed_history_turn(h: &mut Harness) {
+    h.input(
+        &"prior conversation context ".repeat(40),
+        InputDelivery::FollowUp,
+    )
+    .await;
+    h.request().await;
+    h.end(TurnStatus::Completed).await;
+}
+
+#[tokio::test]
+async fn pre_compact_on_failure_block_stops_turn_during_threshold_auto_compaction() {
+    let (_root, _cwd, module) = load_hooks(json!({
+        "PreCompact": [{"hooks": [{
+            "type": "command",
+            "command": "python3",
+            "args": ["-c", "import sys; sys.stderr.write('precompact-guard-boom'); sys.exit(1)"],
+            "onFailure": "block"
+        }]}]
+    }));
+    let mut h = threshold_compaction_harness(
+        vec![
+            answer("seed reply"),
+            high_usage_tool_step("compact-step"),
+            answer("must-not-run"),
+        ],
+        |registry| module.register(registry, &ModuleConfig::default()).unwrap(),
+    )
+    .await;
+    seed_history_turn(&mut h).await;
+    h.input(&"trigger tool step ".repeat(10), InputDelivery::FollowUp)
+        .await;
+    h.request().await;
+    h.end(TurnStatus::Completed).await;
+    assert_eq!(h.tool.runs.load(Ordering::SeqCst), 1);
+    assert!(h.requests.try_recv().is_err());
+    assert!(h.seen.iter().any(|ev| matches!(
+        &ev.event,
+        EventKind::CompactionEnded {
+            reason: CompactionReason::Threshold,
+            aborted: false,
+            error: Some(err),
+            ..
+        } if err.contains("precompact-guard-boom")
+    )));
+    assert!(h.seen.iter().any(|ev| matches!(
+        &ev.event,
+        EventKind::Error { message } if message.contains("precompact-guard-boom")
+    )));
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn pre_compact_ignore_and_cancel_continue_turn_during_threshold_auto_compaction() {
+    let (_root, _cwd, module) = load_hooks(json!({
+        "PreCompact": [{"hooks": [{
+            "type": "command",
+            "command": "python3",
+            "args": ["-c", "import sys; sys.stderr.write('ignored-precompact'); sys.exit(1)"],
+            "onFailure": "ignore"
+        }]}]
+    }));
+    let mut ignored = threshold_compaction_harness(
+        vec![
+            answer("seed reply"),
+            high_usage_tool_step("ignore-step"),
+            answer("## Goal\nAuto summary"),
+            answer("second-request-ok"),
+        ],
+        |registry| module.register(registry, &ModuleConfig::default()).unwrap(),
+    )
+    .await;
+    seed_history_turn(&mut ignored).await;
+    ignored
+        .input(&"trigger tool step ".repeat(10), InputDelivery::FollowUp)
+        .await;
+    ignored.request().await;
+    ignored.request().await;
+    ignored.request().await;
+    ignored.end(TurnStatus::Completed).await;
+    assert!(ignored.requests.try_recv().is_err());
+    ignored.stop().await;
+
+    struct CancelCompactor;
+    #[async_trait]
+    impl tiechui_plugin_api::Compactor for CancelCompactor {
+        async fn before_compact(
+            &self,
+            _: &tiechui_plugin_api::CompactionContext,
+            _: CancellationToken,
+        ) -> Result<tiechui_plugin_api::CompactionOutcome, ToolError> {
+            Ok(tiechui_plugin_api::CompactionOutcome::Cancel)
+        }
+    }
+    let mut cancelled = threshold_compaction_harness(
+        vec![
+            answer("seed reply"),
+            high_usage_tool_step("cancel-step"),
+            answer("continued-after-cancel"),
+        ],
+        |registry| registry.register_compactor(Arc::new(CancelCompactor)),
+    )
+    .await;
+    seed_history_turn(&mut cancelled).await;
+    cancelled
+        .input(&"trigger tool step ".repeat(10), InputDelivery::FollowUp)
+        .await;
+    cancelled.request().await;
+    cancelled.request().await;
+    cancelled.end(TurnStatus::Completed).await;
+    assert!(cancelled.seen.iter().any(|ev| matches!(
+        &ev.event,
+        EventKind::CompactionEnded {
+            reason: CompactionReason::Threshold,
+            aborted: true,
+            error: None,
+            ..
+        }
+    )));
+    cancelled.stop().await;
 }

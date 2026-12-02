@@ -25,7 +25,19 @@ struct Host {
     branch: BranchView,
     lifetime: CancellationToken,
 }
+fn scope_turn_id(scope: &str) -> String {
+    if scope.starts_with("side-") {
+        scope.to_owned()
+    } else {
+        format!("command-{scope}")
+    }
+}
+
 impl Host {
+    fn is_aborted(&self, cancel: &CancellationToken) -> bool {
+        cancel.is_cancelled() || self.lifetime.is_cancelled()
+    }
+
     fn send(&self, request: Request) -> Result<(), ToolError> {
         let request = match self.epoch {
             Some(epoch) => Request::Scoped(epoch, Box::new(request)),
@@ -63,7 +75,7 @@ impl CommandHost for Host {
         mut call: ToolCall,
         cancel: CancellationToken,
     ) -> Result<ToolOutput, ToolError> {
-        if cancel.is_cancelled() || self.lifetime.is_cancelled() {
+        if self.is_aborted(&cancel) {
             return Err(ToolError("Operation aborted".into()));
         }
         call.id = format!("command-{scope}-{}", call.id);
@@ -100,11 +112,7 @@ impl CommandHost for Host {
             epoch: self.epoch.unwrap_or(SessionEpoch(0)),
             scope: ExecutionScope {
                 thread_id: ThreadId(self.branch.session_id.clone()),
-                turn_id: if scope.starts_with("side-") {
-                    TurnId(scope.to_owned())
-                } else {
-                    TurnId(format!("command-{scope}"))
-                },
+                turn_id: TurnId(scope_turn_id(scope)),
             },
             origin: Default::default(),
         };
@@ -161,6 +169,41 @@ impl CommandHost for Host {
                 Ok(event)
             })
             .boxed())
+    }
+
+    async fn before_request(
+        &self,
+        scope: &str,
+        cancel: CancellationToken,
+    ) -> Result<tiechui_plugin_api::LifecycleOutcome, ToolError> {
+        if self.is_aborted(&cancel) {
+            return Err(ToolError("Operation aborted".into()));
+        }
+        let ctx = tiechui_plugin_api::LifecycleContext {
+            session_id: self.branch.session_id.clone(),
+            turn_id: scope_turn_id(scope),
+            cwd: self.branch.cwd.clone(),
+            transcript_path: None,
+            model: self
+                .model
+                .as_ref()
+                .map(|m| m.model.id.clone())
+                .unwrap_or_default(),
+        };
+        let mut merged = tiechui_plugin_api::LifecycleOutcome::default();
+        for interceptor in self.registry.lifecycle_interceptors() {
+            if self.is_aborted(&cancel) {
+                return Err(ToolError("Operation aborted".into()));
+            }
+            let out = interceptor
+                .on_event(&LifecycleEvent::BeforeSideRequest, &ctx, cancel.clone())
+                .await?;
+            merged.context.extend(out.context);
+            merged.diagnostics.extend(out.diagnostics);
+            merged.stop = merged.stop.or(out.stop);
+            merged.block = merged.block.or(out.block);
+        }
+        Ok(merged)
     }
 
     async fn ask(
