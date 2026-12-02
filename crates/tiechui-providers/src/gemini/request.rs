@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
-use tiechui_config::{ModelConfig, Thinking};
+use tiechui_config::{ModelConfig, Thinking, ThinkingLevel, ThinkingLevelValue};
 use tiechui_model::{
     Content, Message, ModelRequest, OpaqueData, ReasoningLevel, Role, ToolCall, ToolResult,
     ToolSpec,
@@ -53,6 +53,22 @@ enum ThinkingInput<'a> {
     Default(ReasoningLevel),
 }
 
+fn encode_unmapped_off_thinking(model: &ModelConfig) -> Option<Value> {
+    let off_unsupported = matches!(
+        model
+            .thinking_levels
+            .as_ref()
+            .and_then(|map| map.get(&ThinkingLevel::Off)),
+        Some(ThinkingLevelValue::Unsupported(_))
+    );
+    (model.thinking == Thinking::Budget && !off_unsupported).then(|| {
+        json!({
+            "includeThoughts": false,
+            "thinkingBudget": 0,
+        })
+    })
+}
+
 fn encode_thinking(
     request: &ModelRequest,
     model: &ModelConfig,
@@ -70,7 +86,7 @@ fn encode_thinking(
     ) {
         (Some(wire), _) => ThinkingInput::Mapped(wire),
         (None, Some(level)) => ThinkingInput::Default(level),
-        (None, None) => return Ok(None),
+        (None, None) => return Ok(encode_unmapped_off_thinking(model)),
     };
     encode_enabled_thinking(request, model, source, max_output).map(Some)
 }

@@ -112,6 +112,18 @@ fn endpoint_urls_handle_default_versions_vertex_gateways_and_exact_hash() {
             AuthKind::ApiKey,
         ),
         (
+            "https://gateway.example/v1beta1",
+            "https://gateway.example/v1beta1/models/gemini-2.5-pro:streamGenerateContent?alt=sse",
+            "https://gateway.example/v1beta1/models?pageSize=1000",
+            AuthKind::ApiKey,
+        ),
+        (
+            "https://us-central1-aiplatform.googleapis.com/v1beta1",
+            "https://us-central1-aiplatform.googleapis.com/v1beta1/models/gemini-2.5-pro:streamGenerateContent?alt=sse",
+            "https://us-central1-aiplatform.googleapis.com/v1beta1/models?pageSize=1000",
+            AuthKind::Bearer,
+        ),
+        (
             "https://gateway.example/v1",
             "https://gateway.example/v1/models/gemini-2.5-pro:streamGenerateContent?alt=sse",
             "https://gateway.example/v1/models?pageSize=1000",
@@ -493,7 +505,13 @@ fn first_turn_encodes_system_images_tools_and_forbid_tools() {
             ]
         }])
     );
-    assert_eq!(body["generationConfig"], json!({"maxOutputTokens": 2048}));
+    assert_eq!(
+        body["generationConfig"],
+        json!({
+            "maxOutputTokens": 2048,
+            "thinkingConfig": {"includeThoughts": false, "thinkingBudget": 0}
+        })
+    );
     assert!(body.get("toolConfig").is_none());
     assert_eq!(
         body["tools"][0]["functionDeclarations"][0]["parametersJsonSchema"],
@@ -642,7 +660,19 @@ fn thinking_config_covers_budget_adaptive_mappings_and_refit() {
     model.max_output = 32_000;
 
     let body = crate::gemini::request::encode(&gemini_request(), model).unwrap();
-    assert!(body["generationConfig"].get("thinkingConfig").is_none());
+    assert_eq!(
+        body["generationConfig"]["thinkingConfig"],
+        json!({"includeThoughts": false, "thinkingBudget": 0})
+    );
+
+    model.thinking_levels = Some(BTreeMap::from([(L::Off, V::Unsupported(UnsupportedLevel))]));
+    let always_on_body = crate::gemini::request::encode(&gemini_request(), model).unwrap();
+    assert!(
+        always_on_body["generationConfig"]
+            .get("thinkingConfig")
+            .is_none()
+    );
+    model.thinking_levels = None;
 
     for (level, expected_budget) in [
         (ReasoningLevel::Minimal, 1024),
@@ -746,13 +776,13 @@ fn thinking_config_covers_budget_adaptive_mappings_and_refit() {
     }
 
     model.thinking_levels = Some(BTreeMap::from([
-        (L::Off, V::Wire("low".into())),
+        (L::Off, V::Wire("minimal".into())),
         (L::Xhigh, V::Wire("xhigh".into())),
         (L::Max, V::Wire("  ".into())),
     ]));
     assert_eq!(
         crate::gemini::request::encode(&gemini_request(), model).unwrap()["generationConfig"]["thinkingConfig"],
-        json!({"includeThoughts": false, "thinkingLevel": "LOW"})
+        json!({"includeThoughts": false, "thinkingLevel": "MINIMAL"})
     );
     let mut xhigh = gemini_request();
     xhigh.reasoning = Some(ReasoningLevel::Xhigh);
@@ -1392,6 +1422,92 @@ async fn call_id_synthesis_avoids_collisions_across_turns_and_duplicates() {
     );
     assert!(matches!(
         events.last(),
+        Some(Ok(StreamEvent::Finish {
+            reason: StopReason::ToolUse,
+            ..
+        }))
+    ));
+}
+
+#[tokio::test]
+async fn retry_after_omitted_partial_tool_call_does_not_reuse_call_id() {
+    let server = MockServer::start().await;
+    let truncated_sse = sse_data(json!({
+        "candidates": [{
+            "content": {
+                "role": "model",
+                "parts": [
+                    {"functionCall": {"name": "read", "args": {"path": "a.txt"}}}
+                ]
+            }
+        }]
+    }));
+    let retry_sse = sse_data(json!({
+        "candidates": [{
+            "content": {
+                "role": "model",
+                "parts": [
+                    {"functionCall": {"name": "read", "args": {"path": "a.txt"}}}
+                ]
+            },
+            "finishReason": "STOP"
+        }],
+        "usageMetadata": {"promptTokenCount": 12, "candidatesTokenCount": 4}
+    }));
+    let attempt = AtomicUsize::new(0);
+    Mock::given(method("POST"))
+        .and(path("/v1beta/models/gemini-2.5-pro:streamGenerateContent"))
+        .and(query_param("alt", "sse"))
+        .and(header("x-goog-api-key", "fixture-key"))
+        .respond_with(move |_: &wiremock::Request| {
+            let body = if attempt.fetch_add(1, Ordering::SeqCst) == 0 {
+                truncated_sse.clone()
+            } else {
+                retry_sse.clone()
+            };
+            ResponseTemplate::new(200).set_body_raw(body, "text/event-stream")
+        })
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    let provider = gemini_provider(Some(&server.uri()));
+    let mut req = gemini_request();
+    req.tools = vec![tool("read")];
+    let tool_call_ids = |events: &[Result<StreamEvent, ProviderError>]| -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                Ok(StreamEvent::ContentComplete {
+                    content: Content::ToolCall(call),
+                    ..
+                }) => Some(call.id.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+
+    let attempt1: Vec<_> = provider
+        .stream(req.clone(), CancellationToken::new())
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    assert_eq!(tool_call_ids(&attempt1), ["call_gemini_1"]);
+    assert_eq!(
+        attempt1.last().unwrap().as_ref().unwrap_err().kind,
+        ErrorKind::TransientNetwork
+    );
+
+    let attempt2: Vec<_> = provider
+        .stream(req, CancellationToken::new())
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    assert_eq!(tool_call_ids(&attempt2), ["call_gemini_2"]);
+    assert!(matches!(
+        attempt2.last(),
         Some(Ok(StreamEvent::Finish {
             reason: StopReason::ToolUse,
             ..

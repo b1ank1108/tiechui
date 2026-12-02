@@ -3,6 +3,8 @@ pub(crate) mod stream;
 
 use std::collections::BTreeSet;
 use std::future::Future;
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
@@ -153,6 +155,7 @@ fn normalize_base_path(url: &mut Url) {
 fn has_base_prefix(path: &str) -> bool {
     has_publishers_google(path)
         || path.ends_with("/v1beta")
+        || path.ends_with("/v1beta1")
         || path.ends_with("/v1")
         || path.ends_with("/v1alpha")
 }
@@ -326,6 +329,7 @@ pub(crate) async fn list_models(
 pub(crate) struct Gemini {
     transport: Transport,
     endpoint: Endpoint,
+    next_call_seq: Arc<AtomicU64>,
 }
 
 impl Gemini {
@@ -353,6 +357,7 @@ impl Gemini {
         Ok(Self {
             transport,
             endpoint,
+            next_call_seq: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -389,7 +394,7 @@ impl ModelProvider for Gemini {
         let (response, delay) = send_stream(outgoing, &cancel).await?;
         Ok(crate::transport::stream(
             response,
-            stream::State::new(existing_call_ids),
+            stream::State::new(existing_call_ids, Arc::clone(&self.next_call_seq)),
             delay,
             cancel,
         ))

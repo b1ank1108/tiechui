@@ -776,7 +776,7 @@ export type ProtocolMessage = Submission | Event | JsonRpcMessage;
 
 export type ProviderEntry = { name: string, 
 /**
- * `anthropic-messages`, `openai-completions` or `openai-responses`.
+ * `anthropic-messages`, `openai-completions`, `openai-responses` or `google-gemini`.
  */
 wire: string, base_url: string | null, 
 /**

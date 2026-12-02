@@ -1206,7 +1206,7 @@ async fn both_wires_keep_partial_usage_on_cut_and_cancel_without_counting_finish
                     Wire::AnthropicMessages => fixture.split("event: message_stop").next().unwrap(),
                     Wire::OpenaiCompletions => fixture.split("data: [DONE]").next().unwrap(),
                     Wire::OpenaiResponses | Wire::GoogleGemini => {
-                        unreachable!("Responses and Gemini usage arrives only at completion")
+                        unreachable!("Responses and Gemini fixtures emit usage only at completion")
                     }
                 },
             }

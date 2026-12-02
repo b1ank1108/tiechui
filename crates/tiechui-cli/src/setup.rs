@@ -24,6 +24,17 @@ const FORMATS: [(&str, Wire); 4] = [
     ("Google Gemini", Wire::GoogleGemini),
 ];
 
+fn api_address_hint(wire: Wire) -> &'static str {
+    match wire {
+        Wire::GoogleGemini => {
+            "/v1beta and the Gemini model path are added (or /models if a version/Vertex path is present); end with # to use the address exactly."
+        }
+        Wire::AnthropicMessages | Wire::OpenaiCompletions | Wire::OpenaiResponses => {
+            "/v1 and the API path are added; end with # to use the address exactly."
+        }
+    }
+}
+
 /// `chui setup`.
 pub(crate) async fn command() -> i32 {
     use std::io::IsTerminal;
@@ -83,9 +94,10 @@ pub(crate) async fn run(paths: &ConfigPaths) -> Result<Option<String>, String> {
         else {
             return Ok(None);
         };
+        let wire = FORMATS[format].1;
         let Some(url) = text(
             "API address",
-            vec!["/v1 and the API path are added; end with # to use the address exactly.".into()],
+            vec![api_address_hint(wire).into()],
             "",
             false,
             |url| {
@@ -102,7 +114,7 @@ pub(crate) async fn run(paths: &ConfigPaths) -> Result<Option<String>, String> {
         };
         let name = unique(host_name(&url), &taken);
         let mut config = ProviderConfig {
-            wire: FORMATS[format].1,
+            wire,
             base_url: Some(url.clone()),
             api_key,
             api_key_env,
@@ -757,6 +769,10 @@ mod tests {
                 "Models"
             ]
         );
+        assert_eq!(
+            asked[1].body,
+            vec![api_address_hint(Wire::OpenaiCompletions)]
+        );
         assert!(
             raw.contains("thinking_levels = { minimal = false, max = \"max\" }"),
             "{raw}"
@@ -886,7 +902,8 @@ mod tests {
         ]);
 
         let selected = run(&paths).await.unwrap();
-        let _ = take_asked();
+        let asked = take_asked();
+        assert_eq!(asked[1].body, vec![api_address_hint(Wire::GoogleGemini)]);
         assert_eq!(selected.as_deref(), Some("local/gemini-2.5-pro"));
         let raw = std::fs::read_to_string(paths.providers()).unwrap();
         assert!(raw.contains("wire = \"google-gemini\""), "{raw}");

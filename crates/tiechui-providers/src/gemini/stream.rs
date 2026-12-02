@@ -1,4 +1,6 @@
 use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -269,7 +271,7 @@ struct OpenBlock {
 
 pub(crate) struct State {
     used_call_ids: BTreeSet<String>,
-    next_call_seq: u64,
+    next_call_seq: Arc<AtomicU64>,
     next_index: u32,
     open: Option<OpenBlock>,
     has_tool_calls: bool,
@@ -317,10 +319,10 @@ fn map_finish_reason(reason: &str) -> Result<StopReason, ProviderError> {
 }
 
 impl State {
-    pub(crate) fn new(existing_call_ids: BTreeSet<String>) -> Self {
+    pub(crate) fn new(existing_call_ids: BTreeSet<String>, next_call_seq: Arc<AtomicU64>) -> Self {
         Self {
             used_call_ids: existing_call_ids,
-            next_call_seq: 0,
+            next_call_seq,
             next_index: 0,
             open: None,
             has_tool_calls: false,
@@ -374,8 +376,8 @@ impl State {
             return id;
         }
         loop {
-            self.next_call_seq += 1;
-            let candidate = format!("call_gemini_{}", self.next_call_seq);
+            let seq = self.next_call_seq.fetch_add(1, Ordering::Relaxed) + 1;
+            let candidate = format!("call_gemini_{seq}");
             if self.used_call_ids.insert(candidate.clone()) {
                 return candidate;
             }

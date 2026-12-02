@@ -20,7 +20,11 @@ expression: body
     }
   ],
   "generationConfig": {
-    "maxOutputTokens": 2048
+    "maxOutputTokens": 2048,
+    "thinkingConfig": {
+      "includeThoughts": false,
+      "thinkingBudget": 0
+    }
   },
   "systemInstruction": {
     "parts": [

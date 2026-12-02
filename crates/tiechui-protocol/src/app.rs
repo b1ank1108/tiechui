@@ -710,7 +710,7 @@ pub struct SessionRewindResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ProviderEntry {
     pub name: String,
-    /// `anthropic-messages`, `openai-completions` or `openai-responses`.
+    /// `anthropic-messages`, `openai-completions`, `openai-responses` or `google-gemini`.
     pub wire: String,
     pub base_url: Option<String>,
     /// Whether a key is written in the file.
