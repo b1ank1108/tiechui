@@ -43,7 +43,6 @@ impl Interactions {
         self.ask_for_turn(None, request, cancel).await
     }
 
-    /// The client's decision for a prompt scoped to `turn_id`.
     pub async fn ask_for_turn(
         &self,
         turn_id: Option<TurnId>,
@@ -109,7 +108,6 @@ impl Queue {
         }
     }
 
-    /// Answers the head only; rejects explicit `turn_id` mismatches without settling.
     pub fn answer(
         &mut self,
         id: &ApprovalId,
@@ -135,7 +133,6 @@ impl Queue {
         Ok(())
     }
 
-    /// Cancels only prompts belonging to `turn_id`, preserving prompts for other turns.
     pub fn clear_turn(&mut self, turn_id: &TurnId) {
         let mut kept = VecDeque::with_capacity(self.0.len());
         for prompt in self.0.drain(..) {
