@@ -1,10 +1,12 @@
 //! Pasted text normalization and local image paths.
 
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use tiechui_tools::image::{
-    DEFAULT_MAX_SOURCE_BYTES, ProcessOptions, ProcessedImage, process_image_bytes, sniff_mime,
+    DEFAULT_MAX_SOURCE_BYTES, ImageDecodeGate, ProcessOptions, ProcessedImage, default_decode_gate,
+    process_image_bytes, sniff_mime,
 };
 use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
@@ -14,6 +16,9 @@ const MAGIC_SNIFF_BYTES: usize = 64;
 const SYNC_PASTE_GATE_TIMEOUT: Duration = Duration::from_millis(250);
 const MACOS_IMAGE_PREFIX: &[u8] = b"IMAGE\n";
 const MACOS_TEXT_PREFIX: &[u8] = b"TEXT\n";
+
+static MACOS_CLIPBOARD_LOCK: LazyLock<tokio::sync::Mutex<()>> =
+    LazyLock::new(|| tokio::sync::Mutex::new(()));
 
 const MACOS_CLIPBOARD_SCRIPT: &str = r#"ObjC.import("AppKit");
 ObjC.import("Foundation");
@@ -337,13 +342,52 @@ async fn clipboard_unix_text(cancel: &CancellationToken) -> Option<Clipboard> {
     None
 }
 
+async fn run_macos_clipboard_probe_with<F, Fut>(
+    probe_lock: &tokio::sync::Mutex<()>,
+    gate: &'static ImageDecodeGate,
+    cancel: CancellationToken,
+    run_probe: F,
+) -> Option<Vec<u8>>
+where
+    F: FnOnce(CancellationToken) -> Fut,
+    Fut: std::future::Future<Output = Option<Vec<u8>>>,
+{
+    let _serial = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return None,
+        guard = probe_lock.lock() => guard,
+    };
+    if cancel.is_cancelled() {
+        return None;
+    }
+    let permit_cancel = cancel.clone();
+    let reserve_bytes = gate.single_limit();
+    let permit = tokio::task::spawn_blocking(move || {
+        gate.acquire_bytes(1, 1, reserve_bytes, Some(&permit_cancel), None)
+    })
+    .await
+    .ok()?
+    .ok()?;
+    let bytes = run_probe(cancel).await;
+    drop(permit);
+    bytes
+}
+
 pub async fn clipboard(cancel: CancellationToken) -> Option<Clipboard> {
     if cfg!(test) {
         unreachable!("tests must not call the real clipboard");
     }
     if cfg!(target_os = "macos") {
-        let (program, args) = macos_probe_command();
-        let bytes = output(program, &args, &cancel).await?;
+        let bytes = run_macos_clipboard_probe_with(
+            &MACOS_CLIPBOARD_LOCK,
+            default_decode_gate(),
+            cancel.clone(),
+            |probe_cancel| async move {
+                let (program, args) = macos_probe_command();
+                output(program, &args, &probe_cancel).await
+            },
+        )
+        .await?;
         parse_macos_clipboard(bytes, cancel).await
     } else {
         clipboard_unix(cancel).await
@@ -762,5 +806,91 @@ var stubPb = {{
             parse_macos_clipboard(bomb_out, cancel).await,
             Some(Clipboard::Text("oversized tiff skipped".into()))
         );
+    }
+
+    #[tokio::test]
+    async fn macos_clipboard_probe_serializes_and_reserves_shared_decode_gate() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static PROBE_GATE: LazyLock<ImageDecodeGate> =
+            LazyLock::new(|| ImageDecodeGate::new(256 * 1024, 128 * 1024));
+        let probe_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+
+        let lock1 = Arc::clone(&probe_lock);
+        let active1 = Arc::clone(&active);
+        let max1 = Arc::clone(&max_active);
+        let entered1 = Arc::clone(&entered);
+        let release1 = Arc::clone(&release);
+        let t1 = tokio::spawn(async move {
+            run_macos_clipboard_probe_with(
+                &lock1,
+                &PROBE_GATE,
+                CancellationToken::new(),
+                move |_| async move {
+                    let cur = active1.fetch_add(1, Ordering::SeqCst) + 1;
+                    max1.fetch_max(cur, Ordering::SeqCst);
+                    assert_eq!(PROBE_GATE.active_bytes(), PROBE_GATE.single_limit());
+                    entered1.notify_one();
+                    release1.notified().await;
+                    active1.fetch_sub(1, Ordering::SeqCst);
+                    Some(b"TEXT\nok1".to_vec())
+                },
+            )
+            .await
+        });
+
+        entered.notified().await;
+        let lock2 = Arc::clone(&probe_lock);
+        let active2 = Arc::clone(&active);
+        let max2 = Arc::clone(&max_active);
+        let t2 = tokio::spawn(async move {
+            run_macos_clipboard_probe_with(
+                &lock2,
+                &PROBE_GATE,
+                CancellationToken::new(),
+                move |_| async move {
+                    let cur = active2.fetch_add(1, Ordering::SeqCst) + 1;
+                    max2.fetch_max(cur, Ordering::SeqCst);
+                    assert_eq!(PROBE_GATE.active_bytes(), PROBE_GATE.single_limit());
+                    active2.fetch_sub(1, Ordering::SeqCst);
+                    Some(b"TEXT\nok2".to_vec())
+                },
+            )
+            .await
+        });
+
+        tokio::task::yield_now().await;
+        assert_eq!(active.load(Ordering::SeqCst), 1);
+        release.notify_one();
+
+        assert_eq!(t1.await.unwrap(), Some(b"TEXT\nok1".to_vec()));
+        assert_eq!(t2.await.unwrap(), Some(b"TEXT\nok2".to_vec()));
+        assert_eq!(max_active.load(Ordering::SeqCst), 1);
+        assert_eq!(PROBE_GATE.active_bytes(), 0);
+
+        // When the shared decode gate is full, cancellation aborts waiting cleanly.
+        let _full1 = PROBE_GATE
+            .acquire_bytes(1, 1, 128 * 1024, None, None)
+            .unwrap();
+        let _full2 = PROBE_GATE
+            .acquire_bytes(1, 1, 128 * 1024, None, None)
+            .unwrap();
+        let cancel = CancellationToken::new();
+        let cancel_trigger = cancel.clone();
+        let lock3 = Arc::clone(&probe_lock);
+        let t3 = tokio::spawn(async move {
+            run_macos_clipboard_probe_with(&lock3, &PROBE_GATE, cancel, |_| async {
+                panic!("probe must not run while shared gate is saturated");
+            })
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        cancel_trigger.cancel();
+        assert_eq!(t3.await.unwrap(), None);
     }
 }

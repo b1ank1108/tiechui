@@ -217,11 +217,11 @@ async fn call_btw_on(
         .await?;
     let received = tokio::select! {
         biased;
+        res = ticket.recv() => res,
         _ = live.shutdown.cancelled() => Err(BtwRpcError {
             invalid: false,
             message: "session ended".into(),
         }),
-        res = ticket.recv() => res,
     };
     let outcome = match received {
         Ok(outcome) => outcome,
@@ -463,5 +463,60 @@ mod tests {
         };
         assert_eq!(err.code, -32602);
         assert!(err.message.contains("epoch"), "{}", err.message);
+    }
+
+    #[tokio::test]
+    async fn btw_ask_returns_invalid_without_hanging_when_modal_command_rejects_submission() {
+        let home = tempfile::tempdir().unwrap();
+        let server = Arc::new(Server::new(home.path().to_owned()));
+        let thread = ThreadId("btw-modal-rejected".into());
+
+        let (tx, mut rx) = mpsc::channel(4);
+        let (bus, _events_rx, state) = tiechui_core::EventBus::new_with_receipts(16);
+        let projection = Arc::new(Mutex::new(Projection::default()));
+        lock(&projection).set_epoch(SessionEpoch(1));
+        let (_, started) = watch::channel(Some(SessionEpoch(1)));
+        let live = Live::native_with_state_for_test(
+            home.path().join("s.jsonl"),
+            home.path().to_path_buf(),
+            tx,
+            state,
+            projection,
+            started,
+        );
+        lock(&server.sessions).insert(thread.clone(), live);
+
+        const BLOCKED: &str =
+            "Finish or cancel the open command before sending input or changing the session.";
+        let actor = tokio::spawn(async move {
+            let sub = rx.recv().await.unwrap();
+            assert_eq!(sub.epoch, SessionEpoch(1));
+            bus.resolve_receipt(&sub.id, tiechui_core::SubmissionReceipt::Rejected(BLOCKED));
+        });
+
+        let (captured_live, captured_epoch) = server.live_with_epoch(&thread).unwrap();
+        let res = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            ask_with_normalizer(
+                &server,
+                &thread,
+                captured_live,
+                captured_epoch,
+                vec![InputContent::Image {
+                    mime_type: "image/png".into(),
+                    data: PNG_1X1_B64.into(),
+                }],
+                super::super::media::normalize_input_content,
+            ),
+        )
+        .await
+        .expect("btw/ask must not hang when modal command rejects CommandInput");
+        actor.await.unwrap();
+        let err = match res {
+            Ok(_) => panic!("expected modal command rejection error"),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, -32602);
+        assert!(err.message.contains("open command"), "{}", err.message);
     }
 }

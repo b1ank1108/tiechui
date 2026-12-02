@@ -8,7 +8,7 @@ use tiechui_providers::{ErrorKind, ProviderError};
 use tiechui_session::{EntryKind, ModelRef};
 use tokio_util::sync::CancellationToken;
 
-use super::compaction::CompactOutcome;
+use super::compaction::{AutoCompactStop, CompactOutcome};
 use super::loop_guard::LoopTrip;
 use super::media_retry::{MAX_MEDIA_FALLBACK_STAGES, MediaFallbackState};
 use super::stream::{AttemptOutput, RequestOutcome};
@@ -246,9 +246,17 @@ impl SessionActor {
                 return Ok(ControlFlow::Break(self.cancelled_or_completed()));
             }
         }
-        if let Some(message) = self.auto_compact(true).await? {
-            self.emit(EventKind::Error { message });
-            return Ok(ControlFlow::Break(TurnSettlement::Completed));
+        if let Some(stop) = self.auto_compact(true).await? {
+            return match stop {
+                AutoCompactStop::Stopped(message) => {
+                    self.emit(EventKind::Error { message });
+                    Ok(ControlFlow::Break(TurnSettlement::Completed))
+                }
+                AutoCompactStop::Terminal(message) => {
+                    self.runtime(RuntimeEvent::Failure(message.clone())).await?;
+                    Ok(ControlFlow::Break(TurnSettlement::Failed(message)))
+                }
+            };
         }
         Ok(ControlFlow::Continue(TurnLoopState {
             manual_retry,
@@ -660,6 +668,9 @@ impl SessionActor {
                 self.emit(EventKind::Error { message });
                 Some(RequestErrorFlow::Settle(TurnSettlement::Completed))
             }
+            CompactOutcome::Terminal(message) => {
+                Some(RequestErrorFlow::Settle(TurnSettlement::Failed(message)))
+            }
             CompactOutcome::NotCompacted => None,
         }
     }
@@ -683,7 +694,11 @@ impl SessionActor {
         }
         state.overflow_retried = true;
         let outcome = self.compact(CompactionReason::Overflow, None, true).await?;
-        Ok(self.settle_overflow_compaction(outcome, attempt))
+        let flow = self.settle_overflow_compaction(outcome, attempt);
+        if let Some(RequestErrorFlow::Settle(TurnSettlement::Failed(ref message))) = flow {
+            self.runtime(RuntimeEvent::Failure(message.clone())).await?;
+        }
+        Ok(flow)
     }
 
     fn emit_overflow_recovery_failed(&self, error_message: &str) {
@@ -747,8 +762,11 @@ impl SessionActor {
     ) -> Result<TurnSettlement, String> {
         if error.kind != ErrorKind::ContextOverflow
             && !error.is_terminal_rejection()
-            && let Some(message) = self.auto_compact(false).await?
+            && let Some(stop) = self.auto_compact(false).await?
         {
+            let message = match stop {
+                AutoCompactStop::Stopped(msg) | AutoCompactStop::Terminal(msg) => msg,
+            };
             self.emit(EventKind::Error { message });
         }
         let message = error.to_string();
@@ -812,12 +830,20 @@ impl SessionActor {
             }
             return Ok(None);
         }
-        if let Some(message) = self
+        if let Some(stop) = self
             .auto_compact(has_tools && self.steering.is_empty())
             .await?
         {
-            self.emit(EventKind::Error { message });
-            return Ok(Some(TurnSettlement::Completed));
+            return match stop {
+                AutoCompactStop::Stopped(message) => {
+                    self.emit(EventKind::Error { message });
+                    Ok(Some(TurnSettlement::Completed))
+                }
+                AutoCompactStop::Terminal(message) => {
+                    self.runtime(RuntimeEvent::Failure(message.clone())).await?;
+                    Ok(Some(TurnSettlement::Failed(message)))
+                }
+            };
         }
         Ok(self
             .cancel

@@ -2432,8 +2432,8 @@ impl Server {
         if let Some(receipt) = receipt {
             let outcome = tokio::select! {
                 biased;
-                _ = live.shutdown.cancelled() => tiechui_core::SubmissionReceipt::Closed,
                 res = receipt.recv() => res,
+                _ = live.shutdown.cancelled() => tiechui_core::SubmissionReceipt::Closed,
             };
             match outcome {
                 tiechui_core::SubmissionReceipt::Accepted => {}
@@ -2442,6 +2442,12 @@ impl Server {
                         lock(&live.projection).untrack_submission(&id);
                     }
                     return Err(invalid("session epoch changed while processing request"));
+                }
+                tiechui_core::SubmissionReceipt::Rejected(message) => {
+                    if track {
+                        lock(&live.projection).untrack_submission(&id);
+                        return Err(invalid(message));
+                    }
                 }
                 tiechui_core::SubmissionReceipt::Closed => {
                     if track {
@@ -5090,5 +5096,54 @@ pub(super) mod tests {
         actor.await.unwrap();
         assert_eq!(err.code, -32602);
         assert!(err.message.contains("epoch"), "{}", err.message);
+    }
+
+    #[tokio::test]
+    async fn submit_preserves_ready_accepted_receipt_even_when_shutdown_is_cancelled() {
+        use tiechui_protocol::{InputContent, InputDelivery};
+        const PNG_1X1_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+
+        let home = tempfile::tempdir().unwrap();
+        let server = Arc::new(Server::new(home.path().to_owned()));
+        let thread = ThreadId("t-accepted-then-shutdown".into());
+
+        let (tx, mut rx) = mpsc::channel(4);
+        let (bus, _events_rx, state) = tiechui_core::EventBus::new_with_receipts(16);
+        let projection = Arc::new(Mutex::new(Projection::default()));
+        lock(&projection).set_epoch(SessionEpoch(1));
+        let (_, started) = watch::channel(Some(SessionEpoch(1)));
+        let live = Live::native_with_state_for_test(
+            home.path().join("s.jsonl"),
+            home.path().to_path_buf(),
+            tx,
+            state,
+            projection,
+            started,
+        );
+        let shutdown = live.shutdown.clone();
+        lock(&server.sessions).insert(thread.clone(), live);
+
+        let actor = tokio::spawn(async move {
+            let sub = rx.recv().await.unwrap();
+            // Resolve Accepted and cancel shutdown before yielding so both select! arms are ready.
+            bus.resolve_receipt(&sub.id, tiechui_core::SubmissionReceipt::Accepted);
+            shutdown.cancel();
+        });
+
+        let accepted_id = server
+            .submit(
+                &thread,
+                Op::UserInput {
+                    content: vec![InputContent::Image {
+                        mime_type: "image/png".into(),
+                        data: PNG_1X1_B64.into(),
+                    }],
+                    delivery: InputDelivery::FollowUp,
+                },
+            )
+            .await
+            .expect("ready Accepted receipt must win over concurrent shutdown cancellation");
+        actor.await.unwrap();
+        assert!(!accepted_id.submission_id.0.is_empty());
     }
 }

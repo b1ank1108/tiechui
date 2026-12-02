@@ -906,7 +906,9 @@ impl SessionActor {
                 self.emit(EventKind::Error { message });
                 TurnStatus::Failed
             }
-            compaction::CompactOutcome::NotCompacted => TurnStatus::Failed,
+            compaction::CompactOutcome::NotCompacted | compaction::CompactOutcome::Terminal(_) => {
+                TurnStatus::Failed
+            }
         };
         self.complete(status).await;
         if let Some(navigation) = self.navigation.take() {
@@ -2382,6 +2384,7 @@ impl SessionActor {
                     .await?;
                 Ok(None)
             }
+            StreamEvent::ThinkingDelta { delta, .. } if delta.is_empty() => Ok(None),
             event => {
                 if let Some(mut trip) = state.guard.feed(&event) {
                     if state.buffer_cap_exceeded {
@@ -2390,13 +2393,11 @@ impl SessionActor {
                     request_cancel.cancel();
                     return Ok(Some(stream::RequestOutcome::LoopDetected(trip)));
                 }
-                let is_empty_thinking_delta =
-                    matches!(&event, StreamEvent::ThinkingDelta { delta, .. } if delta.is_empty());
                 if state.buffering_pre_commit {
                     if state.guard.has_visible_output() {
                         self.flush_buffered_stream_events(state);
                         self.stream_delta(&event);
-                    } else if !is_empty_thinking_delta {
+                    } else {
                         let event_bytes = stream::stream_event_buffered_bytes(&event);
                         let over_events =
                             state.buffered_events.len() >= stream::MAX_PRE_COMMIT_BUFFERED_EVENTS;
@@ -2411,7 +2412,7 @@ impl SessionActor {
                             state.buffered_events.push(event.clone());
                         }
                     }
-                } else if !is_empty_thinking_delta {
+                } else {
                     self.stream_delta(&event);
                 }
                 state.response.apply(event);

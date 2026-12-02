@@ -289,6 +289,8 @@ fn transient_rate_limits_preserve_rate_limit_kind_and_retry_after() {
         "Concurrency limit exceeded for this API key.",
         "Hard limit of 60 requests per minute",
         "Hard limit reached: 100000 tokens per minute",
+        "Hard limit of 60 requests per 60 seconds",
+        "Hard limit of 5000 tokens per 5 minutes",
     ];
     let delay = Some(Duration::from_secs(3));
     for message in cases {

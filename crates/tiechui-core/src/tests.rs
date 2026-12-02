@@ -4886,28 +4886,95 @@ async fn terminal_rejection_skips_auto_compaction_even_when_compaction_enabled_a
 }
 
 #[tokio::test]
+async fn turn_start_auto_compact_terminal_rejection_fails_without_sending_main_request() {
+    for terminal in [
+        ProviderError::new(ErrorKind::InvalidRequest, "Project spend limit exceeded")
+            .with_terminal_rejection(tiechui_providers::TerminalRejection::SpendLimit),
+        ProviderError::new(ErrorKind::InvalidRequest, "Policy blocked summary")
+            .with_code("content_policy_violation")
+            .with_terminal_rejection(tiechui_providers::TerminalRejection::ContentPolicy),
+    ] {
+        // FakeProvider context_window is 10_000; reserve_tokens = 9_990 forces turn-start
+        // auto_compact(true) once prior history exceeds 10 tokens.
+        let mut h = Harness::with_compaction(
+            vec![
+                answer("prior assistant reply"),
+                Script {
+                    error: Some(terminal.clone()),
+                    steps: VecDeque::new(),
+                },
+                answer("unexpected main request after terminal summary rejection"),
+            ],
+            Arc::new(BoundedRetry {
+                max_retries: 2,
+                initial_delay: Duration::ZERO,
+                max_delay: Duration::ZERO,
+            }),
+            json!({"type":"object"}),
+            |_| {},
+            tiechui_plugin_api::CompactionConfig {
+                enabled: true,
+                reserve_tokens: 9_990,
+                keep_recent_tokens: 1,
+                ..Default::default()
+            },
+        )
+        .await;
+
+        let big_user = "prior context word ".repeat(80);
+        h.input(&big_user, InputDelivery::Steer).await;
+        h.request().await;
+        h.end(TurnStatus::Completed).await;
+
+        h.input("follow-up after threshold", InputDelivery::Steer)
+            .await;
+        let _summary_req = h.request().await;
+        h.end(TurnStatus::Failed).await;
+        assert!(
+            h.requests.try_recv().is_err(),
+            "turn-start auto-compact terminal rejection ({terminal}) must not retry or send main request"
+        );
+        h.stop().await;
+    }
+}
+
+#[tokio::test]
 async fn empty_thinking_deltas_do_not_exhaust_buffer_and_buffer_cap_flushes_and_disables_silent_retry()
  {
-    // Part 1: 3000 empty ThinkingDeltas followed by a repeating thinking loop still silently retries
-    // without leaking thinking events.
-    let mut empty_flood_events: Vec<StreamEvent> = (0..3_000)
-        .map(|_| StreamEvent::ThinkingDelta {
-            index: 0,
+    // Part 1: 5000 empty ThinkingDeltas across distinct indices followed by a repeating thinking
+    // loop still silently retries without leaking thinking events or creating empty blocks.
+    let mut empty_flood_events: Vec<StreamEvent> = (0..5_000u32)
+        .map(|index| StreamEvent::ThinkingDelta {
+            index,
             delta: String::new(),
         })
         .collect();
     for _ in 0..loop_guard::LOOP_WINDOW + 10 {
         empty_flood_events.push(StreamEvent::ThinkingDelta {
-            index: 0,
+            index: 5_000,
             delta: "让我再确认一下。".into(),
         });
     }
     empty_flood_events.push(finish(StopReason::EndTurn));
 
+    // Second response also opens with 5000 distinct-index empty ThinkingDeltas before the text
+    // answer so we can verify no empty thinking blocks are persisted in response/history.
+    let mut clean_with_empty_flood: Vec<StreamEvent> = (0..5_000u32)
+        .map(|index| StreamEvent::ThinkingDelta {
+            index,
+            delta: String::new(),
+        })
+        .collect();
+    clean_with_empty_flood.push(StreamEvent::TextDelta {
+        index: 5_001,
+        delta: "clean answer after empty-delta flood".into(),
+    });
+    clean_with_empty_flood.push(finish(StopReason::EndTurn));
+
     let mut h1 = Harness::with_retry(
         vec![
             Script::events(empty_flood_events),
-            answer("clean answer after empty-delta flood"),
+            Script::events(clean_with_empty_flood),
         ],
         Arc::new(BoundedRetry {
             max_retries: 0,
@@ -4942,7 +5009,16 @@ async fn empty_thinking_deltas_do_not_exhaust_buffer_and_buffer_cap_flushes_and_
     });
     assert!(
         !leaked_thinking,
-        "empty thinking deltas must not overflow silent-retry buffer"
+        "empty thinking deltas across distinct indices must not leak or create thinking blocks"
+    );
+    let persisted = std::fs::read_to_string(&h1.path).unwrap();
+    assert!(
+        persisted.contains("clean answer after empty-delta flood"),
+        "expected final answer persisted in session jsonl"
+    );
+    assert!(
+        !persisted.contains("\"type\":\"thinking\""),
+        "distinct-index empty ThinkingDeltas must not materialize empty thinking blocks in response"
     );
     h1.stop().await;
 
@@ -5195,5 +5271,117 @@ async fn actor_resolves_epoch_mismatch_receipt_when_branch_beats_stale_submissio
         h.requests.try_recv().is_err(),
         "stale epoch submission must not start a turn"
     );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn interactive_command_rejects_command_input_receipt_instead_of_accepting() {
+    struct ModalHold {
+        entered: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        release: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl tiechui_plugin_api::Command for ModalHold {
+        fn info(&self) -> CommandInfo {
+            CommandInfo {
+                name: "modal_hold".into(),
+                description: "Hold modal command loop open".into(),
+                argument_hint: None,
+                kind: Default::default(),
+            }
+        }
+        fn interactive(&self) -> bool {
+            true
+        }
+        async fn run(&self, _: &str, _: CancellationToken) -> Result<String, ToolError> {
+            unreachable!()
+        }
+        async fn session_run(
+            &self,
+            _: &str,
+            _: tiechui_plugin_api::CommandSession,
+            _: CancellationToken,
+        ) -> Result<String, ToolError> {
+            let tx = self.entered.lock().unwrap().take();
+            if let Some(tx) = tx {
+                let _ = tx.send(());
+            }
+            let rx = self.release.lock().unwrap().take();
+            if let Some(rx) = rx {
+                let _ = rx.await;
+            }
+            Ok(String::new())
+        }
+    }
+
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let command = Arc::new(ModalHold {
+        entered: Mutex::new(Some(entered_tx)),
+        release: Mutex::new(Some(release_rx)),
+    });
+    let mut h = Harness::with_contributions(
+        vec![],
+        Arc::new(BoundedRetry::default()),
+        json!({"type":"object"}),
+        move |registry| registry.register_command(command),
+    )
+    .await;
+
+    h.send(Op::RunCommand {
+        name: "modal_hold".into(),
+        arguments: String::new(),
+    })
+    .await;
+    entered_rx.await.unwrap();
+
+    // While the modal command is open, CommandInput (e.g. btw/ask) must resolve Rejected, not Accepted.
+    let btw_id = SubmissionId("btw-during-modal".into());
+    let btw_receipt = h
+        .handle
+        .state
+        .register_receipt(btw_id.clone())
+        .expect("native SessionActor must track receipts");
+    h.handle
+        .submissions
+        .send(Submission {
+            id: btw_id,
+            thread_id: h.thread.clone(),
+            epoch: SessionEpoch(0),
+            op: Op::CommandInput {
+                name: "btw".into(),
+                data: json!({"__btw_rpc": 1}),
+            },
+        })
+        .await
+        .unwrap();
+    match btw_receipt.recv().await {
+        SubmissionReceipt::Rejected(message) => {
+            assert!(message.contains("open command"), "{message}");
+        }
+        other => panic!("expected SubmissionReceipt::Rejected during modal command, got {other:?}"),
+    }
+
+    // InputState remains accepted while modal command is open.
+    let state_id = SubmissionId("input-state-during-modal".into());
+    let state_receipt = h
+        .handle
+        .state
+        .register_receipt(state_id.clone())
+        .expect("native SessionActor must track receipts");
+    h.handle
+        .submissions
+        .send(Submission {
+            id: state_id,
+            thread_id: h.thread.clone(),
+            epoch: SessionEpoch(0),
+            op: Op::InputState { blocked: true },
+        })
+        .await
+        .unwrap();
+    assert_eq!(state_receipt.recv().await, SubmissionReceipt::Accepted);
+
+    let _ = release_tx.send(());
     h.stop().await;
 }

@@ -570,6 +570,8 @@ struct ParsedJpegHeader {
     width: u32,
     height: u32,
     color_type: ColorType,
+    components: u8,
+    progressive: bool,
     orientation: Orientation,
 }
 
@@ -580,13 +582,27 @@ fn is_jpeg_sof_marker(marker: u8) -> bool {
     )
 }
 
+fn is_progressive_jpeg_sof(marker: u8) -> bool {
+    matches!(marker, 0xC2 | 0xC6 | 0xCA | 0xCE)
+}
+
+fn gif_header_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 13 || !(bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
+        return None;
+    }
+    let width = u32::from(u16::from_le_bytes([bytes[6], bytes[7]]));
+    let height = u32::from(u16::from_le_bytes([bytes[8], bytes[9]]));
+    (width > 0 && height > 0).then_some((width, height))
+}
+
 fn parse_jpeg_header(bytes: &[u8]) -> Result<ParsedJpegHeader, ImageError> {
     if !bytes.starts_with(&[0xFF, 0xD8]) {
         return Err(ImageError::InvalidImage("invalid JPEG header".into()));
     }
     let mut offset = 2usize;
-    let mut sof: Option<(u32, u32, ColorType)> = None;
+    let mut sof: Option<(u32, u32, ColorType, u8, bool)> = None;
     let mut orientation: Option<Orientation> = None;
+    let mut saw_sos = false;
 
     for _ in 0..MAX_JPEG_HEADER_MARKERS {
         if offset + 1 >= bytes.len() || bytes[offset] != 0xFF {
@@ -610,11 +626,11 @@ fn parse_jpeg_header(bytes: &[u8]) -> Result<ParsedJpegHeader, ImageError> {
             offset += 2;
             continue;
         }
-        if matches!(marker, 0xD9 | 0xDA) {
+        if marker == 0xD9 {
             break;
         }
         if offset + 4 > bytes.len() {
-            break;
+            return Err(ImageError::InvalidImage("truncated JPEG segment".into()));
         }
         let seg_len = usize::from(u16::from_be_bytes([bytes[offset + 2], bytes[offset + 3]]));
         if seg_len < 2 {
@@ -630,6 +646,10 @@ fn parse_jpeg_header(bytes: &[u8]) -> Result<ParsedJpegHeader, ImageError> {
         };
         if next > bytes.len() {
             return Err(ImageError::InvalidImage("truncated JPEG segment".into()));
+        }
+        if marker == 0xDA {
+            saw_sos = true;
+            break;
         }
         let payload = &bytes[payload_start..next];
 
@@ -665,18 +685,31 @@ fn parse_jpeg_header(bytes: &[u8]) -> Result<ParsedJpegHeader, ImageError> {
                     )));
                 }
             };
-            sof = Some((width, height, color_type));
+            sof = Some((
+                width,
+                height,
+                color_type,
+                components,
+                is_progressive_jpeg_sof(marker),
+            ));
         }
 
         offset = next;
     }
 
-    let (width, height, color_type) =
+    if !saw_sos {
+        return Err(ImageError::InvalidImage(
+            "truncated JPEG missing SOS marker".into(),
+        ));
+    }
+    let (width, height, color_type, components, progressive) =
         sof.ok_or_else(|| ImageError::InvalidImage("JPEG header missing SOF dimensions".into()))?;
     Ok(ParsedJpegHeader {
         width,
         height,
         color_type,
+        components,
+        progressive,
         orientation: orientation.unwrap_or(Orientation::NoTransforms),
     })
 }
@@ -684,6 +717,9 @@ fn parse_jpeg_header(bytes: &[u8]) -> Result<ParsedJpegHeader, ImageError> {
 /// Reads image dimensions from the header only, without decoding pixel buffers.
 pub fn inspect_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     if let Some(dims) = png_ihdr_dimensions(bytes) {
+        return Some(dims);
+    }
+    if let Some(dims) = gif_header_dimensions(bytes) {
         return Some(dims);
     }
     if bytes.starts_with(&[0xFF, 0xD8]) {
@@ -739,20 +775,50 @@ fn inspect_header(
     if mime == "image/jpeg" {
         let jpeg = parse_jpeg_header(bytes)?;
         let overhead = decoder_overhead_for_gate(gate).saturating_add(bytes.len() as u64);
-        let peak_bytes = estimated_peak_decode_bytes_for_target(
+        let mut decode_peak = estimated_peak_decode_bytes_for_target(
             jpeg.width,
             jpeg.height,
             jpeg.color_type,
             jpeg.orientation,
             auto_resize,
             false,
-        )
-        .saturating_add(overhead);
+        );
+        if jpeg.progressive {
+            let pixels = u64::from(jpeg.width).saturating_mul(u64::from(jpeg.height));
+            let native_bytes = pixels.saturating_mul(u64::from(jpeg.color_type.bytes_per_pixel()));
+            // zune-jpeg allocates full-frame i16 coefficient planes alongside the output buffer.
+            let coeff_planes = pixels
+                .saturating_mul(u64::from(jpeg.components))
+                .saturating_mul(2);
+            decode_peak = decode_peak.max(native_bytes.saturating_add(coeff_planes));
+        }
+        let peak_bytes = decode_peak.saturating_add(overhead);
         gate.validate_budget(jpeg.width, jpeg.height, peak_bytes)?;
         return Ok(ImageHeader {
             width: jpeg.width,
             height: jpeg.height,
             orientation: jpeg.orientation,
+            peak_bytes,
+        });
+    }
+    if mime == "image/gif" {
+        let (width, height) = gif_header_dimensions(bytes)
+            .ok_or_else(|| ImageError::InvalidImage("invalid GIF header".into()))?;
+        let overhead = decoder_overhead_for_gate(gate).saturating_add(bytes.len() as u64);
+        let peak_bytes = estimated_peak_decode_bytes_for_target(
+            width,
+            height,
+            ColorType::Rgba8,
+            Orientation::NoTransforms,
+            auto_resize,
+            false,
+        )
+        .saturating_add(overhead);
+        gate.validate_budget(width, height, peak_bytes)?;
+        return Ok(ImageHeader {
+            width,
+            height,
+            orientation: Orientation::NoTransforms,
             peak_bytes,
         });
     }
@@ -1662,6 +1728,86 @@ mod tests {
             "expected 6000x6000 RGB8 Lanczos peak rejection, got {err:?}"
         );
         assert_eq!(gate.active_bytes(), 0);
+
+        // Truncated JPEG ending after SOF0 without SOS must fail instead of passing through.
+        let mut truncated_jpeg = vec![0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x11, 0x08];
+        truncated_jpeg.extend_from_slice(&100u16.to_be_bytes());
+        truncated_jpeg.extend_from_slice(&100u16.to_be_bytes());
+        truncated_jpeg
+            .extend_from_slice(&[0x03, 0x01, 0x11, 0x00, 0x02, 0x11, 0x00, 0x03, 0x11, 0x00]);
+        assert!(matches!(
+            process_image_bytes(truncated_jpeg, None, ProcessOptions::default()),
+            Err(ImageError::InvalidImage(_))
+        ));
+
+        // 2000x16000 3-component progressive JPEG (SOF2) exceeds 256 MiB once i16 coefficient planes are counted.
+        let mut prog_jpeg = vec![0xFF, 0xD8, 0xFF, 0xC2, 0x00, 0x11, 0x08];
+        prog_jpeg.extend_from_slice(&16_000u16.to_be_bytes());
+        prog_jpeg.extend_from_slice(&2_000u16.to_be_bytes());
+        prog_jpeg.extend_from_slice(&[0x03, 0x01, 0x11, 0x00, 0x02, 0x11, 0x00, 0x03, 0x11, 0x00]);
+        prog_jpeg.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00]);
+        let prog_err = process_image_bytes(
+            prog_jpeg,
+            None,
+            ProcessOptions {
+                gate: &gate,
+                ..ProcessOptions::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                prog_err,
+                ImageError::TooLargeToDecode {
+                    width: 2_000,
+                    height: 16_000,
+                    estimated_bytes,
+                    limit_bytes,
+                } if estimated_bytes > DEFAULT_MAX_SINGLE_DECODE_BYTES
+                    && limit_bytes == DEFAULT_MAX_SINGLE_DECODE_BYTES
+            ),
+            "expected progressive JPEG coefficient-plane rejection, got {prog_err:?}"
+        );
+        assert_eq!(gate.active_bytes(), 0);
+
+        // GIF header inspection reads the 10-byte logical screen descriptor zero-copy without
+        // constructing GifDecoder or allocating oversized pre-frame metadata blocks.
+        let mut gif_bomb = Vec::new();
+        gif_bomb.extend_from_slice(b"GIF89a");
+        gif_bomb.extend_from_slice(&20_000u16.to_le_bytes());
+        gif_bomb.extend_from_slice(&20_000u16.to_le_bytes());
+        gif_bomb.extend_from_slice(&[0x00, 0x00, 0x00]);
+        gif_bomb.extend_from_slice(&[0x21, 0xFF, 0x0B]);
+        gif_bomb.extend_from_slice(b"XMP DataXMP");
+        for _ in 0..(6 * 1024 * 1024 / 255) {
+            gif_bomb.push(255);
+            gif_bomb.extend(std::iter::repeat_n(b'A', 255));
+        }
+        gif_bomb.push(0x00);
+        gif_bomb.push(0x3B);
+
+        assert_eq!(inspect_dimensions(&gif_bomb), Some((20_000, 20_000)));
+        let gif_err = process_image_bytes(
+            gif_bomb,
+            None,
+            ProcessOptions {
+                gate: &gate,
+                ..ProcessOptions::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                gif_err,
+                ImageError::TooLargeToDecode {
+                    width: 20_000,
+                    height: 20_000,
+                    ..
+                }
+            ),
+            "expected zero-copy GIF header rejection before permit, got {gif_err:?}"
+        );
+        assert_eq!(gate.active_bytes(), 0);
     }
 
     #[test]
@@ -1886,5 +2032,18 @@ mod tests {
         let err = handle.join().unwrap().unwrap_err();
         assert_eq!(err, ImageError::Cancelled);
         assert_eq!(gate.active_bytes(), 0);
+
+        // Encoding stage itself must honor cancellation after decode has already completed.
+        let encode_cancel = CancellationToken::new();
+        encode_cancel.cancel();
+        let small = DynamicImage::ImageRgb8(ImageBuffer::from_pixel(32, 32, Rgb([10, 20, 30])));
+        assert!(matches!(
+            encode_fit_loop(small.clone(), Some(&encode_cancel)),
+            Err(ImageError::Cancelled)
+        ));
+        assert_eq!(
+            encode_under_limit(&small, true, Some(&encode_cancel)).unwrap_err(),
+            ImageError::Cancelled
+        );
     }
 }

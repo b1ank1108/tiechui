@@ -73,6 +73,12 @@ pub(super) enum CompactOutcome {
     Compacted,
     NotCompacted,
     Stopped(String),
+    Terminal(String),
+}
+
+pub(super) enum AutoCompactStop {
+    Stopped(String),
+    Terminal(String),
 }
 
 #[cfg(test)]
@@ -85,6 +91,7 @@ impl CompactOutcome {
 enum CompactError {
     Cancelled,
     Stopped(String),
+    Terminal(String),
     Failed(String),
 }
 
@@ -167,7 +174,7 @@ impl SessionActor {
     pub(super) async fn auto_compact(
         &mut self,
         allow_project: bool,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<Option<AutoCompactStop>, String> {
         if self.cancel.is_cancelled() || !self.config.compaction.enabled {
             return Ok(None);
         }
@@ -182,11 +189,19 @@ impl SessionActor {
             window,
             &settings,
             cache_cold,
-        ) && let CompactOutcome::Stopped(reason) = self
-            .compact(CompactionReason::Threshold, None, false)
-            .await?
-        {
-            return Ok(Some(reason));
+        ) {
+            match self
+                .compact(CompactionReason::Threshold, None, false)
+                .await?
+            {
+                CompactOutcome::Stopped(reason) => {
+                    return Ok(Some(AutoCompactStop::Stopped(reason)));
+                }
+                CompactOutcome::Terminal(message) => {
+                    return Ok(Some(AutoCompactStop::Terminal(message)));
+                }
+                CompactOutcome::Compacted | CompactOutcome::NotCompacted => {}
+            }
         }
         Ok(None)
     }
@@ -312,6 +327,12 @@ impl SessionActor {
                 Some(format!("{}: {message}", compaction_failure_prefix(reason))),
                 None,
                 CompactOutcome::Stopped(message),
+            ),
+            Err(CompactError::Terminal(message)) => (
+                false,
+                Some(format!("{}: {message}", compaction_failure_prefix(reason))),
+                self.compaction_failure_paused(reason, source, resume),
+                CompactOutcome::Terminal(message),
             ),
             Err(CompactError::Failed(message)) => (
                 false,
@@ -565,7 +586,7 @@ impl SessionActor {
         has_retained: bool,
         instructions: Option<&str>,
         operation: &mut Operation,
-    ) -> Result<CompactionResult, String> {
+    ) -> Result<CompactionResult, CompactError> {
         let (history_sources, prefix_sources) = sources.split_at(preparation.messages.len());
         let history = self
             .summarize_history(
@@ -601,7 +622,7 @@ impl SessionActor {
         has_retained: bool,
         instructions: Option<&str>,
         operation: &mut Operation,
-    ) -> Result<String, String> {
+    ) -> Result<String, CompactError> {
         if preparation.messages.is_empty() {
             return Ok(preparation
                 .previous_summary
@@ -641,7 +662,7 @@ impl SessionActor {
         instructions: Option<&str>,
         split: bool,
         operation: &mut Operation,
-    ) -> Result<String, String> {
+    ) -> Result<String, CompactError> {
         let label = if split {
             "Turn prefix summarization"
         } else {
@@ -652,7 +673,7 @@ impl SessionActor {
             .providers
             .get(&self.model.provider)
             .cloned()
-            .ok_or("unknown provider")?;
+            .ok_or_else(|| CompactError::Failed("unknown provider".into()))?;
         let rounds = prepare::rounds(messages);
         let parts: Vec<_> = rounds
             .iter()
@@ -679,7 +700,7 @@ impl SessionActor {
         let mut ambiguous = false;
         loop {
             if self.cancel.is_cancelled() {
-                return Err("Compaction cancelled".into());
+                return Err(CompactError::Cancelled);
             }
             let build = |omitted| {
                 self.summary_request(prepare::prompt(
@@ -702,15 +723,15 @@ impl SessionActor {
                 tokens = tiechui_providers::estimate::messages(&request.messages);
             }
             if tokens > target {
-                return Err(format!(
+                return Err(CompactError::Failed(format!(
                     "{label} input is about {tokens} tokens, above its {target} token budget, and no earlier round can be omitted"
-                ));
+                )));
             }
             if omitted > start {
                 if operation.shrinks == MAX_SHRINKS {
-                    return Err(format!(
+                    return Err(CompactError::Failed(format!(
                         "{label} input still does not fit after {MAX_SHRINKS} reductions"
-                    ));
+                    )));
                 }
                 operation.shrinks += 1;
                 self.progress(operation, CompactionPhase::Summarize);
@@ -723,12 +744,14 @@ impl SessionActor {
                 Ok((message, reason, usage)) => {
                     add_usage(&mut operation.usage, usage);
                     if reason == StopReason::Length {
-                        return Err(format!(
+                        return Err(CompactError::Failed(format!(
                             "{label} failed: generation hit the token cap and the summary is incomplete"
-                        ));
+                        )));
                     }
                     if !tool_calls(&message).is_empty() {
-                        return Err(format!("{label} attempted to call a tool"));
+                        return Err(CompactError::Failed(format!(
+                            "{label} attempted to call a tool"
+                        )));
                     }
                     let text = message
                         .content
@@ -740,9 +763,9 @@ impl SessionActor {
                         .collect::<Vec<_>>()
                         .join("\n");
                     if text.trim().is_empty() {
-                        return Err(format!(
+                        return Err(CompactError::Failed(format!(
                             "{label} failed: the model returned no summary text"
-                        ));
+                        )));
                     }
                     if omitted > 0 {
                         let first = rounds[pinned].start;
@@ -756,7 +779,10 @@ impl SessionActor {
                 Err(error) => error,
             };
             if self.cancel.is_cancelled() || error.kind == ErrorKind::Cancelled {
-                return Err("Compaction cancelled".into());
+                return Err(CompactError::Cancelled);
+            }
+            if error.is_terminal_rejection() {
+                return Err(CompactError::Terminal(format!("{label} failed: {error}")));
             }
             if error.kind == ErrorKind::ContextOverflow {
                 // The estimate undercounted this input: omit half of what may still be omitted.
@@ -769,7 +795,7 @@ impl SessionActor {
                         .max_retries()
                         .is_some_and(|max| operation.retries >= max)
                 {
-                    return Err(format!("{label} failed: {error}"));
+                    return Err(CompactError::Failed(format!("{label} failed: {error}")));
                 }
                 target = tokens.saturating_sub(spare.div_ceil(2));
                 operation.retries += 1;
@@ -779,7 +805,7 @@ impl SessionActor {
                 .wait_summary_retry(&error, &mut ambiguous, operation)
                 .await?
             {
-                return Err(format!("{label} failed: {error}"));
+                return Err(CompactError::Failed(format!("{label} failed: {error}")));
             }
         }
     }
@@ -919,11 +945,11 @@ impl SessionActor {
         provider: Arc<dyn ModelProvider>,
         request: ModelRequest,
         operation: &mut Operation,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<Option<String>, CompactError> {
         let mut ambiguous = false;
         loop {
             if self.cancel.is_cancelled() {
-                return Err("Compaction cancelled".into());
+                return Err(CompactError::Cancelled);
             }
             let cancel = self.cancel.clone();
             let error = match self
@@ -937,10 +963,12 @@ impl SessionActor {
                 Err(error) => error,
             };
             if self.cancel.is_cancelled() || error.kind == ErrorKind::Cancelled {
-                return Err("Compaction cancelled".into());
+                return Err(CompactError::Cancelled);
             }
             if error.is_terminal_rejection() {
-                return Err(format!("Summarization failed: {error}"));
+                return Err(CompactError::Terminal(format!(
+                    "Summarization failed: {error}"
+                )));
             }
             if matches!(
                 error.kind,
@@ -954,7 +982,9 @@ impl SessionActor {
                 .wait_summary_retry(&error, &mut ambiguous, operation)
                 .await?
             {
-                return Err(format!("Summarization failed: {error}"));
+                return Err(CompactError::Failed(format!(
+                    "Summarization failed: {error}"
+                )));
             }
         }
     }
@@ -965,7 +995,7 @@ impl SessionActor {
         instructions: Option<&str>,
         has_retained: bool,
         operation: &mut Operation,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<Option<String>, CompactError> {
         if operation.reason == CompactionReason::Overflow
             || !self.is_cache_warm(std::time::Instant::now())
         {
@@ -976,7 +1006,7 @@ impl SessionActor {
             .providers
             .get(&self.model.provider)
             .cloned()
-            .ok_or("unknown provider")?;
+            .ok_or_else(|| CompactError::Failed("unknown provider".into()))?;
         let target = self.summary_target(provider.as_ref());
         let Some(request) = self
             .build_warm_summary_request(

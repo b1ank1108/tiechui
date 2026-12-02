@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -440,8 +440,8 @@ fn parse_param_image_target(param: &str) -> Option<ParamImageTarget> {
         return None;
     }
     let root = match tokens[0] {
-        "messages" => ParamRoot::Messages,
-        "input" | "contents" => ParamRoot::HoistedSystem,
+        "messages" | "input" => ParamRoot::Messages,
+        "contents" => ParamRoot::HoistedSystem,
         _ => return None,
     };
     let message_index = tokens[1].parse::<usize>().ok()?;
@@ -780,6 +780,7 @@ impl MediaFallbackState {
             return false;
         };
         let target_param = error.param.as_deref().and_then(parse_param_image_target);
+        let is_content_rejection = matches!(rejection, MediaRejection::Content { .. });
         let selected = match rejection {
             MediaRejection::Content {
                 reason,
@@ -802,19 +803,23 @@ impl MediaFallbackState {
             .iter()
             .map(|(_, omitted)| omitted.clone())
             .collect();
-        self.last_failed_other_fingerprints = self
-            .last_sent
-            .iter()
-            .filter(|img| {
-                !self
-                    .last_stage_omitted
-                    .iter()
-                    .any(|omitted| omitted.fingerprint == img.fingerprint)
-            })
-            .map(|img| img.fingerprint.clone())
-            .collect();
-        self.last_failed_other_fingerprints.sort();
-        self.last_failed_other_fingerprints.dedup();
+        if is_content_rejection {
+            let omitted_set: HashSet<&str> = self
+                .last_stage_omitted
+                .iter()
+                .map(|omitted| omitted.fingerprint.as_str())
+                .collect();
+            self.last_failed_other_fingerprints = self
+                .last_sent
+                .iter()
+                .filter(|img| !omitted_set.contains(img.fingerprint.as_str()))
+                .map(|img| img.fingerprint.clone())
+                .collect();
+            self.last_failed_other_fingerprints.sort();
+            self.last_failed_other_fingerprints.dedup();
+        } else {
+            self.last_failed_other_fingerprints.clear();
+        }
         for (slot, omitted) in selected {
             self.omissions.insert(slot, omitted);
         }
@@ -1906,20 +1911,44 @@ mod tests {
             Some(MediaVerdict::Accepted)
         );
 
-        // Responses / hoisted-system format: input[0].content[0].image_url skips system message and targets FIRST_BAD.
+        // Responses format with non-empty system puts system at input[0] and first user at input[1].
         let cache2 = RejectedMediaCache::new(16);
         let mut fb2 = MediaFallbackState::default();
         let mut r3 = base.clone();
         fb2.prepare_outbound(&mut r3, &m, &cache2);
         let responses_err = ProviderError::new(ErrorKind::InvalidRequest, "Invalid image")
-            .with_param("input[0].content[0].image_url");
+            .with_param("input[1].content[0].image_url");
         assert!(fb2.advance_on_rejection(&responses_err, &m, &cache2));
-        let mut r4 = base;
+        let mut r4 = base.clone();
         assert_eq!(fb2.prepare_outbound(&mut r4, &m, &cache2), 1);
         assert!(matches!(r4[1].content[0], Content::Text { .. }));
         assert!(matches!(
             &r4[1].content[1],
             Content::Image { data, .. } if data == "SECOND_GOOD"
         ));
+
+        // Hoisted-system formats (Anthropic messages.0 / Gemini contents[0]) shift past system[0].
+        for param in [
+            "messages.0.content.0.source",
+            "contents[0].parts[0].inlineData",
+        ] {
+            let cache3 = RejectedMediaCache::new(16);
+            let mut fb3 = MediaFallbackState::default();
+            let mut r5 = base.clone();
+            fb3.prepare_outbound(&mut r5, &m, &cache3);
+            let hoisted_err =
+                ProviderError::new(ErrorKind::InvalidRequest, "Invalid image").with_param(param);
+            assert!(
+                fb3.advance_on_rejection(&hoisted_err, &m, &cache3),
+                "{param}"
+            );
+            let mut r6 = base.clone();
+            assert_eq!(fb3.prepare_outbound(&mut r6, &m, &cache3), 1, "{param}");
+            assert!(matches!(r6[1].content[0], Content::Text { .. }), "{param}");
+            assert!(
+                matches!(&r6[1].content[1], Content::Image { data, .. } if data == "SECOND_GOOD"),
+                "{param}"
+            );
+        }
     }
 }

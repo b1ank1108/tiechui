@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use sha2::{Digest, Sha256};
 use tiechui_model::{Content, StreamEvent};
@@ -48,7 +48,7 @@ const PICTOGRAPH_RANGES: &[(u32, u32)] = &[
     (0x1F000, 0x1FAFF),
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Track {
     Thinking,
     Text,
@@ -98,29 +98,40 @@ impl LoopTrip {
     }
 }
 
-struct StreamedBlock {
-    len: usize,
-    hasher: Sha256,
-    baseline: Option<UnitRun>,
+#[derive(Default)]
+struct TrackState {
+    live: UnitRun,
+    committed: UnitRun,
 }
 
 #[derive(Default)]
 pub(crate) struct LoopGuard {
-    thinking: UnitRun,
-    text: UnitRun,
+    thinking: TrackState,
+    text: TrackState,
     visible_output: bool,
-    streamed_blocks: HashMap<(Track, u32), StreamedBlock>,
+    streamed_blocks: BTreeMap<(Track, u32), UnitRun>,
 }
 
 impl LoopGuard {
     pub fn feed(&mut self, event: &StreamEvent) -> Option<LoopTrip> {
         match event {
             StreamEvent::ThinkingDelta { index, delta } => {
-                self.record_streamed_delta(Track::Thinking, *index, delta);
+                if delta.is_empty() {
+                    return None;
+                }
+                self.streamed_blocks
+                    .entry((Track::Thinking, *index))
+                    .or_default()
+                    .add(delta);
                 self.feed_track(Track::Thinking, delta)
             }
             StreamEvent::TextDelta { index, delta } => {
-                self.record_streamed_delta(Track::Text, *index, delta);
+                if !delta.is_empty() {
+                    self.streamed_blocks
+                        .entry((Track::Text, *index))
+                        .or_default()
+                        .add(delta);
+                }
                 if !delta.trim().is_empty() {
                     self.visible_output = true;
                 }
@@ -134,32 +145,6 @@ impl LoopGuard {
             StreamEvent::ResponseModel { .. }
             | StreamEvent::Usage { .. }
             | StreamEvent::Finish { .. } => None,
-        }
-    }
-
-    fn record_streamed_delta(&mut self, track: Track, index: u32, delta: &str) {
-        let key = (track, index);
-        if !self.streamed_blocks.contains_key(&key) {
-            let track_has_other = self
-                .streamed_blocks
-                .keys()
-                .any(|&(t, idx)| t == track && idx != index);
-            let baseline = (!track_has_other).then(|| match track {
-                Track::Thinking => self.thinking.clone(),
-                Track::Text => self.text.clone(),
-            });
-            self.streamed_blocks.insert(
-                key,
-                StreamedBlock {
-                    len: 0,
-                    hasher: Sha256::new(),
-                    baseline,
-                },
-            );
-        }
-        if let Some(block) = self.streamed_blocks.get_mut(&key) {
-            block.len += delta.len();
-            block.hasher.update(delta.as_bytes());
         }
     }
 
@@ -183,55 +168,51 @@ impl LoopGuard {
     }
 
     fn feed_complete_track(&mut self, track: Track, index: u32, text: &str) -> Option<LoopTrip> {
-        let Some(block) = self.streamed_blocks.remove(&(track, index)) else {
-            let trip = self.feed_track(track, text);
-            return trip.or_else(|| self.flush_track_boundary(track));
+        self.streamed_blocks.remove(&(track, index));
+        let committed_trip = {
+            let state = match track {
+                Track::Thinking => &mut self.thinking,
+                Track::Text => &mut self.text,
+            };
+            state
+                .committed
+                .add(text)
+                .or_else(|| state.committed.flush_pending())
         };
-        let prefix_hash: [u8; 32] = block.hasher.finalize().into();
-        let same_prefix = text.len() >= block.len
-            && text.is_char_boundary(block.len)
-            && Sha256::digest(&text.as_bytes()[..block.len]).as_slice() == prefix_hash;
-        if same_prefix {
-            if text.len() == block.len {
-                return self.flush_track_boundary(track);
-            }
-            let suffix = &text[block.len..];
-            let trip = self.feed_track(track, suffix);
-            return trip.or_else(|| self.flush_track_boundary(track));
-        }
-
-        let track_has_other = self.streamed_blocks.keys().any(|&(t, _)| t == track);
-        if let Some(baseline) = block.baseline
-            && !track_has_other
-        {
-            match track {
-                Track::Thinking => self.thinking = baseline,
-                Track::Text => self.text = baseline,
-            }
-            let trip = self.feed_track(track, text);
-            return trip.or_else(|| self.flush_track_boundary(track));
-        }
-
-        let mut fresh = UnitRun::default();
-        if let Some(trip) = fresh.add(text) {
+        if let Some(trip) = committed_trip {
             return Some(self.make_trip(track, trip));
         }
-        let trip = self.feed_track(track, text);
-        trip.or_else(|| self.flush_track_boundary(track))
-    }
 
-    fn flush_track_boundary(&mut self, track: Track) -> Option<LoopTrip> {
-        let unit_trip = match track {
-            Track::Thinking => self.thinking.flush_pending(),
-            Track::Text => self.text.flush_pending(),
-        }?;
-        Some(self.make_trip(track, unit_trip))
+        let mut rebuilt = match track {
+            Track::Thinking => self.thinking.committed.clone(),
+            Track::Text => self.text.committed.clone(),
+        };
+        let open_blocks: Vec<&UnitRun> = self
+            .streamed_blocks
+            .iter()
+            .filter_map(|(&(t, _), open)| (t == track).then_some(open))
+            .collect();
+        for (idx, open) in open_blocks.iter().enumerate() {
+            if let Some(trip) = rebuilt.replay_from(open) {
+                return Some(self.make_trip(track, trip));
+            }
+            if idx + 1 < open_blocks.len()
+                && let Some(trip) = rebuilt.flush_pending()
+            {
+                return Some(self.make_trip(track, trip));
+            }
+        }
+        match track {
+            Track::Thinking => self.thinking.live = rebuilt,
+            Track::Text => self.text.live = rebuilt,
+        }
+        None
     }
 
     fn feed_track(&mut self, track: Track, delta: &str) -> Option<LoopTrip> {
         let unit_trip = match track {
-            Track::Thinking => self.thinking.add(delta),
-            Track::Text => self.text.add(delta),
+            Track::Thinking => self.thinking.live.add(delta),
+            Track::Text => self.text.live.add(delta),
         }?;
         Some(self.make_trip(track, unit_trip))
     }
@@ -339,6 +320,41 @@ impl UnitRun {
         self.end_unit(true)
     }
 
+    fn replay_from(&mut self, other: &UnitRun) -> Option<UnitTrip> {
+        let count = other.total.min(LOOP_WINDOW);
+        let start = if other.total >= LOOP_WINDOW {
+            other.total % LOOP_WINDOW
+        } else {
+            0
+        };
+        for offset in 0..count {
+            let slot = (start + offset) % LOOP_WINDOW;
+            if let Some(key) = other.ring[slot] {
+                let sample = other
+                    .counts
+                    .get(&key)
+                    .map_or("", |entry| entry.text.as_str());
+                let dst_slot = self.total % LOOP_WINDOW;
+                if self.total >= LOOP_WINDOW {
+                    self.evict_slot(dst_slot);
+                }
+                self.record_slot(dst_slot, key, sample);
+                if let Some(trip) = self.check_window() {
+                    return Some(trip);
+                }
+            }
+        }
+        if count > 0 {
+            self.run_on = other.run_on;
+        }
+        if !other.cur.is_empty()
+            && let Some(trip) = self.add(&other.cur)
+        {
+            return Some(trip);
+        }
+        None
+    }
+
     fn finish_long_segment(&mut self) -> Option<UnitTrip> {
         if is_exempt_base64(&self.cur, self.in_base64_uri) {
             self.cur.clear();
@@ -378,6 +394,10 @@ impl UnitRun {
             && (raw_chars < RUN_ON_KEEP_MIN || run_on_words(&raw, was_base64_uri).is_none())
         {
             self.run_on = 0;
+        }
+        if is_wrapped_zero_base64_line(&raw) {
+            self.run_on = 0;
+            return None;
         }
         let key = unit_key(&raw)?;
         let slot = self.total % LOOP_WINDOW;
@@ -475,6 +495,21 @@ fn is_bare_base64_segment(s: &str) -> bool {
     }
     // Standard Base64 encoding of all-zero binary data produces continuous uppercase 'A's.
     (bytes.len().is_multiple_of(4) || trimmed.len() < bytes.len())
+        && trimmed.iter().all(|&b| b == b'A')
+}
+
+fn is_wrapped_zero_base64_line(s: &str) -> bool {
+    let line = s.trim_end_matches('\r');
+    if line.len() < 60 {
+        return false;
+    }
+    let bytes = line.as_bytes();
+    let trimmed = bytes
+        .strip_suffix(b"==")
+        .or_else(|| bytes.strip_suffix(b"="))
+        .unwrap_or(bytes);
+    !trimmed.is_empty()
+        && (bytes.len().is_multiple_of(4) || trimmed.len() < bytes.len())
         && trimmed.iter().all(|&b| b == b'A')
 }
 
@@ -1111,6 +1146,76 @@ mod tests {
                 .is_none(),
             "single-block rewrite must replace prior streamed prefix instead of double-counting"
         );
+
+        // Responses batch-completes blocks at stream end: block 1 has a draft delta, then
+        // unstreamed block 0 completes with 150 sentences, then block 1 rewrites to 150 sentences.
+        // Completing block 1 must preserve block 0's committed 150 sentences and trip at 300.
+        let mut out_of_order_complete = LoopGuard::default();
+        assert!(
+            out_of_order_complete
+                .feed(&text_delta(1, "block 1 draft.\n"))
+                .is_none()
+        );
+        assert!(
+            out_of_order_complete
+                .feed(&StreamEvent::ContentComplete {
+                    index: 0,
+                    content: Content::Text {
+                        text: "Repeat across blocks.\n".repeat(150),
+                        opaque: None,
+                    },
+                })
+                .is_none()
+        );
+        let ooo_trip = out_of_order_complete
+            .feed(&StreamEvent::ContentComplete {
+                index: 1,
+                content: Content::Text {
+                    text: "Repeat across blocks.\n".repeat(150),
+                    opaque: None,
+                },
+            })
+            .expect("rewriting block 1 after unstreamed block 0 must accumulate and trigger");
+        assert_eq!(ooo_trip.track, Track::Text);
+
+        // Concurrent open blocks: block 0 streams 150 sentences, block 1 also has an open draft,
+        // then block 0 completes with a minor rewrite. Block 0's draft must NOT be double-counted.
+        let mut concurrent_blocks = LoopGuard::default();
+        assert!(
+            concurrent_blocks
+                .feed(&text_delta(0, "Concurrent repeat.\n".repeat(150)))
+                .is_none()
+        );
+        assert!(
+            concurrent_blocks
+                .feed(&text_delta(1, "open sibling block.\n"))
+                .is_none()
+        );
+        let concurrent_rewrite =
+            format!("concurrent repeat.\n{}", "Concurrent repeat.\n".repeat(149));
+        assert!(
+            concurrent_blocks
+                .feed(&StreamEvent::ContentComplete {
+                    index: 0,
+                    content: Content::Text {
+                        text: concurrent_rewrite,
+                        opaque: None,
+                    },
+                })
+                .is_none(),
+            "rewriting block 0 while block 1 is open must not double-count block 0"
+        );
+        assert!(
+            concurrent_blocks
+                .feed(&StreamEvent::ContentComplete {
+                    index: 1,
+                    content: Content::Text {
+                        text: "open sibling block.\n".into(),
+                        opaque: None,
+                    },
+                })
+                .is_none()
+        );
     }
 
     #[test]
@@ -1188,6 +1293,35 @@ mod tests {
             lower_runaway
                 .feed(&text_delta(0, "a".repeat(UNIT_MOST * RUN_ON_UNITS + 64)))
                 .is_some()
+        );
+
+        // Line-wrapped all-zero Base64 (76-col MIME and 64-col PEM) is allowed.
+        let mut wrapped_76 = LoopGuard::default();
+        let line_76 = format!("{}\n", "A".repeat(76));
+        for _ in 0..300 {
+            assert!(wrapped_76.feed(&text_delta(0, line_76.clone())).is_none());
+        }
+        assert!(wrapped_76.feed(&text_delta(0, "AAAA==\n")).is_none());
+
+        let mut wrapped_64 = LoopGuard::default();
+        let line_64 = format!("{}\r\n", "A".repeat(64));
+        for _ in 0..300 {
+            assert!(wrapped_64.feed(&text_delta(0, line_64.clone())).is_none());
+        }
+
+        // Line-wrapped lowercase 'a' lines and short uppercase 'A' lines still trigger.
+        let mut lower_wrapped = LoopGuard::default();
+        let lower_line_76 = format!("{}\n", "a".repeat(76));
+        assert!(
+            (0..300).any(|_| lower_wrapped
+                .feed(&text_delta(0, lower_line_76.clone()))
+                .is_some()),
+            "repeated 76-col lowercase 'a' lines must still trigger"
+        );
+        let mut short_upper_lines = LoopGuard::default();
+        assert!(
+            (0..300).any(|_| short_upper_lines.feed(&text_delta(0, "AAAA\n")).is_some()),
+            "repeated short 'AAAA' lines must still trigger"
         );
 
         // Raw single-line low-entropy Base64 containing '+'/'/' is allowed.

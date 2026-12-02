@@ -367,6 +367,7 @@ pub fn is_btw_settled(kind: &EventKind) -> bool {
 pub enum SubmissionReceipt {
     Accepted,
     EpochMismatch,
+    Rejected(&'static str),
     Closed,
 }
 

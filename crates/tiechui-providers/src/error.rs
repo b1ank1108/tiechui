@@ -446,6 +446,50 @@ fn has_short_rate_window(lower: &str) -> bool {
     SHORT_RATE_WINDOW_MARKERS
         .iter()
         .any(|marker| lower.contains(marker))
+        || has_numeric_short_rate_window(lower)
+}
+
+fn has_numeric_short_rate_window(lower: &str) -> bool {
+    const UNITS: &[&str] = &[
+        "milliseconds",
+        "millisecond",
+        "seconds",
+        "second",
+        "minutes",
+        "minute",
+        "secs",
+        "sec",
+        "mins",
+        "min",
+        "ms",
+    ];
+    let bytes = lower.as_bytes();
+    let mut offset = 0usize;
+    while let Some(rel) = lower[offset..].find("per ") {
+        let idx = offset + rel;
+        let after_start = idx + 4;
+        offset = after_start;
+        if idx > 0 && bytes[idx - 1].is_ascii_alphanumeric() {
+            continue;
+        }
+        let trimmed = lower[after_start..].trim_start();
+        let rest = trimmed.trim_start_matches(|c: char| c.is_ascii_digit() || c == ',' || c == '.');
+        let digits = &trimmed[..trimmed.len() - rest.len()];
+        if !digits.bytes().any(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let unit = rest.trim_start();
+        if UNITS.iter().any(|candidate| {
+            unit.strip_prefix(candidate).is_some_and(|tail| {
+                tail.as_bytes()
+                    .first()
+                    .is_none_or(|b| !b.is_ascii_alphabetic())
+            })
+        }) {
+            return true;
+        }
+    }
+    false
 }
 
 fn classify_terminal_spend_text(lower: &str, allow_generic_quota_exceeded: bool) -> bool {
