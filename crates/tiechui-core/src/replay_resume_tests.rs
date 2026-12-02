@@ -1199,6 +1199,8 @@ async fn both_wires_retry_http_classes_limits_and_interrupt_wait() {
             (400, "context_length_exceeded", "0"),
             (429, "insufficient_quota", "0"),
             (429, "rate_limit_error", "61000"),
+            (429, "org_limit_exceeded", "1000"),
+            (429, "content_policy_violation", "1000"),
         ] {
             let server = MockServer::start().await;
             responses(
@@ -1728,6 +1730,10 @@ async fn revised_usage_replaces_earlier_snapshot_in_live_and_restored_totals() {
         },
         StreamEvent::Usage { usage: first },
         StreamEvent::Usage { usage: final_usage },
+        StreamEvent::ContentComplete {
+            index: 0,
+            content: text_content("done".into()),
+        },
         StreamEvent::Finish {
             reason: StopReason::EndTurn,
             usage: Usage::default(),
@@ -1772,6 +1778,10 @@ async fn all_zero_usage_creates_no_accounting_or_usage_event() {
     let mut h = Harness::new(vec![Script::events(vec![
         StreamEvent::Usage {
             usage: Usage::default(),
+        },
+        StreamEvent::ContentComplete {
+            index: 0,
+            content: text_content("done".into()),
         },
         StreamEvent::Finish {
             reason: StopReason::EndTurn,

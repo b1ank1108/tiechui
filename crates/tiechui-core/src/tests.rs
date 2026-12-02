@@ -1199,7 +1199,7 @@ async fn ambiguous_requests_retry_once_inside_the_shared_budget() {
                 })
                 .await;
             assert!(
-                matches!(event.event, EventKind::RequestRetry { attempt, delay_ms: Some(actual), .. } if attempt == index as u32 + 1 && actual == *delay)
+                matches!(event.event, EventKind::RequestRetry { attempt, delay_ms: Some(actual), .. } if attempt == index as u32 + 1 && if *delay == 2000 { actual == 2000 } else { actual <= *delay })
             );
             if *delay == 2000 {
                 h.send(Op::Retry).await;
@@ -1525,9 +1525,18 @@ fn retry_policy_has_exponential_cap_and_retry_after_floor() {
         max_delay: Duration::from_secs(5),
     };
     let mut error = provider_error(ErrorKind::Overloaded, "busy");
-    assert_eq!(retry.delay(&error, 0), Some(Duration::from_secs(2)));
-    assert_eq!(retry.delay(&error, 1), Some(Duration::from_secs(4)));
-    assert_eq!(retry.delay(&error, 2), Some(Duration::from_secs(5)));
+    assert!(
+        (Duration::from_secs(1)..=Duration::from_secs(2))
+            .contains(&retry.delay(&error, 0).unwrap())
+    );
+    assert!(
+        (Duration::from_secs(2)..=Duration::from_secs(4))
+            .contains(&retry.delay(&error, 1).unwrap())
+    );
+    assert!(
+        (Duration::from_millis(2500)..=Duration::from_secs(5))
+            .contains(&retry.delay(&error, 2).unwrap())
+    );
     error.retry_after = Some(Duration::from_secs(5));
     assert_eq!(retry.delay(&error, 3), Some(Duration::from_secs(5)));
     assert_eq!(retry.delay(&error, 4), None);
@@ -3413,4 +3422,226 @@ async fn explicit_none_turn_prompt_survives_main_interrupt_and_rejects_main_turn
     .await;
     assert_eq!(elicit.await, Some(expected));
     h.stop().await;
+}
+
+#[test]
+fn retry_policy_applies_non_degenerate_equal_jitter_within_bounds() {
+    let retry = BoundedRetry {
+        max_retries: 4,
+        initial_delay: Duration::from_secs(2),
+        max_delay: Duration::from_secs(5),
+    };
+    let error = provider_error(ErrorKind::Overloaded, "busy");
+    for (attempt, min, max) in [
+        (0, Duration::from_secs(1), Duration::from_secs(2)),
+        (1, Duration::from_secs(2), Duration::from_secs(4)),
+        (2, Duration::from_millis(2500), Duration::from_secs(5)),
+    ] {
+        let mut distinct = HashSet::new();
+        for _ in 0..64 {
+            let delay = retry.delay(&error, attempt).unwrap();
+            assert!(
+                (min..=max).contains(&delay),
+                "attempt {attempt}: {delay:?} not in [{min:?}, {max:?}]"
+            );
+            distinct.insert(delay);
+        }
+        assert!(
+            distinct.len() > 1,
+            "attempt {attempt}: expected non-degenerate jitter samples, got {distinct:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn empty_end_turn_retries_up_to_two_times_and_converges() {
+    let empty = Script::events(vec![finish(StopReason::EndTurn)]);
+    let thinking_only = Script::events(vec![
+        StreamEvent::ThinkingDelta {
+            index: 0,
+            delta: "silent thought".into(),
+        },
+        StreamEvent::TextDelta {
+            index: 1,
+            delta: "   \n ".into(),
+        },
+        finish(StopReason::EndTurn),
+    ]);
+    let mut h = Harness::with_retry(
+        vec![empty, thinking_only, answer("converged")],
+        Arc::new(BoundedRetry {
+            max_retries: 3,
+            initial_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+        }),
+    )
+    .await;
+    h.input("task", InputDelivery::Steer).await;
+    let r1 = h.request().await;
+    let r2 = h.request().await;
+    let r3 = h.request().await;
+    assert_eq!(r1.messages, r2.messages);
+    assert_eq!(r2.messages, r3.messages);
+    h.end(TurnStatus::Completed).await;
+    assert!(h.requests.try_recv().is_err());
+    assert_event_items(&h.seen);
+    let retries = h
+        .seen
+        .iter()
+        .filter(|event| {
+            matches!(
+                event.event,
+                EventKind::RequestRetry {
+                    delay_ms: Some(_),
+                    ..
+                }
+            )
+        })
+        .count();
+    assert_eq!(retries, 2);
+    assert!(h.seen.iter().any(|event| matches!(
+        &event.event,
+        EventKind::ItemCompleted {
+            item: Item::Known(KnownItem::AssistantMessage { text, .. }),
+            ..
+        } if text == "converged"
+    )));
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn empty_end_turn_caps_recovery_at_two_retries() {
+    let empty = || Script::events(vec![finish(StopReason::EndTurn)]);
+    let mut h = Harness::with_retry(
+        vec![empty(), empty(), empty()],
+        Arc::new(BoundedRetry {
+            max_retries: 5,
+            initial_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+        }),
+    )
+    .await;
+    h.input("task", InputDelivery::Steer).await;
+    for _ in 0..3 {
+        h.request().await;
+    }
+    h.end(TurnStatus::Completed).await;
+    assert!(h.requests.try_recv().is_err());
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn pure_thinking_max_tokens_retries_with_ephemeral_convergence_hint() {
+    let thinking_length = |thought: &str| {
+        Script::events(vec![
+            StreamEvent::ThinkingDelta {
+                index: 0,
+                delta: thought.into(),
+            },
+            StreamEvent::Finish {
+                reason: StopReason::Length,
+                usage: Usage {
+                    input: 10,
+                    output: 64,
+                    ..Default::default()
+                },
+            },
+        ])
+    };
+    let mut h = Harness::with_compaction(
+        vec![
+            thinking_length("deep thought one"),
+            thinking_length("deep thought two"),
+            answer("final answer"),
+        ],
+        Arc::new(BoundedRetry {
+            max_retries: 3,
+            initial_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+        }),
+        json!({"type":"object"}),
+        |_| {},
+        tiechui_plugin_api::CompactionConfig {
+            enabled: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    h.input("solve this", InputDelivery::Steer).await;
+    let r1 = h.request().await;
+    let r2 = h.request().await;
+    let r3 = h.request().await;
+    h.end(TurnStatus::Completed).await;
+    assert!(h.requests.try_recv().is_err());
+    assert_event_items(&h.seen);
+
+    let r1_json = serde_json::to_string(&r1.messages).unwrap();
+    let r2_json = serde_json::to_string(&r2.messages).unwrap();
+    let r3_json = serde_json::to_string(&r3.messages).unwrap();
+    let hint_marker = "output token budget";
+    assert_eq!(r1_json.matches(hint_marker).count(), 0);
+    assert_eq!(r2_json.matches(hint_marker).count(), 1);
+    assert_eq!(r3_json.matches(hint_marker).count(), 1);
+    assert!(!r2_json.contains("deep thought one"));
+    assert!(!r3_json.contains("deep thought two"));
+
+    let persisted = std::fs::read_to_string(&h.path).unwrap();
+    assert!(!persisted.contains(hint_marker));
+    h.valid_transcript().await;
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn abnormal_completion_retries_share_retry_budget_and_honor_zero_max() {
+    let empty = || Script::events(vec![finish(StopReason::EndTurn)]);
+    let mut zero = Harness::with_retry(
+        vec![empty()],
+        Arc::new(BoundedRetry {
+            max_retries: 0,
+            initial_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+        }),
+    )
+    .await;
+    zero.input("zero budget", InputDelivery::Steer).await;
+    zero.request().await;
+    zero.end(TurnStatus::Completed).await;
+    assert!(zero.requests.try_recv().is_err());
+    zero.stop().await;
+
+    let mut shared = Harness::with_retry(
+        vec![
+            Script::error(ErrorKind::TransientNetwork),
+            Script::error(ErrorKind::TransientNetwork),
+            empty(),
+            empty(),
+        ],
+        Arc::new(BoundedRetry {
+            max_retries: 3,
+            initial_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+        }),
+    )
+    .await;
+    shared.input("shared budget", InputDelivery::Steer).await;
+    for _ in 0..4 {
+        shared.request().await;
+    }
+    shared.end(TurnStatus::Completed).await;
+    assert!(shared.requests.try_recv().is_err());
+    let scheduled = shared
+        .seen
+        .iter()
+        .filter(|event| {
+            matches!(
+                event.event,
+                EventKind::RequestRetry {
+                    delay_ms: Some(_),
+                    ..
+                }
+            )
+        })
+        .count();
+    assert_eq!(scheduled, 3);
+    shared.stop().await;
 }

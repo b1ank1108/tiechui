@@ -46,7 +46,14 @@ async fn side_runs_during_main_stream_and_share_is_one_custom_message_for_next_r
     let (release, wait) = oneshot::channel();
     let main = Script {
         error: None,
-        steps: VecDeque::from([Step::Wait(wait), Step::Event(finish(StopReason::EndTurn))]),
+        steps: VecDeque::from([
+            Step::Wait(wait),
+            Step::Event(StreamEvent::TextDelta {
+                index: 0,
+                delta: "MAIN_DONE".into(),
+            }),
+            Step::Event(finish(StopReason::EndTurn)),
+        ]),
     };
     let mut h = harness(vec![main, answer("SIDE_ANSWER"), answer("NEXT_MAIN")]).await;
     h.input("MAIN_CONTEXT", InputDelivery::FollowUp).await;
@@ -111,7 +118,14 @@ async fn stopping_and_epoch_navigation_discard_only_side_state() {
     let (_side_release, side_wait) = oneshot::channel();
     let main = Script {
         error: None,
-        steps: VecDeque::from([Step::Wait(wait), Step::Event(finish(StopReason::EndTurn))]),
+        steps: VecDeque::from([
+            Step::Wait(wait),
+            Step::Event(StreamEvent::TextDelta {
+                index: 0,
+                delta: "MAIN_DONE".into(),
+            }),
+            Step::Event(finish(StopReason::EndTurn)),
+        ]),
     };
     let held = Script {
         error: None,
@@ -164,7 +178,14 @@ async fn side_tools_edit_and_read_shared_files_without_adding_to_main_history() 
     let (release, wait) = oneshot::channel();
     let main = Script {
         error: None,
-        steps: VecDeque::from([Step::Wait(wait), Step::Event(finish(StopReason::EndTurn))]),
+        steps: VecDeque::from([
+            Step::Wait(wait),
+            Step::Event(StreamEvent::TextDelta {
+                index: 0,
+                delta: "MAIN_DONE".into(),
+            }),
+            Step::Event(finish(StopReason::EndTurn)),
+        ]),
     };
     let tool = |id: &str, name: &str, arguments| {
         Content::ToolCall(ToolCall {

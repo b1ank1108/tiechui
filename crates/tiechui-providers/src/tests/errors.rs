@@ -231,3 +231,95 @@ fn retry_after_seconds_milliseconds_dates_and_invalid_headers() {
         assert_eq!(retry_after(&headers, now), Some(expected));
     }
 }
+
+#[test]
+fn terminal_spend_and_budget_limits_ignore_retry_after_even_on_429() {
+    let cases = [
+        json!({"error":{"type":"rate_limit_error","message":"Key limit exceeded"}}),
+        json!({"error":{"type":"rate_limit_error","message":"API key spending limit reached"}}),
+        json!({"error":{"type":"rate_limit_error","code":"key_limit_exceeded","message":"limit hit"}}),
+        json!({"error":{"type":"rate_limit_error","message":"Project spend limit exceeded"}}),
+        json!({"error":{"type":"rate_limit_error","message":"Project limit exceeded for proj_123"}}),
+        json!({"error":{"type":"rate_limit_error","message":"Your organization has reached its monthly spend limit."}}),
+        json!({"error":{"type":"rate_limit_error","message":"Org spend limit exceeded"}}),
+        json!({"error":{"type":"rate_limit_error","message":"Organization limit exceeded"}}),
+        json!({"error":{"type":"rate_limit_error","code":"budget_exceeded","message":"Budget exceeded"}}),
+        json!({"error":{"type":"rate_limit_error","message":"You have reached your specified API usage limits."}}),
+        json!({"error":{"type":"rate_limit_error","message":"Your credit balance is too low to access the API."}}),
+        json!({"error":{"type":"rate_limit_error","message":"You exceeded your current quota, please check your plan."}}),
+        json!({"error":{"type":"rate_limit_error","message":"Hard limit has been reached for this account"}}),
+        json!({"error":{"type":"rate_limit_error","message":"API key has exceeded its monthly budget"}}),
+    ];
+    for body in cases {
+        let error = classify(Some(429), &body, Some(Duration::from_secs(1)));
+        assert_eq!(error.kind, ErrorKind::InvalidRequest, "{body}");
+        assert_eq!(error.retry_after, None, "{body}");
+    }
+}
+
+#[test]
+fn content_policy_and_safety_refusals_are_terminal_and_clear_retry_after() {
+    let cases = [
+        json!({"error":{"type":"invalid_request_error","code":"content_policy_violation","message":"Your request was rejected as a result of our safety system."}}),
+        json!({"error":{"type":"invalid_request_error","code":"invalid_prompt","message":"Your prompt was flagged as potentially violating our usage policy."}}),
+        json!({"error":{"type":"invalid_request_error","code":"content_filter","message":"The response was filtered due to the prompt triggering Azure OpenAI's content management policy."}}),
+        json!({"error":{"message":"Output blocked by content filtering policy"}}),
+        json!({"error":{"message":"Request violates our usage policies"}}),
+        json!({"error":{"message":"Blocked by content filter"}}),
+        json!({"error":{"message":"Flagged by moderation filter"}}),
+        json!({"error":{"code":"content_policy_rejected","message":"model refused this request (safety filter: high)"}}),
+    ];
+    for body in cases {
+        for status in [Some(400), Some(429)] {
+            let error = classify(status, &body, Some(Duration::from_secs(5)));
+            assert_eq!(error.kind, ErrorKind::InvalidRequest, "{status:?} {body}");
+            assert_eq!(error.retry_after, None, "{status:?} {body}");
+        }
+    }
+}
+
+#[test]
+fn transient_rate_limits_preserve_rate_limit_kind_and_retry_after() {
+    let cases = [
+        "Rate limit reached for gpt-4o in organization org-123 on requests per min (RPM): Limit 500, Used 500, Requested 1.",
+        "Rate limit reached for default-gpt-4o in project proj_123 on tokens per min (TPM).",
+        "Rate limit reached for omni-moderation-latest on requests per min (RPM).",
+        "This request would exceed your organization's rate limit of 40,000 input tokens per minute.",
+        "Too many requests. Please try again later.",
+        "Concurrency limit exceeded for this API key.",
+    ];
+    let delay = Some(Duration::from_secs(3));
+    for message in cases {
+        let body = json!({"error":{"type":"rate_limit_error","message":message}});
+        let error = classify(Some(429), &body, delay);
+        assert_eq!(error.kind, ErrorKind::RateLimit, "{message}");
+        assert_eq!(error.retry_after, delay, "{message}");
+    }
+}
+
+#[tokio::test]
+async fn http_429_spend_limit_with_retry_after_header_clears_retry_after() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(
+            ResponseTemplate::new(429)
+                .insert_header("retry-after", "1")
+                .set_body_json(json!({
+                    "error": {
+                        "type": "rate_limit_error",
+                        "message": "Your organization has reached its monthly spend limit."
+                    }
+                })),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let error = provider(&server.uri())
+        .stream(request(), CancellationToken::new())
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.kind, ErrorKind::InvalidRequest);
+    assert_eq!(error.retry_after, None);
+}

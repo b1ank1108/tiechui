@@ -36,14 +36,96 @@ struct RequestResponse {
     reasoning: Option<ReasoningLevel>,
 }
 
+const MAX_ABNORMAL_COMPLETION_RETRIES: u32 = 2;
+
+const THINKING_CONVERGENCE_HINT: &str = "Your previous attempt used the entire output token budget on internal reasoning without producing a visible response or tool call. Keep reasoning brief and directly provide the final answer or required tool call now.";
+
 struct RetryAttemptState {
     retries: u32,
     ambiguous_retried: bool,
+    abnormal_retries: u32,
+    convergence_hint: Option<&'static str>,
 }
 
 enum RequestErrorFlow {
     RetryNow,
     Settle(TurnSettlement),
+}
+
+enum RequestAttemptFlow {
+    Done(RequestResponse),
+    RetryNow,
+    Settle(TurnSettlement),
+}
+
+impl From<RequestErrorFlow> for RequestAttemptFlow {
+    fn from(flow: RequestErrorFlow) -> Self {
+        match flow {
+            RequestErrorFlow::RetryNow => Self::RetryNow,
+            RequestErrorFlow::Settle(settlement) => Self::Settle(settlement),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AbnormalCompletion {
+    EmptyEndTurn,
+    PureThinkingMaxTokens,
+}
+
+fn has_visible_text_or_tool_call(message: &Message) -> bool {
+    message.content.iter().any(|part| match part {
+        Content::Text { text, .. } => !text.trim().is_empty(),
+        Content::ToolCall(_) => true,
+        _ => false,
+    })
+}
+
+fn has_thinking(message: &Message) -> bool {
+    message.content.iter().any(|part| match part {
+        Content::Thinking { text, redacted, .. } => *redacted || !text.trim().is_empty(),
+        _ => false,
+    })
+}
+
+fn classify_abnormal_completion(
+    message: &Message,
+    reason: StopReason,
+) -> Option<AbnormalCompletion> {
+    if has_visible_text_or_tool_call(message) {
+        return None;
+    }
+    match reason {
+        StopReason::EndTurn => Some(AbnormalCompletion::EmptyEndTurn),
+        StopReason::Length if has_thinking(message) => {
+            Some(AbnormalCompletion::PureThinkingMaxTokens)
+        }
+        _ => None,
+    }
+}
+
+fn abnormal_completion_error(kind: AbnormalCompletion) -> ProviderError {
+    let message = match kind {
+        AbnormalCompletion::EmptyEndTurn => "empty response",
+        AbnormalCompletion::PureThinkingMaxTokens => {
+            "response exhausted output budget during reasoning"
+        }
+    };
+    provider_error(ErrorKind::TransientNetwork, message)
+}
+
+fn decide_abnormal_retry_delay(
+    error: &ProviderError,
+    retries: u32,
+    abnormal_retries: u32,
+    manual_retry: bool,
+    cancelled: bool,
+    policy: &dyn RetryPolicy,
+) -> Option<Duration> {
+    if manual_retry || cancelled || abnormal_retries >= MAX_ABNORMAL_COMPLETION_RETRIES {
+        return None;
+    }
+    policy.delay(error, retries)
 }
 
 /// Pure retry-delay decision for a failed model request.
@@ -194,47 +276,96 @@ impl SessionActor {
         let mut attempt = RetryAttemptState {
             retries: 0,
             ambiguous_retried: false,
+            abnormal_retries: 0,
+            convergence_hint: None,
         };
         loop {
-            let context_len = self.turn_context.len();
-            if let Some(settlement) = self.run_before_request().await? {
-                return Ok(ControlFlow::Break(settlement));
+            match self.run_request_attempt(state, &mut attempt).await? {
+                RequestAttemptFlow::Done(response) => return Ok(ControlFlow::Continue(response)),
+                RequestAttemptFlow::RetryNow => {}
+                RequestAttemptFlow::Settle(settlement) => {
+                    return Ok(ControlFlow::Break(settlement));
+                }
             }
-            let (message, outcome, origin, usage, reasoning) = self.execute_model_request().await?;
-            // Request-time context is refreshed on recovery, not accumulated.
-            self.turn_context.truncate(context_len);
-            match outcome {
-                Ok(reason) => {
-                    self.record_request_success(&origin, usage, state);
-                    return Ok(ControlFlow::Continue(RequestResponse {
+        }
+    }
+
+    async fn run_request_attempt(
+        &mut self,
+        state: &mut TurnLoopState,
+        attempt: &mut RetryAttemptState,
+    ) -> Result<RequestAttemptFlow, String> {
+        let context_len = self.turn_context.len();
+        if let Some(settlement) = self.run_before_request().await? {
+            return Ok(RequestAttemptFlow::Settle(settlement));
+        }
+        if let Some(hint) = attempt.convergence_hint {
+            self.turn_context.push(hint.into());
+        }
+        let (message, outcome, origin, usage, reasoning) = self.execute_model_request().await?;
+        // Request-time context is refreshed on recovery, not accumulated.
+        self.turn_context.truncate(context_len);
+        match outcome {
+            Ok(reason) => {
+                self.handle_request_completion(
+                    RequestResponse {
                         message,
                         reason,
                         origin,
                         usage,
                         reasoning,
-                    }));
-                }
-                Err(error) => {
-                    match self
-                        .handle_request_error(
-                            message,
-                            origin,
-                            usage,
-                            reasoning,
-                            error,
-                            state,
-                            &mut attempt,
-                        )
-                        .await?
-                    {
-                        RequestErrorFlow::RetryNow => {}
-                        RequestErrorFlow::Settle(settlement) => {
-                            return Ok(ControlFlow::Break(settlement));
-                        }
-                    }
-                }
+                    },
+                    state,
+                    attempt,
+                )
+                .await
             }
+            Err(error) => Ok(self
+                .handle_request_error(message, origin, usage, reasoning, error, state, attempt)
+                .await?
+                .into()),
         }
+    }
+
+    async fn handle_request_completion(
+        &mut self,
+        response: RequestResponse,
+        state: &mut TurnLoopState,
+        attempt: &mut RetryAttemptState,
+    ) -> Result<RequestAttemptFlow, String> {
+        let Some(kind) = classify_abnormal_completion(&response.message, response.reason) else {
+            self.record_request_success(&response.origin, response.usage, state);
+            return Ok(RequestAttemptFlow::Done(response));
+        };
+        let error = abnormal_completion_error(kind);
+        let Some(delay) = decide_abnormal_retry_delay(
+            &error,
+            attempt.retries,
+            attempt.abnormal_retries,
+            state.manual_retry,
+            self.cancel.is_cancelled(),
+            self.config.retry.as_ref(),
+        ) else {
+            self.record_request_success(&response.origin, response.usage, state);
+            return Ok(RequestAttemptFlow::Done(response));
+        };
+        self.clear_fork_snapshot();
+        self.audit_partial(
+            response.message,
+            response.origin,
+            response.usage,
+            response.reasoning,
+            false,
+        )
+        .await?;
+        attempt.abnormal_retries += 1;
+        if kind == AbnormalCompletion::PureThinkingMaxTokens {
+            attempt.convergence_hint = Some(THINKING_CONVERGENCE_HINT);
+        }
+        Ok(self
+            .wait_retry_backoff(&error, delay, attempt)
+            .await?
+            .into())
     }
 
     async fn run_before_request(&mut self) -> Result<Option<TurnSettlement>, String> {
@@ -265,7 +396,7 @@ impl SessionActor {
         String,
     > {
         let (message, mut outcome, origin, usage, reasoning) = self.request(Instant::now()).await?;
-        if self.should_treat_length_as_overflow(&origin, &outcome, usage) {
+        if self.should_treat_length_as_overflow(&origin, &message, &outcome, usage) {
             outcome = Err(provider_error(
                 ErrorKind::ContextOverflow,
                 "Truncated response",
@@ -286,12 +417,17 @@ impl SessionActor {
     fn should_treat_length_as_overflow(
         &self,
         origin: &ModelRef,
+        message: &Message,
         outcome: &Result<StopReason, ProviderError>,
         usage: Usage,
     ) -> bool {
         self.config.compaction.enabled
             && *origin == self.model
             && matches!(outcome, Ok(StopReason::Length))
+            && !matches!(
+                classify_abnormal_completion(message, StopReason::Length),
+                Some(AbnormalCompletion::PureThinkingMaxTokens)
+            )
             && self
                 .config
                 .providers
@@ -373,6 +509,8 @@ impl SessionActor {
             CompactOutcome::Compacted => {
                 attempt.retries = 0;
                 attempt.ambiguous_retried = false;
+                attempt.abnormal_retries = 0;
+                attempt.convergence_hint = None;
                 Some(RequestErrorFlow::RetryNow)
             }
             CompactOutcome::Stopped(message) => {
@@ -696,6 +834,122 @@ mod tests {
         let overflow = provider_error(ErrorKind::ContextOverflow, "too big");
         assert_eq!(
             decide_retry_delay(&overflow, 0, false, false, &policy),
+            None
+        );
+    }
+
+    fn assistant_message(content: Vec<Content>) -> Message {
+        Message {
+            role: Role::Assistant,
+            content,
+            opaque: None,
+        }
+    }
+
+    #[test]
+    fn classify_abnormal_completion_distinguishes_empty_and_pure_thinking_cases() {
+        let empty = assistant_message(vec![]);
+        let whitespace = assistant_message(vec![text_content(" \n\t ".into())]);
+        let thinking = assistant_message(vec![Content::Thinking {
+            text: "reasoning".into(),
+            redacted: false,
+            opaque: None,
+        }]);
+        let redacted = assistant_message(vec![Content::Thinking {
+            text: String::new(),
+            redacted: true,
+            opaque: None,
+        }]);
+        let visible = assistant_message(vec![text_content("answer".into())]);
+        let thinking_and_text = assistant_message(vec![
+            Content::Thinking {
+                text: "reasoning".into(),
+                redacted: false,
+                opaque: None,
+            },
+            text_content("partial".into()),
+        ]);
+        let tool = assistant_message(vec![Content::ToolCall(tiechui_model::ToolCall {
+            id: "c1".into(),
+            name: "read".into(),
+            arguments: serde_json::json!({}),
+            opaque: None,
+        })]);
+
+        assert_eq!(
+            classify_abnormal_completion(&empty, StopReason::EndTurn),
+            Some(AbnormalCompletion::EmptyEndTurn)
+        );
+        assert_eq!(
+            classify_abnormal_completion(&whitespace, StopReason::EndTurn),
+            Some(AbnormalCompletion::EmptyEndTurn)
+        );
+        assert_eq!(
+            classify_abnormal_completion(&thinking, StopReason::EndTurn),
+            Some(AbnormalCompletion::EmptyEndTurn)
+        );
+        assert_eq!(
+            classify_abnormal_completion(&visible, StopReason::EndTurn),
+            None
+        );
+        assert_eq!(
+            classify_abnormal_completion(&tool, StopReason::EndTurn),
+            None
+        );
+        assert_eq!(
+            classify_abnormal_completion(&thinking, StopReason::Length),
+            Some(AbnormalCompletion::PureThinkingMaxTokens)
+        );
+        assert_eq!(
+            classify_abnormal_completion(&redacted, StopReason::Length),
+            Some(AbnormalCompletion::PureThinkingMaxTokens)
+        );
+        assert_eq!(
+            classify_abnormal_completion(&empty, StopReason::Length),
+            None
+        );
+        assert_eq!(
+            classify_abnormal_completion(&thinking_and_text, StopReason::Length),
+            None
+        );
+        assert_eq!(
+            classify_abnormal_completion(&tool, StopReason::Length),
+            None
+        );
+    }
+
+    #[test]
+    fn decide_abnormal_retry_delay_enforces_cap_manual_cancel_and_policy_budget() {
+        let policy = AlwaysRetry;
+        let error = abnormal_completion_error(AbnormalCompletion::EmptyEndTurn);
+        assert_eq!(
+            decide_abnormal_retry_delay(&error, 0, 0, false, false, &policy),
+            Some(Duration::from_millis(50))
+        );
+        assert_eq!(
+            decide_abnormal_retry_delay(&error, 1, 1, false, false, &policy),
+            Some(Duration::from_millis(50))
+        );
+        assert_eq!(
+            decide_abnormal_retry_delay(&error, 2, 2, false, false, &policy),
+            None
+        );
+        assert_eq!(
+            decide_abnormal_retry_delay(&error, 0, 0, true, false, &policy),
+            None
+        );
+        assert_eq!(
+            decide_abnormal_retry_delay(&error, 0, 0, false, true, &policy),
+            None
+        );
+
+        let zero = crate::BoundedRetry {
+            max_retries: 0,
+            initial_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+        };
+        assert_eq!(
+            decide_abnormal_retry_delay(&error, 0, 0, false, false, &zero),
             None
         );
     }
