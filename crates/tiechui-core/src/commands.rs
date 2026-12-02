@@ -179,6 +179,7 @@ impl CommandHost for Host {
             interactions::Prompt {
                 id: id.clone(),
                 turn_id: None,
+                bind_active_turn: false,
                 request,
                 reply,
             },
@@ -379,7 +380,7 @@ impl SessionActor {
             Request::Apply(effect, reply) => {
                 let _ = reply.send(self.effect(effect).await.map_err(ToolError));
             }
-            Request::Prompt(message) => self.enqueue_prompt(message, false),
+            Request::Prompt(message) => self.enqueue_prompt(message),
             Request::Update(id, request) => self.update_prompt(id, request),
             Request::Finished(name, result) => match result {
                 Ok(text) => self.emit(EventKind::CommandOutput { name, text }),
@@ -535,7 +536,7 @@ impl SessionActor {
                             interactions::Message::Ask(prompt) => { owned.insert(prompt.id.clone()); }
                             interactions::Message::Withdraw(id) => { owned.remove(id); }
                         }
-                        self.enqueue_prompt(message, false);
+                        self.enqueue_prompt(message);
                     }
                     Some(Request::Update(id, request)) => self.update_prompt(id, request),
                     Some(Request::Apply(effect, reply)) => { let _ = reply.send(self.effect(effect).await.map_err(ToolError)); }

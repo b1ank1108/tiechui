@@ -70,7 +70,7 @@ export type ApprovalDecision = { "kind": "allow_once" } | { "kind": "allow_sessi
 
 export type ApprovalId = string;
 
-export type ApprovalParams = { thread_id: ThreadId, approval_id: ApprovalId, turn_id?: TurnId, decision: ApprovalDecision, };
+export type ApprovalParams = { thread_id: ThreadId, approval_id: ApprovalId, turn_id?: TurnId | null, decision: ApprovalDecision, };
 
 export type ApprovalRequest = { "kind": "information", title: string, text: string, } | { "kind": "editor", title: string, text: string, } | { "kind": "rewind", panel: RewindPanel, } | { "kind": "permission", actor?: string | null, call_id: string, tool: string, arguments: JsonValue, surface: string, 
 /**
@@ -700,7 +700,7 @@ export type NotificationOutcome = "completed" | "failed" | "stopped";
 
 export type NotificationSource = "subagent" | "shell";
 
-export type Op = { "kind": "compact", instructions: string | null, } | { "kind": "input_state", blocked: boolean, } | { "kind": "interrupt_idle" } | { "kind": "command_input", name: string, data: JsonValue, } | { "kind": "clear_draft" } | { "kind": "retry" } | { "kind": "user_input", content: Array<InputContent>, delivery: InputDelivery, } | { "kind": "interrupt", turn_id: TurnId, } | { "kind": "set_model", provider: string, model: string, } | { "kind": "set_thinking", level: ThinkingLevel, } | { "kind": "branch", entry_id: string, } | { "kind": "reload" } | { "kind": "approval_response", approval_id: ApprovalId, turn_id?: TurnId, decision: ApprovalDecision, } | { "kind": "retract", submission_ids: Array<SubmissionId>, } | { "kind": "run_command", name: string, arguments: string, } | { "kind": "run_shell", command: string, };
+export type Op = { "kind": "compact", instructions: string | null, } | { "kind": "input_state", blocked: boolean, } | { "kind": "interrupt_idle" } | { "kind": "command_input", name: string, data: JsonValue, } | { "kind": "clear_draft" } | { "kind": "retry" } | { "kind": "user_input", content: Array<InputContent>, delivery: InputDelivery, } | { "kind": "interrupt", turn_id: TurnId, } | { "kind": "set_model", provider: string, model: string, } | { "kind": "set_thinking", level: ThinkingLevel, } | { "kind": "branch", entry_id: string, } | { "kind": "reload" } | { "kind": "approval_response", approval_id: ApprovalId, turn_id?: TurnId | null, decision: ApprovalDecision, } | { "kind": "retract", submission_ids: Array<SubmissionId>, } | { "kind": "run_command", name: string, arguments: string, } | { "kind": "run_shell", command: string, };
 
 export type Params = Array<JsonValue> | { [key in string]: JsonValue };
 

@@ -45,7 +45,10 @@ fn check_approval_turn(
     provided: &TurnId,
 ) -> Result<(), rpc::Error> {
     let Some(expected) = projection.pending_approval_turn(approval_id) else {
-        return Ok(());
+        return Err(invalid(format!(
+            "approval {} is no longer pending (turn {})",
+            approval_id.0, provided.0
+        )));
     };
     if expected != Some(provided) {
         let expected = expected.map_or("none", |turn| turn.0.as_str());

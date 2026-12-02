@@ -1491,3 +1491,197 @@ async fn btw_concurrent_approvals_isolate_interrupt_and_validate_turn_id() {
         .await;
     client.close().await;
 }
+
+async fn submit_follow_up_text(client: &mut TestClient, thread_id: &ThreadId, text: &str) {
+    let _: Value = client
+        .call_ok(
+            "session/submit",
+            json!({
+                "thread_id": thread_id,
+                "op": {
+                    "kind": "user_input",
+                    "delivery": "follow_up",
+                    "content": [{ "kind": "text", "text": text }]
+                }
+            }),
+        )
+        .await;
+}
+
+async fn assert_expired_turn_approve_rejected(
+    client: &mut TestClient,
+    thread_id: &ThreadId,
+    approval_id: &ApprovalId,
+    turn_id: &TurnId,
+) {
+    let err = client
+        .call(
+            "turn/approve",
+            json!({
+                "thread_id": thread_id,
+                "approval_id": approval_id,
+                "turn_id": turn_id,
+                "decision": { "kind": "allow_once" }
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err["code"], -32602, "{err}");
+    let msg = err["message"].as_str().unwrap_or_default();
+    assert!(
+        msg.contains(&approval_id.0) && msg.contains("no longer pending"),
+        "{err}"
+    );
+
+    let _: Value = client
+        .call_ok(
+            "session/submit",
+            json!({
+                "thread_id": thread_id,
+                "op": {
+                    "kind": "approval_response",
+                    "approval_id": approval_id,
+                    "turn_id": turn_id,
+                    "decision": { "kind": "allow_once" }
+                }
+            }),
+        )
+        .await;
+    let ev_err = client
+        .wait_matching(
+            "expired approval error event",
+            |msg| match parse_session_event(msg, thread_id)? {
+                EventKind::Error { message } if message.contains(&approval_id.0) => Some(message),
+                _ => None,
+            },
+        )
+        .await;
+    assert!(
+        ev_err.contains("no longer pending") && ev_err.contains(&turn_id.0),
+        "{ev_err}"
+    );
+}
+
+#[tokio::test]
+async fn reload_issues_distinct_approval_id_and_expired_turn_id_errors() {
+    let Some(home) = isolated_home_child(
+        "TIECHUI_TEST_APPROVAL_RELOAD_HOME",
+        "app_server::btw_tests::reload_issues_distinct_approval_id_and_expired_turn_id_errors",
+    ) else {
+        return;
+    };
+    let work = home.parent().unwrap().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let first_path = work.join("before-reload.txt");
+    let second_path = work.join("after-reload.txt");
+
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(SequenceResponder::new(vec![
+            ResponseTemplate::new(200).set_body_raw(
+                sse_tool_call(
+                    "call_r1",
+                    "write",
+                    &json!({"path": first_path.display().to_string(), "content": "one\n"}),
+                ),
+                "text/event-stream",
+            ),
+            ResponseTemplate::new(200).set_body_raw(sse_chat("done1"), "text/event-stream"),
+            ResponseTemplate::new(200).set_body_raw(
+                sse_tool_call(
+                    "call_r2",
+                    "write",
+                    &json!({"path": second_path.display().to_string(), "content": "two\n"}),
+                ),
+                "text/event-stream",
+            ),
+            ResponseTemplate::new(200).set_body_raw(sse_chat("done2"), "text/event-stream"),
+        ]))
+        .mount(&mock)
+        .await;
+
+    write_providers(&home, &mock.uri(), &mock.uri());
+    let mut client = TestClient::new(Server::new(home));
+    let opened: Snapshot = client
+        .call_ok("session/open", json!({ "cwd": work, "mode": "rules" }))
+        .await;
+    let thread_id = opened.thread_id;
+    client.drain_notices();
+
+    submit_follow_up_text(&mut client, &thread_id, "write first").await;
+    let turn_1 = wait_turn_started(&mut client, &thread_id).await;
+    let (approval_1, _) = wait_side_approval(&mut client, &thread_id).await;
+    let _: Value = client
+        .call_ok(
+            "turn/approve",
+            json!({
+                "thread_id": thread_id,
+                "approval_id": approval_1,
+                "turn_id": turn_1,
+                "decision": { "kind": "deny", "reason": "skip" }
+            }),
+        )
+        .await;
+    client.wait_turn_completed(&thread_id).await;
+
+    assert_expired_turn_approve_rejected(&mut client, &thread_id, &approval_1, &turn_1).await;
+    let _: Value = client
+        .call_ok(
+            "turn/approve",
+            json!({
+                "thread_id": thread_id,
+                "approval_id": approval_1,
+                "decision": { "kind": "allow_once" }
+            }),
+        )
+        .await;
+
+    let _: Snapshot = client
+        .call_ok("session/reload", json!({ "thread_id": thread_id }))
+        .await;
+    client.drain_notices();
+
+    submit_follow_up_text(&mut client, &thread_id, "write second").await;
+    let turn_2 = wait_turn_started(&mut client, &thread_id).await;
+    let (approval_2, _) = wait_side_approval(&mut client, &thread_id).await;
+    assert_ne!(approval_2, approval_1);
+
+    let _: Value = client
+        .call_ok(
+            "turn/approve",
+            json!({
+                "thread_id": thread_id,
+                "approval_id": approval_1,
+                "decision": { "kind": "allow_once" }
+            }),
+        )
+        .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!second_path.exists());
+    let snap: Snapshot = client
+        .call_ok("session/snapshot", json!({ "thread_id": thread_id }))
+        .await;
+    assert!(snap.events.iter().any(|ev| matches!(
+        &ev.event,
+        EventKind::ApprovalRequested { approval_id, .. } if approval_id == &approval_2
+    )));
+
+    let _: Value = client
+        .call_ok(
+            "turn/approve",
+            json!({
+                "thread_id": thread_id,
+                "approval_id": approval_2,
+                "turn_id": turn_2,
+                "decision": { "kind": "allow_once" }
+            }),
+        )
+        .await;
+    client.wait_turn_completed(&thread_id).await;
+    assert_eq!(std::fs::read_to_string(&second_path).unwrap(), "two\n");
+
+    let _: Value = client
+        .call_ok("session/close", json!({ "thread_id": thread_id }))
+        .await;
+    client.close().await;
+}

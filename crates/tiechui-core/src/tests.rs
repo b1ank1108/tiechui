@@ -1823,31 +1823,36 @@ async fn prompts_show_one_at_a_time_and_end_when_withdrawn_answered_or_reset() {
     for pending in [&mut first, &mut second, &mut third] {
         assert!(futures::poll!(pending).is_pending());
     }
-    let shown = async |h: &mut Harness| {
-        let event = h
-            .until(|event| {
-                matches!(
-                    event,
-                    EventKind::ApprovalRequested { .. } | EventKind::ApprovalResolved { .. }
-                )
-            })
-            .await;
-        match event.event {
-            EventKind::ApprovalRequested {
-                approval_id,
-                request: ApprovalRequest::Elicitation { request, .. },
-                turn_id: None,
-            } => format!("shown {} {}", approval_id.0, request["message"]),
-            EventKind::ApprovalResolved { approval_id } => format!("resolved {}", approval_id.0),
-            other => format!("{other:?}"),
-        }
+    let next_prompt = async |h: &mut Harness| {
+        h.until(|event| {
+            matches!(
+                event,
+                EventKind::ApprovalRequested { .. } | EventKind::ApprovalResolved { .. }
+            )
+        })
+        .await
+        .event
     };
-    assert_eq!(shown(&mut h).await, "shown approval-1 \"first\"");
+    let EventKind::ApprovalRequested {
+        approval_id: first_id,
+        request: ApprovalRequest::Elicitation { request, .. },
+        turn_id: None,
+    } = next_prompt(&mut h).await
+    else {
+        panic!("expected first elicitation prompt");
+    };
+    assert_eq!(request["message"], "first");
+    let prefix = first_id
+        .0
+        .strip_suffix("-1")
+        .expect("approval id ends with -1")
+        .to_owned();
+    let second_id = ApprovalId(format!("{prefix}-2"));
     withdrawn.cancel();
     assert_eq!(second.await, None);
-    for approval_id in ["approval-2", "approval-1"] {
+    for approval_id in [second_id, first_id.clone()] {
         h.send(Op::ApprovalResponse {
-            approval_id: ApprovalId(approval_id.into()),
+            approval_id,
             turn_id: None,
             decision: ApprovalDecision::Accept { content: None },
         })
@@ -1857,11 +1862,30 @@ async fn prompts_show_one_at_a_time_and_end_when_withdrawn_answered_or_reset() {
         first.await,
         Some(ApprovalDecision::Accept { content: None })
     );
-    assert_eq!(shown(&mut h).await, "resolved approval-1");
-    assert_eq!(shown(&mut h).await, "shown approval-3 \"third\"");
+    assert_eq!(
+        next_prompt(&mut h).await,
+        EventKind::ApprovalResolved {
+            approval_id: first_id
+        }
+    );
+    let EventKind::ApprovalRequested {
+        approval_id: third_id,
+        request: ApprovalRequest::Elicitation { request, .. },
+        turn_id: None,
+    } = next_prompt(&mut h).await
+    else {
+        panic!("expected third elicitation prompt");
+    };
+    assert_eq!(request["message"], "third");
+    assert_eq!(third_id.0, format!("{prefix}-3"));
     h.send(Op::Reload).await;
     assert_eq!(third.await, Some(ApprovalDecision::Cancel));
-    assert_eq!(shown(&mut h).await, "resolved approval-3");
+    assert_eq!(
+        next_prompt(&mut h).await,
+        EventKind::ApprovalResolved {
+            approval_id: third_id
+        }
+    );
     h.stop().await;
 }
 
@@ -3314,4 +3338,78 @@ async fn rules_mode_preflights_blind_write_before_approval_without_existence_ora
         vec!["write".to_string()]
     );
     assert_eq!(std::fs::read_to_string(&existing).unwrap(), "updated\n");
+}
+
+#[tokio::test]
+async fn explicit_none_turn_prompt_survives_main_interrupt_and_rejects_main_turn_id() {
+    let (_release, wait) = oneshot::channel();
+    let mut h = Harness::new(vec![Script {
+        error: None,
+        steps: vec![Step::Wait(wait)].into(),
+    }])
+    .await;
+    h.input("main-task", InputDelivery::FollowUp).await;
+    let main_turn = h.started_turn().await;
+    h.request().await;
+
+    let interactions = h.interactions.clone();
+    let mut elicit = Box::pin(interactions.ask_for_turn(
+        None,
+        ApprovalRequest::Elicitation {
+            server: "srv".into(),
+            request: json!({"message": "Ambiguous?"}),
+        },
+        CancellationToken::new(),
+    ));
+    assert!(futures::poll!(&mut elicit).is_pending());
+
+    let asked = h
+        .until(|ev| matches!(ev, EventKind::ApprovalRequested { .. }))
+        .await;
+    let EventKind::ApprovalRequested {
+        turn_id,
+        approval_id,
+        ..
+    } = asked.event
+    else {
+        unreachable!()
+    };
+    assert_eq!(turn_id, None);
+
+    h.send(Op::Interrupt {
+        turn_id: main_turn.clone(),
+    })
+    .await;
+    h.end(TurnStatus::Interrupted).await;
+    assert!(futures::poll!(&mut elicit).is_pending());
+    assert!(!h.seen.iter().any(|ev| matches!(
+        &ev.event,
+        EventKind::ApprovalResolved { approval_id: resolved } if resolved == &approval_id
+    )));
+
+    h.send(Op::ApprovalResponse {
+        approval_id: approval_id.clone(),
+        turn_id: Some(main_turn.clone()),
+        decision: ApprovalDecision::Accept { content: None },
+    })
+    .await;
+    let err = h
+        .until(|ev| matches!(ev, EventKind::Error { message } if message.contains(&approval_id.0)))
+        .await;
+    assert!(
+        matches!(&err.event, EventKind::Error { message } if message.contains("none") && message.contains(&main_turn.0))
+    );
+    assert!(futures::poll!(&mut elicit).is_pending());
+
+    let expected = ApprovalDecision::Accept {
+        content: Some(json!({"ok": true})),
+    };
+    h.send(Op::ApprovalResponse {
+        approval_id,
+        turn_id: None,
+        decision: expected.clone(),
+    })
+    .await;
+    assert_eq!(elicit.await, Some(expected));
+    h.stop().await;
 }

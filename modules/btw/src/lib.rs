@@ -26,7 +26,8 @@ impl Module for BtwModule {
         let command = Arc::new(Btw::default());
         registry.register_command(command.clone());
         registry.register_session_observer(command.clone());
-        registry.register_turn_observer(command);
+        registry.register_turn_observer(command.clone());
+        registry.register_runtime(command);
         Ok(())
     }
 }
@@ -236,6 +237,17 @@ impl TurnObserver for Btw {
         {
             thread.cancel.cancel();
         }
+    }
+}
+impl RuntimeExtension for Btw {
+    fn event(&self, event: &RuntimeEvent, _: &BranchView) -> Result<RuntimeOutput, ToolError> {
+        if let RuntimeEvent::InterruptTurn(turn_id) = event
+            && let Ok(state) = self.state.lock()
+            && let Some(thread) = state.as_ref().filter(|t| t.view.id == turn_id.0)
+        {
+            thread.cancel.cancel();
+        }
+        Ok(RuntimeOutput::default())
     }
 }
 

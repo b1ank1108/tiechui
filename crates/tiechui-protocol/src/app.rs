@@ -1173,7 +1173,7 @@ pub struct ApprovalParams {
     pub thread_id: ThreadId,
     pub approval_id: ApprovalId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "typescript", ts(optional))]
+    #[cfg_attr(feature = "typescript", ts(optional = nullable))]
     pub turn_id: Option<TurnId>,
     pub decision: ApprovalDecision,
 }

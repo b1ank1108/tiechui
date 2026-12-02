@@ -987,20 +987,7 @@ impl SessionActor {
             Op::ClearDraft => self.save_draft(vec![]).await?,
             Op::Retract { submission_ids } => self.retract(&submission_ids),
             Op::RunCommand { name, arguments } => self.command(name, arguments).await,
-            Op::CommandInput { name, data } => {
-                if let Some(command) = self
-                    .registry
-                    .commands()
-                    .iter()
-                    .find(|c| c.info().name == name && c.background())
-                    .cloned()
-                    && let Err(error) = self
-                        .background_command(command, String::new(), Some(data))
-                        .await
-                {
-                    self.emit(EventKind::Error { message: error.0 });
-                }
-            }
+            Op::CommandInput { name, data } => self.command_input(name, data).await,
             Op::RunShell { .. } => self.emit(EventKind::Error {
                 message: "shell commands run between turns".into(),
             }),
@@ -1009,9 +996,40 @@ impl SessionActor {
                 turn_id,
                 decision,
             } => self.answer_prompt(&approval_id, turn_id.as_ref(), decision),
-            Op::Interrupt { .. } | Op::UserInput { .. } | Op::Compact { .. } => {}
+            Op::Interrupt { turn_id } => self.interrupt_turn(&turn_id).await?,
+            Op::UserInput { .. } | Op::Compact { .. } => {}
         }
         self.submission = previous;
+        Ok(())
+    }
+
+    async fn command_input(&mut self, name: String, data: serde_json::Value) {
+        if let Some(command) = self
+            .registry
+            .commands()
+            .iter()
+            .find(|c| c.info().name == name && c.background())
+            .cloned()
+            && let Err(error) = self
+                .background_command(command, String::new(), Some(data))
+                .await
+        {
+            self.emit(EventKind::Error { message: error.0 });
+        }
+    }
+
+    async fn interrupt_turn(&mut self, turn_id: &TurnId) -> Result<(), String> {
+        if self.turn.as_ref().is_some_and(|turn| &turn.id == turn_id) {
+            self.cancel.cancel();
+        } else {
+            self.runtime(tiechui_plugin_api::RuntimeEvent::InterruptTurn(
+                turn_id.clone(),
+            ))
+            .await?;
+        }
+        let shown = self.shown();
+        self.prompts.clear_turn(turn_id);
+        self.publish_prompts(shown);
         Ok(())
     }
 
@@ -1151,14 +1169,6 @@ impl SessionActor {
             Op::RunShell { .. } if self.accepts_interrupt_shell() => {
                 self.pending_shell = Some(submission);
             }
-            Op::Interrupt { turn_id } => {
-                if self.turn.as_ref().is_some_and(|turn| &turn.id == turn_id) {
-                    self.cancel.cancel();
-                    let shown = self.shown();
-                    self.prompts.clear_turn(turn_id);
-                    self.publish_prompts(shown);
-                }
-            }
             Op::Branch { entry_id } => {
                 if let Err(error) = self.store()?.path_to_root(entry_id) {
                     self.emit(EventKind::Error {
@@ -1220,9 +1230,9 @@ impl SessionActor {
         }
     }
 
-    fn enqueue_prompt(&mut self, mut message: interactions::Message, bind_turn: bool) {
-        if bind_turn
-            && let interactions::Message::Ask(prompt) = &mut message
+    fn enqueue_prompt(&mut self, mut message: interactions::Message) {
+        if let interactions::Message::Ask(prompt) = &mut message
+            && prompt.bind_active_turn
             && prompt.turn_id.is_none()
         {
             prompt.turn_id = self.turn.as_ref().map(|turn| turn.id.clone());
@@ -1234,7 +1244,7 @@ impl SessionActor {
 
     fn interaction(&mut self, message: Option<interactions::Message>) {
         match message {
-            Some(message) => self.enqueue_prompt(message, true),
+            Some(message) => self.enqueue_prompt(message),
             None => self.inbox = None,
         }
     }

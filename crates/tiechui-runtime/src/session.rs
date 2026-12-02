@@ -1167,7 +1167,8 @@ impl Session {
             Op::UserInput { content, delivery } => {
                 self.user_input(submission, content, delivery).await
             }
-            Op::Interrupt { .. } | Op::InterruptIdle => self.interrupt().await,
+            Op::Interrupt { turn_id } => self.interrupt_turn(&turn_id).await,
+            Op::InterruptIdle => self.interrupt().await,
             Op::ApprovalResponse {
                 approval_id,
                 turn_id,
@@ -1439,6 +1440,21 @@ impl Session {
         Ok(true)
     }
 
+    async fn interrupt_turn(&mut self, turn_id: &TurnId) -> Result<(), String> {
+        if self
+            .starting_turn
+            .as_ref()
+            .is_some_and(|starting| starting.entry == turn_id.0)
+        {
+            self.interrupt_starting_turn().await?;
+            return Ok(());
+        }
+        if self.turns.turn_id().as_ref() != Some(turn_id) {
+            return Ok(());
+        }
+        self.interrupt_backend().await
+    }
+
     async fn interrupt(&mut self) -> Result<(), String> {
         if self.interrupt_starting_turn().await? {
             return Ok(());
@@ -1446,6 +1462,10 @@ impl Session {
         if !self.turns.is_open() && !self.backend.has_background_work() {
             return Ok(());
         }
+        self.interrupt_backend().await
+    }
+
+    async fn interrupt_backend(&mut self) -> Result<(), String> {
         if let Err(error) = self.backend.interrupt().await {
             self.turns.emit_error(error);
         }
@@ -1481,6 +1501,12 @@ impl Session {
             .iter()
             .position(|(id, _)| *id == approval_id.0)
         else {
+            if let Some(provided) = &turn_id {
+                self.turns.emit_error(format!(
+                    "Approval {} is no longer pending (turn {})",
+                    approval_id.0, provided.0
+                ));
+            }
             return Ok(());
         };
         let expected = &self.approvals[index].1;
@@ -2049,6 +2075,15 @@ mod tests {
         assert_eq!(h.calls(), ["turn first", "steer more"]);
     }
 
+    async fn start_turn_id(h: &mut Harness, text: &str) -> TurnId {
+        h.input(text, InputDelivery::FollowUp).await;
+        let started_events = h.until(started).await;
+        let EventKind::TurnStarted { turn } = started_events.last().unwrap() else {
+            unreachable!()
+        };
+        turn.id.clone()
+    }
+
     #[tokio::test]
     async fn an_unconfirmed_interrupt_ends_the_turn_when_the_window_passes() {
         let mut h = harness(
@@ -2057,12 +2092,8 @@ mod tests {
             Duration::from_millis(100),
         )
         .await;
-        h.input("long", InputDelivery::FollowUp).await;
-        h.until(started).await;
-        h.submit(Op::Interrupt {
-            turn_id: TurnId("any".into()),
-        })
-        .await;
+        let turn_id = start_turn_id(&mut h, "long").await;
+        h.submit(Op::Interrupt { turn_id }).await;
         let seen = h.until(is_turn_completed).await;
         assert!(seen
             .iter()
@@ -2077,12 +2108,8 @@ mod tests {
     #[tokio::test]
     async fn a_confirmed_interrupt_ends_the_turn_with_the_backends_status() {
         let mut h = harness(Steered::Accepted, RuntimeCapabilities::minimal(), WINDOW).await;
-        h.input("long", InputDelivery::FollowUp).await;
-        h.until(started).await;
-        h.submit(Op::Interrupt {
-            turn_id: TurnId("any".into()),
-        })
-        .await;
+        let turn_id = start_turn_id(&mut h, "long").await;
+        h.submit(Op::Interrupt { turn_id }).await;
         h.backend
             .send(BackendEvent::TurnCompleted {
                 status: TurnStatus::Interrupted,
@@ -3705,19 +3732,10 @@ mod tests {
         let _ = reopened.handle.task.await;
     }
 
-    #[tokio::test]
-    async fn approval_response_with_mismatched_turn_id_errors_without_settling() {
-        let mut h = harness(Steered::Accepted, RuntimeCapabilities::minimal(), WINDOW).await;
-        h.input("go", InputDelivery::FollowUp).await;
-        let started_events = h.until(started).await;
-        let EventKind::TurnStarted { turn } = started_events.last().unwrap() else {
-            unreachable!()
-        };
-        let active_turn = turn.id.clone();
-
+    async fn request_info_approval(h: &mut Harness, id: &str) -> Vec<EventKind> {
         h.backend
             .send(BackendEvent::Approval {
-                id: "ap-mismatch".into(),
+                id: id.into(),
                 request: ApprovalRequest::Information {
                     title: "confirm".into(),
                     text: "allow?".into(),
@@ -3725,9 +3743,15 @@ mod tests {
             })
             .await
             .unwrap();
-        let asked = h
-            .until(|kind| matches!(kind, EventKind::ApprovalRequested { .. }))
-            .await;
+        h.until(|kind| matches!(kind, EventKind::ApprovalRequested { .. }))
+            .await
+    }
+
+    #[tokio::test]
+    async fn approval_response_with_mismatched_turn_id_errors_without_settling() {
+        let mut h = harness(Steered::Accepted, RuntimeCapabilities::minimal(), WINDOW).await;
+        let active_turn = start_turn_id(&mut h, "go").await;
+        let asked = request_info_approval(&mut h, "ap-mismatch").await;
         assert!(matches!(
             asked.last().unwrap(),
             EventKind::ApprovalRequested {
@@ -3774,6 +3798,98 @@ mod tests {
                 .filter(|call| *call == "answer ap-mismatch")
                 .count(),
             1
+        );
+
+        h.shutdown.cancel();
+        let _ = h.task.await;
+    }
+
+    #[tokio::test]
+    async fn stale_turn_interrupt_is_ignored_while_matching_turn_and_interrupt_idle_work() {
+        let mut h = harness(
+            Steered::Accepted,
+            RuntimeCapabilities::minimal(),
+            Duration::from_millis(80),
+        )
+        .await;
+        let old_turn_id = start_turn_id(&mut h, "first").await;
+        h.backend.send(completed()).await.unwrap();
+        h.until(is_turn_completed).await;
+
+        start_turn_id(&mut h, "second").await;
+        h.submit(Op::Interrupt {
+            turn_id: old_turn_id,
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(!h.calls().contains(&"interrupt".to_string()));
+        h.backend.send(completed()).await.unwrap();
+        let done_second = h.until(is_turn_completed).await;
+        let EventKind::TurnCompleted { turn: second_turn } = done_second.last().unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(second_turn.status, TurnStatus::Completed);
+
+        start_turn_id(&mut h, "third").await;
+        h.submit(Op::InterruptIdle).await;
+        let done_third = h.until(is_turn_completed).await;
+        let EventKind::TurnCompleted { turn: third_turn } = done_third.last().unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(third_turn.status, TurnStatus::Interrupted);
+        assert_eq!(
+            h.calls().iter().filter(|call| *call == "interrupt").count(),
+            1
+        );
+
+        h.shutdown.cancel();
+        let _ = h.task.await;
+    }
+
+    #[tokio::test]
+    async fn approval_response_for_expired_or_unknown_with_turn_id_errors_while_none_is_idempotent()
+    {
+        let mut h = harness(Steered::Accepted, RuntimeCapabilities::minimal(), WINDOW).await;
+        let active_turn = start_turn_id(&mut h, "go").await;
+        request_info_approval(&mut h, "ap-once").await;
+
+        h.submit(Op::ApprovalResponse {
+            approval_id: ApprovalId("ap-once".into()),
+            turn_id: Some(active_turn.clone()),
+            decision: ApprovalDecision::AllowOnce,
+        })
+        .await;
+        h.until(|kind| matches!(kind, EventKind::ApprovalResolved { approval_id } if approval_id.0 == "ap-once"))
+            .await;
+
+        for stale_id in ["ap-once", "ap-unknown"] {
+            h.submit(Op::ApprovalResponse {
+                approval_id: ApprovalId(stale_id.into()),
+                turn_id: Some(active_turn.clone()),
+                decision: ApprovalDecision::AllowOnce,
+            })
+            .await;
+            let err = h
+                .until(|kind| matches!(kind, EventKind::Error { message } if message.contains(stale_id)))
+                .await;
+            assert!(matches!(
+                err.last().unwrap(),
+                EventKind::Error { message } if message.contains("no longer pending") && message.contains(&active_turn.0)
+            ));
+        }
+
+        h.submit(Op::ApprovalResponse {
+            approval_id: ApprovalId("ap-unknown".into()),
+            turn_id: None,
+            decision: ApprovalDecision::AllowOnce,
+        })
+        .await;
+        h.backend.send(completed()).await.unwrap();
+        let done = h.until(is_turn_completed).await;
+        assert!(
+            !done
+                .iter()
+                .any(|kind| matches!(kind, EventKind::Error { .. }))
         );
 
         h.shutdown.cancel();

@@ -507,6 +507,35 @@ async fn interrupting_main_turn_preserves_side_approval_and_side_turn_id() {
     h.stop().await;
 }
 
+async fn start_side_waiting_approval(
+    h: &mut Harness,
+    req_rx: &mut mpsc::UnboundedReceiver<String>,
+    prompt: &str,
+) -> (TurnId, ApprovalId) {
+    command(h, prompt).await;
+    let opened = side(h, |v| v.busy).await;
+    let side_turn = TurnId(opened.id.clone());
+    h.request().await;
+    let call_id = req_rx.recv().await.unwrap();
+    assert!(call_id.starts_with(&format!("command-{}-", opened.id)));
+    let (approval_id, prompt_turn) = wait_approval_requested(h).await;
+    assert_eq!(prompt_turn, Some(side_turn.clone()));
+    (side_turn, approval_id)
+}
+
+async fn queue_main_probe_behind_side(
+    h: &mut Harness,
+    req_rx: &mut mpsc::UnboundedReceiver<String>,
+    prompt: &str,
+) -> TurnId {
+    h.input(prompt, InputDelivery::FollowUp).await;
+    let main_turn = h.started_turn().await;
+    h.request().await;
+    assert_eq!(req_rx.recv().await.unwrap(), "main_probe");
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    main_turn
+}
+
 #[tokio::test]
 async fn interrupting_main_turn_queued_behind_side_head_keeps_side_head_pending() {
     let (_root, mut h, mut req_rx) = approval_harness(vec![
@@ -516,20 +545,9 @@ async fn interrupting_main_turn_queued_behind_side_head_keeps_side_head_pending(
     ])
     .await;
 
-    command(&mut h, "SIDE_FIRST").await;
-    let opened = side(&mut h, |v| v.busy).await;
-    let side_turn = TurnId(opened.id.clone());
-    h.request().await;
-    let first_call = req_rx.recv().await.unwrap();
-    assert!(first_call.starts_with(&format!("command-{}-", opened.id)));
-    let (side_approval, side_prompt_turn) = wait_approval_requested(&mut h).await;
-    assert_eq!(side_prompt_turn, Some(side_turn.clone()));
-
-    h.input("MAIN_SECOND", InputDelivery::FollowUp).await;
-    let main_turn = h.started_turn().await;
-    h.request().await;
-    assert_eq!(req_rx.recv().await.unwrap(), "main_probe");
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    let (side_turn, side_approval) =
+        start_side_waiting_approval(&mut h, &mut req_rx, "SIDE_FIRST").await;
+    let main_turn = queue_main_probe_behind_side(&mut h, &mut req_rx, "MAIN_SECOND").await;
 
     h.send(Op::Interrupt {
         turn_id: main_turn.clone(),
@@ -542,5 +560,69 @@ async fn interrupting_main_turn_queued_behind_side_head_keeps_side_head_pending(
     )));
 
     approve_side_and_finish(&mut h, side_approval, side_turn, "SIDE_HEAD_OK").await;
+    h.stop().await;
+}
+
+async fn wait_side_interrupted(h: &mut Harness, approval_id: &ApprovalId) {
+    h.until(|e| matches!(e, EventKind::ApprovalResolved { approval_id: id } if id == approval_id))
+        .await;
+    let settled = side(h, |v| !v.busy).await;
+    assert!(settled.messages.last().unwrap().interrupted);
+}
+
+#[tokio::test]
+async fn interrupting_side_turn_cancels_btw_and_promotes_main_approval() {
+    let (_root, mut h, mut req_rx) = approval_harness(vec![
+        reply(vec![call("side_probe")]),
+        reply(vec![call("main_probe")]),
+        answer("MAIN_APPROVED"),
+    ])
+    .await;
+
+    let (side_turn, side_approval) =
+        start_side_waiting_approval(&mut h, &mut req_rx, "SIDE_HEAD").await;
+    let main_turn = queue_main_probe_behind_side(&mut h, &mut req_rx, "MAIN_BEHIND").await;
+
+    h.send(Op::Interrupt {
+        turn_id: TurnId("stale-turn".into()),
+    })
+    .await;
+    h.send(Op::Interrupt {
+        turn_id: side_turn.clone(),
+    })
+    .await;
+
+    h.until(|e| matches!(e, EventKind::ApprovalResolved { approval_id } if *approval_id == side_approval))
+        .await;
+    let (main_approval, main_prompt_turn) = wait_approval_requested(&mut h).await;
+    assert_eq!(main_prompt_turn, Some(main_turn.clone()));
+    let settled = side(&mut h, |v| !v.busy).await;
+    assert!(settled.messages.last().unwrap().interrupted);
+    assert!(!h.seen.iter().any(|ev| matches!(
+        &ev.event,
+        EventKind::TurnCompleted { turn } if turn.id == main_turn
+    )));
+
+    h.send(Op::ApprovalResponse {
+        approval_id: main_approval,
+        turn_id: Some(main_turn),
+        decision: ApprovalDecision::AllowOnce,
+    })
+    .await;
+    h.request().await;
+    h.end(TurnStatus::Completed).await;
+    assert_eq!(h.tool.runs.load(Ordering::SeqCst), 1);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn interrupting_side_turn_while_main_idle_cancels_btw_and_withdraws_approval() {
+    let (_root, mut h, mut req_rx) = approval_harness(vec![reply(vec![call("side_probe")])]).await;
+
+    let (side_turn, side_approval) =
+        start_side_waiting_approval(&mut h, &mut req_rx, "SIDE_IDLE").await;
+    h.send(Op::Interrupt { turn_id: side_turn }).await;
+    wait_side_interrupted(&mut h, &side_approval).await;
+    assert_eq!(h.tool.runs.load(Ordering::SeqCst), 0);
     h.stop().await;
 }
