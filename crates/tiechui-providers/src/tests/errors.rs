@@ -4,7 +4,7 @@ use reqwest::header::{HeaderMap, HeaderValue};
 
 use super::*;
 use crate::{
-    ErrorKind,
+    ErrorKind, TerminalRejection,
     error::{classify, retry_after},
 };
 
@@ -322,4 +322,74 @@ async fn http_429_spend_limit_with_retry_after_header_clears_retry_after() {
         .unwrap();
     assert_eq!(error.kind, ErrorKind::InvalidRequest);
     assert_eq!(error.retry_after, None);
+    assert_eq!(
+        error.terminal_rejection,
+        Some(TerminalRejection::SpendLimit)
+    );
+}
+
+#[test]
+fn time_window_key_limits_and_safety_system_overload_are_not_misclassified_as_terminal() {
+    let delay = Some(Duration::from_secs(4));
+    let key_rpm = classify(
+        Some(429),
+        &json!({"error":{"type":"rate_limit_error","message":"API key limit: 60 requests per minute"}}),
+        delay,
+    );
+    assert_eq!(key_rpm.kind, ErrorKind::RateLimit);
+    assert_eq!(key_rpm.retry_after, delay);
+    assert_eq!(key_rpm.terminal_rejection, None);
+
+    let safety_overload = classify(
+        Some(503),
+        &json!({"error":{"type":"overloaded_error","message":"safety system temporarily overloaded"}}),
+        delay,
+    );
+    assert_eq!(safety_overload.kind, ErrorKind::Overloaded);
+    assert_eq!(safety_overload.retry_after, delay);
+    assert_eq!(safety_overload.terminal_rejection, None);
+
+    let policy_with_image_msg = classify(
+        Some(400),
+        &json!({"error":{"type":"invalid_request_error","code":"content_policy_violation","param":"messages","message":"Invalid image"}}),
+        delay,
+    );
+    assert_eq!(policy_with_image_msg.kind, ErrorKind::InvalidRequest);
+    assert_eq!(policy_with_image_msg.retry_after, None);
+    assert_eq!(
+        policy_with_image_msg.terminal_rejection,
+        Some(TerminalRejection::ContentPolicy)
+    );
+    assert_eq!(
+        policy_with_image_msg.code.as_deref(),
+        Some("content_policy_violation")
+    );
+    assert_eq!(policy_with_image_msg.param.as_deref(), Some("messages"));
+}
+
+#[tokio::test]
+async fn plain_text_non_json_error_body_preserves_bounded_text_for_terminal_classification() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(
+            ResponseTemplate::new(429)
+                .insert_header("retry-after", "5")
+                .set_body_raw("Project spend limit exceeded", "text/plain"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let error = provider(&server.uri())
+        .stream(request(), CancellationToken::new())
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.kind, ErrorKind::InvalidRequest);
+    assert_eq!(error.retry_after, None);
+    assert_eq!(
+        error.terminal_rejection,
+        Some(TerminalRejection::SpendLimit)
+    );
+    assert_eq!(error.message, "Project spend limit exceeded");
 }

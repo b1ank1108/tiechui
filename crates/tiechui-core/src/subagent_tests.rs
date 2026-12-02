@@ -3886,10 +3886,10 @@ async fn fork_snapshot_truncates_ephemeral_tail_and_clears_after_execute_and_com
         "ephemeral turn_context should be sent to model"
     );
     let wire = actor.last_wire_request.as_ref().unwrap().clone();
-    assert_eq!(wire.messages.len(), 1);
+    assert_eq!(wire.durable_messages.len(), 1);
     assert!(
-        !format!("{:?}", wire.messages).contains("EPHEMERAL_TURN_CONTEXT_SECRET"),
-        "WireRequest.messages must truncate at ..view.durable"
+        !format!("{:?}", wire.durable_messages).contains("EPHEMERAL_TURN_CONTEXT_SECRET"),
+        "WireRequest.durable_messages must truncate at ..view.durable"
     );
 
     let _ = outcome.unwrap();
@@ -3948,4 +3948,161 @@ async fn fork_snapshot_truncates_ephemeral_tail_and_clears_after_execute_and_com
     );
     assert!(actor.last_wire_request.is_none());
     assert!(actor.fork_snapshot.lock().unwrap().is_none());
+}
+
+#[tokio::test]
+async fn fork_child_jsonl_preserves_original_image_while_outbound_degrades_via_cache() {
+    struct ForkLauncher {
+        spec: ToolSpec,
+        runner: Mutex<Option<Arc<dyn tiechui_plugin_api::ChildRunner>>>,
+        child_store_path: std::path::PathBuf,
+    }
+
+    impl tiechui_plugin_api::ActorClient for ForkLauncher {
+        fn bind(&self, runner: Arc<dyn tiechui_plugin_api::ChildRunner>) {
+            *self.runner.lock().unwrap() = Some(runner);
+        }
+    }
+
+    #[async_trait]
+    impl Tool for ForkLauncher {
+        fn spec(&self) -> &ToolSpec {
+            &self.spec
+        }
+
+        fn concurrency(&self, _: &serde_json::Value) -> Concurrency {
+            Concurrency::Shared
+        }
+
+        async fn run(&self, _: ToolCall, ctx: ToolContext) -> Result<ToolOutput, ToolError> {
+            let runner = self
+                .runner
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("runner must be bound");
+            let req = tiechui_plugin_api::ChildRequest {
+                mode: tiechui_plugin_api::ChildMode::Fork,
+                task: "inspect history in child".into(),
+                cwd: ctx.cwd,
+                model: None,
+                thinking: None,
+                system: String::new(),
+                tools: None,
+                steer: None,
+                store_path: Some(self.child_store_path.clone()),
+            };
+            runner
+                .run(req, Registry::default(), ctx.cancel, Arc::new(|_| {}))
+                .await?;
+            Ok(ToolOutput::text("child done"))
+        }
+    }
+
+    let child_dir = tempfile::tempdir().unwrap();
+    let child_store_path = child_dir.path().join("child.jsonl");
+    let launcher = Arc::new(ForkLauncher {
+        spec: ToolSpec {
+            name: "launch_fork".into(),
+            description: "launch fork child".into(),
+            input_schema: json!({"type":"object"}),
+        },
+        runner: Mutex::new(None),
+        child_store_path: child_store_path.clone(),
+    });
+    let cache = Arc::new(media_retry::RejectedMediaCache::new(32));
+    let mut options = HarnessOptions::temp(Arc::new(BoundedRetry {
+        max_retries: 0,
+        initial_delay: Duration::ZERO,
+        max_delay: Duration::ZERO,
+    }));
+    options.media_cache = Some(Arc::clone(&cache));
+    let mut h = Harness::spawn_with_provider(
+        options,
+        |requests| {
+            Arc::new(FakeProvider {
+                scripts: Mutex::new(VecDeque::from([
+                    // Parent attempt 1 fails on BAD_FORK_IMG
+                    Script {
+                        error: Some(ProviderError::new(
+                            ErrorKind::InvalidRequest,
+                            "Invalid image data: could not decode image",
+                        )),
+                        steps: VecDeque::new(),
+                    },
+                    // Parent attempt 2 (degraded) calls launch_fork
+                    Script::events(vec![
+                        StreamEvent::ToolCallStart {
+                            index: 0,
+                            id: "call-fork-1".into(),
+                            name: "launch_fork".into(),
+                        },
+                        StreamEvent::ToolCallArgumentsDelta {
+                            index: 0,
+                            delta: "{}".into(),
+                        },
+                        finish(StopReason::ToolUse),
+                    ]),
+                    // Forked child's request succeeds
+                    answer("child completed"),
+                    // Parent finishes after tool returns
+                    answer("parent completed"),
+                ])),
+                requests,
+            })
+        },
+        |registry, _| {
+            registry.register_tool(launcher.clone()).unwrap();
+            registry.register_actor_client(launcher.clone());
+        },
+    )
+    .await;
+
+    h.send(Op::UserInput {
+        content: vec![
+            InputContent::Text {
+                text: "look at this image and fork".into(),
+            },
+            InputContent::Image {
+                mime_type: "image/png".into(),
+                data: "BAD_FORK_IMG".into(),
+            },
+        ],
+        delivery: InputDelivery::Steer,
+    })
+    .await;
+
+    let parent_r1 = h.request().await;
+    let parent_r2 = h.request().await;
+    let child_r1 = h.request().await;
+    let _parent_r3 = h.request().await;
+    h.end(TurnStatus::Completed).await;
+
+    // Parent degraded on r2; child ALSO proactively degraded on its outbound wire request.
+    assert_eq!(count_request_images(&parent_r1), 1);
+    assert_eq!(count_request_images(&parent_r2), 0);
+    assert_eq!(count_request_images(&child_r1), 0);
+    assert!(
+        serde_json::to_string(&child_r1.messages)
+            .unwrap()
+            .contains("previously rejected by provider")
+    );
+
+    // Both parent AND forked child .jsonl on disk must preserve the original image block,
+    // never writing the outbound degradation placeholder into child .jsonl.
+    let parent_disk = std::fs::read_to_string(&h.path).unwrap();
+    assert!(parent_disk.contains("\"kind\":\"image\""));
+    assert!(parent_disk.contains("BAD_FORK_IMG"));
+    assert!(!parent_disk.contains("Image omitted"));
+
+    let child_disk = std::fs::read_to_string(&child_store_path).unwrap();
+    assert!(
+        child_disk.contains("\"kind\":\"image\"") && child_disk.contains("BAD_FORK_IMG"),
+        "fork child .jsonl must preserve original image: {child_disk}"
+    );
+    assert!(
+        !child_disk.contains("Image omitted"),
+        "fork child .jsonl must not contain outbound degradation placeholder: {child_disk}"
+    );
+    h.stop().await;
 }

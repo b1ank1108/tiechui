@@ -7,7 +7,10 @@ use tiechui_module_btw::{BtwRpcError, BtwRpcOp, prepare_rpc};
 use tiechui_protocol::app::{
     ApprovalParams, BtwAskParams, BtwModelParams, BtwOpenParams, ThreadParams,
 };
-use tiechui_protocol::{ApprovalId, BtwView, Op, ThreadId, TurnId, rpc};
+use tiechui_protocol::{
+    ApprovalId, BtwView, InputContent, Op, SessionEpoch, ThreadId, TurnId, rpc,
+};
+use tokio_util::sync::CancellationToken;
 
 use super::projection::Projection;
 use super::{Live, Reply, Server, internal, invalid, lock, parse, value};
@@ -87,11 +90,43 @@ async fn open(server: &Server, params: Value) -> Reply {
 
 async fn ask(server: &Server, params: Value) -> Reply {
     let p: BtwAskParams = parse(params)?;
-    let live = server.live(&p.thread_id)?;
-    let content =
-        super::media::normalize_input_content(p.content, live.shutdown.child_token()).await?;
-    let out = call_btw(server, &p.thread_id, BtwRpcOp::Ask { content }).await?;
+    let (live, expected_epoch) = server.live_with_epoch(&p.thread_id)?;
+    if !lock(&live.projection).has_command("btw") {
+        return Err(invalid("btw module is disabled"));
+    }
+    let out = ask_with_normalizer(
+        server,
+        &p.thread_id,
+        live,
+        expected_epoch,
+        p.content,
+        super::media::normalize_input_content,
+    )
+    .await?;
     require_view(out.view).and_then(value)
+}
+
+async fn ask_with_normalizer<F, Fut>(
+    server: &Server,
+    thread_id: &ThreadId,
+    live: Arc<Live>,
+    expected_epoch: SessionEpoch,
+    content: Vec<InputContent>,
+    normalize: F,
+) -> Result<ResolvedBtw, rpc::Error>
+where
+    F: FnOnce(Vec<InputContent>, CancellationToken) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<InputContent>, rpc::Error>>,
+{
+    let content = normalize(content, live.shutdown.child_token()).await?;
+    call_btw_on(
+        server,
+        thread_id,
+        live,
+        Some(expected_epoch),
+        BtwRpcOp::Ask { content },
+    )
+    .await
 }
 
 async fn stop(server: &Server, params: Value) -> Reply {
@@ -155,6 +190,16 @@ async fn call_btw(
     op: BtwRpcOp,
 ) -> Result<ResolvedBtw, rpc::Error> {
     let live = server.live(thread_id)?;
+    call_btw_on(server, thread_id, live, None, op).await
+}
+
+async fn call_btw_on(
+    server: &Server,
+    thread_id: &ThreadId,
+    live: Arc<Live>,
+    expected_epoch: Option<SessionEpoch>,
+    op: BtwRpcOp,
+) -> Result<ResolvedBtw, rpc::Error> {
     if !lock(&live.projection).has_command("btw") {
         return Err(invalid("btw module is disabled"));
     }
@@ -163,6 +208,7 @@ async fn call_btw(
         .submit_tracked(
             thread_id,
             &live,
+            expected_epoch,
             Op::CommandInput {
                 name: "btw".into(),
                 data,
@@ -239,5 +285,130 @@ async fn wait_projection(
             _ = live.shutdown.cancelled() => return Err(internal("session ended")),
             () = &mut notified => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use std::sync::Mutex;
+
+    use tokio::sync::{Notify, mpsc, watch};
+
+    use super::*;
+
+    const PNG_1X1_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+
+    #[tokio::test]
+    async fn btw_ask_rejects_stale_image_on_branch_switch_or_live_reload() {
+        let home = tempfile::tempdir().unwrap();
+        let server = Arc::new(Server::new(home.path().to_owned()));
+        let thread = ThreadId("btw-race".into());
+
+        let (tx, mut rx) = mpsc::channel(4);
+        let projection = Arc::new(Mutex::new(Projection::default()));
+        lock(&projection).set_epoch(SessionEpoch(1));
+        let (_, started) = watch::channel(Some(SessionEpoch(1)));
+        let live = Live::native_for_test(
+            home.path().join("s.jsonl"),
+            home.path().to_path_buf(),
+            tx,
+            projection.clone(),
+            started,
+        );
+        lock(&server.sessions).insert(thread.clone(), live.clone());
+
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let (captured_live, captured_epoch) = server.live_with_epoch(&thread).unwrap();
+
+        let server_task = server.clone();
+        let thread_task = thread.clone();
+        let entered_task = entered.clone();
+        let release_task = release.clone();
+        let content = vec![InputContent::Image {
+            mime_type: "image/png".into(),
+            data: PNG_1X1_B64.into(),
+        }];
+        let handle = tokio::spawn(async move {
+            ask_with_normalizer(
+                &server_task,
+                &thread_task,
+                captured_live,
+                captured_epoch,
+                content,
+                move |content, cancel| async move {
+                    entered_task.notify_one();
+                    release_task.notified().await;
+                    super::super::media::normalize_input_content(content, cancel).await
+                },
+            )
+            .await
+        });
+
+        entered.notified().await;
+        lock(&projection).set_epoch(SessionEpoch(2));
+        release.notify_one();
+
+        let err = match handle.await.unwrap() {
+            Ok(_) => panic!("expected stale epoch error"),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, -32602);
+        assert!(err.message.contains("epoch"), "{}", err.message);
+        assert!(rx.try_recv().is_err());
+
+        // Reload swaps Live in server.sessions while btw/ask is normalizing.
+        let (tx_new, mut rx_new) = mpsc::channel(4);
+        let proj_new = Arc::new(Mutex::new(Projection::default()));
+        lock(&proj_new).set_epoch(SessionEpoch(2));
+        let (_, started_new) = watch::channel(Some(SessionEpoch(2)));
+        let live_new = Live::native_for_test(
+            home.path().join("s.jsonl"),
+            home.path().to_path_buf(),
+            tx_new,
+            proj_new,
+            started_new,
+        );
+
+        let entered2 = Arc::new(Notify::new());
+        let release2 = Arc::new(Notify::new());
+        let (captured_live2, captured_epoch2) = server.live_with_epoch(&thread).unwrap();
+        let server_task2 = server.clone();
+        let thread_task2 = thread.clone();
+        let entered_task2 = entered2.clone();
+        let release_task2 = release2.clone();
+        let content2 = vec![InputContent::Image {
+            mime_type: "image/png".into(),
+            data: PNG_1X1_B64.into(),
+        }];
+        let handle2 = tokio::spawn(async move {
+            ask_with_normalizer(
+                &server_task2,
+                &thread_task2,
+                captured_live2,
+                captured_epoch2,
+                content2,
+                move |content, cancel| async move {
+                    entered_task2.notify_one();
+                    release_task2.notified().await;
+                    super::super::media::normalize_input_content(content, cancel).await
+                },
+            )
+            .await
+        });
+
+        entered2.notified().await;
+        lock(&server.sessions).insert(thread.clone(), live_new);
+        release2.notify_one();
+
+        let err2 = match handle2.await.unwrap() {
+            Ok(_) => panic!("expected live changed error"),
+            Err(err) => err,
+        };
+        assert!(err2.message.contains("changed"), "{}", err2.message);
+        assert!(rx.try_recv().is_err());
+        assert!(rx_new.try_recv().is_err());
     }
 }

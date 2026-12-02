@@ -1,11 +1,11 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
+use sha2::{Digest, Sha256};
 use tiechui_model::{Content, StreamEvent};
 
 pub(crate) const LOOP_WINDOW: usize = 256;
 const LOOP_DISTINCT: usize = 16;
 const UNIT_MOST: usize = 4096;
-const UNIT_KEPT: usize = 256;
 const RUN_ON_UNITS: usize = 3;
 const RUN_ON_DISTINCT: usize = 8;
 const RUN_ON_KEEP_MIN: usize = UNIT_MOST / 8;
@@ -48,7 +48,7 @@ const PICTOGRAPH_RANGES: &[(u32, u32)] = &[
     (0x1F000, 0x1FAFF),
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Track {
     Thinking,
     Text,
@@ -103,18 +103,24 @@ pub(crate) struct LoopGuard {
     thinking: UnitRun,
     text: UnitRun,
     visible_output: bool,
-    streamed_indices: HashSet<u32>,
+    streamed_blocks: HashMap<(Track, u32), String>,
 }
 
 impl LoopGuard {
     pub fn feed(&mut self, event: &StreamEvent) -> Option<LoopTrip> {
         match event {
             StreamEvent::ThinkingDelta { index, delta } => {
-                self.streamed_indices.insert(*index);
+                self.streamed_blocks
+                    .entry((Track::Thinking, *index))
+                    .or_default()
+                    .push_str(delta);
                 self.feed_track(Track::Thinking, delta)
             }
             StreamEvent::TextDelta { index, delta } => {
-                self.streamed_indices.insert(*index);
+                self.streamed_blocks
+                    .entry((Track::Text, *index))
+                    .or_default()
+                    .push_str(delta);
                 if !delta.trim().is_empty() {
                     self.visible_output = true;
                 }
@@ -133,16 +139,14 @@ impl LoopGuard {
 
     fn feed_complete(&mut self, index: u32, content: &Content) -> Option<LoopTrip> {
         match content {
-            Content::Thinking { text, .. } => (!self.streamed_indices.contains(&index))
-                .then(|| self.feed_track(Track::Thinking, text))
-                .flatten(),
+            Content::Thinking { text, .. } => {
+                self.feed_complete_track(Track::Thinking, index, text)
+            }
             Content::Text { text, .. } => {
                 if !text.trim().is_empty() {
                     self.visible_output = true;
                 }
-                (!self.streamed_indices.contains(&index))
-                    .then(|| self.feed_track(Track::Text, text))
-                    .flatten()
+                self.feed_complete_track(Track::Text, index, text)
             }
             Content::ToolCall(_) => {
                 self.visible_output = true;
@@ -152,25 +156,50 @@ impl LoopGuard {
         }
     }
 
+    fn feed_complete_track(&mut self, track: Track, index: u32, text: &str) -> Option<LoopTrip> {
+        let Some(prefix) = self.streamed_blocks.remove(&(track, index)) else {
+            return self.feed_track(track, text);
+        };
+        if text == prefix {
+            return None;
+        }
+        if let Some(suffix) = text.strip_prefix(&prefix) {
+            return self.feed_track(track, suffix);
+        }
+        let mut fresh = UnitRun::default();
+        if let Some(trip) = fresh.add(text) {
+            return Some(self.make_trip(track, trip));
+        }
+        if !prefix.contains('\n') && text.len() <= UNIT_MOST {
+            return self.feed_track(track, text);
+        }
+        None
+    }
+
     fn feed_track(&mut self, track: Track, delta: &str) -> Option<LoopTrip> {
         let unit_trip = match track {
             Track::Thinking => self.thinking.add(delta),
             Track::Text => self.text.add(delta),
         }?;
-        Some(LoopTrip {
+        Some(self.make_trip(track, unit_trip))
+    }
+
+    fn make_trip(&self, track: Track, unit_trip: UnitTrip) -> LoopTrip {
+        LoopTrip {
             track,
             kind: unit_trip.kind,
             window: unit_trip.window,
             samples: unit_trip.samples,
             pre_commit_thinking: track == Track::Thinking && !self.visible_output,
-        })
+        }
     }
 
-    #[cfg(test)]
     pub fn has_visible_output(&self) -> bool {
         self.visible_output
     }
 }
+
+type UnitDigest = [u8; 32];
 
 struct UnitTrip {
     kind: LoopKind,
@@ -189,9 +218,10 @@ struct UnitRun {
     cur_chars: usize,
     stop: bool,
     lettered: bool,
-    ring: Vec<Option<String>>,
+    in_base64_uri: bool,
+    ring: Vec<Option<UnitDigest>>,
     total: usize,
-    counts: HashMap<String, UnitCount>,
+    counts: HashMap<UnitDigest, UnitCount>,
     run_on: usize,
 }
 
@@ -202,6 +232,7 @@ impl Default for UnitRun {
             cur_chars: 0,
             stop: false,
             lettered: false,
+            in_base64_uri: false,
             ring: vec![None; LOOP_WINDOW],
             total: 0,
             counts: HashMap::new(),
@@ -222,14 +253,21 @@ impl UnitRun {
 
     fn push_char(&mut self, c: char) -> Option<UnitTrip> {
         if c == '\n' || (self.stop && c.is_whitespace()) {
-            return self.end_unit();
+            return self.end_unit(true);
         }
         self.cur.push(c);
         self.cur_chars += 1;
+        if self.in_base64_uri {
+            if !is_base64_char(c) {
+                self.in_base64_uri = false;
+            }
+        } else if c == ',' && ends_with_base64_marker(&self.cur) {
+            self.in_base64_uri = true;
+        }
         if ASCII_STOPS.contains(c) {
             self.stop = self.lettered;
         } else if CJK_STOPS.contains(c) {
-            return self.end_unit();
+            return self.end_unit(true);
         } else {
             self.stop = false;
             self.lettered |= c.is_alphabetic();
@@ -241,7 +279,7 @@ impl UnitRun {
     }
 
     fn finish_long_segment(&mut self) -> Option<UnitTrip> {
-        if let Some(words) = run_on_words(&self.cur) {
+        if let Some(words) = run_on_words(&self.cur, self.in_base64_uri) {
             self.run_on += 1;
             if self.run_on >= RUN_ON_UNITS {
                 return Some(UnitTrip {
@@ -253,18 +291,22 @@ impl UnitRun {
         } else {
             self.run_on = 0;
         }
-        self.end_unit()
+        self.end_unit(false)
     }
 
-    fn end_unit(&mut self) -> Option<UnitTrip> {
+    fn end_unit(&mut self, boundary: bool) -> Option<UnitTrip> {
         let raw = std::mem::take(&mut self.cur);
         let raw_chars = self.cur_chars;
+        let was_base64_uri = self.in_base64_uri;
         self.cur_chars = 0;
         self.stop = false;
         self.lettered = false;
+        if boundary {
+            self.in_base64_uri = false;
+        }
         if raw_chars < UNIT_MOST
             && self.run_on > 0
-            && (raw_chars < RUN_ON_KEEP_MIN || run_on_words(&raw).is_none())
+            && (raw_chars < RUN_ON_KEEP_MIN || run_on_words(&raw, was_base64_uri).is_none())
         {
             self.run_on = 0;
         }
@@ -292,8 +334,8 @@ impl UnitRun {
         }
     }
 
-    fn record_slot(&mut self, slot: usize, key: String, raw: &str) {
-        self.ring[slot] = Some(key.clone());
+    fn record_slot(&mut self, slot: usize, key: UnitDigest, raw: &str) {
+        self.ring[slot] = Some(key);
         let first_seen = self.total;
         let entry = self.counts.entry(key).or_insert_with(|| UnitCount {
             count: 0,
@@ -327,16 +369,40 @@ impl UnitRun {
     }
 }
 
-fn run_on_words(s: &str) -> Option<Vec<String>> {
-    let worded = has_word_or_emoji(s);
-    if !worded && (has_letter_or_digit(s) || !has_visible_char(s)) {
+fn ends_with_base64_marker(s: &str) -> bool {
+    const MARKER: &[u8] = b";base64,";
+    let bytes = s.as_bytes();
+    bytes.len() >= MARKER.len() && bytes[bytes.len() - MARKER.len()..].eq_ignore_ascii_case(MARKER)
+}
+
+fn is_base64_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '-' | '_')
+}
+
+fn is_base64_segment(s: &str) -> bool {
+    !s.is_empty() && s.chars().all(is_base64_char)
+}
+
+fn is_marked_base64_segment(s: &str) -> bool {
+    s.len() >= UNIT_MOST
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+        && s.bytes().any(|b| b == b'+' || b == b'/')
+        && s.bytes().any(|b| b.is_ascii_alphanumeric())
+}
+
+fn run_on_words(s: &str, in_base64_uri: bool) -> Option<Vec<String>> {
+    if !has_visible_char(s) {
+        return None;
+    }
+    if (in_base64_uri && is_base64_segment(s)) || is_marked_base64_segment(s) {
         return None;
     }
     let chars: Vec<char> = s.chars().collect();
     if let Some(sample) = repeating_period(&chars) {
         return Some(vec![sample]);
     }
-    if !worded {
+    if !has_word_or_emoji(s) {
         return None;
     }
     low_diversity_tokens(s, chars.len())
@@ -400,40 +466,34 @@ fn record_token(token: String, counts: &mut HashMap<String, usize>, words: &mut 
     counts.len() <= RUN_ON_DISTINCT
 }
 
-fn unit_key(raw: &str) -> Option<String> {
+fn unit_key(raw: &str) -> Option<UnitDigest> {
     let trimmed = raw
         .trim()
         .trim_end_matches(|c: char| c.is_whitespace() || UNIT_TAIL_CHARS.contains(c));
     if !has_word_or_emoji(trimmed) {
         return None;
     }
-    Some(normalize_key(trimmed))
+    Some(normalized_digest(trimmed))
 }
 
-fn normalize_key(s: &str) -> String {
-    let mut out = String::new();
-    let mut chars = 0usize;
+fn normalized_digest(s: &str) -> UnitDigest {
+    let mut hasher = Sha256::new();
+    let mut seen_non_ws = false;
     let mut pending_space = false;
+    let mut utf8 = [0u8; 4];
     for c in s.to_lowercase().chars() {
         if c.is_whitespace() {
-            pending_space = !out.is_empty();
+            pending_space = seen_non_ws;
             continue;
         }
         if pending_space {
-            if chars >= UNIT_KEPT {
-                break;
-            }
-            out.push(' ');
-            chars += 1;
+            hasher.update(b" ");
             pending_space = false;
         }
-        if chars >= UNIT_KEPT {
-            break;
-        }
-        out.push(c);
-        chars += 1;
+        hasher.update(c.encode_utf8(&mut utf8).as_bytes());
+        seen_non_ws = true;
     }
-    out
+    hasher.finalize().into()
 }
 
 fn truncate_sample(raw: &str, max_chars: usize) -> String {
@@ -451,29 +511,24 @@ fn has_word_or_emoji(s: &str) -> bool {
 }
 
 fn has_word(s: &str) -> bool {
-    let mut letters = false;
-    let mut digits = false;
+    let mut first_non_underscore: Option<char> = None;
     for c in s.chars() {
         if is_word_char(c) {
-            letters |= c.is_alphabetic();
-            digits |= c.is_numeric();
+            if first_non_underscore.is_none() && c != '_' {
+                first_non_underscore = Some(c);
+            }
             continue;
         }
-        if letters && !digits {
+        if first_non_underscore.is_some_and(char::is_alphabetic) {
             return true;
         }
-        letters = false;
-        digits = false;
+        first_non_underscore = None;
     }
-    letters && !digits
+    first_non_underscore.is_some_and(char::is_alphabetic)
 }
 
 fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
-}
-
-fn has_letter_or_digit(s: &str) -> bool {
-    s.chars().any(char::is_alphanumeric)
 }
 
 fn has_visible_char(s: &str) -> bool {
@@ -882,5 +937,118 @@ mod tests {
         assert_eq!(trip.track, Track::Thinking);
         assert_eq!(trip.kind, LoopKind::RunOn);
         assert!(trip.pre_commit_thinking);
+    }
+
+    #[test]
+    fn content_complete_checks_appended_suffix_and_authoritative_rewrites() {
+        let mut appended = LoopGuard::default();
+        assert!(appended.feed(&text_delta(0, "Prefix ")).is_none());
+        let trip = appended
+            .feed(&StreamEvent::ContentComplete {
+                index: 0,
+                content: Content::Text {
+                    text: format!("Prefix {}", "Repeat sentence. ".repeat(LOOP_WINDOW + 5)),
+                    opaque: None,
+                },
+            })
+            .expect("appended suffix in authoritative completion should trigger");
+        assert_eq!(trip.track, Track::Text);
+        assert!(!trip.pre_commit_thinking);
+
+        let mut rewritten = LoopGuard::default();
+        assert!(
+            rewritten
+                .feed(&thinking_delta(0, "Initial thought."))
+                .is_none()
+        );
+        let trip = rewritten
+            .feed(&StreamEvent::ContentComplete {
+                index: 0,
+                content: Content::Thinking {
+                    text: "让我再检查一下。".repeat(LOOP_WINDOW + 5),
+                    redacted: false,
+                    opaque: None,
+                },
+            })
+            .expect("rewritten authoritative completion should trigger");
+        assert_eq!(trip.track, Track::Thinking);
+        assert!(trip.pre_commit_thinking);
+    }
+
+    #[test]
+    fn shared_long_prefix_tables_and_json_records_do_not_false_positive() {
+        let shared = "a".repeat(300);
+        let mut table_guard = LoopGuard::default();
+        for i in 0..320 {
+            let row = format!("| {shared} | status_ok | row_{i} |\n");
+            assert!(
+                table_guard.feed(&text_delta(0, row)).is_none(),
+                "distinct table row {i} falsely triggered"
+            );
+        }
+
+        let mut json_guard = LoopGuard::default();
+        for i in 0..320 {
+            let line = format!(r#"{{"prefix":"{shared}","kind":"record","id":{i}}}"#);
+            assert!(
+                json_guard
+                    .feed(&text_delta(0, format!("{line}\n")))
+                    .is_none(),
+                "distinct JSON line {i} falsely triggered"
+            );
+        }
+    }
+
+    #[test]
+    fn repeated_alphanumeric_tokens_like_a1_trigger_while_low_entropy_base64_is_allowed() {
+        let mut spaced = LoopGuard::default();
+        let trip = spaced
+            .feed(&text_delta(0, "A1 ".repeat(UNIT_MOST * 2)))
+            .expect("repeated 'A1 ' run-on should trigger");
+        assert_eq!(trip.kind, LoopKind::RunOn);
+
+        let mut compact = LoopGuard::default();
+        let trip = compact
+            .feed(&text_delta(0, "A1".repeat(UNIT_MOST * 2)))
+            .expect("repeated 'A1' compact run-on should trigger");
+        assert_eq!(trip.kind, LoopKind::RunOn);
+
+        let mut lines = LoopGuard::default();
+        let mut line_trip = None;
+        for _ in 0..300 {
+            if let Some(found) = lines.feed(&text_delta(0, "A1\n")) {
+                line_trip = Some(found);
+                break;
+            }
+        }
+        assert!(line_trip.is_some(), "repeated 'A1\\n' lines should trigger");
+
+        // Legitimate low-entropy data URI Base64 (all-zero payload) is allowed.
+        let mut uri_guard = LoopGuard::default();
+        let data_uri = format!("data:image/png;base64,{}\n", "A".repeat(20_000));
+        assert!(uri_guard.feed(&text_delta(0, data_uri)).is_none());
+
+        // Raw single-line low-entropy Base64 containing '+'/'/' is allowed.
+        let mut b64_guard = LoopGuard::default();
+        assert!(
+            b64_guard
+                .feed(&text_delta(0, "AAA/AAA+".repeat(2_500)))
+                .is_none()
+        );
+        let mut periodic_b64 = LoopGuard::default();
+        assert!(
+            periodic_b64
+                .feed(&text_delta(0, "AAD/".repeat(5_000)))
+                .is_none()
+        );
+
+        // A loop that starts after a data URI closes is still caught.
+        let mut post_uri_guard = LoopGuard::default();
+        let post_uri = format!(
+            "\"data:image/png;base64,{}\" {}",
+            "A".repeat(16_000),
+            "A1 ".repeat(UNIT_MOST * 2)
+        );
+        assert!(post_uri_guard.feed(&text_delta(0, post_uri)).is_some());
     }
 }

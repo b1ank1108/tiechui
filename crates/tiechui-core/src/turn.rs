@@ -10,7 +10,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::compaction::CompactOutcome;
 use super::loop_guard::LoopTrip;
-use super::media_retry::MediaFallbackState;
+use super::media_retry::{MAX_MEDIA_FALLBACK_STAGES, MediaFallbackState};
 use super::stream::{AttemptOutput, RequestOutcome};
 use super::{
     RetryPolicy, SessionActor, notification_history, provider_error, text_content, tool_calls,
@@ -34,6 +34,7 @@ pub(super) struct TurnLoopState {
 struct RequestResponse {
     message: Message,
     reason: StopReason,
+    requested_model: ModelRef,
     origin: ModelRef,
     usage: Usage,
     reasoning: Option<ReasoningLevel>,
@@ -43,13 +44,34 @@ const MAX_ABNORMAL_COMPLETION_RETRIES: u32 = 2;
 
 const THINKING_CONVERGENCE_HINT: &str = "Your previous attempt used the entire output token budget on internal reasoning without producing a visible response or tool call. Keep reasoning brief and directly provide the final answer or required tool call now.";
 
-struct RetryAttemptState {
+/// Step-scoped recovery budgets consumed across the current model step.
+///
+/// Overflow compaction never resets these counters. Policy `max_retries` bounds
+/// transient backoff retries (including empty/thinking-only abnormal completions,
+/// capped at 2). Structural recoveries—1 pre-commit thinking-loop silent retry and
+/// up to 3 outbound media-degradation retries—use fixed per-step caps independent
+/// of transient `max_retries` (so `max_retries = 0` disables transient/abnormal
+/// retries while preserving bounded loop and media self-healing).
+#[derive(Default)]
+struct StepRecoveryBudget {
     retries: u32,
     ambiguous_retried: bool,
     abnormal_retries: u32,
     thinking_loop_retried: bool,
+    media_fallback_retries: u8,
+}
+
+/// Request-copy state tied to the current message layout; reset when compaction rewrites messages.
+#[derive(Default)]
+struct RequestSlotState {
     convergence_hint: Option<&'static str>,
     media_fallback: MediaFallbackState,
+}
+
+#[derive(Default)]
+struct RetryAttemptState {
+    budget: StepRecoveryBudget,
+    slots: RequestSlotState,
 }
 
 enum RequestErrorFlow {
@@ -86,23 +108,29 @@ fn has_visible_text_or_tool_call(message: &Message) -> bool {
     })
 }
 
-fn has_thinking(message: &Message) -> bool {
-    message.content.iter().any(|part| match part {
-        Content::Thinking { text, redacted, .. } => *redacted || !text.trim().is_empty(),
-        _ => false,
-    })
+fn has_thinking(message: &Message, usage: Usage) -> bool {
+    usage.reasoning > 0
+        || message.content.iter().any(|part| match part {
+            Content::Thinking {
+                text,
+                redacted,
+                opaque,
+            } => *redacted || !text.trim().is_empty() || opaque.is_some(),
+            _ => false,
+        })
 }
 
 fn classify_abnormal_completion(
     message: &Message,
     reason: StopReason,
+    usage: Usage,
 ) -> Option<AbnormalCompletion> {
     if has_visible_text_or_tool_call(message) {
         return None;
     }
     match reason {
         StopReason::EndTurn => Some(AbnormalCompletion::EmptyEndTurn),
-        StopReason::Length if has_thinking(message) => {
+        StopReason::Length if has_thinking(message, usage) => {
             Some(AbnormalCompletion::PureThinkingMaxTokens)
         }
         _ => None,
@@ -141,7 +169,10 @@ pub(super) fn decide_retry_delay(
     ambiguous_retried: bool,
     policy: &dyn RetryPolicy,
 ) -> Option<Duration> {
-    if manual_retry || (error.kind == ErrorKind::AmbiguousRequest && ambiguous_retried) {
+    if error.is_terminal_rejection()
+        || manual_retry
+        || (error.kind == ErrorKind::AmbiguousRequest && ambiguous_retried)
+    {
         return None;
     }
     if !matches!(
@@ -278,14 +309,7 @@ impl SessionActor {
         &mut self,
         state: &mut TurnLoopState,
     ) -> Result<ControlFlow<TurnSettlement, RequestResponse>, String> {
-        let mut attempt = RetryAttemptState {
-            retries: 0,
-            ambiguous_retried: false,
-            abnormal_retries: 0,
-            thinking_loop_retried: false,
-            convergence_hint: None,
-            media_fallback: MediaFallbackState::default(),
-        };
+        let mut attempt = RetryAttemptState::default();
         loop {
             match self.run_request_attempt(state, &mut attempt).await? {
                 RequestAttemptFlow::Done(response) => return Ok(ControlFlow::Continue(response)),
@@ -312,6 +336,7 @@ impl SessionActor {
                     RequestResponse {
                         message: output.message,
                         reason,
+                        requested_model: output.requested_model,
                         origin: output.origin,
                         usage: output.usage,
                         reasoning: output.reasoning,
@@ -326,15 +351,7 @@ impl SessionActor {
                     .await
             }
             RequestOutcome::Error(error) => Ok(self
-                .handle_request_error(
-                    output.message,
-                    output.origin,
-                    output.usage,
-                    output.reasoning,
-                    error,
-                    state,
-                    attempt,
-                )
+                .handle_request_error(output, error, state, attempt)
                 .await?
                 .into()),
         }
@@ -349,11 +366,16 @@ impl SessionActor {
             self.turn_context.truncate(turn_context_len);
             return Ok(ControlFlow::Break(settlement));
         }
-        if let Some(hint) = attempt.convergence_hint {
+        if let Some(hint) = attempt.slots.convergence_hint {
             self.turn_context.push(hint.into());
         }
+        let buffer_pre_commit_thinking =
+            !attempt.budget.thinking_loop_retried && !self.cancel.is_cancelled();
         let response = self
-            .execute_model_request(&mut attempt.media_fallback)
+            .execute_model_request(
+                &mut attempt.slots.media_fallback,
+                buffer_pre_commit_thinking,
+            )
             .await;
         self.turn_context.truncate(turn_context_len);
         Ok(ControlFlow::Continue(response?))
@@ -365,31 +387,44 @@ impl SessionActor {
         state: &mut TurnLoopState,
         attempt: &mut RetryAttemptState,
     ) -> Result<RequestAttemptFlow, String> {
-        let Some(kind) = classify_abnormal_completion(&response.message, response.reason) else {
+        let Some(kind) =
+            classify_abnormal_completion(&response.message, response.reason, response.usage)
+        else {
             self.record_request_success(
+                &response.requested_model,
                 &response.origin,
                 response.usage,
                 state,
-                &attempt.media_fallback,
+                &attempt.slots.media_fallback,
             );
             return Ok(RequestAttemptFlow::Done(response));
         };
         let error = abnormal_completion_error(kind);
         let Some(delay) = decide_abnormal_retry_delay(
             &error,
-            attempt.retries,
-            attempt.abnormal_retries,
+            attempt.budget.retries,
+            attempt.budget.abnormal_retries,
             state.manual_retry,
             self.cancel.is_cancelled(),
             self.config.retry.as_ref(),
         ) else {
-            self.record_request_success(
-                &response.origin,
+            self.clear_fork_snapshot();
+            let cancelled = self.cancel.is_cancelled();
+            self.audit_partial(
+                response.message,
+                response.origin,
                 response.usage,
-                state,
-                &attempt.media_fallback,
-            );
-            return Ok(RequestAttemptFlow::Done(response));
+                response.reasoning,
+                cancelled,
+            )
+            .await?;
+            if cancelled {
+                return Ok(RequestAttemptFlow::Settle(TurnSettlement::Interrupted));
+            }
+            self.record_error_recovery_state(&error).await?;
+            return Ok(RequestAttemptFlow::Settle(
+                self.fail_request_error(&error).await?,
+            ));
         };
         self.clear_fork_snapshot();
         self.audit_partial(
@@ -400,9 +435,9 @@ impl SessionActor {
             false,
         )
         .await?;
-        attempt.abnormal_retries += 1;
+        attempt.budget.abnormal_retries += 1;
         if kind == AbnormalCompletion::PureThinkingMaxTokens {
-            attempt.convergence_hint = Some(THINKING_CONVERGENCE_HINT);
+            attempt.slots.convergence_hint = Some(THINKING_CONVERGENCE_HINT);
         }
         Ok(self
             .wait_retry_backoff(&error, delay, attempt)
@@ -417,31 +452,17 @@ impl SessionActor {
         state: &mut TurnLoopState,
         attempt: &mut RetryAttemptState,
     ) -> Result<RequestAttemptFlow, String> {
-        if trip.pre_commit_thinking && !attempt.thinking_loop_retried && !self.cancel.is_cancelled()
+        if trip.pre_commit_thinking
+            && !attempt.budget.thinking_loop_retried
+            && !self.cancel.is_cancelled()
         {
-            attempt.thinking_loop_retried = true;
+            attempt.budget.thinking_loop_retried = true;
             self.clear_fork_snapshot();
-            self.audit_partial(
-                output.message,
-                output.origin,
-                output.usage,
-                output.reasoning,
-                false,
-            )
-            .await?;
             return Ok(RequestAttemptFlow::RetryNow);
         }
         let error = provider_error(ErrorKind::InvalidRequest, &trip.error_message());
         Ok(self
-            .handle_request_error(
-                output.message,
-                output.origin,
-                output.usage,
-                output.reasoning,
-                error,
-                state,
-                attempt,
-            )
+            .handle_request_error(output, error, state, attempt)
             .await?
             .into())
     }
@@ -464,8 +485,11 @@ impl SessionActor {
     async fn execute_model_request(
         &mut self,
         media_fallback: &mut MediaFallbackState,
+        buffer_pre_commit_thinking: bool,
     ) -> Result<(AttemptOutput, RequestOutcome), String> {
-        let (output, mut outcome) = self.request_attempt(Instant::now(), media_fallback).await?;
+        let (output, mut outcome) = self
+            .request_attempt(Instant::now(), media_fallback, buffer_pre_commit_thinking)
+            .await?;
         if self.should_treat_length_as_overflow(
             &output.origin,
             &output.message,
@@ -500,7 +524,7 @@ impl SessionActor {
             && *origin == self.model
             && outcome.is_length()
             && !matches!(
-                classify_abnormal_completion(message, StopReason::Length),
+                classify_abnormal_completion(message, StopReason::Length, usage),
                 Some(AbnormalCompletion::PureThinkingMaxTokens)
             )
             && self
@@ -514,12 +538,13 @@ impl SessionActor {
 
     fn record_request_success(
         &mut self,
+        requested_model: &ModelRef,
         origin: &ModelRef,
         usage: Usage,
         state: &mut TurnLoopState,
         media_fallback: &MediaFallbackState,
     ) {
-        media_fallback.record_success(&self.model, &self.media_cache);
+        media_fallback.record_success(requested_model, &self.media_cache);
         if usage.cache_read > 0 || usage.cache_write > 0 {
             self.touch_cache(origin.clone(), Instant::now());
         }
@@ -528,30 +553,39 @@ impl SessionActor {
         state.manual_retry = false;
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn handle_request_error(
         &mut self,
-        message: Message,
-        origin: ModelRef,
-        usage: Usage,
-        reasoning: Option<ReasoningLevel>,
+        output: AttemptOutput,
         error: ProviderError,
         state: &mut TurnLoopState,
         attempt: &mut RetryAttemptState,
     ) -> Result<RequestErrorFlow, String> {
         self.clear_fork_snapshot();
-        let same_model = origin == self.model;
-        let output_empty = message.content.is_empty();
+        let same_model = output.requested_model == self.model && output.origin == self.model;
+        let same_requested_model = output.requested_model == self.model;
+        let output_empty = output.message.content.is_empty();
         let cancelled = error.kind == ErrorKind::Cancelled || self.cancel.is_cancelled();
-        self.audit_partial(message, origin, usage, reasoning, cancelled)
-            .await?;
+        self.audit_partial(
+            output.message,
+            output.origin,
+            output.usage,
+            output.reasoning,
+            cancelled,
+        )
+        .await?;
         if let Some(flow) = self
             .try_overflow_recovery(&error, same_model, state, attempt)
             .await?
         {
             return Ok(flow);
         }
-        if let Some(flow) = self.try_media_fallback(&error, output_empty, attempt) {
+        if let Some(flow) = self.try_media_fallback(
+            &error,
+            &output.requested_model,
+            same_requested_model,
+            output_empty,
+            attempt,
+        ) {
             return Ok(flow);
         }
         self.record_error_recovery_state(&error).await?;
@@ -561,16 +595,29 @@ impl SessionActor {
     fn try_media_fallback(
         &self,
         error: &ProviderError,
+        requested_model: &ModelRef,
+        same_requested_model: bool,
         output_empty: bool,
         attempt: &mut RetryAttemptState,
     ) -> Option<RequestErrorFlow> {
-        if !output_empty || self.cancel.is_cancelled() {
+        if error.is_terminal_rejection()
+            || !output_empty
+            || !same_requested_model
+            || self.cancel.is_cancelled()
+            || attempt.budget.media_fallback_retries >= MAX_MEDIA_FALLBACK_STAGES
+        {
             return None;
         }
-        attempt
-            .media_fallback
-            .advance_on_rejection(error, &self.model, &self.media_cache)
-            .then_some(RequestErrorFlow::RetryNow)
+        if attempt.slots.media_fallback.advance_on_rejection(
+            error,
+            requested_model,
+            &self.media_cache,
+        ) {
+            attempt.budget.media_fallback_retries += 1;
+            Some(RequestErrorFlow::RetryNow)
+        } else {
+            None
+        }
     }
 
     async fn resolve_retry_or_fail(
@@ -584,9 +631,9 @@ impl SessionActor {
         }
         if let Some(delay) = decide_retry_delay(
             error,
-            attempt.retries,
+            attempt.budget.retries,
             state.manual_retry,
-            attempt.ambiguous_retried,
+            attempt.budget.ambiguous_retried,
             self.config.retry.as_ref(),
         ) {
             return self.wait_retry_backoff(error, delay, attempt).await;
@@ -603,12 +650,10 @@ impl SessionActor {
     ) -> Option<RequestErrorFlow> {
         match outcome {
             CompactOutcome::Compacted => {
-                attempt.retries = 0;
-                attempt.ambiguous_retried = false;
-                attempt.abnormal_retries = 0;
-                attempt.thinking_loop_retried = false;
-                attempt.convergence_hint = None;
-                attempt.media_fallback.reset();
+                // Only reset slot/prompt state tied to the rewritten message layout;
+                // step-scoped recovery budgets remain consumed across compaction.
+                attempt.slots.convergence_hint = None;
+                attempt.slots.media_fallback.reset_slots();
                 Some(RequestErrorFlow::RetryNow)
             }
             CompactOutcome::Stopped(message) => {
@@ -673,9 +718,9 @@ impl SessionActor {
         delay: Duration,
         attempt: &mut RetryAttemptState,
     ) -> Result<RequestErrorFlow, String> {
-        attempt.ambiguous_retried |= error.kind == ErrorKind::AmbiguousRequest;
-        attempt.retries += 1;
-        self.retry_event(attempt.retries, Some(delay), &error.message);
+        attempt.budget.ambiguous_retried |= error.kind == ErrorKind::AmbiguousRequest;
+        attempt.budget.retries += 1;
+        self.retry_event(attempt.budget.retries, Some(delay), &error.message);
         let cancel = self.cancel.clone();
         let wake = CancellationToken::new();
         self.retry_wake = Some(wake.clone());
@@ -692,7 +737,7 @@ impl SessionActor {
         if self.cancel.is_cancelled() {
             return Ok(RequestErrorFlow::Settle(TurnSettlement::Interrupted));
         }
-        self.retry_event(attempt.retries, None, &error.message);
+        self.retry_event(attempt.budget.retries, None, &error.message);
         Ok(RequestErrorFlow::RetryNow)
     }
 
@@ -934,6 +979,12 @@ mod tests {
             decide_retry_delay(&overflow, 0, false, false, &policy),
             None
         );
+        let terminal = ProviderError::new(ErrorKind::RateLimit, "limit")
+            .with_terminal_rejection(tiechui_providers::TerminalRejection::SpendLimit);
+        assert_eq!(
+            decide_retry_delay(&terminal, 0, false, false, &policy),
+            None
+        );
     }
 
     fn assistant_message(content: Vec<Content>) -> Message {
@@ -946,6 +997,12 @@ mod tests {
 
     #[test]
     fn classify_abnormal_completion_distinguishes_empty_and_pure_thinking_cases() {
+        let zero = Usage::default();
+        let hidden_reasoning = Usage {
+            output: 1000,
+            reasoning: 1000,
+            ..Usage::default()
+        };
         let empty = assistant_message(vec![]);
         let whitespace = assistant_message(vec![text_content(" \n\t ".into())]);
         let thinking = assistant_message(vec![Content::Thinking {
@@ -957,6 +1014,11 @@ mod tests {
             text: String::new(),
             redacted: true,
             opaque: None,
+        }]);
+        let encrypted_opaque = assistant_message(vec![Content::Thinking {
+            text: String::new(),
+            redacted: false,
+            opaque: Some(tiechui_model::OpaqueData("encrypted_blob".into())),
         }]);
         let visible = assistant_message(vec![text_content("answer".into())]);
         let thinking_and_text = assistant_message(vec![
@@ -975,43 +1037,51 @@ mod tests {
         })]);
 
         assert_eq!(
-            classify_abnormal_completion(&empty, StopReason::EndTurn),
+            classify_abnormal_completion(&empty, StopReason::EndTurn, zero),
             Some(AbnormalCompletion::EmptyEndTurn)
         );
         assert_eq!(
-            classify_abnormal_completion(&whitespace, StopReason::EndTurn),
+            classify_abnormal_completion(&whitespace, StopReason::EndTurn, zero),
             Some(AbnormalCompletion::EmptyEndTurn)
         );
         assert_eq!(
-            classify_abnormal_completion(&thinking, StopReason::EndTurn),
+            classify_abnormal_completion(&thinking, StopReason::EndTurn, zero),
             Some(AbnormalCompletion::EmptyEndTurn)
         );
         assert_eq!(
-            classify_abnormal_completion(&visible, StopReason::EndTurn),
+            classify_abnormal_completion(&visible, StopReason::EndTurn, zero),
             None
         );
         assert_eq!(
-            classify_abnormal_completion(&tool, StopReason::EndTurn),
+            classify_abnormal_completion(&tool, StopReason::EndTurn, zero),
             None
         );
         assert_eq!(
-            classify_abnormal_completion(&thinking, StopReason::Length),
+            classify_abnormal_completion(&thinking, StopReason::Length, zero),
             Some(AbnormalCompletion::PureThinkingMaxTokens)
         );
         assert_eq!(
-            classify_abnormal_completion(&redacted, StopReason::Length),
+            classify_abnormal_completion(&redacted, StopReason::Length, zero),
             Some(AbnormalCompletion::PureThinkingMaxTokens)
         );
         assert_eq!(
-            classify_abnormal_completion(&empty, StopReason::Length),
+            classify_abnormal_completion(&encrypted_opaque, StopReason::Length, zero),
+            Some(AbnormalCompletion::PureThinkingMaxTokens)
+        );
+        assert_eq!(
+            classify_abnormal_completion(&empty, StopReason::Length, hidden_reasoning),
+            Some(AbnormalCompletion::PureThinkingMaxTokens)
+        );
+        assert_eq!(
+            classify_abnormal_completion(&empty, StopReason::Length, zero),
             None
         );
         assert_eq!(
-            classify_abnormal_completion(&thinking_and_text, StopReason::Length),
+            classify_abnormal_completion(&thinking_and_text, StopReason::Length, hidden_reasoning),
             None
         );
         assert_eq!(
-            classify_abnormal_completion(&tool, StopReason::Length),
+            classify_abnormal_completion(&tool, StopReason::Length, hidden_reasoning),
             None
         );
     }

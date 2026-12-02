@@ -17,6 +17,7 @@ pub(crate) struct Response {
 
 pub(crate) struct AttemptOutput {
     pub message: Message,
+    pub requested_model: ModelRef,
     pub origin: ModelRef,
     pub usage: Usage,
     pub reasoning: Option<ReasoningLevel>,
@@ -44,16 +45,20 @@ pub(crate) struct StreamState {
     pub origin: ModelRef,
     pub accounted: Option<(String, Usage)>,
     pub reported: Option<Usage>,
+    pub buffering_pre_commit: bool,
+    pub buffered_events: Vec<StreamEvent>,
 }
 
 impl StreamState {
-    pub fn new(origin: ModelRef) -> Self {
+    pub fn new(origin: ModelRef, buffer_pre_commit: bool) -> Self {
         Self {
             response: Response::default(),
             guard: LoopGuard::default(),
             origin,
             accounted: None,
             reported: None,
+            buffering_pre_commit: buffer_pre_commit,
+            buffered_events: Vec::new(),
         }
     }
 

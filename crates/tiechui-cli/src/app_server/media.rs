@@ -35,28 +35,52 @@ pub(super) async fn normalize_input_content(
     {
         return Ok(content);
     }
-    tokio::task::spawn_blocking(move || normalize_blocking(content, &cancel))
+    if cancel.is_cancelled() {
+        return Err(map_image_error(ImageError::Cancelled));
+    }
+    let cancel_after = cancel.clone();
+    let normalized = tokio::task::spawn_blocking(move || normalize_blocking(content, &cancel))
         .await
-        .map_err(|err| internal(format!("image processing task failed: {err}")))?
+        .map_err(|err| internal(format!("image processing task failed: {err}")))??;
+    if cancel_after.is_cancelled() {
+        return Err(map_image_error(ImageError::Cancelled));
+    }
+    Ok(normalized)
 }
 
 fn normalize_blocking(
     content: Vec<InputContent>,
     cancel: &CancellationToken,
 ) -> Result<Vec<InputContent>, rpc::Error> {
-    content
-        .into_iter()
-        .map(|part| match part {
+    if cancel.is_cancelled() {
+        return Err(map_image_error(ImageError::Cancelled));
+    }
+    let mut out = Vec::with_capacity(content.len());
+    for part in content {
+        if cancel.is_cancelled() {
+            return Err(map_image_error(ImageError::Cancelled));
+        }
+        match part {
             InputContent::Image { data, .. } => {
                 let processed =
                     process_image_base64(&data, Some(cancel), ProcessOptions::default())
                         .map_err(map_image_error)?;
+                if cancel.is_cancelled() {
+                    return Err(map_image_error(ImageError::Cancelled));
+                }
                 let (mime_type, data) = processed.into_mime_and_base64();
-                Ok(InputContent::Image { mime_type, data })
+                if cancel.is_cancelled() {
+                    return Err(map_image_error(ImageError::Cancelled));
+                }
+                out.push(InputContent::Image { mime_type, data });
             }
-            other => Ok(other),
-        })
-        .collect()
+            other => out.push(other),
+        }
+    }
+    if cancel.is_cancelled() {
+        return Err(map_image_error(ImageError::Cancelled));
+    }
+    Ok(out)
 }
 
 fn map_image_error(err: ImageError) -> rpc::Error {
@@ -158,5 +182,21 @@ mod tests {
                 data: PNG_1X1_B64.into(),
             }]
         );
+    }
+
+    #[tokio::test]
+    async fn normalize_input_content_rejects_cancelled_token() {
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let err = normalize_input_content(
+            vec![InputContent::Image {
+                mime_type: "image/png".into(),
+                data: PNG_1X1_B64.into(),
+            }],
+            cancel,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.message, "session ended");
     }
 }

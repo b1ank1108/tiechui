@@ -3,16 +3,18 @@
 use std::io::Cursor;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
-use image::ImageReader;
+use image::{ImageReader, Limits};
 use tiechui_model::{Content, Message, ModelRequest, ToolSpec};
 
 const UTF16_CHARS_PER_TOKEN_NUMERATOR: u64 = 7;
 const UTF16_CHARS_PER_TOKEN_DENOMINATOR: u64 = 2;
-const FALLBACK_IMAGE_CHARS: u64 = 4800;
-const FALLBACK_IMAGE_TOKENS: u64 = utf16_chars_to_tokens(FALLBACK_IMAGE_CHARS);
 const MAX_IMAGE_DIMENSION: u32 = 2000;
 const PIXELS_PER_TOKEN: u64 = 750;
+const FALLBACK_IMAGE_TOKENS: u64 =
+    (MAX_IMAGE_DIMENSION as u64 * MAX_IMAGE_DIMENSION as u64).div_ceil(PIXELS_PER_TOKEN);
 const MAX_HEADER_BASE64_BYTES: usize = (128 * 1024 / 3) * 4;
+const MAX_HEADER_ALLOC_BYTES: u64 = 1024 * 1024;
+const MAX_JPEG_MARKERS: usize = 128;
 const _: () = assert!(MAX_HEADER_BASE64_BYTES.is_multiple_of(4));
 
 const fn utf16_chars_to_tokens(utf16_chars: u64) -> u64 {
@@ -23,18 +25,107 @@ fn chars(text: &str) -> u64 {
     text.encode_utf16().count() as u64
 }
 
+fn header_inspect_limits() -> Limits {
+    let mut limits = Limits::default();
+    limits.max_image_width = None;
+    limits.max_image_height = None;
+    limits.max_alloc = Some(MAX_HEADER_ALLOC_BYTES);
+    limits
+}
+
+fn png_ihdr_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 24 || !bytes.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR") {
+        return None;
+    }
+    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    (width > 0 && height > 0).then_some((width, height))
+}
+
+fn decode_base64_window(raw: &[u8], byte_offset: usize, len: usize) -> Option<Vec<u8>> {
+    let block_start = byte_offset / 3;
+    let b64_start = block_start.checked_mul(4)?;
+    let byte_end = byte_offset.checked_add(len)?;
+    let b64_end = byte_end.div_ceil(3).checked_mul(4)?;
+    if b64_end > raw.len() {
+        return None;
+    }
+    let decoded = STANDARD.decode(&raw[b64_start..b64_end]).ok()?;
+    let rel = byte_offset - block_start * 3;
+    if rel + len > decoded.len() {
+        return None;
+    }
+    Some(decoded[rel..rel + len].to_vec())
+}
+
+fn is_jpeg_sof_marker(marker: u8) -> bool {
+    matches!(
+        marker,
+        0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+    )
+}
+
+fn jpeg_dimensions_from_base64(raw: &[u8]) -> Option<(u32, u32)> {
+    if !raw.starts_with(b"/9j/") || raw.iter().any(u8::is_ascii_whitespace) {
+        return None;
+    }
+    let mut offset = 2usize;
+    for _ in 0..MAX_JPEG_MARKERS {
+        let mut head = decode_base64_window(raw, offset, 2)?;
+        if head[0] != 0xFF {
+            return None;
+        }
+        let mut fill = 0usize;
+        while head[1] == 0xFF {
+            fill += 1;
+            if fill > 16 {
+                return None;
+            }
+            offset = offset.checked_add(1)?;
+            head = decode_base64_window(raw, offset, 2)?;
+        }
+        let marker = head[1];
+        if matches!(marker, 0x01 | 0xD0..=0xD8) {
+            offset = offset.checked_add(2)?;
+            continue;
+        }
+        if matches!(marker, 0xD9 | 0xDA) {
+            return None;
+        }
+        if is_jpeg_sof_marker(marker) {
+            let sof = decode_base64_window(raw, offset, 9)?;
+            let height = u32::from(u16::from_be_bytes([sof[5], sof[6]]));
+            let width = u32::from(u16::from_be_bytes([sof[7], sof[8]]));
+            return (width > 0 && height > 0).then_some((width, height));
+        }
+        let len_bytes = decode_base64_window(raw, offset.checked_add(2)?, 2)?;
+        let seg_len = usize::from(u16::from_be_bytes([len_bytes[0], len_bytes[1]]));
+        if seg_len < 2 {
+            return None;
+        }
+        offset = offset.checked_add(2)?.checked_add(seg_len)?;
+    }
+    None
+}
+
 fn image_dimensions_from_base64(data: &str) -> Option<(u32, u32)> {
     let raw = data.trim().as_bytes();
     if raw.is_empty() {
         return None;
     }
+    if let Some(dims) = jpeg_dimensions_from_base64(raw) {
+        return Some(dims);
+    }
     let bytes = STANDARD
         .decode(&raw[..raw.len().min(MAX_HEADER_BASE64_BYTES)])
         .ok()?;
+    if let Some(dims) = png_ihdr_dimensions(&bytes) {
+        return Some(dims);
+    }
     let mut reader = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .ok()?;
-    reader.no_limits();
+    reader.limits(header_inspect_limits());
     reader
         .into_dimensions()
         .ok()
@@ -172,9 +263,38 @@ mod tests {
 
     #[test]
     fn estimate_falls_back_to_conservative_constant_on_invalid_image_data() {
+        assert_eq!(FALLBACK_IMAGE_TOKENS, tokens_for_dimensions(2000, 2000));
         let dummy = image_message("not-valid-base64!!!".into());
         assert_eq!(messages([&dummy]), FALLBACK_IMAGE_TOKENS);
         let non_image = image_message(STANDARD.encode(b"plain text bytes"));
         assert_eq!(messages([&non_image]), FALLBACK_IMAGE_TOKENS);
+    }
+
+    #[test]
+    fn estimate_scans_jpeg_sof_past_large_exif_and_icc_segments() {
+        let mut jpeg = vec![0xFF, 0xD8];
+        // Insert three 60 KiB APP2 segments (180 KiB > 128 KiB prefix window) before SOF0.
+        for _ in 0..3 {
+            let seg_len: u16 = 60_002;
+            jpeg.extend_from_slice(&[0xFF, 0xE2]);
+            jpeg.extend_from_slice(&seg_len.to_be_bytes());
+            jpeg.extend(std::iter::repeat_n(0x42u8, 60_000));
+        }
+        // SOF0 marker with 2000x2000 dimensions.
+        let sof_pos = jpeg.len();
+        jpeg.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x0B, 0x08]);
+        jpeg.extend_from_slice(&2000u16.to_be_bytes());
+        jpeg.extend_from_slice(&2000u16.to_be_bytes());
+        jpeg.extend_from_slice(&[0x01, 0x01, 0x11, 0x00]);
+        jpeg.extend_from_slice(&[0xFF, 0xD9]);
+
+        let large_hdr = image_message(STANDARD.encode(&jpeg));
+        assert_eq!(messages([&large_hdr]), 5334);
+
+        // Same 180 KiB header on a 100x100 JPEG should read exact 100x100 -> 14 tokens.
+        jpeg[sof_pos + 5..sof_pos + 7].copy_from_slice(&100u16.to_be_bytes());
+        jpeg[sof_pos + 7..sof_pos + 9].copy_from_slice(&100u16.to_be_bytes());
+        let small_hdr = image_message(STANDARD.encode(&jpeg));
+        assert_eq!(messages([&small_hdr]), 14);
     }
 }

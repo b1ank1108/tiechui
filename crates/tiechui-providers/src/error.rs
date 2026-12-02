@@ -17,20 +17,52 @@ pub enum ErrorKind {
     Cancelled,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalRejection {
+    SpendLimit,
+    ContentPolicy,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderError {
     pub kind: ErrorKind,
     pub message: String,
     pub retry_after: Option<Duration>,
+    pub terminal_rejection: Option<TerminalRejection>,
+    pub code: Option<String>,
+    pub param: Option<String>,
 }
 
 impl ProviderError {
-    pub(crate) fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
+    pub fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
         Self {
             kind,
             message: tiechui_config::redact_proxy_secrets(&message.into()),
             retry_after: None,
+            terminal_rejection: None,
+            code: None,
+            param: None,
         }
+    }
+
+    pub fn is_terminal_rejection(&self) -> bool {
+        self.terminal_rejection.is_some()
+    }
+
+    pub fn with_terminal_rejection(mut self, reason: TerminalRejection) -> Self {
+        self.terminal_rejection = Some(reason);
+        self.retry_after = None;
+        self
+    }
+
+    pub fn with_code(mut self, code: impl Into<String>) -> Self {
+        self.code = Some(code.into());
+        self
+    }
+
+    pub fn with_param(mut self, param: impl Into<String>) -> Self {
+        self.param = Some(param.into());
+        self
     }
 
     pub(crate) fn cancelled() -> Self {
@@ -54,13 +86,12 @@ impl fmt::Display for ProviderError {
 
 impl std::error::Error for ProviderError {}
 
-const TERMINAL_LIMIT_PATTERNS: &[&str] = &[
+const STRONG_SPEND_LIMIT_PATTERNS: &[&str] = &[
     "gousagelimiterror",
     "freeusagelimiterror",
     "available balance",
     "insufficient_quota",
     "out of budget",
-    "quota exceeded",
     "billing",
     "subscription_sharing_usage_limit_exceeded",
     "subscription_sharing_workplace_individual_usage_limit_exceeded",
@@ -89,33 +120,14 @@ const TERMINAL_LIMIT_PATTERNS: &[&str] = &[
     "exceeded the budget",
     "max_budget",
     "max budget",
-    "key limit exceeded",
-    "key limit reached",
-    "key_limit_exceeded",
-    "api key limit",
     "key budget",
-    "project limit exceeded",
-    "project limit reached",
-    "project_limit_exceeded",
+    "api key spend",
+    "api key spending",
+    "api key budget",
     "project budget",
-    "organization limit exceeded",
-    "organization limit reached",
-    "organization_limit_exceeded",
     "organization budget",
-    "org limit exceeded",
-    "org limit reached",
-    "org_limit_exceeded",
     "org budget",
-    "workspace limit exceeded",
-    "workspace limit reached",
-    "workspace_limit_exceeded",
     "workspace budget",
-    "usage limit exceeded",
-    "usage limit reached",
-    "usage_limit_exceeded",
-    "usage_limit_reached",
-    "usage limit has been",
-    "api usage limit",
     "monthly usage limit",
     "daily usage limit",
     "credit balance is too low",
@@ -127,9 +139,57 @@ const TERMINAL_LIMIT_PATTERNS: &[&str] = &[
     "out of credits",
     "credit limit",
     "exceeded your current quota",
-    "quota_exceeded",
     "package quota has reached",
     "plan limit reached",
+];
+
+const SCOPED_LIMIT_PATTERNS: &[&str] = &[
+    "key limit exceeded",
+    "key limit reached",
+    "key_limit_exceeded",
+    "project limit exceeded",
+    "project limit reached",
+    "project_limit_exceeded",
+    "organization limit exceeded",
+    "organization limit reached",
+    "organization_limit_exceeded",
+    "org limit exceeded",
+    "org limit reached",
+    "org_limit_exceeded",
+    "workspace limit exceeded",
+    "workspace limit reached",
+    "workspace_limit_exceeded",
+    "usage limit exceeded",
+    "usage limit reached",
+    "usage_limit_exceeded",
+    "usage_limit_reached",
+    "usage limit has been",
+    "api usage limit",
+    "quota_exceeded",
+];
+
+const SHORT_RATE_WINDOW_MARKERS: &[&str] = &[
+    "per minute",
+    "per min",
+    "per second",
+    "per sec",
+    "(rpm)",
+    "(tpm)",
+    "requests/min",
+    "tokens/min",
+    "requests/sec",
+    "tokens/sec",
+    "rpm limit",
+    "tpm limit",
+    "concurrency limit",
+];
+
+const TRANSIENT_SERVICE_MARKERS: &[&str] = &[
+    "temporarily overloaded",
+    "temporarily unavailable",
+    "service unavailable",
+    "timed out",
+    "try again later",
 ];
 
 const CONTENT_POLICY_CODES: &[&str] = &[
@@ -151,7 +211,12 @@ const CONTENT_POLICY_PATTERNS: &[&str] = &[
     "content filter",
     "content management policy",
     "responsibleaipolicyviolation",
-    "safety system",
+    "rejected as a result of our safety system",
+    "blocked by our safety system",
+    "flagged by our safety system",
+    "violates our safety system",
+    "safety system rejected",
+    "safety system blocked",
     "safety policy",
     "safety_policy",
     "safety filter",
@@ -161,7 +226,10 @@ const CONTENT_POLICY_PATTERNS: &[&str] = &[
     "safety refusal",
     "safety_refusal",
     "safety guidelines",
-    "safety check",
+    "failed safety check",
+    "blocked by safety check",
+    "rejected by safety check",
+    "did not pass safety check",
     "usage policy",
     "usage policies",
     "acceptable use policy",
@@ -186,6 +254,18 @@ const CONTENT_POLICY_PATTERNS: &[&str] = &[
     "data_inspection_failed",
 ];
 
+pub(crate) fn extract_code_and_param(error: &Value) -> (Option<String>, Option<String>) {
+    let field = |name: &str| {
+        error
+            .get(name)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(128).collect::<String>())
+    };
+    (field("code"), field("param"))
+}
+
 pub(crate) fn classify(
     status: Option<u16>,
     body: &Value,
@@ -193,7 +273,9 @@ pub(crate) fn classify(
 ) -> ProviderError {
     let error = body.get("error").unwrap_or(body);
     let message = extract_error_message(status, error);
-    let (kind, retry_after) = if terminal_rejection(status, error, &message) {
+    let (code, param) = extract_code_and_param(error);
+    let terminal_rejection = classify_terminal_rejection(status, error, &message, true);
+    let (kind, retry_after) = if terminal_rejection.is_some() {
         (ErrorKind::InvalidRequest, None)
     } else {
         let kind = classify_by_status(status, error)
@@ -207,6 +289,9 @@ pub(crate) fn classify(
             .take(2048)
             .collect(),
         retry_after,
+        terminal_rejection,
+        code,
+        param,
     }
 }
 
@@ -312,27 +397,92 @@ fn ambiguous_request(error: &Value) -> bool {
 
 /// Reports whether an error message matches a terminal spend/quota limit or content-policy rejection.
 pub fn is_terminal_rejection_message(message: &str) -> bool {
-    is_terminal_rejection_text(&message.to_ascii_lowercase())
+    let lower = message.to_ascii_lowercase();
+    classify_terminal_spend_text(&lower, true) || classify_content_policy_text(&lower, false)
 }
 
-fn terminal_rejection(status: Option<u16>, error: &Value, message: &str) -> bool {
-    if status == Some(402) {
+pub(crate) fn classify_content_policy(status: Option<u16>, error: &Value, message: &str) -> bool {
+    let error_type = error.get("type").and_then(Value::as_str).unwrap_or("");
+    let error_code = error.get("code").and_then(Value::as_str).unwrap_or("");
+    let structured_lower = format!("{error_type} {error_code}").to_ascii_lowercase();
+    if has_content_policy_code(&structured_lower) {
         return true;
+    }
+    let transient =
+        is_transient_status(status) || matches!(error_type, "overloaded_error" | "api_error");
+    if transient {
+        return false;
+    }
+    let text = format!("{structured_lower} {message}").to_ascii_lowercase();
+    classify_content_policy_text(&text, false)
+}
+
+pub(crate) fn classify_terminal_rejection(
+    status: Option<u16>,
+    error: &Value,
+    message: &str,
+    allow_generic_quota_exceeded: bool,
+) -> Option<TerminalRejection> {
+    if status == Some(402) {
+        return Some(TerminalRejection::SpendLimit);
+    }
+    if classify_content_policy(status, error, message) {
+        return Some(TerminalRejection::ContentPolicy);
     }
     let error_type = error.get("type").and_then(Value::as_str).unwrap_or("");
     let error_code = error.get("code").and_then(Value::as_str).unwrap_or("");
     let text = format!("{error_type} {error_code} {message}").to_ascii_lowercase();
-    is_terminal_rejection_text(&text)
+    if classify_terminal_spend_text(&text, allow_generic_quota_exceeded) {
+        return Some(TerminalRejection::SpendLimit);
+    }
+    None
 }
 
-fn is_terminal_rejection_text(lower: &str) -> bool {
-    TERMINAL_LIMIT_PATTERNS
+fn has_short_rate_window(lower: &str) -> bool {
+    SHORT_RATE_WINDOW_MARKERS
         .iter()
-        .chain(CONTENT_POLICY_PATTERNS)
+        .any(|marker| lower.contains(marker))
+}
+
+fn classify_terminal_spend_text(lower: &str, allow_generic_quota_exceeded: bool) -> bool {
+    if STRONG_SPEND_LIMIT_PATTERNS
+        .iter()
         .any(|pattern| lower.contains(pattern))
-        || lower
-            .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
-            .any(|token| CONTENT_POLICY_CODES.contains(&token))
+    {
+        return true;
+    }
+    if has_short_rate_window(lower) {
+        return false;
+    }
+    if SCOPED_LIMIT_PATTERNS
+        .iter()
+        .any(|pattern| lower.contains(pattern))
+    {
+        return true;
+    }
+    allow_generic_quota_exceeded && lower.contains("quota exceeded")
+}
+
+fn has_content_policy_code(lower: &str) -> bool {
+    lower
+        .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
+        .any(|token| CONTENT_POLICY_CODES.contains(&token))
+}
+
+fn classify_content_policy_text(lower: &str, transient: bool) -> bool {
+    if has_content_policy_code(lower) {
+        return true;
+    }
+    if transient
+        || TRANSIENT_SERVICE_MARKERS
+            .iter()
+            .any(|marker| lower.contains(marker))
+    {
+        return false;
+    }
+    CONTENT_POLICY_PATTERNS
+        .iter()
+        .any(|pattern| lower.contains(pattern))
 }
 
 pub(crate) fn retry_after(headers: &HeaderMap, now: SystemTime) -> Option<Duration> {

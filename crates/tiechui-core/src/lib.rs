@@ -220,16 +220,15 @@ impl SessionActor {
         media_cache: Arc<media_retry::RejectedMediaCache>,
         shutdown: CancellationToken,
     ) -> SessionHandle {
-        let (mut actor, submissions, receiver, state) =
-            Self::new(store, config, actors::ActorOverrides::default(), shutdown);
-        actor.media_cache = media_cache;
-        let task = tokio::spawn(actor.run());
-        SessionHandle {
-            submissions,
-            events: receiver,
-            state,
-            task,
-        }
+        Self::spawn_with_overrides(
+            store,
+            config,
+            actors::ActorOverrides {
+                media_cache: Some(media_cache),
+                ..actors::ActorOverrides::default()
+            },
+            shutdown,
+        )
     }
 
     fn new(
@@ -313,8 +312,11 @@ impl SessionActor {
             breaker: compaction::Breaker::default(),
             fork_snapshot: Arc::default(),
             last_wire_request: None,
+            media_cache: overrides
+                .media_cache
+                .clone()
+                .unwrap_or_else(media_retry::process_cache),
             overrides,
-            media_cache: media_retry::process_cache(),
         };
         (actor, submissions, receiver, state)
     }
@@ -494,6 +496,7 @@ impl SessionActor {
             thinking: self.requested,
             retry: self.config.retry.clone(),
             fork_snapshot: self.fork_snapshot.clone(),
+            media_cache: self.media_cache.clone(),
         });
         for client in self.registry.actor_clients() {
             client.bind(runner.clone());
@@ -2051,7 +2054,9 @@ impl SessionActor {
         String,
     > {
         let mut media_fallback = media_retry::MediaFallbackState::default();
-        let (output, outcome) = self.request_attempt(now, &mut media_fallback).await?;
+        let (output, outcome) = self
+            .request_attempt(now, &mut media_fallback, false)
+            .await?;
         let result = match outcome {
             stream::RequestOutcome::Finished(reason) => Ok(reason),
             stream::RequestOutcome::LoopDetected(trip) => Err(provider_error(
@@ -2073,15 +2078,22 @@ impl SessionActor {
         &mut self,
         now: std::time::Instant,
         media_fallback: &mut media_retry::MediaFallbackState,
+        buffer_pre_commit_thinking: bool,
     ) -> Result<(stream::AttemptOutput, stream::RequestOutcome), String> {
-        let origin = self.model.clone();
+        let requested_model = self.model.clone();
         let reasoning = self.thinking;
         self.request_sequence += 1;
         self.stream_items.clear();
         self.stream_order.clear();
         let request_cancel = self.cancel.child_token();
         let stream = match self
-            .open_request_stream(now, reasoning, request_cancel.clone(), media_fallback)
+            .open_request_stream(
+                now,
+                &requested_model,
+                reasoning,
+                request_cancel.clone(),
+                media_fallback,
+            )
             .await?
         {
             Ok(stream) => stream,
@@ -2089,7 +2101,8 @@ impl SessionActor {
                 return Ok((
                     stream::AttemptOutput {
                         message: stream::Response::default().message(),
-                        origin,
+                        requested_model: requested_model.clone(),
+                        origin: requested_model,
                         usage: stream::partial_usage(),
                         reasoning,
                     },
@@ -2097,17 +2110,24 @@ impl SessionActor {
                 ));
             }
         };
-        self.consume_request_stream(stream, request_cancel, origin, reasoning)
-            .await
+        self.consume_request_stream(
+            stream,
+            request_cancel,
+            requested_model,
+            reasoning,
+            buffer_pre_commit_thinking,
+        )
+        .await
     }
 
     fn apply_outbound_media_fallback(
         &self,
         view: &mut PreparedRequest,
+        requested_model: &ModelRef,
         media_fallback: &mut media_retry::MediaFallbackState,
     ) {
         let omitted =
-            media_fallback.prepare_outbound(&mut view.messages, &self.model, &self.media_cache);
+            media_fallback.prepare_outbound(&mut view.messages, requested_model, &self.media_cache);
         if omitted > 0 {
             view.meta.durable_hash = estimate::messages_hash(&view.messages[..view.durable]);
             view.meta.tail_tokens =
@@ -2119,19 +2139,28 @@ impl SessionActor {
     async fn open_request_stream(
         &mut self,
         now: std::time::Instant,
+        requested_model: &ModelRef,
         reasoning: Option<ReasoningLevel>,
         request_cancel: CancellationToken,
         media_fallback: &mut media_retry::MediaFallbackState,
     ) -> Result<Result<BoxStream<'static, Result<StreamEvent, ProviderError>>, ProviderError>, String>
     {
-        let Some(provider) = self.config.providers.get(&self.model.provider).cloned() else {
+        let Some(provider) = self
+            .config
+            .providers
+            .get(&requested_model.provider)
+            .cloned()
+        else {
             return Ok(Err(provider_error(
                 ErrorKind::InvalidRequest,
                 "unknown provider",
             )));
         };
         let mut view = self.prepare_request_view(now, true).await?;
-        self.apply_outbound_media_fallback(&mut view, media_fallback);
+        let durable_prefix = self
+            .can_capture_fork_snapshot()
+            .then(|| view.messages[usize::from(view.assembled_system)..view.durable].to_vec());
+        self.apply_outbound_media_fallback(&mut view, requested_model, media_fallback);
         self.request_meta = view.meta;
         self.last_request = Some(self.observe_request(
             &view.messages[usize::from(view.assembled_system)..],
@@ -2143,11 +2172,11 @@ impl SessionActor {
             .cache_key
             .clone()
             .or_else(|| Some(self.thread.0.clone()));
-        self.last_wire_request = self.can_capture_fork_snapshot().then(|| {
+        self.last_wire_request = durable_prefix.map(|durable_messages| {
             Arc::new(actors::WireRequest {
                 system: view.wire_system,
                 tools: view.tools.clone(),
-                messages: view.messages[usize::from(view.assembled_system)..view.durable].to_vec(),
+                durable_messages,
                 cache_key: cache_key.clone(),
             })
         });
@@ -2157,7 +2186,7 @@ impl SessionActor {
             temporary_tail: view.temporary_tail,
             cache_key,
             input_tokens: Some(view.input_tokens),
-            model: self.model.model.clone(),
+            model: requested_model.model.clone(),
             messages: view.messages,
             tools: view.tools,
             forbid_tools: false,
@@ -2175,14 +2204,28 @@ impl SessionActor {
         .await
     }
 
+    fn flush_buffered_stream_events(&mut self, state: &mut stream::StreamState) {
+        if !state.buffering_pre_commit {
+            return;
+        }
+        state.buffering_pre_commit = false;
+        let buffered = std::mem::take(&mut state.buffered_events);
+        for event in buffered {
+            self.stream_delta(&event);
+        }
+        self.stream_order = state.response.indices();
+    }
+
     async fn consume_request_stream(
         &mut self,
         mut stream: BoxStream<'static, Result<StreamEvent, ProviderError>>,
         request_cancel: CancellationToken,
-        origin: ModelRef,
+        requested_model: ModelRef,
         reasoning: Option<ReasoningLevel>,
+        buffer_pre_commit_thinking: bool,
     ) -> Result<(stream::AttemptOutput, stream::RequestOutcome), String> {
-        let mut state = stream::StreamState::new(origin);
+        let mut state =
+            stream::StreamState::new(requested_model.clone(), buffer_pre_commit_thinking);
         let outcome = loop {
             let cancel = self.cancel.clone();
             let next = self
@@ -2202,11 +2245,25 @@ impl SessionActor {
             }
         };
         drop(stream);
+        let silent_thinking_retry = matches!(
+            &outcome,
+            stream::RequestOutcome::LoopDetected(trip)
+                if buffer_pre_commit_thinking && trip.pre_commit_thinking && !self.cancel.is_cancelled()
+        );
+        if silent_thinking_retry {
+            state.buffered_events.clear();
+            state.buffering_pre_commit = false;
+            self.stream_items.clear();
+            self.stream_order.clear();
+        } else {
+            self.flush_buffered_stream_events(&mut state);
+        }
         self.emit_accounted_usage(&state.accounted);
         let usage = state.usage();
         Ok((
             stream::AttemptOutput {
                 message: state.response.message(),
+                requested_model,
                 origin: state.origin,
                 usage,
                 reasoning,
@@ -2259,9 +2316,20 @@ impl SessionActor {
                     request_cancel.cancel();
                     return Ok(Some(stream::RequestOutcome::LoopDetected(trip)));
                 }
-                self.stream_delta(&event);
+                if state.buffering_pre_commit {
+                    if state.guard.has_visible_output() {
+                        self.flush_buffered_stream_events(state);
+                        self.stream_delta(&event);
+                    } else {
+                        state.buffered_events.push(event.clone());
+                    }
+                } else {
+                    self.stream_delta(&event);
+                }
                 state.response.apply(event);
-                self.stream_order = state.response.indices();
+                if !state.buffering_pre_commit {
+                    self.stream_order = state.response.indices();
+                }
                 Ok(None)
             }
         }
@@ -2963,11 +3031,7 @@ impl SessionActor {
 }
 
 fn provider_error(kind: ErrorKind, message: &str) -> ProviderError {
-    ProviderError {
-        kind,
-        message: message.into(),
-        retry_after: None,
-    }
+    ProviderError::new(kind, message)
 }
 fn thinking_level(level: ThinkingLevel) -> Option<ReasoningLevel> {
     match level {

@@ -3032,7 +3032,15 @@ async fn http_and_in_stream_gemini_errors_classify_accurately() {
             .err()
             .unwrap_or_else(|| panic!("status {status} body {body} should fail"));
         assert_eq!(err.kind, expected_kind, "status {status} body {body}");
-        assert_eq!(err.retry_after, Some(Duration::from_secs(3)));
+        let expected_retry = if err.is_terminal_rejection() {
+            None
+        } else {
+            Some(Duration::from_secs(3))
+        };
+        assert_eq!(
+            err.retry_after, expected_retry,
+            "status {status} body {body}"
+        );
     }
 
     for (sse_err, expected_kind, expected_msg) in [
@@ -3289,13 +3297,7 @@ async fn terminal_billing_and_daily_quota_errors_outrank_retry_info_on_http_and_
             ]
         }
     });
-    assert_http_and_sse_error_kind(
-        429,
-        billing_with_retry,
-        ErrorKind::InvalidRequest,
-        Some(Duration::from_secs(5)),
-    )
-    .await;
+    assert_http_and_sse_error_kind(429, billing_with_retry, ErrorKind::InvalidRequest, None).await;
 
     let daily_quota_with_retry = json!({
         "error": {
@@ -3317,13 +3319,8 @@ async fn terminal_billing_and_daily_quota_errors_outrank_retry_info_on_http_and_
             ]
         }
     });
-    assert_http_and_sse_error_kind(
-        429,
-        daily_quota_with_retry,
-        ErrorKind::InvalidRequest,
-        Some(Duration::from_secs(4)),
-    )
-    .await;
+    assert_http_and_sse_error_kind(429, daily_quota_with_retry, ErrorKind::InvalidRequest, None)
+        .await;
 
     let mixed_daily_and_minute_with_retry = json!({
         "error": {
@@ -3353,7 +3350,59 @@ async fn terminal_billing_and_daily_quota_errors_outrank_retry_info_on_http_and_
         429,
         mixed_daily_and_minute_with_retry,
         ErrorKind::InvalidRequest,
-        Some(Duration::from_secs(2)),
+        None,
+    )
+    .await;
+
+    let spend_limit_with_retry = json!({
+        "error": {
+            "code": 429,
+            "status": "RESOURCE_EXHAUSTED",
+            "message": "Project spend limit exceeded",
+            "details": [{
+                "@type": "type.googleapis.com/google.rpc.RetryInfo",
+                "retryDelay": "6s"
+            }]
+        }
+    });
+    assert_http_and_sse_error_kind(429, spend_limit_with_retry, ErrorKind::InvalidRequest, None)
+        .await;
+
+    let content_policy_with_retry = json!({
+        "error": {
+            "code": 400,
+            "status": "INVALID_ARGUMENT",
+            "message": "Request blocked by safety filter",
+            "details": [{
+                "@type": "type.googleapis.com/google.rpc.RetryInfo",
+                "retryDelay": "3s"
+            }]
+        }
+    });
+    assert_http_and_sse_error_kind(
+        400,
+        content_policy_with_retry,
+        ErrorKind::InvalidRequest,
+        None,
+    )
+    .await;
+
+    let safety_overloaded = json!({
+        "error": {
+            "code": 503,
+            "status": "UNAVAILABLE",
+            "message": "safety system temporarily overloaded",
+            "details": [{
+                "@type": "type.googleapis.com/google.rpc.RetryInfo",
+                "retryDelay": "3s"
+            }]
+        }
+    });
+    assert_http_and_sse_error_kind(
+        503,
+        safety_overloaded,
+        ErrorKind::Overloaded,
+        Some(Duration::from_secs(3)),
     )
     .await;
 

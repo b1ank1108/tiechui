@@ -367,7 +367,11 @@ async fn fetch_json(
     let status = response.status();
     let delay = retry_after(response.headers(), SystemTime::now());
     let bytes = race_cancel(cancel, response.bytes()).await?;
-    let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    let body = if status.is_success() {
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+    } else {
+        crate::transport::parse_error_body(&bytes)
+    };
     Ok((status, delay, body))
 }
 
@@ -464,7 +468,7 @@ async fn read_bounded_json(
         let take = slice.len().min(MAX_ERROR_BYTES - bytes.len());
         bytes.extend_from_slice(&slice[..take]);
     }
-    Ok(serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    Ok(crate::transport::parse_error_body(&bytes))
 }
 
 async fn send_stream(

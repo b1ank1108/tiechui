@@ -22,6 +22,7 @@ pub(crate) fn read(
         auto_resize,
         max_source_bytes: None,
         gate: default_decode_gate(),
+        wait_timeout: None,
     };
     match process_image_bytes(bytes, Some(cancel), options) {
         Ok(processed) => {

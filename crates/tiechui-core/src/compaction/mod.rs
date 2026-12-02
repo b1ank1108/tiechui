@@ -840,6 +840,8 @@ impl SessionActor {
         if !messages.iter().any(|m| m.role != Role::System) {
             return Ok(None);
         }
+        let mut media_fallback = crate::media_retry::MediaFallbackState::default();
+        media_fallback.prepare_outbound(&mut messages, &self.model, &self.media_cache);
         messages.push(Message {
             role: Role::User,
             content: vec![text_content(warm_summary_prompt(
@@ -936,6 +938,9 @@ impl SessionActor {
             };
             if self.cancel.is_cancelled() || error.kind == ErrorKind::Cancelled {
                 return Err("Compaction cancelled".into());
+            }
+            if error.is_terminal_rejection() {
+                return Err(format!("Summarization failed: {error}"));
             }
             if matches!(
                 error.kind,

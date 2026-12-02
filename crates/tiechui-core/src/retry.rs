@@ -114,18 +114,10 @@ mod tests {
             initial_delay: Duration::ZERO,
             max_delay: Duration::from_secs(10),
         };
-        let overloaded = ProviderError {
-            kind: ErrorKind::Overloaded,
-            message: "busy".into(),
-            retry_after: None,
-        };
+        let overloaded = ProviderError::new(ErrorKind::Overloaded, "busy");
         assert_eq!(zero.delay(&overloaded, 0), Some(Duration::ZERO));
 
-        let ambiguous = ProviderError {
-            kind: ErrorKind::AmbiguousRequest,
-            message: "ambiguous".into(),
-            retry_after: None,
-        };
+        let ambiguous = ProviderError::new(ErrorKind::AmbiguousRequest, "ambiguous");
         assert_eq!(zero.delay(&ambiguous, 0), Some(Duration::from_secs(2)));
     }
 }

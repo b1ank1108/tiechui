@@ -5,13 +5,16 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::io::Cursor;
 use std::sync::{Condvar, LazyLock, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
 use image::metadata::Orientation;
-use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
+use image::{
+    ColorType, DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, Rgb, RgbImage,
+    RgbaImage,
+};
 use tokio_util::sync::CancellationToken;
 
 /// Maximum width or height after auto-resizing.
@@ -21,6 +24,7 @@ pub const DEFAULT_MAX_SOURCE_BYTES: usize = 50 * 1024 * 1024;
 pub const DEFAULT_MAX_SINGLE_DECODE_BYTES: u64 = 256 * 1024 * 1024;
 pub const DEFAULT_MAX_TOTAL_DECODE_BYTES: u64 = 512 * 1024 * 1024;
 
+const HEADER_INSPECT_MAX_ALLOC_BYTES: u64 = 2 * 1024 * 1024;
 const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const JPEG_QUALITIES: [u8; 4] = [80, 70, 55, 40];
 
@@ -97,6 +101,12 @@ pub struct DecodePermit<'a> {
     bytes: u64,
 }
 
+impl DecodePermit<'_> {
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+}
+
 impl Drop for DecodePermit<'_> {
     fn drop(&mut self) {
         let mut state = self.gate.lock_state();
@@ -123,22 +133,36 @@ impl ImageDecodeGate {
         self.lock_state().active_bytes
     }
 
+    pub fn single_limit(&self) -> u64 {
+        self.max_single_bytes.min(self.max_total_bytes)
+    }
+
     /// Checks header dimensions against single-image and total memory caps without reserving budget.
     pub fn validate_dimensions(&self, width: u32, height: u32) -> Result<u64, ImageError> {
+        let estimated = estimated_decoded_bytes(width, height);
+        self.validate_budget(width, height, estimated)
+    }
+
+    /// Checks an explicit peak byte reservation against single-image and total memory caps.
+    pub fn validate_budget(
+        &self,
+        width: u32,
+        height: u32,
+        needed_bytes: u64,
+    ) -> Result<u64, ImageError> {
         if width == 0 || height == 0 {
             return Err(ImageError::InvalidImage("image has zero dimension".into()));
         }
-        let estimated = estimated_decoded_bytes(width, height);
-        let limit = self.max_single_bytes.min(self.max_total_bytes);
-        if estimated > limit {
+        let limit = self.single_limit();
+        if needed_bytes > limit {
             return Err(ImageError::TooLargeToDecode {
                 width,
                 height,
-                estimated_bytes: estimated,
+                estimated_bytes: needed_bytes,
                 limit_bytes: limit,
             });
         }
-        Ok(estimated)
+        Ok(needed_bytes)
     }
 
     /// Reserves estimated RGBA decode memory in arrival order, rejecting oversized images immediately.
@@ -149,7 +173,24 @@ impl ImageDecodeGate {
         cancel: Option<&CancellationToken>,
     ) -> Result<DecodePermit<'_>, ImageError> {
         let needed = self.validate_dimensions(width, height)?;
+        self.acquire_bytes(width, height, needed, cancel, None)
+    }
+
+    /// Reserves an explicit peak decode byte budget in arrival order, honoring cancellation and optional wait timeout.
+    pub fn acquire_bytes(
+        &self,
+        width: u32,
+        height: u32,
+        needed_bytes: u64,
+        cancel: Option<&CancellationToken>,
+        timeout: Option<Duration>,
+    ) -> Result<DecodePermit<'_>, ImageError> {
+        let needed = self.validate_budget(width, height, needed_bytes)?;
+        let deadline = timeout.map(|dur| Instant::now() + dur);
         let mut state = self.lock_state();
+        if is_cancelled(cancel) {
+            return Err(ImageError::Cancelled);
+        }
         if state.waiters.is_empty()
             && state.active_bytes.saturating_add(needed) <= self.max_total_bytes
         {
@@ -162,7 +203,7 @@ impl ImageDecodeGate {
         let ticket = state.next_ticket;
         state.next_ticket = state.next_ticket.wrapping_add(1);
         state.waiters.push_back(ticket);
-        self.wait_for_turn(state, ticket, needed, cancel)
+        self.wait_for_turn(state, ticket, needed, cancel, deadline)
     }
 
     fn wait_for_turn(
@@ -171,9 +212,10 @@ impl ImageDecodeGate {
         ticket: u64,
         needed: u64,
         cancel: Option<&CancellationToken>,
+        deadline: Option<Instant>,
     ) -> Result<DecodePermit<'_>, ImageError> {
         loop {
-            if is_cancelled(cancel) {
+            if is_cancelled(cancel) || deadline.is_some_and(|limit| Instant::now() >= limit) {
                 remove_waiter(&mut state, ticket);
                 self.changed.notify_all();
                 return Err(ImageError::Cancelled);
@@ -189,7 +231,7 @@ impl ImageDecodeGate {
                     bytes: needed,
                 });
             }
-            state = self.wait_step(state, cancel);
+            state = self.wait_step(state, cancel, deadline);
         }
     }
 
@@ -197,10 +239,23 @@ impl ImageDecodeGate {
         &self,
         state: std::sync::MutexGuard<'a, GateState>,
         cancel: Option<&CancellationToken>,
+        deadline: Option<Instant>,
     ) -> std::sync::MutexGuard<'a, GateState> {
-        if cancel.is_some() {
+        let wait_duration = match (cancel.is_some(), deadline) {
+            (_, Some(limit)) => {
+                let remaining = limit.saturating_duration_since(Instant::now());
+                Some(if cancel.is_some() {
+                    remaining.min(CANCEL_POLL_INTERVAL)
+                } else {
+                    remaining
+                })
+            }
+            (true, None) => Some(CANCEL_POLL_INTERVAL),
+            (false, None) => None,
+        };
+        if let Some(duration) = wait_duration {
             self.changed
-                .wait_timeout(state, CANCEL_POLL_INTERVAL)
+                .wait_timeout(state, duration)
                 .unwrap_or_else(|e| e.into_inner())
                 .0
         } else {
@@ -238,6 +293,99 @@ pub fn estimated_decoded_bytes(width: u32, height: u32) -> u64 {
         .saturating_mul(4)
 }
 
+/// Estimates peak decoded + transform/resize pixel memory for a specific native format and orientation.
+pub fn estimated_peak_decode_bytes(
+    width: u32,
+    height: u32,
+    color_type: ColorType,
+    orientation: Orientation,
+    auto_resize: bool,
+) -> u64 {
+    estimated_peak_decode_bytes_for_target(
+        width,
+        height,
+        color_type,
+        orientation,
+        auto_resize,
+        false,
+    )
+}
+
+fn estimated_peak_decode_bytes_for_target(
+    width: u32,
+    height: u32,
+    color_type: ColorType,
+    orientation: Orientation,
+    auto_resize: bool,
+    force_rgba: bool,
+) -> u64 {
+    let pixels = u64::from(width).saturating_mul(u64::from(height));
+    let native_bpp = u64::from(color_type.bytes_per_pixel());
+    let native_bytes = pixels.saturating_mul(native_bpp);
+    let target_rgba = color_type.has_alpha() || force_rgba;
+    let working_bpp = if target_rgba { 4u64 } else { 3u64 };
+    let working_bytes = pixels.saturating_mul(working_bpp);
+
+    let rotate_peak = if swaps_axes(orientation) {
+        native_bytes.saturating_mul(2)
+    } else {
+        native_bytes
+    };
+    let zero_copy_convert = matches!(color_type, ColorType::Rgba8)
+        || (!target_rgba && matches!(color_type, ColorType::Rgb8));
+    let convert_peak = if zero_copy_convert {
+        working_bytes
+    } else {
+        native_bytes.saturating_add(working_bytes)
+    };
+
+    let (ow, oh) = if swaps_axes(orientation) {
+        (height, width)
+    } else {
+        (width, height)
+    };
+    let resize_peak = if auto_resize {
+        let (fw, fh) = fit_dimensions(ow, oh);
+        if (fw, fh) != (ow, oh) {
+            let inter_w = u64::from(fw).saturating_mul(u64::from(oh));
+            let inter_h = u64::from(ow).saturating_mul(u64::from(fh));
+            let intermediate = inter_w.max(inter_h).saturating_mul(working_bpp);
+            let fitted = u64::from(fw)
+                .saturating_mul(u64::from(fh))
+                .saturating_mul(working_bpp);
+            working_bytes
+                .saturating_add(intermediate)
+                .saturating_add(fitted)
+        } else {
+            let sw = ((f64::from(ow) * 0.75).floor() as u32).max(1);
+            let sh = ((f64::from(oh) * 0.75).floor() as u32).max(1);
+            let inter = u64::from(sw)
+                .saturating_mul(u64::from(oh))
+                .max(u64::from(ow).saturating_mul(u64::from(sh)))
+                .saturating_mul(working_bpp);
+            let shrunk = u64::from(sw)
+                .saturating_mul(u64::from(sh))
+                .saturating_mul(working_bpp);
+            let composite = if target_rgba {
+                working_bytes.saturating_add(pixels.saturating_mul(3))
+            } else {
+                working_bytes
+            };
+            working_bytes
+                .saturating_add(inter)
+                .saturating_add(shrunk)
+                .max(composite)
+        }
+    } else {
+        working_bytes
+    };
+
+    native_bytes
+        .max(rotate_peak)
+        .max(convert_peak)
+        .max(resize_peak)
+}
+
 /// Returns the Base64-encoded length for `raw_len` bytes using standard padded encoding.
 pub fn base64_encoded_len(raw_len: usize) -> usize {
     raw_len.div_ceil(3).saturating_mul(4)
@@ -248,6 +396,7 @@ pub struct ProcessOptions<'a> {
     pub auto_resize: bool,
     pub max_source_bytes: Option<usize>,
     pub gate: &'a ImageDecodeGate,
+    pub wait_timeout: Option<Duration>,
 }
 
 impl Default for ProcessOptions<'static> {
@@ -256,6 +405,7 @@ impl Default for ProcessOptions<'static> {
             auto_resize: true,
             max_source_bytes: Some(DEFAULT_MAX_SOURCE_BYTES),
             gate: default_decode_gate(),
+            wait_timeout: None,
         }
     }
 }
@@ -374,12 +524,56 @@ fn u32_le(bytes: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
 }
 
+fn header_inspect_limits() -> Limits {
+    let mut limits = Limits::default();
+    limits.max_image_width = None;
+    limits.max_image_height = None;
+    limits.max_alloc = Some(HEADER_INSPECT_MAX_ALLOC_BYTES);
+    limits
+}
+
+fn png_ihdr_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 24 || !bytes.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR") {
+        return None;
+    }
+    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    (width > 0 && height > 0).then_some((width, height))
+}
+
+fn check_webp_metadata_bounds(bytes: &[u8]) -> Result<(), ImageError> {
+    if !bytes.starts_with(b"RIFF") || bytes.get(8..12) != Some(b"WEBP") {
+        return Ok(());
+    }
+    let mut at = 12usize;
+    while at + 8 <= bytes.len() {
+        let tag = &bytes[at..at + 4];
+        let size = u32_le(bytes, at + 4);
+        if (tag == b"EXIF" || tag == b"ICCP" || tag == b"XMP ")
+            && u64::from(size) > HEADER_INSPECT_MAX_ALLOC_BYTES
+        {
+            return Err(ImageError::InvalidImage(
+                "image metadata chunk exceeds header inspection limit".into(),
+            ));
+        }
+        let padded = (size as usize).saturating_add(size as usize & 1);
+        let Some(next) = at.checked_add(8).and_then(|v| v.checked_add(padded)) else {
+            break;
+        };
+        at = next;
+    }
+    Ok(())
+}
+
 /// Reads image dimensions from the header only, without decoding pixel buffers.
 pub fn inspect_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if let Some(dims) = png_ihdr_dimensions(bytes) {
+        return Some(dims);
+    }
     let mut reader = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .ok()?;
-    reader.no_limits();
+    reader.limits(header_inspect_limits());
     let (width, height) = reader.into_dimensions().ok()?;
     (width > 0 && height > 0).then_some((width, height))
 }
@@ -388,6 +582,7 @@ struct ImageHeader {
     width: u32,
     height: u32,
     orientation: Orientation,
+    peak_bytes: u64,
 }
 
 impl ImageHeader {
@@ -410,20 +605,55 @@ fn swaps_axes(orientation: Orientation) -> bool {
     )
 }
 
-fn inspect_header(bytes: &[u8]) -> Result<ImageHeader, ImageError> {
+fn decoder_overhead_for_gate(gate: &ImageDecodeGate) -> u64 {
+    HEADER_INSPECT_MAX_ALLOC_BYTES.min(gate.single_limit() / 4)
+}
+
+fn inspect_header(
+    bytes: &[u8],
+    mime: &'static str,
+    gate: &ImageDecodeGate,
+    auto_resize: bool,
+) -> Result<ImageHeader, ImageError> {
+    check_webp_metadata_bounds(bytes)?;
     let mut reader = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|err| ImageError::InvalidImage(err.to_string()))?;
-    reader.no_limits();
+    reader.limits(header_inspect_limits());
     let mut decoder = reader
         .into_decoder()
         .map_err(|err| ImageError::InvalidImage(err.to_string()))?;
     let (width, height) = decoder.dimensions();
+    let color_type = decoder.color_type();
+    let force_rgba = mime == "image/bmp";
+    let overhead = decoder_overhead_for_gate(gate);
+    let base_peak = estimated_peak_decode_bytes_for_target(
+        width,
+        height,
+        color_type,
+        Orientation::NoTransforms,
+        auto_resize,
+        force_rgba,
+    )
+    .saturating_add(overhead);
+    gate.validate_budget(width, height, base_peak)?;
+
     let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let peak_bytes = estimated_peak_decode_bytes_for_target(
+        width,
+        height,
+        color_type,
+        orientation,
+        auto_resize,
+        force_rgba,
+    )
+    .saturating_add(overhead);
+    gate.validate_budget(width, height, peak_bytes)?;
     Ok(ImageHeader {
         width,
         height,
         orientation,
+        peak_bytes,
     })
 }
 
@@ -460,14 +690,14 @@ pub fn process_image_bytes(
     check_source_limit(bytes.len(), options.max_source_bytes)?;
     let mime = sniff_mime(&bytes).ok_or(ImageError::UnsupportedFormat)?;
     if !options.auto_resize && mime != "image/bmp" {
+        check_cancel(cancel)?;
         return Ok(ProcessedImage::passthrough(mime, bytes, None));
     }
-    let header = inspect_header(&bytes)?;
-    options
-        .gate
-        .validate_dimensions(header.width, header.height)?;
+    check_cancel(cancel)?;
+    let header = inspect_header(&bytes, mime, options.gate, options.auto_resize)?;
     let oriented = header.oriented_dimensions();
     if !needs_pixel_decode(mime, &header, bytes.len(), options.auto_resize) {
+        check_cancel(cancel)?;
         return Ok(ProcessedImage::passthrough(mime, bytes, Some(oriented)));
     }
     decode_and_reencode(&bytes, mime, &header, cancel, options)
@@ -496,9 +726,15 @@ fn decode_and_reencode(
     cancel: Option<&CancellationToken>,
     options: ProcessOptions<'_>,
 ) -> Result<ProcessedImage, ImageError> {
-    let _permit = options.gate.acquire(header.width, header.height, cancel)?;
+    let permit = options.gate.acquire_bytes(
+        header.width,
+        header.height,
+        header.peak_bytes,
+        cancel,
+        options.wait_timeout,
+    )?;
     check_cancel(cancel)?;
-    let image = decode_oriented(bytes, header)?;
+    let image = decode_oriented(bytes, mime, header, permit.bytes(), cancel)?;
     reencode_decoded(
         image,
         mime,
@@ -515,24 +751,63 @@ fn exceeds_inline_limits(width: u32, height: u32, raw_len: usize) -> bool {
         || base64_encoded_len(raw_len) >= MAX_BASE64_BYTES
 }
 
-fn decode_oriented(bytes: &[u8], header: &ImageHeader) -> Result<DynamicImage, ImageError> {
+fn decode_oriented(
+    bytes: &[u8],
+    mime: &'static str,
+    header: &ImageHeader,
+    max_alloc: u64,
+    cancel: Option<&CancellationToken>,
+) -> Result<DynamicImage, ImageError> {
+    check_cancel(cancel)?;
     let mut reader = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|err| ImageError::InvalidImage(err.to_string()))?;
     let mut limits = Limits::default();
-    limits.max_alloc = Some(
-        estimated_decoded_bytes(header.width, header.height)
-            .saturating_mul(4)
-            .max(64 * 1024 * 1024),
-    );
+    limits.max_image_width = Some(header.width);
+    limits.max_image_height = Some(header.height);
+    limits.max_alloc = Some(max_alloc);
     reader.limits(limits);
-    let decoder = reader
-        .into_decoder()
+    let mut image = reader
+        .decode()
         .map_err(|err| ImageError::InvalidImage(err.to_string()))?;
-    let mut image = DynamicImage::from_decoder(decoder)
-        .map_err(|err| ImageError::InvalidImage(err.to_string()))?;
+    check_cancel(cancel)?;
     image.apply_orientation(header.orientation);
-    Ok(DynamicImage::ImageRgba8(image.to_rgba8()))
+    check_cancel(cancel)?;
+    let normalized = match image {
+        DynamicImage::ImageRgba8(buf) => DynamicImage::ImageRgba8(buf),
+        other if mime == "image/bmp" || other.color().has_alpha() => {
+            DynamicImage::ImageRgba8(other.into_rgba8())
+        }
+        DynamicImage::ImageRgb8(buf) => DynamicImage::ImageRgb8(buf),
+        other => DynamicImage::ImageRgb8(other.into_rgb8()),
+    };
+    Ok(normalized)
+}
+
+fn has_transparency(image: &DynamicImage) -> bool {
+    match image {
+        DynamicImage::ImageRgba8(buf) => buf.pixels().any(|p| p[3] < 255),
+        DynamicImage::ImageLumaA8(buf) => buf.pixels().any(|p| p[1] < 255),
+        _ => false,
+    }
+}
+
+fn composite_over_white(rgba: &RgbaImage) -> RgbImage {
+    let (w, h) = rgba.dimensions();
+    let mut out = RgbImage::new(w, h);
+    for (src, dst) in rgba.pixels().zip(out.pixels_mut()) {
+        let alpha = u16::from(src[3]);
+        if alpha == 255 {
+            *dst = Rgb([src[0], src[1], src[2]]);
+        } else if alpha == 0 {
+            *dst = Rgb([255, 255, 255]);
+        } else {
+            let inv = 255 - alpha;
+            let blend = |c: u8| ((u16::from(c) * alpha + 255 * inv + 127) / 255) as u8;
+            *dst = Rgb([blend(src[0]), blend(src[1]), blend(src[2])]);
+        }
+    }
+    out
 }
 
 fn reencode_decoded(
@@ -543,10 +818,12 @@ fn reencode_decoded(
     source_len: usize,
     cancel: Option<&CancellationToken>,
 ) -> Result<ProcessedImage, ImageError> {
+    check_cancel(cancel)?;
     let (width, height) = (image.width(), image.height());
     let converted_from = (source_mime == "image/bmp").then_some(source_mime);
     if converted_from.is_some() && (!auto_resize || width.max(height) <= MAX_DIMENSION) {
         let png_bytes = encode_png(&image).ok_or(ImageError::ConvertFailed)?;
+        check_cancel(cancel)?;
         if !auto_resize || !exceeds_inline_limits(width, height, png_bytes.len()) {
             return Ok(ProcessedImage {
                 mime_type: "image/png",
@@ -559,7 +836,8 @@ fn reencode_decoded(
             });
         }
     }
-    let encoded = encode_fit_loop(&image, cancel)?;
+    let encoded = encode_fit_loop(image, cancel)?;
+    check_cancel(cancel)?;
     let (out_w, out_h) = encoded.dimensions;
     let reencoded_for_limit =
         (out_w, out_h) != (width, height) || exceeds_inline_limits(width, height, source_len);
@@ -594,19 +872,32 @@ fn fit_dimensions(width: u32, height: u32) -> (u32, u32) {
 }
 
 fn encode_fit_loop(
-    image: &DynamicImage,
+    mut image: DynamicImage,
     cancel: Option<&CancellationToken>,
 ) -> Result<EncodedCandidate, ImageError> {
+    let transparent = has_transparency(&image);
     let (orig_w, orig_h) = (image.width(), image.height());
     let (mut w, mut h) = fit_dimensions(orig_w, orig_h);
+    if (w, h) != (orig_w, orig_h) {
+        check_cancel(cancel)?;
+        image = image.resize_exact(w, h, FilterType::Lanczos3);
+        check_cancel(cancel)?;
+    }
+    let (base_w, base_h) = (image.width(), image.height());
     loop {
         check_cancel(cancel)?;
-        let candidate = if (w, h) == (orig_w, orig_h) {
-            Cow::Borrowed(image)
+        let candidate = if (w, h) == (base_w, base_h) {
+            Cow::Borrowed(&image)
         } else {
-            Cow::Owned(image.resize_exact(w, h, FilterType::Lanczos3))
+            let resized = image.resize_exact(w, h, FilterType::Lanczos3);
+            check_cancel(cancel)?;
+            Cow::Owned(resized)
         };
-        if let Some((bytes, mime_type)) = encode_under_limit(candidate.as_ref(), cancel)? {
+        let allow_jpeg = !transparent || (w == 1 && h == 1);
+        if let Some((bytes, mime_type)) =
+            encode_under_limit(candidate.as_ref(), allow_jpeg, cancel)?
+        {
+            check_cancel(cancel)?;
             return Ok(EncodedCandidate {
                 bytes,
                 mime_type,
@@ -623,22 +914,32 @@ fn encode_fit_loop(
 
 fn encode_under_limit(
     image: &DynamicImage,
+    allow_jpeg: bool,
     cancel: Option<&CancellationToken>,
 ) -> Result<Option<(Vec<u8>, &'static str)>, ImageError> {
-    if let Some(bytes) = encode_png(image)
-        && base64_encoded_len(bytes.len()) < MAX_BASE64_BYTES
-    {
-        return Ok(Some((bytes, "image/png")));
+    check_cancel(cancel)?;
+    if let Some(bytes) = encode_png(image) {
+        check_cancel(cancel)?;
+        if base64_encoded_len(bytes.len()) < MAX_BASE64_BYTES {
+            return Ok(Some((bytes, "image/png")));
+        }
     }
-    let rgb = image.to_rgb8();
+    if !allow_jpeg {
+        return Ok(None);
+    }
+    let rgb = match image {
+        DynamicImage::ImageRgb8(buf) => Cow::Borrowed(buf),
+        DynamicImage::ImageRgba8(buf) => Cow::Owned(composite_over_white(buf)),
+        other => Cow::Owned(composite_over_white(&other.to_rgba8())),
+    };
     for quality in JPEG_QUALITIES {
         check_cancel(cancel)?;
         let mut bytes = Vec::new();
-        if JpegEncoder::new_with_quality(&mut bytes, quality)
-            .encode_image(&rgb)
-            .is_ok()
-            && base64_encoded_len(bytes.len()) < MAX_BASE64_BYTES
-        {
+        let encoded = JpegEncoder::new_with_quality(&mut bytes, quality)
+            .encode_image(rgb.as_ref())
+            .is_ok();
+        check_cancel(cancel)?;
+        if encoded && base64_encoded_len(bytes.len()) < MAX_BASE64_BYTES {
             return Ok(Some((bytes, "image/jpeg")));
         }
     }
@@ -919,5 +1220,350 @@ mod tests {
         assert_eq!(converted.converted_from, Some("image/bmp"));
         assert!(!converted.reencoded_for_limit);
         assert_eq!(converted.output_dimensions, Some((2200, 40)));
+    }
+
+    fn zlib_zeros(total_len: usize) -> Vec<u8> {
+        struct BitWriter {
+            bits: Vec<u8>,
+            cur: u8,
+            nbits: u8,
+        }
+        impl BitWriter {
+            fn push_bit(&mut self, bit: u32) {
+                self.cur |= ((bit & 1) as u8) << self.nbits;
+                self.nbits += 1;
+                if self.nbits == 8 {
+                    self.bits.push(self.cur);
+                    self.cur = 0;
+                    self.nbits = 0;
+                }
+            }
+            fn push_lsb(&mut self, val: u32, count: u8) {
+                for i in 0..count {
+                    self.push_bit(val >> i);
+                }
+            }
+            fn push_huff(&mut self, code: u32, count: u8) {
+                for i in (0..count).rev() {
+                    self.push_bit(code >> i);
+                }
+            }
+        }
+        let mut w = BitWriter {
+            bits: Vec::new(),
+            cur: 0,
+            nbits: 0,
+        };
+        w.push_lsb(1, 1); // BFINAL = 1
+        w.push_lsb(1, 2); // BTYPE = 01 (fixed Huffman)
+        if total_len > 0 {
+            w.push_huff(0b0011_0000, 8); // literal 0x00
+            let mut rem = total_len - 1;
+            while rem >= 258 {
+                w.push_huff(0b1100_0101, 8); // length 258 (sym 285)
+                w.push_huff(0b00000, 5); // distance 1 (sym 0)
+                rem -= 258;
+            }
+            for _ in 0..rem {
+                w.push_huff(0b0011_0000, 8); // literal 0x00
+            }
+        }
+        w.push_huff(0, 7); // EOB (sym 256)
+        if w.nbits > 0 {
+            w.bits.push(w.cur);
+        }
+        let s1 = 1u32;
+        let s2 = (total_len % 65521) as u32;
+        let adler = (s2 << 16) | s1;
+        let mut out = Vec::with_capacity(2 + w.bits.len() + 4);
+        out.extend_from_slice(&[0x78, 0x01]);
+        out.extend_from_slice(&w.bits);
+        out.extend_from_slice(&adler.to_be_bytes());
+        out
+    }
+
+    fn png_with_iccp_zeros(width: u32, height: u32, uncompressed_len: usize) -> Vec<u8> {
+        let img = RgbImage::from_pixel(width, height, Rgb([20, 40, 60]));
+        let mut raw = Cursor::new(Vec::new());
+        DynamicImage::ImageRgb8(img)
+            .write_to(&mut raw, ImageFormat::Png)
+            .unwrap();
+        let raw = raw.into_inner();
+        let mut iccp = Vec::new();
+        iccp.extend_from_slice(b"bomb\0");
+        iccp.push(0); // zlib compression method
+        iccp.extend_from_slice(&zlib_zeros(uncompressed_len));
+        let iccp_chunk = png_chunk(b"iCCP", &iccp);
+        // Insert right after signature (8) + IHDR chunk (25) = 33 bytes.
+        let mut out = Vec::with_capacity(raw.len() + iccp_chunk.len());
+        out.extend_from_slice(&raw[..33]);
+        out.extend_from_slice(&iccp_chunk);
+        out.extend_from_slice(&raw[33..]);
+        out
+    }
+
+    #[test]
+    fn png_iccp_zlib_bomb_and_oversized_metadata_are_bounded_before_permit() {
+        // 16 KiB valid iCCP profile is decompressed under header_inspect_limits.
+        let small_iccp = png_with_iccp_zeros(16, 16, 16 * 1024);
+        let mut small_reader = ImageReader::new(Cursor::new(&small_iccp))
+            .with_guessed_format()
+            .unwrap();
+        small_reader.limits(header_inspect_limits());
+        let mut small_dec = small_reader.into_decoder().unwrap();
+        assert_eq!(small_dec.icc_profile().unwrap().unwrap().len(), 16 * 1024);
+
+        // 6 MiB zlib-compressed iCCP bomb is aborted by bounded inflate under header_inspect_limits
+        // (profile is dropped instead of decompressing 6 MiB), while inspect_dimensions reads IHDR only.
+        let bomb_iccp = png_with_iccp_zeros(16, 16, 6 * 1024 * 1024);
+        assert_eq!(inspect_dimensions(&bomb_iccp), Some((16, 16)));
+        let mut bomb_reader = ImageReader::new(Cursor::new(&bomb_iccp))
+            .with_guessed_format()
+            .unwrap();
+        bomb_reader.limits(header_inspect_limits());
+        let mut bomb_dec = bomb_reader.into_decoder().unwrap();
+        assert!(
+            bomb_dec.icc_profile().unwrap().is_none(),
+            "6 MiB iCCP bomb must be stopped by HEADER_INSPECT_MAX_ALLOC_BYTES"
+        );
+
+        // Oversized raw eXIf chunk (> HEADER_INSPECT_MAX_ALLOC_BYTES) is rejected before acquiring gate permit.
+        let base_png = header_only_png(16, 16);
+        let big_exif = png_chunk(
+            b"eXIf",
+            &vec![0u8; HEADER_INSPECT_MAX_ALLOC_BYTES as usize + 64],
+        );
+        let mut oversized_exif_png = Vec::with_capacity(base_png.len() + big_exif.len());
+        oversized_exif_png.extend_from_slice(&base_png[..33]);
+        oversized_exif_png.extend_from_slice(&big_exif);
+        oversized_exif_png.extend_from_slice(&base_png[33..]);
+
+        let gate = ImageDecodeGate::new(
+            DEFAULT_MAX_TOTAL_DECODE_BYTES,
+            DEFAULT_MAX_SINGLE_DECODE_BYTES,
+        );
+        let err = process_image_bytes(
+            oversized_exif_png,
+            None,
+            ProcessOptions {
+                gate: &gate,
+                ..ProcessOptions::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ImageError::InvalidImage(_)),
+            "expected header alloc rejection for oversized eXIf chunk, got {err:?}"
+        );
+        assert_eq!(gate.active_bytes(), 0);
+    }
+
+    #[test]
+    fn decode_gate_accounts_for_rgba16_native_format_rotation_and_timeout() {
+        // 8192x8192 RGBA16 PNG header (bit_depth=16, color_type=6): native alone is 512 MiB > 256 MiB.
+        let mut rgba16_bomb = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&8192u32.to_be_bytes());
+        ihdr.extend_from_slice(&8192u32.to_be_bytes());
+        ihdr.extend_from_slice(&[16, 6, 0, 0, 0]);
+        rgba16_bomb.extend_from_slice(&png_chunk(b"IHDR", &ihdr));
+        rgba16_bomb.extend_from_slice(&png_chunk(b"IDAT", &[0x78, 0x01]));
+
+        let err = process_image_bytes(rgba16_bomb, None, ProcessOptions::default()).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ImageError::TooLargeToDecode {
+                    width: 8192,
+                    height: 8192,
+                    estimated_bytes,
+                    limit_bytes,
+                } if estimated_bytes >= 768 * 1024 * 1024 && limit_bytes == DEFAULT_MAX_SINGLE_DECODE_BYTES
+            ),
+            "expected RGBA16 peak budget rejection, got {err:?}"
+        );
+
+        let no_rot = estimated_peak_decode_bytes(
+            4000,
+            4000,
+            ColorType::Rgba8,
+            Orientation::NoTransforms,
+            false,
+        );
+        let rot90 =
+            estimated_peak_decode_bytes(4000, 4000, ColorType::Rgba8, Orientation::Rotate90, false);
+        assert_eq!(rot90, no_rot * 2);
+
+        let gate = ImageDecodeGate::new(1000, 800);
+        let _held = gate.acquire(10, 10, None).unwrap();
+        let _held2 = gate.acquire(10, 10, None).unwrap();
+        let start = Instant::now();
+        let timed_out = gate.acquire_bytes(10, 10, 400, None, Some(Duration::from_millis(40)));
+        assert_eq!(timed_out.err(), Some(ImageError::Cancelled));
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn transparent_image_preserves_alpha_and_white_composite_never_exposes_hidden_rgb() {
+        let mut rgba = RgbaImage::new(3, 1);
+        rgba.put_pixel(0, 0, image::Rgba([255, 0, 0, 0]));
+        rgba.put_pixel(1, 0, image::Rgba([255, 0, 0, 128]));
+        rgba.put_pixel(2, 0, image::Rgba([10, 20, 30, 255]));
+        let comp = composite_over_white(&rgba);
+        assert_eq!(*comp.get_pixel(0, 0), Rgb([255, 255, 255]));
+        assert_eq!(*comp.get_pixel(1, 0), Rgb([255, 127, 127]));
+        assert_eq!(*comp.get_pixel(2, 0), Rgb([10, 20, 30]));
+
+        // Large noisy RGBA image whose PNG exceeds MAX_BASE64_BYTES at 2000x2000,
+        // with a transparent corner hiding bright red RGB [255, 0, 0, 0].
+        let (w, h) = (1800u32, 1800u32);
+        let mut noisy = RgbaImage::new(w, h);
+        let mut seed = 0x55aa_1234_9876_fedcu64;
+        for y in 0..h {
+            for x in 0..w {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                noisy.put_pixel(
+                    x,
+                    y,
+                    image::Rgba([
+                        (seed >> 56) as u8,
+                        (seed >> 48) as u8,
+                        (seed >> 40) as u8,
+                        255,
+                    ]),
+                );
+            }
+        }
+        for y in 0..180 {
+            for x in 0..180 {
+                noisy.put_pixel(x, y, image::Rgba([255, 0, 0, 0]));
+            }
+        }
+        let mut png = Cursor::new(Vec::new());
+        DynamicImage::ImageRgba8(noisy)
+            .write_to(&mut png, ImageFormat::Png)
+            .unwrap();
+        let png_bytes = png.into_inner();
+        assert!(base64_encoded_len(png_bytes.len()) >= MAX_BASE64_BYTES);
+
+        let processed = process_image_bytes(png_bytes, None, ProcessOptions::default()).unwrap();
+        assert_eq!(processed.mime_type, "image/png");
+        assert!(base64_encoded_len(processed.bytes.len()) < MAX_BASE64_BYTES);
+        let decoded = image::load_from_memory(&processed.bytes)
+            .unwrap()
+            .into_rgba8();
+        let corner = decoded.get_pixel(10, 10);
+        assert_eq!(
+            corner[3], 0,
+            "transparent corner must keep alpha=0: {corner:?}"
+        );
+    }
+
+    #[test]
+    fn exif_orientations_one_through_eight_match_corner_markers_and_are_idempotent() {
+        let red = Rgb([255, 0, 0]);
+        let green = Rgb([0, 255, 0]);
+        let blue = Rgb([0, 0, 255]);
+        let yellow = Rgb([255, 255, 0]);
+        let gray = Rgb([128, 128, 128]);
+        let (w, h) = (60u32, 30u32);
+        let mut base = ImageBuffer::from_pixel(w, h, gray);
+        let paint = |img: &mut RgbImage, x0: u32, y0: u32, color: Rgb<u8>| {
+            for y in y0..y0 + 10 {
+                for x in x0..x0 + 10 {
+                    img.put_pixel(x, y, color);
+                }
+            }
+        };
+        paint(&mut base, 0, 0, red);
+        paint(&mut base, w - 10, 0, green);
+        paint(&mut base, 0, h - 10, blue);
+        paint(&mut base, w - 10, h - 10, yellow);
+
+        let close_to = |actual: &Rgb<u8>, expected: Rgb<u8>| {
+            actual[0].abs_diff(expected[0]) < 45
+                && actual[1].abs_diff(expected[1]) < 45
+                && actual[2].abs_diff(expected[2]) < 45
+        };
+
+        // (orientation, expected_dims, (TL, TR, BL, BR))
+        let cases = [
+            (1u16, (w, h), [red, green, blue, yellow]),
+            (2, (w, h), [green, red, yellow, blue]),
+            (3, (w, h), [yellow, blue, green, red]),
+            (4, (w, h), [blue, yellow, red, green]),
+            (5, (h, w), [red, blue, green, yellow]),
+            (6, (h, w), [blue, red, yellow, green]),
+            (7, (h, w), [yellow, green, blue, red]),
+            (8, (h, w), [green, yellow, red, blue]),
+        ];
+        for (orientation, (ew, eh), [tl, tr, bl, br]) in cases {
+            let jpeg = jpeg_with_exif_orientation(&base, orientation);
+            let processed = process_image_bytes(jpeg, None, ProcessOptions::default()).unwrap();
+            assert_eq!(
+                processed.orientation_applied,
+                orientation != 1,
+                "orientation={orientation}"
+            );
+            assert_eq!(
+                processed.output_dimensions,
+                Some((ew, eh)),
+                "orientation={orientation}"
+            );
+            let decoded = image::load_from_memory(&processed.bytes).unwrap().to_rgb8();
+            assert_eq!(decoded.dimensions(), (ew, eh));
+            assert!(
+                close_to(decoded.get_pixel(3, 3), tl),
+                "o={orientation} TL={:?}",
+                decoded.get_pixel(3, 3)
+            );
+            assert!(
+                close_to(decoded.get_pixel(ew - 4, 3), tr),
+                "o={orientation} TR={:?}",
+                decoded.get_pixel(ew - 4, 3)
+            );
+            assert!(
+                close_to(decoded.get_pixel(3, eh - 4), bl),
+                "o={orientation} BL={:?}",
+                decoded.get_pixel(3, eh - 4)
+            );
+            assert!(
+                close_to(decoded.get_pixel(ew - 4, eh - 4), br),
+                "o={orientation} BR={:?}",
+                decoded.get_pixel(ew - 4, eh - 4)
+            );
+
+            // Second normalization must be idempotent.
+            let second =
+                process_image_bytes(processed.bytes, None, ProcessOptions::default()).unwrap();
+            assert!(!second.orientation_applied, "orientation={orientation}");
+            assert_eq!(second.output_dimensions, Some((ew, eh)));
+        }
+    }
+
+    #[test]
+    fn cancellation_aborts_during_encoding_and_releases_gate_permit() {
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let img = RgbImage::from_pixel(32, 32, Rgb([10, 20, 30]));
+        let mut bmp = Cursor::new(Vec::new());
+        DynamicImage::ImageRgb8(img)
+            .write_to(&mut bmp, ImageFormat::Bmp)
+            .unwrap();
+        let gate = ImageDecodeGate::new(
+            DEFAULT_MAX_TOTAL_DECODE_BYTES,
+            DEFAULT_MAX_SINGLE_DECODE_BYTES,
+        );
+        let err = process_image_bytes(
+            bmp.into_inner(),
+            Some(&cancel),
+            ProcessOptions {
+                gate: &gate,
+                ..ProcessOptions::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err, ImageError::Cancelled);
+        assert_eq!(gate.active_bytes(), 0);
     }
 }

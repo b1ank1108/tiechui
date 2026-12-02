@@ -1,14 +1,17 @@
 //! Pasted text normalization and local image paths.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use tiechui_tools::image::{
-    DEFAULT_MAX_SOURCE_BYTES, ProcessOptions, ProcessedImage, process_image_bytes,
+    DEFAULT_MAX_SOURCE_BYTES, ProcessOptions, ProcessedImage, process_image_bytes, sniff_mime,
 };
 use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 
 const RAW_IMAGE_LIMIT: u64 = DEFAULT_MAX_SOURCE_BYTES as u64;
+const MAGIC_SNIFF_BYTES: usize = 64;
+const SYNC_PASTE_GATE_TIMEOUT: Duration = Duration::from_millis(250);
 const MACOS_IMAGE_PREFIX: &[u8] = b"IMAGE\n";
 const MACOS_TEXT_PREFIX: &[u8] = b"TEXT\n";
 
@@ -17,28 +20,74 @@ ObjC.import("Foundation");
 (function() {
   var pb = $.NSPasteboard.generalPasteboard;
   var out = $.NSFileHandle.fileHandleWithStandardOutput;
+  var sanitizeSurrogates = function(s) {
+    var clean = "";
+    for (var i = 0; i < s.length; i++) {
+      var c = s.charCodeAt(i);
+      if (c >= 0xD800 && c <= 0xDBFF) {
+        if (i + 1 < s.length) {
+          var n = s.charCodeAt(i + 1);
+          if (n >= 0xDC00 && n <= 0xDFFF) {
+            clean += s.charAt(i) + s.charAt(i + 1);
+            i++;
+            continue;
+          }
+        }
+        clean += "\uFFFD";
+      } else if (c >= 0xDC00 && c <= 0xDFFF) {
+        clean += "\uFFFD";
+      } else {
+        clean += s.charAt(i);
+      }
+    }
+    return clean;
+  };
   var writeStr = function(s) {
-    out.writeData($(s).dataUsingEncoding($.NSUTF8StringEncoding));
+    var encoded = $(sanitizeSurrogates(s)).dataUsingEncodingAllowLossyConversion($.NSUTF8StringEncoding, true);
+    if (encoded && !encoded.isNil()) {
+      out.writeData(encoded);
+    }
   };
   var maxBytes = 52428800;
   var imageTypes = ["public.png", "public.jpeg", "com.compuserve.gif", "org.webmproject.webp", "com.microsoft.bmp"];
   for (var i = 0; i < imageTypes.length; i++) {
     var data = pb.dataForType(imageTypes[i]);
-    if (data && !data.isNil() && data.length > 0 && data.length <= maxBytes) {
-      writeStr("IMAGE\n");
-      out.writeData(data);
-      return;
+    if (data && !data.isNil()) {
+      var len = Number(data.length);
+      if (len > 0 && len <= maxBytes) {
+        writeStr("IMAGE\n");
+        out.writeData(data);
+        return;
+      }
     }
   }
   var fileUrl = pb.stringForType("public.file-url");
   if (fileUrl && !fileUrl.isNil()) {
     var url = $.NSURL.URLWithString(fileUrl);
-    if (url && !url.isNil()) {
+    if (url && !url.isNil() && Boolean(url.isFileURL)) {
       var resolved = url.filePathURL;
       var path = (resolved && !resolved.isNil()) ? resolved.path : url.path;
       if (path && !path.isNil()) {
         writeStr("TEXT\n" + ObjC.unwrap(path));
         return;
+      }
+    }
+  }
+  var tiff = pb.dataForType("public.tiff");
+  if (tiff && !tiff.isNil()) {
+    var tiffLen = Number(tiff.length);
+    if (tiffLen > 0 && tiffLen <= maxBytes) {
+      var rep = $.NSBitmapImageRep.imageRepWithData(tiff);
+      if (rep && !rep.isNil()) {
+        var png = rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $({}));
+        if (png && !png.isNil()) {
+          var pngLen = Number(png.length);
+          if (pngLen > 0 && pngLen <= maxBytes) {
+            writeStr("IMAGE\n");
+            out.writeData(png);
+            return;
+          }
+        }
       }
     }
   }
@@ -100,26 +149,64 @@ fn path(text: &str, cwd: &Path) -> Option<PathBuf> {
 
 /// Reads a pasted image path into `(mime type, base64)`; anything else stays text.
 pub fn image(text: &str, cwd: &Path) -> Option<(String, String)> {
+    let options = ProcessOptions {
+        wait_timeout: Some(SYNC_PASTE_GATE_TIMEOUT),
+        ..ProcessOptions::default()
+    };
+    image_with_options(text, cwd, options)
+}
+
+fn image_with_options(
+    text: &str,
+    cwd: &Path,
+    options: ProcessOptions<'_>,
+) -> Option<(String, String)> {
     let path = path(text, cwd)?;
     let metadata = std::fs::metadata(&path).ok()?;
     if !metadata.is_file() || metadata.len() > RAW_IMAGE_LIMIT {
         return None;
     }
     use std::io::Read;
-    let mut bytes = Vec::new();
-    std::fs::File::open(&path)
-        .ok()?
-        .take(RAW_IMAGE_LIMIT + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    normalize_image_bytes(bytes, None)
+    let mut file = std::fs::File::open(&path).ok()?;
+    let mut prefix = [0u8; MAGIC_SNIFF_BYTES];
+    let mut prefix_len = 0usize;
+    while prefix_len < prefix.len() {
+        match file.read(&mut prefix[prefix_len..]) {
+            Ok(0) => break,
+            Ok(n) => prefix_len += n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    sniff_mime(&prefix[..prefix_len])?;
+
+    let mut bytes = Vec::with_capacity(
+        usize::try_from(metadata.len())
+            .unwrap_or(prefix_len)
+            .max(prefix_len),
+    );
+    bytes.extend_from_slice(&prefix[..prefix_len]);
+    let remaining_limit = RAW_IMAGE_LIMIT.saturating_sub(prefix_len as u64) + 1;
+    file.take(remaining_limit).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > RAW_IMAGE_LIMIT {
+        return None;
+    }
+    normalize_image_bytes_with_options(bytes, None, options)
 }
 
 fn normalize_image_bytes(
     bytes: Vec<u8>,
     cancel: Option<&CancellationToken>,
 ) -> Option<(String, String)> {
-    process_image_bytes(bytes, cancel, ProcessOptions::default())
+    normalize_image_bytes_with_options(bytes, cancel, ProcessOptions::default())
+}
+
+fn normalize_image_bytes_with_options(
+    bytes: Vec<u8>,
+    cancel: Option<&CancellationToken>,
+    options: ProcessOptions<'_>,
+) -> Option<(String, String)> {
+    process_image_bytes(bytes, cancel, options)
         .ok()
         .map(ProcessedImage::into_mime_and_base64)
 }
@@ -167,15 +254,18 @@ fn macos_probe_command() -> (&'static str, [&'static str; 4]) {
     )
 }
 
-async fn parse_macos_clipboard(bytes: Vec<u8>, cancel: CancellationToken) -> Option<Clipboard> {
-    if let Some(rest) = bytes.strip_prefix(MACOS_IMAGE_PREFIX) {
-        return normalize_image_async(rest.to_vec(), cancel).await;
+async fn parse_macos_clipboard(mut bytes: Vec<u8>, cancel: CancellationToken) -> Option<Clipboard> {
+    if bytes.starts_with(MACOS_IMAGE_PREFIX) {
+        bytes.drain(..MACOS_IMAGE_PREFIX.len());
+        return normalize_image_async(bytes, cancel).await;
     }
-    if let Some(rest) = bytes.strip_prefix(MACOS_TEXT_PREFIX)
-        && let Ok(text) = String::from_utf8(rest.to_vec())
-        && !text.trim().is_empty()
-    {
-        return Some(Clipboard::Text(text));
+    if bytes.starts_with(MACOS_TEXT_PREFIX) {
+        bytes.drain(..MACOS_TEXT_PREFIX.len());
+        if let Ok(text) = String::from_utf8(bytes)
+            && !text.trim().is_empty()
+        {
+            return Some(Clipboard::Text(text));
+        }
     }
     None
 }
@@ -406,5 +496,193 @@ mod tests {
         assert!(image("bomb.png", dir.path()).is_none());
         assert!(image("截图 1.png", dir.path()).is_none());
         assert!(image("a.png\nb.png", dir.path()).is_none());
+    }
+
+    const EXIF_ORIENT_6_4X2_JPEG_B64: &str = "/9j/4QAiRXhpZgAATU0AKgAAAAgAAQESAAMAAAABAAYAAAAAAAD/4AAQSkZJRgABAQAASABIAAD/wAARCAACAAQDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9sAQwACAgICAgIDAgIDBQMDAwUGBQUFBQYIBgYGBgYICggICAgICAoKCgoKCgoKDAwMDAwMDg4ODg4PDw8PDw8PDw8P/9sAQwECAgIEBAQHBAQHEAsJCxAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ/90ABAAB/9oADAMBAAIRAxEAPwD+f+iiigD/2Q==";
+
+    #[test]
+    fn macos_script_max_bytes_matches_default_limit_and_covers_tiff() {
+        let expected = format!("var maxBytes = {DEFAULT_MAX_SOURCE_BYTES};");
+        assert!(MACOS_CLIPBOARD_SCRIPT.contains(&expected));
+        assert!(MACOS_CLIPBOARD_SCRIPT.contains("url.isFileURL"));
+        assert!(MACOS_CLIPBOARD_SCRIPT.contains("public.tiff"));
+        assert!(MACOS_CLIPBOARD_SCRIPT.contains("dataUsingEncodingAllowLossyConversion"));
+        let file_pos = MACOS_CLIPBOARD_SCRIPT.find("public.file-url").unwrap();
+        let tiff_pos = MACOS_CLIPBOARD_SCRIPT.find("public.tiff").unwrap();
+        let text_pos = MACOS_CLIPBOARD_SCRIPT
+            .find("public.utf8-plain-text")
+            .unwrap();
+        assert!(file_pos < tiff_pos && tiff_pos < text_pos);
+    }
+
+    #[tokio::test]
+    async fn image_paths_handle_exif_oversize_dir_truncated_non_utf8_and_gate_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // EXIF orientation=6 on a 4x2 JPEG rotates to 2x4.
+        let exif_jpeg = STANDARD.decode(EXIF_ORIENT_6_4X2_JPEG_B64).unwrap();
+        std::fs::write(dir.path().join("rotated.jpg"), &exif_jpeg).unwrap();
+        let (mime, b64) = image("rotated.jpg", dir.path()).unwrap();
+        assert!(mime == "image/png" || mime == "image/jpeg");
+        let decoded = STANDARD.decode(&b64).unwrap();
+        assert_eq!(inspect_dimensions(&decoded), Some((2, 4)));
+
+        // File larger than 50 MiB is rejected by metadata length check.
+        let oversized_path = dir.path().join("huge.png");
+        let oversized = std::fs::File::create(&oversized_path).unwrap();
+        oversized.set_len(RAW_IMAGE_LIMIT + 1).unwrap();
+        assert!(image("huge.png", dir.path()).is_none());
+
+        // Directory path is rejected.
+        std::fs::create_dir(dir.path().join("subdir")).unwrap();
+        assert!(image("subdir", dir.path()).is_none());
+
+        // Truncated PNG (only signature + partial IHDR) is rejected cleanly.
+        let png = png_1x1_bytes();
+        std::fs::write(dir.path().join("truncated.png"), &png[..20]).unwrap();
+        assert!(image("truncated.png", dir.path()).is_none());
+
+        // Non-image file fails the 64-byte magic precheck without reading full file.
+        std::fs::write(dir.path().join("plain.bin"), vec![b'x'; 256 * 1024]).unwrap();
+        assert!(image("plain.bin", dir.path()).is_none());
+
+        // Non-UTF-8 macOS clipboard text payload returns None.
+        let cancel = CancellationToken::new();
+        let mut invalid_utf8 = MACOS_TEXT_PREFIX.to_vec();
+        invalid_utf8.extend_from_slice(&[0xff, 0xfe]);
+        assert_eq!(parse_macos_clipboard(invalid_utf8, cancel).await, None);
+
+        // Saturated decode gate respects wait_timeout and returns promptly instead of blocking.
+        let small_gate = tiechui_tools::image::ImageDecodeGate::new(64 * 1024, 64 * 1024);
+        let _held = small_gate
+            .acquire_bytes(1, 1, 64 * 1024, None, None)
+            .unwrap();
+        let started = std::time::Instant::now();
+        let res = image_with_options(
+            "rotated.jpg",
+            dir.path(),
+            ProcessOptions {
+                gate: &small_gate,
+                wait_timeout: Some(Duration::from_millis(40)),
+                ..ProcessOptions::default()
+            },
+        );
+        assert!(res.is_none());
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_jxa_probe_handles_png_tiff_file_url_fallback_and_lone_surrogates() {
+        async fn run_isolated_probe(setup_js: &str) -> Vec<u8> {
+            let probe_body = MACOS_CLIPBOARD_SCRIPT
+                .replacen("$.NSPasteboard.generalPasteboard", "testPb", 1)
+                .replace("ObjC.import(\"AppKit\");", "")
+                .replace("ObjC.import(\"Foundation\");", "");
+            let harness = format!(
+                r#"ObjC.import("AppKit");
+ObjC.import("Foundation");
+var testPb = $.NSPasteboard.pasteboardWithUniqueName;
+try {{
+  testPb.clearContents;
+  {setup_js}
+  {probe_body}
+}} finally {{
+  testPb.releaseGlobally;
+}}"#
+            );
+            let cancel = CancellationToken::new();
+            output("osascript", &["-l", "JavaScript", "-e", &harness], &cancel)
+                .await
+                .unwrap()
+        }
+
+        let cancel = CancellationToken::new();
+
+        // 1. Direct PNG data
+        let png_out = run_isolated_probe(&format!(
+            r#"var png = $.NSData.alloc.initWithBase64EncodedStringOptions("{PNG_1X1_B64}", 0);
+  testPb.setDataForType(png, "public.png");"#
+        ))
+        .await;
+        assert_eq!(
+            parse_macos_clipboard(png_out, cancel.clone()).await,
+            Some(Clipboard::Image("image/png".into(), PNG_1X1_B64.into()))
+        );
+
+        // 2. TIFF-only fallback (Preview / Safari / Photos) converts to PNG
+        let tiff_out = run_isolated_probe(&format!(
+            r#"var png = $.NSData.alloc.initWithBase64EncodedStringOptions("{PNG_1X1_B64}", 0);
+  var img = $.NSImage.alloc.initWithData(png);
+  testPb.setDataForType(img.TIFFRepresentation, "public.tiff");"#
+        ))
+        .await;
+        let parsed_tiff = parse_macos_clipboard(tiff_out, cancel.clone()).await;
+        assert!(
+            matches!(parsed_tiff, Some(Clipboard::Image(ref m, _)) if m == "image/png"),
+            "expected TIFF->PNG conversion, got {parsed_tiff:?}"
+        );
+
+        // 3. public.file-url takes priority over public.tiff (e.g. Finder file copy)
+        let file_url_out = run_isolated_probe(&format!(
+            r#"var png = $.NSData.alloc.initWithBase64EncodedStringOptions("{PNG_1X1_B64}", 0);
+  var img = $.NSImage.alloc.initWithData(png);
+  testPb.setDataForType(img.TIFFRepresentation, "public.tiff");
+  testPb.setStringForType("file:///tmp/finder-photo.png", "public.file-url");"#
+        ))
+        .await;
+        assert_eq!(
+            parse_macos_clipboard(file_url_out, cancel.clone()).await,
+            Some(Clipboard::Text("/tmp/finder-photo.png".into()))
+        );
+
+        // 4. Non-file URL in public.file-url falls back to public.utf8-plain-text
+        let non_file_url_out = run_isolated_probe(
+            r#"testPb.setStringForType("https://example.com/pic.png", "public.file-url");
+  testPb.setStringForType("fallback plain text", "public.utf8-plain-text");"#,
+        )
+        .await;
+        assert_eq!(
+            parse_macos_clipboard(non_file_url_out, cancel.clone()).await,
+            Some(Clipboard::Text("fallback plain text".into()))
+        );
+
+        // 5. Real NSPasteboard UTF-8 text with CJK and astral emoji
+        let unicode_out = run_isolated_probe(
+            r#"testPb.setStringForType("hello 世界 😀", "public.utf8-plain-text");"#,
+        )
+        .await;
+        assert_eq!(
+            parse_macos_clipboard(unicode_out, cancel.clone()).await,
+            Some(Clipboard::Text("hello 世界 😀".into()))
+        );
+
+        // 6. Plain text containing a lone UTF-16 surrogate still emits valid UTF-8 text
+        let probe_body = MACOS_CLIPBOARD_SCRIPT
+            .replacen("$.NSPasteboard.generalPasteboard", "stubPb", 1)
+            .replace("ObjC.import(\"AppKit\");", "")
+            .replace("ObjC.import(\"Foundation\");", "");
+        let surrogate_harness = format!(
+            r#"ObjC.import("AppKit");
+ObjC.import("Foundation");
+var stubPb = {{
+  dataForType: function() {{ return null; }},
+  stringForType: function(t) {{
+    return t === "public.utf8-plain-text" ? $("hello \uD800 world") : null;
+  }}
+}};
+{probe_body}"#
+        );
+        let surrogate_out = output(
+            "osascript",
+            &["-l", "JavaScript", "-e", &surrogate_harness],
+            &cancel,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            parse_macos_clipboard(surrogate_out, cancel).await,
+            Some(Clipboard::Text("hello \u{FFFD} world".into()))
+        );
     }
 }

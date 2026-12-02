@@ -1163,6 +1163,9 @@ async fn parse_send_params(
 async fn send(server: &Arc<Server>, params: Value) -> Reply {
     let (params, text, has_image) =
         parse_send_params(params, server.shutdown.child_token()).await?;
+    if server.shutdown.is_cancelled() {
+        return Err(internal("session ended"));
+    }
     let group_mutex = server.bot_groups.group_mutex(&params.group_id);
     let _group_guard = group_mutex.lock().await;
     let engine = server.bot_groups.clone();

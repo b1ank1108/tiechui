@@ -7,7 +7,7 @@ use tiechui_model::{Content, Message, Role};
 use tiechui_providers::{ErrorKind, ProviderError};
 use tiechui_session::ModelRef;
 
-const MAX_MEDIA_FALLBACK_STAGES: u8 = 3;
+pub(crate) const MAX_MEDIA_FALLBACK_STAGES: u8 = 3;
 const DEFAULT_CACHE_CAPACITY: usize = 256;
 const MAX_COUNT_LIMIT_ENTRIES: usize = 64;
 const MAX_REASON_CHARS: usize = 160;
@@ -27,6 +27,49 @@ const EXCLUDED_NON_MEDIA_PATTERNS: &[&str] = &[
     "invalid schema",
     "function.parameters",
     "input_schema",
+    "response_format",
+    "json_schema",
+    "structured output",
+    "tool_choice",
+    "max_tokens",
+    "temperature",
+];
+
+const NON_MEDIA_PARAM_PREFIXES: &[&str] = &[
+    "response_format",
+    "json_schema",
+    "tools",
+    "tool_choice",
+    "functions",
+    "function_call",
+    "temperature",
+    "top_p",
+    "max_tokens",
+    "max_completion_tokens",
+    "model",
+    "metadata",
+    "reasoning",
+    "thinking",
+    "system",
+    "stop",
+];
+
+const STRUCTURED_COUNT_LIMIT_CODES: &[&str] = &[
+    "image_count_limit_exceeded",
+    "too_many_images",
+    "image_limit_exceeded",
+    "max_images_exceeded",
+];
+
+const STRUCTURED_CONTENT_REJECTION_CODES: &[&str] = &[
+    "invalid_image",
+    "invalid_image_format",
+    "invalid_image_url",
+    "invalid_image_mode",
+    "image_parse_error",
+    "unsupported_image",
+    "image_too_large",
+    "invalid_base64",
 ];
 
 const IMAGE_COUNT_LIMIT_PHRASES: &[&str] = &[
@@ -120,15 +163,25 @@ const IMAGE_CONTENT_PHRASES: &[&str] = &[
     "invalid param, 400 (2013)",
 ];
 
-const IMAGE_URL_FAILURE_TERMS: &[&str] = &[
-    "invalid",
-    "unsupported",
-    "malformed",
-    "decode",
-    "corrupt",
-    "failed to",
-    "could not",
-    "unable to",
+const IMAGE_URL_PHRASES: &[&str] = &[
+    "invalid image_url",
+    "invalid_image_url",
+    "invalid \"image_url\"",
+    "invalid 'image_url'",
+    "invalid `image_url`",
+    "invalid base64 image_url",
+    "image_url is invalid",
+    "image_url invalid",
+    "unsupported image_url",
+    "malformed image_url",
+    "corrupt image_url",
+    "could not download image_url",
+    "failed to download image_url",
+    "unable to download image_url",
+    "could not decode image_url",
+    "failed to decode image_url",
+    "unable to decode image_url",
+    "image_url must be",
 ];
 
 const IMAGE_FORMAT_FAILURE_TERMS: &[&str] = &[
@@ -164,6 +217,7 @@ const IMAGE_GENERAL_FAILURE_TERMS: &[&str] = &[
 enum MediaRejection {
     Content {
         reason: String,
+        normalized_reason: &'static str,
     },
     CountLimit {
         limit: Option<usize>,
@@ -353,17 +407,104 @@ pub(crate) fn image_fingerprint(mime_type: &str, data: &str) -> String {
     hex
 }
 
-fn classify_media_rejection(error: &ProviderError) -> Option<MediaRejection> {
-    if !matches!(
-        error.kind,
-        ErrorKind::InvalidRequest | ErrorKind::AmbiguousRequest
-    ) || tiechui_providers::is_terminal_rejection_message(&error.message)
+fn is_non_media_param(param: &str) -> bool {
+    let lower = param.trim().to_ascii_lowercase();
+    NON_MEDIA_PARAM_PREFIXES.iter().any(|prefix| {
+        lower == *prefix
+            || lower.starts_with(&format!("{prefix}."))
+            || lower.starts_with(&format!("{prefix}["))
+    })
+}
+
+fn is_image_input_param(param: &str) -> bool {
+    let lower = param.trim().to_ascii_lowercase();
+    !lower.is_empty()
+        && !is_non_media_param(&lower)
+        && (lower == "image"
+            || lower == "images"
+            || lower == "image_url"
+            || lower.ends_with(".image")
+            || lower.ends_with(".image_url")
+            || lower.contains(".image.")
+            || lower.contains(".image_url")
+            || lower.contains("image.source"))
+}
+
+fn normalized_content_reason(code: Option<&str>, lower: &str) -> &'static str {
+    if matches!(code, Some("image_too_large"))
+        || lower.contains("too large")
+        || lower.contains("too small")
+        || lower.contains("dimensions")
+        || lower.contains("aspect ratio")
+        || lower.contains("image exceeds")
+        || lower.contains("image size")
     {
+        return "image too large or dimensions unsupported";
+    }
+    if matches!(code, Some("invalid_image_format" | "unsupported_image"))
+        || lower.contains("unsupported")
+        || lower.contains("not support")
+        || lower.contains("not allowed")
+        || lower.contains("media type")
+        || lower.contains("image format")
+    {
+        return "unsupported image format or media type";
+    }
+    if matches!(
+        code,
+        Some(
+            "invalid_image"
+                | "invalid_image_url"
+                | "invalid_image_mode"
+                | "image_parse_error"
+                | "invalid_base64"
+        )
+    ) || lower.contains("decode")
+        || lower.contains("corrupt")
+        || lower.contains("malformed")
+        || lower.contains("invalid base64")
+        || lower.contains("invalid_base64")
+        || lower.contains("invalid image")
+        || lower.contains("could not process")
+        || lower.contains("unable to process")
+        || lower.contains("cannot process")
+    {
+        return "invalid or unreadable image data";
+    }
+    "provider rejected image"
+}
+
+fn classify_media_rejection(error: &ProviderError) -> Option<MediaRejection> {
+    if error.is_terminal_rejection()
+        || !matches!(
+            error.kind,
+            ErrorKind::InvalidRequest | ErrorKind::AmbiguousRequest
+        )
+        || tiechui_providers::is_terminal_rejection_message(&error.message)
+    {
+        return None;
+    }
+    if error.param.as_deref().is_some_and(is_non_media_param) {
         return None;
     }
     let lower = error.message.to_ascii_lowercase();
     if contains_any(&lower, EXCLUDED_NON_MEDIA_PATTERNS) {
         return None;
+    }
+    let code_lower = error.code.as_deref().map(str::to_ascii_lowercase);
+    if let Some(code) = code_lower.as_deref() {
+        if STRUCTURED_COUNT_LIMIT_CODES.contains(&code) {
+            return Some(MediaRejection::CountLimit {
+                limit: parse_image_count_limit(&lower),
+                reason: summarize_reason(&error.message),
+            });
+        }
+        if STRUCTURED_CONTENT_REJECTION_CODES.contains(&code) {
+            return Some(MediaRejection::Content {
+                reason: summarize_reason(&error.message),
+                normalized_reason: normalized_content_reason(Some(code), &lower),
+            });
+        }
     }
     if is_image_count_limit(&lower) {
         return Some(MediaRejection::CountLimit {
@@ -371,9 +512,12 @@ fn classify_media_rejection(error: &ProviderError) -> Option<MediaRejection> {
             reason: summarize_reason(&error.message),
         });
     }
-    if is_image_content_rejection(&lower) {
+    if is_image_content_rejection(&lower)
+        || error.param.as_deref().is_some_and(is_image_input_param)
+    {
         return Some(MediaRejection::Content {
             reason: summarize_reason(&error.message),
+            normalized_reason: normalized_content_reason(code_lower.as_deref(), &lower),
         });
     }
     None
@@ -457,11 +601,12 @@ fn parse_leading_limit(text: &str) -> Option<usize> {
 }
 
 fn is_image_content_rejection(lower: &str) -> bool {
-    contains_any(lower, IMAGE_CONTENT_PHRASES) || matches_image_content_context(lower)
+    contains_any(lower, IMAGE_CONTENT_PHRASES)
+        || contains_any(lower, IMAGE_URL_PHRASES)
+        || matches_image_content_context(lower)
 }
 
 const IMAGE_CONTEXT_RULES: &[(&str, &[&str])] = &[
-    ("image_url", IMAGE_URL_FAILURE_TERMS),
     ("image format", IMAGE_FORMAT_FAILURE_TERMS),
     ("image size", IMAGE_SIZE_FAILURE_TERMS),
     ("image", IMAGE_GENERAL_FAILURE_TERMS),
@@ -490,7 +635,7 @@ fn summarize_reason(message: &str) -> String {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum OmissionKind {
-    Content { reason: String },
+    Content { normalized_reason: &'static str },
     CountLimit,
 }
 
@@ -503,15 +648,17 @@ struct OmittedImage {
 
 #[derive(Debug, Default)]
 pub(crate) struct MediaFallbackState {
+    bound_model: Option<ModelRef>,
     stage: u8,
     omissions: HashMap<ImageSlot, OmittedImage>,
+    last_stage_omitted: Vec<OmittedImage>,
     last_sent: Vec<OutboundImage>,
     learned_count_limit: Option<usize>,
     count_limit_exceeded_again: bool,
 }
 
 impl MediaFallbackState {
-    pub(crate) fn reset(&mut self) {
+    pub(crate) fn reset_slots(&mut self) {
         *self = Self::default();
     }
 
@@ -521,6 +668,14 @@ impl MediaFallbackState {
         model: &ModelRef,
         cache: &RejectedMediaCache,
     ) -> usize {
+        if self
+            .bound_model
+            .as_ref()
+            .is_some_and(|bound| bound != model)
+        {
+            self.reset_slots();
+        }
+        self.bound_model = Some(model.clone());
         let images = collect_outbound_images(messages);
         if images.is_empty() {
             self.last_sent.clear();
@@ -538,14 +693,22 @@ impl MediaFallbackState {
     }
 
     fn apply_active_omissions(
-        &self,
+        &mut self,
         images: &[OutboundImage],
         replacements: &mut HashMap<ImageSlot, String>,
     ) {
+        let mut stale_slots = Vec::new();
         for image in images {
             if let Some(omitted) = self.omissions.get(&image.slot) {
-                replacements.insert(image.slot, omitted.placeholder.clone());
+                if omitted.fingerprint == image.fingerprint {
+                    replacements.insert(image.slot, omitted.placeholder.clone());
+                } else {
+                    stale_slots.push(image.slot);
+                }
             }
+        }
+        for slot in stale_slots {
+            self.omissions.remove(&slot);
         }
     }
 
@@ -555,16 +718,23 @@ impl MediaFallbackState {
         model: &ModelRef,
         cache: &RejectedMediaCache,
     ) -> bool {
-        if self.stage >= MAX_MEDIA_FALLBACK_STAGES || self.last_sent.is_empty() {
+        if self
+            .bound_model
+            .as_ref()
+            .is_some_and(|bound| bound != model)
+            || self.stage >= MAX_MEDIA_FALLBACK_STAGES
+            || self.last_sent.is_empty()
+        {
             return false;
         }
         let Some(rejection) = classify_media_rejection(error) else {
             return false;
         };
         let selected = match rejection {
-            MediaRejection::Content { reason } => {
-                self.select_content_omissions(&reason, model, cache)
-            }
+            MediaRejection::Content {
+                reason,
+                normalized_reason,
+            } => self.select_content_omissions(&reason, normalized_reason, model, cache),
             MediaRejection::CountLimit { limit, reason } => {
                 self.select_count_omissions(limit, &reason)
             }
@@ -572,6 +742,10 @@ impl MediaFallbackState {
         if selected.is_empty() {
             return false;
         }
+        self.last_stage_omitted = selected
+            .iter()
+            .map(|(_, omitted)| omitted.clone())
+            .collect();
         for (slot, omitted) in selected {
             self.omissions.insert(slot, omitted);
         }
@@ -582,6 +756,7 @@ impl MediaFallbackState {
     fn select_content_omissions(
         &self,
         reason: &str,
+        normalized_reason: &'static str,
         model: &ModelRef,
         cache: &RejectedMediaCache,
     ) -> Vec<(ImageSlot, OmittedImage)> {
@@ -608,9 +783,7 @@ impl MediaFallbackState {
                     OmittedImage {
                         fingerprint: img.fingerprint.clone(),
                         placeholder: content_rejection_placeholder(img.path.as_deref(), reason),
-                        kind: OmissionKind::Content {
-                            reason: reason.to_owned(),
-                        },
+                        kind: OmissionKind::Content { normalized_reason },
                     },
                 )
             })
@@ -661,22 +834,41 @@ impl MediaFallbackState {
     }
 
     pub(crate) fn record_success(&self, model: &ModelRef, cache: &RejectedMediaCache) {
+        if self
+            .bound_model
+            .as_ref()
+            .is_some_and(|bound| bound != model)
+        {
+            return;
+        }
         for image in &self.last_sent {
             cache.record_accepted(model, image.fingerprint.clone());
         }
         if self.stage == 0 {
             return;
         }
-        for omitted in self.omissions.values() {
-            if let OmissionKind::Content { reason } = &omitted.kind {
-                cache.record_rejected(model, omitted.fingerprint.clone(), reason.clone());
-            }
+        // Only write to the process-wide rejected LRU when the final stage that resolved the
+        // failure stripped a single unique image fingerprint (definitive attribution).
+        if let Some((fingerprint, normalized_reason)) = self.definitive_rejected_image() {
+            cache.record_rejected(model, fingerprint, normalized_reason.to_owned());
         }
         if let Some(limit) = self.learned_count_limit
             && !self.count_limit_exceeded_again
         {
             cache.record_count_limit(model, limit);
         }
+    }
+
+    fn definitive_rejected_image(&self) -> Option<(String, &'static str)> {
+        let first = self.last_stage_omitted.first()?;
+        let OmissionKind::Content { normalized_reason } = first.kind else {
+            return None;
+        };
+        let single_fingerprint = self.last_stage_omitted.iter().all(|omitted| {
+            matches!(omitted.kind, OmissionKind::Content { .. })
+                && omitted.fingerprint == first.fingerprint
+        });
+        single_fingerprint.then(|| (first.fingerprint.clone(), normalized_reason))
     }
 }
 
@@ -957,11 +1149,7 @@ mod tests {
     }
 
     fn err(kind: ErrorKind, message: &str) -> ProviderError {
-        ProviderError {
-            kind,
-            message: message.into(),
-            retry_after: None,
-        }
+        ProviderError::new(kind, message)
     }
 
     fn text(s: &str) -> Content {
@@ -1252,13 +1440,25 @@ mod tests {
         assert!(!fallback.advance_on_rejection(&rejection, &m, &cache));
         fallback.record_success(&m, &cache);
 
+        // Only BAD_USER_IMG had definitive single-image attribution (failed alone in req2,
+        // succeeded when removed in req3); BAD_TOOL_IMG is NOT poisoned globally.
+        assert!(matches!(
+            cache.verdict(&m, &image_fingerprint("image/png", "BAD_USER_IMG")),
+            Some(MediaVerdict::Rejected { ref reason })
+                if reason == "invalid or unreadable image data"
+        ));
+        assert_eq!(
+            cache.verdict(&m, &image_fingerprint("image/png", "BAD_TOOL_IMG")),
+            None
+        );
+
         let mut next_turn_fallback = MediaFallbackState::default();
         let mut next_req = original;
         assert_eq!(
             next_turn_fallback.prepare_outbound(&mut next_req, &m, &cache),
-            2
+            1
         );
-        assert_eq!(count_images(&next_req), 0);
+        assert_eq!(count_images(&next_req), 1);
     }
 
     #[test]
@@ -1407,5 +1607,117 @@ mod tests {
             panic!("expected placeholder text");
         };
         assert!(note.contains("docs/err.png"), "note={note}");
+    }
+
+    #[test]
+    fn structured_terminal_rejection_non_media_param_and_response_format_never_trigger_fallback() {
+        let policy_invalid_img = ProviderError::new(ErrorKind::InvalidRequest, "Invalid image")
+            .with_code("content_policy_violation")
+            .with_terminal_rejection(tiechui_providers::TerminalRejection::ContentPolicy);
+        assert_eq!(classify_media_rejection(&policy_invalid_img), None);
+
+        let response_format_err = err(
+            ErrorKind::InvalidRequest,
+            r#"Invalid response_format property "image_url""#,
+        );
+        assert_eq!(classify_media_rejection(&response_format_err), None);
+
+        let non_media_param = ProviderError::new(ErrorKind::InvalidRequest, "Invalid image_url")
+            .with_param("response_format");
+        assert_eq!(classify_media_rejection(&non_media_param), None);
+
+        // Structured media code still triggers even with a generic message.
+        let structured_code =
+            ProviderError::new(ErrorKind::InvalidRequest, "Bad request").with_code("invalid_image");
+        assert!(matches!(
+            classify_media_rejection(&structured_code),
+            Some(MediaRejection::Content {
+                normalized_reason: "invalid or unreadable image data",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn batch_stripping_stays_request_local_and_global_cache_stores_normalized_reason() {
+        let cache = RejectedMediaCache::new(16);
+        let m = model("mock", "alpha");
+        let rejection = err(
+            ErrorKind::InvalidRequest,
+            "Invalid image data: trace_id=secret-session-A-999",
+        );
+
+        // 3 images: stage 0 strips IMG_3 (still fails), stage 1 strips [IMG_1, IMG_2] as a batch.
+        // Neither IMG_1, IMG_2, nor IMG_3 has definitive single-image attribution.
+        let three = numbered_png_messages(3);
+        let mut batch_fb = MediaFallbackState::default();
+        let mut r0 = three.clone();
+        batch_fb.prepare_outbound(&mut r0, &m, &cache);
+        assert!(batch_fb.advance_on_rejection(&rejection, &m, &cache));
+        let mut r1 = three.clone();
+        batch_fb.prepare_outbound(&mut r1, &m, &cache);
+        assert!(batch_fb.advance_on_rejection(&rejection, &m, &cache));
+        let mut r2 = three.clone();
+        batch_fb.prepare_outbound(&mut r2, &m, &cache);
+        assert_eq!(count_images(&r2), 0);
+        batch_fb.record_success(&m, &cache);
+        for i in 1..=3 {
+            assert_eq!(
+                cache.verdict(&m, &image_fingerprint("image/png", &format!("IMG_{i}"))),
+                None,
+                "batch-stripped IMG_{i} must not poison global LRU"
+            );
+        }
+
+        // Single-image rejection writes normalized reason only, never leaking raw upstream trace_id.
+        let single = vec![user(vec![image("image/png", "SOLO_BAD")])];
+        let mut solo_fb = MediaFallbackState::default();
+        let mut s0 = single.clone();
+        solo_fb.prepare_outbound(&mut s0, &m, &cache);
+        assert!(solo_fb.advance_on_rejection(&rejection, &m, &cache));
+        let mut s1 = single.clone();
+        solo_fb.prepare_outbound(&mut s1, &m, &cache);
+        solo_fb.record_success(&m, &cache);
+
+        let mut other_session = MediaFallbackState::default();
+        let mut s_next = single;
+        assert_eq!(other_session.prepare_outbound(&mut s_next, &m, &cache), 1);
+        let Content::Text { text: note, .. } = &s_next[0].content[0] else {
+            panic!("expected remembered placeholder");
+        };
+        assert!(note.contains("invalid or unreadable image data"), "{note}");
+        assert!(!note.contains("secret-session-A-999"), "{note}");
+    }
+
+    #[test]
+    fn active_omissions_check_fingerprint_and_reset_when_model_changes() {
+        let cache = RejectedMediaCache::new(16);
+        let m1 = model("mock", "alpha");
+        let m2 = model("mock", "beta");
+        let rejection = err(ErrorKind::InvalidRequest, "Could not decode image");
+
+        let mut fb = MediaFallbackState::default();
+        let mut req1 = vec![user(vec![image("image/png", "OLD_BAD")])];
+        fb.prepare_outbound(&mut req1, &m1, &cache);
+        assert!(fb.advance_on_rejection(&rejection, &m1, &cache));
+
+        // Same slot, different fingerprint (e.g. extension replaced the image): must NOT inherit old placeholder.
+        let mut replaced = vec![user(vec![image("image/png", "NEW_GOOD")])];
+        assert_eq!(fb.prepare_outbound(&mut replaced, &m1, &cache), 0);
+        assert_eq!(count_images(&replaced), 1);
+
+        // Switching model resets bound state and never records old model's verdict under new model.
+        let mut req_a = vec![user(vec![image("image/png", "MODEL_A_BAD")])];
+        let mut fb2 = MediaFallbackState::default();
+        fb2.prepare_outbound(&mut req_a, &m1, &cache);
+        assert!(fb2.advance_on_rejection(&rejection, &m1, &cache));
+        fb2.record_success(&m2, &cache);
+        assert_eq!(
+            cache.verdict(&m2, &image_fingerprint("image/png", "MODEL_A_BAD")),
+            None
+        );
+        let mut req_b = vec![user(vec![image("image/png", "MODEL_A_BAD")])];
+        assert_eq!(fb2.prepare_outbound(&mut req_b, &m2, &cache), 0);
+        assert_eq!(count_images(&req_b), 1);
     }
 }
