@@ -665,19 +665,46 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn doctor_accepts_valid_ptc_store_and_empty_ptc_dir() {
+    struct PtcProfile {
+        root: tempfile::TempDir,
+        profile: PathBuf,
+        ptc: PathBuf,
+        cancel: CancellationToken,
+    }
+
+    #[cfg(unix)]
+    impl PtcProfile {
+        fn inspect(&self) -> Vec<String> {
+            inspect(self.root.path(), false, &self.profile, &self.cancel)
+                .unwrap()
+                .0
+        }
+    }
+
+    #[cfg(unix)]
+    fn setup_ptc_profile() -> PtcProfile {
         let root = tempfile::tempdir().unwrap();
         let profile = root.path().join("profile");
         let state = profile.join("state");
         let ptc = state.join("ptc");
-        let session = ptc.join("session-1");
         make_dir_0700(&profile);
         make_dir_0700(&state);
         make_dir_0700(&ptc);
+        PtcProfile {
+            root,
+            profile,
+            ptc,
+            cancel: CancellationToken::new(),
+        }
+    }
 
-        let cancel = CancellationToken::new();
-        let (findings, _) = inspect(root.path(), false, &profile, &cancel).unwrap();
+    #[cfg(unix)]
+    #[test]
+    fn doctor_accepts_valid_ptc_store_and_empty_ptc_dir() {
+        let fixture = setup_ptc_profile();
+        let session = fixture.ptc.join("session-1");
+
+        let findings = fixture.inspect();
         assert!(findings.is_empty(), "{findings:?}");
 
         make_dir_0700(&session);
@@ -686,11 +713,11 @@ mod tests {
             "{\"op\":\"set\",\"key\":\"summary\",\"value\":{\"count\":42}}\n\
              {\"op\":\"del\",\"key\":\"old\"}\n",
         );
-        let (findings, _) = inspect(root.path(), false, &profile, &cancel).unwrap();
+        let findings = fixture.inspect();
         assert!(findings.is_empty(), "{findings:?}");
 
         write_file_0600(&session.join("store.jsonl"), "");
-        let (findings, _) = inspect(root.path(), false, &profile, &cancel).unwrap();
+        let findings = fixture.inspect();
         assert!(findings.is_empty(), "{findings:?}");
     }
 
@@ -698,21 +725,14 @@ mod tests {
     #[test]
     fn doctor_rejects_bad_ptc_modes_unexpected_files_and_corrupt_jsonl() {
         use std::os::unix::fs::PermissionsExt;
-        let root = tempfile::tempdir().unwrap();
-        let profile = root.path().join("profile");
-        let state = profile.join("state");
-        let ptc = state.join("ptc");
-        let session = ptc.join("session-1");
-        make_dir_0700(&profile);
-        make_dir_0700(&state);
-        make_dir_0700(&ptc);
+        let fixture = setup_ptc_profile();
+        let session = fixture.ptc.join("session-1");
         make_dir_0700(&session);
         let store_file = session.join("store.jsonl");
         write_file_0600(&store_file, "{\"op\":\"set\",\"key\":\"a\",\"value\":1}\n");
 
         fs::set_permissions(&store_file, fs::Permissions::from_mode(0o644)).unwrap();
-        let cancel = CancellationToken::new();
-        let (findings, _) = inspect(root.path(), false, &profile, &cancel).unwrap();
+        let findings = fixture.inspect();
         assert!(
             findings
                 .iter()
@@ -722,7 +742,7 @@ mod tests {
 
         fs::set_permissions(&store_file, fs::Permissions::from_mode(0o600)).unwrap();
         write_file_0600(&store_file, "{\"op\":\"set\",\"key\":\"a\"");
-        let (findings, _) = inspect(root.path(), false, &profile, &cancel).unwrap();
+        let findings = fixture.inspect();
         assert!(
             findings
                 .iter()
@@ -733,16 +753,16 @@ mod tests {
         write_file_0600(&store_file, "{\"op\":\"set\",\"key\":\"a\",\"value\":1}\n");
         let extra = session.join("extra.txt");
         write_file_0600(&extra, "nope");
-        let (findings, _) = inspect(root.path(), false, &profile, &cancel).unwrap();
+        let findings = fixture.inspect();
         assert!(
             findings.iter().any(|f| f.contains("unexpected file")),
             "{findings:?}"
         );
         fs::remove_file(&extra).unwrap();
 
-        let stray = ptc.join("stray.txt");
+        let stray = fixture.ptc.join("stray.txt");
         write_file_0600(&stray, "nope");
-        let (findings, _) = inspect(root.path(), false, &profile, &cancel).unwrap();
+        let findings = fixture.inspect();
         assert!(
             findings.iter().any(|f| f.contains("unexpected file")),
             "{findings:?}"
@@ -753,22 +773,15 @@ mod tests {
     #[test]
     fn doctor_rejects_ptc_symlinks() {
         use std::os::unix::fs::symlink;
-        let root = tempfile::tempdir().unwrap();
-        let outside = root.path().join("outside.jsonl");
+        let fixture = setup_ptc_profile();
+        let outside = fixture.root.path().join("outside.jsonl");
         write_file_0600(&outside, "{\"op\":\"set\",\"key\":\"a\",\"value\":1}\n");
 
-        let profile = root.path().join("profile");
-        let state = profile.join("state");
-        let ptc = state.join("ptc");
-        let session = ptc.join("session-1");
-        make_dir_0700(&profile);
-        make_dir_0700(&state);
-        make_dir_0700(&ptc);
+        let session = fixture.ptc.join("session-1");
         make_dir_0700(&session);
         symlink(&outside, session.join("store.jsonl")).unwrap();
 
-        let cancel = CancellationToken::new();
-        let (findings, _) = inspect(root.path(), false, &profile, &cancel).unwrap();
+        let findings = fixture.inspect();
         assert!(
             findings
                 .iter()
@@ -777,8 +790,8 @@ mod tests {
         );
 
         fs::remove_file(session.join("store.jsonl")).unwrap();
-        symlink(root.path(), ptc.join("session-link")).unwrap();
-        let (findings, _) = inspect(root.path(), false, &profile, &cancel).unwrap();
+        symlink(fixture.root.path(), fixture.ptc.join("session-link")).unwrap();
+        let findings = fixture.inspect();
         assert!(
             findings
                 .iter()
@@ -791,22 +804,15 @@ mod tests {
     #[test]
     fn doctor_validates_ptc_state_lock_file() {
         use std::os::unix::fs::{PermissionsExt, symlink};
-        let root = tempfile::tempdir().unwrap();
-        let profile = root.path().join("profile");
-        let state = profile.join("state");
-        let ptc = state.join("ptc");
-        make_dir_0700(&profile);
-        make_dir_0700(&state);
-        make_dir_0700(&ptc);
+        let fixture = setup_ptc_profile();
 
-        let lock = ptc.join(".lock");
+        let lock = fixture.ptc.join(".lock");
         write_file_0600(&lock, "");
-        let cancel = CancellationToken::new();
-        let (findings, _) = inspect(root.path(), false, &profile, &cancel).unwrap();
+        let findings = fixture.inspect();
         assert!(findings.is_empty(), "{findings:?}");
 
         fs::set_permissions(&lock, fs::Permissions::from_mode(0o644)).unwrap();
-        let (findings, _) = inspect(root.path(), false, &profile, &cancel).unwrap();
+        let findings = fixture.inspect();
         assert!(
             findings
                 .iter()
@@ -815,10 +821,10 @@ mod tests {
         );
 
         fs::remove_file(&lock).unwrap();
-        let outside = root.path().join("outside.lock");
+        let outside = fixture.root.path().join("outside.lock");
         write_file_0600(&outside, "");
         symlink(&outside, &lock).unwrap();
-        let (findings, _) = inspect(root.path(), false, &profile, &cancel).unwrap();
+        let findings = fixture.inspect();
         assert!(
             findings
                 .iter()
@@ -828,7 +834,7 @@ mod tests {
 
         fs::remove_file(&lock).unwrap();
         make_dir_0700(&lock);
-        let (findings, _) = inspect(root.path(), false, &profile, &cancel).unwrap();
+        let findings = fixture.inspect();
         assert!(
             findings
                 .iter()

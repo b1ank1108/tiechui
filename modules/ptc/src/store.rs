@@ -58,9 +58,7 @@ impl SessionStore {
         persist_set(&state_root, &self.session_id, key, value, &line)
     }
 
-    pub(crate) fn get(&self, key: &str) -> Result<Option<String>, ToolError> {
-        validate_session_id(&self.session_id)?;
-        validate_key(key)?;
+    fn read_store_if_exists(&self) -> Result<Option<ParsedStore>, ToolError> {
         let state_root = self.resolve_root()?;
         let _guard = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Some((_file_lock, session_dir)) = lock_existing_session(&state_root, &self.session_id)?
@@ -70,7 +68,15 @@ impl SessionStore {
         let Some(store_file) = existing_store_file_in(&session_dir)? else {
             return Ok(None);
         };
-        let parsed = read_and_parse(&store_file, false)?;
+        read_and_parse(&store_file, false).map(Some)
+    }
+
+    pub(crate) fn get(&self, key: &str) -> Result<Option<String>, ToolError> {
+        validate_session_id(&self.session_id)?;
+        validate_key(key)?;
+        let Some(parsed) = self.read_store_if_exists()? else {
+            return Ok(None);
+        };
         parsed
             .entries
             .get(key)
@@ -80,16 +86,9 @@ impl SessionStore {
 
     pub(crate) fn keys(&self) -> Result<Vec<String>, ToolError> {
         validate_session_id(&self.session_id)?;
-        let state_root = self.resolve_root()?;
-        let _guard = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let Some((_file_lock, session_dir)) = lock_existing_session(&state_root, &self.session_id)?
-        else {
+        let Some(parsed) = self.read_store_if_exists()? else {
             return Ok(Vec::new());
         };
-        let Some(store_file) = existing_store_file_in(&session_dir)? else {
-            return Ok(Vec::new());
-        };
-        let parsed = read_and_parse(&store_file, false)?;
         Ok(parsed.entries.into_keys().collect())
     }
 

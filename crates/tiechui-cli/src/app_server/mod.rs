@@ -4631,43 +4631,39 @@ pub(super) mod tests {
         client.close().await;
     }
 
+    fn create_session_file(
+        home: &Path,
+        work: &Path,
+        cancel: &CancellationToken,
+    ) -> (String, PathBuf) {
+        let session = SessionStore::create(home, work, cancel).unwrap();
+        (session.header().id.clone(), session.path().to_path_buf())
+    }
+
     #[test]
     fn move_session_to_trash_removes_ptc_store_and_tolerates_missing_store() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("home");
-        let work = dir.path().join("work");
-        std::fs::create_dir_all(&home).unwrap();
-        std::fs::create_dir_all(&work).unwrap();
         let cancel = CancellationToken::new();
+        let root = tempfile::tempdir().unwrap();
+        let (home, work) = (root.path().join("home"), root.path().join("work"));
+        for path in [&home, &work] {
+            std::fs::create_dir_all(path).unwrap();
+        }
 
-        let with_ptc = SessionStore::create(&home, &work, &cancel).unwrap();
-        let with_ptc_id = with_ptc.header().id.clone();
-        let with_ptc_path = with_ptc.path().to_path_buf();
-        drop(with_ptc);
-
-        let sibling = SessionStore::create(&home, &work, &cancel).unwrap();
-        let sibling_id = sibling.header().id.clone();
-        drop(sibling);
-
-        let without_ptc = SessionStore::create(&home, &work, &cancel).unwrap();
-        let without_ptc_path = without_ptc.path().to_path_buf();
-        drop(without_ptc);
+        let (with_ptc_id, with_ptc_path) = create_session_file(&home, &work, &cancel);
+        let (sibling_id, _) = create_session_file(&home, &work, &cancel);
+        let (_, without_ptc_path) = create_session_file(&home, &work, &cancel);
 
         let ptc_root = home.join("state").join("ptc");
         let with_ptc_dir = ptc_root.join(&with_ptc_id);
         let sibling_dir = ptc_root.join(&sibling_id);
-        std::fs::create_dir_all(&with_ptc_dir).unwrap();
-        std::fs::create_dir_all(&sibling_dir).unwrap();
-        std::fs::write(
-            with_ptc_dir.join("store.jsonl"),
-            "{\"op\":\"set\",\"key\":\"k\",\"value\":1}\n",
-        )
-        .unwrap();
-        std::fs::write(
-            sibling_dir.join("store.jsonl"),
-            "{\"op\":\"set\",\"key\":\"k\",\"value\":2}\n",
-        )
-        .unwrap();
+        for (dir, value) in [(&with_ptc_dir, 1), (&sibling_dir, 2)] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(
+                dir.join("store.jsonl"),
+                format!("{{\"op\":\"set\",\"key\":\"k\",\"value\":{value}}}\n"),
+            )
+            .unwrap();
+        }
 
         let moved = move_session_to_trash(&home, &with_ptc_path, &cancel).unwrap();
         assert!(moved.is_file());

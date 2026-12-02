@@ -661,49 +661,105 @@ impl rmcp::ServerHandler for StructuredMcpServer {
     }
 }
 
-#[tokio::test]
-async fn mcp_structured_content_passes_js_object_without_duplicate_json_text() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let service = rmcp::transport::streamable_http_server::StreamableHttpService::new(
-        || Ok(StructuredMcpServer),
-        Arc::new(
-            rmcp::transport::streamable_http_server::session::local::LocalSessionManager::default(),
-        ),
-        Default::default(),
-    );
-    let server = tokio::spawn(async move {
-        axum::serve(listener, axum::Router::new().nest_service("/mcp", service))
-            .await
-            .unwrap();
-    });
-    let stop = CancellationToken::new();
-    let module = McpModule::start(
-        vec![McpServerDefinition {
+struct StructuredMcpFixture {
+    registry: Arc<Registry>,
+    stop: CancellationToken,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl StructuredMcpFixture {
+    async fn start() -> Self {
+        use rmcp::transport::streamable_http_server::{
+            StreamableHttpService, session::local::LocalSessionManager,
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let sessions = Arc::new(LocalSessionManager::default());
+        let service =
+            StreamableHttpService::new(|| Ok(StructuredMcpServer), sessions, Default::default());
+        let router = axum::Router::new().nest_service("/mcp", service);
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+
+        let stop = CancellationToken::new();
+        let config = McpServerConfig {
+            url: Some(url),
+            ..Default::default()
+        };
+        let definition = McpServerDefinition {
             name: "structured".into(),
             origin: McpOrigin::Extension("test".into()),
-            config: McpServerConfig {
-                url: Some(format!("http://{address}/mcp")),
-                ..Default::default()
-            },
-        }],
-        std::path::Path::new("."),
-        false,
-        stop.clone(),
-        Arc::new(DeclineElicitation),
-    );
-    module.wait_for_startup(stop.clone()).await;
+            config,
+        };
+        let elicitation = Arc::new(DeclineElicitation);
+        let module = McpModule::start(
+            vec![definition],
+            std::path::Path::new("."),
+            false,
+            stop.clone(),
+            elicitation,
+        );
+        module.wait_for_startup(stop.clone()).await;
 
-    let cwd = std::env::current_dir().unwrap();
+        let mut registry = Registry::default();
+        module
+            .register(&mut registry, &ModuleConfig::default())
+            .unwrap();
+        register(&mut registry);
+        Self {
+            registry: Arc::new(registry),
+            stop,
+            server,
+        }
+    }
+}
+
+impl Drop for StructuredMcpFixture {
+    fn drop(&mut self) {
+        self.stop.cancel();
+        self.server.abort();
+    }
+}
+
+fn builtin_registry(ptc_home: Option<&std::path::Path>) -> Registry {
     let mut registry = Registry::default();
-    module
-        .register(&mut registry, &ModuleConfig::default())
+    tiechui_module_editing::EditingModule
+        .register_child(&mut registry, &ModuleConfig::default())
         .unwrap();
-    register(&mut registry);
-    let registry = Arc::new(registry);
+    registry
+        .register_tool(Arc::new(tiechui_tools::BashTool::default()))
+        .unwrap();
+    if let Some(home) = ptc_home {
+        PtcModule::for_home(home)
+            .register(&mut registry, &ModuleConfig::default())
+            .unwrap();
+    }
+    registry
+}
+
+fn make_actor_config(registry: Registry) -> SessionConfig {
+    SessionConfig {
+        registry,
+        model: origin("a"),
+        providers: BTreeMap::new(),
+        retry: Arc::new(BoundedRetry::default()),
+        compaction: Default::default(),
+        session: Default::default(),
+        thinking: None,
+        interactions: None,
+        epoch: SessionEpoch(0),
+        short_cache: false,
+    }
+}
+
+#[tokio::test]
+async fn mcp_structured_content_passes_js_object_without_duplicate_json_text() {
+    let fixture = StructuredMcpFixture::start().await;
+    let cwd = std::env::current_dir().unwrap();
 
     let direct = execute(
-        registry.clone(),
+        fixture.registry.clone(),
         call_tool("direct", "mcp__structured__list", json!({})),
         &cwd,
     )
@@ -714,7 +770,7 @@ async fn mcp_structured_content_passes_js_object_without_duplicate_json_text() {
     assert!(envelope.get("content").is_none());
 
     let output = execute(
-        registry.clone(),
+        fixture.registry.clone(),
         program(
             "const r = await tools.mcp__structured__list({}); \
              return { len: r.items.length, direct: r };",
@@ -732,7 +788,7 @@ async fn mcp_structured_content_passes_js_object_without_duplicate_json_text() {
     assert!(!body.contains("\"content\""), "{body}");
 
     let annotated = execute(
-        registry,
+        fixture.registry.clone(),
         program(
             "const r = await tools.mcp__structured__annotated({}); \
              return { len: r.structuredContent.items.length, note: r.content[0].text };",
@@ -747,60 +803,29 @@ async fn mcp_structured_content_passes_js_object_without_duplicate_json_text() {
         serde_json::from_str::<serde_json::Value>(body).unwrap(),
         json!({ "len": 3, "note": "Found 3 items." })
     );
-
-    stop.cancel();
-    server.abort();
 }
 
 #[tokio::test]
 async fn session_actor_visible_tools_attaches_all_tools_signatures_only_when_ptc_registered() {
-    let dir = tempfile::tempdir().unwrap();
-    let home = dir.path().join("home");
-    let cwd = dir.path().join("work");
-    std::fs::create_dir_all(&home).unwrap();
-    std::fs::create_dir_all(&cwd).unwrap();
-    let cancel = CancellationToken::new();
-
-    let build_registry = |with_ptc: bool| {
-        let mut registry = Registry::default();
-        tiechui_module_editing::EditingModule
-            .register_child(&mut registry, &ModuleConfig::default())
-            .unwrap();
-        registry
-            .register_tool(Arc::new(tiechui_tools::BashTool::default()))
-            .unwrap();
-        if with_ptc {
-            PtcModule::for_home(&home)
-                .register(&mut registry, &ModuleConfig::default())
-                .unwrap();
-        }
-        registry
-    };
+    let sandbox = tempfile::tempdir().unwrap();
+    let (home, cwd) = (sandbox.path().join("home"), sandbox.path().join("work"));
+    for dir in [&home, &cwd] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
 
     let make_actor = |registry: Registry| {
+        let cancel = CancellationToken::new();
         let store = SessionStore::create(&home, &cwd, &cancel).unwrap();
-        let config = SessionConfig {
-            compaction: Default::default(),
-            session: Default::default(),
-            model: origin("a"),
-            thinking: None,
-            providers: BTreeMap::new(),
-            registry,
-            retry: Arc::new(BoundedRetry::default()),
-            interactions: None,
-            epoch: SessionEpoch(0),
-            short_cache: false,
-        };
-        let (actor, _tx, _rx, _state) = SessionActor::new(
+        SessionActor::new(
             store,
-            config,
+            make_actor_config(registry),
             actors::ActorOverrides::default(),
-            cancel.clone(),
-        );
-        actor
+            cancel,
+        )
+        .0
     };
 
-    let without_registry = build_registry(false);
+    let without_registry = builtin_registry(None);
     assert!(without_registry.tool_transforms().is_empty());
     let without_actor = make_actor(without_registry);
     let without_specs = without_actor.visible_tools();
@@ -811,7 +836,7 @@ async fn session_actor_visible_tools_attaches_all_tools_signatures_only_when_ptc
             .all(|spec| spec.name != "run_code" && !spec.description.contains("ALL_TOOLS"))
     );
 
-    let with_registry = build_registry(true);
+    let with_registry = builtin_registry(Some(&home));
     assert_eq!(with_registry.tool_transforms().len(), 1);
     let with_actor = make_actor(with_registry);
     let with_specs = with_actor.visible_tools();

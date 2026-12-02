@@ -123,20 +123,66 @@ struct Harness {
     updates: Arc<Mutex<Vec<ToolUpdate>>>,
     temp: TestTempDir,
 }
+fn make_test_context(
+    registry: Registry,
+    updates: Arc<Mutex<Vec<ToolUpdate>>>,
+    epoch: SessionEpoch,
+    thread_id: &str,
+) -> ToolContext {
+    ToolContext {
+        invoker: Some(Arc::new(Invoker { registry })),
+        branch: Default::default(),
+        parent_session: None,
+        cwd: ".".into(),
+        cancel: CancellationToken::new(),
+        updates: Arc::new(move |update| updates.lock().unwrap().push(update)),
+        append_entry: Arc::new(|_| Ok(())),
+        epoch,
+        scope: ExecutionScope {
+            thread_id: ThreadId(thread_id.into()),
+            turn_id: TurnId("turn".into()),
+        },
+        origin: Default::default(),
+    }
+}
+
 impl Harness {
-    fn new() -> Self {
+    fn with_tools(extra: Vec<Arc<dyn Tool>>, budget: Duration) -> Self {
         let temp = TestTempDir::new();
         let store_root = temp.path().join("state").join("ptc");
         let mut registry = Registry::default();
         PtcModule::default()
             .register(&mut registry, &ModuleConfig::default())
             .unwrap();
+        for tool in extra {
+            registry.register_tool(tool).unwrap();
+        }
+        let tool = RunCode {
+            spec: registry.tools().get("run_code").unwrap().spec().clone(),
+            budget,
+            store_root: Some(store_root),
+        };
+        let updates = Arc::new(Mutex::new(vec![]));
+        let ctx = make_test_context(registry, updates.clone(), SessionEpoch(3), "test");
+        Self {
+            tool,
+            active: Arc::new(AtomicUsize::new(0)),
+            peak: Arc::new(AtomicUsize::new(0)),
+            settled: Arc::new(AtomicUsize::new(0)),
+            updates,
+            temp,
+            ctx,
+        }
+    }
+
+    fn new() -> Self {
         let active = Arc::new(AtomicUsize::new(0));
         let peak = Arc::new(AtomicUsize::new(0));
         let settled = Arc::new(AtomicUsize::new(0));
-        for name in ["read", "ask"] {
-            registry
-                .register_tool(Arc::new(Fixture {
+        let tools = ["read", "ask"]
+            .into_iter()
+            .map(|name| -> Arc<dyn Tool> {
+                Arc::new(Fixture {
                     spec: ToolSpec {
                         name: name.into(),
                         description: String::new(),
@@ -145,39 +191,14 @@ impl Harness {
                     active: active.clone(),
                     peak: peak.clone(),
                     settled: settled.clone(),
-                }))
-                .unwrap();
-        }
-        let tool = RunCode {
-            spec: registry.tools().get("run_code").unwrap().spec().clone(),
-            budget: Duration::from_millis(100),
-            store_root: Some(store_root),
-        };
-        let updates = Arc::new(Mutex::new(vec![]));
-        let captured = updates.clone();
-        Self {
-            tool,
-            active,
-            peak,
-            settled,
-            updates,
-            temp,
-            ctx: ToolContext {
-                invoker: Some(Arc::new(Invoker { registry })),
-                branch: Default::default(),
-                parent_session: None,
-                cwd: ".".into(),
-                cancel: CancellationToken::new(),
-                updates: Arc::new(move |update| captured.lock().unwrap().push(update)),
-                append_entry: Arc::new(|_| Ok(())),
-                epoch: SessionEpoch(3),
-                scope: ExecutionScope {
-                    thread_id: ThreadId("test".into()),
-                    turn_id: TurnId("turn".into()),
-                },
-                origin: Default::default(),
-            },
-        }
+                })
+            })
+            .collect();
+        let mut harness = Self::with_tools(tools, Duration::from_millis(100));
+        harness.active = active;
+        harness.peak = peak;
+        harness.settled = settled;
+        harness
     }
     fn home(&self) -> &Path {
         self.temp.path()
@@ -831,6 +852,21 @@ async fn store_rejects_symlinks_at_every_traversed_level() {
 }
 
 #[cfg(unix)]
+fn assert_ptc_permissions(dirs: &[&Path], store_file: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    for dir in dirs {
+        let mode = fs::symlink_metadata(dir).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o700, "dir {}", dir.display());
+    }
+    let file_mode = fs::symlink_metadata(store_file)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o7777;
+    assert_eq!(file_mode, 0o600);
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn store_enforces_unix_0700_dirs_and_0600_file_permissions() {
     use std::os::unix::fs::PermissionsExt;
@@ -843,36 +879,12 @@ async fn store_enforces_unix_0700_dirs_and_0600_file_permissions() {
     let session_dir = ptc_dir.join("test");
     let store_file = session_dir.join("store.jsonl");
 
-    for dir in [&state_dir, &ptc_dir, &session_dir] {
-        let mode = fs::symlink_metadata(dir).unwrap().permissions().mode() & 0o7777;
-        assert_eq!(mode, 0o700, "dir {}", dir.display());
-    }
-    let file_mode = fs::symlink_metadata(&store_file)
-        .unwrap()
-        .permissions()
-        .mode()
-        & 0o7777;
-    assert_eq!(file_mode, 0o600);
+    assert_ptc_permissions(&[&state_dir, &ptc_dir, &session_dir], &store_file);
 
     fs::set_permissions(&session_dir, fs::Permissions::from_mode(0o755)).unwrap();
     fs::set_permissions(&store_file, fs::Permissions::from_mode(0o644)).unwrap();
     assert!(!h.run("store('k2', 2);").await.is_error);
-    assert_eq!(
-        fs::symlink_metadata(&session_dir)
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o7777,
-        0o700
-    );
-    assert_eq!(
-        fs::symlink_metadata(&store_file)
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o7777,
-        0o600
-    );
+    assert_ptc_permissions(&[&session_dir], &store_file);
 }
 
 #[tokio::test]
@@ -1012,16 +1024,7 @@ async fn store_delete_tightens_loosened_session_dir_and_file_permissions() {
     let res = h.run("return storeDelete('k');").await;
     assert!(!res.is_error, "{res:?}");
     assert!(output::text(&res).starts_with("true\n"));
-    for dir in [&ptc_dir, &session_dir] {
-        let mode = fs::symlink_metadata(dir).unwrap().permissions().mode() & 0o7777;
-        assert_eq!(mode, 0o700, "dir {}", dir.display());
-    }
-    let file_mode = fs::symlink_metadata(&store_file)
-        .unwrap()
-        .permissions()
-        .mode()
-        & 0o7777;
-    assert_eq!(file_mode, 0o600);
+    assert_ptc_permissions(&[&ptc_dir, &session_dir], &store_file);
 }
 
 #[tokio::test]
@@ -1032,21 +1035,12 @@ async fn ptc_module_for_home_routes_store_to_explicit_home() {
         .register(&mut registry, &ModuleConfig::default())
         .unwrap();
     let run_code = registry.tools().get("run_code").unwrap();
-    let ctx = ToolContext {
-        invoker: Some(Arc::new(Invoker { registry })),
-        branch: Default::default(),
-        parent_session: None,
-        cwd: ".".into(),
-        cancel: CancellationToken::new(),
-        updates: Arc::new(|_| {}),
-        append_entry: Arc::new(|_| Ok(())),
-        epoch: SessionEpoch(1),
-        scope: ExecutionScope {
-            thread_id: ThreadId("explicit-home".into()),
-            turn_id: TurnId("turn".into()),
-        },
-        origin: Default::default(),
-    };
+    let ctx = make_test_context(
+        registry,
+        Arc::new(Mutex::new(vec![])),
+        SessionEpoch(1),
+        "explicit-home",
+    );
     let output = run_code
         .run(
             ToolCall {
@@ -1113,45 +1107,7 @@ impl Tool for StaticTool {
 }
 
 fn harness_with_tools(extra: Vec<Arc<dyn Tool>>) -> Harness {
-    let temp = TestTempDir::new();
-    let store_root = temp.path().join("state").join("ptc");
-    let mut registry = Registry::default();
-    PtcModule::default()
-        .register(&mut registry, &ModuleConfig::default())
-        .unwrap();
-    for tool in extra {
-        registry.register_tool(tool).unwrap();
-    }
-    let tool = RunCode {
-        spec: registry.tools().get("run_code").unwrap().spec().clone(),
-        budget: JS_BUDGET,
-        store_root: Some(store_root),
-    };
-    let updates = Arc::new(Mutex::new(vec![]));
-    let captured = updates.clone();
-    Harness {
-        tool,
-        active: Arc::new(AtomicUsize::new(0)),
-        peak: Arc::new(AtomicUsize::new(0)),
-        settled: Arc::new(AtomicUsize::new(0)),
-        updates,
-        temp,
-        ctx: ToolContext {
-            invoker: Some(Arc::new(Invoker { registry })),
-            branch: Default::default(),
-            parent_session: None,
-            cwd: ".".into(),
-            cancel: CancellationToken::new(),
-            updates: Arc::new(move |update| captured.lock().unwrap().push(update)),
-            append_entry: Arc::new(|_| Ok(())),
-            epoch: SessionEpoch(3),
-            scope: ExecutionScope {
-                thread_id: ThreadId("test".into()),
-                turn_id: TurnId("turn".into()),
-            },
-            origin: Default::default(),
-        },
-    }
+    Harness::with_tools(extra, JS_BUDGET)
 }
 
 fn static_tool(name: &str, source: Option<&str>, output: ToolOutput) -> Arc<dyn Tool> {
