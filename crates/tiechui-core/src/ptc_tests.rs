@@ -669,6 +669,10 @@ struct StructuredMcpFixture {
 
 impl StructuredMcpFixture {
     async fn start() -> Self {
+        Self::start_with(|_| {}).await
+    }
+
+    async fn start_with(configure: impl FnOnce(&mut Registry)) -> Self {
         use rmcp::transport::streamable_http_server::{
             StreamableHttpService, session::local::LocalSessionManager,
         };
@@ -707,6 +711,7 @@ impl StructuredMcpFixture {
             .register(&mut registry, &ModuleConfig::default())
             .unwrap();
         register(&mut registry);
+        configure(&mut registry);
         Self {
             registry: Arc::new(registry),
             stop,
@@ -753,6 +758,13 @@ fn make_actor_config(registry: Registry) -> SessionConfig {
     }
 }
 
+fn parse_program_output_json(output: &ToolOutput) -> serde_json::Value {
+    assert!(!output.is_error, "{output:?}");
+    let rendered = text(output);
+    let body = rendered.split("\n\ntool calls:").next().unwrap();
+    serde_json::from_str(body).unwrap()
+}
+
 #[tokio::test]
 async fn mcp_structured_content_passes_js_object_without_duplicate_json_text() {
     let fixture = StructuredMcpFixture::start().await;
@@ -778,14 +790,11 @@ async fn mcp_structured_content_passes_js_object_without_duplicate_json_text() {
         &cwd,
     )
     .await;
-    assert!(!output.is_error, "{output:?}");
-    let rendered = text(&output);
-    let body = rendered.split("\n\ntool calls:").next().unwrap();
     assert_eq!(
-        serde_json::from_str::<serde_json::Value>(body).unwrap(),
+        parse_program_output_json(&output),
         json!({ "len": 3, "direct": { "items": [1, 2, 3] } })
     );
-    assert!(!body.contains("\"content\""), "{body}");
+    assert!(!text(&output).contains("\"content\""), "{}", text(&output));
 
     let annotated = execute(
         fixture.registry.clone(),
@@ -796,11 +805,8 @@ async fn mcp_structured_content_passes_js_object_without_duplicate_json_text() {
         &cwd,
     )
     .await;
-    assert!(!annotated.is_error, "{annotated:?}");
-    let rendered = text(&annotated);
-    let body = rendered.split("\n\ntool calls:").next().unwrap();
     assert_eq!(
-        serde_json::from_str::<serde_json::Value>(body).unwrap(),
+        parse_program_output_json(&annotated),
         json!({ "len": 3, "note": "Found 3 items." })
     );
 }
@@ -862,4 +868,64 @@ async fn session_actor_visible_tools_attaches_all_tools_signatures_only_when_ptc
         .filter(|spec| spec.name != "run_code")
         .collect();
     assert_eq!(non_ptc, without_specs);
+}
+
+#[tokio::test]
+async fn post_tool_use_hook_additional_context_is_preserved_on_structured_mcp_calls() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    let hook_cmd = concat!(
+        "cat >/dev/null; printf '%s' ",
+        r#"'{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":"HOOK_CONTEXT_PRESERVED"}}'"#
+    );
+    let cfg = json!({
+        "hooks": {
+            "PostToolUse": [{
+                "matcher": "mcp__structured__list|mcp__structured__annotated",
+                "hooks": [{ "type": "command", "command": hook_cmd }]
+            }]
+        }
+    });
+    std::fs::write(home.join("hooks.json"), cfg.to_string()).unwrap();
+    let cancel = CancellationToken::new();
+    let hooks = tiechui_module_hooks::HooksModule::load(
+        root.path(),
+        &home,
+        false,
+        Default::default(),
+        &cancel,
+    )
+    .unwrap();
+    let fixture = StructuredMcpFixture::start_with(|registry| {
+        hooks.register(registry, &ModuleConfig::default()).unwrap();
+    })
+    .await;
+
+    let output = execute(
+        fixture.registry.clone(),
+        program(
+            "const deduped = await tools.mcp__structured__list({}); \
+             const annotated = await tools.mcp__structured__annotated({}); \
+             return { deduped, annotated };",
+        ),
+        root.path(),
+    )
+    .await;
+    assert_eq!(
+        parse_program_output_json(&output),
+        json!({
+            "deduped": {
+                "structuredContent": { "items": [1, 2, 3] },
+                "content": [{ "type": "text", "text": "HOOK_CONTEXT_PRESERVED" }]
+            },
+            "annotated": {
+                "structuredContent": { "items": [1, 2, 3] },
+                "content": [
+                    { "type": "text", "text": "Found 3 items." },
+                    { "type": "text", "text": "HOOK_CONTEXT_PRESERVED" }
+                ]
+            }
+        })
+    );
 }

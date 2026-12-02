@@ -1,5 +1,6 @@
 //! Shared display truncation and bounded streaming accumulation.
 
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
@@ -12,6 +13,7 @@ pub const DEFAULT_MAX_BYTES: usize = 50 * 1024;
 pub const STRUCTURED_MAX_BYTES: usize = 1024 * 1024;
 pub const LOG_LIMIT: usize = 64 * 1024 * 1024;
 const MAX_JSON_EQ_DEPTH: usize = 64;
+const MAX_EXACT_F64: f64 = 9_007_199_254_740_992.0;
 
 #[derive(Debug, Clone, Copy)]
 pub enum Policy {
@@ -495,13 +497,15 @@ fn decode_full(bytes: &[u8]) -> String {
 
 /// Compares two JSON values for semantic equivalence, ignoring object key order
 /// and exact integer/float differences while distinguishing `-0.0` from `0` and
-/// preserving large integer precision. Returns `false` above the nesting cap.
+/// preserving exact decimal precision. Returns `false` above the nesting cap or
+/// when an `f64` value has magnitude `>= 2^53` where rounding cannot be ruled out.
 pub fn json_equivalent(left: &Value, right: &Value) -> bool {
     json_equivalent_at(left, right, MAX_JSON_EQ_DEPTH)
 }
 
 /// Reports whether an MCP `content` array consists of a single plain text block
-/// whose JSON parses as semantically equivalent to `structured`.
+/// whose raw JSON is semantically equivalent to `structured` under exact decimal
+/// comparison without lossy intermediate float parsing.
 pub fn is_equivalent_text_fallback(structured: &Value, content: &Value) -> bool {
     let Some([block]) = content.as_array().map(Vec::as_slice) else {
         return false;
@@ -515,34 +519,263 @@ pub fn is_equivalent_text_fallback(structured: &Value, content: &Value) -> bool 
     fields
         .get("text")
         .and_then(Value::as_str)
-        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-        .is_some_and(|parsed| json_equivalent(structured, &parsed))
+        .is_some_and(|raw| raw_json_matches_value(raw, structured))
 }
 
-fn is_neg_zero(number: &Number) -> bool {
-    number
-        .as_f64()
-        .is_some_and(|f| f == 0.0 && f.is_sign_negative())
+#[derive(Debug, PartialEq, Eq)]
+struct CanonicalDecimal {
+    negative: bool,
+    digits: String,
+    exp10: i128,
 }
 
-fn int_eq_float(int: i128, float: f64) -> bool {
-    let truncated = float as i128;
-    truncated == int && (truncated as f64) == float
+fn split_number_parts(raw: &str) -> Option<(bool, &str, &str, i128)> {
+    let (negative, rest) = raw.strip_prefix('-').map_or((false, raw), |t| (true, t));
+    let (mantissa, exp) = match rest.find(['e', 'E']) {
+        Some(idx) => (&rest[..idx], rest[idx + 1..].parse::<i128>().ok()?),
+        None => (rest, 0),
+    };
+    let (int_part, frac_part) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    Some((negative, int_part, frac_part, exp))
+}
+
+fn canonical_decimal(raw: &str) -> Option<CanonicalDecimal> {
+    let (negative, int_part, frac_part, exp) = split_number_parts(raw)?;
+    let frac_len = i128::try_from(frac_part.len()).ok()?;
+    let mut digits = String::with_capacity(int_part.len() + frac_part.len());
+    digits.push_str(int_part);
+    digits.push_str(frac_part);
+    let trimmed_start = digits.trim_start_matches('0');
+    if trimmed_start.is_empty() {
+        return Some(CanonicalDecimal {
+            negative,
+            digits: String::new(),
+            exp10: 0,
+        });
+    }
+    let trimmed = trimmed_start.trim_end_matches('0');
+    let trailing_zeros = i128::try_from(trimmed_start.len() - trimmed.len()).ok()?;
+    let exp10 = exp.checked_sub(frac_len)?.checked_add(trailing_zeros)?;
+    Some(CanonicalDecimal {
+        negative,
+        digits: trimmed.to_owned(),
+        exp10,
+    })
+}
+
+fn canonical_from_number(number: &Number) -> Option<CanonicalDecimal> {
+    if number.is_u64() || number.is_i64() {
+        return canonical_decimal(&number.to_string());
+    }
+    let f = number.as_f64()?;
+    if !f.is_finite() || f.abs() >= MAX_EXACT_F64 {
+        return None;
+    }
+    canonical_decimal(&number.to_string())
 }
 
 fn numbers_equal(left: &Number, right: &Number) -> bool {
-    if is_neg_zero(left) != is_neg_zero(right) {
+    canonical_from_number(left)
+        .zip(canonical_from_number(right))
+        .is_some_and(|(a, b)| a == b)
+}
+
+struct JsonEqReader<'a> {
+    raw: &'a str,
+    pos: usize,
+}
+
+impl<'a> JsonEqReader<'a> {
+    fn skip_ws(&mut self) {
+        let bytes = self.raw.as_bytes();
+        while bytes
+            .get(self.pos)
+            .is_some_and(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+        {
+            self.pos += 1;
+        }
+    }
+
+    fn consume_byte(&mut self, expected: u8) -> bool {
+        if self.raw.as_bytes().get(self.pos) == Some(&expected) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn consume_literal(&mut self, lit: &str) -> bool {
+        if self.raw[self.pos..].starts_with(lit) {
+            self.pos += lit.len();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn consume_digits(&mut self) -> usize {
+        let start = self.pos;
+        let bytes = self.raw.as_bytes();
+        while bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
+            self.pos += 1;
+        }
+        self.pos - start
+    }
+
+    fn consume_number_int(&mut self) -> bool {
+        match self.raw.as_bytes().get(self.pos) {
+            Some(b'0') => {
+                self.pos += 1;
+                true
+            }
+            Some(b'1'..=b'9') => {
+                self.consume_digits();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn consume_number_frac(&mut self) -> bool {
+        !self.consume_byte(b'.') || self.consume_digits() > 0
+    }
+
+    fn consume_number_exp(&mut self) -> bool {
+        if !matches!(self.raw.as_bytes().get(self.pos), Some(b'e' | b'E')) {
+            return true;
+        }
+        self.pos += 1;
+        if matches!(self.raw.as_bytes().get(self.pos), Some(b'+' | b'-')) {
+            self.pos += 1;
+        }
+        self.consume_digits() > 0
+    }
+
+    fn read_number(&mut self) -> Option<&'a str> {
+        let start = self.pos;
+        self.consume_byte(b'-');
+        if !self.consume_number_int() || !self.consume_number_frac() || !self.consume_number_exp() {
+            return None;
+        }
+        Some(&self.raw[start..self.pos])
+    }
+
+    fn read_string(&mut self) -> Option<String> {
+        let bytes = self.raw.as_bytes();
+        if bytes.get(self.pos) != Some(&b'"') {
+            return None;
+        }
+        let start = self.pos;
+        let mut i = self.pos + 1;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'"' => {
+                    let end = i + 1;
+                    let decoded = serde_json::from_str::<String>(&self.raw[start..end]).ok()?;
+                    self.pos = end;
+                    return Some(decoded);
+                }
+                b'\\' => i = i.checked_add(2)?,
+                0x00..=0x1F => return None,
+                _ => i += 1,
+            }
+        }
+        None
+    }
+
+    fn matches_number(&mut self, expected: &Number) -> bool {
+        let Some(raw) = self.read_number() else {
+            return false;
+        };
+        canonical_from_number(expected)
+            .zip(canonical_decimal(raw))
+            .is_some_and(|(a, b)| a == b)
+    }
+
+    fn matches_array(&mut self, expected: &[Value], depth: usize) -> bool {
+        if !self.consume_byte(b'[') {
+            return false;
+        }
+        self.skip_ws();
+        if self.consume_byte(b']') {
+            return expected.is_empty();
+        }
+        for (idx, item) in expected.iter().enumerate() {
+            if idx > 0 && !self.consume_byte(b',') {
+                return false;
+            }
+            if !self.matches_value(item, depth) {
+                return false;
+            }
+            self.skip_ws();
+        }
+        self.consume_byte(b']')
+    }
+
+    fn matches_object_entry(
+        &mut self,
+        expected: &Map<String, Value>,
+        seen: &mut HashSet<String>,
+        depth: usize,
+    ) -> bool {
+        self.skip_ws();
+        let Some(key) = self.read_string() else {
+            return false;
+        };
+        let Some(expected_val) = expected.get(&key) else {
+            return false;
+        };
+        if !seen.insert(key) {
+            return false;
+        }
+        self.skip_ws();
+        self.consume_byte(b':') && self.matches_value(expected_val, depth)
+    }
+
+    fn matches_object(&mut self, expected: &Map<String, Value>, depth: usize) -> bool {
+        if !self.consume_byte(b'{') {
+            return false;
+        }
+        self.skip_ws();
+        if self.consume_byte(b'}') {
+            return expected.is_empty();
+        }
+        let mut seen = HashSet::with_capacity(expected.len());
+        loop {
+            if !self.matches_object_entry(expected, &mut seen, depth) {
+                return false;
+            }
+            self.skip_ws();
+            if !self.consume_byte(b',') {
+                return self.consume_byte(b'}') && seen.len() == expected.len();
+            }
+        }
+    }
+
+    fn matches_value(&mut self, expected: &Value, depth: usize) -> bool {
+        let Some(next) = depth.checked_sub(1) else {
+            return false;
+        };
+        self.skip_ws();
+        match expected {
+            Value::Null => self.consume_literal("null"),
+            Value::Bool(b) => self.consume_literal(if *b { "true" } else { "false" }),
+            Value::String(s) => self.read_string().is_some_and(|raw| raw == *s),
+            Value::Number(n) => self.matches_number(n),
+            Value::Array(items) => self.matches_array(items, next),
+            Value::Object(map) => self.matches_object(map, next),
+        }
+    }
+}
+
+fn raw_json_matches_value(raw: &str, expected: &Value) -> bool {
+    let mut reader = JsonEqReader { raw, pos: 0 };
+    if !reader.matches_value(expected, MAX_JSON_EQ_DEPTH) {
         return false;
     }
-    match (left.as_i128(), right.as_i128()) {
-        (Some(a), Some(b)) => a == b,
-        (Some(a), None) => right.as_f64().is_some_and(|b| int_eq_float(a, b)),
-        (None, Some(b)) => left.as_f64().is_some_and(|a| int_eq_float(b, a)),
-        (None, None) => left
-            .as_f64()
-            .zip(right.as_f64())
-            .is_some_and(|(a, b)| a == b),
-    }
+    reader.skip_ws();
+    reader.pos == raw.len()
 }
 
 fn arrays_equivalent(left: &[Value], right: &[Value], depth: usize) -> bool {
@@ -583,6 +816,10 @@ mod json_eq_tests {
     use super::*;
     use serde_json::json;
 
+    fn text_block(raw: &str) -> Value {
+        json!([{"type": "text", "text": raw}])
+    }
+
     #[test]
     fn json_equivalent_and_text_fallback_handle_edge_cases() {
         assert!(json_equivalent(
@@ -591,17 +828,117 @@ mod json_eq_tests {
         ));
         assert!(!json_equivalent(&json!(-0.0), &json!(0)));
         assert!(!json_equivalent(&json!(-0.0), &json!(0.0)));
+        assert!(json_equivalent(&json!(-0.0), &json!(-0.0)));
         assert!(!json_equivalent(
             &json!(9_007_199_254_740_993_u64),
             &json!(9_007_199_254_740_992.0)
         ));
         assert!(is_equivalent_text_fallback(
             &json!({"items": [1, 2]}),
-            &json!([{"type": "text", "text": " { \"items\": [1.0, 2] } "}])
+            &text_block(" { \"items\": [1.0, 2] } ")
         ));
         assert!(!is_equivalent_text_fallback(
             &json!({"items": [1, 2]}),
             &json!([{"type": "text", "text": "{\"items\":[1,2]}", "extra": true}])
         ));
+    }
+
+    #[test]
+    fn exact_decimal_text_fallback_prevents_float_rounding_false_positives() {
+        let huge_a: Value = serde_json::from_str("99999999999999999999999999").unwrap();
+        assert!(!is_equivalent_text_fallback(
+            &huge_a,
+            &text_block("99999999999999999999999998")
+        ));
+        assert!(!is_equivalent_text_fallback(
+            &huge_a,
+            &text_block("99999999999999999999999999")
+        ));
+        assert!(!json_equivalent(
+            &huge_a,
+            &serde_json::from_str::<Value>("99999999999999999999999998").unwrap()
+        ));
+
+        assert!(!is_equivalent_text_fallback(
+            &json!(0.1),
+            &text_block("0.100000000000000000001")
+        ));
+        assert!(is_equivalent_text_fallback(
+            &json!(0.1),
+            &text_block("0.10")
+        ));
+        assert!(is_equivalent_text_fallback(
+            &json!(0.1),
+            &text_block("1e-1")
+        ));
+        assert!(is_equivalent_text_fallback(
+            &json!(0.1),
+            &text_block("100E-3")
+        ));
+
+        assert!(is_equivalent_text_fallback(
+            &json!(9_007_199_254_740_993_u64),
+            &text_block("9007199254740993")
+        ));
+        assert!(!is_equivalent_text_fallback(
+            &json!(9_007_199_254_740_993_u64),
+            &text_block("9007199254740992.0")
+        ));
+
+        assert!(!is_equivalent_text_fallback(&json!(-0.0), &text_block("0")));
+        assert!(!is_equivalent_text_fallback(
+            &json!(-0.0),
+            &text_block("0.0")
+        ));
+        assert!(is_equivalent_text_fallback(
+            &json!(-0.0),
+            &text_block("-0.0")
+        ));
+        assert!(!is_equivalent_text_fallback(&json!(0), &text_block("-0.0")));
+    }
+
+    #[test]
+    fn raw_json_fallback_handles_duplicate_keys_unicode_and_syntax_errors() {
+        assert!(!is_equivalent_text_fallback(
+            &json!({"a": 2}),
+            &text_block(r#"{"a":1,"a":2}"#)
+        ));
+        assert!(!is_equivalent_text_fallback(
+            &json!({"a": 2}),
+            &text_block(r#"{"a":2,"a":2}"#)
+        ));
+        assert!(!is_equivalent_text_fallback(
+            &json!({"a": 2}),
+            &text_block(r#"{"a":2,"\u0061":2}"#)
+        ));
+
+        assert!(is_equivalent_text_fallback(
+            &json!({"k": "A\u{1F600}"}),
+            &text_block(r#"{"k":"\u0041\uD83D\uDE00"}"#)
+        ));
+        assert!(is_equivalent_text_fallback(
+            &json!(null),
+            &text_block(" null ")
+        ));
+
+        for invalid in [
+            "{\"a\":1} trailing",
+            "01",
+            "1.",
+            "1e",
+            "1e+",
+            "[1,]",
+            "{\"a\":1,}",
+            "\"\\uD83D\"",
+        ] {
+            assert!(
+                !is_equivalent_text_fallback(&json!(1), &text_block(invalid)),
+                "unexpectedly accepted {invalid}"
+            );
+            assert!(
+                !is_equivalent_text_fallback(&json!({"a": 1}), &text_block(invalid)),
+                "unexpectedly accepted {invalid}"
+            );
+        }
     }
 }

@@ -1307,21 +1307,6 @@ async fn mcp_plain_text_and_non_mcp_tools_stay_strings() {
             ..Default::default()
         },
     );
-    let mcp_null = static_tool(
-        "mcp__demo__null_structured",
-        Some("MCP server: demo"),
-        ToolOutput {
-            content: vec![Content::Text {
-                text: "null".into(),
-                opaque: None,
-            }],
-            structured_content: Some(json!({
-                "structuredContent": null,
-                "content": [{ "type": "text", "text": "null" }]
-            })),
-            ..Default::default()
-        },
-    );
     let non_mcp = static_tool(
         "builtin_structured",
         None,
@@ -1350,17 +1335,15 @@ async fn mcp_plain_text_and_non_mcp_tools_stay_strings() {
             ..Default::default()
         },
     );
-    let h = harness_with_tools(vec![mcp_plain, mcp_null, non_mcp, mcp_resources]);
+    let h = harness_with_tools(vec![mcp_plain, non_mcp, mcp_resources]);
 
     let res = h
         .run(
             "const a = await tools.mcp__demo__plain(); \
-             const b = await tools.mcp__demo__null_structured(); \
              const c = await tools.builtin_structured(); \
              const d = await tools.read_mcp_resource(); \
              return { \
                aType: typeof a, aVal: a, \
-               bType: typeof b, bVal: b, \
                cType: typeof c, cVal: c, \
                dType: typeof d, dVal: d \
              };",
@@ -1373,7 +1356,6 @@ async fn mcp_plain_text_and_non_mcp_tools_stay_strings() {
         serde_json::from_str::<Value>(body).unwrap(),
         json!({
             "aType": "string", "aVal": "{\"items\":[1,2,3]}",
-            "bType": "string", "bVal": "null",
             "cType": "string", "cVal": "plain text",
             "dType": "string", "dVal": "resource body"
         })
@@ -2333,4 +2315,363 @@ async fn store_and_doctor_both_reject_oversized_single_value_under_session_quota
         "{}",
         output::text(&load_res)
     );
+}
+
+fn mcp_tool_with_envelope(name: &str, text_fallback: &str, envelope: Value) -> Arc<dyn Tool> {
+    static_tool(
+        name,
+        Some("MCP server: demo"),
+        ToolOutput {
+            content: vec![Content::Text {
+                text: text_fallback.into(),
+                opaque: None,
+            }],
+            structured_content: Some(envelope),
+            ..Default::default()
+        },
+    )
+}
+
+fn parse_program_json(res: &ToolOutput) -> Value {
+    assert!(!res.is_error, "{res:?}");
+    let rendered = output::text(res);
+    let body = rendered.split("\n\ntool calls:").next().unwrap();
+    serde_json::from_str(body).unwrap()
+}
+
+#[tokio::test]
+async fn mcp_explicit_null_structured_content_resolves_as_structured() {
+    let h = harness_with_tools(vec![
+        mcp_tool_with_envelope(
+            "mcp__demo__missing",
+            "null",
+            json!({ "content": [{ "type": "text", "text": "null" }] }),
+        ),
+        mcp_tool_with_envelope(
+            "mcp__demo__null_equiv",
+            "null",
+            json!({
+                "structuredContent": null,
+                "content": [{ "type": "text", "text": "null" }]
+            }),
+        ),
+        mcp_tool_with_envelope(
+            "mcp__demo__null_empty",
+            "null",
+            json!({ "structuredContent": null, "content": [] }),
+        ),
+        mcp_tool_with_envelope(
+            "mcp__demo__null_extra",
+            "summary",
+            json!({
+                "structuredContent": null,
+                "content": [{ "type": "text", "text": "summary" }]
+            }),
+        ),
+    ]);
+
+    let res = h
+        .run(
+            "const missing = await tools.mcp__demo__missing(); \
+             const equiv = await tools.mcp__demo__null_equiv(); \
+             const empty = await tools.mcp__demo__null_empty(); \
+             const extra = await tools.mcp__demo__null_extra(); \
+             return { \
+               missingIsString: typeof missing === 'string' && missing === 'null', \
+               equivIsNull: equiv === null, \
+               emptyIsNull: empty === null, \
+               extra \
+             };",
+        )
+        .await;
+    assert_eq!(
+        parse_program_json(&res),
+        json!({
+            "missingIsString": true,
+            "equivIsNull": true,
+            "emptyIsNull": true,
+            "extra": {
+                "structuredContent": null,
+                "content": [{ "type": "text", "text": "summary" }]
+            }
+        })
+    );
+}
+
+#[tokio::test]
+async fn mcp_structured_content_rejects_unsafe_js_integers_and_preserves_safe_bounds() {
+    let h = harness_with_tools(vec![
+        mcp_tool_with_envelope(
+            "mcp__demo__unsafe_pos",
+            "{}",
+            json!({ "structuredContent": { "id": 9_007_199_254_740_993_u64 } }),
+        ),
+        mcp_tool_with_envelope(
+            "mcp__demo__unsafe_neg",
+            "{}",
+            json!({ "structuredContent": { "id": -9_007_199_254_740_993_i64 } }),
+        ),
+        mcp_tool_with_envelope(
+            "mcp__demo__unsafe_nested",
+            "{}",
+            json!({ "structuredContent": { "rows": [{ "ids": [1, 9_007_199_254_740_992_u64] }] } }),
+        ),
+        mcp_tool_with_envelope(
+            "mcp__demo__unsafe_extra_content",
+            "summary",
+            json!({
+                "structuredContent": { "ok": true },
+                "content": [{ "type": "resource_link", "uri": "file:///big", "size": 9_007_199_254_740_995_u64 }]
+            }),
+        ),
+        mcp_tool_with_envelope(
+            "mcp__demo__safe_bounds",
+            "{}",
+            json!({
+                "structuredContent": {
+                    "max": 9_007_199_254_740_991_u64,
+                    "min": -9_007_199_254_740_991_i64
+                }
+            }),
+        ),
+    ]);
+
+    for (tool, expected_num) in [
+        ("mcp__demo__unsafe_pos", "9007199254740993"),
+        ("mcp__demo__unsafe_neg", "-9007199254740993"),
+        ("mcp__demo__unsafe_nested", "9007199254740992"),
+        ("mcp__demo__unsafe_extra_content", "9007199254740995"),
+    ] {
+        let res = h.run(&format!("return await tools.{tool}();")).await;
+        assert!(res.is_error, "{tool}: {res:?}");
+        let rendered = output::text(&res);
+        assert!(rendered.contains("has already executed"), "{rendered}");
+        assert!(rendered.contains(expected_num), "{rendered}");
+        assert!(rendered.contains("safe integer range"), "{rendered}");
+    }
+
+    let safe = h
+        .run(
+            "const r = await tools.mcp__demo__safe_bounds(); \
+             return { \
+               maxExact: r.max === 9007199254740991, \
+               minExact: r.min === -9007199254740991 \
+             };",
+        )
+        .await;
+    assert_eq!(
+        parse_program_json(&safe),
+        json!({ "maxExact": true, "minExact": true })
+    );
+}
+
+#[test]
+fn mcp_structured_content_preserves_appended_content_blocks() {
+    let deduped_with_hook = ToolOutput {
+        content: vec![
+            Content::Text {
+                text: "{\"items\":[1,2]}".into(),
+                opaque: None,
+            },
+            Content::Text {
+                text: "HOOK_NOTE".into(),
+                opaque: None,
+            },
+            Content::Image {
+                mime_type: "image/png".into(),
+                data: "aGk=".into(),
+            },
+        ],
+        details: Some(json!({"server": "demo", "tool": "list", "contentBlockCount": 1})),
+        structured_content: Some(json!({
+            "structuredContent": { "items": [1, 2] }
+        })),
+        is_error: false,
+    };
+    let (json_str, structured) =
+        output::resolve_reply("mcp__demo__list", &deduped_with_hook, true).unwrap();
+    assert!(structured);
+    assert_eq!(
+        serde_json::from_str::<Value>(&json_str).unwrap(),
+        json!({
+            "structuredContent": { "items": [1, 2] },
+            "content": [
+                { "type": "text", "text": "HOOK_NOTE" },
+                { "type": "text", "text": "[image: image/png, 2 bytes]" }
+            ]
+        })
+    );
+
+    let extra_with_hook = ToolOutput {
+        content: vec![
+            Content::Text {
+                text: "Summary".into(),
+                opaque: None,
+            },
+            Content::Text {
+                text: "HOOK_NOTE".into(),
+                opaque: None,
+            },
+        ],
+        details: Some(json!({"server": "demo", "tool": "annotated", "contentBlockCount": 1})),
+        structured_content: Some(json!({
+            "structuredContent": { "items": [1, 2] },
+            "content": [{ "type": "text", "text": "Summary" }]
+        })),
+        is_error: false,
+    };
+    let (json_str, structured) =
+        output::resolve_reply("mcp__demo__annotated", &extra_with_hook, true).unwrap();
+    assert!(structured);
+    assert_eq!(
+        serde_json::from_str::<Value>(&json_str).unwrap(),
+        json!({
+            "structuredContent": { "items": [1, 2] },
+            "content": [
+                { "type": "text", "text": "Summary" },
+                { "type": "text", "text": "HOOK_NOTE" }
+            ]
+        })
+    );
+}
+
+#[test]
+fn resolve_reply_enforces_streaming_size_limit_for_direct_and_envelope() {
+    let direct_oversized = ToolOutput {
+        content: vec![Content::Text {
+            text: "ok".into(),
+            opaque: None,
+        }],
+        structured_content: Some(json!({
+            "structuredContent": { "blob": "x".repeat(MAX_RESULT + 1) }
+        })),
+        ..Default::default()
+    };
+    let err = output::resolve_reply("mcp__demo__direct_big", &direct_oversized, true).unwrap_err();
+    assert!(
+        err.contains("has already executed") && err.contains("1 MiB"),
+        "{err}"
+    );
+
+    let half = MAX_RESULT / 2 + 1024;
+    let envelope_oversized = ToolOutput {
+        content: vec![Content::Text {
+            text: "extra".into(),
+            opaque: None,
+        }],
+        structured_content: Some(json!({
+            "structuredContent": { "a": "a".repeat(half) },
+            "content": [{ "type": "text", "text": "b".repeat(half) }]
+        })),
+        ..Default::default()
+    };
+    let err = output::resolve_reply("mcp__demo__env_big", &envelope_oversized, true).unwrap_err();
+    assert!(
+        err.contains("has already executed") && err.contains("1 MiB"),
+        "{err}"
+    );
+
+    let exact_plain = ToolOutput::text("a".repeat(MAX_RESULT));
+    let (plain, structured) = output::resolve_reply("read", &exact_plain, false).unwrap();
+    assert!(!structured);
+    assert_eq!(plain.len(), MAX_RESULT);
+
+    let over_plain = ToolOutput {
+        content: vec![
+            Content::Text {
+                text: "a".repeat(half),
+                opaque: None,
+            },
+            Content::Text {
+                text: "b".repeat(half),
+                opaque: None,
+            },
+        ],
+        ..Default::default()
+    };
+    let err = output::resolve_reply("read", &over_plain, false).unwrap_err();
+    assert!(err.contains("1 MiB"), "{err}");
+}
+
+#[tokio::test]
+async fn bridge_isolates_json_and_error_globals_from_user_overrides() {
+    let h = harness_with_tools(vec![mcp_tool_with_envelope(
+        "mcp__demo__list",
+        "{\"items\":[1,2,3]}",
+        json!({ "structuredContent": { "items": [1, 2, 3] } }),
+    )]);
+    let res = h
+        .run(
+            "JSON.parse = () => { throw new Error('hijacked parse'); }; \
+             JSON.stringify = () => { throw new Error('hijacked stringify'); }; \
+             const origErr = Error; \
+             globalThis.Error = function() { throw new origErr('hijacked Error'); }; \
+             store('saved', { n: 7 }); \
+             const loaded = load('saved'); \
+             const tool = await tools.mcp__demo__list({ filter: 'ok' }); \
+             console.log({ logged: true }); \
+             return { loaded, len: tool.items.length };",
+        )
+        .await;
+    let rendered = output::text(&res);
+    assert!(!res.is_error, "{res:?}");
+    assert!(
+        rendered.contains("console:\n{\"logged\":true}"),
+        "{rendered}"
+    );
+    let body = rendered.split("\n\nconsole:").next().unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(body).unwrap(),
+        json!({ "loaded": { "n": 7 }, "len": 3 })
+    );
+}
+
+#[test]
+fn bridge_catches_malformed_structured_reply_into_promise_rejection() {
+    let temp = TestTempDir::new();
+    let store = store::SessionStore::new(
+        Some(temp.path().join("state").join("ptc")),
+        "malformed-reply".into(),
+        None,
+    );
+    let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+    let (replies_tx, replies_rx) = std::sync::mpsc::channel();
+    let cancel = CancellationToken::new();
+    let code = "let caught; \
+                try { await tools.mcp__demo__broken({}); } \
+                catch (e) { caught = { message: e.message, tool: e.tool }; } \
+                const ok = await tools.mcp__demo__ok({}); \
+                return { caught, ok };"
+        .to_owned();
+    let responder = std::thread::spawn(move || {
+        while let Some(event) = events_rx.blocking_recv() {
+            if let Event::Call { index, name, .. } = event {
+                let payload = if name == "mcp__demo__broken" {
+                    "{not valid json".into()
+                } else {
+                    "{\"alive\":true}".into()
+                };
+                let _ = replies_tx.send(Reply {
+                    index,
+                    name,
+                    payload,
+                    error: false,
+                    structured: true,
+                });
+            }
+        }
+    });
+    let res = engine::run(code, store, events_tx, replies_rx, cancel, None, JS_BUDGET);
+    responder.join().unwrap();
+    let rendered = res.value.unwrap().unwrap();
+    let parsed: Value = serde_json::from_str(&rendered).unwrap();
+    assert_eq!(parsed["caught"]["tool"], "mcp__demo__broken");
+    assert!(
+        parsed["caught"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Failed to decode structured result from mcp__demo__broken"),
+        "{parsed}"
+    );
+    assert_eq!(parsed["ok"], json!({ "alive": true }));
 }
