@@ -3,6 +3,7 @@
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crossterm::cursor::SetCursorStyle;
 use crossterm::event::{DisableMouseCapture, EnableMouseCapture};
 use crossterm::execute;
 
@@ -130,20 +131,244 @@ impl ReplyFilter {
 }
 
 pub fn reflow_cap(env: &dyn Fn(&str) -> Option<String>) -> usize {
-    let program = env("TERM_PROGRAM").unwrap_or_default().to_lowercase();
-    if program == "vscode" || env("VSCODE_INJECTION").is_some() {
-        return 1_000;
+    crate::capabilities::TerminalCapabilities::from_env_with(env).reflow_cap()
+}
+
+/// Tracks DEC private mode `?1007` (alternate scroll) so exit restores the terminal's initial state.
+#[derive(Default)]
+pub struct AlternateScroll {
+    initial_enabled: AtomicBool,
+    dirty: AtomicBool,
+}
+
+impl AlternateScroll {
+    pub const fn new() -> Self {
+        Self {
+            initial_enabled: AtomicBool::new(false),
+            dirty: AtomicBool::new(false),
+        }
     }
-    if env("WT_SESSION").is_some() {
-        return 9_001;
+
+    pub fn set_initial(&self, enabled: Option<bool>) {
+        self.initial_enabled
+            .store(enabled.unwrap_or(false), Ordering::Relaxed);
     }
-    if program == "wezterm" || env("WEZTERM_PANE").is_some() {
-        return 3_500;
+
+    pub fn disable(&self, out: &mut impl Write) -> io::Result<()> {
+        self.dirty.store(true, Ordering::Relaxed);
+        out.write_all(b"\x1b[?1007l")?;
+        out.flush()
     }
-    if program == "alacritty" || env("TERM").as_deref() == Some("alacritty") {
-        return 10_000;
+
+    pub fn restore(&self, out: &mut impl Write) -> io::Result<()> {
+        if !self.dirty.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let sequence: &[u8] = if self.initial_enabled.load(Ordering::Relaxed) {
+            b"\x1b[?1007h"
+        } else {
+            b"\x1b[?1007l"
+        };
+        out.write_all(sequence)?;
+        out.flush()?;
+        self.dirty.store(false, Ordering::Relaxed);
+        Ok(())
     }
-    1_000
+}
+
+/// Preserves the host terminal's cursor shape unless the TUI explicitly overrides it.
+#[derive(Default)]
+pub struct CursorShape {
+    overridden: AtomicBool,
+}
+
+impl CursorShape {
+    pub const fn new() -> Self {
+        Self {
+            overridden: AtomicBool::new(false),
+        }
+    }
+
+    pub fn set(&self, out: &mut impl Write, style: SetCursorStyle) -> io::Result<()> {
+        if !self.overridden.load(Ordering::Relaxed) && style == SetCursorStyle::DefaultUserShape {
+            return Ok(());
+        }
+        execute!(out, style)?;
+        if style != SetCursorStyle::DefaultUserShape {
+            self.overridden.store(true, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    pub fn restore(&self, out: &mut impl Write) -> io::Result<()> {
+        if !self.overridden.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        execute!(out, SetCursorStyle::DefaultUserShape)?;
+        self.overridden.store(false, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+/// Parses a DECRPM response (`CSI ? 1007 ; Ps $ y`) for alternate scroll mode.
+pub fn parse_alternate_scroll_report(bytes: &[u8]) -> Option<bool> {
+    bytes.windows(11).find_map(|window| match window {
+        b"\x1b[?1007;1$y" | b"\x1b[?1007;3$y" => Some(true),
+        b"\x1b[?1007;0$y" | b"\x1b[?1007;2$y" | b"\x1b[?1007;4$y" => Some(false),
+        _ => None,
+    })
+}
+
+/// Returns whether `bytes` contains a primary device attributes (`CSI ? ... c`) reply.
+pub fn has_primary_device_attributes(bytes: &[u8]) -> bool {
+    const MAX_CSI_PARAMS: usize = 64;
+    bytes.windows(3).enumerate().any(|(idx, prefix)| {
+        if prefix != b"\x1b[?" {
+            return false;
+        }
+        let rest = &bytes[idx + 3..];
+        let Some(end) = rest
+            .iter()
+            .take(MAX_CSI_PARAMS)
+            .position(|byte| *byte == b'c')
+        else {
+            return false;
+        };
+        end > 0
+            && rest[..end]
+                .iter()
+                .all(|byte| byte.is_ascii_digit() || *byte == b';')
+    })
+}
+
+#[cfg(unix)]
+mod probe_unix {
+    use std::io::{self, Write};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+    use std::time::{Duration, Instant};
+
+    use super::{has_primary_device_attributes, parse_alternate_scroll_report};
+
+    const MAX_PROBE_BYTES: usize = 1024;
+    const PROBE_TIMEOUT: Duration = Duration::from_millis(150);
+
+    struct NonBlockingFd {
+        fd: RawFd,
+        original_flags: libc::c_int,
+    }
+
+    impl NonBlockingFd {
+        fn new(fd: RawFd) -> io::Result<Self> {
+            // SAFETY: querying file status flags on a valid open file descriptor.
+            let original_flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            if original_flags == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: setting O_NONBLOCK on the same valid descriptor; Drop restores original_flags.
+            if unsafe { libc::fcntl(fd, libc::F_SETFL, original_flags | libc::O_NONBLOCK) } == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self { fd, original_flags })
+        }
+    }
+
+    impl Drop for NonBlockingFd {
+        fn drop(&mut self) {
+            // SAFETY: restoring previously saved file status flags on the still-open descriptor.
+            let _ = unsafe { libc::fcntl(self.fd, libc::F_SETFL, self.original_flags) };
+        }
+    }
+
+    fn poll_readable(fd: RawFd, timeout: Duration) -> io::Result<bool> {
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let timeout_ms = timeout.as_millis().min(libc::c_int::MAX as u128) as libc::c_int;
+        // SAFETY: polling a single valid libc::pollfd entry.
+        let result = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        if result > 0 {
+            return Ok((pfd.revents & libc::POLLIN) != 0);
+        }
+        if result == 0 {
+            return Ok(false);
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::Interrupted {
+            return Ok(true);
+        }
+        Err(error)
+    }
+
+    fn read_available(fd: RawFd, buf: &mut Vec<u8>) -> io::Result<bool> {
+        let mut chunk = [0_u8; 256];
+        while buf.len() < MAX_PROBE_BYTES {
+            let max_read = chunk.len().min(MAX_PROBE_BYTES - buf.len());
+            // SAFETY: reading into `chunk` within its bounds from a valid non-blocking descriptor.
+            let count = unsafe { libc::read(fd, chunk.as_mut_ptr().cast(), max_read) };
+            if count > 0 {
+                buf.extend_from_slice(&chunk[..count as usize]);
+                continue;
+            }
+            if count == 0 {
+                return Ok(false);
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            if error.kind() == io::ErrorKind::WouldBlock {
+                return Ok(true);
+            }
+            return Err(error);
+        }
+        Ok(false)
+    }
+
+    /// Queries DECRQM `?1007` followed by DA1 (`CSI c`) as a barrier so unsupported terminals
+    /// return without waiting for `timeout`.
+    pub fn probe_alternate_scroll_fd(
+        fd: RawFd,
+        out: &mut impl Write,
+        timeout: Duration,
+    ) -> Option<bool> {
+        let _guard = NonBlockingFd::new(fd).ok()?;
+        out.write_all(b"\x1b[?1007$p\x1b[c").ok()?;
+        out.flush().ok()?;
+        let deadline = Instant::now() + timeout;
+        let mut buf = Vec::new();
+        loop {
+            let keep_reading = read_available(fd, &mut buf).ok()?;
+            if has_primary_device_attributes(&buf) || !keep_reading {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() || !poll_readable(fd, remaining).unwrap_or(false) {
+                break;
+            }
+        }
+        parse_alternate_scroll_report(&buf)
+    }
+
+    pub fn probe_alternate_scroll(out: &mut impl Write) -> Option<bool> {
+        // SAFETY: duplicating STDIN_FILENO; OwnedFd closes the duplicate on drop.
+        let dup_fd = unsafe { libc::dup(libc::STDIN_FILENO) };
+        if dup_fd == -1 {
+            return None;
+        }
+        // SAFETY: dup_fd is a freshly allocated valid file descriptor owned solely here.
+        let owned = unsafe { OwnedFd::from_raw_fd(dup_fd) };
+        probe_alternate_scroll_fd(owned.as_raw_fd(), out, PROBE_TIMEOUT)
+    }
+}
+
+#[cfg(unix)]
+pub use probe_unix::{probe_alternate_scroll, probe_alternate_scroll_fd};
+
+#[cfg(not(unix))]
+pub fn probe_alternate_scroll(_out: &mut impl Write) -> Option<bool> {
+    None
 }
 
 /// Parses `rgb:R/G/B` with 1–4 hex digits per channel, as xterm reports.

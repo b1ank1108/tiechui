@@ -221,12 +221,7 @@ struct Session {
 
 /// Terminals where Alt+↑ is usually taken advertise Shift+← instead; both always work.
 pub fn queue_hint(env: &dyn Fn(&str) -> Option<String>) -> &'static str {
-    let program = env("TERM_PROGRAM").unwrap_or_default();
-    if env("TMUX").is_some() || ["Apple_Terminal", "WarpTerminal", "vscode"].contains(&&*program) {
-        "shift+left"
-    } else {
-        "alt+up"
-    }
+    crate::capabilities::TerminalCapabilities::from_env_with(env).queue_hint()
 }
 
 fn now_ms() -> u64 {

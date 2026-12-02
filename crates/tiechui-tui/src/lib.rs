@@ -4,6 +4,7 @@ pub mod activity;
 mod app;
 mod ask;
 pub mod btw;
+pub mod capabilities;
 pub mod cells;
 pub mod commands;
 mod completion;
@@ -69,7 +70,8 @@ use tokio::sync::{broadcast, mpsc};
 pub use activity::elapsed;
 pub use app::{App, Exit, queue_hint};
 
-use crate::palette::{Palette, detect_color_level};
+use crate::capabilities::{TerminalCapabilities, TerminalName};
+use crate::palette::Palette;
 use crate::render::Screen;
 use crate::theme::Theme;
 
@@ -174,6 +176,8 @@ static ENHANCED: AtomicBool = AtomicBool::new(false);
 static ALT_ENHANCED: AtomicBool = AtomicBool::new(false);
 static ALTERNATE: AtomicBool = AtomicBool::new(false);
 static MOUSE: terminal::MouseCapture = terminal::MouseCapture::new();
+static ALTERNATE_SCROLL: terminal::AlternateScroll = terminal::AlternateScroll::new();
+static CURSOR_SHAPE: terminal::CursorShape = terminal::CursorShape::new();
 
 fn alternate(out: &mut impl Write, enter: bool) -> io::Result<()> {
     if ALTERNATE.swap(enter, Ordering::SeqCst) != enter {
@@ -193,6 +197,7 @@ fn alternate(out: &mut impl Write, enter: bool) -> io::Result<()> {
 fn restore() {
     let mut out = io::stdout();
     let _ = MOUSE.disable(&mut out);
+    let _ = ALTERNATE_SCROLL.restore(&mut out);
     let _ = alternate(&mut out, false);
     if ENHANCED.swap(false, Ordering::SeqCst) {
         let _ = execute!(out, PopKeyboardEnhancementFlags);
@@ -202,13 +207,17 @@ fn restore() {
         DisableBracketedPaste,
         crossterm::event::DisableFocusChange
     );
+    let _ = CURSOR_SHAPE.restore(&mut out);
     let _ = write!(out, "\x1b[?2026l\x1b[0m\x1b[?25h");
     let _ = out.flush();
     let _ = disable_raw_mode();
 }
 
-fn setup(out: &mut impl Write, fullscreen: bool) -> io::Result<()> {
+fn setup(out: &mut impl Write, fullscreen: bool, probe_scroll: bool) -> io::Result<()> {
     enable_raw_mode()?;
+    if probe_scroll {
+        ALTERNATE_SCROLL.set_initial(terminal::probe_alternate_scroll(out));
+    }
     if fullscreen {
         alternate(out, true)?;
     }
@@ -227,6 +236,20 @@ fn setup(out: &mut impl Write, fullscreen: bool) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+fn sync_mouse(out: &mut impl Write, active: &mut bool, want: bool) -> io::Result<()> {
+    if *active == want {
+        return Ok(());
+    }
+    *active = want;
+    if want {
+        ALTERNATE_SCROLL.disable(out)?;
+        MOUSE.enable(out)
+    } else {
+        MOUSE.disable(out)?;
+        ALTERNATE_SCROLL.restore(out)
+    }
 }
 
 fn enhance(out: &mut impl Write) -> io::Result<()> {
@@ -249,9 +272,11 @@ pub async fn run(client: Option<Client>, host: Host, options: Options) -> io::Re
         restore();
         previous(info);
     }));
+    let capabilities = TerminalCapabilities::detect();
+    let probe_scroll = capabilities.terminal() != TerminalName::Dumb;
     let mut out = io::stdout();
-    let result = match setup(&mut out, !options.no_alt_screen) {
-        Ok(()) => session(client, host, options, &mut out).await,
+    let result = match setup(&mut out, !options.no_alt_screen, probe_scroll) {
+        Ok(()) => session(client, host, options, capabilities, &mut out).await,
         Err(error) => Err(error),
     };
     restore();
@@ -269,6 +294,7 @@ async fn session(
     mut client: Option<Client>,
     mut host: Host,
     mut options: Options,
+    capabilities: TerminalCapabilities,
     out: &mut io::Stdout,
 ) -> io::Result<()> {
     // On Windows the replies arrive as plain keys that `ReplyFilter` does not recognize.
@@ -277,22 +303,21 @@ async fn session(
         write!(out, "\x1b]10;?\x1b\\\x1b]11;?\x1b\\\x1b[c")?;
         out.flush()?;
     }
-    let env = |key: &str| std::env::var(key).ok();
     let theme = Theme::new(Palette {
-        level: detect_color_level(&env),
+        level: capabilities.color_level(),
         foreground: None,
         background: None,
     });
     let (columns, rows) = size()?;
     let mut height = usize::from(rows);
-    options.queue_hint = options.queue_hint.or(Some(queue_hint(&env)));
+    options.queue_hint = options.queue_hint.or(Some(capabilities.queue_hint()));
     options.hostname = options.hostname.or_else(status::hostname);
     let mut app = App::new(theme, usize::from(columns), options);
     app.resize(usize::from(columns), height);
     let mut screen = Screen::default();
     let mut canvas = render::Canvas::default();
-    let reflow_cap = terminal::reflow_cap(&env);
-    let tmux = std::env::var_os("TMUX").is_some_and(|value| !value.is_empty());
+    let reflow_cap = capabilities.reflow_cap();
+    let osc52_target = capabilities.osc52_target();
     let mut keys = EventStream::new();
     let mut replies = terminal::ReplyFilter::default();
     let mut switching: Option<LocalBoxFuture<'static, Result<Opened, String>>> = None;
@@ -312,16 +337,9 @@ async fn session(
     let (read, mut reads) = mpsc::channel(8);
     let mut mouse = false;
     'session: loop {
-        if mouse != (app.fullscreen() || app.context_open()) {
-            mouse = app.fullscreen() || app.context_open();
-            if mouse {
-                MOUSE.enable(out)?;
-            } else {
-                MOUSE.disable(out)?;
-            }
-        }
+        sync_mouse(out, &mut mouse, app.fullscreen() || app.context_open())?;
         if let Some(text) = app.take_copy() {
-            let sequence = copy::encode(&text, tmux);
+            let sequence = copy::encode(&text, osc52_target);
             if let Some(sequence) = &sequence {
                 out.write_all(sequence.as_bytes())?;
                 out.flush()?;
@@ -478,7 +496,7 @@ async fn session(
                         if !app.fullscreen() { screen.clear(out)?; }
                         restore();
                         suspend();
-                        setup(out, app.fullscreen())?;
+                        setup(out, app.fullscreen(), false)?;
                         canvas.invalidate();
                         mouse = false;
                     }
