@@ -1,0 +1,80 @@
+---
+source: crates/tiechui-providers/src/tests/gemini.rs
+expression: body
+---
+{
+  "contents": [
+    {
+      "parts": [
+        {
+          "text": "Describe this file."
+        },
+        {
+          "inlineData": {
+            "data": "Zml4dHVyZQ==",
+            "mimeType": "image/png"
+          }
+        }
+      ],
+      "role": "user"
+    }
+  ],
+  "generationConfig": {
+    "maxOutputTokens": 2048,
+    "thinkingConfig": {
+      "includeThoughts": false,
+      "thinkingBudget": 0
+    }
+  },
+  "systemInstruction": {
+    "parts": [
+      {
+        "text": "You are a coding assistant."
+      },
+      {
+        "text": "Use tools carefully."
+      },
+      {
+        "text": "Work in the project directory."
+      }
+    ]
+  },
+  "tools": [
+    {
+      "functionDeclarations": [
+        {
+          "description": "read a file",
+          "name": "read",
+          "parametersJsonSchema": {
+            "additionalProperties": false,
+            "properties": {
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path"
+            ],
+            "type": "object"
+          }
+        },
+        {
+          "description": "write a file",
+          "name": "write",
+          "parametersJsonSchema": {
+            "additionalProperties": false,
+            "properties": {
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path"
+            ],
+            "type": "object"
+          }
+        }
+      ]
+    }
+  ]
+}

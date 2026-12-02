@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 
-use tiechui_config::{ModelConfig, ThinkingLevel, ThinkingLevelValue, UnsupportedLevel};
+use tiechui_config::{
+    ModelConfig, Thinking, ThinkingLevel, ThinkingLevelValue, UnsupportedLevel, Wire,
+};
 
 /// Built-in model capabilities and thinking-level overrides keyed by model ID.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,6 +30,110 @@ impl ModelPreset {
             images: self.images,
         }
     }
+
+    pub fn to_model_config_for_wire(&self, id: impl Into<String>, wire: Wire) -> ModelConfig {
+        let mut config = self.to_model_config(id);
+        apply_wire_defaults(&mut config, wire);
+        config
+    }
+}
+
+/// Default thinking strategy for `id` on `wire` (Gemini 3+ uses adaptive levels).
+pub fn default_thinking_for_wire(id: &str, wire: Wire) -> Thinking {
+    if wire != Wire::GoogleGemini {
+        return Thinking::default();
+    }
+    gemini_thinking_for_bare(&normalized_gemini_name(id))
+}
+
+pub fn apply_wire_defaults(model: &mut ModelConfig, wire: Wire) {
+    if wire != Wire::GoogleGemini {
+        return;
+    }
+    let bare = normalized_gemini_name(&model.id);
+    model.thinking = gemini_thinking_for_bare(&bare);
+    if model.reasoning && always_thinks_without_minimal(&bare) {
+        disallow_off_and_minimal(model);
+    }
+}
+
+fn always_thinks_without_minimal(bare: &str) -> bool {
+    gemini_major_version(bare).is_some_and(|major| major >= 4)
+        || is_gemini_3_pro(bare)
+        || is_gemini_2_5_pro_bare(bare)
+}
+
+fn gemini_thinking_for_bare(bare: &str) -> Thinking {
+    if gemini_major_version(bare).is_some_and(|major| major >= 3) {
+        Thinking::Adaptive
+    } else {
+        Thinking::Budget
+    }
+}
+
+pub(crate) fn gemini_major(id: &str) -> Option<u32> {
+    gemini_major_version(&normalized_gemini_name(id))
+}
+
+pub(crate) fn is_gemini_2_5_pro(id: &str) -> bool {
+    is_gemini_2_5_pro_bare(&normalized_gemini_name(id))
+}
+
+pub(crate) fn is_gemini_2_5_flash_lite(id: &str) -> bool {
+    is_gemini_2_5_flash_lite_bare(&normalized_gemini_name(id))
+}
+
+pub(crate) fn is_gemini_2_5_flash(id: &str) -> bool {
+    let bare = normalized_gemini_name(id);
+    (bare == "gemini-2.5-flash" || bare.starts_with("gemini-2.5-flash-"))
+        && !is_gemini_2_5_flash_lite_bare(&bare)
+}
+
+fn normalized_gemini_name(id: &str) -> String {
+    let lower = id.trim().to_ascii_lowercase();
+    strip_namespace(&lower).unwrap_or(lower.as_str()).to_owned()
+}
+
+fn gemini_major_version(bare: &str) -> Option<u32> {
+    let rest = bare.strip_prefix("gemini-")?;
+    let end = rest
+        .find(|ch: char| !ch.is_ascii_digit())
+        .unwrap_or(rest.len());
+    let digits = &rest[..end];
+    let valid_boundary = matches!(rest.as_bytes().get(end), None | Some(b'.' | b'-'));
+    (!digits.is_empty() && valid_boundary)
+        .then(|| digits.parse::<u32>().ok())
+        .flatten()
+}
+
+fn is_gemini_3_pro(bare: &str) -> bool {
+    let Some(rest) = bare.strip_prefix("gemini-3") else {
+        return false;
+    };
+    let after_ver = rest.strip_prefix('.').map_or(rest, |minor| {
+        minor.trim_start_matches(|ch: char| ch.is_ascii_digit())
+    });
+    after_ver == "-pro" || after_ver.starts_with("-pro-")
+}
+
+fn is_gemini_2_5_pro_bare(bare: &str) -> bool {
+    bare == "gemini-2.5-pro" || bare.starts_with("gemini-2.5-pro-")
+}
+
+fn is_gemini_2_5_flash_lite_bare(bare: &str) -> bool {
+    bare == "gemini-2.5-flash-lite" || bare.starts_with("gemini-2.5-flash-lite-")
+}
+
+fn disallow_off_and_minimal(model: &mut ModelConfig) {
+    let map = model.thinking_levels.get_or_insert_with(BTreeMap::new);
+    map.insert(
+        ThinkingLevel::Off,
+        ThinkingLevelValue::Unsupported(UnsupportedLevel),
+    );
+    map.insert(
+        ThinkingLevel::Minimal,
+        ThinkingLevelValue::Unsupported(UnsupportedLevel),
+    );
 }
 
 const BASE_LEVELS: [ThinkingLevel; 5] = [

@@ -357,6 +357,7 @@ async fn assert_http_bodies(requests: &[ModelRequest]) {
         Wire::AnthropicMessages,
         Wire::OpenaiCompletions,
         Wire::OpenaiResponses,
+        Wire::GoogleGemini,
     ] {
         let server = MockServer::start().await;
         let response = match wire {
@@ -369,6 +370,9 @@ async fn assert_http_bodies(requests: &[ModelRequest]) {
             Wire::OpenaiResponses => include_str!(
                 "../../tiechui-providers/tests/fixtures/openai-responses/plain_text.sse"
             ),
+            Wire::GoogleGemini => {
+                include_str!("../../tiechui-providers/tests/fixtures/gemini/plain_text.sse")
+            }
         };
         Mock::given(method("POST"))
             .respond_with(ResponseTemplate::new(200).set_body_raw(response, "text/event-stream"))

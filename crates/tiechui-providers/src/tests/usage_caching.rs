@@ -14,13 +14,17 @@ fn adapter(config: &ProviderConfig) -> Box<dyn ModelProvider> {
         Wire::OpenaiResponses => Box::new(
             crate::responses::Responses::new("fixture", config, "fixture-key", client).unwrap(),
         ),
+        Wire::GoogleGemini => {
+            Box::new(crate::gemini::Gemini::new("fixture", config, "fixture-key", client).unwrap())
+        }
     }
 }
 
-const WIRES: [Wire; 3] = [
+const WIRES: [Wire; 4] = [
     Wire::AnthropicMessages,
     Wire::OpenaiCompletions,
     Wire::OpenaiResponses,
+    Wire::GoogleGemini,
 ];
 
 #[test]
@@ -102,6 +106,8 @@ fn prompt_cache_ttl_follows_the_declared_retention_on_messages_only() {
         let completions = adapter(&config);
         config.wire = Wire::OpenaiResponses;
         let responses = adapter(&config);
+        config.wire = Wire::GoogleGemini;
+        let gemini = adapter(&config);
         config.wire = Wire::AnthropicMessages;
         let auto_ttl = auto_prefix.map(std::time::Duration::from_secs);
         for (short_cache, ttl) in [(false, normal), (true, short)] {
@@ -112,10 +118,13 @@ fn prompt_cache_ttl_follows_the_declared_retention_on_messages_only() {
             assert_eq!(completions.prompt_cache_ttl(&unknown, short_cache), None);
             assert_eq!(responses.prompt_cache_ttl(&model, short_cache), auto_ttl);
             assert_eq!(responses.prompt_cache_ttl(&unknown, short_cache), None);
+            assert_eq!(gemini.prompt_cache_ttl(&model, short_cache), auto_ttl);
+            assert_eq!(gemini.prompt_cache_ttl(&unknown, short_cache), None);
         }
         assert!(anthropic.warm_cache_preserves_thinking(&model));
         assert!(!completions.warm_cache_preserves_thinking(&model));
         assert!(!responses.warm_cache_preserves_thinking(&model));
+        assert!(!gemini.warm_cache_preserves_thinking(&model));
         let redacted = crate::RedactedProvider {
             inner: anthropic,
             network: Default::default(),
@@ -172,6 +181,8 @@ async fn usage_details_tolerate_unknown_fields_and_preserve_partial_updates() {
                 .replace("\"completion_tokens\":2", "\"completion_tokens\":2,\"completion_tokens_details\":{\"reasoning_tokens\":1,\"future\":true}"),
             Wire::OpenaiResponses => super::responses::PLAIN
                 .replace("\"output_tokens\":2", "\"output_tokens\":2,\"output_tokens_details\":{\"reasoning_tokens\":1,\"future\":true}"),
+            Wire::GoogleGemini => super::gemini::PLAIN
+                .replace("\"candidatesTokenCount\":2", "\"candidatesTokenCount\":1,\"thoughtsTokenCount\":1,\"future\":true"),
         };
         let server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -281,6 +292,16 @@ async fn missing_required_usage_fields_are_partial_but_explicit_zero_is_complete
                     };
                     format!(
                         "data: {{\"type\":\"response.completed\",\"response\":{{\"usage\":{usage}}}}}\n\n"
+                    )
+                }
+                Wire::GoogleGemini => {
+                    let usage = if partial {
+                        r#"{"promptTokenCount":0}"#
+                    } else {
+                        r#"{"promptTokenCount":0,"candidatesTokenCount":0}"#
+                    };
+                    format!(
+                        "data: {{\"candidates\":[{{\"content\":{{\"role\":\"model\",\"parts\":[{{\"text\":\"ok\"}}]}},\"finishReason\":\"STOP\"}}],\"usageMetadata\":{usage}}}\n\n"
                     )
                 }
             };

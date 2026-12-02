@@ -1,15 +1,17 @@
 # tiechui-providers
 
 Neutral model requests and cancellable provider streams. The crate implements
-the `anthropic-messages`, `openai-completions` and `openai-responses` wire formats using reqwest,
-rustls, and eventsource-stream.
+the `anthropic-messages`, `openai-completions`, `openai-responses`, and
+`google-gemini` wire formats using reqwest, rustls, and eventsource-stream.
 
 `from_config(name, entry)` resolves the key from `entry.api_key` or `entry.api_key_env`. Requests use qualified
 model IDs (`name/model-id`); the wire request uses the configured model ID. Token
 limits and capabilities come from the entry's model list. `base_url` is the API
 root without `/v1`: Anthropic defaults to `https://api.anthropic.com` and appends
 `/v1/messages`; OpenAI defaults to `https://api.openai.com` and appends
-`/v1/chat/completions`, or `/v1/responses` for Responses. Any custom `base_url`
+`/v1/chat/completions`, or `/v1/responses` for Responses; Google Gemini defaults
+to `https://generativelanguage.googleapis.com` and appends `/v1beta` unless a
+version or Vertex publisher path is already present (details below). Any custom `base_url`
 without a trailing `#` appends `/v1` followed by the wire suffix (preserving any
 proxy path prefix). Ending `base_url` with `#` (such as
 `https://gateway.example/chat/custom#`) strips the `#` and uses the exact URL as
@@ -224,11 +226,67 @@ use the shared classifier. Usage reads input, cached and gateway cache-write
 input tokens, output and reasoning tokens. EOF before a terminal event is a
 stream error.
 
+## Google Gemini
+
+`google-gemini` posts to `{base}/models/{model}:streamGenerateContent?alt=sse`
+(or `{base}/{model}:streamGenerateContent?alt=sse` when the model ID already
+starts with `models/` or `tunedModels/`). Model IDs are validated as a single
+segment (or `models/<seg>` / `tunedModels/<seg>`) and reject percent-encoded
+separators or dot segments. `base_url` defaults to
+`https://generativelanguage.googleapis.com` and appends `/v1beta` unless the
+path already ends with `/v1`, `/v1beta`, `/v1beta1`, `/v1alpha` or contains
+`/publishers/google`. Ending `base_url` with `#` uses the exact URL (allowing
+only `?alt=sse`), rejects sharing that endpoint across multiple models, and
+enforces that the configured model matches any model named in the path.
+Requests send `x-goog-api-key` for Google AI Studio, standard gateways, and
+official Vertex Express endpoints (`aiplatform.googleapis.com` under
+`/publishers/google` without `/projects/`); standard Vertex endpoints send
+`Authorization: Bearer`. `list_models` paginates via `nextPageToken`, queries
+`GET {base}/models?pageSize=1000` on AI Studio / gateways or
+`GET {prefix}/v1beta1/publishers/google/models?pageSize=1000` on Vertex,
+accepts both `models` and `publisherModels`, strips `publishers/google/models/`
+and `models/`, and sorts and deduplicates results.
+
+System messages fold into `systemInstruction.parts`, user images encode as
+`inlineData`, and tools encode as `tools[0].functionDeclarations` with
+`parametersJsonSchema`. `functionCall` and `functionResponse` parts omit `id`
+to satisfy the Gemini Protobuf schema; consecutive tool results merge into one
+`user` content turn ordered by original `functionCall` slots so same-name
+parallel calls cannot swap. Gemini 3+ models nest tool-result images in each
+`functionResponse.parts`; older models append them after the responses grouped
+by per-call labels.
+Stream decoding accepts `thought: true` thinking parts, text, and
+`functionCall` parts, synthesizes attempt-unique `call_gemini_<attempt>_<seq>`
+IDs, treats `thoughtSignature` as a part boundary (preserving standalone empty
+text signature parts without merging or overwriting), and validates Base64
+signatures on outbound replay. When switching mid-tool-turn from another model
+to Gemini 3+ or an adaptive model, `replay::prepare` marks foreign calls and
+the encoder sets `skip_thought_signature_validator` on only the first
+`functionCall` of each current-turn model step. Budget reasoning models emit
+`generationConfig.thinkingConfig` with `thinkingBudget`, clamp positive budgets
+to each Gemini 2.5 model's legal range (falling back to `-1` auto when room is
+below minimum), reject explicit `0` budgets on `gemini-2.5-pro`, and disable
+thinking with `thinkingBudget: 0` when reasoning is absent unless
+`thinking_levels.off = false` or the model is `gemini-2.5-pro`; adaptive models
+emit uppercase `thinkingLevel` and omit `thinkingConfig` when reasoning is
+absent and unmapped, and `google-gemini` defaults disallow `off`/`minimal` on
+Gemini 2.5 Pro, Gemini 3 Pro, and Gemini 4+. `usageMetadata` merges sparse
+chunks per field, maps cached prompt tokens to `cache_read`, and adds
+`thoughtsTokenCount` to `output` alongside `reasoning`. Streams emit `Finish`
+immediately once a terminal `finishReason` (`STOP`, `MAX_TOKENS`, or
+`CONTINUATION` mapped to `Length`) has arrived and terminal/post-terminal usage
+completes (not reusing a pre-terminal snapshot when the terminal frame omits
+output counts), without waiting for EOF. `RESOURCE_EXHAUSTED` classifies
+terminal billing/account `ErrorInfo` reasons and daily (`PerDay`) `QuotaFailure`
+violations as `InvalidRequest` even when `google.rpc.RetryInfo` is present,
+while per-minute/second rate limits and generic `RetryInfo` stay retryable
+`RateLimit` (propagating `retryDelay`).
+
 ## Limitations
 
 - Authentication uses configured API keys only; there is no OAuth or
   federated/managed-provider authentication.
-- Only the three HTTP wire formats above are supported; there is no Responses
+- Only the four HTTP wire formats above are supported; there is no Responses
   WebSocket mode, `previous_response_id` chaining or built-in tools.
 - Adapters never retry. The session actor owns retries, backoff and
   overflow/length recovery through compaction.
@@ -250,8 +308,8 @@ stream error.
 
 ## Verification
 
-All fixtures in `tests/fixtures/anthropic`, `tests/fixtures/openai-completions` and
-`tests/fixtures/openai-responses`
+All fixtures in `tests/fixtures/anthropic`, `tests/fixtures/openai-completions`,
+`tests/fixtures/openai-responses`, and `tests/fixtures/gemini`
 are handwritten and sanitized.
 Tests serve them through loopback wiremock servers and assert exact event
 sequences. Four insta snapshots cover first-turn, tool-result, signed thinking,
@@ -266,7 +324,11 @@ truncation, usage variants and missing `[DONE]`.
 Two Responses request snapshots cover the first turn and encrypted reasoning,
 tool-result image and assistant replay; event tests cover summaries, calls
 completed without deltas, incomplete, failed and error events and truncation.
-A shared suite sends identical neutral conversations through all three wires and
+Three Gemini request snapshots cover the first turn, parallel tool calls and
+merged tool results, and `thoughtSignature` replay; stream tests cover thinking,
+text, call-ID synthesis across turns and retries, refusals, usage metadata, and
+error classification.
+A shared suite sends identical neutral conversations through all four wires and
 asserts identical content/final usage, cancellation, read-timeout and error-body
 behavior; partial usage timing follows each wire.
 Factory tests use a
