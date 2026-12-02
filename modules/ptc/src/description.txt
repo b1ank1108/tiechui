@@ -12,7 +12,11 @@ text; catch it to continue. bash throws on a non-zero exit; append `|| true` whe
 Calls run through the usual permission checks and hooks. Up to 4 run at once (use Promise.all); edits,
 writes and other non-read-only calls run one at a time. File, search, shell and MCP tools are callable;
 run_code, tool_search, call_tool, questions to the user, subagents, goals and schedules are not. There is no
-filesystem, network, require or timer access except through tools, and nothing persists between runs.
+filesystem, network, require or timer access except through tools, and JS globals reset between runs.
+
+To keep filtered JSON values across run_code calls in the same session, use the synchronous session store:
+`store(key, value)`, `load(key)` (returns `undefined` when missing), `storeKeys()`, and `storeDelete(key)`
+(returns whether the key existed).
 
 You receive the return value (strings as-is, other values as JSON), console.log output, and a summary of
 the tool calls that lists every failure, caught or not.

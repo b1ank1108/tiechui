@@ -1,6 +1,9 @@
 #![allow(clippy::unwrap_used)]
 
 use super::*;
+use std::ffi::OsString;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::{
     Mutex,
     atomic::{AtomicUsize, Ordering},
@@ -12,6 +15,35 @@ use tiechui_plugin_api::{
     serde_json,
     tools::ExecutionScope,
 };
+
+static TEMP_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+struct TestTempDir(PathBuf);
+
+impl TestTempDir {
+    fn new() -> Self {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("tiechui-ptc-test-{}-{seq}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        Self(dir)
+    }
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TestTempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
 
 struct Fixture {
     spec: ToolSpec,
@@ -89,9 +121,12 @@ struct Harness {
     peak: Arc<AtomicUsize>,
     settled: Arc<AtomicUsize>,
     updates: Arc<Mutex<Vec<ToolUpdate>>>,
+    temp: TestTempDir,
 }
 impl Harness {
     fn new() -> Self {
+        let temp = TestTempDir::new();
+        let store_root = temp.path().join("state").join("ptc");
         let mut registry = Registry::default();
         PtcModule
             .register(&mut registry, &ModuleConfig::default())
@@ -116,6 +151,7 @@ impl Harness {
         let tool = RunCode {
             spec: registry.tools().get("run_code").unwrap().spec().clone(),
             budget: Duration::from_millis(100),
+            store_root: Some(store_root),
         };
         let updates = Arc::new(Mutex::new(vec![]));
         let captured = updates.clone();
@@ -125,6 +161,7 @@ impl Harness {
             peak,
             settled,
             updates,
+            temp,
             ctx: ToolContext {
                 invoker: Some(Arc::new(Invoker { registry })),
                 branch: Default::default(),
@@ -141,6 +178,15 @@ impl Harness {
                 origin: Default::default(),
             },
         }
+    }
+    fn home(&self) -> &Path {
+        self.temp.path()
+    }
+    fn state_root(&self) -> PathBuf {
+        self.temp.path().join("state").join("ptc")
+    }
+    fn set_session(&mut self, session_id: &str) {
+        self.ctx.scope.thread_id = ThreadId(session_id.into());
     }
     async fn args(&self, args: Value) -> ToolOutput {
         tokio::time::timeout(
@@ -454,4 +500,448 @@ async fn fatal_resource_limits_cancel_pending_tools_and_user_cancel_interrupts_b
     let (result, ()) = tokio::join!(h.run("while(true){}"), cancel);
     assert!(result.is_error);
     assert!(output::text(&result).contains("Operation aborted"));
+}
+
+#[tokio::test]
+async fn store_load_keys_delete_persist_across_runs_in_same_session() {
+    let mut h = Harness::new();
+    h.tool.budget = JS_BUDGET;
+    let first = h
+        .run(
+            "const ret = store('summary', { count: 42, tags: ['a', 'b'], empty: null, flag: false }); \
+             store('alpha', 'hello'); \
+             return { retType: typeof ret };",
+        )
+        .await;
+    assert!(!first.is_error, "{first:?}");
+    assert!(output::text(&first).contains("\"retType\": \"undefined\""));
+
+    let second = h
+        .run(
+            "return { \
+               summary: load('summary'), \
+               alpha: load('alpha'), \
+               missingType: typeof load('missing'), \
+               keys: storeKeys() \
+             };",
+        )
+        .await;
+    assert!(!second.is_error, "{second:?}");
+    let text = output::text(&second);
+    let body = text.split("\n\ntool calls:").next().unwrap();
+    let parsed: Value = serde_json::from_str(body).unwrap();
+    assert_eq!(
+        parsed,
+        json!({
+            "summary": { "count": 42, "tags": ["a", "b"], "empty": null, "flag": false },
+            "alpha": "hello",
+            "missingType": "undefined",
+            "keys": ["alpha", "summary"]
+        })
+    );
+
+    let third = h
+        .run(
+            "return { \
+               deletedFirst: storeDelete('alpha'), \
+               deletedAgain: storeDelete('alpha'), \
+               afterDeleteType: typeof load('alpha'), \
+               keys: storeKeys() \
+             };",
+        )
+        .await;
+    assert!(!third.is_error, "{third:?}");
+    let body = output::text(&third);
+    let body = body.split("\n\ntool calls:").next().unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(body).unwrap(),
+        json!({
+            "deletedFirst": true,
+            "deletedAgain": false,
+            "afterDeleteType": "undefined",
+            "keys": ["summary"]
+        })
+    );
+    let store_file = h.state_root().join("test").join("store.jsonl");
+    assert!(store_file.is_file());
+    validate_store_file(&store_file).unwrap();
+}
+
+#[tokio::test]
+async fn store_isolates_different_sessions() {
+    let mut h = Harness::new();
+    h.tool.budget = JS_BUDGET;
+    h.set_session("session-a");
+    assert!(!h.run("store('secret', 'from-a');").await.is_error);
+
+    h.set_session("session-b");
+    let b_read = h
+        .run("return { valType: typeof load('secret'), keys: storeKeys() };")
+        .await;
+    assert!(!b_read.is_error, "{b_read:?}");
+    assert!(output::text(&b_read).contains("\"valType\": \"undefined\""));
+    assert!(!h.run("store('secret', 'from-b');").await.is_error);
+
+    h.set_session("session-a");
+    let a_read = h.run("return load('secret');").await;
+    assert!(!a_read.is_error, "{a_read:?}");
+    assert!(output::text(&a_read).starts_with("from-a\n"));
+}
+
+#[tokio::test]
+async fn store_reads_and_absent_deletes_are_lazy_and_do_not_create_files() {
+    let mut h = Harness::new();
+    h.tool.budget = JS_BUDGET;
+    let res = h
+        .run(
+            "return { \
+               missingType: typeof load('absent'), \
+               keys: storeKeys(), \
+               deleted: storeDelete('absent') \
+             };",
+        )
+        .await;
+    assert!(!res.is_error, "{res:?}");
+    assert!(!h.home().join("state").exists());
+    assert!(!h.state_root().exists());
+
+    assert!(h.run("store('', 1);").await.is_error);
+    assert!(h.run("store('k', undefined);").await.is_error);
+    assert!(!h.home().join("state").exists());
+}
+
+#[tokio::test]
+async fn store_rejects_invalid_keys_and_non_json_values() {
+    let mut h = Harness::new();
+    h.tool.budget = JS_BUDGET;
+    let bad_snippets = [
+        "store('', 1);",
+        "store('中'.repeat(86), 1);",
+        "store('bad\\nkey', 1);",
+        "store('bad\\0key', 1);",
+        "store(123, 1);",
+        "store(null, 1);",
+        "load(123);",
+        "storeDelete(123);",
+        "store('k', undefined);",
+        "store('k');",
+        "store('k', () => 1);",
+        "store('k', Symbol('x'));",
+        "const c = {}; c.self = c; store('k', c);",
+    ];
+    for code in bad_snippets {
+        let res = h.run(code).await;
+        assert!(res.is_error, "expected error for: {code}; got {res:?}");
+    }
+}
+
+#[tokio::test]
+async fn store_enforces_single_key_and_session_capacity_quotas() {
+    let mut h = Harness::new();
+    h.tool.budget = JS_BUDGET;
+    assert!(!h.run("store('keep', 'ok');").await.is_error);
+
+    let too_big_value = h
+        .run(&format!(
+            "store('huge', 'x'.repeat({}));",
+            store::MAX_VALUE_BYTES + 16
+        ))
+        .await;
+    assert!(too_big_value.is_error, "{too_big_value:?}");
+    assert!(output::text(&h.run("return load('keep');").await).starts_with("ok\n"));
+
+    let chunk = 1_900_000;
+    for i in 0..4 {
+        let res = h.run(&format!("store('k{i}', 'a'.repeat({chunk}));")).await;
+        assert!(!res.is_error, "key k{i} failed: {res:?}");
+    }
+    let fifth = h.run(&format!("store('k4', 'a'.repeat({chunk}));")).await;
+    assert!(fifth.is_error, "expected 8 MiB quota failure: {fifth:?}");
+
+    let check = h
+        .run("return { keys: storeKeys(), k0Len: load('k0').length, k3Len: load('k3').length };")
+        .await;
+    assert!(!check.is_error, "{check:?}");
+    let text = output::text(&check);
+    let body = text.split("\n\ntool calls:").next().unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(body).unwrap(),
+        json!({
+            "keys": ["k0", "k1", "k2", "k3", "keep"],
+            "k0Len": chunk,
+            "k3Len": chunk
+        })
+    );
+}
+
+#[tokio::test]
+async fn store_compacts_overwrites_and_deletes_within_session_limit() {
+    let mut h = Harness::new();
+    h.tool.budget = JS_BUDGET;
+    let chunk = 1_500_000;
+    for i in 0..6 {
+        let ch = char::from(b'a' + i as u8);
+        let res = h
+            .run(&format!("store('big', '{ch}'.repeat({chunk}));"))
+            .await;
+        assert!(!res.is_error, "overwrite {i} failed: {res:?}");
+    }
+    let session_dir = h.state_root().join("test");
+    let store_file = session_dir.join("store.jsonl");
+    let meta = fs::metadata(&store_file).unwrap();
+    assert!(meta.len() <= store::MAX_SESSION_BYTES as u64);
+    assert!(
+        meta.len() < 2_000_000,
+        "expected compacted file, got {}",
+        meta.len()
+    );
+    let entries: Vec<_> = fs::read_dir(&session_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(entries, vec![OsString::from("store.jsonl")]);
+    validate_store_file(&store_file).unwrap();
+
+    let loaded = h.run("return load('big').slice(0, 3);").await;
+    assert!(!loaded.is_error, "{loaded:?}");
+    assert!(output::text(&loaded).starts_with("fff\n"));
+
+    assert!(!h.run("storeDelete('big');").await.is_error);
+    let after = h.run("return storeKeys();").await;
+    assert!(!after.is_error, "{after:?}");
+    assert!(output::text(&after).starts_with("[]\n"));
+}
+
+#[tokio::test]
+async fn store_recovers_from_torn_trailing_write_and_repairs_on_next_write() {
+    let mut h = Harness::new();
+    h.tool.budget = JS_BUDGET;
+    assert!(!h.run("store('k1', 1); store('k2', 2);").await.is_error);
+    let store_file = h.state_root().join("test").join("store.jsonl");
+
+    let mut bytes = fs::read(&store_file).unwrap();
+    bytes.extend_from_slice(b"{\"op\":\"set\",\"key\":\"k3\",\"value\":\"\xe4\xb8");
+    fs::write(&store_file, &bytes).unwrap();
+    assert!(validate_store_file(&store_file).is_err());
+
+    let read_res = h
+        .run("return { k1: load('k1'), k2: load('k2'), k3Type: typeof load('k3'), keys: storeKeys() };")
+        .await;
+    assert!(!read_res.is_error, "{read_res:?}");
+    let body = output::text(&read_res);
+    let body = body.split("\n\ntool calls:").next().unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(body).unwrap(),
+        json!({ "k1": 1, "k2": 2, "k3Type": "undefined", "keys": ["k1", "k2"] })
+    );
+    assert_eq!(fs::read(&store_file).unwrap(), bytes);
+
+    assert!(!h.run("store('k3', 'fixed');").await.is_error);
+    validate_store_file(&store_file).unwrap();
+    let after = h.run("return [load('k1'), load('k2'), load('k3')];").await;
+    assert!(!after.is_error, "{after:?}");
+    let body = output::text(&after);
+    let body = body.split("\n\ntool calls:").next().unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(body).unwrap(),
+        json!([1, 2, "fixed"])
+    );
+}
+
+#[tokio::test]
+async fn store_rejects_path_traversal_session_ids() {
+    let mut h = Harness::new();
+    h.tool.budget = JS_BUDGET;
+    let long_id = "a".repeat(129);
+    let bad_ids = [
+        "",
+        ".",
+        "..",
+        "../escape",
+        "a/b",
+        "a\\b",
+        ".hidden",
+        "bad\0id",
+        "bad\nid",
+        long_id.as_str(),
+    ];
+    for id in bad_ids {
+        h.set_session(id);
+        assert!(
+            h.run("store('k', 1);").await.is_error,
+            "store accepted {id:?}"
+        );
+        assert!(h.run("load('k');").await.is_error, "load accepted {id:?}");
+        assert!(
+            remove_session_store(&h.state_root(), id).is_err(),
+            "remove accepted {id:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn store_rejects_symlinks_at_every_traversed_level() {
+    use std::os::unix::fs::symlink;
+    let outside = TestTempDir::new();
+    let outside_file = outside.path().join("outside.jsonl");
+    fs::write(
+        &outside_file,
+        "{\"op\":\"set\",\"key\":\"x\",\"value\":1}\n",
+    )
+    .unwrap();
+
+    let mut h1 = Harness::new();
+    h1.tool.budget = JS_BUDGET;
+    symlink(outside.path(), h1.home().join("state")).unwrap();
+    assert!(h1.run("store('k', 1);").await.is_error);
+    assert!(h1.run("load('k');").await.is_error);
+    assert!(remove_session_store(&h1.state_root(), "test").is_err());
+
+    let mut h2 = Harness::new();
+    h2.tool.budget = JS_BUDGET;
+    fs::create_dir_all(h2.home().join("state")).unwrap();
+    symlink(outside.path(), h2.state_root()).unwrap();
+    assert!(h2.run("store('k', 1);").await.is_error);
+    assert!(h2.run("storeKeys();").await.is_error);
+    assert!(remove_session_store(&h2.state_root(), "test").is_err());
+
+    let mut h3 = Harness::new();
+    h3.tool.budget = JS_BUDGET;
+    fs::create_dir_all(h3.state_root()).unwrap();
+    symlink(outside.path(), h3.state_root().join("test")).unwrap();
+    assert!(h3.run("store('k', 1);").await.is_error);
+    assert!(h3.run("load('x');").await.is_error);
+    assert!(remove_session_store(&h3.state_root(), "test").is_err());
+
+    let mut h4 = Harness::new();
+    h4.tool.budget = JS_BUDGET;
+    fs::create_dir_all(h4.state_root().join("test")).unwrap();
+    symlink(
+        &outside_file,
+        h4.state_root().join("test").join("store.jsonl"),
+    )
+    .unwrap();
+    assert!(h4.run("store('k', 1);").await.is_error);
+    assert!(h4.run("load('x');").await.is_error);
+    assert!(h4.run("storeDelete('x');").await.is_error);
+    assert!(remove_session_store(&h4.state_root(), "test").is_err());
+    assert!(outside_file.exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn store_enforces_unix_0700_dirs_and_0600_file_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut h = Harness::new();
+    h.tool.budget = JS_BUDGET;
+    assert!(!h.run("store('k', { a: 1 });").await.is_error);
+
+    let state_dir = h.home().join("state");
+    let ptc_dir = h.state_root();
+    let session_dir = ptc_dir.join("test");
+    let store_file = session_dir.join("store.jsonl");
+
+    for dir in [&state_dir, &ptc_dir, &session_dir] {
+        let mode = fs::symlink_metadata(dir).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o700, "dir {}", dir.display());
+    }
+    let file_mode = fs::symlink_metadata(&store_file)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o7777;
+    assert_eq!(file_mode, 0o600);
+
+    fs::set_permissions(&session_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&store_file, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(!h.run("store('k2', 2);").await.is_error);
+    assert_eq!(
+        fs::symlink_metadata(&session_dir)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777,
+        0o700
+    );
+    assert_eq!(
+        fs::symlink_metadata(&store_file)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777,
+        0o600
+    );
+}
+
+#[tokio::test]
+async fn remove_session_store_safely_cleans_session_and_ignores_absent() {
+    let mut h = Harness::new();
+    h.tool.budget = JS_BUDGET;
+    remove_session_store_for_home(h.home(), "absent-session").unwrap();
+    assert!(!h.home().join("state").exists());
+
+    h.set_session("s1");
+    assert!(!h.run("store('k', 1);").await.is_error);
+    h.set_session("s2");
+    assert!(!h.run("store('k', 2);").await.is_error);
+
+    remove_session_store_for_home(h.home(), "s1").unwrap();
+    assert!(!h.state_root().join("s1").exists());
+    assert!(h.state_root().join("s2").join("store.jsonl").is_file());
+
+    let s2 = h.run("return load('k');").await;
+    assert!(!s2.is_error, "{s2:?}");
+    assert!(output::text(&s2).starts_with("2\n"));
+}
+
+#[test]
+fn default_state_root_resolution_handles_env_and_fallbacks() {
+    let abs = store::resolve_state_root_from(
+        Some(OsString::from("/custom/tiechui")),
+        Some(PathBuf::from("/users/home")),
+        || Ok(PathBuf::from("/work")),
+    )
+    .unwrap();
+    assert_eq!(abs, PathBuf::from("/custom/tiechui/state/ptc"));
+
+    let rel = store::resolve_state_root_from(
+        Some(OsString::from("rel-profile")),
+        Some(PathBuf::from("/users/home")),
+        || Ok(PathBuf::from("/work")),
+    )
+    .unwrap();
+    assert_eq!(rel, PathBuf::from("/work/rel-profile/state/ptc"));
+
+    let empty_env = store::resolve_state_root_from(
+        Some(OsString::from("")),
+        Some(PathBuf::from("/users/home")),
+        || Ok(PathBuf::from("/work")),
+    )
+    .unwrap();
+    assert_eq!(empty_env, PathBuf::from("/users/home/.tiechui/state/ptc"));
+
+    let fallback = store::resolve_state_root_from(None, Some(PathBuf::from("/users/home")), || {
+        Ok(PathBuf::from("/work"))
+    })
+    .unwrap();
+    assert_eq!(fallback, PathBuf::from("/users/home/.tiechui/state/ptc"));
+
+    assert!(store::resolve_state_root_from(None, None, || Ok(PathBuf::from("/work"))).is_err());
+}
+
+#[tokio::test]
+async fn store_respects_cancellation_and_description_documents_store_apis() {
+    let h = Harness::new();
+    let desc = &h.tool.spec.description;
+    assert!(desc.contains("store("));
+    assert!(desc.contains("load("));
+    assert!(desc.contains("storeKeys("));
+    assert!(desc.contains("storeDelete("));
+    assert!(!desc.contains("nothing persists between runs"));
+
+    h.ctx.cancel.cancel();
+    let res = h.run("store('k', 1);").await;
+    assert!(res.is_error);
+    assert!(output::text(&res).contains("Operation aborted"));
 }

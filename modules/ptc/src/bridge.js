@@ -1,5 +1,10 @@
-(send, log) => {
+(send, log, storeOps) => {
   const pending = new Map();
+  const assertKey = key => {
+    if (typeof key !== "string") {
+      throw new TypeError("Store key must be a string");
+    }
+  };
   return {
     tools: new Proxy(Object.create(null), {
       get(_, name) {
@@ -18,6 +23,31 @@
     console: { log: (...args) => log(args.map(value =>
       typeof value === "string" ? value : JSON.stringify(value) ?? String(value)
     ).join(" ")) },
+    store(key, value) {
+      assertKey(key);
+      let serialized;
+      try {
+        serialized = JSON.stringify(value);
+      } catch (e) {
+        throw new Error(`Store value must be JSON-serializable: ${e && e.message ? e.message : e}`);
+      }
+      if (serialized === undefined) {
+        throw new Error("Store value must be JSON-serializable");
+      }
+      storeOps.set(key, serialized);
+    },
+    load(key) {
+      assertKey(key);
+      const raw = storeOps.get(key);
+      return raw === undefined ? undefined : JSON.parse(raw);
+    },
+    storeKeys() {
+      return storeOps.keys();
+    },
+    storeDelete(key) {
+      assertKey(key);
+      return storeOps.del(key);
+    },
     deliver(index, name, text, failed) {
       const entry = pending.get(index);
       if (!entry) return;

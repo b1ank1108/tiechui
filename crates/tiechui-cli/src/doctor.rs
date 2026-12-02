@@ -389,6 +389,89 @@ fn is_private_metadata_only(relative: &Path) -> bool {
         || is_bot_session_credential(relative)
 }
 
+fn check_ptc_state_dir(
+    path: &Path,
+    findings: &mut Vec<String>,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    for entry in fs::read_dir(path)? {
+        check(cancel)?;
+        check_ptc_session_slot(&entry?.path(), findings, cancel)?;
+    }
+    Ok(())
+}
+
+fn check_ptc_session_slot(
+    path: &Path,
+    findings: &mut Vec<String>,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        findings.push(format!("{}: symlink is not checked", path.display()));
+        return Ok(());
+    }
+    if !meta.is_dir() {
+        findings.push(format!(
+            "{}: unexpected file in state/ptc directory",
+            path.display()
+        ));
+        return Ok(());
+    }
+    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    if tiechui_module_ptc::validate_session_id(name).is_err() {
+        findings.push(format!(
+            "{}: invalid PTC session directory name",
+            path.display()
+        ));
+        return Ok(());
+    }
+    mode(path, 0o700, findings)?;
+    check_ptc_session_dir(path, findings, cancel)
+}
+
+fn check_ptc_session_dir(
+    path: &Path,
+    findings: &mut Vec<String>,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    for entry in fs::read_dir(path)? {
+        check(cancel)?;
+        check_ptc_session_entry(&entry?.path(), findings)?;
+    }
+    Ok(())
+}
+
+fn check_ptc_session_entry(path: &Path, findings: &mut Vec<String>) -> Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        findings.push(format!("{}: symlink is not checked", path.display()));
+        return Ok(());
+    }
+    if !meta.is_file() {
+        findings.push(format!(
+            "{}: expected a regular profile file",
+            path.display()
+        ));
+        return Ok(());
+    }
+    if path.file_name().and_then(|n| n.to_str()) != Some("store.jsonl") {
+        findings.push(format!(
+            "{}: unexpected file in PTC session directory",
+            path.display()
+        ));
+        return Ok(());
+    }
+    mode(path, 0o600, findings)?;
+    if let Err(err) = tiechui_module_ptc::validate_store_file(path) {
+        findings.push(format!(
+            "{}: invalid PTC store JSONL ({err})",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
 fn walk_dir(
     path: &Path,
     relative: &Path,
@@ -405,6 +488,9 @@ fn walk_dir(
     }
     if is_bot_group_dir(relative) {
         return check_bot_group_dir(path, findings, cancel);
+    }
+    if relative == Path::new("state/ptc") {
+        return check_ptc_state_dir(path, findings, cancel);
     }
     for entry in fs::read_dir(path)? {
         let path = entry?.path();
@@ -442,6 +528,9 @@ fn walk(
     }
     if relative == Path::new("cache/mcp-tools.json") {
         return check_mcp_tools_cache(path, findings);
+    }
+    if relative == Path::new("state/ptc") {
+        return Err("expected state/ptc to be a directory".into());
     }
     if is_private_metadata_only(relative) {
         // Only metadata is inspected: credential bytes are never opened.
@@ -540,4 +629,147 @@ fn inspect(
     }
     check(cancel)?;
     Ok((findings, binary_checks_skipped))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    fn make_dir_0700(path: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::create_dir_all(path).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn write_file_0600(path: &Path, content: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(path, content).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn doctor_accepts_valid_ptc_store_and_empty_ptc_dir() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("profile");
+        let state = profile.join("state");
+        let ptc = state.join("ptc");
+        let session = ptc.join("session-1");
+        make_dir_0700(&profile);
+        make_dir_0700(&state);
+        make_dir_0700(&ptc);
+
+        let cancel = CancellationToken::new();
+        let (findings, _) = inspect(root.path(), false, &profile, &cancel).unwrap();
+        assert!(findings.is_empty(), "{findings:?}");
+
+        make_dir_0700(&session);
+        write_file_0600(
+            &session.join("store.jsonl"),
+            "{\"op\":\"set\",\"key\":\"summary\",\"value\":{\"count\":42}}\n\
+             {\"op\":\"del\",\"key\":\"old\"}\n",
+        );
+        let (findings, _) = inspect(root.path(), false, &profile, &cancel).unwrap();
+        assert!(findings.is_empty(), "{findings:?}");
+
+        write_file_0600(&session.join("store.jsonl"), "");
+        let (findings, _) = inspect(root.path(), false, &profile, &cancel).unwrap();
+        assert!(findings.is_empty(), "{findings:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn doctor_rejects_bad_ptc_modes_unexpected_files_and_corrupt_jsonl() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("profile");
+        let state = profile.join("state");
+        let ptc = state.join("ptc");
+        let session = ptc.join("session-1");
+        make_dir_0700(&profile);
+        make_dir_0700(&state);
+        make_dir_0700(&ptc);
+        make_dir_0700(&session);
+        let store_file = session.join("store.jsonl");
+        write_file_0600(&store_file, "{\"op\":\"set\",\"key\":\"a\",\"value\":1}\n");
+
+        fs::set_permissions(&store_file, fs::Permissions::from_mode(0o644)).unwrap();
+        let cancel = CancellationToken::new();
+        let (findings, _) = inspect(root.path(), false, &profile, &cancel).unwrap();
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.contains("expected permissions 0600")),
+            "{findings:?}"
+        );
+
+        fs::set_permissions(&store_file, fs::Permissions::from_mode(0o600)).unwrap();
+        write_file_0600(&store_file, "{\"op\":\"set\",\"key\":\"a\"");
+        let (findings, _) = inspect(root.path(), false, &profile, &cancel).unwrap();
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.contains("invalid PTC store JSONL")),
+            "{findings:?}"
+        );
+
+        write_file_0600(&store_file, "{\"op\":\"set\",\"key\":\"a\",\"value\":1}\n");
+        let extra = session.join("extra.txt");
+        write_file_0600(&extra, "nope");
+        let (findings, _) = inspect(root.path(), false, &profile, &cancel).unwrap();
+        assert!(
+            findings.iter().any(|f| f.contains("unexpected file")),
+            "{findings:?}"
+        );
+        fs::remove_file(&extra).unwrap();
+
+        let stray = ptc.join("stray.txt");
+        write_file_0600(&stray, "nope");
+        let (findings, _) = inspect(root.path(), false, &profile, &cancel).unwrap();
+        assert!(
+            findings.iter().any(|f| f.contains("unexpected file")),
+            "{findings:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn doctor_rejects_ptc_symlinks() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let outside = root.path().join("outside.jsonl");
+        write_file_0600(&outside, "{\"op\":\"set\",\"key\":\"a\",\"value\":1}\n");
+
+        let profile = root.path().join("profile");
+        let state = profile.join("state");
+        let ptc = state.join("ptc");
+        let session = ptc.join("session-1");
+        make_dir_0700(&profile);
+        make_dir_0700(&state);
+        make_dir_0700(&ptc);
+        make_dir_0700(&session);
+        symlink(&outside, session.join("store.jsonl")).unwrap();
+
+        let cancel = CancellationToken::new();
+        let (findings, _) = inspect(root.path(), false, &profile, &cancel).unwrap();
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.contains("symlink is not checked")),
+            "{findings:?}"
+        );
+
+        fs::remove_file(session.join("store.jsonl")).unwrap();
+        symlink(root.path(), ptc.join("session-link")).unwrap();
+        let (findings, _) = inspect(root.path(), false, &profile, &cancel).unwrap();
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.contains("symlink is not checked")),
+            "{findings:?}"
+        );
+    }
 }

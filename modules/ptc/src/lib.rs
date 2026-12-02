@@ -3,7 +3,13 @@
 mod engine;
 mod heap;
 mod output;
+mod store;
 
+pub use store::{
+    remove_session_store, remove_session_store_for_home, validate_session_id, validate_store_file,
+};
+
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tiechui_plugin_api::{
@@ -42,6 +48,7 @@ impl Module for PtcModule {
                 }),
             },
             budget: JS_BUDGET,
+            store_root: None,
         }))
     }
 }
@@ -49,6 +56,7 @@ impl Module for PtcModule {
 struct RunCode {
     spec: ToolSpec,
     budget: Duration,
+    store_root: Option<PathBuf>,
 }
 
 enum Event {
@@ -104,6 +112,8 @@ impl Tool for RunCode {
         let (replies, responses) = std::sync::mpsc::channel();
         let engine_cancel = cancel.clone();
         let budget = self.budget;
+        let session_store =
+            store::SessionStore::new(self.store_root.clone(), ctx.scope.thread_id.0.clone());
         let thread = std::thread::Builder::new()
             .name("run_code".into())
             .stack_size(8 * 1024 * 1024)
@@ -111,6 +121,7 @@ impl Tool for RunCode {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     engine::run(
                         code,
+                        session_store,
                         events.clone(),
                         responses,
                         engine_cancel,
