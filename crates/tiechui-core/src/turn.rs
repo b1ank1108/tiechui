@@ -492,6 +492,23 @@ impl SessionActor {
         }
     }
 
+    fn pending_turn_stop(&self, take: bool) -> Result<Option<String>, String> {
+        let Some(turn) = &self.turn else {
+            return Ok(None);
+        };
+        let mut stop = None;
+        for interceptor in self.registry.lifecycle_interceptors() {
+            if let Some(reason) = interceptor
+                .pending_stop(&turn.id.0, take)
+                .map_err(|error| error.to_string())?
+                && stop.is_none()
+            {
+                stop = Some(reason);
+            }
+        }
+        Ok(stop)
+    }
+
     async fn post_tools_maintenance(
         &mut self,
         has_tools: bool,
@@ -505,6 +522,13 @@ impl SessionActor {
             && let Some(reason) = self.budget_exceeded(state.tool_steps, state.turn_started)
         {
             return Ok(Some(TurnSettlement::BudgetExceeded(reason)));
+        }
+        if has_tools && let Some(message) = self.pending_turn_stop(self.steering.is_empty())? {
+            if self.steering.is_empty() {
+                self.emit(EventKind::Error { message });
+                return Ok(Some(TurnSettlement::Completed));
+            }
+            return Ok(None);
         }
         if let Some(message) = self
             .auto_compact(has_tools && self.steering.is_empty())

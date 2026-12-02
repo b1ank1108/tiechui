@@ -909,10 +909,10 @@ async fn verify_side_tool_approvals(client: &mut TestClient, work: &Path, main_m
             }),
         )
         .await;
-    let side_turn = TurnId(view.id.clone());
+    let side_turn_1 = TurnId(format!("{}-1", view.id));
 
     let (approval_1, turn_1) = wait_side_approval(client, &thread_id).await;
-    assert_eq!(turn_1, Some(side_turn.clone()));
+    assert_eq!(turn_1, Some(side_turn_1.clone()));
 
     let listed: Vec<SessionSummary> = client.call_ok("session/list", json!({ "cwd": work })).await;
     let summary = listed.iter().find(|s| s.thread_id == thread_id).unwrap();
@@ -927,7 +927,7 @@ async fn verify_side_tool_approvals(client: &mut TestClient, work: &Path, main_m
     assert!(snap.events.iter().any(|ev| matches!(
         &ev.event,
         EventKind::ApprovalRequested { turn_id, approval_id, .. }
-            if turn_id == &Some(side_turn.clone()) && approval_id == &approval_1
+            if turn_id == &Some(side_turn_1.clone()) && approval_id == &approval_1
     )));
 
     let _: Value = client
@@ -965,8 +965,10 @@ async fn verify_side_tool_approvals(client: &mut TestClient, work: &Path, main_m
             }),
         )
         .await;
+    let side_turn_2 = TurnId(format!("{}-2", view.id));
     let (approval_2, turn_2) = wait_side_approval(client, &thread_id).await;
-    assert_eq!(turn_2, Some(side_turn));
+    assert_eq!(turn_2, Some(side_turn_2));
+    assert_ne!(turn_1, turn_2);
 
     let _: Value = client
         .call_ok(
@@ -1413,7 +1415,8 @@ async fn btw_concurrent_approvals_isolate_interrupt_and_validate_turn_id() {
             }),
         )
         .await;
-    let side_turn = TurnId(view.id);
+    let side_id = view.id;
+    let side_turn = TurnId(format!("{side_id}-1"));
     wait_signal(&side_arrived, "side write request").await;
     client
         .wait_matching("side using write tool", |msg| {
@@ -1484,7 +1487,9 @@ async fn btw_concurrent_approvals_isolate_interrupt_and_validate_turn_id() {
     );
     assert!(!main_path.exists());
 
-    verify_side_questions_carry_side_turn_id(&mut client, &live_sse, &thread_id, &side_turn).await;
+    let side_turn_2 = TurnId(format!("{side_id}-2"));
+    verify_side_questions_carry_side_turn_id(&mut client, &live_sse, &thread_id, &side_turn_2)
+        .await;
 
     let _: Value = client
         .call_ok("session/close", json!({ "thread_id": thread_id }))

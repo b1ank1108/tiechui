@@ -864,3 +864,53 @@ async fn pre_compact_ignore_and_cancel_continue_turn_during_threshold_auto_compa
     )));
     cancelled.stop().await;
 }
+
+#[tokio::test]
+async fn post_tool_use_stop_skips_threshold_auto_compaction_and_summary_request() {
+    let (_root, _cwd, module) = load_hooks(json!({
+        "PostToolUse": [{"hooks": [{
+            "type": "command",
+            "command": "python3",
+            "args": ["-c", "import sys; sys.stderr.write('post-stop-before-compact'); sys.exit(1)"],
+            "onFailure": "block"
+        }]}]
+    }));
+    let mut h = threshold_compaction_harness(
+        vec![
+            answer("seed reply"),
+            high_usage_tool_step("post-stop-step"),
+            answer("## Goal\nMust not summarize"),
+            answer("must-not-continue"),
+        ],
+        |registry| module.register(registry, &ModuleConfig::default()).unwrap(),
+    )
+    .await;
+    seed_history_turn(&mut h).await;
+
+    h.input(&"trigger tool step ".repeat(10), InputDelivery::FollowUp)
+        .await;
+    h.request().await;
+    h.end(TurnStatus::Completed).await;
+
+    assert_eq!(h.tool.runs.load(Ordering::SeqCst), 1);
+    assert!(
+        h.requests.try_recv().is_err(),
+        "PostToolUse stop must finish with a single turn model request and skip compaction"
+    );
+    assert!(!h.seen.iter().any(|ev| matches!(
+        &ev.event,
+        EventKind::CompactionStarted { .. } | EventKind::CompactionEnded { .. }
+    )));
+    assert!(h.seen.iter().any(|ev| matches!(
+        &ev.event,
+        EventKind::Error { message } if message.contains("post-stop-before-compact")
+    )));
+    let snapshot = h.snapshot().await;
+    assert!(
+        !snapshot
+            .entries()
+            .iter()
+            .any(|entry| matches!(entry.kind, EntryKind::Compaction { .. }))
+    );
+    h.stop().await;
+}

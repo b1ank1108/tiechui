@@ -599,6 +599,26 @@ impl LifecycleInterceptor for Runtime {
             diagnostics: outcome.diagnostics,
         })
     }
+
+    fn pending_stop(&self, turn_id: &str, take: bool) -> Result<Option<String>, ToolError> {
+        let mut pending = self
+            .pending
+            .lock()
+            .map_err(|_| ToolError("Hook context unavailable".into()))?;
+        if take {
+            let stop = pending
+                .get_mut(turn_id)
+                .and_then(|outcome| outcome.stop.take());
+            if stop.is_some() {
+                pending.remove(turn_id);
+            }
+            Ok(stop)
+        } else {
+            Ok(pending
+                .get(turn_id)
+                .and_then(|outcome| outcome.stop.clone()))
+        }
+    }
 }
 
 #[async_trait]

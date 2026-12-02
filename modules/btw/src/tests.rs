@@ -321,3 +321,63 @@ async fn thinking_only_and_provider_errors_never_synthesize_answer_text() {
     assert!(row.text.is_empty());
     assert_eq!(row.error.as_deref(), Some("ORIGINAL_FAILURE"));
 }
+
+#[tokio::test]
+async fn late_interrupt_for_previous_side_answer_does_not_cancel_next_answer() {
+    let btw = Btw::default();
+    let host = Host::new();
+    let branch = host.session().branch;
+
+    command(&btw, &host, "first question").await.unwrap();
+    settle().await;
+    let first_turn = btw
+        .state()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .active_turn
+        .clone()
+        .unwrap();
+    let thread_id = btw.state().unwrap().as_ref().unwrap().view.id.clone();
+    assert_eq!(first_turn, format!("{thread_id}-1"));
+    finish(&host, "FIRST_ANSWER");
+    settle().await;
+
+    command(&btw, &host, "second question").await.unwrap();
+    settle().await;
+    let second_turn = btw
+        .state()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .active_turn
+        .clone()
+        .unwrap();
+    assert_eq!(second_turn, format!("{thread_id}-2"));
+
+    RuntimeExtension::event(
+        &btw,
+        &RuntimeEvent::InterruptTurn(TurnId(first_turn)),
+        &branch,
+    )
+    .unwrap();
+    RuntimeExtension::event(
+        &btw,
+        &RuntimeEvent::InterruptTurn(TurnId(thread_id.clone())),
+        &branch,
+    )
+    .unwrap();
+    settle().await;
+    assert!(btw.state().unwrap().as_ref().unwrap().view.busy);
+
+    RuntimeExtension::event(
+        &btw,
+        &RuntimeEvent::InterruptTurn(TurnId(second_turn)),
+        &branch,
+    )
+    .unwrap();
+    settle().await;
+    let view = btw.state().unwrap().as_ref().unwrap().view.clone();
+    assert!(!view.busy);
+    assert!(view.messages.last().unwrap().interrupted);
+}

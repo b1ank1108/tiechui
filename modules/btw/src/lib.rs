@@ -45,11 +45,14 @@ pub(crate) struct Thread {
     system: String,
     pub(crate) thinking: ThinkingLevel,
     pub(crate) cancel: CancellationToken,
+    pub(crate) active_turn: Option<String>,
+    next_answer: u64,
     pub(crate) settled: watch::Receiver<bool>,
     history: Vec<Message>,
 }
 pub(crate) struct PendingAnswer {
-    id: String,
+    thread_id: String,
+    turn_id: String,
     request: ModelRequest,
     cancel: CancellationToken,
     settled: watch::Sender<bool>,
@@ -80,6 +83,8 @@ impl Btw {
                 system: instructions(&context.system, &snapshot(&context.messages)),
                 thinking: context.thinking,
                 cancel: CancellationToken::new(),
+                active_turn: None,
+                next_answer: 0,
                 settled,
                 history: Vec::new(),
                 view: BtwView {
@@ -169,14 +174,18 @@ impl Btw {
             .into_iter()
             .filter(|spec| side_tool(&spec.name))
             .collect();
+        thread.next_answer += 1;
+        let turn_id = format!("{}-{}", thread.view.id, thread.next_answer);
         thread.view.messages.push(BtwMessage::default());
         thread.view.busy = true;
         thread.view.notice = None;
         thread.cancel = lifetime.child_token();
+        thread.active_turn = Some(turn_id.clone());
         let (settled_tx, settled_rx) = watch::channel(false);
         thread.settled = settled_rx;
         Ok(Some(PendingAnswer {
-            id: thread.view.id.clone(),
+            thread_id: thread.view.id.clone(),
+            turn_id,
             request,
             cancel: thread.cancel.clone(),
             settled: settled_tx,
@@ -185,7 +194,15 @@ impl Btw {
     pub(crate) fn spawn_answer(&self, host: Arc<dyn CommandHost>, work: PendingAnswer) {
         let state = self.state.clone();
         tokio::spawn(async move {
-            answer(state, host, work.id, work.request, work.cancel).await;
+            answer(
+                state,
+                host,
+                work.thread_id,
+                work.turn_id,
+                work.request,
+                work.cancel,
+            )
+            .await;
             let _ = work.settled.send(true);
         });
     }
@@ -243,7 +260,9 @@ impl RuntimeExtension for Btw {
     fn event(&self, event: &RuntimeEvent, _: &BranchView) -> Result<RuntimeOutput, ToolError> {
         if let RuntimeEvent::InterruptTurn(turn_id) = event
             && let Ok(state) = self.state.lock()
-            && let Some(thread) = state.as_ref().filter(|t| t.view.id == turn_id.0)
+            && let Some(thread) = state
+                .as_ref()
+                .filter(|t| t.view.busy && t.active_turn.as_deref() == Some(turn_id.0.as_str()))
         {
             thread.cancel.cancel();
         }
@@ -584,7 +603,8 @@ async fn open_side_stream(
 async fn answer(
     state: Arc<Mutex<Option<Thread>>>,
     host: Arc<dyn CommandHost>,
-    id: String,
+    thread_id: String,
+    turn_id: String,
     mut request: ModelRequest,
     cancel: CancellationToken,
 ) {
@@ -600,7 +620,7 @@ async fn answer(
         }
         let mut content = BTreeMap::new();
         let mut reason = None;
-        let mut stream = match open_side_stream(&*host, &id, &request, &cancel).await {
+        let mut stream = match open_side_stream(&*host, &turn_id, &request, &cancel).await {
             Ok(stream) => stream,
             Err(error) => {
                 failure = Some(error);
@@ -655,7 +675,7 @@ async fn answer(
                 }
                 _ => {}
             }
-            let view = update(&state, &id, &blocks, None);
+            let view = update(&state, &thread_id, &turn_id, &blocks, None);
             if let Some(view) = view {
                 let _ = emit(&*host, BtwEvent::Update { view, open: false }).await;
             } else {
@@ -703,12 +723,13 @@ async fn answer(
                     offset,
                     (format!("Using tool: {}", call.name), String::new()),
                 );
-                if let Some(view) = update(&state, &id, &blocks, None) {
+                if let Some(view) = update(&state, &thread_id, &turn_id, &blocks, None) {
                     let _ = emit(&*host, BtwEvent::Update { view, open: false }).await;
                 } else {
                     break 'requests;
                 }
-                host.execute_tool(&id, call.clone(), cancel.clone()).await
+                host.execute_tool(&turn_id, call.clone(), cancel.clone())
+                    .await
             };
             let output = output.unwrap_or_else(|error| ToolOutput {
                 is_error: true,
@@ -745,7 +766,9 @@ async fn answer(
         last_usage = Usage::default();
     }
     if let Ok(mut current) = state.lock()
-        && let Some(thread) = current.as_mut().filter(|thread| thread.view.id == id)
+        && let Some(thread) = current.as_mut().filter(|thread| {
+            thread.view.id == thread_id && thread.active_turn.as_deref() == Some(turn_id.as_str())
+        })
     {
         thread.history = request
             .messages
@@ -773,7 +796,8 @@ async fn answer(
     }
     let view = update(
         &state,
-        &id,
+        &thread_id,
+        &turn_id,
         &blocks,
         Some((complete, cancel.is_cancelled(), failure, usage, last_usage)),
     );
@@ -784,12 +808,15 @@ async fn answer(
 type Completion = (bool, bool, Option<String>, Usage, Usage);
 fn update(
     state: &Mutex<Option<Thread>>,
-    id: &str,
+    thread_id: &str,
+    turn_id: &str,
     blocks: &BTreeMap<u32, (String, String)>,
     done: Option<Completion>,
 ) -> Option<BtwView> {
     let mut state = state.lock().ok()?;
-    let thread = state.as_mut().filter(|t| t.view.id == id)?;
+    let thread = state
+        .as_mut()
+        .filter(|t| t.view.id == thread_id && t.active_turn.as_deref() == Some(turn_id))?;
     let row = thread.view.messages.last_mut()?;
     row.text = blocks
         .values()
@@ -808,6 +835,7 @@ fn update(
         row.interrupted = interrupted;
         row.error = error;
         thread.view.busy = false;
+        thread.active_turn = None;
         thread.view.context = Some(tokens(context));
         let total = &mut thread.view.total;
         total.input = total.input.saturating_add(usage.input);

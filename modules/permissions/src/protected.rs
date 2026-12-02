@@ -95,10 +95,19 @@ pub(crate) fn protected(
     if access.direction == "read" {
         return false;
     }
-    let inside_root = crate::path::starts_with_verified(&access.canonical, root);
-    [&access.lexical, &access.canonical]
-        .into_iter()
-        .any(|candidate| matches_candidate(candidate, inside_root, root, cwd, tiechui_homes))
+    let inside_root = crate::path::starts_with_verified(&access.canonical, root)
+        && access
+            .alt_canonical
+            .as_deref()
+            .is_none_or(|alt| crate::path::starts_with_verified(alt, root));
+    [
+        Some(access.lexical.as_path()),
+        Some(access.canonical.as_path()),
+        access.alt_canonical.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|candidate| matches_candidate(candidate, inside_root, root, cwd, tiechui_homes))
 }
 
 enum Scoped {

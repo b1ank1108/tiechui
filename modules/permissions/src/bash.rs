@@ -112,16 +112,37 @@ impl Inspector<'_> {
     }
 
     fn file_redirect(&mut self, node: Node<'_>, source: &str, cwd: &Path) -> Result<(), ToolError> {
-        let op = redirect_operator(node, source).unwrap_or_else(|| node_text(node, source));
-        if matches!(op, ">&-" | "<&-") {
+        let op_node = redirect_operator(node, source);
+        let op = op_node
+            .map(|child| node_text(child, source))
+            .unwrap_or_else(|| node_text(node, source));
+        let mut cursor = node.walk();
+        let destinations: Vec<_> = node
+            .children_by_field_name("destination", &mut cursor)
+            .collect();
+        if matches!(op, ">&-" | "<&-") && destinations.is_empty() {
             return Ok(());
         }
         let write = op.contains('>');
-        let decoded = node
-            .child_by_field_name("destination")
+        let dest = match destinations.as_slice() {
+            [only] => Some(*only),
+            _ => None,
+        };
+        let adjacent_dash = matches!(op, ">&-" | "<&-")
+            && op_node
+                .zip(dest)
+                .is_some_and(|(op_node, dest)| op_node.end_byte() == dest.start_byte());
+        let decoded = dest
             .filter(|child| is_decodable_redirect_target(child.kind()))
             .and_then(|child| decode(node_text(child, source), &self.variables))
-            .filter(|value| !value.is_empty());
+            .filter(|value| !value.is_empty())
+            .map(|value| {
+                if adjacent_dash {
+                    format!("-{value}")
+                } else {
+                    value
+                }
+            });
         let Some(value) = decoded else {
             self.program.unresolved_write |= write;
             return Ok(());
@@ -410,12 +431,14 @@ impl Inspector<'_> {
     }
 }
 
-fn redirect_operator<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str> {
+fn redirect_operator<'a>(node: Node<'a>, source: &str) -> Option<Node<'a>> {
     let mut cursor = node.walk();
     node.children(&mut cursor)
         .filter(|child| !child.is_named())
-        .map(|child| node_text(child, source))
-        .find(|op| op.contains('>') || op.contains('<'))
+        .find(|child| {
+            let op = node_text(*child, source);
+            op.contains('>') || op.contains('<')
+        })
 }
 
 fn is_fd_target(value: &str) -> bool {
@@ -1517,6 +1540,7 @@ mod tests {
             "cat a.txt >&2",
             "cat a.txt 2>&-",
             "cat a.txt >&-",
+            "cat a.txt >& -",
             "cat a.txt 2>&1-",
             "cat a.txt 2>/dev/null",
             "cat a.txt >/dev/null",
@@ -1539,6 +1563,9 @@ mod tests {
             r#"cat a.txt &>> "$LOG""#,
             r#"cat a.txt >| "$OUT""#,
             r#"cat a.txt >& "$OUT""#,
+            r#"cat a.txt >&-"$OUT""#,
+            r#"cat a.txt >&-$(echo x)"#,
+            r#"cat a.txt >&-"""#,
             r#"cat a.txt > >(tee out.txt)"#,
             r#"cat a.txt 2> "$ERR""#,
             r#"cat a.txt > """#,
@@ -1557,6 +1584,10 @@ mod tests {
             "cat a.txt &> 1",
             "cat a.txt >& out.txt",
             "cat a.txt > -",
+            "cat a.txt >&-foo",
+            "cat a.txt >&-1",
+            "cat a.txt >& -foo",
+            r#"cat a.txt >&"-foo""#,
         ] {
             let p = parse_program(literal_write);
             assert!(p.has_write(), "{literal_write}: must mark write");
@@ -1565,6 +1596,14 @@ mod tests {
                 "{literal_write}: must extract write path"
             );
         }
+
+        let dash_foo = parse_program("cat a.txt >&-foo");
+        assert!(
+            dash_foo
+                .paths
+                .iter()
+                .any(|a| a.direction == "write" && a.lexical.ends_with("-foo"))
+        );
 
         let rw = parse_program(r#"cat a.txt <> "$OUT""#);
         assert!(

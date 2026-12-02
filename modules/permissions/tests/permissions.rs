@@ -3183,3 +3183,196 @@ async fn workspace_containment_distinguishes_same_dir_aliases_from_distinct_sibl
         assert!(reason.contains("'external_directory_write'"), "{reason}");
     }
 }
+
+#[tokio::test]
+async fn bash_dash_prefixed_ampersand_redirect_is_not_treated_as_close_fd() {
+    let f = Fixture::new(None);
+    for safe in ["cat a.txt >&-", "cat a.txt 2>&-", "cat a.txt >& -"] {
+        assert_eq!(f.bash(safe).await, BeforeToolCall::Allow, "{safe}");
+    }
+    assert_eq!(f.asks(), 0);
+
+    for write_cmd in ["cat a.txt >&-foo", "cat a.txt >&-1", "cat a.txt >& -foo"] {
+        let before = f.asks();
+        denied(f.bash(write_cmd).await);
+        assert_eq!(f.asks(), before + 1, "{write_cmd}");
+    }
+
+    let before = f.asks();
+    denied(f.bash(r#"cat a.txt >&-"$OUT""#).await);
+    assert_eq!(f.asks(), before + 1);
+    assert_eq!(
+        f.prompter
+            .requests
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .matched_pattern
+            .as_deref(),
+        Some("<unresolved-write-redirect>")
+    );
+
+    let f_deny = Fixture::new(Some(json!([allow(), rule("path_write", "-foo", "deny"),])));
+    let reason = denied(f_deny.bash("cat a.txt >&-foo").await);
+    assert!(
+        reason.contains("Denied by policy") && reason.contains("'path_write'"),
+        "{reason}"
+    );
+    assert_eq!(f_deny.asks(), 0);
+
+    let f_protected = Fixture::new(Some(json!([allow()])));
+    let reason = denied(f_protected.bash("cat a.txt >&-foo/../.env").await);
+    assert!(reason.contains("'protected_path'"), "{reason}");
+    assert_eq!(f_protected.asks(), 1);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn native_file_tools_block_both_directions_of_symlink_parent_traversal() {
+    let f = Fixture::new(Some(json!([
+        allow(),
+        rule("external_directory_read", "*", "deny"),
+        rule("external_directory_write", "*", "deny"),
+    ])));
+    let outside = tempfile::tempdir().unwrap();
+    let outside_root = outside.path().canonicalize().unwrap();
+    let outside_nested = outside_root.join("nested");
+    let inside_nested = f.cwd.join("sub/nested");
+    std::fs::create_dir_all(&outside_nested).unwrap();
+    std::fs::create_dir_all(&inside_nested).unwrap();
+    std::fs::write(outside_root.join("secret.txt"), "top-secret").unwrap();
+    std::os::unix::fs::symlink(&outside_root, f.cwd.join("out_link")).unwrap();
+    std::os::unix::fs::symlink(&inside_nested, outside_root.join("in_link")).unwrap();
+    std::os::unix::fs::symlink(&outside_nested, f.cwd.join("out_nested_link")).unwrap();
+
+    for (tool, path, expected_surface) in [
+        (
+            "read",
+            "out_link/in_link/../secret.txt",
+            "external_directory_read",
+        ),
+        (
+            "write",
+            "out_link/in_link/../pwn.txt",
+            "external_directory_write",
+        ),
+        (
+            "edit",
+            "out_link/in_link/../secret.txt",
+            "external_directory",
+        ),
+        (
+            "read",
+            "out_nested_link/../secret.txt",
+            "external_directory_read",
+        ),
+        (
+            "write",
+            "out_nested_link/../pwn.txt",
+            "external_directory_write",
+        ),
+    ] {
+        let reason = denied(f.call(tool, json!({"path": path, "content": "x"})).await);
+        assert!(
+            reason.contains("Denied by policy") && reason.contains(expected_surface),
+            "{tool} {path}: {reason}"
+        );
+    }
+    assert_eq!(f.asks(), 0);
+
+    let f_prot = Fixture::new(Some(json!([allow()])));
+    let git_dir = f_prot.cwd.join(".git");
+    let git_nested = git_dir.join("nested");
+    let safe_nested = f_prot.cwd.join("safe/nested");
+    std::fs::create_dir_all(&git_nested).unwrap();
+    std::fs::create_dir_all(&safe_nested).unwrap();
+    std::os::unix::fs::symlink(&git_dir, f_prot.cwd.join("git_link")).unwrap();
+    std::os::unix::fs::symlink(&safe_nested, git_dir.join("back_link")).unwrap();
+    std::os::unix::fs::symlink(&git_nested, f_prot.cwd.join("git_nested_link")).unwrap();
+
+    for path in ["git_link/back_link/../config", "git_nested_link/../config"] {
+        let before = f_prot.asks();
+        let reason = denied(
+            f_prot
+                .call("write", json!({"path": path, "content": "x"}))
+                .await,
+        );
+        assert!(reason.contains("'protected_path'"), "{path}: {reason}");
+        assert_eq!(f_prot.asks(), before + 1, "{path}");
+    }
+
+    let f_path_rule = Fixture::new(Some(json!([
+        allow(),
+        rule("path_write", "*", "deny"),
+        rule("path_write", "sub/*", "allow"),
+    ])));
+    let outside2 = tempfile::tempdir().unwrap();
+    let outside2_root = outside2.path().canonicalize().unwrap();
+    let sub_nested = f_path_rule.cwd.join("sub/nested");
+    std::fs::create_dir_all(&sub_nested).unwrap();
+    std::os::unix::fs::symlink(&outside2_root, f_path_rule.cwd.join("out_link")).unwrap();
+    std::os::unix::fs::symlink(&sub_nested, outside2_root.join("in_link")).unwrap();
+    let reason = denied(
+        f_path_rule
+            .call(
+                "write",
+                json!({"path": "out_link/in_link/../pwn.txt", "content": "x"}),
+            )
+            .await,
+    );
+    assert!(
+        reason.contains("Denied by policy") && reason.contains("'path_write'"),
+        "{reason}"
+    );
+    assert_eq!(f_path_rule.asks(), 0);
+}
+
+#[tokio::test]
+async fn broad_bash_allow_still_gates_unresolved_writes_when_write_paths_are_guarded() {
+    for (label, policy_rules) in [
+        (
+            "bash allow with path_write deny",
+            json!([
+                rule("bash", "*", "allow"),
+                rule("path_write", "*.env", "deny"),
+            ]),
+        ),
+        (
+            "bash allow with default protected_path",
+            json!([rule("bash", "*", "allow")]),
+        ),
+        (
+            "catch-all allow with path_write deny",
+            json!([allow(), rule("path_write", "secret/*", "deny")]),
+        ),
+        (
+            "catch-all allow with protected_path allow and path_write deny",
+            json!([
+                allow(),
+                rule("protected_path", "*", "allow"),
+                rule("path_write", "*.env", "deny"),
+            ]),
+        ),
+    ] {
+        let f = Fixture::new(Some(policy_rules));
+        denied(f.bash(r#"cat a.txt > "$OUT""#).await);
+        assert_eq!(f.asks(), 1, "{label}");
+        assert_eq!(
+            f.prompter.requests.lock().unwrap()[0]
+                .matched_pattern
+                .as_deref(),
+            Some("<unresolved-write-redirect>"),
+            "{label}"
+        );
+    }
+
+    let f_open = Fixture::new(Some(json!(
+        [allow(), rule("protected_path", "*", "allow"),]
+    )));
+    assert_eq!(
+        f_open.bash(r#"cat a.txt > "$OUT""#).await,
+        BeforeToolCall::Allow
+    );
+    assert_eq!(f_open.asks(), 0);
+}

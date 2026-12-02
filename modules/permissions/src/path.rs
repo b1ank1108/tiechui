@@ -11,6 +11,7 @@ pub(crate) struct Access {
     pub conservative_values: Vec<String>,
     pub lexical: PathBuf,
     pub canonical: PathBuf,
+    pub alt_canonical: Option<PathBuf>,
     pub direction: &'static str,
 }
 
@@ -149,29 +150,42 @@ fn push_relative(values: &mut Vec<String>, path: &Path, base: &Path) {
     }
 }
 
+fn push_path_forms(values: &mut Vec<String>, path: &Path, cwd: &Path, real_cwd: Option<&Path>) {
+    push_unique(values, path.to_string_lossy().into_owned());
+    push_relative(values, path, cwd);
+    if let Some(real) = real_cwd {
+        push_relative(values, path, real);
+    }
+}
+
 fn collect_values(
     lexical: &Path,
     canonical: &Path,
+    alt_canonical: Option<&Path>,
     spelling: &str,
     cwd: &Path,
 ) -> (Vec<String>, Vec<String>) {
     let real_cwd = self::canonical(cwd).ok();
     let mut values = Vec::new();
-    push_unique(&mut values, lexical.to_string_lossy().into_owned());
-    push_unique(&mut values, canonical.to_string_lossy().into_owned());
-    for path in [lexical, canonical] {
-        push_relative(&mut values, path, cwd);
-        if let Some(real) = &real_cwd {
-            push_relative(&mut values, path, real);
-        }
-    }
+    push_path_forms(&mut values, lexical, cwd, real_cwd.as_deref());
+    push_path_forms(&mut values, canonical, cwd, real_cwd.as_deref());
     if !Path::new(spelling).is_absolute() {
         push_unique(&mut values, spelling.to_owned());
     }
     let mut conservative = Vec::new();
-    for value in &values {
-        let folded = normalize_whitespace(value);
-        if folded != *value && !values.contains(&folded) {
+    if let Some(alt) = alt_canonical {
+        let mut alt_values = Vec::new();
+        push_path_forms(&mut alt_values, alt, cwd, real_cwd.as_deref());
+        for value in alt_values {
+            if !values.contains(&value) {
+                push_unique(&mut conservative, value);
+            }
+        }
+    }
+    let sources: Vec<String> = values.iter().chain(&conservative).cloned().collect();
+    for value in sources {
+        let folded = normalize_whitespace(&value);
+        if folded != value && !values.contains(&folded) {
             push_unique(&mut conservative, folded);
         }
     }
@@ -218,20 +232,36 @@ impl Access {
         }
         let joined = cwd.join(&spelling);
         let mut lexical = normalize(&joined);
-        let mut real_source = joined;
-        if tool == Some("read")
-            && let Some(path) = resolve_read_variant(&lexical)
-        {
-            lexical = path.clone();
-            real_source = path;
-        }
-        let canonical = canonical(&real_source)?;
-        let (values, conservative_values) = collect_values(&lexical, &canonical, &spelling, cwd);
+        let (canonical, alt_canonical) = if tool.is_some() {
+            if tool == Some("read")
+                && let Some(path) = resolve_read_variant(&lexical)
+            {
+                lexical = path;
+            }
+            let primary = canonical(&lexical)?;
+            let alt = if joined != lexical {
+                let resolved = canonical(&joined)?;
+                (resolved != primary).then_some(resolved)
+            } else {
+                None
+            };
+            (primary, alt)
+        } else {
+            (canonical(&joined)?, None)
+        };
+        let (values, conservative_values) = collect_values(
+            &lexical,
+            &canonical,
+            alt_canonical.as_deref(),
+            &spelling,
+            cwd,
+        );
         Ok(Self {
             values,
             conservative_values,
             lexical,
             canonical,
+            alt_canonical,
             direction,
         })
     }
@@ -240,9 +270,11 @@ impl Access {
     /// whose spelling may run through a symlink.
     pub fn outside(&self, root: &Path, cwd: &Path) -> bool {
         let real = canonical(cwd).unwrap_or_else(|_| cwd.to_owned());
+        let real_outside =
+            |path: &Path| !starts_with_verified(path, &real) || !starts_with_verified(path, root);
         !(starts_with_verified(&self.lexical, cwd) || starts_with_verified(&self.lexical, &real))
-            || !starts_with_verified(&self.canonical, &real)
-            || !starts_with_verified(&self.canonical, root)
+            || real_outside(&self.canonical)
+            || self.alt_canonical.as_deref().is_some_and(real_outside)
     }
 
     pub fn session_pattern(&self) -> String {
@@ -324,5 +356,53 @@ mod tests {
         let access = Access::new("link_dir/../target.txt", &other, &root, None, "write").unwrap();
         assert_eq!(access.lexical, other.join("target.txt"));
         assert_eq!(access.canonical, real_parent.join("target.txt"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_tool_access_checks_both_lexical_execution_target_and_joined_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let work = root.join("work");
+        let sub_nested = work.join("sub/nested");
+        let outside = root.join("outside");
+        let outside_nested = outside.join("nested");
+        std::fs::create_dir_all(&sub_nested).unwrap();
+        std::fs::create_dir_all(&outside_nested).unwrap();
+        std::os::unix::fs::symlink(&outside, work.join("out_link")).unwrap();
+        std::os::unix::fs::symlink(&sub_nested, outside.join("in_link")).unwrap();
+        std::os::unix::fs::symlink(&outside_nested, work.join("out_nested_link")).unwrap();
+
+        let lex_escape = Access::new(
+            "out_link/in_link/../pwn.txt",
+            &work,
+            &root,
+            Some("write"),
+            "write",
+        )
+        .unwrap();
+        assert_eq!(lex_escape.lexical, work.join("out_link/pwn.txt"));
+        assert_eq!(lex_escape.canonical, outside.join("pwn.txt"));
+        assert_eq!(
+            lex_escape.alt_canonical.as_deref(),
+            Some(work.join("sub/pwn.txt").as_path())
+        );
+        assert!(lex_escape.outside(&work, &work));
+        assert!(!lex_escape.values.iter().any(|v| v.contains("sub/pwn.txt")));
+
+        let joined_escape = Access::new(
+            "out_nested_link/../pwn.txt",
+            &work,
+            &root,
+            Some("write"),
+            "write",
+        )
+        .unwrap();
+        assert_eq!(joined_escape.canonical, work.join("pwn.txt"));
+        assert_eq!(
+            joined_escape.alt_canonical.as_deref(),
+            Some(outside.join("pwn.txt").as_path())
+        );
+        assert!(joined_escape.outside(&work, &work));
     }
 }

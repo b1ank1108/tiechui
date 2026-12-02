@@ -444,6 +444,34 @@ impl Permissions {
         }
     }
 
+    fn guards_unresolved_write(&self) -> bool {
+        let explicit_write_guard = self.rules.iter().any(|rule| {
+            rule.action != Action::Allow
+                && matches!(
+                    rule.surface.as_str(),
+                    "path_write" | "external_directory_write" | "protected_path"
+                )
+        });
+        if explicit_write_guard {
+            return true;
+        }
+        let protected_fallback =
+            policy::evaluate("protected_path", &["*".into()], &self.rules, &self.home);
+        if !(keeps_protected_rule(&protected_fallback)
+            && protected_fallback.action == Action::Allow)
+        {
+            return true;
+        }
+        policy::evaluate(
+            "external_directory_write",
+            &["*".into()],
+            &self.rules,
+            &self.home,
+        )
+        .action
+            != Action::Allow
+    }
+
     fn push_synthetic_bash_gates(
         &self,
         units: &mut Vec<Gate>,
@@ -452,12 +480,12 @@ impl Permissions {
         fallback: Action,
         origin: &'static str,
     ) {
-        if fallback == Action::Allow {
-            return;
-        }
+        let unresolved_write = program.unresolved_write
+            && (fallback != Action::Allow || self.guards_unresolved_write());
+        let unresolved = program.unresolved && fallback != Action::Allow;
         for (active, pattern) in [
-            (program.unresolved_write, "<unresolved-write-redirect>"),
-            (program.unresolved, "<unparsed-bash-subtree>"),
+            (unresolved_write, "<unresolved-write-redirect>"),
+            (unresolved, "<unparsed-bash-subtree>"),
         ] {
             if active {
                 units.push(Gate {

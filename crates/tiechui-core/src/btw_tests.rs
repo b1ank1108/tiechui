@@ -302,7 +302,7 @@ async fn stopping_a_side_tool_settles_it_and_keeps_tool_pairs_for_followup() {
         .gates
         .lock()
         .unwrap()
-        .insert(format!("command-{}-held", view.id), wait);
+        .insert(format!("command-{}-1-held", view.id), wait);
     command(&mut h, "Run the probe.").await;
     h.request().await;
     h.started.recv().await.unwrap();
@@ -466,10 +466,10 @@ async fn interrupting_main_turn_preserves_side_approval_and_side_turn_id() {
 
     command(&mut h, "SIDE_CALL").await;
     let opened = side(&mut h, |v| v.busy).await;
-    let side_turn = TurnId(opened.id.clone());
+    let side_turn = TurnId(format!("{}-1", opened.id));
     h.request().await;
     let second_call = req_rx.recv().await.unwrap();
-    assert!(second_call.starts_with(&format!("command-{}-", opened.id)));
+    assert!(second_call.starts_with(&format!("command-{}-", side_turn.0)));
     tokio::time::sleep(Duration::from_millis(20)).await;
 
     h.send(Op::Interrupt {
@@ -512,12 +512,21 @@ async fn start_side_waiting_approval(
     req_rx: &mut mpsc::UnboundedReceiver<String>,
     prompt: &str,
 ) -> (TurnId, ApprovalId) {
+    start_side_waiting_approval_seq(h, req_rx, prompt, 1).await
+}
+
+async fn start_side_waiting_approval_seq(
+    h: &mut Harness,
+    req_rx: &mut mpsc::UnboundedReceiver<String>,
+    prompt: &str,
+    answer_seq: u64,
+) -> (TurnId, ApprovalId) {
     command(h, prompt).await;
     let opened = side(h, |v| v.busy).await;
-    let side_turn = TurnId(opened.id.clone());
+    let side_turn = TurnId(format!("{}-{answer_seq}", opened.id));
     h.request().await;
     let call_id = req_rx.recv().await.unwrap();
-    assert!(call_id.starts_with(&format!("command-{}-", opened.id)));
+    assert!(call_id.starts_with(&format!("command-{}-", side_turn.0)));
     let (approval_id, prompt_turn) = wait_approval_requested(h).await;
     assert_eq!(prompt_turn, Some(side_turn.clone()));
     (side_turn, approval_id)
@@ -664,5 +673,45 @@ async fn side_post_tool_use_on_failure_block_stops_before_next_model_request() {
     );
     assert_eq!(h.tool.runs.load(Ordering::SeqCst), 1);
     assert!(h.requests.try_recv().is_err());
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn late_interrupt_from_previous_side_answer_preserves_next_side_answer_and_approval() {
+    let (_root, mut h, mut req_rx) = approval_harness(vec![
+        reply(vec![call("side_probe_1")]),
+        answer("FIRST_DONE"),
+        reply(vec![call("side_probe_2")]),
+        answer("SECOND_DONE"),
+    ])
+    .await;
+
+    let (first_turn, first_approval) =
+        start_side_waiting_approval_seq(&mut h, &mut req_rx, "SIDE_Q1", 1).await;
+    approve_side_and_finish(&mut h, first_approval, first_turn.clone(), "FIRST_DONE").await;
+
+    let (second_turn, second_approval) =
+        start_side_waiting_approval_seq(&mut h, &mut req_rx, "SIDE_Q2", 2).await;
+    assert_ne!(first_turn, second_turn);
+
+    h.send(Op::Interrupt {
+        turn_id: first_turn,
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(!h.seen.iter().any(|ev| matches!(
+        &ev.event,
+        EventKind::ApprovalResolved { approval_id } if approval_id == &second_approval
+    )));
+
+    h.send(Op::ApprovalResponse {
+        approval_id: second_approval,
+        turn_id: Some(second_turn),
+        decision: ApprovalDecision::AllowOnce,
+    })
+    .await;
+    let done = side(&mut h, |v| !v.busy).await;
+    assert!(done.messages.last().unwrap().text.contains("SECOND_DONE"));
+    assert_eq!(h.tool.runs.load(Ordering::SeqCst), 2);
     h.stop().await;
 }
