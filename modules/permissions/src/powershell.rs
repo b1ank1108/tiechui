@@ -9,6 +9,7 @@ use crate::path::Access;
 const MAX_DEPTH: usize = 32;
 const MAX_PATHS: usize = 8192;
 const MAX_UNITS: usize = 8192;
+const MAX_POSSIBLE_DIRS: usize = 4;
 const CANCEL_CHECK_STRIDE: usize = 256;
 
 const COMMON_VALUE_FLAGS: &[&str] = &[
@@ -18,17 +19,48 @@ const COMMON_VALUE_FLAGS: &[&str] = &[
     "-wa",
     "-informationaction",
     "-infa",
+    "-progressaction",
+    "-proga",
     "-outvariable",
     "-ov",
     "-errorvariable",
     "-ev",
     "-warningvariable",
     "-wv",
+    "-informationvariable",
+    "-iv",
     "-pipelinevariable",
     "-pv",
     "-outbuffer",
     "-ob",
     "-credential",
+];
+
+const COMMON_SWITCH_FLAGS: &[&str] = &[
+    "-verbose", "-vb", "-debug", "-db", "-whatif", "-wi", "-confirm", "-cf",
+];
+
+const SAFE_FILE_OBJECT_PROPERTIES: &[&str] = &[
+    "name",
+    "fullname",
+    "length",
+    "mode",
+    "lastwritetime",
+    "lastwritetimeutc",
+    "creationtime",
+    "creationtimeutc",
+    "lastaccesstime",
+    "lastaccesstimeutc",
+    "extension",
+    "directoryname",
+    "basename",
+    "psiscontainer",
+    "exists",
+    "attributes",
+    "isreadonly",
+    "path",
+    "pschildname",
+    "psparentpath",
 ];
 
 const PATH_FLAGS: &[&str] = &["-path", "-literalpath", "-lp", "-pspath"];
@@ -505,13 +537,16 @@ struct ParsedScript {
     statements: Vec<Statement>,
     single_pipeline: bool,
     unsafe_syntax: bool,
+    unresolved_dotnet_read: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct FallbackCommand {
     pub payload: String,
     pub cwd: Option<PathBuf>,
+    pub possible_dirs: Vec<PathBuf>,
     pub base: PathBuf,
+    pub path_tainted: bool,
 }
 
 pub(crate) struct InspectOutcome {
@@ -529,36 +564,58 @@ struct InspectCtx<'a> {
 struct DirTracker {
     base: PathBuf,
     current: Option<PathBuf>,
+    possible_dirs: Vec<PathBuf>,
     stack: Vec<Option<PathBuf>>,
     ever_changed: bool,
     created_dirs: HashSet<PathBuf>,
+    path_tainted: bool,
 }
 
 impl DirTracker {
-    fn from_optional(current: Option<&Path>, base: &Path) -> Self {
+    fn from_optional(
+        current: Option<&Path>,
+        possible_dirs: &[PathBuf],
+        base: &Path,
+        path_tainted: bool,
+    ) -> Self {
         Self {
             base: base.to_owned(),
             current: current.map(Path::to_owned),
+            possible_dirs: possible_dirs.to_vec(),
             stack: Vec::new(),
             ever_changed: false,
             created_dirs: HashSet::new(),
+            path_tainted,
         }
     }
 
-    fn unknown(base: &Path) -> Self {
+    fn unknown(base: &Path, path_tainted: bool) -> Self {
         Self {
             base: base.to_owned(),
             current: None,
+            possible_dirs: Vec::new(),
             stack: Vec::new(),
             ever_changed: true,
             created_dirs: HashSet::new(),
+            path_tainted,
         }
     }
 
     fn mark_unknown(&mut self) {
         self.current = None;
+        self.possible_dirs.clear();
         self.stack.clear();
         self.ever_changed = true;
+    }
+
+    fn push_possible_dir(&mut self, dir: PathBuf) {
+        if self.possible_dirs.len() < MAX_POSSIBLE_DIRS && !self.possible_dirs.contains(&dir) {
+            self.possible_dirs.push(dir);
+        }
+    }
+
+    fn is_verified_dir(&self, lexical: &Path) -> bool {
+        lexical.is_dir() || self.created_dirs.contains(lexical)
     }
 
     fn resolve_base<'a>(&'a self, path: &str) -> Option<&'a Path> {
@@ -569,15 +626,54 @@ impl DirTracker {
         }
     }
 
-    fn chdir(&mut self, dir: &str, home: &Path, program: &mut Program) -> Result<(), ToolError> {
+    fn chdir(
+        &mut self,
+        dir: &str,
+        home: &Path,
+        program: &mut Program,
+        strict_wrapper: bool,
+    ) -> Result<(), ToolError> {
         self.ever_changed = true;
         let normalized = normalize_ps_path(dir);
-        let Some(base) = self.resolve_base(&normalized).map(Path::to_owned) else {
-            self.current = None;
+        emit_read_path(program, dir, self, home)?;
+        if let Some(old) = self.current.clone() {
+            let lexical = Access::new(&normalized, &old, home, None, "read")?.lexical;
+            if self.is_verified_dir(&lexical) {
+                self.current = Some(lexical);
+                self.possible_dirs.clear();
+            } else {
+                self.current = None;
+                self.stack.clear();
+                self.possible_dirs.clear();
+                if !strict_wrapper {
+                    self.push_possible_dir(old);
+                }
+                self.push_possible_dir(lexical);
+            }
             return Ok(());
-        };
-        push_access(program, &normalized, &base, home, "read")?;
-        self.current = Some(Access::new(&normalized, &base, home, None, "read")?.lexical);
+        }
+        if is_absolute_or_home_ps_path(&normalized) {
+            let lexical = Access::new(&normalized, &self.base, home, None, "read")?.lexical;
+            if self.is_verified_dir(&lexical) {
+                self.current = Some(lexical);
+                self.possible_dirs.clear();
+            } else {
+                self.stack.clear();
+                if strict_wrapper {
+                    self.possible_dirs.clear();
+                }
+                self.push_possible_dir(lexical);
+            }
+            return Ok(());
+        }
+        let existing = self.possible_dirs.clone();
+        if strict_wrapper {
+            self.possible_dirs.clear();
+        }
+        for cand in existing {
+            let lexical = Access::new(&normalized, &cand, home, None, "read")?.lexical;
+            self.push_possible_dir(lexical);
+        }
         Ok(())
     }
 
@@ -586,10 +682,27 @@ impl DirTracker {
         self.stack.push(self.current.clone());
     }
 
+    fn push_location(
+        &mut self,
+        dir: &str,
+        home: &Path,
+        program: &mut Program,
+    ) -> Result<(), ToolError> {
+        let prev = self.current.clone();
+        self.chdir(dir, home, program, false)?;
+        if self.current.is_some() {
+            self.stack.push(prev);
+        }
+        Ok(())
+    }
+
     fn pop(&mut self) {
         self.ever_changed = true;
         if let Some(saved) = self.stack.pop() {
             self.current = saved;
+            if self.current.is_some() {
+                self.possible_dirs.clear();
+            }
         } else {
             self.mark_unknown();
         }
@@ -635,7 +748,7 @@ pub(crate) fn inspect_standalone(
         program,
         fallbacks: Vec::new(),
     };
-    let mut tracker = DirTracker::from_optional(Some(cwd), cwd);
+    let mut tracker = DirTracker::from_optional(Some(cwd), &[], cwd, false);
     let read_only = inspect_script_with_result(command, &mut tracker, &mut ctx, depth, true)?;
     Ok(InspectOutcome {
         read_only,
@@ -647,6 +760,7 @@ pub(crate) fn inspect_standalone(
 pub(crate) fn inspect_wrapper_words(
     words: &[(&str, Option<&str>)],
     cwd: Option<&Path>,
+    possible_dirs: &[PathBuf],
     base_cwd: &Path,
     home: &Path,
     cancel: &CancellationToken,
@@ -660,7 +774,15 @@ pub(crate) fn inspect_wrapper_words(
         program,
         fallbacks: Vec::new(),
     };
-    let read_only = inspect_wrapper_ctx(words, cwd, base_cwd, &mut ctx, depth, has_env)?;
+    let read_only = inspect_wrapper_ctx(
+        words,
+        cwd,
+        possible_dirs,
+        base_cwd,
+        &mut ctx,
+        depth,
+        has_env,
+    )?;
     Ok(InspectOutcome {
         read_only,
         fallbacks: ctx.fallbacks,
@@ -670,6 +792,7 @@ pub(crate) fn inspect_wrapper_words(
 fn inspect_wrapper_ctx(
     words: &[(&str, Option<&str>)],
     cwd: Option<&Path>,
+    possible_dirs: &[PathBuf],
     base_cwd: &Path,
     ctx: &mut InspectCtx<'_>,
     depth: usize,
@@ -679,14 +802,15 @@ fn inspect_wrapper_ctx(
         return Ok(false);
     };
     let parsed = parse_wrapper_args(rest);
-    let mut tracker = apply_wrapper_working_dir(&parsed, cwd, base_cwd, ctx)?;
+    let mut tracker =
+        apply_wrapper_working_dir(&parsed, cwd, possible_dirs, base_cwd, has_env, ctx)?;
     let allow_fast_pass = allow_wrapper_fast_pass(
         &parsed,
         head_raw,
         *head_decoded,
         tracker.current.is_some(),
         depth,
-        has_env,
+        has_env || tracker.path_tainted,
     );
     let Some(payload) = parsed.payload else {
         return Ok(false);
@@ -700,7 +824,9 @@ fn push_fallback(fallbacks: &mut Vec<FallbackCommand>, payload: String, tracker:
     let entry = FallbackCommand {
         payload,
         cwd: tracker.current.clone(),
+        possible_dirs: tracker.possible_dirs.clone(),
         base: tracker.base.clone(),
+        path_tainted: tracker.path_tainted,
     };
     if !fallbacks.contains(&entry) {
         fallbacks.push(entry);
@@ -710,15 +836,22 @@ fn push_fallback(fallbacks: &mut Vec<FallbackCommand>, payload: String, tracker:
 fn apply_wrapper_working_dir(
     parsed: &WrapperParse,
     cwd: Option<&Path>,
+    possible_dirs: &[PathBuf],
     base_cwd: &Path,
+    path_tainted: bool,
     ctx: &mut InspectCtx<'_>,
 ) -> Result<DirTracker, ToolError> {
     match &parsed.working_dir {
-        WrapperWorkingDir::Unchanged => Ok(DirTracker::from_optional(cwd, base_cwd)),
-        WrapperWorkingDir::Unknown => Ok(DirTracker::unknown(base_cwd)),
+        WrapperWorkingDir::Unchanged => Ok(DirTracker::from_optional(
+            cwd,
+            possible_dirs,
+            base_cwd,
+            path_tainted,
+        )),
+        WrapperWorkingDir::Unknown => Ok(DirTracker::unknown(base_cwd, path_tainted)),
         WrapperWorkingDir::Known(dir) => {
-            let mut tracker = DirTracker::from_optional(cwd, base_cwd);
-            tracker.chdir(dir, ctx.home, ctx.program)?;
+            let mut tracker = DirTracker::from_optional(cwd, possible_dirs, base_cwd, path_tainted);
+            tracker.chdir(dir, ctx.home, ctx.program, true)?;
             Ok(tracker)
         }
     }
@@ -797,16 +930,28 @@ fn inspect_script_with_result(
         ));
     }
     let parsed = parse_script(script, ctx.cancel)?;
-    let read_only = allow_read_only && tracker.current.is_some() && is_script_read_only(&parsed);
+    if parsed.unresolved_dotnet_read {
+        ctx.program.unresolved_read = true;
+    }
+    let read_only = allow_read_only
+        && !tracker.path_tainted
+        && tracker.current.is_some()
+        && is_script_read_only(&parsed);
+    let mut upstream: Option<PipelineOutput> = None;
     for stmt in &parsed.statements {
         super::check(ctx.cancel)?;
-        record_statement(stmt, tracker, ctx, depth, read_only)?;
+        if !stmt.has_pipe_in {
+            upstream = None;
+        }
+        record_statement(stmt, upstream, tracker, ctx, depth, read_only)?;
+        upstream = infer_statement_pipeline_output(stmt, upstream);
     }
     Ok(read_only)
 }
 
 fn record_statement(
     stmt: &Statement,
+    upstream: Option<PipelineOutput>,
     tracker: &mut DirTracker,
     ctx: &mut InspectCtx<'_>,
     depth: usize,
@@ -814,6 +959,9 @@ fn record_statement(
 ) -> Result<(), ToolError> {
     if stmt.preceded_by_or && tracker.ever_changed {
         tracker.mark_unknown();
+    }
+    if statement_taints_path(stmt) {
+        tracker.path_tainted = true;
     }
     extract_redirects(&stmt.redirects, tracker, ctx.home, ctx.program)?;
     if stmt.args.is_empty() {
@@ -831,25 +979,107 @@ fn record_statement(
         values: statement_unit_values(stmt, head),
         wrapper,
         argv: None,
-        read_only: ReadOnlyVerdict::Explicit(read_only && tracker.current.is_some()),
+        read_only: ReadOnlyVerdict::Explicit(
+            read_only && !tracker.path_tainted && tracker.current.is_some(),
+        ),
     });
     if wrapper {
         let pairs = flatten_statement_words(&stmt.args);
         let _ = inspect_wrapper_ctx(
             &pairs,
             tracker.current.as_deref(),
+            &tracker.possible_dirs,
             &tracker.base,
             ctx,
             depth,
-            false,
+            tracker.path_tainted,
         )?;
         return Ok(());
     }
-    let handled = extract_statement_paths(stmt, head, tracker, ctx.home, ctx.program)?;
+    let handled = extract_statement_paths(stmt, head, upstream, tracker, ctx.home, ctx.program)?;
     if !read_only && !handled {
         push_fallback(&mut ctx.fallbacks, stmt.raw.clone(), tracker);
     }
     Ok(())
+}
+
+fn statement_taints_path(stmt: &Statement) -> bool {
+    let lower = stmt.raw.to_ascii_lowercase();
+    lower.contains("$env:path")
+        || lower.contains("env:path")
+        || lower.contains("setenvironmentvariable")
+}
+
+fn infer_statement_pipeline_output(
+    stmt: &Statement,
+    upstream: Option<PipelineOutput>,
+) -> Option<PipelineOutput> {
+    if dotnet_read_all_text_path(&stmt.raw).is_some() {
+        return Some(PipelineOutput::Text);
+    }
+    let head_word = stmt.args.first()?.items.first()?;
+    let head = head_word.literal.as_deref().unwrap_or(&head_word.raw);
+    let lower = head.to_ascii_lowercase();
+    let bare = strip_ps_module_prefix(&lower);
+    if let Some(spec) = lookup_read_only_spec(bare) {
+        let rest = &stmt.args[1..];
+        return Some(match spec.output {
+            StageOutputRule::Fixed(kind) => kind,
+            StageOutputRule::PreserveUpstream => upstream.unwrap_or(PipelineOutput::OtherObject),
+            StageOutputRule::SelectObject => {
+                let projects = select_object_projects_properties(rest);
+                if upstream == Some(PipelineOutput::Text) && !projects {
+                    PipelineOutput::Text
+                } else if upstream == Some(PipelineOutput::FileObject) && !projects {
+                    PipelineOutput::FileObject
+                } else {
+                    PipelineOutput::OtherObject
+                }
+            }
+            StageOutputRule::TextIfTextUpstream => {
+                if upstream == Some(PipelineOutput::Text) {
+                    PipelineOutput::Text
+                } else {
+                    PipelineOutput::OtherObject
+                }
+            }
+        });
+    }
+    if is_git_basename(&lower) {
+        return Some(PipelineOutput::Text);
+    }
+    None
+}
+
+fn select_object_projects_properties(args: &[ArgGroup]) -> bool {
+    let mut at = 0;
+    while let Some(group) = args.get(at) {
+        if let Some(flag_text) = group.items[0].normalized_flag() {
+            let name = flag_name_lower(&flag_text);
+            if flag_matches_any(&name, &["-property", "-excludeproperty", "-expandproperty"]) {
+                return true;
+            }
+            let takes_value = flag_matches_any(
+                &name,
+                &[
+                    "-first",
+                    "-last",
+                    "-skip",
+                    "-skiplast",
+                    "-index",
+                    "-skipindex",
+                ],
+            ) || COMMON_VALUE_FLAGS.contains(&name.as_str());
+            at += if takes_value && !flag_text.contains(':') && args.get(at + 1).is_some() {
+                2
+            } else {
+                1
+            };
+        } else {
+            return true;
+        }
+    }
+    false
 }
 
 fn statement_unit_values(stmt: &Statement, head: &str) -> Vec<String> {
@@ -1284,6 +1514,10 @@ struct Lexer<'a> {
     src: &'a str,
     pos: usize,
     unsafe_syntax: bool,
+    unresolved_dotnet_read: bool,
+    no_single_quote_after: Option<usize>,
+    no_double_quote_after: Option<usize>,
+    no_non_ws_after: Option<usize>,
 }
 
 fn is_ps_single_quote(c: char) -> bool {
@@ -1291,7 +1525,11 @@ fn is_ps_single_quote(c: char) -> bool {
 }
 
 fn is_ps_double_quote(c: char) -> bool {
-    matches!(c, '"' | '\u{201C}' | '\u{201D}' | '\u{201E}')
+    matches!(c, '"' | '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{201F}')
+}
+
+fn is_ps_curly_quote(c: char) -> bool {
+    matches!(c, '\u{2018}'..='\u{201B}' | '\u{201C}'..='\u{201F}')
 }
 
 fn is_ps_dash(c: char) -> bool {
@@ -1308,6 +1546,10 @@ impl<'a> Lexer<'a> {
             src,
             pos: 0,
             unsafe_syntax: false,
+            unresolved_dotnet_read: false,
+            no_single_quote_after: None,
+            no_double_quote_after: None,
+            no_non_ws_after: None,
         }
     }
 
@@ -1325,54 +1567,164 @@ impl<'a> Lexer<'a> {
         Some(ch)
     }
 
-    fn tokenize(mut self, cancel: &CancellationToken) -> Result<(Vec<Token>, bool), ToolError> {
+    fn tokenize(
+        mut self,
+        cancel: &CancellationToken,
+    ) -> Result<(Vec<Token>, bool, bool), ToolError> {
         let mut tokens = Vec::new();
-        while let Some(tok) = self.next_token() {
+        while let Some(tok) = self.next_token(cancel)? {
             if tokens.len().is_multiple_of(CANCEL_CHECK_STRIDE) {
                 super::check(cancel)?;
             }
             tokens.push(tok);
         }
-        Ok((tokens, self.unsafe_syntax))
+        Ok((tokens, self.unsafe_syntax, self.unresolved_dotnet_read))
     }
 
-    fn next_token(&mut self) -> Option<Token> {
+    fn next_token(&mut self, cancel: &CancellationToken) -> Result<Option<Token>, ToolError> {
         self.skip_ws_and_comments();
         let start = self.pos;
-        if let Some(word) = self.try_scan_dotnet_read_call() {
-            return Some(Token {
+        if let Some(word) = self.try_scan_dotnet_read_call(cancel)? {
+            return Ok(Some(Token {
                 kind: TokenKind::Word(word),
                 start,
                 end: self.pos,
-            });
+            }));
         }
-        let ch = self.peek()?;
+        let Some(ch) = self.peek() else {
+            return Ok(None);
+        };
         if let Some(kind) = self.scan_operator(ch) {
-            return Some(Token {
+            return Ok(Some(Token {
                 kind,
                 start,
                 end: self.pos,
-            });
+            }));
         }
         let word = self.scan_word();
-        Some(Token {
+        Ok(Some(Token {
             kind: TokenKind::Word(word),
             start,
             end: self.pos,
-        })
+        }))
     }
 
-    fn try_scan_dotnet_read_call(&mut self) -> Option<PsWord> {
-        let len = dotnet_read_all_text_prefix_len(self.rest())?;
+    fn try_scan_dotnet_read_call(
+        &mut self,
+        cancel: &CancellationToken,
+    ) -> Result<Option<PsWord>, ToolError> {
+        let Some(prefix_len) = dotnet_read_prefix_len(self.rest()) else {
+            return Ok(None);
+        };
+        let Some(len) = self.scan_dotnet_quoted_call(prefix_len, cancel)? else {
+            self.unsafe_syntax = true;
+            self.unresolved_dotnet_read = true;
+            return Ok(None);
+        };
         let raw = self.src[self.pos..self.pos + len].to_owned();
         self.pos += len;
-        Some(PsWord {
+        Ok(Some(PsWord {
             literal: Some(raw.clone()),
             raw,
             quoted: false,
             starts_quoted: false,
             has_unsafe: false,
-        })
+        }))
+    }
+
+    fn scan_dotnet_quoted_call(
+        &mut self,
+        prefix_len: usize,
+        cancel: &CancellationToken,
+    ) -> Result<Option<usize>, ToolError> {
+        let after_prefix = self.pos + prefix_len;
+        let Some(quote_pos) = self.skip_inline_ws(after_prefix, cancel)? else {
+            return Ok(None);
+        };
+        let Some(quote) = self.src[quote_pos..].chars().next() else {
+            return Ok(None);
+        };
+        if !matches!(quote, '\'' | '"') {
+            return Ok(None);
+        }
+        let body_start = quote_pos + 1;
+        let Some(close_quote_pos) = self.find_safe_dotnet_quote_end(body_start, quote, cancel)?
+        else {
+            return Ok(None);
+        };
+        let Some(close_paren_pos) = self.skip_inline_ws(close_quote_pos + 1, cancel)? else {
+            return Ok(None);
+        };
+        if self.src.as_bytes().get(close_paren_pos) != Some(&b')') {
+            return Ok(None);
+        }
+        let total = close_paren_pos + 1 - self.pos;
+        let candidate = &self.src[self.pos..self.pos + total];
+        Ok(dotnet_read_all_text_path(candidate).map(|_| total))
+    }
+
+    fn skip_inline_ws(
+        &mut self,
+        start: usize,
+        cancel: &CancellationToken,
+    ) -> Result<Option<usize>, ToolError> {
+        if self.no_non_ws_after.is_some_and(|mark| start >= mark) {
+            return Ok(None);
+        }
+        let bytes = self.src.as_bytes();
+        let mut at = start;
+        let mut steps = 0usize;
+        while let Some(&b) = bytes.get(at) {
+            if matches!(b, b' ' | b'\t') {
+                at += 1;
+                steps += 1;
+                if steps.is_multiple_of(CANCEL_CHECK_STRIDE) {
+                    super::check(cancel)?;
+                }
+            } else {
+                return Ok(Some(at));
+            }
+        }
+        self.no_non_ws_after = Some(start);
+        Ok(None)
+    }
+
+    fn find_safe_dotnet_quote_end(
+        &mut self,
+        start: usize,
+        quote: char,
+        cancel: &CancellationToken,
+    ) -> Result<Option<usize>, ToolError> {
+        let memo = if quote == '\'' {
+            self.no_single_quote_after
+        } else {
+            self.no_double_quote_after
+        };
+        if memo.is_some_and(|mark| start >= mark) {
+            return Ok(None);
+        }
+        let mut steps = 0usize;
+        for (rel, ch) in self.src[start..].char_indices() {
+            steps += 1;
+            if steps.is_multiple_of(CANCEL_CHECK_STRIDE) {
+                super::check(cancel)?;
+            }
+            if ch == quote {
+                return Ok(Some(start + rel));
+            }
+            if matches!(ch, '\r' | '\n')
+                || is_ps_curly_quote(ch)
+                || (quote == '"' && matches!(ch, '$' | '`'))
+            {
+                return Ok(None);
+            }
+        }
+        if quote == '\'' {
+            self.no_single_quote_after = Some(start);
+        } else {
+            self.no_double_quote_after = Some(start);
+        }
+        Ok(None)
     }
 
     fn skip_ws_and_comments(&mut self) {
@@ -1745,7 +2097,7 @@ fn classify_redirect_target(word: &PsWord) -> RedirectTarget {
 }
 
 fn parse_script(source: &str, cancel: &CancellationToken) -> Result<ParsedScript, ToolError> {
-    let (tokens, lex_unsafe) = Lexer::new(source).tokenize(cancel)?;
+    let (tokens, lex_unsafe, unresolved_dotnet_read) = Lexer::new(source).tokenize(cancel)?;
     let mut builder = StatementBuilder::new(source, lex_unsafe);
     let mut at = 0;
     let mut steps = 0usize;
@@ -1761,6 +2113,7 @@ fn parse_script(source: &str, cancel: &CancellationToken) -> Result<ParsedScript
         statements: builder.statements,
         single_pipeline: builder.single_pipeline,
         unsafe_syntax: builder.unsafe_syntax,
+        unresolved_dotnet_read,
     })
 }
 
@@ -1869,13 +2222,17 @@ fn stage_read_only_output(
         {
             return None;
         }
-        let validated = validate_read_only_args(spec, rest, is_source)?;
+        let validated = validate_read_only_args(spec, &lower, rest, is_source, upstream)?;
         let out = match spec.output {
             StageOutputRule::Fixed(kind) => kind,
             StageOutputRule::PreserveUpstream => upstream.unwrap_or(PipelineOutput::OtherObject),
             StageOutputRule::SelectObject => {
                 if upstream == Some(PipelineOutput::Text) && !validated.projected_properties {
                     PipelineOutput::Text
+                } else if upstream == Some(PipelineOutput::FileObject)
+                    && !validated.projected_properties
+                {
+                    PipelineOutput::FileObject
                 } else {
                     PipelineOutput::OtherObject
                 }
@@ -1984,13 +2341,16 @@ struct ValidatedReadOnlyArgs {
 
 fn validate_read_only_args(
     spec: &ReadOnlySpec,
+    cmd_lower: &str,
     args: &[ArgGroup],
     is_source: bool,
+    upstream: Option<PipelineOutput>,
 ) -> Option<ValidatedReadOnlyArgs> {
     let mut path_count = 0;
     let mut positionals: Vec<&ArgGroup> = Vec::new();
     let mut has_named_pattern = false;
     let mut projected_properties = false;
+    let file_object_upstream = !is_source && upstream == Some(PipelineOutput::FileObject);
     let mut at = 0;
     while let Some(group) = args.get(at) {
         if group
@@ -2009,6 +2369,7 @@ fn validate_read_only_args(
                 args,
                 at,
                 &flag_text,
+                file_object_upstream,
                 &mut path_count,
                 &mut has_named_pattern,
                 &mut projected_properties,
@@ -2022,23 +2383,29 @@ fn validate_read_only_args(
     if matches!(spec.kind, ReadOnlyKind::PropertyFilter) && !positionals.is_empty() {
         projected_properties = true;
     }
+    if file_object_upstream && matches!(cmd_lower, "format-list" | "fl") && !projected_properties {
+        return None;
+    }
     finalize_read_only_positionals(
         spec,
         &positionals,
         &mut path_count,
         has_named_pattern,
         is_source,
+        file_object_upstream,
     )?;
     Some(ValidatedReadOnlyArgs {
         projected_properties,
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn consume_read_only_flag(
     spec: &ReadOnlySpec,
     args: &[ArgGroup],
     at: usize,
     flag_text: &str,
+    file_object_upstream: bool,
     path_count: &mut usize,
     has_named_pattern: &mut bool,
     projected_properties: &mut bool,
@@ -2065,9 +2432,12 @@ fn consume_read_only_flag(
             name.as_str(),
             "-property" | "-excludeproperty" | "-expandproperty"
         ) {
+            if file_object_upstream && name == "-excludeproperty" {
+                return None;
+            }
             *projected_properties = true;
         }
-        return consume_read_only_value_flag(spec, args, at, &name, inline);
+        return consume_read_only_value_flag(spec, args, at, &name, inline, file_object_upstream);
     }
     None
 }
@@ -2115,39 +2485,66 @@ fn consume_read_only_value_flag(
     at: usize,
     name: &str,
     inline: Option<&str>,
+    file_object_upstream: bool,
 ) -> Option<usize> {
     if let Some(val) = inline {
-        return validate_value_str(spec, name, val).then_some(1);
+        return validate_value_str(spec, name, val, file_object_upstream).then_some(1);
     }
     if args[at].items.len() != 1 {
         return None;
     }
     let next = args.get(at + 1)?;
     for item in &next.items {
-        validate_value_word(spec, name, item)?;
+        validate_value_word(spec, name, item, file_object_upstream)?;
     }
     Some(2)
 }
 
-fn validate_value_str(spec: &ReadOnlySpec, name: &str, value: &str) -> bool {
-    !value.is_empty() && !value.starts_with('@') && check_property_value(spec, name, value)
+fn validate_value_str(
+    spec: &ReadOnlySpec,
+    name: &str,
+    value: &str,
+    file_object_upstream: bool,
+) -> bool {
+    !value.is_empty()
+        && !value.starts_with('@')
+        && check_property_value(spec, name, value, file_object_upstream)
 }
 
-fn validate_value_word(spec: &ReadOnlySpec, name: &str, item: &PsWord) -> Option<()> {
+fn validate_value_word(
+    spec: &ReadOnlySpec,
+    name: &str,
+    item: &PsWord,
+    file_object_upstream: bool,
+) -> Option<()> {
     let lit = item.literal.as_deref()?;
     if item.has_unsafe || item.normalized_flag().is_some() {
         return None;
     }
-    validate_value_str(spec, name, lit).then_some(())
+    validate_value_str(spec, name, lit, file_object_upstream).then_some(())
 }
 
-fn check_property_value(spec: &ReadOnlySpec, flag_name: &str, value: &str) -> bool {
+fn is_safe_file_object_property(value: &str) -> bool {
+    SAFE_FILE_OBJECT_PROPERTIES
+        .iter()
+        .any(|allowed| allowed.eq_ignore_ascii_case(value))
+}
+
+fn check_property_value(
+    spec: &ReadOnlySpec,
+    flag_name: &str,
+    value: &str,
+    file_object_upstream: bool,
+) -> bool {
     if matches!(spec.kind, ReadOnlyKind::PropertyFilter)
         && matches!(
             flag_name,
             "-name" | "-property" | "-excludeproperty" | "-expandproperty" | "-groupby"
         )
     {
+        if file_object_upstream {
+            return is_safe_file_object_property(value);
+        }
         return is_safe_identifier(value);
     }
     true
@@ -2159,11 +2556,14 @@ fn finalize_read_only_positionals(
     path_count: &mut usize,
     has_named_pattern: bool,
     is_source: bool,
+    file_object_upstream: bool,
 ) -> Option<()> {
     match spec.kind {
         ReadOnlyKind::NoArgs => positionals.is_empty().then_some(()),
-        ReadOnlyKind::ValueOnly => validate_non_path_positionals(positionals, false, true),
-        ReadOnlyKind::PropertyFilter => validate_non_path_positionals(positionals, true, true),
+        ReadOnlyKind::ValueOnly => validate_non_path_positionals(positionals, false, true, false),
+        ReadOnlyKind::PropertyFilter => {
+            validate_non_path_positionals(positionals, true, true, file_object_upstream)
+        }
         ReadOnlyKind::ContentReader => {
             finalize_path_positionals(positionals, true, true, path_count)
         }
@@ -2198,7 +2598,7 @@ fn finalize_select_string_positionals(
     let skip = usize::from(!has_named_pattern);
     if skip == 1 {
         let pat_group = *positionals.first()?;
-        validate_non_path_positionals(&[pat_group], false, false)?;
+        validate_non_path_positionals(&[pat_group], false, false, false)?;
     }
     finalize_path_positionals(&positionals[skip..], true, is_source, path_count)
 }
@@ -2207,10 +2607,16 @@ fn validate_non_path_positionals(
     groups: &[&ArgGroup],
     ident_only: bool,
     reject_provider: bool,
+    file_object_properties_only: bool,
 ) -> Option<()> {
     for group in groups {
         for item in &group.items {
-            if !is_valid_non_path_word(item, ident_only, reject_provider) {
+            if !is_valid_non_path_word(
+                item,
+                ident_only,
+                reject_provider,
+                file_object_properties_only,
+            ) {
                 return None;
             }
         }
@@ -2218,7 +2624,12 @@ fn validate_non_path_positionals(
     Some(())
 }
 
-fn is_valid_non_path_word(item: &PsWord, ident_only: bool, reject_provider: bool) -> bool {
+fn is_valid_non_path_word(
+    item: &PsWord,
+    ident_only: bool,
+    reject_provider: bool,
+    file_object_properties_only: bool,
+) -> bool {
     let Some(lit) = item.literal.as_deref() else {
         return false;
     };
@@ -2227,6 +2638,9 @@ fn is_valid_non_path_word(item: &PsWord, ident_only: bool, reject_provider: bool
     }
     if reject_provider && is_provider_or_ads_path(lit) {
         return false;
+    }
+    if file_object_properties_only {
+        return is_safe_file_object_property(lit);
     }
     !ident_only || is_safe_identifier(lit)
 }
@@ -2252,15 +2666,6 @@ fn is_safe_identifier(value: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
 }
 
-fn dotnet_read_all_text_prefix_len(rest: &str) -> Option<usize> {
-    let prefix_len = dotnet_read_prefix_len(rest)?;
-    let tail = &rest[prefix_len..];
-    let close = find_dotnet_close_paren(tail)?;
-    let candidate = &rest[..prefix_len + close + 1];
-    dotnet_read_all_text_path(candidate)?;
-    Some(prefix_len + close + 1)
-}
-
 fn dotnet_read_prefix_len(text: &str) -> Option<usize> {
     if !text.as_bytes().starts_with(b"[") {
         return None;
@@ -2277,22 +2682,6 @@ fn dotnet_read_prefix_len(text: &str) -> Option<usize> {
     None
 }
 
-fn find_dotnet_close_paren(tail: &str) -> Option<usize> {
-    let mut quote: Option<char> = None;
-    for (idx, ch) in tail.char_indices() {
-        if let Some(q) = quote {
-            if ch == q {
-                quote = None;
-            }
-        } else if matches!(ch, '\'' | '"') {
-            quote = Some(ch);
-        } else if ch == ')' {
-            return Some(idx);
-        }
-    }
-    None
-}
-
 fn dotnet_read_all_text_path(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     let prefix_len = dotnet_read_prefix_len(trimmed)?;
@@ -2301,6 +2690,12 @@ fn dotnet_read_all_text_path(raw: &str) -> Option<String> {
 }
 
 fn strip_dotnet_quoted_arg(rest: &str) -> Option<String> {
+    if rest
+        .chars()
+        .any(|c| is_ps_curly_quote(c) || matches!(c, '\r' | '\n'))
+    {
+        return None;
+    }
     if let Some(inner) = rest.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
         return (!inner.contains('\'')).then(|| inner.to_owned());
     }
@@ -2489,6 +2884,7 @@ fn is_git_basename(lower: &str) -> bool {
 fn extract_statement_paths(
     stmt: &Statement,
     head: &str,
+    upstream: Option<PipelineOutput>,
     tracker: &mut DirTracker,
     home: &Path,
     program: &mut Program,
@@ -2496,6 +2892,11 @@ fn extract_statement_paths(
     if let Some(path) = dotnet_read_all_text_path(&stmt.raw) {
         emit_read_path(program, &path, tracker, home)?;
         return Ok(true);
+    }
+    if dotnet_read_prefix_len(stmt.raw.trim()).is_some()
+        || stmt.raw.to_ascii_lowercase().contains("::readalltext(")
+    {
+        program.unresolved_read = true;
     }
     let lower = head.to_ascii_lowercase();
     let bare = strip_ps_module_prefix(&lower);
@@ -2508,7 +2909,7 @@ fn extract_statement_paths(
         extract_git_paths(args, tracker, home, program)?;
         return Ok(true);
     }
-    if extract_read_cmdlet_paths(bare, args, tracker, home, program)? {
+    if extract_read_cmdlet_paths(stmt, bare, args, upstream, tracker, home, program)? {
         return Ok(true);
     }
     Ok(KNOWN_PS_CMDLETS.contains(&bare) || is_pascal_case_ps_cmdlet(basename_any(head)))
@@ -2539,6 +2940,19 @@ fn dispatch_write_cmdlet(
                 "-delimiter",
                 "-name",
                 "-aclobject",
+                "-propertytype",
+                "-depth",
+                "-usequotes",
+                "-inputobject",
+            ],
+            &[
+                "-force",
+                "-passthru",
+                "-nonewline",
+                "-asbytestream",
+                "-raw",
+                "-notypeinformation",
+                "-append",
             ],
             false,
             tracker,
@@ -2549,6 +2963,7 @@ fn dispatch_write_cmdlet(
             args,
             FILE_PATH_FLAGS,
             &["-encoding", "-width", "-inputobject"],
+            &["-append", "-force", "-noclobber", "-nonewline"],
             false,
             tracker,
             home,
@@ -2558,6 +2973,7 @@ fn dispatch_write_cmdlet(
             args,
             FILE_PATH_FLAGS,
             &["-variable", "-inputobject"],
+            &["-append"],
             true,
             tracker,
             home,
@@ -2619,6 +3035,7 @@ fn extract_all_write_paths(
         program.unresolved_write = true;
     }
     let skip_flags = &["-filter", "-include", "-exclude", "-stream", "-name"];
+    let switch_flags = &["-force", "-recurse", "-r", "-passthru", "-noclobber"];
     let mut targets = Vec::new();
     let mut at = 0;
     while let Some(group) = args.get(at) {
@@ -2627,8 +3044,17 @@ fn extract_all_write_paths(
             if is_recurse_flag(&name) || is_filter_scope_flag(&name) {
                 program.unresolved_write = true;
             }
-            let (step, values) =
-                consume_named_flag_targets(args, at, &flag_text, PATH_FLAGS, skip_flags);
+            let (step, values, unknown) = consume_named_flag_targets(
+                args,
+                at,
+                &flag_text,
+                PATH_FLAGS,
+                skip_flags,
+                switch_flags,
+            );
+            if unknown {
+                program.unresolved_write = true;
+            }
             targets.extend(values);
             at += step;
         } else {
@@ -2648,7 +3074,7 @@ fn extract_all_write_paths(
 fn extract_copy_or_move(
     args: &[ArgGroup],
     source_dir: &'static str,
-    tracker: &DirTracker,
+    tracker: &mut DirTracker,
     home: &Path,
     program: &mut Program,
 ) -> Result<(), ToolError> {
@@ -2662,6 +3088,7 @@ fn extract_copy_or_move(
         "-fromsession",
         "-tosession",
     ];
+    let switch_flags = &["-force", "-recurse", "-r", "-passthru", "-container"];
     let mut sources: Vec<TargetValue> = Vec::new();
     let mut dests: Vec<TargetValue> = Vec::new();
     let mut positionals: Vec<&ArgGroup> = Vec::new();
@@ -2675,19 +3102,34 @@ fn extract_copy_or_move(
             {
                 program.unresolved_write = true;
             }
-            let (step, src_vals) =
-                consume_named_flag_targets(args, at, &flag_text, PATH_FLAGS, skip_flags);
+            let (step, src_vals, unknown_src) = consume_named_flag_targets(
+                args,
+                at,
+                &flag_text,
+                PATH_FLAGS,
+                skip_flags,
+                switch_flags,
+            );
             if !src_vals.is_empty() {
                 sources.extend(src_vals);
                 at += step;
                 continue;
             }
-            let (dstep, dst_vals) =
-                consume_named_flag_targets(args, at, &flag_text, DEST_FLAGS, skip_flags);
+            let (dstep, dst_vals, unknown_dst) = consume_named_flag_targets(
+                args,
+                at,
+                &flag_text,
+                DEST_FLAGS,
+                skip_flags,
+                switch_flags,
+            );
             if !dst_vals.is_empty() {
                 dests.extend(dst_vals);
                 at += dstep;
                 continue;
+            }
+            if unknown_src && unknown_dst {
+                program.unresolved_write = true;
             }
             at += step;
         } else {
@@ -2723,25 +3165,39 @@ fn collect_copy_positionals(
     dests.extend(group_to_targets(positionals[last], false));
 }
 
+struct CopySourceInfo {
+    name: Option<String>,
+    maybe_dir: bool,
+}
+
 fn emit_copy_or_move_targets(
     sources: &[TargetValue],
     dests: &[TargetValue],
     source_dir: &'static str,
-    tracker: &DirTracker,
+    tracker: &mut DirTracker,
     home: &Path,
     program: &mut Program,
 ) -> Result<(), ToolError> {
     if sources.is_empty() || dests.is_empty() || dests.len() > 1 {
         program.unresolved_write = true;
     }
-    let mut source_names: Vec<Option<String>> = Vec::with_capacity(sources.len());
+    let mut source_infos: Vec<CopySourceInfo> = Vec::with_capacity(sources.len());
     for src in sources {
-        let name = emit_copy_source(src, source_dir, tracker, home, program)?;
-        source_names.push(name);
+        let info = emit_copy_source(src, source_dir, tracker, home, program)?;
+        source_infos.push(info);
     }
     let multi_source = sources.len() > 1;
+    let is_move = source_dir == "write";
     for dst in dests {
-        emit_copy_dest(dst, &source_names, multi_source, tracker, home, program)?;
+        emit_copy_dest(
+            dst,
+            &source_infos,
+            multi_source,
+            is_move,
+            tracker,
+            home,
+            program,
+        )?;
     }
     Ok(())
 }
@@ -2752,14 +3208,17 @@ fn emit_copy_source(
     tracker: &DirTracker,
     home: &Path,
     program: &mut Program,
-) -> Result<Option<String>, ToolError> {
+) -> Result<CopySourceInfo, ToolError> {
     let TargetValue::Literal {
         value,
         literal_path,
     } = src
     else {
         program.unresolved_write = true;
-        return Ok(None);
+        return Ok(CopySourceInfo {
+            name: None,
+            maybe_dir: true,
+        });
     };
     if value.is_empty()
         || value.contains(['\n', '\0'])
@@ -2768,12 +3227,18 @@ fn emit_copy_source(
         || is_provider_or_ads_path(value)
     {
         program.unresolved_write = true;
-        return Ok(None);
+        return Ok(CopySourceInfo {
+            name: None,
+            maybe_dir: true,
+        });
     }
     if !*literal_path && has_wildcard(value) {
         program.unresolved_write = true;
         emit_read_path(program, &wildcard_parent(value), tracker, home)?;
-        return Ok(None);
+        return Ok(CopySourceInfo {
+            name: None,
+            maybe_dir: true,
+        });
     }
     if source_dir == "write" {
         emit_write_target(program, src, tracker, home)?;
@@ -2782,23 +3247,32 @@ fn emit_copy_source(
     }
     let normalized = normalize_ps_path(value);
     let Some(base) = tracker.resolve_base(&normalized) else {
-        return Ok(None);
+        return Ok(CopySourceInfo {
+            name: None,
+            maybe_dir: true,
+        });
     };
     let lexical = Access::new(&normalized, base, home, None, source_dir)?.lexical;
-    if source_dir == "write" && lexical.is_dir() {
+    let known_dir = lexical.is_dir() || tracker.created_dirs.contains(&lexical);
+    let maybe_dir = known_dir || !lexical.is_file();
+    if source_dir == "write" && known_dir {
         program.unresolved_write = true;
     }
-    Ok(lexical
-        .file_name()
-        .and_then(|n| n.to_str())
-        .map(str::to_owned))
+    Ok(CopySourceInfo {
+        name: lexical
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_owned),
+        maybe_dir,
+    })
 }
 
 fn emit_copy_dest(
     dst: &TargetValue,
-    source_names: &[Option<String>],
+    sources: &[CopySourceInfo],
     multi_source: bool,
-    tracker: &DirTracker,
+    is_move: bool,
+    tracker: &mut DirTracker,
     home: &Path,
     program: &mut Program,
 ) -> Result<(), ToolError> {
@@ -2831,11 +3305,15 @@ fn emit_copy_dest(
         || normalized.ends_with("/..")
         || lexical.is_dir()
         || tracker.created_dirs.contains(&lexical);
+    let any_src_maybe_dir = sources.iter().any(|src| src.maybe_dir);
     if !is_dir_dest {
+        if is_move && any_src_maybe_dir {
+            tracker.record_created_dir(&normalized, home)?;
+        }
         return Ok(());
     }
-    for name in source_names {
-        let Some(file_name) = name else {
+    for src in sources {
+        let Some(file_name) = &src.name else {
             program.unresolved_write = true;
             continue;
         };
@@ -2843,12 +3321,15 @@ fn emit_copy_dest(
         emit_write_target(
             program,
             &TargetValue::Literal {
-                value: joined,
+                value: joined.clone(),
                 literal_path: true,
             },
             tracker,
             home,
         )?;
+        if is_move && src.maybe_dir {
+            tracker.record_created_dir(&joined, home)?;
+        }
     }
     Ok(())
 }
@@ -2862,10 +3343,12 @@ fn join_ps_dir(dir: &str, name: &str) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn extract_single_target_write(
     args: &[ArgGroup],
     target_flags: &[&str],
     skip_flags: &[&str],
+    switch_flags: &[&str],
     allow_variable_only: bool,
     tracker: &DirTracker,
     home: &Path,
@@ -2888,8 +3371,17 @@ fn extract_single_target_write(
             if allow_variable_only && flag_matches(&name, "-variable") {
                 has_variable_sink = true;
             }
-            let (step, values) =
-                consume_named_flag_targets(args, at, &flag_text, target_flags, skip_flags);
+            let (step, values, unknown) = consume_named_flag_targets(
+                args,
+                at,
+                &flag_text,
+                target_flags,
+                skip_flags,
+                switch_flags,
+            );
+            if unknown {
+                program.unresolved_write = true;
+            }
             if !values.is_empty() {
                 has_named_target = true;
                 targets.extend(values);
@@ -2922,7 +3414,8 @@ fn extract_new_item(
     if has_splatting_arg(args) {
         program.unresolved_write = true;
     }
-    let skip_flags = &["-itemtype", "-type", "-value"];
+    let skip_flags = &["-itemtype", "-type", "-value", "-target"];
+    let switch_flags = &["-force"];
     let mut paths: Vec<TargetValue> = Vec::new();
     let mut names: Vec<TargetValue> = Vec::new();
     let mut first_pos: Option<&ArgGroup> = None;
@@ -2941,19 +3434,34 @@ fn extract_new_item(
                     creates_dir = true;
                 }
             }
-            let (step, pvals) =
-                consume_named_flag_targets(args, at, &flag_text, PATH_FLAGS, skip_flags);
+            let (step, pvals, unknown_p) = consume_named_flag_targets(
+                args,
+                at,
+                &flag_text,
+                PATH_FLAGS,
+                skip_flags,
+                switch_flags,
+            );
             if !pvals.is_empty() {
                 paths.extend(pvals);
                 at += step;
                 continue;
             }
-            let (nstep, nvals) =
-                consume_named_flag_targets(args, at, &flag_text, &["-name"], skip_flags);
+            let (nstep, nvals, unknown_n) = consume_named_flag_targets(
+                args,
+                at,
+                &flag_text,
+                &["-name"],
+                skip_flags,
+                switch_flags,
+            );
             if !nvals.is_empty() {
                 names.extend(nvals);
                 at += nstep;
                 continue;
+            }
+            if unknown_p && unknown_n {
+                program.unresolved_write = true;
             }
             at += step;
         } else {
@@ -3054,31 +3562,36 @@ fn emit_new_item_name(
 
 fn extract_rename_item(
     args: &[ArgGroup],
-    tracker: &DirTracker,
+    tracker: &mut DirTracker,
     home: &Path,
     program: &mut Program,
 ) -> Result<(), ToolError> {
     if has_splatting_arg(args) {
         program.unresolved_write = true;
     }
+    let switch_flags = &["-force", "-passthru"];
     let mut sources: Vec<TargetValue> = Vec::new();
     let mut new_names: Vec<TargetValue> = Vec::new();
     let mut positionals: Vec<&ArgGroup> = Vec::new();
     let mut at = 0;
     while let Some(group) = args.get(at) {
         if let Some(flag_text) = group.items[0].normalized_flag() {
-            let (step, svals) = consume_named_flag_targets(args, at, &flag_text, PATH_FLAGS, &[]);
+            let (step, svals, unknown_s) =
+                consume_named_flag_targets(args, at, &flag_text, PATH_FLAGS, &[], switch_flags);
             if !svals.is_empty() {
                 sources.extend(svals);
                 at += step;
                 continue;
             }
-            let (nstep, nvals) =
-                consume_named_flag_targets(args, at, &flag_text, &["-newname"], &[]);
+            let (nstep, nvals, unknown_n) =
+                consume_named_flag_targets(args, at, &flag_text, &["-newname"], &[], switch_flags);
             if !nvals.is_empty() {
                 new_names.extend(nvals);
                 at += nstep;
                 continue;
+            }
+            if unknown_s && unknown_n {
+                program.unresolved_write = true;
             }
             at += step;
         } else {
@@ -3109,10 +3622,26 @@ fn extract_rename_item(
     Ok(())
 }
 
+fn source_maybe_dir(
+    src: &TargetValue,
+    tracker: &DirTracker,
+    home: &Path,
+) -> Result<bool, ToolError> {
+    let TargetValue::Literal { value, .. } = src else {
+        return Ok(true);
+    };
+    let normalized = normalize_ps_path(value);
+    let Some(base) = tracker.resolve_base(&normalized) else {
+        return Ok(true);
+    };
+    let lexical = Access::new(&normalized, base, home, None, "write")?.lexical;
+    Ok(lexical.is_dir() || tracker.created_dirs.contains(&lexical) || !lexical.is_file())
+}
+
 fn emit_renamed_targets(
     sources: &[TargetValue],
     new_name: &TargetValue,
-    tracker: &DirTracker,
+    tracker: &mut DirTracker,
     home: &Path,
     program: &mut Program,
 ) -> Result<(), ToolError> {
@@ -3121,7 +3650,7 @@ fn emit_renamed_targets(
         return Ok(());
     };
     if sources.is_empty() {
-        return emit_write_target(
+        emit_write_target(
             program,
             &TargetValue::Literal {
                 value: name.clone(),
@@ -3129,36 +3658,35 @@ fn emit_renamed_targets(
             },
             tracker,
             home,
-        );
+        )?;
+        tracker.record_created_dir(&normalize_ps_path(name), home)?;
+        return Ok(());
     }
     for src in sources {
+        let maybe_dir = source_maybe_dir(src, tracker, home)?;
         let TargetValue::Literal { value: src_val, .. } = src else {
             program.unresolved_write = true;
+            tracker.record_created_dir(&normalize_ps_path(name), home)?;
             continue;
         };
-        if !name.contains(['/', '\\'])
+        let target_path = if !name.contains(['/', '\\'])
             && let Some((parent, _)) = normalize_ps_path(src_val).rsplit_once('/')
         {
-            let joined = format!("{parent}/{name}");
-            emit_write_target(
-                program,
-                &TargetValue::Literal {
-                    value: joined,
-                    literal_path: true,
-                },
-                tracker,
-                home,
-            )?;
+            format!("{parent}/{name}")
         } else {
-            emit_write_target(
-                program,
-                &TargetValue::Literal {
-                    value: name.clone(),
-                    literal_path: true,
-                },
-                tracker,
-                home,
-            )?;
+            normalize_ps_path(name)
+        };
+        emit_write_target(
+            program,
+            &TargetValue::Literal {
+                value: target_path.clone(),
+                literal_path: true,
+            },
+            tracker,
+            home,
+        )?;
+        if maybe_dir {
+            tracker.record_created_dir(&target_path, home)?;
         }
     }
     Ok(())
@@ -3197,15 +3725,13 @@ fn extract_location_change(
             tracker.push_current();
         }
         (LocationOp::Push, LocationTarget::Known(dir)) => {
-            tracker.push_current();
-            tracker.chdir(&dir, home, program)?;
+            tracker.push_location(&dir, home, program)?;
         }
         (LocationOp::Push, LocationTarget::Unknown) => {
-            tracker.push_current();
-            tracker.current = None;
+            tracker.mark_unknown();
         }
         (LocationOp::Set, LocationTarget::Known(dir)) => {
-            tracker.chdir(&dir, home, program)?;
+            tracker.chdir(&dir, home, program, false)?;
         }
         (LocationOp::Set, LocationTarget::Missing | LocationTarget::Unknown) => {
             tracker.mark_unknown();
@@ -3252,9 +3778,15 @@ fn parse_location_target(args: &[ArgGroup]) -> (LocationTarget, bool) {
                 };
                 continue;
             }
-            let (step, vals) =
-                consume_named_flag_targets(args, at, &flag_text, PATH_FLAGS, &["-stackname"]);
-            if vals.len() > 1 {
+            let (step, vals, unknown) = consume_named_flag_targets(
+                args,
+                at,
+                &flag_text,
+                PATH_FLAGS,
+                &["-stackname"],
+                &["-passthru"],
+            );
+            if unknown || vals.len() > 1 {
                 extra_unknown = true;
             }
             if let Some(first) = vals.into_iter().next() {
@@ -3301,7 +3833,14 @@ fn extract_git_paths(
     home: &Path,
     program: &mut Program,
 ) -> Result<(), ToolError> {
-    let mut git_cwd = DirTracker::from_optional(tracker.current.as_deref(), &tracker.base);
+    let mut git_cwd = DirTracker::from_optional(
+        tracker.current.as_deref(),
+        &tracker.possible_dirs,
+        &tracker.base,
+        tracker.path_tainted,
+    );
+    git_cwd.created_dirs = tracker.created_dirs.clone();
+    let mut git_dir: Option<String> = None;
     let mut at = 0;
     let mut sub: Option<String> = None;
     while let Some(group) = args.get(at) {
@@ -3311,12 +3850,13 @@ fn extract_git_paths(
         };
         if let Some((step, dir)) = git_flag_value(args, at, Some('C'), Some("work-tree")) {
             match dir {
-                Some(d) => git_cwd.chdir(d, home, program)?,
+                Some(d) => git_cwd.chdir(d, home, program, true)?,
                 None => git_cwd.mark_unknown(),
             }
             at += step;
         } else if let Some((step, dir)) = git_flag_value(args, at, None, Some("git-dir")) {
             if let Some(d) = dir {
+                git_dir = Some(d.to_owned());
                 emit_read_path(program, d, &git_cwd, home)?;
             }
             at += step;
@@ -3334,13 +3874,14 @@ fn extract_git_paths(
         return Ok(());
     };
     let rest = &args[at..];
-    extract_git_subcommand_paths(&sub, rest, &git_cwd, home, program)
+    extract_git_subcommand_paths(&sub, rest, &git_cwd, git_dir.as_deref(), home, program)
 }
 
 fn extract_git_subcommand_paths(
     sub: &str,
     args: &[ArgGroup],
     git_cwd: &DirTracker,
+    git_dir: Option<&str>,
     home: &Path,
     program: &mut Program,
 ) -> Result<(), ToolError> {
@@ -3348,9 +3889,15 @@ fn extract_git_subcommand_paths(
     let mut after_ddash = false;
     let mut saw_no_index = false;
     let mut grep_has_pattern = false;
+    let mut config_local = false;
+    let mut config_file = false;
+    let mut config_unmodeled = false;
     let mut positionals: Vec<&str> = Vec::new();
     while let Some(group) = args.get(at) {
         let Some(lit) = single_literal_word(group) else {
+            if sub == "config" && !after_ddash {
+                config_unmodeled = true;
+            }
             at += 1;
             continue;
         };
@@ -3360,6 +3907,24 @@ fn extract_git_subcommand_paths(
             continue;
         }
         if !after_ddash {
+            if sub == "config" {
+                if lit == "--local" {
+                    config_local = true;
+                    at += 1;
+                    continue;
+                }
+                if lit.strip_prefix("--").is_some_and(|name| {
+                    let name = name.split('=').next().unwrap_or(name);
+                    !name.is_empty()
+                        && ["global", "system", "worktree", "blob", "includes"]
+                            .iter()
+                            .any(|flag| flag.starts_with(name))
+                }) {
+                    config_unmodeled = true;
+                    at += 1;
+                    continue;
+                }
+            }
             let short_out = matches!(sub, "archive" | "format-patch").then_some('o');
             if let Some((step, path)) =
                 git_flag_value(args, at, short_out, Some("output")).or_else(|| {
@@ -3375,6 +3940,8 @@ fn extract_git_subcommand_paths(
             if let Some((step, path)) = git_flag_value(args, at, None, Some("pathspec-from-file")) {
                 if let Some(p) = path {
                     emit_read_path(program, p, git_cwd, home)?;
+                } else {
+                    program.unresolved_read = true;
                 }
                 at += step;
                 continue;
@@ -3386,6 +3953,8 @@ fn extract_git_subcommand_paths(
                 lit,
                 &mut saw_no_index,
                 &mut grep_has_pattern,
+                &mut config_file,
+                &mut config_unmodeled,
                 git_cwd,
                 home,
                 program,
@@ -3410,6 +3979,18 @@ fn extract_git_subcommand_paths(
         }
         at += 1;
     }
+    if sub == "config" {
+        if config_local {
+            let config_path = match git_dir {
+                Some(gd) => format!("{}/config", normalize_ps_path(gd).trim_end_matches('/')),
+                None => ".git/config".to_owned(),
+            };
+            emit_read_path(program, &config_path, git_cwd, home)?;
+        }
+        if config_unmodeled || (!config_local && !config_file) {
+            program.unresolved_read = true;
+        }
+    }
     extract_git_positionals(
         sub,
         &positionals,
@@ -3429,6 +4010,8 @@ fn extract_git_subcommand_flag(
     lit: &str,
     saw_no_index: &mut bool,
     grep_has_pattern: &mut bool,
+    config_file: &mut bool,
+    config_unmodeled: &mut bool,
     git_cwd: &DirTracker,
     home: &Path,
     program: &mut Program,
@@ -3446,6 +4029,8 @@ fn extract_git_subcommand_flag(
             *grep_has_pattern = true;
             if let Some(p) = path {
                 emit_read_path(program, p, git_cwd, home)?;
+            } else {
+                program.unresolved_read = true;
             }
             return Ok(Some(step));
         }
@@ -3461,8 +4046,16 @@ fn extract_git_subcommand_flag(
         _ => None,
     };
     if let Some((step, path)) = matched {
+        if sub == "config" {
+            *config_file = true;
+            if path.is_none_or(|p| p.is_empty() || p == "-") {
+                *config_unmodeled = true;
+            }
+        }
         if let Some(p) = path {
             emit_read_path(program, p, git_cwd, home)?;
+        } else {
+            program.unresolved_read = true;
         }
         return Ok(Some(step));
     }
@@ -3631,8 +4224,10 @@ fn is_path_read_spec(spec: &ReadOnlySpec) -> bool {
 }
 
 fn extract_read_cmdlet_paths(
+    stmt: &Statement,
     bare_lower: &str,
     args: &[ArgGroup],
+    upstream: Option<PipelineOutput>,
     tracker: &DirTracker,
     home: &Path,
     program: &mut Program,
@@ -3640,23 +4235,71 @@ fn extract_read_cmdlet_paths(
     let Some(spec) = lookup_read_only_spec(bare_lower) else {
         return Ok(false);
     };
+    if matches!(spec.kind, ReadOnlyKind::PropertyFilter) {
+        if stmt.has_pipe_in
+            && upstream != Some(PipelineOutput::Text)
+            && property_filter_may_read_file_object(bare_lower, spec, args)
+        {
+            program.unresolved_read = true;
+        }
+        return Ok(true);
+    }
     if !is_path_read_spec(spec) {
         return Ok(true);
     }
     let is_listing = matches!(spec.kind, ReadOnlyKind::ListingReader { .. });
+    let is_content = matches!(
+        spec.kind,
+        ReadOnlyKind::ContentReader | ReadOnlyKind::SelectString
+    );
+    if is_content && stmt.has_pipe_in && upstream != Some(PipelineOutput::Text) {
+        program.unresolved_read = true;
+    }
+    if has_splatting_arg(args) {
+        program.unresolved_read = true;
+    }
     let mut has_pattern = false;
     let mut emitted_any = false;
     let mut positionals: Vec<&ArgGroup> = Vec::new();
     let mut at = 0;
     while let Some(group) = args.get(at) {
         if let Some(flag_text) = group.items[0].normalized_flag() {
-            has_pattern |= flag_text.to_ascii_lowercase().starts_with("-pattern");
-            let (step, vals) =
-                consume_named_flag_targets(args, at, &flag_text, spec.path_flags, spec.value_flags);
+            let name = flag_name_lower(&flag_text);
+            has_pattern |= flag_matches(&name, "-pattern");
+            if is_recurse_flag(&name)
+                || flag_matches(&name, "-followsymlink")
+                || (is_content && is_filter_scope_flag(&name))
+            {
+                program.unresolved_read = true;
+            }
+            let (step, vals, _) = consume_named_flag_targets(
+                args,
+                at,
+                &flag_text,
+                spec.path_flags,
+                spec.value_flags,
+                spec.switch_flags,
+            );
             for target in &vals {
-                if let TargetValue::Literal { value, .. } = target {
-                    emit_read_operand(program, value, is_listing, tracker, home)?;
-                    emitted_any = true;
+                match target {
+                    TargetValue::Literal {
+                        value,
+                        literal_path,
+                    } => {
+                        emit_read_operand(
+                            program,
+                            value,
+                            is_listing,
+                            *literal_path,
+                            tracker,
+                            home,
+                        )?;
+                        emitted_any = true;
+                    }
+                    TargetValue::Unresolved => {
+                        program.unresolved_read = true;
+                        emitted_any = true;
+                    }
                 }
             }
             at += step;
@@ -3668,8 +4311,16 @@ fn extract_read_cmdlet_paths(
     let skip = usize::from(matches!(spec.kind, ReadOnlyKind::SelectString) && !has_pattern);
     for group in positionals.into_iter().skip(skip) {
         for item in &group.items {
+            if item.is_splat() {
+                program.unresolved_read = true;
+                emitted_any = true;
+                continue;
+            }
             if let Some(lit) = item.literal.as_deref() {
-                emit_read_operand(program, lit, is_listing, tracker, home)?;
+                emit_read_operand(program, lit, is_listing, false, tracker, home)?;
+                emitted_any = true;
+            } else {
+                program.unresolved_read = true;
                 emitted_any = true;
             }
         }
@@ -3687,19 +4338,87 @@ fn extract_read_cmdlet_paths(
     Ok(true)
 }
 
+fn property_filter_may_read_file_object(
+    bare_lower: &str,
+    spec: &ReadOnlySpec,
+    args: &[ArgGroup],
+) -> bool {
+    if has_splatting_arg(args) {
+        return true;
+    }
+    let mut saw_property = false;
+    let mut at = 0;
+    while let Some(group) = args.get(at) {
+        if let Some(flag_text) = group.items[0].normalized_flag() {
+            let name = flag_name_lower(&flag_text);
+            if flag_matches(&name, "-excludeproperty") {
+                return true;
+            }
+            if flag_matches_any(&name, &["-property", "-expandproperty", "-groupby"]) {
+                saw_property = true;
+                let (step, vals, _) = consume_named_flag_targets(
+                    args,
+                    at,
+                    &flag_text,
+                    &["-property", "-expandproperty", "-groupby"],
+                    spec.value_flags,
+                    spec.switch_flags,
+                );
+                if vals.is_empty()
+                    || vals.iter().any(|t| match t {
+                        TargetValue::Literal { value, .. } => !is_safe_file_object_property(value),
+                        TargetValue::Unresolved => true,
+                    })
+                {
+                    return true;
+                }
+                at += step;
+                continue;
+            }
+            let (step, _, unknown) = consume_named_flag_targets(
+                args,
+                at,
+                &flag_text,
+                &[],
+                spec.value_flags,
+                spec.switch_flags,
+            );
+            if unknown {
+                return true;
+            }
+            at += step;
+        } else {
+            saw_property = true;
+            for item in &group.items {
+                if item
+                    .literal
+                    .as_deref()
+                    .is_none_or(|lit| !is_safe_file_object_property(lit))
+                {
+                    return true;
+                }
+            }
+            at += 1;
+        }
+    }
+    matches!(bare_lower, "format-list" | "fl") && !saw_property
+}
+
 fn emit_read_operand(
     program: &mut Program,
     raw: &str,
     is_listing: bool,
+    literal_path: bool,
     tracker: &DirTracker,
     home: &Path,
 ) -> Result<(), ToolError> {
-    let target = if is_listing && has_wildcard(raw) {
-        wildcard_parent(raw)
-    } else {
-        raw.to_owned()
-    };
-    emit_read_path(program, &target, tracker, home)
+    if !literal_path && let Some(cut) = raw.find(['*', '?', '[', ']']) {
+        if !is_listing || raw[cut..].contains(['/', '\\']) {
+            program.unresolved_read = true;
+        }
+        return emit_read_path(program, &wildcard_parent(raw), tracker, home);
+    }
+    emit_read_path(program, raw, tracker, home)
 }
 
 const SHORT_FLAG_PREFIXES: &[(&str, &str)] = &[
@@ -3719,8 +4438,9 @@ const SHORT_FLAG_PREFIXES: &[(&str, &str)] = &[
 
 enum NamedFlagAction {
     Target { literal_path: bool },
-    Skip,
-    Ignore,
+    SkipValue,
+    Switch,
+    Unknown,
 }
 
 fn flag_matches(name: &str, canonical: &str) -> bool {
@@ -3743,22 +4463,39 @@ fn is_skip_flag_prefix(name: &str, skip_flags: &[&str]) -> bool {
     flag_matches_any(name, skip_flags) || flag_matches_any(name, COMMON_VALUE_FLAGS)
 }
 
-fn classify_named_flag(name: &str, target_flags: &[&str], skip_flags: &[&str]) -> NamedFlagAction {
+fn is_switch_flag_exact(name: &str, switch_flags: &[&str]) -> bool {
+    switch_flags.contains(&name) || COMMON_SWITCH_FLAGS.contains(&name)
+}
+
+fn is_switch_flag_prefix(name: &str, switch_flags: &[&str]) -> bool {
+    flag_matches_any(name, switch_flags) || flag_matches_any(name, COMMON_SWITCH_FLAGS)
+}
+
+fn classify_named_flag(
+    name: &str,
+    target_flags: &[&str],
+    skip_flags: &[&str],
+    switch_flags: &[&str],
+) -> NamedFlagAction {
     let is_literal = || flag_matches_any(name, LITERAL_PATH_FLAGS);
     if target_flags.contains(&name) {
         NamedFlagAction::Target {
             literal_path: is_literal(),
         }
     } else if is_skip_flag_exact(name, skip_flags) {
-        NamedFlagAction::Skip
+        NamedFlagAction::SkipValue
+    } else if is_switch_flag_exact(name, switch_flags) {
+        NamedFlagAction::Switch
     } else if flag_matches_any(name, target_flags) {
         NamedFlagAction::Target {
             literal_path: is_literal(),
         }
     } else if is_skip_flag_prefix(name, skip_flags) {
-        NamedFlagAction::Skip
+        NamedFlagAction::SkipValue
+    } else if is_switch_flag_prefix(name, switch_flags) {
+        NamedFlagAction::Switch
     } else {
-        NamedFlagAction::Ignore
+        NamedFlagAction::Unknown
     }
 }
 
@@ -3768,24 +4505,27 @@ fn consume_named_flag_targets(
     flag_text: &str,
     target_flags: &[&str],
     skip_flags: &[&str],
-) -> (usize, Vec<TargetValue>) {
+    switch_flags: &[&str],
+) -> (usize, Vec<TargetValue>, bool) {
     let (name, inline) = match flag_text.split_once(':') {
         Some((n, v)) => (n.to_ascii_lowercase(), Some(v)),
         None => (flag_text.to_ascii_lowercase(), None),
     };
-    match classify_named_flag(&name, target_flags, skip_flags) {
+    match classify_named_flag(&name, target_flags, skip_flags, switch_flags) {
         NamedFlagAction::Target { literal_path } => {
-            extract_flag_targets(args, at, inline, literal_path)
+            let (step, vals) = extract_flag_targets(args, at, inline, literal_path);
+            (step, vals, false)
         }
-        NamedFlagAction::Skip => {
+        NamedFlagAction::SkipValue => {
             let step = if inline.is_some() || args.get(at + 1).is_none() {
                 1
             } else {
                 2
             };
-            (step, Vec::new())
+            (step, Vec::new(), false)
         }
-        NamedFlagAction::Ignore => (1, Vec::new()),
+        NamedFlagAction::Switch => (1, Vec::new(), false),
+        NamedFlagAction::Unknown => (1, Vec::new(), true),
     }
 }
 
@@ -3873,12 +4613,19 @@ fn emit_write_target(
         let parent = normalize_ps_path(&wildcard_parent(value));
         if let Some(base) = tracker.resolve_base(&parent) {
             push_access(program, &parent, base, home, "write")?;
+        } else {
+            for candidate in &tracker.possible_dirs {
+                push_access(program, &parent, candidate, home, "write")?;
+            }
         }
         return Ok(());
     }
     let normalized = normalize_ps_path(value);
     let Some(base) = tracker.resolve_base(&normalized) else {
         program.unresolved_write = true;
+        for candidate in &tracker.possible_dirs {
+            push_access(program, &normalized, candidate, home, "write")?;
+        }
         return Ok(());
     };
     push_access(program, &normalized, base, home, "write")
@@ -3892,16 +4639,21 @@ fn emit_read_path(
 ) -> Result<(), ToolError> {
     if raw.is_empty()
         || raw.contains(['\n', '\0'])
-        || raw.starts_with('@')
-        || is_unc_path(raw)
-        || is_provider_or_ads_path(raw)
         || raw.eq_ignore_ascii_case("nul")
         || raw.eq_ignore_ascii_case("/dev/null")
     {
         return Ok(());
     }
+    if raw.starts_with('@') || is_unc_path(raw) || is_provider_or_ads_path(raw) {
+        program.unresolved_read = true;
+        return Ok(());
+    }
     let normalized = normalize_ps_path(raw);
     let Some(base) = tracker.resolve_base(&normalized) else {
+        program.unresolved_read = true;
+        for candidate in &tracker.possible_dirs {
+            push_access(program, &normalized, candidate, home, "read")?;
+        }
         return Ok(());
     };
     push_access(program, &normalized, base, home, "read")
@@ -3961,7 +4713,15 @@ mod tests {
             r"C:\tmp\git.exe status",
             "git config --list --global",
             "git config --list --system",
+            "git config --list",
+            "git config --get user.name",
             "Get-ChildItem src\\*\\*.rs",
+            "Get-ChildItem | Select-Object VersionInfo",
+            "Get-ChildItem | Select-Object -First 5 | Select-Object VersionInfo",
+            "Get-ChildItem | Select-Object -ExcludeProperty Name",
+            "Get-ChildItem | Format-List",
+            "[System.IO.File]::ReadAllText('README.md\u{2019} + \u{2018}.env')",
+            "[System.IO.File]::ReadAllText(\u{201C}README.md\u{201D})",
         ] {
             let mut program = Program::default();
             let outcome =
@@ -3980,32 +4740,41 @@ mod tests {
 
         let many_short_tokens = "a ".repeat(100_000);
         assert!(many_short_tokens.len() < 256 * 1024);
+        let many_unclosed_dotnet = "[System.IO.File]::ReadAllText( ".repeat(5_000);
+        assert!(many_unclosed_dotnet.len() < 256 * 1024);
+        let many_unclosed_quoted = "[System.IO.File]::ReadAllText('x ".repeat(5_000);
+        assert!(many_unclosed_quoted.len() < 256 * 1024);
+        let single_unclosed_long =
+            format!("[System.IO.File]::ReadAllText('{}", "a".repeat(200_000));
+        assert!(single_unclosed_long.len() < 256 * 1024);
+
         let cancel = CancellationToken::new();
-        let start = std::time::Instant::now();
-        let mut program = Program::default();
-        let outcome =
-            inspect_standalone(&many_short_tokens, &root, &root, &cancel, &mut program, 0).unwrap();
-        assert!(!outcome.read_only);
-        assert!(
-            start.elapsed() < std::time::Duration::from_secs(2),
-            "lexing 100k tokens took {:?}",
-            start.elapsed()
-        );
+        for (label, payload) in [
+            ("100k short tokens", many_short_tokens.as_str()),
+            ("5k unclosed dotnet", many_unclosed_dotnet.as_str()),
+            ("5k unclosed quoted dotnet", many_unclosed_quoted.as_str()),
+            ("single 200k unclosed dotnet", single_unclosed_long.as_str()),
+        ] {
+            let start = std::time::Instant::now();
+            let mut program = Program::default();
+            let outcome =
+                inspect_standalone(payload, &root, &root, &cancel, &mut program, 0).unwrap();
+            assert!(!outcome.read_only, "{label}");
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(2),
+                "{label} took {:?}",
+                start.elapsed()
+            );
+        }
 
         let cancelled = CancellationToken::new();
         cancelled.cancel();
-        let mut program = Program::default();
-        assert!(
-            inspect_standalone(
-                &many_short_tokens,
-                &root,
-                &root,
-                &cancelled,
-                &mut program,
-                0
-            )
-            .is_err()
-        );
+        for payload in [many_short_tokens.as_str(), single_unclosed_long.as_str()] {
+            let mut program = Program::default();
+            assert!(
+                inspect_standalone(payload, &root, &root, &cancelled, &mut program, 0).is_err()
+            );
+        }
     }
 
     #[test]

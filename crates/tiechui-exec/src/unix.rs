@@ -89,6 +89,14 @@ impl Tree {
 
     /// Spawns a command whose environment was cleared via `Command::env_clear()`.
     pub fn spawn_cleared(command: &mut Command) -> io::Result<(Child, Self)> {
+        Self::spawn_cleared_with_policy(command, crate::PythonIoEncodingPolicy::DefaultIfUnset)
+    }
+
+    /// Spawns a cleared-environment command with an explicit `PYTHONIOENCODING` policy.
+    pub fn spawn_cleared_with_policy(
+        command: &mut Command,
+        _policy: crate::PythonIoEncodingPolicy,
+    ) -> io::Result<(Child, Self)> {
         Self::spawn(command)
     }
 
@@ -105,6 +113,14 @@ impl Tree {
     /// Blocking variant for commands whose environment was cleared via `Command::env_clear()`.
     pub fn spawn_std_cleared(
         command: &mut std::process::Command,
+    ) -> io::Result<(std::process::Child, Self)> {
+        Self::spawn_std_cleared_with_policy(command, crate::PythonIoEncodingPolicy::DefaultIfUnset)
+    }
+
+    /// Blocking variant for cleared-environment commands with an explicit `PYTHONIOENCODING` policy.
+    pub fn spawn_std_cleared_with_policy(
+        command: &mut std::process::Command,
+        _policy: crate::PythonIoEncodingPolicy,
     ) -> io::Result<(std::process::Child, Self)> {
         Self::spawn_std(command)
     }
@@ -149,19 +165,23 @@ pub struct StdinEchoGuard {
 }
 
 impl StdinEchoGuard {
-    pub fn suppress() -> Option<Self> {
+    /// Suppresses echo when stdin is a TTY.
+    ///
+    /// Returns `Ok(None)` when stdin is not a TTY, `Ok(Some(guard))` when echo was disabled,
+    /// and `Err(err)` when stdin is a TTY but disabling echo failed.
+    pub fn suppress() -> io::Result<Option<Self>> {
         Self::suppress_fd(libc::STDIN_FILENO)
     }
 
-    pub fn suppress_fd(fd: libc::c_int) -> Option<Self> {
+    pub fn suppress_fd(fd: libc::c_int) -> io::Result<Option<Self>> {
         // SAFETY: `isatty` has no memory-safety preconditions on an integer file descriptor.
         if unsafe { libc::isatty(fd) } != 1 {
-            return None;
+            return Ok(None);
         }
         let mut original = std::mem::MaybeUninit::<libc::termios>::zeroed();
         // SAFETY: `original` points to writable storage for `libc::termios`.
         if unsafe { libc::tcgetattr(fd, original.as_mut_ptr()) } != 0 {
-            return None;
+            return Err(io::Error::last_os_error());
         }
         // SAFETY: `tcgetattr` succeeded and initialized `original`.
         let original = unsafe { original.assume_init() };
@@ -169,9 +189,9 @@ impl StdinEchoGuard {
         updated.c_lflag &= !libc::ECHO;
         // SAFETY: `updated` is a valid initialized `libc::termios`.
         if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &updated) } != 0 {
-            return None;
+            return Err(io::Error::last_os_error());
         }
-        Some(Self { fd, original })
+        Ok(Some(Self { fd, original }))
     }
 }
 
@@ -215,7 +235,9 @@ mod tests {
 
         assert!(echo_enabled(slave.as_raw_fd()));
         {
-            let _guard = StdinEchoGuard::suppress_fd(slave.as_raw_fd()).unwrap();
+            let _guard = StdinEchoGuard::suppress_fd(slave.as_raw_fd())
+                .unwrap()
+                .unwrap();
             assert!(!echo_enabled(slave.as_raw_fd()));
 
             let mut master_file = std::fs::File::from(master.try_clone().unwrap());
@@ -250,6 +272,14 @@ mod tests {
             }
         }
         assert!(echo_enabled(slave.as_raw_fd()));
+
+        // Non-TTY file descriptor returns Ok(None) rather than Err.
+        let pipe = tempfile::tempfile().unwrap();
+        assert!(
+            StdinEchoGuard::suppress_fd(pipe.as_raw_fd())
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

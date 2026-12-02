@@ -13,6 +13,8 @@ pub const DEFAULT_MAX_BYTES: usize = 50 * 1024;
 pub const STRUCTURED_MAX_BYTES: usize = 1024 * 1024;
 pub const LOG_LIMIT: usize = 64 * 1024 * 1024;
 pub const MAX_HELD_LINE_BYTES: usize = 8 * 1024;
+const MAX_AMBIGUOUS_HOLD_BYTES: usize = 64 * 1024;
+const STRUCTURED_HALF_BYTES: usize = STRUCTURED_MAX_BYTES / 2;
 const MAX_JSON_EQ_DEPTH: usize = 64;
 const MAX_EXACT_F64: f64 = 9_007_199_254_740_992.0;
 const UTF8_BOM: &[u8] = &[0xef, 0xbb, 0xbf];
@@ -142,8 +144,23 @@ impl FallbackDecoder {
                 consumed += end;
                 continue;
             }
-            if rest.len() > MAX_HELD_LINE_BYTES {
-                let cut = fixed_segment_cut(&rest[..MAX_HELD_LINE_BYTES], self.fallback);
+            if rest.len() <= MAX_HELD_LINE_BYTES {
+                break;
+            }
+            if let Some(cut) = fixed_segment_cut(&rest[..MAX_HELD_LINE_BYTES], self.fallback) {
+                decode_segment(&rest[..cut], self.fallback, out);
+                consumed += cut;
+                continue;
+            }
+            let ext_search_len = rest.len().min(MAX_AMBIGUOUS_HOLD_BYTES + 1);
+            if let Some(rel_break) = first_line_break(&rest[..ext_search_len]) {
+                let end = rel_break + 1;
+                decode_segment(&rest[..end], self.fallback, out);
+                consumed += end;
+                continue;
+            }
+            if rest.len() > MAX_AMBIGUOUS_HOLD_BYTES {
+                let cut = forced_segment_cut(&rest[..MAX_AMBIGUOUS_HOLD_BYTES], self.fallback);
                 decode_segment(&rest[..cut], self.fallback, out);
                 consumed += cut;
                 continue;
@@ -211,21 +228,26 @@ fn complete_utf8_len(bytes: &[u8]) -> usize {
     bytes.len()
 }
 
-fn fixed_segment_cut(window: &[u8], fallback: Option<FallbackCodec>) -> usize {
+fn fixed_segment_cut(window: &[u8], fallback: Option<FallbackCodec>) -> Option<usize> {
     let utf8_end = complete_utf8_len(window);
     if utf8_end > 0 && std::str::from_utf8(&window[..utf8_end]).is_ok() {
         if let Some(is_lead) = fallback.and_then(|codec| codec.is_lead_byte) {
             let joint = largest_joint_utf8_dbcs_boundary(&window[..utf8_end], is_lead);
-            if joint > 0 {
-                return joint;
-            }
+            return (joint > 0).then_some(joint);
         }
-        return utf8_end;
+        return Some(utf8_end);
     }
-    match fallback.and_then(|codec| codec.is_lead_byte) {
+    Some(match fallback.and_then(|codec| codec.is_lead_byte) {
         Some(is_lead) => dbcs_complete_len(window, is_lead).max(1),
         None => utf8_end.max(1),
+    })
+}
+
+fn forced_segment_cut(window: &[u8], fallback: Option<FallbackCodec>) -> usize {
+    if let Some(cut) = fixed_segment_cut(window, fallback) {
+        return cut;
     }
+    complete_utf8_len(window).max(1)
 }
 
 fn largest_joint_utf8_dbcs_boundary(valid_utf8: &[u8], is_lead: DbcsLeadFn) -> usize {
@@ -259,6 +281,14 @@ fn dbcs_complete_len(bytes: &[u8], is_lead: DbcsLeadFn) -> usize {
     }
 }
 
+fn bounded_head(text: &str, max_bytes: usize) -> &str {
+    let mut end = text.len().min(max_bytes);
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
 fn push_bounded_head(head: &mut String, head_full: &mut bool, piece: &str, max_bytes: usize) {
     if *head_full || piece.is_empty() {
         return;
@@ -271,11 +301,7 @@ fn push_bounded_head(head: &mut String, head_full: &mut bool, piece: &str, max_b
         }
         return;
     }
-    let mut end = remaining;
-    while end > 0 && !piece.is_char_boundary(end) {
-        end -= 1;
-    }
-    head.push_str(&piece[..end]);
+    head.push_str(bounded_head(piece, remaining));
     *head_full = true;
 }
 
@@ -287,8 +313,8 @@ fn push_bounded_tail(tail: &mut String, piece: &str, max_bytes: usize) {
     let cap = max_bytes.saturating_mul(2).max(max_bytes + 4096);
     if tail.len() > cap {
         let mut start = tail.len() - max_bytes;
-        while !tail.is_char_boundary(start) {
-            start += 1;
+        while start > 0 && !tail.is_char_boundary(start) {
+            start -= 1;
         }
         tail.drain(..start);
     }
@@ -306,13 +332,14 @@ fn decode_file_head_tail(
     file: &mut File,
     max_bytes: usize,
     fallback: Option<FallbackCodec>,
-) -> io::Result<(String, String)> {
+) -> io::Result<(String, String, usize)> {
     let head_bytes = max_bytes / 2;
     let tail_bytes = max_bytes - head_bytes;
     let mut decoder = FallbackDecoder::with_fallback(fallback);
     let mut head = String::new();
     let mut head_full = head_bytes == 0;
     let mut tail = String::new();
+    let mut decoded_total = 0usize;
     let mut buf = [0u8; 64 * 1024];
     loop {
         let n = file.read(&mut buf)?;
@@ -320,13 +347,15 @@ fn decode_file_head_tail(
             break;
         }
         let piece = decoder.push(&buf[..n]);
+        decoded_total += piece.len();
         push_bounded_head(&mut head, &mut head_full, &piece, head_bytes);
         push_bounded_tail(&mut tail, &piece, tail_bytes);
     }
     let rest = decoder.finish();
+    decoded_total += rest.len();
     push_bounded_head(&mut head, &mut head_full, &rest, head_bytes);
     push_bounded_tail(&mut tail, &rest, tail_bytes);
-    Ok((head, bounded_tail(&tail, tail_bytes)))
+    Ok((head, bounded_tail(&tail, tail_bytes), decoded_total))
 }
 
 #[cfg(windows)]
@@ -580,6 +609,9 @@ pub struct OutputAccumulator {
     decoder: FallbackDecoder,
     tail: String,
     tail_at_boundary: bool,
+    structured_head: String,
+    structured_tail: String,
+    structured_overflowed: bool,
     total_bytes: usize,
     completed_lines: usize,
     last_line_bytes: usize,
@@ -606,6 +638,9 @@ impl OutputAccumulator {
             decoder: FallbackDecoder::with_fallback(fallback),
             tail: String::new(),
             tail_at_boundary: true,
+            structured_head: String::new(),
+            structured_tail: String::new(),
+            structured_overflowed: false,
             total_bytes: 0,
             completed_lines: 0,
             last_line_bytes: 0,
@@ -684,6 +719,42 @@ impl OutputAccumulator {
             self.tail_at_boundary = self.tail.as_bytes()[start - 1] == b'\n';
             self.tail.drain(..start);
         }
+        self.record_structured(text);
+    }
+
+    fn record_structured(&mut self, text: &str) {
+        if !self.structured_overflowed {
+            if self.structured_head.len() + text.len() <= STRUCTURED_MAX_BYTES {
+                self.structured_head.push_str(text);
+                return;
+            }
+            self.structured_overflowed = true;
+            let tail_seed_start = self
+                .structured_head
+                .len()
+                .saturating_sub(STRUCTURED_HALF_BYTES);
+            let mut seed_at = tail_seed_start;
+            while seed_at > 0 && !self.structured_head.is_char_boundary(seed_at) {
+                seed_at -= 1;
+            }
+            self.structured_tail
+                .push_str(&self.structured_head[seed_at..]);
+            push_bounded_tail(&mut self.structured_tail, text, STRUCTURED_HALF_BYTES);
+            if self.structured_head.len() < STRUCTURED_HALF_BYTES {
+                let mut full = false;
+                push_bounded_head(
+                    &mut self.structured_head,
+                    &mut full,
+                    text,
+                    STRUCTURED_HALF_BYTES,
+                );
+            } else {
+                let keep = bounded_head(&self.structured_head, STRUCTURED_HALF_BYTES).len();
+                self.structured_head.truncate(keep);
+            }
+            return;
+        }
+        push_bounded_tail(&mut self.structured_tail, text, STRUCTURED_HALF_BYTES);
     }
 
     fn is_truncated(&self) -> bool {
@@ -752,23 +823,45 @@ impl OutputAccumulator {
         if !self.log_complete() {
             return Ok((bounded_tail(self.retained().1, max_bytes), true));
         }
+        if !self.structured_overflowed {
+            if self.total_bytes <= max_bytes {
+                return Ok((self.structured_head.clone(), false));
+            }
+            let head_bytes = max_bytes / 2;
+            let tail_bytes = max_bytes - head_bytes;
+            let head = bounded_head(&self.structured_head, head_bytes);
+            let tail = bounded_tail(&self.structured_head, tail_bytes);
+            let omitted = self.total_bytes.saturating_sub(head.len() + tail.len());
+            return Ok((
+                format!("{head}\n\n[... {omitted} bytes omitted ...]\n\n{tail}"),
+                true,
+            ));
+        }
+        if max_bytes <= STRUCTURED_MAX_BYTES {
+            let head_bytes = max_bytes / 2;
+            let tail_bytes = max_bytes - head_bytes;
+            let head = bounded_head(&self.structured_head, head_bytes);
+            let tail = bounded_tail(&self.structured_tail, tail_bytes);
+            let omitted = self.total_bytes.saturating_sub(head.len() + tail.len());
+            return Ok((
+                format!("{head}\n\n[... {omitted} bytes omitted ...]\n\n{tail}"),
+                true,
+            ));
+        }
         let fallback = self.decoder.fallback;
         let Some((file, _)) = &mut self.spill else {
             return Ok((decode_bytes(&self.raw, fallback, true), false));
         };
-        let size = file.metadata()?.len() as usize;
         file.seek(SeekFrom::Start(0))?;
-        if size <= max_bytes {
-            let mut bytes = Vec::with_capacity(size);
+        if self.total_bytes <= max_bytes {
+            let mut bytes = Vec::new();
             file.read_to_end(&mut bytes)?;
             return Ok((decode_bytes(&bytes, fallback, true), false));
         }
-        let (head, tail) = decode_file_head_tail(file, max_bytes, fallback)?;
+        let (head, tail, decoded_total) = decode_file_head_tail(file, max_bytes, fallback)?;
+        let omitted = decoded_total.saturating_sub(head.len() + tail.len());
         Ok((
-            format!(
-                "{head}\n\n[... {} bytes omitted ...]\n\n{tail}",
-                size - max_bytes
-            ),
+            format!("{head}\n\n[... {omitted} bytes omitted ...]\n\n{tail}"),
             true,
         ))
     }

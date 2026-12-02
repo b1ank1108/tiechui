@@ -35,39 +35,97 @@ fn prefers_manual_callback(no_browser: bool) -> bool {
         })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ManualPasteMode {
+    HiddenTty,
+    NonTty,
+    Unavailable,
+}
+
+fn prepare_manual_paste<G>(
+    echo_result: std::io::Result<Option<G>>,
+    spawn_reader: impl FnOnce() -> std::io::Result<()>,
+    err_out: &mut impl Write,
+) -> (Option<G>, ManualPasteMode) {
+    let (mut echo_guard, mode_on_spawn) = match echo_result {
+        Ok(Some(guard)) => (Some(guard), ManualPasteMode::HiddenTty),
+        Ok(None) => (None, ManualPasteMode::NonTty),
+        Err(err) => {
+            let _ = writeln!(
+                err_out,
+                "Warning: could not disable terminal echo on TTY ({err}); disabling manual callback paste to avoid echoing credentials; waiting for local loopback callback only."
+            );
+            let _ = err_out.flush();
+            return (None, ManualPasteMode::Unavailable);
+        }
+    };
+    match spawn_reader() {
+        Ok(()) => (echo_guard, mode_on_spawn),
+        Err(err) => {
+            drop(echo_guard.take());
+            let _ = writeln!(
+                err_out,
+                "Warning: could not start manual callback reader ({err}); waiting for local loopback callback."
+            );
+            let _ = err_out.flush();
+            (None, ManualPasteMode::Unavailable)
+        }
+    }
+}
+
 fn write_login_prompt(
     out: &mut impl Write,
     name: &str,
     authorization_url: &str,
     manual_mode: bool,
-    manual_paste_available: bool,
+    paste_mode: ManualPasteMode,
 ) -> Result<(), String> {
-    if !manual_paste_available {
-        if manual_mode {
-            writeln!(
-                out,
-                "No local browser mode (--no-browser / remote session). Open this URL in a browser on your local machine to authorize {name}:\n{authorization_url}\nWarning: manual stdin callback paste is unavailable; waiting for the local loopback callback only."
-            )
-            .map_err(|e| e.to_string())?;
-        } else {
-            writeln!(
-                out,
-                "Authorize {name} by opening this URL in your browser:\n{authorization_url}\nWarning: manual stdin callback paste is unavailable; waiting for the local loopback callback only."
-            )
-            .map_err(|e| e.to_string())?;
+    match paste_mode {
+        ManualPasteMode::Unavailable => {
+            if manual_mode {
+                writeln!(
+                    out,
+                    "No local browser mode (--no-browser / remote session). Open this URL in a browser on your local machine to authorize {name}:\n{authorization_url}\nWarning: manual stdin callback paste is unavailable; waiting for the local loopback callback only."
+                )
+                .map_err(|e| e.to_string())?;
+            } else {
+                writeln!(
+                    out,
+                    "Authorize {name} by opening this URL in your browser:\n{authorization_url}\nWarning: manual stdin callback paste is unavailable; waiting for the local loopback callback only."
+                )
+                .map_err(|e| e.to_string())?;
+            }
         }
-    } else if manual_mode {
-        writeln!(
-            out,
-            "No local browser mode (--no-browser / remote session). Open this URL in a browser on your local machine to authorize {name}:\n{authorization_url}\nAfter authorizing, paste the full redirect URL here and press Enter (input hidden on TTY; or wait for the local callback):"
-        )
-        .map_err(|e| e.to_string())?;
-    } else {
-        writeln!(
-            out,
-            "Authorize {name} by opening this URL in your browser:\n{authorization_url}\nWaiting for callback (you can also paste the full redirect URL here and press Enter; input hidden on TTY):"
-        )
-        .map_err(|e| e.to_string())?;
+        ManualPasteMode::HiddenTty => {
+            if manual_mode {
+                writeln!(
+                    out,
+                    "No local browser mode (--no-browser / remote session). Open this URL in a browser on your local machine to authorize {name}:\n{authorization_url}\nAfter authorizing, paste the full redirect URL here and press Enter (input hidden on TTY; or wait for the local callback):"
+                )
+                .map_err(|e| e.to_string())?;
+            } else {
+                writeln!(
+                    out,
+                    "Authorize {name} by opening this URL in your browser:\n{authorization_url}\nWaiting for callback (you can also paste the full redirect URL here and press Enter; input hidden on TTY):"
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+        ManualPasteMode::NonTty => {
+            if manual_mode {
+                writeln!(
+                    out,
+                    "No local browser mode (--no-browser / remote session). Open this URL in a browser on your local machine to authorize {name}:\n{authorization_url}\nAfter authorizing, paste the full redirect URL here and press Enter (or wait for the local callback):"
+                )
+                .map_err(|e| e.to_string())?;
+            } else {
+                writeln!(
+                    out,
+                    "Authorize {name} by opening this URL in your browser:\n{authorization_url}\nWaiting for callback (you can also paste the full redirect URL here and press Enter):"
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
     }
     out.flush().map_err(|e| e.to_string())
 }
@@ -205,19 +263,13 @@ async fn run_login(
     let login = Login::begin(store, &scopes, cancel)
         .await
         .map_err(|e| e.to_string())?;
-    let mut echo_guard = StdinEchoGuard::suppress();
-    let manual_paste_available = match spawn_stdin_callback_reader(login.callback_handle()) {
-        Ok(()) => true,
-        Err(err) => {
-            drop(echo_guard.take());
-            let mut stderr = std::io::stderr().lock();
-            let _ = writeln!(
-                stderr,
-                "Warning: could not start manual callback reader ({err}); waiting for local loopback callback."
-            );
-            let _ = stderr.flush();
-            false
-        }
+    let (echo_guard, paste_mode) = {
+        let mut stderr = std::io::stderr().lock();
+        prepare_manual_paste(
+            StdinEchoGuard::suppress(),
+            || spawn_stdin_callback_reader(login.callback_handle()),
+            &mut stderr,
+        )
     };
     {
         let mut stdout = std::io::stdout().lock();
@@ -226,7 +278,7 @@ async fn run_login(
             name,
             &login.authorization_url,
             manual_mode,
-            manual_paste_available,
+            paste_mode,
         )?;
     }
     let finished = login.finish(cancel).await;
@@ -405,12 +457,56 @@ mod tests {
 
     #[test]
     #[allow(clippy::unwrap_used)]
-    fn login_prompt_updates_message_when_manual_paste_is_unavailable() {
+    fn login_prompt_and_manual_paste_handle_tty_echo_failure_and_non_tty_honestly() {
+        let mut stderr = Vec::new();
+        let mut spawned = false;
+        let (guard, mode) = prepare_manual_paste::<()>(
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "tcsetattr failed",
+            )),
+            || {
+                spawned = true;
+                Ok(())
+            },
+            &mut stderr,
+        );
+        assert!(guard.is_none());
+        assert_eq!(mode, ManualPasteMode::Unavailable);
+        assert!(
+            !spawned,
+            "must not start manual reader when TTY echo failed"
+        );
+        let warn = String::from_utf8(stderr).unwrap();
+        assert!(warn.contains("could not disable terminal echo on TTY"));
+        assert!(warn.contains("tcsetattr failed"));
+
         let mut out = Vec::new();
-        write_login_prompt(&mut out, "demo", "https://example.test/auth", true, false).unwrap();
+        write_login_prompt(&mut out, "demo", "https://example.test/auth", true, mode).unwrap();
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("https://example.test/auth"));
         assert!(text.contains("manual stdin callback paste is unavailable"));
+        assert!(!text.contains("input hidden on TTY"));
         assert!(!text.contains("paste the full redirect URL here"));
+
+        let mut stderr = Vec::new();
+        let (guard, mode) = prepare_manual_paste::<()>(Ok(None), || Ok(()), &mut stderr);
+        assert!(guard.is_none());
+        assert_eq!(mode, ManualPasteMode::NonTty);
+        assert!(stderr.is_empty());
+        let mut out = Vec::new();
+        write_login_prompt(&mut out, "demo", "https://example.test/auth", true, mode).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("paste the full redirect URL here"));
+        assert!(!text.contains("input hidden on TTY"));
+
+        let mut stderr = Vec::new();
+        let (guard, mode) = prepare_manual_paste(Ok(Some(())), || Ok(()), &mut stderr);
+        assert!(guard.is_some());
+        assert_eq!(mode, ManualPasteMode::HiddenTty);
+        let mut out = Vec::new();
+        write_login_prompt(&mut out, "demo", "https://example.test/auth", true, mode).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("input hidden on TTY"));
     }
 }

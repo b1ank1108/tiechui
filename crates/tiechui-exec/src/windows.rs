@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 use tokio::process::{Child, Command};
-use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{ERROR_INVALID_HANDLE, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Globalization::{CP_UTF8 as WIN32_CP_UTF8, GetACP, MultiByteToWideChar};
 use windows_sys::Win32::System::Console::{
     ENABLE_ECHO_INPUT, GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE, SetConsoleMode,
@@ -183,7 +183,18 @@ impl Tree {
 
     /// Spawns a command whose inherited environment was cleared via `Command::env_clear()`.
     pub fn spawn_cleared(command: &mut Command) -> io::Result<(Child, Self)> {
-        crate::execute::apply_windows_python_io_encoding_default_cleared(command.as_std_mut());
+        Self::spawn_cleared_with_policy(command, crate::PythonIoEncodingPolicy::DefaultIfUnset)
+    }
+
+    /// Spawns a cleared-environment command with an explicit `PYTHONIOENCODING` policy.
+    pub fn spawn_cleared_with_policy(
+        command: &mut Command,
+        policy: crate::PythonIoEncodingPolicy,
+    ) -> io::Result<(Child, Self)> {
+        crate::execute::apply_windows_python_io_encoding_default_cleared_with_policy(
+            command.as_std_mut(),
+            policy,
+        );
         Self::spawn_prepared(command)
     }
 
@@ -214,7 +225,17 @@ impl Tree {
     pub fn spawn_std_cleared(
         command: &mut std::process::Command,
     ) -> io::Result<(std::process::Child, Self)> {
-        crate::execute::apply_windows_python_io_encoding_default_cleared(command);
+        Self::spawn_std_cleared_with_policy(command, crate::PythonIoEncodingPolicy::DefaultIfUnset)
+    }
+
+    /// Blocking variant for cleared-environment commands with an explicit `PYTHONIOENCODING` policy.
+    pub fn spawn_std_cleared_with_policy(
+        command: &mut std::process::Command,
+        policy: crate::PythonIoEncodingPolicy,
+    ) -> io::Result<(std::process::Child, Self)> {
+        crate::execute::apply_windows_python_io_encoding_default_cleared_with_policy(
+            command, policy,
+        );
         Self::spawn_std_prepared(command)
     }
 
@@ -261,23 +282,34 @@ pub struct StdinEchoGuard {
 unsafe impl Send for StdinEchoGuard {}
 
 impl StdinEchoGuard {
-    pub fn suppress() -> Option<Self> {
+    /// Suppresses echo when stdin is a console handle.
+    ///
+    /// Returns `Ok(None)` when stdin is not a console (e.g. a pipe or file),
+    /// `Ok(Some(guard))` when echo was disabled, and `Err(err)` when disabling echo failed.
+    pub fn suppress() -> io::Result<Option<Self>> {
         // SAFETY: `GetStdHandle` has no memory-safety preconditions on `STD_INPUT_HANDLE`.
         let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
-        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
-            return None;
+        if handle.is_null() {
+            return Ok(None);
+        }
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
         }
         let mut original = 0u32;
-        // SAFETY: `handle` is non-null; `GetConsoleMode` returns 0 for pipes or non-console handles.
+        // SAFETY: `handle` is non-null; `GetConsoleMode` returns 0 with `ERROR_INVALID_HANDLE` for pipes/files.
         if unsafe { GetConsoleMode(handle, &mut original) } == 0 {
-            return None;
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(ERROR_INVALID_HANDLE as i32) {
+                return Ok(None);
+            }
+            return Err(err);
         }
         let updated = original & !ENABLE_ECHO_INPUT;
         // SAFETY: `handle` is a valid console input handle.
         if unsafe { SetConsoleMode(handle, updated) } == 0 {
-            return None;
+            return Err(io::Error::last_os_error());
         }
-        Some(Self { handle, original })
+        Ok(Some(Self { handle, original }))
     }
 }
 

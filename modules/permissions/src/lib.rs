@@ -473,6 +473,27 @@ impl Permissions {
             != Action::Allow
     }
 
+    fn guards_unresolved_read(&self) -> bool {
+        let explicit_read_guard = self.rules.iter().any(|rule| {
+            rule.action != Action::Allow
+                && matches!(
+                    rule.surface.as_str(),
+                    "path_read" | "external_directory_read"
+                )
+        });
+        if explicit_read_guard {
+            return true;
+        }
+        policy::evaluate(
+            "external_directory_read",
+            &["*".into()],
+            &self.rules,
+            &self.home,
+        )
+        .action
+            != Action::Allow
+    }
+
     fn push_synthetic_bash_gates(
         &self,
         units: &mut Vec<Gate>,
@@ -483,9 +504,12 @@ impl Permissions {
     ) {
         let unresolved_write = program.unresolved_write
             && (fallback != Action::Allow || self.guards_unresolved_write());
+        let unresolved_read =
+            program.unresolved_read && (fallback != Action::Allow || self.guards_unresolved_read());
         let unresolved = program.unresolved && fallback != Action::Allow;
         for (active, pattern) in [
             (unresolved_write, "<unresolved-write-redirect>"),
+            (unresolved_read, "<unresolved-read-path>"),
             (unresolved, "<unparsed-bash-subtree>"),
         ] {
             if active {
@@ -537,7 +561,7 @@ impl Permissions {
             }
         } else if matches!(
             gate.rule.pattern.as_str(),
-            "<unresolved-write-redirect>" | "<unparsed-bash-subtree>"
+            "<unresolved-write-redirect>" | "<unresolved-read-path>" | "<unparsed-bash-subtree>"
         ) {
             session_rules
                 .iter()
@@ -588,6 +612,7 @@ impl Permissions {
                     && gate.rule.action == Action::Ask
                     && gate.rule.origin != "fail-closed"
                     && !writes
+                    && !program.unresolved_read
                     && readonly::read_only_unit(unit)
                 {
                     gate.rule = Rule::new("bash", "<read-only>", Action::Allow, "builtin");

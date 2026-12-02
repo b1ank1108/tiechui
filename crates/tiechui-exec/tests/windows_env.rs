@@ -2,8 +2,10 @@ use std::ffi::OsStr;
 use std::process::Command;
 
 use tiechui_exec::{
-    DEFAULT_PYTHONIOENCODING, PYTHONIOENCODING_ENV, apply_windows_python_io_encoding_default,
-    apply_windows_python_io_encoding_default_cleared, should_default_python_io_encoding,
+    ClearedCommand, DEFAULT_PYTHONIOENCODING, PYTHONIOENCODING_ENV, PythonIoEncodingPolicy,
+    apply_windows_python_io_encoding_default, apply_windows_python_io_encoding_default_cleared,
+    apply_windows_python_io_encoding_default_cleared_with_policy,
+    should_default_python_io_encoding,
 };
 
 #[test]
@@ -119,4 +121,64 @@ fn real_child_receives_default_override_or_removal_across_cleared_and_inherited_
     let out = inherited_removed.output().unwrap();
     assert!(out.status.success());
     assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), "__UNSET__");
+
+    // Cleared environment with explicit post-clear removal preserves removal intent (no default injected).
+    let mut cleared_removed = make_shell(true);
+    cleared_removed.env_remove(PYTHONIOENCODING_ENV);
+    apply_windows_python_io_encoding_default_cleared_with_policy(
+        &mut cleared_removed,
+        PythonIoEncodingPolicy::ExplicitlyRemoved,
+    );
+    let out = cleared_removed.output().unwrap();
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), "__UNSET__");
+
+    // ClearedCommand tracks case-insensitive env_remove / env precedence after env_clear().
+    let make_cleared_shell = || {
+        #[cfg(unix)]
+        {
+            let mut cmd = ClearedCommand::new("/bin/sh");
+            cmd.args(["-c", "printf '%s' \"${PYTHONIOENCODING-__UNSET__}\""]);
+            cmd
+        }
+        #[cfg(windows)]
+        {
+            let mut cmd = ClearedCommand::new("cmd.exe");
+            cmd.args([
+                "/D",
+                "/C",
+                "if defined PYTHONIOENCODING (echo %PYTHONIOENCODING%) else (echo __UNSET__)",
+            ]);
+            if let Some(root) = std::env::var_os("SystemRoot") {
+                cmd.env("SystemRoot", root);
+            }
+            cmd
+        }
+    };
+
+    let mut tracked_remove = make_cleared_shell();
+    tracked_remove
+        .env("PythonIOEncoding", "cp936")
+        .env_remove("pythonioencoding");
+    assert_eq!(
+        tracked_remove.policy(),
+        PythonIoEncodingPolicy::ExplicitlyRemoved
+    );
+    tracked_remove.apply_windows_python_io_encoding_default();
+    let out = tracked_remove.into_command().output().unwrap();
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), "__UNSET__");
+
+    let mut tracked_reoverride = make_cleared_shell();
+    tracked_reoverride
+        .env_remove("PYTHONIOENCODING")
+        .env("PYTHONIOENCODING", "cp936");
+    assert_eq!(
+        tracked_reoverride.policy(),
+        PythonIoEncodingPolicy::DefaultIfUnset
+    );
+    tracked_reoverride.apply_windows_python_io_encoding_default();
+    let out = tracked_reoverride.into_command().output().unwrap();
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), "cp936");
 }

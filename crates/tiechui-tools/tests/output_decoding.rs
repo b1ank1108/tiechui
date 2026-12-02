@@ -25,6 +25,9 @@ fn decode_mock_gbk(bytes: &[u8]) -> Option<String> {
                 [0x81, 0x41] => Some('丂'),
                 [0xad, 0xe6] => Some('误'),
                 [0x96, 0x87] => Some('枃'),
+                [0xb5, 0xc2] => Some('德'),
+                [0xa1, 0xc2] => Some('　'),
+                [0xc2, 0x41] => Some('藶'),
                 _ => None,
             };
             if let Some(ch) = ch {
@@ -272,7 +275,13 @@ fn structured_truncation_tail_preserves_dbcs_lead_and_trail_boundaries() {
             let (text, truncated) = acc.full_output(max_bytes).unwrap();
             assert!(truncated, "{label} max_bytes={max_bytes}");
             let (head, rest) = text.split_once("\n\n[... ").unwrap();
-            let (_, tail) = rest.split_once(" ...]\n\n").unwrap();
+            let (omitted_str, tail) = rest.split_once(" bytes omitted ...]\n\n").unwrap();
+            let omitted: usize = omitted_str.parse().unwrap();
+            assert_eq!(
+                head.len() + omitted + tail.len(),
+                acc.total_bytes(),
+                "{label} max_bytes={max_bytes}: omitted bytes must use decoded UTF-8 byte units"
+            );
             assert!(!head.is_empty(), "{label} max_bytes={max_bytes}");
             assert!(!tail.is_empty(), "{label} max_bytes={max_bytes}");
             assert!(
@@ -292,4 +301,102 @@ fn structured_truncation_tail_preserves_dbcs_lead_and_trail_boundaries() {
         drop(acc);
         std::fs::remove_file(spill_path).unwrap();
     }
+}
+
+#[test]
+fn ambiguous_over_8kib_gbk_line_without_joint_boundary_preserves_cp936_alignment() {
+    let mut line = Vec::with_capacity(8194);
+    line.extend_from_slice(&[0xe4, 0xb8, 0xb5]);
+    for _ in 0..4094 {
+        line.extend_from_slice(&[0xc2, 0xa1]);
+    }
+    line.extend_from_slice(&[0xc2, 0x41, b'\n']);
+    assert_eq!(line.len(), 8194);
+
+    let decode_with_splits = |splits: &[usize]| -> String {
+        let mut decoder = FallbackDecoder::with_fallback(Some(mock_gbk_codec()));
+        let mut out = String::new();
+        let mut start = 0;
+        for &end in splits {
+            out.push_str(&decoder.push(&line[start..end]));
+            start = end;
+        }
+        out.push_str(&decoder.push(&line[start..]));
+        out.push_str(&decoder.finish());
+        out
+    };
+
+    let whole = decode_with_splits(&[]);
+    assert!(
+        whole.starts_with("涓德"),
+        "expected CP936 prefix '涓德', got {:?}",
+        whole.chars().take(6).collect::<String>()
+    );
+    assert!(
+        whole.ends_with("　A\n"),
+        "expected CP936 suffix '　A\\n', got {:?}",
+        whole.chars().rev().take(6).collect::<String>()
+    );
+    assert!(!whole.contains('藶'));
+
+    for splits in [
+        &[8190usize][..],
+        &[8191][..],
+        &[8192][..],
+        &[8193][..],
+        &[4096, 8192][..],
+    ] {
+        assert_eq!(decode_with_splits(splits), whole, "splits={splits:?}");
+    }
+
+    let mut byte_by_byte = FallbackDecoder::with_fallback(Some(mock_gbk_codec()));
+    let mut out_1 = String::new();
+    for &b in &line {
+        out_1.push_str(&byte_by_byte.push(&[b]));
+    }
+    out_1.push_str(&byte_by_byte.finish());
+    assert_eq!(out_1, whole, "1-byte chunks");
+
+    let mut acc = OutputAccumulator::with_fallback(Some(mock_gbk_codec()));
+    acc.append(&line[..8191]).unwrap();
+    acc.append(&line[8191..]).unwrap();
+    acc.finish().unwrap();
+    assert_eq!(acc.snapshot().truncation.content, whole);
+    assert_eq!(
+        acc.full_output(STRUCTURED_MAX_BYTES).unwrap(),
+        (whole, false)
+    );
+}
+
+#[test]
+fn large_spilled_full_output_uses_incremental_head_tail_without_rereading_log() {
+    let chunk = [0x81u8, 0x41u8].repeat(16 * 1024);
+    let mut acc = OutputAccumulator::with_fallback(Some(mock_gbk_codec()));
+    for _ in 0..40 {
+        acc.append(&chunk).unwrap();
+    }
+    acc.finish().unwrap();
+    let spill_path = acc.snapshot().full_output_path.unwrap();
+    // Delete the spill file to prove `full_output` serves directly from incremental decoded windows.
+    std::fs::remove_file(&spill_path).unwrap();
+
+    assert_eq!(acc.total_bytes(), 40 * 16 * 1024 * 3);
+    let (structured, truncated) = acc.full_output(STRUCTURED_MAX_BYTES).unwrap();
+    assert!(truncated);
+    let (head, rest) = structured.split_once("\n\n[... ").unwrap();
+    let (omitted_str, tail) = rest.split_once(" bytes omitted ...]\n\n").unwrap();
+    let omitted: usize = omitted_str.parse().unwrap();
+    assert_eq!(head.len() + omitted + tail.len(), acc.total_bytes());
+    assert!(head.chars().all(|c| c == '丂'));
+    assert!(tail.chars().all(|c| c == '丂'));
+    assert!(!tail.contains('A'));
+
+    let (small, truncated_small) = acc.full_output(1000).unwrap();
+    assert!(truncated_small);
+    let (s_head, s_rest) = small.split_once("\n\n[... ").unwrap();
+    let (s_omitted_str, s_tail) = s_rest.split_once(" bytes omitted ...]\n\n").unwrap();
+    let s_omitted: usize = s_omitted_str.parse().unwrap();
+    assert_eq!(s_head.len(), 498);
+    assert_eq!(s_tail.len(), 498);
+    assert_eq!(s_head.len() + s_omitted + s_tail.len(), acc.total_bytes());
 }

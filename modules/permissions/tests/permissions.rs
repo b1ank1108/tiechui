@@ -4254,6 +4254,10 @@ async fn powershell_git_read_only_enforces_path_read_symlinks_and_config_scopes(
     }
 
     for scope_cmd in [
+        r#"pwsh -NoProfile -Command "git config --list""#,
+        r#"pwsh -NoProfile -Command "git config --get user.name""#,
+        "git config --list",
+        "git config --get user.name",
         r#"pwsh -NoProfile -Command "git config --list --global""#,
         r#"pwsh -NoProfile -Command "git config --list --system""#,
         r#"pwsh -NoProfile -Command "git config --list --worktree""#,
@@ -4264,4 +4268,181 @@ async fn powershell_git_read_only_enforces_path_read_symlinks_and_config_scopes(
         denied(f_link.bash(scope_cmd).await);
         assert!(f_link.asks() > before, "{scope_cmd} must require approval");
     }
+
+    let f_local_deny = Fixture::new(Some(json!([rule("path_read", ".git/config", "deny")])));
+    std::fs::create_dir_all(f_local_deny.cwd.join(".git")).unwrap();
+    std::fs::write(f_local_deny.cwd.join(".git/config"), "[core]\n").unwrap();
+    for local_cmd in [
+        "git config --local --list",
+        r#"pwsh -NoProfile -Command "git config --local --list""#,
+    ] {
+        let reason = denied(f_local_deny.bash(local_cmd).await);
+        assert!(
+            reason.contains("Denied by policy") && reason.contains("'path_read'"),
+            "{local_cmd}: {reason}"
+        );
+    }
+    assert_eq!(f_local_deny.asks(), 0);
+}
+
+#[tokio::test]
+async fn broad_bash_allow_still_gates_unresolved_reads_and_file_object_property_access() {
+    for command in [
+        r#"pwsh -NoProfile -Command "Get-ChildItem | Select-String top-secret""#,
+        r#"pwsh -NoProfile -Command "Get-ChildItem | Select-Object -First 5 | Select-String top-secret""#,
+        r#"pwsh -NoProfile -Command "Get-ChildItem | Get-Content""#,
+        r#"pwsh -NoProfile -Command "Get-ChildItem -Recurse""#,
+        r#"pwsh -NoProfile -Command "Get-ChildItem | Select-Object VersionInfo""#,
+        r#"pwsh -NoProfile -Command "Get-ChildItem | Select-Object -Property VersionInfo""#,
+        r#"pwsh -NoProfile -Command "Get-ChildItem | Select-Object -ExpandProperty VersionInfo""#,
+        r#"pwsh -NoProfile -Command "Get-ChildItem | Select-Object -ExcludeProperty Name""#,
+        r#"pwsh -NoProfile -Command "Get-ChildItem | Select-Object -First 5 | Select-Object VersionInfo""#,
+        r#"pwsh -NoProfile -Command "Get-ChildItem | Format-List""#,
+        r#"pwsh -NoProfile -Command "Get-ChildItem | Format-Table VersionInfo""#,
+        r#"pwsh -NoProfile -Command 'Set-Location $dir; Get-Content secret.txt'"#,
+        r#"cd "$DIR"; cat secret.txt"#,
+        r#"pwsh -NoProfile -Command "git config --list""#,
+        "git config --list",
+        "pwsh -NoProfile -Command \"[System.IO.File]::ReadAllText('README.md\u{2019} + \u{2018}secret.txt')\"",
+        "pwsh -NoProfile -Command \"[System.IO.File]::ReadAllText(\u{2018}secret.txt\u{2019})\"",
+        "pwsh -NoProfile -Command \"[System.IO.File]::ReadAllText(\u{201C}secret.txt\u{201D})\"",
+    ] {
+        let f = Fixture::new(Some(json!([
+            rule("bash", "*", "allow"),
+            rule("path_read", "secret.txt", "deny"),
+        ])));
+        denied(f.bash(command).await);
+        assert_eq!(f.asks(), 1, "{command} must ask despite broad bash allow");
+        assert_eq!(
+            f.prompter.requests.lock().unwrap()[0]
+                .matched_pattern
+                .as_deref(),
+            Some("<unresolved-read-path>"),
+            "{command}"
+        );
+    }
+
+    let f_default = Fixture::new(None);
+    for command in [
+        r#"pwsh -NoProfile -Command "Get-ChildItem | Select-Object VersionInfo""#,
+        r#"pwsh -NoProfile -Command "Get-ChildItem | Select-Object -First 5 | Select-Object VersionInfo""#,
+        r#"pwsh -NoProfile -Command "Get-ChildItem | Format-List""#,
+        "pwsh -NoProfile -Command \"[System.IO.File]::ReadAllText('README.md\u{2019} + \u{2018}.env')\"",
+        "pwsh -NoProfile -Command \"[System.IO.File]::ReadAllText(\u{201F}README.md\u{201F})\"",
+    ] {
+        let before = f_default.asks();
+        denied(f_default.bash(command).await);
+        assert!(f_default.asks() > before, "{command} must require approval");
+    }
+
+    let f_safe = Fixture::new(None);
+    std::fs::create_dir(f_safe.cwd.join("src")).unwrap();
+    assert_eq!(
+        f_safe
+            .bash(r#"pwsh -NoProfile -Command "Get-ChildItem src | Sort-Object Name | Select-Object -First 5 Name""#)
+            .await,
+        BeforeToolCall::Allow
+    );
+    assert_eq!(f_safe.asks(), 0);
+}
+
+#[tokio::test]
+async fn path_mutation_in_prior_statements_disables_read_only_fast_pass() {
+    let f = Fixture::new(None);
+    for command in [
+        r#"PATH=/tmp/evil:$PATH; pwsh -NoProfile -Command "Get-Content README.md""#,
+        r#"export PATH=/tmp/evil:$PATH; pwsh -NoProfile -Command "Get-Location""#,
+        r#"declare -x PATH=/tmp/evil; git status"#,
+        r#"env PATH=/tmp/evil pwsh -NoProfile -Command "Get-Content README.md""#,
+        r#"env -i pwsh -NoProfile -Command "Get-Location""#,
+        r#"env -u PATH pwsh -NoProfile -Command "Get-Location""#,
+        r#"unset PATH; cat README.md"#,
+        r#"printf -v PATH /tmp/evil; pwsh -NoProfile -Command "Get-Location""#,
+        r#"pwsh -NoProfile -Command '$env:PATH = "/tmp/evil"; git status'"#,
+        r#"pwsh -NoProfile -Command "Set-Item Env:PATH /tmp/evil; git status""#,
+    ] {
+        let before = f.asks();
+        denied(f.bash(command).await);
+        assert!(
+            f.asks() > before,
+            "{command} must not fast-pass after PATH change"
+        );
+    }
+}
+
+#[tokio::test]
+async fn powershell_common_and_unknown_flags_and_renamed_dirs_and_missing_chdir_enforce_gates() {
+    // Common parameters like -InformationVariable/-iv/-ProgressAction must not shift positional write target.
+    for command in [
+        r#"pwsh -NoProfile -Command "Set-Content -InformationVariable iv .env secret""#,
+        r#"pwsh -NoProfile -Command "Set-Content -iv iv .env secret""#,
+        r#"pwsh -NoProfile -Command "Set-Content -ProgressAction SilentlyContinue .env secret""#,
+        r#"pwsh -NoProfile -Command "Remove-Item -Verbose -Confirm:\$false .env""#,
+    ] {
+        let f = Fixture::new(Some(json!([allow()])));
+        let reason = denied(f.bash(command).await);
+        assert!(reason.contains("'protected_path'"), "{command}: {reason}");
+        assert_eq!(f.asks(), 1, "{command}");
+    }
+
+    // Unknown flags on write cmdlets must fail closed via unresolved_write even under broad bash allow.
+    let f_unknown_flag = Fixture::new(Some(json!([
+        rule("bash", "*", "allow"),
+        rule("path_write", "secret.txt", "deny"),
+    ])));
+    denied(
+        f_unknown_flag
+            .bash(r#"pwsh -NoProfile -Command "Set-Content -FutureParam foo secret.txt val""#)
+            .await,
+    );
+    assert_eq!(f_unknown_flag.asks(), 1);
+    assert_eq!(
+        f_unknown_flag.prompter.requests.lock().unwrap()[0]
+            .matched_pattern
+            .as_deref(),
+        Some("<unresolved-write-redirect>")
+    );
+
+    // Rename-Item / Move-Item of an existing directory must cause subsequent Copy-Item into it to check dest/file.
+    let f_rename = Fixture::new(Some(json!([
+        allow(),
+        rule("path_write", "renamed_dir/evil.txt", "deny"),
+    ])));
+    std::fs::create_dir(f_rename.cwd.join("existing_dir")).unwrap();
+    std::fs::write(f_rename.cwd.join("evil.txt"), "x").unwrap();
+    for command in [
+        r#"pwsh -NoProfile -Command "Rename-Item existing_dir renamed_dir; Copy-Item evil.txt renamed_dir""#,
+        r#"pwsh -NoProfile -Command "Move-Item existing_dir renamed_dir; Copy-Item evil.txt renamed_dir""#,
+    ] {
+        let reason = denied(f_rename.bash(command).await);
+        assert!(
+            reason.contains("Denied by policy") && reason.contains("'path_write'"),
+            "{command}: {reason}"
+        );
+    }
+    assert_eq!(f_rename.asks(), 0);
+
+    // Chdir into non-existent or non-directory target must not hide writes/reads in the old cwd.
+    let f_missing_cd = Fixture::new(Some(json!([
+        rule("bash", "*", "allow"),
+        rule("path_write", "secret.txt", "deny"),
+        rule("path_read", "secret.txt", "deny"),
+    ])));
+    std::fs::write(f_missing_cd.cwd.join("not_a_dir"), "file").unwrap();
+    for command in [
+        r#"pwsh -NoProfile -Command "Set-Location missing_dir; Set-Content secret.txt pwned""#,
+        r#"pwsh -NoProfile -Command "Push-Location not_a_dir; Set-Content secret.txt pwned""#,
+        "cd missing_dir; echo pwned > secret.txt",
+        "pushd not_a_dir; rm secret.txt",
+        "cd missing_dir; cat secret.txt",
+        r#"pwsh -NoProfile -Command "Set-Location missing_dir; Get-Content secret.txt""#,
+    ] {
+        let reason = denied(f_missing_cd.bash(command).await);
+        assert!(
+            reason.contains("Denied by policy")
+                && (reason.contains("'path_write'") || reason.contains("'path_read'")),
+            "{command}: {reason}"
+        );
+    }
+    assert_eq!(f_missing_cd.asks(), 0);
 }

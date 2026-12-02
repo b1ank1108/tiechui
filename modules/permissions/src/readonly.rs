@@ -16,11 +16,11 @@ pub(crate) fn read_only(argv: &[String]) -> bool {
     match Path::new(head).file_name().and_then(|name| name.to_str()) {
         Some(
             "cat" | "head" | "wc" | "stat" | "ls" | "pwd" | "which" | "type" | "uname" | "whoami"
-            | "id" | "echo" | "printf" | "realpath" | "readlink" | "basename" | "dirname" | "true"
-            | "false" | "grep" | "egrep" | "fgrep" | "jq" | "cut" | "tr" | "diff" | "md5"
-            | "md5sum" | "sha1sum" | "sha224sum" | "sha256sum" | "sha384sum" | "sha512sum"
-            | "shasum",
+            | "id" | "echo" | "realpath" | "readlink" | "basename" | "dirname" | "true" | "false"
+            | "grep" | "egrep" | "fgrep" | "jq" | "cut" | "tr" | "diff" | "md5" | "md5sum"
+            | "sha1sum" | "sha224sum" | "sha256sum" | "sha384sum" | "sha512sum" | "shasum",
         ) => true,
+        Some("printf") => !flagged(args, "v", &[]),
         Some("tail") => !flagged(args, "fF", &["--follow", "--retry"]),
         Some("rg") => !flagged(args, "z", &["--pre", "--pre-glob", "--search-zip"]),
         Some("sort") => !flagged(args, "o", &["--output"]),
@@ -101,13 +101,7 @@ fn git(args: &[String]) -> bool {
 }
 
 fn git_config_read_only(args: &[String]) -> bool {
-    let Some(first) = args.first() else {
-        return false;
-    };
-    if !matches!(
-        first.as_str(),
-        "--get" | "--get-all" | "--get-regexp" | "--list" | "-l"
-    ) {
+    if args.is_empty() {
         return false;
     }
     if flagged(
@@ -132,21 +126,26 @@ fn git_config_read_only(args: &[String]) -> bool {
     ) {
         return false;
     }
+    let mut has_read_action = false;
+    let mut has_local = false;
     let mut file_count = 0usize;
     let mut at = 0;
     while let Some(arg) = args.get(at) {
         if arg == "--" {
-            return true;
+            break;
         }
         if matches!(
             arg.as_str(),
-            "--get"
-                | "--get-all"
-                | "--get-regexp"
-                | "--list"
-                | "-l"
-                | "--local"
-                | "--no-includes"
+            "--get" | "--get-all" | "--get-regexp" | "--list" | "-l"
+        ) {
+            has_read_action = true;
+            at += 1;
+        } else if arg == "--local" {
+            has_local = true;
+            at += 1;
+        } else if matches!(
+            arg.as_str(),
+            "--no-includes"
                 | "--null"
                 | "-z"
                 | "--name-only"
@@ -192,7 +191,7 @@ fn git_config_read_only(args: &[String]) -> bool {
             at += 1;
         }
     }
-    file_count <= 1
+    has_read_action && ((has_local && file_count == 0) || (!has_local && file_count == 1))
 }
 
 /// Whether a short flag (also inside a cluster) or a long flag, including any
@@ -241,7 +240,9 @@ mod tests {
             "git status --short",
             "git diff HEAD~1",
             "git log --oneline -5",
-            "git config --get user.name",
+            "git config --local --get user.name",
+            "git config --local --list",
+            "git config --list -f config.ini",
             "git stash list",
         ] {
             assert!(check(command), "{command}");
@@ -266,6 +267,10 @@ mod tests {
             "git log --ext-diff",
             "git grep -O needle",
             "git config user.name x",
+            "git config --list",
+            "git config --get user.name",
+            "git config --list --",
+            "git config --local -f a.cfg --list",
             "git config --list --global",
             "git config --list --system",
             "git config --list --blob HEAD:.gitmodules",

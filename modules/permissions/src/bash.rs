@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use tiechui_plugin_api::{CancellationToken, ToolError};
@@ -26,6 +26,7 @@ pub(crate) struct Program {
     pub paths: Vec<Access>,
     pub unresolved: bool,
     pub unresolved_write: bool,
+    pub unresolved_read: bool,
 }
 
 impl Program {
@@ -98,7 +99,12 @@ impl Inspector<'_> {
         depth: usize,
     ) -> Result<(), ToolError> {
         for fallback in fallbacks {
-            let mut inner_cwd = BashCwd::from_optional(fallback.cwd, fallback.base);
+            let mut inner_cwd = BashCwd::from_optional(
+                fallback.cwd,
+                fallback.possible_dirs,
+                fallback.base,
+                fallback.path_tainted,
+            );
             self.parse_with_cwd(&fallback.payload, &mut inner_cwd, depth + 1)?;
         }
         Ok(())
@@ -134,13 +140,23 @@ impl Inspector<'_> {
         super::check(self.cancel)?;
         match node.kind() {
             "variable_assignment" => {
-                if let Some((name, value)) = node_text(node, source).split_once('=') {
-                    if let Some(value) = decode(value, &self.variables) {
+                let text = node_text(node, source);
+                if let Some((raw_name, value)) = text.split_once('=') {
+                    let name = raw_name.strip_suffix('+').unwrap_or(raw_name);
+                    if name.eq_ignore_ascii_case("PATH") {
+                        cwd.path_tainted = true;
+                    }
+                    if !raw_name.ends_with('+')
+                        && let Some(value) = decode(value, &self.variables)
+                    {
                         self.variables.insert(name.into(), value);
                     } else {
                         self.variables.remove(name);
                     }
                 }
+            }
+            "declaration_command" | "unset_command" if declaration_touches_path(node, source) => {
+                cwd.path_tainted = true;
             }
             "command" => self.command(node, source, cwd, depth)?,
             "file_redirect" => self.file_redirect(node, source, cwd)?,
@@ -165,7 +181,7 @@ impl Inspector<'_> {
                 for child in node.named_children(&mut cursor) {
                     self.walk(child, source, cwd, depth)?;
                 }
-                if *cwd != before {
+                if cwd.current != before.current || cwd.stack != before.stack {
                     cwd.mark_unknown();
                 }
                 return Ok(());
@@ -197,7 +213,7 @@ impl Inspector<'_> {
             for child in children {
                 self.walk(child, source, cwd, depth)?;
             }
-            if *cwd != before {
+            if cwd.current != before.current || cwd.stack != before.stack {
                 cwd.mark_unknown();
             }
             return Ok(());
@@ -206,18 +222,24 @@ impl Inspector<'_> {
             let before = cwd.clone();
             self.walk(children[0], source, cwd, depth)?;
             let mut right_cwd = before.clone();
-            if *cwd != before {
+            right_cwd.path_tainted |= cwd.path_tainted;
+            if cwd.current != before.current || cwd.stack != before.stack {
                 right_cwd.mark_unknown();
             }
             self.walk(children[1], source, &mut right_cwd, depth)?;
-            if *cwd != before || right_cwd != before {
+            cwd.path_tainted |= right_cwd.path_tainted;
+            if cwd.current != before.current
+                || cwd.stack != before.stack
+                || right_cwd.current != before.current
+                || right_cwd.stack != before.stack
+            {
                 cwd.mark_unknown();
             }
         } else {
             self.walk(children[0], source, cwd, depth)?;
             let after_left = cwd.clone();
             self.walk(children[1], source, cwd, depth)?;
-            if *cwd != after_left {
+            if cwd.current != after_left.current || cwd.stack != after_left.stack {
                 cwd.mark_unknown();
             }
         }
@@ -263,6 +285,7 @@ impl Inspector<'_> {
             });
         let Some(value) = decoded else {
             self.program.unresolved_write |= write;
+            self.program.unresolved_read |= !write;
             return Ok(());
         };
         if is_safe_redirect_sink(op, &value, write) {
@@ -301,10 +324,24 @@ impl Inspector<'_> {
             None => {
                 if direction == "write" {
                     self.program.unresolved_write = true;
+                } else {
+                    self.program.unresolved_read = true;
+                }
+                for candidate in &cwd.possible_dirs {
+                    self.push_access_in(value, candidate, direction)?;
                 }
                 return Ok(());
             }
         };
+        self.push_access_in(value, resolved_cwd, direction)
+    }
+
+    fn push_access_in(
+        &mut self,
+        value: &str,
+        resolved_cwd: &Path,
+        direction: &'static str,
+    ) -> Result<(), ToolError> {
         if self.program.paths.len() >= 8192 {
             return Err(ToolError("Permission shell path limit reached".into()));
         }
@@ -368,6 +405,9 @@ impl Inspector<'_> {
             return Ok(());
         };
         let head = command_head(first);
+        if command_touches_path(head, &words[1..]) {
+            cwd.path_tainted = true;
+        }
         let meta = CommandMeta {
             head,
             inline: inline_script_index(head, words),
@@ -380,6 +420,7 @@ impl Inspector<'_> {
             typed,
             &meta,
             cwd.current.is_some(),
+            cwd.path_tainted,
         ));
         self.expand_wrapper(&meta, words, cwd, depth)?;
         if skips_outer_operands(head, meta.inline) {
@@ -400,12 +441,13 @@ impl Inspector<'_> {
         let outcome = crate::powershell::inspect_wrapper_words(
             &pairs,
             cwd.current.as_deref(),
+            &cwd.possible_dirs,
             &cwd.base,
             self.home,
             self.cancel,
             &mut self.program,
             depth,
-            has_env,
+            has_env || cwd.path_tainted,
         )?;
         if let Some(unit) = self.program.units.get_mut(unit_index) {
             unit.read_only = ReadOnlyVerdict::Explicit(outcome.read_only);
@@ -451,6 +493,14 @@ impl Inspector<'_> {
     ) -> Result<(), ToolError> {
         let limit = payload.unwrap_or(words.len());
         let mut inner_cwd = self.wrapper_cwd(head, &words[1..limit], cwd)?;
+        let (env_modifies_path, env_has_assign) = if head == "env" {
+            inspect_env_prefix(&words[1..limit])
+        } else {
+            (false, false)
+        };
+        if env_modifies_path {
+            inner_cwd.path_tainted = true;
+        }
         let Some(at) = payload.filter(|at| *at < words.len()) else {
             return Ok(());
         };
@@ -464,7 +514,7 @@ impl Inspector<'_> {
         } else {
             &mut inner_cwd
         };
-        self.words(&words[at..], &text, target_cwd, depth + 1, false)
+        self.words(&words[at..], &text, target_cwd, depth + 1, env_has_assign)
     }
 
     fn wrapper_cwd(
@@ -568,6 +618,9 @@ impl Inspector<'_> {
         }
         for (value, direction) in command_operands(head, args) {
             self.emit_operand(value, cwd, direction)?;
+            if head == "mkdir" && direction == "write" {
+                cwd.record_created_dir(value, self.home)?;
+            }
         }
         match head {
             "cd" => self.apply_bash_cd(args, cwd)?,
@@ -592,12 +645,12 @@ impl Inspector<'_> {
             }
         }
         if pos.is_empty() {
-            cwd.set_known(self.home.to_owned());
+            cwd.chdir("~", self.home, false)?;
         } else if pos.len() == 1
             && let Some(dir) = pos[0]
             && dir != "-"
         {
-            cwd.chdir(dir, self.home)?;
+            cwd.chdir(dir, self.home, false)?;
         } else {
             cwd.mark_unknown();
         }
@@ -640,11 +693,74 @@ impl Inspector<'_> {
 
     fn git_operands(&mut self, args: &[Word], cwd: &BashCwd) -> Result<(), ToolError> {
         let mut git_cwd = cwd.clone();
-        let Some((sub, rest)) = self.scan_git_globals(args, &mut git_cwd)? else {
+        let mut git_dir: Option<String> = None;
+        let Some((sub, rest)) = self.scan_git_globals(args, &mut git_cwd, &mut git_dir)? else {
             return Ok(());
         };
         for (value, direction) in git_subcommand_operands(sub, rest) {
             self.emit_operand(value, &git_cwd, direction)?;
+        }
+        if sub == "config" {
+            self.git_config_scope_access(rest, &git_cwd, git_dir.as_deref())?;
+        }
+        Ok(())
+    }
+
+    fn git_config_scope_access(
+        &mut self,
+        args: &[Word],
+        git_cwd: &BashCwd,
+        git_dir: Option<&str>,
+    ) -> Result<(), ToolError> {
+        let mut has_local = false;
+        let mut has_file = false;
+        let mut unmodeled = false;
+        let mut at = 0;
+        while let Some(word) = args.get(at) {
+            let Some(token) = word.value.as_deref() else {
+                unmodeled = true;
+                at += 1;
+                continue;
+            };
+            if token == "--" {
+                break;
+            }
+            if token == "--local" {
+                has_local = true;
+                at += 1;
+            } else if let Some((step, path)) = flag_value(args, at, Some(('f', "f")), Some("file"))
+                .or_else(|| git_long_prefix_flag_value(args, at, "file", 3))
+            {
+                has_file = true;
+                if path.is_none_or(|p| p.is_empty() || p == "-") {
+                    unmodeled = true;
+                }
+                at += step;
+            } else if matches!(token, "--global" | "--system" | "--worktree" | "--includes")
+                || token.starts_with("--blob")
+                || token.strip_prefix("--").is_some_and(|name| {
+                    let name = name.split('=').next().unwrap_or(name);
+                    !name.is_empty()
+                        && ["global", "system", "worktree", "blob", "includes"]
+                            .iter()
+                            .any(|flag| flag.starts_with(name))
+                })
+            {
+                unmodeled = true;
+                at += 1;
+            } else {
+                at += 1;
+            }
+        }
+        if has_local {
+            let config_path = match git_dir {
+                Some(gd) => format!("{}/config", gd.trim_end_matches('/')),
+                None => ".git/config".to_owned(),
+            };
+            self.emit_operand(&config_path, git_cwd, "read")?;
+        }
+        if unmodeled || (!has_local && !has_file) {
+            self.program.unresolved_read = true;
         }
         Ok(())
     }
@@ -653,6 +769,7 @@ impl Inspector<'_> {
         &mut self,
         args: &'b [Word],
         git_cwd: &mut BashCwd,
+        git_dir: &mut Option<String>,
     ) -> Result<Option<(&'b str, &'b [Word])>, ToolError> {
         let mut at = 0;
         while at < args.len() {
@@ -661,6 +778,7 @@ impl Inspector<'_> {
                 at += step;
             } else if let Some((step, dir)) = flag_value(args, at, None, Some("git-dir")) {
                 if let Some(dir) = dir {
+                    *git_dir = Some(dir.to_owned());
                     self.emit_operand(dir, git_cwd, "read")?;
                 }
                 at += step;
@@ -680,7 +798,7 @@ impl Inspector<'_> {
     ) -> Result<(), ToolError> {
         if let Some(dir) = dir {
             self.emit_operand(dir, target_cwd, "read")?;
-            target_cwd.chdir(dir, self.home)?;
+            target_cwd.chdir(dir, self.home, true)?;
         } else {
             target_cwd.mark_unknown();
         }
@@ -688,11 +806,16 @@ impl Inspector<'_> {
     }
 }
 
+const MAX_POSSIBLE_DIRS: usize = 4;
+
 #[derive(Clone, PartialEq, Eq)]
 struct BashCwd {
     base: PathBuf,
     current: Option<PathBuf>,
+    possible_dirs: Vec<PathBuf>,
     stack: Vec<Option<PathBuf>>,
+    created_dirs: HashSet<PathBuf>,
+    path_tainted: bool,
 }
 
 impl BashCwd {
@@ -700,45 +823,118 @@ impl BashCwd {
         Self {
             base: cwd.to_owned(),
             current: Some(cwd.to_owned()),
+            possible_dirs: Vec::new(),
             stack: Vec::new(),
+            created_dirs: HashSet::new(),
+            path_tainted: false,
         }
     }
 
-    fn from_optional(current: Option<PathBuf>, base: PathBuf) -> Self {
+    fn from_optional(
+        current: Option<PathBuf>,
+        possible_dirs: Vec<PathBuf>,
+        base: PathBuf,
+        path_tainted: bool,
+    ) -> Self {
         Self {
             base,
             current,
+            possible_dirs,
             stack: Vec::new(),
+            created_dirs: HashSet::new(),
+            path_tainted,
         }
     }
 
     fn mark_unknown(&mut self) {
         self.current = None;
+        self.possible_dirs.clear();
         self.stack.clear();
     }
 
     fn set_known(&mut self, dir: PathBuf) {
         self.current = Some(dir);
+        self.possible_dirs.clear();
     }
 
-    fn chdir(&mut self, path: &str, home: &Path) -> Result<(), ToolError> {
-        let resolved_base = match &self.current {
+    fn push_possible_dir(&mut self, dir: PathBuf) {
+        if self.possible_dirs.len() < MAX_POSSIBLE_DIRS && !self.possible_dirs.contains(&dir) {
+            self.possible_dirs.push(dir);
+        }
+    }
+
+    fn record_created_dir(&mut self, path: &str, home: &Path) -> Result<(), ToolError> {
+        let base = match &self.current {
             Some(dir) => dir.as_path(),
             None if is_absolute_or_home(path) => self.base.as_path(),
             None => return Ok(()),
         };
-        self.current = Some(Access::new(path, resolved_base, home, None, "read")?.lexical);
+        let lexical = Access::new(path, base, home, None, "write")?.lexical;
+        self.created_dirs.insert(lexical);
+        Ok(())
+    }
+
+    fn is_verified_dir(&self, lexical: &Path) -> bool {
+        lexical.is_dir() || self.created_dirs.contains(lexical)
+    }
+
+    fn chdir(&mut self, path: &str, home: &Path, strict_wrapper: bool) -> Result<(), ToolError> {
+        if let Some(old) = self.current.clone() {
+            let lexical = Access::new(path, &old, home, None, "read")?.lexical;
+            if self.is_verified_dir(&lexical) {
+                self.current = Some(lexical);
+                self.possible_dirs.clear();
+            } else {
+                self.current = None;
+                self.stack.clear();
+                self.possible_dirs.clear();
+                if !strict_wrapper {
+                    self.push_possible_dir(old);
+                }
+                self.push_possible_dir(lexical);
+            }
+            return Ok(());
+        }
+        if is_absolute_or_home(path) {
+            let lexical = Access::new(path, &self.base, home, None, "read")?.lexical;
+            if self.is_verified_dir(&lexical) {
+                self.current = Some(lexical);
+                self.possible_dirs.clear();
+            } else {
+                self.stack.clear();
+                if strict_wrapper {
+                    self.possible_dirs.clear();
+                }
+                self.push_possible_dir(lexical);
+            }
+            return Ok(());
+        }
+        let existing = self.possible_dirs.clone();
+        if strict_wrapper {
+            self.possible_dirs.clear();
+        }
+        for cand in existing {
+            let lexical = Access::new(path, &cand, home, None, "read")?.lexical;
+            self.push_possible_dir(lexical);
+        }
         Ok(())
     }
 
     fn pushd(&mut self, path: &str, home: &Path) -> Result<(), ToolError> {
-        self.stack.push(self.current.clone());
-        self.chdir(path, home)
+        let prev = self.current.clone();
+        self.chdir(path, home, false)?;
+        if self.current.is_some() {
+            self.stack.push(prev);
+        }
+        Ok(())
     }
 
     fn popd(&mut self) {
         if let Some(saved) = self.stack.pop() {
             self.current = saved;
+            if self.current.is_some() {
+                self.possible_dirs.clear();
+            }
         } else {
             self.mark_unknown();
         }
@@ -748,10 +944,103 @@ impl BashCwd {
         if let Some(top) = self.stack.pop() {
             let prev = std::mem::replace(&mut self.current, top);
             self.stack.push(prev);
+            if self.current.is_some() {
+                self.possible_dirs.clear();
+            }
         } else {
             self.mark_unknown();
         }
     }
+}
+
+fn declaration_touches_path(node: Node<'_>, source: &str) -> bool {
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        let text = node_text(child, source);
+        if text.contains(['$', '`']) {
+            return true;
+        }
+        let lhs = text.split_once('=').map_or(text, |(name, _)| name);
+        let name = lhs.strip_suffix('+').unwrap_or(lhs);
+        if name.eq_ignore_ascii_case("PATH") {
+            return true;
+        }
+    }
+    false
+}
+
+fn command_touches_path(head: &str, args: &[Word]) -> bool {
+    if head == "printf" {
+        return args.iter().enumerate().any(|(at, word)| {
+            let Some(token) = word.value.as_deref() else {
+                return true;
+            };
+            if token == "-v" {
+                args.get(at + 1)
+                    .and_then(|w| w.value.as_deref())
+                    .is_none_or(|var| var.eq_ignore_ascii_case("PATH"))
+            } else if let Some(var) = token.strip_prefix("-v") {
+                var.eq_ignore_ascii_case("PATH")
+            } else {
+                false
+            }
+        });
+    }
+    if !matches!(
+        head,
+        "export" | "declare" | "typeset" | "local" | "readonly" | "unset"
+    ) {
+        return false;
+    }
+    args.iter().any(|word| {
+        let Some(token) = word.value.as_deref() else {
+            return true;
+        };
+        if token.starts_with('-') {
+            return false;
+        }
+        let lhs = token.split_once('=').map_or(token, |(name, _)| name);
+        let name = lhs.strip_suffix('+').unwrap_or(lhs);
+        name.eq_ignore_ascii_case("PATH")
+    })
+}
+
+fn inspect_env_prefix(prefix: &[Word]) -> (bool, bool) {
+    let mut taints_path = false;
+    let mut has_assign = false;
+    let mut at = 0;
+    while let Some(word) = prefix.get(at) {
+        let Some(token) = word.value.as_deref() else {
+            return (true, true);
+        };
+        if token == "--" {
+            break;
+        }
+        if matches!(token, "-i" | "--ignore-environment")
+            || (!token.starts_with("--") && token.starts_with('-') && token.contains('i'))
+        {
+            taints_path = true;
+            has_assign = true;
+            at += 1;
+        } else if let Some((step, var)) = flag_value(prefix, at, Some(('u', "u")), Some("unset")) {
+            has_assign = true;
+            if var.is_none_or(|v| v.eq_ignore_ascii_case("PATH")) {
+                taints_path = true;
+            }
+            at += step;
+        } else if !token.starts_with('-')
+            && let Some((name, _)) = token.split_once('=')
+        {
+            has_assign = true;
+            if name.eq_ignore_ascii_case("PATH") {
+                taints_path = true;
+            }
+            at += 1;
+        } else {
+            at += 1;
+        }
+    }
+    (taints_path, has_assign)
 }
 
 fn is_cd_flag(token: &str) -> bool {
@@ -1808,13 +2097,14 @@ fn build_command_unit(
     typed: &str,
     meta: &CommandMeta<'_>,
     cwd_known: bool,
+    path_tainted: bool,
 ) -> Unit {
     let values = unit_values(first, meta.head, &words[1..], typed);
     let wrapper = is_wrapper(meta.head, words, meta.payload, meta.inline);
-    let argv: Option<Vec<String>> = (!meta.has_env)
+    let argv: Option<Vec<String>> = (!meta.has_env && !path_tainted)
         .then(|| words.iter().map(|w| w.value.clone()).collect())
         .flatten();
-    let read_only = if !cwd_known || crate::powershell::is_wrapper_name(meta.head) {
+    let read_only = if !cwd_known || path_tainted || crate::powershell::is_wrapper_name(meta.head) {
         ReadOnlyVerdict::Explicit(false)
     } else {
         ReadOnlyVerdict::DeferToPosix
