@@ -1,14 +1,15 @@
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, File, TryLockError};
+use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use tiechui_plugin_api::{
-    ToolError, private,
+    CancellationToken, ToolError,
+    private::{self, EntryInfo, EntryKind, PrivateDir},
     serde_json::{self, Map, Value, json},
 };
 
@@ -25,17 +26,122 @@ const LOCK_RETRY_DELAY: Duration = Duration::from_millis(20);
 static STORE_LOCK: Mutex<()> = Mutex::new(());
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+#[derive(Clone, Default)]
+pub(crate) struct StoreWait {
+    pub(crate) cancel: CancellationToken,
+    pub(crate) deadline: Option<Instant>,
+}
+
+impl StoreWait {
+    pub(crate) fn check(&self) -> Result<(), ToolError> {
+        if self
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            return Err(ToolError("Wall-clock timeout exceeded".into()));
+        }
+        if self.cancel.is_cancelled() {
+            return Err(ToolError("Operation aborted".into()));
+        }
+        Ok(())
+    }
+
+    fn lock_deadline(&self) -> Instant {
+        let budget = Instant::now() + LOCK_TIMEOUT;
+        match self.deadline {
+            Some(deadline) if deadline < budget => deadline,
+            _ => budget,
+        }
+    }
+
+    fn check_lock_budget(&self, lock_deadline: Instant, lock_label: &str) -> Result<(), ToolError> {
+        self.check()?;
+        if Instant::now() >= lock_deadline {
+            return Err(ToolError(format!(
+                "PTC store is locked ({lock_label}); another process may be accessing it"
+            )));
+        }
+        Ok(())
+    }
+
+    fn sleep_step(&self, lock_deadline: Instant) {
+        let remaining = lock_deadline.saturating_duration_since(Instant::now());
+        let delay = LOCK_RETRY_DELAY.min(remaining);
+        if !delay.is_zero() {
+            std::thread::sleep(delay);
+        }
+    }
+}
+
+struct StoreLockGuard {
+    _mem: MutexGuard<'static, ()>,
+    _file: File,
+}
+
+/// Active read-only inspection lock held by `chui doctor` over `state/ptc`.
+pub struct DoctorLockGuard {
+    _mem: MutexGuard<'static, ()>,
+    _file: File,
+}
+
+/// Result of attempting to lock an existing `state/ptc` directory for inspection without creating `.lock`.
+pub enum DoctorStateLock {
+    NoLockFile,
+    Acquired(DoctorLockGuard),
+    Busy,
+}
+
+/// Pre-validated session store cleanup holding the state lock and directory handles until commit.
+pub struct PreparedSessionStoreCleanup {
+    _lock: StoreLockGuard,
+    ptc_dir: PrivateDir,
+    session_dir: PrivateDir,
+    session_id: String,
+    files: Vec<String>,
+}
+
+impl PreparedSessionStoreCleanup {
+    /// Removes the pre-validated store files, removes the session directory, and syncs `state/ptc`.
+    pub fn commit(self) -> Result<(), ToolError> {
+        for name in &self.files {
+            self.session_dir
+                .unlink_file(OsStr::new(name))
+                .map_err(|err| {
+                    ToolError(format!("Failed to remove PTC store file '{name}': {err}"))
+                })?;
+        }
+        drop(self.session_dir);
+        self.ptc_dir
+            .remove_subdir(&self.session_id)
+            .map_err(|err| {
+                ToolError(format!(
+                    "Failed to remove PTC session directory '{}': {err}",
+                    self.session_id
+                ))
+            })?;
+        self.ptc_dir
+            .sync()
+            .map_err(|err| ToolError(format!("Failed to sync PTC state directory: {err}")))
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct SessionStore {
     store_root: Option<PathBuf>,
     session_id: String,
+    session_path: Option<PathBuf>,
 }
 
 impl SessionStore {
-    pub(crate) fn new(store_root: Option<PathBuf>, session_id: String) -> Self {
+    pub(crate) fn new(
+        store_root: Option<PathBuf>,
+        session_id: String,
+        session_path: Option<PathBuf>,
+    ) -> Self {
         Self {
             store_root,
             session_id,
+            session_path,
         }
     }
 
@@ -46,35 +152,99 @@ impl SessionStore {
         }
     }
 
-    pub(crate) fn set(&self, key: &str, raw_json: &str) -> Result<(), ToolError> {
+    fn normalized_owner(&self) -> Result<Option<String>, ToolError> {
+        self.session_path
+            .as_deref()
+            .map(normalize_session_path)
+            .transpose()
+    }
+
+    pub(crate) fn set(&self, key: &str, raw_json: &str, wait: &StoreWait) -> Result<(), ToolError> {
+        let prepared = self.prepare_set_inputs(key, raw_json, wait)?;
+        let (_lock, ptc_dir) = self.acquire_write_state(wait)?;
+        let req = SetRequest {
+            session_id: &self.session_id,
+            owner_path: prepared.owner_path.as_deref(),
+            owner_line: prepared.owner_line.as_deref(),
+            key,
+            value: prepared.value,
+            line: &prepared.line,
+            wait,
+        };
+        persist_set(&ptc_dir, req)
+    }
+
+    fn prepare_set_inputs(
+        &self,
+        key: &str,
+        raw_json: &str,
+        wait: &StoreWait,
+    ) -> Result<PreparedSet, ToolError> {
+        wait.check()?;
         validate_session_id(&self.session_id)?;
         validate_key(key)?;
         let value = parse_and_check_value(raw_json)?;
-        let line = encode_set_record(key, &value)?;
-        let state_root = self.resolve_root()?;
-        let _guard = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        ensure_state_root(&state_root)?;
-        let _file_lock = acquire_state_lock(&state_root)?;
-        persist_set(&state_root, &self.session_id, key, value, &line)
+        let line = encode_and_verify_set_record(key, &value)?;
+        let owner_path = self.normalized_owner()?;
+        let owner_line = owner_path
+            .as_deref()
+            .map(encode_and_verify_owner_record)
+            .transpose()?;
+        Ok(PreparedSet {
+            value,
+            line,
+            owner_path,
+            owner_line,
+        })
     }
 
-    fn read_store_if_exists(&self) -> Result<Option<ParsedStore>, ToolError> {
+    fn acquire_write_state(
+        &self,
+        wait: &StoreWait,
+    ) -> Result<(StoreLockGuard, PrivateDir), ToolError> {
         let state_root = self.resolve_root()?;
-        let _guard = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let Some((_file_lock, session_dir)) = lock_existing_session(&state_root, &self.session_id)?
+        let lock_deadline = wait.lock_deadline();
+        let mem = acquire_mem_lock(wait, lock_deadline)?;
+        let ptc_dir = ensure_state_root(&state_root)?;
+        let lock = acquire_state_lock(mem, &ptc_dir, &state_root, wait, lock_deadline)?;
+        wait.check()?;
+        Ok((lock, ptc_dir))
+    }
+
+    fn lock_existing(&self, wait: &StoreWait) -> Result<Option<LockedSession>, ToolError> {
+        wait.check()?;
+        let owner_path = self.normalized_owner()?;
+        let state_root = self.resolve_root()?;
+        let lock_deadline = wait.lock_deadline();
+        let mem = acquire_mem_lock(wait, lock_deadline)?;
+        let Some((lock, session_dir)) =
+            lock_existing_session(mem, &state_root, &self.session_id, wait, lock_deadline)?
         else {
             return Ok(None);
         };
-        let Some(store_file) = existing_store_file_in(&session_dir)? else {
-            return Ok(None);
-        };
-        read_and_parse(&store_file, false).map(Some)
+        Ok(Some(LockedSession {
+            _lock: lock,
+            state_root,
+            session_dir,
+            owner_path,
+        }))
     }
 
-    pub(crate) fn get(&self, key: &str) -> Result<Option<String>, ToolError> {
+    fn read_store_if_exists(&self, wait: &StoreWait) -> Result<Option<ParsedStore>, ToolError> {
+        let Some(locked) = self.lock_existing(wait)? else {
+            return Ok(None);
+        };
+        read_owned_store(
+            &self.session_id,
+            &locked.session_dir,
+            locked.owner_path.as_deref(),
+        )
+    }
+
+    pub(crate) fn get(&self, key: &str, wait: &StoreWait) -> Result<Option<String>, ToolError> {
         validate_session_id(&self.session_id)?;
         validate_key(key)?;
-        let Some(parsed) = self.read_store_if_exists()? else {
+        let Some(parsed) = self.read_store_if_exists(wait)? else {
             return Ok(None);
         };
         parsed
@@ -84,25 +254,60 @@ impl SessionStore {
             .transpose()
     }
 
-    pub(crate) fn keys(&self) -> Result<Vec<String>, ToolError> {
+    pub(crate) fn keys(&self, wait: &StoreWait) -> Result<Vec<String>, ToolError> {
         validate_session_id(&self.session_id)?;
-        let Some(parsed) = self.read_store_if_exists()? else {
+        let Some(parsed) = self.read_store_if_exists(wait)? else {
             return Ok(Vec::new());
         };
         Ok(parsed.entries.into_keys().collect())
     }
 
-    pub(crate) fn delete(&self, key: &str) -> Result<bool, ToolError> {
+    pub(crate) fn delete(&self, key: &str, wait: &StoreWait) -> Result<bool, ToolError> {
         validate_session_id(&self.session_id)?;
         validate_key(key)?;
-        let state_root = self.resolve_root()?;
-        let _guard = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let Some((_file_lock, session_dir)) = lock_existing_session(&state_root, &self.session_id)?
-        else {
+        let line = encode_and_verify_del_record(key)?;
+        let Some(locked) = self.lock_existing(wait)? else {
             return Ok(false);
         };
-        persist_delete(&state_root, &self.session_id, &session_dir, key)
+        persist_delete(&locked, &self.session_id, key, &line, wait)
     }
+}
+
+struct PreparedSet {
+    value: Value,
+    line: String,
+    owner_path: Option<String>,
+    owner_line: Option<String>,
+}
+
+struct LockedSession {
+    _lock: StoreLockGuard,
+    state_root: PathBuf,
+    session_dir: PrivateDir,
+    owner_path: Option<String>,
+}
+
+struct SetRequest<'a> {
+    session_id: &'a str,
+    owner_path: Option<&'a str>,
+    owner_line: Option<&'a str>,
+    key: &'a str,
+    value: Value,
+    line: &'a str,
+    wait: &'a StoreWait,
+}
+
+fn read_owned_store(
+    session_id: &str,
+    session_dir: &PrivateDir,
+    owner_path: Option<&str>,
+) -> Result<Option<ParsedStore>, ToolError> {
+    let Some(file) = open_store_read(session_dir)? else {
+        return Ok(None);
+    };
+    let parsed = read_and_parse(&file, false)?;
+    verify_store_ownership(session_id, &parsed, owner_path)?;
+    Ok(Some(parsed))
 }
 
 fn serialize_json_value(value: &Value) -> Result<String, ToolError> {
@@ -111,61 +316,97 @@ fn serialize_json_value(value: &Value) -> Result<String, ToolError> {
 }
 
 fn write_mutation(
-    session_dir: &Path,
-    store_file: &Path,
+    session_dir: &PrivateDir,
     parsed: &ParsedStore,
-    line: &str,
+    payload: &str,
+    is_new_file: bool,
 ) -> Result<(), ToolError> {
-    let projected = parsed.valid_prefix_len.saturating_add(line.len() as u64);
+    let projected = parsed.valid_prefix_len.saturating_add(payload.len() as u64);
     if projected <= MAX_SESSION_BYTES as u64 {
         append_line(
-            store_file,
+            session_dir,
             parsed.valid_prefix_len,
             parsed.needs_repair,
-            line.as_bytes(),
+            payload.as_bytes(),
+            is_new_file,
         )
     } else {
-        compact_write(session_dir, store_file, &parsed.entries)
+        compact_write(session_dir, parsed.owner.as_deref(), &parsed.entries)
     }
 }
 
-fn persist_set(
-    state_root: &Path,
+fn load_existing_for_set(
+    ptc_dir: &PrivateDir,
     session_id: &str,
-    key: &str,
-    value: Value,
-    line: &str,
-) -> Result<(), ToolError> {
-    let existing = existing_store_file(state_root, session_id)?;
-    let session_dir = ensure_session_dir(state_root, session_id)?;
-    sweep_stale_temps(&session_dir)?;
-    let store_file = session_dir.join(STORE_FILENAME);
-    let mut parsed = match existing {
-        Some(path) => read_and_parse(&path, false)?,
-        None => ParsedStore::default(),
+) -> Result<(ParsedStore, bool), ToolError> {
+    let Some(dir) = open_existing_subdir(ptc_dir, session_id)? else {
+        return Ok((ParsedStore::default(), true));
     };
-    parsed.entries.insert(key.to_owned(), value);
-    write_mutation(&session_dir, &store_file, &parsed, line)
+    match open_store_read(&dir)? {
+        Some(file) => Ok((read_and_parse(&file, false)?, false)),
+        None => Ok((ParsedStore::default(), true)),
+    }
+}
+
+fn persist_set(ptc_dir: &PrivateDir, req: SetRequest<'_>) -> Result<(), ToolError> {
+    let (mut parsed, is_new_file) = load_existing_for_set(ptc_dir, req.session_id)?;
+    verify_store_ownership(req.session_id, &parsed, req.owner_path)?;
+    req.wait.check()?;
+    let session_dir = ensure_subdir(ptc_dir, req.session_id)?;
+    sweep_stale_temps(&session_dir)?;
+    let payload = prepare_set_payload(&mut parsed, req.owner_path, req.owner_line, req.line);
+    parsed.entries.insert(req.key.to_owned(), req.value);
+    write_mutation(&session_dir, &parsed, &payload, is_new_file)
+}
+
+fn prepare_set_payload(
+    parsed: &mut ParsedStore,
+    owner_path: Option<&str>,
+    owner_line: Option<&str>,
+    line: &str,
+) -> String {
+    if parsed.owner.is_none()
+        && let (Some(path), Some(header)) = (owner_path, owner_line)
+    {
+        parsed.owner = Some(path.to_owned());
+        return format!("{header}{line}");
+    }
+    line.to_owned()
 }
 
 fn persist_delete(
-    state_root: &Path,
+    locked: &LockedSession,
     session_id: &str,
-    session_dir: &Path,
     key: &str,
+    line: &str,
+    wait: &StoreWait,
 ) -> Result<bool, ToolError> {
-    let Some(store_file) = existing_store_file_in(session_dir)? else {
+    let Some(mut parsed) = read_owned_store(
+        session_id,
+        &locked.session_dir,
+        locked.owner_path.as_deref(),
+    )?
+    else {
         return Ok(false);
     };
-    let mut parsed = read_and_parse(&store_file, false)?;
     if parsed.entries.remove(key).is_none() {
         return Ok(false);
     }
-    let session_dir = ensure_session_dir(state_root, session_id)?;
-    sweep_stale_temps(&session_dir)?;
-    let line = encode_del_record(key)?;
-    write_mutation(&session_dir, &store_file, &parsed, &line)?;
+    wait.check()?;
+    write_delete_mutation(&locked.state_root, session_id, &parsed, line)?;
     Ok(true)
+}
+
+fn write_delete_mutation(
+    state_root: &Path,
+    session_id: &str,
+    parsed: &ParsedStore,
+    line: &str,
+) -> Result<(), ToolError> {
+    let ptc_dir = ensure_state_root(state_root)?;
+    let session_dir = ensure_subdir(&ptc_dir, session_id)?;
+    sweep_stale_temps(&session_dir)?;
+    write_mutation(&session_dir, parsed, line, false)
 }
 
 pub fn validate_session_id(session_id: &str) -> Result<(), ToolError> {
@@ -181,57 +422,201 @@ pub fn validate_session_id(session_id: &str) -> Result<(), ToolError> {
 }
 
 pub fn validate_store_file(path: &Path) -> Result<(), ToolError> {
-    if !verify_file_slot(path)? {
-        return Err(ToolError(format!(
-            "PTC store file does not exist: {}",
+    let file = private::open_read(path).map_err(|err| {
+        ToolError(format!(
+            "Failed to open PTC store {}: {err}",
             path.display()
-        )));
-    }
-    let _ = read_and_parse(path, true)?;
+        ))
+    })?;
+    let _ = read_and_parse(&file, true)?;
     Ok(())
+}
+
+/// Attempts to acquire the existing `state/ptc/.lock` without creating it, for read-only diagnostics.
+pub fn try_lock_existing_state_for_doctor(ptc_dir: &Path) -> Result<DoctorStateLock, ToolError> {
+    let Some(dir) = open_existing_state_root(ptc_dir)? else {
+        return Ok(DoctorStateLock::NoLockFile);
+    };
+    let Some(file) = dir
+        .open_existing_lock(LOCK_FILENAME)
+        .map_err(|err| ToolError(format!("Failed to inspect PTC store lock: {err}")))?
+    else {
+        return Ok(DoctorStateLock::NoLockFile);
+    };
+    let mem = match STORE_LOCK.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(err)) => err.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return Ok(DoctorStateLock::Busy),
+    };
+    match file.try_lock() {
+        Ok(()) => Ok(DoctorStateLock::Acquired(DoctorLockGuard {
+            _mem: mem,
+            _file: file,
+        })),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(DoctorStateLock::Busy),
+        Err(std::fs::TryLockError::Error(err)) => Err(ToolError(format!(
+            "Failed to lock PTC store for inspection: {err}"
+        ))),
+    }
+}
+
+/// Locks `state/ptc`, validates every entry in `<session_id>`, and verifies session ownership
+/// before the caller trashes the session file.
+pub fn prepare_session_store_cleanup(
+    home: &Path,
+    session_id: &str,
+    session_path: &Path,
+    cancel: &CancellationToken,
+) -> Result<Option<PreparedSessionStoreCleanup>, ToolError> {
+    let wait = StoreWait {
+        cancel: cancel.clone(),
+        deadline: None,
+    };
+    wait.check()?;
+    validate_session_id(session_id)?;
+    let expected_owner = normalize_session_path(session_path)?;
+    let state_root = home.join("state").join("ptc");
+    prepare_cleanup_inner(&state_root, session_id, Some(&expected_owner), &wait)
 }
 
 pub fn remove_session_store(state_root: &Path, session_id: &str) -> Result<(), ToolError> {
     validate_session_id(session_id)?;
-    let _guard = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let Some((_file_lock, session_dir)) = lock_existing_session(state_root, session_id)? else {
-        return Ok(());
-    };
-    remove_session_dir_contents(&session_dir)?;
-    fs::remove_dir(&session_dir).map_err(|err| {
-        ToolError(format!(
-            "Failed to remove PTC session directory {}: {err}",
-            session_dir.display()
-        ))
-    })
+    let wait = StoreWait::default();
+    if let Some(cleanup) = prepare_cleanup_inner(state_root, session_id, None, &wait)? {
+        cleanup.commit()?;
+    }
+    Ok(())
 }
 
 pub fn remove_session_store_for_home(home: &Path, session_id: &str) -> Result<(), ToolError> {
     remove_session_store(&home.join("state").join("ptc"), session_id)
 }
 
-fn remove_session_dir_contents(session_dir: &Path) -> Result<(), ToolError> {
-    let entries = fs::read_dir(session_dir).map_err(|err| {
-        ToolError(format!(
-            "Failed to list PTC session directory {}: {err}",
-            session_dir.display()
-        ))
-    })?;
-    for entry in entries {
-        let path = entry
-            .map_err(|err| ToolError(format!("Failed to read PTC session entry: {err}")))?
-            .path();
-        if !verify_file_slot(&path)? {
-            continue;
+fn lock_existing_state_root(
+    state_root: &Path,
+    wait: &StoreWait,
+) -> Result<Option<(StoreLockGuard, PrivateDir)>, ToolError> {
+    let Some(ptc_dir) = open_existing_state_root(state_root)? else {
+        return Ok(None);
+    };
+    let lock_deadline = wait.lock_deadline();
+    let mem = acquire_mem_lock(wait, lock_deadline)?;
+    let lock = acquire_state_lock(mem, &ptc_dir, state_root, wait, lock_deadline)?;
+    Ok(Some((lock, ptc_dir)))
+}
+
+fn prepare_cleanup_inner(
+    state_root: &Path,
+    session_id: &str,
+    expected_owner: Option<&str>,
+    wait: &StoreWait,
+) -> Result<Option<PreparedSessionStoreCleanup>, ToolError> {
+    let Some((lock, ptc_dir)) = lock_existing_state_root(state_root, wait)? else {
+        return Ok(None);
+    };
+    let Some(session_dir) = open_existing_subdir(&ptc_dir, session_id)? else {
+        return Ok(None);
+    };
+    let files = inspect_claimed_session_entries(&session_dir)?;
+    if !cleanup_owner_matches(&session_dir, &files, expected_owner)? {
+        return Ok(None);
+    }
+    wait.check()?;
+    Ok(Some(PreparedSessionStoreCleanup {
+        _lock: lock,
+        ptc_dir,
+        session_dir,
+        session_id: session_id.to_owned(),
+        files,
+    }))
+}
+
+fn cleanup_owner_matches(
+    session_dir: &PrivateDir,
+    files: &[String],
+    expected_owner: Option<&str>,
+) -> Result<bool, ToolError> {
+    let Some(expected) = expected_owner else {
+        return Ok(true);
+    };
+    if !files.iter().any(|name| name == STORE_FILENAME) {
+        return Ok(true);
+    }
+    let Some(file) = open_store_read(session_dir)? else {
+        return Ok(true);
+    };
+    let parsed = read_and_parse(&file, false)?;
+    Ok(parsed.owner.as_deref() == Some(expected))
+}
+
+fn inspect_claimed_session_entries(session_dir: &PrivateDir) -> Result<Vec<String>, ToolError> {
+    let raw_names = session_dir
+        .entry_names()
+        .map_err(|err| ToolError(format!("Failed to list PTC session directory: {err}")))?;
+    let mut claimed = Vec::with_capacity(raw_names.len());
+    for raw_name in raw_names {
+        let name = raw_name.to_str().ok_or_else(|| {
+            ToolError("Unexpected non-UTF-8 entry in PTC session directory".into())
+        })?;
+        if !is_claimed_session_entry(name) {
+            return Err(ToolError(format!(
+                "Refusing to remove unexpected entry '{name}' in PTC session directory"
+            )));
         }
-        fs::remove_file(&path).map_err(|err| {
+        let info = session_dir.inspect_entry(&raw_name).map_err(|err| {
             ToolError(format!(
-                "Failed to remove PTC store file {}: {err}",
-                path.display()
+                "Failed to inspect PTC session entry '{name}': {err}"
             ))
         })?;
+        validate_claimed_entry_info(name, info)?;
+        claimed.push(name.to_owned());
+    }
+    Ok(claimed)
+}
+
+fn validate_claimed_entry_info(name: &str, info: EntryInfo) -> Result<(), ToolError> {
+    if info.kind == EntryKind::Symlink {
+        return Err(ToolError(format!(
+            "Refusing symlink '{name}' in PTC session directory"
+        )));
+    }
+    if info.kind != EntryKind::File {
+        return Err(ToolError(format!(
+            "Refusing non-regular entry '{name}' in PTC session directory"
+        )));
+    }
+    if !info.owned_by_current_user {
+        return Err(ToolError(format!(
+            "Refusing unowned entry '{name}' in PTC session directory"
+        )));
+    }
+    if info.link_count != 1 {
+        return Err(ToolError(format!(
+            "Refusing hardlinked entry '{name}' in PTC session directory"
+        )));
     }
     Ok(())
+}
+
+fn is_ptc_temp_filename(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix(TEMP_PREFIX) else {
+        return false;
+    };
+    let Some((pid, seq)) = rest.split_once('.') else {
+        return false;
+    };
+    is_ascii_digits(pid)
+        && pid.parse::<u32>().is_ok()
+        && is_ascii_digits(seq)
+        && seq.parse::<u64>().is_ok()
+}
+
+fn is_ascii_digits(raw: &str) -> bool {
+    !raw.is_empty() && raw.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn is_claimed_session_entry(name: &str) -> bool {
+    name == STORE_FILENAME || is_ptc_temp_filename(name)
 }
 
 pub(crate) fn default_state_root() -> Result<PathBuf, ToolError> {
@@ -272,6 +657,82 @@ fn resolve_relative_home(
     }
 }
 
+fn normalize_session_path(path: &Path) -> Result<String, ToolError> {
+    let canonical = match fs::canonicalize(path) {
+        Ok(resolved) => resolved,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => canonicalize_missing_leaf(path)?,
+        Err(err) => {
+            return Err(ToolError(format!(
+                "Failed to resolve session path {}: {err}",
+                path.display()
+            )));
+        }
+    };
+    if !canonical.is_absolute() {
+        return Err(ToolError(format!(
+            "Session path must be absolute: {}",
+            canonical.display()
+        )));
+    }
+    let text = canonical
+        .to_str()
+        .ok_or_else(|| ToolError("Session path must be valid UTF-8".into()))?;
+    validate_owner_path(text)?;
+    Ok(text.to_owned())
+}
+
+fn canonicalize_missing_leaf(path: &Path) -> Result<PathBuf, ToolError> {
+    let parent = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .ok_or_else(|| {
+            ToolError(format!(
+                "Session path has no parent directory: {}",
+                path.display()
+            ))
+        })?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| ToolError(format!("Session path has no file name: {}", path.display())))?;
+    let canonical_parent = fs::canonicalize(parent).map_err(|err| {
+        ToolError(format!(
+            "Failed to resolve session parent {}: {err}",
+            parent.display()
+        ))
+    })?;
+    Ok(canonical_parent.join(name))
+}
+
+fn validate_owner_path(path: &str) -> Result<(), ToolError> {
+    if path.is_empty() || path.chars().any(char::is_control) || !Path::new(path).is_absolute() {
+        return Err(ToolError(
+            "Invalid PTC store JSONL: owner path must be a non-empty absolute path".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn verify_store_ownership(
+    session_id: &str,
+    parsed: &ParsedStore,
+    caller_owner: Option<&str>,
+) -> Result<(), ToolError> {
+    match (caller_owner, parsed.owner.as_deref()) {
+        (Some(caller), Some(recorded)) if caller == recorded => Ok(()),
+        (Some(_), Some(_)) => Err(ToolError(format!(
+            "PTC store for session '{session_id}' belongs to a different session file"
+        ))),
+        (Some(_), None) if parsed.has_records => Err(ToolError(format!(
+            "PTC store for session '{session_id}' has no verified session ownership"
+        ))),
+        (Some(_), None) => Ok(()),
+        (None, Some(_)) => Err(ToolError(format!(
+            "PTC store for session '{session_id}' requires verified session ownership"
+        ))),
+        (None, None) => Ok(()),
+    }
+}
+
 fn is_valid_segment_len(raw: &str) -> bool {
     !raw.is_empty() && raw.len() <= MAX_SESSION_ID_BYTES && !raw.starts_with('.')
 }
@@ -307,14 +768,25 @@ fn parse_and_check_value(raw_json: &str) -> Result<Value, ToolError> {
     }
     let value: Value = serde_json::from_str(raw_json)
         .map_err(|err| ToolError(format!("Store value must be valid JSON: {err}")))?;
-    let serialized = serde_json::to_string(&value)
-        .map_err(|err| ToolError(format!("Failed to serialize store value: {err}")))?;
-    if serialized.len() > MAX_VALUE_BYTES {
-        return Err(ToolError(format!(
-            "Store value exceeds maximum size of {MAX_VALUE_BYTES} bytes"
-        )));
-    }
+    check_value_size(&value)?;
     Ok(value)
+}
+
+fn encode_owner_record(path: &str) -> Result<String, ToolError> {
+    let mut line = serde_json::to_string(&json!({ "op": "owner", "path": path }))
+        .map_err(|err| ToolError(format!("Failed to encode store owner record: {err}")))?;
+    line.push('\n');
+    Ok(line)
+}
+
+fn encode_and_verify_owner_record(path: &str) -> Result<String, ToolError> {
+    let line = encode_owner_record(path)?;
+    match parse_record(line.trim_end_matches('\n'))? {
+        Record::Owner { .. } => Ok(line),
+        _ => Err(ToolError(
+            "Encoded PTC store owner record failed verification".into(),
+        )),
+    }
 }
 
 fn encode_set_record(key: &str, value: &Value) -> Result<String, ToolError> {
@@ -324,6 +796,19 @@ fn encode_set_record(key: &str, value: &Value) -> Result<String, ToolError> {
     Ok(line)
 }
 
+fn encode_and_verify_set_record(key: &str, value: &Value) -> Result<String, ToolError> {
+    let line = encode_set_record(key, value)?;
+    match parse_record(line.trim_end_matches('\n'))? {
+        Record::Set { value, .. } => {
+            check_value_size(&value)?;
+            Ok(line)
+        }
+        _ => Err(ToolError(
+            "Encoded PTC store record failed verification".into(),
+        )),
+    }
+}
+
 fn encode_del_record(key: &str) -> Result<String, ToolError> {
     let mut line = serde_json::to_string(&json!({ "op": "del", "key": key }))
         .map_err(|err| ToolError(format!("Failed to encode store delete record: {err}")))?;
@@ -331,29 +816,36 @@ fn encode_del_record(key: &str) -> Result<String, ToolError> {
     Ok(line)
 }
 
+fn encode_and_verify_del_record(key: &str) -> Result<String, ToolError> {
+    let line = encode_del_record(key)?;
+    match parse_record(line.trim_end_matches('\n'))? {
+        Record::Del { .. } => Ok(line),
+        _ => Err(ToolError(
+            "Encoded PTC store delete record failed verification".into(),
+        )),
+    }
+}
+
 enum Record {
+    Owner { path: String },
     Set { key: String, value: Value },
     Del { key: String },
 }
 
 #[derive(Default)]
 struct ParsedStore {
+    owner: Option<String>,
     entries: BTreeMap<String, Value>,
     valid_prefix_len: u64,
     needs_repair: bool,
+    has_records: bool,
 }
 
-fn read_and_parse(path: &Path, strict: bool) -> Result<ParsedStore, ToolError> {
-    let file = open_read_nofollow(path)?;
+fn read_and_parse(file: &File, strict: bool) -> Result<ParsedStore, ToolError> {
     let mut bytes = Vec::new();
     file.take(MAX_SESSION_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
-        .map_err(|err| {
-            ToolError(format!(
-                "Failed to read PTC store {}: {err}",
-                path.display()
-            ))
-        })?;
+        .map_err(|err| ToolError(format!("Failed to read PTC store: {err}")))?;
     if bytes.len() > MAX_SESSION_BYTES {
         return Err(ToolError(format!(
             "Invalid PTC store JSONL: file exceeds limit of {MAX_SESSION_BYTES} bytes"
@@ -375,20 +867,23 @@ fn parse_store_bytes(bytes: &[u8], strict: bool) -> Result<ParsedStore, ToolErro
             "Invalid PTC store JSONL: unterminated trailing line".into(),
         ));
     }
-    let entries = parse_complete_lines(complete, strict)?;
+    let (owner, entries) = parse_complete_lines(complete)?;
     Ok(ParsedStore {
+        owner,
         entries,
         valid_prefix_len: complete.len() as u64,
         needs_repair: trailing_len > 0,
+        has_records: !complete.is_empty(),
     })
 }
 
 fn parse_complete_lines(
     complete: &[u8],
-    strict: bool,
-) -> Result<BTreeMap<String, Value>, ToolError> {
+) -> Result<(Option<String>, BTreeMap<String, Value>), ToolError> {
+    let mut owner = None;
     let mut entries = BTreeMap::new();
     let mut pos = 0;
+    let mut line_index = 0usize;
     while pos < complete.len() {
         let line_len = complete[pos..]
             .iter()
@@ -397,22 +892,31 @@ fn parse_complete_lines(
         let line = std::str::from_utf8(&complete[pos..pos + line_len])
             .map_err(|err| ToolError(format!("Invalid PTC store JSONL: {err}")))?;
         let record = parse_record(line)?;
-        apply_record(&mut entries, record, strict)?;
+        apply_record(&mut owner, &mut entries, record, line_index)?;
         pos += line_len + 1;
+        line_index += 1;
     }
-    Ok(entries)
+    Ok((owner, entries))
 }
 
 fn apply_record(
+    owner: &mut Option<String>,
     entries: &mut BTreeMap<String, Value>,
     record: Record,
-    strict: bool,
+    line_index: usize,
 ) -> Result<(), ToolError> {
     match record {
-        Record::Set { key, value } => {
-            if strict {
-                check_value_size(&value)?;
+        Record::Owner { path } => {
+            if line_index != 0 || owner.is_some() {
+                return Err(ToolError(
+                    "Invalid PTC store JSONL: owner record must appear only as the first line"
+                        .into(),
+                ));
             }
+            *owner = Some(path);
+        }
+        Record::Set { key, value } => {
+            check_value_size(&value)?;
             entries.insert(key, value);
         }
         Record::Del { key } => {
@@ -442,9 +946,19 @@ fn parse_record(line: &str) -> Result<Record, ToolError> {
         ));
     };
     let op = take_string_field(&mut map, "op")?;
+    if op == "owner" {
+        return parse_owner_record(map);
+    }
     let key = take_string_field(&mut map, "key")?;
     validate_key(&key).map_err(|err| ToolError(format!("Invalid PTC store JSONL: {err}")))?;
-    parse_record_op(&op, key, map)
+    parse_mutation_record(&op, key, map)
+}
+
+fn parse_owner_record(mut map: Map<String, Value>) -> Result<Record, ToolError> {
+    let path = take_string_field(&mut map, "path")?;
+    validate_owner_path(&path)?;
+    ensure_no_extra_fields(&map)?;
+    Ok(Record::Owner { path })
 }
 
 fn take_string_field(map: &mut Map<String, Value>, field: &str) -> Result<String, ToolError> {
@@ -456,7 +970,7 @@ fn take_string_field(map: &mut Map<String, Value>, field: &str) -> Result<String
     }
 }
 
-fn parse_record_op(
+fn parse_mutation_record(
     op: &str,
     key: String,
     mut map: Map<String, Value>,
@@ -489,202 +1003,236 @@ fn ensure_no_extra_fields(map: &Map<String, Value>) -> Result<(), ToolError> {
     }
 }
 
-enum EntryState {
-    Missing,
-    Dir,
-    File,
-}
-
-fn inspect_no_symlink(path: &Path) -> Result<EntryState, ToolError> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => classify_metadata(path, &meta),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(EntryState::Missing),
-        Err(err) => Err(ToolError(format!(
-            "Failed to inspect PTC store path {}: {err}",
-            path.display()
-        ))),
+fn home_for_state_ptc(state_root: &Path) -> Option<&Path> {
+    if state_root.file_name() != Some(OsStr::new("ptc")) {
+        return None;
     }
-}
-
-fn classify_metadata(path: &Path, meta: &fs::Metadata) -> Result<EntryState, ToolError> {
-    if meta.file_type().is_symlink() {
-        return Err(ToolError(format!(
-            "Refusing symlink in PTC store path: {}",
-            path.display()
-        )));
+    let state_dir = state_root.parent()?;
+    if state_dir.file_name() != Some(OsStr::new("state")) {
+        return None;
     }
-    if meta.is_dir() {
-        return Ok(EntryState::Dir);
-    }
-    if meta.is_file() {
-        return Ok(EntryState::File);
-    }
-    Err(ToolError(format!(
-        "Unexpected non-regular entry in PTC store path: {}",
-        path.display()
-    )))
-}
-
-fn state_parent(state_root: &Path) -> Option<&Path> {
-    state_root
+    state_dir
         .parent()
-        .filter(|parent| parent.file_name() == Some(OsStr::new("state")))
+        .filter(|home| !home.as_os_str().is_empty())
 }
 
-fn verify_dir_slot(path: &Path) -> Result<bool, ToolError> {
-    match inspect_no_symlink(path)? {
-        EntryState::Missing => Ok(false),
-        EntryState::Dir => Ok(true),
-        EntryState::File => Err(ToolError(format!(
-            "Expected directory in PTC store path: {}",
-            path.display()
-        ))),
+fn open_existing_state_root(state_root: &Path) -> Result<Option<PrivateDir>, ToolError> {
+    if let Some(home) = home_for_state_ptc(state_root) {
+        let Some(home_dir) = PrivateDir::open_existing_parent(home).map_err(|err| {
+            ToolError(format!(
+                "Failed to open PTC home directory {}: {err}",
+                home.display()
+            ))
+        })?
+        else {
+            return Ok(None);
+        };
+        let Some(state_dir) = open_existing_subdir(&home_dir, "state")? else {
+            return Ok(None);
+        };
+        return open_existing_subdir(&state_dir, "ptc");
     }
-}
-
-fn verify_file_slot(path: &Path) -> Result<bool, ToolError> {
-    match inspect_no_symlink(path)? {
-        EntryState::Missing => Ok(false),
-        EntryState::File => Ok(true),
-        EntryState::Dir => Err(ToolError(format!(
-            "Expected regular file in PTC store path: {}",
-            path.display()
-        ))),
-    }
-}
-
-fn existing_session_dir(state_root: &Path, session_id: &str) -> Result<Option<PathBuf>, ToolError> {
-    if !verify_root_ancestors(state_root)? {
-        return Ok(None);
-    }
-    let session_dir = state_root.join(session_id);
-    Ok(verify_dir_slot(&session_dir)?.then_some(session_dir))
-}
-
-fn verify_root_ancestors(state_root: &Path) -> Result<bool, ToolError> {
-    if let Some(state_dir) = state_parent(state_root)
-        && !verify_dir_slot(state_dir)?
-    {
-        return Ok(false);
-    }
-    verify_dir_slot(state_root)
-}
-
-fn existing_store_file_in(session_dir: &Path) -> Result<Option<PathBuf>, ToolError> {
-    let store_file = session_dir.join(STORE_FILENAME);
-    Ok(verify_file_slot(&store_file)?.then_some(store_file))
-}
-
-fn existing_store_file(state_root: &Path, session_id: &str) -> Result<Option<PathBuf>, ToolError> {
-    let Some(session_dir) = existing_session_dir(state_root, session_id)? else {
-        return Ok(None);
-    };
-    existing_store_file_in(&session_dir)
-}
-
-fn lock_existing_session(
-    state_root: &Path,
-    session_id: &str,
-) -> Result<Option<(File, PathBuf)>, ToolError> {
-    if existing_session_dir(state_root, session_id)?.is_none() {
-        return Ok(None);
-    }
-    let lock = acquire_state_lock(state_root)?;
-    Ok(existing_session_dir(state_root, session_id)?.map(|dir| (lock, dir)))
-}
-
-fn acquire_state_lock(state_root: &Path) -> Result<File, ToolError> {
-    let lock_path = state_root.join(LOCK_FILENAME);
-    let file = private::open_lock(&lock_path).map_err(|err| {
+    PrivateDir::open_existing(state_root).map_err(|err| {
         ToolError(format!(
-            "Failed to open PTC store lock {}: {err}",
-            lock_path.display()
-        ))
-    })?;
-    let deadline = Instant::now() + LOCK_TIMEOUT;
-    loop {
-        match file.try_lock() {
-            Ok(()) => return Ok(file),
-            Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
-                std::thread::sleep(LOCK_RETRY_DELAY);
-            }
-            Err(TryLockError::WouldBlock) => {
-                return Err(ToolError(format!(
-                    "PTC store is locked ({}); another process may be accessing it",
-                    lock_path.display()
-                )));
-            }
-            Err(TryLockError::Error(err)) => {
-                return Err(ToolError(format!(
-                    "Failed to lock PTC store {}: {err}",
-                    lock_path.display()
-                )));
-            }
-        }
-    }
-}
-
-fn ensure_private_dir(path: &Path) -> Result<(), ToolError> {
-    verify_dir_slot(path)?;
-    private::create_dir_all(path).map_err(|err| {
-        ToolError(format!(
-            "Failed to create private PTC store directory {}: {err}",
-            path.display()
+            "Failed to open PTC state directory {}: {err}",
+            state_root.display()
         ))
     })
 }
 
-fn ensure_state_root(state_root: &Path) -> Result<(), ToolError> {
-    if let Some(state_dir) = state_parent(state_root) {
-        ensure_private_dir(state_dir)?;
+fn ensure_state_root(state_root: &Path) -> Result<PrivateDir, ToolError> {
+    if let Some(home) = home_for_state_ptc(state_root) {
+        let home_dir = match PrivateDir::open_existing_parent(home).map_err(|err| {
+            ToolError(format!(
+                "Failed to open PTC home directory {}: {err}",
+                home.display()
+            ))
+        })? {
+            Some(dir) => dir,
+            None => PrivateDir::open_or_create_root(home).map_err(|err| {
+                ToolError(format!(
+                    "Failed to create private PTC home directory {}: {err}",
+                    home.display()
+                ))
+            })?,
+        };
+        let state_dir = ensure_subdir(&home_dir, "state")?;
+        return ensure_subdir(&state_dir, "ptc");
     }
-    ensure_private_dir(state_root)
-}
-
-fn ensure_session_dir(state_root: &Path, session_id: &str) -> Result<PathBuf, ToolError> {
-    ensure_state_root(state_root)?;
-    let session_dir = state_root.join(session_id);
-    ensure_private_dir(&session_dir)?;
-    Ok(session_dir)
-}
-
-fn sweep_stale_temps(session_dir: &Path) -> Result<(), ToolError> {
-    let entries = fs::read_dir(session_dir).map_err(|err| {
+    PrivateDir::open_or_create_root(state_root).map_err(|err| {
         ToolError(format!(
-            "Failed to list PTC session directory {}: {err}",
-            session_dir.display()
+            "Failed to create private PTC state directory {}: {err}",
+            state_root.display()
         ))
-    })?;
-    for entry in entries {
-        let entry =
-            entry.map_err(|err| ToolError(format!("Failed to read PTC session entry: {err}")))?;
-        let is_temp = entry
-            .file_name()
-            .to_str()
-            .is_some_and(|name| name.starts_with(TEMP_PREFIX));
-        if !is_temp {
+    })
+}
+
+fn open_existing_subdir(parent: &PrivateDir, name: &str) -> Result<Option<PrivateDir>, ToolError> {
+    parent.open_subdir(name).map_err(|err| {
+        ToolError(format!(
+            "Failed to open PTC directory component '{name}': {err}"
+        ))
+    })
+}
+
+fn ensure_subdir(parent: &PrivateDir, name: &str) -> Result<PrivateDir, ToolError> {
+    parent.ensure_subdir(name).map_err(|err| {
+        ToolError(format!(
+            "Failed to create private PTC directory component '{name}': {err}"
+        ))
+    })
+}
+
+fn open_store_read(session_dir: &PrivateDir) -> Result<Option<File>, ToolError> {
+    session_dir
+        .open_read(STORE_FILENAME)
+        .map_err(|err| ToolError(format!("Failed to open PTC store: {err}")))
+}
+
+fn acquire_mem_lock(
+    wait: &StoreWait,
+    lock_deadline: Instant,
+) -> Result<MutexGuard<'static, ()>, ToolError> {
+    loop {
+        wait.check_lock_budget(lock_deadline, "in-process lock")?;
+        match STORE_LOCK.try_lock() {
+            Ok(guard) => {
+                wait.check()?;
+                return Ok(guard);
+            }
+            Err(std::sync::TryLockError::Poisoned(err)) => {
+                wait.check()?;
+                return Ok(err.into_inner());
+            }
+            Err(std::sync::TryLockError::WouldBlock) => wait.sleep_step(lock_deadline),
+        }
+    }
+}
+
+fn acquire_state_lock(
+    mem: MutexGuard<'static, ()>,
+    ptc_dir: &PrivateDir,
+    state_root: &Path,
+    wait: &StoreWait,
+    lock_deadline: Instant,
+) -> Result<StoreLockGuard, ToolError> {
+    let lock_label = state_root.join(LOCK_FILENAME).display().to_string();
+    let file = ptc_dir
+        .open_read_write(LOCK_FILENAME)
+        .map_err(|err| ToolError(format!("Failed to open PTC store lock {lock_label}: {err}")))?;
+    let file = lock_file_handle(file, &lock_label, wait, lock_deadline)?;
+    Ok(StoreLockGuard {
+        _mem: mem,
+        _file: file,
+    })
+}
+
+fn open_session_lock_file(
+    ptc_dir: &PrivateDir,
+    session_id: &str,
+    lock_label: &str,
+) -> Result<Option<File>, ToolError> {
+    let existing = ptc_dir
+        .open_existing_lock(LOCK_FILENAME)
+        .map_err(|err| ToolError(format!("Failed to open PTC store lock {lock_label}: {err}")))?;
+    if existing.is_some() {
+        return Ok(existing);
+    }
+    if open_existing_subdir(ptc_dir, session_id)?.is_none() {
+        return Ok(None);
+    }
+    ptc_dir
+        .open_read_write(LOCK_FILENAME)
+        .map(Some)
+        .map_err(|err| ToolError(format!("Failed to open PTC store lock {lock_label}: {err}")))
+}
+
+fn lock_existing_session(
+    mem: MutexGuard<'static, ()>,
+    state_root: &Path,
+    session_id: &str,
+    wait: &StoreWait,
+    lock_deadline: Instant,
+) -> Result<Option<(StoreLockGuard, PrivateDir)>, ToolError> {
+    let Some(ptc_dir) = open_existing_state_root(state_root)? else {
+        return Ok(None);
+    };
+    let lock_label = state_root.join(LOCK_FILENAME).display().to_string();
+    let Some(lock_file) = open_session_lock_file(&ptc_dir, session_id, &lock_label)? else {
+        return Ok(None);
+    };
+    let file = lock_file_handle(lock_file, &lock_label, wait, lock_deadline)?;
+    let Some(session_dir) = open_existing_subdir(&ptc_dir, session_id)? else {
+        return Ok(None);
+    };
+    Ok(Some((
+        StoreLockGuard {
+            _mem: mem,
+            _file: file,
+        },
+        session_dir,
+    )))
+}
+
+fn lock_file_handle(
+    file: File,
+    lock_label: &str,
+    wait: &StoreWait,
+    lock_deadline: Instant,
+) -> Result<File, ToolError> {
+    loop {
+        wait.check_lock_budget(lock_deadline, lock_label)?;
+        match file.try_lock() {
+            Ok(()) => {
+                wait.check()?;
+                return Ok(file);
+            }
+            Err(std::fs::TryLockError::WouldBlock) => wait.sleep_step(lock_deadline),
+            Err(std::fs::TryLockError::Error(err)) => {
+                return Err(ToolError(format!(
+                    "Failed to lock PTC store {lock_label}: {err}"
+                )));
+            }
+        }
+    }
+}
+
+fn sweep_stale_temps(session_dir: &PrivateDir) -> Result<(), ToolError> {
+    let entries = session_dir
+        .entry_names()
+        .map_err(|err| ToolError(format!("Failed to list PTC session directory: {err}")))?;
+    for raw_name in entries {
+        let Some(name) = raw_name.to_str() else {
+            continue;
+        };
+        if !is_ptc_temp_filename(name) {
             continue;
         }
-        let path = entry.path();
-        if verify_file_slot(&path)? {
-            fs::remove_file(&path).map_err(|err| {
-                ToolError(format!(
-                    "Failed to remove stale PTC temp file {}: {err}",
-                    path.display()
-                ))
-            })?;
-        }
+        let info = session_dir.inspect_entry(&raw_name).map_err(|err| {
+            ToolError(format!(
+                "Failed to inspect stale PTC temp file '{name}': {err}"
+            ))
+        })?;
+        validate_claimed_entry_info(name, info)?;
+        session_dir.unlink_file(&raw_name).map_err(|err| {
+            ToolError(format!(
+                "Failed to remove stale PTC temp file '{name}': {err}"
+            ))
+        })?;
     }
     Ok(())
 }
 
 fn append_line(
-    store_file: &Path,
+    session_dir: &PrivateDir,
     offset: u64,
     needs_repair: bool,
     bytes: &[u8],
+    is_new_file: bool,
 ) -> Result<(), ToolError> {
-    let mut file = open_write_nofollow(store_file)?;
+    let mut file = session_dir
+        .open_read_write(STORE_FILENAME)
+        .map_err(|err| ToolError(format!("Failed to open PTC store for writing: {err}")))?;
     if needs_repair {
         file.set_len(offset)
             .map_err(|err| ToolError(format!("Failed to repair torn PTC store: {err}")))?;
@@ -693,75 +1241,99 @@ fn append_line(
         let _ = file.set_len(offset);
         return Err(ToolError(format!("Failed to write PTC store: {err}")));
     }
+    if is_new_file {
+        session_dir
+            .sync()
+            .map_err(|err| ToolError(format!("Failed to sync PTC session directory: {err}")))?;
+    }
     Ok(())
 }
 
 fn write_at_offset(file: &mut File, offset: u64, bytes: &[u8]) -> io::Result<()> {
     file.seek(SeekFrom::Start(offset))?;
     file.write_all(bytes)?;
-    file.flush()
+    file.sync_data()
 }
 
-fn serialize_compacted(entries: &BTreeMap<String, Value>) -> Result<Vec<u8>, ToolError> {
+fn serialize_compacted(
+    owner: Option<&str>,
+    entries: &BTreeMap<String, Value>,
+) -> Result<Vec<u8>, ToolError> {
     let mut out = Vec::new();
+    if let Some(owner_path) = owner {
+        let owner_line = encode_and_verify_owner_record(owner_path)?;
+        append_compacted_line(&mut out, &owner_line)?;
+    }
     for (key, value) in entries {
-        let line = encode_set_record(key, value)?;
-        if out.len().saturating_add(line.len()) > MAX_SESSION_BYTES {
-            return Err(ToolError(format!(
-                "PTC session store capacity exceeded (limit {MAX_SESSION_BYTES} bytes)"
-            )));
-        }
-        out.extend_from_slice(line.as_bytes());
+        let line = encode_and_verify_set_record(key, value)?;
+        append_compacted_line(&mut out, &line)?;
     }
     Ok(out)
 }
 
+fn append_compacted_line(out: &mut Vec<u8>, line: &str) -> Result<(), ToolError> {
+    if out.len().saturating_add(line.len()) > MAX_SESSION_BYTES {
+        return Err(ToolError(format!(
+            "PTC session store capacity exceeded (limit {MAX_SESSION_BYTES} bytes)"
+        )));
+    }
+    out.extend_from_slice(line.as_bytes());
+    Ok(())
+}
+
 fn compact_write(
-    session_dir: &Path,
-    store_file: &Path,
+    session_dir: &PrivateDir,
+    owner: Option<&str>,
     entries: &BTreeMap<String, Value>,
 ) -> Result<(), ToolError> {
-    let compacted = serialize_compacted(entries)?;
-    let (mut tmp_file, tmp_path) = create_private_temp(session_dir)?;
-    let mut guard = TempFileGuard::new(tmp_path.clone());
+    let compacted = serialize_compacted(owner, entries)?;
+    let (mut tmp_file, tmp_name) = create_private_temp(session_dir)?;
+    let mut guard = TempFileGuard::new(session_dir, tmp_name.clone());
     tmp_file
         .write_all(&compacted)
         .and_then(|()| tmp_file.sync_all())
         .map_err(|err| ToolError(format!("Failed to write compacted PTC store: {err}")))?;
     drop(tmp_file);
-    fs::rename(&tmp_path, store_file)
+    session_dir
+        .rename_entry(&tmp_name, STORE_FILENAME)
         .map_err(|err| ToolError(format!("Failed to replace PTC store: {err}")))?;
     guard.disarm();
-    Ok(())
+    session_dir
+        .sync()
+        .map_err(|err| ToolError(format!("Failed to sync PTC session directory: {err}")))
 }
 
-struct TempFileGuard {
-    path: Option<PathBuf>,
+struct TempFileGuard<'a> {
+    dir: &'a PrivateDir,
+    name: Option<String>,
 }
 
-impl TempFileGuard {
-    fn new(path: PathBuf) -> Self {
-        Self { path: Some(path) }
+impl<'a> TempFileGuard<'a> {
+    fn new(dir: &'a PrivateDir, name: String) -> Self {
+        Self {
+            dir,
+            name: Some(name),
+        }
     }
     fn disarm(&mut self) {
-        self.path = None;
+        self.name = None;
     }
 }
 
-impl Drop for TempFileGuard {
+impl Drop for TempFileGuard<'_> {
     fn drop(&mut self) {
-        if let Some(path) = self.path.take() {
-            let _ = fs::remove_file(path);
+        if let Some(name) = self.name.take() {
+            let _ = self.dir.unlink_file(OsStr::new(&name));
         }
     }
 }
 
-fn create_private_temp(session_dir: &Path) -> Result<(File, PathBuf), ToolError> {
+fn create_private_temp(session_dir: &PrivateDir) -> Result<(File, String), ToolError> {
     for _ in 0..64 {
         let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let candidate = session_dir.join(format!("{TEMP_PREFIX}{}.{seq}", std::process::id()));
-        match private::create_temp(&candidate) {
-            Ok(file) => return Ok((file, candidate)),
+        let name = format!("{TEMP_PREFIX}{}.{seq}", std::process::id());
+        match session_dir.create_temp(&name) {
+            Ok(file) => return Ok((file, name)),
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(err) => {
                 return Err(ToolError(format!(
@@ -773,22 +1345,4 @@ fn create_private_temp(session_dir: &Path) -> Result<(File, PathBuf), ToolError>
     Err(ToolError(
         "Failed to allocate unique PTC store temp file".into(),
     ))
-}
-
-fn open_read_nofollow(path: &Path) -> Result<File, ToolError> {
-    private::open_read(path).map_err(|err| {
-        ToolError(format!(
-            "Failed to open PTC store {}: {err}",
-            path.display()
-        ))
-    })
-}
-
-fn open_write_nofollow(path: &Path) -> Result<File, ToolError> {
-    private::open_lock(path).map_err(|err| {
-        ToolError(format!(
-            "Failed to open PTC store for writing {}: {err}",
-            path.display()
-        ))
-    })
 }

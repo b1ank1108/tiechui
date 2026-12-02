@@ -93,6 +93,7 @@ fn context(registry: Arc<Registry>, scheduler: Arc<ToolScheduler>) -> ToolContex
             scheduler,
             model: None,
             providers: Default::default(),
+            session_path: None,
         })),
         branch: Default::default(),
         parent_session: None,

@@ -7,7 +7,9 @@ mod signatures;
 mod store;
 
 pub use store::{
-    remove_session_store, remove_session_store_for_home, validate_session_id, validate_store_file,
+    DoctorLockGuard, DoctorStateLock, PreparedSessionStoreCleanup, prepare_session_store_cleanup,
+    remove_session_store, remove_session_store_for_home, try_lock_existing_state_for_doctor,
+    validate_session_id, validate_store_file,
 };
 
 use std::path::{Path, PathBuf};
@@ -142,8 +144,11 @@ impl Tool for RunCode {
         let (replies, responses) = std::sync::mpsc::channel();
         let engine_cancel = cancel.clone();
         let budget = self.budget;
-        let session_store =
-            store::SessionStore::new(self.store_root.clone(), ctx.scope.thread_id.0.clone());
+        let session_store = store::SessionStore::new(
+            self.store_root.clone(),
+            ctx.scope.thread_id.0.clone(),
+            invoker.session_path(),
+        );
         let thread = std::thread::Builder::new()
             .name("run_code".into())
             .stack_size(8 * 1024 * 1024)

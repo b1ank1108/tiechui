@@ -2521,6 +2521,7 @@ impl SessionActor {
                     .get(&self.model.provider)
                     .map(|provider| (self.model.model.clone(), provider.clone())),
                 providers: self.config.providers.clone(),
+                session_path: Some(self.store()?.path().to_path_buf()),
             })),
             branch: Arc::new(self.branch_view()?.entries.to_vec()),
             parent_session: self.store()?.header().parent_session.clone(),

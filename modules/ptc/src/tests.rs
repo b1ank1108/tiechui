@@ -98,6 +98,7 @@ impl Tool for Fixture {
 
 struct Invoker {
     registry: Registry,
+    session_path: Arc<Mutex<Option<PathBuf>>>,
 }
 #[async_trait]
 impl ToolInvoker for Invoker {
@@ -113,6 +114,9 @@ impl ToolInvoker for Invoker {
             },
         }
     }
+    fn session_path(&self) -> Option<PathBuf> {
+        self.session_path.lock().unwrap().clone()
+    }
 }
 struct Harness {
     tool: RunCode,
@@ -121,16 +125,21 @@ struct Harness {
     peak: Arc<AtomicUsize>,
     settled: Arc<AtomicUsize>,
     updates: Arc<Mutex<Vec<ToolUpdate>>>,
+    session_path: Arc<Mutex<Option<PathBuf>>>,
     temp: TestTempDir,
 }
 fn make_test_context(
     registry: Registry,
     updates: Arc<Mutex<Vec<ToolUpdate>>>,
+    session_path: Arc<Mutex<Option<PathBuf>>>,
     epoch: SessionEpoch,
     thread_id: &str,
 ) -> ToolContext {
     ToolContext {
-        invoker: Some(Arc::new(Invoker { registry })),
+        invoker: Some(Arc::new(Invoker {
+            registry,
+            session_path,
+        })),
         branch: Default::default(),
         parent_session: None,
         cwd: ".".into(),
@@ -163,13 +172,21 @@ impl Harness {
             store_root: Some(store_root),
         };
         let updates = Arc::new(Mutex::new(vec![]));
-        let ctx = make_test_context(registry, updates.clone(), SessionEpoch(3), "test");
+        let session_path = Arc::new(Mutex::new(None));
+        let ctx = make_test_context(
+            registry,
+            updates.clone(),
+            session_path.clone(),
+            SessionEpoch(3),
+            "test",
+        );
         Self {
             tool,
             active: Arc::new(AtomicUsize::new(0)),
             peak: Arc::new(AtomicUsize::new(0)),
             settled: Arc::new(AtomicUsize::new(0)),
             updates,
+            session_path,
             temp,
             ctx,
         }
@@ -208,6 +225,9 @@ impl Harness {
     }
     fn set_session(&mut self, session_id: &str) {
         self.ctx.scope.thread_id = ThreadId(session_id.into());
+    }
+    fn set_session_path(&self, path: Option<PathBuf>) {
+        *self.session_path.lock().unwrap() = path;
     }
     async fn args(&self, args: Value) -> ToolOutput {
         tokio::time::timeout(
@@ -970,8 +990,10 @@ async fn store_file_lock_serializes_access_and_times_out_when_held() {
 
     let held = tiechui_plugin_api::private::open_lock(&lock_path).unwrap();
     held.try_lock().unwrap();
-    let direct = store::SessionStore::new(Some(h.state_root()), "test".into());
-    let err = direct.set("k", "2").unwrap_err();
+    let direct = store::SessionStore::new(Some(h.state_root()), "test".into(), None);
+    let err = direct
+        .set("k", "2", &store::StoreWait::default())
+        .unwrap_err();
     assert!(err.0.contains("locked"), "{err}");
     drop(held);
 }
@@ -1038,6 +1060,7 @@ async fn ptc_module_for_home_routes_store_to_explicit_home() {
     let ctx = make_test_context(
         registry,
         Arc::new(Mutex::new(vec![])),
+        Arc::new(Mutex::new(None)),
         SessionEpoch(1),
         "explicit-home",
     );
@@ -2057,5 +2080,257 @@ fn signatures_transform_wires_ptc_module_respects_deferral_and_filters_control_t
         deferred_only_desc
             .contains("// 1 deferred tool from tool_search is also callable via tools.<name>."),
         "{deferred_only_desc}"
+    );
+}
+
+#[tokio::test]
+async fn store_rejects_unreplayable_deep_json_without_corrupting_existing_keys() {
+    let mut h = Harness::new();
+    h.tool.budget = JS_BUDGET;
+    assert!(!h.run("store('alive', 1);").await.is_error);
+
+    let deep_json = format!("{}0{}", "[".repeat(127), "]".repeat(127));
+    assert!(serde_json::from_str::<Value>(&deep_json).is_ok());
+
+    let direct = store::SessionStore::new(Some(h.state_root()), "test".into(), None);
+    let err = direct
+        .set("deep", &deep_json, &store::StoreWait::default())
+        .unwrap_err();
+    assert!(err.0.contains("recursion"), "{err}");
+
+    let js_deep = h
+        .run("let v = 0; for (let i = 0; i < 127; i++) v = [v]; store('deep', v);")
+        .await;
+    assert!(js_deep.is_error, "{js_deep:?}");
+
+    let verify = h
+        .run(
+            "const alive = load('alive'); \
+             const keysBefore = storeKeys(); \
+             store('after', 2); \
+             const deleted = storeDelete('alive'); \
+             return { alive, keysBefore, after: load('after'), deleted, keysAfter: storeKeys() };",
+        )
+        .await;
+    assert!(!verify.is_error, "{verify:?}");
+    let body = output::text(&verify);
+    let body = body.split("\n\ntool calls:").next().unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(body).unwrap(),
+        json!({
+            "alive": 1,
+            "keysBefore": ["alive"],
+            "after": 2,
+            "deleted": true,
+            "keysAfter": ["after"]
+        })
+    );
+    validate_store_file(&h.state_root().join("test").join("store.jsonl")).unwrap();
+}
+
+#[tokio::test]
+async fn store_binds_and_verifies_session_path_ownership() {
+    let mut h = Harness::new();
+    h.tool.budget = JS_BUDGET;
+    h.set_session("shared-id");
+    let orig = h.home().join("sessions").join("orig.jsonl");
+    let copy = h.home().join("sessions").join("copy.jsonl");
+    fs::create_dir_all(orig.parent().unwrap()).unwrap();
+    fs::write(&orig, "{}\n").unwrap();
+    fs::write(&copy, "{}\n").unwrap();
+
+    h.set_session_path(Some(orig.clone()));
+    assert!(!h.run("store('secret', 42);").await.is_error);
+    let store_file = h.state_root().join("shared-id").join("store.jsonl");
+    validate_store_file(&store_file).unwrap();
+
+    h.set_session_path(Some(copy.clone()));
+    for code in [
+        "load('secret');",
+        "store('hijack', 1);",
+        "storeKeys();",
+        "storeDelete('secret');",
+    ] {
+        let res = h.run(code).await;
+        assert!(res.is_error, "copy session should fail for {code}: {res:?}");
+        assert!(
+            output::text(&res).contains("belongs to a different session file"),
+            "{code}: {}",
+            output::text(&res)
+        );
+    }
+
+    h.set_session_path(Some(orig.clone()));
+    let intact = h.run("return load('secret');").await;
+    assert!(!intact.is_error, "{intact:?}");
+    assert!(output::text(&intact).starts_with("42\n"));
+
+    let chunk = 1_500_000;
+    for i in 0..6 {
+        let ch = char::from(b'a' + i as u8);
+        assert!(
+            !h.run(&format!("store('big', '{ch}'.repeat({chunk}));"))
+                .await
+                .is_error
+        );
+    }
+    validate_store_file(&store_file).unwrap();
+    h.set_session_path(Some(copy));
+    assert!(h.run("load('secret');").await.is_error);
+
+    let unowned_dir = h.state_root().join("legacy-unowned");
+    fs::create_dir_all(&unowned_dir).unwrap();
+    fs::write(
+        unowned_dir.join("store.jsonl"),
+        "{\"op\":\"set\",\"key\":\"k\",\"value\":1}\n",
+    )
+    .unwrap();
+    h.set_session("legacy-unowned");
+    h.set_session_path(Some(orig));
+    let unowned_err = h.run("load('k');").await;
+    assert!(unowned_err.is_error, "{unowned_err:?}");
+    assert!(
+        output::text(&unowned_err).contains("no verified session ownership"),
+        "{}",
+        output::text(&unowned_err)
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn store_rejects_hardlinked_store_and_lock_files() {
+    let mut h = Harness::new();
+    h.tool.budget = JS_BUDGET;
+    let outside = TestTempDir::new();
+    let target = outside.path().join("outside.jsonl");
+    let original = "{\"op\":\"set\",\"key\":\"x\",\"value\":1}\n";
+    fs::write(&target, original).unwrap();
+
+    let session_dir = h.state_root().join("hardlink-session");
+    fs::create_dir_all(&session_dir).unwrap();
+    fs::hard_link(&target, session_dir.join("store.jsonl")).unwrap();
+
+    h.set_session("hardlink-session");
+    assert!(h.run("load('x');").await.is_error);
+    assert!(h.run("store('k', 2);").await.is_error);
+    assert!(h.run("storeDelete('x');").await.is_error);
+    assert!(remove_session_store(&h.state_root(), "hardlink-session").is_err());
+    assert_eq!(fs::read_to_string(&target).unwrap(), original);
+
+    let lock_target = outside.path().join("outside.lock");
+    fs::write(&lock_target, "keep").unwrap();
+    let mut h2 = Harness::new();
+    h2.tool.budget = JS_BUDGET;
+    fs::create_dir_all(h2.state_root()).unwrap();
+    fs::hard_link(&lock_target, h2.state_root().join(".lock")).unwrap();
+    assert!(h2.run("store('k', 1);").await.is_error);
+    assert_eq!(fs::read_to_string(&lock_target).unwrap(), "keep");
+}
+
+#[tokio::test]
+async fn cleanup_refuses_foreign_entries_and_subdirs_without_partial_deletion() {
+    let mut h = Harness::new();
+    h.tool.budget = JS_BUDGET;
+    let session_path = h.home().join("sessions").join("s.jsonl");
+    fs::create_dir_all(session_path.parent().unwrap()).unwrap();
+    fs::write(&session_path, "{}\n").unwrap();
+    h.set_session("cleanup-safe");
+    h.set_session_path(Some(session_path.clone()));
+    assert!(!h.run("store('k', 1);").await.is_error);
+
+    let session_dir = h.state_root().join("cleanup-safe");
+    let store_file = session_dir.join("store.jsonl");
+    let foreign = session_dir.join("notes.txt");
+    fs::write(&foreign, "keep me").unwrap();
+
+    let cancel = CancellationToken::new();
+    assert!(
+        prepare_session_store_cleanup(h.home(), "cleanup-safe", &session_path, &cancel).is_err()
+    );
+    assert!(remove_session_store(&h.state_root(), "cleanup-safe").is_err());
+    assert!(store_file.is_file());
+    assert!(foreign.is_file());
+
+    fs::remove_file(&foreign).unwrap();
+    let bad_tmp = session_dir.join(".store.tmp.bad.1");
+    fs::write(&bad_tmp, "not ours").unwrap();
+    assert!(
+        prepare_session_store_cleanup(h.home(), "cleanup-safe", &session_path, &cancel).is_err()
+    );
+    assert!(store_file.is_file());
+    assert!(bad_tmp.is_file());
+
+    fs::remove_file(&bad_tmp).unwrap();
+    let nested = session_dir.join("subdir");
+    fs::create_dir(&nested).unwrap();
+    assert!(
+        prepare_session_store_cleanup(h.home(), "cleanup-safe", &session_path, &cancel).is_err()
+    );
+    assert!(store_file.is_file());
+    assert!(nested.is_dir());
+
+    fs::remove_dir(&nested).unwrap();
+    let valid_tmp = session_dir.join(".store.tmp.1234.5");
+    fs::write(&valid_tmp, "partial").unwrap();
+    let prepared = prepare_session_store_cleanup(h.home(), "cleanup-safe", &session_path, &cancel)
+        .unwrap()
+        .unwrap();
+    prepared.commit().unwrap();
+    assert!(!session_dir.exists());
+}
+
+#[tokio::test]
+async fn store_lock_wait_honors_cancellation_without_committing_after_release() {
+    let mut h = Harness::new();
+    h.tool.budget = JS_BUDGET;
+    assert!(!h.run("store('init', 1);").await.is_error);
+
+    let lock_path = h.state_root().join(".lock");
+    let held = tiechui_plugin_api::private::open_lock(&lock_path).unwrap();
+    held.try_lock().unwrap();
+
+    let cancel = CancellationToken::new();
+    let wait = store::StoreWait {
+        cancel: cancel.clone(),
+        deadline: None,
+    };
+    let direct = store::SessionStore::new(Some(h.state_root()), "test".into(), None);
+    let writer = std::thread::spawn(move || direct.set("late", "99", &wait));
+
+    std::thread::sleep(Duration::from_millis(60));
+    cancel.cancel();
+    let err = writer.join().unwrap().unwrap_err();
+    assert!(err.0.contains("Operation aborted"), "{err}");
+    drop(held);
+
+    let check = h.run("return typeof load('late');").await;
+    assert!(!check.is_error, "{check:?}");
+    assert!(output::text(&check).starts_with("undefined\n"));
+}
+
+#[tokio::test]
+async fn store_and_doctor_both_reject_oversized_single_value_under_session_quota() {
+    let mut h = Harness::new();
+    h.tool.budget = JS_BUDGET;
+    let session_dir = h.state_root().join("oversized");
+    tiechui_plugin_api::private::create_dir_all(&session_dir).unwrap();
+    let store_file = session_dir.join("store.jsonl");
+    let big = "x".repeat(store::MAX_VALUE_BYTES + 128);
+    let line = format!("{{\"op\":\"set\",\"key\":\"big\",\"value\":\"{big}\"}}\n");
+    assert!(line.len() < store::MAX_SESSION_BYTES);
+    {
+        use std::io::Write;
+        let mut f = tiechui_plugin_api::private::open_lock(&store_file).unwrap();
+        f.write_all(line.as_bytes()).unwrap();
+    }
+
+    assert!(validate_store_file(&store_file).is_err());
+    h.set_session("oversized");
+    let load_res = h.run("return load('big');").await;
+    assert!(load_res.is_error, "{load_res:?}");
+    assert!(
+        output::text(&load_res).contains("value exceeds"),
+        "{}",
+        output::text(&load_res)
     );
 }

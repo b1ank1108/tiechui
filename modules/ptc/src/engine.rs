@@ -9,7 +9,10 @@ use rquickjs::{
 use tiechui_plugin_api::{CancellationToken, serde_json};
 use tokio::sync::mpsc::UnboundedSender;
 
-use super::{Event, MAX_CALLS, Reply, store::SessionStore};
+use super::{
+    Event, MAX_CALLS, Reply,
+    store::{SessionStore, StoreWait},
+};
 
 pub(super) struct Result {
     pub value: std::result::Result<Option<String>, String>,
@@ -75,10 +78,14 @@ fn check_budget(ctx: &Ctx<'_>, budget: &Budget) -> rquickjs::Result<()> {
 fn run_store_op<T>(
     ctx: &Ctx<'_>,
     budget: &Budget,
-    op: impl FnOnce() -> std::result::Result<T, tiechui_plugin_api::ToolError>,
+    op: impl FnOnce(&StoreWait) -> std::result::Result<T, tiechui_plugin_api::ToolError>,
 ) -> rquickjs::Result<T> {
     check_budget(ctx, budget)?;
-    let res = op();
+    let wait = StoreWait {
+        cancel: budget.cancel.clone(),
+        deadline: budget.deadline,
+    };
+    let res = op(&wait);
     check_budget(ctx, budget)?;
     res.map_err(|err| Exception::throw_message(ctx, &err.0))
 }
@@ -91,7 +98,7 @@ fn make_store_set<'js>(
     Function::new(
         ctx.clone(),
         move |ctx: Ctx<'_>, key: String, value: String| {
-            run_store_op(&ctx, &budget, || store.set(&key, &value))
+            run_store_op(&ctx, &budget, |wait| store.set(&key, &value, wait))
         },
     )
 }
@@ -102,7 +109,7 @@ fn make_store_get<'js>(
     budget: Rc<Budget>,
 ) -> rquickjs::Result<Function<'js>> {
     Function::new(ctx.clone(), move |ctx: Ctx<'_>, key: String| {
-        run_store_op(&ctx, &budget, || store.get(&key))
+        run_store_op(&ctx, &budget, |wait| store.get(&key, wait))
     })
 }
 
@@ -112,7 +119,7 @@ fn make_store_keys<'js>(
     budget: Rc<Budget>,
 ) -> rquickjs::Result<Function<'js>> {
     Function::new(ctx.clone(), move |ctx: Ctx<'_>| {
-        run_store_op(&ctx, &budget, || store.keys())
+        run_store_op(&ctx, &budget, |wait| store.keys(wait))
     })
 }
 
@@ -122,7 +129,7 @@ fn make_store_del<'js>(
     budget: Rc<Budget>,
 ) -> rquickjs::Result<Function<'js>> {
     Function::new(ctx.clone(), move |ctx: Ctx<'_>, key: String| {
-        run_store_op(&ctx, &budget, || store.delete(&key))
+        run_store_op(&ctx, &budget, |wait| store.delete(&key, wait))
     })
 }
 

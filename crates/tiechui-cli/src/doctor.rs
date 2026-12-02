@@ -389,11 +389,52 @@ fn is_private_metadata_only(relative: &Path) -> bool {
         || is_bot_session_credential(relative)
 }
 
+enum PtcDoctorLock {
+    Proceed(Option<tiechui_module_ptc::DoctorLockGuard>),
+    Stop,
+}
+
+fn has_regular_lock_file(lock_path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(lock_path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Ok(meta) => Ok(!meta.file_type().is_symlink() && meta.is_file()),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn acquire_ptc_doctor_lock(path: &Path, findings: &mut Vec<String>) -> Result<PtcDoctorLock> {
+    let lock_path = path.join(".lock");
+    if !has_regular_lock_file(&lock_path)? {
+        return Ok(PtcDoctorLock::Proceed(None));
+    }
+    match tiechui_module_ptc::try_lock_existing_state_for_doctor(path) {
+        Ok(tiechui_module_ptc::DoctorStateLock::NoLockFile) => Ok(PtcDoctorLock::Proceed(None)),
+        Ok(tiechui_module_ptc::DoctorStateLock::Acquired(guard)) => {
+            Ok(PtcDoctorLock::Proceed(Some(guard)))
+        }
+        Ok(tiechui_module_ptc::DoctorStateLock::Busy) => {
+            findings.push(format!(
+                "{}: PTC store is currently in use by another operation",
+                path.display()
+            ));
+            Ok(PtcDoctorLock::Stop)
+        }
+        Err(err) => {
+            findings.push(format!("{}: {err}", lock_path.display()));
+            Ok(PtcDoctorLock::Stop)
+        }
+    }
+}
+
 fn check_ptc_state_dir(
     path: &Path,
     findings: &mut Vec<String>,
     cancel: &CancellationToken,
 ) -> Result<()> {
+    let _guard = match acquire_ptc_doctor_lock(path, findings)? {
+        PtcDoctorLock::Proceed(guard) => guard,
+        PtcDoctorLock::Stop => return Ok(()),
+    };
     for entry in fs::read_dir(path)? {
         check(cancel)?;
         check_ptc_session_slot(&entry?.path(), findings, cancel)?;
@@ -706,15 +747,18 @@ mod tests {
 
         let findings = fixture.inspect();
         assert!(findings.is_empty(), "{findings:?}");
+        assert!(!fixture.ptc.join(".lock").exists());
 
         make_dir_0700(&session);
         write_file_0600(
             &session.join("store.jsonl"),
-            "{\"op\":\"set\",\"key\":\"summary\",\"value\":{\"count\":42}}\n\
+            "{\"op\":\"owner\",\"path\":\"/tmp/session-1.jsonl\"}\n\
+             {\"op\":\"set\",\"key\":\"summary\",\"value\":{\"count\":42}}\n\
              {\"op\":\"del\",\"key\":\"old\"}\n",
         );
         let findings = fixture.inspect();
         assert!(findings.is_empty(), "{findings:?}");
+        assert!(!fixture.ptc.join(".lock").exists());
 
         write_file_0600(&session.join("store.jsonl"), "");
         let findings = fixture.inspect();
@@ -839,6 +883,61 @@ mod tests {
             findings
                 .iter()
                 .any(|f| f.contains("expected a regular profile file")),
+            "{findings:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn doctor_rejects_invalid_ptc_owner_records() {
+        let fixture = setup_ptc_profile();
+        let session = fixture.ptc.join("session-1");
+        make_dir_0700(&session);
+        let store_file = session.join("store.jsonl");
+        let bad_cases = [
+            "{\"op\":\"set\",\"key\":\"a\",\"value\":1}\n{\"op\":\"owner\",\"path\":\"/tmp/s.jsonl\"}\n",
+            "{\"op\":\"owner\",\"path\":\"/tmp/a.jsonl\"}\n{\"op\":\"owner\",\"path\":\"/tmp/b.jsonl\"}\n",
+            "{\"op\":\"owner\",\"path\":\"relative/s.jsonl\"}\n",
+            "{\"op\":\"owner\",\"path\":\"/tmp/s.jsonl\",\"extra\":true}\n",
+        ];
+        for body in bad_cases {
+            write_file_0600(&store_file, body);
+            let findings = fixture.inspect();
+            assert!(
+                findings
+                    .iter()
+                    .any(|f| f.contains("invalid PTC store JSONL")),
+                "{body}: {findings:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn doctor_reports_ptc_in_use_when_lock_is_held_without_false_corruption() {
+        let fixture = setup_ptc_profile();
+        let session = fixture.ptc.join("session-1");
+        make_dir_0700(&session);
+        write_file_0600(
+            &session.join("store.jsonl"),
+            "{\"op\":\"set\",\"key\":\"a\"",
+        );
+        write_file_0600(&session.join(".store.tmp.99.1"), "partial");
+
+        let lock_path = fixture.ptc.join(".lock");
+        let held = tiechui_config::private::open_lock(&lock_path).unwrap();
+        held.try_lock().unwrap();
+
+        let findings = fixture.inspect();
+        drop(held);
+        assert!(
+            findings.iter().any(|f| f.contains("currently in use")),
+            "{findings:?}"
+        );
+        assert!(
+            !findings
+                .iter()
+                .any(|f| f.contains("unexpected file") || f.contains("invalid PTC store JSONL")),
             "{findings:?}"
         );
     }

@@ -3120,6 +3120,13 @@ fn move_session_to_trash(
 ) -> Result<PathBuf, String> {
     let rewind = turns::storage_of(home, path, cancel);
     let session_identity = trash_session_identity(path, cancel);
+    let ptc_cleanup = match &session_identity {
+        Some((session_id, _)) => {
+            tiechui_module_ptc::prepare_session_store_cleanup(home, session_id, path, cancel)
+                .map_err(|e| e.to_string())?
+        }
+        None => None,
+    };
     #[cfg(feature = "workspace")]
     let checkpoint_target = session_identity.as_ref().and_then(|(session_id, cwd)| {
         let repo_root = if cwd.is_dir() {
@@ -3134,9 +3141,8 @@ fn move_session_to_trash(
         std::fs::rename(&rewind, moved.with_extension("rewind"))
             .map_err(|e| format!("{}: {e}", rewind.display()))?;
     }
-    if let Some((session_id, _)) = &session_identity {
-        tiechui_module_ptc::remove_session_store_for_home(home, session_id)
-            .map_err(|e| e.to_string())?;
+    if let Some(cleanup) = ptc_cleanup {
+        let _ = cleanup.commit();
     }
     #[cfg(feature = "workspace")]
     if let Some((session_id, repo_root)) = checkpoint_target {
@@ -4640,30 +4646,48 @@ pub(super) mod tests {
         (session.header().id.clone(), session.path().to_path_buf())
     }
 
-    #[test]
-    fn move_session_to_trash_removes_ptc_store_and_tolerates_missing_store() {
+    fn write_owned_ptc_store(
+        home: &Path,
+        session_id: &str,
+        session_path: &Path,
+        value: i64,
+    ) -> PathBuf {
+        use std::io::Write;
+        let state_dir = home.join("state");
+        let ptc_root = state_dir.join("ptc");
+        let session_dir = ptc_root.join(session_id);
+        tiechui_config::private::create_dir_all(&state_dir).unwrap();
+        tiechui_config::private::create_dir_all(&ptc_root).unwrap();
+        tiechui_config::private::create_dir_all(&session_dir).unwrap();
+        let canonical = std::fs::canonicalize(session_path).unwrap();
+        let owner = serde_json::json!({ "op": "owner", "path": canonical.to_str().unwrap() });
+        let entry = serde_json::json!({ "op": "set", "key": "k", "value": value });
+        let body = format!("{owner}\n{entry}\n");
+        let mut file =
+            tiechui_config::private::open_lock(&session_dir.join("store.jsonl")).unwrap();
+        file.write_all(body.as_bytes()).unwrap();
+        session_dir
+    }
+
+    fn trash_test_dirs() -> (tempfile::TempDir, PathBuf, PathBuf, CancellationToken) {
         let cancel = CancellationToken::new();
         let root = tempfile::tempdir().unwrap();
         let (home, work) = (root.path().join("home"), root.path().join("work"));
-        for path in [&home, &work] {
-            std::fs::create_dir_all(path).unwrap();
-        }
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        (root, home, work, cancel)
+    }
 
+    #[test]
+    fn move_session_to_trash_removes_ptc_store_and_tolerates_missing_store() {
+        let (_root, home, work, cancel) = trash_test_dirs();
         let (with_ptc_id, with_ptc_path) = create_session_file(&home, &work, &cancel);
-        let (sibling_id, _) = create_session_file(&home, &work, &cancel);
+        let (sibling_id, sibling_path) = create_session_file(&home, &work, &cancel);
         let (_, without_ptc_path) = create_session_file(&home, &work, &cancel);
 
-        let ptc_root = home.join("state").join("ptc");
-        let with_ptc_dir = ptc_root.join(&with_ptc_id);
-        let sibling_dir = ptc_root.join(&sibling_id);
-        for (dir, value) in [(&with_ptc_dir, 1), (&sibling_dir, 2)] {
-            std::fs::create_dir_all(dir).unwrap();
-            std::fs::write(
-                dir.join("store.jsonl"),
-                format!("{{\"op\":\"set\",\"key\":\"k\",\"value\":{value}}}\n"),
-            )
-            .unwrap();
-        }
+        let with_ptc_dir = write_owned_ptc_store(&home, &with_ptc_id, &with_ptc_path, 1);
+        let sibling_dir = write_owned_ptc_store(&home, &sibling_id, &sibling_path, 2);
+        std::fs::write(with_ptc_dir.join(".store.tmp.1234.5"), "partial").unwrap();
 
         let moved = move_session_to_trash(&home, &with_ptc_path, &cancel).unwrap();
         assert!(moved.is_file());
@@ -4673,5 +4697,49 @@ pub(super) mod tests {
         let moved_without = move_session_to_trash(&home, &without_ptc_path, &cancel).unwrap();
         assert!(moved_without.is_file());
         assert!(sibling_dir.join("store.jsonl").is_file());
+    }
+
+    #[test]
+    fn move_session_to_trash_preserves_original_ptc_store_when_trashing_duplicate_id_copy() {
+        let (_root, home, work, cancel) = trash_test_dirs();
+        let (session_id, orig_path) = create_session_file(&home, &work, &cancel);
+        let copy_path = orig_path.with_file_name("duplicate-copy.jsonl");
+        std::fs::copy(&orig_path, &copy_path).unwrap();
+
+        let ptc_dir = write_owned_ptc_store(&home, &session_id, &orig_path, 42);
+        std::fs::write(ptc_dir.join(".store.tmp.1234.5"), "stale").unwrap();
+
+        let moved_copy = move_session_to_trash(&home, &copy_path, &cancel).unwrap();
+        assert!(moved_copy.is_file());
+        assert!(ptc_dir.join("store.jsonl").is_file());
+        assert!(ptc_dir.join(".store.tmp.1234.5").is_file());
+
+        let moved_orig = move_session_to_trash(&home, &orig_path, &cancel).unwrap();
+        assert!(moved_orig.is_file());
+        assert!(!ptc_dir.exists());
+    }
+
+    #[test]
+    fn move_session_to_trash_fails_without_moving_session_when_ptc_locked_or_dirty() {
+        let (_root, home, work, cancel) = trash_test_dirs();
+        let (session_id, session_path) = create_session_file(&home, &work, &cancel);
+        let ptc_dir = write_owned_ptc_store(&home, &session_id, &session_path, 7);
+        let lock_path = home.join("state").join("ptc").join(".lock");
+
+        let held = tiechui_config::private::open_lock(&lock_path).unwrap();
+        held.try_lock().unwrap();
+        let err = move_session_to_trash(&home, &session_path, &cancel).unwrap_err();
+        assert!(err.contains("locked"), "{err}");
+        assert!(session_path.is_file());
+        assert!(ptc_dir.join("store.jsonl").is_file());
+        drop(held);
+
+        let foreign = ptc_dir.join("notes.txt");
+        std::fs::write(&foreign, "user data").unwrap();
+        let err = move_session_to_trash(&home, &session_path, &cancel).unwrap_err();
+        assert!(err.contains("unexpected entry"), "{err}");
+        assert!(session_path.is_file());
+        assert!(ptc_dir.join("store.jsonl").is_file());
+        assert!(foreign.is_file());
     }
 }

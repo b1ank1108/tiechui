@@ -1,99 +1,1146 @@
 //! Private profile storage. Permission repairs operate on owned, opened inodes.
 
-use std::fs::{self, File, OpenOptions};
+use std::ffi::{OsStr, OsString};
+use std::fs::File;
 use std::io;
 use std::path::Path;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryKind {
+    File,
+    Dir,
+    Symlink,
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EntryInfo {
+    pub kind: EntryKind,
+    pub owned_by_current_user: bool,
+    pub link_count: u64,
+}
+
+/// An opened private directory handle anchoring child operations to the verified inode.
+pub struct PrivateDir {
+    inner: platform::DirHandle,
+}
+
+impl PrivateDir {
+    /// Opens an existing private directory without following symlinks or reparse points.
+    pub fn open_existing(path: &Path) -> io::Result<Option<Self>> {
+        platform::DirHandle::open_existing(path, true).map(|opt| opt.map(|inner| Self { inner }))
+    }
+
+    /// Opens an existing ancestor directory without requiring a private ACL on the ancestor itself.
+    pub fn open_existing_parent(path: &Path) -> io::Result<Option<Self>> {
+        platform::DirHandle::open_existing(path, false).map(|opt| opt.map(|inner| Self { inner }))
+    }
+
+    /// Ensures the directory exists privately and returns its opened handle.
+    pub fn open_or_create_root(path: &Path) -> io::Result<Self> {
+        platform::DirHandle::open_or_create_root(path).map(|inner| Self { inner })
+    }
+
+    /// Opens a direct child subdirectory relative to this handle without following links.
+    pub fn open_subdir(&self, name: &str) -> io::Result<Option<Self>> {
+        self.inner
+            .open_subdir(name)
+            .map(|opt| opt.map(|inner| Self { inner }))
+    }
+
+    /// Creates or tightens a direct child subdirectory relative to this handle.
+    pub fn ensure_subdir(&self, name: &str) -> io::Result<Self> {
+        self.inner.ensure_subdir(name).map(|inner| Self { inner })
+    }
+
+    /// Opens an existing regular child file read-only, rejecting symlinks and hardlinks.
+    pub fn open_read(&self, name: &str) -> io::Result<Option<File>> {
+        self.inner.open_read(name)
+    }
+
+    /// Opens or creates a private regular child file for read/write, rejecting links.
+    pub fn open_read_write(&self, name: &str) -> io::Result<File> {
+        self.inner.open_read_write(name)
+    }
+
+    /// Opens an existing lock file without creating it, rejecting symlinks and hardlinks.
+    pub fn open_existing_lock(&self, name: &str) -> io::Result<Option<File>> {
+        self.inner.open_existing_lock(name)
+    }
+
+    /// Creates a brand-new private temporary file relative to this directory handle.
+    pub fn create_temp(&self, name: &str) -> io::Result<File> {
+        self.inner.create_temp(name)
+    }
+
+    /// Atomically renames a direct child entry within this directory handle.
+    pub fn rename_entry(&self, from: &str, to: &str) -> io::Result<()> {
+        self.inner.rename_entry(from, to)
+    }
+
+    /// Removes a regular file entry relative to this directory handle.
+    pub fn unlink_file(&self, name: &OsStr) -> io::Result<()> {
+        self.inner.unlink_file(name)
+    }
+
+    /// Removes an empty child subdirectory relative to this directory handle.
+    pub fn remove_subdir(&self, name: &str) -> io::Result<()> {
+        self.inner.remove_subdir(name)
+    }
+
+    /// Flushes directory metadata to durable storage where supported by the OS.
+    pub fn sync(&self) -> io::Result<()> {
+        self.inner.sync()
+    }
+
+    /// Lists direct child entry names bound to this opened directory handle.
+    pub fn entry_names(&self) -> io::Result<Vec<OsString>> {
+        self.inner.entry_names()
+    }
+
+    /// Inspects a direct child entry without following symlinks or reparse points.
+    pub fn inspect_entry(&self, name: &OsStr) -> io::Result<EntryInfo> {
+        self.inner.inspect_entry(name)
+    }
+}
 
 /// Creates missing parents privately and tightens the requested directory.
 /// Existing ancestors are left alone: they may be outside the profile.
 pub fn create_dir_all(path: &Path) -> io::Result<()> {
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        let directory = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-            .open(path)?;
-        tighten(&directory, 0o700)?;
-    }
-    Ok(())
+    platform::create_dir_all(path)
 }
 
 /// Opens a persistent lock inode without truncating it or following a symlink.
 pub fn open_lock(path: &Path) -> io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.read(true).write(true).create(true).truncate(false);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let file = options.open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(io::Error::other("Profile lock is not a regular file"));
-    }
-    #[cfg(unix)]
-    tighten(&file, 0o600)?;
-    Ok(file)
+    platform::open_lock(path)
 }
 
 /// Opens an existing regular profile file read-only without following a symlink.
 pub fn open_read(path: &Path) -> io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let file = options.open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(io::Error::other("Profile file is not a regular file"));
-    }
-    Ok(file)
+    platform::open_read(path)
 }
 
 /// Creates a new private temporary file without following a symlink.
 pub fn create_temp(path: &Path) -> io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
-    let file = options.open(path)?;
-    #[cfg(unix)]
-    tighten(&file, 0o600)?;
-    Ok(file)
+    platform::create_temp(path)
 }
 
 #[cfg(unix)]
-fn tighten(file: &File, mode: u32) -> io::Result<()> {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    let metadata = file.metadata()?;
-    if metadata.uid() == unsafe { libc::geteuid() }
-        && metadata.permissions().mode() & 0o7777 != mode
-    {
-        file.set_permissions(fs::Permissions::from_mode(mode))?;
+mod platform {
+    use super::{EntryInfo, EntryKind};
+    use std::ffi::{CStr, CString, OsStr, OsString};
+    use std::fs::{self, File, OpenOptions};
+    use std::io;
+    use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+    use std::path::Path;
+
+    pub(super) struct DirHandle {
+        file: File,
     }
-    Ok(())
+
+    struct DirStream(*mut libc::DIR);
+
+    impl Drop for DirStream {
+        fn drop(&mut self) {
+            unsafe {
+                libc::closedir(self.0);
+            }
+        }
+    }
+
+    impl DirHandle {
+        pub(super) fn open_existing(path: &Path, _require_acl: bool) -> io::Result<Option<Self>> {
+            let result = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(path);
+            let file = match result {
+                Ok(file) => file,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(err) => return Err(err),
+            };
+            verify_dir_handle(&file)?;
+            Ok(Some(Self { file }))
+        }
+
+        pub(super) fn open_or_create_root(path: &Path) -> io::Result<Self> {
+            create_dir_all(path)?;
+            let file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(path)?;
+            verify_dir_handle(&file)?;
+            tighten(&file, 0o700)?;
+            Ok(Self { file })
+        }
+
+        pub(super) fn open_subdir(&self, name: &str) -> io::Result<Option<Self>> {
+            let c_name = validate_entry_name(OsStr::new(name))?;
+            let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+            let Some(file) = openat_optional(self.fd(), &c_name, flags, 0)? else {
+                return Ok(None);
+            };
+            verify_dir_handle(&file)?;
+            Ok(Some(Self { file }))
+        }
+
+        pub(super) fn ensure_subdir(&self, name: &str) -> io::Result<Self> {
+            let c_name = validate_entry_name(OsStr::new(name))?;
+            if unsafe { libc::mkdirat(self.fd(), c_name.as_ptr(), 0o700) } != 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() != io::ErrorKind::AlreadyExists {
+                    return Err(err);
+                }
+            }
+            let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+            let file = openat_file(self.fd(), &c_name, flags, 0)?;
+            verify_dir_handle(&file)?;
+            tighten(&file, 0o700)?;
+            Ok(Self { file })
+        }
+
+        pub(super) fn open_read(&self, name: &str) -> io::Result<Option<File>> {
+            let c_name = validate_entry_name(OsStr::new(name))?;
+            let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+            let Some(file) = openat_optional(self.fd(), &c_name, flags, 0)? else {
+                return Ok(None);
+            };
+            verify_regular_file(&file, "Profile file")?;
+            Ok(Some(file))
+        }
+
+        pub(super) fn open_read_write(&self, name: &str) -> io::Result<File> {
+            let c_name = validate_entry_name(OsStr::new(name))?;
+            let flags = libc::O_RDWR
+                | libc::O_CREAT
+                | libc::O_NOFOLLOW
+                | libc::O_NONBLOCK
+                | libc::O_CLOEXEC;
+            let file = openat_file(self.fd(), &c_name, flags, 0o600)?;
+            verify_regular_file(&file, "Profile file")?;
+            tighten(&file, 0o600)?;
+            Ok(file)
+        }
+
+        pub(super) fn open_existing_lock(&self, name: &str) -> io::Result<Option<File>> {
+            let c_name = validate_entry_name(OsStr::new(name))?;
+            let flags = libc::O_RDWR | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+            let Some(file) = openat_optional(self.fd(), &c_name, flags, 0)? else {
+                return Ok(None);
+            };
+            verify_regular_file(&file, "Profile lock")?;
+            Ok(Some(file))
+        }
+
+        pub(super) fn create_temp(&self, name: &str) -> io::Result<File> {
+            let c_name = validate_entry_name(OsStr::new(name))?;
+            let flags =
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+            let file = openat_file(self.fd(), &c_name, flags, 0o600)?;
+            verify_regular_file(&file, "Profile temp file")?;
+            tighten(&file, 0o600)?;
+            Ok(file)
+        }
+
+        pub(super) fn rename_entry(&self, from: &str, to: &str) -> io::Result<()> {
+            let c_from = validate_entry_name(OsStr::new(from))?;
+            let c_to = validate_entry_name(OsStr::new(to))?;
+            let rc =
+                unsafe { libc::renameat(self.fd(), c_from.as_ptr(), self.fd(), c_to.as_ptr()) };
+            check_posix(rc)
+        }
+
+        pub(super) fn unlink_file(&self, name: &OsStr) -> io::Result<()> {
+            let c_name = validate_entry_name(name)?;
+            check_posix(unsafe { libc::unlinkat(self.fd(), c_name.as_ptr(), 0) })
+        }
+
+        pub(super) fn remove_subdir(&self, name: &str) -> io::Result<()> {
+            let c_name = validate_entry_name(OsStr::new(name))?;
+            let rc = unsafe { libc::unlinkat(self.fd(), c_name.as_ptr(), libc::AT_REMOVEDIR) };
+            check_posix(rc)
+        }
+
+        pub(super) fn sync(&self) -> io::Result<()> {
+            self.file.sync_all()
+        }
+
+        pub(super) fn entry_names(&self) -> io::Result<Vec<OsString>> {
+            let dup_fd = unsafe { libc::fcntl(self.fd(), libc::F_DUPFD_CLOEXEC, 0) };
+            if dup_fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let raw = unsafe { libc::fdopendir(dup_fd) };
+            if raw.is_null() {
+                let err = io::Error::last_os_error();
+                unsafe {
+                    libc::close(dup_fd);
+                }
+                return Err(err);
+            }
+            let stream = DirStream(raw);
+            unsafe {
+                libc::rewinddir(stream.0);
+            }
+            read_dir_stream(stream.0)
+        }
+
+        pub(super) fn inspect_entry(&self, name: &OsStr) -> io::Result<EntryInfo> {
+            let c_name = validate_entry_name(name)?;
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            let rc = unsafe {
+                libc::fstatat(
+                    self.fd(),
+                    c_name.as_ptr(),
+                    &mut st,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            };
+            check_posix(rc)?;
+            Ok(stat_to_entry_info(&st))
+        }
+
+        fn fd(&self) -> RawFd {
+            self.file.as_raw_fd()
+        }
+    }
+
+    pub(super) fn create_dir_all(path: &Path) -> io::Result<()> {
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(path)?;
+        let directory = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)?;
+        verify_dir_handle(&directory)?;
+        tighten(&directory, 0o700)
+    }
+
+    pub(super) fn open_lock(path: &Path) -> io::Result<File> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(path)?;
+        verify_regular_file(&file, "Profile lock")?;
+        tighten(&file, 0o600)?;
+        Ok(file)
+    }
+
+    pub(super) fn open_read(path: &Path) -> io::Result<File> {
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(path)?;
+        verify_regular_file(&file, "Profile file")?;
+        Ok(file)
+    }
+
+    pub(super) fn create_temp(path: &Path) -> io::Result<File> {
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)?;
+        verify_regular_file(&file, "Profile temp file")?;
+        tighten(&file, 0o600)?;
+        Ok(file)
+    }
+
+    fn validate_entry_name(name: &OsStr) -> io::Result<CString> {
+        let bytes = name.as_bytes();
+        if bytes.is_empty()
+            || bytes == b"."
+            || bytes == b".."
+            || bytes.contains(&b'/')
+            || bytes.contains(&0)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Private directory entry name must be a single path component",
+            ));
+        }
+        CString::new(bytes).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Private directory entry name contains interior NUL",
+            )
+        })
+    }
+
+    fn openat_file(
+        dir_fd: RawFd,
+        name: &CStr,
+        flags: libc::c_int,
+        mode: libc::mode_t,
+    ) -> io::Result<File> {
+        let fd = unsafe { libc::openat(dir_fd, name.as_ptr(), flags, mode as libc::c_uint) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(unsafe { File::from_raw_fd(fd) })
+    }
+
+    fn openat_optional(
+        dir_fd: RawFd,
+        name: &CStr,
+        flags: libc::c_int,
+        mode: libc::mode_t,
+    ) -> io::Result<Option<File>> {
+        match openat_file(dir_fd, name, flags, mode) {
+            Ok(file) => Ok(Some(file)),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn check_posix(rc: libc::c_int) -> io::Result<()> {
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    fn verify_dir_handle(file: &File) -> io::Result<()> {
+        let meta = file.metadata()?;
+        if !meta.is_dir() {
+            return Err(io::Error::other("Profile path is not a directory"));
+        }
+        verify_owner(&meta, "Profile directory")
+    }
+
+    fn verify_regular_file(file: &File, label: &str) -> io::Result<()> {
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(io::Error::other(format!("{label} is not a regular file")));
+        }
+        verify_owner(&meta, label)?;
+        if meta.nlink() != 1 {
+            return Err(io::Error::other(format!(
+                "{label} has unexpected hard link count ({})",
+                meta.nlink()
+            )));
+        }
+        Ok(())
+    }
+
+    fn verify_owner(meta: &fs::Metadata, label: &str) -> io::Result<()> {
+        if meta.uid() != current_euid() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("{label} is not owned by the current user"),
+            ));
+        }
+        Ok(())
+    }
+
+    fn current_euid() -> u32 {
+        unsafe { libc::geteuid() }
+    }
+
+    fn tighten(file: &File, mode: u32) -> io::Result<()> {
+        let metadata = file.metadata()?;
+        if metadata.uid() == current_euid() && metadata.permissions().mode() & 0o7777 != mode {
+            file.set_permissions(fs::Permissions::from_mode(mode))?;
+        }
+        Ok(())
+    }
+
+    fn stat_to_entry_info(st: &libc::stat) -> EntryInfo {
+        let kind = match st.st_mode & libc::S_IFMT {
+            libc::S_IFREG => EntryKind::File,
+            libc::S_IFDIR => EntryKind::Dir,
+            libc::S_IFLNK => EntryKind::Symlink,
+            _ => EntryKind::Other,
+        };
+        EntryInfo {
+            kind,
+            owned_by_current_user: st.st_uid == current_euid(),
+            link_count: u64::from(st.st_nlink),
+        }
+    }
+
+    fn read_dir_stream(dir: *mut libc::DIR) -> io::Result<Vec<OsString>> {
+        let mut names = Vec::new();
+        loop {
+            clear_errno();
+            let entry = unsafe { libc::readdir(dir) };
+            if entry.is_null() {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error().is_some_and(|code| code != 0) {
+                    return Err(err);
+                }
+                return Ok(names);
+            }
+            let bytes = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()).to_bytes() };
+            if bytes != b"." && bytes != b".." {
+                names.push(OsString::from_vec(bytes.to_vec()));
+            }
+        }
+    }
+
+    fn clear_errno() {
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "dragonfly"
+        ))]
+        unsafe {
+            *libc::__error() = 0;
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        unsafe {
+            *libc::__errno_location() = 0;
+        }
+        #[cfg(any(target_os = "netbsd", target_os = "openbsd"))]
+        unsafe {
+            *libc::__errno() = 0;
+        }
+    }
+}
+
+#[cfg(windows)]
+mod platform {
+    use super::{EntryInfo, EntryKind};
+    use std::ffi::{OsStr, OsString};
+    use std::fs::{self, File, OpenOptions};
+    use std::io;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    use std::path::{Path, PathBuf};
+
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_INSUFFICIENT_BUFFER, GENERIC_READ, GENERIC_WRITE, HANDLE,
+        INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::Security::{
+        ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_REVISION, ACL_SIZE_INFORMATION,
+        AclSizeInformation, AddAccessAllowedAce, CreateWellKnownSid, DACL_SECURITY_INFORMATION,
+        EqualSid, GetAce, GetAclInformation, GetKernelObjectSecurity, GetLengthSid,
+        GetSecurityDescriptorControl, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner,
+        GetTokenInformation, InitializeAcl, InitializeSecurityDescriptor,
+        OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSID, SE_DACL_PRESENT,
+        SE_DACL_PROTECTED, SECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE, SetKernelObjectSecurity,
+        SetSecurityDescriptorDacl, TOKEN_OWNER, TOKEN_QUERY, TOKEN_USER, TokenOwner, TokenUser,
+        WinLocalSystemSid,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, CreateFileW, DeleteFileW, FILE_ALL_ACCESS,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        GetFileInformationByHandle, GetFinalPathNameByHandleW, MOVEFILE_REPLACE_EXISTING,
+        MoveFileExW, OPEN_EXISTING, READ_CONTROL, RemoveDirectoryW, SYNCHRONIZE, VOLUME_NAME_DOS,
+        WRITE_DAC,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
+    const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+
+    struct OwnedHandle(HANDLE);
+
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    pub(super) struct DirHandle {
+        _file: File,
+        path: PathBuf,
+    }
+
+    impl DirHandle {
+        pub(super) fn open_existing(path: &Path, require_acl: bool) -> io::Result<Option<Self>> {
+            let access = FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE;
+            let Some(file) = open_dir_file(path, access)? else {
+                return Ok(None);
+            };
+            verify_dir_info(&file)?;
+            if require_acl {
+                verify_private_dacl(&file)?;
+            } else {
+                verify_owner(&file)?;
+            }
+            let pinned = final_path_for_handle(&file)?;
+            Ok(Some(Self {
+                _file: file,
+                path: pinned,
+            }))
+        }
+
+        pub(super) fn open_or_create_root(path: &Path) -> io::Result<Self> {
+            create_dir_all(path)?;
+            open_and_tighten_dir(path)
+        }
+
+        pub(super) fn open_subdir(&self, name: &str) -> io::Result<Option<Self>> {
+            validate_entry_name(OsStr::new(name))?;
+            Self::open_existing(&self.path.join(name), true)
+        }
+
+        pub(super) fn ensure_subdir(&self, name: &str) -> io::Result<Self> {
+            validate_entry_name(OsStr::new(name))?;
+            let child = self.path.join(name);
+            if let Err(err) = fs::create_dir(&child)
+                && err.kind() != io::ErrorKind::AlreadyExists
+            {
+                return Err(err);
+            }
+            open_and_tighten_dir(&child)
+        }
+
+        pub(super) fn open_read(&self, name: &str) -> io::Result<Option<File>> {
+            validate_entry_name(OsStr::new(name))?;
+            match open_read(&self.path.join(name)) {
+                Ok(file) => Ok(Some(file)),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(err) => Err(err),
+            }
+        }
+
+        pub(super) fn open_read_write(&self, name: &str) -> io::Result<File> {
+            validate_entry_name(OsStr::new(name))?;
+            open_lock(&self.path.join(name))
+        }
+
+        pub(super) fn open_existing_lock(&self, name: &str) -> io::Result<Option<File>> {
+            validate_entry_name(OsStr::new(name))?;
+            let result = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .access_mode(GENERIC_READ | GENERIC_WRITE | READ_CONTROL)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(self.path.join(name));
+            let file = match result {
+                Ok(file) => file,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(err) => return Err(err),
+            };
+            verify_regular_file_info(&file, "Profile lock")?;
+            verify_private_dacl(&file)?;
+            Ok(Some(file))
+        }
+
+        pub(super) fn create_temp(&self, name: &str) -> io::Result<File> {
+            validate_entry_name(OsStr::new(name))?;
+            create_temp(&self.path.join(name))
+        }
+
+        pub(super) fn rename_entry(&self, from: &str, to: &str) -> io::Result<()> {
+            validate_entry_name(OsStr::new(from))?;
+            validate_entry_name(OsStr::new(to))?;
+            let src = encode_wide(self.path.join(from).as_os_str());
+            let dst = encode_wide(self.path.join(to).as_os_str());
+            check_win32(unsafe {
+                MoveFileExW(src.as_ptr(), dst.as_ptr(), MOVEFILE_REPLACE_EXISTING)
+            })
+        }
+
+        pub(super) fn unlink_file(&self, name: &OsStr) -> io::Result<()> {
+            validate_entry_name(name)?;
+            let info = self.inspect_entry(name)?;
+            if info.kind != EntryKind::File || !info.owned_by_current_user || info.link_count != 1 {
+                return Err(io::Error::other(
+                    "Refusing to unlink unverified profile file",
+                ));
+            }
+            let wide = encode_wide(self.path.join(name).as_os_str());
+            check_win32(unsafe { DeleteFileW(wide.as_ptr()) })
+        }
+
+        pub(super) fn remove_subdir(&self, name: &str) -> io::Result<()> {
+            validate_entry_name(OsStr::new(name))?;
+            let info = self.inspect_entry(OsStr::new(name))?;
+            if info.kind != EntryKind::Dir || !info.owned_by_current_user {
+                return Err(io::Error::other(
+                    "Refusing to remove unverified profile directory",
+                ));
+            }
+            let wide = encode_wide(self.path.join(name).as_os_str());
+            check_win32(unsafe { RemoveDirectoryW(wide.as_ptr()) })
+        }
+
+        pub(super) fn sync(&self) -> io::Result<()> {
+            Ok(())
+        }
+
+        pub(super) fn entry_names(&self) -> io::Result<Vec<OsString>> {
+            let mut names = Vec::new();
+            for entry in fs::read_dir(&self.path)? {
+                names.push(entry?.file_name());
+            }
+            Ok(names)
+        }
+
+        pub(super) fn inspect_entry(&self, name: &OsStr) -> io::Result<EntryInfo> {
+            validate_entry_name(name)?;
+            let access = FILE_READ_ATTRIBUTES | READ_CONTROL;
+            let Some(file) = open_dir_file(&self.path.join(name), access)? else {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "Private directory entry does not exist",
+                ));
+            };
+            let info = handle_file_info(&file)?;
+            let kind = if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                EntryKind::Symlink
+            } else if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                EntryKind::Dir
+            } else {
+                EntryKind::File
+            };
+            Ok(EntryInfo {
+                kind,
+                owned_by_current_user: verify_owner(&file).is_ok(),
+                link_count: u64::from(info.nNumberOfLinks),
+            })
+        }
+    }
+
+    pub(super) fn create_dir_all(path: &Path) -> io::Result<()> {
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        builder.create(path)?;
+        let _ = open_and_tighten_dir(path)?;
+        Ok(())
+    }
+
+    pub(super) fn open_lock(path: &Path) -> io::Result<File> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .access_mode(GENERIC_READ | GENERIC_WRITE | READ_CONTROL | WRITE_DAC)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        verify_regular_file_info(&file, "Profile lock")?;
+        verify_owner(&file)?;
+        ensure_private_dacl(&file)?;
+        Ok(file)
+    }
+
+    pub(super) fn open_read(path: &Path) -> io::Result<File> {
+        let file = OpenOptions::new()
+            .read(true)
+            .access_mode(GENERIC_READ | READ_CONTROL)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        verify_regular_file_info(&file, "Profile file")?;
+        verify_private_dacl(&file)?;
+        Ok(file)
+    }
+
+    pub(super) fn create_temp(path: &Path) -> io::Result<File> {
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .access_mode(GENERIC_WRITE | READ_CONTROL | WRITE_DAC)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        verify_regular_file_info(&file, "Profile temp file")?;
+        verify_owner(&file)?;
+        ensure_private_dacl(&file)?;
+        Ok(file)
+    }
+
+    fn open_and_tighten_dir(path: &Path) -> io::Result<DirHandle> {
+        let access =
+            FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC | SYNCHRONIZE;
+        let file = open_dir_file(path, access)?.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "Profile directory does not exist")
+        })?;
+        verify_dir_info(&file)?;
+        verify_owner(&file)?;
+        ensure_private_dacl(&file)?;
+        let pinned = final_path_for_handle(&file)?;
+        Ok(DirHandle {
+            _file: file,
+            path: pinned,
+        })
+    }
+
+    fn open_dir_file(path: &Path, access: u32) -> io::Result<Option<File>> {
+        let wide = encode_wide(path.as_os_str());
+        let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+        let flags = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT;
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                access,
+                share,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                flags,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::NotFound {
+                return Ok(None);
+            }
+            return Err(err);
+        }
+        Ok(Some(unsafe { File::from_raw_handle(handle as _) }))
+    }
+
+    fn validate_entry_name(name: &OsStr) -> io::Result<()> {
+        let units: Vec<u16> = name.encode_wide().collect();
+        let dot = [u16::from(b'.')];
+        let dotdot = [u16::from(b'.'), u16::from(b'.')];
+        if units.is_empty()
+            || units == dot
+            || units == dotdot
+            || units.iter().any(|&u| {
+                u == 0 || u == u16::from(b'/') || u == u16::from(b'\\') || u == u16::from(b':')
+            })
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Private directory entry name must be a single path component",
+            ));
+        }
+        Ok(())
+    }
+
+    fn encode_wide(raw: &OsStr) -> Vec<u16> {
+        raw.encode_wide().chain(Some(0)).collect()
+    }
+
+    fn check_win32(ok: i32) -> io::Result<()> {
+        if ok != 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    fn handle_file_info(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        check_win32(unsafe {
+            GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut info)
+        })?;
+        Ok(info)
+    }
+
+    fn verify_dir_info(file: &File) -> io::Result<()> {
+        let info = handle_file_info(file)?;
+        if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(io::Error::other(
+                "Refusing reparse point in private profile directory",
+            ));
+        }
+        if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 {
+            return Err(io::Error::other("Profile path is not a directory"));
+        }
+        Ok(())
+    }
+
+    fn verify_regular_file_info(file: &File, label: &str) -> io::Result<()> {
+        let info = handle_file_info(file)?;
+        if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(io::Error::other(format!(
+                "Refusing reparse point for {label}"
+            )));
+        }
+        if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+            return Err(io::Error::other(format!("{label} is not a regular file")));
+        }
+        if info.nNumberOfLinks != 1 {
+            return Err(io::Error::other(format!(
+                "{label} has unexpected hard link count ({})",
+                info.nNumberOfLinks
+            )));
+        }
+        Ok(())
+    }
+
+    fn final_path_for_handle(file: &File) -> io::Result<PathBuf> {
+        let flags = FILE_NAME_NORMALIZED | VOLUME_NAME_DOS;
+        let needed = unsafe {
+            GetFinalPathNameByHandleW(
+                file.as_raw_handle() as HANDLE,
+                std::ptr::null_mut(),
+                0,
+                flags,
+            )
+        };
+        if needed == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut buf = vec![0u16; needed as usize];
+        let written = unsafe {
+            GetFinalPathNameByHandleW(
+                file.as_raw_handle() as HANDLE,
+                buf.as_mut_ptr(),
+                needed,
+                flags,
+            )
+        };
+        if written == 0 || written >= needed {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(PathBuf::from(OsString::from_wide(&buf[..written as usize])))
+    }
+
+    fn open_process_token() -> io::Result<OwnedHandle> {
+        let mut raw_token: HANDLE = std::ptr::null_mut();
+        check_win32(unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token) })?;
+        Ok(OwnedHandle(raw_token))
+    }
+
+    fn query_token_info(token: HANDLE, class: i32) -> io::Result<Vec<usize>> {
+        let mut needed = 0u32;
+        let _ = unsafe { GetTokenInformation(token, class, std::ptr::null_mut(), 0, &mut needed) };
+        if needed == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let word_len = (needed as usize).div_ceil(std::mem::size_of::<usize>());
+        let mut buf = vec![0usize; word_len];
+        let byte_len = (buf.len() * std::mem::size_of::<usize>()) as u32;
+        check_win32(unsafe {
+            GetTokenInformation(token, class, buf.as_mut_ptr().cast(), byte_len, &mut needed)
+        })?;
+        Ok(buf)
+    }
+
+    fn current_user_sid() -> io::Result<Vec<u32>> {
+        let token = open_process_token()?;
+        let buf = query_token_info(token.0, TokenUser)?;
+        let user = unsafe { &*(buf.as_ptr().cast::<TOKEN_USER>()) };
+        copy_sid_words(user.User.Sid)
+    }
+
+    fn current_owner_sid() -> io::Result<Vec<u32>> {
+        let token = open_process_token()?;
+        let buf = query_token_info(token.0, TokenOwner)?;
+        let owner = unsafe { &*(buf.as_ptr().cast::<TOKEN_OWNER>()) };
+        copy_sid_words(owner.Owner)
+    }
+
+    fn copy_sid_words(sid: PSID) -> io::Result<Vec<u32>> {
+        if sid.is_null() {
+            return Err(io::Error::other("Missing Windows SID"));
+        }
+        let sid_len = unsafe { GetLengthSid(sid) } as usize;
+        if sid_len == 0 {
+            return Err(io::Error::other("Invalid Windows SID length"));
+        }
+        let mut words = vec![0u32; sid_len.div_ceil(4)];
+        unsafe {
+            std::ptr::copy_nonoverlapping(sid.cast::<u8>(), words.as_mut_ptr().cast(), sid_len);
+        }
+        Ok(words)
+    }
+
+    fn local_system_sid() -> io::Result<Vec<u32>> {
+        let mut len = SECURITY_MAX_SID_SIZE;
+        let mut words = vec![0u32; (len as usize).div_ceil(4)];
+        check_win32(unsafe {
+            CreateWellKnownSid(
+                WinLocalSystemSid,
+                std::ptr::null_mut(),
+                words.as_mut_ptr().cast(),
+                &mut len,
+            )
+        })?;
+        Ok(words)
+    }
+
+    fn read_security_descriptor(file: &File, info: u32) -> io::Result<Vec<usize>> {
+        let handle = file.as_raw_handle() as HANDLE;
+        let mut needed = 0u32;
+        let first =
+            unsafe { GetKernelObjectSecurity(handle, info, std::ptr::null_mut(), 0, &mut needed) };
+        if first != 0 {
+            return Err(io::Error::other("Unexpected empty security descriptor"));
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32) || needed == 0 {
+            return Err(err);
+        }
+        let words = (needed as usize).div_ceil(std::mem::size_of::<usize>());
+        let mut buf = vec![0usize; words];
+        let byte_len = (buf.len() * std::mem::size_of::<usize>()) as u32;
+        check_win32(unsafe {
+            GetKernelObjectSecurity(handle, info, buf.as_mut_ptr().cast(), byte_len, &mut needed)
+        })?;
+        Ok(buf)
+    }
+
+    fn verify_owner(file: &File) -> io::Result<()> {
+        let mut user_sid = current_user_sid()?;
+        let mut owner_sid = current_owner_sid()?;
+        let mut sd = read_security_descriptor(file, OWNER_SECURITY_INFORMATION)?;
+        verify_owner_sid(
+            sd.as_mut_ptr().cast(),
+            user_sid.as_mut_ptr().cast(),
+            owner_sid.as_mut_ptr().cast(),
+        )
+    }
+
+    fn verify_owner_sid(
+        sd: *mut core::ffi::c_void,
+        user_sid: PSID,
+        token_owner_sid: PSID,
+    ) -> io::Result<()> {
+        let mut owner: PSID = std::ptr::null_mut();
+        let mut defaulted = 0;
+        check_win32(unsafe { GetSecurityDescriptorOwner(sd, &mut owner, &mut defaulted) })?;
+        let matches = !owner.is_null()
+            && unsafe { EqualSid(owner, user_sid) != 0 || EqualSid(owner, token_owner_sid) != 0 };
+        if !matches {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Profile entry is not owned by the current user",
+            ));
+        }
+        Ok(())
+    }
+
+    fn ensure_private_dacl(file: &File) -> io::Result<()> {
+        if verify_private_dacl(file).is_err() {
+            set_private_dacl(file)?;
+            verify_private_dacl(file)?;
+        }
+        Ok(())
+    }
+
+    fn set_private_dacl(file: &File) -> io::Result<()> {
+        let mut user_sid = current_user_sid()?;
+        let sid_ptr: PSID = user_sid.as_mut_ptr().cast();
+        let sid_len = unsafe { GetLengthSid(sid_ptr) } as usize;
+        let acl_bytes = std::mem::size_of::<ACL>() + std::mem::size_of::<ACCESS_ALLOWED_ACE>()
+            - std::mem::size_of::<u32>()
+            + sid_len;
+        let acl_aligned = (acl_bytes + 3) & !3;
+        let mut acl_buf = vec![0u32; acl_aligned / 4];
+        let acl_ptr = acl_buf.as_mut_ptr().cast::<ACL>();
+        check_win32(unsafe { InitializeAcl(acl_ptr, acl_aligned as u32, ACL_REVISION) })?;
+        check_win32(unsafe {
+            AddAccessAllowedAce(acl_ptr, ACL_REVISION, FILE_ALL_ACCESS, sid_ptr)
+        })?;
+        let mut sd = SECURITY_DESCRIPTOR::default();
+        let sd_ptr = (&mut sd as *mut SECURITY_DESCRIPTOR).cast();
+        check_win32(unsafe { InitializeSecurityDescriptor(sd_ptr, SECURITY_DESCRIPTOR_REVISION) })?;
+        check_win32(unsafe { SetSecurityDescriptorDacl(sd_ptr, 1, acl_ptr, 0) })?;
+        let info = DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION;
+        check_win32(unsafe {
+            SetKernelObjectSecurity(file.as_raw_handle() as HANDLE, info, sd_ptr)
+        })
+    }
+
+    fn verify_private_dacl(file: &File) -> io::Result<()> {
+        let mut user_sid = current_user_sid()?;
+        let mut owner_sid = current_owner_sid()?;
+        let mut system_sid = local_system_sid()?;
+        let info = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+        let mut sd = read_security_descriptor(file, info)?;
+        let sd_ptr = sd.as_mut_ptr().cast();
+        verify_owner_sid(
+            sd_ptr,
+            user_sid.as_mut_ptr().cast(),
+            owner_sid.as_mut_ptr().cast(),
+        )?;
+        let dacl = extract_protected_dacl(sd_ptr)?;
+        verify_dacl_aces(
+            dacl,
+            user_sid.as_mut_ptr().cast(),
+            system_sid.as_mut_ptr().cast(),
+        )
+    }
+
+    fn extract_protected_dacl(sd_ptr: *mut core::ffi::c_void) -> io::Result<*const ACL> {
+        let mut control = 0u16;
+        let mut revision = 0u32;
+        check_win32(unsafe { GetSecurityDescriptorControl(sd_ptr, &mut control, &mut revision) })?;
+        if (control & SE_DACL_PRESENT) == 0 || (control & SE_DACL_PROTECTED) == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Profile entry does not have a protected DACL",
+            ));
+        }
+        let mut present = 0;
+        let mut defaulted = 0;
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        check_win32(unsafe {
+            GetSecurityDescriptorDacl(sd_ptr, &mut present, &mut dacl, &mut defaulted)
+        })?;
+        if present == 0 || dacl.is_null() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Profile entry has an unrestricted DACL",
+            ));
+        }
+        Ok(dacl)
+    }
+
+    fn verify_dacl_aces(dacl: *const ACL, user_sid: PSID, system_sid: PSID) -> io::Result<()> {
+        let mut size_info = ACL_SIZE_INFORMATION::default();
+        check_win32(unsafe {
+            GetAclInformation(
+                dacl,
+                (&mut size_info as *mut ACL_SIZE_INFORMATION).cast(),
+                std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+                AclSizeInformation,
+            )
+        })?;
+        for idx in 0..size_info.AceCount {
+            let mut ace_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+            check_win32(unsafe { GetAce(dacl, idx, &mut ace_ptr) })?;
+            verify_single_ace(ace_ptr, user_sid, system_sid)?;
+        }
+        Ok(())
+    }
+
+    fn verify_single_ace(
+        ace_ptr: *const core::ffi::c_void,
+        user_sid: PSID,
+        system_sid: PSID,
+    ) -> io::Result<()> {
+        let header = unsafe { *(ace_ptr.cast::<ACE_HEADER>()) };
+        if header.AceType != ACCESS_ALLOWED_ACE_TYPE {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Unexpected ACE type in profile DACL",
+            ));
+        }
+        let ace = unsafe { &*(ace_ptr.cast::<ACCESS_ALLOWED_ACE>()) };
+        let ace_sid: PSID = (&ace.SidStart as *const u32 as *mut u32).cast();
+        let allowed =
+            unsafe { EqualSid(ace_sid, user_sid) != 0 || EqualSid(ace_sid, system_sid) != 0 };
+        if !allowed {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Profile DACL grants access to another principal",
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::io::{Read, Write};
 
     #[test]
@@ -133,5 +1180,45 @@ mod tests {
             assert!(open_read(&link).is_err());
             assert!(create_temp(&link).is_err());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_dir_and_helpers_reject_hardlinks_and_operate_relative_to_handle() {
+        let dir = tempfile::tempdir().unwrap();
+        let root_path = dir.path().join("root");
+        let root = PrivateDir::open_or_create_root(&root_path).unwrap();
+        assert!(root.open_existing_lock(".lock").unwrap().is_none());
+        assert!(!root_path.join(".lock").exists());
+
+        let child = root.ensure_subdir("child").unwrap();
+        let mut tmp = child.create_temp(".tmp.1").unwrap();
+        tmp.write_all(b"payload").unwrap();
+        drop(tmp);
+        child.rename_entry(".tmp.1", "data.txt").unwrap();
+
+        let mut reader = child.open_read("data.txt").unwrap().unwrap();
+        let mut content = String::new();
+        reader.read_to_string(&mut content).unwrap();
+        assert_eq!(content, "payload");
+
+        let outside = dir.path().join("outside.txt");
+        fs::write(&outside, "secret").unwrap();
+        let linked = root_path.join("child").join("linked.txt");
+        fs::hard_link(&outside, &linked).unwrap();
+        assert!(child.open_read("linked.txt").is_err());
+        assert!(child.open_read_write("linked.txt").is_err());
+        assert!(open_read(&linked).is_err());
+        assert!(open_lock(&linked).is_err());
+        let info = child.inspect_entry(OsStr::new("linked.txt")).unwrap();
+        assert_eq!(info.kind, EntryKind::File);
+        assert_eq!(info.link_count, 2);
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "secret");
+
+        child.unlink_file(OsStr::new("linked.txt")).unwrap();
+        child.unlink_file(OsStr::new("data.txt")).unwrap();
+        drop(child);
+        root.remove_subdir("child").unwrap();
+        assert!(!root_path.join("child").exists());
     }
 }

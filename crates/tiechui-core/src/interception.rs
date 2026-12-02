@@ -1,6 +1,7 @@
 use futures::FutureExt;
 use std::collections::BTreeMap;
 use std::future::Future;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use futures::StreamExt;
@@ -21,6 +22,7 @@ pub(crate) struct Invoker {
     pub scheduler: Arc<ToolScheduler>,
     pub model: Option<(ModelId, Arc<dyn ModelProvider>)>,
     pub providers: BTreeMap<String, Arc<dyn ModelProvider>>,
+    pub session_path: Option<PathBuf>,
 }
 
 async fn stream_on(
@@ -45,6 +47,9 @@ impl ToolInvoker for Invoker {
     }
     async fn invoke(&self, call: ToolCall, ctx: ToolContext) -> ToolOutput {
         execute_call(&self.registry, &self.scheduler, call, ctx).await
+    }
+    fn session_path(&self) -> Option<PathBuf> {
+        self.session_path.clone()
     }
     fn model(&self) -> Option<ModelId> {
         self.model.as_ref().map(|(model, _)| model.clone())
@@ -261,6 +266,7 @@ mod tests {
             scheduler: Arc::new(ToolScheduler::default()),
             model: None,
             providers: BTreeMap::from([("beta".into(), Arc::from(provider))]),
+            session_path: None,
         };
         let request = || ModelRequest {
             disable_cache: true,
