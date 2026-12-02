@@ -267,7 +267,7 @@
           ]
         },
         "base_url": {
-          "description": "API root; `/v1` and the wire path are appended unless it ends with `#`. When absent, endpoint selection belongs to the provider implementation.",
+          "description": "API root; `/v1` (or `/v1beta` for `google-gemini`) and the wire path are appended unless it ends with `#`. When absent, endpoint selection belongs to the provider implementation.",
           "type": [
             "string",
             "null"
@@ -350,7 +350,8 @@
       "enum": [
         "anthropic-messages",
         "openai-completions",
-        "openai-responses"
+        "openai-responses",
+        "google-gemini"
       ]
     }
   }
