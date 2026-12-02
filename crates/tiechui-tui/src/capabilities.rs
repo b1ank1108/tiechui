@@ -39,6 +39,7 @@ pub enum Osc52Target {
     Screen,
 }
 
+/// Clipboard routing policy reserved for future native-clipboard write integration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClipboardMode {
     /// Local session where native clipboard and terminal belong to the same host.
@@ -115,6 +116,7 @@ impl TerminalCapabilities {
         self.is_ssh
     }
 
+    /// Reserved query indicating a VS Code devcontainer session (`REMOTE_CONTAINERS=true`).
     pub fn is_vscode_dev_container(&self) -> bool {
         self.is_vscode_dev_container
     }
@@ -127,10 +129,12 @@ impl TerminalCapabilities {
         self.osc52_target
     }
 
+    /// Reserved query returning the clipboard routing policy for this terminal session.
     pub fn clipboard_mode(&self) -> ClipboardMode {
         self.clipboard_mode
     }
 
+    /// Reserved query returning whether OSC 52 should take precedence over a host clipboard.
     pub fn prefers_osc52(&self) -> bool {
         matches!(
             self.clipboard_mode,

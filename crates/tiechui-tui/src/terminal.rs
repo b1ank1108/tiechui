@@ -273,7 +273,7 @@ mod probe_unix {
     };
 
     const MAX_PROBE_BYTES: usize = 1024;
-    const PROBE_TIMEOUT: Duration = Duration::from_millis(250);
+    const PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 
     struct NonBlockingFd<'a> {
         fd: BorrowedFd<'a>,
@@ -351,9 +351,9 @@ mod probe_unix {
         out: &mut impl Write,
         timeout: Duration,
     ) -> io::Result<Vec<u8>> {
-        let guard = NonBlockingFd::new(fd)?;
         out.write_all(b"\x1b[?u\x1b[?1007$p\x1b[c")?;
         out.flush()?;
+        let guard = NonBlockingFd::new(fd)?;
         let deadline = Instant::now() + timeout;
         let mut buf = Vec::new();
         loop {

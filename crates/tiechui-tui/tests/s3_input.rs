@@ -819,7 +819,10 @@ fn cjk_ime_commit_followed_by_enter_submits_without_inserting_newline() {
     let t1 = t0 + Duration::from_secs(1);
     let after_four = fast_chars(&mut app, "你好世界", t1);
     assert!(app.has_pending_paste_burst());
-    app.key_at(key(KeyCode::Enter), after_four + Duration::from_millis(30));
+    app.key_at(
+        key(KeyCode::Enter),
+        after_four + PasteBurst::recommended_active_flush_delay(),
+    );
     assert_eq!(
         ops(&mut app),
         [Op::UserInput {
