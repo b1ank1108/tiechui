@@ -15,7 +15,6 @@ const MAX_PLAUSIBLE_IMAGE_LIMIT: usize = 10_000;
 
 const PATH_ARG_KEYS: &[&str] = &["path", "file_path", "filePath", "image_path", "imagePath"];
 const ERROR_TOOL_IMAGE_PREFIX: &str = "Images from the error result of tool call ";
-const ATTACHMENT_TAG_OPEN: &str = "<attachment";
 
 const EXCLUDED_NON_MEDIA_PATTERNS: &[&str] = &[
     "prompt is too long",
@@ -23,21 +22,6 @@ const EXCLUDED_NON_MEDIA_PATTERNS: &[&str] = &[
     "context window",
     "context length",
     "maximum context",
-    "insufficient_quota",
-    "billing",
-    "spend limit",
-    "spending limit",
-    "credit balance",
-    "quota exceeded",
-    "content policy",
-    "content_policy",
-    "content_filter",
-    "safety policy",
-    "safety filter",
-    "moderation_blocked",
-    "moderation policy",
-    "usage policy",
-    "stop_reason: refusal",
     "tool schema",
     "invalid_tool",
     "invalid schema",
@@ -373,7 +357,8 @@ fn classify_media_rejection(error: &ProviderError) -> Option<MediaRejection> {
     if !matches!(
         error.kind,
         ErrorKind::InvalidRequest | ErrorKind::AmbiguousRequest
-    ) {
+    ) || tiechui_providers::is_terminal_rejection_message(&error.message)
+    {
         return None;
     }
     let lower = error.message.to_ascii_lowercase();
@@ -887,10 +872,7 @@ fn user_message_image_paths(
     if image_count == 0 {
         return Vec::new();
     }
-    if let Some(relocated) = relocated_error_tool_paths(message, image_count, tool_call_paths) {
-        return relocated;
-    }
-    attachment_image_paths(message, image_count)
+    relocated_error_tool_paths(message, image_count, tool_call_paths).unwrap_or_default()
 }
 
 fn relocated_error_tool_paths(
@@ -915,91 +897,6 @@ fn relocated_error_tool_paths(
         }
     }
     matched.then_some(paths)
-}
-
-fn attachment_image_paths(message: &Message, image_count: usize) -> Vec<Option<String>> {
-    let mut paths = Vec::new();
-    for block in &message.content {
-        let Content::Text { text, .. } = block else {
-            continue;
-        };
-        for attrs in parse_attachment_tags(text) {
-            if is_inline_image_attachment(&attrs)
-                && let Some(path) = attrs.get("path").filter(|p| !p.is_empty())
-            {
-                paths.push(Some(path.clone()));
-            }
-        }
-    }
-    if paths.len() == image_count {
-        paths
-    } else {
-        Vec::new()
-    }
-}
-
-fn is_inline_image_attachment(attrs: &HashMap<String, String>) -> bool {
-    if attrs.get("inline").map(String::as_str) != Some("true") {
-        return false;
-    }
-    let kind = attrs.get("kind").map(String::as_str);
-    let mime = attrs.get("mime").map(String::as_str).unwrap_or("");
-    kind == Some("image") || (kind.is_none() && mime.starts_with("image/"))
-}
-
-fn parse_attachment_tags(text: &str) -> Vec<HashMap<String, String>> {
-    let mut tags = Vec::new();
-    let mut from = 0;
-    while let Some(offset) = text[from..].find(ATTACHMENT_TAG_OPEN) {
-        let start = from + offset;
-        let Some(end_offset) = text[start..].find('>') else {
-            break;
-        };
-        let end = start + end_offset;
-        let after = start + ATTACHMENT_TAG_OPEN.len();
-        let next = text[after..].chars().next();
-        if next.is_some_and(|ch| ch == '>' || ch == '/' || ch.is_whitespace()) {
-            tags.push(parse_tag_attributes(&text[after..end]));
-        }
-        from = end + 1;
-    }
-    tags
-}
-
-fn parse_tag_attributes(source: &str) -> HashMap<String, String> {
-    let mut attrs = HashMap::new();
-    let mut pos = 0;
-    while let Some(eq_offset) = source[pos..].find("=\"") {
-        let eq = pos + eq_offset;
-        let value_start = eq + 2;
-        let Some(close_offset) = source[value_start..].find('"') else {
-            break;
-        };
-        let close = value_start + close_offset;
-        let name = attribute_name_before(source, pos, eq);
-        if !name.is_empty() {
-            attrs.insert(name.to_owned(), unescape_attr(&source[value_start..close]));
-        }
-        pos = close + 1;
-    }
-    attrs
-}
-
-fn attribute_name_before(source: &str, floor: usize, eq: usize) -> &str {
-    let bytes = source.as_bytes();
-    let mut start = eq;
-    while start > floor && (bytes[start - 1].is_ascii_lowercase() || bytes[start - 1] == b'_') {
-        start -= 1;
-    }
-    &source[start..eq]
-}
-
-fn unescape_attr(value: &str) -> String {
-    value
-        .replace("&quot;", "\"")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&amp;", "&")
 }
 
 fn apply_replacements(
@@ -1238,6 +1135,28 @@ mod tests {
     }
 
     #[test]
+    fn excludes_terminal_spend_and_policy_errors_even_with_image_terms() {
+        let terminal_with_image = [
+            "Org budget exceeded for image input",
+            "Org budget exceeded: could not process image",
+            "data_inspection_failed: invalid image",
+            "safety_policy violation on image_url",
+            "safety_policy violation: invalid image_url",
+            "spending limit reached while processing image",
+            "spend_limit reached: failed to decode image",
+            "invalid_prompt: bad image",
+            "hard_limit exceeded: too many images",
+        ];
+        for message in terminal_with_image {
+            assert_eq!(
+                classify_media_rejection(&err(ErrorKind::InvalidRequest, message)),
+                None,
+                "terminal rejection must not classify as media rejection: {message}"
+            );
+        }
+    }
+
+    #[test]
     fn lru_cache_evicts_least_recently_used_and_scopes_by_provider_and_model() {
         let cache = RejectedMediaCache::new(2);
         let m1 = model("openai", "gpt-5");
@@ -1279,7 +1198,7 @@ mod tests {
         let m = model("mock", "alpha");
         let original = vec![
             user(vec![
-                text("<attachment path=\"/tmp/shot.png\" inline=\"true\" kind=\"image\" />"),
+                text("check this screenshot"),
                 image("image/png", "BAD_USER_IMG"),
             ]),
             assistant_call("c1", "read", "assets/broken.png"),
@@ -1324,7 +1243,11 @@ mod tests {
         else {
             panic!("expected placeholder text for user image");
         };
-        assert!(user_note.contains("/tmp/shot.png"), "note={user_note}");
+        assert!(
+            user_note.starts_with("[Image omitted: provider rejected image"),
+            "note={user_note}"
+        );
+        assert!(user_note.contains("decode failed"), "note={user_note}");
 
         assert!(!fallback.advance_on_rejection(&rejection, &m, &cache));
         fallback.record_success(&m, &cache);

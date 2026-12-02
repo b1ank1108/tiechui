@@ -3404,8 +3404,9 @@ async fn submit_content(client: &mut Client, thread: &str, content: Value, deliv
 
 #[tokio::test]
 async fn the_last_skill_mentioned_opens_the_message_and_commands_run_as_prompts() {
+    const PNG_1X1: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
     let image = json!({"type": "image",
-        "source": {"type": "base64", "media_type": "image/png", "data": "aGk="}});
+        "source": {"type": "base64", "media_type": "image/png", "data": PNG_1X1}});
     let fixture = Fixture::new();
     write_skill_dirs(&fixture);
     let mut steps = listing_handshake();
@@ -3469,7 +3470,7 @@ async fn the_last_skill_mentioned_opens_the_message_and_commands_run_as_prompts(
         &mut client,
         &thread,
         json!([{"kind": "text", "text": "look at $review"},
-            {"kind": "image", "mime_type": "image/png", "data": "aGk="}]),
+            {"kind": "image", "mime_type": "image/png", "data": PNG_1X1}]),
         "follow_up",
     )
     .await;

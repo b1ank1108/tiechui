@@ -21,7 +21,7 @@ use tiechui_model::{
 };
 use tokio_util::sync::CancellationToken;
 
-pub use error::{ErrorKind, ProviderError};
+pub use error::{ErrorKind, ProviderError, is_terminal_rejection_message};
 pub use presets::{ModelPreset, apply_wire_defaults, default_thinking_for_wire, model_preset};
 pub use thinking::offered;
 use transport::client_builder;

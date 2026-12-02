@@ -310,6 +310,11 @@ fn ambiguous_request(error: &Value) -> bool {
     })
 }
 
+/// Reports whether an error message matches a terminal spend/quota limit or content-policy rejection.
+pub fn is_terminal_rejection_message(message: &str) -> bool {
+    is_terminal_rejection_text(&message.to_ascii_lowercase())
+}
+
 fn terminal_rejection(status: Option<u16>, error: &Value, message: &str) -> bool {
     if status == Some(402) {
         return true;
@@ -317,23 +322,17 @@ fn terminal_rejection(status: Option<u16>, error: &Value, message: &str) -> bool
     let error_type = error.get("type").and_then(Value::as_str).unwrap_or("");
     let error_code = error.get("code").and_then(Value::as_str).unwrap_or("");
     let text = format!("{error_type} {error_code} {message}").to_ascii_lowercase();
-    terminal_limit(&text) || content_policy_rejection(error_type, error_code, &text)
+    is_terminal_rejection_text(&text)
 }
 
-fn terminal_limit(text: &str) -> bool {
+fn is_terminal_rejection_text(lower: &str) -> bool {
     TERMINAL_LIMIT_PATTERNS
         .iter()
-        .any(|pattern| text.contains(pattern))
-}
-
-fn content_policy_rejection(error_type: &str, error_code: &str, text: &str) -> bool {
-    let matches_code = CONTENT_POLICY_CODES
-        .iter()
-        .any(|code| error_type.eq_ignore_ascii_case(code) || error_code.eq_ignore_ascii_case(code));
-    matches_code
-        || CONTENT_POLICY_PATTERNS
-            .iter()
-            .any(|pattern| text.contains(pattern))
+        .chain(CONTENT_POLICY_PATTERNS)
+        .any(|pattern| lower.contains(pattern))
+        || lower
+            .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
+            .any(|token| CONTENT_POLICY_CODES.contains(&token))
 }
 
 pub(crate) fn retry_after(headers: &HeaderMap, now: SystemTime) -> Option<Duration> {

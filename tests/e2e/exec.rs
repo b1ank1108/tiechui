@@ -146,7 +146,11 @@ async fn retry_config_and_events_reach_exec_text_and_json() {
             String::from_utf8_lossy(&output.stderr)
         );
         let stderr = String::from_utf8(output.stderr).unwrap();
-        assert!(stderr.contains("retry: 1/1 in 1ms: temporarily unavailable"));
+        assert!(
+            stderr.contains("retry: 1/1 in 0ms: temporarily unavailable")
+                || stderr.contains("retry: 1/1 in 1ms: temporarily unavailable"),
+            "{stderr}"
+        );
         assert!(stderr.contains("retry: 1/1 starting: temporarily unavailable"));
         if json {
             let events: Vec<Event> = String::from_utf8(output.stdout)

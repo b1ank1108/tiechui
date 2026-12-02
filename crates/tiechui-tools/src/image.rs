@@ -545,7 +545,7 @@ fn reencode_decoded(
 ) -> Result<ProcessedImage, ImageError> {
     let (width, height) = (image.width(), image.height());
     let converted_from = (source_mime == "image/bmp").then_some(source_mime);
-    if converted_from.is_some() {
+    if converted_from.is_some() && (!auto_resize || width.max(height) <= MAX_DIMENSION) {
         let png_bytes = encode_png(&image).ok_or(ImageError::ConvertFailed)?;
         if !auto_resize || !exceeds_inline_limits(width, height, png_bytes.len()) {
             return Ok(ProcessedImage {
@@ -892,5 +892,32 @@ mod tests {
             marker[0] > 200 && marker[1] < 50 && marker[2] < 50,
             "marker={marker:?}"
         );
+    }
+
+    #[test]
+    fn oversized_bmp_resizes_when_auto_resize_enabled_and_preserves_dimensions_when_disabled() {
+        let img: RgbImage = ImageBuffer::from_pixel(2200, 40, Rgb([10, 120, 220]));
+        let mut bmp = Cursor::new(Vec::new());
+        DynamicImage::ImageRgb8(img)
+            .write_to(&mut bmp, ImageFormat::Bmp)
+            .unwrap();
+        let bmp_bytes = bmp.into_inner();
+
+        let resized =
+            process_image_bytes(bmp_bytes.clone(), None, ProcessOptions::default()).unwrap();
+        assert_eq!(resized.converted_from, Some("image/bmp"));
+        assert!(resized.reencoded_for_limit);
+        let (out_w, out_h) = resized.output_dimensions.unwrap();
+        assert!(out_w <= MAX_DIMENSION && out_h <= MAX_DIMENSION);
+
+        let no_resize = ProcessOptions {
+            auto_resize: false,
+            ..ProcessOptions::default()
+        };
+        let converted = process_image_bytes(bmp_bytes, None, no_resize).unwrap();
+        assert_eq!(converted.mime_type, "image/png");
+        assert_eq!(converted.converted_from, Some("image/bmp"));
+        assert!(!converted.reencoded_for_limit);
+        assert_eq!(converted.output_dimensions, Some((2200, 40)));
     }
 }
