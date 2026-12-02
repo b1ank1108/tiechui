@@ -555,6 +555,12 @@ async fn all_restore_modes_keep_old_branch_and_refill_images_across_reload() {
         let mut h = Harness::with_contributions(
             vec![
                 reply(vec![Content::ToolCall(ToolCall {
+                    id: "read".into(),
+                    name: "read".into(),
+                    arguments: json!({"path":"@a.txt"}),
+                    opaque: None,
+                })]),
+                reply(vec![Content::ToolCall(ToolCall {
                     id: "write".into(),
                     name: "write".into(),
                     arguments: json!({"path":"@a.txt","content":"changed\n"}),
@@ -590,6 +596,7 @@ async fn all_restore_modes_keep_old_branch_and_refill_images_across_reload() {
             delivery: InputDelivery::FollowUp,
         })
         .await;
+        h.request().await;
         h.request().await;
         h.request().await;
         h.end(TurnStatus::Completed).await;

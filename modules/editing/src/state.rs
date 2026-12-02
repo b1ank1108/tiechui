@@ -76,6 +76,47 @@ struct Inner {
     generation: u64,
     files: VecDeque<Observation>,
 }
+impl Inner {
+    fn find_observation(&self, version: &Version) -> Option<&Observation> {
+        self.files
+            .iter()
+            .rev()
+            .find(|o| o.version.key == version.key)
+            .or_else(|| {
+                self.files
+                    .iter()
+                    .rev()
+                    .find(|o| o.version.target == version.target)
+            })
+    }
+}
+
+fn refresh_target_aliases(
+    files: &mut VecDeque<Observation>,
+    version: &Version,
+    new_hash: Option<&[u8]>,
+    mutated: bool,
+) {
+    for other in files.iter_mut() {
+        if other.version.target != version.target {
+            continue;
+        }
+        let changed = mutated
+            || other.version.stamp != version.stamp
+            || other
+                .hash
+                .as_deref()
+                .zip(new_hash)
+                .is_some_and(|(a, b)| a != b);
+        if changed {
+            other.version.stamp = version.stamp.clone();
+            other.views.clear();
+            other.hash = new_hash.map(ToOwned::to_owned);
+        } else if other.hash.is_none() {
+            other.hash = new_hash.map(ToOwned::to_owned);
+        }
+    }
+}
 
 /// Session-local evidence. This is not a permission grant or a cross-process lock.
 #[derive(Default)]
@@ -115,6 +156,7 @@ impl EditingState {
         call_id: Option<String>,
         retain: bool,
     ) {
+        let mutated = call_id.is_none();
         let text = logical(text);
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if generation != inner.generation {
@@ -144,10 +186,12 @@ impl EditingState {
         {
             views.remove(0);
         }
+        let new_hash = full.then(|| hash(&text));
+        refresh_target_aliases(&mut inner.files, &version, new_hash.as_deref(), mutated);
         inner.files.push_back(Observation {
             version,
             views,
-            hash: full.then(|| hash(&text)),
+            hash: new_hash,
         });
         while inner.files.len() > 128
             || inner
@@ -161,10 +205,22 @@ impl EditingState {
             inner.files.pop_front();
         }
     }
-    pub(crate) fn check(&self, version: &Version, text: &str) -> Result<Vec<String>, ToolError> {
+    pub(crate) fn check(
+        &self,
+        version: &Version,
+        text: &str,
+        require_observation: bool,
+    ) -> Result<Vec<String>, ToolError> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(old) = inner.files.iter().find(|o| o.version.key == version.key) else {
-            return Ok(Vec::new());
+        let Some(old) = inner.find_observation(version) else {
+            return if require_observation {
+                Err(ToolError(format!(
+                    "File has not been read yet: {}. No changes were written. Call read on the file before overwriting it with write.",
+                    version.key.display()
+                )))
+            } else {
+                Ok(Vec::new())
+            };
         };
         if old.version.target != version.target
             || old.hash.as_ref().map_or_else(
@@ -203,7 +259,19 @@ mod tests {
             Some("old".into()),
             true,
         );
-        assert!(state.check(&version, "different").unwrap().is_empty());
+        assert!(
+            state
+                .check(&version, "different", false)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            state
+                .check(&version, "different", true)
+                .unwrap_err()
+                .0
+                .contains("not been read")
+        );
         let generation = state.generation();
         state.record(
             version.clone(),
@@ -223,14 +291,19 @@ mod tests {
         );
         state.retain_visible_reads(&BTreeMap::from([("new".into(), "first\nsecond".into())]));
         assert_eq!(
-            state.check(&version, "first\nsecond").unwrap(),
+            state.check(&version, "first\nsecond", true).unwrap(),
             ["first\nsecond"]
         );
         state.retain_visible_reads(&BTreeMap::new());
-        assert!(state.check(&version, "first\nsecond").unwrap().is_empty());
         assert!(
             state
-                .check(&version, "changed")
+                .check(&version, "first\nsecond", true)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            state
+                .check(&version, "changed", true)
                 .unwrap_err()
                 .0
                 .contains("changed since it was read")

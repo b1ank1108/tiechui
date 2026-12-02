@@ -1893,7 +1893,11 @@ CASES = {
     "goal": (goal, lambda: [Reply(tools=[("get_goal", {})]), Reply("GOAL_FIRST"), Reply(tools=[("get_goal", {})]), Reply("GOAL_SECOND"), Reply(tools=[("update_goal", {"status": "complete"})]), Reply("GOAL_FINISHED")]),
     "goal-pause": (goal_pause, lambda: [Reply(tools=[("get_goal", {})]), Reply("GOAL_FIRST"), Reply("GOAL_CONTINUING", hold=True)]),
     "scheduled": (scheduled, lambda: [Reply("LOOP_RAN"), Reply(tools=[("cron_create", {"cron": "7 9 * * *", "prompt": "DURABLE_PROMPT", "durable": True})]), Reply("DURABLE_DONE")]),
-    "rewind": (rewind, lambda: [Reply(tools=[("write", {"path": "@rewind.txt", "content": "changed\n"})]), Reply("REWIND_EDIT_DONE")]),
+    "rewind": (rewind, lambda: [
+        Reply(tools=[("read", {"path": "@rewind.txt"})]),
+        Reply(tools=[("write", {"path": "@rewind.txt", "content": "changed\n"})]),
+        Reply("REWIND_EDIT_DONE"),
+    ]),
     "context": (context, lambda: [Reply("CONTEXT_DONE", usage=1000)]),
     "ask-cancelled": (ask_cancelled, lambda: [Reply(tools=[("request_user_input", {"questions": [
         {"id": "notes", "header": "Details", "question": "What should we consider?"}

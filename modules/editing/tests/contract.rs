@@ -703,3 +703,252 @@ fn previews_show_the_file_a_write_or_edit_would_leave() {
         None
     );
 }
+
+#[tokio::test]
+async fn write_requires_prior_observation_for_existing_files_only() {
+    let directory = tempfile::tempdir().unwrap();
+    let cwd = directory.path();
+    let mut registry = ToolRegistry::default();
+    let state = register(&mut registry).unwrap();
+    let ctx = context(cwd);
+
+    let existing = cwd.join("existing.txt");
+    fs::write(&existing, "original\n").unwrap();
+    let err = run(
+        &registry,
+        &ctx,
+        "write",
+        json!({"path":"existing.txt","content":"blind overwrite"}),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.0.contains("not been read"), "{}", err.0);
+    assert!(err.0.contains("read"), "{}", err.0);
+    assert_eq!(fs::read_to_string(&existing).unwrap(), "original\n");
+
+    let empty = cwd.join("empty.txt");
+    fs::write(&empty, "").unwrap();
+    let err = run(
+        &registry,
+        &ctx,
+        "write",
+        json!({"path":"empty.txt","content":"filled"}),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.0.contains("not been read"), "{}", err.0);
+    assert_eq!(fs::read_to_string(&empty).unwrap(), "");
+
+    let created = cwd.join("sub/new.txt");
+    run(
+        &registry,
+        &ctx,
+        "write",
+        json!({"path":"sub/new.txt","content":"v1"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(fs::read_to_string(&created).unwrap(), "v1");
+    run(
+        &registry,
+        &ctx,
+        "write",
+        json!({"path":"sub/new.txt","content":"v2"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(fs::read_to_string(&created).unwrap(), "v2");
+
+    run(&registry, &ctx, "read", json!({"path":"existing.txt"}))
+        .await
+        .unwrap();
+    run(
+        &registry,
+        &ctx,
+        "write",
+        json!({"path":"existing.txt","content":"updated\n"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(fs::read_to_string(&existing).unwrap(), "updated\n");
+
+    run(&registry, &ctx, "read", json!({"path":"empty.txt"}))
+        .await
+        .unwrap();
+    run(
+        &registry,
+        &ctx,
+        "write",
+        json!({"path":"empty.txt","content":"filled"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(fs::read_to_string(&empty).unwrap(), "filled");
+
+    let partial = cwd.join("partial.txt");
+    fs::write(&partial, "line1\nline2\nline3\n").unwrap();
+    run(
+        &registry,
+        &ctx,
+        "read",
+        json!({"path":"partial.txt","limit":1}),
+    )
+    .await
+    .unwrap();
+    run(
+        &registry,
+        &ctx,
+        "write",
+        json!({"path":"partial.txt","content":"after partial\n"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(fs::read_to_string(&partial).unwrap(), "after partial\n");
+
+    fs::write(&partial, "line1\nline2\n").unwrap();
+    run(
+        &registry,
+        &ctx,
+        "read",
+        json!({"path":"partial.txt","limit":1}),
+    )
+    .await
+    .unwrap();
+    fs::write(&partial, "externally modified partial file\n").unwrap();
+    let err = run(
+        &registry,
+        &ctx,
+        "write",
+        json!({"path":"partial.txt","content":"clobber"}),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.0.contains("changed since it was read"), "{}", err.0);
+    assert_eq!(
+        fs::read_to_string(&partial).unwrap(),
+        "externally modified partial file\n"
+    );
+
+    run(&registry, &ctx, "read", json!({"path":"existing.txt"}))
+        .await
+        .unwrap();
+    fs::write(&existing, "external edit\n").unwrap();
+    let err = run(
+        &registry,
+        &ctx,
+        "write",
+        json!({"path":"existing.txt","content":"clobber"}),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.0.contains("changed since it was read"), "{}", err.0);
+    assert_eq!(fs::read_to_string(&existing).unwrap(), "external edit\n");
+
+    run(&registry, &ctx, "read", json!({"path":"existing.txt"}))
+        .await
+        .unwrap();
+    state.clear();
+    let err = run(
+        &registry,
+        &ctx,
+        "write",
+        json!({"path":"existing.txt","content":"after clear"}),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.0.contains("not been read"), "{}", err.0);
+    assert_eq!(fs::read_to_string(&existing).unwrap(), "external edit\n");
+    run(&registry, &ctx, "read", json!({"path":"existing.txt"}))
+        .await
+        .unwrap();
+    run(
+        &registry,
+        &ctx,
+        "write",
+        json!({"path":"existing.txt","content":"after reread"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(fs::read_to_string(&existing).unwrap(), "after reread");
+
+    let edited = cwd.join("edited.txt");
+    fs::write(&edited, "before\n").unwrap();
+    run(
+        &registry,
+        &ctx,
+        "edit",
+        json!({"path":"edited.txt","edits":[{"oldText":"before","newText":"after"}]}),
+    )
+    .await
+    .unwrap();
+    run(
+        &registry,
+        &ctx,
+        "write",
+        json!({"path":"edited.txt","content":"rewritten\n"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(fs::read_to_string(&edited).unwrap(), "rewritten\n");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn write_tracks_observation_across_symlink_aliases() {
+    use std::os::unix::fs::symlink;
+    let directory = tempfile::tempdir().unwrap();
+    let cwd = directory.path();
+    let mut registry = ToolRegistry::default();
+    register(&mut registry).unwrap();
+    let ctx = context(cwd);
+
+    let real = cwd.join("real.txt");
+    fs::write(&real, "initial\n").unwrap();
+    symlink("real.txt", cwd.join("alias.txt")).unwrap();
+
+    let err = run(
+        &registry,
+        &ctx,
+        "write",
+        json!({"path":"alias.txt","content":"blind"}),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.0.contains("not been read"), "{}", err.0);
+    assert_eq!(fs::read_to_string(&real).unwrap(), "initial\n");
+
+    run(&registry, &ctx, "read", json!({"path":"alias.txt"}))
+        .await
+        .unwrap();
+    run(
+        &registry,
+        &ctx,
+        "write",
+        json!({"path":"real.txt","content":"via real\n"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(fs::read_to_string(&real).unwrap(), "via real\n");
+
+    run(
+        &registry,
+        &ctx,
+        "write",
+        json!({"path":"alias.txt","content":"via alias\n"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(fs::read_to_string(&real).unwrap(), "via alias\n");
+
+    fs::write(&real, "external\n").unwrap();
+    let err = run(
+        &registry,
+        &ctx,
+        "write",
+        json!({"path":"alias.txt","content":"clobber"}),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.0.contains("changed since it was read"), "{}", err.0);
+    assert_eq!(fs::read_to_string(&real).unwrap(), "external\n");
+}

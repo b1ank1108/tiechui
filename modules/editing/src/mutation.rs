@@ -412,7 +412,7 @@ pub(crate) fn run(
     })?;
     let generation = state.generation();
     let views = if let Some(bytes) = &snapshot.bytes {
-        state.check(&version(&path)?, &String::from_utf8_lossy(bytes))?
+        state.check(&version(&path)?, &String::from_utf8_lossy(bytes), !is_edit)?
     } else {
         Vec::new()
     };
