@@ -74,9 +74,10 @@ pub(crate) fn tiechui_homes(home: Option<&Path>, cwd: &Path) -> Vec<NormalizedPa
     let Some(home) = home else {
         return Vec::new();
     };
-    let lexical = crate::path::normalize(&cwd.join(home));
+    let joined = cwd.join(home);
+    let lexical = crate::path::normalize(&joined);
     let mut roots = vec![NormalizedPath::from_path(&lexical)];
-    if let Ok(canonical) = crate::path::canonical(&lexical) {
+    if let Ok(canonical) = crate::path::canonical(&joined) {
         let normalized = NormalizedPath::from_path(&canonical);
         if !roots.contains(&normalized) {
             roots.push(normalized);
@@ -94,7 +95,7 @@ pub(crate) fn protected(
     if access.direction == "read" {
         return false;
     }
-    let inside_root = crate::path::starts_with_nfc(&access.canonical, root);
+    let inside_root = crate::path::starts_with_verified(&access.canonical, root);
     [&access.lexical, &access.canonical]
         .into_iter()
         .any(|candidate| matches_candidate(candidate, inside_root, root, cwd, tiechui_homes))
@@ -143,7 +144,7 @@ fn scoped(
     if !isolatable(root, tiechui_homes) {
         return Scoped::Unscoped;
     }
-    if let Some(rel) = crate::path::strip_prefix_nfc(path, root) {
+    if let Some(rel) = crate::path::strip_prefix_verified(path, root) {
         return Scoped::Relative {
             base: NormalizedPath::from_path(root),
             rel,
@@ -164,18 +165,20 @@ fn symlinked_relative(
     cwd: &Path,
     tiechui_homes: &[NormalizedPath],
 ) -> Option<(PathBuf, PathBuf)> {
+    let real = crate::path::canonical(cwd).ok()?;
     let cwd = crate::path::normalize(cwd);
-    let real = crate::path::canonical(&cwd).ok()?;
-    let cwd_rel = crate::path::strip_prefix_nfc(&real, root)?;
+    let cwd_rel = crate::path::strip_prefix_verified(&real, root)?;
     let lexical_root = strip_suffix(&cwd, &cwd_rel)?;
     if !crate::path::canonical(&lexical_root)
         .ok()
-        .is_some_and(|resolved| crate::path::path_eq_nfc(&resolved, root))
+        .is_some_and(|resolved| {
+            resolved == root || crate::path::same_path_identity(&resolved, root)
+        })
         || !isolatable(&lexical_root, tiechui_homes)
     {
         return None;
     }
-    let rel = crate::path::strip_prefix_nfc(path, &lexical_root)?;
+    let rel = crate::path::strip_prefix_verified(path, &lexical_root)?;
     Some((lexical_root, rel))
 }
 
@@ -466,13 +469,33 @@ mod tests {
             "write",
         )
         .unwrap();
-        assert!(!nfd_interior.outside(&nfc_scratch, &nfc_scratch));
-        assert!(!protected(
-            &nfd_interior,
-            &nfc_scratch,
-            &nfc_scratch,
-            &nfc_homes
-        ));
+        if crate::path::same_path_identity(&nfd_home, &nfc_home) {
+            assert!(!nfd_interior.outside(&nfc_scratch, &nfc_scratch));
+            assert!(!protected(
+                &nfd_interior,
+                &nfc_scratch,
+                &nfc_scratch,
+                &nfc_homes
+            ));
+        } else {
+            assert!(nfd_interior.outside(&nfc_scratch, &nfc_scratch));
+            std::fs::create_dir_all(nfd_home.join("scratch/default")).unwrap();
+            let distinct_interior = Access::new(
+                nfd_home.join("scratch/default/note.txt").to_str().unwrap(),
+                &nfc_scratch,
+                &root,
+                Some("write"),
+                "write",
+            )
+            .unwrap();
+            assert!(distinct_interior.outside(&nfc_scratch, &nfc_scratch));
+            assert!(protected(
+                &distinct_interior,
+                &nfc_scratch,
+                &nfc_scratch,
+                &nfc_homes
+            ));
+        }
         let nfd_state = Access::new(
             nfd_home.join("state/pwn.txt").to_str().unwrap(),
             &nfc_scratch,

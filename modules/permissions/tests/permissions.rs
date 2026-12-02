@@ -2697,15 +2697,7 @@ async fn nfc_tiechui_home_scratch_allows_nfd_interior_write_and_still_protects_n
     std::fs::create_dir_all(&user_home).unwrap();
     std::fs::create_dir_all(&scratch).unwrap();
 
-    let prompter = Arc::new(Prompter::default());
-    let module = PermissionsModule::with_requester(scratch.clone(), user_home, prompter.clone())
-        .with_tiechui_home(nfc_home)
-        .with_mode(PermissionMode::Rules);
-    let config = rules(json!([
-        rule("write", "*", "allow"),
-        rule("external_directory_write", "*", "deny"),
-    ]));
-    let registry = Registry::from_modules(&[&module], &config).unwrap();
+    let (registry, prompter) = write_external_deny_registry(&scratch, &user_home, Some(&nfc_home));
     let interceptor = &registry.interceptors()[0].interceptor;
 
     let interior = ToolCall {
@@ -2714,14 +2706,28 @@ async fn nfc_tiechui_home_scratch_allows_nfd_interior_write_and_still_protects_n
         arguments: json!({"path": nfd_home.join("scratch/default/note.txt")}),
         opaque: None,
     };
-    assert_eq!(
-        interceptor
-            .before(&interior, test_ctx(&scratch, "nfc-scratch"))
-            .await
-            .unwrap(),
-        BeforeToolCall::Allow
-    );
-    assert_eq!(prompter.requests.lock().unwrap().len(), 0);
+    if same_dir_identity(&nfd_home, &nfc_home) {
+        assert_eq!(
+            interceptor
+                .before(&interior, test_ctx(&scratch, "nfc-scratch"))
+                .await
+                .unwrap(),
+            BeforeToolCall::Allow
+        );
+        assert_eq!(prompter.requests.lock().unwrap().len(), 0);
+    } else {
+        std::fs::create_dir_all(nfd_home.join("scratch/default")).unwrap();
+        let interior_reason = denied(
+            interceptor
+                .before(&interior, test_ctx(&scratch, "nfc-scratch"))
+                .await
+                .unwrap(),
+        );
+        assert!(
+            interior_reason.contains("'external_directory_write'"),
+            "{interior_reason}"
+        );
+    }
 
     let state_write = ToolCall {
         id: "nfd-state".into(),
@@ -2773,4 +2779,407 @@ async fn approval_request_propagates_turn_id_from_execution_scope() {
     let requests = f.prompter.requests.lock().unwrap();
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].turn_id, TurnId("side-42".into()));
+}
+
+#[tokio::test]
+async fn unresolved_bash_output_redirects_require_approval_while_safe_sinks_stay_readonly() {
+    let f = Fixture::new(None);
+    for command in [
+        "cat a.txt 2>&1",
+        "cat a.txt >&2",
+        "cat a.txt 2>&-",
+        "cat a.txt 2>/dev/null",
+        "cat a.txt >/dev/null",
+        "cat a.txt &>/dev/null",
+        "cat a.txt >/dev/stdout",
+        "cat a.txt 2>/dev/stderr",
+    ] {
+        assert_eq!(f.bash(command).await, BeforeToolCall::Allow, "{command}");
+    }
+    assert_eq!(f.asks(), 0);
+
+    let unresolved = [
+        r#"cat a.txt > "$OUT""#,
+        r#"cat a.txt >> "${DIR}/x""#,
+        r#"cat a.txt > "$(echo x)""#,
+        r#"cat a.txt > $(echo x)"#,
+        r#"cat a.txt &> "$LOG""#,
+        r#"cat a.txt &>> "$LOG""#,
+        r#"cat a.txt >| "$OUT""#,
+        r#"cat a.txt <> "$OUT""#,
+        r#"cat a.txt >& "$OUT""#,
+        r#"cat a.txt > >(tee out.txt)"#,
+    ];
+    for command in unresolved {
+        let before = f.asks();
+        denied(f.bash(command).await);
+        assert_eq!(f.asks(), before + 1, "{command}");
+        let requests = f.prompter.requests.lock().unwrap();
+        assert_eq!(
+            requests.last().unwrap().matched_pattern.as_deref(),
+            Some("<unresolved-write-redirect>"),
+            "{command}"
+        );
+    }
+    let before = f.asks();
+    denied(f.bash("cat a.txt &> 1").await);
+    assert_eq!(f.asks(), before + 1, "cat a.txt &> 1");
+
+    let headless =
+        PermissionsModule::headless(f.cwd.clone(), f.home.clone(), HeadlessPolicy::Unavailable);
+    let registry = Registry::from_modules(&[&headless], &ModuleConfig::default()).unwrap();
+    let call = ToolCall {
+        id: "headless-redir".into(),
+        name: "bash".into(),
+        arguments: json!({"command": r#"cat a.txt > "$OUT""#}),
+        opaque: None,
+    };
+    let reason = denied(
+        registry.interceptors()[0]
+            .interceptor
+            .before(&call, test_ctx(&f.cwd, "headless-redir"))
+            .await
+            .unwrap(),
+    );
+    assert!(reason.contains("<unresolved-write-redirect>"), "{reason}");
+
+    let f_cat = Fixture::new(Some(json!([rule("bash", "cat *", "allow")])));
+    assert_eq!(f_cat.bash("cat a.txt 2>&1").await, BeforeToolCall::Allow);
+    assert_eq!(
+        f_cat.bash("cat a.txt 2>/dev/null").await,
+        BeforeToolCall::Allow
+    );
+    assert_eq!(f_cat.asks(), 0);
+    for command in [r#"cat a.txt > "$OUT""#, r#"cat a.txt &> "$LOG""#] {
+        let before = f_cat.asks();
+        denied(f_cat.bash(command).await);
+        assert_eq!(f_cat.asks(), before + 1, "{command}");
+    }
+
+    let f_session = Fixture::new(None);
+    *f_session.prompter.decision.lock().unwrap() = Some(ApprovalDecision::AllowSession {
+        both_directions: false,
+    });
+    assert_eq!(
+        f_session.bash("cat a.txt > out.txt").await,
+        BeforeToolCall::Allow
+    );
+    *f_session.prompter.decision.lock().unwrap() = Some(ApprovalDecision::Deny {
+        reason: Some("blocked".into()),
+    });
+    let before = f_session.asks();
+    denied(f_session.bash(r#"cat a.txt > "$OUT""#).await);
+    assert_eq!(f_session.asks(), before + 1);
+}
+
+#[tokio::test]
+async fn unicode_whitespace_aliases_never_grant_allow_rules() {
+    let f = Fixture::new(Some(json!([
+        allow(),
+        rule("path_write", "*", "deny"),
+        rule("path_write", "safe file.txt", "allow"),
+    ])));
+    assert_eq!(
+        f.bash("printf hi > 'safe file.txt'").await,
+        BeforeToolCall::Allow
+    );
+    for command in [
+        "printf hi > 'safe\u{00a0}file.txt'",
+        "touch 'safe\u{202f}file.txt'",
+    ] {
+        let reason = denied(f.bash(command).await);
+        assert!(reason.contains("Denied by policy"), "{command}: {reason}");
+    }
+    assert_eq!(f.asks(), 0);
+
+    let f = Fixture::new(Some(json!([
+        allow(),
+        rule("path_write", "my dir/*", "deny"),
+        rule("path_write", "my dir/safe file.txt", "allow"),
+    ])));
+    assert_eq!(
+        f.bash("printf hi > 'my dir/safe file.txt'").await,
+        BeforeToolCall::Allow
+    );
+    for command in [
+        "printf hi > 'my\u{00a0}dir/safe\u{00a0}file.txt'",
+        "printf hi > 'my dir/safe\u{00a0}file.txt'",
+    ] {
+        let reason = denied(f.bash(command).await);
+        assert!(reason.contains("Denied by policy"), "{command}: {reason}");
+    }
+    assert_eq!(f.asks(), 0);
+
+    let f = Fixture::new(Some(json!([
+        allow(),
+        rule("path_write", "secret file.txt", "deny"),
+    ])));
+    let reason = denied(f.bash("printf hi > 'secret\u{00a0}file.txt'").await);
+    assert!(reason.contains("Denied by policy"), "{reason}");
+    assert_eq!(f.asks(), 0);
+
+    let f = Fixture::new(Some(json!([
+        rule("read", "*", "allow"),
+        rule("path_read", "secret file.txt", "ask"),
+    ])));
+    denied(f.bash("cat 'secret\u{00a0}file.txt'").await);
+    assert_eq!(f.asks(), 1);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn custom_tiechui_home_with_symlink_and_parent_dir_protects_real_target() {
+    let base = tempfile::tempdir().unwrap();
+    let root = base.path().canonicalize().unwrap();
+    let work = root.join("work");
+    let user_home = root.join("user-home");
+    let real_home = root.join("real-home");
+    let nested = real_home.join("nested");
+    let links = root.join("links");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::create_dir_all(&user_home).unwrap();
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::create_dir_all(&links).unwrap();
+    std::os::unix::fs::symlink(&nested, links.join("link_dir")).unwrap();
+
+    let prompter = Arc::new(Prompter::default());
+    let module = PermissionsModule::with_requester(work.clone(), user_home.clone(), prompter)
+        .with_tiechui_home(links.join("link_dir/.."))
+        .with_mode(PermissionMode::Auto);
+    let registry = Registry::from_modules(&[&module], &rules(json!([allow()]))).unwrap();
+    let interceptor = &registry.interceptors()[0].interceptor;
+
+    for (name, arguments) in [
+        ("write", json!({"path": real_home.join("config.toml")})),
+        ("write", json!({"path": real_home.join("state/test.txt")})),
+        (
+            "bash",
+            json!({"command": format!("printf hi > '{}'", real_home.join("state/out.txt").display())}),
+        ),
+    ] {
+        let reason = denied(
+            interceptor
+                .before(
+                    &ToolCall {
+                        id: name.into(),
+                        name: name.into(),
+                        arguments,
+                        opaque: None,
+                    },
+                    test_ctx(&work, "symlink-parent-home"),
+                )
+                .await
+                .unwrap(),
+        );
+        assert!(reason.contains("'protected_path'"), "{name}: {reason}");
+    }
+
+    assert_eq!(
+        interceptor
+            .before(
+                &ToolCall {
+                    id: "plans".into(),
+                    name: "write".into(),
+                    arguments: json!({"path": real_home.join("plans/p.md")}),
+                    opaque: None,
+                },
+                test_ctx(&work, "symlink-parent-home"),
+            )
+            .await
+            .unwrap(),
+        BeforeToolCall::Allow
+    );
+
+    let future_module =
+        PermissionsModule::with_requester(work.clone(), user_home, Arc::new(Prompter::default()))
+            .with_tiechui_home(links.join("link_dir/../future-home"))
+            .with_mode(PermissionMode::Auto);
+    let future_registry =
+        Registry::from_modules(&[&future_module], &rules(json!([allow()]))).unwrap();
+    let future_reason = denied(
+        future_registry.interceptors()[0]
+            .interceptor
+            .before(
+                &ToolCall {
+                    id: "future".into(),
+                    name: "write".into(),
+                    arguments: json!({"path": real_home.join("future-home/config.toml")}),
+                    opaque: None,
+                },
+                test_ctx(&work, "future-home"),
+            )
+            .await
+            .unwrap(),
+    );
+    assert!(
+        future_reason.contains("'protected_path'"),
+        "{future_reason}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn symlink_followed_by_parent_dir_resolves_real_target_for_bash_and_write() {
+    let f = Fixture::new(Some(json!([allow(), rule("path_write", "sub/*", "deny")])));
+    let nested = f.cwd.join("sub/nested");
+    std::fs::create_dir_all(&nested).unwrap();
+    std::os::unix::fs::symlink(&nested, f.cwd.join("link_dir")).unwrap();
+
+    for (tool, args) in [
+        ("bash", json!({"command": "echo x > link_dir/../.env"})),
+        ("write", json!({"path": "link_dir/../.env", "content": "x"})),
+        (
+            "bash",
+            json!({"command": "echo x > link_dir/../secret.txt"}),
+        ),
+        (
+            "write",
+            json!({"path": "link_dir/../secret.txt", "content": "x"}),
+        ),
+    ] {
+        let reason = denied(f.call(tool, args).await);
+        assert!(reason.contains("Denied by policy"), "{tool}: {reason}");
+    }
+    assert_eq!(f.asks(), 0);
+
+    let f_out = Fixture::new(Some(json!([
+        allow(),
+        rule("external_directory_write", "*", "deny"),
+    ])));
+    let outside_dir = tempfile::tempdir().unwrap();
+    let outside_nested = outside_dir.path().canonicalize().unwrap().join("nested");
+    std::fs::create_dir_all(&outside_nested).unwrap();
+    std::os::unix::fs::symlink(&outside_nested, f_out.cwd.join("out_link")).unwrap();
+
+    for (tool, args) in [
+        ("bash", json!({"command": "echo x > out_link/../pwn.txt"})),
+        (
+            "write",
+            json!({"path": "out_link/../pwn.txt", "content": "x"}),
+        ),
+    ] {
+        let reason = denied(f_out.call(tool, args).await);
+        assert!(
+            reason.contains("Denied by policy") && reason.contains("'external_directory_write'"),
+            "{tool}: {reason}"
+        );
+    }
+    assert_eq!(f_out.asks(), 0);
+}
+
+#[cfg(unix)]
+fn same_dir_identity(a: &std::path::Path, b: &std::path::Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(ma), Ok(mb)) => ma.dev() == mb.dev() && ma.ino() == mb.ino(),
+        _ => false,
+    }
+}
+
+#[cfg(not(unix))]
+fn same_dir_identity(a: &std::path::Path, b: &std::path::Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+fn write_external_deny_registry(
+    cwd: &std::path::Path,
+    user_home: &std::path::Path,
+    tiechui_home: Option<&std::path::Path>,
+) -> (Registry, Arc<Prompter>) {
+    let prompter = Arc::new(Prompter::default());
+    let mut module = PermissionsModule::with_requester(
+        cwd.to_path_buf(),
+        user_home.to_path_buf(),
+        prompter.clone(),
+    )
+    .with_mode(PermissionMode::Rules);
+    if let Some(home) = tiechui_home {
+        module = module.with_tiechui_home(home);
+    }
+    let config = rules(json!([
+        rule("write", "*", "allow"),
+        rule("external_directory_write", "*", "deny"),
+    ]));
+    let registry = Registry::from_modules(&[&module], &config).unwrap();
+    (registry, prompter)
+}
+
+#[tokio::test]
+async fn workspace_containment_distinguishes_same_dir_aliases_from_distinct_siblings() {
+    let base = tempfile::tempdir().unwrap();
+    let root = base.path().canonicalize().unwrap();
+    let user_home = root.join("user-home");
+    let work = root.join("Caf\u{00e9}-work");
+    let nfd_work = root.join("Cafe\u{0301}-work");
+    let sibling = root.join("other-work");
+    std::fs::create_dir_all(&user_home).unwrap();
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::create_dir_all(&sibling).unwrap();
+
+    let (registry, _prompter) = write_external_deny_registry(&work, &user_home, None);
+    let interceptor = &registry.interceptors()[0].interceptor;
+
+    let sibling_call = ToolCall {
+        id: "sibling".into(),
+        name: "write".into(),
+        arguments: json!({"path": sibling.join("note.txt")}),
+        opaque: None,
+    };
+    let sibling_reason = denied(
+        interceptor
+            .before(&sibling_call, test_ctx(&work, "containment"))
+            .await
+            .unwrap(),
+    );
+    assert!(
+        sibling_reason.contains("'external_directory_write'"),
+        "{sibling_reason}"
+    );
+
+    #[cfg(unix)]
+    {
+        let alias = root.join("work-alias");
+        std::os::unix::fs::symlink(&work, &alias).unwrap();
+        let alias_call = ToolCall {
+            id: "alias".into(),
+            name: "write".into(),
+            arguments: json!({"path": "note.txt"}),
+            opaque: None,
+        };
+        assert_eq!(
+            interceptor
+                .before(&alias_call, test_ctx(&alias, "containment"))
+                .await
+                .unwrap(),
+            BeforeToolCall::Allow
+        );
+    }
+
+    let nfd_call = ToolCall {
+        id: "nfd".into(),
+        name: "write".into(),
+        arguments: json!({"path": nfd_work.join("note.txt")}),
+        opaque: None,
+    };
+    if same_dir_identity(&nfd_work, &work) {
+        assert_eq!(
+            interceptor
+                .before(&nfd_call, test_ctx(&work, "containment"))
+                .await
+                .unwrap(),
+            BeforeToolCall::Allow
+        );
+    } else {
+        std::fs::create_dir_all(&nfd_work).unwrap();
+        let reason = denied(
+            interceptor
+                .before(&nfd_call, test_ctx(&work, "containment"))
+                .await
+                .unwrap(),
+        );
+        assert!(reason.contains("'external_directory_write'"), "{reason}");
+    }
 }

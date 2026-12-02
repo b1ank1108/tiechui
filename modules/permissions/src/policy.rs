@@ -192,26 +192,58 @@ pub(crate) fn compose(config: &PermissionsConfig) -> Vec<Rule> {
     rules
 }
 
+fn rule_matches(rule: &Rule, surface: &str, values: &[String], home: &Path) -> bool {
+    wildcard(&rule.surface, surface)
+        && values.iter().any(|value| {
+            let pattern = expand_home(&rule.pattern, home);
+            if cfg!(windows) && is_path(surface) {
+                wildcard(
+                    &pattern.replace('/', "\\").to_lowercase(),
+                    &value.replace('/', "\\").to_lowercase(),
+                )
+            } else {
+                wildcard(&pattern, value)
+            }
+        })
+}
+
 pub(crate) fn evaluate(surface: &str, values: &[String], rules: &[Rule], home: &Path) -> Rule {
     rules
         .iter()
         .rev()
-        .find(|rule| {
-            wildcard(&rule.surface, surface)
-                && values.iter().any(|value| {
-                    let pattern = expand_home(&rule.pattern, home);
-                    if cfg!(windows) && is_path(surface) {
-                        wildcard(
-                            &pattern.replace('/', "\\").to_lowercase(),
-                            &value.replace('/', "\\").to_lowercase(),
-                        )
-                    } else {
-                        wildcard(&pattern, value)
-                    }
-                })
-        })
+        .find(|rule| rule_matches(rule, surface, values, home))
         .cloned()
         .unwrap_or_else(|| Rule::new(surface, "*", Action::Ask, "builtin"))
+}
+
+pub(crate) fn evaluate_with_conservative(
+    surface: &str,
+    values: &[String],
+    conservative: &[String],
+    rules: &[Rule],
+    home: &Path,
+) -> Rule {
+    let primary = evaluate(surface, values, rules, home);
+    if conservative.is_empty() {
+        return primary;
+    }
+    let Some(extra) = rules
+        .iter()
+        .rev()
+        .find(|rule| {
+            rule.action != Action::Allow
+                && rule.surface != "*"
+                && rule_matches(rule, surface, conservative, home)
+        })
+        .cloned()
+    else {
+        return primary;
+    };
+    if extra.action > primary.action || (extra.action == primary.action && primary.surface == "*") {
+        extra
+    } else {
+        primary
+    }
 }
 
 fn is_path(surface: &str) -> bool {

@@ -331,6 +331,7 @@ struct Permissions {
 struct Gate {
     surface: String,
     values: Vec<String>,
+    conservative: Vec<String>,
     rule: Rule,
     patterns: Vec<String>,
     flagged: Option<String>,
@@ -350,19 +351,43 @@ impl Permissions {
             rule: policy::evaluate(surface, &values, &self.rules, &self.home),
             surface: surface.into(),
             values,
+            conservative: Vec::new(),
             patterns,
             flagged,
             boundary,
         }
     }
 
+    fn access_gate(
+        &self,
+        surface: &str,
+        access: &Access,
+        patterns: Vec<String>,
+        boundary: bool,
+    ) -> Gate {
+        Gate {
+            rule: policy::evaluate_with_conservative(
+                surface,
+                &access.values,
+                &access.conservative_values,
+                &self.rules,
+                &self.home,
+            ),
+            surface: surface.into(),
+            values: access.values.clone(),
+            conservative: access.conservative_values.clone(),
+            patterns,
+            flagged: Some(access.values[0].clone()),
+            boundary,
+        }
+    }
+
     fn access_gates(&self, access: &Access, cwd: &Path, gates: &mut Vec<Gate>, tool: Option<&str>) {
         if protected::protected(access, &self.cwd, cwd, &self.tiechui_homes) {
-            let mut gate = self.gate(
+            let mut gate = self.access_gate(
                 "protected_path",
-                access.values.clone(),
+                access,
                 vec![access.session_pattern()],
-                Some(access.values[0].clone()),
                 false,
             );
             if !keeps_protected_rule(&gate.rule) {
@@ -385,11 +410,10 @@ impl Permissions {
                     continue;
                 }
                 let surface = format!("{family}_{direction}");
-                let gate = self.gate(
+                let gate = self.access_gate(
                     &surface,
-                    access.values.clone(),
+                    access,
                     vec![access.session_pattern()],
-                    Some(access.values[0].clone()),
                     family == "external_directory",
                 );
                 // The cross-cutting path gate exists only for explicit path rules.
@@ -416,13 +440,84 @@ impl Permissions {
             } else {
                 access.session_pattern()
             };
-            gates.push(self.gate(
-                tool,
-                access.values.clone(),
-                vec![pattern],
-                Some(access.values[0].clone()),
-                false,
-            ));
+            gates.push(self.access_gate(tool, access, vec![pattern], false));
+        }
+    }
+
+    fn push_synthetic_bash_gates(
+        &self,
+        units: &mut Vec<Gate>,
+        command: &str,
+        program: &bash::Program,
+        fallback: Action,
+        origin: &'static str,
+    ) {
+        if fallback == Action::Allow {
+            return;
+        }
+        for (active, pattern) in [
+            (program.unresolved_write, "<unresolved-write-redirect>"),
+            (program.unresolved, "<unparsed-bash-subtree>"),
+        ] {
+            if active {
+                units.push(Gate {
+                    rule: Rule::new("bash", pattern, Action::Ask, origin),
+                    ..self.gate(
+                        "bash",
+                        vec![command.into()],
+                        vec![command.into()],
+                        None,
+                        false,
+                    )
+                });
+            }
+        }
+    }
+
+    fn resolve_directional_grant(
+        &self,
+        family: &str,
+        direction: &str,
+        gate: &Gate,
+        session_rules: &[Rule],
+    ) -> Rule {
+        let surface = format!("{family}_{direction}");
+        let base = policy::evaluate_with_conservative(
+            &surface,
+            &gate.values,
+            &gate.conservative,
+            &self.rules,
+            &self.home,
+        );
+        let session = policy::evaluate(&surface, &gate.values, session_rules, &self.home);
+        if base.action == Action::Ask && session.action == Action::Allow {
+            session
+        } else {
+            base
+        }
+    }
+
+    fn resolve_session_grant(&self, gate: &Gate, session_rules: &[Rule]) -> Rule {
+        if matches!(gate.surface.as_str(), "path" | "external_directory") {
+            let read = self.resolve_directional_grant(&gate.surface, "read", gate, session_rules);
+            let write = self.resolve_directional_grant(&gate.surface, "write", gate, session_rules);
+            if read.action >= write.action {
+                read
+            } else {
+                write
+            }
+        } else if matches!(
+            gate.rule.pattern.as_str(),
+            "<unresolved-write-redirect>" | "<unparsed-bash-subtree>"
+        ) {
+            session_rules
+                .iter()
+                .rev()
+                .find(|rule| rule.surface == "bash" && gate.values.contains(&rule.pattern))
+                .cloned()
+                .unwrap_or_else(|| Rule::new("bash", "*", Action::Ask, "builtin"))
+        } else {
+            policy::evaluate(&gate.surface, &gate.values, session_rules, &self.home)
         }
     }
 
@@ -446,20 +541,17 @@ impl Permissions {
                 .map(|dir| cwd.join(dir))
                 .unwrap_or_else(|| cwd.to_owned());
             let program = bash::inspect(command, &shell_cwd, &self.home, cancel)?;
-            let writes = program
-                .paths
-                .iter()
-                .any(|access| access.direction == "write");
-            for access in program.paths {
-                self.access_gates(&access, &shell_cwd, &mut gates, None);
+            let writes = program.has_write();
+            for access in &program.paths {
+                self.access_gates(access, &shell_cwd, &mut gates, None);
             }
             let fallback_rule = policy::evaluate("bash", &["*".into()], &self.rules, &self.home);
             let fallback = fallback_rule.action;
             let origin = synthetic_origin(fallback_rule.origin);
             let mut units = Vec::new();
-            for unit in program.units {
+            for unit in &program.units {
                 let pattern = command_pattern(&unit.values[0]);
-                let mut gate = self.gate("bash", unit.values, vec![pattern], None, false);
+                let mut gate = self.gate("bash", unit.values.clone(), vec![pattern], None, false);
                 if fallback != Action::Allow && unit.wrapper && gate.rule.action == Action::Allow {
                     gate.rule = Rule::new("bash", "<opaque-bash-wrapper>", Action::Ask, origin);
                 }
@@ -482,18 +574,7 @@ impl Permissions {
                     false,
                 ));
             }
-            if fallback != Action::Allow && program.unresolved {
-                units.push(Gate {
-                    rule: Rule::new("bash", "<unparsed-bash-subtree>", Action::Ask, origin),
-                    ..self.gate(
-                        "bash",
-                        vec![command.into()],
-                        vec![command.into()],
-                        None,
-                        false,
-                    )
-                });
-            }
+            self.push_synthetic_bash_gates(&mut units, command, &program, fallback, origin);
             gates.extend(units);
         } else if call.name == "mcp" || call.name.starts_with("mcp__") {
             let raw = if call.name == "mcp" {
@@ -606,29 +687,7 @@ impl Permissions {
                 if gate.rule.action != Action::Ask {
                     continue;
                 }
-                let grant = if matches!(gate.surface.as_str(), "path" | "external_directory") {
-                    let resolve = |direction| {
-                        let surface = format!("{}_{direction}", gate.surface);
-                        let base =
-                            policy::evaluate(&surface, &gate.values, &self.rules, &self.home);
-                        let session =
-                            policy::evaluate(&surface, &gate.values, &sessions.rules, &self.home);
-                        if base.action == Action::Ask && session.action == Action::Allow {
-                            session
-                        } else {
-                            base
-                        }
-                    };
-                    let read = resolve("read");
-                    let write = resolve("write");
-                    if read.action >= write.action {
-                        read
-                    } else {
-                        write
-                    }
-                } else {
-                    policy::evaluate(&gate.surface, &gate.values, &sessions.rules, &self.home)
-                };
+                let grant = self.resolve_session_grant(gate, &sessions.rules);
                 if grant.action == Action::Allow {
                     gate.rule = grant;
                 }
@@ -638,13 +697,7 @@ impl Permissions {
         // approving a wrapper never masks an asking command inside it.
         let (commands, mut gates): (Vec<_>, Vec<_>) =
             gates.into_iter().partition(|gate| gate.surface == "bash");
-        if let Some(worst) = commands.into_iter().reduce(|current, next| {
-            if next.rule.action > current.rule.action {
-                next
-            } else {
-                current
-            }
-        }) {
+        if let Some(worst) = commands.into_iter().reduce(pick_bash_gate) {
             gates.push(worst);
         }
         // Inspect every gate before prompting. A hard denial cannot be approved away.
@@ -912,6 +965,17 @@ impl Drop for Audit<'_> {
         if !self.finished {
             let _ = self.failure();
         }
+    }
+}
+
+fn pick_bash_gate(current: Gate, next: Gate) -> Gate {
+    let prefers_synthetic = next.rule.action == current.rule.action
+        && next.rule.pattern.starts_with('<')
+        && !current.rule.pattern.starts_with('<');
+    if next.rule.action > current.rule.action || prefers_synthetic {
+        next
+    } else {
+        current
     }
 }
 
