@@ -764,11 +764,16 @@ fn editing_keys_follow_defaults() {
 
 #[test]
 fn question_mark_on_empty_input_shows_shortcuts() {
-    let mut app = ready(60);
+    let mut app = ready(80);
     app.key(key(KeyCode::Char('?')));
     let lines = text(&app.live().0);
+    let rendered = lines.join("\n");
     assert!(lines.iter().any(|l| l.starts_with("  ctrl+enter")));
     assert!(lines.iter().any(|l| l.starts_with("  alt+s")));
+    assert!(lines.iter().any(|l| l.starts_with("  pgup / pgdn")));
+    assert!(lines.iter().any(|l| l.starts_with("  alt+< / alt+>")));
+    assert!(rendered.contains("ctrl+home / ctrl+end"), "{rendered}");
+    assert!(rendered.contains("back to bottom"), "{rendered}");
     assert_eq!(draft(&mut app), ["›"]);
     app.key(key(KeyCode::Esc));
     assert!(!text(&app.live().0).iter().any(|l| l.starts_with("  alt+s")));
@@ -3518,4 +3523,97 @@ fn ctrl_b_backgrounds_foreground_work_only_when_composer_is_empty() {
     assert!(!bg_2s.contains("ctrl+b background"), "{bg_2s}");
     app.key(ctrl_b);
     assert!(ops(&mut app).is_empty());
+}
+
+#[test]
+fn selection_preserves_highlight_on_alt_angle_and_ctrl_home_end_jumps() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+    let mut app = ready(60);
+    app.resize(60, 14);
+    let body: String = (0..40).map(|n| format!("SEL_ROW_{n:02}_END\n")).collect();
+    for ev in answer("sel_jumps", &body) {
+        app.event(ev);
+    }
+
+    let select_row38 = |app: &mut App| {
+        let (frame, _) = app.main_frame();
+        let row = frame
+            .iter()
+            .position(|l| text(std::slice::from_ref(l))[0].contains("SEL_ROW_38_END"))
+            .unwrap() as u16;
+        for (kind, column) in [
+            (MouseEventKind::Down(MouseButton::Left), 2),
+            (MouseEventKind::Up(MouseButton::Left), 16),
+        ] {
+            app.mouse(MouseEvent {
+                kind,
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            });
+        }
+        assert_eq!(app.take_copy().as_deref(), Some("SEL_ROW_38_END"));
+    };
+
+    select_row38(&mut app);
+    let jump_pairs = [
+        (
+            with(KeyCode::Char('<'), KeyModifiers::ALT),
+            with(KeyCode::Char('>'), KeyModifiers::ALT),
+        ),
+        (
+            with(KeyCode::Char('<'), KeyModifiers::ALT | KeyModifiers::SHIFT),
+            with(KeyCode::Char('>'), KeyModifiers::ALT | KeyModifiers::SHIFT),
+        ),
+        (
+            with(KeyCode::Char(','), KeyModifiers::ALT | KeyModifiers::SHIFT),
+            with(KeyCode::Char('.'), KeyModifiers::ALT | KeyModifiers::SHIFT),
+        ),
+        (
+            with(KeyCode::Home, KeyModifiers::CONTROL),
+            with(KeyCode::End, KeyModifiers::CONTROL),
+        ),
+    ];
+
+    for (top_key, bottom_key) in jump_pairs {
+        app.key(top_key);
+        let (frame, cursor) = app.main_frame();
+        assert!(cursor.is_none());
+        assert!(app.take_copy().is_none());
+        let top_text = text(&frame).join("\n");
+        assert!(top_text.contains("SEL_ROW_00_END"), "{top_text}");
+        assert!(!top_text.contains("SEL_ROW_39_END"), "{top_text}");
+
+        app.key(bottom_key);
+        let (frame, cursor) = app.main_frame();
+        assert!(cursor.is_none());
+        assert!(app.take_copy().is_none());
+        let bottom_text = text(&frame).join("\n");
+        assert!(bottom_text.contains("SEL_ROW_39_END"), "{bottom_text}");
+        assert!(!bottom_text.contains("SEL_ROW_00_END"), "{bottom_text}");
+    }
+
+    app.key(key(KeyCode::Enter));
+    assert_eq!(app.take_copy().as_deref(), Some("SEL_ROW_38_END"));
+    assert_eq!(draft(&mut app), ["›"]);
+
+    for non_jump in [
+        with(KeyCode::Char(','), KeyModifiers::ALT),
+        with(KeyCode::Char('.'), KeyModifiers::ALT),
+        with(
+            KeyCode::Char('<'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        ),
+        with(
+            KeyCode::Char('>'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        ),
+    ] {
+        app.key(key(KeyCode::Esc));
+        select_row38(&mut app);
+        app.key(non_jump);
+        assert!(app.take_copy().is_none());
+        assert!(app.main_frame().1.is_some());
+    }
 }

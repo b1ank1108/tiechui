@@ -186,6 +186,33 @@ enum KeyRoute {
     Pass,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ViewportJump {
+    Top,
+    Bottom,
+}
+
+const ALT_SHIFT: KeyModifiers = KeyModifiers::ALT.union(KeyModifiers::SHIFT);
+
+fn is_alt_angle_or_shifted(ch: char, modifiers: KeyModifiers, angle: char, base: char) -> bool {
+    (ch == angle && (modifiers == KeyModifiers::ALT || modifiers == ALT_SHIFT))
+        || (ch == base && modifiers == ALT_SHIFT)
+}
+
+pub(super) fn viewport_jump_key(key: KeyEvent) -> Option<ViewportJump> {
+    match key.code {
+        KeyCode::Home if key.modifiers == KeyModifiers::CONTROL => Some(ViewportJump::Top),
+        KeyCode::End if key.modifiers == KeyModifiers::CONTROL => Some(ViewportJump::Bottom),
+        KeyCode::Char(ch) if is_alt_angle_or_shifted(ch, key.modifiers, '<', ',') => {
+            Some(ViewportJump::Top)
+        }
+        KeyCode::Char(ch) if is_alt_angle_or_shifted(ch, key.modifiers, '>', '.') => {
+            Some(ViewportJump::Bottom)
+        }
+        _ => None,
+    }
+}
+
 fn is_ctrl_b(key: KeyEvent) -> bool {
     key.code == KeyCode::Char('b')
         && key.modifiers.contains(KeyModifiers::CONTROL)
@@ -224,6 +251,7 @@ impl App {
             || self.help
             || self.menu.is_some()
             || self.mention.is_some()
+            || self.resource_picker.is_some()
     }
 
     pub(super) fn blocks_background_turns(&self) -> bool {
@@ -255,33 +283,40 @@ impl App {
         selecting: bool,
         key: KeyEvent,
     ) -> bool {
-        !modal
-            && !selecting
-            && self.goal_status.is_some()
-            && (key.code == KeyCode::Esc
-                || (key.code == KeyCode::Char('c')
-                    && key.modifiers.contains(KeyModifiers::CONTROL)))
+        if modal || selecting || self.goal_status.is_none() {
+            return false;
+        }
+        if key.code == KeyCode::Esc {
+            return !self.fullscreen || self.main_view.following();
+        }
+        key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL)
     }
 
     pub(super) fn dispatch_with_alt_escape(
         &mut self,
         key: KeyEvent,
         ready: bool,
+        escape_pending: bool,
         now: Instant,
     ) -> Exit {
         if key.code == KeyCode::Esc && key.modifiers == KeyModifiers::ALT {
             let plain_escape = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
-            let exit = self.key_inner(plain_escape, now);
+            let exit = self.dispatch_key_pipeline(plain_escape, false, now);
             if ready {
-                return self.key_inner(plain_escape, now);
+                return self.dispatch_key_pipeline(plain_escape, false, now);
             }
             return exit;
         }
-        self.key_inner(key, now)
+        self.dispatch_key_pipeline(key, escape_pending, now)
     }
 
     /// Unified key-dispatch pipeline with uniform up-front `KeyEventKind::Release` filtering.
-    pub(super) fn dispatch_key_pipeline(&mut self, key: KeyEvent, now: Instant) -> Exit {
+    pub(super) fn dispatch_key_pipeline(
+        &mut self,
+        key: KeyEvent,
+        escape_pending: bool,
+        now: Instant,
+    ) -> Exit {
         if key.kind == KeyEventKind::Release {
             return Exit::Running;
         }
@@ -292,7 +327,7 @@ impl App {
         if let Some(rule) = self.active_panel_rule() {
             return (rule.dispatch)(self, key, now);
         }
-        if let KeyRoute::Handled(exit) = self.try_viewport_or_panel_shortcut(key) {
+        if let KeyRoute::Handled(exit) = self.try_viewport_or_panel_shortcut(key, escape_pending) {
             return exit;
         }
         if let KeyRoute::Handled(exit) = self.try_burst_key(key, now) {
@@ -478,8 +513,10 @@ impl App {
         Exit::Running
     }
 
-    fn try_viewport_or_panel_shortcut(&mut self, key: KeyEvent) -> KeyRoute {
-        if self.try_main_view_scroll_key(key) || self.try_open_subagents_shortcut(key) {
+    fn try_viewport_or_panel_shortcut(&mut self, key: KeyEvent, escape_pending: bool) -> KeyRoute {
+        if self.try_main_view_scroll_key(key, escape_pending)
+            || self.try_open_subagents_shortcut(key)
+        {
             return KeyRoute::Handled(Exit::Running);
         }
         if self.side.is_some() && crate::btw::switch_key(key) {
@@ -489,25 +526,51 @@ impl App {
         KeyRoute::Pass
     }
 
-    fn try_main_view_scroll_key(&mut self, key: KeyEvent) -> bool {
-        if !self.fullscreen || self.menu.is_some() || self.mention.is_some() {
+    fn main_view_scroll_blocked(&self) -> bool {
+        !self.fullscreen
+            || self.menu.is_some()
+            || self.mention.is_some()
+            || self.resource_picker.is_some()
+    }
+
+    fn apply_main_view_jump(&mut self, jump: ViewportJump) {
+        self.armed = None;
+        match jump {
+            ViewportJump::Top => self.main_view.scroll(isize::MIN),
+            ViewportJump::Bottom => self.follow_main_view(),
+        }
+    }
+
+    fn can_follow_with_key(&self, key: KeyEvent, escape_pending: bool) -> bool {
+        if self.help || self.main_view.following() {
             return false;
         }
-        match key.code {
-            KeyCode::PageUp | KeyCode::PageDown => {
-                self.main_view.key(key);
-                true
-            }
-            KeyCode::Home | KeyCode::End if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.main_view.key(key);
-                true
-            }
-            KeyCode::Esc if !self.main_view.following() => {
-                self.main_view.follow();
-                true
-            }
-            _ => false,
+        key.code == KeyCode::Esc
+            || (key.code == KeyCode::Enter
+                && key.modifiers.is_empty()
+                && !escape_pending
+                && self.composer.is_empty())
+    }
+
+    fn try_main_view_scroll_key(&mut self, key: KeyEvent, escape_pending: bool) -> bool {
+        if self.main_view_scroll_blocked() {
+            return false;
         }
+        if let Some(jump) = viewport_jump_key(key) {
+            self.apply_main_view_jump(jump);
+            return true;
+        }
+        if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
+            self.armed = None;
+            self.main_view.key(key);
+            return true;
+        }
+        if self.can_follow_with_key(key, escape_pending) {
+            self.armed = None;
+            self.follow_main_view();
+            return true;
+        }
+        false
     }
 
     fn try_open_subagents_shortcut(&mut self, key: KeyEvent) -> bool {
@@ -581,7 +644,7 @@ impl App {
     }
 
     fn try_transient_composer_key(&mut self, key: KeyEvent) -> KeyRoute {
-        if self.try_jump_or_help(key) {
+        if self.try_composer_jump(key) {
             return KeyRoute::Handled(Exit::Running);
         }
         if let Some(exit) = self.menu_key(&key) {
@@ -591,13 +654,16 @@ impl App {
         if self.mention_key(&key).is_some() {
             return KeyRoute::Handled(Exit::Running);
         }
+        if self.dismiss_help(key) {
+            return KeyRoute::Handled(Exit::Running);
+        }
         if is_ctrl_b(key) && self.background_foreground_work() {
             return KeyRoute::Handled(Exit::Running);
         }
         KeyRoute::Pass
     }
 
-    fn try_jump_or_help(&mut self, key: KeyEvent) -> bool {
+    fn try_composer_jump(&mut self, key: KeyEvent) -> bool {
         if let Some(forward) = self.jump.take()
             && let KeyCode::Char(target) = key.code
         {
@@ -605,6 +671,10 @@ impl App {
             self.refresh_mention();
             return true;
         }
+        false
+    }
+
+    fn dismiss_help(&mut self, key: KeyEvent) -> bool {
         std::mem::take(&mut self.help) && matches!(key.code, KeyCode::Esc | KeyCode::Char('?'))
     }
 
@@ -1026,5 +1096,86 @@ mod tests {
         assert!(!app.context_open());
         assert!(app.side.is_none());
         assert!(app.prompt.is_none());
+    }
+
+    #[test]
+    fn empty_plain_enter_does_not_follow_during_double_esc_countdown() {
+        let mut app = test_app();
+        app.resize(80, 16);
+        app.event(Event {
+            submission_id: None,
+            thread_id: ThreadId("t1".into()),
+            epoch: SessionEpoch(0),
+            event: EventKind::CommandsUpdated {
+                commands: vec![CommandInfo {
+                    name: "rewind".into(),
+                    description: "Rewind".into(),
+                    argument_hint: None,
+                    kind: Default::default(),
+                }],
+            },
+        });
+        app.event(Event {
+            submission_id: None,
+            thread_id: ThreadId("t1".into()),
+            epoch: SessionEpoch(0),
+            event: EventKind::ItemCompleted {
+                turn_id: TurnId("turn-1".into()),
+                item: Item::Known(KnownItem::AssistantMessage {
+                    id: ItemId("m1".into()),
+                    text: (0..40).map(|n| format!("LINE_{n:02}\n")).collect(),
+                }),
+            },
+        });
+        app.main_frame();
+        app.key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
+        assert!(!app.main_view.following());
+
+        let now = Instant::now();
+        assert!(!app.composer.escape(now));
+        assert!(app.escape_pending());
+
+        app.key_at(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            now + std::time::Duration::from_millis(100),
+        );
+        assert!(!app.escape_pending());
+        assert!(!app.main_view.following());
+
+        app.key_at(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            now + std::time::Duration::from_millis(150),
+        );
+        assert!(app.main_view.following());
+    }
+
+    #[test]
+    fn esc_while_scrolled_away_does_not_interrupt_idle_goal() {
+        let mut app = test_app();
+        app.resize(80, 16);
+        app.goal_status = Some("Goal running".into());
+        app.event(Event {
+            submission_id: None,
+            thread_id: ThreadId("t1".into()),
+            epoch: SessionEpoch(0),
+            event: EventKind::ItemCompleted {
+                turn_id: TurnId("turn-1".into()),
+                item: Item::Known(KnownItem::AssistantMessage {
+                    id: ItemId("m1".into()),
+                    text: (0..40).map(|n| format!("GOAL_{n:02}\n")).collect(),
+                }),
+            },
+        });
+        app.main_frame();
+        app.key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
+        assert!(!app.main_view.following());
+
+        app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.main_view.following());
+        assert!(app.take_submissions().is_empty());
+
+        app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        let ops: Vec<_> = app.take_submissions().into_iter().map(|s| s.op).collect();
+        assert!(ops.iter().any(|op| matches!(op, Op::InterruptIdle)));
     }
 }

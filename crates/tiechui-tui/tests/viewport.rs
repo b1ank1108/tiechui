@@ -1501,3 +1501,222 @@ fn follow_pill_hides_without_jumping_during_selection_menus_and_bottom_popups() 
         );
     }
 }
+
+#[test]
+fn esc_closes_help_before_returning_to_bottom_and_preserves_draft_and_running_turn() {
+    let mut app = long_app(80, 24);
+    app.event(event(EventKind::CommandsUpdated {
+        commands: vec![CommandInfo {
+            name: "rewind".into(),
+            description: "Rewind session".into(),
+            argument_hint: None,
+            kind: Default::default(),
+        }],
+    }));
+    app.key(key(KeyCode::PageUp));
+    complete(&mut app, "late", "LATEST_HELP_ROW".into());
+    app.key(key(KeyCode::Char('?')));
+    let with_help = text(&app.main_frame().0);
+    assert!(with_help.contains("alt+s"), "{with_help}");
+    assert!(!with_help.contains("LATEST_HELP_ROW"), "{with_help}");
+
+    app.key(key(KeyCode::Esc));
+    let after_first_esc = text(&app.main_frame().0);
+    assert!(!after_first_esc.contains("alt+s"), "{after_first_esc}");
+    assert!(
+        !after_first_esc.contains("LATEST_HELP_ROW"),
+        "{after_first_esc}"
+    );
+    assert!(
+        after_first_esc.contains("New activity · ↓ Back to bottom · esc"),
+        "{after_first_esc}"
+    );
+
+    app.key(key(KeyCode::Esc));
+    let after_second_esc = text(&app.main_frame().0);
+    assert!(
+        after_second_esc.contains("LATEST_HELP_ROW"),
+        "{after_second_esc}"
+    );
+    assert!(
+        !after_second_esc.contains("Back to bottom"),
+        "{after_second_esc}"
+    );
+    assert!(!app.escape_pending());
+
+    app.paste("keep draft");
+    app.key(key(KeyCode::PageUp));
+    let now = Instant::now();
+    app.key_at(key(KeyCode::Esc), now);
+    assert!(!app.escape_pending());
+    let at_bottom = text(&app.main_frame().0);
+    assert!(at_bottom.contains("keep draft"), "{at_bottom}");
+    assert!(!at_bottom.contains("Back to bottom"), "{at_bottom}");
+    app.key_at(key(KeyCode::Esc), now + Duration::from_millis(50));
+    assert!(app.escape_pending());
+    assert!(text(&app.main_frame().0).contains("keep draft"));
+    app.key_at(key(KeyCode::Esc), now + Duration::from_millis(100));
+    assert!(!text(&app.main_frame().0).contains("keep draft"));
+
+    app.event(event(EventKind::TurnStarted {
+        turn: Turn {
+            id: TurnId("running-turn".into()),
+            status: TurnStatus::InProgress,
+            items: vec![],
+            started_at: 0,
+            ended_at: None,
+            error: None,
+            model: None,
+        },
+    }));
+    app.paste("running draft");
+    app.key(key(KeyCode::PageUp));
+    complete(&mut app, "stream", "STREAM_WHILE_RUNNING".into());
+    app.key(key(KeyCode::Esc));
+    assert!(app.take_submissions().is_empty());
+    let returned = text(&app.main_frame().0);
+    assert!(returned.contains("STREAM_WHILE_RUNNING"), "{returned}");
+    assert!(returned.contains("running draft"), "{returned}");
+    assert!(!returned.contains("Back to bottom"), "{returned}");
+
+    app.key(key(KeyCode::Esc));
+    let ops: Vec<_> = app.take_submissions().into_iter().map(|s| s.op).collect();
+    assert!(
+        ops.iter().any(|op| matches!(op, Op::Interrupt { .. })),
+        "{ops:?}"
+    );
+    assert!(text(&app.main_frame().0).contains("running draft"));
+}
+
+#[test]
+fn jump_shortcuts_move_between_top_and_bottom_without_leaking_to_composer() {
+    let mut app = long_app(80, 20);
+    app.paste("keep");
+
+    let top_keys = [
+        KeyEvent::new(KeyCode::Char('<'), KeyModifiers::ALT),
+        KeyEvent::new(KeyCode::Char('<'), KeyModifiers::ALT | KeyModifiers::SHIFT),
+        KeyEvent::new(KeyCode::Char(','), KeyModifiers::ALT | KeyModifiers::SHIFT),
+        KeyEvent::new(KeyCode::Home, KeyModifiers::CONTROL),
+    ];
+    let bottom_keys = [
+        KeyEvent::new(KeyCode::Char('>'), KeyModifiers::ALT),
+        KeyEvent::new(KeyCode::Char('>'), KeyModifiers::ALT | KeyModifiers::SHIFT),
+        KeyEvent::new(KeyCode::Char('.'), KeyModifiers::ALT | KeyModifiers::SHIFT),
+        KeyEvent::new(KeyCode::End, KeyModifiers::CONTROL),
+    ];
+
+    for (idx, (&top_key, &bottom_key)) in top_keys.iter().zip(bottom_keys.iter()).enumerate() {
+        app.key(top_key);
+        let at_top = text(&app.main_frame().0);
+        assert!(at_top.contains("ROW_00"), "top[{idx}]: {at_top}");
+        assert!(!at_top.contains("ROW_59"), "top[{idx}]: {at_top}");
+        assert!(at_top.contains("↓ Back to bottom · esc"), "top[{idx}]");
+        assert!(at_top.contains("› keep\n"), "top[{idx}] leaked: {at_top}");
+
+        let marker = format!("NEW_AFTER_TOP_{idx}");
+        complete(&mut app, &format!("after-top-{idx}"), marker.clone());
+        assert!(text(&app.main_frame().0).contains("New activity"));
+
+        app.key(bottom_key);
+        let at_bottom = text(&app.main_frame().0);
+        assert!(at_bottom.contains(&marker), "bottom[{idx}]: {at_bottom}");
+        assert!(
+            !at_bottom.contains("Back to bottom"),
+            "bottom[{idx}]: {at_bottom}"
+        );
+        assert!(
+            at_bottom.contains("› keep\n"),
+            "bottom[{idx}] leaked: {at_bottom}"
+        );
+
+        app.key(key(KeyCode::PageUp));
+        assert!(
+            !text(&app.main_frame().0).contains("New activity"),
+            "bottom[{idx}] should clear unseen activity"
+        );
+        app.key(bottom_key);
+    }
+
+    app.key(KeyEvent::new(KeyCode::Char(','), KeyModifiers::ALT));
+    assert!(!text(&app.main_frame().0).contains("Back to bottom"));
+    app.key(key(KeyCode::PageUp));
+    app.key(KeyEvent::new(KeyCode::Char('.'), KeyModifiers::ALT));
+    assert!(text(&app.main_frame().0).contains("Back to bottom"));
+    app.key(KeyEvent::new(KeyCode::Char('<'), KeyModifiers::SHIFT));
+    app.key(KeyEvent::new(KeyCode::Char('>'), KeyModifiers::SHIFT));
+    assert!(text(&app.main_frame().0).contains("› keep<>"));
+}
+
+#[test]
+fn empty_composer_plain_enter_returns_to_bottom_while_tab_and_alt_enter_stay_scrolled() {
+    let mut app = long_app(80, 20);
+    app.key(key(KeyCode::PageUp));
+    complete(&mut app, "idle-late", "IDLE_LATE_ROW".into());
+    assert!(text(&app.main_frame().0).contains("New activity · ↓ Back to bottom · esc"));
+
+    app.key(key(KeyCode::Tab));
+    let after_tab = text(&app.main_frame().0);
+    assert!(!after_tab.contains("IDLE_LATE_ROW"), "{after_tab}");
+    assert!(
+        after_tab.contains("New activity · ↓ Back to bottom · esc"),
+        "{after_tab}"
+    );
+    assert!(app.take_submissions().is_empty());
+
+    app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
+    let after_alt_enter = text(&app.main_frame().0);
+    assert!(
+        !after_alt_enter.contains("IDLE_LATE_ROW"),
+        "{after_alt_enter}"
+    );
+    assert!(
+        after_alt_enter.contains("New activity · ↓ Back to bottom · esc"),
+        "{after_alt_enter}"
+    );
+    assert!(app.take_submissions().is_empty());
+
+    app.key(key(KeyCode::Char('?')));
+    app.key(key(KeyCode::Enter));
+    let after_help_enter = text(&app.main_frame().0);
+    assert!(
+        !after_help_enter.contains("IDLE_LATE_ROW"),
+        "{after_help_enter}"
+    );
+    assert!(
+        after_help_enter.contains("New activity · ↓ Back to bottom · esc"),
+        "{after_help_enter}"
+    );
+
+    app.key(key(KeyCode::Enter));
+    let after_enter = text(&app.main_frame().0);
+    assert!(after_enter.contains("IDLE_LATE_ROW"), "{after_enter}");
+    assert!(!after_enter.contains("Back to bottom"), "{after_enter}");
+    assert!(app.take_submissions().is_empty());
+
+    app.event(event(EventKind::TurnStarted {
+        turn: Turn {
+            id: TurnId("t-run".into()),
+            status: TurnStatus::InProgress,
+            items: vec![],
+            started_at: 0,
+            ended_at: None,
+            error: None,
+            model: None,
+        },
+    }));
+    app.key(key(KeyCode::PageUp));
+    complete(&mut app, "run-late", "RUN_LATE_ROW".into());
+    app.key(key(KeyCode::Tab));
+    app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
+    assert!(!text(&app.main_frame().0).contains("RUN_LATE_ROW"));
+    app.key(key(KeyCode::Enter));
+    assert!(text(&app.main_frame().0).contains("RUN_LATE_ROW"));
+    assert!(app.take_submissions().is_empty());
+
+    app.key(key(KeyCode::PageUp));
+    app.paste("queued text");
+    app.key(key(KeyCode::Tab));
+    assert!(!text(&app.main_frame().0).contains("Back to bottom"));
+    assert_eq!(app.take_submissions().len(), 1);
+}

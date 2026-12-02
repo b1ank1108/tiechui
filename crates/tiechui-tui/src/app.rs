@@ -253,7 +253,7 @@ fn parts(content: &[InputContent]) -> (String, Vec<(String, String)>) {
     (texts.join("\n"), images)
 }
 
-const SHORTCUTS: [(&str, &str); 13] = [
+const SHORTCUTS: [(&str, &str); 15] = [
     (
         "enter",
         "send; while working, steer after the next tool call",
@@ -261,10 +261,18 @@ const SHORTCUTS: [(&str, &str); 13] = [
     ("tab", "queue a follow-up while working"),
     ("ctrl+enter", "send; while working, interrupt and send next"),
     ("shift+enter", "new line (also ctrl+j)"),
-    ("esc", "interrupt; twice to clear the draft"),
+    ("esc", "back to bottom; interrupt; twice to clear the draft"),
     ("", "edit the last queued follow-up"),
     ("alt+s", "stash or restore the draft"),
     ("↑ / ↓", "browse input history"),
+    (
+        "pgup / pgdn",
+        "scroll conversation (empty enter back to bottom)",
+    ),
+    (
+        "alt+< / alt+>",
+        "jump to top or bottom (also ctrl+home / ctrl+end)",
+    ),
     ("@", "mention a file"),
     ("ctrl+-", "undo"),
     ("ctrl+c", "clear; twice to quit"),
@@ -1285,9 +1293,6 @@ impl App {
     }
 
     fn submit_with(&mut self, delivery: InputDelivery, interrupt_first: bool) {
-        if !interrupt_first {
-            self.follow_main_view();
-        }
         if self.thread.is_none() {
             return;
         }
@@ -2147,6 +2152,7 @@ impl App {
     }
 
     fn follow_main_view(&mut self) {
+        self.main_view.scroll(isize::MAX);
         self.main_view.follow();
         self.follow.reset();
     }
@@ -2443,6 +2449,8 @@ impl App {
         {
             return Exit::Running;
         }
+        self.composer.expire_escape(now);
+        let escape_pending = self.composer.escape_pending();
         let modal = self.has_modal_overlay();
         self.sync_selection_surface();
         let selecting = self.selection.active();
@@ -2454,7 +2462,7 @@ impl App {
             self.send(Op::InterruptIdle);
         }
         let images = self.composer.image_count();
-        let exit = self.dispatch_with_alt_escape(key, ready, now);
+        let exit = self.dispatch_with_alt_escape(key, ready, escape_pending, now);
         if self.composer.image_count() < images {
             self.clear_saved_refill();
         }
@@ -2462,16 +2470,21 @@ impl App {
         exit
     }
 
-    fn is_selection_scroll_key(key: KeyEvent) -> bool {
-        (matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) && key.modifiers.is_empty())
-            || (matches!(key.code, KeyCode::Home | KeyCode::End)
-                && key.modifiers == KeyModifiers::CONTROL)
+    fn canonical_scroll_key(key: KeyEvent) -> Option<KeyEvent> {
+        if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) && key.modifiers.is_empty() {
+            return Some(key);
+        }
+        let code = match key_dispatch::viewport_jump_key(key)? {
+            key_dispatch::ViewportJump::Top => KeyCode::Home,
+            key_dispatch::ViewportJump::Bottom => KeyCode::End,
+        };
+        Some(KeyEvent::new(code, KeyModifiers::NONE))
     }
 
     fn doc_scroll_key(&mut self, source: crate::selection::DocSource, key: KeyEvent) -> bool {
-        if !Self::is_selection_scroll_key(key) {
+        let Some(scroll_key) = Self::canonical_scroll_key(key) else {
             return false;
-        }
+        };
         let doc_len = self.selection.doc_len();
         match source {
             crate::selection::DocSource::Main => {
@@ -2481,7 +2494,7 @@ impl App {
                     self.height,
                     doc_len,
                     |view| {
-                        view.key(key);
+                        view.key(scroll_key);
                     },
                 );
                 true
@@ -2493,7 +2506,7 @@ impl App {
                 };
                 let vp = pager.current_viewport(height);
                 pager.sync(doc_len, vp.height);
-                pager.key(key);
+                pager.key(scroll_key);
                 true
             }
         }
@@ -2541,7 +2554,7 @@ impl App {
     }
 
     fn key_inner(&mut self, key: KeyEvent, now: Instant) -> Exit {
-        self.dispatch_key_pipeline(key, now)
+        self.dispatch_key_pipeline(key, false, now)
     }
 
     pub fn clipboard_ticket(&self) -> Option<PasteTicket> {
@@ -2739,14 +2752,14 @@ impl App {
         for (key, text) in SHORTCUTS {
             let key = if key.is_empty() { self.queue_hint } else { key };
             let line = vec![
-                Span::raw(format!("  {key:<13}")),
+                Span::raw(format!("  {key:<15}")),
                 Span::styled(text, self.theme.dim),
             ];
             lines.extend(wrap::wrap(
                 &line,
                 self.width,
                 &[],
-                &[Span::raw(" ".repeat(15))],
+                &[Span::raw(" ".repeat(17))],
             ));
         }
         lines
