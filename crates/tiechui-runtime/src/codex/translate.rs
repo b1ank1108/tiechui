@@ -19,9 +19,10 @@ use agents::Agent;
 
 use super::wire::{
     AgentMessageItem, Breakdown, CommandApproval, CommandItem, DeltaNotification, Elicitation,
-    FileApproval, FileChangeItem, ItemNotification, McpItem, OtherItem, PermissionsApproval,
-    ReasoningItem, ResolvedNotification, StatusNotification, TurnBody, TurnError, TurnNotification,
-    TurnResponse, UsageNotification, UserInputRequest,
+    FileApproval, FileChangeItem, ItemNotification, ItemTiming, McpItem,
+    McpStartupStatusNotification, OtherItem, PermissionsApproval, ReasoningItem,
+    ResolvedNotification, StatusNotification, TurnBody, TurnError, TurnNotification, TurnResponse,
+    UsageNotification, UserInputRequest,
 };
 use crate::agents::ScopedItemId;
 use crate::backend::{BackendEvent, BackendItem, SteerOutcome};
@@ -381,13 +382,21 @@ pub(super) struct ToolStub<Id = String> {
     pub arguments: Value,
 }
 
+pub(super) struct ChildTool {
+    pub stubs: Vec<ToolStub<ScopedItemId>>,
+    pub started_at_ms: Option<i64>,
+}
+
 enum Live {
     Text {
         thinking: bool,
         started: bool,
         text: String,
     },
-    Tool(Vec<ToolStub>),
+    Tool {
+        stubs: Vec<ToolStub>,
+        started_at_ms: Option<i64>,
+    },
 }
 
 pub struct Translator {
@@ -401,7 +410,7 @@ pub struct Translator {
     last_completed: Option<String>,
     outside_turn_output_seen: bool,
     agents: HashMap<String, Agent>,
-    child_tools: HashMap<ScopedItemId, Vec<ToolStub<ScopedItemId>>>,
+    child_tools: HashMap<ScopedItemId, ChildTool>,
     stderr: StderrTail,
 }
 
@@ -598,17 +607,27 @@ impl Translator {
     }
 
     async fn notification(&mut self, method: &str, params: Value) -> bool {
+        if method.starts_with("item/") {
+            return self.item_notification(method, params).await;
+        }
         match method {
             "turn/started" => self.on_turn_started(params).await,
             "turn/completed" => self.on_turn_completed(params).await,
+            "thread/tokenUsage/updated" => self.on_token_usage(params).await,
+            "serverRequest/resolved" => self.on_request_resolved(params).await,
+            "thread/status/changed" => self.on_status_changed(params).await,
+            "mcpServer/startupStatus/updated" => self.on_mcp_startup_status(params),
+            _ => true,
+        }
+    }
+
+    async fn item_notification(&mut self, method: &str, params: Value) -> bool {
+        match method {
             "item/started" | "item/completed" => self.on_item(method, params).await,
             "item/agentMessage/delta"
             | "item/reasoning/summaryTextDelta"
             | "item/reasoning/textDelta" => self.on_delta(method, params).await,
             "item/reasoning/summaryPartAdded" => self.on_summary_part(params).await,
-            "thread/tokenUsage/updated" => self.on_token_usage(params).await,
-            "serverRequest/resolved" => self.on_request_resolved(params).await,
-            "thread/status/changed" => self.on_status_changed(params).await,
             _ => true,
         }
     }
@@ -651,8 +670,11 @@ impl Translator {
             return true;
         };
         let started = method == "item/started";
+        let timing = note.timing();
         if !self.is_root(&note.thread_id) {
-            return self.child_item(&note.thread_id, &note.item, started).await;
+            return self
+                .child_item(&note.thread_id, &note.item, timing, started)
+                .await;
         }
         self.note_derived();
         let kind = note.item["type"].as_str().unwrap_or_default();
@@ -660,9 +682,9 @@ impl Translator {
             return self.sub_agent_activity(&note.thread_id, &note.item).await;
         }
         let ok = if started {
-            self.item_started(&note.item).await
+            self.item_started(&note.item, timing.started_at_ms).await
         } else {
-            self.item_completed(&note.item).await
+            self.item_completed(&note.item, timing).await
         };
         ok && self.collab_effects(&note.thread_id, &note.item).await
     }
@@ -727,6 +749,22 @@ impl Translator {
         {
             return self.maybe_idle().await;
         }
+        true
+    }
+
+    fn on_mcp_startup_status(&self, params: Value) -> bool {
+        let Some(note) =
+            Self::parse::<McpStartupStatusNotification>(params, "mcpServer/startupStatus/updated")
+        else {
+            return true;
+        };
+        if let Some(thread) = note.thread_id.as_deref()
+            && !self.is_root(thread)
+            && !self.agents.contains_key(thread)
+        {
+            return true;
+        }
+        debug(&mcp_startup_debug_line(&note));
         true
     }
 
@@ -834,7 +872,7 @@ impl Translator {
                         return false;
                     }
                 }
-                Some(Live::Tool(stubs)) => {
+                Some(Live::Tool { stubs, .. }) => {
                     for stub in stubs {
                         let output =
                             items::tool_output_text("The turn ended before this finished", true);
@@ -853,7 +891,7 @@ impl Translator {
         true
     }
 
-    async fn item_started(&mut self, item: &Value) -> bool {
+    async fn item_started(&mut self, item: &Value, started_at_ms: Option<i64>) -> bool {
         let kind = item["type"].as_str().unwrap_or_default();
         match kind {
             "agentMessage" => match Self::parse::<AgentMessageItem>(item.clone(), kind) {
@@ -874,7 +912,7 @@ impl Translator {
                 true
             }
             _ => match tool_starts(kind, item) {
-                Some((id, calls)) => self.start_tools(&id, calls).await,
+                Some((id, calls)) => self.start_tools(&id, calls, started_at_ms).await,
                 None => {
                     if kind != "userMessage" {
                         debug(&format!("skipped an item of kind {kind}"));
@@ -885,7 +923,7 @@ impl Translator {
         }
     }
 
-    async fn item_completed(&mut self, item: &Value) -> bool {
+    async fn item_completed(&mut self, item: &Value, timing: ItemTiming) -> bool {
         let kind = item["type"].as_str().unwrap_or_default();
         match kind {
             "agentMessage" => {
@@ -905,28 +943,34 @@ impl Translator {
                 };
                 self.finish_text(&item.id, true, parts.join("\n\n")).await
             }
-            _ => {
-                let Some((id, dones)) = tool_dones(kind, item) else {
-                    return true;
-                };
-                self.live.remove(&id);
-                for done in dones {
-                    if !self
-                        .complete_call(
-                            &done.id,
-                            &done.name,
-                            done.arguments,
-                            done.output,
-                            done.is_error,
-                        )
-                        .await
-                    {
-                        return false;
-                    }
-                }
-                true
+            _ => self.complete_tool_item(kind, item, timing).await,
+        }
+    }
+
+    async fn complete_tool_item(&mut self, kind: &str, item: &Value, timing: ItemTiming) -> bool {
+        let started_at_ms = item["id"].as_str().and_then(|id| match self.live.get(id) {
+            Some(Live::Tool { started_at_ms, .. }) => *started_at_ms,
+            _ => None,
+        });
+        let Some((id, dones)) = tool_dones(kind, item, timing.merge(started_at_ms, None)) else {
+            return true;
+        };
+        self.live.remove(&id);
+        for done in dones {
+            if !self
+                .complete_call(
+                    &done.id,
+                    &done.name,
+                    done.arguments,
+                    done.output,
+                    done.is_error,
+                )
+                .await
+            {
+                return false;
             }
         }
+        true
     }
 
     fn track(&mut self, id: &str, live: Live) {
@@ -1008,7 +1052,12 @@ impl Translator {
             .await
     }
 
-    async fn start_tools(&mut self, id: &str, calls: Vec<(String, Value, String)>) -> bool {
+    async fn start_tools(
+        &mut self,
+        id: &str,
+        calls: Vec<(String, Value, String)>,
+        started_at_ms: Option<i64>,
+    ) -> bool {
         let mut stubs = Vec::new();
         for (name, arguments, call_id) in calls {
             let event = BackendEvent::ItemStarted(BackendItem::root(KnownItem::ToolCall {
@@ -1025,7 +1074,13 @@ impl Translator {
                 arguments,
             });
         }
-        self.track(id, Live::Tool(stubs));
+        self.track(
+            id,
+            Live::Tool {
+                stubs,
+                started_at_ms,
+            },
+        );
         true
     }
 
@@ -1254,15 +1309,15 @@ impl Translator {
     }
 
     fn file_subject(&self, request: &FileApproval) -> (String, Value, Vec<String>) {
-        if let Some(Live::Tool(stubs)) = self.live.get(&request.item_id)
+        if let Some(Live::Tool { stubs, .. }) = self.live.get(&request.item_id)
             && let Some(subject) = Self::first_subject(stubs)
         {
             return subject;
         }
-        if let Some(stubs) = self
+        if let Some(tool) = self
             .child_tools
             .get(&crate::agents::scoped(&request.thread_id, &request.item_id))
-            && let Some(subject) = Self::first_subject(stubs)
+            && let Some(subject) = Self::first_subject(&tool.stubs)
         {
             return subject;
         }
@@ -1386,9 +1441,20 @@ fn other_starts(kind: &str, item: &Value) -> Option<Starts> {
     Some((other.id.clone(), vec![(name, arguments, other.id)]))
 }
 
-pub fn tool_dones(kind: &str, item: &Value) -> Option<(String, Vec<ToolDone>)> {
+fn mcp_startup_debug_line(note: &McpStartupStatusNotification) -> String {
+    let mut line = format!("mcp server {} {}", note.name, note.status);
+    if let Some(ms) = note.duration_ms {
+        line.push_str(&format!(" ({ms}ms)"));
+    }
+    if let Some(error) = note.error.as_deref().filter(|text| !text.is_empty()) {
+        line.push_str(&format!(": {error}"));
+    }
+    line
+}
+
+pub fn tool_dones(kind: &str, item: &Value, timing: ItemTiming) -> Option<(String, Vec<ToolDone>)> {
     match kind {
-        "commandExecution" => command_dones(item),
+        "commandExecution" => command_dones(item, timing),
         "fileChange" => file_dones(item),
         "mcpToolCall" => mcp_dones(item),
         "collabAgentToolCall" => collab_dones(item),
@@ -1396,8 +1462,11 @@ pub fn tool_dones(kind: &str, item: &Value) -> Option<(String, Vec<ToolDone>)> {
     }
 }
 
-fn command_dones(item: &Value) -> Option<(String, Vec<ToolDone>)> {
-    let item = Translator::parse::<CommandItem>(item.clone(), "commandExecution")?;
+fn command_dones(item: &Value, timing: ItemTiming) -> Option<(String, Vec<ToolDone>)> {
+    let mut item = Translator::parse::<CommandItem>(item.clone(), "commandExecution")?;
+    item.timing = item
+        .timing
+        .merge(timing.started_at_ms, timing.completed_at_ms);
     let arguments = json!({"command": items::command_text(&item.command, &item.command_actions)});
     let (output, is_error) = items::command_result(&item);
     let done = ToolDone {

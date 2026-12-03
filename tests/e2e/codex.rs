@@ -2533,6 +2533,199 @@ async fn a_subagent_spawned_by_a_subagent_folds_under_the_nested_spawn_call() {
 }
 
 #[tokio::test]
+async fn v3_subagent_send_message_and_timing_fields_produce_summary_and_wall_time() {
+    let fixture = Fixture::new();
+    let mut steps = handshake(("never", "danger-full-access"));
+    steps.extend(turn_start("go", TURN));
+    steps.push(notify(
+        "mcpServer/startupStatus/updated",
+        json!({"name": "legacy-mcp", "status": "ready"}),
+    ));
+    steps.push(notify(
+        "mcpServer/startupStatus/updated",
+        json!({
+            "threadId": THREAD,
+            "name": "v3-mcp",
+            "environmentId": "local",
+            "status": "ready",
+            "durationMs": 215,
+            "error": null,
+            "failureReason": null
+        }),
+    ));
+    steps.extend(v2_spawn());
+    steps.push(child_turn_started());
+    steps.push(notify(
+        "item/started",
+        on(
+            CHILD,
+            CHILD_TURN,
+            json!({
+                "startedAtMs": 1_700_000_000_000_i64,
+                "item": {
+                    "type": "commandExecution",
+                    "id": "exec-v3",
+                    "command": CHILD_COMMAND,
+                    "commandActions": [{"type": "unknown", "command": "touch sub.txt"}],
+                    "cwd": "/x",
+                    "status": "inProgress",
+                    "aggregatedOutput": null,
+                    "exitCode": null,
+                    "durationMs": null,
+                    "startedAtMs": 1_700_000_000_000_i64,
+                    "completedAtMs": null
+                }
+            }),
+        ),
+    ));
+    steps.push(notify(
+        "item/completed",
+        on(
+            CHILD,
+            CHILD_TURN,
+            json!({
+                "completedAtMs": 1_700_000_001_250_i64,
+                "item": {
+                    "type": "commandExecution",
+                    "id": "exec-v3",
+                    "command": CHILD_COMMAND,
+                    "commandActions": [{"type": "unknown", "command": "touch sub.txt"}],
+                    "cwd": "/x",
+                    "status": "completed",
+                    "aggregatedOutput": "ok\n",
+                    "exitCode": 0,
+                    "durationMs": null,
+                    "startedAtMs": null,
+                    "completedAtMs": 1_700_000_001_250_i64
+                }
+            }),
+        ),
+    ));
+    steps.push(notify(
+        "item/completed",
+        on(
+            CHILD,
+            CHILD_TURN,
+            json!({
+                "completedAtMs": 1_700_000_001_400_i64,
+                "item": {
+                    "type": "collabAgentToolCall",
+                    "id": "call-send-v3",
+                    "tool": "sendMessage",
+                    "status": "completed",
+                    "senderThreadId": CHILD,
+                    "receiverThreadIds": [THREAD],
+                    "prompt": "V3 worker finished: 4 tests passed.",
+                    "model": null,
+                    "reasoningEffort": null,
+                    "agentsStates": {},
+                    "startedAtMs": 1_700_000_001_300_i64,
+                    "completedAtMs": 1_700_000_001_400_i64
+                }
+            }),
+        ),
+    ));
+    steps.push(notify(
+        "turn/completed",
+        json!({"threadId": CHILD, "turn": {"id": CHILD_TURN, "status": "completed", "items": []}}),
+    ));
+    steps.extend(v2_finished());
+
+    let child2 = "thr-child-2";
+    let spawn2 = json!({
+        "type": "subAgentActivity",
+        "id": "call-spawn-2",
+        "kind": "started",
+        "agentThreadId": child2,
+        "agentPath": "/root/state_worker"
+    });
+    steps.push(notify(
+        "item/completed",
+        on(THREAD, TURN, json!({"item": spawn2})),
+    ));
+    steps.push(notify(
+        "turn/started",
+        json!({"threadId": child2, "turn": {"id": "turn-c2", "items": [], "status": "inProgress"}}),
+    ));
+    steps.push(notify(
+        "turn/completed",
+        json!({"threadId": child2, "turn": {"id": "turn-c2", "status": "completed", "items": []}}),
+    ));
+    steps.push(notify(
+        "item/completed",
+        on(
+            THREAD,
+            TURN,
+            json!({
+                "item": {
+                    "type": "collabAgentToolCall",
+                    "id": "call-wait-2",
+                    "tool": "wait",
+                    "status": "completed",
+                    "senderThreadId": THREAD,
+                    "receiverThreadIds": [child2],
+                    "prompt": null,
+                    "model": null,
+                    "reasoningEffort": null,
+                    "agentsStates": {
+                        child2: {"status": "completed", "message": "Fallback from agentsStates"}
+                    }
+                }
+            }),
+        ),
+    ));
+    steps.extend(agent_text("msg-root", TURN, &["All workers reported."]));
+    steps.push(turn_done(TURN, "completed"));
+    fixture.script(steps);
+
+    let mut client = fixture.client();
+    let opened = open(&mut client, &fixture, Some("yolo")).await;
+    submit(&mut client, &opened.thread_id.0, "go", "follow_up").await;
+    let events = client.until(is_completed).await;
+    let live: Vec<_> = events.iter().map(|e| e.event.clone()).collect();
+    let (children, statuses) = custom_items(&live);
+
+    let cmd_result = children
+        .iter()
+        .find_map(|child| match &child.item {
+            KnownItem::ToolResult { id, output, .. } if id.0 == "thr-child:exec-v3:result" => {
+                Some(output)
+            }
+            _ => None,
+        })
+        .expect("subagent command result");
+    assert_eq!(cmd_result["structured_content"]["wall_time_seconds"], 1.3);
+
+    let child1_final = statuses
+        .iter()
+        .rev()
+        .find(|status| status.agent_id == CHILD)
+        .expect("child 1 status");
+    assert_eq!(child1_final.state, SubagentState::Completed);
+    assert_eq!(
+        child1_final.message.as_deref(),
+        Some("V3 worker finished: 4 tests passed.")
+    );
+
+    let child2_final = statuses
+        .iter()
+        .rev()
+        .find(|status| status.agent_id == child2)
+        .expect("child 2 status");
+    assert_eq!(child2_final.state, SubagentState::Completed);
+    assert_eq!(
+        child2_final.message.as_deref(),
+        Some("Fallback from agentsStates")
+    );
+    assert_eq!(completed_status(&events), TurnStatus::Completed);
+    assert!(
+        fixture.mismatches().is_empty(),
+        "{:?}",
+        fixture.mismatches()
+    );
+}
+
+#[tokio::test]
 async fn a_turn_that_edits_files_can_be_undone_from_its_start_of_turn_snapshot() {
     let fixture = Fixture::new();
     init_git_repo_with_file(&fixture.cwd, "src/hello.ts", "original\n");
