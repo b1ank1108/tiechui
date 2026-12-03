@@ -1633,3 +1633,218 @@ fn usage_cache_projection_version_matches_persisted_schema_layout() {
         )
     );
 }
+
+#[test]
+fn external_claude_subagent_merges_and_keeps_parent_title() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let claude_dir = tmp.path().join("claude");
+    let claude_proj = claude_dir.join("projects").join("repo-a");
+    let sid = "claude-parent-1";
+    let subagent_dir = claude_proj.join(sid).join("subagents");
+    fs::create_dir_all(&subagent_dir).unwrap();
+
+    let parent_lines = [
+        json!({
+            "type": "user",
+            "sessionId": sid,
+            "timestamp": "2026-12-03T11:00:00Z",
+            "cwd": "/tmp/repo-a",
+            "message": { "role": "user", "content": "Parent Claude session title" }
+        }),
+        json!({
+            "type": "assistant",
+            "sessionId": sid,
+            "timestamp": "2026-12-03T11:01:00Z",
+            "cwd": "/tmp/repo-a",
+            "requestId": "req-parent",
+            "message": {
+                "id": "msg-parent",
+                "model": "claude-sonnet-4-5",
+                "usage": {
+                    "input_tokens": 2_000,
+                    "output_tokens": 400,
+                    "cache_read_input_tokens": 5_000,
+                    "cache_creation_input_tokens": 0
+                }
+            }
+        }),
+    ];
+    fs::write(
+        claude_proj.join(format!("{sid}.jsonl")),
+        parent_lines
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n",
+    )
+    .unwrap();
+
+    let subagent_lines = [
+        json!({
+            "type": "user",
+            "sessionId": sid,
+            "timestamp": "2026-12-03T11:02:00Z",
+            "cwd": "/tmp/repo-a",
+            "message": { "role": "user", "content": "Subagent helper prompt" }
+        }),
+        json!({
+            "type": "assistant",
+            "sessionId": sid,
+            "timestamp": "2026-12-03T11:03:00Z",
+            "cwd": "/tmp/repo-a",
+            "requestId": "req-sub",
+            "message": {
+                "id": "msg-sub",
+                "model": "claude-haiku-4-5",
+                "usage": {
+                    "input_tokens": 600,
+                    "output_tokens": 150,
+                    "cache_read_input_tokens": 1_000,
+                    "cache_creation_input_tokens": 0
+                }
+            }
+        }),
+    ];
+    fs::write(
+        subagent_dir.join("agent-1.jsonl"),
+        subagent_lines
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n",
+    )
+    .unwrap();
+
+    let paths = UsageScanPaths::new(home, Some(claude_dir), None);
+    let (corpus, _) = scan_all(&paths);
+    let snap = aggregate(
+        &corpus,
+        UsageQueryParams {
+            source: UsageSource::Claude,
+            scope: UsageScope::All,
+            range: UsageRange::Days7,
+        },
+        NOW_MS,
+        NOW_MS,
+    );
+
+    assert_eq!(snap.summary.sessions, 1);
+    assert_eq!(snap.summary.turns, 2);
+    assert_eq!(snap.summary.tokens.input, 2_600);
+    assert_eq!(snap.summary.tokens.output, 550);
+    assert_eq!(snap.summary.tokens.cache_read, 6_000);
+    assert_eq!(snap.recent_sessions.len(), 1);
+    assert_eq!(snap.recent_sessions[0].turns, 2);
+    assert_eq!(snap.recent_sessions[0].title, "Parent Claude session title");
+
+    let tmp_ordered = tempfile::tempdir().unwrap();
+    let home_ordered = tmp_ordered.path().join("home");
+    let claude_dir_ordered = tmp_ordered.path().join("claude");
+    let sid_ordered = "claude-parent-ordered";
+    let subagent_first_dir = claude_dir_ordered
+        .join("projects")
+        .join("repo-a")
+        .join(sid_ordered)
+        .join("subagents");
+    let transcripts_dir = claude_dir_ordered.join("transcripts");
+    fs::create_dir_all(&subagent_first_dir).unwrap();
+    fs::create_dir_all(&transcripts_dir).unwrap();
+
+    let ordered_subagent_lines = [
+        json!({
+            "type": "user",
+            "sessionId": sid_ordered,
+            "timestamp": "2026-12-03T11:02:00Z",
+            "cwd": "/tmp/repo-a",
+            "message": { "role": "user", "content": "Subagent helper prompt" }
+        }),
+        json!({
+            "type": "assistant",
+            "sessionId": sid_ordered,
+            "timestamp": "2026-12-03T11:03:00Z",
+            "cwd": "/tmp/repo-a",
+            "requestId": "req-sub-ordered",
+            "message": {
+                "id": "msg-sub-ordered",
+                "model": "claude-haiku-4-5",
+                "usage": {
+                    "input_tokens": 500,
+                    "output_tokens": 100,
+                    "cache_read_input_tokens": 0,
+                    "cache_creation_input_tokens": 0
+                }
+            }
+        }),
+    ];
+    fs::write(
+        subagent_first_dir.join("agent-1.jsonl"),
+        ordered_subagent_lines
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n",
+    )
+    .unwrap();
+
+    let ordered_parent_lines = [
+        json!({
+            "type": "user",
+            "sessionId": sid_ordered,
+            "timestamp": "2026-12-03T11:00:00Z",
+            "cwd": "/tmp/repo-a",
+            "message": { "role": "user", "content": "Parent Claude session title" }
+        }),
+        json!({
+            "type": "assistant",
+            "sessionId": sid_ordered,
+            "timestamp": "2026-12-03T11:01:00Z",
+            "cwd": "/tmp/repo-a",
+            "requestId": "req-parent-ordered",
+            "message": {
+                "id": "msg-parent-ordered",
+                "model": "claude-sonnet-4-5",
+                "usage": {
+                    "input_tokens": 1_000,
+                    "output_tokens": 200,
+                    "cache_read_input_tokens": 0,
+                    "cache_creation_input_tokens": 0
+                }
+            }
+        }),
+    ];
+    fs::write(
+        transcripts_dir.join(format!("{sid_ordered}.jsonl")),
+        ordered_parent_lines
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n",
+    )
+    .unwrap();
+
+    let paths_ordered = UsageScanPaths::new(home_ordered, Some(claude_dir_ordered), None);
+    let (corpus_ordered, _) = scan_all(&paths_ordered);
+    let snap_ordered = aggregate(
+        &corpus_ordered,
+        UsageQueryParams {
+            source: UsageSource::Claude,
+            scope: UsageScope::All,
+            range: UsageRange::Days7,
+        },
+        NOW_MS,
+        NOW_MS,
+    );
+
+    assert_eq!(snap_ordered.summary.sessions, 1);
+    assert_eq!(snap_ordered.summary.turns, 2);
+    assert_eq!(snap_ordered.recent_sessions.len(), 1);
+    assert_eq!(
+        snap_ordered.recent_sessions[0].title,
+        "Parent Claude session title"
+    );
+}

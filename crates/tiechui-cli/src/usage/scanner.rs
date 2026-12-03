@@ -92,6 +92,11 @@ struct DiscoveredFile {
     fingerprint: FileFingerprint,
 }
 
+struct ExternalSessionEntry {
+    session: ScannedSession,
+    fallback_title: String,
+}
+
 #[derive(Debug, Clone)]
 struct BotMetadata {
     id: String,
@@ -367,18 +372,32 @@ fn build_corpus(
         });
     }
 
-    let mut external_sessions: Vec<ScannedSession> = Vec::new();
+    external_files.sort_by_key(|(path, kind, _)| {
+        *kind == ScannedFileKind::ExternalClaude && is_external_claude_subagent_path(path)
+    });
+
+    let mut external_sessions: Vec<ExternalSessionEntry> = Vec::new();
     let mut external_index: HashMap<(UsageRecordSource, String), usize> = HashMap::new();
+    let mut external_parent_titles: HashMap<(UsageRecordSource, String), String> = HashMap::new();
     let mut seen_external_turn_keys: HashSet<String> = HashSet::new();
 
-    for (path, _kind, file) in external_files {
+    for (path, kind, file) in external_files {
         if tiechui_runtime_threads.contains(&file.session_id) {
             continue;
         }
+        let is_subagent =
+            kind == ScannedFileKind::ExternalClaude && is_external_claude_subagent_path(&path);
+        let key = (file.source, file.session_id.clone());
+        if !is_subagent && let Some(title) = file.first_message.as_ref() {
+            external_parent_titles
+                .entry(key.clone())
+                .or_insert_with(|| title.clone());
+        }
+
         let mut unique_turns = Vec::with_capacity(file.turns.len());
         for turn in file.turns {
-            if let Some(key) = turn.dedupe_key.as_deref() {
-                let scoped_key = format!("{}:{key}", file.source.as_str());
+            if let Some(dedupe_key) = turn.dedupe_key.as_deref() {
+                let scoped_key = format!("{}:{dedupe_key}", file.source.as_str());
                 if !seen_external_turn_keys.insert(scoped_key) {
                     continue;
                 }
@@ -389,9 +408,8 @@ fn build_corpus(
             continue;
         }
 
-        let key = (file.source, file.session_id.clone());
         if let Some(&idx) = external_index.get(&key) {
-            let existing = &mut external_sessions[idx];
+            let existing = &mut external_sessions[idx].session;
             if existing.first_message.is_none() && file.first_message.is_some() {
                 existing.first_message = file.first_message;
             }
@@ -403,25 +421,41 @@ fn build_corpus(
                 .or_else(|| unique_turns.iter().rev().find_map(|t| t.cwd.as_deref()));
             let attr = attribution.attribute_external(effective_cwd, &path);
             let idx = external_sessions.len();
+            let first_message = if is_subagent {
+                external_parent_titles
+                    .get(&key)
+                    .cloned()
+                    .or(file.first_message)
+            } else {
+                file.first_message
+            };
             external_index.insert(key, idx);
-            external_sessions.push(ScannedSession {
-                id: format!("ext:{}:{}", file.source.as_str(), file.session_id),
-                session_id: None,
-                session_path: None,
-                first_message: file.first_message.or(Some(file.session_id)),
-                source: file.source,
-                external_cli: true,
-                project_id: attr.id,
-                project_name: attr.name,
-                project_kind: attr.kind,
-                bot_avatar: None,
-                turns: unique_turns,
+            external_sessions.push(ExternalSessionEntry {
+                session: ScannedSession {
+                    id: format!("ext:{}:{}", file.source.as_str(), file.session_id),
+                    session_id: None,
+                    session_path: None,
+                    first_message,
+                    source: file.source,
+                    external_cli: true,
+                    project_id: attr.id,
+                    project_name: attr.name,
+                    project_kind: attr.kind,
+                    bot_avatar: None,
+                    turns: unique_turns,
+                },
+                fallback_title: file.session_id,
             });
         }
     }
 
     let mut sessions = tiechui_sessions;
-    sessions.extend(external_sessions);
+    sessions.extend(external_sessions.into_iter().map(|mut entry| {
+        if entry.session.first_message.is_none() {
+            entry.session.first_message = Some(entry.fallback_title);
+        }
+        entry.session
+    }));
     ScannedCorpus {
         sessions,
         tiechui_runtime_threads,
@@ -592,6 +626,12 @@ fn load_worktree_metadata(tiechui_home: &Path) -> Vec<WorktreeMetadata> {
             })
         })
         .collect()
+}
+
+fn is_external_claude_subagent_path(path: &Path) -> bool {
+    path.parent()
+        .and_then(Path::file_name)
+        .is_some_and(|name| name == "subagents")
 }
 
 fn bot_slug_under(bots_root: &Path, cwd: &Path) -> Option<String> {
