@@ -383,7 +383,13 @@ fn parse_select_query(query: &str) -> Option<(Vec<String>, usize)> {
     Some((deduped, ignored))
 }
 
-fn parse_names_array(values: &[Value]) -> Result<Vec<&str>, ToolError> {
+const INVALID_SEARCH_INPUT: &str =
+    "Pass exactly one of names (1–20 names) or query (1–512 nonblank characters).";
+
+fn parse_names_query(values: &[Value]) -> Result<SearchQuery<'_>, ToolError> {
+    if !(1..=20).contains(&values.len()) {
+        return Err(ToolError(INVALID_SEARCH_INPUT.into()));
+    }
     values
         .iter()
         .map(|value| {
@@ -391,30 +397,27 @@ fn parse_names_array(values: &[Value]) -> Result<Vec<&str>, ToolError> {
                 .as_str()
                 .ok_or_else(|| ToolError("names must contain strings".into()))
         })
-        .collect()
+        .collect::<Result<Vec<_>, _>>()
+        .map(SearchQuery::Names)
+}
+
+fn parse_text_query(query: &str, limit: usize) -> Result<SearchQuery<'_>, ToolError> {
+    if query.trim().is_empty() || query.chars().count() > 512 {
+        return Err(ToolError(INVALID_SEARCH_INPUT.into()));
+    }
+    Ok(match parse_select_query(query) {
+        Some((names, ignored)) => SearchQuery::Select { names, ignored },
+        None => SearchQuery::Keyword { query, limit },
+    })
 }
 
 fn parse_search_request(arguments: &Value) -> Result<SearchRequest<'_>, ToolError> {
     let offset = parse_offset(arguments)?;
     let limit = parse_limit(arguments)?;
     let query = match (arguments.get("names"), arguments.get("query")) {
-        (Some(Value::Array(names)), None) if (1..=20).contains(&names.len()) => {
-            SearchQuery::Names(parse_names_array(names)?)
-        }
-        (None, Some(Value::String(query)))
-            if !query.trim().is_empty() && query.chars().count() <= 512 =>
-        {
-            match parse_select_query(query) {
-                Some((names, ignored)) => SearchQuery::Select { names, ignored },
-                None => SearchQuery::Keyword { query, limit },
-            }
-        }
-        _ => {
-            return Err(ToolError(
-                "Pass exactly one of names (1–20 names) or query (1–512 nonblank characters)."
-                    .into(),
-            ));
-        }
+        (Some(Value::Array(names)), None) => parse_names_query(names)?,
+        (None, Some(Value::String(query))) => parse_text_query(query, limit)?,
+        _ => return Err(ToolError(INVALID_SEARCH_INPUT.into())),
     };
     Ok(SearchRequest { query, offset })
 }
@@ -636,18 +639,6 @@ fn fit_metadata_to_budget(
     Ok(())
 }
 
-fn fits_as_sole_item(
-    envelope: &PageEnvelope,
-    sole: Value,
-    has_prior_items: bool,
-    consumed: usize,
-) -> Result<bool, ToolError> {
-    if !has_prior_items {
-        return Ok(false);
-    }
-    Ok(serialize_page(envelope, &[sole], &[], consumed + 1)?.len() <= MAX_RESULT_BYTES)
-}
-
 fn truncate_oversized_name(
     envelope: &PageEnvelope,
     name: &str,
@@ -671,26 +662,100 @@ fn truncate_oversized_name(
     Ok((fallback, payload))
 }
 
-fn try_record_oversized(
-    envelope: &PageEnvelope,
-    hits: &[Value],
-    oversized: &mut Vec<String>,
-    name: &str,
-    consumed: usize,
+struct PageBuilder<'a> {
+    envelope: &'a PageEnvelope,
     start: usize,
-) -> Result<Option<String>, ToolError> {
-    oversized.push(name.to_owned());
-    let payload = serialize_page(envelope, hits, oversized, consumed + 1)?;
-    if payload.len() <= MAX_RESULT_BYTES {
-        return Ok(Some(payload));
+    hits: Vec<Value>,
+    found: Vec<String>,
+    oversized: Vec<String>,
+    consumed: usize,
+    last_payload: Option<String>,
+}
+
+impl<'a> PageBuilder<'a> {
+    fn new(envelope: &'a PageEnvelope, start: usize) -> Self {
+        Self {
+            envelope,
+            start,
+            hits: Vec::new(),
+            found: Vec::new(),
+            oversized: Vec::new(),
+            consumed: start,
+            last_payload: None,
+        }
     }
-    oversized.pop();
-    if consumed > start {
-        return Ok(None);
+
+    fn serialize_next(&self) -> Result<String, ToolError> {
+        serialize_page(
+            self.envelope,
+            &self.hits,
+            &self.oversized,
+            self.consumed + 1,
+        )
     }
-    let (truncated, payload) = truncate_oversized_name(envelope, name, consumed)?;
-    oversized.push(truncated);
-    Ok(Some(payload))
+
+    fn fits_as_sole_item(&self, sole: &Value) -> Result<bool, ToolError> {
+        if self.consumed == self.start {
+            return Ok(false);
+        }
+        let payload = serialize_page(
+            self.envelope,
+            std::slice::from_ref(sole),
+            &[],
+            self.consumed + 1,
+        )?;
+        Ok(payload.len() <= MAX_RESULT_BYTES)
+    }
+
+    fn try_record_oversized(&mut self, name: &str) -> Result<Option<String>, ToolError> {
+        self.oversized.push(name.to_owned());
+        let payload = self.serialize_next()?;
+        if payload.len() <= MAX_RESULT_BYTES {
+            return Ok(Some(payload));
+        }
+        self.oversized.pop();
+        if self.consumed > self.start {
+            return Ok(None);
+        }
+        let (truncated, payload) = truncate_oversized_name(self.envelope, name, self.consumed)?;
+        self.oversized.push(truncated);
+        Ok(Some(payload))
+    }
+
+    fn try_push(&mut self, candidate: &Candidate) -> Result<bool, ToolError> {
+        self.hits.push(candidate_hit_value(candidate));
+        let payload = self.serialize_next()?;
+        if payload.len() <= MAX_RESULT_BYTES {
+            self.found.push(candidate.spec.name.clone());
+            self.last_payload = Some(payload);
+            self.consumed += 1;
+            return Ok(true);
+        }
+        if let Some(sole) = self.hits.pop()
+            && self.fits_as_sole_item(&sole)?
+        {
+            return Ok(false);
+        }
+        let Some(payload) = self.try_record_oversized(&candidate.spec.name)? else {
+            return Ok(false);
+        };
+        self.last_payload = Some(payload);
+        self.consumed += 1;
+        Ok(true)
+    }
+
+    fn finish(self) -> Result<PagedResult, ToolError> {
+        let text = match self.last_payload {
+            Some(payload) => payload,
+            None => serialize_page(self.envelope, &self.hits, &self.oversized, self.consumed)?,
+        };
+        Ok(PagedResult {
+            text,
+            found: self.found,
+            oversized: self.oversized,
+            consumed: self.consumed,
+        })
+    }
 }
 
 fn paginate_matches(
@@ -701,52 +766,13 @@ fn paginate_matches(
 ) -> Result<PagedResult, ToolError> {
     let start = offset.min(matches.len());
     let page_end = matches.len().min(start.saturating_add(page_size));
-    let mut hits = Vec::new();
-    let mut found = Vec::new();
-    let mut oversized = Vec::new();
-    let mut consumed = start;
-    let mut last_payload = None;
-
-    while consumed < page_end {
-        let candidate = matches[consumed];
-        hits.push(candidate_hit_value(candidate));
-        let payload = serialize_page(envelope, &hits, &oversized, consumed + 1)?;
-        if payload.len() <= MAX_RESULT_BYTES {
-            found.push(candidate.spec.name.clone());
-            last_payload = Some(payload);
-            consumed += 1;
-            continue;
-        }
-        if let Some(sole) = hits.pop()
-            && fits_as_sole_item(envelope, sole, consumed > start, consumed)?
-        {
-            break;
-        }
-        if let Some(payload) = try_record_oversized(
-            envelope,
-            &hits,
-            &mut oversized,
-            &candidate.spec.name,
-            consumed,
-            start,
-        )? {
-            last_payload = Some(payload);
-            consumed += 1;
-        } else {
+    let mut page = PageBuilder::new(envelope, start);
+    for candidate in &matches[start..page_end] {
+        if !page.try_push(candidate)? {
             break;
         }
     }
-
-    let text = match last_payload {
-        Some(payload) => payload,
-        None => serialize_page(envelope, &hits, &oversized, consumed)?,
-    };
-    Ok(PagedResult {
-        text,
-        found,
-        oversized,
-        consumed,
-    })
+    page.finish()
 }
 
 fn build_details(envelope: &PageEnvelope, paged: &PagedResult) -> Value {
