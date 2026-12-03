@@ -5,7 +5,9 @@ use std::time::Duration;
 use rmcp::model::{
     ClientConfig, ClientRequest, ElicitRequestParams, ElicitResult, ElicitationAction,
 };
-use rmcp::service::{RequestContext, RoleClient, RunningService, serve_client_with_ct};
+use rmcp::service::{
+    NotificationContext, RequestContext, RoleClient, RunningService, serve_client_with_ct,
+};
 use rmcp::transport::{
     StreamableHttpClientTransport, streamable_http_client::StreamableHttpClientTransportConfig,
 };
@@ -83,10 +85,45 @@ impl Drop for ActiveTurnGuard {
     }
 }
 
+fn filter_tools(tools: &mut Vec<rmcp::model::Tool>, config: &tiechui_plugin_api::McpServerConfig) {
+    tools.retain(|tool| {
+        let tool = tool.name.as_ref();
+        !config.disabled_tools.iter().any(|name| name == tool)
+            && config
+                .enabled_tools
+                .as_ref()
+                .is_none_or(|names| names.iter().any(|name| name == tool))
+    });
+}
+
+fn apply_refreshed_tools(
+    inner: &Inner,
+    server_name: &str,
+    generation: u64,
+    tools: &[rmcp::model::Tool],
+) -> Option<bool> {
+    let mut servers = inner.servers.write().unwrap_or_else(|e| e.into_inner());
+    let server = servers.get_mut(server_name)?;
+    if server.generation != generation
+        || server.status.state != ServerState::Ready
+        || server.peer.is_none()
+    {
+        return None;
+    }
+    server.tools = tools.to_vec();
+    Some(server.resources)
+}
+
 struct Handler {
     server: String,
+    generation: u64,
+    definition: McpServerDefinition,
+    cwd: PathBuf,
+    inner: Weak<Inner>,
+    server_cancel: CancellationToken,
     elicitation: Arc<dyn ElicitationHandler>,
     active_turns: Arc<Mutex<Vec<TurnId>>>,
+    refresh_lock: Arc<tokio::sync::Mutex<()>>,
 }
 impl ClientHandler for Handler {
     fn get_info(&self) -> ClientConfig {
@@ -112,6 +149,31 @@ impl ClientHandler for Handler {
         Ok(response
             .and_then(|v| serde_json::from_value(v).ok())
             .unwrap_or_else(|| ElicitResult::new(ElicitationAction::Decline)))
+    }
+
+    async fn on_tool_list_changed(&self, context: NotificationContext<RoleClient>) {
+        let _guard = self.refresh_lock.lock().await;
+        let Some(inner) = self.inner.upgrade() else {
+            return;
+        };
+        if self.server_cancel.is_cancelled() {
+            return;
+        }
+        let timeout = seconds(self.definition.config.startup_timeout_sec, 10.0)
+            .unwrap_or(Duration::from_secs(10));
+        let Ok(mut tools) = deadline(timeout, self.server_cancel.clone(), async {
+            context.peer.list_all_tools().await.map_err(error)
+        })
+        .await
+        else {
+            return;
+        };
+        filter_tools(&mut tools, &self.definition.config);
+        if let Some(resources) =
+            apply_refreshed_tools(&inner, &self.server, self.generation, &tools)
+        {
+            save_stdio_cache(&inner, &self.definition, &self.cwd, &tools, resources).await;
+        }
     }
 }
 
@@ -213,6 +275,12 @@ async fn connect(
     }
 }
 
+#[derive(Clone)]
+pub(super) struct ServerLease {
+    pub(super) generation: u64,
+    pub(super) cancel: CancellationToken,
+}
+
 type ConnectedServer = (
     RunningService<RoleClient, Handler>,
     Option<ProcessGroup>,
@@ -223,6 +291,7 @@ type ConnectedServer = (
 
 async fn connect_and_discover(
     inner: &Arc<Inner>,
+    lease: &ServerLease,
     definition: &McpServerDefinition,
     cwd: PathBuf,
     elicitation: Arc<dyn ElicitationHandler>,
@@ -235,15 +304,21 @@ async fn connect_and_discover(
     let startup = async {
         let handler = Handler {
             server: name,
+            generation: lease.generation,
+            definition: definition.clone(),
+            cwd: cwd.clone(),
+            inner: Arc::downgrade(inner),
+            server_cancel: lease.cancel.clone(),
             elicitation,
             active_turns,
+            refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
         };
         let (service, group) = connect(
             inner,
             definition,
             cwd,
             handler,
-            inner.cancel.child_token(),
+            lease.cancel.child_token(),
             oauth,
         )
         .await?;
@@ -259,22 +334,10 @@ async fn connect_and_discover(
         } else {
             vec![]
         };
-        tools.retain(|tool| {
-            let tool = tool.name.as_ref();
-            !definition
-                .config
-                .disabled_tools
-                .iter()
-                .any(|name| name == tool)
-                && definition
-                    .config
-                    .enabled_tools
-                    .as_ref()
-                    .is_none_or(|names| names.iter().any(|name| name == tool))
-        });
+        filter_tools(&mut tools, &definition.config);
         Ok::<_, ToolError>((service, group, tools, resources, tool_timeout))
     };
-    deadline(startup_timeout, inner.cancel.clone(), startup).await
+    deadline(startup_timeout, lease.cancel.clone(), startup).await
 }
 
 async fn save_stdio_cache(
@@ -297,13 +360,17 @@ async fn save_stdio_cache(
     }
 }
 
-fn finish_server(inner: &Inner, name: &str, result: Result<(), ToolError>) {
+fn finish_server(inner: &Inner, name: &str, lease: &ServerLease, result: Result<(), ToolError>) {
     let mut servers = inner.servers.write().unwrap_or_else(|e| e.into_inner());
-    if let Some(server) = servers.get_mut(name) {
+    if let Some(server) = servers
+        .get_mut(name)
+        .filter(|server| server.generation == lease.generation)
+    {
         server.peer = None;
         server.lazy = None;
         server.tools.clear();
-        server.status.state = if inner.cancel.is_cancelled() {
+        server.resources = false;
+        server.status.state = if lease.cancel.is_cancelled() {
             ServerState::Stopped
         } else {
             ServerState::Failed
@@ -315,22 +382,57 @@ fn finish_server(inner: &Inner, name: &str, result: Result<(), ToolError>) {
 async fn monitor_server(
     inner: Arc<Inner>,
     name: String,
+    lease: ServerLease,
     service: RunningService<RoleClient, Handler>,
     group: Option<ProcessGroup>,
 ) {
     let stopped = service.cancellation_token();
     let result = tokio::select! {
-        _ = inner.cancel.cancelled() => { stopped.cancel(); Ok(()) },
+        _ = lease.cancel.cancelled() => { stopped.cancel(); Ok(()) },
         result = service.waiting() => Err(ToolError(format!("MCP connection closed: {result:?}"))),
     };
     if let Some(mut group) = group {
         group.kill_and_wait().await;
     }
-    finish_server(&inner, &name, result);
+    finish_server(&inner, &name, &lease, result);
+}
+
+struct ConnectedPayload {
+    peer: Peer<RoleClient>,
+    tools: Vec<rmcp::model::Tool>,
+    resources: bool,
+    timeout: Duration,
+}
+
+fn install_connected_server(
+    inner: &Inner,
+    name: &str,
+    lease: &ServerLease,
+    payload: ConnectedPayload,
+) -> bool {
+    if lease.cancel.is_cancelled() {
+        return false;
+    }
+    let mut servers = inner.servers.write().unwrap_or_else(|e| e.into_inner());
+    let Some(server) = servers
+        .get_mut(name)
+        .filter(|server| server.generation == lease.generation)
+    else {
+        return false;
+    };
+    server.status.state = ServerState::Ready;
+    server.status.error = None;
+    server.peer = Some(payload.peer);
+    server.lazy = None;
+    server.tools = payload.tools;
+    server.resources = payload.resources;
+    server.timeout = payload.timeout;
+    true
 }
 
 pub(super) async fn run_server(
     inner: Arc<Inner>,
+    lease: ServerLease,
     definition: McpServerDefinition,
     cwd: PathBuf,
     elicitation: Arc<dyn ElicitationHandler>,
@@ -339,26 +441,40 @@ pub(super) async fn run_server(
     let name = definition.name.clone();
     let outcome = tokio::select! {
         biased;
-        _ = inner.cancel.cancelled() => Err(ToolError("MCP session stopped".into())),
-        result = connect_and_discover(&inner, &definition, cwd.clone(), elicitation, oauth) => result,
+        _ = lease.cancel.cancelled() => Err(ToolError("MCP session stopped".into())),
+        result = connect_and_discover(
+            &inner,
+            &lease,
+            &definition,
+            cwd.clone(),
+            elicitation,
+            oauth,
+        ) => result,
     };
     match outcome {
-        Ok((service, group, tools, resources, timeout)) => {
-            save_stdio_cache(&inner, &definition, &cwd, &tools, resources).await;
-            {
-                let mut servers = inner.servers.write().unwrap_or_else(|e| e.into_inner());
-                if let Some(server) = servers.get_mut(&name) {
-                    server.status.state = ServerState::Ready;
-                    server.peer = Some(service.peer().clone());
-                    server.lazy = None;
-                    server.tools = tools;
-                    server.resources = resources;
-                    server.timeout = timeout;
+        Ok((service, mut group, tools, resources, timeout)) => {
+            let installed = install_connected_server(
+                &inner,
+                &name,
+                &lease,
+                ConnectedPayload {
+                    peer: service.peer().clone(),
+                    tools: tools.clone(),
+                    resources,
+                    timeout,
+                },
+            );
+            if !installed {
+                service.cancellation_token().cancel();
+                if let Some(group) = group.as_mut() {
+                    group.kill_and_wait().await;
                 }
+                return;
             }
-            monitor_server(inner, name, service, group).await;
+            save_stdio_cache(&inner, &definition, &cwd, &tools, resources).await;
+            monitor_server(inner, name, lease, service, group).await;
         }
-        Err(error) => finish_server(&inner, &name, Err(error)),
+        Err(error) => finish_server(&inner, &name, &lease, Err(error)),
     }
 }
 
@@ -403,10 +519,29 @@ fn connected_peer(
 async fn commit_lazy_connection(
     inner: &Arc<Inner>,
     server_name: &str,
+    lease: ServerLease,
     lazy: &crate::LazyServer,
     connected: ConnectedServer,
-) -> (Peer<RoleClient>, Vec<rmcp::model::Tool>, bool, Duration) {
-    let (service, group, tools, resources, timeout) = connected;
+) -> Result<(Peer<RoleClient>, Vec<rmcp::model::Tool>, bool, Duration), ToolError> {
+    let (service, mut group, tools, resources, timeout) = connected;
+    let peer = service.peer().clone();
+    if !install_connected_server(
+        inner,
+        server_name,
+        &lease,
+        ConnectedPayload {
+            peer: peer.clone(),
+            tools: tools.clone(),
+            resources,
+            timeout,
+        },
+    ) {
+        service.cancellation_token().cancel();
+        if let Some(group) = group.as_mut() {
+            group.kill_and_wait().await;
+        }
+        return Err(ToolError(format!("MCP server {server_name} stopped")));
+    }
     if let Some(home) = &inner.home {
         let home = home.clone();
         let fp = lazy.fingerprint.clone();
@@ -416,26 +551,14 @@ async fn commit_lazy_connection(
         })
         .await;
     }
-    let peer = service.peer().clone();
-    {
-        let mut servers = inner.servers.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(server) = servers.get_mut(server_name) {
-            server.status.state = ServerState::Ready;
-            server.status.error = None;
-            server.peer = Some(peer.clone());
-            server.lazy = None;
-            server.tools = tools.clone();
-            server.resources = resources;
-            server.timeout = timeout;
-        }
-    }
     tokio::spawn(monitor_server(
         inner.clone(),
         server_name.to_owned(),
+        lease,
         service,
         group,
     ));
-    (peer, tools, resources, timeout)
+    Ok((peer, tools, resources, timeout))
 }
 
 pub(super) async fn ensure_connected(
@@ -447,15 +570,23 @@ pub(super) async fn ensure_connected(
     if let Some(ready) = connected_peer(inner, server_name, expected)? {
         return Ok(ready);
     }
-    let lazy = {
+    let (lazy, lease) = {
         let servers = inner.servers.read().unwrap_or_else(|e| e.into_inner());
-        servers.get(server_name).and_then(|s| s.lazy.clone())
+        servers.get(server_name).and_then(|s| {
+            Some((
+                s.lazy.clone()?,
+                ServerLease {
+                    generation: s.generation,
+                    cancel: s.cancel.clone(),
+                },
+            ))
+        })
     }
     .ok_or_else(|| ToolError(format!("MCP server {server_name} is not connected")))?;
 
     let _guard = tokio::select! {
         biased;
-        _ = inner.cancel.cancelled() => return Err(ToolError("MCP session stopped".into())),
+        _ = lease.cancel.cancelled() => return Err(ToolError("MCP session stopped".into())),
         _ = call_cancel.cancelled() => return Err(ToolError("Operation aborted".into())),
         guard = lazy.connect_lock.lock() => guard,
     };
@@ -464,10 +595,11 @@ pub(super) async fn ensure_connected(
     }
     let outcome = tokio::select! {
         biased;
-        _ = inner.cancel.cancelled() => Err(ToolError("MCP session stopped".into())),
+        _ = lease.cancel.cancelled() => Err(ToolError("MCP session stopped".into())),
         _ = call_cancel.cancelled() => Err(ToolError("Operation aborted".into())),
         result = connect_and_discover(
             inner,
+            &lease,
             &lazy.definition,
             lazy.cwd.clone(),
             lazy.elicitation.clone(),
@@ -477,14 +609,14 @@ pub(super) async fn ensure_connected(
     let connected = match outcome {
         Ok(connected) => connected,
         Err(error) => {
-            if !call_cancel.is_cancelled() || inner.cancel.is_cancelled() {
-                finish_server(inner, server_name, Err(ToolError(error.0.clone())));
+            if !call_cancel.is_cancelled() || lease.cancel.is_cancelled() {
+                finish_server(inner, server_name, &lease, Err(ToolError(error.0.clone())));
             }
             return Err(error);
         }
     };
     let (peer, tools, resources, timeout) =
-        commit_lazy_connection(inner, server_name, &lazy, connected).await;
+        commit_lazy_connection(inner, server_name, lease, &lazy, connected).await?;
     if let Some(expected) = expected {
         check_tool_drift(server_name, expected, &tools)?;
     }

@@ -219,7 +219,18 @@ async fn thousand_mcp_tools_have_stable_requests_through_search_and_calls_until_
             json!({"count":3,"value":"second"}),
         ))]),
         answer("done"),
+        reply(vec![Content::ToolCall(call_tool(
+            "s3",
+            "tool_search",
+            json!({"names":["mcp__fixture__tool_0001"]}),
+        ))]),
+        reply(vec![Content::ToolCall(wrapped(
+            "c3",
+            "mcp__fixture__tool_0001",
+            json!({"count":1,"value":"dead"}),
+        ))]),
         answer("disconnected"),
+        answer("after reset"),
     ];
     let mut harness = Harness::with_contributions(
         scripts,
@@ -338,16 +349,94 @@ async fn thousand_mcp_tools_have_stable_requests_through_search_and_calls_until_
         .input("after disconnect", InputDelivery::FollowUp)
         .await;
     let disconnected = harness.request().await;
+    let after_search = harness.request().await;
+    let after_call = harness.request().await;
     harness.end(TurnStatus::Completed).await;
-    assert_ne!(serde_json::to_vec(&disconnected.tools).unwrap(), bytes);
+    assert_eq!(serde_json::to_vec(&disconnected.tools).unwrap(), bytes);
+    assert_eq!(serde_json::to_vec(&after_search.tools).unwrap(), bytes);
+    assert_eq!(serde_json::to_vec(&after_call.tools).unwrap(), bytes);
+    assert_eq!(disconnected.temporary_tail, 1);
+    let tail_text = disconnected.messages[disconnected.messages.len() - 1]
+        .content
+        .iter()
+        .filter_map(|part| match part {
+            Content::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        tail_text.contains("<tool-availability-update>"),
+        "{tail_text}"
+    );
+    assert!(
+        tail_text.contains("all 1000 tools of server \"fixture\""),
+        "{tail_text}"
+    );
+    assert!(tail_text.contains("\"list_mcp_resources\""), "{tail_text}");
+
+    let search_out = results(&after_search)
+        .into_iter()
+        .find(|r| r.call_id == "s3")
+        .unwrap();
+    let search_json: serde_json::Value = serde_json::from_str(
+        search_out
+            .content
+            .iter()
+            .filter_map(|p| match p {
+                Content::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .next()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(search_json["hits"].as_array().unwrap().len(), 0);
+    assert_eq!(search_json["not_found"], json!(["mcp__fixture__tool_0001"]));
+
+    let call_out = results(&after_call)
+        .into_iter()
+        .find(|r| r.call_id == "c3")
+        .unwrap();
+    assert!(call_out.is_error);
+    let call_err = call_out
+        .content
+        .iter()
+        .filter_map(|p| match p {
+            Content::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        call_err.contains("mcp__fixture__tool_0001 is not available in this session right now"),
+        "{call_err}"
+    );
+
+    harness
+        .send(Op::SetModel {
+            provider: "fake".into(),
+            model: "b".into(),
+        })
+        .await;
+    harness
+        .until(|event| matches!(event, EventKind::SessionUpdated { model, .. } if model.id == "b"))
+        .await;
+    harness
+        .input("after model switch", InputDelivery::FollowUp)
+        .await;
+    let after_reset = harness.request().await;
+    harness.end(TurnStatus::Completed).await;
+    assert_ne!(serde_json::to_vec(&after_reset.tools).unwrap(), bytes);
     assert_eq!(
-        disconnected
+        after_reset
             .tools
             .iter()
             .map(|tool| tool.name.as_str())
             .collect::<Vec<_>>(),
         ["probe"]
     );
+    assert_eq!(after_reset.temporary_tail, 0);
     harness.stop().await;
 }
 

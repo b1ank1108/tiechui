@@ -6,6 +6,7 @@ mod http;
 pub mod oauth;
 mod output;
 mod resources;
+pub mod window;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -27,6 +28,7 @@ use tiechui_plugin_api::{
 };
 
 pub use client::{DeclineElicitation, ElicitationHandler};
+pub use window::{McpInventorySnapshot, McpToolSnapshot};
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -59,6 +61,8 @@ pub(crate) struct LazyServer {
 }
 
 struct Server {
+    generation: u64,
+    cancel: CancellationToken,
     oauth: Option<oauth::OAuthStore>,
     status: ServerStatus,
     peer: Option<Peer<RoleClient>>,
@@ -73,6 +77,7 @@ struct Inner {
     servers: RwLock<BTreeMap<String, Server>>,
     live_groups: Mutex<BTreeMap<u64, KillHandle>>,
     next_group_id: AtomicU64,
+    next_server_generation: AtomicU64,
     cancel: CancellationToken,
     network: NetworkConfig,
     home: Option<PathBuf>,
@@ -200,6 +205,7 @@ impl McpModule {
             servers: RwLock::default(),
             live_groups: Mutex::default(),
             next_group_id: AtomicU64::new(1),
+            next_server_generation: AtomicU64::new(1),
             cancel: cancel.clone(),
             network,
             home: home.map(Path::to_owned),
@@ -215,8 +221,8 @@ impl McpModule {
                 cwd,
                 project_trusted,
                 &elicitation,
-                home,
                 &tool_cache,
+                false,
             );
         }
         module
@@ -397,6 +403,69 @@ impl McpModule {
                 _ = tokio::time::sleep(Duration::from_millis(10)) => {}
             }
         }
+    }
+
+    /// Registers and spawns a server into a live module; returns false if a live server with the
+    /// same name is already present.
+    pub fn add_server(
+        &self,
+        definition: McpServerDefinition,
+        cwd: &Path,
+        project_trusted: bool,
+        elicitation: Arc<dyn ElicitationHandler>,
+    ) -> bool {
+        register_server(
+            &self.inner,
+            definition,
+            cwd,
+            project_trusted,
+            &elicitation,
+            &cache::ToolCache::default(),
+            true,
+        )
+    }
+
+    /// Stops one server cleanly while leaving all other servers alive.
+    pub fn disconnect_server(&self, name: &str) -> bool {
+        let cancel = {
+            let mut servers = self
+                .inner
+                .servers
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let Some(server) = servers.get_mut(name) else {
+                return false;
+            };
+            server.peer = None;
+            server.lazy = None;
+            server.tools.clear();
+            server.resources = false;
+            server.status.state = ServerState::Stopped;
+            server.status.error = None;
+            server.cancel.clone()
+        };
+        cancel.cancel();
+        true
+    }
+
+    /// Stops and removes one server definition while leaving all other servers alive.
+    pub fn remove_server(&self, name: &str) -> bool {
+        let removed = self
+            .inner
+            .servers
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(name);
+        if let Some(server) = removed {
+            server.cancel.cancel();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn inventory_snapshot(&self) -> McpInventorySnapshot {
+        window::capture_inventory(self)
     }
 }
 
@@ -611,38 +680,50 @@ fn initial_server_state(
     (ServerState::Starting, vec![], false, None)
 }
 
+fn server_diagnostics(definition: &McpServerDefinition, trusted: bool) -> Vec<String> {
+    if !trusted {
+        return vec!["Untrusted project server ignored".into()];
+    }
+    definition
+        .config
+        .unknown
+        .keys()
+        .map(|key| format!("Unknown MCP key: {key}"))
+        .collect()
+}
+
 fn register_server(
     inner: &Arc<Inner>,
     definition: McpServerDefinition,
     cwd: &Path,
     project_trusted: bool,
     elicitation: &Arc<dyn ElicitationHandler>,
-    home: Option<&Path>,
     tool_cache: &cache::ToolCache,
-) {
+    replace_stopped: bool,
+) -> bool {
     let name = definition.name.clone();
     let trusted = project_trusted || !matches!(definition.origin, McpOrigin::Project(_));
     let disabled = definition.config.enabled == Some(false) || !trusted;
-    let oauth = server_oauth(home, &definition, &inner.network);
+    let oauth = server_oauth(inner.home.as_deref(), &definition, &inner.network);
     let origin = origin_label(&definition.origin);
     let mut servers = inner.servers.write().unwrap_or_else(|e| e.into_inner());
+    let mut replaced_cancel = None;
     if let Some(existing) = servers.get_mut(&name) {
-        existing
-            .status
-            .diagnostics
-            .push(format!("Duplicate server from {origin} ignored"));
-        return;
+        let can_replace = replace_stopped
+            && matches!(
+                existing.status.state,
+                ServerState::Stopped | ServerState::Failed
+            );
+        if !can_replace {
+            existing
+                .status
+                .diagnostics
+                .push(format!("Duplicate server from {origin} ignored"));
+            return false;
+        }
+        replaced_cancel = Some(existing.cancel.clone());
     }
-    let diagnostics = if !trusted {
-        vec!["Untrusted project server ignored".into()]
-    } else {
-        definition
-            .config
-            .unknown
-            .keys()
-            .map(|key| format!("Unknown MCP key: {key}"))
-            .collect()
-    };
+    let diagnostics = server_diagnostics(&definition, trusted);
     let timeout = tiechui_plugin_api::process::seconds(definition.config.tool_timeout_sec, 60.0)
         .unwrap_or(Duration::from_secs(60));
     let (state, tools, resources, lazy) = initial_server_state(
@@ -653,10 +734,14 @@ fn register_server(
         elicitation,
         tool_cache,
     );
+    let generation = inner.next_server_generation.fetch_add(1, Ordering::Relaxed);
+    let server_cancel = inner.cancel.child_token();
     let spawn_eager = !disabled && lazy.is_none();
     servers.insert(
         name.clone(),
         Server {
+            generation,
+            cancel: server_cancel.clone(),
             oauth: oauth.clone(),
             status: ServerStatus {
                 name,
@@ -676,15 +761,23 @@ fn register_server(
         },
     );
     drop(servers);
+    if let Some(old_cancel) = replaced_cancel {
+        old_cancel.cancel();
+    }
     if spawn_eager {
         tokio::spawn(client::run_server(
             inner.clone(),
+            client::ServerLease {
+                generation,
+                cancel: server_cancel,
+            },
             definition,
             cwd.to_owned(),
             elicitation.clone(),
             oauth,
         ));
     }
+    true
 }
 
 pub fn tool_name(server: &str, tool: &str, collision: bool) -> String {

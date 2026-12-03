@@ -123,6 +123,27 @@ impl SkillFixture {
         trusted: bool,
         seed: impl FnOnce(&Path, &Path),
     ) -> Self {
+        Self::start_with_modules(
+            scripts,
+            context_window,
+            warm_ttl,
+            compaction,
+            trusted,
+            seed,
+            |_, _, _, _| {},
+        )
+        .await
+    }
+
+    async fn start_with_modules(
+        scripts: Vec<Script>,
+        context_window: u64,
+        warm_ttl: Option<Duration>,
+        compaction: tiechui_plugin_api::CompactionConfig,
+        trusted: bool,
+        seed: impl FnOnce(&Path, &Path),
+        configure: impl FnOnce(&mut Registry, &Path, &Path, &Path),
+    ) -> Self {
         let root = tempfile::tempdir().unwrap();
         let cwd = root.path().join("work");
         let user = root.path().join("user");
@@ -140,6 +161,7 @@ impl SkillFixture {
         skills
             .register(&mut registry, &ModuleConfig::default())
             .unwrap();
+        configure(&mut registry, &cwd, &user, &home);
 
         let (tx, requests) = mpsc::unbounded_channel();
         let provider = Arc::new(MockProvider {
@@ -248,6 +270,37 @@ impl SkillFixture {
         })
         .await
         .expect("timed out waiting for event")
+    }
+
+    async fn compact_failed(&mut self) -> (ModelRequest, ModelRequest) {
+        self.send(Op::Compact { instructions: None }).await;
+        let first = self.request().await;
+        let second = self.request().await;
+        self.until(|e| matches!(e, EventKind::CompactionEnded { error: Some(_), .. }))
+            .await;
+        self.until(|e| matches!(e, EventKind::TurnCompleted { .. }))
+            .await;
+        (first, second)
+    }
+
+    async fn compact_ok(&mut self) -> ModelRequest {
+        self.send(Op::Compact { instructions: None }).await;
+        let req = self.request().await;
+        self.until(|e| matches!(e, EventKind::CompactionEnded { error: None, .. }))
+            .await;
+        self.until(|e| matches!(e, EventKind::TurnCompleted { .. }))
+            .await;
+        req
+    }
+
+    async fn navigate(&mut self, op: Op, expect_replay: bool) {
+        self.send(op).await;
+        let started = self
+            .until(|e| matches!(e, EventKind::ThreadStarted { replay, .. } if *replay == expect_replay))
+            .await;
+        self.epoch = started.epoch;
+        self.until(|e| matches!(e, EventKind::RetryAvailable { .. }))
+            .await;
     }
 
     async fn stop(self) {
@@ -749,4 +802,811 @@ async fn untrusted_project_skills_never_bypass_trust_on_live_rescan() {
     assert!(!all_text(&req2).contains("evil"));
 
     f.stop().await;
+}
+
+mod mcp_window_integration {
+    use super::*;
+    use rmcp::model::*;
+    use rmcp::service::{NotificationContext, RequestContext};
+    use rmcp::transport::streamable_http_server::StreamableHttpService;
+    use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
+    use rmcp::{ErrorData, Peer, RoleServer, ServerHandler};
+    use serde_json::{Value, json};
+    use std::sync::RwLock;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tiechui_model::{ToolCall, ToolResult};
+    use tiechui_module_mcp::{DeclineElicitation, McpModule};
+    use tiechui_module_ptc::PtcModule;
+    use tiechui_module_tool_search::ToolSearchModule;
+    use tiechui_plugin_api::{McpOrigin, McpServerConfig, McpServerDefinition};
+
+    #[derive(Clone)]
+    struct DynamicMcpServer {
+        tools: Arc<RwLock<Vec<rmcp::model::Tool>>>,
+        peer: Arc<RwLock<Option<Peer<RoleServer>>>>,
+        tag: String,
+    }
+
+    impl DynamicMcpServer {
+        fn new(tag: &str, tools: Vec<rmcp::model::Tool>) -> Self {
+            Self {
+                tools: Arc::new(RwLock::new(tools)),
+                peer: Arc::new(RwLock::new(None)),
+                tag: tag.into(),
+            }
+        }
+
+        async fn update_and_notify(&self, next: Vec<rmcp::model::Tool>) {
+            *self.tools.write().unwrap() = next;
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while self.peer.read().unwrap().is_none() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let peer = self.peer.read().unwrap().clone().unwrap();
+            peer.notify_tool_list_changed().await.unwrap();
+        }
+    }
+
+    impl ServerHandler for DynamicMcpServer {
+        async fn call_tool(
+            &self,
+            request: CallToolRequestParams,
+            _: RequestContext<RoleServer>,
+        ) -> Result<CallToolResponse, ErrorData> {
+            let text = format!("{}:{}", self.tag, request.name);
+            Ok(serde_json::from_value::<CallToolResult>(json!({
+                "content": [{ "type": "text", "text": text }]
+            }))
+            .unwrap()
+            .into())
+        }
+
+        async fn list_tools(
+            &self,
+            _: Option<PaginatedRequestParams>,
+            _: RequestContext<RoleServer>,
+        ) -> Result<ListToolsResult, ErrorData> {
+            Ok(serde_json::from_value(json!({ "tools": *self.tools.read().unwrap() })).unwrap())
+        }
+
+        async fn on_initialized(&self, context: NotificationContext<RoleServer>) {
+            *self.peer.write().unwrap() = Some(context.peer);
+        }
+
+        fn get_info(&self) -> ServerConfig {
+            ServerConfig::new(
+                ServerCapabilities::builder()
+                    .enable_tools()
+                    .enable_tool_list_changed()
+                    .build(),
+            )
+        }
+    }
+
+    struct HttpMcpServer {
+        url: String,
+        server: DynamicMcpServer,
+        handle: tokio::task::JoinHandle<()>,
+    }
+
+    impl HttpMcpServer {
+        async fn start(tag: &str, tools: Vec<rmcp::model::Tool>) -> Self {
+            let server = DynamicMcpServer::new(tag, tools);
+            let clone = server.clone();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+            let handle = tokio::spawn(async move {
+                let router = axum::Router::new().nest_service(
+                    "/mcp",
+                    StreamableHttpService::new(
+                        move || Ok(clone.clone()),
+                        Arc::new(LocalSessionManager::default()),
+                        Default::default(),
+                    ),
+                );
+                axum::serve(listener, router).await.unwrap();
+            });
+            Self {
+                url,
+                server,
+                handle,
+            }
+        }
+
+        fn definition(&self, name: &str) -> McpServerDefinition {
+            McpServerDefinition {
+                name: name.into(),
+                origin: McpOrigin::Extension("test".into()),
+                config: McpServerConfig {
+                    url: Some(self.url.clone()),
+                    ..Default::default()
+                },
+            }
+        }
+    }
+
+    impl Drop for HttpMcpServer {
+        fn drop(&mut self) {
+            self.handle.abort();
+        }
+    }
+
+    fn rmcp_tool(name: &str, description: &str, schema: Value) -> rmcp::model::Tool {
+        serde_json::from_value(json!({
+            "name": name,
+            "description": description,
+            "inputSchema": schema,
+        }))
+        .unwrap()
+    }
+
+    fn medium_schema() -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Primary search filter string used to query remote MCP backend entities."
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Maximum number of items to return per request page."
+                },
+                "include_meta": {
+                    "type": "boolean",
+                    "description": "Whether to attach server diagnostic metadata to each item."
+                }
+            }
+        })
+    }
+
+    async fn spawn_deferred_trio() -> (HttpMcpServer, HttpMcpServer, HttpMcpServer) {
+        let base_tools: Vec<_> = (0..12)
+            .map(|i| rmcp_tool(&format!("t{i:02}"), "Base tool v1", medium_schema()))
+            .collect();
+        let srv_base = HttpMcpServer::start("base", base_tools).await;
+        let srv_drop = HttpMcpServer::start(
+            "drop",
+            vec![
+                rmcp_tool("one", "Drop one", medium_schema()),
+                rmcp_tool("two", "Drop two", medium_schema()),
+            ],
+        )
+        .await;
+        let srv_late = HttpMcpServer::start(
+            "late",
+            vec![
+                rmcp_tool("fresh", "Fresh late tool", medium_schema()),
+                rmcp_tool("bonus", "Bonus late tool", medium_schema()),
+            ],
+        )
+        .await;
+        (srv_base, srv_drop, srv_late)
+    }
+
+    fn tool_call_script(calls: Vec<ToolCall>, usage: Usage) -> Script {
+        let mut events: Vec<StreamEvent> = calls
+            .into_iter()
+            .enumerate()
+            .map(|(index, call)| StreamEvent::ContentComplete {
+                index: index as u32,
+                content: Content::ToolCall(call),
+            })
+            .collect();
+        events.push(StreamEvent::Finish {
+            reason: StopReason::ToolUse,
+            usage,
+        });
+        Script {
+            error: None,
+            events,
+        }
+    }
+
+    fn call(id: &str, name: &str, arguments: Value) -> ToolCall {
+        ToolCall {
+            id: id.into(),
+            name: name.into(),
+            arguments,
+            opaque: None,
+        }
+    }
+
+    fn tool_results(req: &ModelRequest) -> Vec<ToolResult> {
+        req.messages
+            .iter()
+            .flat_map(|msg| &msg.content)
+            .filter_map(|part| match part {
+                Content::ToolResult(res) => Some(res.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn result_text(res: &ToolResult) -> String {
+        res.content
+            .iter()
+            .filter_map(|part| match part {
+                Content::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    struct CountingApprovals(Arc<AtomicUsize>);
+
+    #[async_trait]
+    impl tiechui_module_permissions::ApprovalRequester for CountingApprovals {
+        async fn request(
+            &self,
+            _: tiechui_module_permissions::ApprovalRequest,
+            _: CancellationToken,
+        ) -> Result<tiechui_module_permissions::ApprovalDecision, tiechui_plugin_api::ToolError>
+        {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(tiechui_module_permissions::ApprovalDecision::AllowOnce)
+        }
+    }
+
+    struct McpSessionOpts {
+        context_window: u64,
+        warm_ttl: Option<Duration>,
+        compaction: tiechui_plugin_api::CompactionConfig,
+        with_skills: bool,
+        with_ptc: bool,
+    }
+
+    async fn start_mcp_session(
+        scripts: Vec<Script>,
+        definitions: Vec<McpServerDefinition>,
+        opts: McpSessionOpts,
+        extra_register: impl FnOnce(&mut Registry, &Path, &Path),
+    ) -> (SkillFixture, McpModule, CancellationToken) {
+        let mcp_cancel = CancellationToken::new();
+        let mcp = McpModule::start(
+            definitions,
+            Path::new("."),
+            true,
+            mcp_cancel.clone(),
+            Arc::new(DeclineElicitation),
+        );
+        mcp.wait_for_startup(mcp_cancel.clone()).await;
+        let mcp_for_reg = mcp.clone();
+        let with_skills = opts.with_skills;
+        let with_ptc = opts.with_ptc;
+        let fixture = SkillFixture::start_with_modules(
+            scripts,
+            opts.context_window,
+            opts.warm_ttl,
+            opts.compaction,
+            true,
+            move |cwd, _| {
+                if with_skills {
+                    write_skill(
+                        &cwd.join(".agents/skills/alpha/SKILL.md"),
+                        "alpha",
+                        "Alpha v1",
+                    );
+                }
+            },
+            move |registry, cwd, _, home| {
+                mcp_for_reg
+                    .register(registry, &ModuleConfig::default())
+                    .unwrap();
+                ToolSearchModule
+                    .register(registry, &ModuleConfig::default())
+                    .unwrap();
+                if with_ptc {
+                    PtcModule::for_home(home)
+                        .register(registry, &ModuleConfig::default())
+                        .unwrap();
+                }
+                extra_register(registry, cwd, home);
+            },
+        )
+        .await;
+        (fixture, mcp, mcp_cancel)
+    }
+
+    #[tokio::test]
+    async fn inline_mcp_disconnect_keeps_order_stubs_without_permission_prompt_and_reconnect_restores()
+     {
+        let srv_inline = HttpMcpServer::start(
+            "inline",
+            vec![
+                rmcp_tool("ping", "Ping inline server", json!({"type": "object"})),
+                rmcp_tool("pong", "Pong inline server", json!({"type": "object"})),
+            ],
+        )
+        .await;
+        let approval_count = Arc::new(AtomicUsize::new(0));
+        let approvals_ref = approval_count.clone();
+        let (mut f, mcp, mcp_cancel) = start_mcp_session(
+            vec![
+                Script::reply("ok1", Usage::default()),
+                tool_call_script(
+                    vec![call("c_dead", "mcp__srv_inline__ping", json!({}))],
+                    Usage::default(),
+                ),
+                Script::reply("ok2", Usage::default()),
+                tool_call_script(
+                    vec![call("c_live", "mcp__srv_inline__ping", json!({}))],
+                    Usage::default(),
+                ),
+                Script::reply("ok3", Usage::default()),
+            ],
+            vec![srv_inline.definition("srv_inline")],
+            McpSessionOpts {
+                context_window: 200_000,
+                warm_ttl: None,
+                compaction: tiechui_plugin_api::CompactionConfig {
+                    enabled: false,
+                    ..Default::default()
+                },
+                with_skills: false,
+                with_ptc: false,
+            },
+            |registry, cwd, home| {
+                let mut config = ModuleConfig::default();
+                config.permissions.rules = Some(vec![]);
+                tiechui_module_permissions::PermissionsModule::with_requester(
+                    cwd.to_path_buf(),
+                    home.to_path_buf(),
+                    Arc::new(CountingApprovals(approvals_ref)),
+                )
+                .register(registry, &config)
+                .unwrap();
+            },
+        )
+        .await;
+
+        let req1 = f.turn("turn one").await;
+        let tools1_bytes = serde_json::to_vec(&req1.tools).unwrap();
+        assert_eq!(
+            req1.tools
+                .iter()
+                .map(|t| t.name.as_str())
+                .collect::<Vec<_>>(),
+            ["mcp__srv_inline__ping", "mcp__srv_inline__pong"]
+        );
+        assert_eq!(req1.temporary_tail, 0);
+
+        assert!(mcp.disconnect_server("srv_inline"));
+        f.send(Op::UserInput {
+            content: vec![InputContent::Text {
+                text: "call disconnected inline tool".into(),
+            }],
+            delivery: InputDelivery::FollowUp,
+        })
+        .await;
+        let req2 = f.request().await;
+        let req2_after_call = f.request().await;
+        f.until(|e| matches!(e, EventKind::TurnCompleted { .. }))
+            .await;
+
+        assert_eq!(serde_json::to_vec(&req2.tools).unwrap(), tools1_bytes);
+        assert_eq!(req2.temporary_tail, 1);
+        let tail2 = tail_texts(&req2).join("\n");
+        assert!(tail2.contains("<tool-availability-update>"), "{tail2}");
+        assert!(
+            tail2.contains("all 2 tools of server \"srv_inline\""),
+            "{tail2}"
+        );
+        assert_eq!(approval_count.load(Ordering::SeqCst), 0);
+        let dead_res = tool_results(&req2_after_call)
+            .into_iter()
+            .find(|r| r.call_id == "c_dead")
+            .unwrap();
+        assert!(dead_res.is_error);
+        assert!(
+            result_text(&dead_res)
+                .contains("mcp__srv_inline__ping is not available in this session right now")
+        );
+
+        assert!(mcp.add_server(
+            srv_inline.definition("srv_inline"),
+            &f.cwd,
+            true,
+            Arc::new(DeclineElicitation),
+        ));
+        mcp.wait_for_startup(mcp_cancel.clone()).await;
+
+        f.send(Op::UserInput {
+            content: vec![InputContent::Text {
+                text: "call reconnected inline tool".into(),
+            }],
+            delivery: InputDelivery::FollowUp,
+        })
+        .await;
+        let req3 = f.request().await;
+        let req3_after_call = f.request().await;
+        f.until(|e| matches!(e, EventKind::TurnCompleted { .. }))
+            .await;
+
+        assert_eq!(serde_json::to_vec(&req3.tools).unwrap(), tools1_bytes);
+        assert_eq!(req3.temporary_tail, 0);
+        assert!(!all_text(&req3).contains("<tool-availability-update>"));
+        assert_eq!(approval_count.load(Ordering::SeqCst), 1);
+        let live_res = tool_results(&req3_after_call)
+            .into_iter()
+            .find(|r| r.call_id == "c_live")
+            .unwrap();
+        assert!(!live_res.is_error);
+        assert_eq!(result_text(&live_res), "inline:ping");
+
+        mcp_cancel.cancel();
+        f.stop().await;
+    }
+
+    #[tokio::test]
+    async fn deferred_mcp_freeze_preserves_ptc_signatures_supports_hot_add_change_and_unavailable_stubs()
+     {
+        let (srv_base, srv_drop, srv_late) = spawn_deferred_trio().await;
+        let (mut f, mcp, mcp_cancel) = start_mcp_session(
+            vec![
+                Script::reply("ok1", Usage::default()),
+                tool_call_script(
+                    vec![call(
+                        "s_check",
+                        "tool_search",
+                        json!({"names": ["mcp__srv_drop__one", "mcp__srv_late__fresh", "mcp__srv_base__t00"]}),
+                    )],
+                    Usage::default(),
+                ),
+                tool_call_script(
+                    vec![
+                        call(
+                            "c_late",
+                            "call_tool",
+                            json!({"name": "mcp__srv_late__fresh", "arguments": {}}),
+                        ),
+                        call(
+                            "c_drop",
+                            "call_tool",
+                            json!({"name": "mcp__srv_drop__one", "arguments": {}}),
+                        ),
+                    ],
+                    Usage::default(),
+                ),
+                tool_call_script(
+                    vec![call(
+                        "ptc_1",
+                        "run_code",
+                        json!({
+                            "code": r#"
+const ok = await tools.mcp__srv_late__fresh({});
+let err = "";
+try { await tools.mcp__srv_drop__one({}); } catch (e) { err = e.message; }
+return { ok, err };
+"#
+                        }),
+                    )],
+                    Usage::default(),
+                ),
+                Script::reply("ok2", Usage::default()),
+            ],
+            vec![
+                srv_base.definition("srv_base"),
+                srv_drop.definition("srv_drop"),
+            ],
+            McpSessionOpts {
+                context_window: 8_000,
+                warm_ttl: None,
+                compaction: tiechui_plugin_api::CompactionConfig {
+                    enabled: false,
+                    ..Default::default()
+                },
+                with_skills: false,
+                with_ptc: true,
+            },
+            |_, _, _| {},
+        )
+        .await;
+
+        let req1 = f.turn("turn one").await;
+        let tools1_bytes = serde_json::to_vec(&req1.tools).unwrap();
+        let run_code_desc_1 = req1
+            .tools
+            .iter()
+            .find(|t| t.name == "run_code")
+            .unwrap()
+            .description
+            .clone();
+        assert!(run_code_desc_1.contains("ALL_TOOLS"), "{run_code_desc_1}");
+        assert!(req1.tools.iter().any(|t| t.name == "tool_search"));
+        assert!(req1.tools.iter().any(|t| t.name == "call_tool"));
+        assert_eq!(req1.temporary_tail, 0);
+
+        assert!(mcp.disconnect_server("srv_drop"));
+        assert!(mcp.add_server(
+            srv_late.definition("srv_late"),
+            &f.cwd,
+            true,
+            Arc::new(DeclineElicitation),
+        ));
+        mcp.wait_for_startup(mcp_cancel.clone()).await;
+
+        let mut base_tools_v2: Vec<_> = (1..12)
+            .map(|i| rmcp_tool(&format!("t{i:02}"), "Base tool v1", medium_schema()))
+            .collect();
+        base_tools_v2.insert(
+            0,
+            rmcp_tool(
+                "t00",
+                "Base tool v2 UPDATED",
+                json!({"type": "object", "properties": {"v2_flag": {"type": "boolean"}}}),
+            ),
+        );
+        srv_base.server.update_and_notify(base_tools_v2).await;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let snap = mcp.inventory_snapshot();
+                if snap
+                    .tools
+                    .get("mcp__srv_base__t00")
+                    .is_some_and(|t| t.description == "Base tool v2 UPDATED")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        f.send(Op::UserInput {
+            content: vec![InputContent::Text {
+                text: "turn two check search, call_tool, and ptc".into(),
+            }],
+            delivery: InputDelivery::FollowUp,
+        })
+        .await;
+        let req2 = f.request().await;
+        let req2_after_search = f.request().await;
+        let req2_after_calls = f.request().await;
+        let req2_after_ptc = f.request().await;
+        f.until(|e| matches!(e, EventKind::TurnCompleted { .. }))
+            .await;
+
+        for r in [
+            &req2,
+            &req2_after_search,
+            &req2_after_calls,
+            &req2_after_ptc,
+        ] {
+            assert_eq!(serde_json::to_vec(&r.tools).unwrap(), tools1_bytes);
+            assert_eq!(
+                r.tools
+                    .iter()
+                    .find(|t| t.name == "run_code")
+                    .unwrap()
+                    .description,
+                run_code_desc_1
+            );
+        }
+
+        assert_eq!(req2.temporary_tail, 1);
+        let tail2 = tail_texts(&req2).join("\n");
+        assert!(tail2.contains("<tool-availability-update>"), "{tail2}");
+        assert!(tail2.contains("\"mcp__srv_late__fresh\""), "{tail2}");
+        assert!(tail2.contains("\"mcp__srv_base__t00\""), "{tail2}");
+        assert!(
+            tail2.contains("all 2 tools of server \"srv_drop\""),
+            "{tail2}"
+        );
+
+        let search_res = tool_results(&req2_after_search)
+            .into_iter()
+            .find(|r| r.call_id == "s_check")
+            .unwrap();
+        let search_json: Value = serde_json::from_str(&result_text(&search_res)).unwrap();
+        assert_eq!(search_json["not_found"], json!(["mcp__srv_drop__one"]));
+        let hits = search_json["hits"].as_array().unwrap();
+        assert!(hits.iter().any(|h| h["name"] == "mcp__srv_late__fresh"));
+        assert!(hits.iter().any(|h| {
+            h["name"] == "mcp__srv_base__t00" && h["description"] == "Base tool v2 UPDATED"
+        }));
+
+        let calls_res = tool_results(&req2_after_calls);
+        let late_res = calls_res.iter().find(|r| r.call_id == "c_late").unwrap();
+        assert!(!late_res.is_error);
+        assert_eq!(result_text(late_res), "late:fresh");
+        let drop_res = calls_res.iter().find(|r| r.call_id == "c_drop").unwrap();
+        assert!(drop_res.is_error);
+        assert!(
+            result_text(drop_res)
+                .contains("mcp__srv_drop__one is not available in this session right now")
+        );
+
+        let ptc_res = tool_results(&req2_after_ptc)
+            .into_iter()
+            .find(|r| r.call_id == "ptc_1")
+            .unwrap();
+        assert!(!ptc_res.is_error, "{ptc_res:?}");
+        let ptc_text = result_text(&ptc_res);
+        assert!(ptc_text.contains("late:fresh"), "{ptc_text}");
+        assert!(
+            ptc_text.contains("mcp__srv_drop__one is not available in this session right now"),
+            "{ptc_text}"
+        );
+
+        mcp_cancel.cancel();
+        f.stop().await;
+    }
+
+    #[tokio::test]
+    async fn combined_skill_and_mcp_warm_compact_rewind_and_reopen_consistency() {
+        let (srv_base, srv_drop, srv_late) = spawn_deferred_trio().await;
+        let (mut f, mcp, mcp_cancel) = start_mcp_session(
+            vec![
+                Script::reply("ok-1", cached_usage()),
+                Script::reply("ok-2", cached_usage()),
+                Script::error(ErrorKind::InvalidRequest, "warm summary rejected"),
+                Script::error(ErrorKind::Auth, "cold summary rejected"),
+                Script::reply("ok-3", cached_usage()),
+                Script::reply("## Goal\nWarm compacted summary", cached_usage()),
+                Script::reply("ok-4", cached_usage()),
+                Script::reply("ok-5-cross-rewind", cached_usage()),
+                Script::reply("ok-6-intra-rewind", cached_usage()),
+                Script::reply("ok-7-reload", cached_usage()),
+            ],
+            vec![
+                srv_base.definition("srv_base"),
+                srv_drop.definition("srv_drop"),
+            ],
+            McpSessionOpts {
+                context_window: 8_000,
+                warm_ttl: Some(Duration::from_secs(300)),
+                compaction: tiechui_plugin_api::CompactionConfig {
+                    enabled: false,
+                    keep_recent_tokens: 10,
+                    ..Default::default()
+                },
+                with_skills: true,
+                with_ptc: false,
+            },
+            |_, _, _| {},
+        )
+        .await;
+
+        let req1 = f.turn(&"old history ".repeat(30)).await;
+        let sys1 = system_text(&req1);
+        let tools1_bytes = serde_json::to_vec(&req1.tools).unwrap();
+        assert!(sys1.contains("<name>alpha</name>"));
+        assert!(!sys1.contains("<name>beta</name>"));
+        assert_eq!(req1.temporary_tail, 0);
+
+        let store_t1 =
+            SessionStore::open_read_only(&f.session_path, &CancellationToken::new()).unwrap();
+        let t1_leaf = store_t1.current_leaf().unwrap().to_owned();
+
+        f.write_project_skill("beta", "Beta added");
+        assert!(mcp.disconnect_server("srv_drop"));
+        assert!(mcp.add_server(
+            srv_late.definition("srv_late"),
+            &f.cwd,
+            true,
+            Arc::new(DeclineElicitation),
+        ));
+        mcp.wait_for_startup(mcp_cancel.clone()).await;
+
+        let req2 = f.turn(&"recent input ".repeat(10)).await;
+        assert_eq!(system_text(&req2), sys1);
+        assert_eq!(serde_json::to_vec(&req2.tools).unwrap(), tools1_bytes);
+        let tail2 = tail_texts(&req2).join("\n");
+        assert!(tail2.contains("<skill-availability-update>"));
+        assert!(tail2.contains("<tool-availability-update>"));
+        let persisted = std::fs::read_to_string(&f.session_path).unwrap();
+        assert!(!persisted.contains("<tool-availability-update>"));
+        assert!(!persisted.contains("<skill-availability-update>"));
+
+        let (failed_warm, _failed_cold) = f.compact_failed().await;
+        assert_eq!(system_text(&failed_warm), sys1);
+        assert_eq!(
+            serde_json::to_vec(&failed_warm.tools).unwrap(),
+            tools1_bytes
+        );
+        assert!(failed_warm.forbid_tools);
+        assert!(!all_text(&failed_warm).contains("<tool-availability-update>"));
+        assert!(!all_text(&failed_warm).contains("<skill-availability-update>"));
+
+        let req3 = f.turn(&"after failed compact ".repeat(10)).await;
+        assert_eq!(system_text(&req3), sys1);
+        assert_eq!(serde_json::to_vec(&req3.tools).unwrap(), tools1_bytes);
+        let tail3 = tail_texts(&req3).join("\n");
+        assert!(tail3.contains("<skill-availability-update>"));
+        assert!(tail3.contains("<tool-availability-update>"));
+
+        let warm_req = f.compact_ok().await;
+        assert_eq!(system_text(&warm_req), sys1);
+        assert_eq!(serde_json::to_vec(&warm_req.tools).unwrap(), tools1_bytes);
+        assert!(warm_req.forbid_tools);
+        assert_eq!(warm_req.temporary_tail, 1);
+        assert!(!all_text(&warm_req).contains("<tool-availability-update>"));
+        assert!(!all_text(&warm_req).contains("<skill-availability-update>"));
+
+        let req4 = f.turn("after committed compact").await;
+        let sys4 = system_text(&req4);
+        assert!(sys4.contains("<name>beta</name>"));
+        let tools4_desc = req4
+            .tools
+            .iter()
+            .find(|t| t.name == "tool_search")
+            .unwrap()
+            .description
+            .clone();
+        assert!(tools4_desc.contains("srv_late"), "{tools4_desc}");
+        assert!(!tools4_desc.contains("srv_drop"), "{tools4_desc}");
+        assert_eq!(req4.temporary_tail, 0);
+        assert!(!all_text(&req4).contains("<tool-availability-update>"));
+        assert!(!all_text(&req4).contains("<skill-availability-update>"));
+
+        f.remove_project_skill("beta");
+        assert!(mcp.remove_server("srv_late"));
+        f.navigate(Op::Branch { entry_id: t1_leaf }, true).await;
+
+        let req5 = f.turn("after cross-compaction rewind").await;
+        let sys5 = system_text(&req5);
+        assert!(sys5.contains("<name>alpha</name>"));
+        assert!(!sys5.contains("<name>beta</name>"));
+        let tools5_bytes = serde_json::to_vec(&req5.tools).unwrap();
+        let tools5_desc = req5
+            .tools
+            .iter()
+            .find(|t| t.name == "tool_search")
+            .unwrap()
+            .description
+            .clone();
+        assert!(!tools5_desc.contains("srv_late"), "{tools5_desc}");
+        assert!(!tools5_desc.contains("srv_drop"), "{tools5_desc}");
+        assert_eq!(req5.temporary_tail, 0);
+        assert!(!all_text(&req5).contains("<tool-availability-update>"));
+
+        let store_t5 =
+            SessionStore::open_read_only(&f.session_path, &CancellationToken::new()).unwrap();
+        let t5_leaf = store_t5.current_leaf().unwrap().to_owned();
+
+        assert!(mcp.add_server(
+            srv_late.definition("srv_late"),
+            &f.cwd,
+            true,
+            Arc::new(DeclineElicitation),
+        ));
+        mcp.wait_for_startup(mcp_cancel.clone()).await;
+        assert!(mcp.remove_server("srv_late"));
+        f.navigate(Op::Branch { entry_id: t5_leaf }, true).await;
+
+        let req6 = f.turn("after intra-window rewind").await;
+        assert_eq!(serde_json::to_vec(&req6.tools).unwrap(), tools5_bytes);
+        assert_eq!(req6.temporary_tail, 0);
+        assert!(!all_text(&req6).contains("<tool-availability-update>"));
+
+        assert!(mcp.add_server(
+            srv_late.definition("srv_late"),
+            &f.cwd,
+            true,
+            Arc::new(DeclineElicitation),
+        ));
+        mcp.wait_for_startup(mcp_cancel.clone()).await;
+        f.navigate(Op::Reload, false).await;
+
+        let req7 = f.turn("after reload").await;
+        let tools7_desc = req7
+            .tools
+            .iter()
+            .find(|t| t.name == "tool_search")
+            .unwrap()
+            .description
+            .clone();
+        assert!(tools7_desc.contains("srv_late"), "{tools7_desc}");
+        assert_eq!(req7.temporary_tail, 0);
+        assert!(!all_text(&req7).contains("<tool-availability-update>"));
+
+        mcp_cancel.cancel();
+        f.stop().await;
+    }
 }

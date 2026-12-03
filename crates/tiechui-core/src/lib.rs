@@ -16,6 +16,7 @@ mod runtime;
 mod state;
 mod stream;
 pub mod textgen;
+mod tool_window;
 mod turn;
 mod validation;
 
@@ -191,6 +192,7 @@ pub struct SessionActor {
     last_wire_request: Option<Arc<actors::WireRequest>>,
     overrides: actors::ActorOverrides,
     media_cache: Arc<media_retry::RejectedMediaCache>,
+    tool_window: tool_window::ToolWindow,
 }
 
 impl SessionActor {
@@ -326,6 +328,7 @@ impl SessionActor {
                 .clone()
                 .unwrap_or_else(media_retry::process_cache),
             overrides,
+            tool_window: tool_window::ToolWindow::default(),
         };
         (actor, submissions, receiver, state)
     }
@@ -1150,7 +1153,7 @@ impl SessionActor {
         self.clear_fork_snapshot();
         self.invalidate_branch_view();
         self.system_fragments.clear();
-        self.system_stale = false;
+        self.system_stale = self.overrides.system.is_none();
         let shown = self.shown();
         self.prompts.clear();
         self.publish_prompts(shown);
@@ -2012,9 +2015,10 @@ impl SessionActor {
         &mut self,
         now: std::time::Instant,
         allow_project: bool,
+        mode: tool_window::WindowMode,
     ) -> Result<PreparedRequest, String> {
         let model = self.model.clone();
-        self.prepare_request_view_for_model(now, allow_project, &model)
+        self.prepare_request_view_for_model(now, allow_project, &model, mode)
             .await
     }
 
@@ -2023,9 +2027,10 @@ impl SessionActor {
         now: std::time::Instant,
         allow_project: bool,
         target_model: &ModelRef,
+        mode: tool_window::WindowMode,
     ) -> Result<PreparedRequest, String> {
         let provider = self.config.providers.get(&target_model.provider).cloned();
-        let tools = self.visible_tools();
+        let tools = self.visible_tools_with_mode(target_model, mode)?;
         let system = self.system_message();
         let assembled_system = system.is_some();
         let wire_system = system
@@ -2062,11 +2067,7 @@ impl SessionActor {
         let prefix_tokens = tiechui_providers::estimate::input(system.as_slice(), &tools);
         messages.splice(0..0, system);
         let durable = messages.len();
-        messages.extend(temporary);
-        messages.extend(self.turn_context_message());
-        for extension in self.registry.runtime_extensions() {
-            messages.extend(extension.messages());
-        }
+        self.append_temporary_tail(&mut messages, temporary, mode);
         let temporary_tail = messages.len() - durable;
         let prefix = inspection::prefix(&messages, &tools);
         let durable_hash = estimate::messages_hash(&messages[..durable]);
@@ -2254,7 +2255,12 @@ impl SessionActor {
             }
         }
         let mut view = self
-            .prepare_request_view_for_model(now, true, requested_model)
+            .prepare_request_view_for_model(
+                now,
+                true,
+                requested_model,
+                tool_window::WindowMode::Commit,
+            )
             .await?;
         let durable_prefix = self
             .can_capture_fork_snapshot()
@@ -2719,10 +2725,17 @@ impl SessionActor {
         }
         let registry = self.registry.clone();
         let scheduler = self.scheduler.clone();
+        let unavailable_stubs = self.tool_window.unavailable_stubs();
         let mut results = self
             .drive(async move {
                 futures::future::join_all(ready.into_iter().map(|call| {
-                    interception::execute_call(&registry, &scheduler, call, ctx.clone())
+                    interception::execute_call_with_stubs(
+                        &registry,
+                        &scheduler,
+                        Some(&unavailable_stubs),
+                        call,
+                        ctx.clone(),
+                    )
                 }))
                 .await
             })
@@ -2824,7 +2837,22 @@ impl SessionActor {
         Ok(serde_json::Value::Object(map))
     }
 
+    fn tool_window_anchor_for_model(
+        &self,
+        target_model: &ModelRef,
+    ) -> Result<tool_window::ToolWindowAnchor, String> {
+        let context_window = self.model_info(target_model).context_window;
+        Ok(tool_window::ToolWindowAnchor {
+            compaction_id: self.latest_compaction_id()?,
+            provider: Some(target_model.provider.clone()),
+            model: Some(target_model.model.0.clone()),
+            context_window: (context_window > 0).then_some(context_window),
+        })
+    }
+
     pub(crate) async fn notify_prefix_window_reset(&mut self, reason: &str) -> Result<(), String> {
+        let anchor = self.tool_window_anchor_for_model(&self.model)?;
+        self.tool_window.on_reset(anchor);
         let data = self.prefix_window_payload(Some(reason), None)?;
         self.runtime(tiechui_plugin_api::RuntimeEvent::Extension {
             name: "runtime.prefix_window_reset".into(),
@@ -2838,6 +2866,8 @@ impl SessionActor {
     }
 
     async fn sync_prefix_window(&mut self, navigation: bool) -> Result<(), String> {
+        let anchor = self.tool_window_anchor_for_model(&self.model)?;
+        self.tool_window.on_sync(navigation, anchor);
         let data = self.prefix_window_payload(None, Some(navigation))?;
         self.runtime(tiechui_plugin_api::RuntimeEvent::Extension {
             name: "runtime.prefix_window_sync".into(),
@@ -2900,6 +2930,24 @@ impl SessionActor {
         })
     }
 
+    fn append_temporary_tail(
+        &self,
+        messages: &mut Vec<Message>,
+        temporary: Vec<Message>,
+        mode: tool_window::WindowMode,
+    ) {
+        messages.extend(temporary);
+        messages.extend(self.turn_context_message());
+        for extension in self.registry.runtime_extensions() {
+            messages.extend(extension.messages());
+        }
+        if mode == tool_window::WindowMode::Commit
+            && let Some(notice) = self.tool_window.pending_notice_message()
+        {
+            messages.push(notice);
+        }
+    }
+
     fn turn_context_message(&self) -> Option<Message> {
         let fragments: Vec<_> = self
             .turn_context
@@ -2920,18 +2968,53 @@ impl SessionActor {
             return tools.clone();
         }
         let callable = self.registry.tools().callable();
-        let mut specs = match self.registry.presentation() {
-            Some(presentation) => presentation.present(tiechui_plugin_api::PresentationContext {
-                tools: callable.clone(),
-                window: self.model_info(&self.model).context_window,
-                estimate_tools: |tools| tiechui_providers::estimate::input(&[], tools),
-            }),
-            None => callable.iter().map(|tool| tool.spec().clone()).collect(),
-        };
-        for transform in self.registry.tool_transforms() {
-            transform.transform(&callable, &mut specs);
+        let window = self.model_info(&self.model).context_window;
+        self.tool_window.read_only_specs(
+            &callable,
+            self.registry.presentation(),
+            self.registry.tool_transforms(),
+            window,
+        )
+    }
+
+    fn visible_tools_with_mode(
+        &mut self,
+        target_model: &ModelRef,
+        mode: tool_window::WindowMode,
+    ) -> Result<Vec<tiechui_model::ToolSpec>, String> {
+        if let Some(tools) = &self.overrides.tools {
+            return Ok(tools.clone());
         }
-        specs
+        let callable = self.registry.tools().callable();
+        let window = self.model_info(target_model).context_window;
+        match mode {
+            tool_window::WindowMode::ReadOnly => Ok(self.tool_window.read_only_specs(
+                &callable,
+                self.registry.presentation(),
+                self.registry.tool_transforms(),
+                window,
+            )),
+            tool_window::WindowMode::Preview => {
+                let anchor = self.tool_window_anchor_for_model(target_model)?;
+                Ok(self.tool_window.preview_specs(
+                    &callable,
+                    self.registry.presentation(),
+                    self.registry.tool_transforms(),
+                    &anchor,
+                    window,
+                ))
+            }
+            tool_window::WindowMode::Commit => {
+                let anchor = self.tool_window_anchor_for_model(target_model)?;
+                Ok(self.tool_window.commit_turn(
+                    &callable,
+                    self.registry.presentation(),
+                    self.registry.tool_transforms(),
+                    anchor,
+                    window,
+                ))
+            }
+        }
     }
 
     /// The active turn's tool context and the receiver of entries its tools append.
@@ -2950,16 +3033,19 @@ impl SessionActor {
         let updates = self.updates_tx.clone();
         let (entries_tx, entries) = mpsc::unbounded_channel::<tiechui_tools::CustomSessionEntry>();
         let ctx = ToolContext {
-            invoker: Some(Arc::new(interception::Invoker {
-                registry: self.registry.clone(),
-                scheduler: self.scheduler.clone(),
-                model: self
-                    .config
-                    .providers
-                    .get(&self.model.provider)
-                    .map(|provider| (self.model.model.clone(), provider.clone())),
-                providers: self.config.providers.clone(),
-                session_path: Some(self.store()?.path().to_path_buf()),
+            invoker: Some(Arc::new(interception::SessionInvoker {
+                inner: interception::Invoker {
+                    registry: self.registry.clone(),
+                    scheduler: self.scheduler.clone(),
+                    model: self
+                        .config
+                        .providers
+                        .get(&self.model.provider)
+                        .map(|provider| (self.model.model.clone(), provider.clone())),
+                    providers: self.config.providers.clone(),
+                    session_path: Some(self.store()?.path().to_path_buf()),
+                },
+                unavailable_stubs: self.tool_window.unavailable_stubs(),
             })),
             branch: Arc::new(self.branch_view()?.entries.to_vec()),
             parent_session: self.store()?.header().parent_session.clone(),

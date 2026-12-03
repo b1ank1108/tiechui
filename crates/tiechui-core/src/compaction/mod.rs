@@ -143,7 +143,11 @@ impl SessionActor {
 
     pub(super) async fn context_tokens(&mut self, allow_project: bool) -> Result<u64, String> {
         let view = self
-            .prepare_request_view(std::time::Instant::now(), allow_project)
+            .prepare_request_view(
+                std::time::Instant::now(),
+                allow_project,
+                tool_window::WindowMode::Preview,
+            )
             .await?;
         Ok(view.input_tokens)
     }
@@ -182,7 +186,9 @@ impl SessionActor {
         let settings = self.compaction_settings();
         let now = std::time::Instant::now();
         let cache_cold = self.is_cache_cold(now);
-        let view = self.prepare_request_view(now, allow_project).await?;
+        let view = self
+            .prepare_request_view(now, allow_project, tool_window::WindowMode::Preview)
+            .await?;
         if should_auto_compact(
             view.input_tokens,
             view.prefix_tokens,
@@ -880,7 +886,9 @@ impl SessionActor {
         if !self.can_warm_summarize_projections(now)? {
             return Ok(None);
         }
-        let view = self.prepare_request_view(now, false).await?;
+        let view = self
+            .prepare_request_view(now, false, tool_window::WindowMode::ReadOnly)
+            .await?;
         if view.projected {
             return Ok(None);
         }

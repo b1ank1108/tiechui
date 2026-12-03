@@ -15,6 +15,7 @@ use tiechui_tools::{
     Concurrency, ModelStream, Tool, ToolContext, ToolError, ToolInvoker, ToolOutput, ToolScheduler,
 };
 
+use crate::tool_window::UnavailableStubMap;
 use crate::{error_output, validation};
 
 pub(crate) struct Invoker {
@@ -23,6 +24,19 @@ pub(crate) struct Invoker {
     pub model: Option<(ModelId, Arc<dyn ModelProvider>)>,
     pub providers: BTreeMap<String, Arc<dyn ModelProvider>>,
     pub session_path: Option<PathBuf>,
+}
+
+pub(crate) struct SessionInvoker {
+    pub inner: Invoker,
+    pub unavailable_stubs: UnavailableStubMap,
+}
+
+fn lookup_stub(stubs: Option<&UnavailableStubMap>, name: &str) -> Option<Arc<dyn Tool>> {
+    stubs?
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(name)
+        .cloned()
 }
 
 async fn stream_on(
@@ -84,6 +98,46 @@ impl ToolInvoker for Invoker {
     }
 }
 
+#[async_trait]
+impl ToolInvoker for SessionInvoker {
+    fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {
+        self.inner
+            .get(name)
+            .or_else(|| lookup_stub(Some(&self.unavailable_stubs), name))
+    }
+    async fn invoke(&self, call: ToolCall, ctx: ToolContext) -> ToolOutput {
+        execute_call_with_stubs(
+            &self.inner.registry,
+            &self.inner.scheduler,
+            Some(&self.unavailable_stubs),
+            call,
+            ctx,
+        )
+        .await
+    }
+    fn session_path(&self) -> Option<PathBuf> {
+        self.inner.session_path()
+    }
+    fn model(&self) -> Option<ModelId> {
+        self.inner.model()
+    }
+    async fn model_stream(
+        &self,
+        request: ModelRequest,
+        cancel: CancellationToken,
+    ) -> Result<ModelStream, ToolError> {
+        self.inner.model_stream(request, cancel).await
+    }
+    async fn model_stream_on(
+        &self,
+        model: &str,
+        request: ModelRequest,
+        cancel: CancellationToken,
+    ) -> Result<ModelStream, ToolError> {
+        self.inner.model_stream_on(model, request, cancel).await
+    }
+}
+
 async fn bounded<T>(
     registration: &RegisteredInterceptor,
     ctx: &ToolContext,
@@ -113,10 +167,21 @@ pub(crate) async fn execute_call(
     call: ToolCall,
     ctx: ToolContext,
 ) -> ToolOutput {
+    execute_call_with_stubs(registry, scheduler, None, call, ctx).await
+}
+
+pub(crate) async fn execute_call_with_stubs(
+    registry: &Registry,
+    scheduler: &ToolScheduler,
+    stubs: Option<&UnavailableStubMap>,
+    call: ToolCall,
+    ctx: ToolContext,
+) -> ToolOutput {
     // Settlement still runs after a tool panic, so leases cannot outlive the call.
     let mut output = match std::panic::AssertUnwindSafe(execute_inner(
         registry,
         scheduler,
+        stubs,
         call.clone(),
         ctx.clone(),
     ))
@@ -149,12 +214,62 @@ pub(crate) async fn execute_call(
     output
 }
 
+async fn run_after_interceptors(
+    registry: &Registry,
+    delegated: bool,
+    call: &ToolCall,
+    mut output: ToolOutput,
+    ctx: &ToolContext,
+) -> ToolOutput {
+    // Preserve the tool's settled cancellation result; callbacks cannot run
+    // with a cancelled context and would replace it with a generic error.
+    if ctx.cancel.is_cancelled() {
+        return output;
+    }
+    for registration in registry.interceptors() {
+        if delegated && registration.interceptor.stage() == InterceptorStage::Policy {
+            continue;
+        }
+        match bounded(registration, ctx, |ctx| {
+            registration.interceptor.after(call, &output, ctx)
+        })
+        .await
+        {
+            Ok(Ok(Some(replacement))) => output = replacement,
+            Ok(Ok(None)) => {}
+            Ok(Err(error)) | Err(error) => {
+                return error_output(format!("Tool interceptor failed: {error}"));
+            }
+        }
+    }
+    output
+}
+
+async fn execute_unavailable_stub(
+    registry: &Registry,
+    stub: Arc<dyn Tool>,
+    call: &ToolCall,
+    ctx: &ToolContext,
+) -> ToolOutput {
+    let output = match stub.run(call.clone(), ctx.clone()).await {
+        Ok(output) => output,
+        Err(error) => error_output(error.to_string()),
+    };
+    run_after_interceptors(registry, false, call, output, ctx).await
+}
+
 async fn execute_inner(
     registry: &Registry,
     scheduler: &ToolScheduler,
+    stubs: Option<&UnavailableStubMap>,
     mut call: ToolCall,
     ctx: ToolContext,
 ) -> ToolOutput {
+    if registry.tools().get(&call.name).is_none()
+        && let Some(stub) = lookup_stub(stubs, &call.name)
+    {
+        return execute_unavailable_stub(registry, stub, &call, &ctx).await;
+    }
     // Policies inspect coerced arguments whenever the original call is valid.
     if let Ok(arguments) = validation::validate(registry.tools(), &call) {
         call.arguments = arguments;
@@ -186,7 +301,7 @@ async fn execute_inner(
             }
         }
     }
-    let mut output = match validation::validate(registry.tools(), &call) {
+    let output = match validation::validate(registry.tools(), &call) {
         Err(error) => error_output(error),
         Ok(arguments) => {
             call.arguments = arguments;
@@ -201,28 +316,7 @@ async fn execute_inner(
             }
         }
     };
-    // Preserve the tool's settled cancellation result; callbacks cannot run
-    // with a cancelled context and would replace it with a generic error.
-    if ctx.cancel.is_cancelled() {
-        return output;
-    }
-    for registration in registry.interceptors() {
-        if delegated && registration.interceptor.stage() == InterceptorStage::Policy {
-            continue;
-        }
-        match bounded(registration, &ctx, |ctx| {
-            registration.interceptor.after(&call, &output, ctx)
-        })
-        .await
-        {
-            Ok(Ok(Some(replacement))) => output = replacement,
-            Ok(Ok(None)) => {}
-            Ok(Err(error)) | Err(error) => {
-                return error_output(format!("Tool interceptor failed: {error}"));
-            }
-        }
-    }
-    output
+    run_after_interceptors(registry, delegated, &call, output, &ctx).await
 }
 
 #[cfg(test)]
