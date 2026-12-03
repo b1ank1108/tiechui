@@ -63,17 +63,12 @@ impl UsageService {
 
     /// Return a snapshot for `params`, running an incremental scan only when uninitialized or
     /// when the cached corpus is older than the configured TTL (5 minutes by default).
-    pub fn snapshot(&self, host_id: &str, params: UsageQueryParams) -> UsageSnapshot {
-        self.snapshot_at(host_id, params, tiechui_session::now_ms())
+    pub fn snapshot(&self, params: UsageQueryParams) -> UsageSnapshot {
+        self.snapshot_at(params, tiechui_session::now_ms())
     }
 
     /// Deterministic-clock variant of [`Self::snapshot`].
-    pub fn snapshot_at(
-        &self,
-        host_id: &str,
-        params: UsageQueryParams,
-        now_ms: u64,
-    ) -> UsageSnapshot {
+    pub fn snapshot_at(&self, params: UsageQueryParams, now_ms: u64) -> UsageSnapshot {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let stale = guard
             .scanned_at_ms
@@ -87,24 +82,19 @@ impl UsageService {
                 (&*guard.corpus.insert(corpus), now_ms)
             }
         };
-        aggregate(corpus, host_id, params, scanned_at, now_ms)
+        aggregate(corpus, params, scanned_at, now_ms)
     }
 
     /// Force an incremental disk rescan and return a fresh snapshot for `params`.
-    pub fn refresh(&self, host_id: &str, params: UsageQueryParams) -> UsageSnapshot {
-        self.refresh_at(host_id, params, tiechui_session::now_ms())
+    pub fn refresh(&self, params: UsageQueryParams) -> UsageSnapshot {
+        self.refresh_at(params, tiechui_session::now_ms())
     }
 
     /// Deterministic-clock variant of [`Self::refresh`].
-    pub fn refresh_at(
-        &self,
-        host_id: &str,
-        params: UsageQueryParams,
-        now_ms: u64,
-    ) -> UsageSnapshot {
+    pub fn refresh_at(&self, params: UsageQueryParams, now_ms: u64) -> UsageSnapshot {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let (corpus, stats) = scan_all(&self.paths);
-        let snapshot = aggregate(&corpus, host_id, params, now_ms, now_ms);
+        let snapshot = aggregate(&corpus, params, now_ms, now_ms);
         guard.corpus = Some(corpus);
         guard.scanned_at_ms = Some(now_ms);
         guard.last_stats = Some(stats);

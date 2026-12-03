@@ -31,6 +31,9 @@ mod textgen;
 #[cfg(all(test, feature = "workspace"))]
 mod textgen_tests;
 mod turns;
+mod usage;
+#[cfg(test)]
+mod usage_tests;
 #[cfg(feature = "workspace")]
 mod workspace;
 #[cfg(all(test, feature = "workspace"))]
@@ -314,6 +317,7 @@ struct SessionConfigParams {
 
 struct Server {
     home: PathBuf,
+    usage: Arc<crate::usage::UsageService>,
     rt: Option<tokio::runtime::Handle>,
     runtimes: Registry,
     client_limits: ClientLimits,
@@ -821,6 +825,22 @@ impl Server {
     }
 
     fn with_limits(home: PathBuf, client_limits: ClientLimits) -> Arc<Self> {
+        let usage = Arc::new(crate::usage::UsageService::new(
+            crate::usage::UsageScanPaths::from_home(home.clone()),
+        ));
+        Self::with_limits_and_usage(home, client_limits, usage)
+    }
+
+    #[cfg(test)]
+    fn with_usage(home: PathBuf, usage: Arc<crate::usage::UsageService>) -> Arc<Self> {
+        Self::with_limits_and_usage(home, ClientLimits::default(), usage)
+    }
+
+    fn with_limits_and_usage(
+        home: PathBuf,
+        client_limits: ClientLimits,
+        usage: Arc<crate::usage::UsageService>,
+    ) -> Arc<Self> {
         let rt = tokio::runtime::Handle::try_current().ok();
         let clients = Arc::new(Mutex::new(HashMap::<u64, ClientOut>::new()));
         let activity = Arc::new(Notify::new());
@@ -853,6 +873,7 @@ impl Server {
             Self {
                 runtimes: Registry::builtin(tiechui_runtime::Launch::from_env()),
                 home,
+                usage,
                 rt,
                 client_limits,
                 clients,
@@ -1310,6 +1331,9 @@ impl Server {
     ) -> Reply {
         if providers::handles(method) {
             return self.dispatch_providers(method, params).await;
+        }
+        if usage::handles(method) {
+            return usage::handle(self, method, params).await;
         }
         if btw::handles(method) {
             return btw::handle(self, method, params).await;

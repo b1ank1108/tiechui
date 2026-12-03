@@ -38,7 +38,7 @@ fn declarations(visit: impl FnOnce(&mut Declarations)) -> String {
 }
 
 pub fn run(root: &Path, check: bool) -> Result<()> {
-    use tiechui_protocol::{app, workspace};
+    use tiechui_protocol::{app, usage, workspace};
     let generated = declarations(|d| {
         d.visit::<tiechui_protocol::ProtocolMessage>();
         d.visit::<app::InitializeParams>();
@@ -253,6 +253,20 @@ pub fn run(root: &Path, check: bool) -> Result<()> {
         d.visit::<tiechui_protocol::BtwMessage>();
         d.visit::<tiechui_protocol::BtwEvent>();
         d.visit::<tiechui_protocol::BtwAction>();
+        d.visit::<usage::UsageSource>();
+        d.visit::<usage::UsageRecordSource>();
+        d.visit::<usage::UsageScope>();
+        d.visit::<usage::UsageRange>();
+        d.visit::<usage::UsageProjectKind>();
+        d.visit::<usage::UsageQueryParams>();
+        d.visit::<usage::UsageTokens>();
+        d.visit::<usage::UsageSummary>();
+        d.visit::<usage::UsageDailyPoint>();
+        d.visit::<usage::UsageHeatmapDay>();
+        d.visit::<usage::UsageModelBreakdown>();
+        d.visit::<usage::UsageProjectBreakdown>();
+        d.visit::<usage::UsageRecentSession>();
+        d.visit::<usage::UsageSnapshot>();
     });
     let relative = "schema/app-server.ts";
     let path = root.join(relative);

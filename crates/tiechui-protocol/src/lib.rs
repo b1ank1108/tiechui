@@ -20,10 +20,12 @@ pub mod bot_worktree;
 mod context;
 pub mod rpc;
 mod runtime;
+pub mod usage;
 pub mod workspace;
 pub use bot_worktree::*;
 pub use context::*;
 pub use runtime::*;
+pub use usage::*;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};

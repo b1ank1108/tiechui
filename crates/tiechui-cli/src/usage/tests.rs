@@ -251,7 +251,6 @@ fn tiechui_native_request_id_dedup_and_meta_title() {
     let (corpus, _stats) = scan_all(&paths);
     let snap = aggregate(
         &corpus,
-        "local",
         UsageQueryParams {
             source: UsageSource::All,
             scope: UsageScope::Tiechui,
@@ -481,7 +480,6 @@ fn tiechui_bots_bot_groups_worktrees_and_subagents_merge_accurately() {
     let (corpus, _stats) = scan_all(&paths);
     let snap = aggregate(
         &corpus,
-        "local",
         UsageQueryParams {
             source: UsageSource::All,
             scope: UsageScope::Tiechui,
@@ -528,7 +526,6 @@ fn tiechui_bots_bot_groups_worktrees_and_subagents_merge_accurately() {
 
     let agy_snap = aggregate(
         &corpus,
-        "local",
         UsageQueryParams {
             source: UsageSource::Agy,
             scope: UsageScope::Tiechui,
@@ -824,7 +821,6 @@ fn external_claude_codex_parsing_and_cross_source_runtime_thread_dedup() {
 
     let tiechui_snap = aggregate(
         &corpus,
-        "local",
         UsageQueryParams {
             source: UsageSource::All,
             scope: UsageScope::Tiechui,
@@ -842,7 +838,6 @@ fn external_claude_codex_parsing_and_cross_source_runtime_thread_dedup() {
 
     let all_snap = aggregate(
         &corpus,
-        "local",
         UsageQueryParams {
             source: UsageSource::All,
             scope: UsageScope::All,
@@ -984,13 +979,7 @@ fn incremental_cache_hits_appends_deletes_version_mismatch_and_ttl() {
     assert_eq!(stats3.files_discovered, 2);
     assert_eq!(stats3.files_scanned, 1);
     assert_eq!(stats3.cache_hits, 1);
-    let snap3 = aggregate(
-        &corpus3,
-        "local",
-        UsageQueryParams::default(),
-        NOW_MS,
-        NOW_MS,
-    );
+    let snap3 = aggregate(&corpus3, UsageQueryParams::default(), NOW_MS, NOW_MS);
     assert_eq!(snap3.summary.turns, 3);
     assert_eq!(snap3.summary.tokens.input, 3_500);
 
@@ -1000,13 +989,7 @@ fn incremental_cache_hits_appends_deletes_version_mismatch_and_ttl() {
     assert_eq!(stats4.files_scanned, 0);
     assert_eq!(stats4.cache_hits, 1);
     assert_eq!(stats4.files_removed, 1);
-    let snap4 = aggregate(
-        &corpus4,
-        "local",
-        UsageQueryParams::default(),
-        NOW_MS,
-        NOW_MS,
-    );
+    let snap4 = aggregate(&corpus4, UsageQueryParams::default(), NOW_MS, NOW_MS);
     assert_eq!(snap4.summary.sessions, 1);
     assert_eq!(snap4.summary.turns, 2);
 
@@ -1021,14 +1004,14 @@ fn incremental_cache_hits_appends_deletes_version_mismatch_and_ttl() {
     assert_eq!(stats5.cache_hits, 0);
 
     let service = UsageService::with_ttl(paths, Duration::from_secs(300));
-    let s_a = service.snapshot_at("local", UsageQueryParams::default(), NOW_MS);
+    let s_a = service.snapshot_at(UsageQueryParams::default(), NOW_MS);
     assert_eq!(s_a.scanned_at, NOW_MS);
-    let s_b = service.snapshot_at("local", UsageQueryParams::default(), NOW_MS + 60_000);
+    let s_b = service.snapshot_at(UsageQueryParams::default(), NOW_MS + 60_000);
     assert_eq!(s_b.scanned_at, NOW_MS);
-    let s_c = service.snapshot_at("local", UsageQueryParams::default(), NOW_MS + 300_000);
+    let s_c = service.snapshot_at(UsageQueryParams::default(), NOW_MS + 300_000);
     assert_eq!(s_c.scanned_at, NOW_MS + 300_000);
     assert_eq!(service.last_scan_stats().unwrap().cache_hits, 1);
-    let s_d = service.refresh_at("local", UsageQueryParams::default(), NOW_MS + 305_000);
+    let s_d = service.refresh_at(UsageQueryParams::default(), NOW_MS + 305_000);
     assert_eq!(s_d.scanned_at, NOW_MS + 305_000);
 }
 
@@ -1078,7 +1061,6 @@ fn heatmap_levels_peak_tiebreak_ranges_and_unpriced_cost_semantics() {
 
     let snap_30d = aggregate(
         &corpus_unpriced,
-        "local",
         UsageQueryParams {
             source: UsageSource::All,
             scope: UsageScope::All,
@@ -1115,7 +1097,6 @@ fn heatmap_levels_peak_tiebreak_ranges_and_unpriced_cost_semantics() {
 
     let snap_all = aggregate(
         &corpus_unpriced,
-        "local",
         UsageQueryParams {
             source: UsageSource::All,
             scope: UsageScope::All,
@@ -1129,7 +1110,6 @@ fn heatmap_levels_peak_tiebreak_ranges_and_unpriced_cost_semantics() {
 
     let snap_7d = aggregate(
         &corpus_unpriced,
-        "local",
         UsageQueryParams {
             source: UsageSource::All,
             scope: UsageScope::All,
@@ -1177,7 +1157,6 @@ fn heatmap_levels_peak_tiebreak_ranges_and_unpriced_cost_semantics() {
     let (corpus_mixed, _) = scan_all(&paths);
     let snap_mixed = aggregate(
         &corpus_mixed,
-        "local",
         UsageQueryParams {
             source: UsageSource::All,
             scope: UsageScope::All,
@@ -1249,7 +1228,6 @@ fn real_session_store_roundtrip_parses_cleanly() {
     let now = tiechui_session::now_ms();
     let snap = aggregate(
         &corpus,
-        "local",
         UsageQueryParams {
             source: UsageSource::Claude,
             scope: UsageScope::Tiechui,
@@ -1407,7 +1385,6 @@ fn external_claude_cost_usd_and_forked_cross_file_dedup_and_codex_last_usage() {
 
     let claude_snap = aggregate(
         &corpus,
-        "local",
         UsageQueryParams {
             source: UsageSource::Claude,
             scope: UsageScope::All,
@@ -1424,7 +1401,6 @@ fn external_claude_cost_usd_and_forked_cross_file_dedup_and_codex_last_usage() {
 
     let codex_snap = aggregate(
         &corpus,
-        "local",
         UsageQueryParams {
             source: UsageSource::Codex,
             scope: UsageScope::All,
@@ -1455,7 +1431,6 @@ fn empty_corpus_and_corrupt_cache_recovery_and_limits() {
 
     let empty_all = aggregate(
         &empty_corpus,
-        "local",
         UsageQueryParams {
             source: UsageSource::All,
             scope: UsageScope::All,
@@ -1514,13 +1489,7 @@ fn empty_corpus_and_corrupt_cache_recovery_and_limits() {
 
     let (corpus, stats) = scan_all(&paths);
     assert_eq!(stats.files_scanned, 25);
-    let snap = aggregate(
-        &corpus,
-        "local",
-        UsageQueryParams::default(),
-        NOW_MS,
-        NOW_MS,
-    );
+    let snap = aggregate(&corpus, UsageQueryParams::default(), NOW_MS, NOW_MS);
     assert_eq!(snap.summary.sessions, 25);
     assert_eq!(snap.by_model.len(), 8);
     assert_eq!(snap.top_models.len(), 6);

@@ -74,7 +74,6 @@ struct SessionRangeAcc<'a> {
 /// Aggregate a [`ScannedCorpus`] into a [`UsageSnapshot`] for the requested filters and clock.
 pub fn aggregate(
     corpus: &ScannedCorpus,
-    host_id: &str,
     params: UsageQueryParams,
     scanned_at_ms: u64,
     now_ms: u64,
@@ -275,7 +274,6 @@ pub fn aggregate(
     };
 
     UsageSnapshot {
-        host_id: host_id.to_owned(),
         source: params.source,
         scope: params.scope,
         range: params.range,
