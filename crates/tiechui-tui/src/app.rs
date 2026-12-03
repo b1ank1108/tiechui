@@ -1,5 +1,6 @@
 //! TUI state driven by protocol events and keys; I/O lives in `lib.rs`.
 
+mod follow_control;
 mod key_dispatch;
 
 use std::cmp::Ordering;
@@ -113,6 +114,7 @@ pub struct App {
     fullscreen: bool,
     main_view: Pager,
     main_body_height: usize,
+    follow: follow_control::FollowControl,
     /// The last mouse position, for the control row under it.
     pointer: Option<(usize, usize)>,
     pager: Option<Pager>,
@@ -259,7 +261,7 @@ fn parts(content: &[InputContent]) -> (String, Vec<(String, String)>) {
     (texts.join("\n"), images)
 }
 
-const SHORTCUTS: [(&str, &str); 13] = [
+const SHORTCUTS: [(&str, &str); 15] = [
     (
         "enter",
         "send; while working, steer after the next tool call",
@@ -267,10 +269,18 @@ const SHORTCUTS: [(&str, &str); 13] = [
     ("tab", "queue a follow-up while working"),
     ("ctrl+enter", "send; while working, interrupt and send next"),
     ("shift+enter", "new line (also ctrl+j)"),
-    ("esc", "interrupt; twice to clear the draft"),
+    ("esc", "back to bottom; interrupt; twice to clear the draft"),
     ("", "edit the last queued follow-up"),
     ("alt+s", "stash or restore the draft"),
     ("↑ / ↓", "browse input history"),
+    (
+        "pgup / pgdn",
+        "scroll conversation (empty enter back to bottom)",
+    ),
+    (
+        "alt+< / alt+>",
+        "jump to top or bottom (also ctrl+home / ctrl+end)",
+    ),
     ("@", "mention a file"),
     ("ctrl+-", "undo (ctrl+shift+z / alt+shift+z redo)"),
     ("ctrl+c", "clear; twice to quit"),
@@ -330,6 +340,7 @@ impl App {
             fullscreen: !options.no_alt_screen,
             main_view: Pager::default(),
             main_body_height: 0,
+            follow: follow_control::FollowControl::default(),
             pointer: None,
             pager: None,
             selection: crate::selection::Selection::default(),
@@ -602,9 +613,11 @@ impl App {
         });
         self.selection.clear();
         self.copy_hint = None;
+        self.follow.hide();
         if target != Target::Reload {
             self.transcript.reset();
             self.main_view = Pager::default();
+            self.follow.reset();
             self.expanded = (0, 0, Vec::new());
             self.banner_due = self.banner;
         }
@@ -658,6 +671,7 @@ impl App {
     ) {
         self.selection.clear();
         self.copy_hint = None;
+        self.follow.reset();
         self.copy_on_select = copy_on_select;
         self.status_line = status_line;
         self.cwd = cwd;
@@ -695,12 +709,14 @@ impl App {
 
     /// A report from work done outside the session, such as `/trust`.
     pub fn command_output(&mut self, name: &str, text: String) {
+        let before = self.transcript.content_revision();
         let title = if name == tiechui_protocol::BTW_SHARE {
             "Shared side answer".into()
         } else {
             format!("/{name}")
         };
         self.transcript.info(title, text);
+        self.note_transcript_activity(before);
     }
 
     fn release_index(&mut self) {
@@ -725,6 +741,7 @@ impl App {
 
     pub fn resize(&mut self, width: usize, height: usize) {
         self.selection.clear();
+        self.follow.hide();
         if self.width != width.max(1) || self.height != height.max(1) {
             self.transcript.schedule_reflow(Instant::now());
         }
@@ -753,6 +770,18 @@ impl App {
     }
 
     pub fn event_at(&mut self, event: Event, now: Instant) {
+        let before = self.transcript.content_revision();
+        let started = matches!(event.event, EventKind::ThreadStarted { .. });
+        self.apply_event(event, now);
+        if started && self.main_view.following() {
+            self.follow.reset();
+        } else {
+            self.note_transcript_activity(before);
+        }
+        self.sync_follow_state();
+    }
+
+    fn apply_event(&mut self, event: Event, now: Instant) {
         if let Some((thread, epoch)) = &self.thread {
             let stale = match event.epoch.0.cmp(&epoch.0) {
                 Ordering::Less => true,
@@ -1319,6 +1348,7 @@ impl App {
             self.composer.insert(&normalized);
         }
         self.refresh_popups();
+        self.sync_follow_state();
     }
 
     fn on_subagents_event(&mut self, data: serde_json::Value, now: Instant) {
@@ -1398,7 +1428,7 @@ impl App {
             command.action.clone(),
             arguments.to_owned(),
         );
-        self.main_view.follow();
+        self.follow_main_view();
         self.remember(text);
         self.composer.clear();
         self.resource_picker = None;
@@ -1418,7 +1448,7 @@ impl App {
         if command.is_empty() {
             return;
         }
-        self.main_view.follow();
+        self.follow_main_view();
         self.remember(text);
         self.composer.clear();
         self.resource_picker = None;
@@ -1438,7 +1468,7 @@ impl App {
         delivery: InputDelivery,
         interrupt_first: bool,
     ) {
-        self.main_view.follow();
+        self.follow_main_view();
         self.refilled = false;
         self.saved_refill = false;
         self.resource_picker = None;
@@ -1471,9 +1501,6 @@ impl App {
     }
 
     fn submit_with(&mut self, delivery: InputDelivery, interrupt_first: bool) {
-        if !interrupt_first {
-            self.main_view.follow();
-        }
         if self.thread.is_none() {
             return;
         }
@@ -1506,7 +1533,7 @@ impl App {
         if !self.running() {
             self.submit(InputDelivery::FollowUp);
         } else if !self.steering.is_empty() || !self.follow_up.is_empty() {
-            self.main_view.follow();
+            self.follow_main_view();
             self.interrupt();
         } else {
             self.submit_with(InputDelivery::FollowUp, true);
@@ -2249,7 +2276,9 @@ impl App {
         } else if self.context_panel.is_some() {
             Some(4 | (self.context_epoch << 3))
         } else {
-            self.resume.as_ref().map(|_| 5 | (self.generation << 3))
+            self.resume
+                .as_ref()
+                .map(|resume| 5 | (u64::from(resume.full_view()) << 3) | (self.generation << 4))
         }
     }
 
@@ -2390,6 +2419,7 @@ impl App {
             return false;
         }
         self.selection.apply_autoscroll(new_vp, new_offset);
+        self.sync_follow_state();
         true
     }
 
@@ -2432,15 +2462,88 @@ impl App {
         }
     }
 
+    fn has_bottom_modal(&self) -> bool {
+        self.prompt.is_some()
+            || self.select.is_some()
+            || self.picker.is_some()
+            || self.theme_picker.is_some()
+    }
+
+    fn follow_pill_blocked(&self) -> bool {
+        self.selection.active()
+            || self.has_inline_popup()
+            || self.has_bottom_modal()
+            || self.has_fullscreen_panel()
+    }
+
+    fn follow_pill_visible(&self) -> bool {
+        self.fullscreen
+            && !self.main_view.following()
+            && self.main_body_height > 0
+            && !self.follow_pill_blocked()
+    }
+
+    fn follow_main_view(&mut self) {
+        self.main_view.scroll(isize::MAX);
+        self.main_view.follow();
+        self.follow.reset();
+    }
+
+    fn sync_follow_state(&mut self) {
+        if !self.selection.active() {
+            self.follow.sync_following(self.main_view.following());
+        }
+        if !self.follow_pill_visible() {
+            self.follow.hide();
+        }
+    }
+
+    fn note_transcript_activity(&mut self, before: u64) {
+        if self.fullscreen
+            && !self.main_view.following()
+            && self.transcript.content_revision() != before
+        {
+            self.follow.mark_unseen();
+        }
+    }
+
+    fn handle_follow_mouse(
+        &mut self,
+        event: crossterm::event::MouseEvent,
+        source: crate::selection::DocSource,
+    ) -> bool {
+        let visible = source == crate::selection::DocSource::Main && self.follow_pill_visible();
+        match self.follow.mouse(event, visible) {
+            follow_control::MouseOutcome::Pass => false,
+            follow_control::MouseOutcome::Handled => {
+                self.composer.reset_escape();
+                true
+            }
+            follow_control::MouseOutcome::Activate => {
+                self.composer.reset_escape();
+                self.follow_main_view();
+                true
+            }
+        }
+    }
+
     pub fn mouse(&mut self, event: crossterm::event::MouseEvent) {
+        self.mouse_at(event, Instant::now());
+    }
+
+    pub fn mouse_at(&mut self, event: crossterm::event::MouseEvent, now: Instant) {
         self.sync_selection_surface();
         let Some(surface) = self.active_surface() else {
+            self.follow.hide();
             return;
         };
         self.pointer = Some((usize::from(event.row), usize::from(event.column)));
         match surface {
-            crate::selection::Surface::Doc(source) => self.mouse_doc(event, source),
-            crate::selection::Surface::Panel(id) => self.mouse_panel(id, event),
+            crate::selection::Surface::Doc(source) => self.mouse_doc(event, source, now),
+            crate::selection::Surface::Panel(id) => {
+                self.follow.hide();
+                self.mouse_panel(id, event, now);
+            }
         }
     }
 
@@ -2553,10 +2656,13 @@ impl App {
         &mut self,
         event: crossterm::event::MouseEvent,
         source: crate::selection::DocSource,
+        now: Instant,
     ) {
         use crate::selection::{DocSource, MouseAction};
         use crossterm::event::{MouseButton, MouseEventKind};
-        let now = Instant::now();
+        if self.handle_follow_mouse(event, source) {
+            return;
+        }
         let action = match source {
             DocSource::Main => self.mouse_main_doc(event, now),
             DocSource::Pager => {
@@ -2581,6 +2687,7 @@ impl App {
             }
             MouseAction::Pass => self.mouse_doc_scroll_pass(event.kind),
         }
+        self.sync_follow_state();
     }
 
     fn panel_wheel_scroll(&mut self, kind: crossterm::event::MouseEventKind) {
@@ -2595,7 +2702,39 @@ impl App {
         }
     }
 
-    fn mouse_panel(&mut self, id: u64, event: crossterm::event::MouseEvent) {
+    fn handle_resume_mouse(&mut self, event: crossterm::event::MouseEvent, now: Instant) -> bool {
+        let Some(resume) = &mut self.resume else {
+            return false;
+        };
+        let resume::MouseOutcome::Handled(outcome) = resume.mouse(event, now) else {
+            return false;
+        };
+        self.selection.clear();
+        self.composer.reset_escape();
+        if let resume::Outcome::Pick(path) = outcome {
+            self.resume = None;
+            self.switch = Some(Target::Resume(path));
+        }
+        true
+    }
+
+    fn handle_panel_direct_mouse(
+        &mut self,
+        id: u64,
+        event: crossterm::event::MouseEvent,
+        now: Instant,
+    ) -> bool {
+        if let Some(panel) = &mut self.context_panel
+            && !panel.text_view()
+        {
+            self.selection.clear();
+            panel.mouse(event);
+            return true;
+        }
+        id & 7 == 5 && self.handle_resume_mouse(event, now)
+    }
+
+    fn mouse_panel(&mut self, id: u64, event: crossterm::event::MouseEvent, now: Instant) {
         use crossterm::event::MouseEventKind;
         if matches!(
             event.kind,
@@ -2603,16 +2742,12 @@ impl App {
         ) {
             self.selection.clear();
         }
-        if let Some(panel) = &mut self.context_panel
-            && !panel.text_view()
-        {
-            self.selection.clear();
-            panel.mouse(event);
+        if self.handle_panel_direct_mouse(id, event, now) {
             return;
         }
         let event = match self
             .selection
-            .panel_mouse(id, event, Instant::now(), self.copy_on_select)
+            .panel_mouse(id, event, now, self.copy_on_select)
         {
             crate::selection::MouseAction::Handled => return,
             crate::selection::MouseAction::Click(clicked) => clicked,
@@ -2646,6 +2781,7 @@ impl App {
         self.paste_generation += 1;
         if !focused {
             self.selection.clear();
+            self.follow.hide();
         }
         self.focused = focused;
         self.composer.reset_escape();
@@ -2680,6 +2816,8 @@ impl App {
         {
             return Exit::Running;
         }
+        self.composer.expire_escape(now);
+        let escape_pending = self.composer.escape_pending();
         let modal = self.has_modal_overlay();
         self.sync_selection_surface();
         let selecting = self.selection.active();
@@ -2691,23 +2829,29 @@ impl App {
             self.send(Op::InterruptIdle);
         }
         let images = self.composer.image_count();
-        let exit = self.dispatch_with_alt_escape(key, ready, now);
+        let exit = self.dispatch_with_alt_escape(key, ready, escape_pending, now);
         if self.composer.image_count() < images {
             self.clear_saved_refill();
         }
+        self.sync_follow_state();
         exit
     }
 
-    fn is_selection_scroll_key(key: KeyEvent) -> bool {
-        (matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) && key.modifiers.is_empty())
-            || (matches!(key.code, KeyCode::Home | KeyCode::End)
-                && key.modifiers == KeyModifiers::CONTROL)
+    fn canonical_scroll_key(key: KeyEvent) -> Option<KeyEvent> {
+        if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) && key.modifiers.is_empty() {
+            return Some(key);
+        }
+        let code = match key_dispatch::viewport_jump_key(key)? {
+            key_dispatch::ViewportJump::Top => KeyCode::Home,
+            key_dispatch::ViewportJump::Bottom => KeyCode::End,
+        };
+        Some(KeyEvent::new(code, KeyModifiers::NONE))
     }
 
     fn doc_scroll_key(&mut self, source: crate::selection::DocSource, key: KeyEvent) -> bool {
-        if !Self::is_selection_scroll_key(key) {
+        let Some(scroll_key) = Self::canonical_scroll_key(key) else {
             return false;
-        }
+        };
         let doc_len = self.selection.doc_len();
         match source {
             crate::selection::DocSource::Main => {
@@ -2717,7 +2861,7 @@ impl App {
                     self.height,
                     doc_len,
                     |view| {
-                        view.key(key);
+                        view.key(scroll_key);
                     },
                 );
                 true
@@ -2729,7 +2873,7 @@ impl App {
                 };
                 let vp = pager.current_viewport(height);
                 pager.sync(doc_len, vp.height);
-                pager.key(key);
+                pager.key(scroll_key);
                 true
             }
         }
@@ -2777,7 +2921,7 @@ impl App {
     }
 
     fn key_inner(&mut self, key: KeyEvent, now: Instant) -> Exit {
-        self.dispatch_key_pipeline(key, now)
+        self.dispatch_key_pipeline(key, false, now)
     }
 
     pub fn clipboard_ticket(&self) -> Option<PasteTicket> {
@@ -2853,6 +2997,7 @@ impl App {
         }
         self.composer.reset_escape();
         self.paste_inner(text);
+        self.sync_follow_state();
     }
     fn paste_inner(&mut self, text: &str) {
         if self.agents_visible || self.shells_visible {
@@ -2974,14 +3119,14 @@ impl App {
         for (key, text) in SHORTCUTS {
             let key = if key.is_empty() { self.queue_hint } else { key };
             let line = vec![
-                Span::raw(format!("  {key:<13}")),
+                Span::raw(format!("  {key:<15}")),
                 Span::styled(text, self.theme.dim),
             ];
             lines.extend(wrap::wrap(
                 &line,
                 self.width,
                 &[],
-                &[Span::raw(" ".repeat(15))],
+                &[Span::raw(" ".repeat(17))],
             ));
         }
         lines
@@ -3230,17 +3375,21 @@ impl App {
                 }
                 slice
             };
-        if !self.main_view.following() && available > 0 {
-            body.push(wrap::fit(
-                vec![Span::styled(
-                    "  esc latest · pgup/pgdn scroll",
-                    self.theme.dim,
-                )],
-                self.width,
-                false,
-            ));
-        }
+        self.append_follow_row(&mut body, available);
         body
+    }
+
+    fn append_follow_row(&mut self, body: &mut Vec<Line<'static>>, available: usize) {
+        self.sync_follow_state();
+        if self.main_view.following() || available == 0 {
+            return;
+        }
+        let row = if self.follow_pill_visible() {
+            self.follow.render(available - 1, self.width, &self.theme)
+        } else {
+            Line::default()
+        };
+        body.push(row);
     }
 
     /// The transcript scrolls independently of the bottom input and interaction area.
@@ -3249,10 +3398,7 @@ impl App {
         self.transcript.discard_history();
         let now = Instant::now();
         let (bottom, cursor) = self.bottom(Vec::new(), now);
-        let modal_bottom = self.prompt.is_some()
-            || self.select.is_some()
-            || self.picker.is_some()
-            || self.theme_picker.is_some();
+        let modal_bottom = self.has_bottom_modal();
         let limit = if modal_bottom {
             self.height
         } else {
