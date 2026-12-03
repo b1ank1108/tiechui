@@ -2242,17 +2242,11 @@ impl SessionActor {
                 "unknown provider",
             )));
         };
-        if self.system_stale && self.overrides.system.is_none() {
-            let input = self.last_turn_input.clone().unwrap_or(TurnInput {
-                cwd: PathBuf::from(&self.store()?.header().cwd),
-                content: vec![],
-            });
-            if !self.rebuild_system_prompt(input).await? {
-                return Ok(Err(provider_error(
-                    ErrorKind::Cancelled,
-                    "request cancelled",
-                )));
-            }
+        if !self.refresh_and_commit_prefix_windows().await? {
+            return Ok(Err(provider_error(
+                ErrorKind::Cancelled,
+                "request cancelled",
+            )));
         }
         let mut view = self
             .prepare_request_view_for_model(
@@ -2863,6 +2857,29 @@ impl SessionActor {
             self.system_stale = true;
         }
         Ok(())
+    }
+
+    async fn refresh_and_commit_prefix_windows(&mut self) -> Result<bool, String> {
+        if self.system_stale && self.overrides.system.is_none() {
+            let input = self.last_turn_input.clone().unwrap_or(TurnInput {
+                cwd: PathBuf::from(&self.store()?.header().cwd),
+                content: vec![],
+            });
+            if !self.rebuild_system_prompt(input).await? {
+                return Ok(false);
+            }
+        }
+        self.commit_prefix_windows().await?;
+        Ok(true)
+    }
+
+    async fn commit_prefix_windows(&mut self) -> Result<(), String> {
+        let data = self.prefix_window_payload(None, None)?;
+        self.runtime(tiechui_plugin_api::RuntimeEvent::Extension {
+            name: "runtime.prefix_window_commit".into(),
+            data,
+        })
+        .await
     }
 
     async fn sync_prefix_window(&mut self, navigation: bool) -> Result<(), String> {

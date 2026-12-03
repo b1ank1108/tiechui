@@ -470,9 +470,15 @@ async fn append_selected_skills(
     Ok(())
 }
 
+struct StagedScan {
+    entries: Vec<window::SkillEntry>,
+    catalog: String,
+}
+
 struct ControllerState {
     window: window::SkillWindow,
     latest_skills: Vec<Skill>,
+    staged: Option<StagedScan>,
 }
 
 struct SkillWindowController {
@@ -493,6 +499,7 @@ impl SkillWindowController {
             state: Mutex::new(ControllerState {
                 window: window::SkillWindow::default(),
                 latest_skills: initial_skills,
+                staged: None,
             }),
         }
     }
@@ -513,7 +520,7 @@ impl SkillWindowController {
         Ok(skills)
     }
 
-    fn plan_turn(&self, live: Vec<Skill>) -> String {
+    fn stage_scan(&self, live: Vec<Skill>) -> String {
         let entries: Vec<_> = live
             .iter()
             .filter(|skill| !skill.disable_model_invocation)
@@ -523,13 +530,19 @@ impl SkillWindowController {
                 location: skill.path.to_string_lossy().into_owned(),
             })
             .collect();
+        let live_catalog = render_catalog(&live);
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.latest_skills = live;
-        let ControllerState {
-            window,
-            latest_skills,
-        } = &mut *state;
-        window.plan_turn(&entries, || render_catalog(latest_skills))
+        let returned = state
+            .window
+            .frozen_catalog()
+            .map(str::to_owned)
+            .unwrap_or_else(|| live_catalog.clone());
+        state.staged = Some(StagedScan {
+            entries,
+            catalog: live_catalog,
+        });
+        returned
     }
 
     fn pending_messages(&self) -> Vec<Message> {
@@ -553,14 +566,15 @@ impl SkillWindowController {
     fn handle_event(&self, event: &RuntimeEvent) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         match event {
-            RuntimeEvent::Extension { name, data } if name == window::PREFIX_WINDOW_RESET_EVENT => {
-                state.window.on_reset_event(data);
+            RuntimeEvent::Extension { name, data } => {
+                handle_extension_event(&mut state, name, data);
             }
-            RuntimeEvent::Extension { name, data } if name == window::PREFIX_WINDOW_SYNC_EVENT => {
-                state.window.on_sync_event(data);
+            RuntimeEvent::Restore { navigation } => {
+                state.staged = None;
+                state.window.on_restore(*navigation);
             }
-            RuntimeEvent::Restore { navigation } => state.window.on_restore(*navigation),
             RuntimeEvent::BeforeNavigate | RuntimeEvent::Shutdown => {
+                state.staged = None;
                 state.window.clear_pending_notice();
             }
             _ => {}
@@ -573,6 +587,27 @@ impl SkillWindowController {
             .unwrap_or_else(|e| e.into_inner())
             .latest_skills
             .clone()
+    }
+}
+
+fn handle_extension_event(state: &mut ControllerState, name: &str, data: &serde_json::Value) {
+    match name {
+        window::PREFIX_WINDOW_COMMIT_EVENT => {
+            if let Some(staged) = state.staged.take() {
+                state
+                    .window
+                    .on_commit_event(data, &staged.entries, staged.catalog);
+            }
+        }
+        window::PREFIX_WINDOW_RESET_EVENT => {
+            state.staged = None;
+            state.window.on_reset_event(data);
+        }
+        window::PREFIX_WINDOW_SYNC_EVENT => {
+            state.staged = None;
+            state.window.on_sync_event(data);
+        }
+        _ => {}
     }
 }
 
@@ -594,7 +629,7 @@ impl ContextProvider for SkillWindowContext {
         let mut selected_fragments = Vec::new();
         append_selected_skills(&live, input, &cancel, &mut selected_fragments).await?;
         check(&cancel)?;
-        let catalog = self.0.plan_turn(live);
+        let catalog = self.0.stage_scan(live);
         let mut fragments = if catalog.is_empty() {
             Vec::new()
         } else {
@@ -743,19 +778,33 @@ mod tests {
         .unwrap();
     }
 
-    fn message_text(msg: &Message) -> String {
-        msg.content
-            .iter()
-            .filter_map(|part| match part {
-                Content::Text { text, .. } => Some(text.as_str()),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
+    fn notice_text(msg: &Message) -> &str {
+        match msg.content.as_slice() {
+            [Content::Text { text, .. }] => text.as_str(),
+            other => panic!("expected single text message, got {other:?}"),
+        }
     }
 
-    #[tokio::test]
-    async fn registered_sessions_are_isolated_respect_disabled_and_resolve_live_explicit_skills() {
+    fn commit_window(reg: &Registry, cwd: &Path) {
+        let branch = BranchView {
+            session_id: "test".into(),
+            leaf: "leaf".into(),
+            cwd: cwd.to_owned(),
+            parent_session: None,
+            entries: Arc::from([]),
+        };
+        reg.runtime_extensions()[0]
+            .event(
+                &RuntimeEvent::Extension {
+                    name: window::PREFIX_WINDOW_COMMIT_EVENT.into(),
+                    data: serde_json::json!({}),
+                },
+                &branch,
+            )
+            .unwrap();
+    }
+
+    fn alpha_skill_workspace() -> (tempfile::TempDir, PathBuf, SkillsModule) {
         let temp = tempfile::tempdir().unwrap();
         let cwd = temp.path().join("project");
         let user = temp.path().join("user");
@@ -769,9 +818,14 @@ mod tests {
             "Alpha v1",
             "ALPHA BODY",
         );
-
         let module =
             SkillsModule::load(&cwd, &user, &home, true, &CancellationToken::new()).unwrap();
+        (temp, cwd, module)
+    }
+
+    #[tokio::test]
+    async fn registered_sessions_are_isolated_respect_disabled_and_resolve_live_explicit_skills() {
+        let (_temp, cwd, module) = alpha_skill_workspace();
         let mut config = ModuleConfig::default();
         config.skills.disabled = vec!["blocked".into()];
 
@@ -788,6 +842,7 @@ mod tests {
             .fragments(&empty_input, CancellationToken::new())
             .await
             .unwrap();
+        commit_window(&reg_a, &cwd);
         assert_eq!(a_t1.len(), 1);
         assert!(a_t1[0].contains("<name>alpha</name>"));
         assert!(reg_a.runtime_extensions()[0].messages().is_empty());
@@ -809,6 +864,7 @@ mod tests {
             .fragments(&empty_input, CancellationToken::new())
             .await
             .unwrap();
+        commit_window(&reg_b, &cwd);
         assert_eq!(b_t1.len(), 1);
         assert!(b_t1[0].contains("<name>beta</name>"));
         assert!(!b_t1[0].contains("blocked"));
@@ -824,6 +880,7 @@ mod tests {
             .fragments(&select_beta, CancellationToken::new())
             .await
             .unwrap();
+        commit_window(&reg_a, &cwd);
         assert_eq!(a_t2.len(), 2);
         assert_eq!(a_t2[0], a_t1[0]);
         assert!(a_t2[1].contains("BETA BODY LIVE"));
@@ -832,7 +889,7 @@ mod tests {
         let msgs_second = reg_a.runtime_extensions()[0].messages();
         assert_eq!(msgs_first, msgs_second);
         assert_eq!(msgs_first.len(), 1);
-        let notice = message_text(&msgs_first[0]);
+        let notice = notice_text(&msgs_first[0]);
         assert!(notice.contains("<skill-availability-update>"));
         assert!(notice.contains("\"beta\""));
         assert!(!notice.contains("blocked"));
@@ -861,11 +918,73 @@ mod tests {
             .fragments(&input, CancellationToken::new())
             .await
             .unwrap();
+        commit_window(&reg, &input.cwd);
         let f2 = reg.context_providers()[0]
             .fragments(&input, CancellationToken::new())
             .await
             .unwrap();
+        commit_window(&reg, &input.cwd);
         assert_eq!(f1, f2);
         assert!(reg.runtime_extensions()[0].messages().is_empty());
+    }
+
+    #[tokio::test]
+    async fn fragments_alone_never_freezes_or_sets_pending_notice_until_commit_event() {
+        let (_temp, cwd, module) = alpha_skill_workspace();
+        let mut reg = Registry::default();
+        module.register(&mut reg, &ModuleConfig::default()).unwrap();
+        let input = TurnInput {
+            cwd: cwd.clone(),
+            content: vec![],
+        };
+
+        let preview1 = reg.context_providers()[0]
+            .fragments(&input, CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(preview1[0].contains("<name>alpha</name>"));
+        assert!(reg.runtime_extensions()[0].messages().is_empty());
+
+        write_skill(
+            &cwd.join(".agents/skills/beta/SKILL.md"),
+            "beta",
+            "Beta added before commit",
+            "BETA BODY",
+        );
+
+        let turn1 = reg.context_providers()[0]
+            .fragments(&input, CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(
+            turn1[0].contains("<name>beta</name>"),
+            "uncommitted fragments() call must not freeze SkillWindow prematurely"
+        );
+        assert!(reg.runtime_extensions()[0].messages().is_empty());
+
+        commit_window(&reg, &cwd);
+        assert!(reg.runtime_extensions()[0].messages().is_empty());
+
+        write_skill(
+            &cwd.join(".agents/skills/gamma/SKILL.md"),
+            "gamma",
+            "Gamma added after commit",
+            "GAMMA BODY",
+        );
+
+        let preview2 = reg.context_providers()[0]
+            .fragments(&input, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(preview2[0], turn1[0]);
+        assert!(
+            reg.runtime_extensions()[0].messages().is_empty(),
+            "fragments() alone must not populate pending_notice"
+        );
+
+        commit_window(&reg, &cwd);
+        let msgs = reg.runtime_extensions()[0].messages();
+        assert_eq!(msgs.len(), 1);
+        assert!(notice_text(&msgs[0]).contains("\"gamma\""));
     }
 }

@@ -242,6 +242,9 @@ impl SessionActor {
             self.record_manual_retry_anchor(previous_notification)
                 .await?;
             self.turn_context = context;
+            if self.overrides.system.is_none() {
+                self.system_stale = true;
+            }
         } else {
             self.retry_available = false;
             self.emit(EventKind::RetryAvailable { available: false });

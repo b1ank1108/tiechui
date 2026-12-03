@@ -138,11 +138,27 @@ impl ToolInvoker for SessionInvoker {
     }
 }
 
+enum BoundedOutcome<T> {
+    Completed(T),
+    Cancelled,
+    TimedOut,
+}
+
+impl<T> BoundedOutcome<Result<T, ToolError>> {
+    fn into_result(self) -> Result<T, ToolError> {
+        match self {
+            Self::Completed(result) => result,
+            Self::Cancelled => Err(ToolError("Operation aborted".into())),
+            Self::TimedOut => Err(ToolError("Tool interceptor timed out".into())),
+        }
+    }
+}
+
 async fn bounded<T>(
     registration: &RegisteredInterceptor,
     ctx: &ToolContext,
     callback: impl FnOnce(ToolContext) -> T,
-) -> Result<<T as Future>::Output, ToolError>
+) -> BoundedOutcome<<T as Future>::Output>
 where
     T: Future,
 {
@@ -151,10 +167,11 @@ where
     let cancel = callback_ctx.cancel.clone();
     let result = tokio::select! {
         biased;
-        _ = ctx.cancel.cancelled() => Err(ToolError("Operation aborted".into())),
-        result = tokio::time::timeout(registration.timeout, callback(callback_ctx)) => {
-            result.map_err(|_| ToolError("Tool interceptor timed out".into()))
-        }
+        _ = ctx.cancel.cancelled() => BoundedOutcome::Cancelled,
+        result = tokio::time::timeout(registration.timeout, callback(callback_ctx)) => match result {
+            Ok(value) => BoundedOutcome::Completed(value),
+            Err(_) => BoundedOutcome::TimedOut,
+        },
     };
     cancel.cancel();
     result
@@ -200,15 +217,13 @@ pub(crate) async fn execute_call_with_stubs(
     for registration in registry.interceptors() {
         let mut settlement = ctx.clone();
         settlement.cancel = tiechui_plugin_api::CancellationToken::new();
-        match bounded(registration, &settlement, |ctx| {
+        if let Err(error) = bounded(registration, &settlement, |ctx| {
             registration.interceptor.settled(&call, ctx)
         })
         .await
+        .into_result()
         {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) | Err(error) => {
-                output = error_output(format!("Tool settlement failed: {error}"))
-            }
+            output = error_output(format!("Tool settlement failed: {error}"));
         }
     }
     output
@@ -216,18 +231,13 @@ pub(crate) async fn execute_call_with_stubs(
 
 async fn run_after_interceptors(
     registry: &Registry,
-    delegated: bool,
+    skip_policy: bool,
     call: &ToolCall,
     mut output: ToolOutput,
     ctx: &ToolContext,
 ) -> ToolOutput {
-    // Preserve the tool's settled cancellation result; callbacks cannot run
-    // with a cancelled context and would replace it with a generic error.
-    if ctx.cancel.is_cancelled() {
-        return output;
-    }
     for registration in registry.interceptors() {
-        if delegated && registration.interceptor.stage() == InterceptorStage::Policy {
+        if skip_policy && registration.interceptor.stage() == InterceptorStage::Policy {
             continue;
         }
         match bounded(registration, ctx, |ctx| {
@@ -235,14 +245,40 @@ async fn run_after_interceptors(
         })
         .await
         {
-            Ok(Ok(Some(replacement))) => output = replacement,
-            Ok(Ok(None)) => {}
-            Ok(Err(error)) | Err(error) => {
-                return error_output(format!("Tool interceptor failed: {error}"));
-            }
+            BoundedOutcome::Cancelled => return output,
+            other => match other.into_result() {
+                Ok(Some(replacement)) => output = replacement,
+                Ok(None) => {}
+                Err(error) => {
+                    return error_output(format!("Tool interceptor failed: {error}"));
+                }
+            },
         }
     }
     output
+}
+
+async fn run_stub_before_interceptors(
+    registry: &Registry,
+    call: &ToolCall,
+    ctx: &ToolContext,
+) -> Option<ToolOutput> {
+    for registration in registry.interceptors() {
+        if registration.interceptor.stage() != InterceptorStage::BeforePolicy {
+            continue;
+        }
+        match bounded(registration, ctx, |ctx| {
+            registration.interceptor.before(call, ctx)
+        })
+        .await
+        .into_result()
+        {
+            Ok(BeforeToolCall::Allow | BeforeToolCall::Rewrite(_)) => {}
+            Ok(BeforeToolCall::Deny(message)) => return Some(error_output(message)),
+            Err(error) => return Some(error_output(format!("Tool interceptor failed: {error}"))),
+        }
+    }
+    None
 }
 
 async fn execute_unavailable_stub(
@@ -251,11 +287,14 @@ async fn execute_unavailable_stub(
     call: &ToolCall,
     ctx: &ToolContext,
 ) -> ToolOutput {
+    if let Some(denied) = run_stub_before_interceptors(registry, call, ctx).await {
+        return denied;
+    }
     let output = match stub.run(call.clone(), ctx.clone()).await {
         Ok(output) => output,
         Err(error) => error_output(error.to_string()),
     };
-    run_after_interceptors(registry, false, call, output, ctx).await
+    run_after_interceptors(registry, true, call, output, ctx).await
 }
 
 async fn execute_inner(
@@ -286,17 +325,18 @@ async fn execute_inner(
             registration.interceptor.before(&call, ctx)
         })
         .await
+        .into_result()
         {
-            Ok(Ok(BeforeToolCall::Allow)) => {}
-            Ok(Ok(BeforeToolCall::Deny(message))) => return error_output(message),
-            Ok(Ok(BeforeToolCall::Rewrite(arguments))) => {
+            Ok(BeforeToolCall::Allow) => {}
+            Ok(BeforeToolCall::Deny(message)) => return error_output(message),
+            Ok(BeforeToolCall::Rewrite(arguments)) => {
                 call.arguments = arguments;
                 match validation::validate(registry.tools(), &call) {
                     Ok(arguments) => call.arguments = arguments,
                     Err(error) => return error_output(error),
                 }
             }
-            Ok(Err(error)) | Err(error) => {
+            Err(error) => {
                 return error_output(format!("Tool interceptor failed: {error}"));
             }
         }

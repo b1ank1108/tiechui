@@ -6,7 +6,8 @@ mod http;
 pub mod oauth;
 mod output;
 mod resources;
-pub mod window;
+#[cfg(test)]
+mod window;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -28,7 +29,6 @@ use tiechui_plugin_api::{
 };
 
 pub use client::{DeclineElicitation, ElicitationHandler};
-pub use window::{McpInventorySnapshot, McpToolSnapshot};
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -425,7 +425,6 @@ impl McpModule {
         )
     }
 
-    /// Stops one server cleanly while leaving all other servers alive.
     pub fn disconnect_server(&self, name: &str) -> bool {
         let cancel = {
             let mut servers = self
@@ -448,7 +447,6 @@ impl McpModule {
         true
     }
 
-    /// Stops and removes one server definition while leaving all other servers alive.
     pub fn remove_server(&self, name: &str) -> bool {
         let removed = self
             .inner
@@ -462,10 +460,6 @@ impl McpModule {
         } else {
             false
         }
-    }
-
-    pub fn inventory_snapshot(&self) -> McpInventorySnapshot {
-        window::capture_inventory(self)
     }
 }
 

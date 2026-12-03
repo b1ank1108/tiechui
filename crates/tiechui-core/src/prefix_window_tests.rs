@@ -22,36 +22,30 @@ use tokio_util::sync::CancellationToken;
 
 use super::{BoundedRetry, SessionActor, SessionConfig, SessionHandle};
 
-struct Script {
-    error: Option<ProviderError>,
-    events: Vec<StreamEvent>,
+enum Script {
+    Events(Vec<StreamEvent>),
+    Error(ProviderError),
 }
 
 impl Script {
     fn reply(text: &str, usage: Usage) -> Self {
-        Self {
-            error: None,
-            events: vec![
-                StreamEvent::ContentComplete {
-                    index: 0,
-                    content: Content::Text {
-                        text: text.into(),
-                        opaque: None,
-                    },
+        Self::Events(vec![
+            StreamEvent::ContentComplete {
+                index: 0,
+                content: Content::Text {
+                    text: text.into(),
+                    opaque: None,
                 },
-                StreamEvent::Finish {
-                    reason: StopReason::EndTurn,
-                    usage,
-                },
-            ],
-        }
+            },
+            StreamEvent::Finish {
+                reason: StopReason::EndTurn,
+                usage,
+            },
+        ])
     }
 
     fn error(kind: ErrorKind, message: &str) -> Self {
-        Self {
-            error: Some(ProviderError::new(kind, message)),
-            events: vec![],
-        }
+        Self::Error(ProviderError::new(kind, message))
     }
 }
 
@@ -88,17 +82,13 @@ impl ModelProvider for MockProvider {
         _: CancellationToken,
     ) -> Result<BoxStream<'static, Result<StreamEvent, ProviderError>>, ProviderError> {
         self.requests.send(request).unwrap();
-        let script = self
-            .scripts
-            .lock()
-            .unwrap()
-            .pop_front()
-            .expect("unexpected model request");
-        if let Some(error) = script.error {
-            return Err(error);
+        match self.scripts.lock().unwrap().pop_front() {
+            Some(Script::Error(error)) => Err(error),
+            Some(Script::Events(events)) => {
+                Ok(Box::pin(futures::stream::iter(events.into_iter().map(Ok))))
+            }
+            None => panic!("unexpected model request"),
         }
-        let events: Vec<_> = script.events.into_iter().map(Ok).collect();
-        Ok(Box::pin(futures::stream::iter(events)))
     }
 }
 
@@ -115,6 +105,35 @@ struct SkillFixture {
 }
 
 impl SkillFixture {
+    async fn start_alpha(scripts: Vec<Script>) -> Self {
+        Self::start_alpha_with_modules(scripts, |_, _, _, _| {}).await
+    }
+
+    async fn start_alpha_with_modules(
+        scripts: Vec<Script>,
+        configure: impl FnOnce(&mut Registry, &Path, &Path, &Path),
+    ) -> Self {
+        Self::start_with_modules(
+            scripts,
+            200_000,
+            None,
+            tiechui_plugin_api::CompactionConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            true,
+            |cwd, _| {
+                write_skill(
+                    &cwd.join(".agents/skills/alpha/SKILL.md"),
+                    "alpha",
+                    "Alpha v1",
+                );
+            },
+            configure,
+        )
+        .await
+    }
+
     async fn start(
         scripts: Vec<Script>,
         context_window: u64,
@@ -228,7 +247,7 @@ impl SkillFixture {
             .unwrap();
     }
 
-    async fn turn(&mut self, prompt: &str) -> ModelRequest {
+    async fn submit_prompt(&mut self, prompt: &str) -> ModelRequest {
         self.send(Op::UserInput {
             content: vec![InputContent::Text {
                 text: prompt.into(),
@@ -236,7 +255,30 @@ impl SkillFixture {
             delivery: InputDelivery::FollowUp,
         })
         .await;
-        let req = self.request().await;
+        self.request().await
+    }
+
+    async fn fail_turn(&mut self, prompt: &str) -> ModelRequest {
+        let req = self.submit_prompt(prompt).await;
+        self.until(|e| matches!(e, EventKind::RetryAvailable { available: true }))
+            .await;
+        self.until(|e| matches!(e, EventKind::TurnCompleted { .. }))
+            .await;
+        req
+    }
+
+    async fn inspect_context(&mut self) {
+        self.send(Op::RunCommand {
+            name: "context".into(),
+            arguments: String::new(),
+        })
+        .await;
+        self.until(|e| matches!(e, EventKind::CommandPanel { .. }))
+            .await;
+    }
+
+    async fn turn(&mut self, prompt: &str) -> ModelRequest {
+        let req = self.submit_prompt(prompt).await;
         self.until(|e| {
             matches!(
                 e,
@@ -586,28 +628,12 @@ async fn auto_compaction_refreshes_system_prompt_before_request() {
 #[tokio::test]
 async fn set_model_resets_window_on_change_and_refreshes_before_retry_while_same_model_keeps_window()
  {
-    let mut f = SkillFixture::start(
-        vec![
-            Script::reply("ok1", Usage::default()),
-            Script::reply("ok2", Usage::default()),
-            Script::error(ErrorKind::Auth, "auth failed"),
-            Script::reply("ok-retry", Usage::default()),
-        ],
-        200_000,
-        None,
-        tiechui_plugin_api::CompactionConfig {
-            enabled: false,
-            ..Default::default()
-        },
-        true,
-        |cwd, _| {
-            write_skill(
-                &cwd.join(".agents/skills/alpha/SKILL.md"),
-                "alpha",
-                "Alpha v1",
-            );
-        },
-    )
+    let mut f = SkillFixture::start_alpha(vec![
+        Script::reply("ok1", Usage::default()),
+        Script::reply("ok2", Usage::default()),
+        Script::error(ErrorKind::Auth, "auth failed"),
+        Script::reply("ok-retry", Usage::default()),
+    ])
     .await;
 
     let req1 = f.turn("turn one").await;
@@ -628,18 +654,7 @@ async fn set_model_resets_window_on_change_and_refreshes_before_retry_while_same
     assert_eq!(req2.temporary_tail, 1);
     assert!(tail_texts(&req2)[0].contains("\"beta\""));
 
-    f.send(Op::UserInput {
-        content: vec![InputContent::Text {
-            text: "turn three fails".into(),
-        }],
-        delivery: InputDelivery::FollowUp,
-    })
-    .await;
-    let _failed = f.request().await;
-    f.until(|e| matches!(e, EventKind::RetryAvailable { available: true }))
-        .await;
-    f.until(|e| matches!(e, EventKind::TurnCompleted { .. }))
-        .await;
+    let _failed = f.fail_turn("turn three fails").await;
 
     f.send(Op::SetModel {
         provider: "fake".into(),
@@ -707,16 +722,13 @@ async fn rewind_leaves_no_ghost_notices_and_resets_across_compaction() {
     assert!(tail_texts(&req2)[0].contains("\"beta\""));
 
     f.remove_project_skill("beta");
-    f.send(Op::Branch {
-        entry_id: t1_leaf.clone(),
-    })
+    f.navigate(
+        Op::Branch {
+            entry_id: t1_leaf.clone(),
+        },
+        true,
+    )
     .await;
-    let started = f
-        .until(|e| matches!(e, EventKind::ThreadStarted { replay: true, .. }))
-        .await;
-    f.epoch = started.epoch;
-    f.until(|e| matches!(e, EventKind::RetryAvailable { .. }))
-        .await;
 
     let req3 = f.turn(&"turn three ".repeat(15)).await;
     assert_eq!(system_text(&req3), sys1);
@@ -727,25 +739,14 @@ async fn rewind_leaves_no_ghost_notices_and_resets_across_compaction() {
     let req4 = f.turn(&"turn four ".repeat(15)).await;
     assert_eq!(req4.temporary_tail, 1);
 
-    f.send(Op::Compact { instructions: None }).await;
-    let _summary = f.request().await;
-    f.until(|e| matches!(e, EventKind::CompactionEnded { error: None, .. }))
-        .await;
-    f.until(|e| matches!(e, EventKind::TurnCompleted { .. }))
-        .await;
+    let _summary = f.compact_ok().await;
 
     let req5 = f.turn("turn five after compact").await;
     assert!(system_text(&req5).contains("<name>beta</name>"));
     assert_eq!(req5.temporary_tail, 0);
 
     f.remove_project_skill("beta");
-    f.send(Op::Branch { entry_id: t1_leaf }).await;
-    let started = f
-        .until(|e| matches!(e, EventKind::ThreadStarted { replay: true, .. }))
-        .await;
-    f.epoch = started.epoch;
-    f.until(|e| matches!(e, EventKind::RetryAvailable { .. }))
-        .await;
+    f.navigate(Op::Branch { entry_id: t1_leaf }, true).await;
 
     let req6 = f.turn("turn six after cross-compaction rewind").await;
     let sys6 = system_text(&req6);
@@ -804,6 +805,105 @@ async fn untrusted_project_skills_never_bypass_trust_on_live_rescan() {
     f.stop().await;
 }
 
+#[tokio::test]
+async fn context_inspection_before_turn_one_and_after_rewind_does_not_mutate_skill_window() {
+    let runtime_slot: Arc<Mutex<Option<Arc<dyn tiechui_plugin_api::RuntimeExtension>>>> =
+        Arc::new(Mutex::new(None));
+    let runtime_capture = runtime_slot.clone();
+    let mut f = SkillFixture::start_alpha_with_modules(
+        vec![
+            Script::reply("ok1", Usage::default()),
+            Script::reply("ok2", Usage::default()),
+            Script::reply("ok3", Usage::default()),
+        ],
+        move |registry, _, _, _| {
+            tiechui_module_context::ContextModule
+                .register(registry, &ModuleConfig::default())
+                .unwrap();
+            *runtime_capture.lock().unwrap() = registry.runtime_extensions().first().cloned();
+        },
+    )
+    .await;
+    let skill_runtime = runtime_slot.lock().unwrap().clone().unwrap();
+
+    f.inspect_context().await;
+    f.write_project_skill("beta", "Beta added after /context before turn 1");
+
+    let req1 = f.turn("turn one").await;
+    let sys1 = system_text(&req1);
+    assert!(sys1.contains("<name>alpha</name>"));
+    assert!(
+        sys1.contains("<name>beta</name>"),
+        "/context before Turn 1 must not freeze SkillWindow prematurely"
+    );
+    assert_eq!(req1.temporary_tail, 0);
+
+    let store_t1 =
+        SessionStore::open_read_only(&f.session_path, &CancellationToken::new()).unwrap();
+    let t1_leaf = store_t1.current_leaf().unwrap().to_owned();
+
+    f.write_project_skill("gamma", "Gamma added in turn 2");
+    let req2 = f.turn("turn two").await;
+    assert_eq!(req2.temporary_tail, 1);
+    assert!(tail_texts(&req2)[0].contains("\"gamma\""));
+
+    f.navigate(Op::Branch { entry_id: t1_leaf }, true).await;
+    assert!(skill_runtime.messages().is_empty());
+
+    f.inspect_context().await;
+    assert!(
+        skill_runtime.messages().is_empty(),
+        "/context after /rewind must not populate a ghost pending_notice"
+    );
+
+    f.remove_project_skill("gamma");
+    let req3 = f.turn("turn three").await;
+    assert_eq!(system_text(&req3), sys1);
+    assert_eq!(req3.temporary_tail, 0);
+
+    f.stop().await;
+}
+
+#[tokio::test]
+async fn retry_refreshes_skill_additions_and_deletions_without_model_change() {
+    let mut f = SkillFixture::start_alpha(vec![
+        Script::reply("ok1", Usage::default()),
+        Script::error(ErrorKind::Auth, "auth fail 1"),
+        Script::error(ErrorKind::Auth, "auth fail 2"),
+        Script::reply("ok-retry", Usage::default()),
+    ])
+    .await;
+
+    let req1 = f.turn("turn one").await;
+    let sys1 = system_text(&req1);
+    let _failed = f.fail_turn("turn two fails").await;
+
+    f.write_project_skill("beta", "Added before retry");
+    f.send(Op::Retry).await;
+    let retry1 = f.request().await;
+    f.until(|e| matches!(e, EventKind::RetryAvailable { available: true }))
+        .await;
+    f.until(|e| matches!(e, EventKind::TurnCompleted { .. }))
+        .await;
+    assert_eq!(system_text(&retry1), sys1);
+    assert_eq!(retry1.temporary_tail, 1);
+    assert!(
+        tail_texts(&retry1)[0].contains("\"beta\""),
+        "Op::Retry must pick up SKILL.md added before retry"
+    );
+
+    f.remove_project_skill("beta");
+    f.send(Op::Retry).await;
+    let retry2 = f.request().await;
+    f.until(|e| matches!(e, EventKind::TurnCompleted { .. }))
+        .await;
+    assert_eq!(system_text(&retry2), sys1);
+    assert_eq!(retry2.temporary_tail, 0);
+    assert!(!all_text(&retry2).contains("<skill-availability-update>"));
+
+    f.stop().await;
+}
+
 mod mcp_window_integration {
     use super::*;
     use rmcp::model::*;
@@ -818,6 +918,7 @@ mod mcp_window_integration {
     use tiechui_module_mcp::{DeclineElicitation, McpModule};
     use tiechui_module_ptc::PtcModule;
     use tiechui_module_tool_search::ToolSearchModule;
+    use tiechui_plugin_api::tools::ToolSource;
     use tiechui_plugin_api::{McpOrigin, McpServerConfig, McpServerDefinition};
 
     #[derive(Clone)]
@@ -1000,10 +1101,7 @@ mod mcp_window_integration {
             reason: StopReason::ToolUse,
             usage,
         });
-        Script {
-            error: None,
-            events,
-        }
+        Script::Events(events)
     }
 
     fn call(id: &str, name: &str, arguments: Value) -> ToolCall {
@@ -1344,12 +1442,10 @@ return { ok, err };
         srv_base.server.update_and_notify(base_tools_v2).await;
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
-                let snap = mcp.inventory_snapshot();
-                if snap
-                    .tools
-                    .get("mcp__srv_base__t00")
-                    .is_some_and(|t| t.description == "Base tool v2 UPDATED")
-                {
+                if mcp.tools().iter().any(|t| {
+                    let spec = t.spec();
+                    spec.name == "mcp__srv_base__t00" && spec.description == "Base tool v2 UPDATED"
+                }) {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1605,6 +1701,144 @@ return { ok, err };
         assert!(tools7_desc.contains("srv_late"), "{tools7_desc}");
         assert_eq!(req7.temporary_tail, 0);
         assert!(!all_text(&req7).contains("<tool-availability-update>"));
+
+        mcp_cancel.cancel();
+        f.stop().await;
+    }
+
+    struct RecordingInterceptor {
+        stage: tiechui_plugin_api::InterceptorStage,
+        deny_tool: Option<String>,
+        before_calls: Arc<AtomicUsize>,
+        after_calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl tiechui_plugin_api::ToolInterceptor for RecordingInterceptor {
+        fn stage(&self) -> tiechui_plugin_api::InterceptorStage {
+            self.stage
+        }
+
+        async fn before(
+            &self,
+            call: &ToolCall,
+            _: tiechui_tools::ToolContext,
+        ) -> Result<tiechui_plugin_api::BeforeToolCall, tiechui_plugin_api::ToolError> {
+            self.before_calls.fetch_add(1, Ordering::SeqCst);
+            if self.deny_tool.as_deref() == Some(call.name.as_str()) {
+                return Ok(tiechui_plugin_api::BeforeToolCall::Deny(
+                    "blocked by before-policy".into(),
+                ));
+            }
+            Ok(tiechui_plugin_api::BeforeToolCall::Allow)
+        }
+
+        async fn after(
+            &self,
+            _: &ToolCall,
+            _: &tiechui_tools::ToolOutput,
+            _: tiechui_tools::ToolContext,
+        ) -> Result<Option<tiechui_tools::ToolOutput>, tiechui_plugin_api::ToolError> {
+            self.after_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(None)
+        }
+    }
+
+    #[tokio::test]
+    async fn unavailable_stub_skips_policy_before_and_after_while_honoring_before_policy_deny() {
+        let srv_inline = HttpMcpServer::start(
+            "inline",
+            vec![
+                rmcp_tool("ping", "Ping inline server", json!({"type": "object"})),
+                rmcp_tool("pong", "Pong inline server", json!({"type": "object"})),
+            ],
+        )
+        .await;
+        let policy_before = Arc::new(AtomicUsize::new(0));
+        let policy_after = Arc::new(AtomicUsize::new(0));
+        let pre_before = Arc::new(AtomicUsize::new(0));
+        let pre_after = Arc::new(AtomicUsize::new(0));
+
+        let pb = policy_before.clone();
+        let pa = policy_after.clone();
+        let preb = pre_before.clone();
+        let prea = pre_after.clone();
+        let (mut f, mcp, mcp_cancel) = start_mcp_session(
+            vec![
+                Script::reply("ok1", Usage::default()),
+                tool_call_script(
+                    vec![
+                        call("c_ping", "mcp__srv_inline__ping", json!({})),
+                        call("c_pong", "mcp__srv_inline__pong", json!({})),
+                    ],
+                    Usage::default(),
+                ),
+                Script::reply("ok2", Usage::default()),
+            ],
+            vec![srv_inline.definition("srv_inline")],
+            McpSessionOpts {
+                context_window: 200_000,
+                warm_ttl: None,
+                compaction: tiechui_plugin_api::CompactionConfig {
+                    enabled: false,
+                    ..Default::default()
+                },
+                with_skills: false,
+                with_ptc: false,
+            },
+            move |registry, _, _| {
+                registry.register_tool_interceptor(
+                    Arc::new(RecordingInterceptor {
+                        stage: tiechui_plugin_api::InterceptorStage::BeforePolicy,
+                        deny_tool: Some("mcp__srv_inline__pong".into()),
+                        before_calls: preb,
+                        after_calls: prea,
+                    }),
+                    Duration::from_secs(5),
+                );
+                registry.register_tool_interceptor(
+                    Arc::new(RecordingInterceptor {
+                        stage: tiechui_plugin_api::InterceptorStage::Policy,
+                        deny_tool: None,
+                        before_calls: pb,
+                        after_calls: pa,
+                    }),
+                    Duration::from_secs(5),
+                );
+            },
+        )
+        .await;
+
+        let _req1 = f.turn("turn one").await;
+        assert!(mcp.disconnect_server("srv_inline"));
+
+        f.send(Op::UserInput {
+            content: vec![InputContent::Text {
+                text: "call disconnected tools".into(),
+            }],
+            delivery: InputDelivery::FollowUp,
+        })
+        .await;
+        let _req2 = f.request().await;
+        let req2_after = f.request().await;
+        f.until(|e| matches!(e, EventKind::TurnCompleted { .. }))
+            .await;
+
+        let results = tool_results(&req2_after);
+        let ping_res = results.iter().find(|r| r.call_id == "c_ping").unwrap();
+        assert!(ping_res.is_error);
+        assert!(
+            result_text(ping_res)
+                .contains("mcp__srv_inline__ping is not available in this session right now")
+        );
+        let pong_res = results.iter().find(|r| r.call_id == "c_pong").unwrap();
+        assert!(pong_res.is_error);
+        assert_eq!(result_text(pong_res), "blocked by before-policy");
+
+        assert_eq!(policy_before.load(Ordering::SeqCst), 0);
+        assert_eq!(policy_after.load(Ordering::SeqCst), 0);
+        assert_eq!(pre_before.load(Ordering::SeqCst), 2);
+        assert_eq!(pre_after.load(Ordering::SeqCst), 1);
 
         mcp_cancel.cancel();
         f.stop().await;

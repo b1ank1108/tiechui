@@ -187,6 +187,18 @@ fn parse_json_output(output: &ToolOutput) -> Value {
         .unwrap_or_else(|error| panic!("invalid JSON output ({error}): {raw}"))
 }
 
+fn string_list(body: &Value, key: &str) -> Vec<String> {
+    body.get(key)
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .map(|item| item.as_str().unwrap().to_owned())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 #[tokio::test]
 async fn exact_search_returns_full_definitions_and_separate_missing_and_direct_names() {
     let registry = registry();
@@ -1214,15 +1226,7 @@ async fn single_oversized_tool_reports_oversized_without_malformed_json_or_pagin
             .iter()
             .map(|hit| hit["name"].as_str().unwrap().to_owned())
             .collect();
-        let oversized: Vec<String> = body
-            .get("oversized")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .map(|item| item.as_str().unwrap().to_owned())
-                    .collect()
-            })
-            .unwrap_or_default();
+        let oversized = string_list(&body, "oversized");
         assert_eq!(output.details.as_ref().unwrap()["found"], json!(hits));
         for name in &oversized {
             assert!(!hits.contains(name));
@@ -1374,15 +1378,7 @@ async fn select_exact_multi_select_trims_deduplicates_preserves_order_handles_un
             .iter()
             .map(|hit| hit["name"].as_str().unwrap().to_owned())
             .collect();
-        let page_oversized: Vec<String> = body
-            .get("oversized")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .map(|item| item.as_str().unwrap().to_owned())
-                    .collect()
-            })
-            .unwrap_or_default();
+        let page_oversized = string_list(&body, "oversized");
         assert_eq!(output.details.as_ref().unwrap()["found"], json!(page_hits));
         hits.extend(page_hits);
         oversized.extend(page_oversized);
@@ -1560,4 +1556,61 @@ async fn oversized_tool_with_huge_utf8_name_still_stays_within_budget_and_advanc
         assert_eq!(first_body["returned"], json!(1));
         assert_eq!(first_body["hits"][0]["name"], json!("mcp__demo__after"));
     }
+}
+
+#[tokio::test]
+async fn large_metadata_trims_instead_of_marking_normal_tool_oversized() {
+    let mut reg = Registry::from_modules(&[&ToolSearchModule], &ModuleConfig::default()).unwrap();
+    reg.register_tool(fixture("read", "Built-in", "Read a file."))
+        .unwrap();
+    reg.register_tool(large_schema_fixture("mcp__demo__normal_3k", 3_000))
+        .unwrap();
+    reg.register_tool(large_schema_fixture("mcp__demo__normal_12k", 12_000))
+        .unwrap();
+    present(&reg, 1, |_| 1);
+
+    let mut names = vec!["mcp__demo__normal_3k".to_owned()];
+    for i in 0..10 {
+        names.push(format!("missing_{i:02}_{}", "m".repeat(3_050)));
+    }
+    let output = search(&reg, json!({"names": names})).await;
+    let body = parse_json_output(&output);
+    assert_eq!(body["returned"], json!(1));
+    assert_eq!(body["hits"][0]["name"], json!("mcp__demo__normal_3k"));
+    assert!(
+        body.get("oversized").is_none(),
+        "normal 3 KiB tool must not be classified as oversized: {body}"
+    );
+    assert!(
+        body.get("not_found")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len)
+            < 10
+    );
+    assert!(
+        body["notice"]
+            .as_str()
+            .unwrap_or("")
+            .contains("metadata entries were omitted")
+    );
+
+    let mut two_hit_names = vec![
+        "mcp__demo__normal_3k".to_owned(),
+        "mcp__demo__normal_12k".to_owned(),
+    ];
+    for i in 0..8 {
+        two_hit_names.push(format!("missing_{i:02}_{}", "n".repeat(3_000)));
+    }
+    let page1 = search(&reg, json!({"names": two_hit_names.clone()})).await;
+    let body1 = parse_json_output(&page1);
+    assert_eq!(body1["returned"], json!(1));
+    assert_eq!(body1["hits"][0]["name"], json!("mcp__demo__normal_3k"));
+    assert!(body1.get("oversized").is_none());
+    assert_eq!(body1["next_offset"], json!(1));
+
+    let page2 = search(&reg, json!({"names": two_hit_names, "offset": 1})).await;
+    let body2 = parse_json_output(&page2);
+    assert_eq!(body2["returned"], json!(1));
+    assert_eq!(body2["hits"][0]["name"], json!("mcp__demo__normal_12k"));
+    assert!(body2.get("oversized").is_none());
 }

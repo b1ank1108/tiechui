@@ -5,6 +5,7 @@ use tiechui_plugin_api::serde_json;
 pub(crate) const DEFAULT_NOTICE_BUDGET_TOKENS: usize = 2_000;
 pub(crate) const MIN_NOTICE_BUDGET_TOKENS: usize = 512;
 pub(crate) const MAX_NOTICE_BUDGET_TOKENS: usize = 4_096;
+pub(crate) const PREFIX_WINDOW_COMMIT_EVENT: &str = "runtime.prefix_window_commit";
 pub(crate) const PREFIX_WINDOW_RESET_EVENT: &str = "runtime.prefix_window_reset";
 pub(crate) const PREFIX_WINDOW_SYNC_EVENT: &str = "runtime.prefix_window_sync";
 
@@ -65,6 +66,47 @@ pub(crate) struct SkillWindow {
 }
 
 impl SkillWindow {
+    pub(crate) fn frozen_catalog(&self) -> Option<&str> {
+        self.frozen.as_ref().map(|frozen| frozen.catalog.as_str())
+    }
+
+    pub(crate) fn commit_staged(&mut self, live: &[SkillEntry], catalog: String) {
+        let budget = resolve_notice_budget_tokens(self.current_anchor.context_window);
+        self.commit_staged_with_budget(live, catalog, budget);
+    }
+
+    pub(crate) fn on_commit_event(
+        &mut self,
+        data: &serde_json::Value,
+        live: &[SkillEntry],
+        catalog: String,
+    ) {
+        if data.as_object().is_some_and(|map| !map.is_empty()) {
+            self.current_anchor = anchor_from_json(data);
+        }
+        self.commit_staged(live, catalog);
+    }
+
+    fn commit_staged_with_budget(
+        &mut self,
+        live: &[SkillEntry],
+        catalog: String,
+        budget_tokens: usize,
+    ) {
+        if let Some(frozen) = &self.frozen {
+            let deviation = compute_deviation(&frozen.baseline, live);
+            self.pending_notice = render_availability_notice(&deviation, budget_tokens);
+            return;
+        }
+        self.frozen = Some(FrozenCatalog {
+            catalog,
+            baseline: live.to_vec(),
+            anchor: self.current_anchor.clone(),
+        });
+        self.pending_notice = None;
+    }
+
+    #[cfg(test)]
     pub(crate) fn plan_turn(
         &mut self,
         live: &[SkillEntry],
@@ -74,24 +116,18 @@ impl SkillWindow {
         self.plan_turn_with_budget(live, budget, render_catalog)
     }
 
+    #[cfg(test)]
     pub(crate) fn plan_turn_with_budget(
         &mut self,
         live: &[SkillEntry],
         budget_tokens: usize,
         render_catalog: impl FnOnce() -> String,
     ) -> String {
-        if let Some(frozen) = &self.frozen {
-            let deviation = compute_deviation(&frozen.baseline, live);
-            self.pending_notice = render_availability_notice(&deviation, budget_tokens);
-            return frozen.catalog.clone();
-        }
-        let catalog = render_catalog();
-        self.frozen = Some(FrozenCatalog {
-            catalog: catalog.clone(),
-            baseline: live.to_vec(),
-            anchor: self.current_anchor.clone(),
-        });
-        self.pending_notice = None;
+        let catalog = match &self.frozen {
+            Some(frozen) => frozen.catalog.clone(),
+            None => render_catalog(),
+        };
+        self.commit_staged_with_budget(live, catalog.clone(), budget_tokens);
         catalog
     }
 

@@ -323,6 +323,34 @@ struct PageEnvelope {
     metadata_truncated: bool,
 }
 
+impl PageEnvelope {
+    fn has_metadata(&self) -> bool {
+        !self.not_found.is_empty() || !self.visible.is_empty()
+    }
+
+    fn pop_metadata(&mut self) -> bool {
+        if self.not_found.pop().is_some() || self.visible.pop().is_some() {
+            self.metadata_truncated = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn without_metadata(&self) -> Self {
+        Self {
+            total: self.total,
+            offset: self.offset,
+            is_keyword: self.is_keyword,
+            empty_select: self.empty_select,
+            ignored_select: self.ignored_select,
+            visible: Vec::new(),
+            not_found: Vec::new(),
+            metadata_truncated: true,
+        }
+    }
+}
+
 struct PagedResult {
     text: String,
     found: Vec<String>,
@@ -630,9 +658,7 @@ fn fit_metadata_to_budget(
         MAX_RESULT_BYTES
     };
     while serialize_page(envelope, &[], &[], start)?.len() > target {
-        if envelope.not_found.pop().is_some() || envelope.visible.pop().is_some() {
-            envelope.metadata_truncated = true;
-        } else {
+        if !envelope.pop_metadata() {
             break;
         }
     }
@@ -663,7 +689,7 @@ fn truncate_oversized_name(
 }
 
 struct PageBuilder<'a> {
-    envelope: &'a PageEnvelope,
+    envelope: &'a mut PageEnvelope,
     start: usize,
     hits: Vec<Value>,
     found: Vec<String>,
@@ -673,7 +699,7 @@ struct PageBuilder<'a> {
 }
 
 impl<'a> PageBuilder<'a> {
-    fn new(envelope: &'a PageEnvelope, start: usize) -> Self {
+    fn new(envelope: &'a mut PageEnvelope, start: usize) -> Self {
         Self {
             envelope,
             start,
@@ -694,6 +720,12 @@ impl<'a> PageBuilder<'a> {
         )
     }
 
+    fn fits_without_metadata(&self, sole: &Value) -> Result<bool, ToolError> {
+        let bare = self.envelope.without_metadata();
+        let payload = serialize_page(&bare, std::slice::from_ref(sole), &[], self.consumed + 1)?;
+        Ok(payload.len() <= MAX_RESULT_BYTES)
+    }
+
     fn fits_as_sole_item(&self, sole: &Value) -> Result<bool, ToolError> {
         if self.consumed == self.start {
             return Ok(false);
@@ -704,7 +736,35 @@ impl<'a> PageBuilder<'a> {
             &[],
             self.consumed + 1,
         )?;
-        Ok(payload.len() <= MAX_RESULT_BYTES)
+        if payload.len() <= MAX_RESULT_BYTES {
+            return Ok(true);
+        }
+        if !self.envelope.has_metadata() {
+            return Ok(false);
+        }
+        self.fits_without_metadata(sole)
+    }
+
+    fn trim_metadata_for_first_hit(&mut self) -> Result<Option<String>, ToolError> {
+        if self.consumed != self.start || !self.envelope.has_metadata() {
+            return Ok(None);
+        }
+        if !self.fits_without_metadata(&self.hits[0])? {
+            return Ok(None);
+        }
+        while self.envelope.pop_metadata() {
+            let payload = self.serialize_next()?;
+            if payload.len() <= MAX_RESULT_BYTES {
+                return Ok(Some(payload));
+            }
+        }
+        Ok(None)
+    }
+
+    fn record_hit(&mut self, name: &str, payload: String) {
+        self.found.push(name.to_owned());
+        self.last_payload = Some(payload);
+        self.consumed += 1;
     }
 
     fn try_record_oversized(&mut self, name: &str) -> Result<Option<String>, ToolError> {
@@ -722,13 +782,22 @@ impl<'a> PageBuilder<'a> {
         Ok(Some(payload))
     }
 
-    fn try_push(&mut self, candidate: &Candidate) -> Result<bool, ToolError> {
+    fn try_fit_hit(&mut self, candidate: &Candidate) -> Result<bool, ToolError> {
         self.hits.push(candidate_hit_value(candidate));
         let payload = self.serialize_next()?;
         if payload.len() <= MAX_RESULT_BYTES {
-            self.found.push(candidate.spec.name.clone());
-            self.last_payload = Some(payload);
-            self.consumed += 1;
+            self.record_hit(&candidate.spec.name, payload);
+            return Ok(true);
+        }
+        if let Some(payload) = self.trim_metadata_for_first_hit()? {
+            self.record_hit(&candidate.spec.name, payload);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn try_push(&mut self, candidate: &Candidate) -> Result<bool, ToolError> {
+        if self.try_fit_hit(candidate)? {
             return Ok(true);
         }
         if let Some(sole) = self.hits.pop()
@@ -762,7 +831,7 @@ fn paginate_matches(
     matches: &[&Candidate],
     offset: usize,
     page_size: usize,
-    envelope: &PageEnvelope,
+    envelope: &mut PageEnvelope,
 ) -> Result<PagedResult, ToolError> {
     let start = offset.min(matches.len());
     let page_end = matches.len().min(start.saturating_add(page_size));
@@ -831,7 +900,7 @@ impl Tool for SearchTool {
             &resolved.matches,
             request.offset,
             resolved.page_size,
-            &envelope,
+            &mut envelope,
         )?;
         Ok(ToolOutput {
             details: Some(build_details(&envelope, &paged)),
