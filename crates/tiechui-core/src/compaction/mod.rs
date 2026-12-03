@@ -490,6 +490,7 @@ impl SessionActor {
                 from_extension,
             })
             .await?;
+        self.notify_prefix_window_reset("compaction").await?;
         if let Some(usage) = result.usage {
             add_usage(&mut self.total, usage);
             if self.turn.is_some() {

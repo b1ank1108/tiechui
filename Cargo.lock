@@ -3151,6 +3151,7 @@ dependencies = [
  "tiechui-module-permissions",
  "tiechui-module-ptc",
  "tiechui-module-rewind",
+ "tiechui-module-skills",
  "tiechui-module-subagents",
  "tiechui-module-tool-search",
  "tiechui-plugin-api",

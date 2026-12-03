@@ -2,21 +2,22 @@
 
 mod discovery;
 mod frontmatter;
+mod window;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use sha2::{Digest, Sha256};
-use tiechui_plugin_api::model::Content;
+use tiechui_plugin_api::model::{Content, Message, Role};
 use tiechui_plugin_api::protocol::{
     CommandInfo, InputContent, RESOURCE_PICKER_EVENT, ResourceKind, ResourcePickerRequest,
     literal_dollar, reference_start,
 };
 use tiechui_plugin_api::{
-    CancellationToken, Command, CommandSession, Compactor, ContextProvider, Module, ModuleConfig,
-    Registry, RestoreContext, RestoredContext, SessionEffect, ToolError, TurnInput, async_trait,
-    resolve_tool_path, serde_json,
+    BranchView, CancellationToken, Command, CommandSession, Compactor, ContextProvider, Module,
+    ModuleConfig, Registry, RestoreContext, RestoredContext, RuntimeEvent, RuntimeExtension,
+    RuntimeOutput, SessionEffect, ToolError, TurnInput, async_trait, resolve_tool_path, serde_json,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,6 +56,7 @@ impl Diagnostic {
 pub struct SkillsModule {
     pub skills: Vec<Skill>,
     pub diagnostics: Vec<Diagnostic>,
+    roots: Option<Vec<Root>>,
 }
 
 impl SkillsModule {
@@ -94,29 +96,12 @@ impl SkillsModule {
             }
         }
         discovery::load(&roots, &mut result, cancel)?;
+        result.roots = Some(roots);
         Ok(result)
     }
 
     pub fn catalog(&self) -> String {
-        let mut catalog = String::new();
-        for skill in self
-            .skills
-            .iter()
-            .filter(|skill| !skill.disable_model_invocation)
-        {
-            if catalog.is_empty() {
-                catalog.push_str("\n\nThe following skills provide specialized instructions for specific tasks.\nUse the read tool to load a skill's file when the task matches its description.\nWhen a skill file references a relative path, resolve it against the skill directory (parent of SKILL.md / dirname of the path) and use that absolute path in tool commands.\n\n<available_skills>");
-            }
-            catalog.push_str(&format!(
-                "\n  <skill>\n    <name>{}</name>\n    <description>{}</description>\n    <location>{}</location>\n  </skill>",
-                escape_xml(&skill.name), escape_xml(&skill.description),
-                escape_xml(&skill.path.to_string_lossy()),
-            ));
-        }
-        if !catalog.is_empty() {
-            catalog.push_str("\n</available_skills>");
-        }
-        catalog
+        render_catalog(&self.skills)
     }
 
     pub fn to_json(&self) -> serde_json::Value {
@@ -140,38 +125,19 @@ impl Module for SkillsModule {
 
     fn register(&self, registry: &mut Registry, config: &ModuleConfig) -> Result<(), ToolError> {
         let mut module = self.clone();
-        let disabled = &config.skills.disabled;
+        let disabled: HashSet<String> = config.skills.disabled.iter().cloned().collect();
         module
             .skills
             .retain(|skill| !disabled.contains(&skill.name));
-        let resources = module
-            .skills
-            .iter()
-            .map(|skill| {
-                let path = skill.path.to_string_lossy().into_owned();
-                tiechui_plugin_api::protocol::Resource {
-                    id: format!("skill:{path}"),
-                    kind: tiechui_plugin_api::protocol::ResourceKind::Skill,
-                    name: skill.name.clone(),
-                    description: skill
-                        .description
-                        .split_whitespace()
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                        .chars()
-                        .take(300)
-                        .collect(),
-                    reference: reference(skill),
-                    source: Some(skill.root.source.into()),
-                    manual: skill.disable_model_invocation,
-                    path: Some(path.clone()),
-                    search_terms: vec![path],
-                }
-            })
-            .collect();
-        registry.register_resources(Arc::new(Resources(resources)));
-        registry.register_context_provider(Arc::new(module.clone()));
-        registry.register_compactor(Arc::new(module.clone()));
+        let controller = Arc::new(SkillWindowController::new(
+            module.skills.clone(),
+            self.roots.clone(),
+            disabled,
+        ));
+        registry.register_resources(Arc::new(SkillResources(controller.clone())));
+        registry.register_context_provider(Arc::new(SkillWindowContext(controller.clone())));
+        registry.register_runtime(Arc::new(SkillWindowRuntime(controller.clone())));
+        registry.register_compactor(Arc::new(SkillWindowCompactor(controller)));
         registry.register_command(Arc::new(ListCommand(module)));
         Ok(())
     }
@@ -188,65 +154,72 @@ impl Compactor for SkillsModule {
         context: &RestoreContext,
         cancel: CancellationToken,
     ) -> Result<Vec<RestoredContext>, ToolError> {
-        let loaded: HashSet<_> = results(&context.summarized)
-            .filter(|(_, error, _)| !error)
-            .map(|(id, _, _)| id)
-            .collect();
-        let activated = context
-            .summarized
-            .iter()
-            .rev()
-            .flat_map(|message| message.content.iter().rev())
-            .filter_map(|part| match part {
-                Content::ToolCall(call) if call.name == "read" && loaded.contains(&call.id) => {
-                    resolve_tool_path(call.arguments["path"].as_str()?, &context.lifecycle.cwd).ok()
-                }
-                _ => None,
-            });
-        let previous = context
-            .previous
-            .iter()
-            .filter(|item| item.source == SOURCE)
-            .filter_map(|item| resolve_tool_path(&item.key, &context.lifecycle.cwd).ok());
-        let skills: Vec<_> = self
-            .skills
-            .iter()
-            .filter_map(|skill| {
-                let path = resolve_tool_path(&skill.path.to_string_lossy(), &context.lifecycle.cwd);
-                Some((path.ok()?, skill))
-            })
-            .collect();
-        let retained: Vec<_> = results(&context.retained)
-            .map(|(_, _, text)| text)
-            .collect();
-        let mut seen = HashSet::new();
-        let mut items = Vec::new();
-        for path in activated.chain(previous) {
-            check(&cancel)?;
-            let Some((_, skill)) = skills.iter().find(|(candidate, _)| *candidate == path) else {
-                continue;
-            };
-            if !seen.insert(path) {
-                continue;
-            }
-            let Ok(body) = std::fs::read_to_string(&skill.path) else {
-                continue;
-            };
-            let body = body.trim();
-            if body.is_empty() || retained.iter().any(|text| text.contains(body)) {
-                continue;
-            }
-            if let Some(text) = fit(skill, body, context) {
-                items.push(RestoredContext {
-                    source: SOURCE.into(),
-                    key: skill.path.to_string_lossy().into_owned(),
-                    version: format!("sha256:{:x}", Sha256::digest(body)),
-                    text,
-                });
-            }
-        }
-        Ok(items)
+        restore_skills(&self.skills, context, cancel)
     }
+}
+
+fn restore_skills(
+    available: &[Skill],
+    context: &RestoreContext,
+    cancel: CancellationToken,
+) -> Result<Vec<RestoredContext>, ToolError> {
+    let loaded: HashSet<_> = results(&context.summarized)
+        .filter(|(_, error, _)| !error)
+        .map(|(id, _, _)| id)
+        .collect();
+    let activated = context
+        .summarized
+        .iter()
+        .rev()
+        .flat_map(|message| message.content.iter().rev())
+        .filter_map(|part| match part {
+            Content::ToolCall(call) if call.name == "read" && loaded.contains(&call.id) => {
+                resolve_tool_path(call.arguments["path"].as_str()?, &context.lifecycle.cwd).ok()
+            }
+            _ => None,
+        });
+    let previous = context
+        .previous
+        .iter()
+        .filter(|item| item.source == SOURCE)
+        .filter_map(|item| resolve_tool_path(&item.key, &context.lifecycle.cwd).ok());
+    let skills: Vec<_> = available
+        .iter()
+        .filter_map(|skill| {
+            let path = resolve_tool_path(&skill.path.to_string_lossy(), &context.lifecycle.cwd);
+            Some((path.ok()?, skill))
+        })
+        .collect();
+    let retained: Vec<_> = results(&context.retained)
+        .map(|(_, _, text)| text)
+        .collect();
+    let mut seen = HashSet::new();
+    let mut items = Vec::new();
+    for path in activated.chain(previous) {
+        check(&cancel)?;
+        let Some((_, skill)) = skills.iter().find(|(candidate, _)| *candidate == path) else {
+            continue;
+        };
+        if !seen.insert(path) {
+            continue;
+        }
+        let Ok(body) = std::fs::read_to_string(&skill.path) else {
+            continue;
+        };
+        let body = body.trim();
+        if body.is_empty() || retained.iter().any(|text| text.contains(body)) {
+            continue;
+        }
+        if let Some(text) = fit(skill, body, context) {
+            items.push(RestoredContext {
+                source: SOURCE.into(),
+                key: skill.path.to_string_lossy().into_owned(),
+                version: format!("sha256:{:x}", Sha256::digest(body)),
+                text,
+            });
+        }
+    }
+    Ok(items)
 }
 
 /// Tool results as call ID, error flag and text.
@@ -387,21 +360,7 @@ impl Command for ListCommand {
 #[async_trait]
 impl ContextProvider for SkillsModule {
     fn describe(&self, fragments: &[String]) -> Vec<tiechui_plugin_api::PromptFragment> {
-        fragments
-            .iter()
-            .map(|text| tiechui_plugin_api::PromptFragment {
-                label: "skills".into(),
-                category: "Skills".into(),
-                source: if text.starts_with("<selected_skill ") {
-                    "Explicit skill selection"
-                } else {
-                    "Loaded skill catalog"
-                }
-                .into(),
-                text: text.clone(),
-                references: vec![],
-            })
-            .collect()
+        describe_fragments(fragments)
     }
 
     async fn fragments(
@@ -417,41 +376,294 @@ impl ContextProvider for SkillsModule {
         } else {
             vec![catalog]
         };
-        let mut name_counts = HashMap::new();
-        for skill in &self.skills {
-            *name_counts.entry(skill.name.as_str()).or_insert(0) += 1;
-        }
-        for skill in &self.skills {
-            let unambiguous = name_counts[skill.name.as_str()] == 1;
-            if input
-                .content
-                .iter()
-                .any(|part| matches!(part, InputContent::Text { text } if selected(skill, text, unambiguous)))
-            {
-                use tokio::io::AsyncReadExt;
-                let mut bytes = Vec::new();
-                tokio::select! {
-                    _ = cancel.cancelled() => return Err(ToolError("Operation aborted".into())),
-                    result = async {
-                        let file = tokio::fs::File::open(&skill.path).await?;
-                        file.take(131073).read_to_end(&mut bytes).await
-                    } => { result.map_err(|e| ToolError(format!("Cannot load skill {}: {e}", skill.name)))?; }
-                }
-                if bytes.len() > 131072 {
-                    return Err(ToolError(format!("Skill {} exceeds 128 KiB", skill.name)));
-                }
-                let body = String::from_utf8(bytes)
-                    .map_err(|e| ToolError(format!("Invalid skill {}: {e}", skill.name)))?;
-                fragments.push(format!(
-                    "<selected_skill name=\"{}\" path=\"{}\">\n{}\n</selected_skill>",
-                    escape_xml(&skill.name),
-                    escape_xml(&skill.path.to_string_lossy()),
-                    body
-                ));
-            }
-        }
+        append_selected_skills(&self.skills, input, &cancel, &mut fragments).await?;
         check(&cancel)?;
         Ok(fragments)
+    }
+}
+
+fn render_catalog(skills: &[Skill]) -> String {
+    let mut catalog = String::new();
+    for skill in skills
+        .iter()
+        .filter(|skill| !skill.disable_model_invocation)
+    {
+        if catalog.is_empty() {
+            catalog.push_str("\n\nThe following skills provide specialized instructions for specific tasks.\nUse the read tool to load a skill's file when the task matches its description.\nWhen a skill file references a relative path, resolve it against the skill directory (parent of SKILL.md / dirname of the path) and use that absolute path in tool commands.\n\n<available_skills>");
+        }
+        catalog.push_str(&format!(
+            "\n  <skill>\n    <name>{}</name>\n    <description>{}</description>\n    <location>{}</location>\n  </skill>",
+            escape_xml(&skill.name),
+            escape_xml(&skill.description),
+            escape_xml(&skill.path.to_string_lossy()),
+        ));
+    }
+    if !catalog.is_empty() {
+        catalog.push_str("\n</available_skills>");
+    }
+    catalog
+}
+
+fn describe_fragments(fragments: &[String]) -> Vec<tiechui_plugin_api::PromptFragment> {
+    fragments
+        .iter()
+        .map(|text| tiechui_plugin_api::PromptFragment {
+            label: "skills".into(),
+            category: "Skills".into(),
+            source: if text.starts_with("<selected_skill ") {
+                "Explicit skill selection"
+            } else {
+                "Loaded skill catalog"
+            }
+            .into(),
+            text: text.clone(),
+            references: vec![],
+        })
+        .collect()
+}
+
+async fn read_skill_file(skill: &Skill, cancel: &CancellationToken) -> Result<String, ToolError> {
+    use tokio::io::AsyncReadExt;
+    let mut bytes = Vec::new();
+    tokio::select! {
+        _ = cancel.cancelled() => return Err(ToolError("Operation aborted".into())),
+        result = async {
+            let file = tokio::fs::File::open(&skill.path).await?;
+            file.take(131073).read_to_end(&mut bytes).await
+        } => {
+            result.map_err(|e| ToolError(format!("Cannot load skill {}: {e}", skill.name)))?;
+        }
+    }
+    if bytes.len() > 131072 {
+        return Err(ToolError(format!("Skill {} exceeds 128 KiB", skill.name)));
+    }
+    let body = String::from_utf8(bytes)
+        .map_err(|e| ToolError(format!("Invalid skill {}: {e}", skill.name)))?;
+    Ok(format!(
+        "<selected_skill name=\"{}\" path=\"{}\">\n{}\n</selected_skill>",
+        escape_xml(&skill.name),
+        escape_xml(&skill.path.to_string_lossy()),
+        body
+    ))
+}
+
+async fn append_selected_skills(
+    skills: &[Skill],
+    input: &TurnInput,
+    cancel: &CancellationToken,
+    fragments: &mut Vec<String>,
+) -> Result<(), ToolError> {
+    let mut name_counts = HashMap::new();
+    for skill in skills {
+        *name_counts.entry(skill.name.as_str()).or_insert(0) += 1;
+    }
+    for skill in skills {
+        let unambiguous = name_counts[skill.name.as_str()] == 1;
+        let is_selected = input
+            .content
+            .iter()
+            .any(|part| matches!(part, InputContent::Text { text } if selected(skill, text, unambiguous)));
+        if is_selected {
+            fragments.push(read_skill_file(skill, cancel).await?);
+        }
+    }
+    Ok(())
+}
+
+struct ControllerState {
+    window: window::SkillWindow,
+    latest_skills: Vec<Skill>,
+}
+
+struct SkillWindowController {
+    roots: Option<Vec<Root>>,
+    disabled: HashSet<String>,
+    state: Mutex<ControllerState>,
+}
+
+impl SkillWindowController {
+    fn new(
+        initial_skills: Vec<Skill>,
+        roots: Option<Vec<Root>>,
+        disabled: HashSet<String>,
+    ) -> Self {
+        Self {
+            roots,
+            disabled,
+            state: Mutex::new(ControllerState {
+                window: window::SkillWindow::default(),
+                latest_skills: initial_skills,
+            }),
+        }
+    }
+
+    async fn scan_live(&self, cancel: &CancellationToken) -> Result<Vec<Skill>, ToolError> {
+        let Some(roots) = self.roots.clone() else {
+            return Ok(self.latest_skills());
+        };
+        let scan_cancel = cancel.clone();
+        let mut skills = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(ToolError("Operation aborted".into())),
+            result = tokio::task::spawn_blocking(move || discovery::scan(&roots, &scan_cancel)) => {
+                result.map_err(|e| ToolError(format!("Skill scan failed: {e}")))??
+            }
+        };
+        skills.retain(|skill| !self.disabled.contains(&skill.name));
+        Ok(skills)
+    }
+
+    fn plan_turn(&self, live: Vec<Skill>) -> String {
+        let entries: Vec<_> = live
+            .iter()
+            .filter(|skill| !skill.disable_model_invocation)
+            .map(|skill| window::SkillEntry {
+                name: skill.name.clone(),
+                description: skill.description.clone(),
+                location: skill.path.to_string_lossy().into_owned(),
+            })
+            .collect();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.latest_skills = live;
+        let ControllerState {
+            window,
+            latest_skills,
+        } = &mut *state;
+        window.plan_turn(&entries, || render_catalog(latest_skills))
+    }
+
+    fn pending_messages(&self) -> Vec<Message> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .window
+            .pending_notice()
+            .map(|notice| {
+                vec![Message {
+                    role: Role::User,
+                    content: vec![Content::Text {
+                        text: notice.to_owned(),
+                        opaque: None,
+                    }],
+                    opaque: None,
+                }]
+            })
+            .unwrap_or_default()
+    }
+
+    fn handle_event(&self, event: &RuntimeEvent) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match event {
+            RuntimeEvent::Extension { name, data } if name == window::PREFIX_WINDOW_RESET_EVENT => {
+                state.window.on_reset_event(data);
+            }
+            RuntimeEvent::Extension { name, data } if name == window::PREFIX_WINDOW_SYNC_EVENT => {
+                state.window.on_sync_event(data);
+            }
+            RuntimeEvent::Restore { navigation } => state.window.on_restore(*navigation),
+            RuntimeEvent::BeforeNavigate | RuntimeEvent::Shutdown => {
+                state.window.clear_pending_notice();
+            }
+            _ => {}
+        }
+    }
+
+    fn latest_skills(&self) -> Vec<Skill> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .latest_skills
+            .clone()
+    }
+}
+
+struct SkillWindowContext(Arc<SkillWindowController>);
+
+#[async_trait]
+impl ContextProvider for SkillWindowContext {
+    fn describe(&self, fragments: &[String]) -> Vec<tiechui_plugin_api::PromptFragment> {
+        describe_fragments(fragments)
+    }
+
+    async fn fragments(
+        &self,
+        input: &TurnInput,
+        cancel: CancellationToken,
+    ) -> Result<Vec<String>, ToolError> {
+        check(&cancel)?;
+        let live = self.0.scan_live(&cancel).await?;
+        let mut selected_fragments = Vec::new();
+        append_selected_skills(&live, input, &cancel, &mut selected_fragments).await?;
+        check(&cancel)?;
+        let catalog = self.0.plan_turn(live);
+        let mut fragments = if catalog.is_empty() {
+            Vec::new()
+        } else {
+            vec![catalog]
+        };
+        fragments.extend(selected_fragments);
+        Ok(fragments)
+    }
+}
+
+struct SkillWindowRuntime(Arc<SkillWindowController>);
+
+impl RuntimeExtension for SkillWindowRuntime {
+    fn event(&self, event: &RuntimeEvent, _: &BranchView) -> Result<RuntimeOutput, ToolError> {
+        self.0.handle_event(event);
+        Ok(RuntimeOutput::default())
+    }
+
+    fn messages(&self) -> Vec<Message> {
+        self.0.pending_messages()
+    }
+}
+
+struct SkillWindowCompactor(Arc<SkillWindowController>);
+
+#[async_trait]
+impl Compactor for SkillWindowCompactor {
+    async fn restore(
+        &self,
+        context: &RestoreContext,
+        cancel: CancellationToken,
+    ) -> Result<Vec<RestoredContext>, ToolError> {
+        restore_skills(&self.0.latest_skills(), context, cancel)
+    }
+}
+
+struct SkillResources(Arc<SkillWindowController>);
+
+impl tiechui_plugin_api::ResourceProvider for SkillResources {
+    fn resources(
+        &self,
+        _: &[String],
+        _: &[tiechui_plugin_api::protocol::Resource],
+    ) -> Vec<tiechui_plugin_api::protocol::Resource> {
+        self.0
+            .latest_skills()
+            .iter()
+            .map(|skill| {
+                let path = skill.path.to_string_lossy().into_owned();
+                tiechui_plugin_api::protocol::Resource {
+                    id: format!("skill:{path}"),
+                    kind: ResourceKind::Skill,
+                    name: skill.name.clone(),
+                    description: skill
+                        .description
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .chars()
+                        .take(300)
+                        .collect(),
+                    reference: reference(skill),
+                    source: Some(skill.root.source.into()),
+                    manual: skill.disable_model_invocation,
+                    path: Some(path.clone()),
+                    search_terms: vec![path],
+                }
+            })
+            .collect()
     }
 }
 
@@ -517,13 +729,143 @@ fn check(cancel: &CancellationToken) -> Result<(), ToolError> {
     }
 }
 
-struct Resources(Vec<tiechui_plugin_api::protocol::Resource>);
-impl tiechui_plugin_api::ResourceProvider for Resources {
-    fn resources(
-        &self,
-        _: &[String],
-        _: &[tiechui_plugin_api::protocol::Resource],
-    ) -> Vec<tiechui_plugin_api::protocol::Resource> {
-        self.0.clone()
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    fn write_skill(path: &Path, name: &str, desc: &str, body: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            path,
+            format!("---\nname: {name}\ndescription: {desc}\n---\n{body}\n"),
+        )
+        .unwrap();
+    }
+
+    fn message_text(msg: &Message) -> String {
+        msg.content
+            .iter()
+            .filter_map(|part| match part {
+                Content::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[tokio::test]
+    async fn registered_sessions_are_isolated_respect_disabled_and_resolve_live_explicit_skills() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().join("project");
+        let user = temp.path().join("user");
+        let home = user.join(".tiechui");
+        for dir in [&cwd, &user, &home] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        write_skill(
+            &cwd.join(".agents/skills/alpha/SKILL.md"),
+            "alpha",
+            "Alpha v1",
+            "ALPHA BODY",
+        );
+
+        let module =
+            SkillsModule::load(&cwd, &user, &home, true, &CancellationToken::new()).unwrap();
+        let mut config = ModuleConfig::default();
+        config.skills.disabled = vec!["blocked".into()];
+
+        let mut reg_a = Registry::default();
+        let mut reg_b = Registry::default();
+        module.register(&mut reg_a, &config).unwrap();
+        module.register(&mut reg_b, &config).unwrap();
+
+        let empty_input = TurnInput {
+            cwd: cwd.clone(),
+            content: vec![],
+        };
+        let a_t1 = reg_a.context_providers()[0]
+            .fragments(&empty_input, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(a_t1.len(), 1);
+        assert!(a_t1[0].contains("<name>alpha</name>"));
+        assert!(reg_a.runtime_extensions()[0].messages().is_empty());
+
+        write_skill(
+            &cwd.join(".agents/skills/beta/SKILL.md"),
+            "beta",
+            "Beta added",
+            "BETA BODY LIVE",
+        );
+        write_skill(
+            &cwd.join(".agents/skills/blocked/SKILL.md"),
+            "blocked",
+            "Blocked skill",
+            "BLOCKED BODY",
+        );
+
+        let b_t1 = reg_b.context_providers()[0]
+            .fragments(&empty_input, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(b_t1.len(), 1);
+        assert!(b_t1[0].contains("<name>beta</name>"));
+        assert!(!b_t1[0].contains("blocked"));
+        assert!(reg_b.runtime_extensions()[0].messages().is_empty());
+
+        let select_beta = TurnInput {
+            cwd: cwd.clone(),
+            content: vec![InputContent::Text {
+                text: "please apply $beta and $blocked".into(),
+            }],
+        };
+        let a_t2 = reg_a.context_providers()[0]
+            .fragments(&select_beta, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(a_t2.len(), 2);
+        assert_eq!(a_t2[0], a_t1[0]);
+        assert!(a_t2[1].contains("BETA BODY LIVE"));
+
+        let msgs_first = reg_a.runtime_extensions()[0].messages();
+        let msgs_second = reg_a.runtime_extensions()[0].messages();
+        assert_eq!(msgs_first, msgs_second);
+        assert_eq!(msgs_first.len(), 1);
+        let notice = message_text(&msgs_first[0]);
+        assert!(notice.contains("<skill-availability-update>"));
+        assert!(notice.contains("\"beta\""));
+        assert!(!notice.contains("blocked"));
+    }
+
+    #[tokio::test]
+    async fn static_skills_module_without_roots_freezes_cleanly() {
+        let mut module = SkillsModule::default();
+        module.skills.push(Skill {
+            name: "inline".into(),
+            description: "Static skill".into(),
+            path: PathBuf::from("/static/inline/SKILL.md"),
+            root: Root {
+                path: PathBuf::from("/static"),
+                source: "user",
+            },
+            disable_model_invocation: false,
+        });
+        let mut reg = Registry::default();
+        module.register(&mut reg, &ModuleConfig::default()).unwrap();
+        let input = TurnInput {
+            cwd: PathBuf::from("/static"),
+            content: vec![],
+        };
+        let f1 = reg.context_providers()[0]
+            .fragments(&input, CancellationToken::new())
+            .await
+            .unwrap();
+        let f2 = reg.context_providers()[0]
+            .fragments(&input, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(f1, f2);
+        assert!(reg.runtime_extensions()[0].messages().is_empty());
     }
 }

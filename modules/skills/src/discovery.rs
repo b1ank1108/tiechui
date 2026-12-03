@@ -5,7 +5,13 @@ use std::path::{Path, PathBuf};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use tiechui_plugin_api::{CancellationToken, ToolError};
 
-use crate::{Diagnostic, Root, SkillsModule, check, frontmatter};
+use crate::{Diagnostic, Root, Skill, SkillsModule, check, frontmatter};
+
+pub(crate) fn scan(roots: &[Root], cancel: &CancellationToken) -> Result<Vec<Skill>, ToolError> {
+    let mut loaded = SkillsModule::default();
+    load(roots, &mut loaded, cancel)?;
+    Ok(loaded.skills)
+}
 
 pub(crate) fn load(
     roots: &[Root],

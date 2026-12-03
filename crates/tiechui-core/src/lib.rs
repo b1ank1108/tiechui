@@ -140,6 +140,8 @@ pub struct SessionActor {
     excluded: HashSet<String>,
     system: String,
     system_fragments: Vec<tiechui_plugin_api::PromptFragment>,
+    system_stale: bool,
+    last_turn_input: Option<TurnInput>,
     last_request: Option<tiechui_plugin_api::RequestObservation>,
     request_meta: estimate::UsageAnchorMeta,
     usage_prefixes: VecDeque<(String, estimate::UsageAnchorMeta)>,
@@ -264,6 +266,8 @@ impl SessionActor {
             thinking: config.thinking,
             system: String::new(),
             system_fragments: vec![],
+            system_stale: false,
+            last_turn_input: None,
             last_request: None,
             request_meta: estimate::UsageAnchorMeta::default(),
             usage_prefixes: VecDeque::new(),
@@ -817,6 +821,7 @@ impl SessionActor {
         self.publish_thread(false);
         self.runtime(tiechui_plugin_api::RuntimeEvent::Restore { navigation: false })
             .await?;
+        self.sync_prefix_window(false).await?;
         self.inherit_runtime().await?;
         self.emit(EventKind::RetryAvailable {
             available: self.retry_available,
@@ -998,12 +1003,16 @@ impl SessionActor {
                         model: model.clone(),
                     })
                     .await?;
-                    if self.model != model {
+                    let changed = self.model != model;
+                    if changed {
                         self.cached_projection = None;
                     }
                     self.model = model;
                     self.last_request = None;
                     self.thinking = clamp(self.requested, &self.levels(&self.model));
+                    if changed {
+                        self.notify_prefix_window_reset("model_change").await?;
+                    }
                     self.publish_session();
                 } else {
                     self.emit(EventKind::Error {
@@ -1141,6 +1150,7 @@ impl SessionActor {
         self.clear_fork_snapshot();
         self.invalidate_branch_view();
         self.system_fragments.clear();
+        self.system_stale = false;
         let shown = self.shown();
         self.prompts.clear();
         self.publish_prompts(shown);
@@ -1157,6 +1167,7 @@ impl SessionActor {
         self.publish_thread(replay);
         self.runtime(tiechui_plugin_api::RuntimeEvent::Restore { navigation: replay })
             .await?;
+        self.sync_prefix_window(replay).await?;
         self.emit(EventKind::RetryAvailable {
             available: self.retry_available,
         });
@@ -1472,26 +1483,10 @@ impl SessionActor {
                     cwd: PathBuf::from(&self.store()?.header().cwd),
                     content: content.clone(),
                 };
-                let registry = self.registry.clone();
-                let cancel = self.cancel.clone();
-                let system = self.drive(async move {
-                    let mut fragments = Vec::new();
-                    let mut descriptions = Vec::new();
-                    for provider in registry.context_providers() {
-                        let contribution = tokio::select! {
-                            biased;
-                            _ = cancel.cancelled() => return Err("Operation aborted".to_owned()),
-                            result = provider.fragments(&input, cancel.clone()) => result.map_err(|e| e.to_string())?,
-                        };
-                        descriptions.extend(provider.describe(&contribution));
-                        fragments.extend(contribution);
-                    }
-                    Ok((assemble_system_prompt(&fragments), descriptions))
-                }).await?;
-                if self.cancel.is_cancelled() {
+                self.last_turn_input = Some(input.clone());
+                if !self.rebuild_system_prompt(input).await? {
                     return Ok(false);
                 }
-                (self.system, self.system_fragments) = system?;
             }
             if let Some(input) = automatic {
                 self.automatic_user(input, content).await?;
@@ -2246,6 +2241,18 @@ impl SessionActor {
                 "unknown provider",
             )));
         };
+        if self.system_stale && self.overrides.system.is_none() {
+            let input = self.last_turn_input.clone().unwrap_or(TurnInput {
+                cwd: PathBuf::from(&self.store()?.header().cwd),
+                content: vec![],
+            });
+            if !self.rebuild_system_prompt(input).await? {
+                return Ok(Err(provider_error(
+                    ErrorKind::Cancelled,
+                    "request cancelled",
+                )));
+            }
+        }
         let mut view = self
             .prepare_request_view_for_model(now, true, requested_model)
             .await?;
@@ -2779,6 +2786,91 @@ impl SessionActor {
                     thinking: self.thinking,
                 }));
         }
+    }
+
+    fn latest_compaction_id(&self) -> Result<Option<String>, String> {
+        let store = self.store()?;
+        let leaf = store.current_leaf().unwrap_or(&store.header().id);
+        let path = store.path_to_root(leaf).map_err(|e| e.to_string())?;
+        Ok(path
+            .into_iter()
+            .rev()
+            .find(|entry| matches!(entry.kind, EntryKind::Compaction { .. }))
+            .map(|entry| entry.id.clone()))
+    }
+
+    fn prefix_window_payload(
+        &self,
+        reason: Option<&str>,
+        navigation: Option<bool>,
+    ) -> Result<serde_json::Value, String> {
+        let mut map = serde_json::Map::new();
+        if let Some(reason) = reason {
+            map.insert("reason".into(), serde_json::json!(reason));
+        }
+        if let Some(navigation) = navigation {
+            map.insert("navigation".into(), serde_json::json!(navigation));
+        }
+        map.insert("provider".into(), serde_json::json!(self.model.provider));
+        map.insert("model".into(), serde_json::json!(self.model.model.0));
+        map.insert(
+            "context_window".into(),
+            serde_json::json!(self.model_info(&self.model).context_window),
+        );
+        map.insert(
+            "compaction_id".into(),
+            serde_json::json!(self.latest_compaction_id()?),
+        );
+        Ok(serde_json::Value::Object(map))
+    }
+
+    pub(crate) async fn notify_prefix_window_reset(&mut self, reason: &str) -> Result<(), String> {
+        let data = self.prefix_window_payload(Some(reason), None)?;
+        self.runtime(tiechui_plugin_api::RuntimeEvent::Extension {
+            name: "runtime.prefix_window_reset".into(),
+            data,
+        })
+        .await?;
+        if self.overrides.system.is_none() {
+            self.system_stale = true;
+        }
+        Ok(())
+    }
+
+    async fn sync_prefix_window(&mut self, navigation: bool) -> Result<(), String> {
+        let data = self.prefix_window_payload(None, Some(navigation))?;
+        self.runtime(tiechui_plugin_api::RuntimeEvent::Extension {
+            name: "runtime.prefix_window_sync".into(),
+            data,
+        })
+        .await
+    }
+
+    async fn rebuild_system_prompt(&mut self, input: TurnInput) -> Result<bool, String> {
+        let registry = self.registry.clone();
+        let cancel = self.cancel.clone();
+        let system = self
+            .drive(async move {
+                let mut fragments = Vec::new();
+                let mut descriptions = Vec::new();
+                for provider in registry.context_providers() {
+                    let contribution = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Err("Operation aborted".to_owned()),
+                        result = provider.fragments(&input, cancel.clone()) => result.map_err(|e| e.to_string())?,
+                    };
+                    descriptions.extend(provider.describe(&contribution));
+                    fragments.extend(contribution);
+                }
+                Ok((assemble_system_prompt(&fragments), descriptions))
+            })
+            .await?;
+        if self.cancel.is_cancelled() {
+            return Ok(false);
+        }
+        (self.system, self.system_fragments) = system?;
+        self.system_stale = false;
+        Ok(true)
     }
 
     /// The next request's system message, absent when every fragment is empty.
@@ -3382,5 +3474,7 @@ fn item_id(item: &KnownItem) -> ItemId {
     }
 }
 
+#[cfg(test)]
+mod prefix_window_tests;
 #[cfg(test)]
 mod tests;
