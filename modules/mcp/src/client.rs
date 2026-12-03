@@ -404,6 +404,16 @@ struct ConnectedPayload {
     timeout: Duration,
 }
 
+fn lease_is_active(inner: &Inner, name: &str, lease: &ServerLease) -> bool {
+    !lease.cancel.is_cancelled()
+        && inner
+            .servers
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(name)
+            .is_some_and(|server| server.generation == lease.generation)
+}
+
 fn install_connected_server(
     inner: &Inner,
     name: &str,
@@ -453,6 +463,9 @@ pub(super) async fn run_server(
     };
     match outcome {
         Ok((service, mut group, tools, resources, timeout)) => {
+            if lease_is_active(&inner, &name, &lease) {
+                save_stdio_cache(&inner, &definition, &cwd, &tools, resources).await;
+            }
             let installed = install_connected_server(
                 &inner,
                 &name,
@@ -471,7 +484,6 @@ pub(super) async fn run_server(
                 }
                 return;
             }
-            save_stdio_cache(&inner, &definition, &cwd, &tools, resources).await;
             monitor_server(inner, name, lease, service, group).await;
         }
         Err(error) => finish_server(&inner, &name, &lease, Err(error)),
