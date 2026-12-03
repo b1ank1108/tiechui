@@ -4168,7 +4168,7 @@ async fn subagent_inherits_parent_max_tool_steps_for_default_and_fork_children()
 
     assert!(!child_r1.tools.is_empty() && !child_r1.forbid_tools);
     assert!(
-        child_r2.tools.is_empty() && child_r2.forbid_tools,
+        !child_r2.tools.is_empty() && child_r2.forbid_tools && child_r2.tools == child_r1.tools,
         "default child must inherit parent max_tool_steps=2 and wrap up on step 2"
     );
     let snapshot = h.snapshot().await;
@@ -4206,7 +4206,7 @@ async fn subagent_inherits_parent_max_tool_steps_for_default_and_fork_children()
 
     assert!(!fork_r1.tools.is_empty() && !fork_r1.forbid_tools);
     assert!(
-        fork_r2.tools.is_empty() && fork_r2.forbid_tools,
+        !fork_r2.tools.is_empty() && fork_r2.forbid_tools && fork_r2.tools == fork_r1.tools,
         "fork child must inherit parent max_tool_steps=2 and wrap up on step 2"
     );
     let snapshot = fh.snapshot().await;
@@ -4259,7 +4259,7 @@ async fn subagent_frontmatter_max_tool_steps_overrides_parent_budget() {
 
     assert!(!c1.tools.is_empty() && !c1.forbid_tools);
     assert!(
-        c2.tools.is_empty() && c2.forbid_tools,
+        !c2.tools.is_empty() && c2.forbid_tools && c2.tools == c1.tools,
         "custom agent max_tool_steps=2 must override parent=5"
     );
     assert!(h._root.path().join("t1.txt").is_file());
@@ -4305,7 +4305,7 @@ async fn subagent_frontmatter_max_tool_steps_overrides_parent_budget() {
 
     assert!(!w1.tools.is_empty() && !w1.forbid_tools);
     assert!(!w2.tools.is_empty() && !w2.forbid_tools);
-    assert!(w3.tools.is_empty() && w3.forbid_tools);
+    assert!(!w3.tools.is_empty() && w3.forbid_tools && w3.tools == w1.tools);
     assert!(h2._root.path().join("w1.txt").is_file());
     assert!(h2._root.path().join("w2.txt").is_file());
     let snapshot = h2.snapshot().await;

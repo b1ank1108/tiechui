@@ -297,8 +297,6 @@ const NUMBER_KEYS: [&str; 3] = [
     "worktrees.auto_clean_idle_days",
 ];
 
-/// `config/update`: one key of the user's `config.toml`, kept only if the configuration still
-/// loads without falling back the updated section.
 fn update(home: &Path, params: ConfigUpdateParams) -> Result<(), String> {
     let path = home.join("config.toml");
     let original = match std::fs::read_to_string(&path) {

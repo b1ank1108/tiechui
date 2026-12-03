@@ -769,6 +769,40 @@ async fn default_session_budget_allows_unlimited_tool_steps() {
     h.stop().await;
 }
 
+fn has_budget_exceeded(h: &Harness, needle: &str) -> bool {
+    h.seen.iter().any(|e| {
+        matches!(
+            &e.event,
+            EventKind::Extension { name, data }
+                if name == "session.budget_exceeded"
+                    && data["reason"]
+                        .as_str()
+                        .is_some_and(|r| r.contains(needle))
+        )
+    })
+}
+
+fn has_assistant_text(h: &Harness, predicate: impl Fn(&str) -> bool) -> bool {
+    h.seen.iter().any(|e| {
+        matches!(
+            &e.event,
+            EventKind::ItemCompleted {
+                item: Item::Known(KnownItem::AssistantMessage { text, .. }),
+                ..
+            } if predicate(text)
+        )
+    })
+}
+
+fn assert_wrap_up_request(wrap_up: &ModelRequest, baseline: &ModelRequest) {
+    assert!(
+        !wrap_up.tools.is_empty(),
+        "wrap-up step must keep tools in wire payload for provider tool_choice=none and prompt cache"
+    );
+    assert_eq!(wrap_up.tools, baseline.tools);
+    assert!(wrap_up.forbid_tools, "wrap-up step must forbid tools");
+}
+
 #[tokio::test]
 async fn max_tool_steps_stops_gracefully_pauses_active_goal_and_allows_resume() {
     let mut h = budget_harness(
@@ -792,23 +826,12 @@ async fn max_tool_steps_stops_gracefully_pauses_active_goal_and_allows_resume() 
     quiet(&mut h).await;
 
     assert!(!req1.tools.is_empty() && !req1.forbid_tools);
-    assert!(req2.tools.is_empty() && req2.forbid_tools);
+    assert_wrap_up_request(&req2, &req1);
     assert_eq!(h.tool.runs.load(Ordering::SeqCst), 1);
-    assert!(h.seen.iter().any(|e| matches!(
-        &e.event,
-        EventKind::Extension { name, data }
-            if name == "session.budget_exceeded"
-                && data["reason"]
-                    .as_str()
-                    .is_some_and(|r| r.contains("session.max_tool_steps (2/2)"))
-    )));
-    assert!(h.seen.iter().any(|e| matches!(
-        &e.event,
-        EventKind::ItemCompleted {
-            item: Item::Known(KnownItem::AssistantMessage { text, .. }),
-            ..
-        } if text.contains("session.max_tool_steps (2/2)")
-    )));
+    assert!(has_budget_exceeded(&h, "session.max_tool_steps (2/2)"));
+    assert!(has_assistant_text(&h, |text| {
+        text.contains("session.max_tool_steps (2/2)")
+    }));
 
     let paused = state(&h).await;
     assert_eq!(paused["goal"]["id"], goal_id);
@@ -845,14 +868,7 @@ async fn max_turn_duration_sec_stops_tool_loop_gracefully_and_pauses_goal() {
     quiet(&mut h).await;
 
     assert_eq!(h.tool.runs.load(Ordering::SeqCst), 1);
-    assert!(h.seen.iter().any(|e| matches!(
-        &e.event,
-        EventKind::Extension { name, data }
-            if name == "session.budget_exceeded"
-                && data["reason"]
-                    .as_str()
-                    .is_some_and(|r| r.contains("session.max_turn_duration_sec"))
-    )));
+    assert!(has_budget_exceeded(&h, "session.max_turn_duration_sec"));
     assert_eq!(state(&h).await["goal"]["status"], "paused");
     h.valid_transcript().await;
     h.stop().await;
@@ -881,8 +897,7 @@ async fn max_tool_steps_three_injects_wrap_up_prompt_disables_tools_and_returns_
 
     assert!(!req1.tools.is_empty() && !req1.forbid_tools);
     assert!(!req2.tools.is_empty() && !req2.forbid_tools);
-    assert!(req3.tools.is_empty(), "wrap-up step must expose no tools");
-    assert!(req3.forbid_tools, "wrap-up step must forbid tools");
+    assert_wrap_up_request(&req3, &req1);
     assert!(
         req3.temporary_tail >= 1,
         "wrap-up prompt must be in ephemeral tail"
@@ -896,20 +911,12 @@ async fn max_tool_steps_three_injects_wrap_up_prompt_disables_tools_and_returns_
     );
 
     assert_eq!(h.tool.runs.load(Ordering::SeqCst), 2);
-    assert!(h.seen.iter().any(|e| matches!(
-        &e.event,
-        EventKind::ItemCompleted {
-            item: Item::Known(KnownItem::AssistantMessage { text, .. }),
-            ..
-        } if text == "Graceful wrap-up summary after two tool steps."
-    )));
-    assert!(!h.seen.iter().any(|e| matches!(
-        &e.event,
-        EventKind::ItemCompleted {
-            item: Item::Known(KnownItem::AssistantMessage { text, .. }),
-            ..
-        } if text.contains("Stopped tool loop after reaching")
-    )));
+    assert!(has_assistant_text(&h, |text| {
+        text == "Graceful wrap-up summary after two tool steps."
+    }));
+    assert!(!has_assistant_text(&h, |text| {
+        text.contains("Stopped tool loop after reaching")
+    }));
     let disk = std::fs::read_to_string(&h.path).unwrap();
     assert!(
         !disk.contains("Tool calling is now disabled"),
@@ -936,28 +943,20 @@ async fn max_tool_steps_wrap_up_pauses_active_goal_without_truncation_or_continu
     .await;
     command(&mut h, "finish long goal").await;
     let goal_id = state(&h).await["goal"]["id"].as_str().unwrap().to_owned();
-    let _req1 = h.request().await;
+    let req1 = h.request().await;
     let _req2 = h.request().await;
     let req3 = h.request().await;
     h.end(TurnStatus::Completed).await;
     quiet(&mut h).await;
 
-    assert!(req3.tools.is_empty() && req3.forbid_tools);
+    assert_wrap_up_request(&req3, &req1);
     assert_eq!(h.tool.runs.load(Ordering::SeqCst), 2);
-    assert!(h.seen.iter().any(|e| matches!(
-        &e.event,
-        EventKind::ItemCompleted {
-            item: Item::Known(KnownItem::AssistantMessage { text, .. }),
-            ..
-        } if text == "Goal progress summary before pause."
-    )));
-    assert!(!h.seen.iter().any(|e| matches!(
-        &e.event,
-        EventKind::ItemCompleted {
-            item: Item::Known(KnownItem::AssistantMessage { text, .. }),
-            ..
-        } if text.contains("Stopped tool loop after reaching")
-    )));
+    assert!(has_assistant_text(&h, |text| {
+        text == "Goal progress summary before pause."
+    }));
+    assert!(!has_assistant_text(&h, |text| {
+        text.contains("Stopped tool loop after reaching")
+    }));
     let paused = state(&h).await;
     assert_eq!(paused["goal"]["id"], goal_id);
     assert_eq!(paused["goal"]["status"], "paused");
@@ -1015,13 +1014,13 @@ async fn max_tool_steps_wrap_up_stops_before_stop_hook_from_looping() {
     )
     .await;
     command(&mut h, "goal with blocking stop hook").await;
-    h.request().await;
+    let req1 = h.request().await;
     h.request().await;
     let req3 = h.request().await;
     h.end(TurnStatus::Completed).await;
     quiet(&mut h).await;
 
-    assert!(req3.tools.is_empty() && req3.forbid_tools);
+    assert_wrap_up_request(&req3, &req1);
     assert_eq!(h.tool.runs.load(Ordering::SeqCst), 2);
     assert_eq!(state(&h).await["goal"]["status"], "paused");
     h.valid_transcript().await;
@@ -1045,14 +1044,7 @@ async fn max_tool_steps_one_hits_hard_cap_without_wrap_up_step() {
 
     assert!(!req1.tools.is_empty() && !req1.forbid_tools);
     assert_eq!(h.tool.runs.load(Ordering::SeqCst), 1);
-    assert!(h.seen.iter().any(|e| matches!(
-        &e.event,
-        EventKind::Extension { name, data }
-            if name == "session.budget_exceeded"
-                && data["reason"]
-                    .as_str()
-                    .is_some_and(|r| r.contains("session.max_tool_steps (1/1)"))
-    )));
+    assert!(has_budget_exceeded(&h, "session.max_tool_steps (1/1)"));
     assert_eq!(state(&h).await["goal"]["status"], "paused");
     h.valid_transcript().await;
     h.stop().await;

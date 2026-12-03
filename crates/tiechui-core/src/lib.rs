@@ -2017,7 +2017,7 @@ impl SessionActor {
         allow_project: bool,
     ) -> Result<PreparedRequest, String> {
         let model = self.model.clone();
-        self.prepare_request_view_for_model(now, allow_project, &model, false)
+        self.prepare_request_view_for_model(now, allow_project, &model)
             .await
     }
 
@@ -2026,14 +2026,9 @@ impl SessionActor {
         now: std::time::Instant,
         allow_project: bool,
         target_model: &ModelRef,
-        forbid_tools: bool,
     ) -> Result<PreparedRequest, String> {
         let provider = self.config.providers.get(&target_model.provider).cloned();
-        let tools = if forbid_tools {
-            Vec::new()
-        } else {
-            self.visible_tools()
-        };
+        let tools = self.visible_tools();
         let system = self.system_message();
         let assembled_system = system.is_some();
         let wire_system = system
@@ -2232,7 +2227,7 @@ impl SessionActor {
             )));
         };
         let mut view = self
-            .prepare_request_view_for_model(now, true, requested_model, forbid_tools)
+            .prepare_request_view_for_model(now, true, requested_model)
             .await?;
         let durable_prefix = self
             .can_capture_fork_snapshot()

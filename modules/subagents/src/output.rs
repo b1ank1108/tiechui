@@ -13,10 +13,10 @@ pub const PREVIEW_BYTES: usize = 50 * 1024;
 const ARCHIVE_BYTES: usize = 64 * 1024 * 1024;
 const SECONDS_PER_DAY: u64 = 86_400;
 const BYTES_PER_MIB: u64 = 1024 * 1024;
+const SIZE_EVICTION_GRACE: Duration = Duration::from_secs(60 * 60);
 
 pub const OUTPUT_SUBDIR: &str = "state/subagents/output";
 
-/// Retention policy governing age and size pruning for subagent output archives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ArchiveRetentionPolicy {
     pub enabled: bool,
@@ -24,7 +24,6 @@ pub struct ArchiveRetentionPolicy {
     pub max_mb: u32,
 }
 
-/// Summary of one archive retention sweep.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PruneReport {
     pub scanned_files: usize,
@@ -66,7 +65,7 @@ pub fn prune_output_archives(
         ..PruneReport::default()
     };
     let remaining = prune_expired_entries(entries, policy.max_days, now, &mut report);
-    prune_oversized_entries(remaining, policy.max_mb, &mut report);
+    prune_oversized_entries(remaining, policy.max_mb, now, &mut report);
     Ok(report)
 }
 
@@ -162,7 +161,17 @@ fn prune_expired_entries(
     remaining
 }
 
-fn prune_oversized_entries(mut entries: Vec<ArchiveEntry>, max_mb: u32, report: &mut PruneReport) {
+fn within_size_eviction_grace(mtime: SystemTime, now: SystemTime) -> bool {
+    now.checked_sub(SIZE_EVICTION_GRACE)
+        .is_none_or(|cutoff| mtime > cutoff)
+}
+
+fn prune_oversized_entries(
+    mut entries: Vec<ArchiveEntry>,
+    max_mb: u32,
+    now: SystemTime,
+    report: &mut PruneReport,
+) {
     if max_mb == 0 {
         return;
     }
@@ -180,23 +189,35 @@ fn prune_oversized_entries(mut entries: Vec<ArchiveEntry>, max_mb: u32, report: 
         if total_bytes <= max_bytes {
             break;
         }
-        if entry.protected {
-            if !entry.counted_protected {
-                report.skipped_protected += 1;
-            }
-            continue;
+        evict_oversized_entry(entry, now, &mut total_bytes, report);
+    }
+}
+
+fn evict_oversized_entry(
+    entry: ArchiveEntry,
+    now: SystemTime,
+    total_bytes: &mut u64,
+    report: &mut PruneReport,
+) {
+    if entry.protected {
+        if !entry.counted_protected {
+            report.skipped_protected += 1;
         }
-        match remove_regular_file(&entry.path) {
-            Ok(true) => {
-                report.deleted_files += 1;
-                report.deleted_bytes = report.deleted_bytes.saturating_add(entry.size);
-                total_bytes = total_bytes.saturating_sub(entry.size);
-            }
-            Ok(false) => {
-                total_bytes = total_bytes.saturating_sub(entry.size);
-            }
-            Err(_) => {}
+        return;
+    }
+    if within_size_eviction_grace(entry.mtime, now) {
+        return;
+    }
+    match remove_regular_file(&entry.path) {
+        Ok(true) => {
+            report.deleted_files += 1;
+            report.deleted_bytes = report.deleted_bytes.saturating_add(entry.size);
+            *total_bytes = total_bytes.saturating_sub(entry.size);
         }
+        Ok(false) => {
+            *total_bytes = total_bytes.saturating_sub(entry.size);
+        }
+        Err(_) => {}
     }
 }
 

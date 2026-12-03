@@ -809,155 +809,106 @@ mod tests {
             .await;
             let _ = self.drain();
         }
+
+        async fn send_message_item(
+            &mut self,
+            id: &str,
+            status: &str,
+            receiver: &str,
+            prompt: &str,
+        ) {
+            self.notify(
+                "item/completed",
+                json!({
+                    "threadId": CHILD,
+                    "turnId": "turn-c1",
+                    "item": {
+                        "type": "collabAgentToolCall",
+                        "id": id,
+                        "tool": "sendMessage",
+                        "status": status,
+                        "senderThreadId": CHILD,
+                        "receiverThreadIds": [receiver],
+                        "prompt": prompt,
+                        "agentsStates": {}
+                    }
+                }),
+            )
+            .await;
+        }
+
+        async fn finish_child_turn(&mut self, turn_id: &str, status: &str, items: Value) {
+            self.notify(
+                "turn/completed",
+                json!({
+                    "threadId": CHILD,
+                    "turn": {"id": turn_id, "status": status, "items": items}
+                }),
+            )
+            .await;
+        }
+
+        fn assert_single_child_update(&mut self, state: SubagentState, message: Option<&str>) {
+            let updates = self.subagent_updates(CHILD);
+            assert_eq!(updates.len(), 1, "{updates:?}");
+            assert_eq!(updates[0].state, state);
+            assert_eq!(updates[0].message.as_deref(), message);
+        }
     }
 
     #[tokio::test]
     async fn legacy_subagent_with_agent_message_keeps_agent_message_as_primary() {
         let mut h = Harness::new();
         h.spawn_child(CHILD, "/root/worker").await;
-        h.notify(
-            "item/completed",
-            json!({
-                "threadId": CHILD,
-                "turnId": "turn-c1",
-                "item": {
-                    "type": "collabAgentToolCall",
-                    "id": "send-1",
-                    "tool": "sendMessage",
-                    "status": "completed",
-                    "senderThreadId": CHILD,
-                    "receiverThreadIds": [ROOT],
-                    "prompt": "Progress note via sendMessage",
-                    "agentsStates": {}
-                }
-            }),
+        h.send_message_item("send-1", "completed", ROOT, "Progress note via sendMessage")
+            .await;
+        h.finish_child_turn(
+            "turn-c1",
+            "completed",
+            json!([{"type": "agentMessage", "id": "msg-1", "text": "Primary agentMessage"}]),
         )
         .await;
-        h.notify(
-            "turn/completed",
-            json!({
-                "threadId": CHILD,
-                "turn": {
-                    "id": "turn-c1",
-                    "status": "completed",
-                    "items": [
-                        {"type": "agentMessage", "id": "msg-1", "text": "Primary agentMessage"}
-                    ]
-                }
-            }),
-        )
-        .await;
-        let updates = h.subagent_updates(CHILD);
-        assert_eq!(updates.len(), 1, "{updates:?}");
-        assert_eq!(updates[0].state, SubagentState::Completed);
-        assert_eq!(updates[0].message.as_deref(), Some("Primary agentMessage"));
+        h.assert_single_child_update(SubagentState::Completed, Some("Primary agentMessage"));
     }
 
     #[tokio::test]
     async fn v3_subagent_without_agent_message_falls_back_to_send_message_preferring_parent() {
         let mut h = Harness::new();
         h.spawn_child(CHILD, "/root/worker").await;
-        h.notify(
-            "item/completed",
-            json!({
-                "threadId": CHILD,
-                "turnId": "turn-c1",
-                "item": {
-                    "type": "collabAgentToolCall",
-                    "id": "send-parent",
-                    "tool": "sendMessage",
-                    "status": "completed",
-                    "senderThreadId": CHILD,
-                    "receiverThreadIds": [ROOT],
-                    "prompt": "Report for parent",
-                    "agentsStates": {}
-                }
-            }),
-        )
-        .await;
-        h.notify(
-            "item/completed",
-            json!({
-                "threadId": CHILD,
-                "turnId": "turn-c1",
-                "item": {
-                    "type": "collabAgentToolCall",
-                    "id": "send-peer",
-                    "tool": "sendMessage",
-                    "status": "completed",
-                    "senderThreadId": CHILD,
-                    "receiverThreadIds": ["thr-peer"],
-                    "prompt": "Note to peer",
-                    "agentsStates": {}
-                }
-            }),
-        )
-        .await;
-        h.notify(
-            "item/completed",
-            json!({
-                "threadId": CHILD,
-                "turnId": "turn-c1",
-                "item": {
-                    "type": "collabAgentToolCall",
-                    "id": "send-failed",
-                    "tool": "sendMessage",
-                    "status": "failed",
-                    "senderThreadId": CHILD,
-                    "receiverThreadIds": [ROOT],
-                    "prompt": "Failed send must be ignored",
-                    "agentsStates": {}
-                }
-            }),
-        )
-        .await;
-        h.notify(
-            "turn/completed",
-            json!({
-                "threadId": CHILD,
-                "turn": {"id": "turn-c1", "status": "completed", "items": []}
-            }),
-        )
-        .await;
-        let updates = h.subagent_updates(CHILD);
-        assert_eq!(updates.len(), 1, "{updates:?}");
-        assert_eq!(updates[0].state, SubagentState::Completed);
-        assert_eq!(updates[0].message.as_deref(), Some("Report for parent"));
+        h.send_message_item("send-parent", "completed", ROOT, "Report for parent")
+            .await;
+        h.send_message_item("send-peer", "completed", "thr-peer", "Note to peer")
+            .await;
+        h.send_message_item("send-failed", "failed", ROOT, "Failed send must be ignored")
+            .await;
+        h.finish_child_turn("turn-c1", "completed", json!([])).await;
+        h.assert_single_child_update(SubagentState::Completed, Some("Report for parent"));
     }
 
     #[tokio::test]
     async fn v3_subagent_extracts_send_message_from_turn_completed_items() {
         let mut h = Harness::new();
         h.spawn_child(CHILD, "/root/worker").await;
-        h.notify(
-            "turn/completed",
-            json!({
-                "threadId": CHILD,
-                "turn": {
-                    "id": "turn-c1",
+        h.finish_child_turn(
+            "turn-c1",
+            "completed",
+            json!([
+                {
+                    "type": "collabAgentToolCall",
+                    "id": "send-turn-item",
+                    "tool": "sendMessage",
                     "status": "completed",
-                    "items": [
-                        {
-                            "type": "collabAgentToolCall",
-                            "id": "send-turn-item",
-                            "tool": "sendMessage",
-                            "status": "completed",
-                            "senderThreadId": CHILD,
-                            "receiverThreadIds": [ROOT],
-                            "prompt": "Final report inside turn items",
-                            "agentsStates": {}
-                        }
-                    ]
+                    "senderThreadId": CHILD,
+                    "receiverThreadIds": [ROOT],
+                    "prompt": "Final report inside turn items",
+                    "agentsStates": {}
                 }
-            }),
+            ]),
         )
         .await;
-        let updates = h.subagent_updates(CHILD);
-        assert_eq!(updates.len(), 1, "{updates:?}");
-        assert_eq!(updates[0].state, SubagentState::Completed);
-        assert_eq!(
-            updates[0].message.as_deref(),
-            Some("Final report inside turn items")
+        h.assert_single_child_update(
+            SubagentState::Completed,
+            Some("Final report inside turn items"),
         );
     }
 
@@ -965,37 +916,25 @@ mod tests {
     async fn v3_subagent_falls_back_to_agents_states_without_agent_message_or_send_message() {
         let mut h = Harness::new();
         h.spawn_child(CHILD, "/root/worker").await;
-        h.notify(
-            "turn/completed",
-            json!({
-                "threadId": CHILD,
-                "turn": {
-                    "id": "turn-c1",
+        h.finish_child_turn(
+            "turn-c1",
+            "completed",
+            json!([
+                {
+                    "type": "collabAgentToolCall",
+                    "id": "wait-state",
+                    "tool": "wait",
                     "status": "completed",
-                    "items": [
-                        {
-                            "type": "collabAgentToolCall",
-                            "id": "wait-state",
-                            "tool": "wait",
-                            "status": "completed",
-                            "senderThreadId": ROOT,
-                            "receiverThreadIds": [CHILD],
-                            "agentsStates": {
-                                CHILD: {"status": "completed", "message": "Summary from agentsStates"}
-                            }
-                        }
-                    ]
+                    "senderThreadId": ROOT,
+                    "receiverThreadIds": [CHILD],
+                    "agentsStates": {
+                        CHILD: {"status": "completed", "message": "Summary from agentsStates"}
+                    }
                 }
-            }),
+            ]),
         )
         .await;
-        let updates = h.subagent_updates(CHILD);
-        assert_eq!(updates.len(), 1, "{updates:?}");
-        assert_eq!(updates[0].state, SubagentState::Completed);
-        assert_eq!(
-            updates[0].message.as_deref(),
-            Some("Summary from agentsStates")
-        );
+        h.assert_single_child_update(SubagentState::Completed, Some("Summary from agentsStates"));
     }
 
     #[tokio::test]
@@ -1022,50 +961,17 @@ mod tests {
         )
         .await;
         let _ = h.drain();
-        h.notify(
-            "turn/completed",
-            json!({
-                "threadId": CHILD,
-                "turn": {"id": "turn-c1", "status": "completed", "items": []}
-            }),
-        )
-        .await;
-        let updates = h.subagent_updates(CHILD);
-        assert_eq!(updates.len(), 1, "{updates:?}");
-        assert_eq!(updates[0].state, SubagentState::Completed);
-        assert_eq!(updates[0].message.as_deref(), Some("Interim state message"));
+        h.finish_child_turn("turn-c1", "completed", json!([])).await;
+        h.assert_single_child_update(SubagentState::Completed, Some("Interim state message"));
     }
 
     #[tokio::test]
     async fn multi_turn_subagent_clears_previous_turn_send_message_on_new_turn() {
         let mut h = Harness::new();
         h.spawn_child(CHILD, "/root/worker").await;
-        h.notify(
-            "item/completed",
-            json!({
-                "threadId": CHILD,
-                "turnId": "turn-c1",
-                "item": {
-                    "type": "collabAgentToolCall",
-                    "id": "send-1",
-                    "tool": "sendMessage",
-                    "status": "completed",
-                    "senderThreadId": CHILD,
-                    "receiverThreadIds": [ROOT],
-                    "prompt": "Turn 1 report",
-                    "agentsStates": {}
-                }
-            }),
-        )
-        .await;
-        h.notify(
-            "turn/completed",
-            json!({
-                "threadId": CHILD,
-                "turn": {"id": "turn-c1", "status": "completed", "items": []}
-            }),
-        )
-        .await;
+        h.send_message_item("send-1", "completed", ROOT, "Turn 1 report")
+            .await;
+        h.finish_child_turn("turn-c1", "completed", json!([])).await;
         let turn1 = h.subagent_updates(CHILD);
         assert_eq!(
             turn1.last().unwrap().message.as_deref(),
@@ -1080,14 +986,7 @@ mod tests {
             }),
         )
         .await;
-        h.notify(
-            "turn/completed",
-            json!({
-                "threadId": CHILD,
-                "turn": {"id": "turn-c2", "status": "completed", "items": []}
-            }),
-        )
-        .await;
+        h.finish_child_turn("turn-c2", "completed", json!([])).await;
         let turn2 = h.subagent_updates(CHILD);
         assert_eq!(turn2.len(), 2, "{turn2:?}");
         assert_eq!(turn2[0].state, SubagentState::Running);
@@ -1099,24 +998,8 @@ mod tests {
     async fn sub_agent_activity_completed_uses_fallback_and_primary_agent_message_upgrades() {
         let mut h = Harness::new();
         h.spawn_child(CHILD, "/root/worker").await;
-        h.notify(
-            "item/completed",
-            json!({
-                "threadId": CHILD,
-                "turnId": "turn-c1",
-                "item": {
-                    "type": "collabAgentToolCall",
-                    "id": "send-1",
-                    "tool": "sendMessage",
-                    "status": "completed",
-                    "senderThreadId": CHILD,
-                    "receiverThreadIds": [ROOT],
-                    "prompt": "Fallback from sendMessage",
-                    "agentsStates": {}
-                }
-            }),
-        )
-        .await;
+        h.send_message_item("send-1", "completed", ROOT, "Fallback from sendMessage")
+            .await;
         let _ = h.drain();
         h.notify(
             "item/completed",
@@ -1133,30 +1016,15 @@ mod tests {
             }),
         )
         .await;
-        let first = h.subagent_updates(CHILD);
-        assert_eq!(first.len(), 1, "{first:?}");
-        assert_eq!(
-            first[0].message.as_deref(),
-            Some("Fallback from sendMessage")
-        );
+        h.assert_single_child_update(SubagentState::Completed, Some("Fallback from sendMessage"));
 
-        h.notify(
-            "turn/completed",
-            json!({
-                "threadId": CHILD,
-                "turn": {
-                    "id": "turn-c1",
-                    "status": "completed",
-                    "items": [
-                        {"type": "agentMessage", "id": "msg-final", "text": "Primary final answer"}
-                    ]
-                }
-            }),
+        h.finish_child_turn(
+            "turn-c1",
+            "completed",
+            json!([{"type": "agentMessage", "id": "msg-final", "text": "Primary final answer"}]),
         )
         .await;
-        let upgraded = h.subagent_updates(CHILD);
-        assert_eq!(upgraded.len(), 1, "{upgraded:?}");
-        assert_eq!(upgraded[0].message.as_deref(), Some("Primary final answer"));
+        h.assert_single_child_update(SubagentState::Completed, Some("Primary final answer"));
     }
 
     #[tokio::test]
@@ -1179,34 +1047,25 @@ mod tests {
         )
         .await;
         let _ = h.drain();
-        h.notify(
-            "turn/completed",
-            json!({
-                "threadId": CHILD,
-                "turn": {
-                    "id": "turn-c1",
+        h.finish_child_turn(
+            "turn-c1",
+            "completed",
+            json!([
+                {
+                    "type": "collabAgentToolCall",
+                    "id": "wait-grand",
+                    "tool": "wait",
                     "status": "completed",
-                    "items": [
-                        {
-                            "type": "collabAgentToolCall",
-                            "id": "wait-grand",
-                            "tool": "wait",
-                            "status": "completed",
-                            "senderThreadId": CHILD,
-                            "receiverThreadIds": [GRAND],
-                            "agentsStates": {
-                                GRAND: {"status": "completed", "message": "Grandchild report"}
-                            }
-                        }
-                    ]
+                    "senderThreadId": CHILD,
+                    "receiverThreadIds": [GRAND],
+                    "agentsStates": {
+                        GRAND: {"status": "completed", "message": "Grandchild report"}
+                    }
                 }
-            }),
+            ]),
         )
         .await;
-        let updates = h.subagent_updates(CHILD);
-        assert_eq!(updates.len(), 1, "{updates:?}");
-        assert_eq!(updates[0].state, SubagentState::Completed);
-        assert_eq!(updates[0].message, None);
+        h.assert_single_child_update(SubagentState::Completed, None);
     }
 
     #[tokio::test]
@@ -1305,60 +1164,18 @@ mod tests {
     async fn failed_turn_does_not_reuse_prior_send_message_as_summary() {
         let mut h = Harness::new();
         h.spawn_child(CHILD, "/root/worker").await;
-        h.notify(
-            "item/completed",
-            json!({
-                "threadId": CHILD,
-                "turnId": "turn-c1",
-                "item": {
-                    "type": "collabAgentToolCall",
-                    "id": "send-1",
-                    "tool": "sendMessage",
-                    "status": "completed",
-                    "senderThreadId": CHILD,
-                    "receiverThreadIds": [ROOT],
-                    "prompt": "Intermediate update",
-                    "agentsStates": {}
-                }
-            }),
-        )
-        .await;
-        h.notify(
-            "turn/completed",
-            json!({
-                "threadId": CHILD,
-                "turn": {"id": "turn-c1", "status": "failed", "items": []}
-            }),
-        )
-        .await;
-        let updates = h.subagent_updates(CHILD);
-        assert_eq!(updates.len(), 1, "{updates:?}");
-        assert_eq!(updates[0].state, SubagentState::Failed);
-        assert_eq!(updates[0].message, None);
+        h.send_message_item("send-1", "completed", ROOT, "Intermediate update")
+            .await;
+        h.finish_child_turn("turn-c1", "failed", json!([])).await;
+        h.assert_single_child_update(SubagentState::Failed, None);
     }
 
     #[tokio::test]
     async fn send_message_fallback_survives_mid_turn_approval_wait_and_falls_back_to_any_target() {
         let mut h = Harness::new();
         h.spawn_child(CHILD, "/root/worker").await;
-        h.notify(
-            "item/completed",
-            json!({
-                "threadId": CHILD,
-                "turnId": "turn-c1",
-                "item": {
-                    "type": "collabAgentToolCall",
-                    "id": "send-peer",
-                    "tool": "sendMessage",
-                    "status": "completed",
-                    "senderThreadId": CHILD,
-                    "receiverThreadIds": ["thr-other"],
-                    "prompt": "Report sent to peer",
-                    "agentsStates": {}
-                }
-            }),
-        )
-        .await;
+        h.send_message_item("send-peer", "completed", "thr-other", "Report sent to peer")
+            .await;
         let approval_req = json!({
             "id": 99,
             "method": "item/commandExecution/requestApproval",
@@ -1379,17 +1196,7 @@ mod tests {
         )
         .await;
         let _ = h.drain();
-        h.notify(
-            "turn/completed",
-            json!({
-                "threadId": CHILD,
-                "turn": {"id": "turn-c1", "status": "completed", "items": []}
-            }),
-        )
-        .await;
-        let updates = h.subagent_updates(CHILD);
-        assert_eq!(updates.len(), 1, "{updates:?}");
-        assert_eq!(updates[0].state, SubagentState::Completed);
-        assert_eq!(updates[0].message.as_deref(), Some("Report sent to peer"));
+        h.finish_child_turn("turn-c1", "completed", json!([])).await;
+        h.assert_single_child_update(SubagentState::Completed, Some("Report sent to peer"));
     }
 }

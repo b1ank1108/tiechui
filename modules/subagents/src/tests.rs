@@ -2655,11 +2655,12 @@ fn output_archive_size_eviction_keeps_newest_unprotected_once_under_budget() {
     fs::create_dir_all(&dir).unwrap();
     let now = SystemTime::now();
     let chunk = 400 * 1024;
+    let base_age = 2 * 3600;
     for (name, age_secs) in [
-        ("oldest.txt", 300),
-        ("tie-a.txt", 200),
-        ("tie-b.txt", 200),
-        ("newest.txt", 100),
+        ("oldest.txt", base_age + 300),
+        ("tie-a.txt", base_age + 200),
+        ("tie-b.txt", base_age + 200),
+        ("newest.txt", base_age + 100),
     ] {
         let mut file = File::create(dir.join(name)).unwrap();
         file.write_all(&vec![b'z'; chunk]).unwrap();
@@ -2683,4 +2684,68 @@ fn output_archive_size_eviction_keeps_newest_unprotected_once_under_budget() {
     assert!(!dir.join("tie-a.txt").exists());
     assert!(dir.join("tie-b.txt").is_file());
     assert!(dir.join("newest.txt").is_file());
+}
+
+#[test]
+fn output_archive_size_eviction_skips_recent_and_future_files_within_grace_window() {
+    use std::collections::HashSet;
+    use std::ffi::OsString;
+    use std::fs::{self, File};
+    use std::io::Write;
+    use std::time::{Duration, SystemTime};
+
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("grace");
+    fs::create_dir_all(&dir).unwrap();
+    let now = SystemTime::now();
+    let chunk = 600 * 1024;
+
+    let write_mtime = |name: &str, mtime: SystemTime| {
+        let mut file = File::create(dir.join(name)).unwrap();
+        file.write_all(&vec![b'g'; chunk]).unwrap();
+        file.set_modified(mtime).unwrap();
+    };
+
+    write_mtime(
+        "old-protected.txt",
+        now.checked_sub(Duration::from_secs(5 * 3600)).unwrap(),
+    );
+    write_mtime(
+        "old-unprotected.txt",
+        now.checked_sub(Duration::from_secs(4 * 3600)).unwrap(),
+    );
+    write_mtime(
+        "half-hour-recent.txt",
+        now.checked_sub(Duration::from_secs(30 * 60)).unwrap(),
+    );
+    write_mtime(
+        ".tmpInFlight",
+        now.checked_sub(Duration::from_secs(10)).unwrap(),
+    );
+    write_mtime(
+        "future-clock-skew.txt",
+        now.checked_add(Duration::from_secs(60)).unwrap(),
+    );
+
+    let protected = HashSet::from([OsString::from("old-protected.txt")]);
+    let report = prune_output_archives(
+        &dir,
+        ArchiveRetentionPolicy {
+            enabled: true,
+            max_days: 0,
+            max_mb: 1,
+        },
+        &protected,
+        now,
+    )
+    .unwrap();
+
+    assert_eq!(report.deleted_files, 1);
+    assert_eq!(report.deleted_bytes, chunk as u64);
+    assert_eq!(report.skipped_protected, 1);
+    assert!(!dir.join("old-unprotected.txt").exists());
+    assert!(dir.join("old-protected.txt").is_file());
+    assert!(dir.join("half-hour-recent.txt").is_file());
+    assert!(dir.join(".tmpInFlight").is_file());
+    assert!(dir.join("future-clock-skew.txt").is_file());
 }

@@ -93,7 +93,6 @@ fn parse_max_tool_steps(value: Option<&YamlOwned>) -> Result<Option<u64>, String
     Ok(Some(steps))
 }
 
-/// Reads a valid `max_tool_steps` value from existing frontmatter when present.
 pub fn existing_max_tool_steps(existing: &str) -> Option<u64> {
     let (doc, _) = extract_frontmatter(existing).ok()?;
     parse_max_tool_steps(doc.as_mapping_get("max_tool_steps"))
@@ -159,10 +158,9 @@ fn extract_frontmatter(text: &str) -> Result<(YamlOwned, String), ParseFailure> 
     Ok((doc, prompt.trim().to_owned()))
 }
 
-fn parse(text: &str, project: bool, path: PathBuf) -> Result<Definition, ParseFailure> {
-    let (doc, prompt) = extract_frontmatter(text)?;
-    let raw_name = parse_required_string(&doc, "name")
-        .map_err(|reason| ParseFailure { name: None, reason })?;
+fn parse_agent_name(doc: &YamlOwned) -> Result<String, ParseFailure> {
+    let raw_name =
+        parse_required_string(doc, "name").map_err(|reason| ParseFailure { name: None, reason })?;
     let name = raw_name.trim().to_owned();
     if name.is_empty() {
         return Err(ParseFailure {
@@ -176,6 +174,12 @@ fn parse(text: &str, project: bool, path: PathBuf) -> Result<Definition, ParseFa
             reason: RESERVED_DEFAULT_ERROR.into(),
         });
     }
+    Ok(name)
+}
+
+fn parse(text: &str, project: bool, path: PathBuf) -> Result<Definition, ParseFailure> {
+    let (doc, prompt) = extract_frontmatter(text)?;
+    let name = parse_agent_name(&doc)?;
     let with_name = |reason: String| ParseFailure {
         name: Some(name.clone()),
         reason,

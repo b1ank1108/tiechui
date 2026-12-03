@@ -2800,3 +2800,121 @@ fn retention_defaults_bounds_user_only_and_section_fallback() {
         Some(102400.0)
     );
 }
+
+#[test]
+fn fallback_and_strict_sections_partition_top_level_schema_properties() {
+    use std::collections::BTreeSet;
+
+    const STRICT_SECTIONS: &[&str] = &[
+        "model",
+        "lightweight_model",
+        "modules",
+        "permissions",
+        "mcp_servers",
+        "network",
+    ];
+
+    let fallback: BTreeSet<&str> = crate::load::FALLBACK_SECTIONS.iter().copied().collect();
+    let strict: BTreeSet<&str> = STRICT_SECTIONS.iter().copied().collect();
+    assert_eq!(fallback.len(), crate::load::FALLBACK_SECTIONS.len());
+    assert_eq!(strict.len(), STRICT_SECTIONS.len());
+    assert!(
+        fallback.is_disjoint(&strict),
+        "overlap between fallback and strict sections: {:?}",
+        fallback.intersection(&strict).collect::<Vec<_>>()
+    );
+
+    let root_schema = serde_json::to_value(schema()).unwrap();
+    let schema_keys: BTreeSet<&str> = root_schema["properties"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    let classified: BTreeSet<&str> = fallback.union(&strict).copied().collect();
+    assert_eq!(classified, schema_keys);
+}
+
+#[test]
+fn trusted_post_create_and_mcp_saves_tolerate_unrelated_broken_fallback_sections() {
+    let temp = temp_dir();
+    let root = temp.path().canonicalize().unwrap();
+    let home = root.join("profile");
+    let repo = root.join("repo");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    TrustStore::new(&home)
+        .set(&repo, Some(true), &cancel)
+        .unwrap();
+
+    write(
+        &repo,
+        ".agents/config.toml",
+        "[tui]\nthemex = 'dark'\n[worktrees]\npost_create_script = 'echo ok'\n",
+    );
+    assert_eq!(
+        project_post_create_script(&home, &repo).unwrap(),
+        ProjectPostCreate::Trusted("echo ok".into())
+    );
+
+    write(
+        &repo,
+        ".agents/config.toml",
+        "[tui]\nthemex = 'dark'\n[worktrees]\npost_create_script = 'echo ok'\nunknown_key = 1\n",
+    );
+    assert!(matches!(
+        project_post_create_script(&home, &repo).unwrap(),
+        ProjectPostCreate::Invalid(_)
+    ));
+
+    let user_cfg = write(
+        &root,
+        "user/config.toml",
+        "model = 'local/small'\n[tui]\nthemex = 'dark'\n",
+    );
+    let server = McpServerConfig {
+        command: Some("npx".into()),
+        args: vec!["-y".into(), "demo".into()],
+        ..Default::default()
+    };
+    save_mcp_server(&user_cfg, None, "demo", &server).unwrap();
+    let loaded = load(
+        &ConfigPaths {
+            user: user_cfg.clone(),
+            project: None,
+        },
+        false,
+        &toml::Table::new(),
+    )
+    .unwrap();
+    assert_eq!(loaded.config.mcp_servers["demo"], server);
+    assert!(loaded.diagnostics.iter().any(|d| d.key == "tui.themex"));
+
+    remove_mcp_server(&user_cfg, "demo").unwrap();
+    let after_remove = load(
+        &ConfigPaths {
+            user: user_cfg,
+            project: None,
+        },
+        false,
+        &toml::Table::new(),
+    )
+    .unwrap();
+    assert!(after_remove.config.mcp_servers.is_empty());
+
+    for (name, invalid_text) in [
+        (
+            "bad-perms.toml",
+            "[permissions]\nclassifier_model = 'invalid'\n",
+        ),
+        ("bad-mcp.toml", "[mcp_servers.other]\nargs = 'not-a-list'\n"),
+        ("bad-top.toml", "unknown_top = 1\n"),
+    ] {
+        let strict_cfg = write(&root, name, invalid_text);
+        assert!(
+            save_mcp_server(&strict_cfg, None, "demo", &server).is_err(),
+            "expected strict rejection for {name}"
+        );
+        assert_eq!(fs::read_to_string(&strict_cfg).unwrap(), invalid_text);
+    }
+}

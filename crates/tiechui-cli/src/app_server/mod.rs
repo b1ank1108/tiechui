@@ -2926,10 +2926,18 @@ impl Server {
         &self,
     ) -> Result<tiechui_module_subagents::PruneReport, rpc::Error> {
         let _guard = self.retention_lock.lock().await;
+        if self.shutdown.is_cancelled() {
+            return Ok(tiechui_module_subagents::PruneReport::default());
+        }
         let home = self.home.clone();
+        let cancel = self.shutdown.clone();
         let (open_sessions, live_archives) = retention::collect_live_state(&lock(&self.sessions));
-        blocking(move |cancel| retention::sweep(&home, &open_sessions, &live_archives, cancel))
-            .await
+        tokio::task::spawn_blocking(move || {
+            retention::sweep(&home, &open_sessions, &live_archives, &cancel)
+        })
+        .await
+        .map_err(internal)?
+        .map_err(internal)
     }
 
     #[cfg(feature = "workspace")]

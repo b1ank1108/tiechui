@@ -809,6 +809,16 @@ impl SessionActor {
         if let Some(limit) = wrap_up_limit {
             return self.finish_wrap_up_step(last_message, limit, state).await;
         }
+        self.continue_or_stop_turn(has_tools, last_message, state)
+            .await
+    }
+
+    async fn continue_or_stop_turn(
+        &mut self,
+        has_tools: bool,
+        last_message: String,
+        state: &mut TurnLoopState,
+    ) -> Result<ControlFlow<TurnSettlement, ()>, String> {
         match self.apply_steering_submission(state).await? {
             ControlFlow::Break(settlement) => Ok(ControlFlow::Break(settlement)),
             ControlFlow::Continue(true) => Ok(ControlFlow::Continue(())),

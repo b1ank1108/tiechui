@@ -132,37 +132,40 @@ fn parse_untrusted_post_create(path: &Path, text: &str) -> ProjectPostCreate {
 }
 
 fn parse_trusted_post_create(path: &Path, text: &str) -> ProjectPostCreate {
-    let mut table = match parse_table(path, text) {
+    let table = match parse_table(path, text) {
         Ok(table) => table,
         Err(err) => return ProjectPostCreate::Invalid(err),
     };
-    let layer = match parse_layer(path, table.clone()) {
-        Ok(layer) => Ok(layer),
-        Err(err) if err.key.starts_with("permissions") => {
-            table.remove("permissions");
-            parse_layer(path, table)
+    let mut diagnostics = Vec::new();
+    match parse_trusted_project_layer(path, table, &mut diagnostics) {
+        Ok((layer, _)) => {
+            if let Some(diag) = diagnostics.into_iter().find(|d| {
+                d.reason == IgnoredReason::SectionFallback
+                    && (d.key == "worktrees" || d.key.starts_with("worktrees."))
+            }) {
+                return ProjectPostCreate::Invalid(ConfigError::new(
+                    path,
+                    diag.key,
+                    diag.detail
+                        .unwrap_or_else(|| "invalid worktrees section".into()),
+                ));
+            }
+            match layer
+                .worktrees
+                .post_create_script
+                .filter(|s| !s.trim().is_empty())
+            {
+                Some(script) => ProjectPostCreate::Trusted(script),
+                None => ProjectPostCreate::None,
+            }
         }
-        Err(err) => Err(err),
-    };
-    match layer {
-        Ok(layer) => match layer
-            .worktrees
-            .post_create_script
-            .filter(|s| !s.trim().is_empty())
-        {
-            Some(script) => ProjectPostCreate::Trusted(script),
-            None => ProjectPostCreate::None,
-        },
         Err(err) => ProjectPostCreate::Invalid(err),
     }
 }
 
 const MAX_SAFE_INT: u64 = 9007199254740991;
 
-/// Non-security config sections that isolate invalid fields by falling back to defaults.
-/// Security-sensitive or structural sections (`permissions`, `modules`, `mcp_servers`,
-/// `network`, `model`, `lightweight_model`, `providers`, `config_version`) remain strict.
-const FALLBACK_SECTIONS: &[&str] = &[
+pub(crate) const FALLBACK_SECTIONS: &[&str] = &[
     "thinking",
     "retry",
     "compaction",
@@ -484,7 +487,8 @@ fn parse_table(path: &Path, text: &str) -> Result<Table, ConfigError> {
 
 /// Rejects a config file that would not load.
 pub(crate) fn check_layer(path: &Path, text: &str) -> Result<(), ConfigError> {
-    parse_layer(path, parse_table(path, text)?).map(drop)
+    let mut table = parse_table(path, text)?;
+    parse_layer_tolerant(path, &mut table, &mut Vec::new()).map(drop)
 }
 
 /// Validates every provider without reading credential values.
