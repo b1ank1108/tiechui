@@ -169,6 +169,7 @@ pub(crate) enum Open {
 pub(crate) struct Prepared {
     pub handle: SessionHandle,
     pub subprocesses: crate::prepare::SessionSubprocesses,
+    pub mcp_hot: Option<crate::prepare::McpHotReload>,
     /// The session's thread id.
     pub id: String,
     pub tui: tiechui_config::TuiConfig,

@@ -242,6 +242,9 @@ impl SessionActor {
             self.record_manual_retry_anchor(previous_notification)
                 .await?;
             self.turn_context = context;
+            if self.overrides.system.is_none() {
+                self.system_stale = true;
+            }
         } else {
             self.retry_available = false;
             self.emit(EventKind::RetryAvailable { available: false });
@@ -388,6 +391,7 @@ impl SessionActor {
                     .await
             }
             RequestOutcome::BudgetTimeout => {
+                self.discard_staged_prefix_windows().await?;
                 self.clear_fork_snapshot();
                 self.audit_partial(
                     output.message,
@@ -460,9 +464,11 @@ impl SessionActor {
                 response.usage,
                 state,
                 &attempt.slots.media_fallback,
-            );
+            )
+            .await?;
             return Ok(RequestAttemptFlow::Done(response));
         };
+        self.discard_staged_prefix_windows().await?;
         let error = abnormal_completion_error(kind);
         let Some(delay) = decide_abnormal_retry_delay(
             &error,
@@ -530,6 +536,7 @@ impl SessionActor {
             && !self.cancel.is_cancelled()
         {
             attempt.budget.thinking_loop_retried = true;
+            self.discard_staged_prefix_windows().await?;
             self.clear_fork_snapshot();
             return Ok(RequestAttemptFlow::RetryNow);
         }
@@ -615,14 +622,15 @@ impl SessionActor {
                 })
     }
 
-    fn record_request_success(
+    async fn record_request_success(
         &mut self,
         requested_model: &ModelRef,
         origin: &ModelRef,
         usage: Usage,
         state: &mut TurnLoopState,
         media_fallback: &MediaFallbackState,
-    ) {
+    ) -> Result<(), String> {
+        self.commit_staged_prefix_windows().await?;
         media_fallback.record_success(requested_model, &self.media_cache);
         if usage.cache_read > 0 || usage.cache_write > 0 {
             self.touch_cache(origin.clone(), Instant::now());
@@ -630,6 +638,7 @@ impl SessionActor {
         self.retry_available = false;
         self.emit(EventKind::RetryAvailable { available: false });
         state.manual_retry = false;
+        Ok(())
     }
 
     async fn handle_request_error(
@@ -639,6 +648,7 @@ impl SessionActor {
         state: &mut TurnLoopState,
         attempt: &mut RetryAttemptState,
     ) -> Result<RequestErrorFlow, String> {
+        self.discard_staged_prefix_windows().await?;
         self.clear_fork_snapshot();
         let same_model = output.requested_model == self.model && output.origin == self.model;
         let same_requested_model = output.requested_model == self.model;

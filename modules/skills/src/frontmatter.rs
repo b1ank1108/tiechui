@@ -1,27 +1,40 @@
 use std::fs;
+use std::io::ErrorKind;
 use std::path::Path;
 
 use saphyr::{LoadableYamlNode, ScalarOwned, YamlOwned as Value};
+use sha2::{Digest, Sha256};
 use tiechui_plugin_api::{CancellationToken, ToolError};
 
 use crate::{Diagnostic, Root, Skill, check};
+
+pub(crate) enum LoadOutcome {
+    Loaded(Skill),
+    Skipped,
+    Incomplete,
+}
 
 pub(crate) fn load(
     path: &Path,
     root: &Root,
     diagnostics: &mut Vec<Diagnostic>,
     cancel: &CancellationToken,
-) -> Result<Option<Skill>, ToolError> {
+) -> Result<LoadOutcome, ToolError> {
     check(cancel)?;
     let declared = path.file_name().is_some_and(|name| name == "SKILL.md");
     let raw = match fs::read(path) {
         Ok(raw) => raw,
         Err(error) => {
             diagnostics.push(Diagnostic::warning(path, error.to_string()));
-            return Ok(None);
+            return Ok(if error.kind() == ErrorKind::NotFound {
+                LoadOutcome::Skipped
+            } else {
+                LoadOutcome::Incomplete
+            });
         }
     };
     check(cancel)?;
+    let content_hash = format!("sha256:{:x}", Sha256::digest(&raw));
     let content = String::from_utf8_lossy(&raw);
     let content = content
         .strip_prefix('\u{feff}')
@@ -57,14 +70,14 @@ pub(crate) fn load(
             if declared {
                 diagnostics.push(Diagnostic::warning(path, format!("invalid YAML: {error}")));
             }
-            return Ok(None);
+            return Ok(LoadOutcome::Incomplete);
         }
     };
     check(cancel)?;
     let description = fields.as_mapping_get("description").and_then(Value::as_str);
     let has_description = description.is_some_and(|value| !js_trim(value).is_empty());
     if !declared && !has_description {
-        return Ok(None);
+        return Ok(LoadOutcome::Skipped);
     }
     if !has_description {
         diagnostics.push(Diagnostic::warning(path, "description is required"));
@@ -116,9 +129,8 @@ pub(crate) fn load(
             "name must not contain consecutive hyphens",
         ));
     }
-    Ok(description
-        .filter(|_| has_description)
-        .map(|description| Skill {
+    Ok(match description.filter(|_| has_description) {
+        Some(description) => LoadOutcome::Loaded(Skill {
             name: name.into(),
             description: description.into(),
             path: path.to_owned(),
@@ -127,7 +139,10 @@ pub(crate) fn load(
                 .as_mapping_get("disable-model-invocation")
                 .and_then(Value::as_bool)
                 == Some(true),
-        }))
+            content_hash,
+        }),
+        None => LoadOutcome::Incomplete,
+    })
 }
 
 // ECMAScript trim excludes NEL but includes BOM; Rust's trim does the reverse.

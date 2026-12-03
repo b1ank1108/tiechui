@@ -143,7 +143,11 @@ impl SessionActor {
 
     pub(super) async fn context_tokens(&mut self, allow_project: bool) -> Result<u64, String> {
         let view = self
-            .prepare_request_view(std::time::Instant::now(), allow_project)
+            .prepare_request_view(
+                std::time::Instant::now(),
+                allow_project,
+                tool_window::WindowMode::Preview,
+            )
             .await?;
         Ok(view.input_tokens)
     }
@@ -182,7 +186,9 @@ impl SessionActor {
         let settings = self.compaction_settings();
         let now = std::time::Instant::now();
         let cache_cold = self.is_cache_cold(now);
-        let view = self.prepare_request_view(now, allow_project).await?;
+        let view = self
+            .prepare_request_view(now, allow_project, tool_window::WindowMode::Preview)
+            .await?;
         if should_auto_compact(
             view.input_tokens,
             view.prefix_tokens,
@@ -490,6 +496,7 @@ impl SessionActor {
                 from_extension,
             })
             .await?;
+        self.notify_prefix_window_reset("compaction").await?;
         if let Some(usage) = result.usage {
             add_usage(&mut self.total, usage);
             if self.turn.is_some() {
@@ -852,16 +859,19 @@ impl SessionActor {
         }
     }
 
-    fn can_warm_summarize_projections(&self, now: std::time::Instant) -> Result<bool, String> {
+    fn can_warm_summarize_projections(
+        &self,
+        now: std::time::Instant,
+        tools: &[tiechui_model::ToolSpec],
+        system: Option<&Message>,
+    ) -> Result<bool, String> {
         if self.registry.projections().is_empty() {
             return Ok(true);
         }
         if self.has_fold_barrier()? {
             return Ok(false);
         }
-        let tools = self.visible_tools();
-        let system = self.system_message();
-        let key = self.projection_key(now, &tools, system.as_ref())?;
+        let key = self.projection_key(now, tools, system)?;
         Ok(self
             .try_reuse_projection(&key, false)?
             .is_some_and(|(_, _, projected)| !projected))
@@ -875,11 +885,29 @@ impl SessionActor {
         has_retained: bool,
         target: u64,
     ) -> Result<Option<ModelRequest>, String> {
+        let Some(committed) = self
+            .last_committed_prefix
+            .as_ref()
+            .filter(|prefix| prefix.model == self.model)
+            .cloned()
+        else {
+            return Ok(None);
+        };
         let now = std::time::Instant::now();
-        if !self.can_warm_summarize_projections(now)? {
+        if !self.can_warm_summarize_projections(now, &committed.tools, committed.system.as_ref())? {
             return Ok(None);
         }
-        let view = self.prepare_request_view(now, false).await?;
+        let model = self.model.clone();
+        let view = self
+            .assemble_request_view_for_model(
+                now,
+                false,
+                &model,
+                tool_window::WindowMode::ReadOnly,
+                committed.tools,
+                committed.system,
+            )
+            .await?;
         if view.projected {
             return Ok(None);
         }

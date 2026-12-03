@@ -117,6 +117,10 @@ pub type ModelStream = futures::stream::BoxStream<'static, Result<StreamEvent, T
 pub trait ToolInvoker: Send + Sync {
     /// The callable tool with this name after the allowed-tools filter.
     fn get(&self, name: &str) -> Option<Arc<dyn Tool>>;
+    /// Live callable tools visible to this invoker, when discovery needs live reconciliation.
+    fn live_tools(&self) -> Option<Vec<Arc<dyn Tool>>> {
+        None
+    }
     /// Runs through the same validation, interceptors, scheduling and settlement as a model call.
     async fn invoke(&self, call: ToolCall, ctx: ToolContext) -> ToolOutput;
     /// The host-confirmed session file path for the active session, if persisted on disk.
@@ -163,6 +167,15 @@ pub trait Tool: Send + Sync {
     fn read_only(&self) -> bool {
         false
     }
+    /// Provider-scoped `(server_id, original_tool_name)` identity for externally sourced tools.
+    fn remote_identity(&self) -> Option<(String, String)> {
+        None
+    }
+    /// Verifies that the resolved tool instance has not drifted in generation or permission metadata
+    /// between policy approval and execution.
+    fn verify_dispatch(&self) -> Result<(), ToolError> {
+        Ok(())
+    }
     /// Read-only guard run after policy checks and before interactive approval.
     fn preflight(&self, _call: &ToolCall, _ctx: &ToolContext) -> Result<(), ToolError> {
         Ok(())
@@ -203,6 +216,10 @@ impl ToolRegistry {
 
     pub fn register_source(&mut self, source: Arc<dyn ToolSource>) {
         self.sources.push(source);
+    }
+
+    pub fn has_sources(&self) -> bool {
+        !self.sources.is_empty()
     }
 
     pub fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {
@@ -247,6 +264,33 @@ pub struct ToolScheduler {
 }
 
 impl ToolScheduler {
+    pub async fn run_resolved(
+        &self,
+        tool: Arc<dyn Tool>,
+        call: ToolCall,
+        ctx: ToolContext,
+    ) -> Result<ToolOutput, ToolError> {
+        match tool.concurrency(&call.arguments) {
+            Concurrency::Delegated => tool.run(call, ctx).await,
+            Concurrency::Shared => {
+                let _guard = tokio::select! {
+                    biased;
+                    _ = ctx.cancel.cancelled() => return Err(ToolError("Operation aborted".into())),
+                    guard = self.gate.read() => guard,
+                };
+                tool.run(call, ctx).await
+            }
+            Concurrency::Exclusive => {
+                let _guard = tokio::select! {
+                    biased;
+                    _ = ctx.cancel.cancelled() => return Err(ToolError("Operation aborted".into())),
+                    guard = self.gate.write() => guard,
+                };
+                tool.run(call, ctx).await
+            }
+        }
+    }
+
     pub async fn run_batch(
         &self,
         registry: &ToolRegistry,
@@ -256,28 +300,12 @@ impl ToolScheduler {
         join_all(calls.into_iter().map(|call| {
             let ctx = ctx.clone();
             async move {
-                let tool = registry.get(&call.name)
+                let tool = registry
+                    .get(&call.name)
                     .ok_or_else(|| ToolError(format!("Unknown tool: {}", call.name)))?;
-                match tool.concurrency(&call.arguments) {
-                    Concurrency::Delegated => tool.run(call, ctx).await,
-                    Concurrency::Shared => {
-                        let _guard = tokio::select! {
-                            biased;
-                            _ = ctx.cancel.cancelled() => return Err(ToolError("Operation aborted".into())),
-                            guard = self.gate.read() => guard,
-                        };
-                        tool.run(call, ctx).await
-                    }
-                    Concurrency::Exclusive => {
-                        let _guard = tokio::select! {
-                            biased;
-                            _ = ctx.cancel.cancelled() => return Err(ToolError("Operation aborted".into())),
-                            guard = self.gate.write() => guard,
-                        };
-                        tool.run(call, ctx).await
-                    }
-                }
+                self.run_resolved(tool, call, ctx).await
             }
-        })).await
+        }))
+        .await
     }
 }

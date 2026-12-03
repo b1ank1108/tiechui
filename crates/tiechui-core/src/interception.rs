@@ -15,6 +15,7 @@ use tiechui_tools::{
     Concurrency, ModelStream, Tool, ToolContext, ToolError, ToolInvoker, ToolOutput, ToolScheduler,
 };
 
+use crate::tool_window::{ResolvedTool, StubResolver};
 use crate::{error_output, validation};
 
 pub(crate) struct Invoker {
@@ -23,6 +24,55 @@ pub(crate) struct Invoker {
     pub model: Option<(ModelId, Arc<dyn ModelProvider>)>,
     pub providers: BTreeMap<String, Arc<dyn ModelProvider>>,
     pub session_path: Option<PathBuf>,
+}
+
+pub(crate) struct SessionInvoker {
+    pub inner: Invoker,
+    pub stub_resolver: StubResolver,
+}
+
+struct PinnedInvoker {
+    pinned_name: String,
+    pinned_tool: Arc<dyn Tool>,
+    inner: Arc<dyn ToolInvoker>,
+}
+
+#[async_trait]
+impl ToolInvoker for PinnedInvoker {
+    fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {
+        if name == self.pinned_name {
+            Some(Arc::clone(&self.pinned_tool))
+        } else {
+            self.inner.get(name)
+        }
+    }
+    fn live_tools(&self) -> Option<Vec<Arc<dyn Tool>>> {
+        self.inner.live_tools()
+    }
+    async fn invoke(&self, call: ToolCall, ctx: ToolContext) -> ToolOutput {
+        self.inner.invoke(call, ctx).await
+    }
+    fn session_path(&self) -> Option<PathBuf> {
+        self.inner.session_path()
+    }
+    fn model(&self) -> Option<ModelId> {
+        self.inner.model()
+    }
+    async fn model_stream(
+        &self,
+        request: ModelRequest,
+        cancel: CancellationToken,
+    ) -> Result<ModelStream, ToolError> {
+        self.inner.model_stream(request, cancel).await
+    }
+    async fn model_stream_on(
+        &self,
+        model: &str,
+        request: ModelRequest,
+        cancel: CancellationToken,
+    ) -> Result<ModelStream, ToolError> {
+        self.inner.model_stream_on(model, request, cancel).await
+    }
 }
 
 async fn stream_on(
@@ -44,6 +94,9 @@ async fn stream_on(
 impl ToolInvoker for Invoker {
     fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {
         self.registry.tools().get(name)
+    }
+    fn live_tools(&self) -> Option<Vec<Arc<dyn Tool>>> {
+        Some(self.registry.tools().callable())
     }
     async fn invoke(&self, call: ToolCall, ctx: ToolContext) -> ToolOutput {
         execute_call(&self.registry, &self.scheduler, call, ctx).await
@@ -84,11 +137,71 @@ impl ToolInvoker for Invoker {
     }
 }
 
+#[async_trait]
+impl ToolInvoker for SessionInvoker {
+    fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {
+        self.stub_resolver.get_tool(name, self.inner.get(name))
+    }
+    fn live_tools(&self) -> Option<Vec<Arc<dyn Tool>>> {
+        Some(
+            self.stub_resolver
+                .filter_live_tools(self.inner.registry.tools().callable()),
+        )
+    }
+    async fn invoke(&self, call: ToolCall, ctx: ToolContext) -> ToolOutput {
+        execute_call_with_stubs(
+            &self.inner.registry,
+            &self.inner.scheduler,
+            Some(&self.stub_resolver),
+            call,
+            ctx,
+        )
+        .await
+    }
+    fn session_path(&self) -> Option<PathBuf> {
+        self.inner.session_path()
+    }
+    fn model(&self) -> Option<ModelId> {
+        self.inner.model()
+    }
+    async fn model_stream(
+        &self,
+        request: ModelRequest,
+        cancel: CancellationToken,
+    ) -> Result<ModelStream, ToolError> {
+        self.inner.model_stream(request, cancel).await
+    }
+    async fn model_stream_on(
+        &self,
+        model: &str,
+        request: ModelRequest,
+        cancel: CancellationToken,
+    ) -> Result<ModelStream, ToolError> {
+        self.inner.model_stream_on(model, request, cancel).await
+    }
+}
+
+enum BoundedOutcome<T> {
+    Completed(T),
+    Cancelled,
+    TimedOut,
+}
+
+impl<T> BoundedOutcome<Result<T, ToolError>> {
+    fn into_result(self) -> Result<T, ToolError> {
+        match self {
+            Self::Completed(result) => result,
+            Self::Cancelled => Err(ToolError("Operation aborted".into())),
+            Self::TimedOut => Err(ToolError("Tool interceptor timed out".into())),
+        }
+    }
+}
+
 async fn bounded<T>(
     registration: &RegisteredInterceptor,
     ctx: &ToolContext,
     callback: impl FnOnce(ToolContext) -> T,
-) -> Result<<T as Future>::Output, ToolError>
+) -> BoundedOutcome<<T as Future>::Output>
 where
     T: Future,
 {
@@ -97,10 +210,11 @@ where
     let cancel = callback_ctx.cancel.clone();
     let result = tokio::select! {
         biased;
-        _ = ctx.cancel.cancelled() => Err(ToolError("Operation aborted".into())),
-        result = tokio::time::timeout(registration.timeout, callback(callback_ctx)) => {
-            result.map_err(|_| ToolError("Tool interceptor timed out".into()))
-        }
+        _ = ctx.cancel.cancelled() => BoundedOutcome::Cancelled,
+        result = tokio::time::timeout(registration.timeout, callback(callback_ctx)) => match result {
+            Ok(value) => BoundedOutcome::Completed(value),
+            Err(_) => BoundedOutcome::TimedOut,
+        },
     };
     cancel.cancel();
     result
@@ -113,10 +227,33 @@ pub(crate) async fn execute_call(
     call: ToolCall,
     ctx: ToolContext,
 ) -> ToolOutput {
+    execute_call_with_stubs(registry, scheduler, None, call, ctx).await
+}
+
+pub(crate) async fn execute_call_with_stubs(
+    registry: &Registry,
+    scheduler: &ToolScheduler,
+    stubs: Option<&StubResolver>,
+    call: ToolCall,
+    ctx: ToolContext,
+) -> ToolOutput {
+    execute_call_with_override(registry, scheduler, stubs, None, call, ctx).await
+}
+
+pub(crate) async fn execute_call_with_override(
+    registry: &Registry,
+    scheduler: &ToolScheduler,
+    stubs: Option<&StubResolver>,
+    tool_override: Option<Arc<dyn Tool>>,
+    call: ToolCall,
+    ctx: ToolContext,
+) -> ToolOutput {
     // Settlement still runs after a tool panic, so leases cannot outlive the call.
     let mut output = match std::panic::AssertUnwindSafe(execute_inner(
         registry,
         scheduler,
+        stubs,
+        tool_override,
         call.clone(),
         ctx.clone(),
     ))
@@ -135,33 +272,128 @@ pub(crate) async fn execute_call(
     for registration in registry.interceptors() {
         let mut settlement = ctx.clone();
         settlement.cancel = tiechui_plugin_api::CancellationToken::new();
-        match bounded(registration, &settlement, |ctx| {
+        if let Err(error) = bounded(registration, &settlement, |ctx| {
             registration.interceptor.settled(&call, ctx)
         })
         .await
+        .into_result()
         {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) | Err(error) => {
-                output = error_output(format!("Tool settlement failed: {error}"))
-            }
+            output = error_output(format!("Tool settlement failed: {error}"));
         }
     }
     output
 }
 
+async fn run_after_interceptors(
+    registry: &Registry,
+    skip_policy: bool,
+    call: &ToolCall,
+    mut output: ToolOutput,
+    ctx: &ToolContext,
+) -> ToolOutput {
+    for registration in registry.interceptors() {
+        if skip_policy && registration.interceptor.stage() == InterceptorStage::Policy {
+            continue;
+        }
+        match bounded(registration, ctx, |ctx| {
+            registration.interceptor.after(call, &output, ctx)
+        })
+        .await
+        {
+            BoundedOutcome::Cancelled => return output,
+            other => match other.into_result() {
+                Ok(Some(replacement)) => output = replacement,
+                Ok(None) => {}
+                Err(error) => {
+                    return error_output(format!("Tool interceptor failed: {error}"));
+                }
+            },
+        }
+    }
+    output
+}
+
+async fn run_stub_before_interceptors(
+    registry: &Registry,
+    call: &ToolCall,
+    ctx: &ToolContext,
+) -> Option<ToolOutput> {
+    for registration in registry.interceptors() {
+        if registration.interceptor.stage() != InterceptorStage::BeforePolicy {
+            continue;
+        }
+        match bounded(registration, ctx, |ctx| {
+            registration.interceptor.before(call, ctx)
+        })
+        .await
+        .into_result()
+        {
+            Ok(BeforeToolCall::Allow | BeforeToolCall::Rewrite(_)) => {}
+            Ok(BeforeToolCall::Deny(message)) => return Some(error_output(message)),
+            Err(error) => return Some(error_output(format!("Tool interceptor failed: {error}"))),
+        }
+    }
+    None
+}
+
+async fn execute_unavailable_stub(
+    registry: &Registry,
+    stub: Arc<dyn Tool>,
+    call: &ToolCall,
+    ctx: &ToolContext,
+) -> ToolOutput {
+    if let Some(denied) = run_stub_before_interceptors(registry, call, ctx).await {
+        return denied;
+    }
+    let output = match stub.run(call.clone(), ctx.clone()).await {
+        Ok(output) => output,
+        Err(error) => error_output(error.to_string()),
+    };
+    run_after_interceptors(registry, true, call, output, ctx).await
+}
+
 async fn execute_inner(
     registry: &Registry,
     scheduler: &ToolScheduler,
+    stubs: Option<&StubResolver>,
+    tool_override: Option<Arc<dyn Tool>>,
     mut call: ToolCall,
-    ctx: ToolContext,
+    mut ctx: ToolContext,
 ) -> ToolOutput {
+    let resolved = if let Some(tool) = tool_override {
+        ResolvedTool::Live(tool)
+    } else {
+        let live = registry.tools().get(&call.name);
+        match stubs {
+            Some(resolver) => resolver.resolve(&call.name, live),
+            None => match live {
+                Some(tool) => ResolvedTool::Live(tool),
+                None => ResolvedTool::Missing,
+            },
+        }
+    };
+    let resolved_tool = match resolved {
+        ResolvedTool::Stub(stub) => {
+            return execute_unavailable_stub(registry, stub, &call, &ctx).await;
+        }
+        ResolvedTool::Live(tool) => Some(tool),
+        ResolvedTool::Missing => None,
+    };
+    if let (Some(tool), Some(inner)) = (&resolved_tool, ctx.invoker.take()) {
+        ctx.invoker = Some(Arc::new(PinnedInvoker {
+            pinned_name: call.name.clone(),
+            pinned_tool: Arc::clone(tool),
+            inner,
+        }));
+    }
     // Policies inspect coerced arguments whenever the original call is valid.
-    if let Ok(arguments) = validation::validate(registry.tools(), &call) {
+    if let Some(tool) = &resolved_tool
+        && let Ok(arguments) = validation::validate_tool(tool.as_ref(), &call)
+    {
         call.arguments = arguments;
     }
-    let delegated = registry
-        .tools()
-        .get(&call.name)
+    let delegated = resolved_tool
+        .as_ref()
         .is_some_and(|tool| tool.concurrency(&call.arguments) == Concurrency::Delegated);
     for registration in registry.interceptors() {
         if delegated && registration.interceptor.stage() == InterceptorStage::Policy {
@@ -171,58 +403,47 @@ async fn execute_inner(
             registration.interceptor.before(&call, ctx)
         })
         .await
+        .into_result()
         {
-            Ok(Ok(BeforeToolCall::Allow)) => {}
-            Ok(Ok(BeforeToolCall::Deny(message))) => return error_output(message),
-            Ok(Ok(BeforeToolCall::Rewrite(arguments))) => {
+            Ok(BeforeToolCall::Allow) => {}
+            Ok(BeforeToolCall::Deny(message)) => return error_output(message),
+            Ok(BeforeToolCall::Rewrite(arguments)) => {
                 call.arguments = arguments;
-                match validation::validate(registry.tools(), &call) {
+                let validation = match &resolved_tool {
+                    Some(tool) => validation::validate_tool(tool.as_ref(), &call),
+                    None => Err(format!("Tool {} not found", call.name)),
+                };
+                match validation {
                     Ok(arguments) => call.arguments = arguments,
                     Err(error) => return error_output(error),
                 }
             }
-            Ok(Err(error)) | Err(error) => {
+            Err(error) => {
                 return error_output(format!("Tool interceptor failed: {error}"));
             }
         }
     }
-    let mut output = match validation::validate(registry.tools(), &call) {
-        Err(error) => error_output(error),
-        Ok(arguments) => {
-            call.arguments = arguments;
-            match scheduler
-                .run_batch(registry.tools(), vec![call.clone()], ctx.clone())
-                .await
-                .pop()
-            {
-                Some(Ok(output)) => output,
-                Some(Err(error)) => error_output(error.to_string()),
-                None => error_output("missing tool result"),
+    let output = match &resolved_tool {
+        None => error_output(format!("Tool {} not found", call.name)),
+        Some(tool) => match validation::validate_tool(tool.as_ref(), &call) {
+            Err(error) => error_output(error),
+            Ok(arguments) => {
+                call.arguments = arguments;
+                if let Err(error) = tool.verify_dispatch() {
+                    error_output(error.to_string())
+                } else {
+                    match scheduler
+                        .run_resolved(Arc::clone(tool), call.clone(), ctx.clone())
+                        .await
+                    {
+                        Ok(output) => output,
+                        Err(error) => error_output(error.to_string()),
+                    }
+                }
             }
-        }
+        },
     };
-    // Preserve the tool's settled cancellation result; callbacks cannot run
-    // with a cancelled context and would replace it with a generic error.
-    if ctx.cancel.is_cancelled() {
-        return output;
-    }
-    for registration in registry.interceptors() {
-        if delegated && registration.interceptor.stage() == InterceptorStage::Policy {
-            continue;
-        }
-        match bounded(registration, &ctx, |ctx| {
-            registration.interceptor.after(&call, &output, ctx)
-        })
-        .await
-        {
-            Ok(Ok(Some(replacement))) => output = replacement,
-            Ok(Ok(None)) => {}
-            Ok(Err(error)) | Err(error) => {
-                return error_output(format!("Tool interceptor failed: {error}"));
-            }
-        }
-    }
-    output
+    run_after_interceptors(registry, delegated, &call, output, &ctx).await
 }
 
 #[cfg(test)]

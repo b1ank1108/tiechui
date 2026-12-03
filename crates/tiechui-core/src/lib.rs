@@ -16,6 +16,7 @@ mod runtime;
 mod state;
 mod stream;
 pub mod textgen;
+mod tool_window;
 mod turn;
 mod validation;
 
@@ -51,6 +52,23 @@ use tokio_util::sync::CancellationToken;
 /// Fragment order and all fragment bytes are caller-owned and retained verbatim.
 pub fn assemble_system_prompt(fragments: &[String]) -> String {
     fragments.join("\n\n")
+}
+
+fn extract_selected_skill_blocks(system: &str) -> Vec<String> {
+    const OPEN: &str = "<selected_skill ";
+    const CLOSE: &str = "</selected_skill>";
+    let mut blocks = Vec::new();
+    let mut rest = system;
+    while let Some(start) = rest.find(OPEN) {
+        let after = &rest[start..];
+        let Some(end) = after.find(CLOSE) else {
+            break;
+        };
+        let block_end = end + CLOSE.len();
+        blocks.push(after[..block_end].to_owned());
+        rest = &after[block_end..];
+    }
+    blocks
 }
 
 pub struct SessionConfig {
@@ -118,6 +136,13 @@ struct PreparedRequest {
     pub meta: estimate::UsageAnchorMeta,
 }
 
+#[derive(Clone)]
+struct CommittedRequestPrefix {
+    model: ModelRef,
+    system: Option<Message>,
+    tools: Vec<tiechui_model::ToolSpec>,
+}
+
 /// All mutable session and turn state lives in this task. Worker callbacks carry epochs.
 pub struct SessionActor {
     published_resources: std::sync::Mutex<Option<Vec<tiechui_protocol::Resource>>>,
@@ -140,6 +165,11 @@ pub struct SessionActor {
     excluded: HashSet<String>,
     system: String,
     system_fragments: Vec<tiechui_plugin_api::PromptFragment>,
+    system_stale: bool,
+    last_turn_input: Option<TurnInput>,
+    preserved_retry_selected_skills: Vec<String>,
+    staged_prefix: Option<CommittedRequestPrefix>,
+    last_committed_prefix: Option<CommittedRequestPrefix>,
     last_request: Option<tiechui_plugin_api::RequestObservation>,
     request_meta: estimate::UsageAnchorMeta,
     usage_prefixes: VecDeque<(String, estimate::UsageAnchorMeta)>,
@@ -189,6 +219,7 @@ pub struct SessionActor {
     last_wire_request: Option<Arc<actors::WireRequest>>,
     overrides: actors::ActorOverrides,
     media_cache: Arc<media_retry::RejectedMediaCache>,
+    tool_window: tool_window::ToolWindow,
 }
 
 impl SessionActor {
@@ -254,7 +285,7 @@ impl SessionActor {
         let inbox = config.interactions.take();
         let epoch = config.epoch;
         let sequence = store.entries().len() as u64;
-        let actor = Self {
+        let mut actor = Self {
             published_resources: std::sync::Mutex::new(None),
             branch_view_cache: std::sync::Mutex::new(None),
             cached_projection: None,
@@ -264,6 +295,11 @@ impl SessionActor {
             thinking: config.thinking,
             system: String::new(),
             system_fragments: vec![],
+            system_stale: false,
+            last_turn_input: None,
+            preserved_retry_selected_skills: vec![],
+            staged_prefix: None,
+            last_committed_prefix: None,
             last_request: None,
             request_meta: estimate::UsageAnchorMeta::default(),
             usage_prefixes: VecDeque::new(),
@@ -322,7 +358,9 @@ impl SessionActor {
                 .clone()
                 .unwrap_or_else(media_retry::process_cache),
             overrides,
+            tool_window: tool_window::ToolWindow::default(),
         };
+        actor.sync_inherited_tool_window();
         (actor, submissions, receiver, state)
     }
 
@@ -659,6 +697,7 @@ impl SessionActor {
         let mut retry_notification = None;
         let mut retry_system = String::new();
         let mut retry_context = Vec::new();
+        let mut retry_input: Option<Vec<InputContent>> = None;
         for entry in path {
             match &entry.kind {
                 EntryKind::Custom { kind, data } if kind == "request_recovery" => {
@@ -671,8 +710,14 @@ impl SessionActor {
                         .flatten()
                         .filter_map(|value| value.as_str().map(str::to_owned))
                         .collect();
+                    retry_input = data
+                        .get("input")
+                        .and_then(|value| serde_json::from_value(value.clone()).ok());
                 }
-                EntryKind::Message { .. } | EntryKind::Compaction { .. } => retry_available = false,
+                EntryKind::Message { .. } | EntryKind::Compaction { .. } => {
+                    retry_available = false;
+                    retry_input = None;
+                }
                 _ => {}
             }
             match &entry.kind {
@@ -719,6 +764,7 @@ impl SessionActor {
                 replace_usage(&mut total, previous, *usage);
             }
         }
+        let cwd = PathBuf::from(&store.header().cwd);
         self.thinking = clamp(thinking, &self.levels(&model));
         self.requested = thinking;
         self.model = model;
@@ -727,8 +773,17 @@ impl SessionActor {
         self.notification_turn = retry_notification.filter(|_| retry_available);
         self.retry_available = retry_available;
         if retry_available {
+            self.last_turn_input = retry_input.map(|content| TurnInput { cwd, content });
+            self.preserved_retry_selected_skills = if self.last_turn_input.is_none() {
+                extract_selected_skill_blocks(&retry_system)
+            } else {
+                Vec::new()
+            };
             self.system = retry_system;
             self.turn_context = retry_context;
+        } else {
+            self.last_turn_input = None;
+            self.preserved_retry_selected_skills.clear();
         }
         self.total = total;
         self.turn_total = Usage::default();
@@ -817,6 +872,7 @@ impl SessionActor {
         self.publish_thread(false);
         self.runtime(tiechui_plugin_api::RuntimeEvent::Restore { navigation: false })
             .await?;
+        self.sync_prefix_window(false).await?;
         self.inherit_runtime().await?;
         self.emit(EventKind::RetryAvailable {
             available: self.retry_available,
@@ -998,12 +1054,16 @@ impl SessionActor {
                         model: model.clone(),
                     })
                     .await?;
-                    if self.model != model {
+                    let changed = self.model != model;
+                    if changed {
                         self.cached_projection = None;
                     }
                     self.model = model;
                     self.last_request = None;
                     self.thinking = clamp(self.requested, &self.levels(&self.model));
+                    if changed {
+                        self.notify_prefix_window_reset("model_change").await?;
+                    }
                     self.publish_session();
                 } else {
                     self.emit(EventKind::Error {
@@ -1136,11 +1196,16 @@ impl SessionActor {
         self.command_cancel.cancel();
         self.command_cancel = self.shutdown.child_token();
         self.last_request = None;
+        self.staged_prefix = None;
+        self.last_committed_prefix = None;
         self.cached_projection = None;
         self.cache_touch.clear();
         self.clear_fork_snapshot();
         self.invalidate_branch_view();
         self.system_fragments.clear();
+        self.system_stale = self.overrides.system.is_none();
+        self.last_turn_input = None;
+        self.preserved_retry_selected_skills.clear();
         let shown = self.shown();
         self.prompts.clear();
         self.publish_prompts(shown);
@@ -1157,6 +1222,7 @@ impl SessionActor {
         self.publish_thread(replay);
         self.runtime(tiechui_plugin_api::RuntimeEvent::Restore { navigation: replay })
             .await?;
+        self.sync_prefix_window(replay).await?;
         self.emit(EventKind::RetryAvailable {
             available: self.retry_available,
         });
@@ -1467,31 +1533,16 @@ impl SessionActor {
                 return Ok(false);
             }
             self.turn_context.extend(outcome.context);
+            self.preserved_retry_selected_skills.clear();
             if self.overrides.system.is_none() {
                 let input = TurnInput {
                     cwd: PathBuf::from(&self.store()?.header().cwd),
                     content: content.clone(),
                 };
-                let registry = self.registry.clone();
-                let cancel = self.cancel.clone();
-                let system = self.drive(async move {
-                    let mut fragments = Vec::new();
-                    let mut descriptions = Vec::new();
-                    for provider in registry.context_providers() {
-                        let contribution = tokio::select! {
-                            biased;
-                            _ = cancel.cancelled() => return Err("Operation aborted".to_owned()),
-                            result = provider.fragments(&input, cancel.clone()) => result.map_err(|e| e.to_string())?,
-                        };
-                        descriptions.extend(provider.describe(&contribution));
-                        fragments.extend(contribution);
-                    }
-                    Ok((assemble_system_prompt(&fragments), descriptions))
-                }).await?;
-                if self.cancel.is_cancelled() {
+                self.last_turn_input = Some(input.clone());
+                if !self.rebuild_system_prompt(input).await? {
                     return Ok(false);
                 }
-                (self.system, self.system_fragments) = system?;
             }
             if let Some(input) = automatic {
                 self.automatic_user(input, content).await?;
@@ -1559,6 +1610,9 @@ impl SessionActor {
         });
         if let Some(anchor) = &self.notification_turn {
             data["notification_turn"] = anchor.clone().into();
+        }
+        if let Some(input) = &self.last_turn_input {
+            data["input"] = serde_json::to_value(&input.content).map_err(|e| e.to_string())?;
         }
         self.append(EntryKind::Custom {
             kind: "request_recovery".into(),
@@ -2017,9 +2071,10 @@ impl SessionActor {
         &mut self,
         now: std::time::Instant,
         allow_project: bool,
+        mode: tool_window::WindowMode,
     ) -> Result<PreparedRequest, String> {
         let model = self.model.clone();
-        self.prepare_request_view_for_model(now, allow_project, &model)
+        self.prepare_request_view_for_model(now, allow_project, &model, mode)
             .await
     }
 
@@ -2028,10 +2083,24 @@ impl SessionActor {
         now: std::time::Instant,
         allow_project: bool,
         target_model: &ModelRef,
+        mode: tool_window::WindowMode,
+    ) -> Result<PreparedRequest, String> {
+        let tools = self.visible_tools_with_mode(target_model, mode)?;
+        let system = self.system_message();
+        self.assemble_request_view_for_model(now, allow_project, target_model, mode, tools, system)
+            .await
+    }
+
+    async fn assemble_request_view_for_model(
+        &mut self,
+        now: std::time::Instant,
+        allow_project: bool,
+        target_model: &ModelRef,
+        mode: tool_window::WindowMode,
+        tools: Vec<tiechui_model::ToolSpec>,
+        system: Option<Message>,
     ) -> Result<PreparedRequest, String> {
         let provider = self.config.providers.get(&target_model.provider).cloned();
-        let tools = self.visible_tools();
-        let system = self.system_message();
         let assembled_system = system.is_some();
         let wire_system = system
             .as_ref()
@@ -2067,11 +2136,7 @@ impl SessionActor {
         let prefix_tokens = tiechui_providers::estimate::input(system.as_slice(), &tools);
         messages.splice(0..0, system);
         let durable = messages.len();
-        messages.extend(temporary);
-        messages.extend(self.turn_context_message());
-        for extension in self.registry.runtime_extensions() {
-            messages.extend(extension.messages());
-        }
+        self.append_temporary_tail(&mut messages, temporary, mode);
         let temporary_tail = messages.len() - durable;
         let prefix = inspection::prefix(&messages, &tools);
         let durable_hash = estimate::messages_hash(&messages[..durable]);
@@ -2127,16 +2192,28 @@ impl SessionActor {
             .request_attempt(now, &mut media_fallback, false, false)
             .await?;
         let result = match outcome {
-            stream::RequestOutcome::Finished(reason) => Ok(reason),
-            stream::RequestOutcome::LoopDetected(trip) => Err(provider_error(
-                ErrorKind::InvalidRequest,
-                &trip.error_message(),
-            )),
-            stream::RequestOutcome::BudgetTimeout => Err(provider_error(
-                ErrorKind::Cancelled,
-                "turn duration budget exceeded",
-            )),
-            stream::RequestOutcome::Error(error) => Err(error),
+            stream::RequestOutcome::Finished(reason) => {
+                self.commit_staged_prefix_windows().await?;
+                Ok(reason)
+            }
+            stream::RequestOutcome::LoopDetected(trip) => {
+                self.discard_staged_prefix_windows().await?;
+                Err(provider_error(
+                    ErrorKind::InvalidRequest,
+                    &trip.error_message(),
+                ))
+            }
+            stream::RequestOutcome::BudgetTimeout => {
+                self.discard_staged_prefix_windows().await?;
+                Err(provider_error(
+                    ErrorKind::Cancelled,
+                    "turn duration budget exceeded",
+                ))
+            }
+            stream::RequestOutcome::Error(error) => {
+                self.discard_staged_prefix_windows().await?;
+                Err(error)
+            }
         };
         Ok((
             output.message,
@@ -2246,9 +2323,26 @@ impl SessionActor {
                 "unknown provider",
             )));
         };
+        if !self.stage_prefix_windows().await? {
+            self.discard_staged_prefix_windows().await?;
+            return Ok(Err(provider_error(
+                ErrorKind::Cancelled,
+                "request cancelled",
+            )));
+        }
         let mut view = self
-            .prepare_request_view_for_model(now, true, requested_model)
+            .prepare_request_view_for_model(
+                now,
+                true,
+                requested_model,
+                tool_window::WindowMode::Stage,
+            )
             .await?;
+        self.staged_prefix = Some(CommittedRequestPrefix {
+            model: requested_model.clone(),
+            system: view.assembled_system.then(|| view.messages[0].clone()),
+            tools: view.tools.clone(),
+        });
         let durable_prefix = self
             .can_capture_fork_snapshot()
             .then(|| view.messages[usize::from(view.assembled_system)..view.durable].to_vec());
@@ -2712,10 +2806,17 @@ impl SessionActor {
         }
         let registry = self.registry.clone();
         let scheduler = self.scheduler.clone();
+        let stub_resolver = self.tool_window.stub_resolver();
         let mut results = self
             .drive(async move {
                 futures::future::join_all(ready.into_iter().map(|call| {
-                    interception::execute_call(&registry, &scheduler, call, ctx.clone())
+                    interception::execute_call_with_stubs(
+                        &registry,
+                        &scheduler,
+                        Some(&stub_resolver),
+                        call,
+                        ctx.clone(),
+                    )
                 }))
                 .await
             })
@@ -2777,8 +2878,191 @@ impl SessionActor {
                     },
                     model: self.model.clone(),
                     thinking: self.thinking,
+                    frozen_tool_window: self.tool_window.frozen_snapshot(),
                 }));
         }
+    }
+
+    fn latest_compaction_id(&self) -> Result<Option<String>, String> {
+        let store = self.store()?;
+        let leaf = store.current_leaf().unwrap_or(&store.header().id);
+        let path = store.path_to_root(leaf).map_err(|e| e.to_string())?;
+        Ok(path
+            .into_iter()
+            .rev()
+            .find(|entry| matches!(entry.kind, EntryKind::Compaction { .. }))
+            .map(|entry| entry.id.clone()))
+    }
+
+    fn prefix_window_payload(
+        &self,
+        reason: Option<&str>,
+        navigation: Option<bool>,
+    ) -> Result<serde_json::Value, String> {
+        let mut map = serde_json::Map::new();
+        if let Some(reason) = reason {
+            map.insert("reason".into(), serde_json::json!(reason));
+        }
+        if let Some(navigation) = navigation {
+            map.insert("navigation".into(), serde_json::json!(navigation));
+        }
+        map.insert(
+            "is_child".into(),
+            serde_json::json!(self.overrides.is_child),
+        );
+        map.insert("provider".into(), serde_json::json!(self.model.provider));
+        map.insert("model".into(), serde_json::json!(self.model.model.0));
+        map.insert(
+            "context_window".into(),
+            serde_json::json!(self.model_info(&self.model).context_window),
+        );
+        map.insert(
+            "compaction_id".into(),
+            serde_json::json!(self.latest_compaction_id()?),
+        );
+        Ok(serde_json::Value::Object(map))
+    }
+
+    fn tool_window_anchor_for_model(
+        &self,
+        target_model: &ModelRef,
+    ) -> Result<tool_window::ToolWindowAnchor, String> {
+        let context_window = self.model_info(target_model).context_window;
+        Ok(tool_window::ToolWindowAnchor {
+            compaction_id: self.latest_compaction_id()?,
+            provider: Some(target_model.provider.clone()),
+            model: Some(target_model.model.0.clone()),
+            context_window: (context_window > 0).then_some(context_window),
+        })
+    }
+
+    pub(crate) async fn notify_prefix_window_reset(&mut self, reason: &str) -> Result<(), String> {
+        let anchor = self.tool_window_anchor_for_model(&self.model)?;
+        self.tool_window.on_reset(anchor);
+        self.staged_prefix = None;
+        if reason == "model_change" {
+            self.last_committed_prefix = None;
+        }
+        let data = self.prefix_window_payload(Some(reason), None)?;
+        self.runtime(tiechui_plugin_api::RuntimeEvent::Extension {
+            name: "runtime.prefix_window_reset".into(),
+            data,
+        })
+        .await?;
+        if self.overrides.system.is_none() {
+            self.system_stale = true;
+        }
+        Ok(())
+    }
+
+    async fn stage_prefix_windows(&mut self) -> Result<bool, String> {
+        if self.system_stale && self.overrides.system.is_none() {
+            let input = self.last_turn_input.clone().unwrap_or(TurnInput {
+                cwd: PathBuf::from(&self.store()?.header().cwd),
+                content: vec![],
+            });
+            if !self.rebuild_system_prompt(input).await? {
+                return Ok(false);
+            }
+        }
+        let data = self.prefix_window_payload(None, None)?;
+        self.runtime(tiechui_plugin_api::RuntimeEvent::Extension {
+            name: "runtime.prefix_window_stage".into(),
+            data,
+        })
+        .await?;
+        Ok(true)
+    }
+
+    async fn commit_staged_prefix_windows(&mut self) -> Result<(), String> {
+        self.tool_window.commit_staged(self.registry.presentation());
+        let data = self.prefix_window_payload(None, None)?;
+        self.runtime(tiechui_plugin_api::RuntimeEvent::Extension {
+            name: "runtime.prefix_window_commit".into(),
+            data,
+        })
+        .await?;
+        if let Some(prefix) = self.staged_prefix.take() {
+            self.last_committed_prefix = Some(prefix);
+        }
+        Ok(())
+    }
+
+    async fn discard_staged_prefix_windows(&mut self) -> Result<(), String> {
+        self.tool_window.discard_staged();
+        self.staged_prefix = None;
+        let data = self.prefix_window_payload(None, None)?;
+        self.runtime(tiechui_plugin_api::RuntimeEvent::Extension {
+            name: "runtime.prefix_window_discard".into(),
+            data,
+        })
+        .await?;
+        if self.overrides.system.is_none() {
+            self.system_stale = true;
+        }
+        Ok(())
+    }
+
+    fn sync_inherited_tool_window(&mut self) {
+        let Some(inherited) = self.overrides.tools.as_deref() else {
+            return;
+        };
+        let callable = self.registry.tools().callable();
+        self.tool_window.seed_from_inherited_specs(
+            inherited,
+            self.overrides.frozen_tool_window.as_ref(),
+            &self.overrides.tool_identities,
+            &callable,
+            self.registry.presentation(),
+        );
+    }
+
+    async fn sync_prefix_window(&mut self, navigation: bool) -> Result<(), String> {
+        if self.overrides.tools.is_some() {
+            self.sync_inherited_tool_window();
+        } else {
+            let anchor = self.tool_window_anchor_for_model(&self.model)?;
+            self.tool_window.on_sync(navigation, anchor);
+        }
+        let data = self.prefix_window_payload(None, Some(navigation))?;
+        self.runtime(tiechui_plugin_api::RuntimeEvent::Extension {
+            name: "runtime.prefix_window_sync".into(),
+            data,
+        })
+        .await
+    }
+
+    async fn rebuild_system_prompt(&mut self, input: TurnInput) -> Result<bool, String> {
+        let registry = self.registry.clone();
+        let cancel = self.cancel.clone();
+        let preserved = self.preserved_retry_selected_skills.clone();
+        let system = self
+            .drive(async move {
+                let mut fragments = Vec::new();
+                let mut descriptions = Vec::new();
+                for provider in registry.context_providers() {
+                    let contribution = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Err("Operation aborted".to_owned()),
+                        result = provider.fragments(&input, cancel.clone()) => result.map_err(|e| e.to_string())?,
+                    };
+                    descriptions.extend(provider.describe(&contribution));
+                    fragments.extend(contribution);
+                }
+                for block in preserved {
+                    if !fragments.iter().any(|existing| existing == &block) {
+                        fragments.push(block);
+                    }
+                }
+                Ok((assemble_system_prompt(&fragments), descriptions))
+            })
+            .await?;
+        if self.cancel.is_cancelled() {
+            return Ok(false);
+        }
+        (self.system, self.system_fragments) = system?;
+        self.system_stale = false;
+        Ok(true)
     }
 
     /// The next request's system message, absent when every fragment is empty.
@@ -2808,6 +3092,24 @@ impl SessionActor {
         })
     }
 
+    fn append_temporary_tail(
+        &self,
+        messages: &mut Vec<Message>,
+        temporary: Vec<Message>,
+        mode: tool_window::WindowMode,
+    ) {
+        messages.extend(temporary);
+        messages.extend(self.turn_context_message());
+        for extension in self.registry.runtime_extensions() {
+            messages.extend(extension.messages());
+        }
+        if mode == tool_window::WindowMode::Stage
+            && let Some(notice) = self.tool_window.pending_notice_message()
+        {
+            messages.push(notice);
+        }
+    }
+
     fn turn_context_message(&self) -> Option<Message> {
         let fragments: Vec<_> = self
             .turn_context
@@ -2828,18 +3130,62 @@ impl SessionActor {
             return tools.clone();
         }
         let callable = self.registry.tools().callable();
-        let mut specs = match self.registry.presentation() {
-            Some(presentation) => presentation.present(tiechui_plugin_api::PresentationContext {
-                tools: callable.clone(),
-                window: self.model_info(&self.model).context_window,
-                estimate_tools: |tools| tiechui_providers::estimate::input(&[], tools),
-            }),
-            None => callable.iter().map(|tool| tool.spec().clone()).collect(),
-        };
-        for transform in self.registry.tool_transforms() {
-            transform.transform(&callable, &mut specs);
+        let reserve_gateways = self.registry.tools().has_sources();
+        let window = self.model_info(&self.model).context_window;
+        self.tool_window.read_only_specs(
+            &callable,
+            self.registry.presentation(),
+            self.registry.tool_transforms(),
+            window,
+            reserve_gateways,
+        )
+    }
+
+    fn visible_tools_with_mode(
+        &mut self,
+        target_model: &ModelRef,
+        mode: tool_window::WindowMode,
+    ) -> Result<Vec<tiechui_model::ToolSpec>, String> {
+        if let Some(tools) = self.overrides.tools.clone() {
+            if mode == tool_window::WindowMode::Stage {
+                self.sync_inherited_tool_window();
+            }
+            return Ok(tools);
         }
-        specs
+        let callable = self.registry.tools().callable();
+        let reserve_gateways = self.registry.tools().has_sources();
+        let window = self.model_info(target_model).context_window;
+        match mode {
+            tool_window::WindowMode::ReadOnly => Ok(self.tool_window.read_only_specs(
+                &callable,
+                self.registry.presentation(),
+                self.registry.tool_transforms(),
+                window,
+                reserve_gateways,
+            )),
+            tool_window::WindowMode::Preview => {
+                let anchor = self.tool_window_anchor_for_model(target_model)?;
+                Ok(self.tool_window.preview_specs(
+                    &callable,
+                    self.registry.presentation(),
+                    self.registry.tool_transforms(),
+                    &anchor,
+                    window,
+                    reserve_gateways,
+                ))
+            }
+            tool_window::WindowMode::Stage => {
+                let anchor = self.tool_window_anchor_for_model(target_model)?;
+                Ok(self.tool_window.stage_turn(
+                    &callable,
+                    self.registry.presentation(),
+                    self.registry.tool_transforms(),
+                    anchor,
+                    window,
+                    reserve_gateways,
+                ))
+            }
+        }
     }
 
     /// The active turn's tool context and the receiver of entries its tools append.
@@ -2858,16 +3204,19 @@ impl SessionActor {
         let updates = self.updates_tx.clone();
         let (entries_tx, entries) = mpsc::unbounded_channel::<tiechui_tools::CustomSessionEntry>();
         let ctx = ToolContext {
-            invoker: Some(Arc::new(interception::Invoker {
-                registry: self.registry.clone(),
-                scheduler: self.scheduler.clone(),
-                model: self
-                    .config
-                    .providers
-                    .get(&self.model.provider)
-                    .map(|provider| (self.model.model.clone(), provider.clone())),
-                providers: self.config.providers.clone(),
-                session_path: Some(self.store()?.path().to_path_buf()),
+            invoker: Some(Arc::new(interception::SessionInvoker {
+                inner: interception::Invoker {
+                    registry: self.registry.clone(),
+                    scheduler: self.scheduler.clone(),
+                    model: self
+                        .config
+                        .providers
+                        .get(&self.model.provider)
+                        .map(|provider| (self.model.model.clone(), provider.clone())),
+                    providers: self.config.providers.clone(),
+                    session_path: Some(self.store()?.path().to_path_buf()),
+                },
+                stub_resolver: self.tool_window.stub_resolver(),
             })),
             branch: Arc::new(self.branch_view()?.entries.to_vec()),
             parent_session: self.store()?.header().parent_session.clone(),
@@ -3382,5 +3731,7 @@ fn item_id(item: &KnownItem) -> ItemId {
     }
 }
 
+#[cfg(test)]
+mod prefix_window_tests;
 #[cfg(test)]
 mod tests;

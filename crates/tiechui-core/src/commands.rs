@@ -14,6 +14,12 @@ pub(super) enum Request {
     Apply(SessionEffect, oneshot::Sender<Result<(), ToolError>>),
 }
 
+struct SideToolView {
+    visible_names: HashSet<String>,
+    isolated_search: Option<Arc<dyn tiechui_tools::Tool>>,
+    stub_resolver: tool_window::StubResolver,
+}
+
 struct Host {
     tx: mpsc::UnboundedSender<Request>,
     current: std::sync::Mutex<Option<ApprovalId>>,
@@ -25,6 +31,7 @@ struct Host {
     branch: BranchView,
     session_path: Option<PathBuf>,
     lifetime: CancellationToken,
+    side_tools: std::sync::Mutex<Option<SideToolView>>,
 }
 fn scope_turn_id(scope: &str) -> String {
     if scope.starts_with("side-") {
@@ -68,7 +75,42 @@ impl Drop for Withdraw {
 #[async_trait]
 impl CommandHost for Host {
     fn tool_specs(&self) -> Vec<tiechui_model::ToolSpec> {
-        self.registry.tools().specs()
+        let callable = self.registry.tools().callable();
+        let window = self
+            .model
+            .as_ref()
+            .map(|m| m.model.context_window)
+            .unwrap_or(0);
+        let specs = tool_window::compute_live_specs(
+            &callable,
+            self.registry.presentation(),
+            self.registry.tool_transforms(),
+            window,
+            false,
+        );
+        let enabled = tool_window::has_gateways(&specs);
+        let isolated_search = self.registry.presentation().and_then(|presentation| {
+            presentation.isolated_search_tool(tiechui_plugin_api::PresentationSync {
+                tools: callable.clone(),
+                visible: specs.clone(),
+                enabled,
+            })
+        });
+        let mut side_window = tool_window::ToolWindow::default();
+        side_window.seed_from_inherited_specs(
+            &specs,
+            None,
+            &std::collections::BTreeMap::new(),
+            &callable,
+            None,
+        );
+        let visible_names = specs.iter().map(|spec| spec.name.clone()).collect();
+        *self.side_tools.lock().unwrap_or_else(|e| e.into_inner()) = Some(SideToolView {
+            visible_names,
+            isolated_search,
+            stub_resolver: side_window.stub_resolver(),
+        });
+        specs
     }
     async fn execute_tool(
         &self,
@@ -80,16 +122,36 @@ impl CommandHost for Host {
             return Err(ToolError("Operation aborted".into()));
         }
         call.id = format!("command-{scope}-{}", call.id);
+        let (tool_override, stub_resolver) = {
+            let guard = self.side_tools.lock().unwrap_or_else(|e| e.into_inner());
+            match guard.as_ref() {
+                Some(view) => {
+                    let override_tool = (call.name == "tool_search")
+                        .then(|| view.isolated_search.clone())
+                        .flatten();
+                    (override_tool, Some(view.stub_resolver.clone()))
+                }
+                None => (None, None),
+            }
+        };
         let tx = self.tx.clone();
         let epoch = self.epoch;
+        let base_invoker = interception::Invoker {
+            registry: self.registry.clone(),
+            scheduler: self.scheduler.clone(),
+            model: None,
+            providers: Default::default(),
+            session_path: self.session_path.clone(),
+        };
+        let invoker: Arc<dyn tiechui_tools::ToolInvoker> = match &stub_resolver {
+            Some(resolver) => Arc::new(interception::SessionInvoker {
+                inner: base_invoker,
+                stub_resolver: resolver.clone(),
+            }),
+            None => Arc::new(base_invoker),
+        };
         let ctx = ToolContext {
-            invoker: Some(Arc::new(interception::Invoker {
-                registry: self.registry.clone(),
-                scheduler: self.scheduler.clone(),
-                model: None,
-                providers: Default::default(),
-                session_path: self.session_path.clone(),
-            })),
+            invoker: Some(invoker),
             branch: Arc::new(self.branch.entries.to_vec()),
             parent_session: self.branch.parent_session.clone(),
             cwd: self.branch.cwd.clone(),
@@ -118,7 +180,14 @@ impl CommandHost for Host {
             },
             origin: Default::default(),
         };
-        let execution = interception::execute_call(&self.registry, &self.scheduler, call, ctx);
+        let execution = interception::execute_call_with_override(
+            &self.registry,
+            &self.scheduler,
+            stub_resolver.as_ref(),
+            tool_override,
+            call,
+            ctx,
+        );
         tokio::pin!(execution);
         tokio::select! {
             biased;
@@ -139,11 +208,18 @@ impl CommandHost for Host {
         request: ModelRequest,
         cancel: CancellationToken,
     ) -> Result<tiechui_plugin_api::ModelStream, ToolError> {
-        if request
-            .tools
-            .iter()
-            .any(|spec| self.registry.tools().get(&spec.name).is_none())
-        {
+        let side_known = self
+            .side_tools
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|view| view.visible_names.clone());
+        if request.tools.iter().any(|spec| {
+            self.registry.tools().get(&spec.name).is_none()
+                && !side_known
+                    .as_ref()
+                    .is_some_and(|known| known.contains(&spec.name))
+        }) {
             return Err(ToolError("Unknown command tool".into()));
         }
         let name = request.model.0.split('/').next().unwrap_or_default();
@@ -507,6 +583,7 @@ impl SessionActor {
             branch: self.branch_view().map_err(ToolError)?,
             session_path,
             lifetime: self.command_cancel.clone(),
+            side_tools: std::sync::Mutex::new(None),
         });
         let session = CommandSession {
             branch: branch.clone(),
@@ -568,6 +645,7 @@ impl SessionActor {
                 branch,
                 session_path,
                 lifetime: self.command_cancel.clone(),
+                side_tools: std::sync::Mutex::new(None),
             }),
         };
         let cancel = self.shutdown.child_token();
