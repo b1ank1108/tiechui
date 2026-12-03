@@ -187,6 +187,33 @@ enum KeyRoute {
     Pass,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ViewportJump {
+    Top,
+    Bottom,
+}
+
+const ALT_SHIFT: KeyModifiers = KeyModifiers::ALT.union(KeyModifiers::SHIFT);
+
+fn is_alt_angle_or_shifted(ch: char, modifiers: KeyModifiers, angle: char, base: char) -> bool {
+    (ch == angle && (modifiers == KeyModifiers::ALT || modifiers == ALT_SHIFT))
+        || (ch == base && modifiers == ALT_SHIFT)
+}
+
+pub(super) fn viewport_jump_key(key: KeyEvent) -> Option<ViewportJump> {
+    match key.code {
+        KeyCode::Home if key.modifiers == KeyModifiers::CONTROL => Some(ViewportJump::Top),
+        KeyCode::End if key.modifiers == KeyModifiers::CONTROL => Some(ViewportJump::Bottom),
+        KeyCode::Char(ch) if is_alt_angle_or_shifted(ch, key.modifiers, '<', ',') => {
+            Some(ViewportJump::Top)
+        }
+        KeyCode::Char(ch) if is_alt_angle_or_shifted(ch, key.modifiers, '>', '.') => {
+            Some(ViewportJump::Bottom)
+        }
+        _ => None,
+    }
+}
+
 fn is_ctrl_b(key: KeyEvent) -> bool {
     key.code == KeyCode::Char('b')
         && key.modifiers.contains(KeyModifiers::CONTROL)
@@ -261,12 +288,17 @@ impl App {
         self.prompt.is_some() && front.coexists_with(PanelSlot::Prompt)
     }
 
+    pub(super) fn has_inline_popup(&self) -> bool {
+        self.menu.is_some()
+            || self.arg_menu.is_some()
+            || self.mention.is_some()
+            || self.resource_picker.is_some()
+    }
+
     pub(super) fn has_modal_overlay(&self) -> bool {
         PANEL_RULES.iter().any(|rule| (rule.is_flag_set)(self))
             || self.help
-            || self.menu.is_some()
-            || self.arg_menu.is_some()
-            || self.mention.is_some()
+            || self.has_inline_popup()
     }
 
     pub(super) fn blocks_background_turns(&self) -> bool {
@@ -299,31 +331,43 @@ impl App {
         key: KeyEvent,
         now: Instant,
     ) -> bool {
-        let guarded_steer = self.running() && self.steer_interrupt_guard_active(now);
-        let interrupt_key = key.code == KeyCode::Esc
-            || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL));
-        !modal && !selecting && self.goal_status.is_some() && !guarded_steer && interrupt_key
+        if modal || selecting || self.goal_status.is_none() {
+            return false;
+        }
+        if self.running() && self.steer_interrupt_guard_active(now) {
+            return false;
+        }
+        if key.code == KeyCode::Esc {
+            return !self.fullscreen || self.main_view.following();
+        }
+        key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL)
     }
 
     pub(super) fn dispatch_with_alt_escape(
         &mut self,
         key: KeyEvent,
         ready: bool,
+        escape_pending: bool,
         now: Instant,
     ) -> Exit {
         if key.code == KeyCode::Esc && key.modifiers == KeyModifiers::ALT {
             let plain_escape = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
-            let exit = self.key_inner(plain_escape, now);
+            let exit = self.dispatch_key_pipeline(plain_escape, false, now);
             if ready {
-                return self.key_inner(plain_escape, now);
+                return self.dispatch_key_pipeline(plain_escape, false, now);
             }
             return exit;
         }
-        self.key_inner(key, now)
+        self.dispatch_key_pipeline(key, escape_pending, now)
     }
 
     /// Unified key-dispatch pipeline with uniform up-front `KeyEventKind::Release` filtering.
-    pub(super) fn dispatch_key_pipeline(&mut self, key: KeyEvent, now: Instant) -> Exit {
+    pub(super) fn dispatch_key_pipeline(
+        &mut self,
+        key: KeyEvent,
+        escape_pending: bool,
+        now: Instant,
+    ) -> Exit {
         if key.kind == KeyEventKind::Release {
             return Exit::Running;
         }
@@ -335,7 +379,9 @@ impl App {
             self.flush_and_clear_paste_burst();
             return (rule.dispatch)(self, key, now);
         }
-        if let KeyRoute::Handled(exit) = self.try_viewport_or_panel_shortcut(key) {
+        if let KeyRoute::Handled(exit) =
+            self.try_viewport_or_panel_shortcut(key, escape_pending, now)
+        {
             return exit;
         }
         if let KeyRoute::Handled(exit) = self.try_burst_key(key, now) {
@@ -536,8 +582,15 @@ impl App {
         self.paste_burst.clear_window_after_non_char();
     }
 
-    fn try_viewport_or_panel_shortcut(&mut self, key: KeyEvent) -> KeyRoute {
-        if self.try_main_view_scroll_key(key) || self.try_open_subagents_shortcut(key) {
+    fn try_viewport_or_panel_shortcut(
+        &mut self,
+        key: KeyEvent,
+        escape_pending: bool,
+        now: Instant,
+    ) -> KeyRoute {
+        if self.try_main_view_scroll_key(key, escape_pending, now)
+            || self.try_open_subagents_shortcut(key)
+        {
             return KeyRoute::Handled(Exit::Running);
         }
         if self.side.is_some() && crate::btw::switch_key(key) {
@@ -548,32 +601,63 @@ impl App {
         KeyRoute::Pass
     }
 
-    fn has_inline_popup(&self) -> bool {
-        self.menu.is_some() || self.arg_menu.is_some() || self.mention.is_some()
+    fn main_view_scroll_blocked(&self) -> bool {
+        !self.fullscreen || self.has_inline_popup()
     }
 
-    fn try_main_view_scroll_key(&mut self, key: KeyEvent) -> bool {
-        if !self.fullscreen || self.has_inline_popup() {
+    fn apply_main_view_jump(&mut self, jump: ViewportJump) {
+        self.flush_and_clear_paste_burst();
+        self.armed = None;
+        self.jump = None;
+        match jump {
+            ViewportJump::Top => self.main_view.scroll(isize::MIN),
+            ViewportJump::Bottom => self.follow_main_view(),
+        }
+    }
+
+    fn can_follow_with_key(&self, key: KeyEvent, escape_pending: bool, now: Instant) -> bool {
+        if self.help || self.main_view.following() {
             return false;
         }
-        match key.code {
-            KeyCode::PageUp | KeyCode::PageDown => {
-                self.flush_and_clear_paste_burst();
-                self.main_view.key(key);
-                true
-            }
-            KeyCode::Home | KeyCode::End if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.flush_and_clear_paste_burst();
-                self.main_view.key(key);
-                true
-            }
-            KeyCode::Esc if !self.main_view.following() => {
-                self.flush_and_clear_paste_burst();
-                self.main_view.follow();
-                true
-            }
-            _ => false,
+        key.code == KeyCode::Esc
+            || (key.code == KeyCode::Enter
+                && key.modifiers.is_empty()
+                && !escape_pending
+                && self.composer.is_empty()
+                && !self.paste_burst.is_active()
+                && !self
+                    .paste_burst
+                    .newline_should_insert_instead_of_submit(now))
+    }
+
+    fn try_main_view_scroll_key(
+        &mut self,
+        key: KeyEvent,
+        escape_pending: bool,
+        now: Instant,
+    ) -> bool {
+        if self.main_view_scroll_blocked() {
+            return false;
         }
+        if let Some(jump) = viewport_jump_key(key) {
+            self.apply_main_view_jump(jump);
+            return true;
+        }
+        if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
+            self.flush_and_clear_paste_burst();
+            self.armed = None;
+            self.jump = None;
+            self.main_view.key(key);
+            return true;
+        }
+        if self.can_follow_with_key(key, escape_pending, now) {
+            self.flush_and_clear_paste_burst();
+            self.armed = None;
+            self.jump = None;
+            self.follow_main_view();
+            return true;
+        }
+        false
     }
 
     fn try_open_subagents_shortcut(&mut self, key: KeyEvent) -> bool {
@@ -688,7 +772,7 @@ impl App {
     }
 
     fn try_transient_composer_key(&mut self, key: KeyEvent) -> KeyRoute {
-        if self.try_jump_or_help(key) {
+        if self.try_composer_jump(key) {
             return KeyRoute::Handled(Exit::Running);
         }
         if let Some(exit) = self.menu_key(&key) {
@@ -704,13 +788,16 @@ impl App {
             self.refresh_arg_menu();
             return KeyRoute::Handled(Exit::Running);
         }
+        if self.dismiss_help(key) {
+            return KeyRoute::Handled(Exit::Running);
+        }
         if is_ctrl_b(key) && self.background_foreground_work() {
             return KeyRoute::Handled(Exit::Running);
         }
         KeyRoute::Pass
     }
 
-    fn try_jump_or_help(&mut self, key: KeyEvent) -> bool {
+    fn try_composer_jump(&mut self, key: KeyEvent) -> bool {
         if let Some(forward) = self.jump.take()
             && let KeyCode::Char(target) = key.code
         {
@@ -718,6 +805,10 @@ impl App {
             self.refresh_mention();
             return true;
         }
+        false
+    }
+
+    fn dismiss_help(&mut self, key: KeyEvent) -> bool {
         std::mem::take(&mut self.help) && matches!(key.code, KeyCode::Esc | KeyCode::Char('?'))
     }
 
@@ -1156,5 +1247,414 @@ mod tests {
         assert!(!app.context_open());
         assert!(app.side.is_none());
         assert!(app.prompt.is_none());
+    }
+
+    fn scrolled_app(prefix: &str) -> App {
+        let mut app = test_app();
+        app.resize(80, 16);
+        app.event(Event {
+            submission_id: None,
+            thread_id: ThreadId("t1".into()),
+            epoch: SessionEpoch(0),
+            event: EventKind::ItemCompleted {
+                turn_id: TurnId("turn-1".into()),
+                item: Item::Known(KnownItem::AssistantMessage {
+                    id: ItemId("m1".into()),
+                    text: (0..40).map(|n| format!("{prefix}_{n:02}\n")).collect(),
+                }),
+            },
+        });
+        app.main_frame();
+        app.key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
+        assert!(!app.main_view.following());
+        app
+    }
+
+    #[test]
+    fn empty_plain_enter_does_not_follow_during_double_esc_countdown() {
+        let mut app = scrolled_app("LINE");
+        app.event(Event {
+            submission_id: None,
+            thread_id: ThreadId("t1".into()),
+            epoch: SessionEpoch(0),
+            event: EventKind::CommandsUpdated {
+                commands: vec![CommandInfo {
+                    name: "rewind".into(),
+                    description: "Rewind".into(),
+                    argument_hint: None,
+                    kind: Default::default(),
+                }],
+            },
+        });
+
+        let now = Instant::now();
+        assert!(!app.composer.escape(now));
+        assert!(app.escape_pending());
+
+        app.key_at(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            now + std::time::Duration::from_millis(100),
+        );
+        assert!(!app.escape_pending());
+        assert!(!app.main_view.following());
+
+        app.key_at(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            now + std::time::Duration::from_millis(150),
+        );
+        assert!(app.main_view.following());
+    }
+
+    #[test]
+    fn esc_while_scrolled_away_does_not_interrupt_idle_goal() {
+        let mut app = scrolled_app("GOAL");
+        app.goal_status = Some("Goal running".into());
+
+        app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.main_view.following());
+        assert!(app.take_submissions().is_empty());
+
+        app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(
+            app.take_submissions()
+                .iter()
+                .any(|submission| matches!(submission.op, Op::InterruptIdle))
+        );
+    }
+
+    fn fast_chars(app: &mut App, text: &str, start: Instant) -> Instant {
+        let mut at = start;
+        for ch in text.chars() {
+            app.key_at(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), at);
+            at += std::time::Duration::from_millis(1);
+        }
+        at
+    }
+
+    fn frame_text(app: &mut App) -> String {
+        app.main_frame()
+            .0
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn unbracketed_multiline_paste_while_scrolled_away_keeps_newline_and_stays_scrolled() {
+        let mut app = scrolled_app("PASTE");
+        let t0 = Instant::now();
+        let after_abc = fast_chars(&mut app, "abc", t0);
+        assert!(app.composer.is_empty());
+        assert!(app.has_pending_paste_burst());
+
+        app.key_at(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), after_abc);
+        assert!(!app.main_view.following());
+        let after_def = fast_chars(
+            &mut app,
+            "def",
+            after_abc + std::time::Duration::from_millis(1),
+        );
+        assert!(!app.main_view.following());
+        assert!(app.take_submissions().is_empty());
+
+        let flush_at = after_def + crate::paste_burst::PasteBurst::recommended_active_flush_delay();
+        assert!(app.flush_paste_burst(flush_at));
+        assert!(!app.main_view.following());
+        assert_eq!(app.composer.text(), "abc\ndef");
+
+        app.composer.clear();
+        app.paste_burst.extend_window(flush_at);
+        app.key_at(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            flush_at + std::time::Duration::from_millis(10),
+        );
+        assert!(!app.main_view.following());
+        assert_eq!(app.composer.text(), "\n");
+    }
+
+    #[test]
+    fn viewport_jump_shortcuts_flush_pending_paste_burst() {
+        let mut app = scrolled_app("JUMP");
+        let t0 = Instant::now();
+        let after_abc = fast_chars(&mut app, "abc", t0);
+        assert!(app.has_pending_paste_burst());
+
+        app.key_at(
+            KeyEvent::new(KeyCode::Char('<'), KeyModifiers::ALT),
+            after_abc,
+        );
+        assert!(!app.has_pending_paste_burst());
+        assert_eq!(app.composer.text(), "abc");
+        assert!(!app.main_view.following());
+
+        app.composer.clear();
+        let t1 = t0 + std::time::Duration::from_secs(1);
+        let after_xyz = fast_chars(&mut app, "xyz", t1);
+        assert!(app.has_pending_paste_burst());
+
+        app.key_at(
+            KeyEvent::new(KeyCode::Char('>'), KeyModifiers::ALT),
+            after_xyz,
+        );
+        assert!(!app.has_pending_paste_burst());
+        assert_eq!(app.composer.text(), "xyz");
+        assert!(app.main_view.following());
+    }
+
+    #[test]
+    fn arg_menu_and_resource_picker_hide_follow_pill_and_esc_closes_popup_without_following() {
+        let mut app = scrolled_app("POPUP");
+        app.event(Event {
+            submission_id: None,
+            thread_id: ThreadId("t1".into()),
+            epoch: SessionEpoch(0),
+            event: EventKind::CommandsUpdated {
+                commands: vec![CommandInfo {
+                    name: "permissions".into(),
+                    description: "Permissions".into(),
+                    argument_hint: None,
+                    kind: Default::default(),
+                }],
+            },
+        });
+        let mut at = Instant::now();
+        for ch in "/permissions ".chars() {
+            at += std::time::Duration::from_millis(50);
+            app.key_at(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), at);
+        }
+        assert!(app.arg_menu.is_some());
+        assert!(!app.follow_pill_visible());
+        assert!(!frame_text(&mut app).contains("Back to bottom"));
+
+        app.key_at(
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            at + std::time::Duration::from_millis(50),
+        );
+        assert!(app.arg_menu.is_none());
+        assert!(!app.main_view.following());
+        assert!(app.follow_pill_visible());
+
+        app.composer.clear();
+        app.resource_picker = Some((app.composer.draft(), ResourceKind::Skill));
+        app.mention = None;
+        assert!(app.has_inline_popup());
+        assert!(!app.follow_pill_visible());
+        assert!(!frame_text(&mut app).contains("Back to bottom"));
+
+        app.key_at(
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            at + std::time::Duration::from_millis(100),
+        );
+        assert!(app.resource_picker.is_none());
+        assert!(!app.main_view.following());
+        assert!(app.follow_pill_visible());
+
+        let frame = app.main_frame().0;
+        let pill_row = frame
+            .iter()
+            .position(|line| {
+                line.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+                    .contains("Back to bottom")
+            })
+            .expect("follow pill visible before burst");
+        let t2 = at + std::time::Duration::from_secs(1);
+        let after_slash = fast_chars(&mut app, "/per", t2);
+        let flush_at =
+            after_slash + crate::paste_burst::PasteBurst::recommended_active_flush_delay();
+        assert!(app.flush_paste_burst(flush_at));
+        assert!(app.menu.is_some());
+        assert!(!app.follow_pill_visible());
+        let click = |kind| crossterm::event::MouseEvent {
+            kind,
+            column: 40,
+            row: pill_row as u16,
+            modifiers: KeyModifiers::NONE,
+        };
+        app.mouse(click(crossterm::event::MouseEventKind::Down(
+            crossterm::event::MouseButton::Left,
+        )));
+        app.mouse(click(crossterm::event::MouseEventKind::Up(
+            crossterm::event::MouseButton::Left,
+        )));
+        assert!(!app.main_view.following());
+    }
+
+    #[test]
+    fn esc_back_to_bottom_preserves_steer_interrupt_guard_and_idle_goal() {
+        let mut app = scrolled_app("STEER");
+        let t0 = Instant::now();
+        app.event_at(
+            Event {
+                submission_id: None,
+                thread_id: ThreadId("t1".into()),
+                epoch: SessionEpoch(0),
+                event: EventKind::TurnStarted {
+                    turn: Turn {
+                        id: TurnId("turn-1".into()),
+                        status: TurnStatus::InProgress,
+                        items: vec![],
+                        started_at: 0,
+                        ended_at: None,
+                        error: None,
+                        model: None,
+                    },
+                },
+            },
+            t0,
+        );
+        app.goal_status = Some("Goal running".into());
+        app.event_at(
+            Event {
+                submission_id: None,
+                thread_id: ThreadId("t1".into()),
+                epoch: SessionEpoch(0),
+                event: EventKind::QueueUpdated {
+                    steering: vec![QueuedInput {
+                        submission_id: SubmissionId("s1".into()),
+                        content: vec![InputContent::Text {
+                            text: "redirect".into(),
+                        }],
+                    }],
+                    follow_up: vec![],
+                },
+            },
+            t0 + std::time::Duration::from_millis(10),
+        );
+        app.event_at(
+            Event {
+                submission_id: None,
+                thread_id: ThreadId("t1".into()),
+                epoch: SessionEpoch(0),
+                event: EventKind::QueueUpdated {
+                    steering: vec![],
+                    follow_up: vec![],
+                },
+            },
+            t0 + std::time::Duration::from_millis(20),
+        );
+        assert!(app.steer_interrupt_guard_active(t0 + std::time::Duration::from_millis(30)));
+        assert!(!app.main_view.following());
+
+        app.key_at(
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            t0 + std::time::Duration::from_millis(30),
+        );
+        assert!(app.main_view.following());
+        assert!(app.take_submissions().is_empty());
+        assert!(
+            app.steer_interrupt_guard_active(t0 + std::time::Duration::from_millis(40)),
+            "Esc back to bottom must not consume steer interrupt guard"
+        );
+
+        app.key_at(
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            t0 + std::time::Duration::from_millis(40),
+        );
+        assert!(app.take_submissions().is_empty());
+        assert_eq!(
+            app.notice.as_deref(),
+            Some("Message received. Ignored one interrupt.")
+        );
+
+        app.key_at(
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            t0 + std::time::Duration::from_millis(60),
+        );
+        let ops: Vec<_> = app.take_submissions().into_iter().map(|s| s.op).collect();
+        assert!(ops.iter().any(|op| matches!(op, Op::InterruptIdle)));
+        assert!(ops.iter().any(|op| matches!(op, Op::Interrupt { .. })));
+    }
+
+    #[test]
+    fn viewport_scroll_and_jump_clear_pending_composer_jump_mode() {
+        let mut app = scrolled_app("CLEARJMP");
+        app.composer.insert("alpha");
+        app.composer.home();
+
+        for (scroll_key, inserted) in [
+            (KeyEvent::new(KeyCode::Char('<'), KeyModifiers::ALT), 'x'),
+            (KeyEvent::new(KeyCode::Char('>'), KeyModifiers::ALT), 'y'),
+            (KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE), 'z'),
+            (KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 'w'),
+        ] {
+            let before = app.composer.text().to_owned();
+            app.key(KeyEvent::new(KeyCode::Char(']'), KeyModifiers::CONTROL));
+            assert!(app.jump.is_some());
+            app.key(scroll_key);
+            assert!(
+                app.jump.is_none(),
+                "scroll key {scroll_key:?} must clear pending Ctrl+] jump state"
+            );
+            app.key(KeyEvent::new(KeyCode::Char(inserted), KeyModifiers::NONE));
+            assert!(
+                app.composer.text().len() == before.len() + 1
+                    && app.composer.text().contains(inserted),
+                "char {inserted:?} after {scroll_key:?} must not be swallowed by Ctrl+]"
+            );
+        }
+    }
+
+    #[test]
+    fn selection_reaching_frozen_bottom_preserves_unseen_activity() {
+        let mut app = scrolled_app("FROZEN");
+        app.event(Event {
+            submission_id: None,
+            thread_id: ThreadId("t1".into()),
+            epoch: SessionEpoch(0),
+            event: EventKind::ItemCompleted {
+                turn_id: TurnId("turn-2".into()),
+                item: Item::Known(KnownItem::AssistantMessage {
+                    id: ItemId("m2".into()),
+                    text: "LATE_UNSEEN_LINE\n".into(),
+                }),
+            },
+        });
+        assert!(frame_text(&mut app).contains("New activity · ↓ Back to bottom · esc"));
+
+        let mouse = |kind, column, row| crossterm::event::MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+        app.mouse(mouse(
+            crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            2,
+            1,
+        ));
+        app.mouse(mouse(
+            crossterm::event::MouseEventKind::Drag(crossterm::event::MouseButton::Left),
+            8,
+            1,
+        ));
+        app.mouse(mouse(
+            crossterm::event::MouseEventKind::Up(crossterm::event::MouseButton::Left),
+            8,
+            1,
+        ));
+        assert!(app.selection.active());
+
+        app.key(KeyEvent::new(KeyCode::End, KeyModifiers::CONTROL));
+        assert!(app.main_view.following());
+        app.key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
+        assert!(!app.main_view.following());
+        app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!app.selection.active());
+        assert!(!app.main_view.following());
+
+        let after = frame_text(&mut app);
+        assert!(
+            after.contains("New activity · ↓ Back to bottom · esc"),
+            "expected unseen activity preserved after selection: {after}"
+        );
     }
 }

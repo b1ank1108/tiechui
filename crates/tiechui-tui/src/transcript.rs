@@ -44,6 +44,7 @@ pub struct Transcript {
     /// Where the session header goes once its details arrive: cell and line indices, and
     /// whether anything was printed before it. Scrollback is held until then.
     header: Option<(usize, usize, bool)>,
+    content_revision: u64,
 }
 
 impl Transcript {
@@ -68,7 +69,16 @@ impl Transcript {
             reflow: None,
             stream_reflow: false,
             header: None,
+            content_revision: 0,
         }
+    }
+
+    pub fn content_revision(&self) -> u64 {
+        self.content_revision
+    }
+
+    fn bump_revision(&mut self) {
+        self.content_revision = self.content_revision.wrapping_add(1);
     }
 
     pub fn take_history(&mut self) -> Vec<Line<'static>> {
@@ -207,13 +217,21 @@ impl Transcript {
         self.printed = true;
     }
 
-    fn push(&mut self, cell: Cell) {
+    fn commit_cell(&mut self, cell: Cell) -> bool {
         let lines = cell.render(self.width, &self.theme, View::History, self.show_thinking);
-        if !lines.is_empty() {
+        let visible = !lines.is_empty();
+        if visible {
             self.separate();
             self.history.extend(lines);
         }
         self.cells.push(cell);
+        visible
+    }
+
+    fn push(&mut self, cell: Cell) {
+        if self.commit_cell(cell) {
+            self.bump_revision();
+        }
     }
 
     /// Before an answer's first visible line: flush tools and draw the separator.
@@ -242,7 +260,7 @@ impl Transcript {
         };
         let flushed: Vec<Tool> = self.tools.drain(..end).collect();
         for group in groups.into_iter().take(ready) {
-            self.push(Cell::Tools(flushed[group].to_vec()));
+            self.commit_cell(Cell::Tools(flushed[group].to_vec()));
         }
     }
 
@@ -251,6 +269,9 @@ impl Transcript {
             return;
         };
         self.streamed.push(id);
+        let changed = text.is_some_and(|final_text| {
+            final_text != stream.source() && !final_text.trim().is_empty()
+        });
         let text = text.map_or_else(|| stream.source().to_owned(), str::to_owned);
         let started = stream.committed();
         let lines = stream.finish(&text, self.width, &self.theme);
@@ -260,6 +281,9 @@ impl Transcript {
         self.history.extend(lines);
         if !text.trim().is_empty() {
             self.cells.push(Cell::Assistant(text));
+        }
+        if changed {
+            self.bump_revision();
         }
         if std::mem::take(&mut self.stream_reflow) {
             self.reflow = Some(Instant::now());
@@ -275,14 +299,27 @@ impl Transcript {
         self.status = None;
         self.after_tools = true;
         self.turn_tools = true;
-        match self.tool(&id) {
+        let has_args = arguments.as_object().is_none_or(|args| !args.is_empty());
+        let changed = match self.tool(&id) {
             Some(tool) => {
-                tool.name = name;
-                if arguments.as_object().is_none_or(|args| !args.is_empty()) {
-                    tool.arguments = arguments;
+                let mut updated = false;
+                if tool.name != name {
+                    tool.name = name;
+                    updated = true;
                 }
+                if has_args && tool.arguments != arguments {
+                    tool.arguments = arguments;
+                    updated = true;
+                }
+                updated
             }
-            None => self.tools.push(Tool::new(id, name, arguments)),
+            None => {
+                self.tools.push(Tool::new(id, name, arguments));
+                true
+            }
+        };
+        if changed {
+            self.bump_revision();
         }
     }
 
@@ -294,6 +331,9 @@ impl Transcript {
                 self.status = None;
                 let mut stream = Stream::default();
                 stream.push(&text);
+                if !text.is_empty() {
+                    self.bump_revision();
+                }
                 self.stream = Some((id, stream));
             }
             KnownItem::Thinking { id, text } => {
@@ -326,6 +366,9 @@ impl Transcript {
                 self.begin_answer();
             }
             self.history.extend(lines);
+            if !delta.is_empty() {
+                self.bump_revision();
+            }
         } else if let Some((id, text)) = &mut self.thinking
             && id == item_id
         {
@@ -338,6 +381,7 @@ impl Transcript {
             && let Some(tool) = self.tool(&call)
         {
             tool.partial = Some(output);
+            self.bump_revision();
         }
     }
 
@@ -423,6 +467,7 @@ impl Transcript {
                     tool.output = Some(output);
                     tool.partial = None;
                     tool.error = is_error;
+                    self.bump_revision();
                 }
                 self.flush(false);
             }
@@ -443,6 +488,7 @@ impl Transcript {
         }
         if changed {
             self.retained = Default::default();
+            self.bump_revision();
         }
         changed
     }
