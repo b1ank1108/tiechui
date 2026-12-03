@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 use tiechui_module_subagents::definitions::{
-    Definition, RESERVED_DEFAULT_ERROR, directories, discover, is_reserved_name, render,
+    Definition, RESERVED_DEFAULT_ERROR, directories, discover, existing_max_tool_steps,
+    is_reserved_name, render,
 };
 use tiechui_plugin_api::parse_child_thinking;
 use tiechui_protocol::app::*;
@@ -124,6 +125,7 @@ fn save(home: &Path, p: AgentSaveParams) -> Result<(), String> {
         model: p.model,
         thinking,
         background: p.background,
+        max_tool_steps: existing_max_tool_steps(&existing),
         project: in_project,
         path: target.clone(),
     };
@@ -153,7 +155,7 @@ mod tests {
         let existing_path = home.join("agents/bg-worker.md");
         fs::write(
             &existing_path,
-            "---\nname: bg-worker\ndescription: initial\npermission:\n  mode: rules\n# preserve comment\n---\nInitial prompt\n",
+            "---\nname: bg-worker\ndescription: initial\nmax_tool_steps: 5\npermission:\n  mode: rules\n# preserve comment\n---\nInitial prompt\n",
         )
         .unwrap();
         fs::write(
@@ -183,6 +185,7 @@ mod tests {
 
         let text = fs::read_to_string(&existing_path).unwrap();
         assert!(text.contains("background: true\n"), "{text}");
+        assert!(text.contains("max_tool_steps: 5\n"), "{text}");
         assert!(text.contains("# preserve comment\n"), "{text}");
         assert!(text.contains("permission:\n  mode: rules\n"), "{text}");
 

@@ -71,7 +71,7 @@ pub struct SessionConfig {
 }
 
 pub struct SessionHandle {
-    pub submissions: mpsc::Sender<Submission>,
+    pub submissions: mpsc::Sender<Box<Submission>>,
     pub events: broadcast::Receiver<Event>,
     pub state: Arc<SessionState>,
     /// Dropping all submission senders or cancelling shutdown settles the active turn.
@@ -164,7 +164,7 @@ pub struct SessionActor {
     cancel: CancellationToken,
     shutdown: CancellationToken,
     closing: bool,
-    ops: mpsc::Receiver<Submission>,
+    ops: mpsc::Receiver<Box<Submission>>,
     events: EventBus,
     updates_tx: mpsc::UnboundedSender<ToolUpdate>,
     updates: mpsc::UnboundedReceiver<ToolUpdate>,
@@ -241,7 +241,7 @@ impl SessionActor {
         shutdown: CancellationToken,
     ) -> (
         Self,
-        mpsc::Sender<Submission>,
+        mpsc::Sender<Box<Submission>>,
         broadcast::Receiver<Event>,
         Arc<SessionState>,
     ) {
@@ -497,6 +497,7 @@ impl SessionActor {
             providers: self.config.providers.clone(),
             model: self.model.clone(),
             thinking: self.requested,
+            session: self.config.session.clone(),
             retry: self.config.retry.clone(),
             fork_snapshot: self.fork_snapshot.clone(),
             media_cache: self.media_cache.clone(),
@@ -841,7 +842,7 @@ impl SessionActor {
                     _ = self.shutdown.cancelled() => { self.closing = true; None }
                     message = interactions::next(&mut self.inbox) => { self.interaction(message); continue; }
                     Some(request) = self.commands_rx.recv() => { self.command_request(request).await; continue; }
-                    op = self.ops.recv() => op,
+                    op = self.ops.recv() => op.map(|submission| *submission),
                     _ = resources_tick.tick() => { self.publish_resources(); self.runtime(tiechui_plugin_api::RuntimeEvent::Tick).await?; continue; }
                     _ = tokio::time::sleep(std::time::Duration::from_millis(25)), if !self.registry.runtime_extensions().is_empty() => { self.continue_idle().await?; continue; }
                     update = self.updates.recv() => { if let Some(update) = update { self.tool_update(update); } continue; }
@@ -1275,7 +1276,7 @@ impl SessionActor {
                 message = interactions::next(&mut self.inbox) => self.interaction(message),
                 op = self.ops.recv(), if !self.closing => {
                     if let Some(op) = op {
-                        if let Err(error) = self.busy(op).await { self.cancel.cancel(); failure.get_or_insert(error); }
+                        if let Err(error) = self.busy(*op).await { self.cancel.cancel(); failure.get_or_insert(error); }
                     }
                     else { self.closing = true; self.cancel.cancel(); }
                 }
@@ -1346,7 +1347,7 @@ impl SessionActor {
 
     async fn drain_submissions(&mut self) -> Result<(), String> {
         while let Ok(submission) = self.ops.try_recv() {
-            self.busy(submission).await?;
+            self.busy(*submission).await?;
         }
         if self.shutdown.is_cancelled() {
             self.closing = true;
@@ -2016,7 +2017,7 @@ impl SessionActor {
         allow_project: bool,
     ) -> Result<PreparedRequest, String> {
         let model = self.model.clone();
-        self.prepare_request_view_for_model(now, allow_project, &model)
+        self.prepare_request_view_for_model(now, allow_project, &model, false)
             .await
     }
 
@@ -2025,9 +2026,14 @@ impl SessionActor {
         now: std::time::Instant,
         allow_project: bool,
         target_model: &ModelRef,
+        forbid_tools: bool,
     ) -> Result<PreparedRequest, String> {
         let provider = self.config.providers.get(&target_model.provider).cloned();
-        let tools = self.visible_tools();
+        let tools = if forbid_tools {
+            Vec::new()
+        } else {
+            self.visible_tools()
+        };
         let system = self.system_message();
         let assembled_system = system.is_some();
         let wire_system = system
@@ -2121,7 +2127,7 @@ impl SessionActor {
     > {
         let mut media_fallback = media_retry::MediaFallbackState::default();
         let (output, outcome) = self
-            .request_attempt(now, &mut media_fallback, false)
+            .request_attempt(now, &mut media_fallback, false, false)
             .await?;
         let result = match outcome {
             stream::RequestOutcome::Finished(reason) => Ok(reason),
@@ -2145,6 +2151,7 @@ impl SessionActor {
         now: std::time::Instant,
         media_fallback: &mut media_retry::MediaFallbackState,
         buffer_pre_commit_thinking: bool,
+        forbid_tools: bool,
     ) -> Result<(stream::AttemptOutput, stream::RequestOutcome), String> {
         let requested_model = self.model.clone();
         let reasoning = self.thinking;
@@ -2159,6 +2166,7 @@ impl SessionActor {
                 reasoning,
                 request_cancel.clone(),
                 media_fallback,
+                forbid_tools,
             )
             .await?
         {
@@ -2209,6 +2217,7 @@ impl SessionActor {
         reasoning: Option<ReasoningLevel>,
         request_cancel: CancellationToken,
         media_fallback: &mut media_retry::MediaFallbackState,
+        forbid_tools: bool,
     ) -> Result<Result<BoxStream<'static, Result<StreamEvent, ProviderError>>, ProviderError>, String>
     {
         let Some(provider) = self
@@ -2223,7 +2232,7 @@ impl SessionActor {
             )));
         };
         let mut view = self
-            .prepare_request_view_for_model(now, true, requested_model)
+            .prepare_request_view_for_model(now, true, requested_model, forbid_tools)
             .await?;
         let durable_prefix = self
             .can_capture_fork_snapshot()
@@ -2257,7 +2266,7 @@ impl SessionActor {
             model: requested_model.model.clone(),
             messages: view.messages,
             tools: view.tools,
-            forbid_tools: false,
+            forbid_tools,
             max_output: None,
             reasoning,
         };

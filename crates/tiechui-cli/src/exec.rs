@@ -485,12 +485,12 @@ async fn submit(
 ) -> Result<(), Failure> {
     handle
         .submissions
-        .send(Submission {
+        .send(Box::new(Submission {
             id: SubmissionId("exec".into()),
             thread_id: thread.clone(),
             epoch,
             op,
-        })
+        }))
         .await
         .map_err(runtime_error)
 }

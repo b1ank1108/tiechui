@@ -426,7 +426,7 @@ async fn dynamic_turn_context_stays_in_ephemeral_tail_and_preserves_anthropic_pr
     {
         handle
             .submissions
-            .send(Submission {
+            .send(Box::new(Submission {
                 id: SubmissionId(format!("sub-{idx}")),
                 thread_id: thread_id.clone(),
                 epoch: SessionEpoch(0),
@@ -436,7 +436,7 @@ async fn dynamic_turn_context_stays_in_ephemeral_tail_and_preserves_anthropic_pr
                     }],
                     delivery: InputDelivery::FollowUp,
                 },
-            })
+            }))
             .await
             .unwrap();
         loop {

@@ -595,6 +595,7 @@ impl SessionActor {
                 message = interactions::next(&mut self.inbox) => self.interaction(message),
                 submission = self.ops.recv() => match submission {
                     Some(submission) => {
+                        let submission = *submission;
                         if !self.accepts(&submission) {
                             self.events
                                 .resolve_receipt(&submission.id, SubmissionReceipt::EpochMismatch);
