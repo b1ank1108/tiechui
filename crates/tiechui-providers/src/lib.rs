@@ -6,6 +6,7 @@ pub mod estimate;
 mod gemini;
 mod openai;
 mod presets;
+pub mod pricing;
 mod responses;
 mod thinking;
 mod transport;
@@ -23,6 +24,10 @@ use tokio_util::sync::CancellationToken;
 
 pub use error::{ErrorKind, ProviderError, TerminalRejection, is_terminal_rejection_message};
 pub use presets::{ModelPreset, apply_wire_defaults, default_thinking_for_wire, model_preset};
+pub use pricing::{
+    BillableTokens, LongContextTier, ModelPricing, TokenRates, estimate_cost_usd, model_pricing,
+    normalize_model_id, resolve_cost_usd, resolve_usage_cost_usd,
+};
 pub use thinking::offered;
 use transport::client_builder;
 
