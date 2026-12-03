@@ -176,6 +176,17 @@ fn catalog_groups_and_sorts_names_and_falls_back_to_counts() {
     assert!(!tools[1].description.contains("tool_0000"));
 }
 
+fn parse_json_output(output: &ToolOutput) -> Value {
+    let raw = text(output);
+    assert!(
+        raw.len() <= 32 * 1024,
+        "tool_search response exceeded 32 KiB: {} bytes",
+        raw.len()
+    );
+    tiechui_plugin_api::serde_json::from_str(&raw)
+        .unwrap_or_else(|error| panic!("invalid JSON output ({error}): {raw}"))
+}
+
 #[tokio::test]
 async fn exact_search_returns_full_definitions_and_separate_missing_and_direct_names() {
     let registry = registry();
@@ -185,25 +196,36 @@ async fn exact_search_returns_full_definitions_and_separate_missing_and_direct_n
         json!({"names":["mcp__github__addComment", "missing", "read"]}),
     )
     .await;
-    assert_eq!(
-        output.details,
-        Some(
-            json!({"found":["mcp__github__addComment"], "visible":["read"], "not_found":["missing"]})
-        )
-    );
+    let details = output.details.as_ref().unwrap();
+    assert_eq!(details["found"], json!(["mcp__github__addComment"]));
+    assert_eq!(details["visible"], json!(["read"]));
+    assert_eq!(details["not_found"], json!(["missing"]));
+    assert_eq!(details["total"], json!(1));
+    assert_eq!(details["returned"], json!(1));
+
     let spec = registry
         .tools()
         .get("mcp__github__addComment")
         .unwrap()
         .spec()
         .clone();
+    let body = parse_json_output(&output);
+    assert_eq!(body["total"], json!(1));
+    assert_eq!(body["returned"], json!(1));
     assert_eq!(
-        text(&output),
-        format!(
-            "1 tool found; call it with call_tool.\n\nmcp__github__addComment (MCP server: github)\n{}\n{}\n\nNot found: missing\n\nIn your tool list, call directly: read",
-            spec.description, spec.input_schema
-        )
+        body["hits"],
+        json!([{
+            "name": "mcp__github__addComment",
+            "source": "MCP server: github",
+            "description": spec.description,
+            "input_schema": spec.input_schema,
+        }])
     );
+    assert_eq!(body["not_found"], json!(["missing"]));
+    assert_eq!(body["visible"], json!(["read"]));
+    assert!(body.get("next_offset").is_none());
+    assert!(body.get("omitted").is_none());
+    assert!(body.get("oversized").is_none());
     assert_eq!(tools, present(&registry, 1, |_| 1));
     eprintln!(
         "tool_search description:\n{}\ncall_tool description:\n{}\nSearch sample:\n{}",
@@ -278,17 +300,27 @@ async fn query_matching_visible_direct_tool_reports_call_directly_instead_of_no_
         .unwrap();
     present(&registry, 1, |_| 1);
     let output = search(&registry, json!({"query":"bash"})).await;
-    assert_eq!(
-        output.details,
-        Some(json!({"found":[], "visible":["bash"], "not_found":[]}))
-    );
-    let rendered = text(&output);
-    assert!(!rendered.contains("No matching tools"));
-    assert!(rendered.contains("In your tool list, call directly: bash"));
+    let details = output.details.as_ref().unwrap();
+    assert_eq!(details["found"], json!([]));
+    assert_eq!(details["visible"], json!(["bash"]));
+    assert_eq!(details["not_found"], json!([]));
+    let body = parse_json_output(&output);
+    assert_eq!(body["hits"], json!([]));
+    assert_eq!(body["visible"], json!(["bash"]));
+    let notice = body["notice"].as_str().unwrap_or("");
+    assert!(!notice.contains("No matching tools"));
+    assert!(notice.contains("call them directly"));
 
     let output = search(&registry, json!({"query":"read"})).await;
     assert_eq!(output.details.as_ref().unwrap()["visible"], json!(["read"]));
-    assert!(text(&output).contains("In your tool list, call directly: read"));
+    let body = parse_json_output(&output);
+    assert_eq!(body["visible"], json!(["read"]));
+    assert!(
+        body["notice"]
+            .as_str()
+            .unwrap_or("")
+            .contains("call them directly")
+    );
 }
 
 #[tokio::test]
@@ -301,7 +333,12 @@ async fn state_is_local_to_registration_and_restrictions_apply_to_catalog() {
         text(&search(&second, json!({"query":"comment"})).await)
             .starts_with("All tools are already")
     );
-    assert!(text(&search(&first, json!({"query":"comment"})).await).starts_with("1 tool found"));
+    let first_body = parse_json_output(&search(&first, json!({"query":"comment"})).await);
+    assert_eq!(first_body["returned"], json!(1));
+    assert_eq!(
+        first_body["hits"][0]["name"],
+        json!("mcp__github__addComment")
+    );
     first.restrict_tools(vec![
         "call_tool".into(),
         "tool_search".into(),
@@ -318,7 +355,7 @@ async fn state_is_local_to_registration_and_restrictions_apply_to_catalog() {
 }
 
 #[tokio::test]
-async fn input_contract_and_generic_truncation() {
+async fn input_contract_and_oversized_reporting_without_truncation() {
     let mut registry = registry();
     present(&registry, 1, |_| 1);
     let tool = registry.tools().get("tool_search").unwrap();
@@ -331,11 +368,16 @@ async fn input_contract_and_generic_truncation() {
         json!({"query":"中".repeat(513)}),
         json!({"query":"x","limit":0}),
         json!({"query":"x","limit":11}),
+        json!({"query":"x","offset":-1}),
+        json!({"query":"x","offset":1.5}),
+        json!({"query":"x","offset":"0"}),
+        json!({"query":"x","offset":null}),
     ] {
         assert!(
-            tool.run(call("tool_search", arguments), context())
+            tool.run(call("tool_search", arguments.clone()), context())
                 .await
-                .is_err()
+                .is_err(),
+            "expected invalid arguments to fail: {arguments}"
         );
     }
     registry
@@ -347,16 +389,18 @@ async fn input_contract_and_generic_truncation() {
         .unwrap();
     present(&registry, 1, |_| 1);
     let output = search(&registry, json!({"names":["huge"]})).await;
-    let text = text(&output);
-    assert!(text.contains("Full output:"));
-    let path = text
-        .rsplit_once("Full output: ")
-        .unwrap()
-        .1
-        .trim_end_matches(']');
-    let full = std::fs::read_to_string(path).unwrap();
-    assert!(full.contains(&"complete description\n".repeat(4000)));
-    std::fs::remove_file(path).unwrap();
+    let raw = text(&output);
+    assert!(!raw.contains("Full output:"));
+    let body = parse_json_output(&output);
+    assert_eq!(body["hits"], json!([]));
+    assert_eq!(body["returned"], json!(0));
+    assert_eq!(body["total"], json!(1));
+    assert_eq!(body["oversized"], json!(["huge"]));
+    assert_eq!(output.details.as_ref().unwrap()["found"], json!([]));
+    assert_eq!(
+        output.details.as_ref().unwrap()["oversized"],
+        json!(["huge"])
+    );
 }
 
 struct Invoker {
@@ -997,4 +1041,523 @@ async fn switching_spec_on_same_tool_arc_invalidates_cache_lazily_and_reindexes_
     let stale_alpha = search(&registry, json!({"query": "alphaRegion"})).await;
     assert_eq!(stale_alpha.details.as_ref().unwrap()["found"], json!([]));
     assert_eq!(state.index_build_count(), 2);
+}
+
+fn large_schema_fixture(name: &str, payload_bytes: usize) -> Arc<dyn Tool> {
+    fixture_with_schema(
+        name,
+        "MCP server: demo",
+        &format!("Large schema benchmark tool {name}."),
+        json!({
+            "type": "object",
+            "properties": {
+                "payload": {
+                    "type": "string",
+                    "description": "x".repeat(payload_bytes)
+                }
+            }
+        }),
+        true,
+    )
+}
+
+#[test]
+fn search_schema_exposes_offset_parameter() {
+    let spec = search_spec();
+    let offset = &spec.input_schema["properties"]["offset"];
+    assert_eq!(offset["type"], json!("integer"));
+    assert_eq!(offset["minimum"], json!(0));
+    assert_eq!(offset["default"], json!(0));
+}
+
+#[tokio::test]
+async fn byte_budget_enforces_strict_32kib_boundary_including_utf8_multibyte() {
+    let mut registry = registry();
+    let fits_desc = "a".repeat(30_000);
+    let utf8_oversized_desc = "中".repeat(11_500);
+    registry
+        .register_tool(fixture(
+            "mcp__demo__fits_30k",
+            "MCP server: demo",
+            &fits_desc,
+        ))
+        .unwrap();
+    registry
+        .register_tool(fixture(
+            "mcp__demo__utf8_over_32k",
+            "MCP server: demo",
+            &utf8_oversized_desc,
+        ))
+        .unwrap();
+    present(&registry, 1, |_| 1);
+
+    let ok_output = search(&registry, json!({"names": ["mcp__demo__fits_30k"]})).await;
+    let ok_body = parse_json_output(&ok_output);
+    assert_eq!(ok_body["returned"], json!(1));
+    assert_eq!(ok_body["hits"][0]["name"], json!("mcp__demo__fits_30k"));
+    assert!(ok_body.get("oversized").is_none());
+
+    let over_output = search(&registry, json!({"names": ["mcp__demo__utf8_over_32k"]})).await;
+    let over_body = parse_json_output(&over_output);
+    assert_eq!(over_body["returned"], json!(0));
+    assert_eq!(over_body["total"], json!(1));
+    assert_eq!(over_body["hits"], json!([]));
+    assert_eq!(over_body["oversized"], json!(["mcp__demo__utf8_over_32k"]));
+    assert_eq!(over_output.details.as_ref().unwrap()["found"], json!([]));
+    assert_eq!(
+        over_output.details.as_ref().unwrap()["oversized"],
+        json!(["mcp__demo__utf8_over_32k"])
+    );
+}
+
+#[tokio::test]
+async fn multipage_offset_next_offset_omitted_covers_all_matches_without_gaps_or_duplicates() {
+    let mut registry =
+        Registry::from_modules(&[&ToolSearchModule], &ModuleConfig::default()).unwrap();
+    registry
+        .register_tool(fixture("read", "Built-in", "Read a file."))
+        .unwrap();
+    let expected: Vec<String> = (0..25)
+        .map(|index| format!("mcp__demo__batch_{index:02}"))
+        .collect();
+    for name in &expected {
+        registry
+            .register_tool(large_schema_fixture(name, 6_000))
+            .unwrap();
+    }
+    present(&registry, 1, |_| 1);
+
+    let mut collected = Vec::new();
+    let mut offset = 0usize;
+    let mut pages = 0usize;
+    loop {
+        pages += 1;
+        assert!(pages <= 25, "pagination looped excessively");
+        let output = search(
+            &registry,
+            json!({"query": "benchmark", "limit": 10, "offset": offset}),
+        )
+        .await;
+        let body = parse_json_output(&output);
+        assert_eq!(body["total"], json!(25));
+        let hits = body["hits"].as_array().unwrap();
+        assert!(!hits.is_empty());
+        assert_eq!(body["returned"], json!(hits.len()));
+        assert!(
+            hits.len() < 10,
+            "32 KiB byte budget must split before limit=10"
+        );
+
+        let page_names: Vec<String> = hits
+            .iter()
+            .map(|hit| hit["name"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(output.details.as_ref().unwrap()["found"], json!(page_names));
+        collected.extend(page_names);
+
+        match body.get("next_offset").and_then(Value::as_u64) {
+            Some(next) => {
+                let next = next as usize;
+                assert!(next > offset, "next_offset must strictly advance");
+                assert_eq!(body["omitted"], json!(25 - next));
+                offset = next;
+            }
+            None => {
+                assert!(body.get("omitted").is_none());
+                break;
+            }
+        }
+    }
+
+    assert!(pages >= 5);
+    assert_eq!(collected, expected);
+}
+
+#[tokio::test]
+async fn single_oversized_tool_reports_oversized_without_malformed_json_or_pagination_stall() {
+    let mut registry =
+        Registry::from_modules(&[&ToolSearchModule], &ModuleConfig::default()).unwrap();
+    registry
+        .register_tool(fixture("read", "Built-in", "Read a file."))
+        .unwrap();
+    let entries = [
+        ("mcp__demo__item_00", 40_000usize),
+        ("mcp__demo__item_01", 6_000),
+        ("mcp__demo__item_02", 45_000),
+        ("mcp__demo__item_03", 6_000),
+        ("mcp__demo__item_04", 6_000),
+    ];
+    for (name, bytes) in entries {
+        registry
+            .register_tool(large_schema_fixture(name, bytes))
+            .unwrap();
+    }
+    present(&registry, 1, |_| 1);
+
+    let mut returned_hits = Vec::new();
+    let mut reported_oversized = Vec::new();
+    let mut offset = 0usize;
+    let mut pages = 0usize;
+    loop {
+        pages += 1;
+        assert!(pages <= 10, "pagination stalled on oversized tool");
+        let output = search(
+            &registry,
+            json!({"query": "benchmark", "limit": 2, "offset": offset}),
+        )
+        .await;
+        let body = parse_json_output(&output);
+        assert_eq!(body["total"], json!(5));
+        let hits: Vec<String> = body["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|hit| hit["name"].as_str().unwrap().to_owned())
+            .collect();
+        let oversized: Vec<String> = body
+            .get("oversized")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .map(|item| item.as_str().unwrap().to_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert_eq!(output.details.as_ref().unwrap()["found"], json!(hits));
+        for name in &oversized {
+            assert!(!hits.contains(name));
+        }
+        returned_hits.extend(hits);
+        reported_oversized.extend(oversized);
+
+        match body.get("next_offset").and_then(Value::as_u64) {
+            Some(next) => {
+                assert!((next as usize) > offset);
+                offset = next as usize;
+            }
+            None => break,
+        }
+    }
+
+    assert_eq!(
+        returned_hits,
+        vec![
+            "mcp__demo__item_01",
+            "mcp__demo__item_03",
+            "mcp__demo__item_04",
+        ]
+    );
+    assert_eq!(
+        reported_oversized,
+        vec!["mcp__demo__item_00", "mcp__demo__item_02"]
+    );
+}
+
+#[tokio::test]
+async fn many_oversized_tools_paginate_strictly_within_32kib() {
+    let mut registry =
+        Registry::from_modules(&[&ToolSearchModule], &ModuleConfig::default()).unwrap();
+    registry
+        .register_tool(fixture("read", "Built-in", "Read a file."))
+        .unwrap();
+    let names: Vec<String> = (0..20)
+        .map(|index| format!("mcp__demo__giant_{index:02}_{}", "n".repeat(2_000)))
+        .collect();
+    for name in &names {
+        registry
+            .register_tool(large_schema_fixture(name, 35_000))
+            .unwrap();
+    }
+    present(&registry, 1, |_| 1);
+
+    let mut seen_oversized = Vec::new();
+    let mut offset = 0usize;
+    let mut pages = 0usize;
+    loop {
+        pages += 1;
+        assert!(pages <= 20, "oversized pagination stalled");
+        let output = search(&registry, json!({"names": names, "offset": offset})).await;
+        let body = parse_json_output(&output);
+        assert_eq!(body["hits"], json!([]));
+        assert_eq!(body["returned"], json!(0));
+        assert_eq!(body["total"], json!(20));
+        let page_oversized: Vec<String> = body["oversized"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item.as_str().unwrap().to_owned())
+            .collect();
+        assert!(!page_oversized.is_empty());
+        seen_oversized.extend(page_oversized);
+
+        match body.get("next_offset").and_then(Value::as_u64) {
+            Some(next) => {
+                assert!((next as usize) > offset);
+                assert_eq!(body["omitted"], json!(20 - (next as usize)));
+                offset = next as usize;
+            }
+            None => break,
+        }
+    }
+
+    assert!(pages >= 2, "40 KiB of oversized names must paginate");
+    assert_eq!(seen_oversized, names);
+}
+
+#[tokio::test]
+async fn select_exact_multi_select_trims_deduplicates_preserves_order_handles_unknown_and_paginates()
+ {
+    let mut tools = default_tools();
+    for index in 0..8 {
+        tools.push(large_schema_fixture(
+            &format!("mcp__demo__sel_{index}"),
+            9_000,
+        ));
+    }
+    tools.push(large_schema_fixture("mcp__demo__sel_giant", 40_000));
+    let (registry, state, _source) = dynamic_registry(tools);
+    present(&registry, 1, |_| 1);
+
+    let basic = search(
+        &registry,
+        json!({
+            "query": "  SELECT: mcp__linear__get_issue , \"mcp__github__addComment\" , mcp__linear__get_issue , unknown_one , read , unknown_one , "
+        }),
+    )
+    .await;
+    assert_eq!(
+        state.index_build_count(),
+        0,
+        "select: must not build BM25 index"
+    );
+    let body = parse_json_output(&basic);
+    let hit_names: Vec<&str> = body["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|hit| hit["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        hit_names,
+        vec!["mcp__linear__get_issue", "mcp__github__addComment"]
+    );
+    assert_eq!(body["total"], json!(2));
+    assert_eq!(body["returned"], json!(2));
+    assert_eq!(body["not_found"], json!(["unknown_one"]));
+    assert_eq!(body["visible"], json!(["read"]));
+    assert_eq!(
+        basic.details.as_ref().unwrap()["found"],
+        json!(["mcp__linear__get_issue", "mcp__github__addComment"])
+    );
+
+    let empty_select = search(&registry, json!({"query": "select: ,  "})).await;
+    let empty_body = parse_json_output(&empty_select);
+    assert_eq!(empty_body["hits"], json!([]));
+    assert_eq!(empty_body["total"], json!(0));
+    assert_eq!(empty_body["returned"], json!(0));
+    assert_eq!(state.index_build_count(), 0);
+
+    let select_query = "select:mcp__demo__sel_0,mcp__demo__sel_1,mcp__demo__sel_2,mcp__demo__sel_giant,mcp__demo__sel_3,mcp__demo__sel_4,mcp__demo__sel_5,mcp__demo__sel_6,mcp__demo__sel_7";
+    let mut hits = Vec::new();
+    let mut oversized = Vec::new();
+    let mut offset = 0usize;
+    let mut pages = 0usize;
+    loop {
+        pages += 1;
+        assert!(pages <= 10);
+        let output = search(&registry, json!({"query": select_query, "offset": offset})).await;
+        let body = parse_json_output(&output);
+        assert_eq!(body["total"], json!(9));
+        let page_hits: Vec<String> = body["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|hit| hit["name"].as_str().unwrap().to_owned())
+            .collect();
+        let page_oversized: Vec<String> = body
+            .get("oversized")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .map(|item| item.as_str().unwrap().to_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert_eq!(output.details.as_ref().unwrap()["found"], json!(page_hits));
+        hits.extend(page_hits);
+        oversized.extend(page_oversized);
+        match body.get("next_offset").and_then(Value::as_u64) {
+            Some(next) => {
+                assert!((next as usize) > offset);
+                offset = next as usize;
+            }
+            None => break,
+        }
+    }
+
+    assert!(pages >= 3);
+    assert_eq!(
+        hits,
+        (0..8)
+            .map(|index| format!("mcp__demo__sel_{index}"))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(oversized, vec!["mcp__demo__sel_giant"]);
+    assert_eq!(state.index_build_count(), 0);
+}
+
+#[tokio::test]
+async fn offset_edge_cases_out_of_range_and_adversarial_metadata_stay_bounded() {
+    let registry = registry();
+    present(&registry, 1, |_| 1);
+
+    for offset in [json!(1), json!(999), json!(u64::MAX)] {
+        let output = search(&registry, json!({"query": "comment", "offset": offset})).await;
+        let body = parse_json_output(&output);
+        assert_eq!(body["hits"], json!([]));
+        assert_eq!(body["returned"], json!(0));
+        assert_eq!(body["total"], json!(1));
+        assert!(body.get("next_offset").is_none());
+        assert!(body.get("omitted").is_none());
+    }
+
+    let huge_unknowns: Vec<String> = (0..20)
+        .map(|index| format!("missing_{index:02}_{}", "z".repeat(3_000)))
+        .collect();
+    let output = search(&registry, json!({"names": huge_unknowns})).await;
+    let body = parse_json_output(&output);
+    assert_eq!(body["hits"], json!([]));
+    assert_eq!(body["total"], json!(0));
+}
+
+#[tokio::test]
+async fn exact_32768_byte_boundary_fits_and_32769_is_oversized() {
+    let mut probe_reg =
+        Registry::from_modules(&[&ToolSearchModule], &ModuleConfig::default()).unwrap();
+    probe_reg
+        .register_tool(fixture("read", "Built-in", "Read a file."))
+        .unwrap();
+    probe_reg
+        .register_tool(fixture("mcp__demo__exact", "MCP server: demo", ""))
+        .unwrap();
+    present(&probe_reg, 1, |_| 1);
+    let empty_len = text(&search(&probe_reg, json!({"names": ["mcp__demo__exact"]})).await).len();
+    let pad = MAX_RESULT_BYTES - empty_len;
+
+    let mut reg = Registry::from_modules(&[&ToolSearchModule], &ModuleConfig::default()).unwrap();
+    reg.register_tool(fixture("read", "Built-in", "Read a file."))
+        .unwrap();
+    reg.register_tool(fixture(
+        "mcp__demo__exact",
+        "MCP server: demo",
+        &"a".repeat(pad),
+    ))
+    .unwrap();
+    reg.register_tool(fixture(
+        "mcp__demo__plus1",
+        "MCP server: demo",
+        &"a".repeat(pad + 1),
+    ))
+    .unwrap();
+    present(&reg, 1, |_| 1);
+
+    let exact = search(&reg, json!({"names": ["mcp__demo__exact"]})).await;
+    assert_eq!(text(&exact).len(), MAX_RESULT_BYTES);
+    let exact_body = parse_json_output(&exact);
+    assert_eq!(exact_body["returned"], json!(1));
+    assert_eq!(exact_body["hits"][0]["name"], json!("mcp__demo__exact"));
+    assert!(exact_body.get("oversized").is_none());
+
+    let plus1 = search(&reg, json!({"names": ["mcp__demo__plus1"]})).await;
+    let plus1_body = parse_json_output(&plus1);
+    assert_eq!(plus1_body["returned"], json!(0));
+    assert_eq!(plus1_body["oversized"], json!(["mcp__demo__plus1"]));
+}
+
+#[tokio::test]
+async fn select_handles_more_than_default_limit_cap_at_64_and_case_folding() {
+    let mut reg = Registry::from_modules(&[&ToolSearchModule], &ModuleConfig::default()).unwrap();
+    reg.register_tool(fixture("read", "Built-in", "Read a file."))
+        .unwrap();
+    let short_names: Vec<String> = (0..66).map(|index| format!("t{index:02}")).collect();
+    for name in &short_names {
+        reg.register_tool(fixture(name, "MCP server: demo", "Short tool."))
+            .unwrap();
+    }
+    reg.register_tool(fixture("MixedCase", "MCP server: demo", "Unique case."))
+        .unwrap();
+    reg.register_tool(fixture("Collide", "MCP server: demo", "Upper collide."))
+        .unwrap();
+    reg.register_tool(fixture("collide", "MCP server: demo", "Lower collide."))
+        .unwrap();
+    present(&reg, 1, |_| 1);
+
+    let eight = search(
+        &reg,
+        json!({"query": "select:t00,t01,t02,t03,t04,t05,t06,t07"}),
+    )
+    .await;
+    let eight_body = parse_json_output(&eight);
+    assert_eq!(eight_body["returned"], json!(8));
+    assert_eq!(eight_body["total"], json!(8));
+
+    let query_66 = format!("select:{}", short_names.join(","));
+    assert!(query_66.chars().count() <= 512);
+    let capped = search(&reg, json!({"query": query_66})).await;
+    let capped_body = parse_json_output(&capped);
+    assert_eq!(capped_body["total"], json!(64));
+    assert!(
+        capped_body["notice"]
+            .as_str()
+            .unwrap_or("")
+            .contains("2 names beyond the first 64 were ignored")
+    );
+
+    let folded = search(&reg, json!({"query": "select:mixedcase,MixedCase,COLLIDE"})).await;
+    let folded_body = parse_json_output(&folded);
+    assert_eq!(folded_body["returned"], json!(1));
+    assert_eq!(folded_body["hits"][0]["name"], json!("MixedCase"));
+    assert_eq!(folded_body["not_found"], json!(["COLLIDE"]));
+}
+
+#[tokio::test]
+async fn oversized_tool_with_huge_utf8_name_still_stays_within_budget_and_advances() {
+    let mut reg = Registry::from_modules(&[&ToolSearchModule], &ModuleConfig::default()).unwrap();
+    reg.register_tool(fixture("read", "Built-in", "Read a file."))
+        .unwrap();
+    let huge_name = format!("mcp__demo__{}", "名".repeat(12_000));
+    reg.register_tool(large_schema_fixture(&huge_name, 40_000))
+        .unwrap();
+    reg.register_tool(fixture(
+        "mcp__demo__after",
+        "MCP server: demo",
+        "Normal tool.",
+    ))
+    .unwrap();
+    present(&reg, 1, |_| 1);
+
+    let first = search(&reg, json!({"names": [huge_name, "mcp__demo__after"]})).await;
+    let first_body = parse_json_output(&first);
+    assert_eq!(first_body["total"], json!(2));
+    assert_eq!(first_body["oversized"].as_array().unwrap().len(), 1);
+    assert!(
+        first_body["oversized"][0]
+            .as_str()
+            .unwrap()
+            .ends_with("...")
+    );
+    if let Some(next) = first_body.get("next_offset").and_then(Value::as_u64) {
+        assert_eq!(next, 1);
+        let second = search(
+            &reg,
+            json!({"names": [format!("mcp__demo__{}", "名".repeat(12_000)), "mcp__demo__after"], "offset": next}),
+        )
+        .await;
+        let second_body = parse_json_output(&second);
+        assert_eq!(second_body["returned"], json!(1));
+        assert_eq!(second_body["hits"][0]["name"], json!("mcp__demo__after"));
+    } else {
+        assert_eq!(first_body["returned"], json!(1));
+        assert_eq!(first_body["hits"][0]["name"], json!("mcp__demo__after"));
+    }
 }

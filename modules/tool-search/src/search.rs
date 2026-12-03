@@ -113,12 +113,12 @@ impl CatalogIndex {
     pub(super) fn search(
         &self,
         query: &str,
-        limit: usize,
+        direct_limit: usize,
         cancel: &CancellationToken,
     ) -> Result<(Vec<String>, Vec<String>), ToolError> {
         Ok((
-            self.deferred.search(query, limit, cancel)?,
-            self.direct.search(query, limit, cancel)?,
+            self.deferred.search_all(query, cancel)?,
+            self.direct.search(query, direct_limit, cancel)?,
         ))
     }
 }
@@ -168,16 +168,15 @@ impl Bm25Index {
         })
     }
 
-    pub(super) fn search(
+    pub(super) fn search_all(
         &self,
         query: &str,
-        limit: usize,
         cancel: &CancellationToken,
     ) -> Result<Vec<String>, ToolError> {
         if cancel.is_cancelled() {
             return Err(ToolError("Operation aborted".into()));
         }
-        if limit == 0 || self.names.is_empty() {
+        if self.names.is_empty() {
             return Ok(Vec::new());
         }
         let mut scores = HashMap::<usize, f64>::new();
@@ -203,9 +202,25 @@ impl Bm25Index {
         ranked.sort_by(|(a, x), (b, y)| y.total_cmp(x).then_with(|| a.cmp(b)));
         Ok(ranked
             .into_iter()
-            .take(limit)
             .map(|(name, _)| name.to_owned())
             .collect())
+    }
+
+    pub(super) fn search(
+        &self,
+        query: &str,
+        limit: usize,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<String>, ToolError> {
+        if cancel.is_cancelled() {
+            return Err(ToolError("Operation aborted".into()));
+        }
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut ranked = self.search_all(query, cancel)?;
+        ranked.truncate(limit);
+        Ok(ranked)
     }
 
     fn score_name_prefix(
