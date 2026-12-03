@@ -316,34 +316,49 @@ fn split_yaml_mapping_key(line: &str) -> Option<&str> {
         return None;
     }
     let bytes = line.as_bytes();
-    let mut quote: Option<u8> = None;
-    let mut escaped = false;
-    let mut idx = 0;
-    while idx < bytes.len() {
-        let b = bytes[idx];
-        match quote {
-            Some(b'"') if escaped => escaped = false,
-            Some(b'"') if b == b'\\' => escaped = true,
-            Some(b'"') if b == b'"' => quote = None,
-            Some(b'\'') if b == b'\'' => {
+    if matches!(bytes[0], b'"' | b'\'') {
+        let quote = bytes[0];
+        let mut escaped = false;
+        let mut idx = 1;
+        while idx < bytes.len() {
+            let b = bytes[idx];
+            if quote == b'"' {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    break;
+                }
+            } else if b == b'\'' {
                 if bytes.get(idx + 1) == Some(&b'\'') {
                     idx += 1;
                 } else {
-                    quote = None;
+                    break;
                 }
             }
-            None if b == b'"' || b == b'\'' => quote = Some(b),
-            None if b == b':'
-                && bytes
-                    .get(idx + 1)
-                    .is_none_or(|next| next.is_ascii_whitespace()) =>
-            {
-                let key = line[..idx].trim();
-                return (!key.is_empty()).then_some(key);
-            }
-            _ => {}
+            idx += 1;
         }
-        idx += 1;
+        if idx >= bytes.len() {
+            return None;
+        }
+        let end_quote = idx + 1;
+        let rest = &bytes[end_quote..];
+        let ws = rest
+            .iter()
+            .take_while(|b| matches!(b, b' ' | b'\t'))
+            .count();
+        return (rest.get(ws) == Some(&b':')).then_some(&line[..end_quote]);
+    }
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b':'
+            && bytes
+                .get(idx + 1)
+                .is_none_or(|next| next.is_ascii_whitespace())
+        {
+            let key = line[..idx].trim();
+            return (!key.is_empty()).then_some(key);
+        }
     }
     None
 }

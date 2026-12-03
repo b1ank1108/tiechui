@@ -2558,6 +2558,7 @@ impl Server {
             waiter.wait().await;
         }
         let carried = lock(&live.clients).carry_over();
+        let _reload_guard = self.retention_coordinator.begin_open(live.path.clone());
         self.force_close(thread).await;
         let reloaded = self
             .start(
@@ -2569,6 +2570,7 @@ impl Server {
             )
             .await?
             .1;
+        drop(_reload_guard);
         let (should_close, needs_block_sync) =
             self.merge_reloaded_clients(thread, &reloaded, carried, initiator);
         drop(guard);

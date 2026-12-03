@@ -2523,8 +2523,13 @@ async fn definition_max_tool_steps_parses_renders_validates_and_forwards_to_chil
     for quoted in [
         "---\nname: limited\ndescription: old\n\"max_tool_steps\": 4\n---\nOld",
         "---\nname: limited\ndescription: old\n'max_tool_steps': 4\n---\nOld",
+        "---\nname: limited\ndescription: old\n\"max_tool_steps\" : 4\n---\nOld",
     ] {
-        assert_eq!(definitions::existing_max_tool_steps(quoted), Ok(Some(4)));
+        assert_eq!(
+            definitions::existing_max_tool_steps(quoted),
+            Ok(Some(4)),
+            "quoted={quoted}"
+        );
         let updated = definitions::Definition {
             max_tool_steps: Some(6),
             ..def.clone()
@@ -2534,6 +2539,26 @@ async fn definition_max_tool_steps_parses_renders_validates_and_forwards_to_chil
             rendered.matches("max_tool_steps").count(),
             1,
             "quoted key should not duplicate: {rendered}"
+        );
+        assert_eq!(definitions::existing_max_tool_steps(&rendered), Ok(Some(6)));
+        std::fs::write(directory.join("limited.md"), &rendered).unwrap();
+        let agents =
+            definitions::discover(&h.service.home, &h.ctx.cwd, "user", &h.ctx.cancel).unwrap();
+        assert_eq!(agents["limited"].max_tool_steps, Some(6));
+    }
+    for adjacent in [
+        "---\nname: limited\ndescription: old\n\"max_tool_steps\":4\n---\nOld",
+        "---\nname: limited\ndescription: old\n'max_tool_steps':4\n---\nOld",
+    ] {
+        let updated = definitions::Definition {
+            max_tool_steps: Some(6),
+            ..def.clone()
+        };
+        let rendered = definitions::render(adjacent, &updated);
+        assert_eq!(
+            rendered.matches("max_tool_steps").count(),
+            1,
+            "adjacent colon quoted key should not duplicate: {rendered}"
         );
         assert_eq!(definitions::existing_max_tool_steps(&rendered), Ok(Some(6)));
     }

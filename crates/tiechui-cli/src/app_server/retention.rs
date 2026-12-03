@@ -139,7 +139,12 @@ impl LiveCoordinator {
     }
 
     fn collect_live_state(&self) -> (Vec<PathBuf>, HashSet<OsString>) {
-        let mut paths = Vec::new();
+        // Read `opening_sessions` before `sessions` so a session handing off from
+        // `begin_open` -> `sessions.insert` -> `OpeningSessionGuard::drop` cannot be missed.
+        let mut paths: Vec<PathBuf> = super::lock(&self.opening_sessions)
+            .keys()
+            .cloned()
+            .collect();
         let mut refs = HashSet::new();
         {
             let sessions = super::lock(&self.sessions);
@@ -152,24 +157,25 @@ impl LiveCoordinator {
                 }
             }
         }
-        for path in super::lock(&self.opening_sessions).keys() {
-            paths.push(path.clone());
-        }
         (paths, refs)
     }
 
     fn unscanned_live_paths(&self, scanned: &HashSet<PathBuf>) -> Vec<PathBuf> {
-        let mut missing = Vec::new();
-        for live in super::lock(&self.sessions).values() {
-            let norm = normalized_scan_path(&live.path);
-            if !scanned.contains(&norm) {
-                missing.push(live.path.clone());
-            }
+        let mut candidates: Vec<PathBuf> = super::lock(&self.opening_sessions)
+            .keys()
+            .cloned()
+            .collect();
+        {
+            let sessions = super::lock(&self.sessions);
+            candidates.reserve(sessions.len());
+            candidates.extend(sessions.values().map(|live| live.path.clone()));
         }
-        for path in super::lock(&self.opening_sessions).keys() {
-            let norm = normalized_scan_path(path);
-            if !scanned.contains(&norm) {
-                missing.push(path.clone());
+        let mut seen = HashSet::new();
+        let mut missing = Vec::new();
+        for path in candidates {
+            let norm = normalized_scan_path(&path);
+            if !scanned.contains(&norm) && seen.insert(norm) {
+                missing.push(path);
             }
         }
         missing
@@ -1783,5 +1789,212 @@ mod tests {
 
         assert!(!fx.output_dir.join("subagent-expold01.out").exists());
         assert!(fx.output_dir.join("subagent-active01.out").is_file());
+    }
+
+    #[test]
+    fn retention_live_coordinator_never_misses_opening_to_sessions_handoff() {
+        use std::sync::Barrier;
+
+        let fx = RetentionFixture::new("[retention]\nenabled = false\n");
+        let (archived_jsonl, _) = fx.write_session(
+            "sessions/work-bucket/handoff.jsonl",
+            "sess-handoff",
+            &[format!(
+                "{{\"output_path\":\"{}\"}}",
+                fx.output_dir.join("subagent-handoff1.out").display()
+            )],
+            30,
+        );
+        fx.write_archive("subagent-handoff1.out", "handoff", 30);
+        fx.write_archive("subagent-orphan03.out", "orphan", 30);
+        tiechui_session::update_meta(&archived_jsonl, |m| m.archived_at = Some(1_600_000_000_000))
+            .unwrap();
+
+        let sessions = Arc::new(Mutex::default());
+        let coordinator = Arc::new(LiveCoordinator::new(sessions.clone()));
+        let expected_norm = normalized_scan_path(&archived_jsonl);
+        let rounds = 256;
+        let start_barrier = Arc::new(Barrier::new(2));
+        let end_barrier = Arc::new(Barrier::new(2));
+
+        let reader_coord = coordinator.clone();
+        let reader_start = start_barrier.clone();
+        let reader_end = end_barrier.clone();
+        let reader_expected = expected_norm.clone();
+        let reader = std::thread::spawn(move || {
+            let empty = HashSet::new();
+            for iter in 0..rounds {
+                reader_start.wait();
+                let (live_paths, _) = reader_coord.collect_live_state();
+                assert!(
+                    live_paths
+                        .iter()
+                        .any(|p| normalized_scan_path(p) == reader_expected),
+                    "collect_live_state missed handoff on iteration {iter}"
+                );
+                let missing = reader_coord.unscanned_live_paths(&empty);
+                assert!(
+                    missing
+                        .iter()
+                        .any(|p| normalized_scan_path(p) == reader_expected),
+                    "unscanned_live_paths missed handoff on iteration {iter}"
+                );
+                reader_end.wait();
+            }
+        });
+
+        for _ in 0..rounds {
+            let guard = coordinator.begin_open(archived_jsonl.clone());
+            let (tx, _rx) = mpsc::channel(1);
+            let (_ready_tx, started) = watch::channel(Some(SessionEpoch(1)));
+            let live = Live::native_for_test(
+                archived_jsonl.clone(),
+                fx.work.clone(),
+                tx,
+                Arc::new(Mutex::new(Projection::default())),
+                started,
+            );
+            start_barrier.wait();
+            lock(&sessions).insert(ThreadId("sess-handoff".into()), live);
+            drop(guard);
+            end_barrier.wait();
+            lock(&sessions).remove(&ThreadId("sess-handoff".into()));
+        }
+        reader.join().unwrap();
+
+        fx.write_config("[retention]\nsubagent_output_max_days = 7\nsubagent_output_max_mb = 10\n");
+        let handoff_coord = coordinator.clone();
+        let handoff_sessions = sessions.clone();
+        let handoff_path = archived_jsonl.clone();
+        let handoff_work = fx.work.clone();
+        let report = sweep_inner(
+            &fx.home,
+            Some(&coordinator),
+            &[],
+            &HashSet::new(),
+            fx.now,
+            None,
+            &CancellationToken::new(),
+            Some(Box::new(move || {
+                let guard = handoff_coord.begin_open(handoff_path.clone());
+                let (tx, _rx) = mpsc::channel(1);
+                let (_ready_tx, started) = watch::channel(Some(SessionEpoch(1)));
+                lock(&handoff_sessions).insert(
+                    ThreadId("sess-handoff".into()),
+                    Live::native_for_test(
+                        handoff_path,
+                        handoff_work,
+                        tx,
+                        Arc::new(Mutex::new(Projection::default())),
+                        started,
+                    ),
+                );
+                drop(guard);
+            })),
+        )
+        .unwrap();
+        assert_eq!(report.deleted_files, 1, "{report:?}");
+        assert!(!fx.output_dir.join("subagent-orphan03.out").exists());
+        assert!(fx.output_dir.join("subagent-handoff1.out").is_file());
+    }
+
+    #[tokio::test]
+    async fn retention_sweep_protects_soft_archived_session_across_reload_window() {
+        let fx = RetentionFixture::new("[retention]\nenabled = false\n");
+        fx.write_archive("subagent-reloaded.out", "keep-on-reload", 30);
+        fx.write_archive("subagent-orphan04.out", "orphan", 30);
+        let entry = serde_json::to_string(&tiechui_session::Entry {
+            id: "e1".into(),
+            parent_id: None,
+            timestamp: 1_700_000_000_000,
+            kind: tiechui_session::EntryKind::Custom {
+                kind: "subagents".into(),
+                data: serde_json::json!({
+                    "records": [{
+                        "tasks": [{
+                            "output_path": fx.output_dir.join("subagent-reloaded.out").display().to_string()
+                        }]
+                    }]
+                }),
+            },
+        })
+        .unwrap();
+        let (archived_jsonl, _) = fx.write_session(
+            "sessions/work-bucket/old-reload.jsonl",
+            "sess-reload",
+            &[entry],
+            30,
+        );
+        tiechui_session::update_meta(&archived_jsonl, |m| m.archived_at = Some(1_600_000_000_000))
+            .unwrap();
+        fs::write(
+            fx.home.join("providers.toml"),
+            "[local]\nwire = \"openai-completions\"\nbase_url = \"http://127.0.0.1:1/v1\"\napi_key = \"test-key\"\n\n[[local.models]]\nid = \"m\"\ncontext_window = 128000\nmax_output = 4096\n",
+        )
+        .unwrap();
+        fx.write_config("model = \"local/m\"\n[retention]\nenabled = false\n");
+
+        let server = Server::new(fx.home.clone());
+        let (thread, _live) = server
+            .start(
+                super::super::Options::default(),
+                super::super::Open::Path(archived_jsonl.clone()),
+                SessionEpoch(1),
+                None,
+                super::super::AttachHolder::Reload(None),
+            )
+            .await
+            .unwrap();
+        fx.write_config(
+            "model = \"local/m\"\n[retention]\nsubagent_output_max_days = 7\nsubagent_output_max_mb = 10\n",
+        );
+
+        // Deterministic reload gap: guard held while session is force-closed before restart.
+        let reload_guard = server
+            .retention_coordinator
+            .begin_open(archived_jsonl.clone());
+        server.force_close(&thread).await;
+        assert!(lock(&server.sessions).is_empty());
+        let gap_report = server.run_retention_sweep().await.unwrap();
+        assert_eq!(gap_report.deleted_files, 1, "{gap_report:?}");
+        assert!(!fx.output_dir.join("subagent-orphan04.out").exists());
+        assert!(
+            fx.output_dir.join("subagent-reloaded.out").is_file(),
+            "archive referenced by reloading soft-archived session must be preserved during gap"
+        );
+        let (thread, _live) = server
+            .start(
+                super::super::Options::default(),
+                super::super::Open::Path(archived_jsonl.clone()),
+                SessionEpoch(2),
+                None,
+                super::super::AttachHolder::Reload(None),
+            )
+            .await
+            .unwrap();
+        drop(reload_guard);
+
+        // Real Server::reload_inner concurrent with retention sweeps must neither deadlock nor delete.
+        fx.write_archive("subagent-orphan05.out", "orphan-during-reload", 30);
+        let sweep_server = server.clone();
+        let reload_fut = server.reload_inner(&thread, None, super::super::Options::default());
+        let sweep_fut = async move {
+            for _ in 0..4 {
+                let _ = sweep_server.run_retention_sweep().await.unwrap();
+                tokio::task::yield_now().await;
+            }
+        };
+        let (reloaded, ()) = tokio::join!(reload_fut, sweep_fut);
+        assert!(reloaded.is_ok(), "{:?}", reloaded.err());
+        assert!(
+            lock(&server.retention_coordinator.opening_sessions).is_empty(),
+            "reload guard must release opening_sessions after reload_inner completes"
+        );
+        assert!(
+            fx.output_dir.join("subagent-reloaded.out").is_file(),
+            "archive must survive concurrent real reload_inner + retention sweeps"
+        );
+
+        server.shutdown_all().await;
     }
 }
