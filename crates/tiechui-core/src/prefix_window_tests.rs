@@ -3376,4 +3376,547 @@ return { ok, err };
         mcp_cancel.cancel();
         f.stop().await;
     }
+
+    #[tokio::test]
+    async fn tool_loop_second_step_automatic_retry_resamples_live_skills() {
+        let srv = HttpMcpServer::start(
+            "loop_srv",
+            vec![rmcp_tool("ping", "Ping tool", json!({"type": "object"}))],
+        )
+        .await;
+        let root = TempDir::new().unwrap();
+        let cwd = root.path().join("project");
+        let user = root.path().join("user");
+        let home = user.join(".tiechui");
+        for dir in [&cwd, &user, &home] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        write_skill(
+            &cwd.join(".agents/skills/alpha/SKILL.md"),
+            "alpha",
+            "Alpha v1",
+        );
+
+        let mcp_cancel = CancellationToken::new();
+        let mcp = McpModule::start(
+            vec![srv.definition("loop_srv")],
+            &cwd,
+            true,
+            mcp_cancel.clone(),
+            Arc::new(DeclineElicitation),
+        );
+        mcp.wait_for_startup(mcp_cancel.clone()).await;
+
+        let cwd_hook = cwd.clone();
+        let scripts = vec![
+            tool_call_script(
+                vec![call("c1", "mcp__loop_srv__ping", json!({}))],
+                Usage::default(),
+            ),
+            Script::ErrorThen(
+                ProviderError::new(ErrorKind::TransientNetwork, "step2 transient fail"),
+                Box::new(move || {
+                    write_skill(
+                        &cwd_hook.join(".agents/skills/mid_loop/SKILL.md"),
+                        "mid_loop",
+                        "Added before step 2 automatic retry",
+                    );
+                }),
+            ),
+            Script::reply("step2 retry ok", Usage::default()),
+        ];
+
+        let mut registry = Registry::default();
+        registry.register_context_provider(Arc::new(StaticContext(vec!["BASE PROMPT".into()])));
+        SkillsModule::load(&cwd, &user, &home, true, &CancellationToken::new())
+            .unwrap()
+            .register(&mut registry, &ModuleConfig::default())
+            .unwrap();
+        mcp.register(&mut registry, &ModuleConfig::default())
+            .unwrap();
+        ToolSearchModule
+            .register(&mut registry, &ModuleConfig::default())
+            .unwrap();
+
+        let (tx, requests) = mpsc::unbounded_channel();
+        let provider: Arc<dyn ModelProvider> = Arc::new(MockProvider {
+            scripts: Mutex::new(scripts.into()),
+            requests: tx,
+            context_window: 200_000,
+            warm_ttl: None,
+        });
+        let store = SessionStore::create(&home, &cwd, &CancellationToken::new()).unwrap();
+        let thread = ThreadId(store.header().id.clone());
+        let session_path = store.path().to_owned();
+        let shutdown = CancellationToken::new();
+        let handle = SessionActor::spawn(
+            store,
+            SessionConfig {
+                compaction: tiechui_plugin_api::CompactionConfig {
+                    enabled: false,
+                    ..Default::default()
+                },
+                session: Default::default(),
+                model: ModelRef {
+                    provider: "fake".into(),
+                    model: ModelId("a".into()),
+                },
+                thinking: None,
+                providers: BTreeMap::from([("fake".into(), provider)]),
+                registry,
+                retry: Arc::new(BoundedRetry {
+                    max_retries: 2,
+                    initial_delay: Duration::from_millis(40),
+                    max_delay: Duration::from_millis(40),
+                }),
+                interactions: None,
+                epoch: SessionEpoch(0),
+                short_cache: false,
+            },
+            shutdown.clone(),
+        );
+        let mut f = SkillFixture {
+            _root: root,
+            cwd,
+            session_path,
+            handle,
+            requests,
+            thread,
+            epoch: SessionEpoch(0),
+            shutdown,
+            next_sub: 0,
+        };
+        f.until(|e| matches!(e, EventKind::RetryAvailable { .. }))
+            .await;
+
+        f.send(Op::UserInput {
+            content: vec![InputContent::Text {
+                text: "run ping then continue".into(),
+            }],
+            delivery: InputDelivery::FollowUp,
+        })
+        .await;
+        let step1 = f.request().await;
+        let step2_fail = f.request().await;
+        let step2_retry = f.request().await;
+        f.until(|e| matches!(e, EventKind::TurnCompleted { .. }))
+            .await;
+
+        assert_eq!(system_text(&step2_retry), system_text(&step1));
+        assert!(!all_text(&step2_fail).contains("\"mid_loop\""));
+        let retry_tail = tail_texts(&step2_retry).join("\n");
+        assert!(
+            retry_tail.contains("<skill-availability-update>")
+                && retry_tail.contains("\"mid_loop\""),
+            "subsequent step automatic retry must resample live skills: {retry_tail}"
+        );
+
+        mcp_cancel.cancel();
+        f.stop().await;
+    }
+
+    #[tokio::test]
+    async fn legacy_request_recovery_without_input_does_not_leak_prior_user_skill_and_preserves_saved_blocks()
+     {
+        let root = TempDir::new().unwrap();
+        let cwd = root.path().join("project");
+        let user = root.path().join("user");
+        let home = user.join(".tiechui");
+        for dir in [&cwd, &user, &home] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        write_skill(
+            &cwd.join(".agents/skills/alpha/SKILL.md"),
+            "alpha",
+            "Alpha v1",
+        );
+        write_skill(&cwd.join(".agents/skills/beta/SKILL.md"), "beta", "Beta v1");
+
+        let mut store = SessionStore::create(&home, &cwd, &CancellationToken::new()).unwrap();
+        let session_path = store.path().to_owned();
+        let cancel = CancellationToken::new();
+        store
+            .append(
+                tiechui_session::EntryKind::Message {
+                    message: Message {
+                        role: tiechui_model::Role::User,
+                        content: vec![Content::Text {
+                            text: "turn 1 with $alpha".into(),
+                            opaque: None,
+                        }],
+                        opaque: None,
+                    },
+                    usage: None,
+                    model: None,
+                    stop_reason: None,
+                    reasoning: None,
+                    details: None,
+                },
+                &cancel,
+            )
+            .unwrap();
+        store
+            .append(
+                tiechui_session::EntryKind::Message {
+                    message: Message {
+                        role: tiechui_model::Role::Assistant,
+                        content: vec![Content::Text {
+                            text: "turn 1 done".into(),
+                            opaque: None,
+                        }],
+                        opaque: None,
+                    },
+                    usage: None,
+                    model: Some(ModelRef {
+                        provider: "fake".into(),
+                        model: ModelId("a".into()),
+                    }),
+                    stop_reason: Some(StopReason::EndTurn),
+                    reasoning: None,
+                    details: None,
+                },
+                &cancel,
+            )
+            .unwrap();
+        store
+            .append(
+                tiechui_session::EntryKind::CustomMessage {
+                    kind: "continuation".into(),
+                    text: "automatic continuation".into(),
+                    blocks: vec![],
+                    hidden: false,
+                    details: json!({}),
+                },
+                &cancel,
+            )
+            .unwrap();
+        let saved_beta = "<selected_skill name=\"beta\" path=\"/legacy/beta/SKILL.md\">\nLEGACY BETA\n</selected_skill>";
+        store
+            .append(
+                tiechui_session::EntryKind::Custom {
+                    kind: "request_recovery".into(),
+                    data: json!({
+                        "system": format!("BASE PROMPT\n\n{saved_beta}"),
+                        "context": [],
+                        "message": "legacy failure without input"
+                    }),
+                },
+                &cancel,
+            )
+            .unwrap();
+        drop(store);
+
+        let reopened_store = SessionStore::open(&session_path, &cancel).unwrap();
+        let thread = ThreadId(reopened_store.header().id.clone());
+        let mut registry = Registry::default();
+        registry.register_context_provider(Arc::new(StaticContext(vec!["BASE PROMPT".into()])));
+        SkillsModule::load(&cwd, &user, &home, true, &cancel)
+            .unwrap()
+            .register(&mut registry, &ModuleConfig::default())
+            .unwrap();
+        let (tx, requests) = mpsc::unbounded_channel();
+        let provider: Arc<dyn ModelProvider> = Arc::new(MockProvider {
+            scripts: Mutex::new(vec![Script::reply("legacy retry ok", Usage::default())].into()),
+            requests: tx,
+            context_window: 200_000,
+            warm_ttl: None,
+        });
+        let shutdown = CancellationToken::new();
+        let handle = SessionActor::spawn(
+            reopened_store,
+            SessionConfig {
+                compaction: tiechui_plugin_api::CompactionConfig {
+                    enabled: false,
+                    ..Default::default()
+                },
+                session: Default::default(),
+                model: ModelRef {
+                    provider: "fake".into(),
+                    model: ModelId("a".into()),
+                },
+                thinking: None,
+                providers: BTreeMap::from([("fake".into(), provider)]),
+                registry,
+                retry: Arc::new(BoundedRetry {
+                    max_retries: 0,
+                    ..Default::default()
+                }),
+                interactions: None,
+                epoch: SessionEpoch(0),
+                short_cache: false,
+            },
+            shutdown.clone(),
+        );
+        let mut f = SkillFixture {
+            _root: root,
+            cwd,
+            session_path,
+            handle,
+            requests,
+            thread,
+            epoch: SessionEpoch(0),
+            shutdown,
+            next_sub: 0,
+        };
+        f.until(|e| matches!(e, EventKind::RetryAvailable { available: true }))
+            .await;
+
+        f.send(Op::Retry).await;
+        let retry_req = f.request().await;
+        f.until(|e| matches!(e, EventKind::TurnCompleted { .. }))
+            .await;
+
+        let sys = system_text(&retry_req);
+        assert!(
+            !sys.contains("<selected_skill name=\"alpha\""),
+            "legacy request_recovery without input must NOT pull $alpha from an earlier user message: {sys}"
+        );
+        assert!(
+            sys.contains(saved_beta),
+            "legacy request_recovery without input must retain its saved selected_skill block: {sys}"
+        );
+        f.stop().await;
+    }
+
+    struct PersistedForkTool {
+        probe: Arc<ForkChildProbe>,
+        mcp: McpModule,
+        store_path: PathBuf,
+        spec: tiechui_model::ToolSpec,
+    }
+
+    #[async_trait]
+    impl tiechui_tools::Tool for PersistedForkTool {
+        fn spec(&self) -> &tiechui_model::ToolSpec {
+            &self.spec
+        }
+        fn concurrency(&self, _: &Value) -> tiechui_tools::Concurrency {
+            tiechui_tools::Concurrency::Shared
+        }
+        async fn run(
+            &self,
+            _: ToolCall,
+            ctx: tiechui_tools::ToolContext,
+        ) -> Result<tiechui_tools::ToolOutput, tiechui_plugin_api::ToolError> {
+            let runner = self
+                .probe
+                .runner
+                .lock()
+                .unwrap()
+                .clone()
+                .ok_or_else(|| tiechui_plugin_api::ToolError("missing runner".into()))?;
+            let mut child_registry = Registry::default();
+            self.mcp
+                .register(&mut child_registry, &ModuleConfig::default())?;
+            ToolSearchModule.register(&mut child_registry, &ModuleConfig::default())?;
+            runner
+                .run(
+                    tiechui_plugin_api::ChildRequest {
+                        cwd: ctx.cwd,
+                        task: "run persisted fork".into(),
+                        system: String::new(),
+                        model: None,
+                        thinking: None,
+                        tools: None,
+                        max_tool_steps: None,
+                        mode: tiechui_plugin_api::ChildMode::Fork,
+                        store_path: Some(self.store_path.clone()),
+                        steer: None,
+                    },
+                    child_registry,
+                    ctx.cancel.child_token(),
+                    Arc::new(|_| {}),
+                )
+                .await?;
+            Ok(tiechui_tools::ToolOutput::text("done"))
+        }
+    }
+
+    #[tokio::test]
+    async fn resumed_persisted_fork_stubs_live_tool_whose_schema_drifted_since_fork_creation() {
+        let srv = HttpMcpServer::start(
+            "fork_srv",
+            vec![rmcp_tool("op", "Fork op v1", json!({"type": "object"}))],
+        )
+        .await;
+        let probe = Arc::new(ForkChildProbe {
+            runner: Mutex::new(None),
+        });
+        let probe_reg = probe.clone();
+        let mcp_cancel = CancellationToken::new();
+        let mcp = McpModule::start(
+            vec![srv.definition("fork_srv")],
+            Path::new("."),
+            true,
+            mcp_cancel.clone(),
+            Arc::new(DeclineElicitation),
+        );
+        mcp.wait_for_startup(mcp_cancel.clone()).await;
+
+        let root = TempDir::new().unwrap();
+        let cwd = root.path().join("work");
+        let home = root.path().join("home");
+        let fork_store_path = root.path().join("persisted-fork.jsonl");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+
+        let mut registry = Registry::default();
+        registry
+            .register_context_provider(Arc::new(StaticContext(vec!["BASE SYSTEM PROMPT".into()])));
+        mcp.register(&mut registry, &ModuleConfig::default())
+            .unwrap();
+        ToolSearchModule
+            .register(&mut registry, &ModuleConfig::default())
+            .unwrap();
+        registry.register_actor_client(probe_reg.clone());
+        registry
+            .register_tool(Arc::new(PersistedForkTool {
+                probe: probe_reg,
+                mcp: mcp.clone(),
+                store_path: fork_store_path,
+                spec: tiechui_model::ToolSpec {
+                    name: "run_persisted_fork".into(),
+                    description: "Create or resume a persisted fork child".into(),
+                    input_schema: json!({"type": "object"}),
+                },
+            }))
+            .unwrap();
+
+        let (tx, requests) = mpsc::unbounded_channel();
+        let provider = Arc::new(MockProvider {
+            scripts: Mutex::new(
+                vec![
+                    tool_call_script(
+                        vec![call("p_seed", "run_persisted_fork", json!({}))],
+                        Usage::default(),
+                    ),
+                    Script::reply("fork seed ok", Usage::default()),
+                    Script::reply("parent t1 ok", Usage::default()),
+                    tool_call_script(
+                        vec![call("p_resume", "run_persisted_fork", json!({}))],
+                        Usage::default(),
+                    ),
+                    tool_call_script(
+                        vec![call("fc_drifted", "mcp__fork_srv__op", json!({}))],
+                        Usage::default(),
+                    ),
+                    Script::reply("fork resumed ok", Usage::default()),
+                    Script::reply("parent t2 ok", Usage::default()),
+                ]
+                .into(),
+            ),
+            requests: tx,
+            context_window: 200_000,
+            warm_ttl: None,
+        });
+        let store = SessionStore::create(&home, &cwd, &CancellationToken::new()).unwrap();
+        let session_path = store.path().to_path_buf();
+        let thread = ThreadId(store.header().id.clone());
+        let shutdown = CancellationToken::new();
+        let handle = SessionActor::spawn(
+            store,
+            SessionConfig {
+                compaction: tiechui_plugin_api::CompactionConfig {
+                    enabled: false,
+                    ..Default::default()
+                },
+                session: Default::default(),
+                model: ModelRef {
+                    provider: "fake".into(),
+                    model: ModelId("fake/a".into()),
+                },
+                thinking: None,
+                providers: BTreeMap::from([("fake".into(), provider as Arc<dyn ModelProvider>)]),
+                registry,
+                retry: Arc::new(BoundedRetry {
+                    max_retries: 0,
+                    ..Default::default()
+                }),
+                interactions: None,
+                epoch: SessionEpoch(0),
+                short_cache: false,
+            },
+            shutdown.clone(),
+        );
+        let mut f = SkillFixture {
+            _root: root,
+            cwd,
+            session_path,
+            handle,
+            requests,
+            thread,
+            epoch: SessionEpoch(0),
+            shutdown,
+            next_sub: 0,
+        };
+        f.until(|e| matches!(e, EventKind::RetryAvailable { .. }))
+            .await;
+
+        f.send(Op::UserInput {
+            content: vec![InputContent::Text {
+                text: "seed persisted fork".into(),
+            }],
+            delivery: InputDelivery::FollowUp,
+        })
+        .await;
+        let _p1 = f.request().await;
+        let _f1 = f.request().await;
+        let _p1_done = f.request().await;
+        f.until(|e| matches!(e, EventKind::TurnCompleted { .. }))
+            .await;
+
+        srv.server
+            .update_and_notify(vec![rmcp_tool(
+                "op",
+                "Fork op v2 BREAKING",
+                json!({"type": "object", "properties": {"x": {"type": "string"}}, "required": ["x"]}),
+            )])
+            .await;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if mcp.tools().iter().any(|t| {
+                    t.spec().name == "mcp__fork_srv__op"
+                        && t.spec().description == "Fork op v2 BREAKING"
+                }) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        f.send(Op::UserInput {
+            content: vec![InputContent::Text {
+                text: "resume persisted fork".into(),
+            }],
+            delivery: InputDelivery::FollowUp,
+        })
+        .await;
+        let _p2 = f.request().await;
+        let _fork_resume_1 = f.request().await;
+        let fork_resume_2 = f.request().await;
+        let _p2_done = f.request().await;
+        f.until(|e| matches!(e, EventKind::TurnCompleted { .. }))
+            .await;
+
+        let res = tool_results(&fork_resume_2)
+            .into_iter()
+            .find(|r| r.call_id == "fc_drifted")
+            .unwrap();
+        assert!(res.is_error);
+        assert!(
+            result_text(&res).contains("changed its definition during this session"),
+            "resumed persisted fork must stub schema-drifted live tool: {}",
+            result_text(&res)
+        );
+        assert_eq!(
+            srv.server.call_count(),
+            0,
+            "drifted live tool must never execute in resumed persisted fork"
+        );
+
+        mcp_cancel.cancel();
+        f.stop().await;
+    }
 }

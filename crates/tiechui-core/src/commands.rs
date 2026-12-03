@@ -97,7 +97,13 @@ impl CommandHost for Host {
             })
         });
         let mut side_window = tool_window::ToolWindow::default();
-        side_window.seed_from_inherited_specs(&specs, None, &callable, None);
+        side_window.seed_from_inherited_specs(
+            &specs,
+            None,
+            &std::collections::BTreeMap::new(),
+            &callable,
+            None,
+        );
         let visible_names = specs.iter().map(|spec| spec.name.clone()).collect();
         *self.side_tools.lock().unwrap_or_else(|e| e.into_inner()) = Some(SideToolView {
             visible_names,

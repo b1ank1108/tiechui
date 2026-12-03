@@ -321,6 +321,7 @@ struct Server {
     next_client: AtomicU64,
     sessions: Arc<Mutex<HashMap<ThreadId, Arc<Live>>>>,
     reloading: tokio::sync::Mutex<()>,
+    mcp_lock: tokio::sync::Mutex<()>,
     config_gen: AtomicU64,
     schedules: tiechui_module_loop::Schedules,
     next: AtomicU64,
@@ -858,6 +859,7 @@ impl Server {
                 next_client: AtomicU64::new(1),
                 sessions,
                 reloading: tokio::sync::Mutex::new(()),
+                mcp_lock: tokio::sync::Mutex::new(()),
                 config_gen: AtomicU64::new(0),
                 schedules: Default::default(),
                 next: AtomicU64::new(1),
@@ -1337,23 +1339,40 @@ impl Server {
 
     async fn dispatch_mcp(self: &Arc<Self>, method: &str, params: Value) -> Reply {
         let notify = |authorize| self.notify("mcp/authorize", authorize);
-        let reply = mcp::handle(&self.home, method, params, notify).await;
-        if reply.is_ok() {
-            if matches!(method, "mcp/save" | "mcp/delete") {
-                self.hot_apply_mcp().await;
-            } else if mcp::edits(method) {
-                self.refresh();
+        if matches!(method, "mcp/save" | "mcp/delete") {
+            let guard = self.mcp_lock.lock().await;
+            let reply = mcp::handle(&self.home, method, params, notify).await;
+            if reply.is_ok() {
+                let wait_targets = self.hot_apply_mcp_locked().await;
+                drop(guard);
+                for (mcp, shutdown) in wait_targets {
+                    if mcp.has_starting() {
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            mcp.wait_for_startup(shutdown),
+                        )
+                        .await;
+                    }
+                }
             }
+            return reply;
+        }
+        let reply = mcp::handle(&self.home, method, params, notify).await;
+        if reply.is_ok() && mcp::edits(method) {
+            self.refresh();
         }
         reply
     }
 
-    async fn hot_apply_mcp(self: &Arc<Self>) {
+    async fn hot_apply_mcp_locked(
+        self: &Arc<Self>,
+    ) -> Vec<(tiechui_module_mcp::McpModule, CancellationToken)> {
         let open: Vec<_> = lock(&self.sessions)
             .iter()
             .map(|(thread, live)| (thread.clone(), live.clone()))
             .collect();
         let mut fallback = Vec::new();
+        let mut wait_targets = Vec::new();
         for (thread, live) in open {
             let Some(hot) = live.mcp_hot.clone() else {
                 fallback.push((thread, live));
@@ -1361,18 +1380,23 @@ impl Server {
             };
             let home = self.home.clone();
             let cwd = hot.cwd.clone();
-            let trusted = hot.trusted;
+            let cancel = live.shutdown.clone();
             let loaded = tokio::task::spawn_blocking(move || {
                 let paths = tiechui_config::ConfigPaths::for_home(&home, &cwd)?;
-                tiechui_config::load_with_mandatory_modules(
+                let trust_target = crate::trust::effective_cwd(&home, &cwd);
+                let project_trusted = tiechui_config::TrustStore::new(&home)
+                    .get(&trust_target, &cancel)?
+                    == Some(true);
+                let loaded = tiechui_config::load_with_mandatory_modules(
                     &paths,
-                    trusted,
+                    project_trusted,
                     &toml::Table::new(),
                     &["permissions"],
-                )
+                )?;
+                Ok::<_, tiechui_config::ConfigError>((paths.project, project_trusted, loaded))
             })
             .await;
-            let Ok(Ok(loaded)) = loaded else {
+            let Ok(Ok((project, project_trusted, loaded))) = loaded else {
                 fallback.push((thread, live));
                 continue;
             };
@@ -1383,17 +1407,11 @@ impl Server {
             hot.mcp.reconcile_config(
                 &loaded.config,
                 &hot.cwd,
-                hot.project.as_deref(),
-                hot.trusted,
+                project.as_deref(),
+                project_trusted,
                 hot.elicitation.clone(),
             );
-            if hot.mcp.has_starting() {
-                let _ = tokio::time::timeout(
-                    Duration::from_secs(2),
-                    hot.mcp.wait_for_startup(live.shutdown.clone()),
-                )
-                .await;
-            }
+            wait_targets.push((hot.mcp, live.shutdown.clone()));
         }
         if !fallback.is_empty() {
             self.config_gen.fetch_add(1, Ordering::SeqCst);
@@ -1402,6 +1420,7 @@ impl Server {
                 self.settle(&thread, &live);
             }
         }
+        wait_targets
     }
 
     async fn dispatch_extensions(self: &Arc<Self>, method: &str, params: Value) -> Reply {

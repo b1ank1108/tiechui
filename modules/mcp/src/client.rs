@@ -139,6 +139,10 @@ fn check_refresh_readiness(inner: &Inner, server_name: &str, generation: u64) ->
             server.refresh_pending = true;
             RefreshReadiness::DeferredUntilReady
         }
+        ServerState::Ready if server.lazy.is_some() => {
+            server.refresh_pending = true;
+            RefreshReadiness::DeferredUntilReady
+        }
         _ => RefreshReadiness::Stopped,
     }
 }
@@ -157,6 +161,7 @@ pub(super) struct ToolRefresher {
     inner: Weak<Inner>,
     server_cancel: CancellationToken,
     state: Mutex<RefreshState>,
+    idle: tokio::sync::Notify,
 }
 
 struct RefreshRunGuard {
@@ -173,7 +178,8 @@ impl Drop for RefreshRunGuard {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             state.running = false;
-            state.dirty = false;
+            drop(state);
+            self.refresher.idle.notify_waiters();
         }
     }
 }
@@ -195,6 +201,26 @@ impl ToolRefresher {
         });
     }
 
+    async fn wait_until_idle(&self, cancel: &CancellationToken) -> Result<(), ToolError> {
+        loop {
+            let notified = self.idle.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if !state.running && !state.dirty {
+                    return Ok(());
+                }
+            }
+            tokio::select! {
+                biased;
+                _ = self.server_cancel.cancelled() => return Err(ToolError("MCP session stopped".into())),
+                _ = cancel.cancelled() => return Err(ToolError("Operation aborted".into())),
+                _ = &mut notified => {}
+            }
+        }
+    }
+
     async fn run_loop(self: Arc<Self>, peer: Peer<RoleClient>) {
         let mut guard = RefreshRunGuard {
             refresher: Arc::clone(&self),
@@ -202,49 +228,58 @@ impl ToolRefresher {
         };
         loop {
             if self.server_cancel.is_cancelled() {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                state.running = false;
+                state.dirty = false;
+                guard.active = false;
+                drop(state);
+                self.idle.notify_waiters();
                 break;
             }
-            let Some(inner) = self.inner.upgrade() else {
-                break;
-            };
-            match check_refresh_readiness(&inner, &self.server, self.generation) {
-                RefreshReadiness::Stopped | RefreshReadiness::DeferredUntilReady => break,
-                RefreshReadiness::Ready => {}
-            }
-            let timeout = seconds(self.definition.config.startup_timeout_sec, 10.0)
-                .unwrap_or(Duration::from_secs(10));
-            if let Ok(mut tools) = deadline(timeout, self.server_cancel.clone(), async {
-                peer.list_all_tools().await.map_err(error)
-            })
-            .await
+            if let Some(inner) = self.inner.upgrade()
+                && matches!(
+                    check_refresh_readiness(&inner, &self.server, self.generation),
+                    RefreshReadiness::Ready
+                )
             {
-                filter_tools(&mut tools, &self.definition.config);
-                if let Some((resources, tools_revision, write_seq)) =
-                    apply_refreshed_tools(&inner, &self.server, self.generation, &tools)
+                let timeout = seconds(self.definition.config.startup_timeout_sec, 10.0)
+                    .unwrap_or(Duration::from_secs(10));
+                if let Ok(mut tools) = deadline(timeout, self.server_cancel.clone(), async {
+                    peer.list_all_tools().await.map_err(error)
+                })
+                .await
                 {
-                    spawn_save_stdio_cache(
-                        Arc::clone(&inner),
-                        self.server.clone(),
-                        ServerLease {
-                            generation: self.generation,
-                            cancel: self.server_cancel.clone(),
-                        },
-                        tools_revision,
-                        write_seq,
-                        self.definition.clone(),
-                        self.cwd.clone(),
-                        tools,
-                        resources,
-                    );
+                    filter_tools(&mut tools, &self.definition.config);
+                    if let Some((resources, tools_revision, write_seq)) =
+                        apply_refreshed_tools(&inner, &self.server, self.generation, &tools)
+                    {
+                        spawn_save_stdio_cache(
+                            Arc::clone(&inner),
+                            self.server.clone(),
+                            ServerLease {
+                                generation: self.generation,
+                                cancel: self.server_cancel.clone(),
+                            },
+                            tools_revision,
+                            write_seq,
+                            self.definition.clone(),
+                            self.cwd.clone(),
+                            tools,
+                            resources,
+                        );
+                    }
                 }
             }
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if state.dirty {
+            if state.dirty && !self.server_cancel.is_cancelled() && self.inner.strong_count() > 0 {
                 state.dirty = false;
                 continue;
             }
             state.running = false;
+            state.dirty = false;
             guard.active = false;
+            drop(state);
+            self.idle.notify_waiters();
             break;
         }
     }
@@ -421,6 +456,7 @@ async fn connect_and_discover(
             inner: Arc::downgrade(inner),
             server_cancel: lease.cancel.clone(),
             state: Mutex::default(),
+            idle: tokio::sync::Notify::new(),
         });
         let handler = Handler {
             server: name,
@@ -751,7 +787,8 @@ async fn commit_lazy_connection(
     lease: ServerLease,
     lazy: &crate::LazyServer,
     connected: ConnectedServer,
-) -> Result<(Peer<RoleClient>, Vec<rmcp::model::Tool>, bool, Duration), ToolError> {
+    call_cancel: &CancellationToken,
+) -> Result<(), ToolError> {
     let (service, mut group, tools, resources, timeout, refresher) = connected;
     let peer = service.peer().clone();
     let Some(installed) = install_connected_server(
@@ -809,7 +846,8 @@ async fn commit_lazy_connection(
         service,
         group,
     ));
-    Ok((peer, tools, resources, timeout))
+    refresher.wait_until_idle(call_cancel).await?;
+    Ok(())
 }
 
 pub(super) async fn ensure_connected(
@@ -877,12 +915,9 @@ pub(super) async fn ensure_connected(
             return Err(error);
         }
     };
-    let (peer, tools, resources, timeout) =
-        commit_lazy_connection(inner, server_name, lease, &lazy, connected).await?;
-    if let Some(expected) = expected {
-        check_tool_drift(server_name, expected.tool, &tools)?;
-    }
-    Ok((peer, resources, timeout))
+    commit_lazy_connection(inner, server_name, lease, &lazy, connected, call_cancel).await?;
+    connected_peer(inner, server_name, expected)?
+        .ok_or_else(|| ToolError(format!("MCP server {server_name} is not connected")))
 }
 
 fn error(error: impl std::fmt::Display) -> ToolError {

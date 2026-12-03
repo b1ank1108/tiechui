@@ -53,8 +53,6 @@ pub(crate) struct SessionSubprocesses {
 pub(crate) struct McpHotReload {
     pub mcp: McpModule,
     pub cwd: PathBuf,
-    pub project: Option<PathBuf>,
-    pub trusted: bool,
     pub elicitation: Arc<dyn tiechui_module_mcp::ElicitationHandler>,
 }
 
@@ -766,8 +764,6 @@ async fn start_mcp_module(
     Ok(Some(McpHotReload {
         mcp,
         cwd: env.cwd.clone(),
-        project: env.paths.project.clone(),
-        trusted: env.trusted,
         elicitation,
     }))
 }

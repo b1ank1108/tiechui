@@ -14,6 +14,7 @@ pub(super) struct ActorOverrides {
     pub system: Option<Option<String>>,
     pub tools: Option<Vec<tiechui_model::ToolSpec>>,
     pub frozen_tool_window: Option<tool_window::FrozenToolWindow>,
+    pub tool_identities: std::collections::BTreeMap<String, (String, String)>,
     pub cache_key: Option<String>,
     pub is_child: bool,
     pub media_cache: Option<Arc<media_retry::RejectedMediaCache>>,
@@ -46,6 +47,7 @@ pub(super) struct ForkSnapshot {
 struct PersistedForkConfig {
     system: Option<String>,
     tools: Vec<tiechui_model::ToolSpec>,
+    tool_identities: std::collections::BTreeMap<String, (String, String)>,
     model: ModelRef,
     thinking: Option<ReasoningLevel>,
     cache_key: Option<String>,
@@ -173,6 +175,7 @@ fn encode_fork_config(config: &PersistedForkConfig) -> serde_json::Value {
     serde_json::json!({
         "system": config.system,
         "tools": config.tools,
+        "tool_identities": config.tool_identities,
         "model": config.model,
         "thinking": config.thinking,
         "cache_key": config.cache_key,
@@ -182,9 +185,14 @@ fn encode_fork_config(config: &PersistedForkConfig) -> serde_json::Value {
 fn decode_fork_config(value: &serde_json::Value) -> Result<PersistedForkConfig, ToolError> {
     let err = |e: serde_json::Error| ToolError(format!("Invalid persisted fork config: {e}"));
     let field = |k: &str| value.get(k).cloned().unwrap_or_default();
+    let tool_identities = match value.get("tool_identities") {
+        Some(raw) => serde_json::from_value(raw.clone()).map_err(err)?,
+        None => std::collections::BTreeMap::new(),
+    };
     Ok(PersistedForkConfig {
         system: serde_json::from_value(field("system")).map_err(err)?,
         tools: serde_json::from_value(field("tools")).map_err(err)?,
+        tool_identities,
         model: serde_json::from_value(field("model")).map_err(err)?,
         thinking: serde_json::from_value(field("thinking")).map_err(err)?,
         cache_key: serde_json::from_value(field("cache_key")).map_err(err)?,
@@ -360,10 +368,18 @@ fn load_or_seed_fork_store(
     cwd: &std::path::Path,
     snapshot: Option<Arc<ForkSnapshot>>,
     cancel: &CancellationToken,
-) -> Result<(SessionStore, Option<tempfile::TempDir>, PersistedForkConfig), ToolError> {
+) -> Result<
+    (
+        SessionStore,
+        Option<tempfile::TempDir>,
+        PersistedForkConfig,
+        bool,
+    ),
+    ToolError,
+> {
     let (mut store, temp_dir) = open_or_temp_store(store_path, cwd, cancel)?;
     if let Some(persisted) = find_fork_config(&store)? {
-        return Ok((store, temp_dir, persisted));
+        return Ok((store, temp_dir, persisted, true));
     }
     let snap = snapshot.ok_or_else(|| {
         ToolError("Fork snapshot is unavailable outside an active parent tool turn".into())
@@ -371,12 +387,17 @@ fn load_or_seed_fork_store(
     let config = PersistedForkConfig {
         system: snap.wire.system.clone(),
         tools: snap.wire.tools.clone(),
+        tool_identities: snap
+            .frozen_tool_window
+            .as_ref()
+            .map(tool_window::FrozenToolWindow::tool_identities)
+            .unwrap_or_default(),
         model: snap.model.clone(),
         thinking: snap.thinking,
         cache_key: snap.wire.cache_key.clone(),
     };
     seed_fork_store(&mut store, &snap, &config, cancel)?;
-    Ok((store, temp_dir, config))
+    Ok((store, temp_dir, config, false))
 }
 
 impl Runner {
@@ -536,7 +557,7 @@ impl Runner {
         let store_path = request.store_path.clone();
         let cwd = request.cwd.clone();
         let store_cancel = cancel.clone();
-        let (store, temp_dir, config) = tokio::task::spawn_blocking(move || {
+        let (store, temp_dir, config, reused_persisted) = tokio::task::spawn_blocking(move || {
             load_or_seed_fork_store(store_path.as_deref(), &cwd, snapshot, &store_cancel)
         })
         .await
@@ -553,7 +574,8 @@ impl Runner {
             overrides: ActorOverrides {
                 system: Some(config.system),
                 tools: Some(config.tools),
-                frozen_tool_window: parent_frozen,
+                frozen_tool_window: (!reused_persisted).then_some(parent_frozen).flatten(),
+                tool_identities: config.tool_identities,
                 cache_key: config.cache_key,
                 is_child: true,
                 media_cache: Some(self.media_cache.clone()),

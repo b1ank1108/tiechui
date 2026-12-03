@@ -166,7 +166,6 @@ pub struct SessionActor {
     system: String,
     system_fragments: Vec<tiechui_plugin_api::PromptFragment>,
     system_stale: bool,
-    system_uncommitted: bool,
     last_turn_input: Option<TurnInput>,
     preserved_retry_selected_skills: Vec<String>,
     staged_prefix: Option<CommittedRequestPrefix>,
@@ -297,7 +296,6 @@ impl SessionActor {
             system: String::new(),
             system_fragments: vec![],
             system_stale: false,
-            system_uncommitted: false,
             last_turn_input: None,
             preserved_retry_selected_skills: vec![],
             staged_prefix: None,
@@ -700,7 +698,6 @@ impl SessionActor {
         let mut retry_system = String::new();
         let mut retry_context = Vec::new();
         let mut retry_input: Option<Vec<InputContent>> = None;
-        let mut last_user_content: Option<Vec<InputContent>> = None;
         for entry in path {
             match &entry.kind {
                 EntryKind::Custom { kind, data } if kind == "request_recovery" => {
@@ -717,17 +714,7 @@ impl SessionActor {
                         .get("input")
                         .and_then(|value| serde_json::from_value(value.clone()).ok());
                 }
-                EntryKind::Message { message, .. } => {
-                    retry_available = false;
-                    retry_input = None;
-                    if message.role == Role::User {
-                        let content = input_content(&message.content);
-                        if !content.is_empty() {
-                            last_user_content = Some(content);
-                        }
-                    }
-                }
-                EntryKind::Compaction { .. } => {
+                EntryKind::Message { .. } | EntryKind::Compaction { .. } => {
                     retry_available = false;
                     retry_input = None;
                 }
@@ -778,11 +765,6 @@ impl SessionActor {
             }
         }
         let cwd = PathBuf::from(&store.header().cwd);
-        let restored_content = if retry_available {
-            retry_input.or(last_user_content)
-        } else {
-            last_user_content
-        };
         self.thinking = clamp(thinking, &self.levels(&model));
         self.requested = thinking;
         self.model = model;
@@ -790,8 +772,8 @@ impl SessionActor {
         self.turn_anchor = None;
         self.notification_turn = retry_notification.filter(|_| retry_available);
         self.retry_available = retry_available;
-        self.last_turn_input = restored_content.map(|content| TurnInput { cwd, content });
         if retry_available {
+            self.last_turn_input = retry_input.map(|content| TurnInput { cwd, content });
             self.preserved_retry_selected_skills = if self.last_turn_input.is_none() {
                 extract_selected_skill_blocks(&retry_system)
             } else {
@@ -800,6 +782,7 @@ impl SessionActor {
             self.system = retry_system;
             self.turn_context = retry_context;
         } else {
+            self.last_turn_input = None;
             self.preserved_retry_selected_skills.clear();
         }
         self.total = total;
@@ -1221,7 +1204,6 @@ impl SessionActor {
         self.invalidate_branch_view();
         self.system_fragments.clear();
         self.system_stale = self.overrides.system.is_none();
-        self.system_uncommitted = false;
         self.last_turn_input = None;
         self.preserved_retry_selected_skills.clear();
         let shown = self.shown();
@@ -3003,7 +2985,6 @@ impl SessionActor {
         if let Some(prefix) = self.staged_prefix.take() {
             self.last_committed_prefix = Some(prefix);
         }
-        self.system_uncommitted = false;
         Ok(())
     }
 
@@ -3016,7 +2997,7 @@ impl SessionActor {
             data,
         })
         .await?;
-        if self.system_uncommitted && self.overrides.system.is_none() {
+        if self.overrides.system.is_none() {
             self.system_stale = true;
         }
         Ok(())
@@ -3030,6 +3011,7 @@ impl SessionActor {
         self.tool_window.seed_from_inherited_specs(
             inherited,
             self.overrides.frozen_tool_window.as_ref(),
+            &self.overrides.tool_identities,
             &callable,
             self.registry.presentation(),
         );
@@ -3080,7 +3062,6 @@ impl SessionActor {
         }
         (self.system, self.system_fragments) = system?;
         self.system_stale = false;
-        self.system_uncommitted = true;
         Ok(true)
     }
 

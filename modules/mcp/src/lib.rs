@@ -168,6 +168,7 @@ impl AliasBindings {
 
 struct Inner {
     servers: RwLock<BTreeMap<String, Server>>,
+    reconcile_lock: Mutex<()>,
     alias_bindings: RwLock<AliasBindings>,
     live_groups: Mutex<BTreeMap<u64, KillHandle>>,
     next_group_id: AtomicU64,
@@ -297,6 +298,7 @@ impl McpModule {
         let cancel = cancel.child_token();
         let inner = Arc::new(Inner {
             servers: RwLock::default(),
+            reconcile_lock: Mutex::new(()),
             alias_bindings: RwLock::default(),
             live_groups: Mutex::default(),
             next_group_id: AtomicU64::new(1),
@@ -566,6 +568,11 @@ impl McpModule {
         project_trusted: bool,
         elicitation: Arc<dyn ElicitationHandler>,
     ) -> bool {
+        let _reconcile_guard = self
+            .inner
+            .reconcile_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let desired: BTreeMap<String, McpServerDefinition> = collect_definitions(config, project)
             .into_iter()
             .map(|def| (def.name.clone(), def))

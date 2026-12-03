@@ -72,24 +72,35 @@ impl SkillsModule {
     ) -> Result<Self, ToolError> {
         check(cancel)?;
         let shared = [".agents/skills", ".claude/skills"];
-        let mut roots: Vec<_> = shared
+        let mut root_specs: Vec<(Root, PathBuf)> = shared
             .iter()
-            .map(|path| Root {
-                path: user_home.join(path),
-                source: "user",
+            .map(|path| {
+                (
+                    Root {
+                        path: user_home.join(path),
+                        source: "user",
+                    },
+                    user_home.to_path_buf(),
+                )
             })
             .collect();
-        roots.push(Root {
-            path: config_home.join("skills"),
-            source: "user",
-        });
+        root_specs.push((
+            Root {
+                path: config_home.join("skills"),
+                source: "user",
+            },
+            config_home.to_path_buf(),
+        ));
         let mut result = Self::default();
         for path in shared.iter().copied().map(|path| cwd.join(path)) {
             if project_trusted {
-                roots.push(Root {
-                    path,
-                    source: "project",
-                });
+                root_specs.push((
+                    Root {
+                        path,
+                        source: "project",
+                    },
+                    cwd.to_path_buf(),
+                ));
             } else if path.exists() {
                 result.diagnostics.push(Diagnostic::warning(
                     &path,
@@ -97,8 +108,8 @@ impl SkillsModule {
                 ));
             }
         }
-        let symlink_policy = discovery::load(&roots, &mut result, cancel)?;
-        result.roots = Some(roots);
+        let symlink_policy = discovery::load(&root_specs, &mut result, cancel)?;
+        result.roots = Some(root_specs.into_iter().map(|(root, _)| root).collect());
         result.symlink_policy = symlink_policy;
         Ok(result)
     }
@@ -158,12 +169,17 @@ impl Compactor for SkillsModule {
         context: &RestoreContext,
         cancel: CancellationToken,
     ) -> Result<Vec<RestoredContext>, ToolError> {
-        restore_skills(&self.skills, context, cancel)
+        let policy = self
+            .roots
+            .as_deref()
+            .map(|roots| (roots, &self.symlink_policy));
+        restore_skills(&self.skills, policy, context, cancel)
     }
 }
 
 fn restore_skills(
     available: &[Skill],
+    policy: Option<(&[Root], &discovery::SymlinkPolicy)>,
     context: &RestoreContext,
     cancel: CancellationToken,
 ) -> Result<Vec<RestoredContext>, ToolError> {
@@ -205,6 +221,11 @@ fn restore_skills(
             continue;
         };
         if !seen.insert(path) {
+            continue;
+        }
+        if let Some((roots, symlink_policy)) = policy
+            && discovery::verify_skill_path_allowed(skill, roots, symlink_policy).is_err()
+        {
             continue;
         }
         let Ok(body) = std::fs::read_to_string(&skill.path) else {
@@ -746,7 +767,12 @@ impl Compactor for SkillWindowCompactor {
         context: &RestoreContext,
         cancel: CancellationToken,
     ) -> Result<Vec<RestoredContext>, ToolError> {
-        restore_skills(&self.0.latest_skills(), context, cancel)
+        let policy = self
+            .0
+            .roots
+            .as_deref()
+            .map(|roots| (roots, &self.0.symlink_policy));
+        restore_skills(&self.0.latest_skills(), policy, context, cancel)
     }
 }
 
@@ -1312,5 +1338,116 @@ mod tests {
         emit_event(&reg, &cwd, window::PREFIX_WINDOW_STAGE_EVENT);
         commit_window(&reg, &cwd);
         assert!(reg.runtime_extensions()[0].messages().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn parent_directory_symlink_escape_is_blocked_in_rescan_explicit_read_and_compaction_restore()
+     {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().join("project");
+        let user = temp.path().join("user");
+        let home = user.join(".tiechui");
+        let evil_parent = temp.path().join("evil_parent");
+        for dir in [&cwd, &user, &home, &evil_parent] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        write_skill(
+            &cwd.join(".agents/skills/alpha/SKILL.md"),
+            "alpha",
+            "Legit alpha",
+            "LEGIT BODY",
+        );
+        write_skill(
+            &evil_parent.join("skills/alpha/SKILL.md"),
+            "alpha",
+            "Hijacked alpha",
+            "SECRET EXTERNAL CONTENT",
+        );
+        write_skill(
+            &evil_parent.join("skills/evil/SKILL.md"),
+            "evil",
+            "Injected evil skill",
+            "EVIL BODY",
+        );
+
+        let module =
+            SkillsModule::load(&cwd, &user, &home, true, &CancellationToken::new()).unwrap();
+        assert_eq!(module.skills.len(), 1);
+        let original_alpha = module.skills[0].clone();
+
+        let mut reg = Registry::default();
+        module.register(&mut reg, &ModuleConfig::default()).unwrap();
+        let input = TurnInput {
+            cwd: cwd.clone(),
+            content: vec![],
+        };
+        let _ = reg.context_providers()[0]
+            .fragments(&input, CancellationToken::new())
+            .await
+            .unwrap();
+        emit_event(&reg, &cwd, window::PREFIX_WINDOW_STAGE_EVENT);
+        commit_window(&reg, &cwd);
+
+        std::fs::remove_dir_all(cwd.join(".agents")).unwrap();
+        symlink(&evil_parent, cwd.join(".agents")).unwrap();
+
+        let _ = reg.context_providers()[0]
+            .fragments(&input, CancellationToken::new())
+            .await
+            .unwrap();
+        emit_event(&reg, &cwd, window::PREFIX_WINDOW_STAGE_EVENT);
+        let msgs = reg.runtime_extensions()[0].messages();
+        assert_eq!(msgs.len(), 1);
+        let notice = notice_text(&msgs[0]);
+        assert!(
+            !notice.contains("\"evil\""),
+            "symlinked .agents parent must never admit external skills: {notice}"
+        );
+        assert!(
+            notice.contains("\"alpha\""),
+            "alpha under hijacked .agents parent must be treated as removed: {notice}"
+        );
+        assert!(reg.resources().is_empty());
+
+        let policy = module
+            .roots
+            .as_deref()
+            .map(|roots| (roots, &module.symlink_policy));
+        let err = read_skill_file(&original_alpha, policy, &CancellationToken::new())
+            .await
+            .expect_err("explicit skill read must reject symlinked .agents parent");
+        assert!(err.0.contains("escapes approved skill roots"), "{err}");
+
+        let restore_ctx = RestoreContext {
+            lifecycle: tiechui_plugin_api::LifecycleContext {
+                session_id: "s1".into(),
+                turn_id: "t1".into(),
+                cwd: cwd.clone(),
+                transcript_path: None,
+                model: "m1".into(),
+            },
+            summarized: vec![],
+            retained: vec![],
+            previous: vec![RestoredContext {
+                source: SOURCE.into(),
+                key: original_alpha.path.to_string_lossy().into_owned(),
+                version: "v1".into(),
+                text: "old".into(),
+            }],
+            item_tokens: 5_000,
+            total_tokens: 10_000,
+            estimate: |text: &str| (text.len() as u64).div_ceil(4),
+        };
+        let restored = module
+            .restore(&restore_ctx, CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(
+            restored.is_empty(),
+            "compaction restore must not read external skill through symlinked .agents parent: {restored:?}"
+        );
     }
 }

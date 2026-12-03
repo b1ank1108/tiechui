@@ -1434,16 +1434,29 @@ async fn offset_edge_cases_out_of_range_and_adversarial_metadata_stay_bounded() 
 
 #[tokio::test]
 async fn exact_32768_byte_boundary_fits_and_32769_is_oversized() {
-    let mut probe_reg =
-        Registry::from_modules(&[&ToolSearchModule], &ModuleConfig::default()).unwrap();
-    probe_reg
-        .register_tool(fixture("read", "Built-in", "Read a file."))
-        .unwrap();
-    probe_reg
-        .register_tool(fixture("mcp__demo__exact", "MCP server: demo", ""))
-        .unwrap();
-    present(&probe_reg, 1, |_| 1);
-    let empty_len = text(&search(&probe_reg, json!({"names": ["mcp__demo__exact"]})).await).len();
+    let probe = fixture("mcp__demo__exact", "MCP server: demo", "");
+    let bare = PageEnvelope {
+        total: 1,
+        offset: 0,
+        is_keyword: false,
+        empty_select: false,
+        ignored_select: 0,
+        visible: vec![],
+        not_found: vec![],
+        metadata_truncated: false,
+        omit_notice: true,
+    };
+    let empty_len = serialize_page(
+        &bare,
+        &[candidate_hit_value(&Candidate {
+            spec: probe.spec().clone(),
+            source: "MCP server: demo".into(),
+        })],
+        &[],
+        1,
+    )
+    .unwrap()
+    .len();
     let pad = MAX_RESULT_BYTES - empty_len;
 
     let mut reg = Registry::from_modules(&[&ToolSearchModule], &ModuleConfig::default()).unwrap();
@@ -1840,4 +1853,219 @@ async fn tool_search_immediately_filters_tools_disconnected_after_snapshot_publi
         .unwrap();
     let bm25_body = parse_json_output(&bm25_after);
     assert_eq!(bm25_body["returned"], json!(0));
+}
+
+#[tokio::test]
+async fn pagination_detects_catalog_change_and_avoids_skipping_shifted_second_item() {
+    let tools = vec![
+        fixture(
+            "mcp__srv__alpha_search",
+            "MCP server: srv",
+            "Shared alpha search tool",
+        ),
+        fixture(
+            "mcp__srv__beta_search",
+            "MCP server: srv",
+            "Shared beta search tool",
+        ),
+    ];
+    let (registry, _state, source) = dynamic_registry(tools);
+    present(&registry, 1, |_| 1);
+    let mut ctx = context();
+    ctx.invoker = Some(Arc::new(LiveTestInvoker(source.clone())));
+    let search_tool = registry.tools().get("tool_search").unwrap();
+
+    let page1 = search_tool
+        .run(
+            call("tool_search", json!({"query": "shared search", "limit": 1})),
+            ctx.clone(),
+        )
+        .await
+        .unwrap();
+    let body1 = parse_json_output(&page1);
+    assert_eq!(body1["total"], json!(2));
+    assert_eq!(body1["returned"], json!(1));
+    assert_eq!(body1["next_offset"], json!(1));
+    let first_name = body1["hits"][0]["name"].as_str().unwrap().to_owned();
+    let other_name = if first_name == "mcp__srv__alpha_search" {
+        "mcp__srv__beta_search"
+    } else {
+        "mcp__srv__alpha_search"
+    };
+
+    source
+        .0
+        .write()
+        .unwrap()
+        .retain(|tool| tool.spec().name != first_name);
+
+    let page2 = search_tool
+        .run(
+            call(
+                "tool_search",
+                json!({"query": "shared search", "limit": 1, "offset": 1}),
+            ),
+            ctx.clone(),
+        )
+        .await
+        .unwrap();
+    let body2 = parse_json_output(&page2);
+    assert_eq!(body2["catalog_changed"], json!(true));
+    assert_eq!(body2["returned"], json!(0));
+    assert_eq!(body2["next_offset"], json!(0));
+    assert!(
+        body2["notice"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("offset 0"),
+        "expected catalog_changed restart notice: {body2}"
+    );
+
+    let restarted = search_tool
+        .run(
+            call(
+                "tool_search",
+                json!({"query": "shared search", "limit": 1, "offset": 0}),
+            ),
+            ctx,
+        )
+        .await
+        .unwrap();
+    let body3 = parse_json_output(&restarted);
+    assert_eq!(body3["returned"], json!(1));
+    assert_eq!(body3["hits"][0]["name"], json!(other_name));
+}
+
+#[tokio::test]
+async fn select_and_names_filter_disconnected_and_schema_changed_inline_tools() {
+    let ping_v1 = fixture("mcp__srv__ping", "MCP server: srv", "Ping v1");
+    let pong = fixture("mcp__srv__pong", "MCP server: srv", "Pong v1");
+    let (registry, state, source) = dynamic_registry(vec![ping_v1.clone(), pong.clone()]);
+    let visible = registry.presentation().unwrap().present_specs(
+        PresentationContext {
+            tools: registry.tools().callable(),
+            window: 200_000,
+            estimate_tools: |_| 10,
+        },
+        true,
+    );
+    assert!(visible.iter().any(|spec| spec.name == "mcp__srv__ping"));
+    state.sync_snapshot(PresentationSync {
+        enabled: true,
+        tools: registry.tools().callable(),
+        visible,
+    });
+    let mut ctx = context();
+    ctx.invoker = Some(Arc::new(LiveTestInvoker(source.clone())));
+    let search_tool = registry.tools().get("tool_search").unwrap();
+
+    let ping_v2 = fixture(
+        "mcp__srv__ping",
+        "MCP server: srv",
+        "Ping v2 breaking description",
+    );
+    *source.0.write().unwrap() = vec![ping_v2];
+
+    let exact = search_tool
+        .run(
+            call(
+                "tool_search",
+                json!({"query": "select:mcp__srv__ping,mcp__srv__pong"}),
+            ),
+            ctx,
+        )
+        .await
+        .unwrap();
+    let body = parse_json_output(&exact);
+    assert!(
+        body.get("visible").is_none(),
+        "disconnected or schema-changed inline tools must not be reported as directly callable: {body}"
+    );
+    assert_eq!(
+        body["not_found"],
+        json!(["mcp__srv__ping", "mcp__srv__pong"])
+    );
+}
+
+#[tokio::test]
+async fn non_last_item_fitting_exact_32k_required_envelope_without_optional_notice_is_not_oversized()
+ {
+    let probe = fixture("exact_non_last", "MCP server: demo", "");
+    let bare_envelope = PageEnvelope {
+        total: 2,
+        offset: 0,
+        is_keyword: false,
+        empty_select: false,
+        ignored_select: 0,
+        visible: vec![],
+        not_found: vec![],
+        metadata_truncated: false,
+        omit_notice: true,
+    };
+    let empty_len = serialize_page(
+        &bare_envelope,
+        &[candidate_hit_value(&Candidate {
+            spec: probe.spec().clone(),
+            source: "MCP server: demo".into(),
+        })],
+        &[],
+        1,
+    )
+    .unwrap()
+    .len();
+    let pad = MAX_RESULT_BYTES - empty_len;
+    let exact_tool = fixture("exact_non_last", "MCP server: demo", &"x".repeat(pad));
+    let second_tool = fixture("second_item", "MCP server: demo", "Second item");
+
+    let mut registry = Registry::default();
+    ToolSearchModule
+        .register(&mut registry, &ModuleConfig::default())
+        .unwrap();
+    registry.register_tool(exact_tool).unwrap();
+    registry.register_tool(second_tool).unwrap();
+    present(&registry, 1, |_| 1);
+
+    let output = search(
+        &registry,
+        json!({"names": ["exact_non_last", "second_item"]}),
+    )
+    .await;
+    let payload = text(&output);
+    assert!(
+        payload.len() <= MAX_RESULT_BYTES,
+        "response exceeded 32 KiB: {}",
+        payload.len()
+    );
+    let body = parse_json_output(&output);
+    assert_eq!(body["returned"], json!(1));
+    assert_eq!(body["hits"][0]["name"], json!("exact_non_last"));
+    assert_eq!(body["next_offset"], json!(1));
+    assert_eq!(body["omitted"], json!(1));
+    assert!(
+        body.get("oversized").is_none(),
+        "non-last item fitting required envelope must not be marked oversized: {body}"
+    );
+}
+
+#[tokio::test]
+async fn select_query_after_more_than_256_commas_still_resolves_trailing_name() {
+    let mut registry = Registry::default();
+    ToolSearchModule
+        .register(&mut registry, &ModuleConfig::default())
+        .unwrap();
+    registry
+        .register_tool(fixture(
+            "mcp__srv__tail_tool",
+            "MCP server: srv",
+            "Tail tool",
+        ))
+        .unwrap();
+    present(&registry, 1, |_| 1);
+
+    let query = format!("select:{}mcp__srv__tail_tool", ",".repeat(260));
+    assert!(query.chars().count() <= 512);
+    let output = search(&registry, json!({"query": query})).await;
+    let body = parse_json_output(&output);
+    assert_eq!(body["returned"], json!(1));
+    assert_eq!(body["hits"][0]["name"], json!("mcp__srv__tail_tool"));
 }

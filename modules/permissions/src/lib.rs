@@ -303,6 +303,8 @@ impl RuntimeExtension for ModeFeed {
 struct SessionGrants {
     identity: Option<(String, u64)>,
     rules: Vec<Rule>,
+    mcp_identities: std::collections::HashSet<(String, String)>,
+    mcp_literals: std::collections::HashSet<String>,
 }
 
 #[derive(Clone)]
@@ -335,6 +337,7 @@ struct Gate {
     conservative: Vec<String>,
     rule: Rule,
     patterns: Vec<String>,
+    remote_identity: Option<(String, String)>,
     flagged: Option<String>,
     boundary: bool,
 }
@@ -354,6 +357,7 @@ impl Permissions {
             values,
             conservative: Vec::new(),
             patterns,
+            remote_identity: None,
             flagged,
             boundary,
         }
@@ -378,6 +382,7 @@ impl Permissions {
             values: access.values.clone(),
             conservative: access.conservative_values.clone(),
             patterns,
+            remote_identity: None,
             flagged: Some(access.values[0].clone()),
             boundary,
         }
@@ -550,7 +555,31 @@ impl Permissions {
         }
     }
 
-    fn resolve_session_grant(&self, gate: &Gate, session_rules: &[Rule]) -> Rule {
+    fn resolve_session_grant(&self, gate: &Gate, sessions: &SessionGrants) -> Rule {
+        if gate.surface == "mcp" {
+            if let Some(id) = &gate.remote_identity {
+                return if sessions.mcp_identities.contains(id) {
+                    Rule::new(
+                        "mcp",
+                        &format!("{}:{}", id.0, id.1),
+                        Action::Allow,
+                        "session",
+                    )
+                } else {
+                    Rule::new("mcp", "*", Action::Ask, "builtin")
+                };
+            }
+            if !gate.patterns.is_empty()
+                && gate
+                    .patterns
+                    .iter()
+                    .all(|pattern| sessions.mcp_literals.contains(pattern))
+            {
+                return Rule::new("mcp", &gate.patterns[0], Action::Allow, "session");
+            }
+            return Rule::new("mcp", "*", Action::Ask, "builtin");
+        }
+        let session_rules = &sessions.rules;
         if matches!(gate.surface.as_str(), "path" | "external_directory") {
             let read = self.resolve_directional_grant(&gate.surface, "read", gate, session_rules);
             let write = self.resolve_directional_grant(&gate.surface, "write", gate, session_rules);
@@ -646,7 +675,9 @@ impl Permissions {
                 Some((server, tool)) => vec![format!("{server}:{tool}")],
                 None => vec![call.name.clone()],
             };
-            gates.push(self.gate("mcp", values, patterns, Some(call.name.clone()), false));
+            let mut gate = self.gate("mcp", values, patterns, Some(call.name.clone()), false);
+            gate.remote_identity = remote_identity.cloned();
+            gates.push(gate);
         } else {
             let path_tool = matches!(
                 call.name.as_str(),
@@ -791,13 +822,15 @@ impl Permissions {
                 .map_err(|_| ToolError("Permission grants unavailable".into()))?;
             if sessions.identity.as_ref() != Some(&identity) {
                 sessions.rules.clear();
+                sessions.mcp_identities.clear();
+                sessions.mcp_literals.clear();
                 sessions.identity = Some(identity.clone());
             }
             for gate in &mut gates {
                 if gate.rule.action != Action::Ask {
                     continue;
                 }
-                let grant = self.resolve_session_grant(gate, &sessions.rules);
+                let grant = self.resolve_session_grant(gate, &sessions);
                 if grant.action == Action::Allow {
                     gate.rule = grant;
                 }
@@ -822,6 +855,8 @@ impl Permissions {
             )));
         }
         let mut approved: Vec<(String, String)> = Vec::new();
+        let mut approved_mcp: Vec<(String, String)> = Vec::new();
+        let mut approved_mcp_literals: Vec<String> = Vec::new();
         let mut review = None;
         for gate in &gates {
             check(&ctx.cancel)?;
@@ -829,7 +864,21 @@ impl Permissions {
                 audit.write(gate, "allowed", gate.rule.origin)?;
                 continue;
             }
-            if approved.iter().any(|(surface, pattern)| {
+            if gate.surface == "mcp" {
+                let already = match &gate.remote_identity {
+                    Some(id) => approved_mcp.contains(id),
+                    None => {
+                        !gate.patterns.is_empty()
+                            && gate
+                                .patterns
+                                .iter()
+                                .all(|pattern| approved_mcp_literals.contains(pattern))
+                    }
+                };
+                if already {
+                    continue;
+                }
+            } else if approved.iter().any(|(surface, pattern)| {
                 surface == &gate.surface && gate.values.iter().any(|v| policy::wildcard(pattern, v))
             }) {
                 continue;
@@ -926,43 +975,55 @@ impl Permissions {
                     if sessions.identity.as_ref() != Some(&identity) {
                         return Err(ToolError("Permission session changed.".into()));
                     }
-                    for pattern in &gate.patterns {
-                        let surface = if both_directions {
-                            gate.surface
-                                .strip_suffix("_read")
-                                .or_else(|| gate.surface.strip_suffix("_write"))
-                                .unwrap_or(&gate.surface)
+                    if gate.surface == "mcp" {
+                        if let Some(id) = &gate.remote_identity {
+                            sessions.mcp_identities.insert(id.clone());
+                            approved_mcp.push(id.clone());
                         } else {
-                            &gate.surface
-                        };
-                        if matches!(surface, "path" | "external_directory") {
-                            for direction in ["read", "write"] {
-                                sessions.rules.push(Rule::new(
-                                    &format!("{surface}_{direction}"),
-                                    pattern,
-                                    Action::Allow,
-                                    "session",
-                                ));
+                            for pattern in &gate.patterns {
+                                sessions.mcp_literals.insert(pattern.clone());
+                                approved_mcp_literals.push(pattern.clone());
                             }
-                        } else if matches!(surface, "write" | "edit") {
-                            // Writing and editing a file are one permission to the user.
-                            for tool in ["write", "edit"] {
-                                sessions.rules.push(Rule::new(
-                                    tool,
-                                    pattern,
-                                    Action::Allow,
-                                    "session",
-                                ));
-                            }
-                        } else {
-                            sessions.rules.push(Rule::new(
-                                surface,
-                                pattern,
-                                Action::Allow,
-                                "session",
-                            ));
                         }
-                        approved.push((gate.surface.clone(), pattern.clone()));
+                    } else {
+                        for pattern in &gate.patterns {
+                            let surface = if both_directions {
+                                gate.surface
+                                    .strip_suffix("_read")
+                                    .or_else(|| gate.surface.strip_suffix("_write"))
+                                    .unwrap_or(&gate.surface)
+                            } else {
+                                &gate.surface
+                            };
+                            if matches!(surface, "path" | "external_directory") {
+                                for direction in ["read", "write"] {
+                                    sessions.rules.push(Rule::new(
+                                        &format!("{surface}_{direction}"),
+                                        pattern,
+                                        Action::Allow,
+                                        "session",
+                                    ));
+                                }
+                            } else if matches!(surface, "write" | "edit") {
+                                // Writing and editing a file are one permission to the user.
+                                for tool in ["write", "edit"] {
+                                    sessions.rules.push(Rule::new(
+                                        tool,
+                                        pattern,
+                                        Action::Allow,
+                                        "session",
+                                    ));
+                                }
+                            } else {
+                                sessions.rules.push(Rule::new(
+                                    surface,
+                                    pattern,
+                                    Action::Allow,
+                                    "session",
+                                ));
+                            }
+                            approved.push((gate.surface.clone(), pattern.clone()));
+                        }
                     }
                     audit.write(gate, "approved_for_session", "approval")?;
                 }
@@ -1276,6 +1337,8 @@ impl tiechui_plugin_api::SessionObserver for Permissions {
         let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         sessions.identity = None;
         sessions.rules.clear();
+        sessions.mcp_identities.clear();
+        sessions.mcp_literals.clear();
     }
 }
 
@@ -1485,5 +1548,159 @@ mod tests {
             nav_out.events,
             vec![(PERMISSION_MODE_EVENT.into(), json!("rules"))]
         );
+    }
+
+    struct MockMcpTool {
+        spec: tiechui_plugin_api::model::ToolSpec,
+        server: String,
+        tool: String,
+    }
+
+    #[async_trait]
+    impl tiechui_plugin_api::Tool for MockMcpTool {
+        fn spec(&self) -> &tiechui_plugin_api::model::ToolSpec {
+            &self.spec
+        }
+        fn concurrency(
+            &self,
+            _: &tiechui_plugin_api::serde_json::Value,
+        ) -> tiechui_plugin_api::tools::Concurrency {
+            tiechui_plugin_api::tools::Concurrency::Exclusive
+        }
+        fn remote_identity(&self) -> Option<(String, String)> {
+            Some((self.server.clone(), self.tool.clone()))
+        }
+        async fn run(
+            &self,
+            _: ToolCall,
+            _: ToolContext,
+        ) -> Result<tiechui_plugin_api::ToolOutput, ToolError> {
+            Ok(tiechui_plugin_api::ToolOutput::text("ok"))
+        }
+    }
+
+    struct MapInvoker(std::collections::HashMap<String, Arc<dyn tiechui_plugin_api::Tool>>);
+
+    #[async_trait]
+    impl tiechui_plugin_api::tools::ToolInvoker for MapInvoker {
+        async fn invoke(&self, _: ToolCall, _: ToolContext) -> tiechui_plugin_api::ToolOutput {
+            tiechui_plugin_api::ToolOutput::text("ok")
+        }
+        fn get(&self, name: &str) -> Option<Arc<dyn tiechui_plugin_api::Tool>> {
+            self.0.get(name).cloned()
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_session_grants_require_exact_remote_identity_without_colon_or_glob_leakage() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("work");
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let cwd = cwd.canonicalize().unwrap();
+
+        let make_tool =
+            |public: &str, server: &str, tool: &str| -> Arc<dyn tiechui_plugin_api::Tool> {
+                Arc::new(MockMcpTool {
+                    spec: tiechui_plugin_api::model::ToolSpec {
+                        name: public.into(),
+                        description: "mock".into(),
+                        input_schema: json!({"type": "object"}),
+                    },
+                    server: server.into(),
+                    tool: tool.into(),
+                })
+            };
+        let mut map = std::collections::HashMap::new();
+        map.insert("mcp__a__b".into(), make_tool("mcp__a__b", "a", "b"));
+        map.insert("mcp__a_b__c".into(), make_tool("mcp__a_b__c", "a:b", "c"));
+        map.insert(
+            "mcp__srv_star__op_q".into(),
+            make_tool("mcp__srv_star__op_q", "srv*", "op?"),
+        );
+        map.insert(
+            "mcp__srv1__op1".into(),
+            make_tool("mcp__srv1__op1", "srv1", "op1"),
+        );
+        map.insert(
+            "mcp__srv_star__op_x".into(),
+            make_tool("mcp__srv_star__op_x", "srv*", "opX"),
+        );
+        let invoker: Arc<dyn tiechui_plugin_api::tools::ToolInvoker> = Arc::new(MapInvoker(map));
+
+        let requester = Arc::new(CapturingRequester {
+            requests: Mutex::new(vec![]),
+            decision: Mutex::new(ApprovalDecision::AllowSession {
+                both_directions: false,
+            }),
+        });
+        let module =
+            PermissionsModule::with_requester(cwd.clone(), home.clone(), requester.clone());
+        let mut config = ModuleConfig::default();
+        config.permissions.rules = Some(vec![]);
+        let mut registry = Registry::default();
+        module.register(&mut registry, &config).unwrap();
+        let interceptor = registry.interceptors()[0].interceptor.clone();
+
+        let ctx = || {
+            let mut c = test_context(&cwd, "t-mcp-grant");
+            c.invoker = Some(invoker.clone());
+            c
+        };
+        let call = |name: &str| ToolCall {
+            id: name.into(),
+            name: name.into(),
+            arguments: json!({}),
+            opaque: None,
+        };
+
+        assert_eq!(
+            interceptor.before(&call("mcp__a__b"), ctx()).await.unwrap(),
+            BeforeToolCall::Allow
+        );
+        assert_eq!(requester.requests.lock().unwrap().len(), 1);
+        assert_eq!(
+            interceptor.before(&call("mcp__a__b"), ctx()).await.unwrap(),
+            BeforeToolCall::Allow
+        );
+        assert_eq!(requester.requests.lock().unwrap().len(), 1);
+
+        *requester.decision.lock().unwrap() = ApprovalDecision::Deny { reason: None };
+        assert!(
+            matches!(
+                interceptor
+                    .before(&call("mcp__a_b__c"), ctx())
+                    .await
+                    .unwrap(),
+                BeforeToolCall::Deny(_)
+            ),
+            "session grant on (a, b) must NOT match server `a:b` tool `c`"
+        );
+        assert_eq!(requester.requests.lock().unwrap().len(), 2);
+
+        *requester.decision.lock().unwrap() = ApprovalDecision::AllowSession {
+            both_directions: false,
+        };
+        assert_eq!(
+            interceptor
+                .before(&call("mcp__srv_star__op_q"), ctx())
+                .await
+                .unwrap(),
+            BeforeToolCall::Allow
+        );
+        assert_eq!(requester.requests.lock().unwrap().len(), 3);
+
+        *requester.decision.lock().unwrap() = ApprovalDecision::Deny { reason: None };
+        for other in ["mcp__srv1__op1", "mcp__srv_star__op_x"] {
+            assert!(
+                matches!(
+                    interceptor.before(&call(other), ctx()).await.unwrap(),
+                    BeforeToolCall::Deny(_)
+                ),
+                "literal `*`/`?` in MCP identity must not act as wildcards for {other}"
+            );
+        }
+        assert_eq!(requester.requests.lock().unwrap().len(), 5);
     }
 }

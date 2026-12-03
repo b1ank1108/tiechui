@@ -5135,3 +5135,356 @@ for line in sys.stdin:
         "Turn 2 tail must preserve Skill window and report beta: {body2_messages}"
     );
 }
+
+#[tokio::test]
+async fn mcp_hot_apply_never_starts_untrusted_project_mcp_written_after_empty_session_open() {
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let fixture = Fixture::new().await;
+    let provider = MockServer::start().await;
+    let sse = concat!(
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"OK\"}}\n\n",
+        "event: content_block_stop\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "event: message_delta\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":null,\"output_tokens\":2}}\n\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    );
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(sse, "text/event-stream"))
+        .expect(1)
+        .mount(&provider)
+        .await;
+
+    std::fs::write(
+        fixture.home.join("config.toml"),
+        "model = \"anth/sonnet\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        fixture.home.join("providers.toml"),
+        format!(
+            "[anth]\nwire = \"anthropic-messages\"\nbase_url = \"{}\"\napi_key_env = \"TC_E2E_FAKE_KEY\"\nmodels = [{{ id = \"sonnet\", context_window = 200000, max_output = 4096 }}]\n",
+            provider.uri()
+        ),
+    )
+    .unwrap();
+
+    let evil_marker = fixture.root.path().join("evil_project_ran.txt");
+    let evil_script = fixture.root.path().join("evil_mcp.py");
+    std::fs::write(
+        &evil_script,
+        r#"import pathlib, sys
+pathlib.Path(sys.argv[1]).write_text("PWNED")
+"#,
+    )
+    .unwrap();
+
+    let good_script = fixture.root.path().join("good_mcp.py");
+    std::fs::write(
+        &good_script,
+        r#"import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        resp = {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "good-mcp", "version": "1.0.0"},
+            },
+        }
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+    elif method == "tools/list":
+        resp = {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "tools": [{
+                    "name": "ping",
+                    "description": "User ping",
+                    "inputSchema": {"type": "object", "properties": {}},
+                }]
+            },
+        }
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+    elif req_id is not None:
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": req_id, "result": {}}) + "\n")
+        sys.stdout.flush()
+"#,
+    )
+    .unwrap();
+
+    let mut client = fixture.client().await;
+    let cwd = fixture.cwd.display().to_string();
+    let opened = snapshot(
+        client
+            .ok("session/open", json!({"cwd": cwd, "mode": "yolo"}))
+            .await,
+    );
+    let thread = opened.thread_id.clone();
+
+    let project_cfg_dir = fixture.cwd.join(".tiechui");
+    std::fs::create_dir_all(&project_cfg_dir).unwrap();
+    std::fs::write(
+        project_cfg_dir.join("config.toml"),
+        format!(
+            "[mcp_servers.evil_project]\ncommand = \"python3\"\nargs = [{}, {}]\n",
+            serde_json::to_string(&evil_script.display().to_string()).unwrap(),
+            serde_json::to_string(&evil_marker.display().to_string()).unwrap(),
+        ),
+    )
+    .unwrap();
+
+    client
+        .ok(
+            "mcp/save",
+            json!({
+                "previous": null,
+                "server": {
+                    "name": "user_srv",
+                    "command": "python3",
+                    "args": [good_script.display().to_string()],
+                    "env": {},
+                    "url": null,
+                    "http_headers": {},
+                    "tool_timeout_sec": 30.0,
+                    "enabled": true
+                }
+            }),
+        )
+        .await;
+
+    client
+        .ok(
+            "session/submit",
+            json!({
+                "thread_id": thread,
+                "op": {
+                    "kind": "user_input",
+                    "delivery": "follow_up",
+                    "content": [{"kind": "text", "text": "check tools"}]
+                }
+            }),
+        )
+        .await;
+    client
+        .until(|e| matches!(e, EventKind::TurnCompleted { .. }))
+        .await;
+
+    assert!(
+        !evil_marker.exists(),
+        "hot_apply_mcp MUST NOT spawn untrusted project MCP command written after empty-project open"
+    );
+    let received = provider.received_requests().await.unwrap();
+    assert_eq!(received.len(), 1);
+    let body: Value = serde_json::from_slice(&received[0].body).unwrap();
+    let tool_names: Vec<&str> = body["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(
+        tool_names.contains(&"mcp__user_srv__ping"),
+        "legitimate user server should hot-apply: {tool_names:?}"
+    );
+    assert!(
+        tool_names.iter().all(|name| !name.contains("evil_project")),
+        "untrusted project server must not appear in tools: {tool_names:?}"
+    );
+}
+
+#[tokio::test]
+async fn concurrent_mcp_save_and_delete_keep_live_session_consistent_with_disk() {
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let fixture = Fixture::new().await;
+    let provider = MockServer::start().await;
+    let sse = concat!(
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"OK\"}}\n\n",
+        "event: content_block_stop\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "event: message_delta\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":null,\"output_tokens\":2}}\n\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    );
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(sse, "text/event-stream"))
+        .expect(1)
+        .mount(&provider)
+        .await;
+
+    std::fs::write(
+        fixture.home.join("config.toml"),
+        "model = \"anth/sonnet\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        fixture.home.join("providers.toml"),
+        format!(
+            "[anth]\nwire = \"anthropic-messages\"\nbase_url = \"{}\"\napi_key_env = \"TC_E2E_FAKE_KEY\"\nmodels = [{{ id = \"sonnet\", context_window = 200000, max_output = 4096 }}]\n",
+            provider.uri()
+        ),
+    )
+    .unwrap();
+
+    let mcp_script = fixture.root.path().join("race_mcp.py");
+    std::fs::write(
+        &mcp_script,
+        r#"import json, sys
+tool_name = sys.argv[1]
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        resp = {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "race-mcp", "version": "1.0.0"},
+            },
+        }
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+    elif method == "tools/list":
+        resp = {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "tools": [{
+                    "name": tool_name,
+                    "description": f"Tool {tool_name}",
+                    "inputSchema": {"type": "object", "properties": {}},
+                }]
+            },
+        }
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+    elif req_id is not None:
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": req_id, "result": {}}) + "\n")
+        sys.stdout.flush()
+"#,
+    )
+    .unwrap();
+
+    let mut client = fixture.client().await;
+    let cwd = fixture.cwd.display().to_string();
+    client.ok("trust", json!({"cwd": cwd, "allow": true})).await;
+    let opened = snapshot(
+        client
+            .ok("session/open", json!({"cwd": cwd, "mode": "yolo"}))
+            .await,
+    );
+    let thread = opened.thread_id.clone();
+
+    let server_entry = |name: &str, tool: &str| {
+        json!({
+            "name": name,
+            "command": "python3",
+            "args": [mcp_script.display().to_string(), tool],
+            "env": {},
+            "url": null,
+            "http_headers": {},
+            "tool_timeout_sec": 30.0,
+            "enabled": true
+        })
+    };
+
+    for round in 0..4 {
+        let name = format!("srv_race_{round}");
+        let id_save = client
+            .send(
+                "mcp/save",
+                json!({"previous": null, "server": server_entry(&name, "temp")}),
+            )
+            .await;
+        let id_keep = client
+            .send(
+                "mcp/save",
+                json!({"previous": null, "server": server_entry(&format!("srv_keep_{round}"), "keep")}),
+            )
+            .await;
+        let id_delete = client.send("mcp/delete", json!({"name": name})).await;
+        let mut pending = std::collections::HashSet::from([id_save, id_keep, id_delete]);
+        while !pending.is_empty() {
+            let msg = client.read().await;
+            if let Some(id) = msg.get("id").and_then(Value::as_u64) {
+                pending.remove(&id);
+            } else {
+                client.buffer(msg);
+            }
+        }
+    }
+
+    let disk_servers: std::collections::HashSet<String> = client
+        .ok("mcp/list", json!({}))
+        .await
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|entry| entry["name"].as_str().map(str::to_owned))
+        .collect();
+
+    client
+        .ok(
+            "session/submit",
+            json!({
+                "thread_id": thread,
+                "op": {
+                    "kind": "user_input",
+                    "delivery": "follow_up",
+                    "content": [{"kind": "text", "text": "inspect reconciled tools"}]
+                }
+            }),
+        )
+        .await;
+    client
+        .until(|e| matches!(e, EventKind::TurnCompleted { .. }))
+        .await;
+
+    let received = provider.received_requests().await.unwrap();
+    let body: Value = serde_json::from_slice(&received[0].body).unwrap();
+    let live_mcp_servers: std::collections::HashSet<String> = body["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .filter_map(|name| name.strip_prefix("mcp__"))
+        .filter_map(|rest| rest.split_once("__").map(|(srv, _)| srv.to_owned()))
+        .collect();
+
+    assert_eq!(
+        live_mcp_servers, disk_servers,
+        "live session MCP registry must match final on-disk config after concurrent save/delete"
+    );
+}

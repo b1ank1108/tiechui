@@ -15,7 +15,7 @@ use tiechui_plugin_api::{
 
 const MAX_RESULT_BYTES: usize = 32 * 1024;
 const MAX_SELECT_NAMES: usize = 64;
-const MAX_RAW_SELECT_ITEMS: usize = 256;
+const MAX_TRACKED_CURSORS: usize = 64;
 const METADATA_HEADROOM_BYTES: usize = 512;
 
 const SEARCH_DESCRIPTION: &str = "Some tools are kept out of your tool list to save space; they are listed below. To use one, get its\ndefinition with this tool, then call it with call_tool. Pass {\"names\": [...]} with exact names from the list,\n{\"query\": \"select:<name1>,<name2>\"} for exact multi-select, or {\"query\": \"...\"} to search names,\ndescriptions and parameters (`limit` default 5, max 10). Responses are JSON bounded to 32 KiB; pass\n`offset` with `next_offset` to read more pages. Finding a tool grants no permission.";
@@ -111,9 +111,29 @@ struct Snapshot {
     index: Arc<LazyCatalogIndex>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum CursorKey {
+    Names(Vec<String>),
+    Select(Vec<String>),
+    Keyword(String),
+}
+
+impl CursorKey {
+    fn from_query(query: &SearchQuery<'_>) -> Self {
+        match query {
+            SearchQuery::Names(names) => {
+                Self::Names(names.iter().map(|name| (*name).to_owned()).collect())
+            }
+            SearchQuery::Select(names) => Self::Select(names.clone()),
+            SearchQuery::Keyword { query, .. } => Self::Keyword(query.trim().to_owned()),
+        }
+    }
+}
+
 #[derive(Default)]
 struct State {
     snapshot: RwLock<Arc<Snapshot>>,
+    cursors: RwLock<HashMap<CursorKey, u64>>,
     #[cfg(test)]
     index_builds: AtomicUsize,
 }
@@ -126,6 +146,35 @@ impl State {
                 .read()
                 .unwrap_or_else(|error| error.into_inner()),
         )
+    }
+
+    fn take_stale_cursor(&self, key: &CursorKey, current_version: u64) -> bool {
+        let mut cursors = self
+            .cursors
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(&issued_version) = cursors.get(key)
+            && issued_version != current_version
+        {
+            cursors.remove(key);
+            return true;
+        }
+        false
+    }
+
+    fn record_cursor(&self, key: CursorKey, version: u64, has_more: bool) {
+        let mut cursors = self
+            .cursors
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        if !has_more {
+            cursors.remove(&key);
+            return;
+        }
+        if cursors.len() >= MAX_TRACKED_CURSORS && !cursors.contains_key(&key) {
+            cursors.clear();
+        }
+        cursors.insert(key, version);
     }
 
     fn index_for(
@@ -208,7 +257,10 @@ fn partition_for_visible(
     tools: &[Arc<dyn Tool>],
     visible: &[ToolSpec],
 ) -> (Vec<Candidate>, Vec<ToolSpec>) {
-    let visible_names: HashSet<&str> = visible.iter().map(|spec| spec.name.as_str()).collect();
+    let visible_by_name: HashMap<&str, &ToolSpec> = visible
+        .iter()
+        .map(|spec| (spec.name.as_str(), spec))
+        .collect();
     let mut candidates = Vec::new();
     let mut direct = Vec::new();
     for tool in tools {
@@ -216,8 +268,10 @@ fn partition_for_visible(
         if matches!(spec.name.as_str(), "tool_search" | "call_tool") {
             continue;
         }
-        if visible_names.contains(spec.name.as_str()) {
-            direct.push(spec);
+        if let Some(frozen) = visible_by_name.get(spec.name.as_str()) {
+            if **frozen == spec {
+                direct.push(spec);
+            }
         } else if is_dynamic_candidate(tool.as_ref()) {
             candidates.push(Candidate {
                 source: tool.source().unwrap_or_else(|| "Tools".into()),
@@ -418,14 +472,16 @@ struct PageEnvelope {
     visible: Vec<String>,
     not_found: Vec<String>,
     metadata_truncated: bool,
+    omit_notice: bool,
 }
 
 impl PageEnvelope {
-    fn has_optional_metadata(&self) -> bool {
+    fn has_trimmable_envelope(&self) -> bool {
         !self.not_found.is_empty()
             || !self.visible.is_empty()
             || self.metadata_truncated
             || self.ignored_select > 0
+            || !self.omit_notice
     }
 
     fn pop_metadata(&mut self) -> bool {
@@ -447,6 +503,7 @@ impl PageEnvelope {
             visible: Vec::new(),
             not_found: Vec::new(),
             metadata_truncated: false,
+            omit_notice: true,
         }
     }
 }
@@ -497,7 +554,7 @@ fn parse_select_query(query: &str) -> Option<Vec<String>> {
     }
     let mut deduped = Vec::new();
     let mut seen = HashSet::new();
-    for raw in unquoted[7..].split(',').take(MAX_RAW_SELECT_ITEMS) {
+    for raw in unquoted[7..].split(',') {
         let name = raw
             .trim()
             .trim_matches(|ch| matches!(ch, '"' | '\'' | '`'))
@@ -585,7 +642,7 @@ fn resolve_exact<'a, 'b>(
     for name in names {
         let candidate = find_unique_by_name(&snapshot.candidates, name, |c| c.spec.name.as_str());
         let direct = if candidate.is_none() {
-            find_unique_by_name(&snapshot.visible, name, |spec| spec.name.as_str())
+            find_unique_by_name(&snapshot.direct, name, |spec| spec.name.as_str())
         } else {
             None
         };
@@ -762,7 +819,9 @@ fn serialize_page(
     if !envelope.visible.is_empty() {
         map.insert("visible".into(), json!(envelope.visible));
     }
-    if let Some(notice) = build_notice(envelope, hits.len(), consumed, oversized.len()) {
+    if !envelope.omit_notice
+        && let Some(notice) = build_notice(envelope, hits.len(), consumed, oversized.len())
+    {
         map.insert("notice".into(), json!(notice));
     }
     serde_json::to_string(&Value::Object(map))
@@ -856,7 +915,7 @@ impl<'a> PageBuilder<'a> {
     }
 
     fn trim_metadata_for_first_hit(&mut self) -> Result<Option<String>, ToolError> {
-        if self.consumed != self.start || !self.envelope.has_optional_metadata() {
+        if self.consumed != self.start || !self.envelope.has_trimmable_envelope() {
             return Ok(None);
         }
         if !self.fits_bare(&self.hits[0])? {
@@ -877,6 +936,13 @@ impl<'a> PageBuilder<'a> {
         }
         if self.envelope.ignored_select > 0 {
             self.envelope.ignored_select = 0;
+            let payload = self.serialize_next()?;
+            if payload.len() <= MAX_RESULT_BYTES {
+                return Ok(Some(payload));
+            }
+        }
+        if !self.envelope.omit_notice {
+            self.envelope.omit_notice = true;
             let payload = self.serialize_next()?;
             if payload.len() <= MAX_RESULT_BYTES {
                 return Ok(Some(payload));
@@ -1019,7 +1085,42 @@ impl Tool for SearchTool {
             }
         }
         let request = parse_search_request(&call.arguments)?;
+        let cursor_key = CursorKey::from_query(&request.query);
         let resolved = resolve_search(&self.state, &snapshot, &request, &ctx.cancel)?;
+        if request.offset > 0 && self.state.take_stale_cursor(&cursor_key, snapshot.version) {
+            let total = resolved.matches.len();
+            let mut body = serde_json::Map::new();
+            body.insert("hits".into(), json!([]));
+            body.insert("total".into(), json!(total));
+            body.insert("returned".into(), json!(0));
+            body.insert("catalog_changed".into(), json!(true));
+            if total > 0 {
+                body.insert("next_offset".into(), json!(0));
+                body.insert("omitted".into(), json!(total));
+            }
+            body.insert(
+                "notice".into(),
+                json!("The available tool catalog changed since the previous page; repeat this search with offset 0 to avoid skipping tools."),
+            );
+            let text = serde_json::to_string(&Value::Object(body)).map_err(|error| {
+                ToolError(format!("Failed to serialize tool_search response: {error}"))
+            })?;
+            let mut details = serde_json::Map::new();
+            details.insert("found".into(), json!([]));
+            details.insert("visible".into(), json!(resolved.visible));
+            details.insert("not_found".into(), json!(resolved.not_found));
+            details.insert("total".into(), json!(total));
+            details.insert("returned".into(), json!(0));
+            details.insert("catalog_changed".into(), json!(true));
+            if total > 0 {
+                details.insert("next_offset".into(), json!(0));
+                details.insert("omitted".into(), json!(total));
+            }
+            return Ok(ToolOutput {
+                details: Some(Value::Object(details)),
+                ..ToolOutput::text(text)
+            });
+        }
         let start = request.offset.min(resolved.matches.len());
         let mut envelope = PageEnvelope {
             total: resolved.matches.len(),
@@ -1030,6 +1131,7 @@ impl Tool for SearchTool {
             visible: resolved.visible,
             not_found: resolved.not_found,
             metadata_truncated: false,
+            omit_notice: false,
         };
         fit_metadata_to_budget(&mut envelope, start, start < resolved.matches.len())?;
         let paged = paginate_matches(
@@ -1038,6 +1140,11 @@ impl Tool for SearchTool {
             resolved.page_size,
             &mut envelope,
         )?;
+        self.state.record_cursor(
+            cursor_key,
+            snapshot.version,
+            paged.consumed < envelope.total,
+        );
         Ok(ToolOutput {
             details: Some(build_details(&envelope, &paged)),
             ..ToolOutput::text(paged.text)

@@ -194,7 +194,7 @@ pub(crate) fn save_entry_guarded(
     tools: &[rmcp::model::Tool],
     resources: bool,
     write_seq: u64,
-    is_current: impl FnOnce() -> bool,
+    is_current: impl Fn() -> bool,
 ) -> bool {
     save_entry_guarded_with_limit(
         home,
@@ -233,9 +233,25 @@ pub(crate) fn save_entry_guarded_with_limit(
     resources: bool,
     max_entries: usize,
     write_seq: u64,
-    is_current: impl FnOnce() -> bool,
+    is_current: impl Fn() -> bool,
 ) -> bool {
+    if !is_current() {
+        return false;
+    }
+    let target = path(home);
+    let Some(dir) = target.parent() else {
+        return false;
+    };
+    if tiechui_plugin_api::private::create_dir_all(dir).is_err() {
+        return false;
+    }
     let _guard = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(_file_lock) = open_lock_file(home) else {
+        return false;
+    };
+    if fs::symlink_metadata(&target).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return false;
+    }
     if !is_current() {
         return false;
     }
@@ -246,19 +262,6 @@ pub(crate) fn save_entry_guarded_with_limit(
             return false;
         }
     }
-    let target = path(home);
-    if fs::symlink_metadata(&target).is_ok_and(|meta| meta.file_type().is_symlink()) {
-        return false;
-    }
-    let Some(dir) = target.parent() else {
-        return false;
-    };
-    if tiechui_plugin_api::private::create_dir_all(dir).is_err() {
-        return false;
-    }
-    let Some(_file_lock) = open_lock_file(home) else {
-        return false;
-    };
     let mut cache = load(home);
     cache.version = CACHE_VERSION;
     let stamp = cache
@@ -427,5 +430,56 @@ mod tests {
         );
         let loaded = load(&home);
         assert_eq!(loaded.servers["same-fp"].tools[0].name.as_ref(), "v2");
+    }
+
+    #[test]
+    fn guarded_save_rechecks_predicate_after_acquiring_file_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home-lock-race");
+        let tool_v1: rmcp::model::Tool = serde_json::from_value(json!({
+            "name": "v1",
+            "inputSchema": {"type": "object"}
+        }))
+        .unwrap();
+        let tool_v2: rmcp::model::Tool = serde_json::from_value(json!({
+            "name": "v2",
+            "inputSchema": {"type": "object"}
+        }))
+        .unwrap();
+        let initial_seq = next_write_seq();
+        assert!(save_entry_guarded(
+            &home,
+            "lock-fp",
+            std::slice::from_ref(&tool_v2),
+            false,
+            initial_seq,
+            || true
+        ));
+
+        let external_lock = open_lock_file(&home).expect("acquire cross-process file lock");
+        let still_current = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let flag = still_current.clone();
+        let home_bg = home.clone();
+        let seq_late = next_write_seq();
+        let handle = std::thread::spawn(move || {
+            save_entry_guarded(
+                &home_bg,
+                "lock-fp",
+                std::slice::from_ref(&tool_v1),
+                false,
+                seq_late,
+                || flag.load(std::sync::atomic::Ordering::SeqCst),
+            )
+        });
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        still_current.store(false, std::sync::atomic::Ordering::SeqCst);
+        drop(external_lock);
+
+        assert!(
+            !handle.join().unwrap(),
+            "save_entry_guarded must recheck is_current() after acquiring cross-process file lock"
+        );
+        let loaded = load(&home);
+        assert_eq!(loaded.servers["lock-fp"].tools[0].name.as_ref(), "v2");
     }
 }

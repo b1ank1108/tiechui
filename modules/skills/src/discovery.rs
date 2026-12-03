@@ -9,8 +9,16 @@ use tiechui_plugin_api::{CancellationToken, ToolError};
 use crate::frontmatter::LoadOutcome;
 use crate::{Diagnostic, Root, Skill, SkillsModule, check, frontmatter};
 
+#[derive(Debug, Clone)]
+pub(crate) struct RootBoundary {
+    pub base: PathBuf,
+    pub canonical_base: PathBuf,
+    pub startup_canonical_root: Option<PathBuf>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SymlinkPolicy {
+    pub root_boundaries: HashMap<PathBuf, RootBoundary>,
     pub approved_symlinks: HashMap<PathBuf, PathBuf>,
 }
 
@@ -22,8 +30,44 @@ pub(crate) struct RescanReport {
     pub rejected_symlink_paths: Vec<PathBuf>,
 }
 
+fn canonicalize_or_nearest(path: &Path) -> PathBuf {
+    if let Ok(real) = path.canonicalize() {
+        return real;
+    }
+    let mut suffix = Vec::new();
+    let mut cursor = path;
+    while let Some(parent) = cursor.parent() {
+        if let Some(name) = cursor.file_name() {
+            suffix.push(name.to_os_string());
+        }
+        if let Ok(real_parent) = parent.canonicalize() {
+            let mut out = real_parent;
+            for component in suffix.into_iter().rev() {
+                out.push(component);
+            }
+            return out;
+        }
+        cursor = parent;
+    }
+    path.to_path_buf()
+}
+
+fn ancestor_segments_below_base<'a>(path: &'a Path, base: &Path) -> Vec<&'a Path> {
+    let mut segments = Vec::new();
+    let mut cursor = Some(path);
+    while let Some(current) = cursor {
+        if current == base {
+            break;
+        }
+        segments.push(current);
+        cursor = current.parent();
+    }
+    segments
+}
+
 struct RescanPolicy<'a> {
     allowed_roots: Vec<PathBuf>,
+    root_boundaries: &'a HashMap<PathBuf, RootBoundary>,
     approved_symlinks: &'a HashMap<PathBuf, PathBuf>,
 }
 
@@ -31,22 +75,73 @@ impl<'a> RescanPolicy<'a> {
     fn from_roots(roots: &[Root], policy: &'a SymlinkPolicy) -> Self {
         let mut allowed_roots = Vec::new();
         for root in roots {
-            let Ok(meta) = fs::symlink_metadata(&root.path) else {
-                continue;
-            };
-            let Ok(real) = root.path.canonicalize() else {
-                continue;
-            };
-            if !meta.file_type().is_symlink()
-                || policy.approved_symlinks.get(&root.path) == Some(&real)
-            {
-                allowed_roots.push(real);
+            if let Some(boundary) = policy.root_boundaries.get(&root.path) {
+                if let Some(startup_real) = &boundary.startup_canonical_root {
+                    allowed_roots.push(startup_real.clone());
+                }
+                if let Ok(rel) = root.path.strip_prefix(&boundary.base) {
+                    let expected = boundary.canonical_base.join(rel);
+                    if !allowed_roots.contains(&expected) {
+                        allowed_roots.push(expected);
+                    }
+                }
             }
         }
         Self {
             allowed_roots,
+            root_boundaries: &policy.root_boundaries,
             approved_symlinks: &policy.approved_symlinks,
         }
+    }
+
+    fn has_unapproved_ancestor_symlink(&self, root_path: &Path) -> bool {
+        let Some(boundary) = self.root_boundaries.get(root_path) else {
+            return true;
+        };
+        if let Ok(current_base) = boundary.base.canonicalize()
+            && current_base != boundary.canonical_base
+        {
+            return true;
+        }
+        for segment in ancestor_segments_below_base(root_path, &boundary.base) {
+            if let Ok(meta) = fs::symlink_metadata(segment)
+                && meta.file_type().is_symlink()
+            {
+                let approved = segment
+                    .canonicalize()
+                    .ok()
+                    .is_some_and(|real| self.approved_symlinks.get(segment) == Some(&real));
+                if !approved {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn verify_root_path(&self, root_path: &Path) -> Option<PathBuf> {
+        let boundary = self.root_boundaries.get(root_path)?;
+        let current_base = boundary.base.canonicalize().ok()?;
+        if current_base != boundary.canonical_base {
+            return None;
+        }
+        for segment in ancestor_segments_below_base(root_path, &boundary.base) {
+            let meta = fs::symlink_metadata(segment).ok()?;
+            if meta.file_type().is_symlink() {
+                let real = segment.canonicalize().ok()?;
+                if self.approved_symlinks.get(segment) != Some(&real) {
+                    return None;
+                }
+            }
+        }
+        let real_root = root_path.canonicalize().ok()?;
+        let expected_local = root_path
+            .strip_prefix(&boundary.base)
+            .ok()
+            .map(|rel| boundary.canonical_base.join(rel));
+        let matches_startup = boundary.startup_canonical_root.as_ref() == Some(&real_root);
+        let matches_local = expected_local.as_ref() == Some(&real_root);
+        (matches_startup || matches_local).then_some(real_root)
     }
 
     fn allows_symlink(&self, link_path: &Path, real_target: &Path, is_root: bool) -> bool {
@@ -78,26 +173,32 @@ pub(crate) fn verify_skill_path_allowed(
     policy: &SymlinkPolicy,
 ) -> Result<(), ToolError> {
     let rescan_policy = RescanPolicy::from_roots(roots, policy);
-    let mut cursor = Some(skill.path.as_path());
-    while let Some(path) = cursor {
-        let is_root = path == skill.root.path;
+    if rescan_policy.verify_root_path(&skill.root.path).is_none() {
+        return Err(ToolError(format!(
+            "Skill {} root escapes approved skill roots",
+            skill.name
+        )));
+    }
+    let stop_at = policy
+        .root_boundaries
+        .get(&skill.root.path)
+        .map(|boundary| boundary.base.as_path())
+        .unwrap_or(skill.root.path.as_path());
+    for path in ancestor_segments_below_base(&skill.path, stop_at) {
+        let is_root_or_above = !path.starts_with(&skill.root.path) || path == skill.root.path;
         if let Ok(meta) = fs::symlink_metadata(path)
             && meta.file_type().is_symlink()
         {
             let real = path
                 .canonicalize()
                 .map_err(|e| ToolError(format!("Cannot load skill {}: {e}", skill.name)))?;
-            if !rescan_policy.allows_symlink(path, &real, is_root) {
+            if !rescan_policy.allows_symlink(path, &real, is_root_or_above) {
                 return Err(ToolError(format!(
                     "Skill {} symlink target escapes approved skill roots",
                     skill.name
                 )));
             }
         }
-        if is_root {
-            break;
-        }
-        cursor = path.parent();
     }
     let real = skill
         .path
@@ -123,6 +224,13 @@ pub(crate) fn rescan(
     let mut report = RescanReport::default();
     for root in roots {
         check(cancel)?;
+        if rescan_policy.has_unapproved_ancestor_symlink(&root.path)
+            || (root.path.symlink_metadata().is_ok()
+                && rescan_policy.verify_root_path(&root.path).is_none())
+        {
+            report.rejected_symlink_paths.push(root.path.clone());
+            continue;
+        }
         let mut scan = Scan {
             root,
             cancel,
@@ -141,14 +249,32 @@ pub(crate) fn rescan(
 }
 
 pub(crate) fn load(
-    roots: &[Root],
+    roots: &[(Root, PathBuf)],
     result: &mut SkillsModule,
     cancel: &CancellationToken,
 ) -> Result<SymlinkPolicy, ToolError> {
     let mut files = HashSet::new();
     let mut policy = SymlinkPolicy::default();
-    for root in roots {
+    for (root, base) in roots {
         check(cancel)?;
+        let canonical_base = canonicalize_or_nearest(base);
+        for segment in ancestor_segments_below_base(&root.path, base) {
+            if let Ok(meta) = fs::symlink_metadata(segment)
+                && meta.file_type().is_symlink()
+                && let Ok(real) = segment.canonicalize()
+            {
+                policy.approved_symlinks.insert(segment.to_path_buf(), real);
+            }
+        }
+        let startup_canonical_root = root.path.canonicalize().ok();
+        policy.root_boundaries.insert(
+            root.path.clone(),
+            RootBoundary {
+                base: base.clone(),
+                canonical_base,
+                startup_canonical_root,
+            },
+        );
         let mut scan = Scan {
             root,
             cancel,
