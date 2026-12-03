@@ -557,6 +557,17 @@ fn walk_dir(
     Ok(())
 }
 
+fn check_config_toml(path: &Path, findings: &mut Vec<String>) -> Result<()> {
+    let diagnostics = tiechui_config::diagnose_user_config(path)
+        .map_err(|_| "invalid config schema or unsupported version")?;
+    for diagnostic in diagnostics {
+        if diagnostic.reason == tiechui_config::IgnoredReason::SectionFallback {
+            findings.push(diagnostic.to_string());
+        }
+    }
+    Ok(())
+}
+
 fn walk(
     path: &Path,
     profile: &Path,
@@ -591,16 +602,7 @@ fn walk(
         // Only metadata is inspected: credential bytes are never opened.
         mode(path, 0o600, findings)?;
     } else if relative == Path::new("config.toml") {
-        let paths = tiechui_config::ConfigPaths {
-            user: path.to_owned(),
-            project: None,
-        };
-        // A sibling providers.toml failure is reported by its own entry.
-        if tiechui_config::load(&paths, false, &toml::Table::new())
-            .is_err_and(|error| error.file == path)
-        {
-            return Err("invalid config schema or unsupported version".into());
-        }
+        check_config_toml(path, findings)?;
     } else if relative == Path::new("providers.toml") {
         let providers =
             tiechui_config::load_providers(path).map_err(|_| "invalid providers schema")?;

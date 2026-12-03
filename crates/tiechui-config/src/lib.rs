@@ -22,7 +22,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 pub use load::{
-    ProjectPostCreate, load, load_providers, load_with_mandatory_modules,
+    ProjectPostCreate, diagnose_user_config, load, load_providers, load_with_mandatory_modules,
     project_post_create_script, providers_schema, schema,
 };
 pub use mcp::McpServerConfig;
@@ -1146,6 +1146,7 @@ pub enum IgnoredReason {
     ProjectPermissionsInvalid,
     UserOnly,
     ProjectOnly,
+    SectionFallback,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1153,6 +1154,65 @@ pub struct Diagnostic {
     pub file: PathBuf,
     pub key: String,
     pub reason: IgnoredReason,
+    pub detail: Option<String>,
+}
+
+impl Diagnostic {
+    pub(crate) fn ignored(
+        file: impl Into<PathBuf>,
+        key: impl Into<String>,
+        reason: IgnoredReason,
+    ) -> Self {
+        Self {
+            file: file.into(),
+            key: key.into(),
+            reason,
+            detail: None,
+        }
+    }
+
+    pub(crate) fn section_fallback(
+        file: impl Into<PathBuf>,
+        key: impl Into<String>,
+        section: &str,
+        message: &str,
+    ) -> Self {
+        Self {
+            file: file.into(),
+            key: key.into(),
+            reason: IgnoredReason::SectionFallback,
+            detail: Some(format!(
+                "section `{section}` fell back to defaults: {message}"
+            )),
+        }
+    }
+
+    pub fn to_json(&self) -> serde_json::Value {
+        let mut entry = serde_json::json!({
+            "path": self.file,
+            "key": self.key,
+            "reason": format!("{:?}", self.reason),
+        });
+        if let Some(detail) = &self.detail {
+            entry["detail"] = serde_json::json!(detail);
+        }
+        entry
+    }
+}
+
+impl fmt::Display for Diagnostic {
+    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.detail {
+            Some(detail) => write!(output, "{}: {}: {}", self.file.display(), self.key, detail),
+            None => write!(
+                output,
+                "{}: {}: {:?}",
+                self.file.display(),
+                self.key,
+                self.reason
+            ),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

@@ -340,9 +340,11 @@ pub(crate) async fn run(command: &str, args: &ArgMatches) -> Result<(), String> 
         _ = tokio::signal::ctrl_c() => cancel.cancel(),
     }
     let statuses = module.statuses();
-    let diagnostics: Vec<_> = loaded.diagnostics.iter().map(|diagnostic| {
-        tiechui_plugin_api::serde_json::json!({"path":diagnostic.file,"key":diagnostic.key,"reason":format!("{:?}",diagnostic.reason)})
-    }).collect();
+    let diagnostics: Vec<_> = loaded
+        .diagnostics
+        .iter()
+        .map(tiechui_config::Diagnostic::to_json)
+        .collect();
     let mut stdout = std::io::stdout().lock();
     if args.get_flag("json") {
         serde_json::to_writer_pretty(

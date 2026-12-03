@@ -461,12 +461,7 @@ fn load_config(
         .map_err(config_error)?;
     for diagnostic in &loaded.diagnostics {
         if diagnostic.reason != IgnoredReason::UntrustedProject {
-            warnings.push(format!(
-                "config: {}: {}: {:?}",
-                diagnostic.file.display(),
-                diagnostic.key,
-                diagnostic.reason
-            ));
+            warnings.push(format!("config: {diagnostic}"));
         }
     }
     Ok(loaded)

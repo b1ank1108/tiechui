@@ -323,6 +323,18 @@ fn network_sessions_and_skills_are_user_only_and_validated() {
             "[sessions]\narchive_after_days=0\n",
             "sessions.archive_after_days",
         ),
+    ] {
+        fs::write(&paths.user, text).unwrap();
+        let loaded = load(&paths, false, &toml::Table::new()).unwrap();
+        assert_eq!(loaded.config.ask, AskConfig::default());
+        assert_eq!(loaded.config.sessions, SessionsConfig::default());
+        assert!(loaded.diagnostics.iter().any(|d| {
+            d.file == paths.user && d.key == key && d.reason == IgnoredReason::SectionFallback
+        }));
+        let cli: toml::Table = toml::from_str(text).unwrap();
+        assert_eq!(load(&paths, false, &cli).unwrap_err().key, key);
+    }
+    for (text, key) in [
         ("[network]\nproxy='not a url'\n", "network"),
         ("[network]\nproxy='ftp://127.0.0.1:21'\n", "network"),
     ] {
@@ -360,8 +372,17 @@ fn the_default_thinking_level_layers_like_the_model() {
 fn skills_section_takes_only_disabled_names() {
     let temp = temp_dir();
     let paths = paths(temp.path(), "[skills]\npaths = []\n", "");
+    let loaded = load(&paths, false, &toml::Table::new()).unwrap();
+    assert_eq!(loaded.config.skills, SkillsConfig::default());
     assert!(
-        load(&paths, false, &toml::Table::new())
+        loaded
+            .diagnostics
+            .iter()
+            .any(|d| { d.key.starts_with("skills") && d.reason == IgnoredReason::SectionFallback })
+    );
+    let cli = toml::from_str("[skills]\npaths = []\n").unwrap();
+    assert!(
+        load(&paths, false, &cli)
             .unwrap_err()
             .key
             .starts_with("skills")
@@ -694,6 +715,7 @@ fn untrusted_project_read_and_parse_errors_are_diagnostics() {
                 file: project.clone(),
                 key: "*".into(),
                 reason: IgnoredReason::UntrustedProject,
+                detail: None,
             }]
         );
         assert!(!format!("{:?}", loaded.diagnostics).contains("sanitized-content"));
@@ -741,7 +763,6 @@ fn unknown_keys_and_wrong_types_report_the_file_and_full_key_path() {
     for (text, key) in [
         ("unknown = true", "unknown"),
         ("[modules]\nediting = 'yes'", "modules.editing"),
-        ("[tui]\ntheme = 1", "tui.theme"),
     ] {
         let paths = paths(temp.path(), text, "");
         let error = load(&paths, true, &toml::Table::new()).unwrap_err();
@@ -751,6 +772,16 @@ fn unknown_keys_and_wrong_types_report_the_file_and_full_key_path() {
         assert!(error.to_string().contains(key));
         assert!(!error.to_string().contains("sanitized-secret"));
     }
+    let tui_paths = paths(temp.path(), "[tui]\ntheme = 1", "");
+    let loaded = load(&tui_paths, true, &toml::Table::new()).unwrap();
+    assert_eq!(loaded.config.tui, TuiConfig::default());
+    assert!(loaded.diagnostics.iter().any(|d| {
+        d.file == tui_paths.user
+            && d.key == "tui.theme"
+            && d.reason == IgnoredReason::SectionFallback
+            && d.to_string().contains(tui_paths.user.to_str().unwrap())
+            && d.to_string().contains("tui.theme")
+    }));
 }
 
 #[test]
@@ -1332,7 +1363,13 @@ fn status_line_fields_merge_individually_over_defaults() {
         );
     }
     fs::write(&paths.user, "[tui.status_line]\nitems = ['nope']\n").unwrap();
-    assert!(load(&paths, false, &toml::Table::new()).is_err());
+    let loaded = load(&paths, false, &toml::Table::new()).unwrap();
+    assert_eq!(loaded.config.tui, TuiConfig::default());
+    assert!(loaded.diagnostics.iter().any(|d| {
+        d.key == "tui.status_line.items[0]" && d.reason == IgnoredReason::SectionFallback
+    }));
+    let cli = toml::from_str("[tui.status_line]\nitems = ['nope']\n").unwrap();
+    assert!(load(&paths, false, &cli).is_err());
 }
 
 #[test]
@@ -1811,6 +1848,7 @@ fn lightweight_model_is_user_only_and_names_a_provider_model() {
             file: paths.project.clone().unwrap(),
             key: "lightweight_model".into(),
             reason: IgnoredReason::UserOnly,
+            detail: None,
         }]
     );
 
@@ -1995,7 +2033,17 @@ fn worktree_cleanup_policies_reject_invalid_values_and_round_trip_preferences() 
         "[worktrees]\nauto_clean_on_session_delete = 'yes'\n",
     ] {
         let invalid = paths(temp.path(), bad, "");
-        let err = load(&invalid, false, &toml::Table::new()).unwrap_err();
+        let loaded = load(&invalid, false, &toml::Table::new()).unwrap();
+        assert_eq!(loaded.config.worktrees, WorktreesConfig::default(), "{bad}");
+        assert!(
+            loaded.diagnostics.iter().any(|d| {
+                d.key.starts_with("worktrees.") && d.reason == IgnoredReason::SectionFallback
+            }),
+            "{bad}: {:?}",
+            loaded.diagnostics
+        );
+        let cli: toml::Table = toml::from_str(bad).unwrap();
+        let err = load(&invalid, false, &cli).unwrap_err();
         assert!(err.key.starts_with("worktrees."), "{bad}: {err}");
     }
 
@@ -2095,7 +2143,21 @@ fn terminal_shell_is_user_only_normalizes_blank_and_auto_and_round_trips_prefere
 
     for invalid in ["[terminal]\nshell = 42\n", "[terminal]\nunknown = true\n"] {
         let p = paths(temp.path(), invalid, "");
-        let err = load(&p, false, &toml::Table::new()).unwrap_err();
+        let loaded = load(&p, false, &toml::Table::new()).unwrap();
+        assert_eq!(
+            loaded.config.terminal,
+            TerminalConfig::default(),
+            "{invalid}"
+        );
+        assert!(
+            loaded.diagnostics.iter().any(|d| {
+                d.key.starts_with("terminal") && d.reason == IgnoredReason::SectionFallback
+            }),
+            "{invalid}: {:?}",
+            loaded.diagnostics
+        );
+        let cli: toml::Table = toml::from_str(invalid).unwrap();
+        let err = load(&p, false, &cli).unwrap_err();
         assert!(err.key.starts_with("terminal"), "{invalid}: {err}");
     }
 
@@ -2171,7 +2233,21 @@ fn session_budgets_default_off_merge_across_layers_and_reject_zero() {
         "[session]\nunknown = 1\n",
     ] {
         let p = paths(temp.path(), invalid, "");
-        let err = load(&p, false, &toml::Table::new()).unwrap_err();
+        let loaded = load(&p, false, &toml::Table::new()).unwrap();
+        assert_eq!(
+            loaded.config.session,
+            SessionBudgetConfig::default(),
+            "{invalid}"
+        );
+        assert!(
+            loaded.diagnostics.iter().any(|d| {
+                d.key.starts_with("session") && d.reason == IgnoredReason::SectionFallback
+            }),
+            "{invalid}: {:?}",
+            loaded.diagnostics
+        );
+        let cli: toml::Table = toml::from_str(invalid).unwrap();
+        let err = load(&p, false, &cli).unwrap_err();
         assert!(err.key.starts_with("session"), "{invalid}: {err}");
     }
 }
@@ -2195,8 +2271,26 @@ fn compaction_cold_threshold_ratio_defaults_off_and_validates_bounds() {
         "[compaction]\ncold_threshold_ratio = 1.01\n",
     ] {
         let p = paths(temp.path(), invalid, "");
-        let err = load(&p, false, &toml::Table::new()).unwrap_err();
-        assert_eq!(err.key, "compaction", "{invalid}: {err}");
+        let loaded = load(&p, false, &toml::Table::new()).unwrap();
+        assert_eq!(
+            loaded.config.compaction,
+            CompactionConfig::default(),
+            "{invalid}"
+        );
+        assert!(
+            loaded.diagnostics.iter().any(|d| {
+                d.key == "compaction.cold_threshold_ratio"
+                    && d.reason == IgnoredReason::SectionFallback
+            }),
+            "{invalid}: {:?}",
+            loaded.diagnostics
+        );
+        let cli: toml::Table = toml::from_str(invalid).unwrap();
+        let err = load(&p, false, &cli).unwrap_err();
+        assert_eq!(
+            err.key, "compaction.cold_threshold_ratio",
+            "{invalid}: {err}"
+        );
     }
 }
 
@@ -2371,4 +2465,201 @@ fn google_gemini_provider_validation_enforces_keys_and_rejects_fallbacks() {
         assert!(error.message.contains(fragment), "{error}");
         assert!(!error.to_string().contains("sanitized-key"));
     }
+}
+
+#[test]
+fn invalid_non_security_sections_fall_back_to_defaults_while_keeping_valid_config() {
+    let temp = temp_dir();
+    let user = r#"
+model = "mock/alpha"
+[retry]
+max_retries = 5
+[tui]
+themex = "dark"
+[compaction]
+reserve_tokens = -1
+[sessions]
+archive_after_days = 0
+[worktrees]
+auto_clean_idle_days = 9999
+"#;
+    let paths = paths(temp.path(), user, "");
+    let loaded = load(&paths, false, &toml::Table::new()).unwrap();
+    assert_eq!(loaded.config.model.as_deref(), Some("mock/alpha"));
+    assert_eq!(loaded.config.retry.max_retries, 5);
+    assert_eq!(loaded.config.tui, TuiConfig::default());
+    assert_eq!(loaded.config.compaction, CompactionConfig::default());
+    assert_eq!(loaded.config.sessions, SessionsConfig::default());
+    assert_eq!(loaded.config.worktrees, WorktreesConfig::default());
+
+    for (section, key) in [
+        ("tui", "tui.themex"),
+        ("compaction", "compaction.reserve_tokens"),
+        ("sessions", "sessions.archive_after_days"),
+        ("worktrees", "worktrees.auto_clean_idle_days"),
+    ] {
+        let diag = loaded
+            .diagnostics
+            .iter()
+            .find(|d| d.key == key)
+            .unwrap_or_else(|| panic!("missing diagnostic for {key}: {:?}", loaded.diagnostics));
+        assert_eq!(diag.file, paths.user);
+        assert_eq!(diag.reason, IgnoredReason::SectionFallback);
+        let detail = diag.detail.as_deref().unwrap();
+        assert!(detail.contains(&format!("section `{section}`")), "{detail}");
+        assert!(detail.contains("fell back to defaults:"), "{detail}");
+        assert!(diag.to_string().contains(key), "{diag}");
+    }
+
+    let user_diags = diagnose_user_config(&paths.user).unwrap();
+    assert_eq!(user_diags.len(), 4, "{user_diags:?}");
+
+    let temp_wrong = temp_dir();
+    let wrong_section_type = self::paths(
+        temp_wrong.path(),
+        "model = 'mock/alpha'\ntui = 'dark'\n",
+        "",
+    );
+    let loaded_wrong_type = load(&wrong_section_type, false, &toml::Table::new()).unwrap();
+    assert_eq!(loaded_wrong_type.config.tui, TuiConfig::default());
+    assert!(loaded_wrong_type.diagnostics.iter().any(|d| {
+        d.key == "tui"
+            && d.reason == IgnoredReason::SectionFallback
+            && d.detail
+                .as_deref()
+                .is_some_and(|s| s.contains("section `tui`"))
+    }));
+}
+
+#[test]
+fn non_security_fallback_covers_all_tolerant_sections_and_project_layering() {
+    let temp = temp_dir();
+    let user = r#"
+model = "mock/alpha"
+thinking = "ultra"
+[retry]
+base_delay_ms = 0
+[ask]
+auto_continue_after_sec = 0
+[session]
+max_tool_steps = 0
+[skills]
+paths = []
+[terminal]
+shell = 42
+[tui]
+theme = "nord"
+copy_on_select = false
+"#;
+    let project = r#"
+[tui]
+themex = "broken"
+[compaction]
+unknown_opt = 123
+"#;
+    let paths = paths(temp.path(), user, project);
+    let loaded = load(&paths, true, &toml::Table::new()).unwrap();
+    assert_eq!(loaded.config.model.as_deref(), Some("mock/alpha"));
+    assert_eq!(loaded.config.thinking, None);
+    assert_eq!(loaded.config.retry, RetryConfig::default());
+    assert_eq!(loaded.config.ask, AskConfig::default());
+    assert_eq!(loaded.config.session, SessionBudgetConfig::default());
+    assert_eq!(loaded.config.skills, SkillsConfig::default());
+    assert_eq!(loaded.config.terminal, TerminalConfig::default());
+    assert_eq!(loaded.config.compaction, CompactionConfig::default());
+    assert_eq!(loaded.config.tui.theme.as_deref(), Some("nord"));
+    assert!(!loaded.config.tui.copy_on_select);
+
+    let project_path = paths.project.as_ref().unwrap();
+    for (file, key) in [
+        (&paths.user, "thinking"),
+        (&paths.user, "retry.base_delay_ms"),
+        (&paths.user, "ask.auto_continue_after_sec"),
+        (&paths.user, "session.max_tool_steps"),
+        (&paths.user, "skills.paths"),
+        (&paths.user, "terminal.shell"),
+        (project_path, "tui.themex"),
+        (project_path, "compaction.unknown_opt"),
+    ] {
+        assert!(
+            loaded
+                .diagnostics
+                .iter()
+                .any(|d| &d.file == file && d.key == key),
+            "missing diagnostic ({}, {key}) in {:?}",
+            file.display(),
+            loaded.diagnostics
+        );
+    }
+}
+
+#[test]
+fn security_syntax_version_and_provider_errors_stay_strict_even_with_fallback_sections() {
+    let temp = temp_dir();
+
+    let bad_user_perms = paths(
+        temp.path(),
+        "model = 'mock/alpha'\n[compaction]\nunknown_opt = 1\n[permissions]\nclassifier_model = 'invalid'\n",
+        "",
+    );
+    let err = load(&bad_user_perms, false, &toml::Table::new()).unwrap_err();
+    assert_eq!(err.key, "permissions.classifier_model");
+
+    let bad_project_perms = paths(
+        temp.path(),
+        "model = 'mock/alpha'\n",
+        "[tui]\nthemex = 'dark'\n[[permissions.rules]]\nsurface = 'path_wrote'\npattern = '*'\naction = 'allow'\n",
+    );
+    let loaded = load(&bad_project_perms, true, &toml::Table::new()).unwrap();
+    assert!(loaded.config.permissions.project_invalid);
+    assert!(
+        loaded
+            .diagnostics
+            .iter()
+            .any(|d| d.reason == IgnoredReason::ProjectPermissionsInvalid)
+    );
+    assert!(loaded.diagnostics.iter().any(|d| d.key == "tui.themex"));
+
+    let perm_typo = paths(
+        temp.path(),
+        "model = 'mock/alpha'\n[permission]\nmode = 'rules'\n",
+        "",
+    );
+    assert_eq!(
+        load(&perm_typo, false, &toml::Table::new())
+            .unwrap_err()
+            .key,
+        "permission"
+    );
+
+    let bad_syntax = paths(temp.path(), "model = [unterminated\n", "");
+    assert_eq!(
+        load(&bad_syntax, false, &toml::Table::new())
+            .unwrap_err()
+            .key,
+        "<document>"
+    );
+
+    for (text, key) in [
+        (
+            "config_version = 2\nmodel = 'mock/alpha'\n",
+            "config_version",
+        ),
+        (
+            "schema_version = 999\nmodel = 'mock/alpha'\n",
+            "schema_version",
+        ),
+    ] {
+        let ver = paths(temp.path(), text, "");
+        assert_eq!(load(&ver, false, &toml::Table::new()).unwrap_err().key, key);
+    }
+
+    let bad_providers = paths(
+        temp.path(),
+        "model = 'mock/alpha'\n[tui]\nthemex = 'dark'\n",
+        "",
+    );
+    write(temp.path(), "user/providers.toml", "[mock]\nmodels = []\n");
+    let err = load(&bad_providers, false, &toml::Table::new()).unwrap_err();
+    assert_eq!(err.file, bad_providers.providers());
 }

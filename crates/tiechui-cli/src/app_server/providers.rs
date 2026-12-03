@@ -298,7 +298,7 @@ const NUMBER_KEYS: [&str; 3] = [
 ];
 
 /// `config/update`: one key of the user's `config.toml`, kept only if the configuration still
-/// loads.
+/// loads without falling back the updated section.
 fn update(home: &Path, params: ConfigUpdateParams) -> Result<(), String> {
     let path = home.join("config.toml");
     let original = match std::fs::read_to_string(&path) {
@@ -306,7 +306,7 @@ fn update(home: &Path, params: ConfigUpdateParams) -> Result<(), String> {
         read => Some(read.map_err(|e| e.to_string())?),
     };
     apply_preference(home, &path, params.key.as_str(), params.value)?;
-    let config = crate::setup::user_config(&path);
+    let config = validate_updated_user_config(&path, params.key.as_str());
     // Certificates are read only as clients are made.
     let network = config.and_then(|config| config.network.apply(reqwest::Client::builder()));
     network.map(drop).or_else(|error| {
@@ -317,6 +317,23 @@ fn update(home: &Path, params: ConfigUpdateParams) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
         Err(error)
     })
+}
+
+fn validate_updated_user_config(path: &Path, key: &str) -> Result<tiechui_config::Config, String> {
+    let paths = tiechui_config::ConfigPaths {
+        user: path.to_owned(),
+        project: None,
+    };
+    let loaded =
+        tiechui_config::load(&paths, false, &toml::Table::new()).map_err(|e| e.to_string())?;
+    let section = key.split('.').next().unwrap_or(key);
+    if let Some(diagnostic) = loaded.diagnostics.iter().find(|d| {
+        d.reason == tiechui_config::IgnoredReason::SectionFallback
+            && (d.key == key || d.key.split('.').next() == Some(section))
+    }) {
+        return Err(diagnostic.to_string());
+    }
+    Ok(loaded.config)
 }
 
 fn declared_model(home: &Path, key: &str, model: &str) -> Result<(), String> {
