@@ -1159,6 +1159,11 @@ impl Service {
         let cwd = resolve_task_cwd(run)?;
         let store_path = child_session_path(&self.home, &run.ctx.scope.thread_id.0, &run.task.id)?;
         let (registry, system, tools) = self.build_child_registry(run)?;
+        let max_tool_steps = run
+            .task
+            .custom_agent
+            .as_ref()
+            .and_then(|agent| agent.max_tool_steps);
         let (mode, prompt, model) = resolve_child_prompt(&run.task);
         self.mark_running(run, &run.task.task)?;
         let events = self.make_event_sink(run, collector, child_cancel.clone());
@@ -1171,6 +1176,7 @@ impl Service {
                     model,
                     thinking: run.task.thinking,
                     tools,
+                    max_tool_steps,
                     mode,
                     store_path,
                     steer,

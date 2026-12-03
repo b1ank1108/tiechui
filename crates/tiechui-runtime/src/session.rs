@@ -753,7 +753,7 @@ struct Session {
 impl Session {
     async fn run(
         mut self,
-        mut ops: mpsc::Receiver<Submission>,
+        mut ops: mpsc::Receiver<Box<Submission>>,
         shutdown: CancellationToken,
     ) -> Result<(), String> {
         let result = self.drive(&mut ops, &shutdown).await;
@@ -763,7 +763,7 @@ impl Session {
 
     async fn drive(
         &mut self,
-        ops: &mut mpsc::Receiver<Submission>,
+        ops: &mut mpsc::Receiver<Box<Submission>>,
         shutdown: &CancellationToken,
     ) -> Result<(), String> {
         self.publish_thread().await?;
@@ -774,7 +774,7 @@ impl Session {
             let step = tokio::select! {
                 biased;
                 () = shutdown.cancelled() => DriveStep::Stop,
-                submission = ops.recv() => DriveStep::Op(submission),
+                submission = ops.recv() => DriveStep::Op(submission.map(|submission| *submission)),
                 () = wait_start_snapshot(&mut self.starting_turn) => DriveStep::StartSnapshotReady,
                 event = recv_backend_when(can_read_backend, &mut self.backend_events) => DriveStep::Backend(event),
                 () = wait_end_snapshots(waiting_end, &self.end_snapshots) => DriveStep::EndSnapshotsIdle,
@@ -1881,7 +1881,7 @@ mod tests {
     struct Harness {
         _home: tempfile::TempDir,
         path: PathBuf,
-        submissions: mpsc::Sender<Submission>,
+        submissions: mpsc::Sender<Box<Submission>>,
         events: broadcast::Receiver<Event>,
         state: Arc<tiechui_core::SessionState>,
         backend: mpsc::Sender<BackendEvent>,
@@ -1940,12 +1940,12 @@ mod tests {
             self.next += 1;
             let id = SubmissionId(format!("s{}", self.next));
             self.submissions
-                .send(Submission {
+                .send(Box::new(Submission {
                     id: id.clone(),
                     thread_id: ThreadId("t".into()),
                     epoch: SessionEpoch(0),
                     op,
-                })
+                }))
                 .await
                 .unwrap();
             id
@@ -2800,7 +2800,7 @@ mod tests {
         opened2
             .handle
             .submissions
-            .send(Submission {
+            .send(Box::new(Submission {
                 id: SubmissionId("s-perm".into()),
                 thread_id: ThreadId(opened2.id.clone()),
                 epoch: SessionEpoch(0),
@@ -2808,7 +2808,7 @@ mod tests {
                     name: tiechui_protocol::PERMISSIONS_COMMAND.into(),
                     arguments: "auto".into(),
                 },
-            })
+            }))
             .await
             .unwrap();
         loop {
@@ -3273,13 +3273,13 @@ mod tests {
     }
 
     async fn send_rig_follow_up(
-        submissions: &mpsc::Sender<Submission>,
+        submissions: &mpsc::Sender<Box<Submission>>,
         thread_id: &str,
         sub_id: &str,
         text: &str,
     ) {
         submissions
-            .send(Submission {
+            .send(Box::new(Submission {
                 id: SubmissionId(sub_id.into()),
                 thread_id: ThreadId(thread_id.into()),
                 epoch: SessionEpoch(0),
@@ -3287,7 +3287,7 @@ mod tests {
                     content: vec![InputContent::Text { text: text.into() }],
                     delivery: InputDelivery::FollowUp,
                 },
-            })
+            }))
             .await
             .unwrap();
     }
@@ -3485,14 +3485,14 @@ mod tests {
         rig.opened
             .handle
             .submissions
-            .send(Submission {
+            .send(Box::new(Submission {
                 id: SubmissionId("s3".into()),
                 thread_id: ThreadId(id),
                 epoch: SessionEpoch(0),
                 op: Op::Retract {
                     submission_ids: vec![SubmissionId("s2".into())],
                 },
-            })
+            }))
             .await
             .unwrap();
         recv_matching(
@@ -3674,7 +3674,7 @@ mod tests {
         assert_eq!(t1_done.model.as_deref(), Some("fake-model"));
 
         submissions
-            .send(Submission {
+            .send(Box::new(Submission {
                 id: SubmissionId("set-model".into()),
                 thread_id: thread_id.clone(),
                 epoch: SessionEpoch(0),
@@ -3682,7 +3682,7 @@ mod tests {
                     provider: "fake".into(),
                     model: "fake/fake-small".into(),
                 },
-            })
+            }))
             .await
             .unwrap();
         recv_matching(

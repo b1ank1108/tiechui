@@ -219,7 +219,7 @@ struct Live {
     cwd: PathBuf,
     runtime: String,
     capabilities: RuntimeCapabilities,
-    submissions: mpsc::Sender<Submission>,
+    submissions: mpsc::Sender<Box<Submission>>,
     shutdown: CancellationToken,
     state: Arc<SessionState>,
     projection: Arc<Mutex<Projection>>,
@@ -248,7 +248,7 @@ impl Live {
     fn native_for_test(
         path: PathBuf,
         cwd: PathBuf,
-        submissions: mpsc::Sender<Submission>,
+        submissions: mpsc::Sender<Box<Submission>>,
         projection: Arc<Mutex<Projection>>,
         started: watch::Receiver<Option<SessionEpoch>>,
     ) -> Arc<Self> {
@@ -265,7 +265,7 @@ impl Live {
     fn native_with_state_for_test(
         path: PathBuf,
         cwd: PathBuf,
-        submissions: mpsc::Sender<Submission>,
+        submissions: mpsc::Sender<Box<Submission>>,
         state: Arc<SessionState>,
         projection: Arc<Mutex<Projection>>,
         started: watch::Receiver<Option<SessionEpoch>>,
@@ -2415,12 +2415,12 @@ impl Server {
         };
         if live
             .submissions
-            .send(Submission {
+            .send(Box::new(Submission {
                 id: id.clone(),
                 thread_id: thread.clone(),
                 epoch,
                 op,
-            })
+            }))
             .await
             .is_err()
         {

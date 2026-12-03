@@ -39,6 +39,7 @@ pub struct ChildRequest {
     pub model: Option<String>,
     pub thinking: Option<protocol::ThinkingLevel>,
     pub tools: Option<Vec<String>>,
+    pub max_tool_steps: Option<u64>,
     pub mode: ChildMode,
     pub store_path: Option<PathBuf>,
     pub steer: Option<tokio::sync::mpsc::UnboundedReceiver<String>>,

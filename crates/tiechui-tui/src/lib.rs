@@ -82,7 +82,7 @@ use crate::render::Screen;
 use crate::theme::Theme;
 
 pub struct Client {
-    pub submissions: mpsc::Sender<Submission>,
+    pub submissions: mpsc::Sender<Box<Submission>>,
     pub events: broadcast::Receiver<Event>,
 }
 
@@ -432,7 +432,7 @@ async fn session(
         }
         if let Some(client) = &client {
             for submission in app.take_submissions() {
-                if client.submissions.send(submission).await.is_err() {
+                if client.submissions.send(Box::new(submission)).await.is_err() {
                     if !app.fullscreen() {
                         screen.clear(out)?;
                     }

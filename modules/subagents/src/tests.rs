@@ -25,6 +25,7 @@ struct RecordedRequest {
     model: Option<String>,
     thinking: Option<ThinkingLevel>,
     tools: Option<Vec<String>>,
+    max_tool_steps: Option<u64>,
     mode: ChildMode,
     store_path: Option<PathBuf>,
 }
@@ -110,6 +111,7 @@ impl ChildRunner for Runner {
             model: request.model.clone(),
             thinking: request.thinking,
             tools: request.tools.clone(),
+            max_tool_steps: request.max_tool_steps,
             mode: request.mode,
             store_path: request.store_path.clone(),
         });
@@ -786,6 +788,7 @@ async fn rendered_definitions_read_back_and_keep_other_frontmatter() {
         model: Some("fake/b".into()),
         thinking: Some(ChildThinking::Level(ThinkingLevel::Medium)),
         background: Some(true),
+        max_tool_steps: None,
         project: false,
         path: PathBuf::new(),
     };
@@ -1055,6 +1058,7 @@ async fn definition_background_parses_renders_and_rejects_non_booleans() {
         model: None,
         thinking: None,
         background: Some(true),
+        max_tool_steps: None,
         project: false,
         path: PathBuf::new(),
     };
@@ -2405,4 +2409,114 @@ fn settlement_and_dispatch_state_prevent_duplicate_or_stopped_notifications() {
     assert_eq!(bg, DispatchState::Detached);
     assert!(bg.is_detached());
     assert!(bg.can_notify());
+}
+
+#[tokio::test]
+async fn definition_max_tool_steps_parses_renders_validates_and_forwards_to_child_request() {
+    let h = Harness::new();
+    let directory = h.service.home.join("agents");
+    std::fs::create_dir_all(&directory).unwrap();
+
+    let existing = "---\nname: limited\ndescription: old\nmax_tool_steps: 9\npermission:\n  mode: rules\n# keep comment\n---\nOld";
+    let mut def = definitions::Definition {
+        name: "limited".into(),
+        description: "Bounded worker".into(),
+        prompt: "Stop within budget".into(),
+        tools: None,
+        model: None,
+        thinking: None,
+        background: None,
+        max_tool_steps: Some(4),
+        project: false,
+        path: PathBuf::new(),
+    };
+    let rendered = definitions::render(existing, &def);
+    assert!(rendered.contains("max_tool_steps: 4\n"), "{rendered}");
+    assert_eq!(rendered.matches("max_tool_steps:").count(), 1, "{rendered}");
+    assert!(rendered.contains("# keep comment\n"), "{rendered}");
+    assert!(
+        rendered.contains("permission:\n  mode: rules\n"),
+        "{rendered}"
+    );
+    std::fs::write(directory.join("limited.md"), &rendered).unwrap();
+    let agents = definitions::discover(&h.service.home, &h.ctx.cwd, "user", &h.ctx.cancel).unwrap();
+    assert_eq!(agents["limited"].max_tool_steps, Some(4));
+
+    let dispatch = h
+        .run_id(
+            "use-limited",
+            json!({"agent": "limited", "task": "bounded"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(h.runner.requests.lock().unwrap()[0].max_tool_steps, Some(4));
+
+    let send = manage::ManageTool::send(h.service.clone());
+    let resumed = send
+        .run(
+            ToolCall {
+                id: "resume-limited".into(),
+                name: "subagent_send".into(),
+                arguments: json!({
+                    "to": dispatch.tasks[0].id,
+                    "message": "continue bounded",
+                    "background": false
+                }),
+                opaque: None,
+            },
+            h.ctx.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(!resumed.is_error);
+    assert_eq!(h.runner.requests.lock().unwrap()[1].max_tool_steps, Some(4));
+
+    def.max_tool_steps = None;
+    let cleared = definitions::render(&rendered, &def);
+    assert!(!cleared.contains("max_tool_steps:"), "{cleared}");
+    std::fs::write(directory.join("limited.md"), &cleared).unwrap();
+    let agents = definitions::discover(&h.service.home, &h.ctx.cwd, "user", &h.ctx.cancel).unwrap();
+    assert_eq!(agents["limited"].max_tool_steps, None);
+
+    h.run_id(
+        "use-cleared",
+        json!({"agent": "limited", "task": "inherit"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(h.runner.requests.lock().unwrap()[2].max_tool_steps, None);
+
+    for (raw, expected) in [
+        ("1", Some(1)),
+        ("9007199254740991", Some(9_007_199_254_740_991)),
+        ("null", None),
+    ] {
+        std::fs::write(
+            directory.join("edge_ok.md"),
+            format!("---\nname: edge_ok\ndescription: ok\nmax_tool_steps: {raw}\n---\nBody"),
+        )
+        .unwrap();
+        let agents =
+            definitions::discover(&h.service.home, &h.ctx.cwd, "user", &h.ctx.cancel).unwrap();
+        assert_eq!(agents["edge_ok"].max_tool_steps, expected, "raw={raw}");
+    }
+
+    for bad in ["0", "-1", "9007199254740992", "1.5", "\"3\"", "true", "[3]"] {
+        let path = directory.join("bad_steps.md");
+        std::fs::write(
+            &path,
+            format!("---\nname: bad_steps\ndescription: bad\nmax_tool_steps: {bad}\n---\nBody"),
+        )
+        .unwrap();
+        let agents =
+            definitions::discover(&h.service.home, &h.ctx.cwd, "user", &h.ctx.cancel).unwrap();
+        assert!(!agents.contains_key("bad_steps"), "accepted {bad}");
+        let err = h
+            .run_id("bad-steps", json!({"agent": "bad_steps", "task": "check"}))
+            .await
+            .unwrap_err()
+            .0;
+        assert!(err.contains(&path.display().to_string()), "{err}");
+        assert!(err.contains("max_tool_steps"), "{err}");
+    }
 }

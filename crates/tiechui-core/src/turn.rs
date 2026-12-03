@@ -21,6 +21,7 @@ pub(super) enum TurnSettlement {
     Interrupted,
     Failed(String),
     BudgetExceeded(String),
+    BudgetWrappedUp(String),
 }
 
 pub(super) struct TurnLoopState {
@@ -223,6 +224,7 @@ impl SessionActor {
                 Ok(())
             }
             TurnSettlement::BudgetExceeded(reason) => self.stop_for_budget(reason).await,
+            TurnSettlement::BudgetWrappedUp(reason) => self.finish_budget_wrap_up(reason).await,
         }
     }
 
@@ -334,7 +336,11 @@ impl SessionActor {
         state: &mut TurnLoopState,
         attempt: &mut RetryAttemptState,
     ) -> Result<RequestAttemptFlow, String> {
-        let (output, outcome) = match self.execute_attempt_with_request_context(attempt).await? {
+        let wrap_up_limit = self.budget_wrap_up_limit(state.tool_steps);
+        let (output, outcome) = match self
+            .execute_attempt_with_request_context(state.tool_steps, wrap_up_limit, attempt)
+            .await?
+        {
             ControlFlow::Continue(result) => result,
             ControlFlow::Break(settlement) => return Ok(RequestAttemptFlow::Settle(settlement)),
         };
@@ -367,6 +373,8 @@ impl SessionActor {
 
     async fn execute_attempt_with_request_context(
         &mut self,
+        tool_steps: u64,
+        wrap_up_limit: Option<u64>,
         attempt: &mut RetryAttemptState,
     ) -> Result<ControlFlow<TurnSettlement, (AttemptOutput, RequestOutcome)>, String> {
         let turn_context_len = self.turn_context.len();
@@ -377,12 +385,17 @@ impl SessionActor {
         if let Some(hint) = attempt.slots.convergence_hint {
             self.turn_context.push(hint.into());
         }
+        if let Some(limit) = wrap_up_limit {
+            self.turn_context
+                .push(Self::budget_wrap_up_instruction(tool_steps, limit));
+        }
         let buffer_pre_commit_thinking =
             !attempt.budget.thinking_loop_retried && !self.cancel.is_cancelled();
         let response = self
             .execute_model_request(
                 &mut attempt.slots.media_fallback,
                 buffer_pre_commit_thinking,
+                wrap_up_limit.is_some(),
             )
             .await;
         self.turn_context.truncate(turn_context_len);
@@ -494,9 +507,15 @@ impl SessionActor {
         &mut self,
         media_fallback: &mut MediaFallbackState,
         buffer_pre_commit_thinking: bool,
+        forbid_tools: bool,
     ) -> Result<(AttemptOutput, RequestOutcome), String> {
         let (output, mut outcome) = self
-            .request_attempt(Instant::now(), media_fallback, buffer_pre_commit_thinking)
+            .request_attempt(
+                Instant::now(),
+                media_fallback,
+                buffer_pre_commit_thinking,
+                forbid_tools,
+            )
             .await?;
         if self.should_treat_length_as_overflow(
             &output.origin,
@@ -515,7 +534,7 @@ impl SessionActor {
                 self.thread.0, self.epoch.0, self.request_sequence
             ),
             usage: Some(output.usage),
-            tools: outcome.is_ok() && !tool_calls(&output.message).is_empty(),
+            tools: outcome.is_ok() && !forbid_tools && !tool_calls(&output.message).is_empty(),
         })
         .await?;
         Ok((output, outcome))
@@ -779,10 +798,16 @@ impl SessionActor {
         response: RequestResponse,
         state: &mut TurnLoopState,
     ) -> Result<ControlFlow<TurnSettlement, ()>, String> {
+        let wrap_up_limit = self.budget_wrap_up_limit(state.tool_steps);
         let last_message = assistant_text(&response.message);
-        let has_tools = self.execute_response_tools(response, state).await?;
+        let has_tools = self
+            .execute_response_tools(response, state, wrap_up_limit.is_some())
+            .await?;
         if let Some(settlement) = self.post_tools_maintenance(has_tools, state).await? {
             return Ok(ControlFlow::Break(settlement));
+        }
+        if let Some(limit) = wrap_up_limit {
+            return self.finish_wrap_up_step(last_message, limit, state).await;
         }
         match self.apply_steering_submission(state).await? {
             ControlFlow::Break(settlement) => Ok(ControlFlow::Break(settlement)),
@@ -790,6 +815,35 @@ impl SessionActor {
             ControlFlow::Continue(false) if has_tools => Ok(ControlFlow::Continue(())),
             ControlFlow::Continue(false) => self.check_before_stop(last_message, state).await,
         }
+    }
+
+    async fn finish_wrap_up_step(
+        &mut self,
+        last_message: String,
+        limit: u64,
+        state: &mut TurnLoopState,
+    ) -> Result<ControlFlow<TurnSettlement, ()>, String> {
+        let settlement = match self.check_before_stop(last_message, state).await? {
+            ControlFlow::Break(TurnSettlement::Completed) | ControlFlow::Continue(()) => {
+                TurnSettlement::BudgetWrappedUp(Self::budget_wrap_up_reason(limit))
+            }
+            ControlFlow::Break(settlement) => settlement,
+        };
+        Ok(ControlFlow::Break(settlement))
+    }
+
+    async fn reject_wrap_up_tool_calls(
+        &mut self,
+        calls: &[tiechui_model::ToolCall],
+    ) -> Result<(), String> {
+        for call in calls {
+            let message = format!(
+                "Tool call \"{}\" was not executed: tool calling is disabled during the final budget wrap-up step.",
+                call.name
+            );
+            self.tool_result(call, super::error_output(message)).await?;
+        }
+        Ok(())
     }
 
     fn pending_turn_stop(&self, take: bool) -> Result<Option<String>, String> {
@@ -855,6 +909,7 @@ impl SessionActor {
         &mut self,
         response: RequestResponse,
         state: &mut TurnLoopState,
+        wrap_up: bool,
     ) -> Result<bool, String> {
         let calls = tool_calls(&response.message);
         let has_tools = !calls.is_empty();
@@ -867,7 +922,11 @@ impl SessionActor {
         )
         .await?;
         self.drain_submissions().await?;
-        if has_tools {
+        if has_tools && wrap_up {
+            self.clear_fork_snapshot();
+            self.reject_wrap_up_tool_calls(&calls).await?;
+            state.tool_steps += 1;
+        } else if has_tools {
             self.capture_fork_snapshot(
                 &response.message,
                 &response.origin,
@@ -882,6 +941,9 @@ impl SessionActor {
             state.tool_steps += 1;
         } else {
             self.clear_fork_snapshot();
+            if wrap_up {
+                state.tool_steps += 1;
+            }
         }
         Ok(has_tools)
     }
