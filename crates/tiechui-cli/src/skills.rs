@@ -44,9 +44,13 @@ pub(crate) fn list(args: &ArgMatches) -> Result<(), String> {
             let off = disabled.iter().any(|name| skill["name"] == name.as_str());
             skill["disabled"] = off.into();
         }
-        output["config_diagnostics"] = serde_json::json!(loaded.diagnostics.iter().map(|diagnostic| {
-            serde_json::json!({"path": diagnostic.file, "key": diagnostic.key, "reason": format!("{:?}", diagnostic.reason)})
-        }).collect::<Vec<_>>());
+        output["config_diagnostics"] = serde_json::json!(
+            loaded
+                .diagnostics
+                .iter()
+                .map(tiechui_config::Diagnostic::to_json)
+                .collect::<Vec<_>>()
+        );
         serde_json::to_writer_pretty(&mut stdout, &output).map_err(|error| error.to_string())?;
         writeln!(stdout).map_err(|error| error.to_string())?;
     } else {
@@ -83,14 +87,7 @@ pub(crate) fn list(args: &ArgMatches) -> Result<(), String> {
             .map_err(|error| error.to_string())?;
         }
         for diagnostic in loaded.diagnostics {
-            writeln!(
-                stdout,
-                "config: {}: {}: {:?}",
-                diagnostic.file.display(),
-                diagnostic.key,
-                diagnostic.reason
-            )
-            .map_err(|error| error.to_string())?;
+            writeln!(stdout, "config: {diagnostic}").map_err(|error| error.to_string())?;
         }
     }
     Ok(())

@@ -38,8 +38,9 @@ class Screen:
     This deliberately does not model terminal width-reflow or font/color rendering.
     Alternate screen saves the main buffer and cursor; 3J erases scrollback only.
     """
-    def __init__(self, columns=100, rows=32, background="dark"):
+    def __init__(self, columns=100, rows=32, background="dark", alt_scroll_initial=None):
         self.background = background
+        self.alt_scroll_initial = alt_scroll_initial
         self.columns, self.rows = columns, rows
         self.cells = self.blank()
         self.attrs = self.blank(0)
@@ -110,6 +111,12 @@ class Screen:
             self.replies.append(ESC + "[?0u")
         elif final == "c":
             self.replies.append(ESC + "[?1;2c")
+        elif params == "?1007$" and final == "p":
+            if self.alt_scroll_initial is not None:
+                self.replies.append(
+                    ESC + ("[?1007;1$y" if self.alt_scroll_initial else "[?1007;2$y")
+                )
+            return
         elif params.startswith("?"):
             if params == "?2026":
                 self.updating = final == "h"
@@ -301,9 +308,14 @@ class Mock:
 
 
 class Session:
-    def __init__(self, fixture, *args, columns=100, rows=32):
+    def __init__(self, fixture, *args, columns=100, rows=32, alt_scroll_initial=None):
         self.fixture = fixture
-        self.screen = Screen(columns=columns, rows=rows, background=fixture.background)
+        self.screen = Screen(
+            columns=columns,
+            rows=rows,
+            background=fixture.background,
+            alt_scroll_initial=alt_scroll_initial,
+        )
         self.master, slave = pty.openpty()
         self.original_termios = termios.tcgetattr(slave)
         self.resize(columns, rows)
@@ -424,8 +436,14 @@ class Fixture:
                                       '{id = "%s", context_window = 10000, max_output = 512}' % model
                                       for model in self.mock.models)), encoding="utf-8")
 
-    def start(self, *args, columns=100, rows=32):
-        session = Session(self, *args, columns=columns, rows=rows)
+    def start(self, *args, columns=100, rows=32, alt_scroll_initial=None):
+        session = Session(
+            self,
+            *args,
+            columns=columns,
+            rows=rows,
+            alt_scroll_initial=alt_scroll_initial,
+        )
         session.wait("── Resume ──" if "--resume" in args else "alpha")
         return session
 
@@ -959,6 +977,7 @@ def selection_copy_config(f):
     s.send(ESC)
     s.pump(0.1)
     s.command("/new", "New session started")
+    s.wait("Tiechui  v", absent="COPY_CONFIG_TEXT")
     s.command("new copy session", "COPY_NEW_TEXT")
     mouse_copy(s, "COPY_NEW_TEXT")
     s.send(ESC)
@@ -2166,6 +2185,202 @@ def diagnostics_disabled(f):
     s.exit()
 
 
+def wheel_progress(f):
+    (f.cwd / "progress.sh").write_text(
+        "printf '\\rProgress 10%%'\nsleep 0.15\nprintf '\\rProgress 100%%\\n'\n",
+        encoding="utf-8",
+    )
+    (f.cwd / "cha_progress.log").write_bytes(b"Loading 10%\x1b[2K\x1b[1GLoaded 100%\n")
+    f.config.write_text(
+        f.config.read_text(encoding="utf-8")
+        + '\n[[permissions.rules]]\nsurface="*"\npattern="*"\naction="allow"\n',
+        encoding="utf-8",
+    )
+    s = f.start()
+    s.command("scroll burst", "BURST_ROW_89")
+    s.check("BURST_ROW_00" not in s.screen.text(), "Initial viewport already showed top row")
+
+    before_up = len(s.raw)
+    started = time.monotonic()
+    s.send("\x1b[<64;20;10M" * 20)
+    s.wait("Back to bottom", absent="BURST_ROW_89", timeout=3)
+    s.pump(0.15)
+    elapsed_up = time.monotonic() - started
+    frames_up = s.raw[before_up:].count(b"\x1b[?2026h")
+    s.check(elapsed_up < 2.0, "20 wheel-up burst stalled: %.2fs" % elapsed_up)
+    s.check(frames_up < 10, "20 wheel-up burst was not coalesced (%d frames)" % frames_up)
+    s.check("BURST_ROW_25" in s.screen.text(), "20 wheel-up burst did not scroll ~60 rows")
+
+    s.send("\x1b[<65;20;10M" * 25)
+    s.wait("BURST_ROW_89", absent="Back to bottom", timeout=3)
+
+    s.command("run progress", "PROGRESS_DONE")
+    s.wait("Progress 100%", absent="Progress 10%")
+    screen = s.screen.text()
+    s.check("  └ Progress 100%" in screen, "Final progress line missing")
+    s.check("Progress 10%" not in screen, "Stale 10% progress residue remained")
+
+    s.send("\x0f")
+    s.wait("T R A N S C R I P T")
+    transcript = s.screen.text()
+    s.check("  └ Progress 100%" in transcript, "Transcript missing final progress line")
+    s.check("Progress 10%" not in transcript, "Transcript kept stale 10% progress residue")
+    s.check("  └ Loaded 100%" in transcript, "Transcript missing CHA column-1 rewrite line")
+    s.check("  └  Loaded 100%" not in transcript, "Transcript CHA rewrite left leading spaces")
+    s.check("Loading 10%" not in transcript, "Transcript kept stale Loading 10% residue")
+    s.send("q")
+    s.wait("PROGRESS_DONE", absent="T R A N S C R I P T")
+    s.exit()
+
+
+def slash_mru_args(f):
+    os.chmod(f.home, 0o700)
+    f.providers.write_text(
+        '[fixture]\nwire = "openai-completions"\n'
+        'base_url = "http://127.0.0.1:%d"\napi_key_env = "TC_PTY_FAKE_KEY"\n'
+        'models = [{id = "alpha", context_window = 10000, max_output = 512, reasoning = true}, '
+        '{id = "beta", context_window = 10000, max_output = 512}]\n'
+        % f.mock.server.server_port,
+        encoding="utf-8",
+    )
+    s = f.start()
+    s.send("/")
+    s.wait("Commands")
+    initial_menu = s.screen.text()
+    s.check("› /status " not in initial_menu and "› /status\n" not in initial_menu,
+            "Default / menu should not rank /status first before usage")
+    s.send(ESC)
+    s.send("\x7f")
+    s.wait("alpha", absent="Commands")
+
+    s.draft("/thinking h")
+    s.wait("/thinking arguments")
+    s.send("\t")
+    s.wait("› /thinking high")
+    s.check(not f.mock.requests, "Tab argument completion submitted a model request")
+    s.send("\r")
+    s.wait("alpha (high)")
+
+    s.draft("first ")
+    s.draft("second")
+    s.wait("› first second")
+    s.send("\x1f")
+    s.wait("› first", absent="second")
+    s.send(ESC + "Z")
+    s.wait("› first second")
+    s.send("\x03")
+    s.wait("alpha", absent="first second")
+
+    for _ in range(2):
+        s.command("/status", "User config:")
+    s.send("/")
+    s.wait("Commands")
+    ranked_menu = s.screen.text()
+    s.check(any(line.strip().startswith("› /status") and not line.strip().startswith("› /statusline")
+                for line in ranked_menu.splitlines()),
+            "Expected /status promoted to top of / menu after 2 uses")
+    s.send(ESC)
+    s.send("\x7f")
+    s.wait("alpha", absent="Commands")
+    s.exit()
+
+    usage_file = f.home / "state" / "command-usage.json"
+    if not usage_file.is_file():
+        raise AssertionError("Expected persisted command-usage.json in $TIECHUI_HOME/state/")
+    if (usage_file.stat().st_mode & 0o777) != 0o600:
+        raise AssertionError("Expected 0600 permissions on command-usage.json")
+    doctor = f.cli("doctor", "--profile", str(f.home))
+    doctor_out = doctor.stdout.decode("utf-8", "replace")
+    if "Doctor: OK" not in doctor_out:
+        raise AssertionError("chui doctor did not report Doctor: OK:\n" + doctor_out)
+
+
+def unbracketed_paste_steer(f):
+    (f.cwd / "note.txt").write_text("hello\n", encoding="utf-8")
+    s = f.start()
+    s.send("first line\rsecond line")
+    s.wait("› first line")
+    s.wait("  second line")
+    s.pump(0.15)
+    s.check(not f.mock.requests, "Unbracketed fast two-line input prematurely submitted a turn")
+    s.send("\x1f")
+    s.wait("alpha", absent="first line")
+    s.send(ESC + "Z")
+    s.wait("› first line")
+    s.wait("  second line")
+    s.send("\x03")
+    s.wait("alpha", absent="first line")
+
+    s.command("start slow turn", "STEP_ONE_HOLD")
+    s.draft("redirect steer")
+    s.send("\r")
+    s.wait("Messages to be submitted after next tool call")
+    f.mock.replies[0].release.set()
+    s.wait("STEER_ACK_HOLD", absent="Messages to be submitted after next tool call")
+    s.send(ESC)
+    s.wait("Message received. Ignored one interrupt.")
+    s.pump(0.1)
+    s.check("Conversation interrupted" not in s.screen.text(),
+            "First interrupt after steer confirmation should be ignored")
+    s.send(ESC)
+    s.wait("Conversation interrupted")
+
+    s.command("rewind target", "READY_TO_REWIND")
+    requests_before_rewind = len(f.mock.requests)
+    s.command("/rewind", "Pick a prompt to go back to")
+    s.send("\r")
+    s.wait("Restore conversation")
+    s.send("\rSTALE_TYPEAHEAD\r")
+    s.wait("prompt returned unsent")
+    s.wait("› rewind target")
+    s.pump(0.15)
+    s.check("STALE_TYPEAHEAD" not in s.screen.text(),
+            "Queued typeahead leaked into composer after rewind")
+    s.check(len(f.mock.requests) == requests_before_rewind,
+            "Queued typeahead Enter submitted the rewound prompt")
+    s.send("\x03")
+    s.wait("\n›\n")
+    s.exit()
+
+
+def exit_restore(f):
+    probe = b"\x1b[?u\x1b[?1007$p\x1b[c"
+
+    def check_common(session, label):
+        session.check(probe in session.raw, "Missing combined startup probe (%s)" % label)
+        session.check(session.raw.count(b"\x1b[?u") == 1,
+                      "Expected a single Kitty keyboard probe (%s)" % label)
+        session.check(session.raw.count(b"\x1b[?1007$p") == 1,
+                      "Expected a single DECRQM ?1007 probe (%s)" % label)
+        session.check("keyboard" in session.screen.queries,
+                      "Keyboard enhancement query was not observed (%s)" % label)
+        session.check(re.search(rb"\x1b\[[0-9]* ?q", session.raw) is None,
+                      "Unexpected DECSCUSR cursor shape sequence (%s)" % label)
+
+    s = f.start(alt_scroll_initial=True)
+    s.wait("›")
+    before_exit = len(s.raw)
+    s.check(b"\x1b[?1007l" in s.raw[:before_exit], "Missing ?1007l disable before exit")
+    s.exit()
+    s.pump(0.05)
+    check_common(s, "enabled")
+    last_disable = s.raw.rfind(b"\x1b[?1007l")
+    last_enable = s.raw.rfind(b"\x1b[?1007h")
+    s.check(last_disable != -1 and last_enable > last_disable and b"\x1b[?1007h" in s.raw[before_exit:],
+            "Exit did not restore ?1007h after last ?1007l")
+
+    for initial, label in [(False, "disabled"), (None, "unknown")]:
+        s2 = f.start(alt_scroll_initial=initial)
+        s2.wait("›")
+        s2.exit()
+        s2.pump(0.05)
+        check_common(s2, label)
+        s2.check(b"\x1b[?1007l" not in s2.raw,
+                 "Unexpected ?1007l emitted when initial ?1007 was %s" % label)
+        s2.check(b"\x1b[?1007h" not in s2.raw,
+                 "Unexpected ?1007h emitted when initial ?1007 was %s" % label)
+
+
 CASES = {
     "fullscreen": (fullscreen, lambda: [Reply("\n".join("FULL_ROW_%02d" % n for n in range(70)) + "\nFULL_HOLD", hold=True, tail=" FULL_DONE")]),
     "inline": (inline, lambda: [Reply("INLINE_DONE")]),
@@ -2195,7 +2410,11 @@ CASES = {
     "goal": (goal, lambda: [Reply(tools=[("get_goal", {})]), Reply("GOAL_FIRST"), Reply(tools=[("get_goal", {})]), Reply("GOAL_SECOND"), Reply(tools=[("update_goal", {"status": "complete"})]), Reply("GOAL_FINISHED")]),
     "goal-pause": (goal_pause, lambda: [Reply(tools=[("get_goal", {})]), Reply("GOAL_FIRST"), Reply("GOAL_CONTINUING", hold=True)]),
     "scheduled": (scheduled, lambda: [Reply("LOOP_RAN"), Reply(tools=[("cron_create", {"cron": "7 9 * * *", "prompt": "DURABLE_PROMPT", "durable": True})]), Reply("DURABLE_DONE")]),
-    "rewind": (rewind, lambda: [Reply(tools=[("write", {"path": "@rewind.txt", "content": "changed\n"})]), Reply("REWIND_EDIT_DONE")]),
+    "rewind": (rewind, lambda: [
+        Reply(tools=[("read", {"path": "@rewind.txt"})]),
+        Reply(tools=[("write", {"path": "@rewind.txt", "content": "changed\n"})]),
+        Reply("REWIND_EDIT_DONE"),
+    ]),
     "context": (context, lambda: [Reply("CONTEXT_DONE", usage=1000)]),
     "ask-cancelled": (ask_cancelled, lambda: [Reply(tools=[("request_user_input", {"questions": [
         {"id": "notes", "header": "Details", "question": "What should we consider?"}
@@ -2226,6 +2445,21 @@ CASES = {
     "selection-copy": (selection_copy, lambda: [Reply("COPY_ON_RELEASE"), Reply("COPY_ON_RELEASE")]),
     "selection-copy-config": (selection_copy_config, lambda: [Reply("COPY_CONFIG_TEXT"), Reply("COPY_NEW_TEXT")]),
     "selection-scroll": (selection_scroll, lambda: [Reply("\n".join("SCROLL_ROW_%02d_END" % n for n in range(60)))]),
+    "wheel-progress": (wheel_progress, lambda: [
+        Reply("\n".join("BURST_ROW_%02d" % n for n in range(90))),
+        Reply(tools=[
+            ("bash", {"command": "sh progress.sh"}),
+            ("read", {"path": "cha_progress.log"}),
+        ]),
+        Reply("PROGRESS_DONE"),
+    ]),
+    "slash-mru-args": (slash_mru_args, lambda: []),
+    "unbracketed-paste-steer": (unbracketed_paste_steer, lambda: [
+        Reply("STEP_ONE_HOLD\n", hold=True, tools=[("read", {"path": "note.txt"})]),
+        Reply("STEER_ACK_HOLD\n", hold=True),
+        Reply("READY_TO_REWIND"),
+    ]),
+    "exit-restore": (exit_restore, lambda: []),
     "ctrl-enter-send": (ctrl_enter_send, lambda: [
         Reply("IDLE_MAIN_DONE"),
         Reply("SIDE_HOLD", hold=True, tail=" IDLE_SIDE_DONE"),

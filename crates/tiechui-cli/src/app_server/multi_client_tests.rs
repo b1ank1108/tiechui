@@ -58,7 +58,7 @@ fn make_turn(id: &str, status: TurnStatus) -> Turn {
 fn make_live(
     path: PathBuf,
     cwd: PathBuf,
-    submissions: mpsc::Sender<Submission>,
+    submissions: mpsc::Sender<Box<Submission>>,
     state: Arc<SessionState>,
     started: watch::Receiver<Option<SessionEpoch>>,
 ) -> Arc<Live> {
@@ -79,6 +79,7 @@ fn make_live(
         input_sync: tokio::sync::Mutex::new(()),
         end_snapshots: None,
         bot_lease: Mutex::new(None),
+        mcp_hot: None,
     })
 }
 
@@ -86,7 +87,7 @@ fn insert_started_live(
     server: &Server,
     dir: &Path,
     name: &str,
-) -> (ThreadId, Arc<Live>, mpsc::Receiver<Submission>) {
+) -> (ThreadId, Arc<Live>, mpsc::Receiver<Box<Submission>>) {
     insert_bounded_live(server, dir, name, 16)
 }
 
@@ -95,7 +96,7 @@ fn insert_bounded_live(
     dir: &Path,
     name: &str,
     sub_cap: usize,
-) -> (ThreadId, Arc<Live>, mpsc::Receiver<Submission>) {
+) -> (ThreadId, Arc<Live>, mpsc::Receiver<Box<Submission>>) {
     let thread = ThreadId(name.into());
     let (submissions, sub_rx) = mpsc::channel(sub_cap);
     let (_ready_tx, started) = watch::channel(Some(SessionEpoch(1)));
@@ -1101,14 +1102,14 @@ async fn atomic_open_holder_lease_survives_concurrent_close_and_rolls_back_on_er
     assert_eq!(lock(&live.clients).holders.len(), 1);
 
     live.submissions
-        .try_send(Submission {
+        .try_send(Box::new(Submission {
             id: tiechui_protocol::SubmissionId("filler".into()),
             thread_id: thread.clone(),
             epoch: SessionEpoch(1),
             op: Op::Interrupt {
                 turn_id: TurnId("filler".into()),
             },
-        })
+        }))
         .unwrap();
 
     let path = live.path.clone();
@@ -1156,14 +1157,14 @@ async fn verify_failed_reopen_after_peer_close(
         .call_ok("session/open", json!({ "path": live.path }))
         .await;
     live.submissions
-        .try_send(Submission {
+        .try_send(Box::new(Submission {
             id: tiechui_protocol::SubmissionId("filler-2".into()),
             thread_id: thread.clone(),
             epoch: SessionEpoch(1),
             op: Op::Interrupt {
                 turn_id: TurnId("filler".into()),
             },
-        })
+        }))
         .unwrap();
 
     let server_bg = server.clone();

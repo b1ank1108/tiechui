@@ -135,77 +135,178 @@ pub struct RangeDecompress {
 
 impl crate::CompactionConfig {
     pub fn validate_range(&self) -> Result<(), String> {
-        let n = &self.nudge;
+        self.validate_range_field().map_err(|(_, message)| message)
+    }
+
+    pub(crate) fn validate_range_field(&self) -> Result<(), (&'static str, String)> {
         if self
             .cold_threshold_ratio
             .is_some_and(|v| !v.is_finite() || v <= 0.0 || v > 1.0)
         {
-            return Err("compaction cold_threshold_ratio must be finite and in (0, 1]".into());
+            return Err((
+                "compaction.cold_threshold_ratio",
+                "compaction cold_threshold_ratio must be finite and in (0, 1]".into(),
+            ));
         }
-        if [
-            n.min_context_limit_pct,
-            n.max_context_limit_pct,
-            n.emergency_threshold_pct,
-            n.growth_ratio,
-            n.min_growth_ratio,
-        ]
-        .iter()
-        .any(|v| !v.is_finite() || *v <= 0.0 || *v > 1.0)
-        {
-            return Err("compaction ratios must be finite and in (0, 1]".into());
-        }
-        if n.min_context_limit_pct > n.max_context_limit_pct
-            || n.max_context_limit_pct > n.emergency_threshold_pct
-        {
-            return Err("compaction requires min_context_limit_pct <= max_context_limit_pct <= emergency_threshold_pct".into());
-        }
-        if !n.tier2_growth_multiplier.is_finite()
-            || !(1.0..=9007199254740991.0).contains(&n.tier2_growth_multiplier)
-        {
-            return Err("compaction tier2_growth_multiplier must be finite and >= 1".into());
-        }
-        if self.context_window_cap == 0
-            || self.fallback_context_window == 0
-            || n.growth_cap == 0
-            || self.tiers.tier2_trigger == 0
-            || self.tiers.tier3_trigger == 0
-            || self.compress.min_summary_length == 0
-            || self.compress.min_summary_length > self.compress.max_summary_length
-            || self.search.default_limit == 0
-            || self.search.default_limit > self.search.max_limit
-            || self.output.min_chars < 2000
-        {
-            return Err("Invalid compaction limits".into());
-        }
-        let mut integers = vec![
-            self.context_window_cap,
-            self.fallback_context_window,
-            self.preserve_recent_messages as u64,
-            self.preserve_recent_tokens,
-            n.growth_cap,
-            n.min_growth_floor,
-            self.tiers.tier2_trigger as u64,
-            self.tiers.tier3_trigger as u64,
-            self.compress.min_compress_range as u64,
-            self.compress.min_summary_length as u64,
-            self.compress.max_summary_length as u64,
-            self.compress.min_net_savings_tokens,
-            self.search.default_limit as u64,
-            self.search.max_limit as u64,
-            self.output.min_chars as u64,
-        ];
-        if let PressureBenefit::Tokens(v) = n.min_pressure_benefit_tokens {
-            integers.push(v);
-        }
-        if integers.iter().any(|v| *v > 9007199254740991) {
-            return Err("Compaction integers must be safe integers".into());
-        }
+        self.validate_nudge_ratios()?;
+        self.validate_limits()?;
+        self.validate_safe_integers()?;
         if self.protected_tools.iter().any(|v| {
             v.is_empty()
                 || v.chars().any(char::is_whitespace)
                 || v.strip_suffix('*').unwrap_or(v).contains('*')
         }) {
-            return Err("protected_tools requires names or trailing-* patterns".into());
+            return Err((
+                "compaction.protected_tools",
+                "protected_tools requires names or trailing-* patterns".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_nudge_ratios(&self) -> Result<(), (&'static str, String)> {
+        let n = &self.nudge;
+        for (key, value) in [
+            (
+                "compaction.nudge.min_context_limit_pct",
+                n.min_context_limit_pct,
+            ),
+            (
+                "compaction.nudge.max_context_limit_pct",
+                n.max_context_limit_pct,
+            ),
+            (
+                "compaction.nudge.emergency_threshold_pct",
+                n.emergency_threshold_pct,
+            ),
+            ("compaction.nudge.growth_ratio", n.growth_ratio),
+            ("compaction.nudge.min_growth_ratio", n.min_growth_ratio),
+        ] {
+            if !value.is_finite() || value <= 0.0 || value > 1.0 {
+                return Err((key, "compaction ratios must be finite and in (0, 1]".into()));
+            }
+        }
+        if n.min_context_limit_pct > n.max_context_limit_pct {
+            return Err((
+                "compaction.nudge.min_context_limit_pct",
+                "compaction requires min_context_limit_pct <= max_context_limit_pct <= emergency_threshold_pct".into(),
+            ));
+        }
+        if n.max_context_limit_pct > n.emergency_threshold_pct {
+            return Err((
+                "compaction.nudge.max_context_limit_pct",
+                "compaction requires min_context_limit_pct <= max_context_limit_pct <= emergency_threshold_pct".into(),
+            ));
+        }
+        if !n.tier2_growth_multiplier.is_finite()
+            || !(1.0..=9007199254740991.0).contains(&n.tier2_growth_multiplier)
+        {
+            return Err((
+                "compaction.nudge.tier2_growth_multiplier",
+                "compaction tier2_growth_multiplier must be finite and >= 1".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_limits(&self) -> Result<(), (&'static str, String)> {
+        let checks = [
+            (
+                self.context_window_cap == 0,
+                "compaction.context_window_cap",
+            ),
+            (
+                self.fallback_context_window == 0,
+                "compaction.fallback_context_window",
+            ),
+            (self.nudge.growth_cap == 0, "compaction.nudge.growth_cap"),
+            (
+                self.tiers.tier2_trigger == 0,
+                "compaction.tiers.tier2_trigger",
+            ),
+            (
+                self.tiers.tier3_trigger == 0,
+                "compaction.tiers.tier3_trigger",
+            ),
+            (
+                self.compress.min_summary_length == 0
+                    || self.compress.min_summary_length > self.compress.max_summary_length,
+                "compaction.compress.min_summary_length",
+            ),
+            (
+                self.search.default_limit == 0 || self.search.default_limit > self.search.max_limit,
+                "compaction.search.default_limit",
+            ),
+            (self.output.min_chars < 2000, "compaction.output.min_chars"),
+        ];
+        if let Some((_, key)) = checks.into_iter().find(|(invalid, _)| *invalid) {
+            return Err((key, "Invalid compaction limits".into()));
+        }
+        Ok(())
+    }
+
+    fn validate_safe_integers(&self) -> Result<(), (&'static str, String)> {
+        let n = &self.nudge;
+        let integers = [
+            ("compaction.context_window_cap", self.context_window_cap),
+            (
+                "compaction.fallback_context_window",
+                self.fallback_context_window,
+            ),
+            (
+                "compaction.preserve_recent_messages",
+                self.preserve_recent_messages as u64,
+            ),
+            (
+                "compaction.preserve_recent_tokens",
+                self.preserve_recent_tokens,
+            ),
+            ("compaction.nudge.growth_cap", n.growth_cap),
+            ("compaction.nudge.min_growth_floor", n.min_growth_floor),
+            (
+                "compaction.tiers.tier2_trigger",
+                self.tiers.tier2_trigger as u64,
+            ),
+            (
+                "compaction.tiers.tier3_trigger",
+                self.tiers.tier3_trigger as u64,
+            ),
+            (
+                "compaction.compress.min_compress_range",
+                self.compress.min_compress_range as u64,
+            ),
+            (
+                "compaction.compress.min_summary_length",
+                self.compress.min_summary_length as u64,
+            ),
+            (
+                "compaction.compress.max_summary_length",
+                self.compress.max_summary_length as u64,
+            ),
+            (
+                "compaction.compress.min_net_savings_tokens",
+                self.compress.min_net_savings_tokens,
+            ),
+            (
+                "compaction.search.default_limit",
+                self.search.default_limit as u64,
+            ),
+            ("compaction.search.max_limit", self.search.max_limit as u64),
+            ("compaction.output.min_chars", self.output.min_chars as u64),
+        ];
+        if let Some((key, _)) = integers
+            .into_iter()
+            .find(|(_, value)| *value > 9007199254740991)
+        {
+            return Err((key, "Compaction integers must be safe integers".into()));
+        }
+        if let PressureBenefit::Tokens(v) = n.min_pressure_benefit_tokens
+            && v > 9007199254740991
+        {
+            return Err((
+                "compaction.nudge.min_pressure_benefit_tokens",
+                "Compaction integers must be safe integers".into(),
+            ));
         }
         Ok(())
     }

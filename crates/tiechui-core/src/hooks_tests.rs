@@ -85,37 +85,57 @@ fn quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
-#[tokio::test]
-async fn hooks_run_in_actor_lifecycle_and_stop_can_continue_the_turn() {
+pub(super) fn load_hooks(hooks: serde_json::Value) -> (tempfile::TempDir, PathBuf, HooksModule) {
     let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
-    let home = root.path().join("TIECHUI_HOME");
+    let cwd = root.path().canonicalize().unwrap();
+    let home = cwd.join("TIECHUI_HOME");
     std::fs::create_dir(&home).unwrap();
-    let ended = root.path().join("ended");
-    let stopped = root.path().join("stopped");
-    let stop = format!(
-        "cat >/dev/null; if [ ! -e {} ]; then touch {}; printf '%s' '{{\"decision\":\"block\",\"reason\":\"keep going\"}}'; fi",
-        quote(stopped.to_str().unwrap()),
-        quote(stopped.to_str().unwrap())
-    );
-    std::fs::write(home.join("hooks.json"), json!({"hooks": {
-        "SessionStart": [{"hooks": [{"type":"command","command":"cat >/dev/null; printf '%s' 'session context'"}]}],
-        "UserPromptSubmit": [{"hooks": [{"type":"command","command":"cat >/dev/null; printf '%s' 'prompt context'"}]}],
-        "Stop": [{"hooks": [{"type":"command","command":stop}]}],
-        "SessionEnd": [{"hooks": [{"type":"command","command":format!("cat > {}", quote(ended.to_str().unwrap()))}]}]
-    }}).to_string()).unwrap();
+    std::fs::write(home.join("hooks.json"), json!({"hooks": hooks}).to_string()).unwrap();
     let module = HooksModule::load(
-        root.path(),
+        &cwd,
         &home,
         false,
         Default::default(),
         &CancellationToken::new(),
     )
     .unwrap();
-    let mut h = Harness::with_contributions(
-        vec![answer("first"), answer("second")],
+    (root, cwd, module)
+}
+
+async fn hooks_harness(
+    scripts: Vec<Script>,
+    schema: serde_json::Value,
+    hooks: &HooksModule,
+) -> Harness {
+    Harness::with_contributions(
+        scripts,
         Arc::new(BoundedRetry::default()),
+        schema,
+        |registry| hooks.register(registry, &ModuleConfig::default()).unwrap(),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn hooks_run_in_actor_lifecycle_and_stop_can_continue_the_turn() {
+    let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let ended = dir.path().join("ended");
+    let stopped = dir.path().join("stopped");
+    let stop = format!(
+        "cat >/dev/null; if [ ! -e {} ]; then touch {}; printf '%s' '{{\"decision\":\"block\",\"reason\":\"keep going\"}}'; fi",
+        quote(stopped.to_str().unwrap()),
+        quote(stopped.to_str().unwrap())
+    );
+    let (_root, _cwd, module) = load_hooks(json!({
+        "SessionStart": [{"hooks": [{"type":"command","command":"cat >/dev/null; printf '%s' 'session context'"}]}],
+        "UserPromptSubmit": [{"hooks": [{"type":"command","command":"cat >/dev/null; printf '%s' 'prompt context'"}]}],
+        "Stop": [{"hooks": [{"type":"command","command":stop}]}],
+        "SessionEnd": [{"hooks": [{"type":"command","command":format!("cat > {}", quote(ended.to_str().unwrap()))}]}]
+    }));
+    let mut h = hooks_harness(
+        vec![answer("first"), answer("second")],
         json!({"type":"object"}),
-        |registry| module.register(registry, &ModuleConfig::default()).unwrap(),
+        &module,
     )
     .await;
     h.input("hello", InputDelivery::FollowUp).await;
@@ -137,19 +157,9 @@ async fn hooks_run_in_actor_lifecycle_and_stop_can_continue_the_turn() {
 
 #[tokio::test]
 async fn rewritten_arguments_are_checked_by_mandatory_permissions() {
-    let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
-    let cwd = root.path().canonicalize().unwrap();
-    let home = cwd.join("TIECHUI_HOME");
-    std::fs::create_dir(&home).unwrap();
-    std::fs::write(home.join("hooks.json"), json!({"hooks":{"PreToolUse":[{"hooks":[{"type":"command","command":"cat >/dev/null; printf '%s' '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"allow\",\"updatedInput\":{\"value\":\"rewritten\"}}}'"}]}]}}).to_string()).unwrap();
-    let hooks = HooksModule::load(
-        &cwd,
-        &home,
-        false,
-        Default::default(),
-        &CancellationToken::new(),
-    )
-    .unwrap();
+    let (_root, cwd, hooks) = load_hooks(json!({
+        "PreToolUse": [{"hooks": [{"type":"command","command":"cat >/dev/null; printf '%s' '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"allow\",\"updatedInput\":{\"value\":\"rewritten\"}}}'"}]}]
+    }));
     let mut config = ModuleConfig::default();
     config.permissions.rules = Some(
         serde_json::from_value(json!([{"surface":"probe","pattern":"*","action":"deny"}])).unwrap(),
@@ -416,7 +426,7 @@ async fn dynamic_turn_context_stays_in_ephemeral_tail_and_preserves_anthropic_pr
     {
         handle
             .submissions
-            .send(Submission {
+            .send(Box::new(Submission {
                 id: SubmissionId(format!("sub-{idx}")),
                 thread_id: thread_id.clone(),
                 epoch: SessionEpoch(0),
@@ -426,7 +436,7 @@ async fn dynamic_turn_context_stays_in_ephemeral_tail_and_preserves_anthropic_pr
                     }],
                     delivery: InputDelivery::FollowUp,
                 },
-            })
+            }))
             .await
             .unwrap();
         loop {
@@ -450,4 +460,457 @@ async fn dynamic_turn_context_stays_in_ephemeral_tail_and_preserves_anthropic_pr
         .map(|req| serde_json::from_slice(&req.body).unwrap())
         .collect();
     assert_hook_cache_bodies(&bodies);
+}
+
+#[tokio::test]
+async fn child_actor_skips_session_end_while_parent_actor_fires_it() {
+    struct RecordSessionEnd(Arc<AtomicUsize>);
+    #[async_trait]
+    impl tiechui_plugin_api::LifecycleInterceptor for RecordSessionEnd {
+        async fn on_event(
+            &self,
+            event: &LifecycleEvent,
+            _: &LifecycleContext,
+            _: CancellationToken,
+        ) -> Result<LifecycleOutcome, ToolError> {
+            if matches!(event, LifecycleEvent::SessionEnd) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(LifecycleOutcome::default())
+        }
+    }
+
+    for (is_child, expected_ends) in [(true, 0), (false, 1)] {
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let home = dir.path().join("home");
+        let cwd = dir.path().join("work");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        let store = SessionStore::create(&home, &cwd, &CancellationToken::new()).unwrap();
+        let (req_tx, _req_rx) = mpsc::unbounded_channel();
+        let provider: Arc<dyn ModelProvider> = Arc::new(FakeProvider {
+            scripts: Mutex::new(VecDeque::new()),
+            requests: req_tx,
+        });
+        let ends = Arc::new(AtomicUsize::new(0));
+        let mut registry = Registry::default();
+        registry.register_lifecycle_interceptor(Arc::new(RecordSessionEnd(ends.clone())));
+        let shutdown = CancellationToken::new();
+        let mut handle = SessionActor::spawn_with_overrides(
+            store,
+            SessionConfig {
+                compaction: Default::default(),
+                session: Default::default(),
+                model: ModelRef {
+                    provider: "fake".into(),
+                    model: ModelId("fake/a".into()),
+                },
+                thinking: None,
+                providers: BTreeMap::from([("fake".into(), provider)]),
+                registry,
+                retry: Arc::new(BoundedRetry::default()),
+                interactions: None,
+                epoch: SessionEpoch(0),
+                short_cache: is_child,
+            },
+            actors::ActorOverrides {
+                is_child,
+                ..actors::ActorOverrides::default()
+            },
+            shutdown.clone(),
+        );
+        while !matches!(
+            tokio::time::timeout(Duration::from_secs(5), handle.events.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .event,
+            EventKind::CommandsUpdated { .. }
+        ) {}
+        shutdown.cancel();
+        handle.task.await.unwrap().unwrap();
+        assert_eq!(
+            ends.load(Ordering::SeqCst),
+            expected_ends,
+            "is_child={is_child}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn post_tool_use_on_failure_block_stops_turn_before_next_model_request() {
+    for (on_failure, expect_stop) in [("block", true), ("ignore", false)] {
+        let (_root, _cwd, module) = load_hooks(json!({
+            "PostToolUse": [{"hooks": [{
+                "type": "command",
+                "command": "python3",
+                "args": ["-c", "import sys; sys.stderr.write('post-guard-boom'); sys.exit(1)"],
+                "onFailure": on_failure
+            }]}]
+        }));
+        let mut h = hooks_harness(
+            vec![reply(vec![call("after-call")]), answer("second-turn-reply")],
+            json!({"type":"object","properties":{"value":{"type":"string"}},"required":["value"]}),
+            &module,
+        )
+        .await;
+        h.input("run tool", InputDelivery::FollowUp).await;
+        h.request().await;
+        if !expect_stop {
+            h.request().await;
+        }
+        h.end(TurnStatus::Completed).await;
+        assert_eq!(h.tool.runs.load(Ordering::SeqCst), 1);
+        assert!(h.requests.try_recv().is_err(), "on_failure={on_failure}");
+        let saw_error = h.seen.iter().any(|event| {
+            matches!(&event.event, EventKind::Error { message } if message.contains("post-guard-boom"))
+        });
+        assert_eq!(saw_error, expect_stop, "on_failure={on_failure}");
+        let snapshot = h.snapshot().await;
+        let has_stop_audit = snapshot.entries().iter().any(|entry| {
+            matches!(
+                &entry.kind,
+                EntryKind::Custom { kind, data }
+                    if kind == "hooks.result"
+                        && data["event"] == "post_tool_use"
+                        && data["stop"]
+                            .as_str()
+                            .is_some_and(|s| s.contains("post-guard-boom"))
+            )
+        });
+        assert_eq!(has_stop_audit, expect_stop, "on_failure={on_failure}");
+        h.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn stop_hook_on_failure_block_prevents_continuation_even_with_blocking_peer() {
+    for (on_failure, expect_second_request) in [("block", false), ("ignore", true)] {
+        let marker_dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let marker = marker_dir.path().join("continued.flag");
+        let peer_continue = format!(
+            "import json, pathlib, sys; p = pathlib.Path({:?}); \
+             (p.write_text('1'), print(json.dumps({{'decision': 'block', 'reason': 'keep going'}}))) \
+             if not p.exists() else None",
+            marker.to_str().unwrap()
+        );
+        let (_root, _cwd, module) = load_hooks(json!({
+            "Stop": [{"hooks": [
+                {"type": "command", "command": "python3", "args": ["-c", peer_continue]},
+                {
+                    "type": "command",
+                    "command": "python3",
+                    "args": ["-c", "import sys; sys.stderr.write('stop-guard-boom'); sys.exit(1)"],
+                    "onFailure": on_failure
+                }
+            ]}]
+        }));
+        let mut h = hooks_harness(
+            vec![answer("first"), answer("second")],
+            json!({"type":"object"}),
+            &module,
+        )
+        .await;
+        h.input("hello", InputDelivery::FollowUp).await;
+        h.request().await;
+        if expect_second_request {
+            let second = h.request().await;
+            assert!(format!("{:?}", second.messages).contains("keep going"));
+        }
+        h.end(TurnStatus::Completed).await;
+        assert!(h.requests.try_recv().is_err(), "on_failure={on_failure}");
+        let saw_error = h.seen.iter().any(|event| {
+            matches!(&event.event, EventKind::Error { message } if message.contains("stop-guard-boom"))
+        });
+        assert_eq!(saw_error, !expect_second_request, "on_failure={on_failure}");
+        h.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn post_tool_use_pending_stop_does_not_leak_into_next_turn_after_budget_stop() {
+    let (_root, _cwd, module) = load_hooks(json!({
+        "PreToolUse": [{"hooks": [{
+            "type": "command",
+            "command": "python3",
+            "args": ["-c", "import json; print(json.dumps({'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'additionalContext': 'STALE_TURN1_CTX'}}))"]
+        }]}],
+        "PostToolUse": [{"hooks": [{
+            "type": "command",
+            "command": "python3",
+            "args": ["-c", "import sys; sys.stderr.write('stale-turn1-stop'); sys.exit(1)"],
+            "onFailure": "block"
+        }]}]
+    }));
+    let mut h = Harness::with_session_budget(
+        vec![reply(vec![call("step1")]), answer("turn-two-ok")],
+        Arc::new(BoundedRetry::default()),
+        |registry| module.register(registry, &ModuleConfig::default()).unwrap(),
+        tiechui_plugin_api::SessionBudgetConfig {
+            max_tool_steps: Some(1),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    h.input("turn one", InputDelivery::FollowUp).await;
+    h.request().await;
+    h.end(TurnStatus::Completed).await;
+    assert_eq!(h.tool.runs.load(Ordering::SeqCst), 1);
+
+    h.input("turn two", InputDelivery::FollowUp).await;
+    let second_request = h.request().await;
+    assert!(!format!("{:?}", second_request.messages).contains("STALE_TURN1_CTX"));
+    h.end(TurnStatus::Completed).await;
+    assert!(!h.seen.iter().any(|event| {
+        matches!(&event.event, EventKind::Error { message } if message.contains("stale-turn1-stop"))
+    }));
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn post_tool_use_on_failure_block_survives_same_turn_steering() {
+    let (_root, _cwd, module) = load_hooks(json!({
+        "PostToolUse": [{"hooks": [{
+            "type": "command",
+            "command": "python3",
+            "args": ["-c", "import sys; sys.stderr.write('steer-post-boom'); sys.exit(1)"],
+            "onFailure": "block"
+        }]}]
+    }));
+    let mut h = hooks_harness(
+        vec![reply(vec![call("steered-call")]), answer("should-not-run")],
+        json!({"type":"object","properties":{"value":{"type":"string"}},"required":["value"]}),
+        &module,
+    )
+    .await;
+    let release = h.gate_tool("steered-call");
+    h.input("run tool", InputDelivery::FollowUp).await;
+    h.request().await;
+    recv(&mut h.started).await;
+    h.input("steer while running", InputDelivery::Steer).await;
+    h.until(
+        |event| matches!(event, EventKind::QueueUpdated { steering, .. } if !steering.is_empty()),
+    )
+    .await;
+    release.send(()).unwrap();
+    h.end(TurnStatus::Completed).await;
+    assert_eq!(h.tool.runs.load(Ordering::SeqCst), 1);
+    assert!(h.requests.try_recv().is_err());
+    assert!(h.seen.iter().any(|event| {
+        matches!(&event.event, EventKind::Error { message } if message.contains("steer-post-boom"))
+    }));
+    h.stop().await;
+}
+
+fn high_usage_tool_step(id: &str) -> Script {
+    Script::events(vec![
+        StreamEvent::ContentComplete {
+            index: 0,
+            content: call(id),
+        },
+        StreamEvent::Finish {
+            reason: StopReason::ToolUse,
+            usage: Usage {
+                input: 9500,
+                output: 20,
+                ..Default::default()
+            },
+        },
+    ])
+}
+
+async fn threshold_compaction_harness(
+    scripts: Vec<Script>,
+    configure: impl FnOnce(&mut Registry),
+) -> Harness {
+    Harness::with_compaction(
+        scripts,
+        Arc::new(BoundedRetry {
+            max_retries: 0,
+            initial_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+        }),
+        json!({"type":"object","properties":{"value":{"type":"string"}},"required":["value"]}),
+        configure,
+        tiechui_plugin_api::CompactionConfig {
+            enabled: true,
+            reserve_tokens: 1000,
+            keep_recent_tokens: 30,
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+async fn seed_history_turn(h: &mut Harness) {
+    h.input(
+        &"prior conversation context ".repeat(40),
+        InputDelivery::FollowUp,
+    )
+    .await;
+    h.request().await;
+    h.end(TurnStatus::Completed).await;
+}
+
+#[tokio::test]
+async fn pre_compact_on_failure_block_stops_turn_during_threshold_auto_compaction() {
+    let (_root, _cwd, module) = load_hooks(json!({
+        "PreCompact": [{"hooks": [{
+            "type": "command",
+            "command": "python3",
+            "args": ["-c", "import sys; sys.stderr.write('precompact-guard-boom'); sys.exit(1)"],
+            "onFailure": "block"
+        }]}]
+    }));
+    let mut h = threshold_compaction_harness(
+        vec![
+            answer("seed reply"),
+            high_usage_tool_step("compact-step"),
+            answer("must-not-run"),
+        ],
+        |registry| module.register(registry, &ModuleConfig::default()).unwrap(),
+    )
+    .await;
+    seed_history_turn(&mut h).await;
+    h.input(&"trigger tool step ".repeat(10), InputDelivery::FollowUp)
+        .await;
+    h.request().await;
+    h.end(TurnStatus::Completed).await;
+    assert_eq!(h.tool.runs.load(Ordering::SeqCst), 1);
+    assert!(h.requests.try_recv().is_err());
+    assert!(h.seen.iter().any(|ev| matches!(
+        &ev.event,
+        EventKind::CompactionEnded {
+            reason: CompactionReason::Threshold,
+            aborted: false,
+            error: Some(err),
+            ..
+        } if err.contains("precompact-guard-boom")
+    )));
+    assert!(h.seen.iter().any(|ev| matches!(
+        &ev.event,
+        EventKind::Error { message } if message.contains("precompact-guard-boom")
+    )));
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn pre_compact_ignore_and_cancel_continue_turn_during_threshold_auto_compaction() {
+    let (_root, _cwd, module) = load_hooks(json!({
+        "PreCompact": [{"hooks": [{
+            "type": "command",
+            "command": "python3",
+            "args": ["-c", "import sys; sys.stderr.write('ignored-precompact'); sys.exit(1)"],
+            "onFailure": "ignore"
+        }]}]
+    }));
+    let mut ignored = threshold_compaction_harness(
+        vec![
+            answer("seed reply"),
+            high_usage_tool_step("ignore-step"),
+            answer("## Goal\nAuto summary"),
+            answer("second-request-ok"),
+        ],
+        |registry| module.register(registry, &ModuleConfig::default()).unwrap(),
+    )
+    .await;
+    seed_history_turn(&mut ignored).await;
+    ignored
+        .input(&"trigger tool step ".repeat(10), InputDelivery::FollowUp)
+        .await;
+    ignored.request().await;
+    ignored.request().await;
+    ignored.request().await;
+    ignored.end(TurnStatus::Completed).await;
+    assert!(ignored.requests.try_recv().is_err());
+    ignored.stop().await;
+
+    struct CancelCompactor;
+    #[async_trait]
+    impl tiechui_plugin_api::Compactor for CancelCompactor {
+        async fn before_compact(
+            &self,
+            _: &tiechui_plugin_api::CompactionContext,
+            _: CancellationToken,
+        ) -> Result<tiechui_plugin_api::CompactionOutcome, ToolError> {
+            Ok(tiechui_plugin_api::CompactionOutcome::Cancel)
+        }
+    }
+    let mut cancelled = threshold_compaction_harness(
+        vec![
+            answer("seed reply"),
+            high_usage_tool_step("cancel-step"),
+            answer("continued-after-cancel"),
+        ],
+        |registry| registry.register_compactor(Arc::new(CancelCompactor)),
+    )
+    .await;
+    seed_history_turn(&mut cancelled).await;
+    cancelled
+        .input(&"trigger tool step ".repeat(10), InputDelivery::FollowUp)
+        .await;
+    cancelled.request().await;
+    cancelled.request().await;
+    cancelled.end(TurnStatus::Completed).await;
+    assert!(cancelled.seen.iter().any(|ev| matches!(
+        &ev.event,
+        EventKind::CompactionEnded {
+            reason: CompactionReason::Threshold,
+            aborted: true,
+            error: None,
+            ..
+        }
+    )));
+    cancelled.stop().await;
+}
+
+#[tokio::test]
+async fn post_tool_use_stop_skips_threshold_auto_compaction_and_summary_request() {
+    let (_root, _cwd, module) = load_hooks(json!({
+        "PostToolUse": [{"hooks": [{
+            "type": "command",
+            "command": "python3",
+            "args": ["-c", "import sys; sys.stderr.write('post-stop-before-compact'); sys.exit(1)"],
+            "onFailure": "block"
+        }]}]
+    }));
+    let mut h = threshold_compaction_harness(
+        vec![
+            answer("seed reply"),
+            high_usage_tool_step("post-stop-step"),
+            answer("## Goal\nMust not summarize"),
+            answer("must-not-continue"),
+        ],
+        |registry| module.register(registry, &ModuleConfig::default()).unwrap(),
+    )
+    .await;
+    seed_history_turn(&mut h).await;
+
+    h.input(&"trigger tool step ".repeat(10), InputDelivery::FollowUp)
+        .await;
+    h.request().await;
+    h.end(TurnStatus::Completed).await;
+
+    assert_eq!(h.tool.runs.load(Ordering::SeqCst), 1);
+    assert!(
+        h.requests.try_recv().is_err(),
+        "PostToolUse stop must finish with a single turn model request and skip compaction"
+    );
+    assert!(!h.seen.iter().any(|ev| matches!(
+        &ev.event,
+        EventKind::CompactionStarted { .. } | EventKind::CompactionEnded { .. }
+    )));
+    assert!(h.seen.iter().any(|ev| matches!(
+        &ev.event,
+        EventKind::Error { message } if message.contains("post-stop-before-compact")
+    )));
+    let snapshot = h.snapshot().await;
+    assert!(
+        !snapshot
+            .entries()
+            .iter()
+            .any(|entry| matches!(entry.kind, EntryKind::Compaction { .. }))
+    );
+    h.stop().await;
 }

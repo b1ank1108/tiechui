@@ -155,6 +155,18 @@ impl Transport {
     }
 }
 
+pub(crate) fn parse_error_body(bytes: &[u8]) -> Value {
+    if let Ok(value) = serde_json::from_slice(bytes) {
+        return value;
+    }
+    let text = String::from_utf8_lossy(bytes);
+    let trimmed = text.trim();
+    if trimmed.is_empty() || (trimmed.starts_with('<') && trimmed.contains('>')) {
+        return Value::Null;
+    }
+    Value::String(trimmed.chars().take(2048).collect())
+}
+
 async fn error_body(
     response: &mut Response,
     cancel: &CancellationToken,
@@ -175,7 +187,7 @@ async fn error_body(
             break;
         }
     }
-    Ok(serde_json::from_slice(&body).unwrap_or(Value::Null))
+    Ok(parse_error_body(&body))
 }
 
 pub(crate) async fn send(
@@ -223,7 +235,11 @@ pub(crate) async fn list(
         _ = cancel.cancelled() => return Err(ProviderError::cancelled()),
         body = response.bytes() => body.map_err(ProviderError::transport)?,
     };
-    let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    let body: Value = if status.is_success() {
+        serde_json::from_slice(&body).unwrap_or(Value::Null)
+    } else {
+        parse_error_body(&body)
+    };
     if !status.is_success() {
         return Err(classify(Some(status.as_u16()), &body, delay));
     }

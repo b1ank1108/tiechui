@@ -3122,6 +3122,7 @@ dependencies = [
  "toml",
  "toml_edit",
  "url",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3135,6 +3136,7 @@ dependencies = [
  "libc",
  "rmcp",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "tiechui-config",
  "tiechui-model",
@@ -3149,6 +3151,7 @@ dependencies = [
  "tiechui-module-permissions",
  "tiechui-module-ptc",
  "tiechui-module-rewind",
+ "tiechui-module-skills",
  "tiechui-module-subagents",
  "tiechui-module-tool-search",
  "tiechui-plugin-api",
@@ -3236,7 +3239,6 @@ dependencies = [
  "base64 0.22.1",
  "globset",
  "ignore",
- "image",
  "libc",
  "serde",
  "serde_json",
@@ -3436,9 +3438,11 @@ version = "0.6.0"
 dependencies = [
  "async-stream",
  "async-trait",
+ "base64 0.22.1",
  "eventsource-stream",
  "futures",
  "httpdate",
+ "image",
  "insta",
  "reqwest",
  "serde",
@@ -3487,7 +3491,9 @@ name = "tiechui-tools"
 version = "0.6.0"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "futures",
+ "image",
  "insta",
  "serde",
  "serde_json",
@@ -3517,6 +3523,7 @@ dependencies = [
  "tempfile",
  "tiechui-config",
  "tiechui-protocol",
+ "tiechui-tools",
  "tokio",
  "tokio-util",
  "two-face",

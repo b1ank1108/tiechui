@@ -41,6 +41,7 @@ pub enum CompactionOutcome {
     #[default]
     Continue,
     Cancel,
+    Stop(String),
     Summary(CompactionResult),
 }
 

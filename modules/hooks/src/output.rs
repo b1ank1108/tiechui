@@ -40,8 +40,6 @@ fn nonempty(value: Option<&str>) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// A failed `onFailure: "block"` hook denies what it guards. Stop and PreCompact are left alone:
-/// blocking them would force endless continuations or prevent compaction.
 pub(crate) fn fail_closed(
     event: Event,
     on_failure: OnFailure,
@@ -62,11 +60,12 @@ pub(crate) fn fail_closed(
                 result.block = Some(reason);
             }
         }
-        Event::Stop
-        | Event::PreCompact
-        | Event::SessionStart
-        | Event::PostToolUse
-        | Event::SessionEnd => {}
+        Event::PostToolUse | Event::Stop | Event::PreCompact => {
+            if result.stop.is_none() {
+                result.stop = Some(reason);
+            }
+        }
+        Event::SessionStart | Event::SessionEnd => {}
     }
 }
 
@@ -82,22 +81,21 @@ pub(crate) fn parse(event: Event, on_failure: OnFailure, output: std::process::O
                     | Event::PermissionRequest
                     | Event::UserPromptSubmit
                     | Event::Stop
+                    | Event::PostToolUse
             )
         {
             if let Some(reason) = nonempty(Some(&stderr)) {
-                if event == Event::PermissionRequest {
-                    result.approval = Some(ApprovalVerdict::Deny(reason));
-                } else {
-                    result.block = Some(reason);
+                match event {
+                    Event::PermissionRequest => {
+                        result.approval = Some(ApprovalVerdict::Deny(reason))
+                    }
+                    Event::PostToolUse => result.context.push(reason),
+                    _ => result.block = Some(reason),
                 }
             } else {
                 let msg = "hook exited with code 2 without a reason on stderr".to_owned();
                 result.diagnostics.push(msg.clone());
                 fail_closed(event, on_failure, &mut result, msg);
-            }
-        } else if output.status.code() == Some(2) && event == Event::PostToolUse {
-            if let Some(reason) = nonempty(Some(&stderr)) {
-                result.context.push(reason);
             }
         } else {
             let msg = format!(

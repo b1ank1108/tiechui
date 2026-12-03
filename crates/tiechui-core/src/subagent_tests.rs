@@ -604,6 +604,7 @@ impl Tool for SpawnChildTool {
                     model,
                     thinking,
                     tools: None,
+                    max_tool_steps: None,
                     mode: tiechui_plugin_api::ChildMode::Standard,
                     store_path: None,
                     steer: None,
@@ -826,12 +827,12 @@ impl MultiProviderFixture {
     async fn send(&mut self, id: &str, op: Op) {
         self.handle
             .submissions
-            .send(Submission {
+            .send(Box::new(Submission {
                 id: SubmissionId(id.into()),
                 thread_id: self.thread.clone(),
                 epoch: self.epoch,
                 op,
-            })
+            }))
             .await
             .unwrap();
     }
@@ -1458,6 +1459,7 @@ async fn child_store_path_creates_private_file_and_resumes_prior_turns() {
                         model: Some("beta/judge".into()),
                         thinking: Some(thinking),
                         tools: Some(vec!["read".into()]),
+                        max_tool_steps: None,
                         mode: tiechui_plugin_api::ChildMode::Standard,
                         store_path,
                         steer: None,
@@ -1533,6 +1535,7 @@ async fn child_store_path_creates_private_file_and_resumes_prior_turns() {
                     model: None,
                     thinking: None,
                     tools: None,
+                    max_tool_steps: None,
                     mode: tiechui_plugin_api::ChildMode::Standard,
                     store_path: Some(symlink_path),
                     steer: None,
@@ -1672,6 +1675,7 @@ async fn live_steer_injects_at_child_tool_boundary_and_drains_queued_steers_befo
                     model: None,
                     thinking: None,
                     tools: None,
+                    max_tool_steps: None,
                     mode: tiechui_plugin_api::ChildMode::Standard,
                     store_path: None,
                     steer: Some(steer_rx),
@@ -1747,6 +1751,7 @@ async fn steer_after_child_settles_is_rejected_instead_of_dropped() {
                 model: None,
                 thinking: None,
                 tools: None,
+                max_tool_steps: None,
                 mode: tiechui_plugin_api::ChildMode::Standard,
                 store_path: None,
                 steer: Some(steer_rx),
@@ -1810,6 +1815,7 @@ impl Tool for ForkProbeTool {
                     model: None,
                     thinking: None,
                     tools: None,
+                    max_tool_steps: None,
                     mode: tiechui_plugin_api::ChildMode::Fork,
                     store_path,
                     steer: None,
@@ -2149,7 +2155,7 @@ async fn fork_child_shares_byte_identical_wire_prefix_and_1h_long_cache_breakpoi
 
     parent
         .submissions
-        .send(Submission {
+        .send(Box::new(Submission {
             id: SubmissionId("turn-1".into()),
             thread_id: parent_thread,
             epoch: SessionEpoch(0),
@@ -2159,7 +2165,7 @@ async fn fork_child_shares_byte_identical_wire_prefix_and_1h_long_cache_breakpoi
                 }],
                 delivery: InputDelivery::FollowUp,
             },
-        })
+        }))
         .await
         .unwrap();
 
@@ -2323,6 +2329,7 @@ async fn fork_child_shares_byte_identical_wire_prefix_and_1h_long_cache_breakpoi
                 model: None,
                 thinking: None,
                 tools: None,
+                max_tool_steps: None,
                 mode: tiechui_plugin_api::ChildMode::Fork,
                 store_path: Some(f1_store.clone()),
                 steer: None,
@@ -3252,7 +3259,7 @@ async fn subagent_module_fork_mode_shares_1h_cache_prefix_wraps_boilerplate_once
 
     parent
         .submissions
-        .send(Submission {
+        .send(Box::new(Submission {
             id: SubmissionId("fork-turn-1".into()),
             thread_id: parent_thread.clone(),
             epoch: SessionEpoch(0),
@@ -3262,7 +3269,7 @@ async fn subagent_module_fork_mode_shares_1h_cache_prefix_wraps_boilerplate_once
                 }],
                 delivery: InputDelivery::FollowUp,
             },
-        })
+        }))
         .await
         .unwrap();
 
@@ -3311,7 +3318,7 @@ async fn subagent_module_fork_mode_shares_1h_cache_prefix_wraps_boilerplate_once
 
     parent
         .submissions
-        .send(Submission {
+        .send(Box::new(Submission {
             id: SubmissionId("fork-turn-2".into()),
             thread_id: parent_thread,
             epoch: SessionEpoch(0),
@@ -3321,7 +3328,7 @@ async fn subagent_module_fork_mode_shares_1h_cache_prefix_wraps_boilerplate_once
                 }],
                 delivery: InputDelivery::FollowUp,
             },
-        })
+        }))
         .await
         .unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -3536,7 +3543,10 @@ async fn subagent_result_is_approval_exempt_in_rules_mode_and_works_after_resume
     use tiechui_module_permissions::{HeadlessPolicy, PermissionsModule};
 
     let root = tempfile::tempdir().unwrap();
-    let big_output = "B".repeat(52 * 1024);
+    let big_output: String = (0..1_600)
+        .map(|i| format!("BBBB line-{i:04} payload-item-{:06}\n", i * 37))
+        .collect();
+    assert!(big_output.len() > 52 * 1024);
     let (release_child, wait_child) = oneshot::channel();
     let mut base = harness(vec![], root.path()).await;
     let cwd = base._root.path().to_path_buf();
@@ -3883,10 +3893,10 @@ async fn fork_snapshot_truncates_ephemeral_tail_and_clears_after_execute_and_com
         "ephemeral turn_context should be sent to model"
     );
     let wire = actor.last_wire_request.as_ref().unwrap().clone();
-    assert_eq!(wire.messages.len(), 1);
+    assert_eq!(wire.durable_messages.len(), 1);
     assert!(
-        !format!("{:?}", wire.messages).contains("EPHEMERAL_TURN_CONTEXT_SECRET"),
-        "WireRequest.messages must truncate at ..view.durable"
+        !format!("{:?}", wire.durable_messages).contains("EPHEMERAL_TURN_CONTEXT_SECRET"),
+        "WireRequest.durable_messages must truncate at ..view.durable"
     );
 
     let _ = outcome.unwrap();
@@ -3941,7 +3951,448 @@ async fn fork_snapshot_truncates_ephemeral_tail_and_clears_after_execute_and_com
             .compact(CompactionReason::Manual, None, false)
             .await
             .unwrap()
+            .is_compacted()
     );
     assert!(actor.last_wire_request.is_none());
     assert!(actor.fork_snapshot.lock().unwrap().is_none());
+}
+
+#[tokio::test]
+async fn fork_child_jsonl_preserves_original_image_while_outbound_degrades_via_cache() {
+    struct ForkLauncher {
+        spec: ToolSpec,
+        runner: Mutex<Option<Arc<dyn tiechui_plugin_api::ChildRunner>>>,
+        child_store_path: std::path::PathBuf,
+    }
+
+    impl tiechui_plugin_api::ActorClient for ForkLauncher {
+        fn bind(&self, runner: Arc<dyn tiechui_plugin_api::ChildRunner>) {
+            *self.runner.lock().unwrap() = Some(runner);
+        }
+    }
+
+    #[async_trait]
+    impl Tool for ForkLauncher {
+        fn spec(&self) -> &ToolSpec {
+            &self.spec
+        }
+
+        fn concurrency(&self, _: &serde_json::Value) -> Concurrency {
+            Concurrency::Shared
+        }
+
+        async fn run(&self, _: ToolCall, ctx: ToolContext) -> Result<ToolOutput, ToolError> {
+            let runner = self
+                .runner
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("runner must be bound");
+            let req = tiechui_plugin_api::ChildRequest {
+                mode: tiechui_plugin_api::ChildMode::Fork,
+                task: "inspect history in child".into(),
+                cwd: ctx.cwd,
+                model: None,
+                thinking: None,
+                system: String::new(),
+                tools: None,
+                max_tool_steps: None,
+                steer: None,
+                store_path: Some(self.child_store_path.clone()),
+            };
+            runner
+                .run(req, Registry::default(), ctx.cancel, Arc::new(|_| {}))
+                .await?;
+            Ok(ToolOutput::text("child done"))
+        }
+    }
+
+    let child_dir = tempfile::tempdir().unwrap();
+    let child_store_path = child_dir.path().join("child.jsonl");
+    let launcher = Arc::new(ForkLauncher {
+        spec: ToolSpec {
+            name: "launch_fork".into(),
+            description: "launch fork child".into(),
+            input_schema: json!({"type":"object"}),
+        },
+        runner: Mutex::new(None),
+        child_store_path: child_store_path.clone(),
+    });
+    let cache = Arc::new(media_retry::RejectedMediaCache::new(32));
+    let mut options = HarnessOptions::temp(Arc::new(BoundedRetry {
+        max_retries: 0,
+        initial_delay: Duration::ZERO,
+        max_delay: Duration::ZERO,
+    }));
+    options.media_cache = Some(Arc::clone(&cache));
+    let mut h = Harness::spawn_with_provider(
+        options,
+        |requests| {
+            Arc::new(FakeProvider {
+                scripts: Mutex::new(VecDeque::from([
+                    // Parent attempt 1 fails on BAD_FORK_IMG
+                    Script {
+                        error: Some(ProviderError::new(
+                            ErrorKind::InvalidRequest,
+                            "Invalid image data: could not decode image",
+                        )),
+                        steps: VecDeque::new(),
+                    },
+                    // Parent attempt 2 (degraded) calls launch_fork
+                    Script::events(vec![
+                        StreamEvent::ToolCallStart {
+                            index: 0,
+                            id: "call-fork-1".into(),
+                            name: "launch_fork".into(),
+                        },
+                        StreamEvent::ToolCallArgumentsDelta {
+                            index: 0,
+                            delta: "{}".into(),
+                        },
+                        finish(StopReason::ToolUse),
+                    ]),
+                    // Forked child's request succeeds
+                    answer("child completed"),
+                    // Parent finishes after tool returns
+                    answer("parent completed"),
+                ])),
+                requests,
+            })
+        },
+        |registry, _| {
+            registry.register_tool(launcher.clone()).unwrap();
+            registry.register_actor_client(launcher.clone());
+        },
+    )
+    .await;
+
+    h.send(Op::UserInput {
+        content: vec![
+            InputContent::Text {
+                text: "look at this image and fork".into(),
+            },
+            InputContent::Image {
+                mime_type: "image/png".into(),
+                data: "BAD_FORK_IMG".into(),
+            },
+        ],
+        delivery: InputDelivery::Steer,
+    })
+    .await;
+
+    let parent_r1 = h.request().await;
+    let parent_r2 = h.request().await;
+    let child_r1 = h.request().await;
+    let _parent_r3 = h.request().await;
+    h.end(TurnStatus::Completed).await;
+
+    // Parent degraded on r2; child ALSO proactively degraded on its outbound wire request.
+    assert_eq!(count_request_images(&parent_r1), 1);
+    assert_eq!(count_request_images(&parent_r2), 0);
+    assert_eq!(count_request_images(&child_r1), 0);
+    assert!(
+        serde_json::to_string(&child_r1.messages)
+            .unwrap()
+            .contains("previously rejected by provider")
+    );
+
+    // Both parent AND forked child .jsonl on disk must preserve the original image block,
+    // never writing the outbound degradation placeholder into child .jsonl.
+    let parent_disk = std::fs::read_to_string(&h.path).unwrap();
+    assert!(parent_disk.contains("\"kind\":\"image\""));
+    assert!(parent_disk.contains("BAD_FORK_IMG"));
+    assert!(!parent_disk.contains("Image omitted"));
+
+    let child_disk = std::fs::read_to_string(&child_store_path).unwrap();
+    assert!(
+        child_disk.contains("\"kind\":\"image\"") && child_disk.contains("BAD_FORK_IMG"),
+        "fork child .jsonl must preserve original image: {child_disk}"
+    );
+    assert!(
+        !child_disk.contains("Image omitted"),
+        "fork child .jsonl must not contain outbound degradation placeholder: {child_disk}"
+    );
+    h.stop().await;
+}
+
+async fn subagent_budget_harness(
+    scripts: Vec<Script>,
+    home: &std::path::Path,
+    session: tiechui_plugin_api::SessionBudgetConfig,
+) -> Harness {
+    Harness::with_session_budget(
+        scripts,
+        Arc::new(BoundedRetry {
+            max_retries: 0,
+            ..Default::default()
+        }),
+        |registry| {
+            tiechui_module_subagents::SubagentsModule {
+                home: home.into(),
+                trusted: true,
+                confirmation: None,
+                children: Arc::new(Children(home.join("rewind"))),
+            }
+            .register(registry, &ModuleConfig::default())
+            .unwrap();
+        },
+        session,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn subagent_inherits_parent_max_tool_steps_for_default_and_fork_children() {
+    let root = tempfile::tempdir().unwrap();
+    let mut h = subagent_budget_harness(
+        vec![
+            invoke("subagent", json!({"task": "default bounded child"})),
+            invoke("write", json!({"path": "c1.txt", "content": "one"})),
+            answer("DEFAULT_CHILD_WRAPPED"),
+            answer("PARENT_DONE"),
+        ],
+        root.path(),
+        tiechui_plugin_api::SessionBudgetConfig {
+            max_tool_steps: Some(2),
+            max_turn_duration_sec: None,
+        },
+    )
+    .await;
+
+    h.input("delegate work", InputDelivery::FollowUp).await;
+    let _parent_r1 = h.request().await;
+    let child_r1 = h.request().await;
+    let child_r2 = h.request().await;
+    let _parent_r2 = h.request().await;
+    h.end(TurnStatus::Completed).await;
+
+    assert!(!child_r1.tools.is_empty() && !child_r1.forbid_tools);
+    assert!(
+        !child_r2.tools.is_empty() && child_r2.forbid_tools && child_r2.tools == child_r1.tools,
+        "default child must inherit parent max_tool_steps=2 and wrap up on step 2"
+    );
+    let snapshot = h.snapshot().await;
+    let record = records(&snapshot).pop().unwrap();
+    assert_eq!(record.tasks[0].state, AgentState::Completed);
+    assert_eq!(record.tasks[0].output, "DEFAULT_CHILD_WRAPPED");
+    h.stop().await;
+
+    let fork_root = tempfile::tempdir().unwrap();
+    let mut fh = subagent_budget_harness(
+        vec![
+            invoke(
+                "subagent",
+                json!({"task": "fork bounded child", "fork": true, "background": false}),
+            ),
+            invoke("write", json!({"path": "f1.txt", "content": "one"})),
+            answer("FORK_CHILD_WRAPPED"),
+            answer("FORK_PARENT_DONE"),
+        ],
+        fork_root.path(),
+        tiechui_plugin_api::SessionBudgetConfig {
+            max_tool_steps: Some(2),
+            max_turn_duration_sec: None,
+        },
+    )
+    .await;
+
+    fh.input("delegate fork work", InputDelivery::FollowUp)
+        .await;
+    let _parent_r1 = fh.request().await;
+    let fork_r1 = fh.request().await;
+    let fork_r2 = fh.request().await;
+    let _parent_r2 = fh.request().await;
+    fh.end(TurnStatus::Completed).await;
+
+    assert!(!fork_r1.tools.is_empty() && !fork_r1.forbid_tools);
+    assert!(
+        !fork_r2.tools.is_empty() && fork_r2.forbid_tools && fork_r2.tools == fork_r1.tools,
+        "fork child must inherit parent max_tool_steps=2 and wrap up on step 2"
+    );
+    let snapshot = fh.snapshot().await;
+    let record = records(&snapshot).pop().unwrap();
+    assert_eq!(record.tasks[0].state, AgentState::Completed);
+    assert_eq!(record.tasks[0].output, "FORK_CHILD_WRAPPED");
+    fh.stop().await;
+}
+
+#[tokio::test]
+async fn subagent_frontmatter_max_tool_steps_overrides_parent_budget() {
+    let root = tempfile::tempdir().unwrap();
+    let agents_dir = root.path().join("agents");
+    std::fs::create_dir_all(&agents_dir).unwrap();
+    std::fs::write(
+        agents_dir.join("tight.md"),
+        "---\nname: tight\ndescription: two-step worker\nmax_tool_steps: 2\n---\nStay brief.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        agents_dir.join("wider.md"),
+        "---\nname: wider\ndescription: three-step worker\nmax_tool_steps: 3\n---\nTake three steps.\n",
+    )
+    .unwrap();
+
+    let mut h = subagent_budget_harness(
+        vec![
+            invoke("subagent", json!({"agent": "tight", "task": "tight task"})),
+            invoke("write", json!({"path": "t1.txt", "content": "a"})),
+            invoke(
+                "write",
+                json!({"path": "t2.txt", "content": "should not run"}),
+            ),
+            answer("PARENT_AFTER_TIGHT"),
+        ],
+        root.path(),
+        tiechui_plugin_api::SessionBudgetConfig {
+            max_tool_steps: Some(5),
+            max_turn_duration_sec: None,
+        },
+    )
+    .await;
+
+    h.input("run tight agent", InputDelivery::FollowUp).await;
+    let _p1 = h.request().await;
+    let c1 = h.request().await;
+    let c2 = h.request().await;
+    let _p2 = h.request().await;
+    h.end(TurnStatus::Completed).await;
+
+    assert!(!c1.tools.is_empty() && !c1.forbid_tools);
+    assert!(
+        !c2.tools.is_empty() && c2.forbid_tools && c2.tools == c1.tools,
+        "custom agent max_tool_steps=2 must override parent=5"
+    );
+    assert!(h._root.path().join("t1.txt").is_file());
+    assert!(
+        !h._root.path().join("t2.txt").exists(),
+        "step 2 tool call must not execute during wrap-up"
+    );
+    let snapshot = h.snapshot().await;
+    let record = records(&snapshot).pop().unwrap();
+    assert_eq!(record.tasks[0].state, AgentState::Completed);
+    assert!(
+        record.tasks[0]
+            .output
+            .contains("session.max_tool_steps (2/2)"),
+        "got: {}",
+        record.tasks[0].output
+    );
+    h.stop().await;
+
+    let mut h2 = subagent_budget_harness(
+        vec![
+            invoke("subagent", json!({"agent": "wider", "task": "wider task"})),
+            invoke("write", json!({"path": "w1.txt", "content": "a"})),
+            invoke("write", json!({"path": "w2.txt", "content": "b"})),
+            answer("WIDER_SUMMARY"),
+            answer("PARENT_AFTER_WIDER"),
+        ],
+        root.path(),
+        tiechui_plugin_api::SessionBudgetConfig {
+            max_tool_steps: Some(2),
+            max_turn_duration_sec: None,
+        },
+    )
+    .await;
+
+    h2.input("run wider agent", InputDelivery::FollowUp).await;
+    let _p1 = h2.request().await;
+    let w1 = h2.request().await;
+    let w2 = h2.request().await;
+    let w3 = h2.request().await;
+    let _p2 = h2.request().await;
+    h2.end(TurnStatus::Completed).await;
+
+    assert!(!w1.tools.is_empty() && !w1.forbid_tools);
+    assert!(!w2.tools.is_empty() && !w2.forbid_tools);
+    assert!(!w3.tools.is_empty() && w3.forbid_tools && w3.tools == w1.tools);
+    assert!(h2._root.path().join("w1.txt").is_file());
+    assert!(h2._root.path().join("w2.txt").is_file());
+    let snapshot = h2.snapshot().await;
+    let record = records(&snapshot).pop().unwrap();
+    assert_eq!(record.tasks[0].output, "WIDER_SUMMARY");
+    h2.stop().await;
+}
+
+#[tokio::test]
+async fn child_request_with_zero_max_tool_steps_settles_without_executing_tools() {
+    use tiechui_plugin_api::{ChildMode, ChildRequest, ChildRunner};
+
+    let root = tempfile::tempdir().unwrap();
+    let (req_tx, mut req_rx) = mpsc::unbounded_channel();
+    let provider: Arc<dyn ModelProvider> = Arc::new(FakeProvider {
+        scripts: Mutex::new(VecDeque::from([
+            invoke("write", json!({"path": "never.txt", "content": "nope"})),
+            answer("must not run"),
+        ])),
+        requests: req_tx,
+    });
+    let mut providers = BTreeMap::new();
+    providers.insert("fake".to_owned(), provider);
+    let runner = actors::Runner {
+        providers,
+        model: ModelRef {
+            provider: "fake".into(),
+            model: ModelId("fake/a".into()),
+        },
+        thinking: None,
+        session: tiechui_plugin_api::SessionBudgetConfig {
+            max_tool_steps: Some(5),
+            max_turn_duration_sec: None,
+        },
+        retry: Arc::new(BoundedRetry {
+            max_retries: 0,
+            ..Default::default()
+        }),
+        fork_snapshot: Arc::default(),
+        media_cache: Arc::new(media_retry::RejectedMediaCache::new(16)),
+    };
+    let mut child_registry = Registry::default();
+    tiechui_module_editing::EditingModule
+        .register(&mut child_registry, &ModuleConfig::default())
+        .unwrap();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let events_sink = events.clone();
+    runner
+        .run(
+            ChildRequest {
+                mode: ChildMode::Standard,
+                store_path: Some(root.path().join("child-zero.jsonl")),
+                cwd: root.path().to_path_buf(),
+                system: String::new(),
+                tools: None,
+                model: None,
+                thinking: None,
+                max_tool_steps: Some(0),
+                task: "try writing with zero budget".into(),
+                steer: None,
+            },
+            child_registry,
+            CancellationToken::new(),
+            Arc::new(move |event| events_sink.lock().unwrap().push(event)),
+        )
+        .await
+        .unwrap();
+
+    assert!(req_rx.try_recv().is_ok());
+    assert!(
+        req_rx.try_recv().is_err(),
+        "child must stop after zero budget"
+    );
+    assert!(
+        !root.path().join("never.txt").exists(),
+        "zero tool-step budget must reject first tool dispatch"
+    );
+    let seen = events.lock().unwrap();
+    assert!(
+        seen.iter().any(|e| matches!(
+            &e.event,
+            EventKind::Extension { name, data }
+                if name == "session.budget_exceeded"
+                    && data["reason"]
+                        .as_str()
+                        .is_some_and(|r| r.contains("session.max_tool_steps (0/0)"))
+        )),
+        "expected session.budget_exceeded (0/0) event"
+    );
 }

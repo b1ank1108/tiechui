@@ -188,27 +188,93 @@ impl SessionActor {
         Ok(())
     }
 
+    pub(super) fn budget_wrap_up_limit(&self, tool_steps: u64) -> Option<u64> {
+        self.config
+            .session
+            .max_tool_steps
+            .filter(|&limit| limit >= 2 && tool_steps + 1 == limit)
+    }
+
+    pub(super) fn budget_wrap_up_instruction(tool_steps: u64, limit: u64) -> String {
+        format!(
+            "You have reached the final step of this turn's tool-step budget ({tool_steps}/{limit} tool steps used). Tool calling is now disabled for this final step. Do not call any tools. Summarize your progress, findings, and any remaining work clearly for the user."
+        )
+    }
+
+    pub(super) fn budget_wrap_up_reason(limit: u64) -> String {
+        format!("Wrapped up tool loop after reaching session.max_tool_steps ({limit}/{limit}).")
+    }
+
+    pub(super) fn budget_wrap_up_failure_reason(limit: u64, error: &str) -> String {
+        format!(
+            "Stopped tool loop after reaching session.max_tool_steps ({limit}/{limit}); wrap-up request failed: {error}"
+        )
+    }
+
+    pub(super) fn steps_budget_exceeded(&self, tool_steps: u64) -> Option<String> {
+        let limit = self.config.session.max_tool_steps?;
+        (tool_steps >= limit).then(|| {
+            format!(
+                "Stopped tool loop after reaching session.max_tool_steps ({tool_steps}/{limit})."
+            )
+        })
+    }
+
+    pub(super) fn duration_budget_exceeded(
+        &self,
+        turn_started: std::time::Instant,
+    ) -> Option<String> {
+        let limit_sec = self.config.session.max_turn_duration_sec?;
+        let expired = self
+            .turn_deadline
+            .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
+            || turn_started.elapsed() >= std::time::Duration::from_secs(limit_sec);
+        if expired {
+            let elapsed = turn_started.elapsed().as_secs().max(limit_sec);
+            Some(format!(
+                "Stopped tool loop after reaching session.max_turn_duration_sec ({elapsed}s/{limit_sec}s)."
+            ))
+        } else {
+            None
+        }
+    }
+
     pub(super) fn budget_exceeded(
         &self,
         tool_steps: u64,
         turn_started: std::time::Instant,
     ) -> Option<String> {
-        if let Some(limit) = self.config.session.max_tool_steps
-            && tool_steps >= limit
-        {
-            return Some(format!(
-                "Stopped tool loop after reaching session.max_tool_steps ({tool_steps}/{limit})."
-            ));
+        self.steps_budget_exceeded(tool_steps)
+            .or_else(|| self.duration_budget_exceeded(turn_started))
+    }
+
+    async fn notify_budget_extension(
+        &mut self,
+        reason: String,
+        wrapped_up: bool,
+    ) -> Result<(), String> {
+        let mut data = serde_json::json!({
+            "sessionId": self.thread.0,
+            "reason": reason,
+        });
+        if wrapped_up {
+            data["wrappedUp"] = serde_json::Value::Bool(true);
         }
-        if let Some(limit_sec) = self.config.session.max_turn_duration_sec
-            && turn_started.elapsed() >= std::time::Duration::from_secs(limit_sec)
-        {
-            let elapsed = turn_started.elapsed().as_secs();
-            return Some(format!(
-                "Stopped tool loop after reaching session.max_turn_duration_sec ({elapsed}s/{limit_sec}s)."
-            ));
-        }
-        None
+        self.emit(EventKind::Extension {
+            name: "session.budget_exceeded".into(),
+            data: data.clone(),
+        });
+        self.runtime(RuntimeEvent::Extension {
+            name: "session.budget_exceeded".into(),
+            data,
+        })
+        .await
+    }
+
+    pub(super) async fn finish_budget_wrap_up(&mut self, reason: String) -> Result<(), String> {
+        self.notify_budget_extension(reason, true).await?;
+        self.complete(TurnStatus::Completed).await;
+        Ok(())
     }
 
     pub(super) async fn stop_for_budget(&mut self, reason: String) -> Result<(), String> {
@@ -230,19 +296,7 @@ impl SessionActor {
             id: ItemId(id),
             text: reason.clone(),
         });
-        let data = serde_json::json!({
-            "sessionId": self.thread.0,
-            "reason": reason,
-        });
-        self.emit(EventKind::Extension {
-            name: "session.budget_exceeded".into(),
-            data: data.clone(),
-        });
-        self.runtime(RuntimeEvent::Extension {
-            name: "session.budget_exceeded".into(),
-            data,
-        })
-        .await?;
+        self.notify_budget_extension(reason, false).await?;
         self.complete(TurnStatus::Completed).await;
         Ok(())
     }

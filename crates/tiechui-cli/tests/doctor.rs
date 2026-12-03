@@ -800,6 +800,83 @@ fn doctor_allows_private_bot_session_credentials_and_rejects_bad_mode() {
     );
 }
 
+#[test]
+fn doctor_flags_degraded_non_security_config_sections_and_passes_valid_config() {
+    let root = tempfile::tempdir().unwrap();
+    let debug = root.path().join("target/debug");
+    fs::create_dir_all(&debug).unwrap();
+    let binary = debug.join("chui");
+    fs::hard_link(env!("CARGO_BIN_EXE_chui"), &binary).unwrap();
+    let profile = root.path().join("profile");
+    make_dir_0700(&profile);
+
+    let config = profile.join("config.toml");
+    fs::write(&config, "model = \"mock/alpha\"\n[tui]\ntheme = \"dark\"\n").unwrap();
+    let (code, ok_out) = run_doctor_profile(&binary, &profile);
+    assert_eq!(code, Some(0), "{ok_out}");
+    assert!(ok_out.contains("Doctor: OK"), "{ok_out}");
+    assert!(!ok_out.contains("FAIL"), "{ok_out}");
+
+    fs::write(
+        &config,
+        "model = \"mock/alpha\"\n[tui]\nthemex = \"dark\"\n[compaction]\nunknown_opt = 123\n",
+    )
+    .unwrap();
+    let (code, bad_out) = run_doctor_profile(&binary, &profile);
+    assert_eq!(code, Some(2), "{bad_out}");
+    assert!(!bad_out.contains("Doctor: OK"), "{bad_out}");
+    assert!(bad_out.contains("FAIL"), "{bad_out}");
+    assert!(bad_out.contains("tui.themex"), "{bad_out}");
+    assert!(bad_out.contains("compaction.unknown_opt"), "{bad_out}");
+    assert!(bad_out.contains("fell back to defaults"), "{bad_out}");
+
+    fs::write(profile.join("providers.toml"), "[mock]\nmodels = []\n").unwrap();
+    let (code, both_bad_out) = run_doctor_profile(&binary, &profile);
+    assert_eq!(code, Some(2), "{both_bad_out}");
+    assert!(both_bad_out.contains("tui.themex"), "{both_bad_out}");
+    assert!(
+        both_bad_out.contains("invalid providers schema"),
+        "{both_bad_out}"
+    );
+}
+
+#[test]
+fn doctor_reports_mixed_strict_error_with_field_path_and_fallback_diagnostics() {
+    let root = tempfile::tempdir().unwrap();
+    let debug = root.path().join("target/debug");
+    fs::create_dir_all(&debug).unwrap();
+    let binary = debug.join("chui");
+    fs::hard_link(env!("CARGO_BIN_EXE_chui"), &binary).unwrap();
+    let profile = root.path().join("profile");
+    make_dir_0700(&profile);
+
+    let config = profile.join("config.toml");
+    fs::write(
+        &config,
+        "[tui]\nthemex = \"dark\"\n[compaction.search]\ndefault_limit = 0\n[[permissions.rules]]\nsurface = \"path_wrote\"\npattern = \"*\"\naction = \"allow\"\n",
+    )
+    .unwrap();
+    let (code, mixed_out) = run_doctor_profile(&binary, &profile);
+    assert_eq!(code, Some(2), "{mixed_out}");
+    assert!(mixed_out.contains("tui.themex"), "{mixed_out}");
+    assert!(
+        mixed_out.contains("compaction.search.default_limit"),
+        "{mixed_out}"
+    );
+    assert!(
+        mixed_out.contains("invalid config schema (permissions.rules[0].surface:"),
+        "{mixed_out}"
+    );
+
+    fs::write(&config, "model = \"mock/a\"\n[broken\n").unwrap();
+    let (code, syntax_out) = run_doctor_profile(&binary, &profile);
+    assert_eq!(code, Some(2), "{syntax_out}");
+    assert!(
+        syntax_out.contains("invalid config schema (line 2, column"),
+        "{syntax_out}"
+    );
+}
+
 fn walk(path: &Path) -> Vec<(std::path::PathBuf, Vec<u8>, u32)> {
     let mut result = vec![];
     for entry in fs::read_dir(path).unwrap() {

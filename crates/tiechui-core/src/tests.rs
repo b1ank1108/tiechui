@@ -172,6 +172,40 @@ impl Tool for TestTool {
     }
 }
 
+struct HarnessOptions {
+    root: TempDir,
+    home: PathBuf,
+    cwd: PathBuf,
+    retry: Arc<dyn RetryPolicy>,
+    schema: serde_json::Value,
+    compaction: tiechui_plugin_api::CompactionConfig,
+    session: tiechui_plugin_api::SessionBudgetConfig,
+    default_context: bool,
+    media_cache: Option<Arc<media_retry::RejectedMediaCache>>,
+}
+
+impl HarnessOptions {
+    fn temp(retry: Arc<dyn RetryPolicy>) -> Self {
+        let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let home = root.path().join("home");
+        let cwd = root.path().to_path_buf();
+        Self {
+            root,
+            home,
+            cwd,
+            retry,
+            schema: json!({"type": "object"}),
+            compaction: tiechui_plugin_api::CompactionConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            session: Default::default(),
+            default_context: false,
+            media_cache: None,
+        }
+    }
+}
+
 struct Harness {
     _root: TempDir,
     handle: SessionHandle,
@@ -238,6 +272,32 @@ impl Harness {
         .await
     }
 
+    async fn with_interactions(
+        scripts: Vec<Script>,
+        retry: Arc<dyn RetryPolicy>,
+        schema: serde_json::Value,
+        configure: impl FnOnce(&mut Registry, &Interactions),
+    ) -> Self {
+        let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let home = root.path().join("home");
+        let cwd = root.path().to_path_buf();
+        Self::with_workspace_inner(
+            root,
+            home,
+            cwd,
+            scripts,
+            retry,
+            schema,
+            configure,
+            tiechui_plugin_api::CompactionConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            Default::default(),
+        )
+        .await
+    }
+
     async fn with_compaction(
         scripts: Vec<Script>,
         retry: Arc<dyn RetryPolicy>,
@@ -255,7 +315,7 @@ impl Harness {
             scripts,
             retry,
             schema,
-            configure,
+            move |registry, _| configure(registry),
             compaction,
             Default::default(),
         )
@@ -278,7 +338,7 @@ impl Harness {
             scripts,
             retry,
             json!({"type":"object"}),
-            configure,
+            move |registry, _| configure(registry),
             tiechui_plugin_api::CompactionConfig {
                 enabled: false,
                 ..Default::default()
@@ -302,7 +362,7 @@ impl Harness {
             scripts,
             Arc::new(BoundedRetry::default()),
             json!({"type":"object"}),
-            configure,
+            move |registry, _| configure(registry),
             tiechui_plugin_api::CompactionConfig {
                 enabled: false,
                 ..Default::default()
@@ -320,10 +380,49 @@ impl Harness {
         scripts: Vec<Script>,
         retry: Arc<dyn RetryPolicy>,
         schema: serde_json::Value,
-        configure: impl FnOnce(&mut Registry),
+        configure: impl FnOnce(&mut Registry, &Interactions),
         compaction: tiechui_plugin_api::CompactionConfig,
         session: tiechui_plugin_api::SessionBudgetConfig,
     ) -> Self {
+        Self::spawn_with_provider(
+            HarnessOptions {
+                root,
+                home,
+                cwd,
+                retry,
+                schema,
+                compaction,
+                session,
+                default_context: true,
+                media_cache: None,
+            },
+            |requests| {
+                Arc::new(FakeProvider {
+                    scripts: Mutex::new(scripts.into()),
+                    requests,
+                })
+            },
+            configure,
+        )
+        .await
+    }
+
+    async fn spawn_with_provider(
+        options: HarnessOptions,
+        make_provider: impl FnOnce(mpsc::UnboundedSender<ModelRequest>) -> Arc<dyn ModelProvider>,
+        configure: impl FnOnce(&mut Registry, &Interactions),
+    ) -> Self {
+        let HarnessOptions {
+            root,
+            home,
+            cwd,
+            retry,
+            schema,
+            compaction,
+            session,
+            default_context,
+            media_cache,
+        } = options;
         let store = tokio::task::spawn_blocking(move || {
             SessionStore::create(&home, &cwd, &CancellationToken::new()).unwrap()
         })
@@ -332,10 +431,7 @@ impl Harness {
         let path = store.path().to_owned();
         let thread = ThreadId(store.header().id.clone());
         let (requests_tx, requests) = mpsc::unbounded_channel();
-        let provider = Arc::new(FakeProvider {
-            scripts: Mutex::new(scripts.into()),
-            requests: requests_tx,
-        });
+        let provider = make_provider(requests_tx);
         let (started_tx, started) = mpsc::unbounded_channel();
         let (finished_tx, finished) = mpsc::unbounded_channel();
         let (late_tx, late_sent) = mpsc::unbounded_channel();
@@ -355,18 +451,20 @@ impl Harness {
         });
         let mut registry = Registry::default();
         registry.register_tool(tool.clone()).unwrap();
-        registry.register_context_provider(Arc::new(StaticContext(vec![
-            "base\n".into(),
-            "tool guidance".into(),
-        ])));
-        configure(&mut registry);
+        if default_context {
+            registry.register_context_provider(Arc::new(StaticContext(vec![
+                "base\n".into(),
+                "tool guidance".into(),
+            ])));
+        }
         let (interactions, inbox) = Interactions::new();
+        configure(&mut registry, &interactions);
         let config = SessionConfig {
             compaction,
             session,
             model: origin("a"),
             thinking: None,
-            providers: BTreeMap::from([("fake".into(), provider as Arc<dyn ModelProvider>)]),
+            providers: BTreeMap::from([("fake".into(), provider)]),
             registry,
             retry,
             interactions: Some(inbox),
@@ -374,7 +472,12 @@ impl Harness {
             short_cache: false,
         };
         let shutdown = CancellationToken::new();
-        let handle = SessionActor::spawn(store, config, shutdown.clone());
+        let handle = match media_cache {
+            Some(cache) => {
+                SessionActor::spawn_with_media_cache(store, config, cache, shutdown.clone())
+            }
+            None => SessionActor::spawn(store, config, shutdown.clone()),
+        };
         let mut harness = Self {
             _root: root,
             handle,
@@ -401,12 +504,12 @@ impl Harness {
         self.next += 1;
         self.handle
             .submissions
-            .send(Submission {
+            .send(Box::new(Submission {
                 id: SubmissionId(self.next.to_string()),
                 thread_id: self.thread.clone(),
                 epoch: self.epoch,
                 op,
-            })
+            }))
             .await
             .unwrap();
     }
@@ -454,6 +557,16 @@ impl Harness {
 
     async fn request(&mut self) -> ModelRequest {
         recv(&mut self.requests).await
+    }
+
+    async fn finish_completed_requests<const N: usize>(&mut self) -> [ModelRequest; N] {
+        let mut requests = Vec::with_capacity(N);
+        for _ in 0..N {
+            requests.push(self.request().await);
+        }
+        self.end(TurnStatus::Completed).await;
+        assert!(self.requests.try_recv().is_err());
+        requests.try_into().unwrap()
     }
 
     fn gate_tool(&self, id: &str) -> oneshot::Sender<()> {
@@ -1173,7 +1286,7 @@ async fn ambiguous_requests_retry_once_inside_the_shared_budget() {
                 })
                 .await;
             assert!(
-                matches!(event.event, EventKind::RequestRetry { attempt, delay_ms: Some(actual), .. } if attempt == index as u32 + 1 && actual == *delay)
+                matches!(event.event, EventKind::RequestRetry { attempt, delay_ms: Some(actual), .. } if attempt == index as u32 + 1 && if *delay == 2000 { actual == 2000 } else { actual <= *delay })
             );
             if *delay == 2000 {
                 h.send(Op::Retry).await;
@@ -1499,9 +1612,18 @@ fn retry_policy_has_exponential_cap_and_retry_after_floor() {
         max_delay: Duration::from_secs(5),
     };
     let mut error = provider_error(ErrorKind::Overloaded, "busy");
-    assert_eq!(retry.delay(&error, 0), Some(Duration::from_secs(2)));
-    assert_eq!(retry.delay(&error, 1), Some(Duration::from_secs(4)));
-    assert_eq!(retry.delay(&error, 2), Some(Duration::from_secs(5)));
+    assert!(
+        (Duration::from_secs(1)..=Duration::from_secs(2))
+            .contains(&retry.delay(&error, 0).unwrap())
+    );
+    assert!(
+        (Duration::from_secs(2)..=Duration::from_secs(4))
+            .contains(&retry.delay(&error, 1).unwrap())
+    );
+    assert!(
+        (Duration::from_millis(2500)..=Duration::from_secs(5))
+            .contains(&retry.delay(&error, 2).unwrap())
+    );
     error.retry_after = Some(Duration::from_secs(5));
     assert_eq!(retry.delay(&error, 3), Some(Duration::from_secs(5)));
     assert_eq!(retry.delay(&error, 4), None);
@@ -1797,31 +1919,37 @@ async fn prompts_show_one_at_a_time_and_end_when_withdrawn_answered_or_reset() {
     for pending in [&mut first, &mut second, &mut third] {
         assert!(futures::poll!(pending).is_pending());
     }
-    let shown = async |h: &mut Harness| {
-        let event = h
-            .until(|event| {
-                matches!(
-                    event,
-                    EventKind::ApprovalRequested { .. } | EventKind::ApprovalResolved { .. }
-                )
-            })
-            .await;
-        match event.event {
-            EventKind::ApprovalRequested {
-                approval_id,
-                request: ApprovalRequest::Elicitation { request, .. },
-                turn_id: None,
-            } => format!("shown {} {}", approval_id.0, request["message"]),
-            EventKind::ApprovalResolved { approval_id } => format!("resolved {}", approval_id.0),
-            other => format!("{other:?}"),
-        }
+    let next_prompt = async |h: &mut Harness| {
+        h.until(|event| {
+            matches!(
+                event,
+                EventKind::ApprovalRequested { .. } | EventKind::ApprovalResolved { .. }
+            )
+        })
+        .await
+        .event
     };
-    assert_eq!(shown(&mut h).await, "shown approval-1 \"first\"");
+    let EventKind::ApprovalRequested {
+        approval_id: first_id,
+        request: ApprovalRequest::Elicitation { request, .. },
+        turn_id: None,
+    } = next_prompt(&mut h).await
+    else {
+        panic!("expected first elicitation prompt");
+    };
+    assert_eq!(request["message"], "first");
+    let prefix = first_id
+        .0
+        .strip_suffix("-1")
+        .expect("approval id ends with -1")
+        .to_owned();
+    let second_id = ApprovalId(format!("{prefix}-2"));
     withdrawn.cancel();
     assert_eq!(second.await, None);
-    for approval_id in ["approval-2", "approval-1"] {
+    for approval_id in [second_id, first_id.clone()] {
         h.send(Op::ApprovalResponse {
-            approval_id: ApprovalId(approval_id.into()),
+            approval_id,
+            turn_id: None,
             decision: ApprovalDecision::Accept { content: None },
         })
         .await;
@@ -1830,11 +1958,30 @@ async fn prompts_show_one_at_a_time_and_end_when_withdrawn_answered_or_reset() {
         first.await,
         Some(ApprovalDecision::Accept { content: None })
     );
-    assert_eq!(shown(&mut h).await, "resolved approval-1");
-    assert_eq!(shown(&mut h).await, "shown approval-3 \"third\"");
+    assert_eq!(
+        next_prompt(&mut h).await,
+        EventKind::ApprovalResolved {
+            approval_id: first_id
+        }
+    );
+    let EventKind::ApprovalRequested {
+        approval_id: third_id,
+        request: ApprovalRequest::Elicitation { request, .. },
+        turn_id: None,
+    } = next_prompt(&mut h).await
+    else {
+        panic!("expected third elicitation prompt");
+    };
+    assert_eq!(request["message"], "third");
+    assert_eq!(third_id.0, format!("{prefix}-3"));
     h.send(Op::Reload).await;
     assert_eq!(third.await, Some(ApprovalDecision::Cancel));
-    assert_eq!(shown(&mut h).await, "resolved approval-3");
+    assert_eq!(
+        next_prompt(&mut h).await,
+        EventKind::ApprovalResolved {
+            approval_id: third_id
+        }
+    );
     h.stop().await;
 }
 
@@ -2024,7 +2171,7 @@ async fn model_and_thinking_changes_survive_reload_and_resume_without_changing_o
     assert!(rx.try_recv().is_err(), "resume must not request the model");
     resumed
         .submissions
-        .send(Submission {
+        .send(Box::new(Submission {
             id: SubmissionId("resume".into()),
             thread_id: h.thread.clone(),
             epoch: SessionEpoch(4),
@@ -2034,7 +2181,7 @@ async fn model_and_thinking_changes_survive_reload_and_resume_without_changing_o
                 }],
                 delivery: InputDelivery::Steer,
             },
-        })
+        }))
         .await
         .unwrap();
     let request = recv(&mut rx).await;
@@ -3052,4 +3199,2200 @@ async fn legacy_native_session_replays_turn_models_from_assistant_messages() {
     assert_eq!(models, vec![Some("mock-model"), Some("mock-model-2")]);
     shutdown.cancel();
     let _ = handle.task.await;
+}
+
+#[tokio::test]
+async fn rules_mode_preflights_blind_write_before_approval_without_existence_oracle() {
+    use tiechui_module_permissions::{
+        ApprovalDecision, ApprovalRequest, ApprovalRequester, PermissionsModule,
+    };
+    use tiechui_plugin_api::{Module, ModuleConfig, PermissionMode};
+
+    struct CountingRequester {
+        surfaces: Mutex<Vec<String>>,
+        allow: Mutex<bool>,
+    }
+
+    #[async_trait]
+    impl ApprovalRequester for CountingRequester {
+        async fn request(
+            &self,
+            request: ApprovalRequest,
+            _: CancellationToken,
+        ) -> Result<ApprovalDecision, ToolError> {
+            self.surfaces.lock().unwrap().push(request.surface);
+            if *self.allow.lock().unwrap() {
+                Ok(ApprovalDecision::AllowOnce)
+            } else {
+                Ok(ApprovalDecision::Deny { reason: None })
+            }
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let cwd = root.path().join("work");
+    let home = root.path().join("home");
+    let tiechui_home = root.path().join("custom-home");
+    std::fs::create_dir_all(&cwd).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&tiechui_home).unwrap();
+
+    let existing = cwd.join("existing.txt");
+    let denied = cwd.join("denied.txt");
+    let env_file = cwd.join(".env");
+    let home_config = tiechui_home.join("config.toml");
+    let outside = root.path().join("outside.txt");
+    std::fs::write(&existing, "original\n").unwrap();
+    std::fs::write(&denied, "original\n").unwrap();
+    std::fs::write(&env_file, "SECRET=1\n").unwrap();
+    std::fs::write(&home_config, "x = 1\n").unwrap();
+    std::fs::write(&outside, "outside\n").unwrap();
+
+    let requester = Arc::new(CountingRequester {
+        surfaces: Mutex::new(Vec::new()),
+        allow: Mutex::new(false),
+    });
+
+    let mut registry = Registry::default();
+    tiechui_module_editing::EditingModule
+        .register(&mut registry, &ModuleConfig::default())
+        .unwrap();
+    let mut config = ModuleConfig::default();
+    config.permissions.project_rules = serde_json::from_value(json!([
+        {"surface":"path_write","pattern":"denied.txt","action":"deny"}
+    ]))
+    .unwrap();
+    PermissionsModule::with_requester(cwd.clone(), home, requester.clone())
+        .with_mode(PermissionMode::Rules)
+        .with_tiechui_home(&tiechui_home)
+        .register(&mut registry, &config)
+        .unwrap();
+
+    let registry = Arc::new(registry);
+    let scheduler = Arc::new(ToolScheduler::default());
+    let ctx = ToolContext {
+        invoker: Some(Arc::new(interception::Invoker {
+            registry: registry.clone(),
+            scheduler: scheduler.clone(),
+            model: None,
+            providers: BTreeMap::new(),
+            session_path: None,
+        })),
+        branch: Default::default(),
+        parent_session: None,
+        cwd: cwd.clone(),
+        cancel: CancellationToken::new(),
+        updates: Arc::new(|_| {}),
+        append_entry: Arc::new(|_| Ok(())),
+        epoch: SessionEpoch(0),
+        scope: ExecutionScope {
+            thread_id: ThreadId("preflight-test".into()),
+            turn_id: TurnId("turn-1".into()),
+        },
+        origin: Default::default(),
+    };
+
+    let call = |id: &str, name: &str, arguments: serde_json::Value| ToolCall {
+        id: id.into(),
+        name: name.into(),
+        arguments,
+        opaque: None,
+    };
+    let output_text = |output: &ToolOutput| -> String {
+        match output.content.first() {
+            Some(Content::Text { text, .. }) => text.clone(),
+            other => panic!("expected text content, got {other:?}"),
+        }
+    };
+
+    let out = interception::execute_call(
+        &registry,
+        &scheduler,
+        call(
+            "blind",
+            "write",
+            json!({"path":"existing.txt","content":"clobber"}),
+        ),
+        ctx.clone(),
+    )
+    .await;
+    assert!(out.is_error);
+    assert!(
+        output_text(&out).contains("File has not been read yet"),
+        "{}",
+        output_text(&out)
+    );
+    assert!(requester.surfaces.lock().unwrap().is_empty());
+    assert_eq!(std::fs::read_to_string(&existing).unwrap(), "original\n");
+
+    let out = interception::execute_call(
+        &registry,
+        &scheduler,
+        call(
+            "hard-deny",
+            "write",
+            json!({"path":"denied.txt","content":"clobber"}),
+        ),
+        ctx.clone(),
+    )
+    .await;
+    assert!(out.is_error);
+    assert!(
+        output_text(&out).contains("Denied by policy"),
+        "{}",
+        output_text(&out)
+    );
+    assert!(requester.surfaces.lock().unwrap().is_empty());
+    assert_eq!(std::fs::read_to_string(&denied).unwrap(), "original\n");
+
+    for (id, path, expected_surface, file, expected_disk) in [
+        ("env", ".env", "protected_path", &env_file, "SECRET=1\n"),
+        (
+            "home-cfg",
+            home_config.to_str().unwrap(),
+            "protected_path",
+            &home_config,
+            "x = 1\n",
+        ),
+        (
+            "outside",
+            "../outside.txt",
+            "external_directory_write",
+            &outside,
+            "outside\n",
+        ),
+    ] {
+        requester.surfaces.lock().unwrap().clear();
+        let out = interception::execute_call(
+            &registry,
+            &scheduler,
+            call(id, "write", json!({"path":path,"content":"clobber"})),
+            ctx.clone(),
+        )
+        .await;
+        assert!(out.is_error);
+        let text = output_text(&out);
+        assert!(
+            !text.contains("File has not been read yet"),
+            "{id} leaked existence: {text}"
+        );
+        assert_eq!(
+            *requester.surfaces.lock().unwrap(),
+            vec![expected_surface.to_string()],
+            "{id}"
+        );
+        assert_eq!(std::fs::read_to_string(file).unwrap(), expected_disk);
+    }
+
+    requester.surfaces.lock().unwrap().clear();
+    *requester.allow.lock().unwrap() = true;
+    let out = interception::execute_call(
+        &registry,
+        &scheduler,
+        call(
+            "new",
+            "write",
+            json!({"path":"new.txt","content":"created"}),
+        ),
+        ctx.clone(),
+    )
+    .await;
+    assert!(!out.is_error, "{}", output_text(&out));
+    assert_eq!(
+        *requester.surfaces.lock().unwrap(),
+        vec!["write".to_string()]
+    );
+    assert_eq!(
+        std::fs::read_to_string(cwd.join("new.txt")).unwrap(),
+        "created"
+    );
+
+    requester.surfaces.lock().unwrap().clear();
+    let out = interception::execute_call(
+        &registry,
+        &scheduler,
+        call("read", "read", json!({"path":"existing.txt"})),
+        ctx.clone(),
+    )
+    .await;
+    assert!(!out.is_error, "{}", output_text(&out));
+    assert!(requester.surfaces.lock().unwrap().is_empty());
+
+    let out = interception::execute_call(
+        &registry,
+        &scheduler,
+        call(
+            "write-after-read",
+            "write",
+            json!({"path":"existing.txt","content":"updated\n"}),
+        ),
+        ctx,
+    )
+    .await;
+    assert!(!out.is_error, "{}", output_text(&out));
+    assert_eq!(
+        *requester.surfaces.lock().unwrap(),
+        vec!["write".to_string()]
+    );
+    assert_eq!(std::fs::read_to_string(&existing).unwrap(), "updated\n");
+}
+
+#[tokio::test]
+async fn explicit_none_turn_prompt_survives_main_interrupt_and_rejects_main_turn_id() {
+    let (_release, wait) = oneshot::channel();
+    let mut h = Harness::new(vec![Script {
+        error: None,
+        steps: vec![Step::Wait(wait)].into(),
+    }])
+    .await;
+    h.input("main-task", InputDelivery::FollowUp).await;
+    let main_turn = h.started_turn().await;
+    h.request().await;
+
+    let interactions = h.interactions.clone();
+    let mut elicit = Box::pin(interactions.ask_for_turn(
+        None,
+        ApprovalRequest::Elicitation {
+            server: "srv".into(),
+            request: json!({"message": "Ambiguous?"}),
+        },
+        CancellationToken::new(),
+    ));
+    assert!(futures::poll!(&mut elicit).is_pending());
+
+    let asked = h
+        .until(|ev| matches!(ev, EventKind::ApprovalRequested { .. }))
+        .await;
+    let EventKind::ApprovalRequested {
+        turn_id,
+        approval_id,
+        ..
+    } = asked.event
+    else {
+        unreachable!()
+    };
+    assert_eq!(turn_id, None);
+
+    h.send(Op::Interrupt {
+        turn_id: main_turn.clone(),
+    })
+    .await;
+    h.end(TurnStatus::Interrupted).await;
+    assert!(futures::poll!(&mut elicit).is_pending());
+    assert!(!h.seen.iter().any(|ev| matches!(
+        &ev.event,
+        EventKind::ApprovalResolved { approval_id: resolved } if resolved == &approval_id
+    )));
+
+    h.send(Op::ApprovalResponse {
+        approval_id: approval_id.clone(),
+        turn_id: Some(main_turn.clone()),
+        decision: ApprovalDecision::Accept { content: None },
+    })
+    .await;
+    let err = h
+        .until(|ev| matches!(ev, EventKind::Error { message } if message.contains(&approval_id.0)))
+        .await;
+    assert!(
+        matches!(&err.event, EventKind::Error { message } if message.contains("none") && message.contains(&main_turn.0))
+    );
+    assert!(futures::poll!(&mut elicit).is_pending());
+
+    let expected = ApprovalDecision::Accept {
+        content: Some(json!({"ok": true})),
+    };
+    h.send(Op::ApprovalResponse {
+        approval_id,
+        turn_id: None,
+        decision: expected.clone(),
+    })
+    .await;
+    assert_eq!(elicit.await, Some(expected));
+    h.stop().await;
+}
+
+#[test]
+fn retry_policy_applies_non_degenerate_equal_jitter_within_bounds() {
+    let retry = BoundedRetry {
+        max_retries: 4,
+        initial_delay: Duration::from_secs(2),
+        max_delay: Duration::from_secs(5),
+    };
+    let error = provider_error(ErrorKind::Overloaded, "busy");
+    for (attempt, min, max) in [
+        (0, Duration::from_secs(1), Duration::from_secs(2)),
+        (1, Duration::from_secs(2), Duration::from_secs(4)),
+        (2, Duration::from_millis(2500), Duration::from_secs(5)),
+    ] {
+        let mut distinct = HashSet::new();
+        for _ in 0..64 {
+            let delay = retry.delay(&error, attempt).unwrap();
+            assert!(
+                (min..=max).contains(&delay),
+                "attempt {attempt}: {delay:?} not in [{min:?}, {max:?}]"
+            );
+            distinct.insert(delay);
+        }
+        assert!(
+            distinct.len() > 1,
+            "attempt {attempt}: expected non-degenerate jitter samples, got {distinct:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn empty_end_turn_retries_up_to_two_times_and_converges() {
+    let empty = Script::events(vec![finish(StopReason::EndTurn)]);
+    let thinking_only = Script::events(vec![
+        StreamEvent::ThinkingDelta {
+            index: 0,
+            delta: "silent thought".into(),
+        },
+        StreamEvent::TextDelta {
+            index: 1,
+            delta: "   \n ".into(),
+        },
+        finish(StopReason::EndTurn),
+    ]);
+    let mut h = Harness::with_retry(
+        vec![empty, thinking_only, answer("converged")],
+        Arc::new(BoundedRetry {
+            max_retries: 3,
+            initial_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+        }),
+    )
+    .await;
+    h.input("task", InputDelivery::Steer).await;
+    let r1 = h.request().await;
+    let r2 = h.request().await;
+    let r3 = h.request().await;
+    assert_eq!(r1.messages, r2.messages);
+    assert_eq!(r2.messages, r3.messages);
+    h.end(TurnStatus::Completed).await;
+    assert!(h.requests.try_recv().is_err());
+    assert_event_items(&h.seen);
+    let retries = h
+        .seen
+        .iter()
+        .filter(|event| {
+            matches!(
+                event.event,
+                EventKind::RequestRetry {
+                    delay_ms: Some(_),
+                    ..
+                }
+            )
+        })
+        .count();
+    assert_eq!(retries, 2);
+    assert!(h.seen.iter().any(|event| matches!(
+        &event.event,
+        EventKind::ItemCompleted {
+            item: Item::Known(KnownItem::AssistantMessage { text, .. }),
+            ..
+        } if text == "converged"
+    )));
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn empty_end_turn_caps_recovery_at_two_retries() {
+    let empty = || Script::events(vec![finish(StopReason::EndTurn)]);
+    let mut h = Harness::with_retry(
+        vec![empty(), empty(), empty()],
+        Arc::new(BoundedRetry {
+            max_retries: 5,
+            initial_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+        }),
+    )
+    .await;
+    h.input("task", InputDelivery::Steer).await;
+    for _ in 0..3 {
+        h.request().await;
+    }
+    h.end(TurnStatus::Failed).await;
+    assert!(h.requests.try_recv().is_err());
+    let disk = std::fs::read_to_string(&h.path).unwrap();
+    assert!(
+        !disk.contains(r#""role":"assistant","content":[]"#),
+        "exhausted empty reply must not persist an empty assistant message: {disk}"
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn pure_thinking_max_tokens_retries_with_ephemeral_convergence_hint() {
+    let thinking_length = |thought: &str| {
+        Script::events(vec![
+            StreamEvent::ThinkingDelta {
+                index: 0,
+                delta: thought.into(),
+            },
+            StreamEvent::Finish {
+                reason: StopReason::Length,
+                usage: Usage {
+                    input: 10,
+                    output: 64,
+                    ..Default::default()
+                },
+            },
+        ])
+    };
+    let mut h = Harness::with_compaction(
+        vec![
+            thinking_length("deep thought one"),
+            thinking_length("deep thought two"),
+            answer("final answer"),
+        ],
+        Arc::new(BoundedRetry {
+            max_retries: 3,
+            initial_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+        }),
+        json!({"type":"object"}),
+        |_| {},
+        tiechui_plugin_api::CompactionConfig {
+            enabled: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    h.input("solve this", InputDelivery::Steer).await;
+    let [r1, r2, r3] = h.finish_completed_requests().await;
+    assert_event_items(&h.seen);
+
+    let r1_json = serde_json::to_string(&r1.messages).unwrap();
+    let r2_json = serde_json::to_string(&r2.messages).unwrap();
+    let r3_json = serde_json::to_string(&r3.messages).unwrap();
+    let hint_marker = "output token budget";
+    assert_eq!(r1_json.matches(hint_marker).count(), 0);
+    assert_eq!(r2_json.matches(hint_marker).count(), 1);
+    assert_eq!(r3_json.matches(hint_marker).count(), 1);
+    assert!(!r2_json.contains("deep thought one"));
+    assert!(!r3_json.contains("deep thought two"));
+
+    let persisted = std::fs::read_to_string(&h.path).unwrap();
+    assert!(!persisted.contains(hint_marker));
+    h.valid_transcript().await;
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn abnormal_completion_retries_share_retry_budget_and_honor_zero_max() {
+    let empty = || Script::events(vec![finish(StopReason::EndTurn)]);
+    let mut zero = Harness::with_retry(
+        vec![empty()],
+        Arc::new(BoundedRetry {
+            max_retries: 0,
+            initial_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+        }),
+    )
+    .await;
+    zero.input("zero budget", InputDelivery::Steer).await;
+    zero.request().await;
+    zero.end(TurnStatus::Failed).await;
+    assert!(zero.requests.try_recv().is_err());
+    let zero_disk = std::fs::read_to_string(&zero.path).unwrap();
+    assert!(!zero_disk.contains(r#""role":"assistant","content":[]"#));
+    zero.stop().await;
+
+    let mut shared = Harness::with_retry(
+        vec![
+            Script::error(ErrorKind::TransientNetwork),
+            Script::error(ErrorKind::TransientNetwork),
+            empty(),
+            empty(),
+        ],
+        Arc::new(BoundedRetry {
+            max_retries: 3,
+            initial_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+        }),
+    )
+    .await;
+    shared.input("shared budget", InputDelivery::Steer).await;
+    for _ in 0..4 {
+        shared.request().await;
+    }
+    shared.end(TurnStatus::Failed).await;
+    assert!(shared.requests.try_recv().is_err());
+    let scheduled = shared
+        .seen
+        .iter()
+        .filter(|event| {
+            matches!(
+                event.event,
+                EventKind::RequestRetry {
+                    delay_ms: Some(_),
+                    ..
+                }
+            )
+        })
+        .count();
+    assert_eq!(scheduled, 3);
+    shared.stop().await;
+}
+
+struct LoopProbeStream {
+    events: VecDeque<StreamEvent>,
+    yielded: Arc<AtomicUsize>,
+    cancel_tx: Option<oneshot::Sender<CancellationToken>>,
+}
+
+struct LoopProbeProvider {
+    streams: Mutex<VecDeque<LoopProbeStream>>,
+    requests: mpsc::UnboundedSender<ModelRequest>,
+}
+
+#[async_trait]
+impl ModelProvider for LoopProbeProvider {
+    fn capabilities(&self, _: &ModelId) -> ModelCapabilities {
+        ModelCapabilities {
+            context_window: 10000,
+            max_output: 1000,
+            reasoning: true,
+            images: true,
+        }
+    }
+
+    fn thinking_levels(&self, _: &ModelId) -> Vec<Option<ReasoningLevel>> {
+        std::iter::once(None)
+            .chain(ReasoningLevel::ALL.map(Some))
+            .collect()
+    }
+
+    async fn stream(
+        &self,
+        request: ModelRequest,
+        cancel: CancellationToken,
+    ) -> Result<BoxStream<'static, Result<StreamEvent, ProviderError>>, ProviderError> {
+        self.requests.send(request).unwrap();
+        let mut plan = self
+            .streams
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("unexpected model request");
+        if let Some(tx) = plan.cancel_tx.take() {
+            let _ = tx.send(cancel);
+        }
+        Ok(Box::pin(futures::stream::unfold(
+            (plan.events, plan.yielded),
+            |(mut events, yielded)| async move {
+                let event = events.pop_front()?;
+                yielded.fetch_add(1, Ordering::SeqCst);
+                Some((Ok(event), (events, yielded)))
+            },
+        )))
+    }
+}
+
+async fn harness_with_loop_streams(
+    streams: Vec<LoopProbeStream>,
+    retry: Arc<dyn RetryPolicy>,
+) -> Harness {
+    Harness::spawn_with_provider(
+        HarnessOptions::temp(retry),
+        |requests| {
+            Arc::new(LoopProbeProvider {
+                streams: Mutex::new(streams.into()),
+                requests,
+            })
+        },
+        |_, _| {},
+    )
+    .await
+}
+
+async fn assert_loop_failure(h: Harness, channel: &str) {
+    assert!(h.seen.iter().any(|event| matches!(
+        &event.event,
+        EventKind::Error { message }
+            if message.contains("Repetition loop detected") && message.contains(channel)
+    )));
+    assert_event_items(&h.seen);
+    h.valid_transcript().await;
+    h.stop().await;
+}
+
+fn counted_loop_stream(
+    thinking: bool,
+    chunks: usize,
+    yielded: Arc<AtomicUsize>,
+    cancel_tx: Option<oneshot::Sender<CancellationToken>>,
+) -> LoopProbeStream {
+    let mut events = VecDeque::with_capacity(chunks + 1);
+    for _ in 0..chunks {
+        let event = if thinking {
+            StreamEvent::ThinkingDelta {
+                index: 0,
+                delta: "让我再检查一下。".into(),
+            }
+        } else {
+            StreamEvent::TextDelta {
+                index: 0,
+                delta: "Repeat this sentence. ".into(),
+            }
+        };
+        events.push_back(event);
+    }
+    events.push_back(finish(StopReason::EndTurn));
+    LoopProbeStream {
+        events,
+        yielded,
+        cancel_tx,
+    }
+}
+
+fn normal_answer_stream(text: &str) -> LoopProbeStream {
+    LoopProbeStream {
+        events: VecDeque::from([
+            StreamEvent::TextDelta {
+                index: 0,
+                delta: text.into(),
+            },
+            finish(StopReason::EndTurn),
+        ]),
+        yielded: Arc::new(AtomicUsize::new(0)),
+        cancel_tx: None,
+    }
+}
+
+#[tokio::test]
+async fn pure_thinking_loop_silently_retries_once_and_aborts_stream_early() {
+    let yielded = Arc::new(AtomicUsize::new(0));
+    let (cancel_tx, cancel_rx) = oneshot::channel();
+    let mut looping = counted_loop_stream(true, 1_000, Arc::clone(&yielded), Some(cancel_tx));
+    looping.events.push_front(StreamEvent::Usage {
+        usage: Usage {
+            input: 42,
+            output: 99,
+            reasoning: 99,
+            partial: true,
+            ..Default::default()
+        },
+    });
+    let mut h = harness_with_loop_streams(
+        vec![
+            looping,
+            normal_answer_stream("recovered after thinking loop"),
+        ],
+        Arc::new(BoundedRetry {
+            max_retries: 0,
+            initial_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+        }),
+    )
+    .await;
+    h.input("solve carefully", InputDelivery::Steer).await;
+    let r1 = h.request().await;
+    let r2 = h.request().await;
+    h.end(TurnStatus::Completed).await;
+    assert!(h.requests.try_recv().is_err());
+
+    let request_cancel = cancel_rx.await.unwrap();
+    assert!(request_cancel.is_cancelled());
+    assert_eq!(yielded.load(Ordering::SeqCst), loop_guard::LOOP_WINDOW + 1);
+    assert_eq!(r1.messages, r2.messages);
+    assert!(
+        !serde_json::to_string(&r2.messages)
+            .unwrap()
+            .contains("让我再检查一下")
+    );
+    assert!(!h.seen.iter().any(|event| matches!(
+        event.event,
+        EventKind::Error { .. } | EventKind::RequestRetry { .. }
+    )));
+    // Silent retry must not leak Thinking ItemStarted/ItemDelta/ItemCompleted events.
+    assert!(!h.seen.iter().any(|event| matches!(
+        &event.event,
+        EventKind::ItemStarted {
+            item: Item::Known(KnownItem::Thinking { .. }),
+            ..
+        } | EventKind::ItemCompleted {
+            item: Item::Known(KnownItem::Thinking { .. }),
+            ..
+        }
+    )));
+    assert!(!h.seen.iter().any(|event| matches!(
+        &event.event,
+        EventKind::ItemDelta { delta, .. } if delta.contains("让我再检查一下")
+    )));
+    // Disk .jsonl must not persist a partial StopReason::Error assistant message or omission,
+    // while keeping independent usage accounting.
+    let disk_jsonl = std::fs::read_to_string(&h.path).unwrap();
+    assert!(!disk_jsonl.contains("让我再检查一下"), "{disk_jsonl}");
+    assert!(!disk_jsonl.contains("request_omission"), "{disk_jsonl}");
+    assert!(
+        !disk_jsonl.contains(r#""stop_reason":"error""#),
+        "{disk_jsonl}"
+    );
+    assert!(disk_jsonl.contains(r#""reasoning":99"#), "{disk_jsonl}");
+
+    assert!(h.seen.iter().any(|event| matches!(
+        &event.event,
+        EventKind::ItemCompleted {
+            item: Item::Known(KnownItem::AssistantMessage { text, .. }),
+            ..
+        } if text == "recovered after thinking loop"
+    )));
+    assert_event_items(&h.seen);
+    h.valid_transcript().await;
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn pure_thinking_loop_caps_silent_retry_at_one_and_fails_on_second_loop() {
+    let first_yielded = Arc::new(AtomicUsize::new(0));
+    let second_yielded = Arc::new(AtomicUsize::new(0));
+    let mut h = harness_with_loop_streams(
+        vec![
+            counted_loop_stream(true, 600, Arc::clone(&first_yielded), None),
+            counted_loop_stream(true, 600, Arc::clone(&second_yielded), None),
+        ],
+        Arc::new(BoundedRetry {
+            max_retries: 3,
+            initial_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+        }),
+    )
+    .await;
+    h.input("loop twice", InputDelivery::Steer).await;
+    h.request().await;
+    h.request().await;
+    h.end(TurnStatus::Failed).await;
+    assert!(h.requests.try_recv().is_err());
+    assert_eq!(
+        first_yielded.load(Ordering::SeqCst),
+        loop_guard::LOOP_WINDOW
+    );
+    assert_eq!(
+        second_yielded.load(Ordering::SeqCst),
+        loop_guard::LOOP_WINDOW
+    );
+    assert_loop_failure(h, "reasoning").await;
+}
+
+#[tokio::test]
+async fn text_loop_aborts_immediately_without_retrying() {
+    let yielded = Arc::new(AtomicUsize::new(0));
+    let (cancel_tx, cancel_rx) = oneshot::channel();
+    let mut h = harness_with_loop_streams(
+        vec![counted_loop_stream(
+            false,
+            1_000,
+            Arc::clone(&yielded),
+            Some(cancel_tx),
+        )],
+        Arc::new(BoundedRetry {
+            max_retries: 3,
+            initial_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+        }),
+    )
+    .await;
+    h.input("write text", InputDelivery::Steer).await;
+    h.request().await;
+    h.end(TurnStatus::Failed).await;
+    assert!(h.requests.try_recv().is_err());
+
+    let request_cancel = cancel_rx.await.unwrap();
+    assert!(request_cancel.is_cancelled());
+    assert_eq!(yielded.load(Ordering::SeqCst), loop_guard::LOOP_WINDOW);
+    assert!(
+        !h.seen
+            .iter()
+            .any(|event| matches!(event.event, EventKind::RequestRetry { .. }))
+    );
+    assert_loop_failure(h, "text").await;
+}
+
+#[tokio::test]
+async fn thinking_loop_after_visible_text_fails_without_silent_retry() {
+    let yielded = Arc::new(AtomicUsize::new(0));
+    let mut events = VecDeque::new();
+    events.push_back(StreamEvent::TextDelta {
+        index: 0,
+        delta: "Visible prefix before thinking loops.".into(),
+    });
+    for _ in 0..600 {
+        events.push_back(StreamEvent::ThinkingDelta {
+            index: 1,
+            delta: "Wait. ".into(),
+        });
+    }
+    events.push_back(finish(StopReason::EndTurn));
+    let mut h = harness_with_loop_streams(
+        vec![LoopProbeStream {
+            events,
+            yielded: Arc::clone(&yielded),
+            cancel_tx: None,
+        }],
+        Arc::new(BoundedRetry {
+            max_retries: 3,
+            initial_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+        }),
+    )
+    .await;
+    h.input("mixed output", InputDelivery::Steer).await;
+    h.request().await;
+    h.end(TurnStatus::Failed).await;
+    assert!(h.requests.try_recv().is_err());
+    assert_eq!(yielded.load(Ordering::SeqCst), loop_guard::LOOP_WINDOW + 1);
+    assert_loop_failure(h, "reasoning").await;
+}
+
+struct ImageReadTool {
+    spec: ToolSpec,
+    mime_type: String,
+    data: String,
+}
+
+#[async_trait]
+impl Tool for ImageReadTool {
+    fn spec(&self) -> &ToolSpec {
+        &self.spec
+    }
+
+    fn concurrency(&self, _: &serde_json::Value) -> Concurrency {
+        Concurrency::Shared
+    }
+
+    async fn run(&self, _: ToolCall, _: ToolContext) -> Result<ToolOutput, ToolError> {
+        Ok(ToolOutput {
+            content: vec![
+                text_content(format!("Read image file [{}]", self.mime_type)),
+                Content::Image {
+                    mime_type: self.mime_type.clone(),
+                    data: self.data.clone(),
+                },
+            ],
+            ..Default::default()
+        })
+    }
+}
+
+async fn harness_with_media_cache(
+    scripts: Vec<Script>,
+    media_cache: Arc<media_retry::RejectedMediaCache>,
+    configure: impl FnOnce(&mut Registry),
+) -> Harness {
+    let mut options = HarnessOptions::temp(Arc::new(BoundedRetry {
+        max_retries: 0,
+        initial_delay: Duration::ZERO,
+        max_delay: Duration::ZERO,
+    }));
+    options.media_cache = Some(media_cache);
+    Harness::spawn_with_provider(
+        options,
+        |requests| {
+            Arc::new(FakeProvider {
+                scripts: Mutex::new(scripts.into()),
+                requests,
+            })
+        },
+        |registry, _| configure(registry),
+    )
+    .await
+}
+
+fn count_request_images(request: &ModelRequest) -> usize {
+    request
+        .messages
+        .iter()
+        .map(|msg| {
+            msg.content
+                .iter()
+                .map(|part| match part {
+                    Content::Image { .. } => 1,
+                    Content::ToolResult(result) => result
+                        .content
+                        .iter()
+                        .filter(|inner| matches!(inner, Content::Image { .. }))
+                        .count(),
+                    _ => 0,
+                })
+                .sum::<usize>()
+        })
+        .sum()
+}
+
+fn script_error(kind: ErrorKind, message: &str) -> Script {
+    Script {
+        error: Some(provider_error(kind, message)),
+        steps: VecDeque::new(),
+    }
+}
+
+fn script_text(text: &str) -> Script {
+    Script::events(vec![
+        StreamEvent::TextDelta {
+            index: 0,
+            delta: text.into(),
+        },
+        finish(StopReason::EndTurn),
+    ])
+}
+
+#[tokio::test]
+async fn media_fallback_recovers_single_bad_user_image_caches_for_round_two_and_keeps_disk_jsonl() {
+    let cache = Arc::new(media_retry::RejectedMediaCache::new(32));
+    let mut h = harness_with_media_cache(
+        vec![
+            script_error(
+                ErrorKind::InvalidRequest,
+                "Invalid image data: could not decode image",
+            ),
+            script_text("recovered turn 1"),
+            script_text("turn 2 proactive ok"),
+        ],
+        Arc::clone(&cache),
+        |_| {},
+    )
+    .await;
+
+    h.send(Op::UserInput {
+        content: vec![
+            InputContent::Text {
+                text: "inspect this image".into(),
+            },
+            InputContent::Image {
+                mime_type: "image/png".into(),
+                data: "BAD_IMG_USER_1".into(),
+            },
+        ],
+        delivery: InputDelivery::Steer,
+    })
+    .await;
+
+    let r1 = h.request().await;
+    let r2 = h.request().await;
+    h.end(TurnStatus::Completed).await;
+    assert_eq!(count_request_images(&r1), 1);
+    assert_eq!(count_request_images(&r2), 0);
+    assert!(
+        serde_json::to_string(&r2.messages)
+            .unwrap()
+            .contains("Image omitted")
+    );
+    assert!(h.requests.try_recv().is_err());
+
+    h.input("follow up question", InputDelivery::Steer).await;
+    let r3 = h.request().await;
+    h.end(TurnStatus::Completed).await;
+    assert!(h.requests.try_recv().is_err());
+    assert_eq!(count_request_images(&r3), 0);
+    assert!(
+        serde_json::to_string(&r3.messages)
+            .unwrap()
+            .contains("previously rejected by provider")
+    );
+
+    let disk_jsonl = std::fs::read_to_string(&h.path).unwrap();
+    assert!(disk_jsonl.contains("\"kind\":\"image\""));
+    assert!(disk_jsonl.contains("BAD_IMG_USER_1"));
+    assert!(!disk_jsonl.contains("Image omitted"));
+    h.valid_transcript().await;
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn media_fallback_strips_nested_tool_result_image_with_path_and_preserves_jsonl() {
+    let cache = Arc::new(media_retry::RejectedMediaCache::new(32));
+    let mut h = harness_with_media_cache(
+        vec![
+            Script::events(vec![
+                StreamEvent::ToolCallStart {
+                    index: 0,
+                    id: "call-read-1".into(),
+                    name: "read".into(),
+                },
+                StreamEvent::ToolCallArgumentsDelta {
+                    index: 0,
+                    delta: r#"{"path":"images/corrupt.png"}"#.into(),
+                },
+                finish(StopReason::ToolUse),
+            ]),
+            script_error(ErrorKind::InvalidRequest, "Could not process image"),
+            script_text("tool image fallback succeeded"),
+        ],
+        cache,
+        |registry| {
+            registry
+                .register_tool(Arc::new(ImageReadTool {
+                    spec: ToolSpec {
+                        name: "read".into(),
+                        description: "Read test image".into(),
+                        input_schema: json!({
+                            "type": "object",
+                            "properties": { "path": { "type": "string" } },
+                            "required": ["path"]
+                        }),
+                    },
+                    mime_type: "image/png".into(),
+                    data: "BAD_TOOL_PNG".into(),
+                }))
+                .unwrap();
+        },
+    )
+    .await;
+
+    h.input("read the broken image", InputDelivery::Steer).await;
+    let [r1, r2, r3] = h.finish_completed_requests().await;
+
+    assert_eq!(count_request_images(&r1), 0);
+    assert_eq!(count_request_images(&r2), 1);
+    assert_eq!(count_request_images(&r3), 0);
+    let r3_json = serde_json::to_string(&r3.messages).unwrap();
+    assert!(r3_json.contains("images/corrupt.png"), "r3={r3_json}");
+    assert!(r3_json.contains("Could not process image"), "r3={r3_json}");
+
+    let disk_jsonl = std::fs::read_to_string(&h.path).unwrap();
+    assert!(disk_jsonl.contains("\"kind\":\"image\""));
+    assert!(disk_jsonl.contains("BAD_TOOL_PNG"));
+    assert!(!disk_jsonl.contains("Image omitted"));
+    h.valid_transcript().await;
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn media_fallback_escalates_across_multiple_images_when_earlier_image_is_bad() {
+    let cache = Arc::new(media_retry::RejectedMediaCache::new(32));
+    let mut h = harness_with_media_cache(
+        vec![
+            script_error(
+                ErrorKind::InvalidRequest,
+                "Invalid image data: decode error",
+            ),
+            script_error(
+                ErrorKind::InvalidRequest,
+                "Invalid image data: decode error",
+            ),
+            script_text("recovered after 2 stages"),
+        ],
+        Arc::clone(&cache),
+        |_| {},
+    )
+    .await;
+
+    h.send(Op::UserInput {
+        content: vec![
+            InputContent::Text {
+                text: "check both images".into(),
+            },
+            InputContent::Image {
+                mime_type: "image/png".into(),
+                data: "EARLIER_BAD".into(),
+            },
+            InputContent::Image {
+                mime_type: "image/png".into(),
+                data: "LATER_GOOD".into(),
+            },
+        ],
+        delivery: InputDelivery::Steer,
+    })
+    .await;
+
+    let [r1, r2, r3] = h.finish_completed_requests().await;
+
+    assert_eq!(count_request_images(&r1), 2);
+    assert_eq!(count_request_images(&r2), 1);
+    assert!(
+        serde_json::to_string(&r2.messages)
+            .unwrap()
+            .contains("EARLIER_BAD")
+    );
+    assert_eq!(count_request_images(&r3), 0);
+
+    // LATER_GOOD was stripped in stage 0 without fixing the error; it must NOT
+    // be poisoned in the shared cache, while EARLIER_BAD (sole failing image in r2) IS cached.
+    let model = origin("a");
+    assert_eq!(
+        cache.verdict(
+            &model,
+            &media_retry::image_fingerprint("image/png", "LATER_GOOD")
+        ),
+        None
+    );
+    assert!(matches!(
+        cache.verdict(
+            &model,
+            &media_retry::image_fingerprint("image/png", "EARLIER_BAD")
+        ),
+        Some(media_retry::MediaVerdict::Rejected { .. })
+    ));
+
+    h.valid_transcript().await;
+    h.stop().await;
+
+    // Fresh session sending only LATER_GOOD sends it intact without omission.
+    let mut h2 =
+        harness_with_media_cache(vec![script_text("good image accepted")], cache, |_| {}).await;
+    h2.send(Op::UserInput {
+        content: vec![
+            InputContent::Text {
+                text: "just the good image".into(),
+            },
+            InputContent::Image {
+                mime_type: "image/png".into(),
+                data: "LATER_GOOD".into(),
+            },
+        ],
+        delivery: InputDelivery::Steer,
+    })
+    .await;
+    let r_good = h2.request().await;
+    h2.end(TurnStatus::Completed).await;
+    assert_eq!(count_request_images(&r_good), 1);
+    assert!(
+        serde_json::to_string(&r_good.messages)
+            .unwrap()
+            .contains("LATER_GOOD")
+    );
+    h2.stop().await;
+}
+
+#[tokio::test]
+async fn media_fallback_ignores_non_media_invalid_request_errors() {
+    let cache = Arc::new(media_retry::RejectedMediaCache::new(32));
+    let mut h = harness_with_media_cache(
+        vec![script_error(
+            ErrorKind::InvalidRequest,
+            "invalid tool schema",
+        )],
+        Arc::clone(&cache),
+        |_| {},
+    )
+    .await;
+
+    h.send(Op::UserInput {
+        content: vec![
+            InputContent::Text {
+                text: "look".into(),
+            },
+            InputContent::Image {
+                mime_type: "image/png".into(),
+                data: "VALID_IMG".into(),
+            },
+        ],
+        delivery: InputDelivery::Steer,
+    })
+    .await;
+
+    let r1 = h.request().await;
+    h.end(TurnStatus::Failed).await;
+    assert_eq!(count_request_images(&r1), 1);
+    assert!(h.requests.try_recv().is_err());
+    h.valid_transcript().await;
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn media_fallback_handles_too_many_images_without_poisoning_valid_fingerprints() {
+    let cache = Arc::new(media_retry::RejectedMediaCache::new(32));
+    let mut h = harness_with_media_cache(
+        vec![
+            script_error(
+                ErrorKind::InvalidRequest,
+                "Too many images in request: 3 > 1",
+            ),
+            script_text("accepted with newest image"),
+        ],
+        Arc::clone(&cache),
+        |_| {},
+    )
+    .await;
+
+    h.send(Op::UserInput {
+        content: vec![
+            InputContent::Text {
+                text: "compare three".into(),
+            },
+            InputContent::Image {
+                mime_type: "image/png".into(),
+                data: "VALID_1".into(),
+            },
+            InputContent::Image {
+                mime_type: "image/png".into(),
+                data: "VALID_2".into(),
+            },
+            InputContent::Image {
+                mime_type: "image/png".into(),
+                data: "VALID_3".into(),
+            },
+        ],
+        delivery: InputDelivery::Steer,
+    })
+    .await;
+
+    let r1 = h.request().await;
+    let r2 = h.request().await;
+    h.end(TurnStatus::Completed).await;
+    assert!(h.requests.try_recv().is_err());
+
+    assert_eq!(count_request_images(&r1), 3);
+    assert_eq!(count_request_images(&r2), 1);
+    let r2_json = serde_json::to_string(&r2.messages).unwrap();
+    assert!(r2_json.contains("VALID_3"));
+    assert!(r2_json.contains("Earlier image omitted"));
+
+    let model = origin("a");
+    assert_eq!(
+        cache.verdict(
+            &model,
+            &media_retry::image_fingerprint("image/png", "VALID_1")
+        ),
+        None
+    );
+    assert_eq!(
+        cache.verdict(
+            &model,
+            &media_retry::image_fingerprint("image/png", "VALID_2")
+        ),
+        None
+    );
+    assert_eq!(
+        cache.verdict(
+            &model,
+            &media_retry::image_fingerprint("image/png", "VALID_3")
+        ),
+        Some(media_retry::MediaVerdict::Accepted)
+    );
+    assert_eq!(cache.count_limit(&model), Some(1));
+
+    let disk_jsonl = std::fs::read_to_string(&h.path).unwrap();
+    assert!(disk_jsonl.contains("VALID_1"));
+    assert!(disk_jsonl.contains("VALID_2"));
+    assert!(disk_jsonl.contains("VALID_3"));
+    h.valid_transcript().await;
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn terminal_rejection_code_with_invalid_image_message_sends_single_request() {
+    let cache = Arc::new(media_retry::RejectedMediaCache::new(32));
+    let terminal_err = ProviderError::new(ErrorKind::InvalidRequest, "Invalid image")
+        .with_code("content_policy_violation")
+        .with_terminal_rejection(tiechui_providers::TerminalRejection::ContentPolicy);
+    let mut h = harness_with_media_cache(
+        vec![Script {
+            error: Some(terminal_err),
+            steps: VecDeque::new(),
+        }],
+        Arc::clone(&cache),
+        |_| {},
+    )
+    .await;
+
+    h.send(Op::UserInput {
+        content: vec![
+            InputContent::Text {
+                text: "inspect".into(),
+            },
+            InputContent::Image {
+                mime_type: "image/png".into(),
+                data: "POLICY_IMG".into(),
+            },
+        ],
+        delivery: InputDelivery::Steer,
+    })
+    .await;
+
+    let r1 = h.request().await;
+    h.end(TurnStatus::Failed).await;
+    assert_eq!(count_request_images(&r1), 1);
+    assert!(
+        h.requests.try_recv().is_err(),
+        "structured terminal rejection must send strictly 1 request"
+    );
+    assert_eq!(
+        cache.verdict(
+            &origin("a"),
+            &media_retry::image_fingerprint("image/png", "POLICY_IMG")
+        ),
+        None
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn hidden_reasoning_usage_triggers_convergence_retry_and_exhausted_thinking_fails() {
+    let hidden_length = || {
+        Script::events(vec![StreamEvent::Finish {
+            reason: StopReason::Length,
+            usage: Usage {
+                input: 12,
+                output: 1000,
+                reasoning: 1000,
+                ..Default::default()
+            },
+        }])
+    };
+    let mut recovered = Harness::with_retry(
+        vec![hidden_length(), answer("converged after hidden reasoning")],
+        Arc::new(BoundedRetry {
+            max_retries: 2,
+            initial_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+        }),
+    )
+    .await;
+    recovered.input("solve", InputDelivery::Steer).await;
+    let r1 = recovered.request().await;
+    let r2 = recovered.request().await;
+    recovered.end(TurnStatus::Completed).await;
+    assert!(recovered.requests.try_recv().is_err());
+    assert!(
+        !serde_json::to_string(&r1.messages)
+            .unwrap()
+            .contains("output token budget")
+    );
+    assert!(
+        serde_json::to_string(&r2.messages)
+            .unwrap()
+            .contains("output token budget")
+    );
+    recovered.stop().await;
+
+    // Exhausted pure-thinking Length must fail instead of completing as success.
+    let mut exhausted = Harness::with_retry(
+        vec![hidden_length()],
+        Arc::new(BoundedRetry {
+            max_retries: 0,
+            initial_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+        }),
+    )
+    .await;
+    exhausted.input("solve", InputDelivery::Steer).await;
+    exhausted.request().await;
+    exhausted.end(TurnStatus::Failed).await;
+    assert!(exhausted.requests.try_recv().is_err());
+    exhausted.stop().await;
+}
+
+#[tokio::test]
+async fn thinking_deltas_flush_in_order_once_visible_text_commits() {
+    let mut h = Harness::with_retry(
+        vec![Script::events(vec![
+            StreamEvent::ThinkingDelta {
+                index: 0,
+                delta: "Step 1. ".into(),
+            },
+            StreamEvent::ThinkingDelta {
+                index: 0,
+                delta: "Step 2.".into(),
+            },
+            StreamEvent::TextDelta {
+                index: 1,
+                delta: "Final answer".into(),
+            },
+            finish(StopReason::EndTurn),
+        ])],
+        Arc::new(BoundedRetry {
+            max_retries: 0,
+            initial_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+        }),
+    )
+    .await;
+    h.input("think then answer", InputDelivery::Steer).await;
+    h.request().await;
+    h.end(TurnStatus::Completed).await;
+
+    let started_thinking = h.seen.iter().position(|e| {
+        matches!(
+            e.event,
+            EventKind::ItemStarted {
+                item: Item::Known(KnownItem::Thinking { .. }),
+                ..
+            }
+        )
+    });
+    let started_text = h.seen.iter().position(|e| {
+        matches!(
+            e.event,
+            EventKind::ItemStarted {
+                item: Item::Known(KnownItem::AssistantMessage { .. }),
+                ..
+            }
+        )
+    });
+    assert!(
+        started_thinking.is_some()
+            && started_text.is_some()
+            && started_thinking.unwrap() < started_text.unwrap(),
+        "buffered thinking must flush before visible text item starts"
+    );
+    assert_event_items(&h.seen);
+    h.valid_transcript().await;
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn overflow_compaction_does_not_reset_abnormal_or_thinking_loop_recovery_budgets() {
+    let empty = || Script::events(vec![finish(StopReason::EndTurn)]);
+    let long_user_1 = format!("first context {}", "detail ".repeat(80));
+    let long_user_2 = format!("second context {}", "detail ".repeat(80));
+
+    // Two prior turns give overflow compaction a compressible prefix;
+    // Turn 3 hits empty (retry 1), empty (retry 2), ContextOverflow -> compact summary -> empty (must NOT get retry 3).
+    let mut h = Harness::with_compaction(
+        vec![
+            answer(&format!("first turn reply {}", "notes ".repeat(40))),
+            answer(&format!("second turn reply {}", "notes ".repeat(40))),
+            empty(),
+            empty(),
+            Script::error(ErrorKind::ContextOverflow),
+            answer("## Goal\nCompacted summary for test"),
+            empty(),
+        ],
+        Arc::new(BoundedRetry {
+            max_retries: 5,
+            initial_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+        }),
+        json!({"type":"object"}),
+        |_| {},
+        tiechui_plugin_api::CompactionConfig {
+            enabled: true,
+            keep_recent_tokens: 10,
+            ..Default::default()
+        },
+    )
+    .await;
+    h.input(&long_user_1, InputDelivery::Steer).await;
+    h.request().await;
+    h.end(TurnStatus::Completed).await;
+    h.input(&long_user_2, InputDelivery::Steer).await;
+    h.request().await;
+    h.end(TurnStatus::Completed).await;
+
+    h.input("third turn", InputDelivery::Steer).await;
+    // empty 1, empty 2, overflow, compaction summary, post-compaction empty (fails immediately: no 3rd abnormal retry).
+    for _ in 0..5 {
+        h.request().await;
+    }
+    h.end(TurnStatus::Failed).await;
+    assert!(
+        h.requests.try_recv().is_err(),
+        "overflow compaction must not reopen abnormal retry budget"
+    );
+    h.stop().await;
+
+    // Thinking loop silent retry (max 1) must not reopen after overflow compaction.
+    let mut loop_turn = Harness::with_compaction(
+        vec![
+            answer(&format!("first turn reply {}", "notes ".repeat(40))),
+            answer(&format!("second turn reply {}", "notes ".repeat(40))),
+            Script::events(
+                (0..loop_guard::LOOP_WINDOW + 10)
+                    .map(|_| StreamEvent::ThinkingDelta {
+                        index: 0,
+                        delta: "让我再检查一下。".into(),
+                    })
+                    .chain(std::iter::once(finish(StopReason::EndTurn)))
+                    .collect(),
+            ),
+            Script::error(ErrorKind::ContextOverflow),
+            answer("## Goal\nCompacted summary after thinking loop"),
+            Script::events(
+                (0..loop_guard::LOOP_WINDOW + 10)
+                    .map(|_| StreamEvent::ThinkingDelta {
+                        index: 0,
+                        delta: "让我再检查一下。".into(),
+                    })
+                    .chain(std::iter::once(finish(StopReason::EndTurn)))
+                    .collect(),
+            ),
+        ],
+        Arc::new(BoundedRetry {
+            max_retries: 3,
+            initial_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+        }),
+        json!({"type":"object"}),
+        |_| {},
+        tiechui_plugin_api::CompactionConfig {
+            enabled: true,
+            keep_recent_tokens: 10,
+            ..Default::default()
+        },
+    )
+    .await;
+    loop_turn.input(&long_user_1, InputDelivery::Steer).await;
+    loop_turn.request().await;
+    loop_turn.end(TurnStatus::Completed).await;
+    loop_turn.input(&long_user_2, InputDelivery::Steer).await;
+    loop_turn.request().await;
+    loop_turn.end(TurnStatus::Completed).await;
+
+    loop_turn
+        .input("loop then compact", InputDelivery::Steer)
+        .await;
+    // loop 1 (silent retry), overflow, compact summary, loop 2 (must fail, no 2nd silent retry).
+    for _ in 0..4 {
+        loop_turn.request().await;
+    }
+    loop_turn.end(TurnStatus::Failed).await;
+    assert!(
+        loop_turn.requests.try_recv().is_err(),
+        "overflow compaction must not grant a second thinking-loop silent retry"
+    );
+    loop_turn.stop().await;
+}
+
+#[tokio::test]
+async fn mid_flight_set_model_records_media_verdicts_under_originating_model() {
+    let cache = Arc::new(media_retry::RejectedMediaCache::new(32));
+    let (gate_tx, gate_rx) = oneshot::channel();
+    let mut options = HarnessOptions::temp(Arc::new(BoundedRetry {
+        max_retries: 0,
+        initial_delay: Duration::ZERO,
+        max_delay: Duration::ZERO,
+    }));
+    options.media_cache = Some(Arc::clone(&cache));
+    let mut h = Harness::spawn_with_provider(
+        options,
+        |requests| {
+            Arc::new(FakeProvider {
+                scripts: Mutex::new(VecDeque::from([Script {
+                    error: None,
+                    steps: VecDeque::from([
+                        Step::Wait(gate_rx),
+                        Step::Event(StreamEvent::TextDelta {
+                            index: 0,
+                            delta: "accepted on model a".into(),
+                        }),
+                        Step::Event(finish(StopReason::EndTurn)),
+                    ]),
+                }])),
+                requests,
+            })
+        },
+        |_, _| {},
+    )
+    .await;
+
+    h.send(Op::UserInput {
+        content: vec![
+            InputContent::Text {
+                text: "look".into(),
+            },
+            InputContent::Image {
+                mime_type: "image/png".into(),
+                data: "MID_FLIGHT_IMG".into(),
+            },
+        ],
+        delivery: InputDelivery::Steer,
+    })
+    .await;
+    let r1 = h.request().await;
+    assert_eq!(r1.model, ModelId("a".into()));
+
+    // Switch active model to b while model a request is still in flight.
+    h.send(Op::SetModel {
+        provider: "fake".into(),
+        model: "b".into(),
+    })
+    .await;
+    h.until(|event| {
+        matches!(
+            event,
+            EventKind::SessionUpdated { model, .. } if model.id == "b"
+        )
+    })
+    .await;
+
+    let _ = gate_tx.send(());
+    h.end(TurnStatus::Completed).await;
+
+    let fp = media_retry::image_fingerprint("image/png", "MID_FLIGHT_IMG");
+    assert_eq!(
+        cache.verdict(&origin("a"), &fp),
+        Some(media_retry::MediaVerdict::Accepted)
+    );
+    assert_eq!(cache.verdict(&origin("b"), &fp), None);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn terminal_rejection_skips_auto_compaction_even_when_compaction_enabled_and_over_threshold()
+{
+    for terminal in [
+        ProviderError::new(ErrorKind::InvalidRequest, "Invalid image")
+            .with_code("content_policy_violation")
+            .with_terminal_rejection(tiechui_providers::TerminalRejection::ContentPolicy),
+        ProviderError::new(ErrorKind::InvalidRequest, "Project spend limit exceeded")
+            .with_terminal_rejection(tiechui_providers::TerminalRejection::SpendLimit),
+    ] {
+        // FakeProvider context_window is 10_000; set reserve_tokens = 9_990 so
+        // auto_compact(false) WILL trigger as soon as prior usage/history exceeds 10 tokens.
+        let mut h = Harness::with_compaction(
+            vec![
+                answer("prior assistant reply"),
+                Script {
+                    error: Some(terminal.clone()),
+                    steps: VecDeque::new(),
+                },
+                answer("## Goal\nUnexpected compaction summary"),
+            ],
+            Arc::new(BoundedRetry {
+                max_retries: 2,
+                initial_delay: Duration::ZERO,
+                max_delay: Duration::ZERO,
+            }),
+            json!({"type":"object"}),
+            |_| {},
+            tiechui_plugin_api::CompactionConfig {
+                enabled: true,
+                reserve_tokens: 9_990,
+                keep_recent_tokens: 1,
+                ..Default::default()
+            },
+        )
+        .await;
+
+        let big_user = "prior context word ".repeat(80);
+        h.input(&big_user, InputDelivery::Steer).await;
+        h.request().await;
+        h.end(TurnStatus::Completed).await;
+
+        h.send(Op::UserInput {
+            content: vec![
+                InputContent::Text {
+                    text: "analyze this".into(),
+                },
+                InputContent::Image {
+                    mime_type: "image/png".into(),
+                    data: "TERMINAL_WITH_COMPACT_IMG".into(),
+                },
+            ],
+            delivery: InputDelivery::Steer,
+        })
+        .await;
+        let _req = h.request().await;
+        h.end(TurnStatus::Failed).await;
+        assert!(
+            h.requests.try_recv().is_err(),
+            "terminal rejection ({terminal}) must not trigger retry, media fallback, or auto-compaction"
+        );
+        h.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn turn_start_auto_compact_terminal_rejection_fails_without_sending_main_request() {
+    for terminal in [
+        ProviderError::new(ErrorKind::InvalidRequest, "Project spend limit exceeded")
+            .with_terminal_rejection(tiechui_providers::TerminalRejection::SpendLimit),
+        ProviderError::new(ErrorKind::InvalidRequest, "Policy blocked summary")
+            .with_code("content_policy_violation")
+            .with_terminal_rejection(tiechui_providers::TerminalRejection::ContentPolicy),
+    ] {
+        // FakeProvider context_window is 10_000; reserve_tokens = 9_990 forces turn-start
+        // auto_compact(true) once prior history exceeds 10 tokens.
+        let mut h = Harness::with_compaction(
+            vec![
+                answer("prior assistant reply"),
+                Script {
+                    error: Some(terminal.clone()),
+                    steps: VecDeque::new(),
+                },
+                answer("unexpected main request after terminal summary rejection"),
+            ],
+            Arc::new(BoundedRetry {
+                max_retries: 2,
+                initial_delay: Duration::ZERO,
+                max_delay: Duration::ZERO,
+            }),
+            json!({"type":"object"}),
+            |_| {},
+            tiechui_plugin_api::CompactionConfig {
+                enabled: true,
+                reserve_tokens: 9_990,
+                keep_recent_tokens: 1,
+                ..Default::default()
+            },
+        )
+        .await;
+
+        let big_user = "prior context word ".repeat(80);
+        h.input(&big_user, InputDelivery::Steer).await;
+        h.request().await;
+        h.end(TurnStatus::Completed).await;
+
+        h.input("follow-up after threshold", InputDelivery::Steer)
+            .await;
+        let _summary_req = h.request().await;
+        h.end(TurnStatus::Failed).await;
+        assert!(
+            h.requests.try_recv().is_err(),
+            "turn-start auto-compact terminal rejection ({terminal}) must not retry or send main request"
+        );
+        h.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn empty_thinking_deltas_do_not_exhaust_buffer_and_buffer_cap_flushes_and_disables_silent_retry()
+ {
+    // Part 1: 5000 empty ThinkingDeltas across distinct indices followed by a repeating thinking
+    // loop still silently retries without leaking thinking events or creating empty blocks.
+    let mut empty_flood_events: Vec<StreamEvent> = (0..5_000u32)
+        .map(|index| StreamEvent::ThinkingDelta {
+            index,
+            delta: String::new(),
+        })
+        .collect();
+    for _ in 0..loop_guard::LOOP_WINDOW + 10 {
+        empty_flood_events.push(StreamEvent::ThinkingDelta {
+            index: 5_000,
+            delta: "让我再确认一下。".into(),
+        });
+    }
+    empty_flood_events.push(finish(StopReason::EndTurn));
+
+    // Second response also opens with 5000 distinct-index empty ThinkingDeltas before the text
+    // answer so we can verify no empty thinking blocks are persisted in response/history.
+    let mut clean_with_empty_flood: Vec<StreamEvent> = (0..5_000u32)
+        .map(|index| StreamEvent::ThinkingDelta {
+            index,
+            delta: String::new(),
+        })
+        .collect();
+    clean_with_empty_flood.push(StreamEvent::TextDelta {
+        index: 5_001,
+        delta: "clean answer after empty-delta flood".into(),
+    });
+    clean_with_empty_flood.push(finish(StopReason::EndTurn));
+
+    let mut h1 = Harness::with_retry(
+        vec![
+            Script::events(empty_flood_events),
+            Script::events(clean_with_empty_flood),
+        ],
+        Arc::new(BoundedRetry {
+            max_retries: 0,
+            initial_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+        }),
+    )
+    .await;
+    h1.input("start", InputDelivery::Steer).await;
+    let _r1 = h1.request().await;
+    let _r2 = h1.request().await;
+    let events = Mutex::new(Vec::new());
+    h1.until(|ev| {
+        events.lock().unwrap().push(ev.clone());
+        matches!(
+            ev,
+            EventKind::TurnCompleted { turn } if turn.status == TurnStatus::Completed
+        )
+    })
+    .await;
+    let leaked_thinking = events.lock().unwrap().iter().any(|ev| {
+        matches!(
+            ev,
+            EventKind::ItemStarted {
+                item: Item::Known(KnownItem::Thinking { .. }),
+                ..
+            } | EventKind::ItemCompleted {
+                item: Item::Known(KnownItem::Thinking { .. }),
+                ..
+            }
+        )
+    });
+    assert!(
+        !leaked_thinking,
+        "empty thinking deltas across distinct indices must not leak or create thinking blocks"
+    );
+    let persisted = std::fs::read_to_string(&h1.path).unwrap();
+    assert!(
+        persisted.contains("clean answer after empty-delta flood"),
+        "expected final answer persisted in session jsonl"
+    );
+    assert!(
+        !persisted.contains("\"type\":\"thinking\""),
+        "distinct-index empty ThinkingDeltas must not materialize empty thinking blocks in response"
+    );
+    h1.stop().await;
+
+    // Part 2: Exceeding MAX_PRE_COMMIT_BUFFERED_BYTES with distinct non-looping thinking deltas
+    // flushes immediately and disables silent retry if a thinking loop then occurs.
+    let pad = "x".repeat(1000);
+    let mut over_cap_events: Vec<StreamEvent> = (0..280)
+        .map(|i| StreamEvent::ThinkingDelta {
+            index: 0,
+            delta: format!("Unique thinking step {i}: {pad}.\n"),
+        })
+        .collect();
+    for _ in 0..loop_guard::LOOP_WINDOW + 10 {
+        over_cap_events.push(StreamEvent::ThinkingDelta {
+            index: 0,
+            delta: "Stuck loop after cap.\n".into(),
+        });
+    }
+    over_cap_events.push(finish(StopReason::EndTurn));
+
+    let mut h2 = Harness::with_retry(
+        vec![Script::events(over_cap_events), answer("should never run")],
+        Arc::new(BoundedRetry {
+            max_retries: 0,
+            initial_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+        }),
+    )
+    .await;
+    h2.input("overflow buffer", InputDelivery::Steer).await;
+    let _r1 = h2.request().await;
+    let events2 = Mutex::new(Vec::new());
+    h2.until(|ev| {
+        events2.lock().unwrap().push(ev.clone());
+        matches!(
+            ev,
+            EventKind::TurnCompleted { turn } if turn.status == TurnStatus::Failed
+        )
+    })
+    .await;
+    assert!(
+        h2.requests.try_recv().is_err(),
+        "once pre-commit thinking buffer hits cap and flushes, silent retry must be disabled"
+    );
+    let flushed_thinking = events2.lock().unwrap().iter().any(|ev| {
+        matches!(
+            ev,
+            EventKind::ItemStarted {
+                item: Item::Known(KnownItem::Thinking { .. }),
+                ..
+            }
+        )
+    });
+    assert!(
+        flushed_thinking,
+        "exceeding pre-commit thinking buffer cap must flush thinking events"
+    );
+    h2.stop().await;
+}
+
+#[tokio::test]
+async fn set_model_during_async_projection_keeps_replay_consistent_with_requested_model() {
+    struct SelectiveVisionProvider {
+        inner: FakeProvider,
+    }
+
+    #[async_trait]
+    impl ModelProvider for SelectiveVisionProvider {
+        fn capabilities(&self, model: &ModelId) -> ModelCapabilities {
+            ModelCapabilities {
+                context_window: 10_000,
+                max_output: 1_000,
+                reasoning: true,
+                images: model.0 == "a",
+            }
+        }
+
+        async fn stream(
+            &self,
+            request: ModelRequest,
+            cancel: CancellationToken,
+        ) -> Result<BoxStream<'static, Result<StreamEvent, ProviderError>>, ProviderError> {
+            self.inner.stream(request, cancel).await
+        }
+    }
+
+    struct PausingProjection {
+        entered: Mutex<Option<oneshot::Sender<()>>>,
+        release: Mutex<Option<oneshot::Receiver<()>>>,
+    }
+
+    #[async_trait]
+    impl tiechui_plugin_api::RequestProjection for PausingProjection {
+        async fn project(
+            &self,
+            _ctx: tiechui_plugin_api::ProjectionContext,
+            _cancel: CancellationToken,
+        ) -> Result<Option<tiechui_plugin_api::ProjectedRequest>, ToolError> {
+            let entered = self.entered.lock().unwrap().take();
+            let release = self.release.lock().unwrap().take();
+            if let Some(tx) = entered {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = release {
+                let _ = rx.await;
+            }
+            Ok(None)
+        }
+    }
+
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel();
+    let projection = Arc::new(PausingProjection {
+        entered: Mutex::new(Some(entered_tx)),
+        release: Mutex::new(Some(release_rx)),
+    });
+
+    let options = HarnessOptions::temp(Arc::new(BoundedRetry {
+        max_retries: 0,
+        initial_delay: Duration::ZERO,
+        max_delay: Duration::ZERO,
+    }));
+    let mut h = Harness::spawn_with_provider(
+        options,
+        |requests| {
+            Arc::new(SelectiveVisionProvider {
+                inner: FakeProvider {
+                    scripts: Mutex::new(VecDeque::from([
+                        answer("vision model a saw image"),
+                        answer("non-vision model b reply"),
+                    ])),
+                    requests,
+                },
+            })
+        },
+        move |registry, _| {
+            registry.register_projection(projection);
+        },
+    )
+    .await;
+
+    h.send(Op::UserInput {
+        content: vec![
+            InputContent::Text {
+                text: "describe".into(),
+            },
+            InputContent::Image {
+                mime_type: "image/png".into(),
+                data: "SNAPSHOT_VISION_IMG".into(),
+            },
+        ],
+        delivery: InputDelivery::Steer,
+    })
+    .await;
+
+    entered_rx.await.unwrap();
+    // Switch active model from vision model 'a' to non-vision model 'b' mid-projection.
+    h.send(Op::SetModel {
+        provider: "fake".into(),
+        model: "b".into(),
+    })
+    .await;
+    h.until(|event| {
+        matches!(
+            event,
+            EventKind::SessionUpdated { model, .. } if model.id == "b"
+        )
+    })
+    .await;
+    let _ = release_tx.send(());
+
+    let r1 = h.request().await;
+    assert_eq!(r1.model, ModelId("a".into()));
+    let has_image = r1.messages.iter().any(|m| {
+        m.content
+            .iter()
+            .any(|c| matches!(c, Content::Image { data, .. } if data == "SNAPSHOT_VISION_IMG"))
+    });
+    assert!(
+        has_image,
+        "request sent to vision model a must keep image even though SetModel switched to non-vision b during projection"
+    );
+    h.end(TurnStatus::Completed).await;
+
+    // Subsequent turn runs on non-vision model b and replaces image with text placeholder.
+    h.input("next", InputDelivery::Steer).await;
+    let r2 = h.request().await;
+    assert_eq!(r2.model, ModelId("b".into()));
+    let r2_has_image = r2
+        .messages
+        .iter()
+        .any(|m| m.content.iter().any(|c| matches!(c, Content::Image { .. })));
+    assert!(!r2_has_image);
+    h.end(TurnStatus::Completed).await;
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn actor_resolves_epoch_mismatch_receipt_when_branch_beats_stale_submission() {
+    let mut h = Harness::new(vec![answer("first turn")]).await;
+    h.input("turn one", InputDelivery::Steer).await;
+    h.request().await;
+    h.end(TurnStatus::Completed).await;
+
+    let entry_id = h.thread.0.clone();
+
+    // Send Op::Branch to advance epoch 0 -> 1, followed immediately by a stale epoch-0 submission.
+    let branch_id = SubmissionId("branch-sub".into());
+    let branch_receipt = h
+        .handle
+        .state
+        .register_receipt(branch_id.clone())
+        .expect("native SessionActor must track receipts");
+    h.handle
+        .submissions
+        .send(Box::new(Submission {
+            id: branch_id,
+            thread_id: h.thread.clone(),
+            epoch: SessionEpoch(0),
+            op: Op::Branch { entry_id },
+        }))
+        .await
+        .unwrap();
+
+    let stale_id = SubmissionId("stale-after-branch".into());
+    let stale_receipt = h
+        .handle
+        .state
+        .register_receipt(stale_id.clone())
+        .expect("native SessionActor must track receipts");
+    h.handle
+        .submissions
+        .send(Box::new(Submission {
+            id: stale_id,
+            thread_id: h.thread.clone(),
+            epoch: SessionEpoch(0),
+            op: Op::UserInput {
+                content: vec![InputContent::Text {
+                    text: "stale input".into(),
+                }],
+                delivery: InputDelivery::FollowUp,
+            },
+        }))
+        .await
+        .unwrap();
+
+    assert_eq!(branch_receipt.recv().await, SubmissionReceipt::Accepted);
+    assert_eq!(stale_receipt.recv().await, SubmissionReceipt::EpochMismatch);
+    assert!(
+        h.requests.try_recv().is_err(),
+        "stale epoch submission must not start a turn"
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn interactive_command_rejects_command_input_receipt_instead_of_accepting() {
+    struct ModalHold {
+        entered: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        release: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl tiechui_plugin_api::Command for ModalHold {
+        fn info(&self) -> CommandInfo {
+            CommandInfo {
+                name: "modal_hold".into(),
+                description: "Hold modal command loop open".into(),
+                argument_hint: None,
+                kind: Default::default(),
+            }
+        }
+        fn interactive(&self) -> bool {
+            true
+        }
+        async fn run(&self, _: &str, _: CancellationToken) -> Result<String, ToolError> {
+            unreachable!()
+        }
+        async fn session_run(
+            &self,
+            _: &str,
+            _: tiechui_plugin_api::CommandSession,
+            _: CancellationToken,
+        ) -> Result<String, ToolError> {
+            let tx = self.entered.lock().unwrap().take();
+            if let Some(tx) = tx {
+                let _ = tx.send(());
+            }
+            let rx = self.release.lock().unwrap().take();
+            if let Some(rx) = rx {
+                let _ = rx.await;
+            }
+            Ok(String::new())
+        }
+    }
+
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let command = Arc::new(ModalHold {
+        entered: Mutex::new(Some(entered_tx)),
+        release: Mutex::new(Some(release_rx)),
+    });
+    let mut h = Harness::with_contributions(
+        vec![],
+        Arc::new(BoundedRetry::default()),
+        json!({"type":"object"}),
+        move |registry| registry.register_command(command),
+    )
+    .await;
+
+    h.send(Op::RunCommand {
+        name: "modal_hold".into(),
+        arguments: String::new(),
+    })
+    .await;
+    entered_rx.await.unwrap();
+
+    // While the modal command is open, CommandInput (e.g. btw/ask) must resolve Rejected, not Accepted.
+    let btw_id = SubmissionId("btw-during-modal".into());
+    let btw_receipt = h
+        .handle
+        .state
+        .register_receipt(btw_id.clone())
+        .expect("native SessionActor must track receipts");
+    h.handle
+        .submissions
+        .send(Box::new(Submission {
+            id: btw_id,
+            thread_id: h.thread.clone(),
+            epoch: SessionEpoch(0),
+            op: Op::CommandInput {
+                name: "btw".into(),
+                data: json!({"__btw_rpc": 1}),
+            },
+        }))
+        .await
+        .unwrap();
+    match btw_receipt.recv().await {
+        SubmissionReceipt::Rejected(message) => {
+            assert!(message.contains("open command"), "{message}");
+        }
+        other => panic!("expected SubmissionReceipt::Rejected during modal command, got {other:?}"),
+    }
+
+    // InputState remains accepted while modal command is open.
+    let state_id = SubmissionId("input-state-during-modal".into());
+    let state_receipt = h
+        .handle
+        .state
+        .register_receipt(state_id.clone())
+        .expect("native SessionActor must track receipts");
+    h.handle
+        .submissions
+        .send(Box::new(Submission {
+            id: state_id,
+            thread_id: h.thread.clone(),
+            epoch: SessionEpoch(0),
+            op: Op::InputState { blocked: true },
+        }))
+        .await
+        .unwrap();
+    assert_eq!(state_receipt.recv().await, SubmissionReceipt::Accepted);
+
+    let _ = release_tx.send(());
+    h.stop().await;
+}
+
+#[test]
+fn submission_channel_uses_boxed_submissions() {
+    assert_eq!(
+        std::mem::size_of::<Box<Submission>>(),
+        std::mem::size_of::<usize>()
+    );
+    assert!(std::mem::size_of::<Box<Submission>>() < std::mem::size_of::<Submission>());
+    let _assert_sender_type: fn(&SessionHandle) -> &mpsc::Sender<Box<Submission>> =
+        |handle| &handle.submissions;
 }

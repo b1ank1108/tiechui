@@ -14,13 +14,17 @@ fn adapter(config: &ProviderConfig) -> Box<dyn ModelProvider> {
         Wire::OpenaiResponses => Box::new(
             crate::responses::Responses::new("fixture", config, "fixture-key", client).unwrap(),
         ),
+        Wire::GoogleGemini => {
+            Box::new(crate::gemini::Gemini::new("fixture", config, "fixture-key", client).unwrap())
+        }
     }
 }
 
-const WIRES: [Wire; 3] = [
+const WIRES: [Wire; 4] = [
     Wire::AnthropicMessages,
     Wire::OpenaiCompletions,
     Wire::OpenaiResponses,
+    Wire::GoogleGemini,
 ];
 
 #[test]
@@ -102,6 +106,8 @@ fn prompt_cache_ttl_follows_the_declared_retention_on_messages_only() {
         let completions = adapter(&config);
         config.wire = Wire::OpenaiResponses;
         let responses = adapter(&config);
+        config.wire = Wire::GoogleGemini;
+        let gemini = adapter(&config);
         config.wire = Wire::AnthropicMessages;
         let auto_ttl = auto_prefix.map(std::time::Duration::from_secs);
         for (short_cache, ttl) in [(false, normal), (true, short)] {
@@ -112,10 +118,13 @@ fn prompt_cache_ttl_follows_the_declared_retention_on_messages_only() {
             assert_eq!(completions.prompt_cache_ttl(&unknown, short_cache), None);
             assert_eq!(responses.prompt_cache_ttl(&model, short_cache), auto_ttl);
             assert_eq!(responses.prompt_cache_ttl(&unknown, short_cache), None);
+            assert_eq!(gemini.prompt_cache_ttl(&model, short_cache), auto_ttl);
+            assert_eq!(gemini.prompt_cache_ttl(&unknown, short_cache), None);
         }
         assert!(anthropic.warm_cache_preserves_thinking(&model));
         assert!(!completions.warm_cache_preserves_thinking(&model));
         assert!(!responses.warm_cache_preserves_thinking(&model));
+        assert!(!gemini.warm_cache_preserves_thinking(&model));
         let redacted = crate::RedactedProvider {
             inner: anthropic,
             network: Default::default(),
@@ -172,6 +181,8 @@ async fn usage_details_tolerate_unknown_fields_and_preserve_partial_updates() {
                 .replace("\"completion_tokens\":2", "\"completion_tokens\":2,\"completion_tokens_details\":{\"reasoning_tokens\":1,\"future\":true}"),
             Wire::OpenaiResponses => super::responses::PLAIN
                 .replace("\"output_tokens\":2", "\"output_tokens\":2,\"output_tokens_details\":{\"reasoning_tokens\":1,\"future\":true}"),
+            Wire::GoogleGemini => super::gemini::PLAIN
+                .replace("\"candidatesTokenCount\":2", "\"candidatesTokenCount\":1,\"thoughtsTokenCount\":1,\"future\":true"),
         };
         let server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -283,6 +294,16 @@ async fn missing_required_usage_fields_are_partial_but_explicit_zero_is_complete
                         "data: {{\"type\":\"response.completed\",\"response\":{{\"usage\":{usage}}}}}\n\n"
                     )
                 }
+                Wire::GoogleGemini => {
+                    let usage = if partial {
+                        r#"{"promptTokenCount":0}"#
+                    } else {
+                        r#"{"promptTokenCount":0,"candidatesTokenCount":0}"#
+                    };
+                    format!(
+                        "data: {{\"candidates\":[{{\"content\":{{\"role\":\"model\",\"parts\":[{{\"text\":\"ok\"}}]}},\"finishReason\":\"STOP\"}}],\"usageMetadata\":{usage}}}\n\n"
+                    )
+                }
             };
             let server = MockServer::start().await;
             Mock::given(method("POST"))
@@ -346,4 +367,56 @@ fn forbid_tools_sets_tool_choice_none_and_keeps_tools_and_anchor_breakpoint() {
     let resp = crate::responses::request::encode(&req, model, &Default::default()).unwrap();
     assert_eq!(resp["tool_choice"], json!("none"));
     assert_eq!(resp["tools"][0]["name"], "read");
+}
+
+#[test]
+fn forbid_tools_with_prior_tool_history_encodes_none_across_all_providers() {
+    let mut cfg = config("http://fixture.invalid");
+    let model = &mut cfg.models[0];
+    let mut req = request();
+    req.messages = vec![
+        message(Role::System, vec![text("stable system")]),
+        message(Role::User, vec![text("inspect file")]),
+        message(
+            Role::Assistant,
+            vec![Content::ToolCall(ToolCall {
+                id: "call_1".into(),
+                name: "read".into(),
+                arguments: json!({"path": "a.txt"}),
+                opaque: None,
+            })],
+        ),
+        message(
+            Role::Tool,
+            vec![Content::ToolResult(tiechui_model::ToolResult {
+                call_id: "call_1".into(),
+                content: vec![text("ok")],
+                is_error: false,
+            })],
+        ),
+        message(Role::User, vec![text("summarize progress without tools")]),
+    ];
+    req.temporary_tail = 1;
+    req.tools = vec![tool("read")];
+    req.forbid_tools = true;
+    req.reasoning = None;
+
+    let anth = crate::anthropic::request::encode(&req, model).unwrap();
+    assert_eq!(anth["tool_choice"], json!({"type": "none"}));
+    assert_eq!(anth["tools"][0]["name"], "read");
+
+    let oai = crate::openai::request::encode(&req, model, &Default::default()).unwrap();
+    assert_eq!(oai["tool_choice"], json!("none"));
+    assert_eq!(oai["tools"][0]["function"]["name"], "read");
+
+    let resp = crate::responses::request::encode(&req, model, &Default::default()).unwrap();
+    assert_eq!(resp["tool_choice"], json!("none"));
+    assert_eq!(resp["tools"][0]["name"], "read");
+
+    let gem = crate::gemini::request::encode(&req, model).unwrap();
+    assert_eq!(
+        gem["toolConfig"],
+        json!({"functionCallingConfig": {"mode": "NONE"}})
+    );
+    assert_eq!(gem["tools"][0]["functionDeclarations"][0]["name"], "read");
 }

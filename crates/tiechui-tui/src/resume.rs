@@ -231,6 +231,9 @@ impl Resume {
     }
 
     pub fn take_reads(&mut self) -> Vec<Read> {
+        if self.full.is_none() {
+            self.follow();
+        }
         std::mem::take(&mut self.reads)
     }
 
@@ -582,7 +585,6 @@ impl Resume {
             (self.selected + 1).min(last)
         };
         self.select(next);
-        self.follow();
     }
 
     /// Exactly `rows` lines, or fewer on the smallest terminals.
@@ -615,20 +617,25 @@ impl Resume {
         let list_row = 1 + body.len();
         let body_end = 1 + room;
         let rest = match &self.full {
-            Some(full) if !full.ready => vec![Line::from(vec![
-                Span::raw("  "),
-                Span::styled("Loading conversation…", theme.dim),
-            ])],
+            Some(full) if !full.ready => vec![wrap::fit(
+                vec![
+                    Span::raw("  "),
+                    Span::styled("Loading conversation…", theme.dim),
+                ],
+                width,
+                true,
+            )],
             Some(full) => {
                 let lines = self.conversation(&full.path.clone(), width, theme);
                 self.lines = lines.len();
                 self.scroll = self.scroll.min(lines.len().saturating_sub(height));
                 lines.into_iter().skip(self.scroll).take(height).collect()
             }
-            None if self.filtered.is_empty() => vec![Line::from(vec![
-                Span::raw("  "),
-                Span::styled(self.empty_label(), theme.dim),
-            ])],
+            None if self.filtered.is_empty() => vec![wrap::fit(
+                vec![Span::raw("  "), Span::styled(self.empty_label(), theme.dim)],
+                width,
+                true,
+            )],
             None => self.sessions(height, width, list_row, body_end, theme),
         };
         body.extend(rest);
@@ -947,7 +954,7 @@ impl Resume {
             )
             .spans,
         );
-        lines.push(Line::from(header));
+        lines.push(wrap::fit(header, width, true));
         lines.extend(
             self.digest(&session.path, inner, rows, theme)
                 .into_iter()
@@ -957,7 +964,7 @@ impl Resume {
                     } else {
                         let mut spans = vec![Span::raw("  ")];
                         spans.extend(line.spans);
-                        Line::from(spans)
+                        wrap::fit(spans, width, true)
                     }
                 }),
         );
@@ -1146,7 +1153,9 @@ impl Resume {
         if rows == 0 {
             return Vec::new();
         }
-        let notice = |text: String, style: Style| vec![Line::from(Span::styled(text, style))];
+        let notice = |text: String, style: Style| {
+            vec![wrap::fit(vec![Span::styled(text, style)], width, true)]
+        };
         let parts = match self.previews.get(path) {
             None | Some(Preview::Loading) => {
                 return notice("Loading conversation…".into(), theme.dim);
@@ -1233,10 +1242,11 @@ impl Resume {
             }
         }
         if lines.is_empty() {
-            lines.push(Line::from(Span::styled(
-                "No conversation messages yet.",
-                theme.dim,
-            )));
+            lines.push(wrap::fit(
+                vec![Span::styled("No conversation messages yet.", theme.dim)],
+                width,
+                true,
+            ));
         }
         lines
     }
@@ -1544,6 +1554,9 @@ fn reply_summary_lines(reply: &str, width: usize, theme: &Theme) -> Vec<Line<'st
             &first,
             &indent,
         ));
+        if lines.len() > REPLY_LINES {
+            break;
+        }
     }
     clip(lines, REPLY_LINES, width)
 }
@@ -1567,6 +1580,7 @@ fn ends_summary_line(end: pulldown_cmark::TagEnd) -> bool {
             | pulldown_cmark::TagEnd::Heading(_)
             | pulldown_cmark::TagEnd::Item
             | pulldown_cmark::TagEnd::CodeBlock
+            | pulldown_cmark::TagEnd::TableHead
             | pulldown_cmark::TagEnd::TableRow
     )
 }
@@ -2720,5 +2734,178 @@ Extra trailing paragraph that must be clipped out of the four-line summary.";
         );
         assert!(!resume.all);
         assert_eq!(resume.selected, 0);
+    }
+
+    #[test]
+    fn summary_separates_gfm_table_head_from_first_row() {
+        let table = "| Metric | Value |\n| --- | --- |\n| Latency | 12ms |\n| Errors | 0 |";
+        assert_eq!(
+            markdown_plain(table),
+            vec!["Metric Value", "Latency 12ms", "Errors 0"]
+        );
+        let theme = test_theme();
+        let lines: Vec<String> = reply_summary_lines(table, 60, &theme)
+            .iter()
+            .map(line_text)
+            .collect();
+        assert_eq!(
+            lines,
+            vec!["• Metric Value", "  Latency 12ms", "  Errors 0"]
+        );
+    }
+
+    #[test]
+    fn reply_summary_lines_clips_many_paragraphs_with_ellipsis() {
+        let theme = test_theme();
+        let reply = (0..64)
+            .map(|i| format!("Paragraph {i} with summary text."))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let lines = reply_summary_lines(&reply, 50, &theme);
+        assert_eq!(lines.len(), REPLY_LINES);
+        assert!(
+            line_text(&lines[REPLY_LINES - 1]).ends_with('…'),
+            "{:?}",
+            lines.iter().map(line_text).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn wheel_burst_in_one_frame_only_queues_final_preview_read() {
+        let theme = test_theme();
+        let t0 = Instant::now();
+        let mut resume = picker_with(
+            vec![
+                summary("s0", "/work/app", "zero", 1, 10),
+                summary("s1", "/work/app", "one", 2, 20),
+                summary("s2", "/work/app", "two", 3, 30),
+                summary("s3", "/work/app", "three", 4, 40),
+                summary("s4", "/work/app", "four", 5, 50),
+            ],
+            Some(("s0", vec![Part::User("zero".into())])),
+        );
+        resume.take_reads();
+        resume.render(114, 16, &theme);
+
+        for _ in 0..4 {
+            assert_eq!(
+                resume.mouse(mouse(MouseEventKind::ScrollDown, 10, 5), t0),
+                MouseOutcome::Handled(Outcome::Open)
+            );
+        }
+        assert_eq!(resume.selected, 4);
+        assert_eq!(
+            resume.take_reads(),
+            vec![Read::Preview("/sessions/s4.jsonl".into())]
+        );
+
+        for _ in 0..2 {
+            assert_eq!(
+                resume.mouse(mouse(MouseEventKind::ScrollUp, 10, 5), t0),
+                MouseOutcome::Handled(Outcome::Open)
+            );
+        }
+        assert_eq!(resume.selected, 2);
+        assert_eq!(
+            resume.take_reads(),
+            vec![Read::Preview("/sessions/s2.jsonl".into())]
+        );
+    }
+
+    #[test]
+    fn extreme_narrow_sizes_and_cjk_emoji_render_and_click_without_overflow_or_panic() {
+        let theme = test_theme();
+        let t0 = Instant::now();
+        let widths = [0, 1, 4, 10];
+        let heights = [0, 1, 2, 3, 4, 5, 6, 12];
+
+        let check_surface = |resume: &mut Resume, label: &str| {
+            for width in widths {
+                for rows in heights {
+                    let lines = resume.render(width, rows, &theme);
+                    assert!(
+                        lines.len() <= rows,
+                        "{label} ({width}x{rows}) returned {} lines",
+                        lines.len()
+                    );
+                    for (idx, line) in lines.iter().enumerate() {
+                        assert!(
+                            wrap::line_width(line) <= width.max(1),
+                            "{label} ({width}x{rows}) row {idx} overflowed: width={} text={:?}",
+                            wrap::line_width(line),
+                            line_text(line)
+                        );
+                    }
+                    for row in 0..=rows.min(6) {
+                        for col in 0..=width.max(1) {
+                            let _ = resume.mouse(
+                                mouse(MouseEventKind::Down(MouseButton::Left), col, row),
+                                t0,
+                            );
+                            let _ = resume
+                                .mouse(mouse(MouseEventKind::Up(MouseButton::Left), col, row), t0);
+                        }
+                    }
+                }
+            }
+        };
+
+        let mut loading = Resume::new(1, false, "/work/项目🚀".into(), None, REFERENCE);
+        check_surface(&mut loading, "loading");
+
+        let mut empty = picker_with(vec![], None);
+        check_surface(&mut empty, "empty");
+
+        let mut populated = picker_with(
+            vec![
+                summary("cjk1", "/work/中文目录🔥", "修复登录表单 🚀 界面", 5, 120),
+                summary("cjk2", "/elsewhere/测试✨", "编写发布说明 👩‍💻", 30, 240),
+            ],
+            Some((
+                "cjk1",
+                vec![
+                    Part::User("修复中文输入法 🚀 问题".into()),
+                    Part::Assistant(
+                        "已完成验证 ✅\n\n| 字段 | 状态 |\n| --- | --- |\n| 宽字符 | 通过 🎉 |"
+                            .into(),
+                    ),
+                ],
+            )),
+        );
+        populated.all = true;
+        populated.loaded(Loaded::List {
+            all: true,
+            sessions: Ok(vec![
+                summary("cjk1", "/work/中文目录🔥", "修复登录表单 🚀 界面", 5, 120),
+                summary("cjk2", "/elsewhere/测试✨", "编写发布说明 👩‍💻", 30, 240),
+            ]),
+        });
+        populated.error = Some("读取会话失败 ⚠️".into());
+        check_surface(&mut populated, "populated");
+
+        populated.paste("中文🚀");
+        check_surface(&mut populated, "filtered");
+
+        let mut full_loading = picker_with(
+            vec![summary("cjk3", "/work/项目", "加载中测试 🚀", 1, 10)],
+            None,
+        );
+        full_loading.key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
+        check_surface(&mut full_loading, "full-loading");
+
+        full_loading.loaded(Loaded::Preview {
+            path: "/sessions/cjk3.jsonl".into(),
+            parts: Ok(vec![]),
+        });
+        check_surface(&mut full_loading, "full-empty");
+
+        full_loading.loaded(Loaded::Preview {
+            path: "/sessions/cjk3.jsonl".into(),
+            parts: Ok(vec![
+                Part::User("中文提问 👩‍💻".into()),
+                Part::Assistant("回复内容 🎉".into()),
+            ]),
+        });
+        check_surface(&mut full_loading, "full-ready");
     }
 }

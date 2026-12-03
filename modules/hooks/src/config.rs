@@ -224,6 +224,29 @@ pub(crate) fn project_paths(cwd: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+fn validate_handler(
+    path: &Path,
+    event: Event,
+    group_index: usize,
+    handler_index: usize,
+    command: &CommandHook,
+) -> Option<String> {
+    if command.kind != "command" || command.command.trim().is_empty() {
+        return Some(format!(
+            "{}: unsupported or empty hook handler",
+            path.display()
+        ));
+    }
+    if command.asynchronous && command.on_failure == OnFailure::Block {
+        return Some(format!(
+            "{}: {}[{group_index}][{handler_index}]: async: true cannot be combined with onFailure: \"block\"",
+            path.display(),
+            event.wire()
+        ));
+    }
+    None
+}
+
 pub(crate) fn discover(
     cwd: &Path,
     home: &Path,
@@ -284,11 +307,10 @@ pub(crate) fn discover(
                     _ => None,
                 };
                 for (handler_index, command) in group.hooks.iter().enumerate() {
-                    if command.kind != "command" || command.command.trim().is_empty() {
-                        diagnostics.push(format!(
-                            "{}: unsupported or empty hook handler",
-                            path.display()
-                        ));
+                    if let Some(diagnostic) =
+                        validate_handler(&path, event, group_index, handler_index, command)
+                    {
+                        diagnostics.push(diagnostic);
                         continue;
                     }
                     let current_hash = identity(event, pattern, command);

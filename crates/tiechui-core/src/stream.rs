@@ -1,11 +1,124 @@
 use std::collections::BTreeMap;
 
-use tiechui_model::{Content, Message, Role, StreamEvent, ToolCall};
+use tiechui_model::{
+    Content, Message, ReasoningLevel, Role, StopReason, StreamEvent, ToolCall, Usage,
+};
+use tiechui_providers::{ErrorKind, ProviderError};
+use tiechui_session::ModelRef;
+
+use super::loop_guard::{LoopGuard, LoopTrip};
+use super::provider_error;
 
 #[derive(Default)]
 pub(crate) struct Response {
     blocks: BTreeMap<u32, Content>,
     arguments: BTreeMap<u32, String>,
+}
+
+pub(crate) struct AttemptOutput {
+    pub message: Message,
+    pub requested_model: ModelRef,
+    pub origin: ModelRef,
+    pub usage: Usage,
+    pub reasoning: Option<ReasoningLevel>,
+}
+
+pub(crate) enum RequestOutcome {
+    Finished(StopReason),
+    LoopDetected(LoopTrip),
+    BudgetTimeout,
+    Error(ProviderError),
+}
+
+impl RequestOutcome {
+    pub fn is_ok(&self) -> bool {
+        matches!(self, Self::Finished(_))
+    }
+
+    pub fn is_length(&self) -> bool {
+        matches!(self, Self::Finished(StopReason::Length))
+    }
+}
+
+pub(crate) const MAX_PRE_COMMIT_BUFFERED_EVENTS: usize = 2048;
+pub(crate) const MAX_PRE_COMMIT_BUFFERED_BYTES: usize = 256 * 1024;
+
+pub(crate) struct StreamState {
+    pub response: Response,
+    pub guard: LoopGuard,
+    pub origin: ModelRef,
+    pub accounted: Option<(String, Usage)>,
+    pub reported: Option<Usage>,
+    pub buffering_pre_commit: bool,
+    pub buffer_cap_exceeded: bool,
+    pub buffered_bytes: usize,
+    pub buffered_events: Vec<StreamEvent>,
+}
+
+impl StreamState {
+    pub fn new(origin: ModelRef, buffer_pre_commit: bool) -> Self {
+        Self {
+            response: Response::default(),
+            guard: LoopGuard::default(),
+            origin,
+            accounted: None,
+            reported: None,
+            buffering_pre_commit: buffer_pre_commit,
+            buffer_cap_exceeded: false,
+            buffered_bytes: 0,
+            buffered_events: Vec::new(),
+        }
+    }
+
+    pub fn usage(&self) -> Usage {
+        self.accounted
+            .as_ref()
+            .map(|(_, usage)| *usage)
+            .or(self.reported)
+            .unwrap_or_else(partial_usage)
+    }
+}
+
+pub(crate) fn stream_event_buffered_bytes(event: &StreamEvent) -> usize {
+    match event {
+        StreamEvent::ThinkingDelta { delta, .. }
+        | StreamEvent::TextDelta { delta, .. }
+        | StreamEvent::ToolCallArgumentsDelta { delta, .. } => delta.len(),
+        StreamEvent::ToolCallStart { id, name, .. } => id.len() + name.len(),
+        StreamEvent::ContentComplete { content, .. } => match content {
+            Content::Text { text, opaque } => text.len() + opaque.as_ref().map_or(0, |o| o.0.len()),
+            Content::Thinking { text, opaque, .. } => {
+                text.len() + opaque.as_ref().map_or(0, |o| o.0.len())
+            }
+            Content::Image { mime_type, data } => mime_type.len() + data.len(),
+            Content::ToolCall(call) => {
+                call.id.len() + call.name.len() + call.opaque.as_ref().map_or(0, |o| o.0.len())
+            }
+            Content::ToolResult(res) => res.call_id.len(),
+        },
+        StreamEvent::ResponseModel { model } => model.0.len(),
+        StreamEvent::Usage { .. } | StreamEvent::Finish { .. } => 0,
+    }
+}
+
+pub(crate) fn partial_usage() -> Usage {
+    Usage {
+        partial: true,
+        ..Usage::default()
+    }
+}
+
+pub(crate) fn finish_outcome(reason: StopReason) -> RequestOutcome {
+    match reason {
+        StopReason::Cancelled => {
+            RequestOutcome::Error(provider_error(ErrorKind::Cancelled, "request cancelled"))
+        }
+        StopReason::Error => RequestOutcome::Error(provider_error(
+            ErrorKind::InvalidRequest,
+            "provider ended with an error",
+        )),
+        other => RequestOutcome::Finished(other),
+    }
 }
 
 impl Response {

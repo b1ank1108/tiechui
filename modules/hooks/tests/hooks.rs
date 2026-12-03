@@ -9,10 +9,11 @@ use std::time::{Duration, Instant};
 
 use tiechui_module_hooks::{Event, Handler, HooksModule, OnFailure, approve, edit, trust};
 use tiechui_plugin_api::{
-    ApprovalVerdict, BeforeToolCall, CancellationToken, LifecycleContext, LifecycleEvent, Module,
+    ApprovalVerdict, BeforeToolCall, BranchView, CancellationToken, CompactionContext,
+    CompactionOutcome, CompactionPreparation, LifecycleContext, LifecycleEvent, Module,
     ModuleConfig, Registry, ToolContext,
     model::ToolCall,
-    protocol::{InputContent, SessionEpoch, ThreadId, TurnId},
+    protocol::{CompactionReason, InputContent, SessionEpoch, ThreadId, TurnId},
     serde_json::{self, Value, json},
     tools::ExecutionScope,
 };
@@ -961,7 +962,7 @@ async fn shell_free_args_bypass_shell_expansion_and_keep_provider_keys() {
 }
 
 #[tokio::test]
-async fn on_failure_block_denies_guarded_events_but_never_forces_stop_or_compaction() {
+async fn on_failure_block_denies_guarded_events_and_stops_post_tool_stop_and_compaction() {
     let f = Fixture::new();
     let project_hooks = f.cwd.join(".agents/hooks.json");
     f.write(
@@ -1004,24 +1005,611 @@ async fn on_failure_block_denies_guarded_events_but_never_forces_stop_or_compact
         .unwrap();
     assert!(matches!(approval, Some(ApprovalVerdict::Deny(_))));
 
-    for (event, blocked) in [
-        (Event::UserPromptSubmit, true),
-        (Event::Stop, false),
-        (Event::PreCompact, false),
+    for (event, blocked, stopped) in [
+        (Event::UserPromptSubmit, true, false),
+        (Event::PostToolUse, false, true),
+        (Event::Stop, false, true),
+        (Event::PreCompact, false, true),
+        (Event::SessionStart, false, false),
+        (Event::SessionEnd, false, false),
     ] {
-        f.write(
-            &f.home.join("hooks.json"),
-            event,
-            json!([{"type": "command", "command": "python3", "args": ["-c", "print('{broken')"], "onFailure": "block"}]),
-            None,
-        );
+        let handler = if event == Event::SessionEnd {
+            json!({"type": "command", "command": "python3", "args": ["-c", "import sys; sys.exit(1)"], "onFailure": "block"})
+        } else {
+            json!({"type": "command", "command": "python3", "args": ["-c", "print('{broken')"], "onFailure": "block"})
+        };
+        f.write(&f.home.join("hooks.json"), event, json!([handler]), None);
         let outcome = f
             .load(false)
             .dispatch(event, json!({}), None, &f.cwd, CancellationToken::new())
             .await
             .unwrap();
         assert_eq!(outcome.block.is_some(), blocked, "{event:?}");
-        assert!(outcome.stop.is_none(), "{event:?}");
+        assert_eq!(outcome.stop.is_some(), stopped, "{event:?}");
         assert!(!outcome.diagnostics.is_empty(), "{event:?}");
     }
+}
+
+fn compaction_context(f: &Fixture) -> CompactionContext {
+    CompactionContext {
+        lifecycle: f.lifecycle(),
+        branch: BranchView {
+            session_id: "session".into(),
+            leaf: "entry-1".into(),
+            cwd: f.cwd.clone(),
+            parent_session: None,
+            entries: Arc::from([]),
+        },
+        preparation: CompactionPreparation {
+            first_kept_entry_id: "entry-1".into(),
+            messages: vec![],
+            turn_prefix: vec![],
+            previous_summary: None,
+            tokens_before: 100,
+            read_files: vec![],
+            modified_files: vec![],
+        },
+        instructions: None,
+        reason: CompactionReason::Manual,
+        will_retry: false,
+    }
+}
+
+#[tokio::test]
+async fn post_tool_use_on_failure_block_stops_via_before_request_and_preserves_feedback() {
+    let f = Fixture::new();
+    let cases = [
+        (
+            "non-zero exit",
+            json!({"type": "command", "command": "python3", "args": ["-c", "import sys; sys.stderr.write('post-boom'); sys.exit(1)"], "onFailure": "block"}),
+            "post-boom",
+        ),
+        (
+            "timeout",
+            json!({"type": "command", "command": "python3", "args": ["-c", "import time; time.sleep(10)"], "timeout": 1, "onFailure": "block"}),
+            "timed out",
+        ),
+        (
+            "missing binary",
+            json!({"type": "command", "command": "nonexistent_hook_binary_xyz", "args": [], "onFailure": "block"}),
+            "hooks.json",
+        ),
+        (
+            "invalid json",
+            json!({"type": "command", "command": "python3", "args": ["-c", "print('{broken')"], "onFailure": "block"}),
+            "invalid JSON",
+        ),
+        (
+            "unsupported output",
+            json!({"type": "command", "command": "python3", "args": ["-c", "print('{\"suppressOutput\":true}')"], "onFailure": "block"}),
+            "unsupported PostToolUse",
+        ),
+        (
+            "exit 2 without stderr",
+            json!({"type": "command", "command": "python3", "args": ["-c", "import sys; sys.exit(2)"], "onFailure": "block"}),
+            "without a reason on stderr",
+        ),
+    ];
+    for (label, handler, expected_needle) in cases {
+        f.write(
+            &f.home.join("hooks.json"),
+            Event::PostToolUse,
+            json!([handler]),
+            None,
+        );
+        let hooks = f.load(false);
+        let outcome = hooks
+            .dispatch(
+                Event::PostToolUse,
+                json!({}),
+                Some("bash"),
+                &f.cwd,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(outcome.block.is_none(), "{label}");
+        assert!(
+            outcome
+                .stop
+                .as_deref()
+                .is_some_and(|msg| msg.contains(expected_needle)),
+            "{label}: {:?}",
+            outcome.stop
+        );
+    }
+
+    f.write(
+        &f.home.join("hooks.json"),
+        Event::PostToolUse,
+        json!([{"type": "command", "command": "python3", "args": ["-c", "import sys; sys.stderr.write('lint warning'); sys.exit(2)"], "onFailure": "block"}]),
+        None,
+    );
+    let feedback = f
+        .load(false)
+        .dispatch(
+            Event::PostToolUse,
+            json!({}),
+            Some("bash"),
+            &f.cwd,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(feedback.context, vec!["lint warning"]);
+    assert!(feedback.stop.is_none());
+
+    f.write(
+        &f.home.join("hooks.json"),
+        Event::PostToolUse,
+        json!([
+            {"type": "command", "command": "python3", "args": ["-c", "import json, sys; d = json.load(sys.stdin); sys.stderr.write(d['tool_use_id']); sys.exit(1)"], "onFailure": "block"}
+        ]),
+        None,
+    );
+    let hooks = f.load(false);
+    let mut registry = Registry::default();
+    hooks
+        .register(&mut registry, &ModuleConfig::default())
+        .unwrap();
+    let mut first_call = call();
+    first_call.id = "first-stop".into();
+    let mut second_call = call();
+    second_call.id = "second-stop".into();
+    let tool_out = tiechui_plugin_api::ToolOutput::text("ok");
+    assert!(
+        registry.interceptors()[0]
+            .interceptor
+            .after(&first_call, &tool_out, f.ctx())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        registry.interceptors()[0]
+            .interceptor
+            .after(&second_call, &tool_out, f.ctx())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let before_req = registry.lifecycle_interceptors()[0]
+        .on_event(
+            &LifecycleEvent::BeforeRequest,
+            &f.lifecycle(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        before_req
+            .stop
+            .as_deref()
+            .is_some_and(|msg| msg.contains("first-stop")),
+        "{:?}",
+        before_req.stop
+    );
+
+    for handler in [
+        json!({"type": "command", "command": "python3", "args": ["-c", "import sys; sys.exit(1)"]}),
+        json!({"type": "command", "command": "python3", "args": ["-c", "import sys; sys.exit(2)"]}),
+        json!({"type": "command", "command": "python3", "args": ["-c", "print('{broken')"]}),
+    ] {
+        f.write(
+            &f.home.join("hooks.json"),
+            Event::PostToolUse,
+            json!([handler]),
+            None,
+        );
+        let hooks = f.load(false);
+        let mut registry = Registry::default();
+        hooks
+            .register(&mut registry, &ModuleConfig::default())
+            .unwrap();
+        registry.interceptors()[0]
+            .interceptor
+            .after(&call(), &tool_out, f.ctx())
+            .await
+            .unwrap();
+        let before_req = registry.lifecycle_interceptors()[0]
+            .on_event(
+                &LifecycleEvent::BeforeRequest,
+                &f.lifecycle(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(before_req.stop.is_none(), "{:?}", before_req.stop);
+    }
+}
+
+#[tokio::test]
+async fn stop_and_pre_compact_on_failure_block_stop_and_cancel_while_ignore_continues() {
+    let f = Fixture::new();
+
+    for handler in [
+        json!({"type": "command", "command": "python3", "args": ["-c", "import sys; sys.stderr.write('stop-fail'); sys.exit(1)"], "onFailure": "block"}),
+        json!({"type": "command", "command": "python3", "args": ["-c", "import time; time.sleep(10)"], "timeout": 1, "onFailure": "block"}),
+        json!({"type": "command", "command": "nonexistent_hook_binary_xyz", "args": [], "onFailure": "block"}),
+        json!({"type": "command", "command": "python3", "args": ["-c", "import sys; sys.exit(2)"], "onFailure": "block"}),
+    ] {
+        f.write(
+            &f.home.join("hooks.json"),
+            Event::Stop,
+            json!([handler]),
+            None,
+        );
+        let outcome = f
+            .load(false)
+            .dispatch(
+                Event::Stop,
+                json!({}),
+                None,
+                &f.cwd,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(outcome.stop.is_some());
+        assert!(outcome.block.is_none());
+    }
+
+    f.write(
+        &f.home.join("hooks.json"),
+        Event::Stop,
+        json!([{"type": "command", "command": "python3", "args": ["-c", "import sys; sys.exit(1)"]}]),
+        None,
+    );
+    let ignored_stop = f
+        .load(false)
+        .dispatch(
+            Event::Stop,
+            json!({}),
+            None,
+            &f.cwd,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(ignored_stop.stop.is_none() && ignored_stop.block.is_none());
+
+    for handler in [
+        json!({"type": "command", "command": "python3", "args": ["-c", "import sys; sys.stderr.write('compact-fail'); sys.exit(1)"], "onFailure": "block"}),
+        json!({"type": "command", "command": "python3", "args": ["-c", "import time; time.sleep(10)"], "timeout": 1, "onFailure": "block"}),
+        json!({"type": "command", "command": "nonexistent_hook_binary_xyz", "args": [], "onFailure": "block"}),
+        json!({"type": "command", "command": "python3", "args": ["-c", "print('{\"decision\":\"block\",\"reason\":\"no\"}')"], "onFailure": "block"}),
+        json!({"type": "command", "command": "python3", "args": ["-c", "print('{\"continue\":false,\"stopReason\":\"halt-compaction\"}')"]}),
+    ] {
+        f.write(
+            &f.home.join("hooks.json"),
+            Event::PreCompact,
+            json!([handler]),
+            None,
+        );
+        let hooks = f.load(false);
+        let mut registry = Registry::default();
+        hooks
+            .register(&mut registry, &ModuleConfig::default())
+            .unwrap();
+        let outcome = registry.compactors()[0]
+            .before_compact(&compaction_context(&f), CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            CompactionOutcome::Stop(ref reason) if !reason.trim().is_empty()
+        ));
+    }
+
+    f.write(
+        &f.home.join("hooks.json"),
+        Event::PreCompact,
+        json!([{"type": "command", "command": "python3", "args": ["-c", "import sys; sys.exit(1)"]}]),
+        None,
+    );
+    let hooks = f.load(false);
+    let mut registry = Registry::default();
+    hooks
+        .register(&mut registry, &ModuleConfig::default())
+        .unwrap();
+    let outcome = registry.compactors()[0]
+        .before_compact(&compaction_context(&f), CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(matches!(outcome, CompactionOutcome::Continue));
+}
+
+#[tokio::test]
+async fn pending_tool_outcomes_are_scoped_to_turn_and_cleared_on_lifecycle_boundaries() {
+    let f = Fixture::new();
+    std::fs::write(
+        f.home.join("hooks.json"),
+        json!({"hooks": {
+            "PreToolUse": [{"hooks": [{
+                "type": "command",
+                "command": "python3",
+                "args": ["-c", "import json, sys; d = json.load(sys.stdin); print(json.dumps({'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'additionalContext': 'ctx-' + d['turn_id']}}))"]
+            }]}],
+            "PostToolUse": [{"hooks": [{
+                "type": "command",
+                "command": "python3",
+                "args": ["-c", "import json, sys; d = json.load(sys.stdin); sys.stderr.write('stop-' + d['turn_id']); sys.exit(1)"],
+                "onFailure": "block"
+            }]}]
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    let hooks = f.load(false);
+    let mut registry = Registry::default();
+    hooks
+        .register(&mut registry, &ModuleConfig::default())
+        .unwrap();
+    let tool = &registry.interceptors()[0].interceptor;
+    let lifecycle = &registry.lifecycle_interceptors()[0];
+    let tool_out = tiechui_plugin_api::ToolOutput::text("ok");
+
+    let ctx_for = |turn_id: &str| {
+        let mut ctx = f.ctx();
+        ctx.scope.turn_id = TurnId(turn_id.into());
+        ctx
+    };
+    let life_for = |turn_id: &str| {
+        let mut ctx = f.lifecycle();
+        ctx.turn_id = turn_id.into();
+        ctx
+    };
+
+    tool.before(&call(), ctx_for("turn-1")).await.unwrap();
+    tool.after(&call(), &tool_out, ctx_for("turn-1"))
+        .await
+        .unwrap();
+    tool.before(&call(), ctx_for("side-1")).await.unwrap();
+    tool.after(&call(), &tool_out, ctx_for("side-1"))
+        .await
+        .unwrap();
+    tool.before(&call(), ctx_for("turn-2")).await.unwrap();
+    tool.after(&call(), &tool_out, ctx_for("turn-2"))
+        .await
+        .unwrap();
+
+    let mut side_life = life_for("side-1");
+    side_life.transcript_path = None;
+    let side_drain = lifecycle
+        .on_event(
+            &LifecycleEvent::BeforeSideRequest,
+            &side_life,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(side_drain.context, vec!["ctx-side-1"]);
+    assert!(
+        side_drain
+            .stop
+            .as_deref()
+            .is_some_and(|msg| msg.contains("stop-side-1"))
+    );
+
+    let turn2_drain = lifecycle
+        .on_event(
+            &LifecycleEvent::BeforeRequest,
+            &life_for("turn-2"),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(turn2_drain.context, vec!["ctx-turn-2"]);
+    assert!(
+        turn2_drain
+            .stop
+            .as_deref()
+            .is_some_and(|msg| msg.contains("stop-turn-2"))
+    );
+
+    let turn1_preserved = lifecycle
+        .on_event(
+            &LifecycleEvent::BeforeRequest,
+            &life_for("turn-1"),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(turn1_preserved.context, vec!["ctx-turn-1"]);
+    assert!(
+        turn1_preserved
+            .stop
+            .as_deref()
+            .is_some_and(|msg| msg.contains("stop-turn-1")),
+        "{:?}",
+        turn1_preserved.stop
+    );
+
+    tool.before(&call(), ctx_for("turn-1")).await.unwrap();
+    tool.after(&call(), &tool_out, ctx_for("turn-1"))
+        .await
+        .unwrap();
+    tool.before(&call(), ctx_for("side-1")).await.unwrap();
+    tool.after(&call(), &tool_out, ctx_for("side-1"))
+        .await
+        .unwrap();
+    let user_input = LifecycleEvent::UserInput {
+        content: vec![InputContent::Text {
+            text: "steer".into(),
+        }],
+    };
+    lifecycle
+        .on_event(&user_input, &life_for("turn-1"), CancellationToken::new())
+        .await
+        .unwrap();
+    let same_turn = lifecycle
+        .on_event(
+            &LifecycleEvent::BeforeRequest,
+            &life_for("turn-1"),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(same_turn.context, vec!["ctx-turn-1"]);
+    assert!(
+        same_turn
+            .stop
+            .as_deref()
+            .is_some_and(|msg| msg.contains("stop-turn-1")),
+        "{:?}",
+        same_turn.stop
+    );
+
+    tool.before(&call(), ctx_for("turn-1")).await.unwrap();
+    tool.after(&call(), &tool_out, ctx_for("turn-1"))
+        .await
+        .unwrap();
+    lifecycle
+        .on_event(&user_input, &life_for("turn-2"), CancellationToken::new())
+        .await
+        .unwrap();
+    let pruned_turn1 = lifecycle
+        .on_event(
+            &LifecycleEvent::BeforeRequest,
+            &life_for("turn-1"),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(pruned_turn1.context.is_empty() && pruned_turn1.stop.is_none());
+    let kept_side = lifecycle
+        .on_event(
+            &LifecycleEvent::BeforeSideRequest,
+            &side_life,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(kept_side.context, vec!["ctx-side-1"]);
+    assert!(
+        kept_side
+            .stop
+            .as_deref()
+            .is_some_and(|msg| msg.contains("stop-side-1"))
+    );
+
+    tool.before(&call(), ctx_for("turn-1")).await.unwrap();
+    tool.after(&call(), &tool_out, ctx_for("turn-1"))
+        .await
+        .unwrap();
+    tool.before(&call(), ctx_for("side-1")).await.unwrap();
+    tool.after(&call(), &tool_out, ctx_for("side-1"))
+        .await
+        .unwrap();
+    lifecycle
+        .on_event(
+            &LifecycleEvent::BeforeStop {
+                active: false,
+                last_message: Some("done".into()),
+            },
+            &life_for("turn-1"),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let stopped_turn1 = lifecycle
+        .on_event(
+            &LifecycleEvent::BeforeRequest,
+            &life_for("turn-1"),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(stopped_turn1.context.is_empty() && stopped_turn1.stop.is_none());
+    let kept_side_after_stop = lifecycle
+        .on_event(
+            &LifecycleEvent::BeforeSideRequest,
+            &side_life,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(kept_side_after_stop.context, vec!["ctx-side-1"]);
+    assert!(
+        kept_side_after_stop
+            .stop
+            .as_deref()
+            .is_some_and(|msg| msg.contains("stop-side-1"))
+    );
+
+    for boundary in [
+        LifecycleEvent::SessionStart { resumed: false },
+        LifecycleEvent::SessionEnd,
+    ] {
+        tool.before(&call(), ctx_for("turn-1")).await.unwrap();
+        tool.after(&call(), &tool_out, ctx_for("turn-1"))
+            .await
+            .unwrap();
+        tool.before(&call(), ctx_for("side-1")).await.unwrap();
+        tool.after(&call(), &tool_out, ctx_for("side-1"))
+            .await
+            .unwrap();
+        lifecycle
+            .on_event(&boundary, &life_for("turn-1"), CancellationToken::new())
+            .await
+            .unwrap();
+        for turn_id in ["turn-1", "side-1"] {
+            let after_boundary = lifecycle
+                .on_event(
+                    &LifecycleEvent::BeforeRequest,
+                    &life_for(turn_id),
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+            assert!(
+                after_boundary.context.is_empty() && after_boundary.stop.is_none(),
+                "boundary={boundary:?} turn_id={turn_id}: {after_boundary:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn rejects_conflicting_async_and_on_failure_block_at_load_time() {
+    let f = Fixture::new();
+    let project_hooks = f.cwd.join(".agents/hooks.json");
+    std::fs::create_dir_all(project_hooks.parent().unwrap()).unwrap();
+    std::fs::write(
+        &project_hooks,
+        json!({"hooks": {
+            "PostToolUse": [{"hooks": [
+                {"type": "command", "command": "echo bad-post", "async": true, "onFailure": "block"},
+                {"type": "command", "command": "echo good-post", "onFailure": "block"}
+            ]}],
+            "Stop": [{"hooks": [
+                {"type": "command", "command": "echo bad-stop", "async": true, "onFailure": "block"}
+            ]}]
+        }})
+        .to_string(),
+    )
+    .unwrap();
+
+    let loaded = f.load(true);
+    assert_eq!(loaded.hooks().len(), 1, "{:?}", loaded.hooks());
+    assert_eq!(loaded.hooks()[0].command, "echo good-post");
+    assert_eq!(loaded.diagnostics.len(), 2, "{:?}", loaded.diagnostics);
+    for (event_name, diag) in [
+        ("PostToolUse", &loaded.diagnostics[0]),
+        ("Stop", &loaded.diagnostics[1]),
+    ] {
+        assert!(
+            diag.contains(&project_hooks.display().to_string()),
+            "{diag}"
+        );
+        assert!(diag.contains(event_name), "{diag}");
+        assert!(diag.contains("async") && diag.contains("block"), "{diag}");
+    }
+
+    let err = trust(&f.cwd, &f.home, &CancellationToken::new()).unwrap_err();
+    assert!(
+        err.0.contains("PostToolUse") && err.0.contains("Stop"),
+        "{}",
+        err.0
+    );
 }

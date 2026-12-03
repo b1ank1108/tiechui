@@ -1509,7 +1509,7 @@ fn multi_model_actor(
 ) -> (
     tempfile::TempDir,
     SessionActor,
-    mpsc::Sender<Submission>,
+    mpsc::Sender<Box<Submission>>,
     mpsc::UnboundedReceiver<ModelRequest>,
 ) {
     let root = tempfile::tempdir().unwrap();
@@ -1943,7 +1943,7 @@ async fn warm_actor(
 ) -> (
     tempfile::TempDir,
     SessionActor,
-    mpsc::Sender<Submission>,
+    mpsc::Sender<Box<Submission>>,
     mpsc::UnboundedReceiver<ModelRequest>,
 ) {
     let root = tempfile::tempdir().unwrap();
@@ -2079,6 +2079,7 @@ async fn warm_summary_reuses_prefix_forbids_tools_disables_thinking_and_falls_ba
             .compact(CompactionReason::Manual, Some("keep paths".into()), false)
             .await
             .unwrap()
+            .is_compacted()
     );
     let warm_req = rx.recv().await.unwrap();
     assert!(!warm_req.disable_cache);
@@ -2100,6 +2101,7 @@ async fn warm_summary_reuses_prefix_forbids_tools_disables_thinking_and_falls_ba
             .compact(CompactionReason::Manual, None, false)
             .await
             .unwrap()
+            .is_compacted()
     );
     let overflow_warm = rx.recv().await.unwrap();
     assert!(overflow_warm.forbid_tools && !overflow_warm.disable_cache);
@@ -2171,6 +2173,7 @@ async fn warm_summary_falls_back_when_projection_rewrites_prefix() {
             .compact(CompactionReason::Manual, None, false)
             .await
             .unwrap()
+            .is_compacted()
     );
     let summary_req = rx.recv().await.unwrap();
     assert!(summary_req.disable_cache);
@@ -2442,6 +2445,7 @@ async fn warm_summary_handles_uncached_projection_fold_barriers_ambiguous_errors
             .compact(CompactionReason::Manual, None, false)
             .await
             .unwrap()
+            .is_compacted()
     );
     let fallback_miss = rx1.recv().await.unwrap();
     assert!(fallback_miss.disable_cache && fallback_miss.tools.is_empty());
@@ -2475,6 +2479,7 @@ async fn warm_summary_handles_uncached_projection_fold_barriers_ambiguous_errors
             .compact(CompactionReason::Manual, None, false)
             .await
             .unwrap()
+            .is_compacted()
     );
     let fallback_barrier = rx2.recv().await.unwrap();
     assert!(fallback_barrier.disable_cache && fallback_barrier.tools.is_empty());
@@ -2531,6 +2536,7 @@ async fn warm_summary_handles_uncached_projection_fold_barriers_ambiguous_errors
             .compact(CompactionReason::Manual, None, false)
             .await
             .unwrap()
+            .is_compacted()
     );
     let warm_anth_req = rx3.recv().await.unwrap();
     assert!(warm_anth_req.forbid_tools && !warm_anth_req.disable_cache);
@@ -2599,4 +2605,112 @@ async fn reopened_usage_anchor_validates_prefix_and_cross_model_switch_tracks_co
     );
     assert!(actor.is_cache_cold(Instant::now()));
     let _ = path;
+}
+
+#[tokio::test]
+async fn warm_summary_applies_cached_media_verdicts_and_stops_on_terminal_rejection() {
+    let compaction = CompactionConfig {
+        enabled: true,
+        reserve_tokens: 1000,
+        keep_recent_tokens: 10,
+        ..Default::default()
+    };
+
+    // 1. Warm summary applies cached bad-image verdict on its outbound copy while leaving parent store intact.
+    let (_root, mut actor, _sub, mut rx) = warm_actor(
+        vec![
+            cached_answer("first answer", 40, 200),
+            cached_answer("second answer", 40, 220),
+            answer("## Goal\nWarm summary without bad image"),
+        ],
+        compaction.clone(),
+        None,
+        Duration::from_secs(300),
+        20_000,
+        |_| {},
+    )
+    .await;
+    actor.media_cache = Arc::new(media_retry::RejectedMediaCache::new(16));
+    let model = actor.model.clone();
+    actor.media_cache.record_rejected(
+        &model,
+        media_retry::image_fingerprint("image/png", "KNOWN_BAD_WARM_IMG"),
+        "invalid or unreadable image data".into(),
+    );
+
+    append_user_parts(
+        &mut actor,
+        vec![
+            text_content("inspect image ".repeat(20)),
+            Content::Image {
+                mime_type: "image/png".into(),
+                data: "KNOWN_BAD_WARM_IMG".into(),
+            },
+        ],
+    )
+    .await;
+    let _ = run_main_step(&mut actor, &mut rx).await;
+    append_user_turn(&mut actor, &"second detail ".repeat(20)).await;
+    let _ = run_main_step(&mut actor, &mut rx).await;
+
+    assert!(
+        actor
+            .compact(CompactionReason::Manual, None, false)
+            .await
+            .unwrap()
+            .is_compacted()
+    );
+    let warm_req = rx.recv().await.unwrap();
+    assert!(!warm_req.disable_cache, "expected warm summary request");
+    let warm_json = serde_json::to_string(&warm_req.messages).unwrap();
+    assert!(
+        !warm_json.contains("KNOWN_BAD_WARM_IMG"),
+        "warm summary must omit cached-rejected image: {warm_json}"
+    );
+    assert!(warm_json.contains("previously rejected by provider"));
+    let disk = std::fs::read_to_string(actor.store.as_ref().unwrap().path()).unwrap();
+    assert!(
+        disk.contains("KNOWN_BAD_WARM_IMG"),
+        "parent store must preserve original image"
+    );
+
+    // 2. Warm summary hitting a terminal rejection ends compaction immediately without cold fallback.
+    let terminal_err =
+        ProviderError::new(ErrorKind::InvalidRequest, "Project spend limit exceeded")
+            .with_terminal_rejection(tiechui_providers::TerminalRejection::SpendLimit);
+    let (_root2, mut actor2, _sub2, mut rx2) = warm_actor(
+        vec![
+            cached_answer("first answer", 40, 200),
+            cached_answer("second answer", 40, 220),
+            Script {
+                error: Some(terminal_err),
+                steps: VecDeque::new(),
+            },
+        ],
+        compaction,
+        None,
+        Duration::from_secs(300),
+        20_000,
+        |_| {},
+    )
+    .await;
+    append_user_turn(&mut actor2, &"first detail ".repeat(20)).await;
+    let _ = run_main_step(&mut actor2, &mut rx2).await;
+    append_user_turn(&mut actor2, &"second detail ".repeat(20)).await;
+    let _ = run_main_step(&mut actor2, &mut rx2).await;
+
+    let outcome = actor2
+        .compact(CompactionReason::Manual, None, false)
+        .await
+        .unwrap();
+    assert!(
+        !outcome.is_compacted(),
+        "terminal rejection must fail compaction instead of falling back to cold summary"
+    );
+    let warm_failed_req = rx2.recv().await.unwrap();
+    assert!(!warm_failed_req.disable_cache);
+    assert!(
+        rx2.try_recv().is_err(),
+        "terminal rejection in warm summary must not issue a cold-summary request"
+    );
 }

@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 pub use crate::bot_groups::*;
 use crate::{
     ApprovalDecision, ApprovalId, Event, InputContent, Op, RuntimeCapabilities, SubmissionId,
-    ThinkingLevel, ThreadId,
+    ThinkingLevel, ThreadId, TurnId,
 };
 
 pub use crate::bot_worktree::*;
@@ -710,7 +710,7 @@ pub struct SessionRewindResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ProviderEntry {
     pub name: String,
-    /// `anthropic-messages`, `openai-completions` or `openai-responses`.
+    /// `anthropic-messages`, `openai-completions`, `openai-responses` or `google-gemini`.
     pub wire: String,
     pub base_url: Option<String>,
     /// Whether a key is written in the file.
@@ -1172,6 +1172,9 @@ pub struct BtwModelParams {
 pub struct ApprovalParams {
     pub thread_id: ThreadId,
     pub approval_id: ApprovalId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional = nullable))]
+    pub turn_id: Option<TurnId>,
     pub decision: ApprovalDecision,
 }
 

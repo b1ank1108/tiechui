@@ -1,13 +1,14 @@
 use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use tiechui_protocol::{InputDelivery, Op};
+use tiechui_protocol::{ApprovalDecision, InputDelivery, Op};
 
-use super::{App, Armed, BURST_GAP, Exit};
+use super::{App, Armed, Exit};
 use crate::Target;
 use crate::composer::Composer;
 use crate::pager::Pager;
-use crate::prompt;
+use crate::paste_burst::CharDecision;
+use crate::prompt::{self, Prompt};
 use crate::resume;
 use crate::select;
 use crate::status_picker::Outcome as StatusOutcome;
@@ -219,6 +220,47 @@ fn is_ctrl_b(key: KeyEvent) -> bool {
         && !key.modifiers.contains(KeyModifiers::ALT)
 }
 
+fn is_plain_text_modifiers(modifiers: KeyModifiers) -> bool {
+    !modifiers.intersects(
+        KeyModifiers::CONTROL
+            | KeyModifiers::ALT
+            | KeyModifiers::SUPER
+            | KeyModifiers::HYPER
+            | KeyModifiers::META,
+    )
+}
+
+fn is_ctrl_redo(ch: char, alt: bool, shift: bool) -> bool {
+    (shift && matches!(ch, 'z' | 'Z' | 'y' | 'Y')) || (alt && matches!(ch, '-' | '_' | '7'))
+}
+
+fn is_rewind_commit_decision(decision: &ApprovalDecision) -> bool {
+    let ApprovalDecision::Accept {
+        content: Some(value),
+    } = decision
+    else {
+        return false;
+    };
+    matches!(
+        value.get("action").and_then(serde_json::Value::as_str),
+        Some("both" | "conversation" | "code" | "recover")
+    )
+}
+
+fn burst_control_char(key: KeyEvent) -> Option<char> {
+    if key.modifiers.is_empty() {
+        match key.code {
+            KeyCode::Enter => Some('\r'),
+            KeyCode::Tab => Some('\t'),
+            _ => None,
+        }
+    } else if key.code == KeyCode::Char('j') && key.modifiers == KeyModifiers::CONTROL {
+        Some('\n')
+    } else {
+        None
+    }
+}
+
 impl App {
     fn active_panel_rule(&self) -> Option<&'static PanelRule> {
         PANEL_RULES.iter().find(|rule| (rule.is_open)(self))
@@ -246,12 +288,17 @@ impl App {
         self.prompt.is_some() && front.coexists_with(PanelSlot::Prompt)
     }
 
+    pub(super) fn has_inline_popup(&self) -> bool {
+        self.menu.is_some()
+            || self.arg_menu.is_some()
+            || self.mention.is_some()
+            || self.resource_picker.is_some()
+    }
+
     pub(super) fn has_modal_overlay(&self) -> bool {
         PANEL_RULES.iter().any(|rule| (rule.is_flag_set)(self))
             || self.help
-            || self.menu.is_some()
-            || self.mention.is_some()
-            || self.resource_picker.is_some()
+            || self.has_inline_popup()
     }
 
     pub(super) fn blocks_background_turns(&self) -> bool {
@@ -282,8 +329,12 @@ impl App {
         modal: bool,
         selecting: bool,
         key: KeyEvent,
+        now: Instant,
     ) -> bool {
         if modal || selecting || self.goal_status.is_none() {
+            return false;
+        }
+        if self.running() && self.steer_interrupt_guard_active(now) {
             return false;
         }
         if key.code == KeyCode::Esc {
@@ -325,9 +376,12 @@ impl App {
             return Exit::Running;
         }
         if let Some(rule) = self.active_panel_rule() {
+            self.flush_and_clear_paste_burst();
             return (rule.dispatch)(self, key, now);
         }
-        if let KeyRoute::Handled(exit) = self.try_viewport_or_panel_shortcut(key, escape_pending) {
+        if let KeyRoute::Handled(exit) =
+            self.try_viewport_or_panel_shortcut(key, escape_pending, now)
+        {
             return exit;
         }
         if let KeyRoute::Handled(exit) = self.try_burst_key(key, now) {
@@ -462,22 +516,32 @@ impl App {
     }
 
     fn dispatch_prompt_key(&mut self, key: KeyEvent, now: Instant) -> Exit {
-        let Some((approval_id, prompt)) = &mut self.prompt else {
+        let Some((approval_id, turn_id, prompt)) = &mut self.prompt else {
             return Exit::Running;
         };
+        let is_rewind = matches!(prompt, Prompt::Rewind(_));
         let (decision, interrupt) = match prompt.key(key) {
             prompt::Outcome::Open => return Exit::Running,
             prompt::Outcome::Answer(decision) => (decision, false),
             prompt::Outcome::Interrupt(decision) => (decision, true),
         };
         let approval_id = approval_id.clone();
+        let turn_id = turn_id.clone();
+        let discard = is_rewind && is_rewind_commit_decision(&decision);
         self.close_prompt(now);
+        if discard {
+            self.clear_typeahead();
+        }
         self.send(Op::ApprovalResponse {
             approval_id,
+            turn_id: turn_id.clone(),
             decision,
         });
-        if interrupt && let Some(turn_id) = self.turn.clone() {
-            self.send(Op::Interrupt { turn_id });
+        if interrupt
+            && let Some(main_turn) = self.turn.clone()
+            && turn_id.as_ref().is_none_or(|id| id == &main_turn)
+        {
+            self.send(Op::Interrupt { turn_id: main_turn });
         }
         Exit::Running
     }
@@ -513,13 +577,24 @@ impl App {
         Exit::Running
     }
 
-    fn try_viewport_or_panel_shortcut(&mut self, key: KeyEvent, escape_pending: bool) -> KeyRoute {
-        if self.try_main_view_scroll_key(key, escape_pending)
+    fn flush_and_clear_paste_burst(&mut self) {
+        self.flush_paste_burst_immediately();
+        self.paste_burst.clear_window_after_non_char();
+    }
+
+    fn try_viewport_or_panel_shortcut(
+        &mut self,
+        key: KeyEvent,
+        escape_pending: bool,
+        now: Instant,
+    ) -> KeyRoute {
+        if self.try_main_view_scroll_key(key, escape_pending, now)
             || self.try_open_subagents_shortcut(key)
         {
             return KeyRoute::Handled(Exit::Running);
         }
         if self.side.is_some() && crate::btw::switch_key(key) {
+            self.flush_and_clear_paste_burst();
             self.side_visible = true;
             return KeyRoute::Handled(Exit::Running);
         }
@@ -527,21 +602,20 @@ impl App {
     }
 
     fn main_view_scroll_blocked(&self) -> bool {
-        !self.fullscreen
-            || self.menu.is_some()
-            || self.mention.is_some()
-            || self.resource_picker.is_some()
+        !self.fullscreen || self.has_inline_popup()
     }
 
     fn apply_main_view_jump(&mut self, jump: ViewportJump) {
+        self.flush_and_clear_paste_burst();
         self.armed = None;
+        self.jump = None;
         match jump {
             ViewportJump::Top => self.main_view.scroll(isize::MIN),
             ViewportJump::Bottom => self.follow_main_view(),
         }
     }
 
-    fn can_follow_with_key(&self, key: KeyEvent, escape_pending: bool) -> bool {
+    fn can_follow_with_key(&self, key: KeyEvent, escape_pending: bool, now: Instant) -> bool {
         if self.help || self.main_view.following() {
             return false;
         }
@@ -549,10 +623,19 @@ impl App {
             || (key.code == KeyCode::Enter
                 && key.modifiers.is_empty()
                 && !escape_pending
-                && self.composer.is_empty())
+                && self.composer.is_empty()
+                && !self.paste_burst.is_active()
+                && !self
+                    .paste_burst
+                    .newline_should_insert_instead_of_submit(now))
     }
 
-    fn try_main_view_scroll_key(&mut self, key: KeyEvent, escape_pending: bool) -> bool {
+    fn try_main_view_scroll_key(
+        &mut self,
+        key: KeyEvent,
+        escape_pending: bool,
+        now: Instant,
+    ) -> bool {
         if self.main_view_scroll_blocked() {
             return false;
         }
@@ -561,12 +644,16 @@ impl App {
             return true;
         }
         if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
+            self.flush_and_clear_paste_burst();
             self.armed = None;
+            self.jump = None;
             self.main_view.key(key);
             return true;
         }
-        if self.can_follow_with_key(key, escape_pending) {
+        if self.can_follow_with_key(key, escape_pending, now) {
+            self.flush_and_clear_paste_burst();
             self.armed = None;
+            self.jump = None;
             self.follow_main_view();
             return true;
         }
@@ -575,10 +662,12 @@ impl App {
 
     fn try_open_subagents_shortcut(&mut self, key: KeyEvent) -> bool {
         if self.composer.is_empty()
+            && !self.paste_burst.is_active()
             && key.modifiers.contains(KeyModifiers::ALT)
             && matches!(key.code, KeyCode::Left | KeyCode::Right)
             && self.commands.iter().any(|c| c.info.name == "subagents")
         {
+            self.flush_and_clear_paste_burst();
             self.send(Op::RunCommand {
                 name: "subagents".into(),
                 arguments: String::new(),
@@ -589,40 +678,80 @@ impl App {
     }
 
     fn try_burst_key(&mut self, key: KeyEvent, now: Instant) -> KeyRoute {
-        let plain = !key
-            .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
-        let bursting = self
-            .burst
-            .is_some_and(|(last, count)| count >= 2 && now.duration_since(last) < BURST_GAP);
-        if plain && matches!(key.code, KeyCode::Char(_)) {
-            self.record_burst_char(now);
+        if self.jump.is_some() || self.help {
+            self.flush_and_clear_paste_burst();
             return KeyRoute::Pass;
         }
-        if bursting && plain && matches!(key.code, KeyCode::Enter | KeyCode::Tab) {
-            self.apply_burst_whitespace(key.code, now);
-            return KeyRoute::Handled(Exit::Running);
+        self.flush_paste_burst(now);
+        if is_plain_text_modifiers(key.modifiers)
+            && let KeyCode::Char(ch) = key.code
+        {
+            return self.handle_burst_plain_char(ch, now);
         }
-        self.burst = None;
+        if let Some(ctrl_ch) = burst_control_char(key) {
+            return self.handle_burst_control_whitespace(key, ctrl_ch, now);
+        }
+        self.flush_and_clear_paste_burst();
         KeyRoute::Pass
     }
 
-    fn record_burst_char(&mut self, now: Instant) {
-        self.burst = Some(match self.burst {
-            Some((last, count)) if now.duration_since(last) < BURST_GAP => (now, count + 1),
-            _ => (now, 1),
-        });
+    fn take_burst_retro_prefix(&mut self, retro_chars: u16) -> String {
+        self.composer
+            .take_retro_prefix(usize::from(retro_chars))
+            .unwrap_or_default()
     }
 
-    fn apply_burst_whitespace(&mut self, code: KeyCode, now: Instant) {
-        // Inside an unbracketed paste these are text, never submission or queueing.
-        self.burst = self.burst.map(|(_, count)| (now, count));
-        if code == KeyCode::Enter {
-            self.composer.newline();
-        } else {
-            self.composer.insert("    ");
+    fn handle_burst_plain_char(&mut self, ch: char, now: Instant) -> KeyRoute {
+        match self.paste_burst.on_plain_char(now) {
+            None => KeyRoute::Pass,
+            Some(CharDecision::BeginBuffer { retro_chars }) => {
+                let grabbed = self.take_burst_retro_prefix(retro_chars);
+                self.paste_burst.begin_with_retro_grabbed(grabbed, now);
+                self.paste_burst.append_char_to_buffer(ch, now);
+                self.refresh_popups();
+                KeyRoute::Handled(Exit::Running)
+            }
+            Some(CharDecision::BufferAppend) => {
+                self.paste_burst.append_char_to_buffer(ch, now);
+                KeyRoute::Handled(Exit::Running)
+            }
         }
-        self.refresh_mention();
+    }
+
+    fn handle_burst_control_whitespace(
+        &mut self,
+        key: KeyEvent,
+        ctrl_ch: char,
+        now: Instant,
+    ) -> KeyRoute {
+        if self.paste_burst.append_control_char_if_active(ctrl_ch, now) {
+            return KeyRoute::Handled(Exit::Running);
+        }
+        if self.has_inline_popup() && key.code == KeyCode::Tab {
+            self.flush_and_clear_paste_burst();
+            return KeyRoute::Pass;
+        }
+        let recent = self.paste_burst.recent_plain_char_count(now);
+        if recent >= 2 {
+            let grabbed = self.take_burst_retro_prefix(recent);
+            self.paste_burst.begin_with_retro_grabbed(grabbed, now);
+            self.paste_burst.append_control_char_if_active(ctrl_ch, now);
+            self.refresh_popups();
+            return KeyRoute::Handled(Exit::Running);
+        }
+        if key.code == KeyCode::Enter
+            && key.modifiers.is_empty()
+            && self
+                .paste_burst
+                .newline_should_insert_instead_of_submit(now)
+        {
+            self.composer.newline();
+            self.paste_burst.extend_window(now);
+            self.refresh_popups();
+            return KeyRoute::Handled(Exit::Running);
+        }
+        self.flush_and_clear_paste_burst();
+        KeyRoute::Pass
     }
 
     fn dispatch_composer_stage(&mut self, key: KeyEvent, now: Instant) -> Exit {
@@ -634,8 +763,7 @@ impl App {
         if let Some(exit) = self.dispatch_composer_key(key, armed, now) {
             return exit;
         }
-        self.refresh_mention();
-        self.refresh_menu();
+        self.refresh_popups();
         if std::mem::take(&mut self.quit) {
             Exit::Quit
         } else {
@@ -649,9 +777,15 @@ impl App {
         }
         if let Some(exit) = self.menu_key(&key) {
             self.refresh_menu();
+            self.refresh_arg_menu();
+            return KeyRoute::Handled(exit);
+        }
+        if let Some(exit) = self.arg_menu_key(&key) {
+            self.refresh_arg_menu();
             return KeyRoute::Handled(exit);
         }
         if self.mention_key(&key).is_some() {
+            self.refresh_arg_menu();
             return KeyRoute::Handled(Exit::Running);
         }
         if self.dismiss_help(key) {
@@ -685,7 +819,7 @@ impl App {
         now: Instant,
     ) -> Option<Exit> {
         match key.code {
-            KeyCode::Char(ch) => self.dispatch_char_key(ch, key.modifiers, armed),
+            KeyCode::Char(ch) => self.dispatch_char_key(ch, key.modifiers, armed, now),
             KeyCode::Esc | KeyCode::Enter | KeyCode::Tab => {
                 self.dispatch_submit_or_escape(key, armed, now);
                 None
@@ -711,12 +845,19 @@ impl App {
         ch: char,
         modifiers: KeyModifiers,
         armed: Option<Armed>,
+        now: Instant,
     ) -> Option<Exit> {
         if modifiers.contains(KeyModifiers::CONTROL) {
-            return self.dispatch_ctrl_char(ch, modifiers.contains(KeyModifiers::ALT), armed);
+            let alt = modifiers.contains(KeyModifiers::ALT);
+            let shift = modifiers.contains(KeyModifiers::SHIFT);
+            if is_ctrl_redo(ch, alt, shift) {
+                self.composer.redo();
+                return None;
+            }
+            return self.dispatch_ctrl_char(ch, alt, armed, now);
         }
         if modifiers.contains(KeyModifiers::ALT) {
-            self.dispatch_alt_char(ch);
+            self.dispatch_alt_char(ch, modifiers.contains(KeyModifiers::SHIFT));
             return None;
         }
         if ch == '?' && self.composer.is_empty() {
@@ -727,9 +868,15 @@ impl App {
         None
     }
 
-    fn dispatch_ctrl_char(&mut self, ch: char, alt: bool, armed: Option<Armed>) -> Option<Exit> {
+    fn dispatch_ctrl_char(
+        &mut self,
+        ch: char,
+        alt: bool,
+        armed: Option<Armed>,
+        now: Instant,
+    ) -> Option<Exit> {
         match ch {
-            'c' => self.handle_ctrl_c(armed),
+            'c' => self.handle_ctrl_c(armed, now),
             'd' if self.composer.is_empty() => Some(Exit::Quit),
             'd' => {
                 self.composer.delete_forward();
@@ -755,13 +902,15 @@ impl App {
         }
     }
 
-    fn handle_ctrl_c(&mut self, armed: Option<Armed>) -> Option<Exit> {
+    fn handle_ctrl_c(&mut self, armed: Option<Armed>, now: Instant) -> Option<Exit> {
         if !self.composer.is_empty() {
             self.composer.clear();
             self.browsing = None;
             None
         } else if self.running() {
-            self.interrupt();
+            if !self.try_ignore_steer_interrupt(now) {
+                self.interrupt();
+            }
             None
         } else if armed == Some(Armed::Quit) {
             Some(Exit::Quit)
@@ -788,13 +937,15 @@ impl App {
         }
     }
 
-    fn dispatch_alt_char(&mut self, ch: char) {
+    fn dispatch_alt_char(&mut self, ch: char, shift: bool) {
         match ch {
             'b' => self.composer.word_backward(),
             'f' => self.composer.word_forward(),
             'd' => self.composer.delete_word_forward(),
             'y' => self.composer.yank_pop(),
             's' => self.stash(),
+            'Z' => self.composer.redo(),
+            'z' if shift => self.composer.redo(),
             _ => {}
         }
     }
@@ -1168,6 +1319,342 @@ mod tests {
             app.take_submissions()
                 .iter()
                 .any(|submission| matches!(submission.op, Op::InterruptIdle))
+        );
+    }
+
+    fn fast_chars(app: &mut App, text: &str, start: Instant) -> Instant {
+        let mut at = start;
+        for ch in text.chars() {
+            app.key_at(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), at);
+            at += std::time::Duration::from_millis(1);
+        }
+        at
+    }
+
+    fn frame_text(app: &mut App) -> String {
+        app.main_frame()
+            .0
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn unbracketed_multiline_paste_while_scrolled_away_keeps_newline_and_stays_scrolled() {
+        let mut app = scrolled_app("PASTE");
+        let t0 = Instant::now();
+        let after_abc = fast_chars(&mut app, "abc", t0);
+        assert!(app.composer.is_empty());
+        assert!(app.has_pending_paste_burst());
+
+        app.key_at(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), after_abc);
+        assert!(!app.main_view.following());
+        let after_def = fast_chars(
+            &mut app,
+            "def",
+            after_abc + std::time::Duration::from_millis(1),
+        );
+        assert!(!app.main_view.following());
+        assert!(app.take_submissions().is_empty());
+
+        let flush_at = after_def + crate::paste_burst::PasteBurst::recommended_active_flush_delay();
+        assert!(app.flush_paste_burst(flush_at));
+        assert!(!app.main_view.following());
+        assert_eq!(app.composer.text(), "abc\ndef");
+
+        app.composer.clear();
+        app.paste_burst.extend_window(flush_at);
+        app.key_at(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            flush_at + std::time::Duration::from_millis(10),
+        );
+        assert!(!app.main_view.following());
+        assert_eq!(app.composer.text(), "\n");
+    }
+
+    #[test]
+    fn viewport_jump_shortcuts_flush_pending_paste_burst() {
+        let mut app = scrolled_app("JUMP");
+        let t0 = Instant::now();
+        let after_abc = fast_chars(&mut app, "abc", t0);
+        assert!(app.has_pending_paste_burst());
+
+        app.key_at(
+            KeyEvent::new(KeyCode::Char('<'), KeyModifiers::ALT),
+            after_abc,
+        );
+        assert!(!app.has_pending_paste_burst());
+        assert_eq!(app.composer.text(), "abc");
+        assert!(!app.main_view.following());
+
+        app.composer.clear();
+        let t1 = t0 + std::time::Duration::from_secs(1);
+        let after_xyz = fast_chars(&mut app, "xyz", t1);
+        assert!(app.has_pending_paste_burst());
+
+        app.key_at(
+            KeyEvent::new(KeyCode::Char('>'), KeyModifiers::ALT),
+            after_xyz,
+        );
+        assert!(!app.has_pending_paste_burst());
+        assert_eq!(app.composer.text(), "xyz");
+        assert!(app.main_view.following());
+    }
+
+    #[test]
+    fn arg_menu_and_resource_picker_hide_follow_pill_and_esc_closes_popup_without_following() {
+        let mut app = scrolled_app("POPUP");
+        app.event(Event {
+            submission_id: None,
+            thread_id: ThreadId("t1".into()),
+            epoch: SessionEpoch(0),
+            event: EventKind::CommandsUpdated {
+                commands: vec![CommandInfo {
+                    name: "permissions".into(),
+                    description: "Permissions".into(),
+                    argument_hint: None,
+                    kind: Default::default(),
+                }],
+            },
+        });
+        let mut at = Instant::now();
+        for ch in "/permissions ".chars() {
+            at += std::time::Duration::from_millis(50);
+            app.key_at(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), at);
+        }
+        assert!(app.arg_menu.is_some());
+        assert!(!app.follow_pill_visible());
+        assert!(!frame_text(&mut app).contains("Back to bottom"));
+
+        app.key_at(
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            at + std::time::Duration::from_millis(50),
+        );
+        assert!(app.arg_menu.is_none());
+        assert!(!app.main_view.following());
+        assert!(app.follow_pill_visible());
+
+        app.composer.clear();
+        app.resource_picker = Some((app.composer.draft(), ResourceKind::Skill));
+        app.mention = None;
+        assert!(app.has_inline_popup());
+        assert!(!app.follow_pill_visible());
+        assert!(!frame_text(&mut app).contains("Back to bottom"));
+
+        app.key_at(
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            at + std::time::Duration::from_millis(100),
+        );
+        assert!(app.resource_picker.is_none());
+        assert!(!app.main_view.following());
+        assert!(app.follow_pill_visible());
+
+        let frame = app.main_frame().0;
+        let pill_row = frame
+            .iter()
+            .position(|line| {
+                line.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+                    .contains("Back to bottom")
+            })
+            .expect("follow pill visible before burst");
+        let t2 = at + std::time::Duration::from_secs(1);
+        let after_slash = fast_chars(&mut app, "/per", t2);
+        let flush_at =
+            after_slash + crate::paste_burst::PasteBurst::recommended_active_flush_delay();
+        assert!(app.flush_paste_burst(flush_at));
+        assert!(app.menu.is_some());
+        assert!(!app.follow_pill_visible());
+        let click = |kind| crossterm::event::MouseEvent {
+            kind,
+            column: 40,
+            row: pill_row as u16,
+            modifiers: KeyModifiers::NONE,
+        };
+        app.mouse(click(crossterm::event::MouseEventKind::Down(
+            crossterm::event::MouseButton::Left,
+        )));
+        app.mouse(click(crossterm::event::MouseEventKind::Up(
+            crossterm::event::MouseButton::Left,
+        )));
+        assert!(!app.main_view.following());
+    }
+
+    #[test]
+    fn esc_back_to_bottom_preserves_steer_interrupt_guard_and_idle_goal() {
+        let mut app = scrolled_app("STEER");
+        let t0 = Instant::now();
+        app.event_at(
+            Event {
+                submission_id: None,
+                thread_id: ThreadId("t1".into()),
+                epoch: SessionEpoch(0),
+                event: EventKind::TurnStarted {
+                    turn: Turn {
+                        id: TurnId("turn-1".into()),
+                        status: TurnStatus::InProgress,
+                        items: vec![],
+                        started_at: 0,
+                        ended_at: None,
+                        error: None,
+                        model: None,
+                    },
+                },
+            },
+            t0,
+        );
+        app.goal_status = Some("Goal running".into());
+        app.event_at(
+            Event {
+                submission_id: None,
+                thread_id: ThreadId("t1".into()),
+                epoch: SessionEpoch(0),
+                event: EventKind::QueueUpdated {
+                    steering: vec![QueuedInput {
+                        submission_id: SubmissionId("s1".into()),
+                        content: vec![InputContent::Text {
+                            text: "redirect".into(),
+                        }],
+                    }],
+                    follow_up: vec![],
+                },
+            },
+            t0 + std::time::Duration::from_millis(10),
+        );
+        app.event_at(
+            Event {
+                submission_id: None,
+                thread_id: ThreadId("t1".into()),
+                epoch: SessionEpoch(0),
+                event: EventKind::QueueUpdated {
+                    steering: vec![],
+                    follow_up: vec![],
+                },
+            },
+            t0 + std::time::Duration::from_millis(20),
+        );
+        assert!(app.steer_interrupt_guard_active(t0 + std::time::Duration::from_millis(30)));
+        assert!(!app.main_view.following());
+
+        app.key_at(
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            t0 + std::time::Duration::from_millis(30),
+        );
+        assert!(app.main_view.following());
+        assert!(app.take_submissions().is_empty());
+        assert!(
+            app.steer_interrupt_guard_active(t0 + std::time::Duration::from_millis(40)),
+            "Esc back to bottom must not consume steer interrupt guard"
+        );
+
+        app.key_at(
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            t0 + std::time::Duration::from_millis(40),
+        );
+        assert!(app.take_submissions().is_empty());
+        assert_eq!(
+            app.notice.as_deref(),
+            Some("Message received. Ignored one interrupt.")
+        );
+
+        app.key_at(
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            t0 + std::time::Duration::from_millis(60),
+        );
+        let ops: Vec<_> = app.take_submissions().into_iter().map(|s| s.op).collect();
+        assert!(ops.iter().any(|op| matches!(op, Op::InterruptIdle)));
+        assert!(ops.iter().any(|op| matches!(op, Op::Interrupt { .. })));
+    }
+
+    #[test]
+    fn viewport_scroll_and_jump_clear_pending_composer_jump_mode() {
+        let mut app = scrolled_app("CLEARJMP");
+        app.composer.insert("alpha");
+        app.composer.home();
+
+        for (scroll_key, inserted) in [
+            (KeyEvent::new(KeyCode::Char('<'), KeyModifiers::ALT), 'x'),
+            (KeyEvent::new(KeyCode::Char('>'), KeyModifiers::ALT), 'y'),
+            (KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE), 'z'),
+            (KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 'w'),
+        ] {
+            let before = app.composer.text().to_owned();
+            app.key(KeyEvent::new(KeyCode::Char(']'), KeyModifiers::CONTROL));
+            assert!(app.jump.is_some());
+            app.key(scroll_key);
+            assert!(
+                app.jump.is_none(),
+                "scroll key {scroll_key:?} must clear pending Ctrl+] jump state"
+            );
+            app.key(KeyEvent::new(KeyCode::Char(inserted), KeyModifiers::NONE));
+            assert!(
+                app.composer.text().len() == before.len() + 1
+                    && app.composer.text().contains(inserted),
+                "char {inserted:?} after {scroll_key:?} must not be swallowed by Ctrl+]"
+            );
+        }
+    }
+
+    #[test]
+    fn selection_reaching_frozen_bottom_preserves_unseen_activity() {
+        let mut app = scrolled_app("FROZEN");
+        app.event(Event {
+            submission_id: None,
+            thread_id: ThreadId("t1".into()),
+            epoch: SessionEpoch(0),
+            event: EventKind::ItemCompleted {
+                turn_id: TurnId("turn-2".into()),
+                item: Item::Known(KnownItem::AssistantMessage {
+                    id: ItemId("m2".into()),
+                    text: "LATE_UNSEEN_LINE\n".into(),
+                }),
+            },
+        });
+        assert!(frame_text(&mut app).contains("New activity · ↓ Back to bottom · esc"));
+
+        let mouse = |kind, column, row| crossterm::event::MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+        app.mouse(mouse(
+            crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            2,
+            1,
+        ));
+        app.mouse(mouse(
+            crossterm::event::MouseEventKind::Drag(crossterm::event::MouseButton::Left),
+            8,
+            1,
+        ));
+        app.mouse(mouse(
+            crossterm::event::MouseEventKind::Up(crossterm::event::MouseButton::Left),
+            8,
+            1,
+        ));
+        assert!(app.selection.active());
+
+        app.key(KeyEvent::new(KeyCode::End, KeyModifiers::CONTROL));
+        assert!(app.main_view.following());
+        app.key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
+        assert!(!app.main_view.following());
+        app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!app.selection.active());
+        assert!(!app.main_view.following());
+
+        let after = frame_text(&mut app);
+        assert!(
+            after.contains("New activity · ↓ Back to bottom · esc"),
+            "expected unseen activity preserved after selection: {after}"
         );
     }
 }

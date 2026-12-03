@@ -1335,3 +1335,30 @@ fn openai_encodes_multi_block_user_text_as_distinct_blocks() {
         })
     );
 }
+
+#[tokio::test]
+async fn openai_stream_consumes_delta_refusal_as_text_content() {
+    let fixture = concat!(
+        "data: {\"choices\":[{\"delta\":{\"refusal\":\"I cannot help with that.\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let events = collect(fixture).await;
+    assert_eq!(
+        events,
+        vec![
+            Ok(StreamEvent::TextDelta {
+                index: 0,
+                delta: "I cannot help with that.".into(),
+            }),
+            Ok(StreamEvent::ContentComplete {
+                index: 0,
+                content: Content::Text {
+                    text: "I cannot help with that.".into(),
+                    opaque: None,
+                },
+            }),
+            Ok(missing_usage(StopReason::EndTurn)),
+        ]
+    );
+}

@@ -14,6 +14,12 @@ pub(super) enum Request {
     Apply(SessionEffect, oneshot::Sender<Result<(), ToolError>>),
 }
 
+struct SideToolView {
+    visible_names: HashSet<String>,
+    isolated_search: Option<Arc<dyn tiechui_tools::Tool>>,
+    stub_resolver: tool_window::StubResolver,
+}
+
 struct Host {
     tx: mpsc::UnboundedSender<Request>,
     current: std::sync::Mutex<Option<ApprovalId>>,
@@ -23,9 +29,23 @@ struct Host {
     registry: Arc<Registry>,
     scheduler: Arc<ToolScheduler>,
     branch: BranchView,
+    session_path: Option<PathBuf>,
     lifetime: CancellationToken,
+    side_tools: std::sync::Mutex<Option<SideToolView>>,
 }
+fn scope_turn_id(scope: &str) -> String {
+    if scope.starts_with("side-") {
+        scope.to_owned()
+    } else {
+        format!("command-{scope}")
+    }
+}
+
 impl Host {
+    fn is_aborted(&self, cancel: &CancellationToken) -> bool {
+        cancel.is_cancelled() || self.lifetime.is_cancelled()
+    }
+
     fn send(&self, request: Request) -> Result<(), ToolError> {
         let request = match self.epoch {
             Some(epoch) => Request::Scoped(epoch, Box::new(request)),
@@ -55,7 +75,42 @@ impl Drop for Withdraw {
 #[async_trait]
 impl CommandHost for Host {
     fn tool_specs(&self) -> Vec<tiechui_model::ToolSpec> {
-        self.registry.tools().specs()
+        let callable = self.registry.tools().callable();
+        let window = self
+            .model
+            .as_ref()
+            .map(|m| m.model.context_window)
+            .unwrap_or(0);
+        let specs = tool_window::compute_live_specs(
+            &callable,
+            self.registry.presentation(),
+            self.registry.tool_transforms(),
+            window,
+            false,
+        );
+        let enabled = tool_window::has_gateways(&specs);
+        let isolated_search = self.registry.presentation().and_then(|presentation| {
+            presentation.isolated_search_tool(tiechui_plugin_api::PresentationSync {
+                tools: callable.clone(),
+                visible: specs.clone(),
+                enabled,
+            })
+        });
+        let mut side_window = tool_window::ToolWindow::default();
+        side_window.seed_from_inherited_specs(
+            &specs,
+            None,
+            &std::collections::BTreeMap::new(),
+            &callable,
+            None,
+        );
+        let visible_names = specs.iter().map(|spec| spec.name.clone()).collect();
+        *self.side_tools.lock().unwrap_or_else(|e| e.into_inner()) = Some(SideToolView {
+            visible_names,
+            isolated_search,
+            stub_resolver: side_window.stub_resolver(),
+        });
+        specs
     }
     async fn execute_tool(
         &self,
@@ -63,19 +118,40 @@ impl CommandHost for Host {
         mut call: ToolCall,
         cancel: CancellationToken,
     ) -> Result<ToolOutput, ToolError> {
-        if cancel.is_cancelled() || self.lifetime.is_cancelled() {
+        if self.is_aborted(&cancel) {
             return Err(ToolError("Operation aborted".into()));
         }
         call.id = format!("command-{scope}-{}", call.id);
+        let (tool_override, stub_resolver) = {
+            let guard = self.side_tools.lock().unwrap_or_else(|e| e.into_inner());
+            match guard.as_ref() {
+                Some(view) => {
+                    let override_tool = (call.name == "tool_search")
+                        .then(|| view.isolated_search.clone())
+                        .flatten();
+                    (override_tool, Some(view.stub_resolver.clone()))
+                }
+                None => (None, None),
+            }
+        };
         let tx = self.tx.clone();
         let epoch = self.epoch;
+        let base_invoker = interception::Invoker {
+            registry: self.registry.clone(),
+            scheduler: self.scheduler.clone(),
+            model: None,
+            providers: Default::default(),
+            session_path: self.session_path.clone(),
+        };
+        let invoker: Arc<dyn tiechui_tools::ToolInvoker> = match &stub_resolver {
+            Some(resolver) => Arc::new(interception::SessionInvoker {
+                inner: base_invoker,
+                stub_resolver: resolver.clone(),
+            }),
+            None => Arc::new(base_invoker),
+        };
         let ctx = ToolContext {
-            invoker: Some(Arc::new(interception::Invoker {
-                registry: self.registry.clone(),
-                scheduler: self.scheduler.clone(),
-                model: None,
-                providers: Default::default(),
-            })),
+            invoker: Some(invoker),
             branch: Arc::new(self.branch.entries.to_vec()),
             parent_session: self.branch.parent_session.clone(),
             cwd: self.branch.cwd.clone(),
@@ -100,11 +176,18 @@ impl CommandHost for Host {
             epoch: self.epoch.unwrap_or(SessionEpoch(0)),
             scope: ExecutionScope {
                 thread_id: ThreadId(self.branch.session_id.clone()),
-                turn_id: TurnId(format!("command-{scope}")),
+                turn_id: TurnId(scope_turn_id(scope)),
             },
             origin: Default::default(),
         };
-        let execution = interception::execute_call(&self.registry, &self.scheduler, call, ctx);
+        let execution = interception::execute_call_with_override(
+            &self.registry,
+            &self.scheduler,
+            stub_resolver.as_ref(),
+            tool_override,
+            call,
+            ctx,
+        );
         tokio::pin!(execution);
         tokio::select! {
             biased;
@@ -125,11 +208,18 @@ impl CommandHost for Host {
         request: ModelRequest,
         cancel: CancellationToken,
     ) -> Result<tiechui_plugin_api::ModelStream, ToolError> {
-        if request
-            .tools
-            .iter()
-            .any(|spec| self.registry.tools().get(&spec.name).is_none())
-        {
+        let side_known = self
+            .side_tools
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|view| view.visible_names.clone());
+        if request.tools.iter().any(|spec| {
+            self.registry.tools().get(&spec.name).is_none()
+                && !side_known
+                    .as_ref()
+                    .is_some_and(|known| known.contains(&spec.name))
+        }) {
             return Err(ToolError("Unknown command tool".into()));
         }
         let name = request.model.0.split('/').next().unwrap_or_default();
@@ -159,6 +249,41 @@ impl CommandHost for Host {
             .boxed())
     }
 
+    async fn before_request(
+        &self,
+        scope: &str,
+        cancel: CancellationToken,
+    ) -> Result<tiechui_plugin_api::LifecycleOutcome, ToolError> {
+        if self.is_aborted(&cancel) {
+            return Err(ToolError("Operation aborted".into()));
+        }
+        let ctx = tiechui_plugin_api::LifecycleContext {
+            session_id: self.branch.session_id.clone(),
+            turn_id: scope_turn_id(scope),
+            cwd: self.branch.cwd.clone(),
+            transcript_path: None,
+            model: self
+                .model
+                .as_ref()
+                .map(|m| m.model.id.clone())
+                .unwrap_or_default(),
+        };
+        let mut merged = tiechui_plugin_api::LifecycleOutcome::default();
+        for interceptor in self.registry.lifecycle_interceptors() {
+            if self.is_aborted(&cancel) {
+                return Err(ToolError("Operation aborted".into()));
+            }
+            let out = interceptor
+                .on_event(&LifecycleEvent::BeforeSideRequest, &ctx, cancel.clone())
+                .await?;
+            merged.context.extend(out.context);
+            merged.diagnostics.extend(out.diagnostics);
+            merged.stop = merged.stop.or(out.stop);
+            merged.block = merged.block.or(out.block);
+        }
+        Ok(merged)
+    }
+
     async fn ask(
         &self,
         request: ApprovalRequest,
@@ -174,6 +299,8 @@ impl CommandHost for Host {
         self.send(Request::Prompt(interactions::Message::Ask(Box::new(
             interactions::Prompt {
                 id: id.clone(),
+                turn_id: None,
+                bind_active_turn: false,
                 request,
                 reply,
             },
@@ -352,6 +479,17 @@ impl SessionActor {
         Ok(())
     }
 
+    fn update_prompt(&mut self, id: ApprovalId, request: ApprovalRequest) {
+        self.prompts.update(&id, request.clone());
+        if let Some(head) = self.prompts.head().filter(|prompt| prompt.id == id) {
+            self.emit(EventKind::ApprovalRequested {
+                turn_id: head.turn_id.clone(),
+                approval_id: id,
+                request,
+            });
+        }
+    }
+
     pub(super) async fn command_request(&mut self, request: Request) {
         let Request::Scoped(epoch, request) = request else {
             return;
@@ -363,17 +501,8 @@ impl SessionActor {
             Request::Apply(effect, reply) => {
                 let _ = reply.send(self.effect(effect).await.map_err(ToolError));
             }
-            Request::Prompt(message) => self.interaction(Some(message)),
-            Request::Update(id, request) => {
-                self.prompts.update(&id, request.clone());
-                if self.shown().as_ref() == Some(&id) {
-                    self.emit(EventKind::ApprovalRequested {
-                        turn_id: None,
-                        approval_id: id,
-                        request,
-                    });
-                }
-            }
+            Request::Prompt(message) => self.enqueue_prompt(message),
+            Request::Update(id, request) => self.update_prompt(id, request),
             Request::Finished(name, result) => match result {
                 Ok(text) => self.emit(EventKind::CommandOutput { name, text }),
                 Err(error) => self.emit(EventKind::Error { message: error.0 }),
@@ -442,6 +571,7 @@ impl SessionActor {
                 .map(|model| self.model_info(&model))
                 .collect(),
         };
+        let session_path = Some(store.path().to_path_buf());
         let host = Arc::new(Host {
             tx: self.commands_tx.clone(),
             current: std::sync::Mutex::new(None),
@@ -451,7 +581,9 @@ impl SessionActor {
             registry: self.registry.clone(),
             scheduler: self.scheduler.clone(),
             branch: self.branch_view().map_err(ToolError)?,
+            session_path,
             lifetime: self.command_cancel.clone(),
+            side_tools: std::sync::Mutex::new(None),
         });
         let session = CommandSession {
             branch: branch.clone(),
@@ -498,6 +630,7 @@ impl SessionActor {
             ));
         }
         let branch = self.branch_view().map_err(ToolError)?;
+        let session_path = self.store().ok().map(|store| store.path().to_path_buf());
         let (tx, mut rx) = mpsc::unbounded_channel();
         let session = CommandSession {
             branch: branch.clone(),
@@ -510,7 +643,9 @@ impl SessionActor {
                 registry: self.registry.clone(),
                 scheduler: self.scheduler.clone(),
                 branch,
+                session_path,
                 lifetime: self.command_cancel.clone(),
+                side_tools: std::sync::Mutex::new(None),
             }),
         };
         let cancel = self.shutdown.child_token();
@@ -528,29 +663,50 @@ impl SessionActor {
                             interactions::Message::Ask(prompt) => { owned.insert(prompt.id.clone()); }
                             interactions::Message::Withdraw(id) => { owned.remove(id); }
                         }
-                        self.interaction(Some(message));
+                        self.enqueue_prompt(message);
                     }
-                    Some(Request::Update(id, request)) => {
-                        self.prompts.update(&id, request.clone());
-                        if self.shown().as_ref() == Some(&id) {
-                            self.emit(EventKind::ApprovalRequested { turn_id: None, approval_id: id, request });
-                        }
-                    }
+                    Some(Request::Update(id, request)) => self.update_prompt(id, request),
                     Some(Request::Apply(effect, reply)) => { let _ = reply.send(self.effect(effect).await.map_err(ToolError)); }
                     None => break Err(ToolError("Command closed".into())),
                 },
                 Some(request) = self.commands_rx.recv() => self.command_request(request).await,
                 message = interactions::next(&mut self.inbox) => self.interaction(message),
                 submission = self.ops.recv() => match submission {
-                    Some(submission) if self.accepts(&submission) => match submission.op {
-                        Op::ApprovalResponse { approval_id, decision } => {
-                            let shown = self.shown(); self.prompts.answer(&approval_id, decision); self.publish_prompts(shown);
+                    Some(submission) => {
+                        let submission = *submission;
+                        if !self.accepts(&submission) {
+                            self.events
+                                .resolve_receipt(&submission.id, SubmissionReceipt::EpochMismatch);
+                        } else {
+                            match submission.op {
+                                Op::ApprovalResponse {
+                                    approval_id,
+                                    turn_id,
+                                    decision,
+                                } => {
+                                    self.events
+                                        .resolve_receipt(&submission.id, SubmissionReceipt::Accepted);
+                                    self.answer_prompt(&approval_id, turn_id.as_ref(), decision);
+                                }
+                                Op::InputState { blocked } => {
+                                    self.events
+                                        .resolve_receipt(&submission.id, SubmissionReceipt::Accepted);
+                                    self.input_blocked = blocked;
+                                }
+                                _ => {
+                                    const BLOCKED: &str = "Finish or cancel the open command before sending input or changing the session.";
+                                    self.events.resolve_receipt(
+                                        &submission.id,
+                                        SubmissionReceipt::Rejected(BLOCKED),
+                                    );
+                                    self.emit(EventKind::Error {
+                                        message: BLOCKED.into(),
+                                    });
+                                }
+                            }
                         }
-                        Op::InputState { blocked } => self.input_blocked = blocked,
-                        _ => self.emit(EventKind::Error { message: "Finish or cancel the open command before sending input or changing the session.".into() }),
-                    },
+                    }
                     None => { cancel.cancel(); self.closing = true; break Err(ToolError("Session closed".into())); }
-                    _ => {}
                 },
                 result = &mut work => break result,
             }

@@ -56,11 +56,15 @@ pub struct PermissionRule {
 
 impl PermissionRule {
     pub fn validate(&self) -> Result<(), &'static str> {
+        self.validate_field().map_err(|(_, message)| message)
+    }
+
+    pub(crate) fn validate_field(&self) -> Result<(), (&'static str, &'static str)> {
         if self.surface.is_empty()
             || self.surface.trim() != self.surface
             || self.surface.chars().any(|c| c < ' ')
         {
-            return Err("surface must be a nonempty name");
+            return Err(("surface", "surface must be a nonempty name"));
         }
         if ["path_", "external_directory_"]
             .iter()
@@ -70,18 +74,18 @@ impl PermissionRule {
                 "path_read" | "path_write" | "external_directory_read" | "external_directory_write"
             )
         {
-            return Err("surface has an unknown path direction");
+            return Err(("surface", "surface has an unknown path direction"));
         }
         if self.pattern.is_empty() || self.pattern.chars().any(|c| c < ' ') {
-            return Err("pattern must be a nonempty pattern");
+            return Err(("pattern", "pattern must be a nonempty pattern"));
         }
         if self.surface == "*" && self.pattern != "*" {
-            return Err("the universal surface requires pattern = \"*\"");
+            return Err(("pattern", "the universal surface requires pattern = \"*\""));
         }
         if let Some(reason) = &self.reason
             && (self.action != PermissionAction::Deny || reason.trim().is_empty())
         {
-            return Err("reason requires a deny rule and nonempty text");
+            return Err(("reason", "reason requires a deny rule and nonempty text"));
         }
         Ok(())
     }

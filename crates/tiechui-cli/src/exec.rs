@@ -169,6 +169,7 @@ pub(crate) enum Open {
 pub(crate) struct Prepared {
     pub handle: SessionHandle,
     pub subprocesses: crate::prepare::SessionSubprocesses,
+    pub mcp_hot: Option<crate::prepare::McpHotReload>,
     /// The session's thread id.
     pub id: String,
     pub tui: tiechui_config::TuiConfig,
@@ -485,12 +486,12 @@ async fn submit(
 ) -> Result<(), Failure> {
     handle
         .submissions
-        .send(Submission {
+        .send(Box::new(Submission {
             id: SubmissionId("exec".into()),
             thread_id: thread.clone(),
             epoch,
             op,
-        })
+        }))
         .await
         .map_err(runtime_error)
 }

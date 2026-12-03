@@ -187,7 +187,14 @@ async fn queued_user_input_precedes_continuation_after_a_fully_settled_turn() {
         tool("get_goal", json!({})),
         Script {
             error: None,
-            steps: VecDeque::from([Step::Wait(wait), Step::Event(finish(StopReason::EndTurn))]),
+            steps: VecDeque::from([
+                Step::Wait(wait),
+                Step::Event(StreamEvent::TextDelta {
+                    index: 0,
+                    delta: "ok".into(),
+                }),
+                Step::Event(finish(StopReason::EndTurn)),
+            ]),
         },
         answer("queued input"),
         answer("defer"),
@@ -363,6 +370,7 @@ async fn main_questions_block_idle_work_until_answered() {
     quiet(&mut h).await;
     h.send(Op::ApprovalResponse {
         approval_id,
+        turn_id: None,
         decision: ApprovalDecision::Cancel,
     })
     .await;
@@ -427,7 +435,14 @@ async fn pause_command_during_execution_settles_time_without_cancelling_the_curr
     let (release, wait) = oneshot::channel();
     let mut h = harness(vec![Script {
         error: None,
-        steps: VecDeque::from([Step::Wait(wait), Step::Event(finish(StopReason::EndTurn))]),
+        steps: VecDeque::from([
+            Step::Wait(wait),
+            Step::Event(StreamEvent::TextDelta {
+                index: 0,
+                delta: "ok".into(),
+            }),
+            Step::Event(finish(StopReason::EndTurn)),
+        ]),
     }])
     .await;
     command(&mut h, "task").await;
@@ -476,6 +491,7 @@ async fn rewind_preview_freezes_without_mutation_and_confirmation_pauses_old_goa
     h.send(Op::InputState { blocked: true }).await;
     h.send(Op::ApprovalResponse {
         approval_id: id,
+        turn_id: None,
         decision: ApprovalDecision::Cancel,
     })
     .await;
@@ -493,6 +509,7 @@ async fn rewind_preview_freezes_without_mutation_and_confirmation_pauses_old_goa
     let row = &panel.rows[0];
     h.send(Op::ApprovalResponse {
         approval_id: id,
+        turn_id: None,
         decision: ApprovalDecision::Accept {
             content: Some(
                 json!({"action": "preview","session_id":row.session_id,"entry_id":row.entry_id}),
@@ -501,7 +518,14 @@ async fn rewind_preview_freezes_without_mutation_and_confirmation_pauses_old_goa
     })
     .await;
     let (approval_id, _) = rewind_panel(&mut h, RewindPage::Actions).await;
-    h.send(Op::ApprovalResponse { approval_id, decision: ApprovalDecision::Accept { content: Some(json!({"action":"conversation","session_id":row.session_id,"entry_id":row.entry_id})) } }).await;
+    h.send(Op::ApprovalResponse {
+        approval_id,
+        turn_id: None,
+        decision: ApprovalDecision::Accept {
+            content: Some(json!({"action":"conversation","session_id":row.session_id,"entry_id":row.entry_id})),
+        },
+    })
+    .await;
     h.epoch = h
         .until(|e| matches!(e, EventKind::CommandOutput { name, .. } if name == "rewind"))
         .await
@@ -745,6 +769,40 @@ async fn default_session_budget_allows_unlimited_tool_steps() {
     h.stop().await;
 }
 
+fn has_budget_exceeded(h: &Harness, needle: &str) -> bool {
+    h.seen.iter().any(|e| {
+        matches!(
+            &e.event,
+            EventKind::Extension { name, data }
+                if name == "session.budget_exceeded"
+                    && data["reason"]
+                        .as_str()
+                        .is_some_and(|r| r.contains(needle))
+        )
+    })
+}
+
+fn has_assistant_text(h: &Harness, predicate: impl Fn(&str) -> bool) -> bool {
+    h.seen.iter().any(|e| {
+        matches!(
+            &e.event,
+            EventKind::ItemCompleted {
+                item: Item::Known(KnownItem::AssistantMessage { text, .. }),
+                ..
+            } if predicate(text)
+        )
+    })
+}
+
+fn assert_wrap_up_request(wrap_up: &ModelRequest, baseline: &ModelRequest) {
+    assert!(
+        !wrap_up.tools.is_empty(),
+        "wrap-up step must keep tools in wire payload for provider tool_choice=none and prompt cache"
+    );
+    assert_eq!(wrap_up.tools, baseline.tools);
+    assert!(wrap_up.forbid_tools, "wrap-up step must forbid tools");
+}
+
 #[tokio::test]
 async fn max_tool_steps_stops_gracefully_pauses_active_goal_and_allows_resume() {
     let mut h = budget_harness(
@@ -762,27 +820,18 @@ async fn max_tool_steps_stops_gracefully_pauses_active_goal_and_allows_resume() 
     command(&mut h, "finish multi-step work").await;
     let initial = state(&h).await;
     let goal_id = initial["goal"]["id"].as_str().unwrap().to_owned();
-    h.request().await;
-    h.request().await;
+    let req1 = h.request().await;
+    let req2 = h.request().await;
     h.end(TurnStatus::Completed).await;
     quiet(&mut h).await;
 
-    assert_eq!(h.tool.runs.load(Ordering::SeqCst), 2);
-    assert!(h.seen.iter().any(|e| matches!(
-        &e.event,
-        EventKind::Extension { name, data }
-            if name == "session.budget_exceeded"
-                && data["reason"]
-                    .as_str()
-                    .is_some_and(|r| r.contains("session.max_tool_steps (2/2)"))
-    )));
-    assert!(h.seen.iter().any(|e| matches!(
-        &e.event,
-        EventKind::ItemCompleted {
-            item: Item::Known(KnownItem::AssistantMessage { text, .. }),
-            ..
-        } if text.contains("session.max_tool_steps (2/2)")
-    )));
+    assert!(!req1.tools.is_empty() && !req1.forbid_tools);
+    assert_wrap_up_request(&req2, &req1);
+    assert_eq!(h.tool.runs.load(Ordering::SeqCst), 1);
+    assert!(has_budget_exceeded(&h, "session.max_tool_steps (2/2)"));
+    assert!(has_assistant_text(&h, |text| {
+        text.contains("session.max_tool_steps (2/2)")
+    }));
 
     let paused = state(&h).await;
     assert_eq!(paused["goal"]["id"], goal_id);
@@ -819,14 +868,294 @@ async fn max_turn_duration_sec_stops_tool_loop_gracefully_and_pauses_goal() {
     quiet(&mut h).await;
 
     assert_eq!(h.tool.runs.load(Ordering::SeqCst), 1);
-    assert!(h.seen.iter().any(|e| matches!(
-        &e.event,
-        EventKind::Extension { name, data }
-            if name == "session.budget_exceeded"
-                && data["reason"]
-                    .as_str()
-                    .is_some_and(|r| r.contains("session.max_turn_duration_sec"))
-    )));
+    assert!(has_budget_exceeded(&h, "session.max_turn_duration_sec"));
+    assert_eq!(state(&h).await["goal"]["status"], "paused");
+    h.valid_transcript().await;
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn max_tool_steps_three_injects_wrap_up_prompt_disables_tools_and_returns_summary() {
+    let mut h = budget_harness(
+        vec![
+            reply(vec![call("s1")]),
+            reply(vec![call("s2")]),
+            answer("Graceful wrap-up summary after two tool steps."),
+        ],
+        tiechui_plugin_api::SessionBudgetConfig {
+            max_tool_steps: Some(3),
+            max_turn_duration_sec: None,
+        },
+    )
+    .await;
+    h.input("do bounded work", InputDelivery::FollowUp).await;
+    let req1 = h.request().await;
+    let req2 = h.request().await;
+    let req3 = h.request().await;
+    h.end(TurnStatus::Completed).await;
+    quiet(&mut h).await;
+
+    assert!(!req1.tools.is_empty() && !req1.forbid_tools);
+    assert!(!req2.tools.is_empty() && !req2.forbid_tools);
+    assert_wrap_up_request(&req3, &req1);
+    assert!(
+        req3.temporary_tail >= 1,
+        "wrap-up prompt must be in ephemeral tail"
+    );
+    let req3_users = users(&req3);
+    assert!(
+        req3_users
+            .last()
+            .is_some_and(|text| text.contains("2/3") && text.to_lowercase().contains("summar")),
+        "expected wrap-up instruction in final user context, got: {req3_users:?}"
+    );
+
+    assert_eq!(h.tool.runs.load(Ordering::SeqCst), 2);
+    assert!(has_assistant_text(&h, |text| {
+        text == "Graceful wrap-up summary after two tool steps."
+    }));
+    assert!(!has_assistant_text(&h, |text| {
+        text.contains("Stopped tool loop after reaching")
+    }));
+    let disk = std::fs::read_to_string(&h.path).unwrap();
+    assert!(
+        !disk.contains("Tool calling is now disabled"),
+        "ephemeral wrap-up prompt must not pollute persisted transcript"
+    );
+    h.valid_transcript().await;
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn max_tool_steps_wrap_up_pauses_active_goal_without_truncation_or_continuation_loop() {
+    let mut h = budget_harness(
+        vec![
+            reply(vec![call("s1")]),
+            reply(vec![call("s2")]),
+            answer("Goal progress summary before pause."),
+            answer("Resumed goal step."),
+        ],
+        tiechui_plugin_api::SessionBudgetConfig {
+            max_tool_steps: Some(3),
+            max_turn_duration_sec: None,
+        },
+    )
+    .await;
+    command(&mut h, "finish long goal").await;
+    let goal_id = state(&h).await["goal"]["id"].as_str().unwrap().to_owned();
+    let req1 = h.request().await;
+    let _req2 = h.request().await;
+    let req3 = h.request().await;
+    h.end(TurnStatus::Completed).await;
+    quiet(&mut h).await;
+
+    assert_wrap_up_request(&req3, &req1);
+    assert_eq!(h.tool.runs.load(Ordering::SeqCst), 2);
+    assert!(has_assistant_text(&h, |text| {
+        text == "Goal progress summary before pause."
+    }));
+    assert!(!has_assistant_text(&h, |text| {
+        text.contains("Stopped tool loop after reaching")
+    }));
+    let paused = state(&h).await;
+    assert_eq!(paused["goal"]["id"], goal_id);
+    assert_eq!(paused["goal"]["status"], "paused");
+
+    command(&mut h, "resume").await;
+    h.request().await;
+    h.end(TurnStatus::Completed).await;
+    assert_eq!(state(&h).await["goal"]["status"], "active");
+    h.valid_transcript().await;
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn max_tool_steps_wrap_up_stops_before_stop_hook_from_looping() {
+    struct AlwaysBlockStop;
+    #[async_trait]
+    impl tiechui_plugin_api::LifecycleInterceptor for AlwaysBlockStop {
+        async fn on_event(
+            &self,
+            event: &tiechui_plugin_api::LifecycleEvent,
+            _: &tiechui_plugin_api::LifecycleContext,
+            _: CancellationToken,
+        ) -> Result<tiechui_plugin_api::LifecycleOutcome, ToolError> {
+            if matches!(event, tiechui_plugin_api::LifecycleEvent::BeforeStop { .. }) {
+                return Ok(tiechui_plugin_api::LifecycleOutcome {
+                    block: Some("keep going forever".into()),
+                    ..Default::default()
+                });
+            }
+            Ok(Default::default())
+        }
+    }
+
+    let mut h = Harness::with_session_budget(
+        vec![
+            reply(vec![call("s1")]),
+            reply(vec![call("s2")]),
+            answer("Wrapped up summary"),
+            answer("must never be called"),
+        ],
+        Arc::new(BoundedRetry {
+            max_retries: 0,
+            ..Default::default()
+        }),
+        |r| {
+            tiechui_module_goal::GoalModule
+                .register(r, &ModuleConfig::default())
+                .unwrap();
+            r.register_lifecycle_interceptor(Arc::new(AlwaysBlockStop));
+        },
+        tiechui_plugin_api::SessionBudgetConfig {
+            max_tool_steps: Some(3),
+            max_turn_duration_sec: None,
+        },
+    )
+    .await;
+    command(&mut h, "goal with blocking stop hook").await;
+    let req1 = h.request().await;
+    h.request().await;
+    let req3 = h.request().await;
+    h.end(TurnStatus::Completed).await;
+    quiet(&mut h).await;
+
+    assert_wrap_up_request(&req3, &req1);
+    assert_eq!(h.tool.runs.load(Ordering::SeqCst), 2);
+    assert_eq!(state(&h).await["goal"]["status"], "paused");
+    h.valid_transcript().await;
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn max_tool_steps_one_hits_hard_cap_without_wrap_up_step() {
+    let mut h = budget_harness(
+        vec![reply(vec![call("s1")]), answer("should not run")],
+        tiechui_plugin_api::SessionBudgetConfig {
+            max_tool_steps: Some(1),
+            max_turn_duration_sec: None,
+        },
+    )
+    .await;
+    command(&mut h, "single step budget").await;
+    let req1 = h.request().await;
+    h.end(TurnStatus::Completed).await;
+    quiet(&mut h).await;
+
+    assert!(!req1.tools.is_empty() && !req1.forbid_tools);
+    assert_eq!(h.tool.runs.load(Ordering::SeqCst), 1);
+    assert!(has_budget_exceeded(&h, "session.max_tool_steps (1/1)"));
+    assert_eq!(state(&h).await["goal"]["status"], "paused");
+    h.valid_transcript().await;
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn wrap_up_request_timeout_settles_via_stop_for_budget_without_wrapped_up() {
+    let (_hold_tx, hold_rx) = oneshot::channel::<()>();
+    let hanging_wrap_up = Script {
+        error: None,
+        steps: VecDeque::from([
+            Step::Wait(hold_rx),
+            Step::Event(StreamEvent::TextDelta {
+                index: 0,
+                delta: "late summary".into(),
+            }),
+            Step::Event(StreamEvent::Finish {
+                reason: StopReason::EndTurn,
+                usage: Usage::default(),
+            }),
+        ]),
+    };
+    let mut h = budget_harness(
+        vec![reply(vec![call("s1")]), hanging_wrap_up],
+        tiechui_plugin_api::SessionBudgetConfig {
+            max_tool_steps: Some(2),
+            max_turn_duration_sec: Some(1),
+        },
+    )
+    .await;
+    command(&mut h, "wrap up with deadline").await;
+    let req1 = h.request().await;
+    let req2 = h.request().await;
+    tokio::time::timeout(Duration::from_secs(3), h.end(TurnStatus::Completed))
+        .await
+        .expect("wrap-up request must abort on unified turn deadline");
+    quiet(&mut h).await;
+
+    assert_wrap_up_request(&req2, &req1);
+    assert_eq!(h.tool.runs.load(Ordering::SeqCst), 1);
+    assert!(has_budget_exceeded(&h, "session.max_turn_duration_sec"));
+    let wrapped_up_emitted = h.seen.iter().any(|e| {
+        matches!(
+            &e.event,
+            EventKind::Extension { name, data }
+                if name == "session.budget_exceeded" && data["wrappedUp"] == true
+        )
+    });
+    assert!(!wrapped_up_emitted, "timeout must not report wrappedUp");
+    assert_eq!(state(&h).await["goal"]["status"], "paused");
+    h.valid_transcript().await;
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn wrap_up_request_retry_exhaustion_settles_via_stop_for_budget_and_pauses_goal() {
+    let mut h = Harness::with_session_budget(
+        vec![
+            reply(vec![call("s1")]),
+            Script::error(ErrorKind::TransientNetwork),
+            Script::error(ErrorKind::TransientNetwork),
+        ],
+        Arc::new(BoundedRetry {
+            max_retries: 1,
+            initial_delay: Duration::from_millis(5),
+            max_delay: Duration::from_millis(10),
+        }),
+        |r| {
+            tiechui_module_goal::GoalModule
+                .register(r, &ModuleConfig::default())
+                .unwrap();
+        },
+        tiechui_plugin_api::SessionBudgetConfig {
+            max_tool_steps: Some(2),
+            max_turn_duration_sec: None,
+        },
+    )
+    .await;
+    command(&mut h, "wrap up retry exhaustion").await;
+    let req1 = h.request().await;
+    let req2 = h.request().await;
+    let req3 = h.request().await;
+    h.end(TurnStatus::Completed).await;
+    quiet(&mut h).await;
+
+    assert_wrap_up_request(&req2, &req1);
+    assert_wrap_up_request(&req3, &req1);
+    assert_eq!(h.tool.runs.load(Ordering::SeqCst), 1);
+    assert!(has_budget_exceeded(&h, "session.max_tool_steps (2/2)"));
+    assert_eq!(state(&h).await["goal"]["status"], "paused");
+    h.valid_transcript().await;
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn programmatic_zero_max_tool_steps_settles_before_first_tool_dispatch() {
+    let mut h = budget_harness(
+        vec![reply(vec![call("s1")]), answer("must not run")],
+        tiechui_plugin_api::SessionBudgetConfig {
+            max_tool_steps: Some(0),
+            max_turn_duration_sec: None,
+        },
+    )
+    .await;
+    command(&mut h, "zero step budget").await;
+    h.request().await;
+    h.end(TurnStatus::Completed).await;
+    quiet(&mut h).await;
+
+    assert_eq!(h.tool.runs.load(Ordering::SeqCst), 0);
+    assert!(has_budget_exceeded(&h, "session.max_tool_steps (0/0)"));
     assert_eq!(state(&h).await["goal"]["status"], "paused");
     h.valid_transcript().await;
     h.stop().await;

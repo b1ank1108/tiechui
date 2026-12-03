@@ -650,6 +650,10 @@ fn fast_unbracketed_input_treats_enter_and_tab_as_text() {
         app.key_at(key(code), at + Duration::from_millis(offset as u64));
     }
     assert!(ops(&mut app).is_empty());
+    app.flush_paste_burst(
+        at + Duration::from_millis(6)
+            + tiechui_tui::paste_burst::PasteBurst::recommended_active_flush_delay(),
+    );
     assert_eq!(draft(&mut app), ["› ab", "  c    d"]);
     app.key_at(key(KeyCode::Enter), at + Duration::from_millis(200));
     assert_eq!(ops(&mut app), [user("ab\nc    d", InputDelivery::FollowUp)]);
@@ -1529,6 +1533,7 @@ fn answered(app: &mut App) -> Vec<Op> {
 fn response(id: &str, decision: ApprovalDecision) -> Op {
     Op::ApprovalResponse {
         approval_id: ApprovalId(id.into()),
+        turn_id: Some(TurnId("turn".into())),
         decision,
     }
 }
@@ -1562,6 +1567,22 @@ fn permission_prompts_answer_once_for_the_session_or_with_a_reason() {
                 both_directions: false
             }
         )]
+    );
+    app.event(event(EventKind::ApprovalRequested {
+        turn_id: Some(TurnId("side-3".into())),
+        approval_id: ApprovalId("a-side".into()),
+        request: bash("rm -rf side-tmp"),
+    }));
+    app.key(key(KeyCode::Esc));
+    assert_eq!(
+        answered(&mut app),
+        [Op::ApprovalResponse {
+            approval_id: ApprovalId("a-side".into()),
+            turn_id: Some(TurnId("side-3".into())),
+            decision: ApprovalDecision::Deny {
+                reason: Some("Approval cancelled.".into()),
+            },
+        }]
     );
     assert!(text(&app.live().0).iter().any(|r| r.trim_end() == "›"));
 

@@ -1,0 +1,135 @@
+---
+source: crates/tiechui-providers/src/tests/gemini.rs
+expression: body
+---
+{
+  "contents": [
+    {
+      "parts": [
+        {
+          "text": "Hello"
+        }
+      ],
+      "role": "user"
+    },
+    {
+      "parts": [
+        {
+          "text": "Inspecting files."
+        },
+        {
+          "functionCall": {
+            "args": {
+              "path": "a.png"
+            },
+            "name": "read"
+          }
+        },
+        {
+          "functionCall": {
+            "args": {
+              "path": "missing.txt"
+            },
+            "name": "stat"
+          }
+        },
+        {
+          "functionCall": {
+            "args": {
+              "path": "empty.txt"
+            },
+            "name": "read"
+          }
+        }
+      ],
+      "role": "model"
+    },
+    {
+      "parts": [
+        {
+          "functionResponse": {
+            "name": "read",
+            "response": {
+              "output": "Image loaded"
+            }
+          }
+        },
+        {
+          "functionResponse": {
+            "name": "stat",
+            "response": {
+              "error": "not found"
+            }
+          }
+        },
+        {
+          "functionResponse": {
+            "name": "read",
+            "response": {
+              "output": "(no tool output)"
+            }
+          }
+        },
+        {
+          "text": "Attached image(s) from function response #1 (read):"
+        },
+        {
+          "inlineData": {
+            "data": "Zml4dHVyZQ==",
+            "mimeType": "image/png"
+          }
+        }
+      ],
+      "role": "user"
+    },
+    {
+      "parts": [
+        {
+          "text": "Summarize."
+        }
+      ],
+      "role": "user"
+    }
+  ],
+  "generationConfig": {
+    "maxOutputTokens": 65536
+  },
+  "tools": [
+    {
+      "functionDeclarations": [
+        {
+          "description": "read a file",
+          "name": "read",
+          "parametersJsonSchema": {
+            "additionalProperties": false,
+            "properties": {
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path"
+            ],
+            "type": "object"
+          }
+        },
+        {
+          "description": "stat a file",
+          "name": "stat",
+          "parametersJsonSchema": {
+            "additionalProperties": false,
+            "properties": {
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path"
+            ],
+            "type": "object"
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -69,6 +69,64 @@ impl Breaker {
     }
 }
 
+pub(super) enum CompactOutcome {
+    Compacted,
+    NotCompacted,
+    Stopped(String),
+    Terminal(String),
+}
+
+pub(super) enum AutoCompactStop {
+    Stopped(String),
+    Terminal(String),
+}
+
+#[cfg(test)]
+impl CompactOutcome {
+    pub(super) fn is_compacted(&self) -> bool {
+        matches!(self, Self::Compacted)
+    }
+}
+
+enum CompactError {
+    Cancelled,
+    Stopped(String),
+    Terminal(String),
+    Failed(String),
+}
+
+impl From<String> for CompactError {
+    fn from(message: String) -> Self {
+        if message == "Compaction cancelled" {
+            Self::Cancelled
+        } else {
+            Self::Failed(message)
+        }
+    }
+}
+
+fn compaction_failure_prefix(reason: CompactionReason) -> &'static str {
+    match reason {
+        CompactionReason::Manual => "Compaction failed",
+        CompactionReason::Threshold => "Auto-compaction failed",
+        CompactionReason::Overflow => "Context overflow recovery failed",
+    }
+}
+
+fn should_auto_compact(
+    input_tokens: u64,
+    prefix_tokens: u64,
+    window: u64,
+    settings: &CompactionConfig,
+    cache_cold: bool,
+) -> bool {
+    let normal = should_compact(input_tokens, window, settings)
+        && !should_compact(prefix_tokens, window, settings);
+    let cold = should_compact_cold(input_tokens, window, settings, cache_cold)
+        && !should_compact_cold(prefix_tokens, window, settings, cache_cold);
+    normal || cold
+}
+
 /// One logical compaction; retries and shrinks share its request budget.
 struct Operation {
     reason: CompactionReason,
@@ -85,7 +143,11 @@ impl SessionActor {
 
     pub(super) async fn context_tokens(&mut self, allow_project: bool) -> Result<u64, String> {
         let view = self
-            .prepare_request_view(std::time::Instant::now(), allow_project)
+            .prepare_request_view(
+                std::time::Instant::now(),
+                allow_project,
+                tool_window::WindowMode::Preview,
+            )
             .await?;
         Ok(view.input_tokens)
     }
@@ -113,24 +175,41 @@ impl SessionActor {
         });
     }
 
-    pub(super) async fn auto_compact(&mut self, allow_project: bool) -> Result<(), String> {
+    pub(super) async fn auto_compact(
+        &mut self,
+        allow_project: bool,
+    ) -> Result<Option<AutoCompactStop>, String> {
         if self.cancel.is_cancelled() || !self.config.compaction.enabled {
-            return Ok(());
+            return Ok(None);
         }
         let window = self.model_info(&self.model).context_window;
         let settings = self.compaction_settings();
         let now = std::time::Instant::now();
         let cache_cold = self.is_cache_cold(now);
-        let view = self.prepare_request_view(now, allow_project).await?;
-        let normal = should_compact(view.input_tokens, window, &settings)
-            && !should_compact(view.prefix_tokens, window, &settings);
-        let cold = should_compact_cold(view.input_tokens, window, &settings, cache_cold)
-            && !should_compact_cold(view.prefix_tokens, window, &settings, cache_cold);
-        if normal || cold {
-            self.compact(CompactionReason::Threshold, None, false)
-                .await?;
+        let view = self
+            .prepare_request_view(now, allow_project, tool_window::WindowMode::Preview)
+            .await?;
+        if should_auto_compact(
+            view.input_tokens,
+            view.prefix_tokens,
+            window,
+            &settings,
+            cache_cold,
+        ) {
+            match self
+                .compact(CompactionReason::Threshold, None, false)
+                .await?
+            {
+                CompactOutcome::Stopped(reason) => {
+                    return Ok(Some(AutoCompactStop::Stopped(reason)));
+                }
+                CompactOutcome::Terminal(message) => {
+                    return Ok(Some(AutoCompactStop::Terminal(message)));
+                }
+                CompactOutcome::Compacted | CompactOutcome::NotCompacted => {}
+            }
         }
-        Ok(())
+        Ok(None)
     }
 
     pub(super) async fn compact(
@@ -138,12 +217,12 @@ impl SessionActor {
         reason: CompactionReason,
         instructions: Option<String>,
         will_retry: bool,
-    ) -> Result<bool, String> {
+    ) -> Result<CompactOutcome, String> {
         let source = self.compaction_source()?;
         if reason == CompactionReason::Manual {
             self.breaker = Breaker::default();
         } else if self.breaker.paused(&source) {
-            return Ok(false);
+            return Ok(CompactOutcome::NotCompacted);
         }
         let tokens_before = self.context_tokens(false).await?;
         let prepared = prepare::prepare(
@@ -153,7 +232,7 @@ impl SessionActor {
             tokens_before,
         );
         if prepared.is_none() && reason != CompactionReason::Manual {
-            return Ok(false);
+            return Ok(CompactOutcome::NotCompacted);
         }
         self.compacting = true;
         self.emit(EventKind::CompactionStarted { reason });
@@ -171,9 +250,11 @@ impl SessionActor {
             Some(entry.id.as_str()) == self.store.as_ref().and_then(|store| store.current_leaf())
                 && matches!(entry.kind, EntryKind::Compaction { .. })
         }) {
-            Err("Already compacted".into())
+            Err(CompactError::Failed("Already compacted".into()))
         } else {
-            Err("Nothing to compact (session too small)".into())
+            Err(CompactError::Failed(
+                "Nothing to compact (session too small)".into(),
+            ))
         };
         self.compacting = false;
         if result.is_err() && operation.usage != Usage::default() {
@@ -185,54 +266,127 @@ impl SessionActor {
             add_usage(&mut self.total, operation.usage);
             self.publish_session();
         }
-        let aborted = self.cancel.is_cancelled()
-            || result
-                .as_ref()
-                .is_err_and(|message| message == "Compaction cancelled");
-        let error = result.as_ref().err().filter(|_| !aborted).map(|message| {
+        self.settle_compact(reason, source, will_retry, result)
+            .await
+    }
+
+    fn compaction_failure_paused(
+        &mut self,
+        reason: CompactionReason,
+        source: Option<String>,
+        resume: &str,
+    ) -> Option<String> {
+        (reason != CompactionReason::Manual && self.breaker.fail(source)).then(|| {
             format!(
-                "{}: {message}",
-                match reason {
-                    CompactionReason::Manual => "Compaction failed",
-                    CompactionReason::Threshold => "Auto-compaction failed",
-                    CompactionReason::Overflow => "Context overflow recovery failed",
-                }
+                "Automatic compaction paused after {MAX_FAILURES} consecutive failures on the same history; {resume}."
             )
-        });
-        let resume = "it resumes after new input or a model response, or run /compact";
-        let paused = if aborted {
-            None
-        } else if result.is_err() {
-            (reason != CompactionReason::Manual && self.breaker.fail(source)).then(|| {
-                format!("Automatic compaction paused after {MAX_FAILURES} consecutive failures on the same history; {resume}.")
-            })
+        })
+    }
+
+    async fn check_compaction_stalled(
+        &mut self,
+        source: Option<String>,
+        resume: &str,
+    ) -> Result<Option<String>, String> {
+        let window = self.model_info(&self.model).context_window;
+        let settings = self.compaction_settings();
+        let tokens = self.context_tokens(false).await?;
+        if should_compact(tokens, window, &settings) {
+            self.breaker = Breaker {
+                source,
+                failures: 0,
+                stalled: true,
+            };
+            Ok(Some(format!(
+                "Automatic compaction paused: the context is still {tokens} tokens after the checkpoint, above the {} token threshold; {resume}.",
+                window.saturating_sub(settings.reserve_tokens)
+            )))
         } else {
-            let window = self.model_info(&self.model).context_window;
-            let settings = self.compaction_settings();
-            let tokens = self.context_tokens(false).await?;
-            if should_compact(tokens, window, &settings) {
-                self.breaker = Breaker {
-                    source,
-                    failures: 0,
-                    stalled: true,
+            self.breaker = Breaker::default();
+            Ok(None)
+        }
+    }
+
+    async fn settle_compact(
+        &mut self,
+        reason: CompactionReason,
+        source: Option<String>,
+        will_retry: bool,
+        result: Result<(), CompactError>,
+    ) -> Result<CompactOutcome, String> {
+        let resume = "it resumes after new input or a model response, or run /compact";
+        let cancelled = self.cancel.is_cancelled();
+        let compacted = result.is_ok();
+        let (aborted, error, paused, outcome) = match result {
+            Ok(()) => {
+                let paused = if cancelled {
+                    None
+                } else {
+                    self.check_compaction_stalled(source, resume).await?
                 };
-                Some(format!(
-                    "Automatic compaction paused: the context is still {tokens} tokens after the checkpoint, above the {} token threshold; {resume}.",
-                    window.saturating_sub(settings.reserve_tokens)
-                ))
-            } else {
-                self.breaker = Breaker::default();
-                None
+                (cancelled, None, paused, CompactOutcome::Compacted)
             }
+            Err(CompactError::Cancelled) => (true, None, None, CompactOutcome::NotCompacted),
+            Err(_) if cancelled => (true, None, None, CompactOutcome::NotCompacted),
+            Err(CompactError::Stopped(message)) => (
+                false,
+                Some(format!("{}: {message}", compaction_failure_prefix(reason))),
+                None,
+                CompactOutcome::Stopped(message),
+            ),
+            Err(CompactError::Terminal(message)) => (
+                false,
+                Some(format!("{}: {message}", compaction_failure_prefix(reason))),
+                self.compaction_failure_paused(reason, source, resume),
+                CompactOutcome::Terminal(message),
+            ),
+            Err(CompactError::Failed(message)) => (
+                false,
+                Some(format!("{}: {message}", compaction_failure_prefix(reason))),
+                self.compaction_failure_paused(reason, source, resume),
+                CompactOutcome::NotCompacted,
+            ),
         };
         self.emit(EventKind::CompactionEnded {
             reason,
             aborted,
             error,
-            will_retry: result.is_ok() && will_retry,
+            will_retry: compacted && will_retry,
             paused,
         });
-        Ok(result.is_ok())
+        Ok(outcome)
+    }
+
+    async fn run_before_compact_hooks(
+        &mut self,
+        context: &CompactionContext,
+    ) -> Result<Option<CompactionResult>, CompactError> {
+        let mut supplied = None;
+        for compactor in self.registry.clone().compactors() {
+            let cancel = self.cancel.child_token();
+            let deadline = self.turn_deadline;
+            let outcome = self
+                .drive(async {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => Err(ToolError("Compaction cancelled".into())),
+                        _ = sleep_until_deadline(deadline) => {
+                            cancel.cancel();
+                            Err(ToolError("Compaction cancelled".into()))
+                        }
+                        result = compactor.before_compact(context, cancel.clone()) => result,
+                    }
+                })
+                .await?
+                .map_err(|e| e.to_string())?;
+            match outcome {
+                CompactionOutcome::Continue => {}
+                CompactionOutcome::Cancel => return Err(CompactError::Cancelled),
+                CompactionOutcome::Stop(reason) => return Err(CompactError::Stopped(reason)),
+                CompactionOutcome::Summary(result) => supplied = Some(result),
+            }
+        }
+        Ok(supplied)
     }
 
     async fn compact_inner(
@@ -241,7 +395,7 @@ impl SessionActor {
         operation: &mut Operation,
         instructions: Option<String>,
         will_retry: bool,
-    ) -> Result<(), String> {
+    ) -> Result<(), CompactError> {
         let messages = self.store()?.build_context_excluding(&self.excluded);
         let model = self.model.clone();
         let context = CompactionContext {
@@ -263,30 +417,14 @@ impl SessionActor {
             will_retry,
         };
         self.progress(operation, CompactionPhase::Prepare);
-        let mut supplied = None;
-        for compactor in self.registry.clone().compactors() {
-            let cancel = self.cancel.clone();
-            let outcome = self
-                .drive(async {
-                    tokio::select! {
-                        biased;
-                        _ = cancel.cancelled() => Err(ToolError("Compaction cancelled".into())),
-                        result = compactor.before_compact(&context, cancel.clone()) => result,
-                    }
-                })
-                .await?
-                .map_err(|e| e.to_string())?;
-            match outcome {
-                CompactionOutcome::Continue => {}
-                CompactionOutcome::Cancel => return Err("Compaction cancelled".into()),
-                CompactionOutcome::Summary(result) => supplied = Some(result),
-            }
-        }
+        let supplied = self.run_before_compact_hooks(&context).await?;
         if supplied
             .as_ref()
             .is_some_and(|result| result.summary.trim().is_empty())
         {
-            return Err("Extension supplied an empty summary".into());
+            return Err(CompactError::Failed(
+                "Extension supplied an empty summary".into(),
+            ));
         }
         let from_extension = supplied.is_some();
         self.progress(operation, CompactionPhase::Summarize);
@@ -303,7 +441,7 @@ impl SessionActor {
             .await?
         };
         if self.cancel.is_cancelled() {
-            return Err("Compaction cancelled".into());
+            return Err(CompactError::Cancelled);
         }
         self.progress(operation, CompactionPhase::Restore);
         let restored = self
@@ -315,11 +453,13 @@ impl SessionActor {
             )
             .await?;
         if self.cancel.is_cancelled() {
-            return Err("Compaction cancelled".into());
+            return Err(CompactError::Cancelled);
         }
         if self.model != model || self.store()?.build_context_excluding(&self.excluded) != messages
         {
-            return Err("Session changed during compaction".into());
+            return Err(CompactError::Failed(
+                "Session changed during compaction".into(),
+            ));
         }
         if !self
             .store()?
@@ -328,7 +468,9 @@ impl SessionActor {
             .iter()
             .any(|entry| entry.id == result.first_kept_entry_id)
         {
-            return Err("First kept entry is not on the current branch".into());
+            return Err(CompactError::Failed(
+                "First kept entry is not on the current branch".into(),
+            ));
         }
         self.progress(operation, CompactionPhase::Commit);
         if !restored.is_empty() {
@@ -354,6 +496,7 @@ impl SessionActor {
                 from_extension,
             })
             .await?;
+        self.notify_prefix_window_reset("compaction").await?;
         if let Some(usage) = result.usage {
             add_usage(&mut self.total, usage);
             if self.turn.is_some() {
@@ -420,12 +563,17 @@ impl SessionActor {
         };
         let mut items = Vec::new();
         for compactor in self.registry.clone().compactors() {
-            let cancel = self.cancel.clone();
+            let cancel = self.cancel.child_token();
+            let deadline = self.turn_deadline;
             items.extend(
                 self.drive(async {
                     tokio::select! {
                         biased;
                         _ = cancel.cancelled() => Err(ToolError("Compaction cancelled".into())),
+                        _ = sleep_until_deadline(deadline) => {
+                            cancel.cancel();
+                            Err(ToolError("Compaction cancelled".into()))
+                        }
                         result = compactor.restore(&restore, cancel.clone()) => result,
                     }
                 })
@@ -455,7 +603,7 @@ impl SessionActor {
         has_retained: bool,
         instructions: Option<&str>,
         operation: &mut Operation,
-    ) -> Result<CompactionResult, String> {
+    ) -> Result<CompactionResult, CompactError> {
         let (history_sources, prefix_sources) = sources.split_at(preparation.messages.len());
         let history = self
             .summarize_history(
@@ -491,7 +639,7 @@ impl SessionActor {
         has_retained: bool,
         instructions: Option<&str>,
         operation: &mut Operation,
-    ) -> Result<String, String> {
+    ) -> Result<String, CompactError> {
         if preparation.messages.is_empty() {
             return Ok(preparation
                 .previous_summary
@@ -531,7 +679,7 @@ impl SessionActor {
         instructions: Option<&str>,
         split: bool,
         operation: &mut Operation,
-    ) -> Result<String, String> {
+    ) -> Result<String, CompactError> {
         let label = if split {
             "Turn prefix summarization"
         } else {
@@ -542,7 +690,7 @@ impl SessionActor {
             .providers
             .get(&self.model.provider)
             .cloned()
-            .ok_or("unknown provider")?;
+            .ok_or_else(|| CompactError::Failed("unknown provider".into()))?;
         let rounds = prepare::rounds(messages);
         let parts: Vec<_> = rounds
             .iter()
@@ -569,7 +717,7 @@ impl SessionActor {
         let mut ambiguous = false;
         loop {
             if self.cancel.is_cancelled() {
-                return Err("Compaction cancelled".into());
+                return Err(CompactError::Cancelled);
             }
             let build = |omitted| {
                 self.summary_request(prepare::prompt(
@@ -592,33 +740,46 @@ impl SessionActor {
                 tokens = tiechui_providers::estimate::messages(&request.messages);
             }
             if tokens > target {
-                return Err(format!(
+                return Err(CompactError::Failed(format!(
                     "{label} input is about {tokens} tokens, above its {target} token budget, and no earlier round can be omitted"
-                ));
+                )));
             }
             if omitted > start {
                 if operation.shrinks == MAX_SHRINKS {
-                    return Err(format!(
+                    return Err(CompactError::Failed(format!(
                         "{label} input still does not fit after {MAX_SHRINKS} reductions"
-                    ));
+                    )));
                 }
                 operation.shrinks += 1;
                 self.progress(operation, CompactionPhase::Summarize);
             }
-            let cancel = self.cancel.clone();
+            let cancel = self.cancel.child_token();
+            let deadline = self.turn_deadline;
+            let provider = provider.clone();
             let error = match self
-                .drive(complete(provider.clone(), request, cancel))
+                .drive(async move {
+                    tokio::select! {
+                        biased;
+                        _ = sleep_until_deadline(deadline) => {
+                            cancel.cancel();
+                            Err(provider_error(ErrorKind::Cancelled, "Compaction cancelled"))
+                        }
+                        result = complete(provider, request, cancel.clone()) => result,
+                    }
+                })
                 .await?
             {
                 Ok((message, reason, usage)) => {
                     add_usage(&mut operation.usage, usage);
                     if reason == StopReason::Length {
-                        return Err(format!(
+                        return Err(CompactError::Failed(format!(
                             "{label} failed: generation hit the token cap and the summary is incomplete"
-                        ));
+                        )));
                     }
                     if !tool_calls(&message).is_empty() {
-                        return Err(format!("{label} attempted to call a tool"));
+                        return Err(CompactError::Failed(format!(
+                            "{label} attempted to call a tool"
+                        )));
                     }
                     let text = message
                         .content
@@ -630,9 +791,9 @@ impl SessionActor {
                         .collect::<Vec<_>>()
                         .join("\n");
                     if text.trim().is_empty() {
-                        return Err(format!(
+                        return Err(CompactError::Failed(format!(
                             "{label} failed: the model returned no summary text"
-                        ));
+                        )));
                     }
                     if omitted > 0 {
                         let first = rounds[pinned].start;
@@ -646,7 +807,10 @@ impl SessionActor {
                 Err(error) => error,
             };
             if self.cancel.is_cancelled() || error.kind == ErrorKind::Cancelled {
-                return Err("Compaction cancelled".into());
+                return Err(CompactError::Cancelled);
+            }
+            if error.is_terminal_rejection() {
+                return Err(CompactError::Terminal(format!("{label} failed: {error}")));
             }
             if error.kind == ErrorKind::ContextOverflow {
                 // The estimate undercounted this input: omit half of what may still be omitted.
@@ -659,7 +823,7 @@ impl SessionActor {
                         .max_retries()
                         .is_some_and(|max| operation.retries >= max)
                 {
-                    return Err(format!("{label} failed: {error}"));
+                    return Err(CompactError::Failed(format!("{label} failed: {error}")));
                 }
                 target = tokens.saturating_sub(spare.div_ceil(2));
                 operation.retries += 1;
@@ -669,7 +833,7 @@ impl SessionActor {
                 .wait_summary_retry(&error, &mut ambiguous, operation)
                 .await?
             {
-                return Err(format!("{label} failed: {error}"));
+                return Err(CompactError::Failed(format!("{label} failed: {error}")));
             }
         }
     }
@@ -695,16 +859,19 @@ impl SessionActor {
         }
     }
 
-    fn can_warm_summarize_projections(&self, now: std::time::Instant) -> Result<bool, String> {
+    fn can_warm_summarize_projections(
+        &self,
+        now: std::time::Instant,
+        tools: &[tiechui_model::ToolSpec],
+        system: Option<&Message>,
+    ) -> Result<bool, String> {
         if self.registry.projections().is_empty() {
             return Ok(true);
         }
         if self.has_fold_barrier()? {
             return Ok(false);
         }
-        let tools = self.visible_tools();
-        let system = self.system_message();
-        let key = self.projection_key(now, &tools, system.as_ref())?;
+        let key = self.projection_key(now, tools, system)?;
         Ok(self
             .try_reuse_projection(&key, false)?
             .is_some_and(|(_, _, projected)| !projected))
@@ -718,11 +885,29 @@ impl SessionActor {
         has_retained: bool,
         target: u64,
     ) -> Result<Option<ModelRequest>, String> {
+        let Some(committed) = self
+            .last_committed_prefix
+            .as_ref()
+            .filter(|prefix| prefix.model == self.model)
+            .cloned()
+        else {
+            return Ok(None);
+        };
         let now = std::time::Instant::now();
-        if !self.can_warm_summarize_projections(now)? {
+        if !self.can_warm_summarize_projections(now, &committed.tools, committed.system.as_ref())? {
             return Ok(None);
         }
-        let view = self.prepare_request_view(now, false).await?;
+        let model = self.model.clone();
+        let view = self
+            .assemble_request_view_for_model(
+                now,
+                false,
+                &model,
+                tool_window::WindowMode::ReadOnly,
+                committed.tools,
+                committed.system,
+            )
+            .await?;
         if view.projected {
             return Ok(None);
         }
@@ -730,6 +915,8 @@ impl SessionActor {
         if !messages.iter().any(|m| m.role != Role::System) {
             return Ok(None);
         }
+        let mut media_fallback = crate::media_retry::MediaFallbackState::default();
+        media_fallback.prepare_outbound(&mut messages, &self.model, &self.media_cache);
         messages.push(Message {
             role: Role::User,
             content: vec![text_content(warm_summary_prompt(
@@ -787,15 +974,21 @@ impl SessionActor {
         self.retry_event(operation.retries, Some(delay), &error.message);
         self.progress(operation, CompactionPhase::Summarize);
         let cancel = self.cancel.clone();
+        let deadline = self.turn_deadline;
         self.drive(async move {
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {},
+                _ = sleep_until_deadline(deadline) => {},
                 _ = tokio::time::sleep(delay) => {},
             }
         })
         .await?;
-        if self.cancel.is_cancelled() {
+        if self.cancel.is_cancelled()
+            || self
+                .turn_deadline
+                .is_some_and(|d| tokio::time::Instant::now() >= d)
+        {
             return Err("Compaction cancelled".into());
         }
         self.retry_event(operation.retries, None, &error.message);
@@ -807,15 +1000,27 @@ impl SessionActor {
         provider: Arc<dyn ModelProvider>,
         request: ModelRequest,
         operation: &mut Operation,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<Option<String>, CompactError> {
         let mut ambiguous = false;
         loop {
             if self.cancel.is_cancelled() {
-                return Err("Compaction cancelled".into());
+                return Err(CompactError::Cancelled);
             }
-            let cancel = self.cancel.clone();
+            let cancel = self.cancel.child_token();
+            let deadline = self.turn_deadline;
+            let provider = provider.clone();
+            let request = request.clone();
             let error = match self
-                .drive(complete(provider.clone(), request.clone(), cancel))
+                .drive(async move {
+                    tokio::select! {
+                        biased;
+                        _ = sleep_until_deadline(deadline) => {
+                            cancel.cancel();
+                            Err(provider_error(ErrorKind::Cancelled, "Compaction cancelled"))
+                        }
+                        result = complete(provider, request, cancel.clone()) => result,
+                    }
+                })
                 .await?
             {
                 Ok((message, reason, usage)) => {
@@ -825,7 +1030,12 @@ impl SessionActor {
                 Err(error) => error,
             };
             if self.cancel.is_cancelled() || error.kind == ErrorKind::Cancelled {
-                return Err("Compaction cancelled".into());
+                return Err(CompactError::Cancelled);
+            }
+            if error.is_terminal_rejection() {
+                return Err(CompactError::Terminal(format!(
+                    "Summarization failed: {error}"
+                )));
             }
             if matches!(
                 error.kind,
@@ -839,7 +1049,9 @@ impl SessionActor {
                 .wait_summary_retry(&error, &mut ambiguous, operation)
                 .await?
             {
-                return Err(format!("Summarization failed: {error}"));
+                return Err(CompactError::Failed(format!(
+                    "Summarization failed: {error}"
+                )));
             }
         }
     }
@@ -850,7 +1062,7 @@ impl SessionActor {
         instructions: Option<&str>,
         has_retained: bool,
         operation: &mut Operation,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<Option<String>, CompactError> {
         if operation.reason == CompactionReason::Overflow
             || !self.is_cache_warm(std::time::Instant::now())
         {
@@ -861,7 +1073,7 @@ impl SessionActor {
             .providers
             .get(&self.model.provider)
             .cloned()
-            .ok_or("unknown provider")?;
+            .ok_or_else(|| CompactError::Failed("unknown provider".into()))?;
         let target = self.summary_target(provider.as_ref());
         let Some(request) = self
             .build_warm_summary_request(

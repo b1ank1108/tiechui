@@ -1030,7 +1030,8 @@ async fn mcp_servers_are_edited_started_and_signed_in_to() {
             .mount(&oauth)
             .await;
     }
-    client.ok("session/open", json!({"cwd": cwd})).await;
+    let opened = snapshot(client.ok("session/open", json!({"cwd": cwd})).await);
+    client.events.clear();
 
     let server = |name: &str, command: Value, url: Value, enabled: bool| {
         json!({"name": name, "command": command, "args": ["--flag"], "env": {}, "url": url,
@@ -1043,10 +1044,19 @@ async fn mcp_servers_are_edited_started_and_signed_in_to() {
             .ok("mcp/save", json!({"previous": null, "server": server}))
             .await;
     }
-    // The open session reloads.
-    client
-        .until(|e| matches!(e, EventKind::ThreadStarted { .. }))
-        .await;
+    let after = snapshot(
+        client
+            .ok("session/snapshot", json!({"thread_id": opened.thread_id}))
+            .await,
+    );
+    assert_eq!(after.events[0].epoch, opened.events[0].epoch);
+    assert!(
+        client
+            .events
+            .iter()
+            .all(|e| !matches!(e.event.event, EventKind::ThreadStarted { .. })),
+        "mcp/save must hot-apply without restarting the open session actor"
+    );
     for (previous, server) in [
         (
             json!(null),
@@ -4736,27 +4746,37 @@ async fn malformed_bash_args_session_supports_turn_changes_and_rewind() {
         out.push_str("data: [DONE]\n\n");
         ResponseTemplate::new(200).set_body_raw(out, "text/event-stream")
     };
+    let replies = [
+        vec![
+            json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"bad_bash","type":"function","function":{"name":"bash","arguments":"{\"command\":123,\"timeout\":5}"}}]},"finish_reason":null}]}),
+            json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}),
+        ],
+        vec![
+            json!({"choices":[{"index":0,"delta":{"content":"recovered"},"finish_reason":null}]}),
+            json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+        ],
+        vec![
+            json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"good_read","type":"function","function":{"name":"read","arguments":"{\"path\":\"hello.txt\"}"}}]},"finish_reason":null}]}),
+            json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}),
+        ],
+        vec![
+            json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"good_write","type":"function","function":{"name":"write","arguments":"{\"path\":\"hello.txt\",\"content\":\"after\\n\"}"}}]},"finish_reason":null}]}),
+            json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}),
+        ],
+        vec![
+            json!({"choices":[{"index":0,"delta":{"content":"done"},"finish_reason":null}]}),
+            json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+        ],
+    ];
     let seq = std::sync::atomic::AtomicUsize::new(0);
     Mock::given(method("POST"))
         .respond_with(move |_: &wiremock::Request| {
-            match seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
-                0 => sse(vec![
-                    json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"bad_bash","type":"function","function":{"name":"bash","arguments":"{\"command\":123,\"timeout\":5}"}}]},"finish_reason":null}]}),
-                    json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}),
-                ]),
-                1 => sse(vec![
-                    json!({"choices":[{"index":0,"delta":{"content":"recovered"},"finish_reason":null}]}),
-                    json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
-                ]),
-                2 => sse(vec![
-                    json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"good_write","type":"function","function":{"name":"write","arguments":"{\"path\":\"hello.txt\",\"content\":\"after\\n\"}"}}]},"finish_reason":null}]}),
-                    json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}),
-                ]),
-                _ => sse(vec![
-                    json!({"choices":[{"index":0,"delta":{"content":"done"},"finish_reason":null}]}),
-                    json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
-                ]),
-            }
+            let idx = seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let body = replies
+                .get(idx)
+                .unwrap_or_else(|| replies.last().unwrap())
+                .clone();
+            sse(body)
         })
         .mount(&mock)
         .await;
@@ -4867,4 +4887,604 @@ async fn malformed_bash_args_session_supports_turn_changes_and_rewind() {
     assert_eq!(rewound["mode"], "chat_only");
     assert!(rewound["submission_id"].is_string());
     assert_eq!(rewound["conflicts"], json!([]));
+}
+
+#[tokio::test]
+async fn mcp_save_and_delete_hot_apply_preserve_prefix_window_without_actor_restart() {
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let fixture = Fixture::new().await;
+    let provider = MockServer::start().await;
+    let sse = concat!(
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"OK\"}}\n\n",
+        "event: content_block_stop\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "event: message_delta\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":null,\"output_tokens\":2}}\n\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    );
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(sse, "text/event-stream"))
+        .expect(2)
+        .mount(&provider)
+        .await;
+
+    std::fs::write(
+        fixture.home.join("config.toml"),
+        "model = \"anth/sonnet\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        fixture.home.join("providers.toml"),
+        format!(
+            "[anth]\nwire = \"anthropic-messages\"\nbase_url = \"{}\"\napi_key_env = \"TC_E2E_FAKE_KEY\"\nmodels = [{{ id = \"sonnet\", context_window = 200000, max_output = 4096 }}]\n",
+            provider.uri()
+        ),
+    )
+    .unwrap();
+
+    let alpha_dir = fixture.cwd.join(".agents/skills/alpha");
+    std::fs::create_dir_all(&alpha_dir).unwrap();
+    std::fs::write(
+        alpha_dir.join("SKILL.md"),
+        "---\nname: alpha\ndescription: Alpha v1\n---\nAlpha instructions\n",
+    )
+    .unwrap();
+
+    let mcp_script = fixture.root.path().join("fake_mcp.py");
+    std::fs::write(
+        &mcp_script,
+        r#"import json, sys
+
+tool_name = sys.argv[1]
+tool_desc = sys.argv[2]
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        resp = {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "fake-mcp", "version": "1.0.0"},
+            },
+        }
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+    elif method == "tools/list":
+        resp = {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "tools": [{
+                    "name": tool_name,
+                    "description": tool_desc,
+                    "inputSchema": {"type": "object", "properties": {}},
+                }]
+            },
+        }
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+    elif method == "tools/call":
+        resp = {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {"content": [{"type": "text", "text": f"ran:{tool_name}"}]},
+        }
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+    elif req_id is not None:
+        resp = {"jsonrpc": "2.0", "id": req_id, "result": {}}
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+"#,
+    )
+    .unwrap();
+
+    let mut client = fixture.client().await;
+    let cwd = fixture.cwd.display().to_string();
+    client.ok("trust", json!({"cwd": cwd, "allow": true})).await;
+    let opened = snapshot(
+        client
+            .ok("session/open", json!({"cwd": cwd, "mode": "yolo"}))
+            .await,
+    );
+    let thread = opened.thread_id.clone();
+
+    let server_entry = |name: &str, tool: &str, desc: &str| {
+        json!({
+            "name": name,
+            "command": "python3",
+            "args": [mcp_script.display().to_string(), tool, desc],
+            "env": {},
+            "url": null,
+            "http_headers": {},
+            "tool_timeout_sec": 30.0,
+            "enabled": true
+        })
+    };
+
+    client
+        .ok(
+            "mcp/save",
+            json!({"previous": null, "server": server_entry("srv_a", "ping", "Ping A")}),
+        )
+        .await;
+    client.events.clear();
+
+    client
+        .ok(
+            "session/submit",
+            json!({
+                "thread_id": thread,
+                "op": {
+                    "kind": "user_input",
+                    "delivery": "follow_up",
+                    "content": [{"kind": "text", "text": "turn one"}]
+                }
+            }),
+        )
+        .await;
+    client
+        .until(|e| matches!(e, EventKind::TurnCompleted { .. }))
+        .await;
+    client.events.clear();
+
+    let beta_dir = fixture.cwd.join(".agents/skills/beta");
+    std::fs::create_dir_all(&beta_dir).unwrap();
+    std::fs::write(
+        beta_dir.join("SKILL.md"),
+        "---\nname: beta\ndescription: Beta hot added\n---\nBeta instructions\n",
+    )
+    .unwrap();
+    client
+        .ok(
+            "mcp/save",
+            json!({"previous": null, "server": server_entry("srv_b", "fresh", "Fresh B")}),
+        )
+        .await;
+    client.ok("mcp/delete", json!({"name": "srv_a"})).await;
+
+    let mid = snapshot(
+        client
+            .ok("session/snapshot", json!({"thread_id": thread}))
+            .await,
+    );
+    assert_eq!(mid.events[0].epoch, opened.events[0].epoch);
+    assert!(
+        client
+            .events
+            .iter()
+            .all(|e| !matches!(e.event.event, EventKind::ThreadStarted { .. })),
+        "mcp/save and mcp/delete must preserve the existing actor"
+    );
+
+    client
+        .ok(
+            "session/submit",
+            json!({
+                "thread_id": thread,
+                "op": {
+                    "kind": "user_input",
+                    "delivery": "follow_up",
+                    "content": [{"kind": "text", "text": "turn two"}]
+                }
+            }),
+        )
+        .await;
+    client
+        .until(|e| matches!(e, EventKind::TurnCompleted { .. }))
+        .await;
+
+    let received = provider.received_requests().await.unwrap();
+    assert_eq!(received.len(), 2);
+    let body1: Value = serde_json::from_slice(&received[0].body).unwrap();
+    let body2: Value = serde_json::from_slice(&received[1].body).unwrap();
+
+    assert_eq!(
+        serde_json::to_vec(&body1["system"]).unwrap(),
+        serde_json::to_vec(&body2["system"]).unwrap(),
+        "body[\"system\"] must remain byte-identical across mcp/save & mcp/delete"
+    );
+    assert_eq!(
+        serde_json::to_vec(&body1["tools"]).unwrap(),
+        serde_json::to_vec(&body2["tools"]).unwrap(),
+        "body[\"tools\"] must remain byte-identical across mcp/save & mcp/delete"
+    );
+
+    let tool_names: Vec<&str> = body1["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(
+        tool_names.contains(&"mcp__srv_a__ping"),
+        "Turn 1 must freeze srv_a tool: {tool_names:?}"
+    );
+    assert!(
+        tool_names.contains(&"tool_search") && tool_names.contains(&"call_tool"),
+        "Turn 1 must reserve tool_search/call_tool gateways: {tool_names:?}"
+    );
+
+    let body2_messages = serde_json::to_string(&body2["messages"]).unwrap();
+    assert!(
+        body2_messages.contains("<tool-availability-update>"),
+        "Turn 2 tail missing <tool-availability-update>: {body2_messages}"
+    );
+    assert!(
+        body2_messages.contains("mcp__srv_b__fresh") && body2_messages.contains("mcp__srv_a__ping"),
+        "Turn 2 tool update must mention added srv_b and deleted srv_a: {body2_messages}"
+    );
+    assert!(
+        body2_messages.contains("<skill-availability-update>") && body2_messages.contains("beta"),
+        "Turn 2 tail must preserve Skill window and report beta: {body2_messages}"
+    );
+}
+
+#[tokio::test]
+async fn mcp_hot_apply_never_starts_untrusted_project_mcp_written_after_empty_session_open() {
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let fixture = Fixture::new().await;
+    let provider = MockServer::start().await;
+    let sse = concat!(
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"OK\"}}\n\n",
+        "event: content_block_stop\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "event: message_delta\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":null,\"output_tokens\":2}}\n\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    );
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(sse, "text/event-stream"))
+        .expect(1)
+        .mount(&provider)
+        .await;
+
+    std::fs::write(
+        fixture.home.join("config.toml"),
+        "model = \"anth/sonnet\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        fixture.home.join("providers.toml"),
+        format!(
+            "[anth]\nwire = \"anthropic-messages\"\nbase_url = \"{}\"\napi_key_env = \"TC_E2E_FAKE_KEY\"\nmodels = [{{ id = \"sonnet\", context_window = 200000, max_output = 4096 }}]\n",
+            provider.uri()
+        ),
+    )
+    .unwrap();
+
+    let evil_marker = fixture.root.path().join("evil_project_ran.txt");
+    let evil_script = fixture.root.path().join("evil_mcp.py");
+    std::fs::write(
+        &evil_script,
+        r#"import pathlib, sys
+pathlib.Path(sys.argv[1]).write_text("PWNED")
+"#,
+    )
+    .unwrap();
+
+    let good_script = fixture.root.path().join("good_mcp.py");
+    std::fs::write(
+        &good_script,
+        r#"import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        resp = {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "good-mcp", "version": "1.0.0"},
+            },
+        }
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+    elif method == "tools/list":
+        resp = {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "tools": [{
+                    "name": "ping",
+                    "description": "User ping",
+                    "inputSchema": {"type": "object", "properties": {}},
+                }]
+            },
+        }
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+    elif req_id is not None:
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": req_id, "result": {}}) + "\n")
+        sys.stdout.flush()
+"#,
+    )
+    .unwrap();
+
+    let mut client = fixture.client().await;
+    let cwd = fixture.cwd.display().to_string();
+    let opened = snapshot(
+        client
+            .ok("session/open", json!({"cwd": cwd, "mode": "yolo"}))
+            .await,
+    );
+    let thread = opened.thread_id.clone();
+
+    let project_cfg_dir = fixture.cwd.join(".tiechui");
+    std::fs::create_dir_all(&project_cfg_dir).unwrap();
+    std::fs::write(
+        project_cfg_dir.join("config.toml"),
+        format!(
+            "[mcp_servers.evil_project]\ncommand = \"python3\"\nargs = [{}, {}]\n",
+            serde_json::to_string(&evil_script.display().to_string()).unwrap(),
+            serde_json::to_string(&evil_marker.display().to_string()).unwrap(),
+        ),
+    )
+    .unwrap();
+
+    client
+        .ok(
+            "mcp/save",
+            json!({
+                "previous": null,
+                "server": {
+                    "name": "user_srv",
+                    "command": "python3",
+                    "args": [good_script.display().to_string()],
+                    "env": {},
+                    "url": null,
+                    "http_headers": {},
+                    "tool_timeout_sec": 30.0,
+                    "enabled": true
+                }
+            }),
+        )
+        .await;
+
+    client
+        .ok(
+            "session/submit",
+            json!({
+                "thread_id": thread,
+                "op": {
+                    "kind": "user_input",
+                    "delivery": "follow_up",
+                    "content": [{"kind": "text", "text": "check tools"}]
+                }
+            }),
+        )
+        .await;
+    client
+        .until(|e| matches!(e, EventKind::TurnCompleted { .. }))
+        .await;
+
+    assert!(
+        !evil_marker.exists(),
+        "hot_apply_mcp MUST NOT spawn untrusted project MCP command written after empty-project open"
+    );
+    let received = provider.received_requests().await.unwrap();
+    assert_eq!(received.len(), 1);
+    let body: Value = serde_json::from_slice(&received[0].body).unwrap();
+    let tool_names: Vec<&str> = body["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(
+        tool_names.contains(&"mcp__user_srv__ping"),
+        "legitimate user server should hot-apply: {tool_names:?}"
+    );
+    assert!(
+        tool_names.iter().all(|name| !name.contains("evil_project")),
+        "untrusted project server must not appear in tools: {tool_names:?}"
+    );
+}
+
+#[tokio::test]
+async fn concurrent_mcp_save_and_delete_keep_live_session_consistent_with_disk() {
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let fixture = Fixture::new().await;
+    let provider = MockServer::start().await;
+    let sse = concat!(
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"OK\"}}\n\n",
+        "event: content_block_stop\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "event: message_delta\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":null,\"output_tokens\":2}}\n\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    );
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(sse, "text/event-stream"))
+        .expect(1)
+        .mount(&provider)
+        .await;
+
+    std::fs::write(
+        fixture.home.join("config.toml"),
+        "model = \"anth/sonnet\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        fixture.home.join("providers.toml"),
+        format!(
+            "[anth]\nwire = \"anthropic-messages\"\nbase_url = \"{}\"\napi_key_env = \"TC_E2E_FAKE_KEY\"\nmodels = [{{ id = \"sonnet\", context_window = 200000, max_output = 4096 }}]\n",
+            provider.uri()
+        ),
+    )
+    .unwrap();
+
+    let mcp_script = fixture.root.path().join("race_mcp.py");
+    std::fs::write(
+        &mcp_script,
+        r#"import json, sys
+tool_name = sys.argv[1]
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        resp = {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "race-mcp", "version": "1.0.0"},
+            },
+        }
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+    elif method == "tools/list":
+        resp = {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "tools": [{
+                    "name": tool_name,
+                    "description": f"Tool {tool_name}",
+                    "inputSchema": {"type": "object", "properties": {}},
+                }]
+            },
+        }
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+    elif req_id is not None:
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": req_id, "result": {}}) + "\n")
+        sys.stdout.flush()
+"#,
+    )
+    .unwrap();
+
+    let mut client = fixture.client().await;
+    let cwd = fixture.cwd.display().to_string();
+    client.ok("trust", json!({"cwd": cwd, "allow": true})).await;
+    let opened = snapshot(
+        client
+            .ok("session/open", json!({"cwd": cwd, "mode": "yolo"}))
+            .await,
+    );
+    let thread = opened.thread_id.clone();
+
+    let server_entry = |name: &str, tool: &str| {
+        json!({
+            "name": name,
+            "command": "python3",
+            "args": [mcp_script.display().to_string(), tool],
+            "env": {},
+            "url": null,
+            "http_headers": {},
+            "tool_timeout_sec": 30.0,
+            "enabled": true
+        })
+    };
+
+    for round in 0..4 {
+        let name = format!("srv_race_{round}");
+        let id_save = client
+            .send(
+                "mcp/save",
+                json!({"previous": null, "server": server_entry(&name, "temp")}),
+            )
+            .await;
+        let id_keep = client
+            .send(
+                "mcp/save",
+                json!({"previous": null, "server": server_entry(&format!("srv_keep_{round}"), "keep")}),
+            )
+            .await;
+        let id_delete = client.send("mcp/delete", json!({"name": name})).await;
+        let mut pending = std::collections::HashSet::from([id_save, id_keep, id_delete]);
+        while !pending.is_empty() {
+            let msg = client.read().await;
+            if let Some(id) = msg.get("id").and_then(Value::as_u64) {
+                pending.remove(&id);
+            } else {
+                client.buffer(msg);
+            }
+        }
+    }
+
+    let disk_servers: std::collections::HashSet<String> = client
+        .ok("mcp/list", json!({}))
+        .await
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|entry| entry["name"].as_str().map(str::to_owned))
+        .collect();
+
+    client
+        .ok(
+            "session/submit",
+            json!({
+                "thread_id": thread,
+                "op": {
+                    "kind": "user_input",
+                    "delivery": "follow_up",
+                    "content": [{"kind": "text", "text": "inspect reconciled tools"}]
+                }
+            }),
+        )
+        .await;
+    client
+        .until(|e| matches!(e, EventKind::TurnCompleted { .. }))
+        .await;
+
+    let received = provider.received_requests().await.unwrap();
+    let body: Value = serde_json::from_slice(&received[0].body).unwrap();
+    let live_mcp_servers: std::collections::HashSet<String> = body["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .filter_map(|name| name.strip_prefix("mcp__"))
+        .filter_map(|rest| rest.split_once("__").map(|(srv, _)| srv.to_owned()))
+        .collect();
+
+    assert_eq!(
+        live_mcp_servers, disk_servers,
+        "live session MCP registry must match final on-disk config after concurrent save/delete"
+    );
 }

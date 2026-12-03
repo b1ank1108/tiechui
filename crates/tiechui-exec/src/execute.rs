@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::io;
 use std::path::Path;
 use std::process::Stdio;
@@ -10,6 +11,180 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::sys;
+
+pub const PYTHONIOENCODING_ENV: &str = "PYTHONIOENCODING";
+pub const DEFAULT_PYTHONIOENCODING: &str = "utf-8:surrogateescape";
+
+fn is_python_io_encoding_key(key: &OsStr) -> bool {
+    key.to_str()
+        .is_some_and(|name| name.eq_ignore_ascii_case(PYTHONIOENCODING_ENV))
+}
+
+/// Returns `true` when `PYTHONIOENCODING` is neither present in `inherited` nor explicitly
+/// configured or removed in `overrides` (ASCII case-insensitive).
+pub fn should_default_python_io_encoding<'a, 'b>(
+    inherited: impl IntoIterator<Item = &'a OsStr>,
+    overrides: impl IntoIterator<Item = (&'b OsStr, Option<&'b OsStr>)>,
+) -> bool {
+    if overrides
+        .into_iter()
+        .any(|(key, _)| is_python_io_encoding_key(key))
+    {
+        return false;
+    }
+    !inherited.into_iter().any(is_python_io_encoding_key)
+}
+
+/// Applies the Windows default `PYTHONIOENCODING=utf-8:surrogateescape` to `command` when
+/// neither `inherited` nor `command`'s explicit environment overrides configure or remove it.
+pub fn apply_windows_python_io_encoding_default<'a>(
+    command: &mut std::process::Command,
+    inherited: impl IntoIterator<Item = &'a OsStr>,
+) {
+    if should_default_python_io_encoding(inherited, command.get_envs()) {
+        command.env(PYTHONIOENCODING_ENV, DEFAULT_PYTHONIOENCODING);
+    }
+}
+
+/// Controls whether a command whose inherited environment was cleared via `Command::env_clear()`
+/// receives the Windows default `PYTHONIOENCODING`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PythonIoEncodingPolicy {
+    /// Inject `PYTHONIOENCODING=utf-8:surrogateescape` when not set on the command.
+    #[default]
+    DefaultIfUnset,
+    /// Caller explicitly removed `PYTHONIOENCODING` after `env_clear()`; keep it unset.
+    ExplicitlyRemoved,
+}
+
+/// Applies the Windows default `PYTHONIOENCODING` to a cleared-environment command while honoring
+/// an explicit post-clear `env_remove("PYTHONIOENCODING")` policy.
+pub fn apply_windows_python_io_encoding_default_cleared(
+    command: &mut std::process::Command,
+    policy: PythonIoEncodingPolicy,
+) {
+    if policy == PythonIoEncodingPolicy::ExplicitlyRemoved {
+        let keys: Vec<std::ffi::OsString> = command
+            .get_envs()
+            .filter(|&(k, _)| is_python_io_encoding_key(k))
+            .map(|(k, _)| k.to_os_string())
+            .collect();
+        for key in keys {
+            command.env_remove(key);
+        }
+        return;
+    }
+    apply_windows_python_io_encoding_default(command, std::iter::empty());
+}
+
+/// Returns `true` when a Windows named-pipe path from `FileNameInfo` identifies an MSYS/Git Bash
+/// or Cygwin PTY (such as `\msys-<id>-pty0-from-master` or `\cygwin-<id>-pty0-from-master`),
+/// whose terminal echo cannot be suppressed via Win32 console APIs.
+pub fn is_msys_or_cygwin_pty_pipe_name(pipe_name: &str) -> bool {
+    let lower = pipe_name.to_ascii_lowercase();
+    (lower.contains("msys-") || lower.contains("cygwin-")) && lower.contains("-pty")
+}
+
+/// Fallback check when querying a Windows pipe's kernel name fails: returns `true` when the
+/// environment indicates an MSYS/Git Bash/Cygwin session.
+pub fn is_msys_or_cygwin_pty_env(lookup: impl Fn(&str) -> Option<String>) -> bool {
+    ["MSYSTEM", "CYGWIN"]
+        .into_iter()
+        .any(|key| lookup(key).is_some_and(|val| !val.trim().is_empty()))
+}
+
+/// Wrapper around `std::process::Command` with `env_clear()` that preserves explicit
+/// `env_remove("PYTHONIOENCODING")` intent across Rust's cleared-environment representation.
+pub struct ClearedCommand {
+    inner: std::process::Command,
+    policy: PythonIoEncodingPolicy,
+}
+
+impl ClearedCommand {
+    pub fn new(program: impl AsRef<OsStr>) -> Self {
+        let mut inner = std::process::Command::new(program);
+        inner.env_clear();
+        Self {
+            inner,
+            policy: PythonIoEncodingPolicy::DefaultIfUnset,
+        }
+    }
+
+    pub fn arg(&mut self, arg: impl AsRef<OsStr>) -> &mut Self {
+        self.inner.arg(arg);
+        self
+    }
+
+    pub fn args<I, S>(&mut self, args: I) -> &mut Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        self.inner.args(args);
+        self
+    }
+
+    pub fn env(&mut self, key: impl AsRef<OsStr>, val: impl AsRef<OsStr>) -> &mut Self {
+        if is_python_io_encoding_key(key.as_ref()) {
+            self.policy = PythonIoEncodingPolicy::DefaultIfUnset;
+        }
+        self.inner.env(key, val);
+        self
+    }
+
+    pub fn env_remove(&mut self, key: impl AsRef<OsStr>) -> &mut Self {
+        if is_python_io_encoding_key(key.as_ref()) {
+            self.policy = PythonIoEncodingPolicy::ExplicitlyRemoved;
+            let matching: Vec<std::ffi::OsString> = self
+                .inner
+                .get_envs()
+                .filter(|&(k, _)| is_python_io_encoding_key(k))
+                .map(|(k, _)| k.to_os_string())
+                .collect();
+            for existing in matching {
+                self.inner.env_remove(existing);
+            }
+        } else {
+            self.inner.env_remove(key);
+        }
+        self
+    }
+
+    pub fn policy(&self) -> PythonIoEncodingPolicy {
+        self.policy
+    }
+
+    pub fn apply_windows_python_io_encoding_default(&mut self) -> &mut Self {
+        apply_windows_python_io_encoding_default_cleared(&mut self.inner, self.policy);
+        self
+    }
+
+    pub fn as_command(&self) -> &std::process::Command {
+        &self.inner
+    }
+
+    pub fn as_command_mut(&mut self) -> &mut std::process::Command {
+        &mut self.inner
+    }
+
+    pub fn into_command(self) -> std::process::Command {
+        self.inner
+    }
+}
+
+#[cfg(windows)]
+pub const WINDOWS_CP_UTF8: u32 = crate::sys::CP_UTF8;
+
+#[cfg(windows)]
+pub fn windows_ansi_code_page() -> u32 {
+    crate::sys::ansi_code_page()
+}
+
+/// Returns `None` when the active Windows ANSI code page is UTF-8 (`65001`), zero, or conversion fails.
+#[cfg(windows)]
+pub fn decode_windows_ansi(bytes: &[u8]) -> Option<String> {
+    crate::sys::decode_ansi(bytes)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopReason {

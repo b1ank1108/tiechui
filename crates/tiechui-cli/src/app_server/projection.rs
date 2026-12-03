@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use tiechui_core::SessionProjection;
 pub(super) use tiechui_core::is_btw_settled;
 use tiechui_protocol::app::LiveState;
-use tiechui_protocol::{BtwView, Event, EventKind, SessionEpoch, SubmissionId};
+use tiechui_protocol::{ApprovalId, BtwView, Event, EventKind, SessionEpoch, SubmissionId, TurnId};
 
 use super::textgen::InitialTitleTrigger;
 
@@ -51,6 +51,10 @@ impl Projection {
         self.core.btw_view()
     }
 
+    pub(super) fn extension_data(&self, name: &str) -> Option<&serde_json::Value> {
+        self.core.extension_data(name)
+    }
+
     pub(super) fn has_command(&self, name: &str) -> bool {
         self.core.has_command(name)
     }
@@ -76,8 +80,11 @@ impl Projection {
         self.tracked_submissions.remove(id);
     }
 
-    pub(super) fn normalize_event(&self, event: &mut Event) {
-        self.core.normalize_event(event);
+    pub(super) fn pending_approval_turn(
+        &self,
+        approval_id: &ApprovalId,
+    ) -> Option<Option<&TurnId>> {
+        self.core.pending_approval_turn(approval_id)
     }
 
     fn bump_tracked(&mut self, event: &Event) {
@@ -478,8 +485,8 @@ mod tests {
         }));
         assert_eq!(p.btw_view().unwrap().id, "side-7");
 
-        let mut side_perm = event(EventKind::ApprovalRequested {
-            turn_id: Some(TurnId("turn-main".into())),
+        let side_perm = event(EventKind::ApprovalRequested {
+            turn_id: Some(TurnId("side-7".into())),
             approval_id: ApprovalId("a-side".into()),
             request: ApprovalRequest::Permission {
                 actor: None,
@@ -494,12 +501,11 @@ mod tests {
                 preview: None,
             },
         });
-        p.normalize_event(&mut side_perm);
-        assert!(matches!(
-            &side_perm.event,
-            EventKind::ApprovalRequested { turn_id: Some(t), .. } if t.0 == "side-7"
-        ));
         p.apply(&side_perm);
+        assert_eq!(
+            p.pending_approval_turn(&ApprovalId("a-side".into())),
+            Some(Some(&TurnId("side-7".into())))
+        );
         assert_eq!(p.state(), LiveState::Idle);
         assert!(p.busy());
 

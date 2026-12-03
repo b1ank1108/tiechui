@@ -32,19 +32,19 @@ NPM = {"aarch64-apple-darwin": "darwin-arm64", "x86_64-apple-darwin": "darwin-x6
        "x86_64-pc-windows-msvc": "win32-x64"}
 REPOSITORY = "https://github.com/b1ank1108/tiechui"
 # The ripgrep release bundled beside chui: upstream asset target, size and SHA-256 per release target.
-RIPGREP = "15.2.0"
+RIPGREP = "16.0.0"
 RIPGREP_ASSETS = {
-    "aarch64-apple-darwin": ("aarch64-apple-darwin", 1764284,
-                             "3750b2e93f37e0c692657da574d7019a101c0084da05a790c83fd335bad973e4"),
-    "x86_64-apple-darwin": ("x86_64-apple-darwin", 1878284,
-                            "af7825fcc69a2afc7a7aea55fc9af90e26421d8f20fe59df32e233c0b8a231c1"),
-    "aarch64-unknown-linux-gnu": ("aarch64-unknown-linux-gnu", 1854661,
-                                  "a740b91c82eaf9914cfedd353572f2791cbe0162c84101ee0951058f4dcbc90d"),
+    "aarch64-apple-darwin": ("aarch64-apple-darwin", 1750703,
+                             "5a145656d5067144001bfce6648767fd3254599aa736f1ffdb7fb907760b8ca1"),
+    "x86_64-apple-darwin": ("x86_64-apple-darwin", 1855282,
+                            "aa9183b0e0bfac03c5818895ad18b75001c402d230063898abfe5a58cd413caa"),
+    "aarch64-unknown-linux-gnu": ("aarch64-unknown-linux-gnu", 1857628,
+                                  "0b0bddcfaf42be1f3c56bf929d70defd1a2d96f2577aecbd7029a3734ddb4740"),
     # The static musl build also runs on glibc systems.
-    "x86_64-unknown-linux-gnu": ("x86_64-unknown-linux-musl", 2265718,
-                                 "33e15bcf1624b25cdd2a55813a47a2f95dbe126268203e76aa6a585d1e7b149c"),
-    "x86_64-pc-windows-msvc": ("x86_64-pc-windows-msvc", 1789611,
-                               "71b2fef860abe467217a538ff31de02f5258807c0129f771846f87bd029aafc5"),
+    "x86_64-unknown-linux-gnu": ("x86_64-unknown-linux-musl", 2230229,
+                                 "54268ab4643c00a290a29b0086066d64b3f56236dd805ec64629a86f9bd29fd0"),
+    "x86_64-pc-windows-msvc": ("x86_64-pc-windows-msvc", 1782487,
+                               "f418ae83e63046a94a7b5f3a44bf3a169f66e689164856ecee02547131c73931"),
 }
 
 

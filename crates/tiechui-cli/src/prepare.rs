@@ -49,6 +49,13 @@ pub(crate) struct SessionSubprocesses {
     mcp: Option<McpModule>,
 }
 
+#[derive(Clone)]
+pub(crate) struct McpHotReload {
+    pub mcp: McpModule,
+    pub cwd: PathBuf,
+    pub elicitation: Arc<dyn tiechui_module_mcp::ElicitationHandler>,
+}
+
 impl SessionSubprocesses {
     pub(crate) fn kill_now(&self) {
         if let Some(mcp) = &self.mcp {
@@ -231,7 +238,7 @@ async fn run_staged(
     after_runtime: impl std::future::Future<Output = Result<(), Failure>>,
 ) -> Result<Prepared, Failure> {
     let stage_cancel = guard.token();
-    let (env, session, prompts) =
+    let (env, session, prompts, mcp_hot) =
         prepare_stages(&input, &stage_cancel, warnings, guard, registry_slot).await?;
     check_stage_cancel(&stage_cancel)?;
     after_runtime.await?;
@@ -245,6 +252,7 @@ async fn run_staged(
         registry,
         session,
         prompts,
+        mcp_hot,
         input.epoch,
         input.interactive,
         input.cancel,
@@ -259,7 +267,15 @@ async fn prepare_stages(
     warnings: &mut Vec<String>,
     guard: &mut StartupGuard,
     registry_slot: &mut Option<Registry>,
-) -> Result<(EnvironmentStage, SessionStage, Option<PromptsModule>), Failure> {
+) -> Result<
+    (
+        EnvironmentStage,
+        SessionStage,
+        Option<PromptsModule>,
+        Option<McpHotReload>,
+    ),
+    Failure,
+> {
     check_stage_cancel(stage_cancel)?;
     let env = resolve_environment(
         input.options,
@@ -283,7 +299,7 @@ async fn prepare_stages(
     let mut session =
         open_and_resolve_session(&env, input.options, &input.open, stage_cancel, warnings).await?;
     check_stage_cancel(stage_cancel)?;
-    let prompts = attach_runtime_modules(
+    let (prompts, mcp_hot) = attach_runtime_modules(
         &env,
         &mut session.store,
         input.interactive,
@@ -292,7 +308,7 @@ async fn prepare_stages(
         warnings,
     )
     .await?;
-    Ok((env, session, prompts))
+    Ok((env, session, prompts, mcp_hot))
 }
 
 async fn resolve_environment(
@@ -434,7 +450,9 @@ fn build_permissions(
         };
         PermissionsModule::headless(cwd.to_path_buf(), user_home, policy)
     };
-    permissions.with_sources(&paths.user, paths.project.as_deref(), trusted)
+    permissions
+        .with_sources(&paths.user, paths.project.as_deref(), trusted)
+        .with_tiechui_home(home.to_path_buf())
 }
 
 fn load_config(
@@ -459,12 +477,7 @@ fn load_config(
         .map_err(config_error)?;
     for diagnostic in &loaded.diagnostics {
         if diagnostic.reason != IgnoredReason::UntrustedProject {
-            warnings.push(format!(
-                "config: {}: {}: {:?}",
-                diagnostic.file.display(),
-                diagnostic.key,
-                diagnostic.reason
-            ));
+            warnings.push(format!("config: {diagnostic}"));
         }
     }
     Ok(loaded)
@@ -531,6 +544,7 @@ fn register_builtin_modules(
     if env.bot_host.is_some() {
         crate::bot::register_bot_approval_interceptor(registry);
     }
+    let ptc = tiechui_module_ptc::PtcModule::for_home(&env.home);
     let modules: [&dyn Module; 13] = [
         &compaction,
         &tiechui_module_btw::BtwModule,
@@ -539,7 +553,7 @@ fn register_builtin_modules(
         &rewind,
         &tiechui_module_context::ContextModule,
         &tiechui_module_tool_search::ToolSearchModule,
-        &tiechui_module_ptc::PtcModule,
+        &ptc,
         &ask,
         &tiechui_module_exec::ExecModule { background: true },
         &tiechui_module_editing::EditingModule,
@@ -683,9 +697,9 @@ async fn attach_runtime_modules(
     guard: &mut StartupGuard,
     registry_slot: &mut Option<Registry>,
     warnings: &mut Vec<String>,
-) -> Result<Option<PromptsModule>, Failure> {
+) -> Result<(Option<PromptsModule>, Option<McpHotReload>), Failure> {
     let cancel = guard.token();
-    let mcp = start_mcp_module(env, interactive, guard, registry_slot).await?;
+    let mcp_hot = start_mcp_module(env, interactive, guard, registry_slot).await?;
     {
         let registry = registry_slot
             .as_mut()
@@ -694,7 +708,7 @@ async fn attach_runtime_modules(
             env,
             store.header().id.as_str(),
             interactive,
-            mcp,
+            mcp_hot.as_ref().map(|hot| hot.mcp.clone()),
             guard,
             registry,
         )?;
@@ -708,7 +722,7 @@ async fn attach_runtime_modules(
         .ok_or_else(|| runtime_error("missing prepared registry"))?;
     register_bot_context_provider(env, registry, warnings).await?;
     load_and_register_context_files(env, store, registry, &cancel, warnings).await?;
-    Ok(prompts)
+    Ok((prompts, mcp_hot))
 }
 
 async fn start_mcp_module(
@@ -716,7 +730,7 @@ async fn start_mcp_module(
     interactive: bool,
     guard: &mut StartupGuard,
     registry_slot: &mut Option<Registry>,
-) -> Result<Option<McpModule>, Failure> {
+) -> Result<Option<McpHotReload>, Failure> {
     if env.loaded.config.modules.get("mcp") == Some(&false) {
         return Ok(None);
     }
@@ -735,7 +749,7 @@ async fn start_mcp_module(
         env.paths.project.as_deref(),
         env.trusted,
         cancel.clone(),
-        elicitation,
+        elicitation.clone(),
         Some(&env.home),
     )
     .await;
@@ -747,7 +761,11 @@ async fn start_mcp_module(
         let _ = tokio::time::timeout(MCP_STARTUP_GRACE, mcp.wait_for_startup(cancel.clone())).await;
         check_stage_cancel(&cancel)?;
     }
-    Ok(Some(mcp))
+    Ok(Some(McpHotReload {
+        mcp,
+        cwd: env.cwd.clone(),
+        elicitation,
+    }))
 }
 
 fn bind_bot_session(
@@ -1055,6 +1073,7 @@ fn finalize_session(
     mut registry: Registry,
     session: SessionStage,
     prompts: Option<PromptsModule>,
+    mcp_hot: Option<McpHotReload>,
     epoch: SessionEpoch,
     interactive: bool,
     cancel: CancellationToken,
@@ -1099,6 +1118,7 @@ fn finalize_session(
     Ok(Prepared {
         handle,
         subprocesses: SessionSubprocesses::default(),
+        mcp_hot,
         id,
         tui,
         cwd: session.given,

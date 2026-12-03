@@ -91,11 +91,9 @@ impl BtwRpcTicket {
 
 impl Drop for BtwRpcTicket {
     fn drop(&mut self) {
-        if self.rx.is_some() {
-            with_pending(|map| {
-                map.remove(&self.id);
-            });
-        }
+        with_pending(|map| {
+            map.remove(&self.id);
+        });
     }
 }
 
@@ -314,5 +312,56 @@ impl Btw {
             emitted: 1,
             settle,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn ticket_drop_clears_pending_both_before_and_during_cancelled_recv() {
+        let (data1, ticket1) = prepare_rpc(BtwRpcOp::Ask {
+            content: vec![InputContent::Image {
+                mime_type: "image/png".into(),
+                data: "LEAK_CHECK_1".into(),
+            }],
+        });
+        let id1 = rpc_id(&data1).unwrap();
+        assert!(with_pending(|map| map.contains_key(&id1)));
+        drop(ticket1);
+        assert!(
+            !with_pending(|map| map.contains_key(&id1)),
+            "dropping ticket before recv must clear PENDING"
+        );
+
+        let (data2, ticket2) = prepare_rpc(BtwRpcOp::Ask {
+            content: vec![InputContent::Image {
+                mime_type: "image/png".into(),
+                data: "LEAK_CHECK_2".into(),
+            }],
+        });
+        let id2 = rpc_id(&data2).unwrap();
+        assert!(with_pending(|map| map.contains_key(&id2)));
+
+        // Start awaiting ticket2.recv() (which takes rx) and then cancel it via select!.
+        let cancel = CancellationToken::new();
+        let cancel_trigger = cancel.clone();
+        {
+            let recv_fut = ticket2.recv();
+            tokio::pin!(recv_fut);
+            tokio::select! {
+                _ = &mut recv_fut => panic!("unexpected completion"),
+                () = async move {
+                    tokio::task::yield_now().await;
+                    cancel_trigger.cancel();
+                    cancel.cancelled().await;
+                } => {}
+            }
+        }
+        assert!(
+            !with_pending(|map| map.contains_key(&id2)),
+            "cancelling ticket.recv() after rx was taken must still clear PENDING"
+        );
     }
 }

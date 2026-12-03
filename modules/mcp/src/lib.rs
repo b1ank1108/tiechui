@@ -6,8 +6,10 @@ mod http;
 pub mod oauth;
 mod output;
 mod resources;
+#[cfg(test)]
+mod window;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -19,11 +21,12 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tiechui_plugin_api::model::ToolSpec;
 use tiechui_plugin_api::process::{KillHandle, ProcessGroup};
-use tiechui_plugin_api::protocol::CommandInfo;
+use tiechui_plugin_api::protocol::{CommandInfo, TurnId};
 use tiechui_plugin_api::tools::ToolSource;
 use tiechui_plugin_api::{
-    CancellationToken, Command, McpOrigin, McpServerDefinition, Module, ModuleConfig,
-    NetworkConfig, Registry, Tool, ToolError, async_trait, serde_json,
+    BranchView, CancellationToken, Command, McpOrigin, McpServerDefinition, Module, ModuleConfig,
+    NetworkConfig, Registry, RuntimeEvent, RuntimeExtension, RuntimeOutput, Tool, ToolError,
+    async_trait, serde_json,
 };
 
 pub use client::{DeclineElicitation, ElicitationHandler};
@@ -59,25 +62,132 @@ pub(crate) struct LazyServer {
 }
 
 struct Server {
+    generation: u64,
+    definition: McpServerDefinition,
+    cancel: CancellationToken,
     oauth: Option<oauth::OAuthStore>,
     status: ServerStatus,
     peer: Option<Peer<RoleClient>>,
     lazy: Option<Arc<LazyServer>>,
     tools: Vec<rmcp::model::Tool>,
+    tools_revision: u64,
+    refresh_pending: bool,
     resources: bool,
     timeout: Duration,
+    active_turns: Arc<Mutex<Vec<TurnId>>>,
+}
+
+#[derive(Default)]
+struct AliasBindings {
+    public_to_identity: BTreeMap<String, (String, String)>,
+    identity_to_public: BTreeMap<(String, String), String>,
+}
+
+impl AliasBindings {
+    fn resolve_for_servers(
+        lock: &RwLock<Self>,
+        servers: &BTreeMap<String, Server>,
+    ) -> BTreeMap<(String, String), String> {
+        let mut live_ids = Vec::new();
+        let mut counts = BTreeMap::<String, usize>::new();
+        for (server_name, server) in servers {
+            if server.peer.is_none() && server.lazy.is_none() {
+                continue;
+            }
+            for tool in &server.tools {
+                let raw = tool.name.to_string();
+                let base = tool_name(server_name, &raw, false);
+                *counts.entry(base).or_default() += 1;
+                live_ids.push((server_name.clone(), raw));
+            }
+        }
+        {
+            let bindings = lock.read().unwrap_or_else(|e| e.into_inner());
+            if live_ids
+                .iter()
+                .all(|id| bindings.identity_to_public.contains_key(id))
+            {
+                return live_ids
+                    .into_iter()
+                    .filter_map(|id| {
+                        let public = bindings.identity_to_public.get(&id)?.clone();
+                        Some((id, public))
+                    })
+                    .collect();
+            }
+        }
+        let mut bindings = lock.write().unwrap_or_else(|e| e.into_inner());
+        let mut resolved = BTreeMap::new();
+        for (server_name, raw_name) in live_ids {
+            let id = (server_name.clone(), raw_name.clone());
+            if let Some(existing) = bindings.identity_to_public.get(&id) {
+                resolved.insert(id, existing.clone());
+                continue;
+            }
+            let base = tool_name(&server_name, &raw_name, false);
+            let can_use_base = counts.get(&base).copied().unwrap_or(0) <= 1
+                && !bindings.public_to_identity.contains_key(&base);
+            let mut public = if can_use_base {
+                base
+            } else {
+                tool_name(&server_name, &raw_name, true)
+            };
+            let mut salt = 1u64;
+            while bindings
+                .public_to_identity
+                .get(&public)
+                .is_some_and(|owner| owner != &id)
+            {
+                let digest =
+                    Sha256::digest(format!("{server_name}\0{raw_name}\0{salt}").as_bytes());
+                let hash = format!("{digest:x}");
+                let base_prefix = tool_name(&server_name, &raw_name, false);
+                public = format!(
+                    "{}_{}",
+                    &base_prefix[..base_prefix.len().min(55)],
+                    &hash[..8]
+                );
+                salt += 1;
+            }
+            bindings
+                .public_to_identity
+                .insert(public.clone(), id.clone());
+            bindings
+                .identity_to_public
+                .insert(id.clone(), public.clone());
+            resolved.insert(id, public);
+        }
+        resolved
+    }
+
+    fn clear(&mut self) {
+        self.public_to_identity.clear();
+        self.identity_to_public.clear();
+    }
 }
 
 struct Inner {
     servers: RwLock<BTreeMap<String, Server>>,
+    reconcile_lock: Mutex<()>,
+    alias_bindings: RwLock<AliasBindings>,
     live_groups: Mutex<BTreeMap<u64, KillHandle>>,
     next_group_id: AtomicU64,
+    next_server_generation: AtomicU64,
     cancel: CancellationToken,
     network: NetworkConfig,
     home: Option<PathBuf>,
 }
 
 impl Inner {
+    pub(crate) fn active_turns(&self, name: &str) -> Arc<Mutex<Vec<TurnId>>> {
+        self.servers
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(name)
+            .map(|server| server.active_turns.clone())
+            .unwrap_or_default()
+    }
+
     pub(crate) fn track_group(self: &Arc<Self>, group: &mut ProcessGroup) {
         let id = self.next_group_id.fetch_add(1, Ordering::Relaxed);
         self.live_groups
@@ -188,8 +298,11 @@ impl McpModule {
         let cancel = cancel.child_token();
         let inner = Arc::new(Inner {
             servers: RwLock::default(),
+            reconcile_lock: Mutex::new(()),
+            alias_bindings: RwLock::default(),
             live_groups: Mutex::default(),
             next_group_id: AtomicU64::new(1),
+            next_server_generation: AtomicU64::new(1),
             cancel: cancel.clone(),
             network,
             home: home.map(Path::to_owned),
@@ -205,8 +318,8 @@ impl McpModule {
                 cwd,
                 project_trusted,
                 &elicitation,
-                home,
                 &tool_cache,
+                false,
             );
         }
         module
@@ -350,21 +463,11 @@ impl McpModule {
             .map(|server| {
                 let mut status = server.status.clone();
                 status.oauth = server.oauth.as_ref().map(|store| store.status().into());
-                let names: BTreeSet<_> = server
-                    .tools
-                    .iter()
-                    .flat_map(|raw| {
-                        [
-                            tool_name(&status.name, &raw.name, false),
-                            tool_name(&status.name, &raw.name, true),
-                        ]
-                    })
-                    .collect();
                 status.tools = tools
                     .iter()
                     .filter_map(|tool| {
-                        let name = tool.spec().name.clone();
-                        names.contains(&name).then_some(name)
+                        let (srv, _) = tool.remote_identity()?;
+                        (srv == status.name).then(|| tool.spec().name.clone())
                     })
                     .collect();
                 status
@@ -388,6 +491,142 @@ impl McpModule {
             }
         }
     }
+
+    /// Registers and spawns a server into a live module; returns false if a live server with the
+    /// same name is already present.
+    pub fn add_server(
+        &self,
+        definition: McpServerDefinition,
+        cwd: &Path,
+        project_trusted: bool,
+        elicitation: Arc<dyn ElicitationHandler>,
+    ) -> bool {
+        register_server(
+            &self.inner,
+            definition,
+            cwd,
+            project_trusted,
+            &elicitation,
+            &cache::ToolCache::default(),
+            true,
+        )
+    }
+
+    pub fn disconnect_server(&self, name: &str) -> bool {
+        let cancel = {
+            let mut servers = self
+                .inner
+                .servers
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let Some(server) = servers.get_mut(name) else {
+                return false;
+            };
+            server.peer = None;
+            server.lazy = None;
+            server.tools.clear();
+            server.resources = false;
+            server.status.state = ServerState::Stopped;
+            server.status.error = None;
+            server.cancel.clone()
+        };
+        cancel.cancel();
+        true
+    }
+
+    pub fn remove_server(&self, name: &str) -> bool {
+        let removed = self
+            .inner
+            .servers
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(name);
+        if let Some(server) = removed {
+            server.cancel.cancel();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn reset_alias_bindings(&self) {
+        self.inner
+            .alias_bindings
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    /// Reconciles live servers against a reloaded configuration in place, preserving unchanged
+    /// servers and the session's frozen prefix windows. Returns whether any server was added,
+    /// replaced, or removed.
+    pub fn reconcile_config(
+        &self,
+        config: &ModuleConfig,
+        cwd: &Path,
+        project: Option<&Path>,
+        project_trusted: bool,
+        elicitation: Arc<dyn ElicitationHandler>,
+    ) -> bool {
+        let _reconcile_guard = self
+            .inner
+            .reconcile_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let desired: BTreeMap<String, McpServerDefinition> = collect_definitions(config, project)
+            .into_iter()
+            .map(|def| (def.name.clone(), def))
+            .collect();
+        let existing: Vec<(String, McpServerDefinition, ServerState)> = {
+            let servers = self.inner.servers.read().unwrap_or_else(|e| e.into_inner());
+            servers
+                .iter()
+                .map(|(name, server)| {
+                    (
+                        name.clone(),
+                        server.definition.clone(),
+                        server.status.state.clone(),
+                    )
+                })
+                .collect()
+        };
+        let mut changed = false;
+        let mut keep = BTreeMap::new();
+        for (name, current_def, state) in existing {
+            match desired.get(&name) {
+                Some(next_def) if next_def == &current_def && state != ServerState::Stopped => {
+                    keep.insert(name, ());
+                }
+                _ => {
+                    changed |= self.remove_server(&name);
+                }
+            }
+        }
+        for (name, def) in desired {
+            if keep.contains_key(&name) {
+                continue;
+            }
+            changed |= self.add_server(def, cwd, project_trusted, elicitation.clone());
+        }
+        changed
+    }
+}
+
+impl RuntimeExtension for McpModule {
+    fn event(&self, event: &RuntimeEvent, _: &BranchView) -> Result<RuntimeOutput, ToolError> {
+        if let RuntimeEvent::Extension { name, data } = event {
+            if data["is_child"].as_bool() == Some(true) {
+                return Ok(RuntimeOutput::default());
+            }
+            let reset = name == "runtime.prefix_window_reset"
+                || (name == "runtime.prefix_window_sync"
+                    && data["navigation"].as_bool() != Some(true));
+            if reset {
+                self.reset_alias_bindings();
+            }
+        }
+        Ok(RuntimeOutput::default())
+    }
 }
 
 impl Module for McpModule {
@@ -397,6 +636,7 @@ impl Module for McpModule {
     fn register(&self, registry: &mut Registry, _: &ModuleConfig) -> Result<(), ToolError> {
         registry.register_tool_source(Arc::new(self.clone()));
         registry.register_resources(Arc::new(self.clone()));
+        registry.register_runtime(Arc::new(self.clone()));
         registry.register_command(Arc::new(StatusCommand(self.clone())));
         Ok(())
     }
@@ -445,21 +685,19 @@ impl Command for StatusCommand {
 impl ToolSource for McpModule {
     fn tools(&self) -> Vec<Arc<dyn Tool>> {
         let servers = self.inner.servers.read().unwrap_or_else(|e| e.into_inner());
-        let mut counts = BTreeMap::<String, usize>::new();
-        for (name, server) in servers.iter() {
-            for tool in &server.tools {
-                *counts
-                    .entry(tool_name(name, &tool.name, false))
-                    .or_default() += 1;
-            }
-        }
+        let resolved_names =
+            AliasBindings::resolve_for_servers(&self.inner.alias_bindings, &servers);
         let mut tools: Vec<Arc<dyn Tool>> = Vec::new();
         for (name, server) in servers.iter() {
             if server.peer.is_none() && server.lazy.is_none() {
                 continue;
             }
             for tool in &server.tools {
-                let base = tool_name(name, &tool.name, false);
+                let raw_name = tool.name.to_string();
+                let public_name = resolved_names
+                    .get(&(name.clone(), raw_name.clone()))
+                    .cloned()
+                    .unwrap_or_else(|| tool_name(name, &raw_name, true));
                 let mut schema = Value::Object((*tool.input_schema).clone());
                 if let Some(schema) = schema.as_object_mut() {
                     schema.entry("type").or_insert(json!("object"));
@@ -469,7 +707,7 @@ impl ToolSource for McpModule {
                     read_only: tool.annotations.as_ref().and_then(|a| a.read_only_hint)
                         == Some(true),
                     spec: ToolSpec {
-                        name: tool_name(name, &tool.name, counts[&base] > 1),
+                        name: public_name,
                         description: tool
                             .description
                             .as_deref()
@@ -482,7 +720,8 @@ impl ToolSource for McpModule {
                         input_schema: schema,
                     },
                     server: name.clone(),
-                    tool: tool.name.to_string(),
+                    tool: raw_name,
+                    server_generation: server.generation,
                     cached_tool: tool.clone(),
                     inner: Arc::downgrade(&self.inner),
                     session: self.inner.cancel.clone(),
@@ -601,38 +840,50 @@ fn initial_server_state(
     (ServerState::Starting, vec![], false, None)
 }
 
+fn server_diagnostics(definition: &McpServerDefinition, trusted: bool) -> Vec<String> {
+    if !trusted {
+        return vec!["Untrusted project server ignored".into()];
+    }
+    definition
+        .config
+        .unknown
+        .keys()
+        .map(|key| format!("Unknown MCP key: {key}"))
+        .collect()
+}
+
 fn register_server(
     inner: &Arc<Inner>,
     definition: McpServerDefinition,
     cwd: &Path,
     project_trusted: bool,
     elicitation: &Arc<dyn ElicitationHandler>,
-    home: Option<&Path>,
     tool_cache: &cache::ToolCache,
-) {
+    replace_stopped: bool,
+) -> bool {
     let name = definition.name.clone();
     let trusted = project_trusted || !matches!(definition.origin, McpOrigin::Project(_));
     let disabled = definition.config.enabled == Some(false) || !trusted;
-    let oauth = server_oauth(home, &definition, &inner.network);
+    let oauth = server_oauth(inner.home.as_deref(), &definition, &inner.network);
     let origin = origin_label(&definition.origin);
     let mut servers = inner.servers.write().unwrap_or_else(|e| e.into_inner());
+    let mut replaced_cancel = None;
     if let Some(existing) = servers.get_mut(&name) {
-        existing
-            .status
-            .diagnostics
-            .push(format!("Duplicate server from {origin} ignored"));
-        return;
+        let can_replace = replace_stopped
+            && matches!(
+                existing.status.state,
+                ServerState::Stopped | ServerState::Failed
+            );
+        if !can_replace {
+            existing
+                .status
+                .diagnostics
+                .push(format!("Duplicate server from {origin} ignored"));
+            return false;
+        }
+        replaced_cancel = Some(existing.cancel.clone());
     }
-    let diagnostics = if !trusted {
-        vec!["Untrusted project server ignored".into()]
-    } else {
-        definition
-            .config
-            .unknown
-            .keys()
-            .map(|key| format!("Unknown MCP key: {key}"))
-            .collect()
-    };
+    let diagnostics = server_diagnostics(&definition, trusted);
     let timeout = tiechui_plugin_api::process::seconds(definition.config.tool_timeout_sec, 60.0)
         .unwrap_or(Duration::from_secs(60));
     let (state, tools, resources, lazy) = initial_server_state(
@@ -643,10 +894,15 @@ fn register_server(
         elicitation,
         tool_cache,
     );
+    let generation = inner.next_server_generation.fetch_add(1, Ordering::Relaxed);
+    let server_cancel = inner.cancel.child_token();
     let spawn_eager = !disabled && lazy.is_none();
     servers.insert(
         name.clone(),
         Server {
+            generation,
+            definition: definition.clone(),
+            cancel: server_cancel.clone(),
             oauth: oauth.clone(),
             status: ServerStatus {
                 name,
@@ -660,20 +916,31 @@ fn register_server(
             peer: None,
             lazy,
             tools,
+            tools_revision: 0,
+            refresh_pending: false,
             resources,
             timeout,
+            active_turns: Arc::new(Mutex::new(Vec::new())),
         },
     );
     drop(servers);
+    if let Some(old_cancel) = replaced_cancel {
+        old_cancel.cancel();
+    }
     if spawn_eager {
         tokio::spawn(client::run_server(
             inner.clone(),
+            client::ServerLease {
+                generation,
+                cancel: server_cancel,
+            },
             definition,
             cwd.to_owned(),
             elicitation.clone(),
             oauth,
         ));
     }
+    true
 }
 
 pub fn tool_name(server: &str, tool: &str, collision: bool) -> String {

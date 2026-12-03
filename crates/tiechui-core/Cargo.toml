@@ -12,6 +12,7 @@ tiechui-plugin-api.workspace = true
 futures.workspace = true
 jsonschema.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tiechui-model.workspace = true
 tiechui-protocol.workspace = true
 tiechui-providers.workspace = true
@@ -37,6 +38,7 @@ tiechui-module-exec.workspace = true
 tiechui-module-hooks.workspace = true
 tiechui-module-permissions.workspace = true
 tiechui-module-mcp.workspace = true
+tiechui-module-skills.workspace = true
 tiechui-workspace.workspace = true
 rmcp = { workspace = true, features = ["server", "transport-streamable-http-server"] }
 axum.workspace = true

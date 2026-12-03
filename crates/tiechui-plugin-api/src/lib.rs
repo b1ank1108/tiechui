@@ -2,6 +2,7 @@
 
 mod actors;
 mod compaction;
+pub mod notice;
 pub mod process;
 pub use actors::*;
 mod projection;
@@ -158,6 +159,7 @@ pub struct LifecycleContext {
 #[derive(Debug, Clone)]
 pub enum LifecycleEvent {
     BeforeRequest,
+    BeforeSideRequest,
     SessionStart {
         resumed: bool,
     },
@@ -190,6 +192,10 @@ pub trait LifecycleInterceptor: Send + Sync {
         ctx: &LifecycleContext,
         cancel: CancellationToken,
     ) -> Result<LifecycleOutcome, ToolError>;
+
+    fn pending_stop(&self, _turn_id: &str, _take: bool) -> Result<Option<String>, ToolError> {
+        Ok(None)
+    }
 }
 
 #[async_trait]
@@ -316,14 +322,46 @@ pub struct PresentationContext {
     pub estimate_tools: fn(&[model::ToolSpec]) -> u64,
 }
 
+pub struct PresentationSync {
+    pub tools: Vec<Arc<dyn Tool>>,
+    pub visible: Vec<model::ToolSpec>,
+    pub enabled: bool,
+}
+
 pub trait ToolPresentation: Send + Sync {
     /// The definitions this request carries; every tool stays callable.
     fn present(&self, ctx: PresentationContext) -> Vec<model::ToolSpec>;
+
+    /// Computes definitions without mutating any shared search snapshot.
+    /// When `reserve_gateways` is true, gateway tools (`tool_search` and `call_tool`)
+    /// stay present even below the deferral threshold so later dynamic additions remain
+    /// discoverable without changing the frozen tool list.
+    fn present_specs(
+        &self,
+        ctx: PresentationContext,
+        _reserve_gateways: bool,
+    ) -> Vec<model::ToolSpec> {
+        self.present(ctx)
+    }
+
+    /// Publishes a discovery snapshot matching an already-chosen visible tool list.
+    fn sync_snapshot(&self, _sync: PresentationSync) {}
+
+    /// Builds an isolated read-only `tool_search` tool bound to an independent snapshot.
+    fn isolated_search_tool(&self, _sync: PresentationSync) -> Option<Arc<dyn Tool>> {
+        None
+    }
+}
+
+pub trait ToolSpecTransform: Send + Sync {
+    /// Post-processes presented tool specifications before sending a request.
+    fn transform(&self, callable: &[Arc<dyn Tool>], specs: &mut Vec<model::ToolSpec>);
 }
 
 #[derive(Default)]
 pub struct Registry {
     presentation: Option<Arc<dyn ToolPresentation>>,
+    tool_transforms: Vec<Arc<dyn ToolSpecTransform>>,
     actors: Vec<Arc<dyn ActorClient>>,
     projections: Vec<Arc<dyn RequestProjection>>,
     compactors: Vec<Arc<dyn Compactor>>,
@@ -354,6 +392,12 @@ impl Registry {
     }
     pub fn presentation(&self) -> Option<&Arc<dyn ToolPresentation>> {
         self.presentation.as_ref()
+    }
+    pub fn register_tool_transform(&mut self, transform: Arc<dyn ToolSpecTransform>) {
+        self.tool_transforms.push(transform);
+    }
+    pub fn tool_transforms(&self) -> &[Arc<dyn ToolSpecTransform>] {
+        &self.tool_transforms
     }
     pub fn module_states(&self) -> &[(String, bool)] {
         &self.module_states

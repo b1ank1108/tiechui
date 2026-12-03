@@ -13,14 +13,17 @@ const FORK_RECURSION_ERROR: &str = "Forked subagents cannot spawn or manage suba
 pub(super) struct ActorOverrides {
     pub system: Option<Option<String>>,
     pub tools: Option<Vec<tiechui_model::ToolSpec>>,
+    pub frozen_tool_window: Option<tool_window::FrozenToolWindow>,
+    pub tool_identities: std::collections::BTreeMap<String, (String, String)>,
     pub cache_key: Option<String>,
     pub is_child: bool,
+    pub media_cache: Option<Arc<media_retry::RejectedMediaCache>>,
 }
 
 pub(super) struct WireRequest {
     pub system: Option<String>,
     pub tools: Vec<tiechui_model::ToolSpec>,
-    pub messages: Vec<Message>,
+    pub durable_messages: Vec<Message>,
     pub cache_key: Option<String>,
 }
 
@@ -37,12 +40,14 @@ pub(super) struct ForkSnapshot {
     pub assistant: ForkAssistant,
     pub model: ModelRef,
     pub thinking: Option<ReasoningLevel>,
+    pub frozen_tool_window: Option<tool_window::FrozenToolWindow>,
 }
 
 #[derive(Clone)]
 struct PersistedForkConfig {
     system: Option<String>,
     tools: Vec<tiechui_model::ToolSpec>,
+    tool_identities: std::collections::BTreeMap<String, (String, String)>,
     model: ModelRef,
     thinking: Option<ReasoningLevel>,
     cache_key: Option<String>,
@@ -131,8 +136,10 @@ pub(super) struct Runner {
     pub providers: BTreeMap<String, Arc<dyn ModelProvider>>,
     pub model: ModelRef,
     pub thinking: Option<ReasoningLevel>,
+    pub session: tiechui_plugin_api::SessionBudgetConfig,
     pub retry: Arc<dyn RetryPolicy>,
     pub fork_snapshot: Arc<std::sync::Mutex<Option<Arc<ForkSnapshot>>>>,
+    pub media_cache: Arc<media_retry::RejectedMediaCache>,
 }
 
 fn strip_provider<'a>(provider: &str, model: &'a tiechui_model::ModelId) -> &'a str {
@@ -168,6 +175,7 @@ fn encode_fork_config(config: &PersistedForkConfig) -> serde_json::Value {
     serde_json::json!({
         "system": config.system,
         "tools": config.tools,
+        "tool_identities": config.tool_identities,
         "model": config.model,
         "thinking": config.thinking,
         "cache_key": config.cache_key,
@@ -177,9 +185,14 @@ fn encode_fork_config(config: &PersistedForkConfig) -> serde_json::Value {
 fn decode_fork_config(value: &serde_json::Value) -> Result<PersistedForkConfig, ToolError> {
     let err = |e: serde_json::Error| ToolError(format!("Invalid persisted fork config: {e}"));
     let field = |k: &str| value.get(k).cloned().unwrap_or_default();
+    let tool_identities = match value.get("tool_identities") {
+        Some(raw) => serde_json::from_value(raw.clone()).map_err(err)?,
+        None => std::collections::BTreeMap::new(),
+    };
     Ok(PersistedForkConfig {
         system: serde_json::from_value(field("system")).map_err(err)?,
         tools: serde_json::from_value(field("tools")).map_err(err)?,
+        tool_identities,
         model: serde_json::from_value(field("model")).map_err(err)?,
         thinking: serde_json::from_value(field("thinking")).map_err(err)?,
         cache_key: serde_json::from_value(field("cache_key")).map_err(err)?,
@@ -280,7 +293,7 @@ fn seed_fork_store(
     seed_fork_messages(
         store,
         &snapshot.model,
-        &snapshot.wire.messages,
+        &snapshot.wire.durable_messages,
         &snapshot.assistant,
         cancel,
     )
@@ -355,10 +368,18 @@ fn load_or_seed_fork_store(
     cwd: &std::path::Path,
     snapshot: Option<Arc<ForkSnapshot>>,
     cancel: &CancellationToken,
-) -> Result<(SessionStore, Option<tempfile::TempDir>, PersistedForkConfig), ToolError> {
+) -> Result<
+    (
+        SessionStore,
+        Option<tempfile::TempDir>,
+        PersistedForkConfig,
+        bool,
+    ),
+    ToolError,
+> {
     let (mut store, temp_dir) = open_or_temp_store(store_path, cwd, cancel)?;
     if let Some(persisted) = find_fork_config(&store)? {
-        return Ok((store, temp_dir, persisted));
+        return Ok((store, temp_dir, persisted, true));
     }
     let snap = snapshot.ok_or_else(|| {
         ToolError("Fork snapshot is unavailable outside an active parent tool turn".into())
@@ -366,12 +387,17 @@ fn load_or_seed_fork_store(
     let config = PersistedForkConfig {
         system: snap.wire.system.clone(),
         tools: snap.wire.tools.clone(),
+        tool_identities: snap
+            .frozen_tool_window
+            .as_ref()
+            .map(tool_window::FrozenToolWindow::tool_identities)
+            .unwrap_or_default(),
         model: snap.model.clone(),
         thinking: snap.thinking,
         cache_key: snap.wire.cache_key.clone(),
     };
     seed_fork_store(&mut store, &snap, &config, cancel)?;
-    Ok((store, temp_dir, config))
+    Ok((store, temp_dir, config, false))
 }
 
 impl Runner {
@@ -495,6 +521,7 @@ impl Runner {
             short_cache: true,
             overrides: ActorOverrides {
                 is_child: true,
+                media_cache: Some(self.media_cache.clone()),
                 ..ActorOverrides::default()
             },
         })
@@ -524,10 +551,13 @@ impl Runner {
         cancel: &CancellationToken,
     ) -> Result<PreparedChild, ToolError> {
         let snapshot = self.snapshot_for_fork(request.store_path.as_deref())?;
+        let parent_frozen = snapshot
+            .as_ref()
+            .and_then(|snap| snap.frozen_tool_window.clone());
         let store_path = request.store_path.clone();
         let cwd = request.cwd.clone();
         let store_cancel = cancel.clone();
-        let (store, temp_dir, config) = tokio::task::spawn_blocking(move || {
+        let (store, temp_dir, config, reused_persisted) = tokio::task::spawn_blocking(move || {
             load_or_seed_fork_store(store_path.as_deref(), &cwd, snapshot, &store_cancel)
         })
         .await
@@ -544,8 +574,11 @@ impl Runner {
             overrides: ActorOverrides {
                 system: Some(config.system),
                 tools: Some(config.tools),
+                frozen_tool_window: (!reused_persisted).then_some(parent_frozen).flatten(),
+                tool_identities: config.tool_identities,
                 cache_key: config.cache_key,
                 is_child: true,
+                media_cache: Some(self.media_cache.clone()),
             },
         })
     }
@@ -566,7 +599,7 @@ fn deliver(
 }
 
 async fn send_child_input(
-    submissions: &mpsc::Sender<Submission>,
+    submissions: &mpsc::Sender<Box<Submission>>,
     progress: &mut ChildProgress,
     text: String,
     delivery: InputDelivery,
@@ -574,7 +607,7 @@ async fn send_child_input(
 ) {
     let id = SubmissionId(format!("child-input-{}", progress.submitted_users));
     let sent = submissions
-        .send(Submission {
+        .send(Box::new(Submission {
             id,
             thread_id: progress.thread_id.clone(),
             epoch: SessionEpoch(0),
@@ -582,7 +615,7 @@ async fn send_child_input(
                 content: vec![InputContent::Text { text }],
                 delivery,
             },
-        })
+        }))
         .await;
     if sent.is_ok() {
         progress.submitted_users += 1;
@@ -593,7 +626,7 @@ async fn send_child_input(
 
 async fn drain_ready_steers(
     steer: &mut Option<mpsc::UnboundedReceiver<String>>,
-    submissions: &mpsc::Sender<Submission>,
+    submissions: &mpsc::Sender<Box<Submission>>,
     progress: &mut ChildProgress,
     shutdown: &CancellationToken,
 ) {
@@ -638,7 +671,7 @@ fn should_deliver_child_event(event: &EventKind, progress: &ChildProgress) -> bo
 async fn handle_broadcast_event(
     result: Result<Event, broadcast::error::RecvError>,
     steer: &mut Option<mpsc::UnboundedReceiver<String>>,
-    submissions: &mpsc::Sender<Submission>,
+    submissions: &mpsc::Sender<Box<Submission>>,
     events: &Arc<dyn Fn(Event) + Send + Sync>,
     shutdown: &CancellationToken,
     progress: &mut ChildProgress,
@@ -749,7 +782,10 @@ impl ChildRunner for Runner {
             prepared.store,
             SessionConfig {
                 compaction: Default::default(),
-                session: Default::default(),
+                session: tiechui_plugin_api::SessionBudgetConfig {
+                    max_tool_steps: request.max_tool_steps.or(self.session.max_tool_steps),
+                    ..Default::default()
+                },
                 model: prepared.model,
                 thinking: prepared.thinking,
                 providers: self.providers.clone(),

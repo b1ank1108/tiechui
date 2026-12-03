@@ -7,6 +7,8 @@ mod estimate;
 mod inspection;
 mod interactions;
 mod interception;
+mod loop_guard;
+mod media_retry;
 mod notification_history;
 mod replay;
 mod retry;
@@ -14,12 +16,16 @@ mod runtime;
 mod state;
 mod stream;
 pub mod textgen;
+mod tool_window;
 mod turn;
 mod validation;
 
 pub use interactions::{Inbox, Interactions};
 pub use retry::{BoundedRetry, RetryPolicy};
-pub use state::{EventBus, SessionProjection, SessionState, is_btw_settled};
+pub use state::{
+    EventBus, SessionProjection, SessionState, SubmissionReceipt, SubmissionReceiptGuard,
+    is_btw_settled,
+};
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::future::Future;
@@ -27,6 +33,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use futures::StreamExt;
+use futures::stream::BoxStream;
 use tiechui_model::{
     Content, Message, ModelRequest, ReasoningLevel, Role, StopReason, StreamEvent, ToolCall,
     ToolResult, Usage,
@@ -47,6 +54,23 @@ pub fn assemble_system_prompt(fragments: &[String]) -> String {
     fragments.join("\n\n")
 }
 
+fn extract_selected_skill_blocks(system: &str) -> Vec<String> {
+    const OPEN: &str = "<selected_skill ";
+    const CLOSE: &str = "</selected_skill>";
+    let mut blocks = Vec::new();
+    let mut rest = system;
+    while let Some(start) = rest.find(OPEN) {
+        let after = &rest[start..];
+        let Some(end) = after.find(CLOSE) else {
+            break;
+        };
+        let block_end = end + CLOSE.len();
+        blocks.push(after[..block_end].to_owned());
+        rest = &after[block_end..];
+    }
+    blocks
+}
+
 pub struct SessionConfig {
     pub compaction: tiechui_plugin_api::CompactionConfig,
     pub session: tiechui_plugin_api::SessionBudgetConfig,
@@ -65,7 +89,7 @@ pub struct SessionConfig {
 }
 
 pub struct SessionHandle {
-    pub submissions: mpsc::Sender<Submission>,
+    pub submissions: mpsc::Sender<Box<Submission>>,
     pub events: broadcast::Receiver<Event>,
     pub state: Arc<SessionState>,
     /// Dropping all submission senders or cancelling shutdown settles the active turn.
@@ -112,6 +136,13 @@ struct PreparedRequest {
     pub meta: estimate::UsageAnchorMeta,
 }
 
+#[derive(Clone)]
+struct CommittedRequestPrefix {
+    model: ModelRef,
+    system: Option<Message>,
+    tools: Vec<tiechui_model::ToolSpec>,
+}
+
 /// All mutable session and turn state lives in this task. Worker callbacks carry epochs.
 pub struct SessionActor {
     published_resources: std::sync::Mutex<Option<Vec<tiechui_protocol::Resource>>>,
@@ -134,6 +165,11 @@ pub struct SessionActor {
     excluded: HashSet<String>,
     system: String,
     system_fragments: Vec<tiechui_plugin_api::PromptFragment>,
+    system_stale: bool,
+    last_turn_input: Option<TurnInput>,
+    preserved_retry_selected_skills: Vec<String>,
+    staged_prefix: Option<CommittedRequestPrefix>,
+    last_committed_prefix: Option<CommittedRequestPrefix>,
     last_request: Option<tiechui_plugin_api::RequestObservation>,
     request_meta: estimate::UsageAnchorMeta,
     usage_prefixes: VecDeque<(String, estimate::UsageAnchorMeta)>,
@@ -156,9 +192,10 @@ pub struct SessionActor {
     submitted: u64,
     navigation: Option<Submission>,
     cancel: CancellationToken,
+    turn_deadline: Option<tokio::time::Instant>,
     shutdown: CancellationToken,
     closing: bool,
-    ops: mpsc::Receiver<Submission>,
+    ops: mpsc::Receiver<Box<Submission>>,
     events: EventBus,
     updates_tx: mpsc::UnboundedSender<ToolUpdate>,
     updates: mpsc::UnboundedReceiver<ToolUpdate>,
@@ -181,6 +218,8 @@ pub struct SessionActor {
     fork_snapshot: Arc<std::sync::Mutex<Option<Arc<actors::ForkSnapshot>>>>,
     last_wire_request: Option<Arc<actors::WireRequest>>,
     overrides: actors::ActorOverrides,
+    media_cache: Arc<media_retry::RejectedMediaCache>,
+    tool_window: tool_window::ToolWindow,
 }
 
 impl SessionActor {
@@ -209,6 +248,24 @@ impl SessionActor {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn spawn_with_media_cache(
+        store: SessionStore,
+        config: SessionConfig,
+        media_cache: Arc<media_retry::RejectedMediaCache>,
+        shutdown: CancellationToken,
+    ) -> SessionHandle {
+        Self::spawn_with_overrides(
+            store,
+            config,
+            actors::ActorOverrides {
+                media_cache: Some(media_cache),
+                ..actors::ActorOverrides::default()
+            },
+            shutdown,
+        )
+    }
+
     fn new(
         store: SessionStore,
         mut config: SessionConfig,
@@ -216,19 +273,19 @@ impl SessionActor {
         shutdown: CancellationToken,
     ) -> (
         Self,
-        mpsc::Sender<Submission>,
+        mpsc::Sender<Box<Submission>>,
         broadcast::Receiver<Event>,
         Arc<SessionState>,
     ) {
         let (submissions, ops) = mpsc::channel(64);
-        let (events, receiver, state) = EventBus::new(1024);
+        let (events, receiver, state) = EventBus::new_with_receipts(1024);
         let (updates_tx, updates) = mpsc::unbounded_channel();
         let (commands_tx, commands_rx) = mpsc::unbounded_channel();
         let registry = Arc::new(std::mem::take(&mut config.registry));
         let inbox = config.interactions.take();
         let epoch = config.epoch;
         let sequence = store.entries().len() as u64;
-        let actor = Self {
+        let mut actor = Self {
             published_resources: std::sync::Mutex::new(None),
             branch_view_cache: std::sync::Mutex::new(None),
             cached_projection: None,
@@ -238,6 +295,11 @@ impl SessionActor {
             thinking: config.thinking,
             system: String::new(),
             system_fragments: vec![],
+            system_stale: false,
+            last_turn_input: None,
+            preserved_retry_selected_skills: vec![],
+            staged_prefix: None,
+            last_committed_prefix: None,
             last_request: None,
             request_meta: estimate::UsageAnchorMeta::default(),
             usage_prefixes: VecDeque::new(),
@@ -267,6 +329,7 @@ impl SessionActor {
             submitted: 0,
             navigation: None,
             cancel: CancellationToken::new(),
+            turn_deadline: None,
             shutdown: shutdown.clone(),
             closing: false,
             ops,
@@ -290,8 +353,14 @@ impl SessionActor {
             breaker: compaction::Breaker::default(),
             fork_snapshot: Arc::default(),
             last_wire_request: None,
+            media_cache: overrides
+                .media_cache
+                .clone()
+                .unwrap_or_else(media_retry::process_cache),
             overrides,
+            tool_window: tool_window::ToolWindow::default(),
         };
+        actor.sync_inherited_tool_window();
         (actor, submissions, receiver, state)
     }
 
@@ -468,8 +537,10 @@ impl SessionActor {
             providers: self.config.providers.clone(),
             model: self.model.clone(),
             thinking: self.requested,
+            session: self.config.session.clone(),
             retry: self.config.retry.clone(),
             fork_snapshot: self.fork_snapshot.clone(),
+            media_cache: self.media_cache.clone(),
         });
         for client in self.registry.actor_clients() {
             client.bind(runner.clone());
@@ -626,6 +697,7 @@ impl SessionActor {
         let mut retry_notification = None;
         let mut retry_system = String::new();
         let mut retry_context = Vec::new();
+        let mut retry_input: Option<Vec<InputContent>> = None;
         for entry in path {
             match &entry.kind {
                 EntryKind::Custom { kind, data } if kind == "request_recovery" => {
@@ -638,8 +710,14 @@ impl SessionActor {
                         .flatten()
                         .filter_map(|value| value.as_str().map(str::to_owned))
                         .collect();
+                    retry_input = data
+                        .get("input")
+                        .and_then(|value| serde_json::from_value(value.clone()).ok());
                 }
-                EntryKind::Message { .. } | EntryKind::Compaction { .. } => retry_available = false,
+                EntryKind::Message { .. } | EntryKind::Compaction { .. } => {
+                    retry_available = false;
+                    retry_input = None;
+                }
                 _ => {}
             }
             match &entry.kind {
@@ -686,6 +764,7 @@ impl SessionActor {
                 replace_usage(&mut total, previous, *usage);
             }
         }
+        let cwd = PathBuf::from(&store.header().cwd);
         self.thinking = clamp(thinking, &self.levels(&model));
         self.requested = thinking;
         self.model = model;
@@ -694,8 +773,17 @@ impl SessionActor {
         self.notification_turn = retry_notification.filter(|_| retry_available);
         self.retry_available = retry_available;
         if retry_available {
+            self.last_turn_input = retry_input.map(|content| TurnInput { cwd, content });
+            self.preserved_retry_selected_skills = if self.last_turn_input.is_none() {
+                extract_selected_skill_blocks(&retry_system)
+            } else {
+                Vec::new()
+            };
             self.system = retry_system;
             self.turn_context = retry_context;
+        } else {
+            self.last_turn_input = None;
+            self.preserved_retry_selected_skills.clear();
         }
         self.total = total;
         self.turn_total = Usage::default();
@@ -717,8 +805,10 @@ impl SessionActor {
             thread_id: self.thread.clone(),
             epoch: self.epoch,
         });
-        self.lifecycle(LifecycleEvent::SessionEnd, CancellationToken::new())
-            .await?;
+        if !self.overrides.is_child {
+            self.lifecycle(LifecycleEvent::SessionEnd, CancellationToken::new())
+                .await?;
+        }
         result
     }
 
@@ -782,6 +872,7 @@ impl SessionActor {
         self.publish_thread(false);
         self.runtime(tiechui_plugin_api::RuntimeEvent::Restore { navigation: false })
             .await?;
+        self.sync_prefix_window(false).await?;
         self.inherit_runtime().await?;
         self.emit(EventKind::RetryAvailable {
             available: self.retry_available,
@@ -809,7 +900,7 @@ impl SessionActor {
                     _ = self.shutdown.cancelled() => { self.closing = true; None }
                     message = interactions::next(&mut self.inbox) => { self.interaction(message); continue; }
                     Some(request) = self.commands_rx.recv() => { self.command_request(request).await; continue; }
-                    op = self.ops.recv() => op,
+                    op = self.ops.recv() => op.map(|submission| *submission),
                     _ = resources_tick.tick() => { self.publish_resources(); self.runtime(tiechui_plugin_api::RuntimeEvent::Tick).await?; continue; }
                     _ = tokio::time::sleep(std::time::Duration::from_millis(25)), if !self.registry.runtime_extensions().is_empty() => { self.continue_idle().await?; continue; }
                     update = self.updates.recv() => { if let Some(update) = update { self.tool_update(update); } continue; }
@@ -818,27 +909,13 @@ impl SessionActor {
             let Some(submission) = submission else {
                 break;
             };
-            if !self.accepts(&submission) {
+            if !self.accept_submission(&submission) {
                 continue;
             }
             match submission.op {
                 Op::Compact { ref instructions } => {
-                    let instructions = instructions.clone();
-                    self.open_turn(&submission.id, None);
-                    let succeeded = self
-                        .compact(CompactionReason::Manual, instructions, false)
+                    self.run_manual_compact(&submission.id, instructions.clone())
                         .await?;
-                    self.complete(if self.cancel.is_cancelled() {
-                        TurnStatus::Interrupted
-                    } else if succeeded {
-                        TurnStatus::Completed
-                    } else {
-                        TurnStatus::Failed
-                    })
-                    .await;
-                    if let Some(navigation) = self.navigation.take() {
-                        self.control(navigation).await?;
-                    }
                 }
                 Op::Retry => {
                     if let Some(message) = self.retry_blocked() {
@@ -872,6 +949,33 @@ impl SessionActor {
         Ok(())
     }
 
+    async fn run_manual_compact(
+        &mut self,
+        submission_id: &SubmissionId,
+        instructions: Option<String>,
+    ) -> Result<(), String> {
+        self.open_turn(submission_id, None);
+        let outcome = self
+            .compact(CompactionReason::Manual, instructions, false)
+            .await?;
+        let status = match outcome {
+            _ if self.cancel.is_cancelled() => TurnStatus::Interrupted,
+            compaction::CompactOutcome::Compacted => TurnStatus::Completed,
+            compaction::CompactOutcome::Stopped(message) => {
+                self.emit(EventKind::Error { message });
+                TurnStatus::Failed
+            }
+            compaction::CompactOutcome::NotCompacted | compaction::CompactOutcome::Terminal(_) => {
+                TurnStatus::Failed
+            }
+        };
+        self.complete(status).await;
+        if let Some(navigation) = self.navigation.take() {
+            self.control(navigation).await?;
+        }
+        Ok(())
+    }
+
     async fn ensure_settings(&mut self) -> Result<(), String> {
         let store = self.store()?;
         let path = store
@@ -900,6 +1004,18 @@ impl SessionActor {
 
     fn accepts(&self, submission: &Submission) -> bool {
         submission.thread_id == self.thread && submission.epoch == self.epoch
+    }
+
+    fn accept_submission(&self, submission: &Submission) -> bool {
+        if self.accepts(submission) {
+            self.events
+                .resolve_receipt(&submission.id, SubmissionReceipt::Accepted);
+            true
+        } else {
+            self.events
+                .resolve_receipt(&submission.id, SubmissionReceipt::EpochMismatch);
+            false
+        }
     }
 
     async fn control(&mut self, submission: Submission) -> Result<(), String> {
@@ -938,12 +1054,16 @@ impl SessionActor {
                         model: model.clone(),
                     })
                     .await?;
-                    if self.model != model {
+                    let changed = self.model != model;
+                    if changed {
                         self.cached_projection = None;
                     }
                     self.model = model;
                     self.last_request = None;
                     self.thinking = clamp(self.requested, &self.levels(&self.model));
+                    if changed {
+                        self.notify_prefix_window_reset("model_change").await?;
+                    }
                     self.publish_session();
                 } else {
                     self.emit(EventKind::Error {
@@ -985,34 +1105,49 @@ impl SessionActor {
             Op::ClearDraft => self.save_draft(vec![]).await?,
             Op::Retract { submission_ids } => self.retract(&submission_ids),
             Op::RunCommand { name, arguments } => self.command(name, arguments).await,
-            Op::CommandInput { name, data } => {
-                if let Some(command) = self
-                    .registry
-                    .commands()
-                    .iter()
-                    .find(|c| c.info().name == name && c.background())
-                    .cloned()
-                    && let Err(error) = self
-                        .background_command(command, String::new(), Some(data))
-                        .await
-                {
-                    self.emit(EventKind::Error { message: error.0 });
-                }
-            }
+            Op::CommandInput { name, data } => self.command_input(name, data).await,
             Op::RunShell { .. } => self.emit(EventKind::Error {
                 message: "shell commands run between turns".into(),
             }),
             Op::ApprovalResponse {
                 approval_id,
+                turn_id,
                 decision,
-            } => {
-                let shown = self.shown();
-                self.prompts.answer(&approval_id, decision);
-                self.publish_prompts(shown);
-            }
-            Op::Interrupt { .. } | Op::UserInput { .. } | Op::Compact { .. } => {}
+            } => self.answer_prompt(&approval_id, turn_id.as_ref(), decision),
+            Op::Interrupt { turn_id } => self.interrupt_turn(&turn_id).await?,
+            Op::UserInput { .. } | Op::Compact { .. } => {}
         }
         self.submission = previous;
+        Ok(())
+    }
+
+    async fn command_input(&mut self, name: String, data: serde_json::Value) {
+        if let Some(command) = self
+            .registry
+            .commands()
+            .iter()
+            .find(|c| c.info().name == name && c.background())
+            .cloned()
+            && let Err(error) = self
+                .background_command(command, String::new(), Some(data))
+                .await
+        {
+            self.emit(EventKind::Error { message: error.0 });
+        }
+    }
+
+    async fn interrupt_turn(&mut self, turn_id: &TurnId) -> Result<(), String> {
+        if self.turn.as_ref().is_some_and(|turn| &turn.id == turn_id) {
+            self.cancel.cancel();
+        } else {
+            self.runtime(tiechui_plugin_api::RuntimeEvent::InterruptTurn(
+                turn_id.clone(),
+            ))
+            .await?;
+        }
+        let shown = self.shown();
+        self.prompts.clear_turn(turn_id);
+        self.publish_prompts(shown);
         Ok(())
     }
 
@@ -1061,11 +1196,16 @@ impl SessionActor {
         self.command_cancel.cancel();
         self.command_cancel = self.shutdown.child_token();
         self.last_request = None;
+        self.staged_prefix = None;
+        self.last_committed_prefix = None;
         self.cached_projection = None;
         self.cache_touch.clear();
         self.clear_fork_snapshot();
         self.invalidate_branch_view();
         self.system_fragments.clear();
+        self.system_stale = self.overrides.system.is_none();
+        self.last_turn_input = None;
+        self.preserved_retry_selected_skills.clear();
         let shown = self.shown();
         self.prompts.clear();
         self.publish_prompts(shown);
@@ -1082,6 +1222,7 @@ impl SessionActor {
         self.publish_thread(replay);
         self.runtime(tiechui_plugin_api::RuntimeEvent::Restore { navigation: replay })
             .await?;
+        self.sync_prefix_window(replay).await?;
         self.emit(EventKind::RetryAvailable {
             available: self.retry_available,
         });
@@ -1118,8 +1259,26 @@ impl SessionActor {
 
     async fn busy(&mut self, submission: Submission) -> Result<(), String> {
         if !self.accepts(&submission) {
+            self.events
+                .resolve_receipt(&submission.id, SubmissionReceipt::EpochMismatch);
             return Ok(());
         }
+        if self.navigation.is_some()
+            && matches!(
+                submission.op,
+                Op::UserInput { .. }
+                    | Op::CommandInput { .. }
+                    | Op::Compact { .. }
+                    | Op::RunShell { .. }
+                    | Op::Retry
+            )
+        {
+            self.events
+                .resolve_receipt(&submission.id, SubmissionReceipt::EpochMismatch);
+            return Ok(());
+        }
+        self.events
+            .resolve_receipt(&submission.id, SubmissionReceipt::Accepted);
         if matches!(submission.op, Op::UserInput { .. }) && self.retry_wake.is_some() {
             self.cancel.cancel();
         }
@@ -1151,14 +1310,6 @@ impl SessionActor {
             }
             Op::RunShell { .. } if self.accepts_interrupt_shell() => {
                 self.pending_shell = Some(submission);
-            }
-            Op::Interrupt { turn_id } => {
-                if self.turn.as_ref().is_some_and(|turn| &turn.id == turn_id) {
-                    self.cancel.cancel();
-                    let shown = self.shown();
-                    self.prompts.clear();
-                    self.publish_prompts(shown);
-                }
             }
             Op::Branch { entry_id } => {
                 if let Err(error) = self.store()?.path_to_root(entry_id) {
@@ -1193,7 +1344,7 @@ impl SessionActor {
                 message = interactions::next(&mut self.inbox) => self.interaction(message),
                 op = self.ops.recv(), if !self.closing => {
                     if let Some(op) = op {
-                        if let Err(error) = self.busy(op).await { self.cancel.cancel(); failure.get_or_insert(error); }
+                        if let Err(error) = self.busy(*op).await { self.cancel.cancel(); failure.get_or_insert(error); }
                     }
                     else { self.closing = true; self.cancel.cancel(); }
                 }
@@ -1208,13 +1359,34 @@ impl SessionActor {
         }
     }
 
+    fn answer_prompt(
+        &mut self,
+        approval_id: &ApprovalId,
+        turn_id: Option<&TurnId>,
+        decision: ApprovalDecision,
+    ) {
+        let shown = self.shown();
+        match self.prompts.answer(approval_id, turn_id, decision) {
+            Ok(()) => self.publish_prompts(shown),
+            Err(message) => self.emit(EventKind::Error { message }),
+        }
+    }
+
+    fn enqueue_prompt(&mut self, mut message: interactions::Message) {
+        if let interactions::Message::Ask(prompt) = &mut message
+            && prompt.bind_active_turn
+            && prompt.turn_id.is_none()
+        {
+            prompt.turn_id = self.turn.as_ref().map(|turn| turn.id.clone());
+        }
+        let shown = self.shown();
+        self.prompts.apply(message);
+        self.publish_prompts(shown);
+    }
+
     fn interaction(&mut self, message: Option<interactions::Message>) {
         match message {
-            Some(message) => {
-                let shown = self.shown();
-                self.prompts.apply(message);
-                self.publish_prompts(shown);
-            }
+            Some(message) => self.enqueue_prompt(message),
             None => self.inbox = None,
         }
     }
@@ -1234,7 +1406,7 @@ impl SessionActor {
         }
         if let Some(prompt) = head {
             self.emit(EventKind::ApprovalRequested {
-                turn_id: self.turn.as_ref().map(|turn| turn.id.clone()),
+                turn_id: prompt.turn_id.clone(),
                 approval_id: prompt.id.clone(),
                 request: prompt.request.clone(),
             });
@@ -1243,7 +1415,7 @@ impl SessionActor {
 
     async fn drain_submissions(&mut self) -> Result<(), String> {
         while let Ok(submission) = self.ops.try_recv() {
-            self.busy(submission).await?;
+            self.busy(*submission).await?;
         }
         if self.shutdown.is_cancelled() {
             self.closing = true;
@@ -1361,31 +1533,16 @@ impl SessionActor {
                 return Ok(false);
             }
             self.turn_context.extend(outcome.context);
+            self.preserved_retry_selected_skills.clear();
             if self.overrides.system.is_none() {
                 let input = TurnInput {
                     cwd: PathBuf::from(&self.store()?.header().cwd),
                     content: content.clone(),
                 };
-                let registry = self.registry.clone();
-                let cancel = self.cancel.clone();
-                let system = self.drive(async move {
-                    let mut fragments = Vec::new();
-                    let mut descriptions = Vec::new();
-                    for provider in registry.context_providers() {
-                        let contribution = tokio::select! {
-                            biased;
-                            _ = cancel.cancelled() => return Err("Operation aborted".to_owned()),
-                            result = provider.fragments(&input, cancel.clone()) => result.map_err(|e| e.to_string())?,
-                        };
-                        descriptions.extend(provider.describe(&contribution));
-                        fragments.extend(contribution);
-                    }
-                    Ok((assemble_system_prompt(&fragments), descriptions))
-                }).await?;
-                if self.cancel.is_cancelled() {
+                self.last_turn_input = Some(input.clone());
+                if !self.rebuild_system_prompt(input).await? {
                     return Ok(false);
                 }
-                (self.system, self.system_fragments) = system?;
             }
             if let Some(input) = automatic {
                 self.automatic_user(input, content).await?;
@@ -1453,6 +1610,9 @@ impl SessionActor {
         });
         if let Some(anchor) = &self.notification_turn {
             data["notification_turn"] = anchor.clone().into();
+        }
+        if let Some(input) = &self.last_turn_input {
+            data["input"] = serde_json::to_value(&input.content).map_err(|e| e.to_string())?;
         }
         self.append(EntryKind::Custom {
             kind: "request_recovery".into(),
@@ -1602,6 +1762,16 @@ impl SessionActor {
         tools: &[tiechui_model::ToolSpec],
         system: Option<&Message>,
     ) -> Result<ProjectionCacheKey, String> {
+        self.projection_key_for_model(now, tools, system, &self.model)
+    }
+
+    fn projection_key_for_model(
+        &self,
+        now: std::time::Instant,
+        tools: &[tiechui_model::ToolSpec],
+        system: Option<&Message>,
+        model: &ModelRef,
+    ) -> Result<ProjectionCacheKey, String> {
         let store = self.store()?;
         let leaf = store
             .current_leaf()
@@ -1610,7 +1780,7 @@ impl SessionActor {
         Ok(ProjectionCacheKey {
             epoch: self.epoch,
             leaf,
-            model: self.model.clone(),
+            model: model.clone(),
             tools_fingerprint: inspection::tools_fingerprint(tools),
             system_hash: estimate::messages_hash(system.map(std::slice::from_ref).unwrap_or(&[])),
             cache_cold: self.is_cache_cold(now),
@@ -1835,8 +2005,9 @@ impl SessionActor {
         tools: &[tiechui_model::ToolSpec],
         system_text: &str,
         cache_cold: bool,
+        model: &ModelRef,
     ) -> Result<ProjectedHistory, String> {
-        let window = self.model_info(&self.model).context_window;
+        let window = self.model_info(model).context_window;
         let mut temporary = Vec::new();
         let mut projected = false;
         for projection in self.registry.clone().projections() {
@@ -1866,6 +2037,7 @@ impl SessionActor {
         system: Option<&Message>,
         system_text: &str,
         allow_project: bool,
+        model: &ModelRef,
     ) -> Result<ProjectedHistory, String> {
         if self.registry.projections().is_empty() {
             return Ok((
@@ -1874,7 +2046,7 @@ impl SessionActor {
                 false,
             ));
         }
-        let key = self.projection_key(now, tools, system)?;
+        let key = self.projection_key_for_model(now, tools, system, model)?;
         if let Some(reused) = self.try_reuse_projection(&key, allow_project)? {
             return Ok(reused);
         }
@@ -1883,9 +2055,9 @@ impl SessionActor {
             return Ok((history, Vec::new(), false));
         }
         let (history, temporary, projected) = self
-            .run_projections(history, tools, system_text, key.cache_cold)
+            .run_projections(history, tools, system_text, key.cache_cold, model)
             .await?;
-        let post_key = self.projection_key(now, tools, system)?;
+        let post_key = self.projection_key_for_model(now, tools, system, model)?;
         self.cached_projection = Some(CachedProjection {
             key: post_key,
             history: history.clone(),
@@ -1899,9 +2071,36 @@ impl SessionActor {
         &mut self,
         now: std::time::Instant,
         allow_project: bool,
+        mode: tool_window::WindowMode,
     ) -> Result<PreparedRequest, String> {
-        let tools = self.visible_tools();
+        let model = self.model.clone();
+        self.prepare_request_view_for_model(now, allow_project, &model, mode)
+            .await
+    }
+
+    async fn prepare_request_view_for_model(
+        &mut self,
+        now: std::time::Instant,
+        allow_project: bool,
+        target_model: &ModelRef,
+        mode: tool_window::WindowMode,
+    ) -> Result<PreparedRequest, String> {
+        let tools = self.visible_tools_with_mode(target_model, mode)?;
         let system = self.system_message();
+        self.assemble_request_view_for_model(now, allow_project, target_model, mode, tools, system)
+            .await
+    }
+
+    async fn assemble_request_view_for_model(
+        &mut self,
+        now: std::time::Instant,
+        allow_project: bool,
+        target_model: &ModelRef,
+        mode: tool_window::WindowMode,
+        tools: Vec<tiechui_model::ToolSpec>,
+        system: Option<Message>,
+    ) -> Result<PreparedRequest, String> {
+        let provider = self.config.providers.get(&target_model.provider).cloned();
         let assembled_system = system.is_some();
         let wire_system = system
             .as_ref()
@@ -1911,14 +2110,24 @@ impl SessionActor {
             });
         let system_text = wire_system.clone().unwrap_or_default();
         let (history, temporary, projected) = self
-            .project_history(now, &tools, system.as_ref(), &system_text, allow_project)
+            .project_history(
+                now,
+                &tools,
+                system.as_ref(),
+                &system_text,
+                allow_project,
+                target_model,
+            )
             .await?;
-        let mut messages = if let Some(provider) = self.config.providers.get(&self.model.provider) {
+        let mut messages = if let Some(provider) = provider.as_ref() {
             replay::prepare(
                 history,
-                &self.model,
-                provider.capabilities(&self.model.model).images,
+                target_model,
+                provider.capabilities(&target_model.model).images,
                 provider.error_tool_images(),
+                provider
+                    .foreign_tool_call_opaque(&target_model.model)
+                    .as_ref(),
                 |id| provider.normalize_tool_call_id(id),
             )
         } else {
@@ -1927,11 +2136,7 @@ impl SessionActor {
         let prefix_tokens = tiechui_providers::estimate::input(system.as_slice(), &tools);
         messages.splice(0..0, system);
         let durable = messages.len();
-        messages.extend(temporary);
-        messages.extend(self.turn_context_message());
-        for extension in self.registry.runtime_extensions() {
-            messages.extend(extension.messages());
-        }
+        self.append_temporary_tail(&mut messages, temporary, mode);
         let temporary_tail = messages.len() - durable;
         let prefix = inspection::prefix(&messages, &tools);
         let durable_hash = estimate::messages_hash(&messages[..durable]);
@@ -1939,7 +2144,7 @@ impl SessionActor {
         let anchor_ctx = estimate::AnchorContext {
             store: self.store()?,
             excluded: &self.excluded,
-            model: &self.model,
+            model: target_model,
             prefix,
             projected,
             durable_messages: &messages[..durable],
@@ -1968,6 +2173,7 @@ impl SessionActor {
         })
     }
 
+    #[cfg(test)]
     async fn request(
         &mut self,
         now: std::time::Instant,
@@ -1981,28 +2187,166 @@ impl SessionActor {
         ),
         String,
     > {
-        let mut origin = self.model.clone();
+        let mut media_fallback = media_retry::MediaFallbackState::default();
+        let (output, outcome) = self
+            .request_attempt(now, &mut media_fallback, false, false)
+            .await?;
+        let result = match outcome {
+            stream::RequestOutcome::Finished(reason) => {
+                self.commit_staged_prefix_windows().await?;
+                Ok(reason)
+            }
+            stream::RequestOutcome::LoopDetected(trip) => {
+                self.discard_staged_prefix_windows().await?;
+                Err(provider_error(
+                    ErrorKind::InvalidRequest,
+                    &trip.error_message(),
+                ))
+            }
+            stream::RequestOutcome::BudgetTimeout => {
+                self.discard_staged_prefix_windows().await?;
+                Err(provider_error(
+                    ErrorKind::Cancelled,
+                    "turn duration budget exceeded",
+                ))
+            }
+            stream::RequestOutcome::Error(error) => {
+                self.discard_staged_prefix_windows().await?;
+                Err(error)
+            }
+        };
+        Ok((
+            output.message,
+            result,
+            output.origin,
+            output.usage,
+            output.reasoning,
+        ))
+    }
+
+    async fn request_attempt(
+        &mut self,
+        now: std::time::Instant,
+        media_fallback: &mut media_retry::MediaFallbackState,
+        buffer_pre_commit_thinking: bool,
+        forbid_tools: bool,
+    ) -> Result<(stream::AttemptOutput, stream::RequestOutcome), String> {
+        let requested_model = self.model.clone();
         let reasoning = self.thinking;
         self.request_sequence += 1;
         self.stream_items.clear();
         self.stream_order.clear();
-        let mut response = stream::Response::default();
-        let Some(provider) = self.config.providers.get(&self.model.provider).cloned() else {
-            return Ok((
-                response.message(),
-                Err(provider_error(
-                    ErrorKind::InvalidRequest,
-                    "unknown provider",
-                )),
-                origin,
-                Usage {
-                    partial: true,
-                    ..Usage::default()
-                },
+        let request_cancel = self.cancel.child_token();
+        let stream = match self
+            .open_request_stream(
+                now,
+                &requested_model,
                 reasoning,
-            ));
+                request_cancel.clone(),
+                media_fallback,
+                forbid_tools,
+            )
+            .await?
+        {
+            Ok(Some(stream)) => stream,
+            Ok(None) => {
+                return Ok((
+                    stream::AttemptOutput {
+                        message: stream::Response::default().message(),
+                        requested_model: requested_model.clone(),
+                        origin: requested_model,
+                        usage: stream::partial_usage(),
+                        reasoning,
+                    },
+                    stream::RequestOutcome::BudgetTimeout,
+                ));
+            }
+            Err(error) => {
+                return Ok((
+                    stream::AttemptOutput {
+                        message: stream::Response::default().message(),
+                        requested_model: requested_model.clone(),
+                        origin: requested_model,
+                        usage: stream::partial_usage(),
+                        reasoning,
+                    },
+                    stream::RequestOutcome::Error(error),
+                ));
+            }
         };
-        let view = self.prepare_request_view(now, true).await?;
+        self.consume_request_stream(
+            stream,
+            request_cancel,
+            requested_model,
+            reasoning,
+            buffer_pre_commit_thinking,
+        )
+        .await
+    }
+
+    fn apply_outbound_media_fallback(
+        &self,
+        view: &mut PreparedRequest,
+        requested_model: &ModelRef,
+        media_fallback: &mut media_retry::MediaFallbackState,
+    ) {
+        let omitted =
+            media_fallback.prepare_outbound(&mut view.messages, requested_model, &self.media_cache);
+        if omitted > 0 {
+            view.meta.durable_hash = estimate::messages_hash(&view.messages[..view.durable]);
+            view.meta.tail_tokens =
+                tiechui_providers::estimate::messages(&view.messages[view.durable..]);
+            view.input_tokens = tiechui_providers::estimate::input(&view.messages, &view.tools);
+        }
+    }
+
+    async fn open_request_stream(
+        &mut self,
+        now: std::time::Instant,
+        requested_model: &ModelRef,
+        reasoning: Option<ReasoningLevel>,
+        request_cancel: CancellationToken,
+        media_fallback: &mut media_retry::MediaFallbackState,
+        forbid_tools: bool,
+    ) -> Result<
+        Result<Option<BoxStream<'static, Result<StreamEvent, ProviderError>>>, ProviderError>,
+        String,
+    > {
+        let Some(provider) = self
+            .config
+            .providers
+            .get(&requested_model.provider)
+            .cloned()
+        else {
+            return Ok(Err(provider_error(
+                ErrorKind::InvalidRequest,
+                "unknown provider",
+            )));
+        };
+        if !self.stage_prefix_windows().await? {
+            self.discard_staged_prefix_windows().await?;
+            return Ok(Err(provider_error(
+                ErrorKind::Cancelled,
+                "request cancelled",
+            )));
+        }
+        let mut view = self
+            .prepare_request_view_for_model(
+                now,
+                true,
+                requested_model,
+                tool_window::WindowMode::Stage,
+            )
+            .await?;
+        self.staged_prefix = Some(CommittedRequestPrefix {
+            model: requested_model.clone(),
+            system: view.assembled_system.then(|| view.messages[0].clone()),
+            tools: view.tools.clone(),
+        });
+        let durable_prefix = self
+            .can_capture_fork_snapshot()
+            .then(|| view.messages[usize::from(view.assembled_system)..view.durable].to_vec());
+        self.apply_outbound_media_fallback(&mut view, requested_model, media_fallback);
         self.request_meta = view.meta;
         self.last_request = Some(self.observe_request(
             &view.messages[usize::from(view.assembled_system)..],
@@ -2014,11 +2358,11 @@ impl SessionActor {
             .cache_key
             .clone()
             .or_else(|| Some(self.thread.0.clone()));
-        self.last_wire_request = self.can_capture_fork_snapshot().then(|| {
+        self.last_wire_request = durable_prefix.map(|durable_messages| {
             Arc::new(actors::WireRequest {
                 system: view.wire_system,
                 tools: view.tools.clone(),
-                messages: view.messages[usize::from(view.assembled_system)..view.durable].to_vec(),
+                durable_messages,
                 cache_key: cache_key.clone(),
             })
         });
@@ -2028,80 +2372,189 @@ impl SessionActor {
             temporary_tail: view.temporary_tail,
             cache_key,
             input_tokens: Some(view.input_tokens),
-            model: self.model.model.clone(),
+            model: requested_model.model.clone(),
             messages: view.messages,
             tools: view.tools,
-            forbid_tools: false,
+            forbid_tools,
             max_output: None,
             reasoning,
         };
-        let cancel = self.cancel.clone();
-        let stream = self.drive(async move { tokio::select! {
-            biased;
-            _ = cancel.cancelled() => Err(provider_error(ErrorKind::Cancelled, "request cancelled")),
-            stream = provider.stream(request, cancel.clone()) => stream,
-        } }).await?;
-        let mut stream = match stream {
-            Ok(stream) => stream,
-            Err(error) => {
-                return Ok((
-                    response.message(),
-                    Err(error),
-                    origin,
-                    Usage {
-                        partial: true,
-                        ..Usage::default()
-                    },
-                    reasoning,
-                ));
-            }
-        };
-        let mut accounted = None;
-        let mut reported = None;
-        let result = loop {
-            let cancel = self.cancel.clone();
-            let next = self.drive(async { tokio::select! {
+        let open_cancel = request_cancel.clone();
+        let deadline = self.turn_deadline;
+        self.drive(async move {
+            tokio::select! {
                 biased;
-                _ = cancel.cancelled() => Some(Err(provider_error(ErrorKind::Cancelled, "request cancelled"))),
-                event = stream.next() => event,
-            } }).await?;
-            match next {
-                Some(Ok(StreamEvent::Finish { reason, usage })) => {
-                    reported = Some(usage);
-                    self.record_usage(usage, &origin, &mut accounted).await?;
-                    break match reason {
-                        StopReason::Cancelled => {
-                            Err(provider_error(ErrorKind::Cancelled, "request cancelled"))
-                        }
-                        StopReason::Error => Err(provider_error(
-                            ErrorKind::InvalidRequest,
-                            "provider ended with an error",
-                        )),
-                        _ => Ok(reason),
-                    };
+                _ = open_cancel.cancelled() => Err(provider_error(ErrorKind::Cancelled, "request cancelled")),
+                _ = sleep_until_deadline(deadline) => {
+                    open_cancel.cancel();
+                    Ok(None)
                 }
-                Some(Ok(StreamEvent::ResponseModel { model })) => {
-                    origin.model = model;
-                }
-                Some(Ok(StreamEvent::Usage { usage })) => {
-                    reported = Some(usage);
-                    self.record_usage(usage, &origin, &mut accounted).await?;
-                }
-                Some(Ok(event)) => {
-                    self.stream_delta(&event);
-                    response.apply(event);
-                    self.stream_order = response.indices();
-                }
-                Some(Err(error)) => break Err(error),
-                None => {
-                    break Err(provider_error(
-                        ErrorKind::TransientNetwork,
-                        "stream ended without finish",
-                    ));
-                }
+                stream = provider.stream(request, open_cancel.clone()) => stream.map(Some),
+            }
+        })
+        .await
+    }
+
+    fn flush_buffered_stream_events(&mut self, state: &mut stream::StreamState) {
+        if !state.buffering_pre_commit {
+            return;
+        }
+        state.buffering_pre_commit = false;
+        state.buffered_bytes = 0;
+        let buffered = std::mem::take(&mut state.buffered_events);
+        for event in buffered {
+            self.stream_delta(&event);
+        }
+        self.stream_order = state.response.indices();
+    }
+
+    async fn consume_request_stream(
+        &mut self,
+        mut stream: BoxStream<'static, Result<StreamEvent, ProviderError>>,
+        request_cancel: CancellationToken,
+        requested_model: ModelRef,
+        reasoning: Option<ReasoningLevel>,
+        buffer_pre_commit_thinking: bool,
+    ) -> Result<(stream::AttemptOutput, stream::RequestOutcome), String> {
+        let mut state =
+            stream::StreamState::new(requested_model.clone(), buffer_pre_commit_thinking);
+        let outcome = loop {
+            let cancel = self.cancel.clone();
+            let deadline = self.turn_deadline;
+            let step = self
+                .drive(async {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => Some(Some(Err(provider_error(ErrorKind::Cancelled, "request cancelled")))),
+                        _ = sleep_until_deadline(deadline) => None,
+                        event = stream.next() => Some(event),
+                    }
+                })
+                .await?;
+            let Some(next) = step else {
+                request_cancel.cancel();
+                break stream::RequestOutcome::BudgetTimeout;
+            };
+            if let Some(outcome) = self
+                .apply_stream_step(next, &request_cancel, &mut state)
+                .await?
+            {
+                break outcome;
             }
         };
-        if let Some((_, usage)) = &accounted
+        drop(stream);
+        let silent_thinking_retry = matches!(
+            &outcome,
+            stream::RequestOutcome::LoopDetected(trip)
+                if buffer_pre_commit_thinking
+                    && !state.buffer_cap_exceeded
+                    && trip.pre_commit_thinking
+                    && !self.cancel.is_cancelled()
+        );
+        if silent_thinking_retry {
+            state.buffered_events.clear();
+            state.buffered_bytes = 0;
+            state.buffering_pre_commit = false;
+            self.stream_items.clear();
+            self.stream_order.clear();
+        } else {
+            self.flush_buffered_stream_events(&mut state);
+        }
+        self.emit_accounted_usage(&state.accounted);
+        let usage = state.usage();
+        Ok((
+            stream::AttemptOutput {
+                message: state.response.message(),
+                requested_model,
+                origin: state.origin,
+                usage,
+                reasoning,
+            },
+            outcome,
+        ))
+    }
+
+    async fn apply_stream_step(
+        &mut self,
+        next: Option<Result<StreamEvent, ProviderError>>,
+        request_cancel: &CancellationToken,
+        state: &mut stream::StreamState,
+    ) -> Result<Option<stream::RequestOutcome>, String> {
+        match next {
+            Some(Ok(event)) => self.handle_stream_event(event, request_cancel, state).await,
+            Some(Err(error)) => Ok(Some(stream::RequestOutcome::Error(error))),
+            None => Ok(Some(stream::RequestOutcome::Error(provider_error(
+                ErrorKind::TransientNetwork,
+                "stream ended without finish",
+            )))),
+        }
+    }
+
+    async fn handle_stream_event(
+        &mut self,
+        event: StreamEvent,
+        request_cancel: &CancellationToken,
+        state: &mut stream::StreamState,
+    ) -> Result<Option<stream::RequestOutcome>, String> {
+        match event {
+            StreamEvent::Finish { reason, usage } => {
+                state.reported = Some(usage);
+                self.record_usage(usage, &state.origin, &mut state.accounted)
+                    .await?;
+                Ok(Some(stream::finish_outcome(reason)))
+            }
+            StreamEvent::ResponseModel { model } => {
+                state.origin.model = model;
+                Ok(None)
+            }
+            StreamEvent::Usage { usage } => {
+                state.reported = Some(usage);
+                self.record_usage(usage, &state.origin, &mut state.accounted)
+                    .await?;
+                Ok(None)
+            }
+            StreamEvent::ThinkingDelta { delta, .. } if delta.is_empty() => Ok(None),
+            event => {
+                if let Some(mut trip) = state.guard.feed(&event) {
+                    if state.buffer_cap_exceeded {
+                        trip.pre_commit_thinking = false;
+                    }
+                    request_cancel.cancel();
+                    return Ok(Some(stream::RequestOutcome::LoopDetected(trip)));
+                }
+                if state.buffering_pre_commit {
+                    if state.guard.has_visible_output() {
+                        self.flush_buffered_stream_events(state);
+                        self.stream_delta(&event);
+                    } else {
+                        let event_bytes = stream::stream_event_buffered_bytes(&event);
+                        let over_events =
+                            state.buffered_events.len() >= stream::MAX_PRE_COMMIT_BUFFERED_EVENTS;
+                        let over_bytes = state.buffered_bytes.saturating_add(event_bytes)
+                            > stream::MAX_PRE_COMMIT_BUFFERED_BYTES;
+                        if over_events || over_bytes {
+                            state.buffer_cap_exceeded = true;
+                            self.flush_buffered_stream_events(state);
+                            self.stream_delta(&event);
+                        } else {
+                            state.buffered_bytes += event_bytes;
+                            state.buffered_events.push(event.clone());
+                        }
+                    }
+                } else {
+                    self.stream_delta(&event);
+                }
+                state.response.apply(event);
+                if !state.buffering_pre_commit {
+                    self.stream_order = state.response.indices();
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    fn emit_accounted_usage(&self, accounted: &Option<(String, Usage)>) {
+        if let Some((_, usage)) = accounted
             && let Some(turn) = &self.turn
         {
             self.emit(EventKind::TokenUsageUpdated {
@@ -2111,19 +2564,6 @@ impl SessionActor {
                 turn_total: Some(tokens(self.turn_total)),
             });
         }
-        Ok((
-            response.message(),
-            result,
-            origin,
-            accounted
-                .map(|(_, usage)| usage)
-                .or(reported)
-                .unwrap_or(Usage {
-                    partial: true,
-                    ..Usage::default()
-                }),
-            reasoning,
-        ))
     }
 
     async fn record_usage(
@@ -2366,10 +2806,17 @@ impl SessionActor {
         }
         let registry = self.registry.clone();
         let scheduler = self.scheduler.clone();
+        let stub_resolver = self.tool_window.stub_resolver();
         let mut results = self
             .drive(async move {
                 futures::future::join_all(ready.into_iter().map(|call| {
-                    interception::execute_call(&registry, &scheduler, call, ctx.clone())
+                    interception::execute_call_with_stubs(
+                        &registry,
+                        &scheduler,
+                        Some(&stub_resolver),
+                        call,
+                        ctx.clone(),
+                    )
                 }))
                 .await
             })
@@ -2431,8 +2878,191 @@ impl SessionActor {
                     },
                     model: self.model.clone(),
                     thinking: self.thinking,
+                    frozen_tool_window: self.tool_window.frozen_snapshot(),
                 }));
         }
+    }
+
+    fn latest_compaction_id(&self) -> Result<Option<String>, String> {
+        let store = self.store()?;
+        let leaf = store.current_leaf().unwrap_or(&store.header().id);
+        let path = store.path_to_root(leaf).map_err(|e| e.to_string())?;
+        Ok(path
+            .into_iter()
+            .rev()
+            .find(|entry| matches!(entry.kind, EntryKind::Compaction { .. }))
+            .map(|entry| entry.id.clone()))
+    }
+
+    fn prefix_window_payload(
+        &self,
+        reason: Option<&str>,
+        navigation: Option<bool>,
+    ) -> Result<serde_json::Value, String> {
+        let mut map = serde_json::Map::new();
+        if let Some(reason) = reason {
+            map.insert("reason".into(), serde_json::json!(reason));
+        }
+        if let Some(navigation) = navigation {
+            map.insert("navigation".into(), serde_json::json!(navigation));
+        }
+        map.insert(
+            "is_child".into(),
+            serde_json::json!(self.overrides.is_child),
+        );
+        map.insert("provider".into(), serde_json::json!(self.model.provider));
+        map.insert("model".into(), serde_json::json!(self.model.model.0));
+        map.insert(
+            "context_window".into(),
+            serde_json::json!(self.model_info(&self.model).context_window),
+        );
+        map.insert(
+            "compaction_id".into(),
+            serde_json::json!(self.latest_compaction_id()?),
+        );
+        Ok(serde_json::Value::Object(map))
+    }
+
+    fn tool_window_anchor_for_model(
+        &self,
+        target_model: &ModelRef,
+    ) -> Result<tool_window::ToolWindowAnchor, String> {
+        let context_window = self.model_info(target_model).context_window;
+        Ok(tool_window::ToolWindowAnchor {
+            compaction_id: self.latest_compaction_id()?,
+            provider: Some(target_model.provider.clone()),
+            model: Some(target_model.model.0.clone()),
+            context_window: (context_window > 0).then_some(context_window),
+        })
+    }
+
+    pub(crate) async fn notify_prefix_window_reset(&mut self, reason: &str) -> Result<(), String> {
+        let anchor = self.tool_window_anchor_for_model(&self.model)?;
+        self.tool_window.on_reset(anchor);
+        self.staged_prefix = None;
+        if reason == "model_change" {
+            self.last_committed_prefix = None;
+        }
+        let data = self.prefix_window_payload(Some(reason), None)?;
+        self.runtime(tiechui_plugin_api::RuntimeEvent::Extension {
+            name: "runtime.prefix_window_reset".into(),
+            data,
+        })
+        .await?;
+        if self.overrides.system.is_none() {
+            self.system_stale = true;
+        }
+        Ok(())
+    }
+
+    async fn stage_prefix_windows(&mut self) -> Result<bool, String> {
+        if self.system_stale && self.overrides.system.is_none() {
+            let input = self.last_turn_input.clone().unwrap_or(TurnInput {
+                cwd: PathBuf::from(&self.store()?.header().cwd),
+                content: vec![],
+            });
+            if !self.rebuild_system_prompt(input).await? {
+                return Ok(false);
+            }
+        }
+        let data = self.prefix_window_payload(None, None)?;
+        self.runtime(tiechui_plugin_api::RuntimeEvent::Extension {
+            name: "runtime.prefix_window_stage".into(),
+            data,
+        })
+        .await?;
+        Ok(true)
+    }
+
+    async fn commit_staged_prefix_windows(&mut self) -> Result<(), String> {
+        self.tool_window.commit_staged(self.registry.presentation());
+        let data = self.prefix_window_payload(None, None)?;
+        self.runtime(tiechui_plugin_api::RuntimeEvent::Extension {
+            name: "runtime.prefix_window_commit".into(),
+            data,
+        })
+        .await?;
+        if let Some(prefix) = self.staged_prefix.take() {
+            self.last_committed_prefix = Some(prefix);
+        }
+        Ok(())
+    }
+
+    async fn discard_staged_prefix_windows(&mut self) -> Result<(), String> {
+        self.tool_window.discard_staged();
+        self.staged_prefix = None;
+        let data = self.prefix_window_payload(None, None)?;
+        self.runtime(tiechui_plugin_api::RuntimeEvent::Extension {
+            name: "runtime.prefix_window_discard".into(),
+            data,
+        })
+        .await?;
+        if self.overrides.system.is_none() {
+            self.system_stale = true;
+        }
+        Ok(())
+    }
+
+    fn sync_inherited_tool_window(&mut self) {
+        let Some(inherited) = self.overrides.tools.as_deref() else {
+            return;
+        };
+        let callable = self.registry.tools().callable();
+        self.tool_window.seed_from_inherited_specs(
+            inherited,
+            self.overrides.frozen_tool_window.as_ref(),
+            &self.overrides.tool_identities,
+            &callable,
+            self.registry.presentation(),
+        );
+    }
+
+    async fn sync_prefix_window(&mut self, navigation: bool) -> Result<(), String> {
+        if self.overrides.tools.is_some() {
+            self.sync_inherited_tool_window();
+        } else {
+            let anchor = self.tool_window_anchor_for_model(&self.model)?;
+            self.tool_window.on_sync(navigation, anchor);
+        }
+        let data = self.prefix_window_payload(None, Some(navigation))?;
+        self.runtime(tiechui_plugin_api::RuntimeEvent::Extension {
+            name: "runtime.prefix_window_sync".into(),
+            data,
+        })
+        .await
+    }
+
+    async fn rebuild_system_prompt(&mut self, input: TurnInput) -> Result<bool, String> {
+        let registry = self.registry.clone();
+        let cancel = self.cancel.clone();
+        let preserved = self.preserved_retry_selected_skills.clone();
+        let system = self
+            .drive(async move {
+                let mut fragments = Vec::new();
+                let mut descriptions = Vec::new();
+                for provider in registry.context_providers() {
+                    let contribution = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Err("Operation aborted".to_owned()),
+                        result = provider.fragments(&input, cancel.clone()) => result.map_err(|e| e.to_string())?,
+                    };
+                    descriptions.extend(provider.describe(&contribution));
+                    fragments.extend(contribution);
+                }
+                for block in preserved {
+                    if !fragments.iter().any(|existing| existing == &block) {
+                        fragments.push(block);
+                    }
+                }
+                Ok((assemble_system_prompt(&fragments), descriptions))
+            })
+            .await?;
+        if self.cancel.is_cancelled() {
+            return Ok(false);
+        }
+        (self.system, self.system_fragments) = system?;
+        self.system_stale = false;
+        Ok(true)
     }
 
     /// The next request's system message, absent when every fragment is empty.
@@ -2462,6 +3092,24 @@ impl SessionActor {
         })
     }
 
+    fn append_temporary_tail(
+        &self,
+        messages: &mut Vec<Message>,
+        temporary: Vec<Message>,
+        mode: tool_window::WindowMode,
+    ) {
+        messages.extend(temporary);
+        messages.extend(self.turn_context_message());
+        for extension in self.registry.runtime_extensions() {
+            messages.extend(extension.messages());
+        }
+        if mode == tool_window::WindowMode::Stage
+            && let Some(notice) = self.tool_window.pending_notice_message()
+        {
+            messages.push(notice);
+        }
+    }
+
     fn turn_context_message(&self) -> Option<Message> {
         let fragments: Vec<_> = self
             .turn_context
@@ -2481,13 +3129,62 @@ impl SessionActor {
         if let Some(tools) = &self.overrides.tools {
             return tools.clone();
         }
-        match self.registry.presentation() {
-            Some(presentation) => presentation.present(tiechui_plugin_api::PresentationContext {
-                tools: self.registry.tools().callable(),
-                window: self.model_info(&self.model).context_window,
-                estimate_tools: |tools| tiechui_providers::estimate::input(&[], tools),
-            }),
-            None => self.registry.tools().specs(),
+        let callable = self.registry.tools().callable();
+        let reserve_gateways = self.registry.tools().has_sources();
+        let window = self.model_info(&self.model).context_window;
+        self.tool_window.read_only_specs(
+            &callable,
+            self.registry.presentation(),
+            self.registry.tool_transforms(),
+            window,
+            reserve_gateways,
+        )
+    }
+
+    fn visible_tools_with_mode(
+        &mut self,
+        target_model: &ModelRef,
+        mode: tool_window::WindowMode,
+    ) -> Result<Vec<tiechui_model::ToolSpec>, String> {
+        if let Some(tools) = self.overrides.tools.clone() {
+            if mode == tool_window::WindowMode::Stage {
+                self.sync_inherited_tool_window();
+            }
+            return Ok(tools);
+        }
+        let callable = self.registry.tools().callable();
+        let reserve_gateways = self.registry.tools().has_sources();
+        let window = self.model_info(target_model).context_window;
+        match mode {
+            tool_window::WindowMode::ReadOnly => Ok(self.tool_window.read_only_specs(
+                &callable,
+                self.registry.presentation(),
+                self.registry.tool_transforms(),
+                window,
+                reserve_gateways,
+            )),
+            tool_window::WindowMode::Preview => {
+                let anchor = self.tool_window_anchor_for_model(target_model)?;
+                Ok(self.tool_window.preview_specs(
+                    &callable,
+                    self.registry.presentation(),
+                    self.registry.tool_transforms(),
+                    &anchor,
+                    window,
+                    reserve_gateways,
+                ))
+            }
+            tool_window::WindowMode::Stage => {
+                let anchor = self.tool_window_anchor_for_model(target_model)?;
+                Ok(self.tool_window.stage_turn(
+                    &callable,
+                    self.registry.presentation(),
+                    self.registry.tool_transforms(),
+                    anchor,
+                    window,
+                    reserve_gateways,
+                ))
+            }
         }
     }
 
@@ -2507,15 +3204,19 @@ impl SessionActor {
         let updates = self.updates_tx.clone();
         let (entries_tx, entries) = mpsc::unbounded_channel::<tiechui_tools::CustomSessionEntry>();
         let ctx = ToolContext {
-            invoker: Some(Arc::new(interception::Invoker {
-                registry: self.registry.clone(),
-                scheduler: self.scheduler.clone(),
-                model: self
-                    .config
-                    .providers
-                    .get(&self.model.provider)
-                    .map(|provider| (self.model.model.clone(), provider.clone())),
-                providers: self.config.providers.clone(),
+            invoker: Some(Arc::new(interception::SessionInvoker {
+                inner: interception::Invoker {
+                    registry: self.registry.clone(),
+                    scheduler: self.scheduler.clone(),
+                    model: self
+                        .config
+                        .providers
+                        .get(&self.model.provider)
+                        .map(|provider| (self.model.model.clone(), provider.clone())),
+                    providers: self.config.providers.clone(),
+                    session_path: Some(self.store()?.path().to_path_buf()),
+                },
+                stub_resolver: self.tool_window.stub_resolver(),
             })),
             branch: Arc::new(self.branch_view()?.entries.to_vec()),
             parent_session: self.store()?.header().parent_session.clone(),
@@ -2543,6 +3244,7 @@ impl SessionActor {
         self.sequence += 1;
         self.submission = Some(submission.clone());
         self.cancel = CancellationToken::new();
+        self.turn_deadline = None;
         self.turn_context.clear();
         self.turn_total = Usage::default();
         self.turn_anchor = None;
@@ -2797,17 +3499,21 @@ impl SessionActor {
             self.emit(EventKind::TurnCompleted { turn });
         }
         self.turn_total = Usage::default();
+        self.turn_deadline = None;
         self.clear_fork_snapshot();
         self.submission = None;
     }
 }
 
-fn provider_error(kind: ErrorKind, message: &str) -> ProviderError {
-    ProviderError {
-        kind,
-        message: message.into(),
-        retry_after: None,
+pub(crate) async fn sleep_until_deadline(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
     }
+}
+
+fn provider_error(kind: ErrorKind, message: &str) -> ProviderError {
+    ProviderError::new(kind, message)
 }
 fn thinking_level(level: ThinkingLevel) -> Option<ReasoningLevel> {
     match level {
@@ -3025,5 +3731,7 @@ fn item_id(item: &KnownItem) -> ItemId {
     }
 }
 
+#[cfg(test)]
+mod prefix_window_tests;
 #[cfg(test)]
 mod tests;

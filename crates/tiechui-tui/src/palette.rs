@@ -18,65 +18,7 @@ pub enum ColorLevel {
 
 /// The color level, with truecolor capability as the mode input.
 pub fn detect_color_level(env: &dyn Fn(&str) -> Option<String>) -> ColorLevel {
-    let force = env("FORCE_COLOR");
-    let truthy = |value: &Option<String>| value.as_deref().is_some_and(|v| !v.is_empty());
-    let term = env("TERM").unwrap_or_default();
-    if force.as_deref() == Some("0")
-        || (env("NO_COLOR").is_some() && force.is_none())
-        || (term == "dumb" && force.is_none())
-    {
-        return ColorLevel::Unknown;
-    }
-    match force.as_deref() {
-        Some("1") => return ColorLevel::Ansi16,
-        Some("2") => return ColorLevel::Ansi256,
-        Some("3") => return ColorLevel::TrueColor,
-        _ => {}
-    }
-    if (truthy(&env("WT_SESSION")) && !truthy(&force)) || truecolor(env) {
-        return ColorLevel::TrueColor;
-    }
-    let term_hint = ["256", "direct", "kitty", "ghostty", "tmux", "screen"]
-        .iter()
-        .any(|hint| term.contains(hint));
-    if truthy(&force) || truthy(&env("COLORTERM")) || term_hint || truthy(&env("TERM_PROGRAM")) {
-        return ColorLevel::Ansi256;
-    }
-    if term.is_empty() {
-        ColorLevel::Unknown
-    } else {
-        ColorLevel::Ansi16
-    }
-}
-
-fn truecolor(env: &dyn Fn(&str) -> Option<String>) -> bool {
-    let lower = |key: &str| env(key).unwrap_or_default().to_lowercase();
-    let (program, term, colorterm) = (lower("TERM_PROGRAM"), lower("TERM"), lower("COLORTERM"));
-    let hint = colorterm == "truecolor" || colorterm == "24bit" || term.ends_with("-direct");
-    let set = |key: &str| env(key).is_some_and(|v| !v.is_empty());
-    if set("TMUX") || term.starts_with("tmux") || term.starts_with("screen") || program == "herdr" {
-        return hint;
-    }
-    hint || set("KITTY_WINDOW_ID")
-        || set("GHOSTTY_RESOURCES_DIR")
-        || set("WEZTERM_PANE")
-        || set("WARP_SESSION_ID")
-        || set("WARP_TERMINAL_SESSION_UUID")
-        || set("ITERM_SESSION_ID")
-        || set("WT_SESSION")
-        || term.contains("ghostty")
-        || lower("TERMINAL_EMULATOR") == "jetbrains-jediterm"
-        || [
-            "kitty",
-            "ghostty",
-            "wezterm",
-            "warpterminal",
-            "iterm.app",
-            "alacritty",
-            "vscode",
-            "zed",
-        ]
-        .contains(&program.as_str())
+    crate::capabilities::TerminalCapabilities::from_env_with(env).color_level()
 }
 
 /// Computed in f32 so truncation matches an integer conversion.

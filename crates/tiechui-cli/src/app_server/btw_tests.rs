@@ -218,16 +218,17 @@ fn write_providers(home: &Path, main_uri: &str, side_uri: &str) {
     std::fs::write(home.join("config.toml"), "model = \"alpha/main\"\n").unwrap();
 }
 
-fn parse_btw_event(msg: &Value, thread_id: &ThreadId) -> Option<BtwEvent> {
+fn parse_session_event(msg: &Value, thread_id: &ThreadId) -> Option<EventKind> {
     if msg.get("method") != Some(&json!("session/event")) {
         return None;
     }
     let event: tiechui_protocol::app::SessionEvent =
         serde_json::from_value(msg["params"].clone()).ok()?;
-    if &event.event.thread_id != thread_id {
-        return None;
-    }
-    match event.event.event {
+    (&event.event.thread_id == thread_id).then_some(event.event.event)
+}
+
+fn parse_btw_event(msg: &Value, thread_id: &ThreadId) -> Option<BtwEvent> {
+    match parse_session_event(msg, thread_id)? {
         EventKind::Extension { name, data } if name == BTW_EVENT => {
             serde_json::from_value(data).ok()
         }
@@ -908,10 +909,10 @@ async fn verify_side_tool_approvals(client: &mut TestClient, work: &Path, main_m
             }),
         )
         .await;
-    let side_turn = TurnId(view.id.clone());
+    let side_turn_1 = TurnId(format!("{}-1", view.id));
 
     let (approval_1, turn_1) = wait_side_approval(client, &thread_id).await;
-    assert_eq!(turn_1, Some(side_turn.clone()));
+    assert_eq!(turn_1, Some(side_turn_1.clone()));
 
     let listed: Vec<SessionSummary> = client.call_ok("session/list", json!({ "cwd": work })).await;
     let summary = listed.iter().find(|s| s.thread_id == thread_id).unwrap();
@@ -926,7 +927,7 @@ async fn verify_side_tool_approvals(client: &mut TestClient, work: &Path, main_m
     assert!(snap.events.iter().any(|ev| matches!(
         &ev.event,
         EventKind::ApprovalRequested { turn_id, approval_id, .. }
-            if turn_id == &Some(side_turn.clone()) && approval_id == &approval_1
+            if turn_id == &Some(side_turn_1.clone()) && approval_id == &approval_1
     )));
 
     let _: Value = client
@@ -964,8 +965,10 @@ async fn verify_side_tool_approvals(client: &mut TestClient, work: &Path, main_m
             }),
         )
         .await;
+    let side_turn_2 = TurnId(format!("{}-2", view.id));
     let (approval_2, turn_2) = wait_side_approval(client, &thread_id).await;
-    assert_eq!(turn_2, Some(side_turn));
+    assert_eq!(turn_2, Some(side_turn_2));
+    assert_ne!(turn_1, turn_2);
 
     let _: Value = client
         .call_ok(
@@ -1095,4 +1098,595 @@ async fn verify_image_input_deferred_reload_and_disabled_module(
             json!({ "thread_id": disabled_open.thread_id }),
         )
         .await;
+}
+
+async fn wait_turn_started(client: &mut TestClient, thread_id: &ThreadId) -> TurnId {
+    client
+        .wait_matching("main turn_started", |msg| {
+            match parse_session_event(msg, thread_id)? {
+                EventKind::TurnStarted { turn } => Some(turn.id),
+                _ => None,
+            }
+        })
+        .await
+}
+
+#[derive(Default)]
+struct InterruptIsolation {
+    main_resolved: bool,
+    main_interrupted: bool,
+    side_approval: Option<(ApprovalId, Option<TurnId>)>,
+}
+
+impl InterruptIsolation {
+    fn done(&self) -> bool {
+        self.main_resolved && self.main_interrupted && self.side_approval.is_some()
+    }
+
+    fn record(&mut self, ev: EventKind, main_turn: &TurnId, main_approval: &ApprovalId) {
+        match ev {
+            EventKind::ApprovalResolved { approval_id } if &approval_id == main_approval => {
+                self.main_resolved = true;
+            }
+            EventKind::TurnCompleted { turn }
+                if &turn.id == main_turn && turn.status == TurnStatus::Interrupted =>
+            {
+                self.main_interrupted = true;
+            }
+            EventKind::ApprovalRequested {
+                turn_id,
+                approval_id,
+                request: ApprovalRequest::Permission { tool, .. },
+            } if tool == "write" && &approval_id != main_approval => {
+                self.side_approval = Some((approval_id, turn_id));
+            }
+            _ => {}
+        }
+    }
+}
+
+async fn wait_interrupt_isolation(
+    client: &mut TestClient,
+    thread_id: &ThreadId,
+    main_turn: &TurnId,
+    main_approval: &ApprovalId,
+) -> (ApprovalId, Option<TurnId>) {
+    let mut state = InterruptIsolation::default();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !state.done() {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for interrupt isolation: main_resolved={}, main_interrupted={}, side_approval={:?}",
+            state.main_resolved,
+            state.main_interrupted,
+            state.side_approval
+        );
+        let ev = client
+            .wait_matching("interrupt isolation event", |msg| {
+                parse_session_event(msg, thread_id)
+            })
+            .await;
+        state.record(ev, main_turn, main_approval);
+    }
+    state.side_approval.unwrap()
+}
+
+async fn verify_turn_mismatch_rejected(
+    client: &mut TestClient,
+    thread_id: &ThreadId,
+    side_approval_id: &ApprovalId,
+    main_turn: &TurnId,
+    side_turn: &TurnId,
+    side_path: &Path,
+) {
+    let mismatch_err = client
+        .call(
+            "turn/approve",
+            json!({
+                "thread_id": thread_id,
+                "approval_id": side_approval_id,
+                "turn_id": main_turn,
+                "decision": { "kind": "allow_once" }
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(mismatch_err["code"], -32602, "{mismatch_err}");
+    let err_msg = mismatch_err["message"].as_str().unwrap_or_default();
+    assert!(
+        err_msg.contains(&side_turn.0) && err_msg.contains(&main_turn.0),
+        "{mismatch_err}"
+    );
+    assert!(!side_path.exists());
+
+    let snap_after_rpc_err: Snapshot = client
+        .call_ok("session/snapshot", json!({ "thread_id": thread_id }))
+        .await;
+    assert!(snap_after_rpc_err.events.iter().any(|ev| matches!(
+        &ev.event,
+        EventKind::ApprovalRequested { turn_id, approval_id, .. }
+            if approval_id == side_approval_id && turn_id.as_ref() == Some(side_turn)
+    )));
+
+    let _: Value = client
+        .call_ok(
+            "session/submit",
+            json!({
+                "thread_id": thread_id,
+                "op": {
+                    "kind": "approval_response",
+                    "approval_id": side_approval_id,
+                    "turn_id": main_turn,
+                    "decision": { "kind": "allow_once" }
+                }
+            }),
+        )
+        .await;
+    let submit_err = client
+        .wait_matching(
+            "approval turn mismatch error event",
+            |msg| match parse_session_event(msg, thread_id)? {
+                EventKind::Error { message } if message.contains(&side_approval_id.0) => {
+                    Some(message)
+                }
+                _ => None,
+            },
+        )
+        .await;
+    assert!(
+        submit_err.contains(&side_turn.0) && submit_err.contains(&main_turn.0),
+        "{submit_err}"
+    );
+    assert!(!side_path.exists());
+}
+
+async fn verify_side_questions_carry_side_turn_id(
+    client: &mut TestClient,
+    live_sse: &LiveSseServer,
+    thread_id: &ThreadId,
+    side_turn: &TurnId,
+) {
+    let (main_slow_arrived, main_slow_release) =
+        live_sse.add_gated("main-slow-for-ask", &sse_chat("main-slow-done"));
+    let (_, side_ask_release) = live_sse.add_gated(
+        "side-ask-question",
+        &sse_tool_call(
+            "call_side_ask",
+            "request_user_input",
+            &json!({
+                "questions": [{
+                    "id": "env",
+                    "header": "Env",
+                    "question": "Which env?",
+                    "options": [
+                        { "label": "dev", "description": "Development" },
+                        { "label": "prod", "description": "Production" }
+                    ]
+                }]
+            }),
+        ),
+    );
+    side_ask_release.notify_one();
+    let (_, side_ask_done_release) =
+        live_sse.add_gated("call_side_ask", &sse_chat("side-ask-completed"));
+    side_ask_done_release.notify_one();
+
+    client.drain_notices();
+    let _: Value = client
+        .call_ok(
+            "session/submit",
+            json!({
+                "thread_id": thread_id,
+                "op": {
+                    "kind": "user_input",
+                    "delivery": "follow_up",
+                    "content": [{ "kind": "text", "text": "main-slow-for-ask" }]
+                }
+            }),
+        )
+        .await;
+    wait_signal(&main_slow_arrived, "main slow turn for side ask").await;
+
+    let _: BtwView = client
+        .call_ok(
+            "btw/ask",
+            json!({
+                "thread_id": thread_id,
+                "content": [{ "kind": "text", "text": "side-ask-question" }]
+            }),
+        )
+        .await;
+    let (ask_approval_id, ask_turn_id) = client
+        .wait_matching(
+            "side questions approval_requested",
+            |msg| match parse_session_event(msg, thread_id)? {
+                EventKind::ApprovalRequested {
+                    turn_id,
+                    approval_id,
+                    request: ApprovalRequest::Questions { .. },
+                } => Some((approval_id, turn_id)),
+                _ => None,
+            },
+        )
+        .await;
+    assert_eq!(ask_turn_id.as_ref(), Some(side_turn));
+
+    let _: Value = client
+        .call_ok(
+            "turn/approve",
+            json!({
+                "thread_id": thread_id,
+                "approval_id": ask_approval_id,
+                "turn_id": side_turn,
+                "decision": {
+                    "kind": "accept",
+                    "content": { "answers": { "env": { "answers": ["dev"] } } }
+                }
+            }),
+        )
+        .await;
+    let ask_done = wait_btw_idle(client, thread_id).await;
+    assert!(
+        ask_done
+            .messages
+            .last()
+            .unwrap()
+            .text
+            .contains("side-ask-completed")
+    );
+    main_slow_release.notify_one();
+    client.wait_turn_completed(thread_id).await;
+}
+
+#[tokio::test]
+async fn btw_concurrent_approvals_isolate_interrupt_and_validate_turn_id() {
+    let Some(home) = isolated_home_child(
+        "TIECHUI_TEST_BTW_TURN_ID_HOME",
+        "app_server::btw_tests::btw_concurrent_approvals_isolate_interrupt_and_validate_turn_id",
+    ) else {
+        return;
+    };
+    let work = home.parent().unwrap().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let main_path = work.join("main-interrupted.txt");
+    let side_path = work.join("side-isolated.txt");
+
+    let live_sse = LiveSseServer::start().await;
+    let (_, main_release) = live_sse.add_gated(
+        "main-write-request",
+        &sse_tool_call(
+            "call_main_w",
+            "write",
+            &json!({
+                "path": main_path.display().to_string(),
+                "content": "must-not-write\n"
+            }),
+        ),
+    );
+    main_release.notify_one();
+    let (side_arrived, side_release) = live_sse.add_gated(
+        "side-write-request",
+        &sse_tool_call(
+            "call_side_w",
+            "write",
+            &json!({
+                "path": side_path.display().to_string(),
+                "content": "side-isolated-ok\n"
+            }),
+        ),
+    );
+    side_release.notify_one();
+    let (_, side_done_release) =
+        live_sse.add_gated("call_side_w", &sse_chat("side-write-completed"));
+    side_done_release.notify_one();
+
+    write_providers(&home, &live_sse.uri, &live_sse.uri);
+    let mut client = TestClient::new(Server::new(home));
+
+    let opened: Snapshot = client
+        .call_ok("session/open", json!({ "cwd": work, "mode": "rules" }))
+        .await;
+    let thread_id = opened.thread_id;
+    client.drain_notices();
+
+    let _: Value = client
+        .call_ok(
+            "session/submit",
+            json!({
+                "thread_id": thread_id,
+                "op": {
+                    "kind": "user_input",
+                    "delivery": "follow_up",
+                    "content": [{ "kind": "text", "text": "main-write-request" }]
+                }
+            }),
+        )
+        .await;
+    let main_turn = wait_turn_started(&mut client, &thread_id).await;
+    let (main_approval, main_prompt_turn) = wait_side_approval(&mut client, &thread_id).await;
+    assert_eq!(main_prompt_turn, Some(main_turn.clone()));
+
+    let view: BtwView = client
+        .call_ok(
+            "btw/ask",
+            json!({
+                "thread_id": thread_id,
+                "content": [{ "kind": "text", "text": "side-write-request" }]
+            }),
+        )
+        .await;
+    let side_id = view.id;
+    let side_turn = TurnId(format!("{side_id}-1"));
+    wait_signal(&side_arrived, "side write request").await;
+    client
+        .wait_matching("side using write tool", |msg| {
+            match parse_btw_event(msg, &thread_id)? {
+                BtwEvent::Update { view, .. }
+                    if view
+                        .messages
+                        .last()
+                        .is_some_and(|m| m.text.contains("Using tool: write")) =>
+                {
+                    Some(())
+                }
+                _ => None,
+            }
+        })
+        .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let _: Value = client
+        .call_ok(
+            "session/submit",
+            json!({
+                "thread_id": thread_id,
+                "op": {
+                    "kind": "interrupt",
+                    "turn_id": main_turn
+                }
+            }),
+        )
+        .await;
+    let (side_approval_id, side_prompt_turn) =
+        wait_interrupt_isolation(&mut client, &thread_id, &main_turn, &main_approval).await;
+    assert_eq!(side_prompt_turn, Some(side_turn.clone()));
+    assert!(!main_path.exists());
+
+    verify_turn_mismatch_rejected(
+        &mut client,
+        &thread_id,
+        &side_approval_id,
+        &main_turn,
+        &side_turn,
+        &side_path,
+    )
+    .await;
+
+    let _: Value = client
+        .call_ok(
+            "turn/approve",
+            json!({
+                "thread_id": thread_id,
+                "approval_id": side_approval_id,
+                "turn_id": side_turn,
+                "decision": { "kind": "allow_once" }
+            }),
+        )
+        .await;
+    let done = wait_btw_idle(&mut client, &thread_id).await;
+    assert!(
+        done.messages
+            .last()
+            .unwrap()
+            .text
+            .contains("side-write-completed")
+    );
+    assert_eq!(
+        std::fs::read_to_string(&side_path).unwrap(),
+        "side-isolated-ok\n"
+    );
+    assert!(!main_path.exists());
+
+    let side_turn_2 = TurnId(format!("{side_id}-2"));
+    verify_side_questions_carry_side_turn_id(&mut client, &live_sse, &thread_id, &side_turn_2)
+        .await;
+
+    let _: Value = client
+        .call_ok("session/close", json!({ "thread_id": thread_id }))
+        .await;
+    client.close().await;
+}
+
+async fn submit_follow_up_text(client: &mut TestClient, thread_id: &ThreadId, text: &str) {
+    let _: Value = client
+        .call_ok(
+            "session/submit",
+            json!({
+                "thread_id": thread_id,
+                "op": {
+                    "kind": "user_input",
+                    "delivery": "follow_up",
+                    "content": [{ "kind": "text", "text": text }]
+                }
+            }),
+        )
+        .await;
+}
+
+async fn assert_expired_turn_approve_rejected(
+    client: &mut TestClient,
+    thread_id: &ThreadId,
+    approval_id: &ApprovalId,
+    turn_id: &TurnId,
+) {
+    let err = client
+        .call(
+            "turn/approve",
+            json!({
+                "thread_id": thread_id,
+                "approval_id": approval_id,
+                "turn_id": turn_id,
+                "decision": { "kind": "allow_once" }
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err["code"], -32602, "{err}");
+    let msg = err["message"].as_str().unwrap_or_default();
+    assert!(
+        msg.contains(&approval_id.0) && msg.contains("no longer pending"),
+        "{err}"
+    );
+
+    let _: Value = client
+        .call_ok(
+            "session/submit",
+            json!({
+                "thread_id": thread_id,
+                "op": {
+                    "kind": "approval_response",
+                    "approval_id": approval_id,
+                    "turn_id": turn_id,
+                    "decision": { "kind": "allow_once" }
+                }
+            }),
+        )
+        .await;
+    let ev_err = client
+        .wait_matching(
+            "expired approval error event",
+            |msg| match parse_session_event(msg, thread_id)? {
+                EventKind::Error { message } if message.contains(&approval_id.0) => Some(message),
+                _ => None,
+            },
+        )
+        .await;
+    assert!(
+        ev_err.contains("no longer pending") && ev_err.contains(&turn_id.0),
+        "{ev_err}"
+    );
+}
+
+#[tokio::test]
+async fn reload_issues_distinct_approval_id_and_expired_turn_id_errors() {
+    let Some(home) = isolated_home_child(
+        "TIECHUI_TEST_APPROVAL_RELOAD_HOME",
+        "app_server::btw_tests::reload_issues_distinct_approval_id_and_expired_turn_id_errors",
+    ) else {
+        return;
+    };
+    let work = home.parent().unwrap().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let first_path = work.join("before-reload.txt");
+    let second_path = work.join("after-reload.txt");
+
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(SequenceResponder::new(vec![
+            ResponseTemplate::new(200).set_body_raw(
+                sse_tool_call(
+                    "call_r1",
+                    "write",
+                    &json!({"path": first_path.display().to_string(), "content": "one\n"}),
+                ),
+                "text/event-stream",
+            ),
+            ResponseTemplate::new(200).set_body_raw(sse_chat("done1"), "text/event-stream"),
+            ResponseTemplate::new(200).set_body_raw(
+                sse_tool_call(
+                    "call_r2",
+                    "write",
+                    &json!({"path": second_path.display().to_string(), "content": "two\n"}),
+                ),
+                "text/event-stream",
+            ),
+            ResponseTemplate::new(200).set_body_raw(sse_chat("done2"), "text/event-stream"),
+        ]))
+        .mount(&mock)
+        .await;
+
+    write_providers(&home, &mock.uri(), &mock.uri());
+    let mut client = TestClient::new(Server::new(home));
+    let opened: Snapshot = client
+        .call_ok("session/open", json!({ "cwd": work, "mode": "rules" }))
+        .await;
+    let thread_id = opened.thread_id;
+    client.drain_notices();
+
+    submit_follow_up_text(&mut client, &thread_id, "write first").await;
+    let turn_1 = wait_turn_started(&mut client, &thread_id).await;
+    let (approval_1, _) = wait_side_approval(&mut client, &thread_id).await;
+    let _: Value = client
+        .call_ok(
+            "turn/approve",
+            json!({
+                "thread_id": thread_id,
+                "approval_id": approval_1,
+                "turn_id": turn_1,
+                "decision": { "kind": "deny", "reason": "skip" }
+            }),
+        )
+        .await;
+    client.wait_turn_completed(&thread_id).await;
+
+    assert_expired_turn_approve_rejected(&mut client, &thread_id, &approval_1, &turn_1).await;
+    let _: Value = client
+        .call_ok(
+            "turn/approve",
+            json!({
+                "thread_id": thread_id,
+                "approval_id": approval_1,
+                "decision": { "kind": "allow_once" }
+            }),
+        )
+        .await;
+
+    let _: Snapshot = client
+        .call_ok("session/reload", json!({ "thread_id": thread_id }))
+        .await;
+    client.drain_notices();
+
+    submit_follow_up_text(&mut client, &thread_id, "write second").await;
+    let turn_2 = wait_turn_started(&mut client, &thread_id).await;
+    let (approval_2, _) = wait_side_approval(&mut client, &thread_id).await;
+    assert_ne!(approval_2, approval_1);
+
+    let _: Value = client
+        .call_ok(
+            "turn/approve",
+            json!({
+                "thread_id": thread_id,
+                "approval_id": approval_1,
+                "decision": { "kind": "allow_once" }
+            }),
+        )
+        .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!second_path.exists());
+    let snap: Snapshot = client
+        .call_ok("session/snapshot", json!({ "thread_id": thread_id }))
+        .await;
+    assert!(snap.events.iter().any(|ev| matches!(
+        &ev.event,
+        EventKind::ApprovalRequested { approval_id, .. } if approval_id == &approval_2
+    )));
+
+    let _: Value = client
+        .call_ok(
+            "turn/approve",
+            json!({
+                "thread_id": thread_id,
+                "approval_id": approval_2,
+                "turn_id": turn_2,
+                "decision": { "kind": "allow_once" }
+            }),
+        )
+        .await;
+    client.wait_turn_completed(&thread_id).await;
+    assert_eq!(std::fs::read_to_string(&second_path).unwrap(), "two\n");
+
+    let _: Value = client
+        .call_ok("session/close", json!({ "thread_id": thread_id }))
+        .await;
+    client.close().await;
 }

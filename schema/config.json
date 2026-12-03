@@ -77,6 +77,17 @@
         }
       ]
     },
+    "retention": {
+      "default": null,
+      "anyOf": [
+        {
+          "$ref": "#/definitions/RetentionConfig"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "retry": {
       "default": null,
       "anyOf": [
@@ -784,6 +795,34 @@
           "format": "uint",
           "maximum": 9007199254740991.0,
           "minimum": 1.0
+        }
+      },
+      "additionalProperties": false
+    },
+    "RetentionConfig": {
+      "description": "User configuration only: automatic retention cleanup for local archive directories.",
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "description": "Enable automatic local archive retention sweeps in `chui app-server` (default: true).",
+          "default": true,
+          "type": "boolean"
+        },
+        "subagent_output_max_days": {
+          "description": "Days after which unreferenced subagent output archives are removed (`0` disables age-based expiry; default: 30).",
+          "default": 30,
+          "type": "integer",
+          "format": "uint32",
+          "maximum": 3650.0,
+          "minimum": 0.0
+        },
+        "subagent_output_max_mb": {
+          "description": "Maximum total MiB kept for subagent output archives (`0` disables size-based eviction; default: 256).",
+          "default": 256,
+          "type": "integer",
+          "format": "uint32",
+          "maximum": 102400.0,
+          "minimum": 0.0
         }
       },
       "additionalProperties": false

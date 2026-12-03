@@ -361,32 +361,16 @@ async fn interrupted_restore_is_offered_directly_after_restart_and_cancel_keeps_
     let plan = store.plan(&["one".into()], &cancel).unwrap();
     drop(store.restore(&plan, &cancel).unwrap());
     restart(&mut h, directory).await;
-    h.send(Op::RunCommand {
-        name: "rewind".into(),
-        arguments: String::new(),
-    })
-    .await;
-    let (id, _) = panel(&mut h, RewindPage::Recovery).await;
-    h.send(Op::ApprovalResponse {
-        approval_id: id,
-        decision: ApprovalDecision::Cancel,
-    })
-    .await;
+    answer_recovery(&mut h, ApprovalDecision::Cancel).await;
     h.until(|event| matches!(event, EventKind::CommandOutput { .. }))
         .await;
     assert!(store.pending().unwrap());
-    h.send(Op::RunCommand {
-        name: "rewind".into(),
-        arguments: String::new(),
-    })
-    .await;
-    let (id, _) = panel(&mut h, RewindPage::Recovery).await;
-    h.send(Op::ApprovalResponse {
-        approval_id: id,
-        decision: ApprovalDecision::Accept {
+    answer_recovery(
+        &mut h,
+        ApprovalDecision::Accept {
             content: Some(json!({"action":"recover"})),
         },
-    })
+    )
     .await;
     h.until(|event| matches!(event, EventKind::CommandOutput { text, .. } if text.contains("Files recovered"))).await;
     assert_eq!(
@@ -395,6 +379,21 @@ async fn interrupted_restore_is_offered_directly_after_restart_and_cancel_keeps_
     );
     assert!(!store.pending().unwrap());
     h.stop().await;
+}
+
+async fn answer_recovery(h: &mut Harness, decision: ApprovalDecision) {
+    h.send(Op::RunCommand {
+        name: "rewind".into(),
+        arguments: String::new(),
+    })
+    .await;
+    let (id, _) = panel(h, RewindPage::Recovery).await;
+    h.send(Op::ApprovalResponse {
+        approval_id: id,
+        turn_id: None,
+        decision,
+    })
+    .await;
 }
 
 async fn panel(h: &mut Harness, page: RewindPage) -> (ApprovalId, RewindPanel) {
@@ -412,6 +411,7 @@ async fn panel(h: &mut Harness, page: RewindPage) -> (ApprovalId, RewindPanel) {
 async fn choose(h: &mut Harness, id: ApprovalId, row: &RewindRow, action: &str) {
     h.send(Op::ApprovalResponse {
         approval_id: id,
+        turn_id: None,
         decision: ApprovalDecision::Accept {
             content: Some(
                 json!({"session_id":row.session_id,"entry_id":row.entry_id,"action":action}),
@@ -555,6 +555,12 @@ async fn all_restore_modes_keep_old_branch_and_refill_images_across_reload() {
         let mut h = Harness::with_contributions(
             vec![
                 reply(vec![Content::ToolCall(ToolCall {
+                    id: "read".into(),
+                    name: "read".into(),
+                    arguments: json!({"path":"@a.txt"}),
+                    opaque: None,
+                })]),
+                reply(vec![Content::ToolCall(ToolCall {
                     id: "write".into(),
                     name: "write".into(),
                     arguments: json!({"path":"@a.txt","content":"changed\n"}),
@@ -590,6 +596,7 @@ async fn all_restore_modes_keep_old_branch_and_refill_images_across_reload() {
             delivery: InputDelivery::FollowUp,
         })
         .await;
+        h.request().await;
         h.request().await;
         h.request().await;
         h.end(TurnStatus::Completed).await;
@@ -745,10 +752,28 @@ async fn upper_repo_writes_to_exempted_agent_working_dirs_succeed_and_checkpoint
         "write worktree files",
     );
 
+    let blocked = interception::execute_call(
+        &registry,
+        &ToolScheduler::default(),
+        ToolCall {
+            id: "w-state".into(),
+            name: "write".into(),
+            arguments: json!({"path": ".tiechui/state/run.json", "content": "blocked\n"}),
+            opaque: None,
+        },
+        ctx.clone(),
+    )
+    .await;
+    assert!(blocked.is_error, "{blocked:?}");
+    assert!(
+        matches!(&blocked.content[0], Content::Text { text, .. } if text.contains("protected_path")),
+        "{blocked:?}"
+    );
+    assert!(!cwd.join(".tiechui/state/run.json").exists());
+
     let targets = [
         ".tiechui/worktrees/x/a.txt",
         ".tiechui/plans/plan.md",
-        ".tiechui/state/run.json",
         ".claude/worktrees/x/a.txt",
         ".claude/plans/plan.md",
         ".claude/state/run.json",

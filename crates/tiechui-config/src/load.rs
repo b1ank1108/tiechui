@@ -39,6 +39,7 @@ struct Layer {
     ask: Option<crate::AskConfig>,
     session: SessionLayer,
     sessions: Option<crate::SessionsConfig>,
+    retention: Option<crate::RetentionConfig>,
     skills: Option<crate::SkillsConfig>,
     terminal: Option<crate::TerminalConfig>,
     worktrees: WorktreesLayer,
@@ -131,30 +132,52 @@ fn parse_untrusted_post_create(path: &Path, text: &str) -> ProjectPostCreate {
 }
 
 fn parse_trusted_post_create(path: &Path, text: &str) -> ProjectPostCreate {
-    let mut table = match parse_table(path, text) {
+    let table = match parse_table(path, text) {
         Ok(table) => table,
         Err(err) => return ProjectPostCreate::Invalid(err),
     };
-    let layer = match parse_layer(path, table.clone()) {
-        Ok(layer) => Ok(layer),
-        Err(err) if err.key.starts_with("permissions") => {
-            table.remove("permissions");
-            parse_layer(path, table)
+    let mut diagnostics = Vec::new();
+    match parse_trusted_project_layer(path, table, &mut diagnostics) {
+        Ok((layer, _)) => {
+            if let Some(diag) = diagnostics.into_iter().find(|d| {
+                d.reason == IgnoredReason::SectionFallback
+                    && (d.key == "worktrees" || d.key.starts_with("worktrees."))
+            }) {
+                return ProjectPostCreate::Invalid(ConfigError::new(
+                    path,
+                    diag.key,
+                    diag.detail
+                        .unwrap_or_else(|| "invalid worktrees section".into()),
+                ));
+            }
+            match layer
+                .worktrees
+                .post_create_script
+                .filter(|s| !s.trim().is_empty())
+            {
+                Some(script) => ProjectPostCreate::Trusted(script),
+                None => ProjectPostCreate::None,
+            }
         }
-        Err(err) => Err(err),
-    };
-    match layer {
-        Ok(layer) => match layer
-            .worktrees
-            .post_create_script
-            .filter(|s| !s.trim().is_empty())
-        {
-            Some(script) => ProjectPostCreate::Trusted(script),
-            None => ProjectPostCreate::None,
-        },
         Err(err) => ProjectPostCreate::Invalid(err),
     }
 }
+
+const MAX_SAFE_INT: u64 = 9007199254740991;
+
+pub(crate) const FALLBACK_SECTIONS: &[&str] = &[
+    "thinking",
+    "retry",
+    "compaction",
+    "tui",
+    "ask",
+    "session",
+    "sessions",
+    "retention",
+    "skills",
+    "terminal",
+    "worktrees",
+];
 
 /// Merge defaults, user, trusted project, then CLI settings; module keys merge
 /// individually. Providers are read from `providers.toml` alone.
@@ -164,6 +187,75 @@ pub fn load(
     cli: &Table,
 ) -> Result<LoadedConfig, ConfigError> {
     load_with_mandatory_modules(paths, project_trusted, cli, &[])
+}
+
+/// Detailed inspection of a single user `config.toml` file, preserving any
+/// `SectionFallback` diagnostics collected before a strict error occurs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UserConfigReport {
+    pub diagnostics: Vec<Diagnostic>,
+    pub error: Option<ConfigError>,
+}
+
+/// Inspects a user `config.toml` file in isolation from `providers.toml`, returning
+/// both any collected diagnostics (including `SectionFallback` entries) and any strict error.
+pub fn inspect_user_config(path: &Path) -> UserConfigReport {
+    let mut diagnostics = Vec::new();
+    match load_user_layer(path, &mut diagnostics) {
+        Ok(Some(mut layer)) => {
+            let error = normalize_layer_network(path, &mut layer).err();
+            UserConfigReport { diagnostics, error }
+        }
+        Ok(None) => UserConfigReport {
+            diagnostics,
+            error: None,
+        },
+        Err(error) => UserConfigReport {
+            diagnostics,
+            error: Some(error),
+        },
+    }
+}
+
+/// Validates a user `config.toml` file in isolation from `providers.toml`, returning
+/// any load diagnostics (including `SectionFallback` entries) or a hard config error.
+pub fn diagnose_user_config(path: &Path) -> Result<Vec<Diagnostic>, ConfigError> {
+    let report = inspect_user_config(path);
+    match report.error {
+        Some(error) => Err(error),
+        None => Ok(report.diagnostics),
+    }
+}
+
+/// Loads a candidate user `config.toml` string in memory (without reading from disk or
+/// loading `providers.toml`), applying the same strict/fallback rules as `load`.
+pub fn load_user_from_str(path: &Path, text: &str) -> Result<LoadedConfig, ConfigError> {
+    let mut merged = Layer::default();
+    let mut mcp_origins = BTreeMap::new();
+    let mut diagnostics = Vec::new();
+    let user_layer = load_user_layer_from_text(path, text, &mut diagnostics)?;
+    merge(
+        &mut merged,
+        user_layer,
+        path,
+        &mut mcp_origins,
+        &mut diagnostics,
+    );
+    normalize_layer_network(path, &mut merged)?;
+    let config = build_config(merged, mcp_origins, Vec::new(), false, BTreeMap::new());
+    Ok(LoadedConfig {
+        config,
+        diagnostics,
+    })
+}
+
+fn normalize_layer_network(path: &Path, layer: &mut Layer) -> Result<(), ConfigError> {
+    if let Some(network) = &mut layer.network {
+        network
+            .normalize()
+            .map_err(|message| ConfigError::new(path, "network", message))?;
+    }
+    Ok(())
 }
 
 /// Mandatory module identities come from the host's statically linked modules.
@@ -177,16 +269,7 @@ pub fn load_with_mandatory_modules(
     let mut mcp_origins = BTreeMap::new();
     let mut diagnostics = Vec::new();
     let mut project_rules = Vec::new();
-    let mut project_invalid = false;
-    if let Some(text) = read_optional(&paths.user)? {
-        let mut user_layer = parse_layer(&paths.user, parse_table(&paths.user, &text)?)?;
-        if user_layer.worktrees.post_create_script.take().is_some() {
-            diagnostics.push(Diagnostic {
-                file: paths.user.clone(),
-                key: "worktrees.post_create_script".into(),
-                reason: IgnoredReason::ProjectOnly,
-            });
-        }
+    if let Some(user_layer) = load_user_layer(&paths.user, &mut diagnostics)? {
         merge(
             &mut merged,
             user_layer,
@@ -195,63 +278,15 @@ pub fn load_with_mandatory_modules(
             &mut diagnostics,
         );
     }
-    if let Some(path) = &paths.project {
-        let project = read_optional(path)
-            .and_then(|text| text.map(|text| parse_table(path, &text)).transpose());
-        match project {
-            Ok(Some(mut table)) if project_trusted => {
-                if let Some(modules) = table.get_mut("modules").and_then(Value::as_table_mut) {
-                    modules.retain(|id, value| {
-                        if mandatory.contains(&id) && value.as_bool() == Some(false) {
-                            diagnostics.push(Diagnostic {
-                                file: path.to_owned(),
-                                key: format!("modules.{id}"),
-                                reason: IgnoredReason::MandatoryModule,
-                            });
-                            false
-                        } else {
-                            true
-                        }
-                    });
-                }
-                let mut project_layer = match parse_layer(path, table.clone()) {
-                    Ok(layer) => layer,
-                    Err(error) if error.key.starts_with("permissions") => {
-                        project_invalid = true;
-                        diagnostics.push(Diagnostic {
-                            file: path.to_owned(),
-                            key: error.key,
-                            reason: IgnoredReason::ProjectPermissionsInvalid,
-                        });
-                        table.remove("permissions");
-                        parse_layer(path, table)?
-                    }
-                    Err(error) => return Err(error),
-                };
-                let user_only = strip_user_only(&mut project_layer, &mut project_rules);
-                diagnostics.extend(user_only.into_iter().map(|key| Diagnostic {
-                    file: path.to_owned(),
-                    key: key.into(),
-                    reason: IgnoredReason::UserOnly,
-                }));
-                merge(
-                    &mut merged,
-                    project_layer,
-                    path,
-                    &mut mcp_origins,
-                    &mut diagnostics,
-                );
-            }
-            Ok(Some(table)) => ignored_keys(&Value::Table(table), "", path, &mut diagnostics),
-            Ok(None) | Err(_) if !project_trusted => diagnostics.push(Diagnostic {
-                file: path.to_owned(),
-                key: "*".into(),
-                reason: IgnoredReason::UntrustedProject,
-            }),
-            Ok(None) => {}
-            Err(error) => return Err(error),
-        }
-    }
+    let project_invalid = merge_project_layer(
+        paths.project.as_deref(),
+        project_trusted,
+        mandatory,
+        &mut merged,
+        &mut mcp_origins,
+        &mut project_rules,
+        &mut diagnostics,
+    )?;
     let cli_path = Path::new("<cli>");
     merge(
         &mut merged,
@@ -260,12 +295,137 @@ pub fn load_with_mandatory_modules(
         &mut mcp_origins,
         &mut diagnostics,
     );
-    if let Some(network) = &mut merged.network {
-        network
-            .normalize()
-            .map_err(|message| ConfigError::new(&paths.user, "network", message))?;
+    normalize_layer_network(&paths.user, &mut merged)?;
+    let config = build_config(
+        merged,
+        mcp_origins,
+        project_rules,
+        project_invalid,
+        load_providers(&paths.providers())?,
+    );
+    Ok(LoadedConfig {
+        config,
+        diagnostics,
+    })
+}
+
+fn merge_project_layer(
+    project: Option<&Path>,
+    project_trusted: bool,
+    mandatory: &[&str],
+    merged: &mut Layer,
+    mcp_origins: &mut BTreeMap<String, PathBuf>,
+    project_rules: &mut Vec<crate::PermissionRule>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Result<bool, ConfigError> {
+    let Some(path) = project else {
+        return Ok(false);
+    };
+    let (layer, project_invalid) =
+        load_project_layer(path, project_trusted, mandatory, project_rules, diagnostics)?;
+    if let Some(project_layer) = layer {
+        merge(merged, project_layer, path, mcp_origins, diagnostics);
     }
-    let config = Config {
+    Ok(project_invalid)
+}
+
+fn load_user_layer(
+    path: &Path,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Result<Option<Layer>, ConfigError> {
+    let Some(text) = read_optional(path)? else {
+        return Ok(None);
+    };
+    load_user_layer_from_text(path, &text, diagnostics).map(Some)
+}
+
+fn load_user_layer_from_text(
+    path: &Path,
+    text: &str,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Result<Layer, ConfigError> {
+    let mut table = parse_table(path, text)?;
+    let mut user_layer = parse_layer_tolerant(path, &mut table, diagnostics)?;
+    if user_layer.worktrees.post_create_script.take().is_some() {
+        diagnostics.push(Diagnostic::ignored(
+            path,
+            "worktrees.post_create_script",
+            IgnoredReason::ProjectOnly,
+        ));
+    }
+    Ok(user_layer)
+}
+
+fn load_project_layer(
+    path: &Path,
+    project_trusted: bool,
+    mandatory: &[&str],
+    project_rules: &mut Vec<crate::PermissionRule>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Result<(Option<Layer>, bool), ConfigError> {
+    let project =
+        read_optional(path).and_then(|text| text.map(|text| parse_table(path, &text)).transpose());
+    match project {
+        Ok(Some(mut table)) if project_trusted => {
+            strip_mandatory_module_disables(path, &mut table, mandatory, diagnostics);
+            let (mut project_layer, project_invalid) =
+                parse_trusted_project_layer(path, table, diagnostics)?;
+            let user_only = strip_user_only(&mut project_layer, project_rules);
+            diagnostics.extend(
+                user_only
+                    .into_iter()
+                    .map(|key| Diagnostic::ignored(path, key, IgnoredReason::UserOnly)),
+            );
+            Ok((Some(project_layer), project_invalid))
+        }
+        Ok(Some(table)) => {
+            ignored_keys(&Value::Table(table), "", path, diagnostics);
+            Ok((None, false))
+        }
+        Ok(None) | Err(_) if !project_trusted => {
+            diagnostics.push(Diagnostic::ignored(
+                path,
+                "*",
+                IgnoredReason::UntrustedProject,
+            ));
+            Ok((None, false))
+        }
+        Ok(None) => Ok((None, false)),
+        Err(error) => Err(error),
+    }
+}
+
+fn strip_mandatory_module_disables(
+    path: &Path,
+    table: &mut Table,
+    mandatory: &[&str],
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let Some(modules) = table.get_mut("modules").and_then(Value::as_table_mut) else {
+        return;
+    };
+    modules.retain(|id, value| {
+        if mandatory.contains(&id) && value.as_bool() == Some(false) {
+            diagnostics.push(Diagnostic::ignored(
+                path,
+                format!("modules.{id}"),
+                IgnoredReason::MandatoryModule,
+            ));
+            false
+        } else {
+            true
+        }
+    });
+}
+
+fn build_config(
+    merged: Layer,
+    mcp_origins: BTreeMap<String, PathBuf>,
+    project_rules: Vec<crate::PermissionRule>,
+    project_invalid: bool,
+    providers: BTreeMap<String, ProviderConfig>,
+) -> Config {
+    Config {
         model: merged.model,
         lightweight_model: merged.lightweight_model,
         thinking: merged.thinking,
@@ -287,6 +447,7 @@ pub fn load_with_mandatory_modules(
             max_turn_duration_sec: merged.session.max_turn_duration_sec,
         },
         sessions: merged.sessions.unwrap_or_default(),
+        retention: merged.retention.unwrap_or_default(),
         skills: merged.skills.unwrap_or_default(),
         terminal: crate::TerminalConfig {
             shell: crate::normalize_terminal_shell(
@@ -301,12 +462,8 @@ pub fn load_with_mandatory_modules(
                 .auto_clean_on_session_delete
                 .unwrap_or(false),
         },
-        providers: load_providers(&paths.providers())?,
-    };
-    Ok(LoadedConfig {
-        config,
-        diagnostics,
-    })
+        providers,
+    }
 }
 
 fn strip_user_only(
@@ -329,6 +486,7 @@ fn strip_user_only(
     for (present, key) in [
         (project_layer.network.take().is_some(), "network"),
         (project_layer.sessions.take().is_some(), "sessions"),
+        (project_layer.retention.take().is_some(), "retention"),
         (project_layer.skills.take().is_some(), "skills"),
         (project_layer.terminal.take().is_some(), "terminal"),
         (
@@ -379,14 +537,37 @@ pub(crate) fn read_optional(path: &Path) -> Result<Option<String>, ConfigError> 
     }
 }
 
+fn line_col(text: &str, offset: usize) -> (usize, usize) {
+    let mut clamped = offset.min(text.len());
+    while clamped > 0 && !text.is_char_boundary(clamped) {
+        clamped -= 1;
+    }
+    let prefix = &text[..clamped];
+    let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+    let col = prefix
+        .rsplit('\n')
+        .next()
+        .map_or(1, |tail| tail.chars().count() + 1);
+    (line, col)
+}
+
 fn parse_table(path: &Path, text: &str) -> Result<Table, ConfigError> {
-    toml::from_str(text)
-        .map_err(|error: toml::de::Error| ConfigError::new(path, "<document>", error.message()))
+    toml::from_str(text).map_err(|error: toml::de::Error| {
+        let detail = match error.span() {
+            Some(span) => {
+                let (line, col) = line_col(text, span.start);
+                format!("line {line}, column {col}: {}", error.message())
+            }
+            None => error.message().to_owned(),
+        };
+        ConfigError::new(path, "<document>", crate::redact_proxy_secrets(&detail))
+    })
 }
 
 /// Rejects a config file that would not load.
 pub(crate) fn check_layer(path: &Path, text: &str) -> Result<(), ConfigError> {
-    parse_layer(path, parse_table(path, text)?).map(drop)
+    let mut table = parse_table(path, text)?;
+    parse_layer_tolerant(path, &mut table, &mut Vec::new()).map(drop)
 }
 
 /// Validates every provider without reading credential values.
@@ -448,7 +629,7 @@ pub(crate) fn parse_providers(
     Ok(providers)
 }
 
-fn parse_layer(path: &Path, table: Table) -> Result<Layer, ConfigError> {
+fn check_reserved_top_level(path: &Path, table: &Table) -> Result<(), ConfigError> {
     if table.contains_key("providers") {
         return Err(ConfigError::new(
             path,
@@ -456,18 +637,109 @@ fn parse_layer(path: &Path, table: Table) -> Result<Layer, ConfigError> {
             "providers are defined in providers.toml beside the user config.toml",
         ));
     }
+    if table.contains_key("config_version") {
+        return Err(ConfigError::new(
+            path,
+            "config_version",
+            "unsupported config_version",
+        ));
+    }
+    Ok(())
+}
+
+fn strip_invalid_fallback_sections(
+    path: &Path,
+    table: &mut Table,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    for &section in FALLBACK_SECTIONS {
+        let Some(value) = table.get(section) else {
+            continue;
+        };
+        let mut single = Table::new();
+        single.insert(section.to_owned(), value.clone());
+        if let Err(error) = parse_layer(path, single) {
+            table.remove(section);
+            diagnostics.push(Diagnostic::section_fallback(
+                path,
+                error.key,
+                section,
+                &error.message,
+            ));
+        }
+    }
+}
+
+fn parse_layer_tolerant(
+    path: &Path,
+    table: &mut Table,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Result<Layer, ConfigError> {
+    if check_reserved_top_level(path, table).is_ok()
+        && let Ok(layer) = parse_layer(path, table.clone())
+    {
+        return Ok(layer);
+    }
+    strip_invalid_fallback_sections(path, table, diagnostics);
+    check_reserved_top_level(path, table)?;
+    parse_layer(path, table.clone())
+}
+
+fn parse_trusted_project_layer(
+    path: &Path,
+    mut table: Table,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Result<(Layer, bool), ConfigError> {
+    match parse_layer_tolerant(path, &mut table, diagnostics) {
+        Ok(layer) => Ok((layer, false)),
+        Err(error) if error.key.starts_with("permissions") => {
+            diagnostics.push(Diagnostic::ignored(
+                path,
+                error.key,
+                IgnoredReason::ProjectPermissionsInvalid,
+            ));
+            table.remove("permissions");
+            parse_layer(path, table).map(|layer| (layer, true))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn parse_layer(path: &Path, table: Table) -> Result<Layer, ConfigError> {
+    check_reserved_top_level(path, &table)?;
     let layer: Layer = serde_path_to_error::deserialize(Value::Table(table)).map_err(|error| {
         ConfigError::new(path, error.path().to_string(), error.inner().message())
     })?;
-    if let Some(retry) = &layer.retry
-        && (retry.base_delay_ms == 0 || retry.max_delay_ms < retry.base_delay_ms)
-    {
+    if let Some(retry) = &layer.retry {
+        validate_retry(retry, path)?;
+    }
+    validate_positive_safe_ints(&layer, path)?;
+    if let Some(compaction) = &layer.compaction {
+        validate_compaction(compaction, path)?;
+    }
+    validate_layer_semantics(&layer, path)?;
+    Ok(layer)
+}
+
+fn validate_retry(retry: &crate::RetryConfig, path: &Path) -> Result<(), ConfigError> {
+    let key = if retry.base_delay_ms == 0 {
+        Some("retry.base_delay_ms")
+    } else if retry.max_delay_ms < retry.base_delay_ms {
+        Some("retry.max_delay_ms")
+    } else {
+        None
+    };
+    if let Some(key) = key {
         return Err(ConfigError::new(
             path,
-            "retry",
+            key,
             "delays must be positive and max_delay_ms must be at least base_delay_ms",
         ));
     }
+    Ok(())
+}
+
+fn validate_positive_safe_ints(layer: &Layer, path: &Path) -> Result<(), ConfigError> {
     for (key, value) in [
         (
             "ask.auto_continue_after_sec",
@@ -489,7 +761,7 @@ fn parse_layer(path: &Path, table: Table) -> Result<Layer, ConfigError> {
         if value == Some(0) {
             return Err(ConfigError::new(path, key, "must be positive"));
         }
-        if value.is_some_and(|v| v > 9007199254740991) {
+        if value.is_some_and(|v| v > MAX_SAFE_INT) {
             return Err(ConfigError::new(
                 path,
                 key,
@@ -497,36 +769,86 @@ fn parse_layer(path: &Path, table: Table) -> Result<Layer, ConfigError> {
             ));
         }
     }
-    if let Some(compaction) = &layer.compaction {
-        compaction
-            .validate_range()
-            .map_err(|message| ConfigError::new(path, "compaction", message))?;
-    }
-    if let Some(compaction) = &layer.compaction
-        && (compaction.reserve_tokens > 9007199254740991
-            || compaction.keep_recent_tokens > 9007199254740991
-            || compaction.model_overrides.values().any(|value| {
-                value
-                    .reserve_tokens
-                    .is_some_and(|tokens| tokens > 9007199254740991)
-                    || value
-                        .keep_recent_tokens
-                        .is_some_and(|tokens| tokens > 9007199254740991)
-            }))
-    {
+    Ok(())
+}
+
+const SAFE_TOKEN_ERROR: &str = "token settings must be non-negative safe integers";
+
+fn validate_compaction(
+    compaction: &crate::CompactionConfig,
+    path: &Path,
+) -> Result<(), ConfigError> {
+    compaction
+        .validate_range_field()
+        .map_err(|(key, message)| ConfigError::new(path, key, message))?;
+    if compaction.reserve_tokens > MAX_SAFE_INT {
         return Err(ConfigError::new(
             path,
-            "compaction",
-            "token settings must be non-negative safe integers",
+            "compaction.reserve_tokens",
+            SAFE_TOKEN_ERROR,
         ));
     }
-    validate_layer_semantics(&layer, path)?;
-    Ok(layer)
+    if compaction.keep_recent_tokens > MAX_SAFE_INT {
+        return Err(ConfigError::new(
+            path,
+            "compaction.keep_recent_tokens",
+            SAFE_TOKEN_ERROR,
+        ));
+    }
+    validate_compaction_overrides(&compaction.model_overrides, path)
+}
+
+fn validate_compaction_overrides(
+    overrides: &BTreeMap<String, crate::CompactionTokenOverride>,
+    path: &Path,
+) -> Result<(), ConfigError> {
+    for (model, value) in overrides {
+        if value.reserve_tokens.is_some_and(|t| t > MAX_SAFE_INT) {
+            return Err(ConfigError::new(
+                path,
+                format!("compaction.model_overrides.{model}.reserve_tokens"),
+                SAFE_TOKEN_ERROR,
+            ));
+        }
+        if value.keep_recent_tokens.is_some_and(|t| t > MAX_SAFE_INT) {
+            return Err(ConfigError::new(
+                path,
+                format!("compaction.model_overrides.{model}.keep_recent_tokens"),
+                SAFE_TOKEN_ERROR,
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn validate_layer_semantics(layer: &Layer, path: &Path) -> Result<(), ConfigError> {
     validate_models_and_permissions(layer, path)?;
-    validate_worktrees(&layer.worktrees, path)
+    validate_worktrees(&layer.worktrees, path)?;
+    validate_retention(layer.retention.as_ref(), path)
+}
+
+fn validate_retention(
+    retention: Option<&crate::RetentionConfig>,
+    path: &Path,
+) -> Result<(), ConfigError> {
+    let Some(retention) = retention else {
+        return Ok(());
+    };
+    if retention.subagent_output_max_days > crate::MAX_RETENTION_DAYS {
+        return Err(ConfigError::new(
+            path,
+            "retention.subagent_output_max_days",
+            format!("must be between 0 and {}", crate::MAX_RETENTION_DAYS),
+        ));
+    }
+    if retention.subagent_output_max_mb > crate::MAX_RETENTION_MB {
+        return Err(ConfigError::new(
+            path,
+            "retention.subagent_output_max_mb",
+            format!("must be between 0 and {}", crate::MAX_RETENTION_MB),
+        ));
+    }
+    Ok(())
 }
 
 fn validate_worktrees(worktrees: &WorktreesLayer, path: &Path) -> Result<(), ConfigError> {
@@ -570,8 +892,8 @@ fn validate_models_and_permissions(layer: &Layer, path: &Path) -> Result<(), Con
             ));
         }
         for (index, rule) in permissions.rules.iter().flatten().enumerate() {
-            rule.validate().map_err(|error| {
-                ConfigError::new(path, format!("permissions.rules[{index}]"), error)
+            rule.validate_field().map_err(|(field, error)| {
+                ConfigError::new(path, format!("permissions.rules[{index}].{field}"), error)
             })?;
         }
     }
@@ -587,11 +909,11 @@ fn merge(
 ) {
     for (name, server) in layer.mcp_servers {
         for key in server.unknown.keys() {
-            diagnostics.push(Diagnostic {
-                file: source.to_owned(),
-                key: format!("mcp_servers.{name}.{key}"),
-                reason: IgnoredReason::UnknownMcpKey,
-            });
+            diagnostics.push(Diagnostic::ignored(
+                source,
+                format!("mcp_servers.{name}.{key}"),
+                IgnoredReason::UnknownMcpKey,
+            ));
         }
         mcp_origins.insert(name.clone(), source.to_owned());
         base.mcp_servers.insert(name, server);
@@ -611,6 +933,7 @@ fn merge(
         .max_turn_duration_sec
         .or(base.session.max_turn_duration_sec);
     base.sessions = layer.sessions.or(base.sessions.take());
+    base.retention = layer.retention.or(base.retention.take());
     base.skills = layer.skills.or(base.skills.take());
     base.terminal = layer.terminal.or(base.terminal.take());
     base.worktrees.post_create_script = layer
@@ -646,14 +969,10 @@ fn ignored_keys(value: &Value, key: &str, file: &Path, diagnostics: &mut Vec<Dia
             ignored_keys(value, &key, file, diagnostics);
         }
     } else {
-        diagnostics.push(Diagnostic {
-            file: file.to_owned(),
-            key: if key.is_empty() {
-                "*".into()
-            } else {
-                key.into()
-            },
-            reason: IgnoredReason::UntrustedProject,
-        });
+        diagnostics.push(Diagnostic::ignored(
+            file,
+            if key.is_empty() { "*" } else { key },
+            IgnoredReason::UntrustedProject,
+        ));
     }
 }

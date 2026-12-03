@@ -8,7 +8,7 @@ use tiechui_plugin_api::{
     CancellationToken, Concurrency, Module, ModuleConfig, Registry, Tool, ToolContext, ToolError,
     ToolOutput, async_trait,
     model::{ToolCall, ToolSpec},
-    protocol::Question,
+    protocol::{Question, TurnId},
     serde_json::{self, Value, json},
 };
 
@@ -16,6 +16,7 @@ use tiechui_plugin_api::{
 pub trait QuestionRequester: Send + Sync {
     async fn request(
         &self,
+        turn_id: Option<TurnId>,
         questions: Vec<Question>,
         cancel: CancellationToken,
     ) -> Result<Option<Value>, ToolError>;
@@ -133,7 +134,11 @@ impl Tool for Ask {
             let requester = self.requester.as_ref().ok_or_else(|| {
                 ToolError("request_user_input requires interactive TUI mode.".into())
             })?;
-            let request = requester.request(questions.clone(), ctx.cancel.clone());
+            let request = requester.request(
+                Some(ctx.scope.turn_id.clone()),
+                questions.clone(),
+                ctx.cancel.clone(),
+            );
             // Dropping the request withdraws the questions from the client.
             let response = match self.wait {
                 Some(wait) => match tokio::time::timeout(wait, request).await {
@@ -278,9 +283,11 @@ mod tests {
     impl QuestionRequester for Answer {
         async fn request(
             &self,
+            turn_id: Option<TurnId>,
             questions: Vec<Question>,
             _: CancellationToken,
         ) -> Result<Option<Value>, ToolError> {
+            assert_eq!(turn_id, Some(TurnId("turn".into())));
             assert_eq!(questions.len(), 2);
             Ok(Some(
                 json!({"answers":{"choice":{"answers":["B","user_note: a note"]},"text":{"answers":[]}}}),
@@ -330,6 +337,7 @@ mod tests {
     impl QuestionRequester for Away {
         async fn request(
             &self,
+            _: Option<TurnId>,
             _: Vec<Question>,
             _: CancellationToken,
         ) -> Result<Option<Value>, ToolError> {
