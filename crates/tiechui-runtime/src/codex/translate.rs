@@ -21,8 +21,8 @@ use super::wire::{
     AgentMessageItem, Breakdown, CommandApproval, CommandItem, DeltaNotification, Elicitation,
     FileApproval, FileChangeItem, ItemNotification, ItemTiming, McpItem,
     McpStartupStatusNotification, OtherItem, PermissionsApproval, ReasoningItem,
-    ResolvedNotification, StatusNotification, TurnBody, TurnError, TurnNotification, TurnResponse,
-    UsageNotification, UserInputRequest,
+    ResolvedNotification, StatusNotification, ThreadClosedNotification, TurnBody, TurnError,
+    TurnNotification, TurnResponse, UsageNotification, UserInputRequest,
 };
 use crate::agents::ScopedItemId;
 use crate::backend::{BackendEvent, BackendItem, SteerOutcome};
@@ -616,6 +616,7 @@ impl Translator {
             "thread/tokenUsage/updated" => self.on_token_usage(params).await,
             "serverRequest/resolved" => self.on_request_resolved(params).await,
             "thread/status/changed" => self.on_status_changed(params).await,
+            "thread/closed" => self.on_thread_closed(params).await,
             "mcpServer/startupStatus/updated" => self.on_mcp_startup_status(params),
             _ => true,
         }
@@ -640,7 +641,8 @@ impl Translator {
             self.accept_root_turn_started(note.turn.id);
             return true;
         }
-        self.agent_turn_started(&note.thread_id).await
+        self.agent_turn_started(&note.thread_id, &note.turn.id)
+            .await
     }
 
     fn accept_root_turn_started(&self, turn_id: String) {
@@ -673,7 +675,13 @@ impl Translator {
         let timing = note.timing();
         if !self.is_root(&note.thread_id) {
             return self
-                .child_item(&note.thread_id, &note.item, timing, started)
+                .child_item(
+                    &note.thread_id,
+                    note.turn_id.as_deref(),
+                    &note.item,
+                    timing,
+                    started,
+                )
                 .await;
         }
         self.note_derived();
@@ -686,7 +694,14 @@ impl Translator {
         } else {
             self.item_completed(&note.item, timing).await
         };
-        ok && self.collab_effects(&note.thread_id, &note.item).await
+        ok && self
+            .collab_effects(
+                &note.thread_id,
+                note.turn_id.as_deref(),
+                &note.item,
+                started,
+            )
+            .await
     }
 
     async fn on_delta(&mut self, method: &str, params: Value) -> bool {
@@ -750,6 +765,16 @@ impl Translator {
             return self.maybe_idle().await;
         }
         true
+    }
+
+    async fn on_thread_closed(&mut self, params: Value) -> bool {
+        let Some(note) = Self::parse::<ThreadClosedNotification>(params, "thread/closed") else {
+            return true;
+        };
+        if self.is_root(&note.thread_id) {
+            return true;
+        }
+        self.agent_thread_closed(&note.thread_id).await
     }
 
     fn on_mcp_startup_status(&self, params: Value) -> bool {

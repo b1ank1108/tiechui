@@ -162,6 +162,7 @@ pub struct SessionActor {
     submitted: u64,
     navigation: Option<Submission>,
     cancel: CancellationToken,
+    turn_deadline: Option<tokio::time::Instant>,
     shutdown: CancellationToken,
     closing: bool,
     ops: mpsc::Receiver<Box<Submission>>,
@@ -292,6 +293,7 @@ impl SessionActor {
             submitted: 0,
             navigation: None,
             cancel: CancellationToken::new(),
+            turn_deadline: None,
             shutdown: shutdown.clone(),
             closing: false,
             ops,
@@ -2130,6 +2132,10 @@ impl SessionActor {
                 ErrorKind::InvalidRequest,
                 &trip.error_message(),
             )),
+            stream::RequestOutcome::BudgetTimeout => Err(provider_error(
+                ErrorKind::Cancelled,
+                "turn duration budget exceeded",
+            )),
             stream::RequestOutcome::Error(error) => Err(error),
         };
         Ok((
@@ -2165,7 +2171,19 @@ impl SessionActor {
             )
             .await?
         {
-            Ok(stream) => stream,
+            Ok(Some(stream)) => stream,
+            Ok(None) => {
+                return Ok((
+                    stream::AttemptOutput {
+                        message: stream::Response::default().message(),
+                        requested_model: requested_model.clone(),
+                        origin: requested_model,
+                        usage: stream::partial_usage(),
+                        reasoning,
+                    },
+                    stream::RequestOutcome::BudgetTimeout,
+                ));
+            }
             Err(error) => {
                 return Ok((
                     stream::AttemptOutput {
@@ -2213,8 +2231,10 @@ impl SessionActor {
         request_cancel: CancellationToken,
         media_fallback: &mut media_retry::MediaFallbackState,
         forbid_tools: bool,
-    ) -> Result<Result<BoxStream<'static, Result<StreamEvent, ProviderError>>, ProviderError>, String>
-    {
+    ) -> Result<
+        Result<Option<BoxStream<'static, Result<StreamEvent, ProviderError>>>, ProviderError>,
+        String,
+    > {
         let Some(provider) = self
             .config
             .providers
@@ -2266,11 +2286,16 @@ impl SessionActor {
             reasoning,
         };
         let open_cancel = request_cancel.clone();
+        let deadline = self.turn_deadline;
         self.drive(async move {
             tokio::select! {
                 biased;
                 _ = open_cancel.cancelled() => Err(provider_error(ErrorKind::Cancelled, "request cancelled")),
-                stream = provider.stream(request, open_cancel.clone()) => stream,
+                _ = sleep_until_deadline(deadline) => {
+                    open_cancel.cancel();
+                    Ok(None)
+                }
+                stream = provider.stream(request, open_cancel.clone()) => stream.map(Some),
             }
         })
         .await
@@ -2301,15 +2326,21 @@ impl SessionActor {
             stream::StreamState::new(requested_model.clone(), buffer_pre_commit_thinking);
         let outcome = loop {
             let cancel = self.cancel.clone();
-            let next = self
+            let deadline = self.turn_deadline;
+            let step = self
                 .drive(async {
                     tokio::select! {
                         biased;
-                        _ = cancel.cancelled() => Some(Err(provider_error(ErrorKind::Cancelled, "request cancelled"))),
-                        event = stream.next() => event,
+                        _ = cancel.cancelled() => Some(Some(Err(provider_error(ErrorKind::Cancelled, "request cancelled")))),
+                        _ = sleep_until_deadline(deadline) => None,
+                        event = stream.next() => Some(event),
                     }
                 })
                 .await?;
+            let Some(next) = step else {
+                request_cancel.cancel();
+                break stream::RequestOutcome::BudgetTimeout;
+            };
             if let Some(outcome) = self
                 .apply_stream_step(next, &request_cancel, &mut state)
                 .await?
@@ -2864,6 +2895,7 @@ impl SessionActor {
         self.sequence += 1;
         self.submission = Some(submission.clone());
         self.cancel = CancellationToken::new();
+        self.turn_deadline = None;
         self.turn_context.clear();
         self.turn_total = Usage::default();
         self.turn_anchor = None;
@@ -3118,8 +3150,16 @@ impl SessionActor {
             self.emit(EventKind::TurnCompleted { turn });
         }
         self.turn_total = Usage::default();
+        self.turn_deadline = None;
         self.clear_fork_snapshot();
         self.submission = None;
+    }
+}
+
+pub(crate) async fn sleep_until_deadline(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
     }
 }
 

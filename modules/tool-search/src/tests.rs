@@ -907,3 +907,94 @@ fn inverted_index_matches_reference_bm25_semantics() {
     assert!(search::Bm25Index::build(&refs, &cancelled).is_err());
     assert!(index.search("add", 5, &cancelled).is_err());
 }
+
+#[tokio::test]
+async fn switching_spec_on_same_tool_arc_invalidates_cache_lazily_and_reindexes_from_snapshot() {
+    struct SwitchingTool {
+        specs: [ToolSpec; 2],
+        active: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl Tool for SwitchingTool {
+        fn spec(&self) -> &ToolSpec {
+            &self.specs[self.active.load(Ordering::SeqCst)]
+        }
+
+        fn source(&self) -> Option<String> {
+            Some("Plugin: switch".into())
+        }
+
+        fn deferrable(&self) -> bool {
+            true
+        }
+
+        fn concurrency(&self, _: &Value) -> Concurrency {
+            Concurrency::Exclusive
+        }
+
+        async fn run(&self, _: ToolCall, _: ToolContext) -> Result<ToolOutput, ToolError> {
+            unreachable!()
+        }
+    }
+
+    let switching = Arc::new(SwitchingTool {
+        specs: [
+            ToolSpec {
+                name: "mcp__switch__action".into(),
+                description: "Deploy alpha cluster".into(),
+                input_schema: json!({"type":"object","properties":{"alphaRegion":{"type":"string"}}}),
+            },
+            ToolSpec {
+                name: "mcp__switch__action".into(),
+                description: "Inspect beta ledger".into(),
+                input_schema: json!({"type":"object","properties":{"betaAccount":{"type":"string"}}}),
+            },
+        ],
+        active: AtomicUsize::new(0),
+    });
+
+    let state = Arc::new(State::default());
+    let mut registry = Registry::default();
+    ToolSearchModule::register_with_state(&mut registry, Arc::clone(&state)).unwrap();
+    registry
+        .register_tool(fixture("read", "Built-in", "Read a file."))
+        .unwrap();
+    let tool_arc: Arc<dyn Tool> = switching.clone();
+    registry.register_tool(tool_arc).unwrap();
+
+    present(&registry, 1, |_| 1);
+    let v1 = state.snapshot_version();
+    assert_eq!(state.index_build_count(), 0);
+    assert!(!state.has_cached_index());
+
+    // Switch the underlying spec on the SAME Arc before the first query builds the index:
+    // the snapshot captured by present() must remain immutable and still match alpha.
+    switching.active.store(1, Ordering::SeqCst);
+    let alpha_from_snapshot = search(&registry, json!({"query": "alphaRegion"})).await;
+    assert_eq!(
+        alpha_from_snapshot.details.as_ref().unwrap()["found"],
+        json!(["mcp__switch__action"])
+    );
+    assert!(text(&alpha_from_snapshot).contains("Deploy alpha cluster"));
+    assert_eq!(state.index_build_count(), 1);
+    assert!(state.has_cached_index());
+
+    // Presenting again with the same Arc now carrying spec 1 must invalidate the cache lazily.
+    present(&registry, 1, |_| 1);
+    assert!(state.snapshot_version() > v1);
+    assert_eq!(state.index_build_count(), 1);
+    assert!(!state.has_cached_index());
+
+    let beta_query = search(&registry, json!({"query": "betaAccount"})).await;
+    assert_eq!(
+        beta_query.details.as_ref().unwrap()["found"],
+        json!(["mcp__switch__action"])
+    );
+    assert!(text(&beta_query).contains("Inspect beta ledger"));
+    assert_eq!(state.index_build_count(), 2);
+
+    let stale_alpha = search(&registry, json!({"query": "alphaRegion"})).await;
+    assert_eq!(stale_alpha.details.as_ref().unwrap()["found"], json!([]));
+    assert_eq!(state.index_build_count(), 2);
+}

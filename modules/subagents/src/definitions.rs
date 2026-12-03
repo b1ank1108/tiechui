@@ -93,11 +93,12 @@ fn parse_max_tool_steps(value: Option<&YamlOwned>) -> Result<Option<u64>, String
     Ok(Some(steps))
 }
 
-pub fn existing_max_tool_steps(existing: &str) -> Option<u64> {
-    let (doc, _) = extract_frontmatter(existing).ok()?;
+pub fn existing_max_tool_steps(existing: &str) -> Result<Option<u64>, String> {
+    if existing.trim().is_empty() {
+        return Ok(None);
+    }
+    let (doc, _) = extract_frontmatter(existing).map_err(|failure| failure.reason)?;
     parse_max_tool_steps(doc.as_mapping_get("max_tool_steps"))
-        .ok()
-        .flatten()
 }
 
 fn parse_optional_string(doc: &YamlOwned, key: &str) -> Result<Option<String>, String> {
@@ -310,11 +311,51 @@ pub fn directories(home: &Path, cwd: &Path) -> Vec<(PathBuf, bool)> {
     directories
 }
 
-fn top_level_frontmatter_key(line: &str) -> Option<&str> {
-    if line.starts_with([' ', '\t', '-', '#']) {
+fn split_yaml_mapping_key(line: &str) -> Option<&str> {
+    if line.is_empty() || line.starts_with([' ', '\t', '-', '#']) {
         return None;
     }
-    line.split_once(':').map(|(key, _)| key.trim())
+    let bytes = line.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+    let mut idx = 0;
+    while idx < bytes.len() {
+        let b = bytes[idx];
+        match quote {
+            Some(b'"') if escaped => escaped = false,
+            Some(b'"') if b == b'\\' => escaped = true,
+            Some(b'"') if b == b'"' => quote = None,
+            Some(b'\'') if b == b'\'' => {
+                if bytes.get(idx + 1) == Some(&b'\'') {
+                    idx += 1;
+                } else {
+                    quote = None;
+                }
+            }
+            None if b == b'"' || b == b'\'' => quote = Some(b),
+            None if b == b':'
+                && bytes
+                    .get(idx + 1)
+                    .is_none_or(|next| next.is_ascii_whitespace()) =>
+            {
+                let key = line[..idx].trim();
+                return (!key.is_empty()).then_some(key);
+            }
+            _ => {}
+        }
+        idx += 1;
+    }
+    None
+}
+
+fn top_level_frontmatter_key(line: &str) -> Option<String> {
+    let raw = split_yaml_mapping_key(line)?;
+    if let Ok(docs) = YamlOwned::load_from_str(raw)
+        && let Some(key) = docs.first().and_then(YamlOwned::as_str)
+    {
+        return Some(key.to_owned());
+    }
+    Some(raw.to_owned())
 }
 
 fn retained_frontmatter(existing: &str) -> String {
@@ -330,7 +371,7 @@ fn retained_frontmatter(existing: &str) -> String {
     for line in header.lines() {
         let is_comment = line.starts_with('#');
         if let Some(key) = top_level_frontmatter_key(line) {
-            kept = !MANAGED_KEYS.contains(&key);
+            kept = !MANAGED_KEYS.contains(&key.as_str());
         }
         if kept || is_comment {
             out.push_str(line);

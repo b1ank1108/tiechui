@@ -22,15 +22,17 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 pub use load::{
-    ProjectPostCreate, diagnose_user_config, load, load_providers, load_with_mandatory_modules,
-    project_post_create_script, providers_schema, schema,
+    ProjectPostCreate, UserConfigReport, diagnose_user_config, inspect_user_config, load,
+    load_providers, load_user_from_str, load_with_mandatory_modules, project_post_create_script,
+    providers_schema, schema,
 };
 pub use mcp::McpServerConfig;
 pub use paths::ConfigPaths;
 pub use permissions::{PermissionAction, PermissionMode, PermissionRule, PermissionsConfig};
 pub use save::{
-    add_provider, remove_mcp_server, remove_model, remove_preference, remove_provider,
-    save_mcp_server, save_model, save_preference, save_provider, save_status_line,
+    add_provider, remove_mcp_server, remove_model, remove_preference, remove_preference_checked,
+    remove_provider, save_mcp_server, save_model, save_preference, save_preference_checked,
+    save_provider, save_status_line,
 };
 pub use trust::{TrustEntry, TrustStore};
 
@@ -1142,7 +1144,7 @@ pub struct ConfigError {
 }
 
 impl ConfigError {
-    pub(crate) fn new(
+    pub fn new(
         file: impl Into<PathBuf>,
         key: impl Into<String>,
         message: impl Into<String>,

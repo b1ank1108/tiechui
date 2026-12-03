@@ -1049,3 +1049,114 @@ async fn max_tool_steps_one_hits_hard_cap_without_wrap_up_step() {
     h.valid_transcript().await;
     h.stop().await;
 }
+
+#[tokio::test]
+async fn wrap_up_request_timeout_settles_via_stop_for_budget_without_wrapped_up() {
+    let (_hold_tx, hold_rx) = oneshot::channel::<()>();
+    let hanging_wrap_up = Script {
+        error: None,
+        steps: VecDeque::from([
+            Step::Wait(hold_rx),
+            Step::Event(StreamEvent::TextDelta {
+                index: 0,
+                delta: "late summary".into(),
+            }),
+            Step::Event(StreamEvent::Finish {
+                reason: StopReason::EndTurn,
+                usage: Usage::default(),
+            }),
+        ]),
+    };
+    let mut h = budget_harness(
+        vec![reply(vec![call("s1")]), hanging_wrap_up],
+        tiechui_plugin_api::SessionBudgetConfig {
+            max_tool_steps: Some(2),
+            max_turn_duration_sec: Some(1),
+        },
+    )
+    .await;
+    command(&mut h, "wrap up with deadline").await;
+    let req1 = h.request().await;
+    let req2 = h.request().await;
+    tokio::time::timeout(Duration::from_secs(3), h.end(TurnStatus::Completed))
+        .await
+        .expect("wrap-up request must abort on unified turn deadline");
+    quiet(&mut h).await;
+
+    assert_wrap_up_request(&req2, &req1);
+    assert_eq!(h.tool.runs.load(Ordering::SeqCst), 1);
+    assert!(has_budget_exceeded(&h, "session.max_turn_duration_sec"));
+    let wrapped_up_emitted = h.seen.iter().any(|e| {
+        matches!(
+            &e.event,
+            EventKind::Extension { name, data }
+                if name == "session.budget_exceeded" && data["wrappedUp"] == true
+        )
+    });
+    assert!(!wrapped_up_emitted, "timeout must not report wrappedUp");
+    assert_eq!(state(&h).await["goal"]["status"], "paused");
+    h.valid_transcript().await;
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn wrap_up_request_retry_exhaustion_settles_via_stop_for_budget_and_pauses_goal() {
+    let mut h = Harness::with_session_budget(
+        vec![
+            reply(vec![call("s1")]),
+            Script::error(ErrorKind::TransientNetwork),
+            Script::error(ErrorKind::TransientNetwork),
+        ],
+        Arc::new(BoundedRetry {
+            max_retries: 1,
+            initial_delay: Duration::from_millis(5),
+            max_delay: Duration::from_millis(10),
+        }),
+        |r| {
+            tiechui_module_goal::GoalModule
+                .register(r, &ModuleConfig::default())
+                .unwrap();
+        },
+        tiechui_plugin_api::SessionBudgetConfig {
+            max_tool_steps: Some(2),
+            max_turn_duration_sec: None,
+        },
+    )
+    .await;
+    command(&mut h, "wrap up retry exhaustion").await;
+    let req1 = h.request().await;
+    let req2 = h.request().await;
+    let req3 = h.request().await;
+    h.end(TurnStatus::Completed).await;
+    quiet(&mut h).await;
+
+    assert_wrap_up_request(&req2, &req1);
+    assert_wrap_up_request(&req3, &req1);
+    assert_eq!(h.tool.runs.load(Ordering::SeqCst), 1);
+    assert!(has_budget_exceeded(&h, "session.max_tool_steps (2/2)"));
+    assert_eq!(state(&h).await["goal"]["status"], "paused");
+    h.valid_transcript().await;
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn programmatic_zero_max_tool_steps_settles_before_first_tool_dispatch() {
+    let mut h = budget_harness(
+        vec![reply(vec![call("s1")]), answer("must not run")],
+        tiechui_plugin_api::SessionBudgetConfig {
+            max_tool_steps: Some(0),
+            max_turn_duration_sec: None,
+        },
+    )
+    .await;
+    command(&mut h, "zero step budget").await;
+    h.request().await;
+    h.end(TurnStatus::Completed).await;
+    quiet(&mut h).await;
+
+    assert_eq!(h.tool.runs.load(Ordering::SeqCst), 0);
+    assert!(has_budget_exceeded(&h, "session.max_tool_steps (0/0)"));
+    assert_eq!(state(&h).await["goal"]["status"], "paused");
+    h.valid_transcript().await;
+    h.stop().await;
+}

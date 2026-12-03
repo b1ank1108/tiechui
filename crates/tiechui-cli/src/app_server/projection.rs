@@ -51,6 +51,10 @@ impl Projection {
         self.core.btw_view()
     }
 
+    pub(super) fn extension_data(&self, name: &str) -> Option<&serde_json::Value> {
+        self.core.extension_data(name)
+    }
+
     pub(super) fn has_command(&self, name: &str) -> bool {
         self.core.has_command(name)
     }

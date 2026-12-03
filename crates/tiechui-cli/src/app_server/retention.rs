@@ -1,16 +1,20 @@
 use std::collections::{HashMap, HashSet};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, ErrorKind, Read};
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
 use serde::Deserialize;
-use tiechui_module_subagents::{
-    ArchiveRetentionPolicy, OUTPUT_SUBDIR, PruneReport, prune_output_archives,
+use tiechui_config::private::{
+    EntryKind, EntryStat, FileIdentity, PrivateDir, open_regular_read_nonblocking,
 };
-use tiechui_protocol::{EventKind, SUBAGENTS_EVENT, SubagentsView, ThreadId};
+use tiechui_module_subagents::{
+    ArchiveRetentionPolicy, PruneAction, PruneReport, ScannedArchive, delete_verified_archive,
+    normalize_archive_name, open_output_dir, prune_output_archives_in_dir, scan_output_dir,
+};
+use tiechui_protocol::{SUBAGENTS_EVENT, ThreadId};
 use tokio_util::sync::CancellationToken;
 
 pub(super) const SWEEP_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
@@ -18,18 +22,15 @@ pub(super) const SWEEP_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 const SECONDS_PER_DAY: u64 = 86_400;
 const BYTES_PER_MIB: u64 = 1024 * 1024;
 const DEFAULT_RECENT_WINDOW_DAYS: u32 = 7;
-const MAX_NON_OPEN_SESSIONS: usize = 512;
-const MAX_BYTES_PER_SESSION: u64 = 32 * 1024 * 1024;
-const MAX_TOTAL_SCAN_BYTES: u64 = 128 * 1024 * 1024;
-const DEFAULT_SCAN_LIMITS: ScanLimits = ScanLimits {
-    max_non_open_sessions: MAX_NON_OPEN_SESSIONS,
-    max_bytes_per_session: MAX_BYTES_PER_SESSION,
-    max_total_scan_bytes: MAX_TOTAL_SCAN_BYTES,
-};
-const OUTPUT_MARKERS: [(&str, &str); 3] = [
-    ("state/subagents/output/", "/"),
-    ("state\\\\subagents\\\\output\\\\", "\\\\"),
-    ("state\\subagents\\output\\", "\\"),
+const MAX_META_BYTES: u64 = 256 * 1024;
+const MAX_HEADER_LINE_BYTES: usize = 64 * 1024;
+const STREAM_CHUNK_BYTES: usize = 64 * 1024;
+const STREAM_OVERLAP_BYTES: usize = 256;
+
+const OUTPUT_BYTE_MARKERS: [(&[u8], &[u8]); 3] = [
+    (b"state/subagents/output/", b"/"),
+    (b"state\\\\subagents\\\\output\\\\", b"\\\\"),
+    (b"state\\subagents\\output\\", b"\\"),
 ];
 
 #[derive(Deserialize)]
@@ -37,102 +38,223 @@ struct SessionHeaderId {
     id: String,
 }
 
-#[derive(Clone, Copy)]
-struct ScanLimits {
-    max_non_open_sessions: usize,
-    max_bytes_per_session: u64,
-    max_total_scan_bytes: u64,
+#[derive(Clone)]
+struct CachedSessionScan {
+    identity: FileIdentity,
+    modified: SystemTime,
+    size: u64,
+    header_id: Option<String>,
+    refs: Vec<OsString>,
 }
 
-struct ScanState {
+#[derive(Default)]
+pub(super) struct SessionRefCache {
+    entries: HashMap<PathBuf, CachedSessionScan>,
+}
+
+impl SessionRefCache {
+    fn get(&self, path: &Path, stat: &EntryStat) -> Option<&CachedSessionScan> {
+        let modified = stat.modified?;
+        let cached = self.entries.get(path)?;
+        (cached.identity == stat.identity
+            && cached.modified == modified
+            && cached.size == stat.size)
+            .then_some(cached)
+    }
+
+    fn insert(
+        &mut self,
+        path: PathBuf,
+        stat: &EntryStat,
+        header_id: Option<String>,
+        refs: Vec<OsString>,
+    ) {
+        if let Some(modified) = stat.modified {
+            self.entries.insert(
+                path,
+                CachedSessionScan {
+                    identity: stat.identity,
+                    modified,
+                    size: stat.size,
+                    header_id,
+                    refs,
+                },
+            );
+        }
+    }
+
+    fn retain_seen(&mut self, seen: &HashSet<PathBuf>) {
+        self.entries.retain(|path, _| seen.contains(path));
+    }
+}
+
+pub(super) struct LiveCoordinator {
+    sessions: Arc<Mutex<HashMap<ThreadId, Arc<super::Live>>>>,
+    opening_sessions: Mutex<HashMap<PathBuf, usize>>,
+    open_gate: Mutex<()>,
+    ref_cache: Mutex<SessionRefCache>,
+}
+
+pub(super) struct OpeningSessionGuard {
+    coordinator: Arc<LiveCoordinator>,
+    path: PathBuf,
+}
+
+impl Drop for OpeningSessionGuard {
+    fn drop(&mut self) {
+        let mut opening = super::lock(&self.coordinator.opening_sessions);
+        if let Some(count) = opening.get_mut(&self.path) {
+            if *count <= 1 {
+                opening.remove(&self.path);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
+
+impl LiveCoordinator {
+    pub(super) fn new(sessions: Arc<Mutex<HashMap<ThreadId, Arc<super::Live>>>>) -> Self {
+        Self {
+            sessions,
+            opening_sessions: Mutex::default(),
+            open_gate: Mutex::new(()),
+            ref_cache: Mutex::default(),
+        }
+    }
+
+    pub(super) fn begin_open(self: &Arc<Self>, path: PathBuf) -> OpeningSessionGuard {
+        let _gate = super::lock(&self.open_gate);
+        *super::lock(&self.opening_sessions)
+            .entry(path.clone())
+            .or_insert(0) += 1;
+        OpeningSessionGuard {
+            coordinator: self.clone(),
+            path,
+        }
+    }
+
+    fn lock_open_gate(&self) -> MutexGuard<'_, ()> {
+        super::lock(&self.open_gate)
+    }
+
+    fn collect_live_state(&self) -> (Vec<PathBuf>, HashSet<OsString>) {
+        let mut paths = Vec::new();
+        let mut refs = HashSet::new();
+        {
+            let sessions = super::lock(&self.sessions);
+            paths.reserve(sessions.len());
+            for live in sessions.values() {
+                paths.push(live.path.clone());
+                let projection = super::lock(&live.projection);
+                if let Some(data) = projection.extension_data(SUBAGENTS_EVENT) {
+                    collect_subagents_json_archive_refs(data, &mut refs);
+                }
+            }
+        }
+        for path in super::lock(&self.opening_sessions).keys() {
+            paths.push(path.clone());
+        }
+        (paths, refs)
+    }
+
+    fn unscanned_live_paths(&self, scanned: &HashSet<PathBuf>) -> Vec<PathBuf> {
+        let mut missing = Vec::new();
+        for live in super::lock(&self.sessions).values() {
+            let norm = normalized_scan_path(&live.path);
+            if !scanned.contains(&norm) {
+                missing.push(live.path.clone());
+            }
+        }
+        for path in super::lock(&self.opening_sessions).keys() {
+            let norm = normalized_scan_path(path);
+            if !scanned.contains(&norm) {
+                missing.push(path.clone());
+            }
+        }
+        missing
+    }
+
+    fn live_projection_references(&self, normalized_name: &OsStr) -> bool {
+        let sessions = super::lock(&self.sessions);
+        let mut refs = HashSet::new();
+        for live in sessions.values() {
+            let projection = super::lock(&live.projection);
+            if let Some(data) = projection.extension_data(SUBAGENTS_EVENT) {
+                refs.clear();
+                collect_subagents_json_archive_refs(data, &mut refs);
+                if refs.contains(normalized_name) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+fn collect_subagents_json_archive_refs(data: &serde_json::Value, out: &mut HashSet<OsString>) {
+    let Some(records) = data.get("records").and_then(|value| value.as_array()) else {
+        return;
+    };
+    for record in records {
+        let Some(tasks) = record.get("tasks").and_then(|value| value.as_array()) else {
+            continue;
+        };
+        for task in tasks {
+            for field in ["output_path", "thinking_path"] {
+                if let Some(path) = task.get(field).and_then(|value| value.as_str()) {
+                    extract_archive_refs_from_str(path, out);
+                }
+            }
+        }
+    }
+}
+
+struct ScanState<'a> {
     scanned_paths: HashSet<PathBuf>,
+    seen_cache_paths: HashSet<PathBuf>,
     protected_parent_ids: HashSet<String>,
     protected_archives: HashSet<OsString>,
-    remaining_bytes: u64,
-    remaining_files: usize,
-    max_bytes_per_session: u64,
-    incomplete: bool,
-}
-
-struct ScanOutcome {
-    protected: HashSet<OsString>,
+    cache: &'a mut SessionRefCache,
+    max_uncached_files: Option<usize>,
+    uncached_scanned: usize,
     incomplete: bool,
 }
 
 struct FileScan {
-    bytes_read: u64,
     header_id: Option<String>,
+    refs: Vec<OsString>,
     incomplete: bool,
 }
 
 impl FileScan {
     fn incomplete() -> Self {
         Self {
-            bytes_read: 0,
             header_id: None,
+            refs: Vec::new(),
             incomplete: true,
         }
     }
-
-    fn skipped() -> Self {
-        Self {
-            bytes_read: 0,
-            header_id: None,
-            incomplete: false,
-        }
-    }
 }
 
-pub(super) fn collect_live_state(
-    sessions: &HashMap<ThreadId, Arc<super::Live>>,
-) -> (Vec<PathBuf>, HashSet<OsString>) {
-    let mut open_paths = Vec::with_capacity(sessions.len());
-    let mut live_archives = HashSet::new();
-    for live in sessions.values() {
-        open_paths.push(live.path.clone());
-        let events = super::lock(&live.projection).snapshot();
-        for event in &events {
-            collect_event_archive_refs(&event.event, &mut live_archives);
-        }
-    }
-    (open_paths, live_archives)
-}
-
-fn collect_event_archive_refs(kind: &EventKind, out: &mut HashSet<OsString>) {
-    let EventKind::Extension { name, data } = kind else {
-        return;
-    };
-    if name != SUBAGENTS_EVENT {
-        return;
-    }
-    let Ok(view) = serde_json::from_value::<SubagentsView>(data.clone()) else {
-        return;
-    };
-    for task in view.records.iter().flat_map(|record| &record.tasks) {
-        for path in [task.output_path.as_deref(), task.thinking_path.as_deref()]
-            .into_iter()
-            .flatten()
-        {
-            extract_archive_refs_from_str(path, out);
-        }
-    }
-}
-
-pub(super) fn sweep(
+pub(super) fn sweep_with_coordinator(
     home: &Path,
-    open_sessions: &[PathBuf],
-    live_archives: &HashSet<OsString>,
+    coordinator: &LiveCoordinator,
     cancel: &CancellationToken,
 ) -> Result<PruneReport, String> {
-    sweep_at(
+    sweep_inner(
         home,
-        open_sessions,
-        live_archives,
+        Some(coordinator),
+        &[],
+        &HashSet::new(),
         SystemTime::now(),
+        None,
         cancel,
+        None,
     )
 }
 
+#[cfg(test)]
 pub(super) fn sweep_at(
     home: &Path,
     open_sessions: &[PathBuf],
@@ -140,13 +262,15 @@ pub(super) fn sweep_at(
     now: SystemTime,
     cancel: &CancellationToken,
 ) -> Result<PruneReport, String> {
-    sweep_at_with_limits(
+    sweep_inner(
         home,
+        None,
         open_sessions,
         live_archives,
         now,
-        DEFAULT_SCAN_LIMITS,
+        None,
         cancel,
+        None,
     )
 }
 
@@ -180,13 +304,16 @@ fn load_retention_policy(home: &Path) -> Result<Option<ArchiveRetentionPolicy>, 
     Ok(Some(policy))
 }
 
-fn sweep_at_with_limits(
+#[allow(clippy::too_many_arguments)]
+fn sweep_inner(
     home: &Path,
-    open_sessions: &[PathBuf],
-    live_archives: &HashSet<OsString>,
+    coordinator: Option<&LiveCoordinator>,
+    explicit_open_sessions: &[PathBuf],
+    explicit_live_archives: &HashSet<OsString>,
     now: SystemTime,
-    limits: ScanLimits,
+    max_uncached_files: Option<usize>,
     cancel: &CancellationToken,
+    on_after_scan: Option<Box<dyn FnOnce() + Send>>,
 ) -> Result<PruneReport, String> {
     if cancel.is_cancelled() {
         return Ok(PruneReport::default());
@@ -194,28 +321,172 @@ fn sweep_at_with_limits(
     let Some(policy) = load_retention_policy(home)? else {
         return Ok(PruneReport::default());
     };
-    let output_dir = home.join(OUTPUT_SUBDIR);
-    if !needs_prune_scan(&output_dir, policy, now)? {
+    let Some(output_dir) = open_output_dir(home).map_err(|error| error.to_string())? else {
+        return Ok(PruneReport::default());
+    };
+    let scanned = scan_output_dir(&output_dir, cancel).map_err(|error| error.to_string())?;
+    if cancel.is_cancelled() || !candidates_need_prune(&scanned, policy, now) {
         return Ok(PruneReport::default());
     }
-    let outcome = collect_protected_archives(
+    let (mut open_sessions, mut live_archives) = match coordinator {
+        Some(coord) => coord.collect_live_state(),
+        None => (Vec::new(), HashSet::new()),
+    };
+    open_sessions.extend(explicit_open_sessions.iter().cloned());
+    for name in explicit_live_archives {
+        live_archives.insert(normalize_archive_name(name));
+    }
+
+    let mut local_cache = SessionRefCache::default();
+    let mut cache_guard = coordinator.map(|coord| super::lock(&coord.ref_cache));
+    let cache = match cache_guard.as_deref_mut() {
+        Some(shared) => shared,
+        None => &mut local_cache,
+    };
+    let (mut protected, mut scanned_paths, incomplete) = collect_protected_archives(
         home,
-        open_sessions,
-        live_archives,
+        &open_sessions,
+        &live_archives,
         policy,
         now,
-        limits,
+        max_uncached_files,
         cancel,
+        cache,
     );
+    if let Some(hook) = on_after_scan {
+        hook();
+    }
     if cancel.is_cancelled() {
         return Ok(PruneReport::default());
     }
-    if outcome.incomplete {
+    if incomplete {
         eprintln!("chui app-server: retention sweep skipped pruning after incomplete session scan");
         return Ok(PruneReport::default());
     }
-    prune_output_archives(&output_dir, policy, &outcome.protected, now)
-        .map_err(|error| error.to_string())
+    let initial_protected = protected.clone();
+    prune_output_archives_in_dir(
+        &output_dir,
+        scanned,
+        policy,
+        &initial_protected,
+        now,
+        cancel,
+        |dir, entry| {
+            delete_with_live_check(
+                home,
+                dir,
+                entry,
+                coordinator,
+                cancel,
+                &mut protected,
+                &mut scanned_paths,
+                cache,
+            )
+        },
+    )
+    .map_err(|error| error.to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn delete_with_live_check(
+    home: &Path,
+    dir: &PrivateDir,
+    entry: &ScannedArchive,
+    coordinator: Option<&LiveCoordinator>,
+    cancel: &CancellationToken,
+    protected: &mut HashSet<OsString>,
+    scanned_paths: &mut HashSet<PathBuf>,
+    cache: &mut SessionRefCache,
+) -> std::io::Result<PruneAction> {
+    if cancel.is_cancelled() {
+        return Ok(PruneAction::Abort);
+    }
+    if protected.contains(&entry.normalized_name) {
+        return Ok(PruneAction::SkippedProtected);
+    }
+    let Some(coord) = coordinator else {
+        return delete_verified_archive(dir, entry);
+    };
+    loop {
+        if cancel.is_cancelled() {
+            return Ok(PruneAction::Abort);
+        }
+        let newly_live = coord.unscanned_live_paths(scanned_paths);
+        if !newly_live.is_empty() {
+            if !scan_additional_live_paths(
+                home,
+                &newly_live,
+                cancel,
+                protected,
+                scanned_paths,
+                cache,
+            ) {
+                return Ok(PruneAction::Abort);
+            }
+            if protected.contains(&entry.normalized_name) {
+                return Ok(PruneAction::SkippedProtected);
+            }
+            continue;
+        }
+        let _gate = coord.lock_open_gate();
+        if cancel.is_cancelled() {
+            return Ok(PruneAction::Abort);
+        }
+        if !coord.unscanned_live_paths(scanned_paths).is_empty() {
+            drop(_gate);
+            continue;
+        }
+        if coord.live_projection_references(&entry.normalized_name) {
+            protected.insert(entry.normalized_name.clone());
+            return Ok(PruneAction::SkippedProtected);
+        }
+        return delete_verified_archive(dir, entry);
+    }
+}
+
+fn scan_additional_live_paths(
+    home: &Path,
+    paths: &[PathBuf],
+    cancel: &CancellationToken,
+    protected: &mut HashSet<OsString>,
+    scanned_paths: &mut HashSet<PathBuf>,
+    cache: &mut SessionRefCache,
+) -> bool {
+    let mut new_parents = HashSet::new();
+    for path in paths {
+        if cancel.is_cancelled() {
+            return false;
+        }
+        let norm = normalized_scan_path(path);
+        if !scanned_paths.insert(norm.clone()) {
+            continue;
+        }
+        let scan = scan_open_session_path(path, &norm, cancel, cache);
+        if scan.incomplete {
+            return false;
+        }
+        if let Some(id) = scan.header_id {
+            new_parents.insert(id);
+        }
+        protected.extend(scan.refs);
+    }
+    if new_parents.is_empty() {
+        return true;
+    }
+    let mut state = ScanState {
+        scanned_paths: std::mem::take(scanned_paths),
+        seen_cache_paths: HashSet::new(),
+        protected_parent_ids: new_parents,
+        protected_archives: std::mem::take(protected),
+        cache,
+        max_uncached_files: None,
+        uncached_scanned: 0,
+        incomplete: false,
+    };
+    scan_child_sessions(home, None, cancel, &mut state, true);
+    *scanned_paths = state.scanned_paths;
+    *protected = state.protected_archives;
+    !state.incomplete && !cancel.is_cancelled()
 }
 
 fn cutoff_before(now: SystemTime, days: u32) -> Option<SystemTime> {
@@ -224,64 +495,38 @@ fn cutoff_before(now: SystemTime, days: u32) -> Option<SystemTime> {
         .flatten()
 }
 
-fn needs_prune_scan(
-    dir: &Path,
+fn candidates_need_prune(
+    scanned: &[ScannedArchive],
     policy: ArchiveRetentionPolicy,
     now: SystemTime,
-) -> Result<bool, String> {
-    if !is_real_dir(dir)? {
-        return Ok(false);
-    }
+) -> bool {
     let cutoff = cutoff_before(now, policy.max_days);
     let max_bytes =
         (policy.max_mb > 0).then(|| u64::from(policy.max_mb).saturating_mul(BYTES_PER_MIB));
     let mut total_bytes = 0u64;
-    let entries = fs::read_dir(dir).map_err(|error| error.to_string())?;
-    for entry in entries.flatten() {
-        if entry_triggers_prune(&entry.path(), cutoff, max_bytes, now, &mut total_bytes) {
-            return Ok(true);
+    for entry in scanned {
+        if cutoff.is_some_and(|limit| entry.mtime < limit) {
+            return true;
+        }
+        total_bytes = total_bytes.saturating_add(entry.size);
+        if max_bytes.is_some_and(|limit| total_bytes > limit) {
+            return true;
         }
     }
-    Ok(false)
+    false
 }
 
-fn is_real_dir(dir: &Path) -> Result<bool, String> {
-    match fs::symlink_metadata(dir) {
-        Ok(meta) => Ok(!meta.file_type().is_symlink() && meta.is_dir()),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error.to_string()),
-    }
-}
-
-fn entry_triggers_prune(
-    path: &Path,
-    cutoff: Option<SystemTime>,
-    max_bytes: Option<u64>,
-    now: SystemTime,
-    total_bytes: &mut u64,
-) -> bool {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return false;
-    };
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return false;
-    }
-    if cutoff.is_some_and(|limit| meta.modified().unwrap_or(now) < limit) {
-        return true;
-    }
-    *total_bytes = total_bytes.saturating_add(meta.len());
-    max_bytes.is_some_and(|limit| *total_bytes > limit)
-}
-
+#[allow(clippy::too_many_arguments)]
 fn collect_protected_archives(
     home: &Path,
     open_sessions: &[PathBuf],
     live_archives: &HashSet<OsString>,
     policy: ArchiveRetentionPolicy,
     now: SystemTime,
-    limits: ScanLimits,
+    max_uncached_files: Option<usize>,
     cancel: &CancellationToken,
-) -> ScanOutcome {
+    cache: &mut SessionRefCache,
+) -> (HashSet<OsString>, HashSet<PathBuf>, bool) {
     let recent_days = if policy.max_days > 0 {
         policy.max_days
     } else {
@@ -290,307 +535,449 @@ fn collect_protected_archives(
     let recent_cutoff = cutoff_before(now, recent_days);
     let mut state = ScanState {
         scanned_paths: HashSet::new(),
+        seen_cache_paths: HashSet::new(),
         protected_parent_ids: HashSet::new(),
         protected_archives: live_archives.clone(),
-        remaining_bytes: limits.max_total_scan_bytes,
-        remaining_files: limits.max_non_open_sessions,
-        max_bytes_per_session: limits.max_bytes_per_session,
+        cache,
+        max_uncached_files,
+        uncached_scanned: 0,
         incomplete: false,
     };
     scan_open_sessions(open_sessions, cancel, &mut state);
     if !cancel.is_cancelled() && !state.incomplete {
-        let main_sessions = collect_active_main_sessions(
-            home,
-            recent_cutoff,
-            now,
-            cancel,
-            &state.scanned_paths,
-            &mut state.incomplete,
-        );
-        scan_bounded_sessions(&main_sessions, cancel, &mut state);
+        scan_main_sessions(home, recent_cutoff, cancel, &mut state);
     }
     if !cancel.is_cancelled() && !state.incomplete {
-        let child_sessions = collect_active_child_sessions(
-            home,
-            recent_cutoff,
-            now,
-            cancel,
-            &state.protected_parent_ids,
-            &state.scanned_paths,
-            &mut state.incomplete,
-        );
-        scan_bounded_sessions(&child_sessions, cancel, &mut state);
+        scan_child_sessions(home, recent_cutoff, cancel, &mut state, false);
     }
-    ScanOutcome {
-        protected: state.protected_archives,
-        incomplete: state.incomplete,
+    if !cancel.is_cancelled() && !state.incomplete {
+        state.cache.retain_seen(&state.seen_cache_paths);
     }
+    (
+        state.protected_archives,
+        state.scanned_paths,
+        state.incomplete,
+    )
 }
 
-impl ScanState {
-    fn scan_once(&mut self, path: &Path, limit: u64, cancel: &CancellationToken) -> Option<u64> {
-        if !self.scanned_paths.insert(normalized_scan_path(path)) {
-            return None;
-        }
-        let scan = scan_session_file(path, limit, cancel, &mut self.protected_archives);
+impl ScanState<'_> {
+    fn record_scan(&mut self, scan: FileScan) {
         if scan.incomplete {
             self.incomplete = true;
+            return;
         }
         if let Some(id) = scan.header_id {
             self.protected_parent_ids.insert(id);
         }
-        Some(scan.bytes_read)
+        self.protected_archives.extend(scan.refs);
+    }
+
+    fn scan_dir_session(
+        &mut self,
+        dir: &PrivateDir,
+        file_name: &OsStr,
+        display_path: &Path,
+        stat: &EntryStat,
+        cancel: &CancellationToken,
+    ) {
+        let norm = normalized_scan_path(display_path);
+        self.seen_cache_paths.insert(norm.clone());
+        if !self.scanned_paths.insert(norm.clone()) {
+            return;
+        }
+        if let Some(cached) = self.cache.get(&norm, stat).cloned() {
+            self.record_scan(FileScan {
+                header_id: cached.header_id,
+                refs: cached.refs,
+                incomplete: false,
+            });
+            return;
+        }
+        if self
+            .max_uncached_files
+            .is_some_and(|limit| self.uncached_scanned >= limit)
+        {
+            self.incomplete = true;
+            return;
+        }
+        let scan = match dir.open_regular_read(file_name) {
+            Ok(Some((file, opened_stat))) => {
+                let result = scan_session_stream(file, cancel);
+                if !result.incomplete {
+                    self.cache.insert(
+                        norm,
+                        &opened_stat,
+                        result.header_id.clone(),
+                        result.refs.clone(),
+                    );
+                }
+                result
+            }
+            Ok(None) | Err(_) => FileScan::incomplete(),
+        };
+        self.uncached_scanned += 1;
+        self.record_scan(scan);
     }
 }
 
 fn scan_open_sessions(
     open_sessions: &[PathBuf],
     cancel: &CancellationToken,
-    state: &mut ScanState,
+    state: &mut ScanState<'_>,
 ) {
     for path in open_sessions {
         if cancel.is_cancelled() || state.incomplete {
             break;
         }
-        let _ = state.scan_once(path, state.max_bytes_per_session, cancel);
+        let norm = normalized_scan_path(path);
+        state.seen_cache_paths.insert(norm.clone());
+        if !state.scanned_paths.insert(norm.clone()) {
+            continue;
+        }
+        let scan = scan_open_session_path(path, &norm, cancel, state.cache);
+        state.record_scan(scan);
     }
 }
 
-fn scan_bounded_sessions(
-    candidates: &[(SystemTime, PathBuf)],
+fn scan_open_session_path(
+    path: &Path,
+    norm: &Path,
     cancel: &CancellationToken,
-    state: &mut ScanState,
+    cache: &mut SessionRefCache,
+) -> FileScan {
+    let Ok((file, stat)) = open_regular_read_nonblocking(path) else {
+        return FileScan::incomplete();
+    };
+    if let Some(cached) = cache.get(norm, &stat).cloned() {
+        return FileScan {
+            header_id: cached.header_id,
+            refs: cached.refs,
+            incomplete: false,
+        };
+    }
+    let result = scan_session_stream(file, cancel);
+    if !result.incomplete {
+        cache.insert(
+            norm.to_path_buf(),
+            &stat,
+            result.header_id.clone(),
+            result.refs.clone(),
+        );
+    }
+    result
+}
+
+fn open_optional_subdir_chain(
+    home: &Path,
+    components: &[&str],
+    incomplete: &mut bool,
+) -> Option<PrivateDir> {
+    let mut dir = match PrivateDir::open_existing_parent(home) {
+        Ok(Some(dir)) => dir,
+        Ok(None) => return None,
+        Err(_) => {
+            *incomplete = true;
+            return None;
+        }
+    };
+    for component in components {
+        match dir.open_parent_subdir(component) {
+            Ok(Some(next)) => dir = next,
+            Ok(None) => return None,
+            Err(_) => {
+                *incomplete = true;
+                return None;
+            }
+        }
+    }
+    Some(dir)
+}
+
+fn scan_main_sessions(
+    home: &Path,
+    recent_cutoff: Option<SystemTime>,
+    cancel: &CancellationToken,
+    state: &mut ScanState<'_>,
 ) {
-    for (_, path) in candidates {
+    let Some(sessions_dir) = open_optional_subdir_chain(home, &["sessions"], &mut state.incomplete)
+    else {
+        return;
+    };
+    let Ok(buckets) = sessions_dir.entry_names() else {
+        state.incomplete = true;
+        return;
+    };
+    let sessions_root = home.join("sessions");
+    for bucket_name in buckets {
         if cancel.is_cancelled() || state.incomplete {
             break;
         }
-        if state.scanned_paths.contains(&normalized_scan_path(path)) {
-            continue;
-        }
-        if state.remaining_files == 0 || state.remaining_bytes == 0 {
+        let stat = match sessions_dir.stat_entry(&bucket_name) {
+            Ok(stat) => stat,
+            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            Err(_) => {
+                state.incomplete = true;
+                break;
+            }
+        };
+        if stat.kind == EntryKind::Symlink {
             state.incomplete = true;
             break;
         }
-        let limit = state.remaining_bytes.min(state.max_bytes_per_session);
-        if let Some(read_bytes) = state.scan_once(path, limit, cancel) {
-            state.remaining_files -= 1;
-            state.remaining_bytes = state.remaining_bytes.saturating_sub(read_bytes);
+        if stat.kind != EntryKind::Dir {
+            continue;
         }
-    }
-}
-
-fn collect_active_main_sessions(
-    home: &Path,
-    recent_cutoff: Option<SystemTime>,
-    now: SystemTime,
-    cancel: &CancellationToken,
-    already_scanned: &HashSet<PathBuf>,
-    incomplete: &mut bool,
-) -> Vec<(SystemTime, PathBuf)> {
-    let mut candidates = Vec::new();
-    for bucket in real_subdirs(&home.join("sessions"), cancel, incomplete) {
-        for (path, mtime) in real_jsonl_files(&bucket, now, cancel, incomplete) {
-            if already_scanned.contains(&normalized_scan_path(&path)) {
-                continue;
-            }
-            if is_active_or_recent_session(&path, mtime, recent_cutoff) {
-                candidates.push((mtime, path));
-            }
-        }
-    }
-    sort_newest_first(&mut candidates);
-    candidates
-}
-
-fn collect_active_child_sessions(
-    home: &Path,
-    recent_cutoff: Option<SystemTime>,
-    now: SystemTime,
-    cancel: &CancellationToken,
-    protected_parents: &HashSet<String>,
-    already_scanned: &HashSet<PathBuf>,
-    incomplete: &mut bool,
-) -> Vec<(SystemTime, PathBuf)> {
-    let mut candidates = Vec::new();
-    for parent_dir in real_subdirs(&home.join("state/subagents/sessions"), cancel, incomplete) {
-        let parent_protected = parent_dir
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|id| protected_parents.contains(id));
-        for (path, mtime) in real_jsonl_files(&parent_dir, now, cancel, incomplete) {
-            if already_scanned.contains(&normalized_scan_path(&path)) {
-                continue;
-            }
-            if parent_protected || recent_cutoff.is_none_or(|limit| mtime >= limit) {
-                candidates.push((mtime, path));
-            }
-        }
-    }
-    sort_newest_first(&mut candidates);
-    candidates
-}
-
-fn is_active_or_recent_session(
-    path: &Path,
-    mtime: SystemTime,
-    recent_cutoff: Option<SystemTime>,
-) -> bool {
-    let archived = tiechui_session::meta(path)
-        .ok()
-        .and_then(|meta| meta.archived_at)
-        .is_some();
-    !archived || recent_cutoff.is_none_or(|limit| mtime >= limit)
-}
-
-fn open_real_dir(root: &Path, incomplete: &mut bool) -> Option<fs::ReadDir> {
-    match is_real_dir(root) {
-        Ok(true) => match fs::read_dir(root) {
-            Ok(entries) => Some(entries),
+        let bucket_dir = match sessions_dir.open_parent_subdir_os(&bucket_name) {
+            Ok(Some(dir)) => dir,
+            Ok(None) => continue,
             Err(_) => {
-                *incomplete = true;
-                None
+                state.incomplete = true;
+                break;
             }
-        },
-        Ok(false) => None,
-        Err(_) => {
-            *incomplete = true;
-            None
-        }
-    }
-}
-
-fn real_subdirs(root: &Path, cancel: &CancellationToken, incomplete: &mut bool) -> Vec<PathBuf> {
-    let Some(entries) = open_real_dir(root, incomplete) else {
-        return Vec::new();
-    };
-    let mut dirs = Vec::new();
-    for entry in entries {
-        if cancel.is_cancelled() {
-            break;
-        }
-        let Ok(entry) = entry else {
-            *incomplete = true;
-            continue;
         };
-        let path = entry.path();
-        match fs::symlink_metadata(&path) {
-            Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => dirs.push(path),
-            Ok(_) => {}
-            Err(_) => *incomplete = true,
-        }
-    }
-    dirs
-}
-
-fn inspect_jsonl_entry(
-    path: PathBuf,
-    now: SystemTime,
-    incomplete: &mut bool,
-) -> Option<(PathBuf, SystemTime)> {
-    if path.extension().is_none_or(|ext| ext != "jsonl") {
-        return None;
-    }
-    match fs::symlink_metadata(&path) {
-        Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {
-            Some((path, meta.modified().unwrap_or(now)))
-        }
-        Ok(_) => None,
-        Err(_) => {
-            *incomplete = true;
-            None
-        }
+        scan_main_bucket(
+            &bucket_dir,
+            &sessions_root.join(&bucket_name),
+            recent_cutoff,
+            cancel,
+            state,
+        );
     }
 }
 
-fn real_jsonl_files(
-    dir: &Path,
-    now: SystemTime,
+fn scan_main_bucket(
+    bucket_dir: &PrivateDir,
+    bucket_path: &Path,
+    recent_cutoff: Option<SystemTime>,
     cancel: &CancellationToken,
-    incomplete: &mut bool,
-) -> Vec<(PathBuf, SystemTime)> {
-    let Some(entries) = open_real_dir(dir, incomplete) else {
-        return Vec::new();
+    state: &mut ScanState<'_>,
+) {
+    let Ok(names) = bucket_dir.entry_names() else {
+        state.incomplete = true;
+        return;
     };
-    let mut files = Vec::new();
-    for entry in entries {
-        if cancel.is_cancelled() {
+    for name in names {
+        if cancel.is_cancelled() || state.incomplete {
             break;
         }
-        let Ok(entry) = entry else {
-            *incomplete = true;
+        if Path::new(&name).extension() != Some(OsStr::new("jsonl")) {
             continue;
+        }
+        let stat = match bucket_dir.stat_entry(&name) {
+            Ok(stat) => stat,
+            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            Err(_) => {
+                state.incomplete = true;
+                break;
+            }
         };
-        if let Some(item) = inspect_jsonl_entry(entry.path(), now, incomplete) {
-            files.push(item);
+        if stat.kind != EntryKind::File {
+            state.incomplete = true;
+            break;
+        }
+        let Some(mtime) = stat.modified else {
+            state.incomplete = true;
+            break;
+        };
+        let archived = match read_meta_archived(bucket_dir, &name, cancel) {
+            Ok(archived) => archived,
+            Err(()) => {
+                state.incomplete = true;
+                break;
+            }
+        };
+        if !archived || recent_cutoff.is_none_or(|limit| mtime >= limit) {
+            let full_path = bucket_path.join(&name);
+            state.scan_dir_session(bucket_dir, &name, &full_path, &stat, cancel);
         }
     }
-    files
 }
 
-fn sort_newest_first(items: &mut [(SystemTime, PathBuf)]) {
-    items.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
+fn read_meta_archived(
+    bucket_dir: &PrivateDir,
+    jsonl_name: &OsStr,
+    cancel: &CancellationToken,
+) -> Result<bool, ()> {
+    if cancel.is_cancelled() {
+        return Err(());
+    }
+    let meta_path = Path::new(jsonl_name).with_extension("meta.json");
+    let Some(meta_name) = meta_path.file_name() else {
+        return Err(());
+    };
+    let (file, stat) = match bucket_dir.open_regular_read(meta_name) {
+        Ok(Some(found)) => found,
+        Ok(None) => return Ok(false),
+        Err(_) => return Err(()),
+    };
+    if stat.size > MAX_META_BYTES {
+        return Err(());
+    }
+    let mut bytes = Vec::with_capacity(stat.size.min(MAX_META_BYTES) as usize);
+    let read_result = file.take(MAX_META_BYTES + 1).read_to_end(&mut bytes);
+    if read_result.is_err() || bytes.len() as u64 > MAX_META_BYTES {
+        return Err(());
+    }
+    let meta: tiechui_session::Meta = serde_json::from_slice(&bytes).map_err(|_| ())?;
+    Ok(meta.archived_at.is_some())
+}
+
+fn scan_child_sessions(
+    home: &Path,
+    recent_cutoff: Option<SystemTime>,
+    cancel: &CancellationToken,
+    state: &mut ScanState<'_>,
+    only_protected_parents: bool,
+) {
+    let Some(root_dir) = open_optional_subdir_chain(
+        home,
+        &["state", "subagents", "sessions"],
+        &mut state.incomplete,
+    ) else {
+        return;
+    };
+    let Ok(parent_names) = root_dir.entry_names() else {
+        state.incomplete = true;
+        return;
+    };
+    let base_path = home.join("state/subagents/sessions");
+    for parent_name in parent_names {
+        if cancel.is_cancelled() || state.incomplete {
+            break;
+        }
+        let parent_protected = parent_name
+            .to_str()
+            .is_some_and(|id| state.protected_parent_ids.contains(id));
+        if only_protected_parents && !parent_protected {
+            continue;
+        }
+        let stat = match root_dir.stat_entry(&parent_name) {
+            Ok(stat) => stat,
+            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            Err(_) => {
+                state.incomplete = true;
+                break;
+            }
+        };
+        if stat.kind == EntryKind::Symlink {
+            state.incomplete = true;
+            break;
+        }
+        if stat.kind != EntryKind::Dir {
+            continue;
+        }
+        let parent_dir = match root_dir.open_parent_subdir_os(&parent_name) {
+            Ok(Some(dir)) => dir,
+            Ok(None) => continue,
+            Err(_) => {
+                state.incomplete = true;
+                break;
+            }
+        };
+        scan_child_parent_dir(
+            &parent_dir,
+            &base_path.join(&parent_name),
+            parent_protected,
+            recent_cutoff,
+            cancel,
+            state,
+        );
+    }
+}
+
+fn scan_child_parent_dir(
+    parent_dir: &PrivateDir,
+    parent_path: &Path,
+    parent_protected: bool,
+    recent_cutoff: Option<SystemTime>,
+    cancel: &CancellationToken,
+    state: &mut ScanState<'_>,
+) {
+    let Ok(names) = parent_dir.entry_names() else {
+        state.incomplete = true;
+        return;
+    };
+    for name in names {
+        if cancel.is_cancelled() || state.incomplete {
+            break;
+        }
+        if Path::new(&name).extension() != Some(OsStr::new("jsonl")) {
+            continue;
+        }
+        let stat = match parent_dir.stat_entry(&name) {
+            Ok(stat) => stat,
+            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            Err(_) => {
+                state.incomplete = true;
+                break;
+            }
+        };
+        if stat.kind != EntryKind::File {
+            state.incomplete = true;
+            break;
+        }
+        let Some(mtime) = stat.modified else {
+            state.incomplete = true;
+            break;
+        };
+        if parent_protected || recent_cutoff.is_none_or(|limit| mtime >= limit) {
+            let full_path = parent_path.join(&name);
+            state.scan_dir_session(parent_dir, &name, &full_path, &stat, cancel);
+        }
+    }
 }
 
 fn normalized_scan_path(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-fn scan_session_file(
-    path: &Path,
-    byte_limit: u64,
-    cancel: &CancellationToken,
-    protected: &mut HashSet<OsString>,
-) -> FileScan {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return FileScan::incomplete();
-    };
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return FileScan::skipped();
-    }
-    if meta.len() > byte_limit {
-        return FileScan::incomplete();
-    }
-    let Ok(file) = File::open(path) else {
-        return FileScan::incomplete();
-    };
-    read_session_lines(file, byte_limit, cancel, protected)
-}
-
-fn read_session_lines(
-    file: File,
-    byte_limit: u64,
-    cancel: &CancellationToken,
-    protected: &mut HashSet<OsString>,
-) -> FileScan {
-    let mut reader = BufReader::new(file.take(byte_limit.saturating_add(1)));
-    let mut buf = Vec::new();
-    let mut bytes_read = 0u64;
-    let mut header_id = None;
-    let mut first_line = true;
-    while !cancel.is_cancelled() {
-        buf.clear();
-        let Ok(count) = reader.read_until(b'\n', &mut buf) else {
+fn scan_session_stream(mut file: File, cancel: &CancellationToken) -> FileScan {
+    let mut buf = vec![0u8; STREAM_OVERLAP_BYTES + STREAM_CHUNK_BYTES];
+    let mut carry = 0usize;
+    let mut header_buf = Vec::new();
+    let mut header_done = false;
+    let mut refs = HashSet::new();
+    loop {
+        if cancel.is_cancelled() {
             return FileScan::incomplete();
+        }
+        let n = match file.read(&mut buf[carry..carry + STREAM_CHUNK_BYTES]) {
+            Ok(n) => n,
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return FileScan::incomplete(),
         };
-        if count == 0 {
+        let eof = n == 0;
+        let total = carry + n;
+        if !header_done && n > 0 {
+            capture_header_bytes(&buf[carry..total], &mut header_buf, &mut header_done);
+        }
+        if total > 0 {
+            extract_archive_refs_from_bytes(&buf[..total], eof, &mut refs);
+        }
+        if eof {
             break;
         }
-        bytes_read = bytes_read.saturating_add(count as u64);
-        if bytes_read > byte_limit {
-            return FileScan::incomplete();
-        }
-        if first_line {
-            first_line = false;
-            header_id = parse_header_id(&buf);
-        }
-        let line = String::from_utf8_lossy(&buf);
-        extract_archive_refs_from_str(&line, protected);
+        let next_carry = total.min(STREAM_OVERLAP_BYTES);
+        buf.copy_within(total - next_carry..total, 0);
+        carry = next_carry;
     }
     FileScan {
-        bytes_read,
-        header_id,
+        header_id: parse_header_id(&header_buf),
+        refs: refs.into_iter().collect(),
         incomplete: false,
+    }
+}
+
+fn capture_header_bytes(chunk: &[u8], header_buf: &mut Vec<u8>, header_done: &mut bool) {
+    let remaining = MAX_HEADER_LINE_BYTES.saturating_sub(header_buf.len());
+    if let Some(nl) = chunk.iter().position(|&b| b == b'\n') {
+        header_buf.extend_from_slice(&chunk[..nl.min(remaining)]);
+        *header_done = true;
+    } else {
+        header_buf.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+        if header_buf.len() >= MAX_HEADER_LINE_BYTES {
+            *header_done = true;
+        }
     }
 }
 
@@ -602,33 +989,61 @@ fn parse_header_id(line: &[u8]) -> Option<String> {
 }
 
 fn extract_archive_refs_from_str(text: &str, out: &mut HashSet<OsString>) {
-    if !text.contains("output") {
+    extract_archive_refs_from_bytes(text.as_bytes(), true, out);
+}
+
+fn extract_archive_refs_from_bytes(data: &[u8], eof: bool, out: &mut HashSet<OsString>) {
+    if find_subslice(data, b"output").is_none() {
         return;
     }
-    for (marker, subdir_sep) in OUTPUT_MARKERS {
-        let mut rest = text;
-        while let Some(pos) = rest.find(marker) {
+    for (marker, subdir_sep) in OUTPUT_BYTE_MARKERS {
+        let mut rest = data;
+        while let Some(pos) = find_subslice(rest, marker) {
             rest = &rest[pos + marker.len()..];
-            let (name, tail) = split_archive_filename(rest);
-            if !tail.starts_with(subdir_sep) && is_valid_archive_filename(name) {
-                out.insert(OsString::from(name));
+            let delim = rest.iter().position(|&b| is_archive_delimiter(b));
+            let end = match delim {
+                Some(idx) => idx,
+                None if eof => rest.len(),
+                None => break,
+            };
+            let (name_bytes, tail) = rest.split_at(end);
+            if !tail.starts_with(subdir_sep)
+                && let Ok(name) = std::str::from_utf8(name_bytes)
+                && is_valid_archive_filename(name)
+            {
+                out.insert(normalize_archive_name(OsStr::new(name)));
             }
         }
     }
 }
 
-fn split_archive_filename(rest: &str) -> (&str, &str) {
-    let end = rest
-        .find(|c: char| {
-            c.is_ascii_whitespace()
-                || c.is_ascii_control()
-                || matches!(
-                    c,
-                    '"' | '\'' | '`' | '\\' | '/' | ')' | ']' | '}' | '>' | ',' | ';'
-                )
-        })
-        .unwrap_or(rest.len());
-    (&rest[..end], &rest[end..])
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    let first = *needle.first()?;
+    if needle.len() > haystack.len() {
+        return None;
+    }
+    let last_start = haystack.len() - needle.len();
+    let mut offset = 0;
+    while offset <= last_start {
+        let rel = haystack[offset..=last_start]
+            .iter()
+            .position(|&b| b == first)?;
+        let idx = offset + rel;
+        if haystack[idx..idx + needle.len()] == *needle {
+            return Some(idx);
+        }
+        offset = idx + 1;
+    }
+    None
+}
+
+fn is_archive_delimiter(b: u8) -> bool {
+    b.is_ascii_whitespace()
+        || b.is_ascii_control()
+        || matches!(
+            b,
+            b'"' | b'\'' | b'`' | b'\\' | b'/' | b')' | b']' | b'}' | b'>' | b',' | b';'
+        )
 }
 
 fn is_valid_archive_filename(name: &str) -> bool {
@@ -644,6 +1059,7 @@ mod tests {
     use tokio::sync::{mpsc, watch};
 
     use crate::app_server::{Live, Projection, Server, lock};
+    use tiechui_module_subagents::OUTPUT_SUBDIR;
     use tiechui_protocol::{
         AgentDispatch, AgentState, AgentTask, Event, EventKind, SUBAGENTS_EVENT, SessionEpoch,
         SubagentsView, TokenUsage,
@@ -689,31 +1105,37 @@ mod tests {
     fn retention_extract_archive_refs_handles_unix_windows_and_escaped_json_paths() {
         let mut found = HashSet::new();
         let sample = concat!(
-            r#"{"output_path":"/tmp/p/state/subagents/output/active-ref.txt","thinking_path":"/tmp/p/state/subagents/output/.tmpAb12Cd"}"#,
+            r#"{"output_path":"/tmp/p/state/subagents/output/subagent-active01.out","thinking_path":"/tmp/p/state/subagents/output/.tmpAb12Cd"}"#,
             "\n",
-            r#"{"text":"Full output archived at: /tmp/p/state/subagents/output/prose.txt — use read"}"#,
+            r#"{"text":"Full output archived at: /tmp/p/state/subagents/output/subagent-prose01.out — use read"}"#,
             "\n",
-            r#"{"win":"C:\\Users\\a\\.tiechui\\state\\subagents\\output\\win-escaped.txt\nnext"}"#,
+            r#"{"win":"C:\\Users\\a\\.tiechui\\state\\subagents\\output\\subagent-winesc.out\nnext"}"#,
             "\n",
-            "plain C:\\tiechui\\state\\subagents\\output\\win-plain.txt (retrieve)\n",
+            "plain C:\\tiechui\\state\\subagents\\output\\subagent-winpln.out (retrieve)\n",
             "dir only /tmp/p/state/subagents/output\n",
-            "nested /tmp/p/state/subagents/output/sub/ignored.txt\n",
+            "nested /tmp/p/state/subagents/output/sub/ignored.out\n",
         );
         extract_archive_refs_from_str(sample, &mut found);
         for expected in [
-            "active-ref.txt",
+            "subagent-active01.out",
             ".tmpAb12Cd",
-            "prose.txt",
-            "win-escaped.txt",
-            "win-plain.txt",
+            "subagent-prose01.out",
+            "subagent-winesc.out",
+            "subagent-winpln.out",
         ] {
             assert!(
-                found.contains(&OsString::from(expected)),
+                found.contains(&normalize_archive_name(OsStr::new(expected))),
                 "missing {expected} in {found:?}"
             );
         }
-        assert!(!found.contains(&OsString::from("sub")), "{found:?}");
-        assert!(!found.contains(&OsString::from("ignored.txt")), "{found:?}");
+        assert!(
+            !found.contains(&normalize_archive_name(OsStr::new("sub"))),
+            "{found:?}"
+        );
+        assert!(
+            !found.contains(&normalize_archive_name(OsStr::new("ignored.out"))),
+            "{found:?}"
+        );
     }
 
     struct RetentionFixture {
@@ -777,13 +1199,13 @@ mod tests {
             "[retention]\nsubagent_output_max_days = 7\nsubagent_output_max_mb = 10\n",
         );
         for (name, age) in [
-            ("expired-unreferenced.txt", 30),
-            ("active-ref.txt", 30),
-            ("thinking-ref.txt", 30),
-            ("child-ref.txt", 30),
-            ("recent-archived-ref.txt", 30),
-            ("old-archived-ref.txt", 30),
-            ("fresh-unreferenced.txt", 1),
+            ("subagent-expired1.out", 30),
+            ("subagent-active01.out", 30),
+            (".tmpThink1", 30),
+            ("subagent-child001.out", 30),
+            ("subagent-recarch1.out", 30),
+            ("subagent-oldarch1.out", 30),
+            ("subagent-fresh001.out", 1),
         ] {
             fx.write_archive(name, "payload", age);
         }
@@ -797,8 +1219,8 @@ mod tests {
                 "custom_kind": "tiechui.subagents.record",
                 "data": {
                     "tasks": [{
-                        "output_path": fx.output_dir.join("active-ref.txt"),
-                        "thinking_path": fx.output_dir.join("thinking-ref.txt"),
+                        "output_path": fx.output_dir.join("subagent-active01.out"),
+                        "thinking_path": fx.output_dir.join(".tmpThink1"),
                     }]
                 }
             })
@@ -811,7 +1233,7 @@ mod tests {
             "child-1",
             &[serde_json::json!({
                 "id": "c1",
-                "text": format!("read {}", fx.output_dir.join("child-ref.txt").display())
+                "text": format!("read {}", fx.output_dir.join("subagent-child001.out").display())
             })
             .to_string()],
             30,
@@ -822,7 +1244,7 @@ mod tests {
             "sess-recent-arch",
             &[format!(
                 "{{\"path\":\"{}\"}}",
-                fx.output_dir.join("recent-archived-ref.txt").display()
+                fx.output_dir.join("subagent-recarch1.out").display()
             )],
             2,
         );
@@ -836,7 +1258,7 @@ mod tests {
             "sess-old-arch",
             &[format!(
                 "{{\"path\":\"{}\"}}",
-                fx.output_dir.join("old-archived-ref.txt").display()
+                fx.output_dir.join("subagent-oldarch1.out").display()
             )],
             30,
         );
@@ -854,14 +1276,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(report.deleted_files, 2, "{report:?}");
-        assert!(!fx.output_dir.join("expired-unreferenced.txt").exists());
-        assert!(!fx.output_dir.join("old-archived-ref.txt").exists());
+        assert!(!fx.output_dir.join("subagent-expired1.out").exists());
+        assert!(!fx.output_dir.join("subagent-oldarch1.out").exists());
         for kept in [
-            "active-ref.txt",
-            "thinking-ref.txt",
-            "child-ref.txt",
-            "recent-archived-ref.txt",
-            "fresh-unreferenced.txt",
+            "subagent-active01.out",
+            ".tmpThink1",
+            "subagent-child001.out",
+            "subagent-recarch1.out",
+            "subagent-fresh001.out",
         ] {
             assert!(
                 fx.output_dir.join(kept).is_file(),
@@ -880,9 +1302,9 @@ mod tests {
     async fn retention_sweep_protects_in_memory_open_session_and_projection_refs() {
         let fx = RetentionFixture::new("[retention]\nenabled = false\n");
         for name in [
-            "expired-orphan.txt",
-            "open-disk-ref.txt",
-            "live-mem-ref.txt",
+            "subagent-orphan01.out",
+            "subagent-opendisk.out",
+            "subagent-livemem1.out",
         ] {
             fx.write_archive(name, "data", 30);
         }
@@ -892,7 +1314,7 @@ mod tests {
             "sess-open",
             &[format!(
                 "{{\"output_path\":\"{}\"}}",
-                fx.output_dir.join("open-disk-ref.txt").display()
+                fx.output_dir.join("subagent-opendisk.out").display()
             )],
             30,
         );
@@ -922,7 +1344,12 @@ mod tests {
                     output: String::new(),
                     thinking: String::new(),
                     diagnostic: None,
-                    output_path: Some(fx.output_dir.join("live-mem-ref.txt").display().to_string()),
+                    output_path: Some(
+                        fx.output_dir
+                            .join("subagent-livemem1.out")
+                            .display()
+                            .to_string(),
+                    ),
                     thinking_path: None,
                     usage: TokenUsage::default(),
                     turns: 1,
@@ -950,17 +1377,17 @@ mod tests {
 
         let report = server.run_retention_sweep().await.unwrap();
         assert_eq!(report.deleted_files, 1, "{report:?}");
-        assert!(!fx.output_dir.join("expired-orphan.txt").exists());
-        assert!(fx.output_dir.join("open-disk-ref.txt").is_file());
-        assert!(fx.output_dir.join("live-mem-ref.txt").is_file());
+        assert!(!fx.output_dir.join("subagent-orphan01.out").exists());
+        assert!(fx.output_dir.join("subagent-opendisk.out").is_file());
+        assert!(fx.output_dir.join("subagent-livemem1.out").is_file());
         server.shutdown_all().await;
     }
 
     #[test]
     fn retention_sweep_respects_disabled_policy_and_fails_closed_on_invalid_retention() {
         let fx = RetentionFixture::new("[retention]\nenabled = false\n");
-        fx.write_archive("very-old.txt", "old", 45);
-        fx.write_archive("medium-age.txt", "mid", 10);
+        fx.write_archive("subagent-veryold1.out", "old", 45);
+        fx.write_archive("subagent-medium01.out", "mid", 10);
 
         let disabled = sweep_at(
             &fx.home,
@@ -971,7 +1398,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(disabled.deleted_files, 0);
-        assert!(fx.output_dir.join("very-old.txt").is_file());
+        assert!(fx.output_dir.join("subagent-veryold1.out").is_file());
 
         for malformed in [
             "[retention]\nenabled = false\nsubagent_output_max_days = 9999\n",
@@ -988,7 +1415,10 @@ mod tests {
             )
             .unwrap();
             assert_eq!(skipped.deleted_files, 0, "{malformed}");
-            assert!(fx.output_dir.join("very-old.txt").is_file(), "{malformed}");
+            assert!(
+                fx.output_dir.join("subagent-veryold1.out").is_file(),
+                "{malformed}"
+            );
         }
 
         fx.write_config("[tui]\nthemex = \"dark\"\n[retention]\nsubagent_output_max_days = 30\n");
@@ -1001,108 +1431,328 @@ mod tests {
         )
         .unwrap();
         assert_eq!(unaffected.deleted_files, 1);
-        assert!(!fx.output_dir.join("very-old.txt").exists());
-        assert!(fx.output_dir.join("medium-age.txt").is_file());
+        assert!(!fx.output_dir.join("subagent-veryold1.out").exists());
+        assert!(fx.output_dir.join("subagent-medium01.out").is_file());
     }
 
     #[test]
-    fn retention_sweep_fails_closed_when_scan_hits_file_byte_or_io_limits() {
+    fn retention_sweep_fails_closed_on_missing_open_session_and_supports_incremental_cache_batches()
+    {
         let fx = RetentionFixture::new(
             "[retention]\nsubagent_output_max_days = 7\nsubagent_output_max_mb = 10\n",
         );
-        fx.write_archive("expired.txt", "old", 30);
-        let (_, body1) = fx.write_session("sessions/work-bucket/s1.jsonl", "s1", &[], 1);
-        let (_, body2) = fx.write_session("sessions/work-bucket/s2.jsonl", "s2", &[], 2);
-        let total = (body1.len() + body2.len()) as u64;
+        fx.write_archive("subagent-expired1.out", "old", 30);
+        fx.write_archive("subagent-keptref1.out", "keep", 30);
+        fx.write_session("sessions/work-bucket/s1.jsonl", "s1", &[], 1);
+        fx.write_session(
+            "sessions/work-bucket/s2.jsonl",
+            "s2",
+            &[format!(
+                "{{\"output_path\":\"{}\"}}",
+                fx.output_dir.join("subagent-keptref1.out").display()
+            )],
+            2,
+        );
 
-        let capped_files = sweep_at_with_limits(
-            &fx.home,
-            &[],
-            &HashSet::new(),
-            fx.now,
-            ScanLimits {
-                max_non_open_sessions: 1,
-                max_bytes_per_session: MAX_BYTES_PER_SESSION,
-                max_total_scan_bytes: MAX_TOTAL_SCAN_BYTES,
-            },
-            &CancellationToken::new(),
-        )
-        .unwrap();
-        assert_eq!(capped_files.deleted_files, 0);
-        assert!(fx.output_dir.join("expired.txt").is_file());
-
-        let capped_total_bytes = sweep_at_with_limits(
-            &fx.home,
-            &[],
-            &HashSet::new(),
-            fx.now,
-            ScanLimits {
-                max_non_open_sessions: MAX_NON_OPEN_SESSIONS,
-                max_bytes_per_session: MAX_BYTES_PER_SESSION,
-                max_total_scan_bytes: body1.len() as u64,
-            },
-            &CancellationToken::new(),
-        )
-        .unwrap();
-        assert_eq!(capped_total_bytes.deleted_files, 0);
-        assert!(fx.output_dir.join("expired.txt").is_file());
-
-        let oversized_single = sweep_at_with_limits(
-            &fx.home,
-            &[],
-            &HashSet::new(),
-            fx.now,
-            ScanLimits {
-                max_non_open_sessions: MAX_NON_OPEN_SESSIONS,
-                max_bytes_per_session: (body1.len() - 1) as u64,
-                max_total_scan_bytes: MAX_TOTAL_SCAN_BYTES,
-            },
-            &CancellationToken::new(),
-        )
-        .unwrap();
-        assert_eq!(oversized_single.deleted_files, 0);
-        assert!(fx.output_dir.join("expired.txt").is_file());
-
-        let missing_open = sweep_at_with_limits(
+        let missing_open = sweep_at(
             &fx.home,
             &[fx.home.join("sessions/work-bucket/missing.jsonl")],
             &HashSet::new(),
             fx.now,
-            DEFAULT_SCAN_LIMITS,
             &CancellationToken::new(),
         )
         .unwrap();
         assert_eq!(missing_open.deleted_files, 0);
-        assert!(fx.output_dir.join("expired.txt").is_file());
+        assert!(fx.output_dir.join("subagent-expired1.out").is_file());
 
-        let exact_fit = sweep_at_with_limits(
+        // Incremental batching with a shared LiveCoordinator cache makes progress across sweeps.
+        let coordinator = LiveCoordinator::new(Arc::new(Mutex::default()));
+        let pass1 = sweep_inner(
+            &fx.home,
+            Some(&coordinator),
+            &[],
+            &HashSet::new(),
+            fx.now,
+            Some(1),
+            &CancellationToken::new(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(pass1.deleted_files, 0);
+        assert!(fx.output_dir.join("subagent-expired1.out").is_file());
+
+        let pass2 = sweep_inner(
+            &fx.home,
+            Some(&coordinator),
+            &[],
+            &HashSet::new(),
+            fx.now,
+            Some(1),
+            &CancellationToken::new(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(pass2.deleted_files, 1);
+        assert!(!fx.output_dir.join("subagent-expired1.out").exists());
+        assert!(fx.output_dir.join("subagent-keptref1.out").is_file());
+    }
+
+    #[test]
+    fn retention_sweep_handles_over_512_closed_sessions_and_over_32_mib_logs() {
+        let fx = RetentionFixture::new(
+            "[retention]\nsubagent_output_max_days = 7\nsubagent_output_max_mb = 50\n",
+        );
+        fx.write_archive("subagent-expired1.out", "old", 30);
+        fx.write_archive("subagent-ref520th.out", "keep520", 30);
+        fx.write_archive("subagent-refbig33.out", "keep33m", 30);
+
+        for i in 0..520 {
+            let extra = if i == 519 {
+                vec![format!(
+                    "{{\"output_path\":\"{}\"}}",
+                    fx.output_dir.join("subagent-ref520th.out").display()
+                )]
+            } else {
+                Vec::new()
+            };
+            fx.write_session(
+                &format!("sessions/work-bucket/closed-{i:04}.jsonl"),
+                &format!("sess-{i:04}"),
+                &extra,
+                1,
+            );
+        }
+
+        // Write a >32 MiB session log with an archive reference near the very end past 33 MiB.
+        let big_path = fx.home.join("sessions/work-bucket/huge-active.jsonl");
+        let mut big = File::create(&big_path).unwrap();
+        writeln!(
+            big,
+            "{}",
+            serde_json::json!({
+                "format_version": tiechui_session::FORMAT_VERSION,
+                "id": "sess-big",
+                "cwd": fx.work,
+                "created_at": 1_700_000_000_000u64,
+            })
+        )
+        .unwrap();
+        let pad_line = format!("{{\"pad\":\"{}\"}}\n", "x".repeat(65_500));
+        for _ in 0..530 {
+            big.write_all(pad_line.as_bytes()).unwrap();
+        }
+        writeln!(
+            big,
+            "{{\"output_path\":\"{}\"}}",
+            fx.output_dir.join("subagent-refbig33.out").display()
+        )
+        .unwrap();
+        drop(big);
+        assert!(fs::metadata(&big_path).unwrap().len() > 33 * 1024 * 1024);
+
+        let coordinator = LiveCoordinator::new(Arc::new(Mutex::default()));
+        let report = sweep_inner(
+            &fx.home,
+            Some(&coordinator),
+            &[],
+            &HashSet::new(),
+            fx.now,
+            None,
+            &CancellationToken::new(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(report.deleted_files, 1, "{report:?}");
+        assert!(!fx.output_dir.join("subagent-expired1.out").exists());
+        assert!(fx.output_dir.join("subagent-ref520th.out").is_file());
+        assert!(fx.output_dir.join("subagent-refbig33.out").is_file());
+    }
+
+    #[tokio::test]
+    async fn retention_sweep_protects_concurrently_reopened_archived_session_and_refreshed_archive()
+    {
+        let fx = RetentionFixture::new("[retention]\nenabled = false\n");
+        fx.write_archive("subagent-reopened.out", "reopened", 30);
+        fx.write_archive("subagent-refreshe.out", "refreshed", 30);
+        fx.write_archive("subagent-orphan01.out", "orphan", 30);
+
+        let (archived_jsonl, _) = fx.write_session(
+            "sessions/work-bucket/old-archived.jsonl",
+            "sess-old",
+            &[format!(
+                "{{\"output_path\":\"{}\"}}",
+                fx.output_dir.join("subagent-reopened.out").display()
+            )],
+            30,
+        );
+        tiechui_session::update_meta(&archived_jsonl, |m| m.archived_at = Some(1_600_000_000_000))
+            .unwrap();
+
+        fx.write_config("[retention]\nsubagent_output_max_days = 7\nsubagent_output_max_mb = 10\n");
+
+        let sessions = Arc::new(Mutex::default());
+        let coordinator = Arc::new(LiveCoordinator::new(sessions.clone()));
+        let reopen_path = archived_jsonl.clone();
+        let reopen_work = fx.work.clone();
+        let refresh_path = fx.output_dir.join("subagent-refreshe.out");
+        let now = fx.now;
+
+        let report = sweep_inner(
+            &fx.home,
+            Some(&coordinator),
+            &[],
+            &HashSet::new(),
+            now,
+            None,
+            &CancellationToken::new(),
+            Some(Box::new(move || {
+                // Race 1: reopen old soft-archived session right after scan, before delete.
+                let (tx, _rx) = mpsc::channel(4);
+                let (_ready_tx, started) = watch::channel(Some(SessionEpoch(1)));
+                let projection = Arc::new(Mutex::new(Projection::default()));
+                lock(&sessions).insert(
+                    ThreadId("sess-old".into()),
+                    Live::native_for_test(reopen_path, reopen_work, tx, projection, started),
+                );
+                // Race 2: append/refresh mtime on an archive right after scan, before delete.
+                let mut f = File::options().append(true).open(&refresh_path).unwrap();
+                f.write_all(b"-updated").unwrap();
+                f.set_modified(now).unwrap();
+            })),
+        )
+        .unwrap();
+
+        assert_eq!(report.deleted_files, 1, "{report:?}");
+        assert!(!fx.output_dir.join("subagent-orphan01.out").exists());
+        assert!(
+            fx.output_dir.join("subagent-reopened.out").is_file(),
+            "concurrently reopened session archive must be preserved"
+        );
+        assert!(
+            fx.output_dir.join("subagent-refreshe.out").is_file(),
+            "concurrently refreshed archive must be preserved"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn retention_sweep_does_not_block_on_fifo_meta_json_and_shutdown_completes() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let fx = RetentionFixture::new("[retention]\nenabled = false\n");
+        fx.write_archive("subagent-expired1.out", "old", 30);
+        let (sess_path, _) =
+            fx.write_session("sessions/work-bucket/s-fifo.jsonl", "s-fifo", &[], 30);
+        let meta_path = sess_path.with_extension("meta.json");
+        let c_meta = CString::new(meta_path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_meta.as_ptr(), 0o600) }, 0);
+
+        fx.write_config("[retention]\nsubagent_output_max_days = 7\nsubagent_output_max_mb = 10\n");
+
+        let server = Server::new(fx.home.clone());
+        let report = tokio::time::timeout(Duration::from_secs(3), server.run_retention_sweep())
+            .await
+            .expect("retention sweep must not block on FIFO .meta.json")
+            .unwrap();
+        assert_eq!(report.deleted_files, 0);
+        assert!(fx.output_dir.join("subagent-expired1.out").is_file());
+
+        tokio::time::timeout(Duration::from_secs(3), server.shutdown_all())
+            .await
+            .expect("shutdown_all must not hang on FIFO .meta.json");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retention_sweep_aborts_on_output_dir_scan_error_and_rejects_ancestor_symlink_and_hardlinks()
+    {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        // 1. Ancestor symlink at state/subagents -> external dir must fail closed and delete nothing.
+        let fx_sym = RetentionFixture::new(
+            "[retention]\nsubagent_output_max_days = 7\nsubagent_output_max_mb = 10\n",
+        );
+        let outside = fx_sym._root.path().join("outside-subagents");
+        let outside_out = outside.join("output");
+        write_aged_file(
+            &outside_out.join("subagent-victim01.out"),
+            "external",
+            fx_sym.now,
+            30,
+        );
+        write_aged_file(&outside_out.join("session.jsonl"), "sess", fx_sym.now, 30);
+        fs::create_dir_all(fx_sym.home.join("state")).unwrap();
+        symlink(&outside, fx_sym.home.join("state/subagents")).unwrap();
+        assert!(
+            sweep_at(
+                &fx_sym.home,
+                &[],
+                &HashSet::new(),
+                fx_sym.now,
+                &CancellationToken::new(),
+            )
+            .is_err()
+        );
+        assert!(outside_out.join("subagent-victim01.out").is_file());
+        assert!(outside_out.join("session.jsonl").is_file());
+
+        // 2. Non-archive names and hardlinks (nlink > 1) are never deleted.
+        let fx = RetentionFixture::new(
+            "[retention]\nsubagent_output_max_days = 7\nsubagent_output_max_mb = 10\n",
+        );
+        fx.write_archive("subagent-expired1.out", "old", 30);
+        fx.write_archive("session.jsonl", "not-an-archive", 30);
+        fx.write_archive("notes.txt", "not-an-archive", 30);
+        let hard_target = fx._root.path().join("external-hard-target");
+        write_aged_file(&hard_target, "shared-inode", fx.now, 30);
+        fs::hard_link(&hard_target, fx.output_dir.join("subagent-hard0001.out")).unwrap();
+
+        // 3. Output dir entry metadata error (0o400: readdir works, fstatat fails EACCES) aborts with 0 deletions.
+        if unsafe { libc::geteuid() } != 0 {
+            fs::set_permissions(&fx.output_dir, fs::Permissions::from_mode(0o400)).unwrap();
+            let err_res = sweep_at(
+                &fx.home,
+                &[],
+                &HashSet::new(),
+                fx.now,
+                &CancellationToken::new(),
+            );
+            fs::set_permissions(&fx.output_dir, fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(
+                err_res.is_err(),
+                "expected metadata scan error to fail closed"
+            );
+            assert!(fx.output_dir.join("subagent-expired1.out").is_file());
+        }
+
+        let report = sweep_at(
             &fx.home,
             &[],
             &HashSet::new(),
             fx.now,
-            ScanLimits {
-                max_non_open_sessions: 2,
-                max_bytes_per_session: body1.len().max(body2.len()) as u64,
-                max_total_scan_bytes: total,
-            },
             &CancellationToken::new(),
         )
         .unwrap();
-        assert_eq!(exact_fit.deleted_files, 1);
-        assert!(!fx.output_dir.join("expired.txt").exists());
+        assert_eq!(report.deleted_files, 1);
+        assert!(!fx.output_dir.join("subagent-expired1.out").exists());
+        assert!(fx.output_dir.join("session.jsonl").is_file());
+        assert!(fx.output_dir.join("notes.txt").is_file());
+        assert!(fx.output_dir.join("subagent-hard0001.out").is_file());
+        assert!(hard_target.is_file());
     }
 
     #[tokio::test]
     async fn retention_sweep_honors_server_shutdown_cancellation() {
         let fx = RetentionFixture::new("[retention]\nenabled = false\n");
-        fx.write_archive("expired.txt", "old", 30);
+        fx.write_archive("subagent-expired1.out", "old", 30);
         let server = Server::new(fx.home.clone());
         server.shutdown_all().await;
 
         fx.write_config("[retention]\nsubagent_output_max_days = 7\nsubagent_output_max_mb = 10\n");
         let report = server.run_retention_sweep().await.unwrap();
         assert_eq!(report, PruneReport::default());
-        assert!(fx.output_dir.join("expired.txt").is_file());
+        assert!(fx.output_dir.join("subagent-expired1.out").is_file());
     }
 
     #[tokio::test]
@@ -1110,28 +1760,28 @@ mod tests {
         let fx = RetentionFixture::new(
             "[retention]\nsubagent_output_max_days = 7\nsubagent_output_max_mb = 10\n",
         );
-        fx.write_archive("expired-old.txt", "old", 30);
-        fx.write_archive("active-ref.txt", "keep", 30);
+        fx.write_archive("subagent-expold01.out", "old", 30);
+        fx.write_archive("subagent-active01.out", "keep", 30);
         fx.write_session(
             "sessions/work-bucket/s1.jsonl",
             "s1",
             &[format!(
                 "{{\"output_path\":\"{}\"}}",
-                fx.output_dir.join("active-ref.txt").display()
+                fx.output_dir.join("subagent-active01.out").display()
             )],
             1,
         );
 
         let server = Server::new(fx.home.clone());
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        while fx.output_dir.join("expired-old.txt").exists()
+        while fx.output_dir.join("subagent-expold01.out").exists()
             && tokio::time::Instant::now() < deadline
         {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         server.shutdown_all().await;
 
-        assert!(!fx.output_dir.join("expired-old.txt").exists());
-        assert!(fx.output_dir.join("active-ref.txt").is_file());
+        assert!(!fx.output_dir.join("subagent-expold01.out").exists());
+        assert!(fx.output_dir.join("subagent-active01.out").is_file());
     }
 }

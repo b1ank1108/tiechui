@@ -189,15 +189,64 @@ pub fn load(
     load_with_mandatory_modules(paths, project_trusted, cli, &[])
 }
 
+/// Detailed inspection of a single user `config.toml` file, preserving any
+/// `SectionFallback` diagnostics collected before a strict error occurs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UserConfigReport {
+    pub diagnostics: Vec<Diagnostic>,
+    pub error: Option<ConfigError>,
+}
+
+/// Inspects a user `config.toml` file in isolation from `providers.toml`, returning
+/// both any collected diagnostics (including `SectionFallback` entries) and any strict error.
+pub fn inspect_user_config(path: &Path) -> UserConfigReport {
+    let mut diagnostics = Vec::new();
+    match load_user_layer(path, &mut diagnostics) {
+        Ok(Some(mut layer)) => {
+            let error = normalize_layer_network(path, &mut layer).err();
+            UserConfigReport { diagnostics, error }
+        }
+        Ok(None) => UserConfigReport {
+            diagnostics,
+            error: None,
+        },
+        Err(error) => UserConfigReport {
+            diagnostics,
+            error: Some(error),
+        },
+    }
+}
+
 /// Validates a user `config.toml` file in isolation from `providers.toml`, returning
 /// any load diagnostics (including `SectionFallback` entries) or a hard config error.
 pub fn diagnose_user_config(path: &Path) -> Result<Vec<Diagnostic>, ConfigError> {
+    let report = inspect_user_config(path);
+    match report.error {
+        Some(error) => Err(error),
+        None => Ok(report.diagnostics),
+    }
+}
+
+/// Loads a candidate user `config.toml` string in memory (without reading from disk or
+/// loading `providers.toml`), applying the same strict/fallback rules as `load`.
+pub fn load_user_from_str(path: &Path, text: &str) -> Result<LoadedConfig, ConfigError> {
+    let mut merged = Layer::default();
+    let mut mcp_origins = BTreeMap::new();
     let mut diagnostics = Vec::new();
-    let Some(mut layer) = load_user_layer(path, &mut diagnostics)? else {
-        return Ok(diagnostics);
-    };
-    normalize_layer_network(path, &mut layer)?;
-    Ok(diagnostics)
+    let user_layer = load_user_layer_from_text(path, text, &mut diagnostics)?;
+    merge(
+        &mut merged,
+        user_layer,
+        path,
+        &mut mcp_origins,
+        &mut diagnostics,
+    );
+    normalize_layer_network(path, &mut merged)?;
+    let config = build_config(merged, mcp_origins, Vec::new(), false, BTreeMap::new());
+    Ok(LoadedConfig {
+        config,
+        diagnostics,
+    })
 }
 
 fn normalize_layer_network(path: &Path, layer: &mut Layer) -> Result<(), ConfigError> {
@@ -287,7 +336,15 @@ fn load_user_layer(
     let Some(text) = read_optional(path)? else {
         return Ok(None);
     };
-    let mut table = parse_table(path, &text)?;
+    load_user_layer_from_text(path, &text, diagnostics).map(Some)
+}
+
+fn load_user_layer_from_text(
+    path: &Path,
+    text: &str,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Result<Layer, ConfigError> {
+    let mut table = parse_table(path, text)?;
     let mut user_layer = parse_layer_tolerant(path, &mut table, diagnostics)?;
     if user_layer.worktrees.post_create_script.take().is_some() {
         diagnostics.push(Diagnostic::ignored(
@@ -296,7 +353,7 @@ fn load_user_layer(
             IgnoredReason::ProjectOnly,
         ));
     }
-    Ok(Some(user_layer))
+    Ok(user_layer)
 }
 
 fn load_project_layer(
@@ -480,9 +537,31 @@ pub(crate) fn read_optional(path: &Path) -> Result<Option<String>, ConfigError> 
     }
 }
 
+fn line_col(text: &str, offset: usize) -> (usize, usize) {
+    let mut clamped = offset.min(text.len());
+    while clamped > 0 && !text.is_char_boundary(clamped) {
+        clamped -= 1;
+    }
+    let prefix = &text[..clamped];
+    let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+    let col = prefix
+        .rsplit('\n')
+        .next()
+        .map_or(1, |tail| tail.chars().count() + 1);
+    (line, col)
+}
+
 fn parse_table(path: &Path, text: &str) -> Result<Table, ConfigError> {
-    toml::from_str(text)
-        .map_err(|error: toml::de::Error| ConfigError::new(path, "<document>", error.message()))
+    toml::from_str(text).map_err(|error: toml::de::Error| {
+        let detail = match error.span() {
+            Some(span) => {
+                let (line, col) = line_col(text, span.start);
+                format!("line {line}, column {col}: {}", error.message())
+            }
+            None => error.message().to_owned(),
+        };
+        ConfigError::new(path, "<document>", crate::redact_proxy_secrets(&detail))
+    })
 }
 
 /// Rejects a config file that would not load.
@@ -596,11 +675,13 @@ fn parse_layer_tolerant(
     table: &mut Table,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<Layer, ConfigError> {
-    check_reserved_top_level(path, table)?;
-    if let Ok(layer) = parse_layer(path, table.clone()) {
+    if check_reserved_top_level(path, table).is_ok()
+        && let Ok(layer) = parse_layer(path, table.clone())
+    {
         return Ok(layer);
     }
     strip_invalid_fallback_sections(path, table, diagnostics);
+    check_reserved_top_level(path, table)?;
     parse_layer(path, table.clone())
 }
 
@@ -691,20 +772,6 @@ fn validate_positive_safe_ints(layer: &Layer, path: &Path) -> Result<(), ConfigE
     Ok(())
 }
 
-fn compaction_range_key(message: &str) -> &'static str {
-    if message.contains("cold_threshold_ratio") {
-        "compaction.cold_threshold_ratio"
-    } else if message.contains("tier2_growth_multiplier") {
-        "compaction.nudge.tier2_growth_multiplier"
-    } else if message.contains("protected_tools") {
-        "compaction.protected_tools"
-    } else if message.contains("min_context_limit_pct") || message.contains("ratios") {
-        "compaction.nudge"
-    } else {
-        "compaction"
-    }
-}
-
 const SAFE_TOKEN_ERROR: &str = "token settings must be non-negative safe integers";
 
 fn validate_compaction(
@@ -712,8 +779,8 @@ fn validate_compaction(
     path: &Path,
 ) -> Result<(), ConfigError> {
     compaction
-        .validate_range()
-        .map_err(|message| ConfigError::new(path, compaction_range_key(&message), message))?;
+        .validate_range_field()
+        .map_err(|(key, message)| ConfigError::new(path, key, message))?;
     if compaction.reserve_tokens > MAX_SAFE_INT {
         return Err(ConfigError::new(
             path,
@@ -825,8 +892,8 @@ fn validate_models_and_permissions(layer: &Layer, path: &Path) -> Result<(), Con
             ));
         }
         for (index, rule) in permissions.rules.iter().flatten().enumerate() {
-            rule.validate().map_err(|error| {
-                ConfigError::new(path, format!("permissions.rules[{index}]"), error)
+            rule.validate_field().map_err(|(field, error)| {
+                ConfigError::new(path, format!("permissions.rules[{index}].{field}"), error)
             })?;
         }
     }

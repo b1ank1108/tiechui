@@ -316,7 +316,7 @@ struct Server {
     client_limits: ClientLimits,
     clients: Arc<Mutex<HashMap<u64, ClientOut>>>,
     next_client: AtomicU64,
-    sessions: Mutex<HashMap<ThreadId, Arc<Live>>>,
+    sessions: Arc<Mutex<HashMap<ThreadId, Arc<Live>>>>,
     reloading: tokio::sync::Mutex<()>,
     config_gen: AtomicU64,
     schedules: tiechui_module_loop::Schedules,
@@ -330,6 +330,7 @@ struct Server {
     cancels: Mutex<textgen::CancelRegistry>,
     title_tasks: Mutex<Vec<JoinHandle<()>>>,
     retention_lock: tokio::sync::Mutex<()>,
+    retention_coordinator: Arc<retention::LiveCoordinator>,
     retention_task: Mutex<Option<JoinHandle<()>>>,
     bot_sessions: Arc<bot_sessions::BotSessionHub>,
     #[cfg(feature = "workspace")]
@@ -843,6 +844,8 @@ impl Server {
                     }),
                 )
             };
+            let sessions = Arc::new(Mutex::default());
+            let retention_coordinator = Arc::new(retention::LiveCoordinator::new(sessions.clone()));
             Self {
                 runtimes: Registry::builtin(tiechui_runtime::Launch::from_env()),
                 home,
@@ -850,7 +853,7 @@ impl Server {
                 client_limits,
                 clients,
                 next_client: AtomicU64::new(1),
-                sessions: Mutex::default(),
+                sessions,
                 reloading: tokio::sync::Mutex::new(()),
                 config_gen: AtomicU64::new(0),
                 schedules: Default::default(),
@@ -863,6 +866,7 @@ impl Server {
                 cancels: Mutex::default(),
                 title_tasks: Mutex::default(),
                 retention_lock: tokio::sync::Mutex::new(()),
+                retention_coordinator,
                 retention_task: Mutex::default(),
                 bot_sessions,
                 #[cfg(feature = "workspace")]
@@ -1940,6 +1944,10 @@ impl Server {
         projection: Option<Arc<Mutex<Projection>>>,
         holder: AttachHolder,
     ) -> Result<(ThreadId, Arc<Live>), rpc::Error> {
+        let _opening_guard = match &open {
+            Open::Path(path) => Some(self.retention_coordinator.begin_open(path.clone())),
+            _ => None,
+        };
         if let Open::Path(path) = &open
             && let Some(runtime) = stored_external_runtime(path).await?
         {
@@ -2026,6 +2034,10 @@ impl Server {
         projection: Option<Arc<Mutex<Projection>>>,
         holder: AttachHolder,
     ) -> Result<(ThreadId, Arc<Live>), rpc::Error> {
+        let _opening_guard = match &open {
+            ExternalOpen::Path(path) => Some(self.retention_coordinator.begin_open(path.clone())),
+            _ => None,
+        };
         let driver = self
             .runtimes
             .driver(runtime)
@@ -2931,9 +2943,9 @@ impl Server {
         }
         let home = self.home.clone();
         let cancel = self.shutdown.clone();
-        let (open_sessions, live_archives) = retention::collect_live_state(&lock(&self.sessions));
+        let coordinator = self.retention_coordinator.clone();
         tokio::task::spawn_blocking(move || {
-            retention::sweep(&home, &open_sessions, &live_archives, &cancel)
+            retention::sweep_with_coordinator(&home, &coordinator, &cancel)
         })
         .await
         .map_err(internal)?

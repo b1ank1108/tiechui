@@ -99,6 +99,14 @@ impl SessionProjection {
         }
     }
 
+    pub fn extension_data(&self, name: &str) -> Option<&Value> {
+        let key = format!("extension:{name}");
+        match &self.latest.get(&key)?.event {
+            EventKind::Extension { data, .. } => Some(data),
+            _ => None,
+        }
+    }
+
     pub fn has_command(&self, name: &str) -> bool {
         match self.latest.get("commands").map(|e| &e.event) {
             Some(EventKind::CommandsUpdated { commands }) => {

@@ -357,12 +357,17 @@ impl SessionActor {
     ) -> Result<Option<CompactionResult>, CompactError> {
         let mut supplied = None;
         for compactor in self.registry.clone().compactors() {
-            let cancel = self.cancel.clone();
+            let cancel = self.cancel.child_token();
+            let deadline = self.turn_deadline;
             let outcome = self
                 .drive(async {
                     tokio::select! {
                         biased;
                         _ = cancel.cancelled() => Err(ToolError("Compaction cancelled".into())),
+                        _ = sleep_until_deadline(deadline) => {
+                            cancel.cancel();
+                            Err(ToolError("Compaction cancelled".into()))
+                        }
                         result = compactor.before_compact(context, cancel.clone()) => result,
                     }
                 })
@@ -551,12 +556,17 @@ impl SessionActor {
         };
         let mut items = Vec::new();
         for compactor in self.registry.clone().compactors() {
-            let cancel = self.cancel.clone();
+            let cancel = self.cancel.child_token();
+            let deadline = self.turn_deadline;
             items.extend(
                 self.drive(async {
                     tokio::select! {
                         biased;
                         _ = cancel.cancelled() => Err(ToolError("Compaction cancelled".into())),
+                        _ = sleep_until_deadline(deadline) => {
+                            cancel.cancel();
+                            Err(ToolError("Compaction cancelled".into()))
+                        }
                         result = compactor.restore(&restore, cancel.clone()) => result,
                     }
                 })
@@ -736,9 +746,20 @@ impl SessionActor {
                 operation.shrinks += 1;
                 self.progress(operation, CompactionPhase::Summarize);
             }
-            let cancel = self.cancel.clone();
+            let cancel = self.cancel.child_token();
+            let deadline = self.turn_deadline;
+            let provider = provider.clone();
             let error = match self
-                .drive(complete(provider.clone(), request, cancel))
+                .drive(async move {
+                    tokio::select! {
+                        biased;
+                        _ = sleep_until_deadline(deadline) => {
+                            cancel.cancel();
+                            Err(provider_error(ErrorKind::Cancelled, "Compaction cancelled"))
+                        }
+                        result = complete(provider, request, cancel.clone()) => result,
+                    }
+                })
                 .await?
             {
                 Ok((message, reason, usage)) => {
@@ -925,15 +946,21 @@ impl SessionActor {
         self.retry_event(operation.retries, Some(delay), &error.message);
         self.progress(operation, CompactionPhase::Summarize);
         let cancel = self.cancel.clone();
+        let deadline = self.turn_deadline;
         self.drive(async move {
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {},
+                _ = sleep_until_deadline(deadline) => {},
                 _ = tokio::time::sleep(delay) => {},
             }
         })
         .await?;
-        if self.cancel.is_cancelled() {
+        if self.cancel.is_cancelled()
+            || self
+                .turn_deadline
+                .is_some_and(|d| tokio::time::Instant::now() >= d)
+        {
             return Err("Compaction cancelled".into());
         }
         self.retry_event(operation.retries, None, &error.message);
@@ -951,9 +978,21 @@ impl SessionActor {
             if self.cancel.is_cancelled() {
                 return Err(CompactError::Cancelled);
             }
-            let cancel = self.cancel.clone();
+            let cancel = self.cancel.child_token();
+            let deadline = self.turn_deadline;
+            let provider = provider.clone();
+            let request = request.clone();
             let error = match self
-                .drive(complete(provider.clone(), request.clone(), cancel))
+                .drive(async move {
+                    tokio::select! {
+                        biased;
+                        _ = sleep_until_deadline(deadline) => {
+                            cancel.cancel();
+                            Err(provider_error(ErrorKind::Cancelled, "Compaction cancelled"))
+                        }
+                        result = complete(provider, request, cancel.clone()) => result,
+                    }
+                })
                 .await?
             {
                 Ok((message, reason, usage)) => {

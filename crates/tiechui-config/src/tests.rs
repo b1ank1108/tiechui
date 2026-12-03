@@ -2918,3 +2918,179 @@ fn trusted_post_create_and_mcp_saves_tolerate_unrelated_broken_fallback_sections
         assert_eq!(fs::read_to_string(&strict_cfg).unwrap(), invalid_text);
     }
 }
+
+#[test]
+fn nested_compaction_and_permission_rule_diagnostics_report_full_field_paths_and_toml_position() {
+    let temp = temp_dir();
+
+    for (toml_text, expected_key) in [
+        (
+            "[compaction.search]\ndefault_limit = 0\n",
+            "compaction.search.default_limit",
+        ),
+        (
+            "[compaction.nudge]\nmin_context_limit_pct = 0.9\nmax_context_limit_pct = 0.5\n",
+            "compaction.nudge.min_context_limit_pct",
+        ),
+        (
+            "[compaction.output]\nmin_chars = 100\n",
+            "compaction.output.min_chars",
+        ),
+        (
+            "[compaction.tiers]\ntier3_trigger = 0\n",
+            "compaction.tiers.tier3_trigger",
+        ),
+    ] {
+        let paths = paths(temp.path(), toml_text, "");
+        let loaded = load(&paths, false, &toml::Table::new()).unwrap();
+        assert!(
+            loaded
+                .diagnostics
+                .iter()
+                .any(|d| d.key == expected_key && d.reason == IgnoredReason::SectionFallback),
+            "expected {expected_key} in {:?}",
+            loaded.diagnostics
+        );
+    }
+
+    for (rule_toml, expected_key) in [
+        (
+            "[[permissions.rules]]\nsurface = 'path_wrote'\npattern = '*'\naction = 'allow'\n",
+            "permissions.rules[0].surface",
+        ),
+        (
+            "[[permissions.rules]]\nsurface = '*'\npattern = 'bash'\naction = 'allow'\n",
+            "permissions.rules[0].pattern",
+        ),
+        (
+            "[[permissions.rules]]\nsurface = 'bash'\npattern = '*'\naction = 'allow'\nreason = 'why'\n",
+            "permissions.rules[0].reason",
+        ),
+    ] {
+        let paths = paths(temp.path(), rule_toml, "");
+        let err = load(&paths, false, &toml::Table::new()).unwrap_err();
+        assert_eq!(err.key, expected_key, "{err}");
+    }
+
+    let syntax_paths = paths(temp.path(), "model = 'mock/a'\n[broken\n", "");
+    let syntax_err = load(&syntax_paths, false, &toml::Table::new()).unwrap_err();
+    assert_eq!(syntax_err.key, "<document>");
+    assert!(
+        syntax_err.message.contains("line 2, column"),
+        "expected line/column in syntax error: {syntax_err}"
+    );
+
+    let mixed_paths = paths(
+        temp.path(),
+        "config_version = 2\n[tui]\nthemex = 'dark'\n[compaction.search]\ndefault_limit = 0\n",
+        "",
+    );
+    let report = inspect_user_config(&mixed_paths.user);
+    assert_eq!(
+        report.error.as_ref().map(|e| e.key.as_str()),
+        Some("config_version")
+    );
+    assert!(
+        report.diagnostics.iter().any(|d| d.key == "tui.themex"),
+        "{:?}",
+        report.diagnostics
+    );
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.key == "compaction.search.default_limit"),
+        "{:?}",
+        report.diagnostics
+    );
+}
+
+#[test]
+fn save_preference_checked_keeps_disk_untouched_on_rejection_and_rejects_concurrent_edit() {
+    let temp = temp_dir();
+    let missing = temp.path().join("missing/config.toml");
+    let err = save_preference_checked(
+        &missing,
+        "sessions.archive_after_days",
+        0.into(),
+        |path, candidate| {
+            let loaded = load_user_from_str(path, candidate)?;
+            assert!(
+                loaded
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.key == "sessions.archive_after_days")
+            );
+            Err(ConfigError::new(
+                path,
+                "sessions.archive_after_days",
+                "must be positive",
+            ))
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err.key, "sessions.archive_after_days");
+    assert!(
+        !missing.exists(),
+        "invalid preference must not create missing config file"
+    );
+
+    let original = "model = 'local/a'\n[sessions]\narchive_after_days = 7\n";
+    let config_path = write(temp.path(), "existing/config.toml", original);
+    #[cfg(unix)]
+    let inode_before = {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(&config_path).unwrap().ino()
+    };
+    let rejected = save_preference_checked(
+        &config_path,
+        "sessions.archive_after_days",
+        0.into(),
+        |path, candidate| {
+            let loaded = load_user_from_str(path, candidate)?;
+            if loaded.diagnostics.iter().any(|d| {
+                d.reason == IgnoredReason::SectionFallback && d.key == "sessions.archive_after_days"
+            }) {
+                return Err(ConfigError::new(
+                    path,
+                    "sessions.archive_after_days",
+                    "invalid",
+                ));
+            }
+            Ok(())
+        },
+    );
+    assert!(rejected.is_err());
+    assert_eq!(fs::read_to_string(&config_path).unwrap(), original);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(
+            fs::metadata(&config_path).unwrap().ino(),
+            inode_before,
+            "rejected save must not rewrite or replace the file on disk"
+        );
+    }
+
+    let concurrent = "model = 'local/concurrent'\n[sessions]\narchive_after_days = 14\n";
+    let race_err = save_preference_checked(
+        &config_path,
+        "sessions.archive_after_days",
+        30.into(),
+        |path, candidate| {
+            load_user_from_str(path, candidate)?;
+            fs::write(path, concurrent).unwrap();
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert!(
+        race_err.message.contains("changed while saving"),
+        "{race_err}"
+    );
+    assert_eq!(
+        fs::read_to_string(&config_path).unwrap(),
+        concurrent,
+        "CAS check must preserve concurrent update"
+    );
+}

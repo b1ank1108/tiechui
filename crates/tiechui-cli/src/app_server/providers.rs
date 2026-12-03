@@ -299,39 +299,37 @@ const NUMBER_KEYS: [&str; 3] = [
 
 fn update(home: &Path, params: ConfigUpdateParams) -> Result<(), String> {
     let path = home.join("config.toml");
-    let original = match std::fs::read_to_string(&path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        read => Some(read.map_err(|e| e.to_string())?),
-    };
-    apply_preference(home, &path, params.key.as_str(), params.value)?;
-    let config = validate_updated_user_config(&path, params.key.as_str());
-    // Certificates are read only as clients are made.
-    let network = config.and_then(|config| config.network.apply(reqwest::Client::builder()));
-    network.map(drop).or_else(|error| {
-        match original {
-            Some(text) => std::fs::write(&path, text),
-            None => std::fs::remove_file(&path),
-        }
-        .map_err(|e| e.to_string())?;
-        Err(error)
-    })
+    apply_preference(home, &path, params.key.as_str(), params.value)
 }
 
-fn validate_updated_user_config(path: &Path, key: &str) -> Result<tiechui_config::Config, String> {
-    let paths = tiechui_config::ConfigPaths {
-        user: path.to_owned(),
-        project: None,
-    };
-    let loaded =
-        tiechui_config::load(&paths, false, &toml::Table::new()).map_err(|e| e.to_string())?;
+fn validate_candidate_user_config(
+    path: &Path,
+    candidate: &str,
+    key: &str,
+) -> Result<(), tiechui_config::ConfigError> {
+    let loaded = tiechui_config::load_user_from_str(path, candidate)?;
     let section = key.split('.').next().unwrap_or(key);
     if let Some(diagnostic) = loaded.diagnostics.iter().find(|d| {
         d.reason == tiechui_config::IgnoredReason::SectionFallback
             && (d.key == key || d.key.split('.').next() == Some(section))
     }) {
-        return Err(diagnostic.to_string());
+        let message = diagnostic
+            .detail
+            .clone()
+            .unwrap_or_else(|| format!("{:?}", diagnostic.reason));
+        return Err(tiechui_config::ConfigError::new(
+            path,
+            diagnostic.key.clone(),
+            message,
+        ));
     }
-    Ok(loaded.config)
+    // Certificates are read only as clients are made.
+    loaded
+        .config
+        .network
+        .apply(reqwest::Client::builder())
+        .map(drop)
+        .map_err(|error| tiechui_config::ConfigError::new(path, "network", error))
 }
 
 fn declared_model(home: &Path, key: &str, model: &str) -> Result<(), String> {
@@ -351,7 +349,10 @@ fn declared_model(home: &Path, key: &str, model: &str) -> Result<(), String> {
 
 fn apply_preference(home: &Path, path: &Path, key: &str, value: Value) -> Result<(), String> {
     if value.is_null() && OPTIONAL.contains(&key) {
-        return tiechui_config::remove_preference(path, key).map_err(|e| e.to_string());
+        return tiechui_config::remove_preference_checked(path, key, |path, candidate| {
+            validate_candidate_user_config(path, candidate, key)
+        })
+        .map_err(|e| e.to_string());
     }
     if save_string_preference(home, path, key, &value)? {
         return Ok(());
@@ -360,7 +361,12 @@ fn apply_preference(home: &Path, path: &Path, key: &str, value: Value) -> Result
 }
 
 fn save_scalar_preference(path: &Path, key: &str, value: Value) -> Result<(), String> {
-    let save = |val| tiechui_config::save_preference(path, key, val).map_err(|e| e.to_string());
+    let save = |val| {
+        tiechui_config::save_preference_checked(path, key, val, |path, candidate| {
+            validate_candidate_user_config(path, candidate, key)
+        })
+        .map_err(|e| e.to_string())
+    };
     if key == "thinking" {
         let level: ThinkingLevel = serde_json::from_value(value).map_err(|e| e.to_string())?;
         return save(convert::<String>(level).into());
@@ -412,7 +418,10 @@ fn save_string_preference(
             Err(error)
         };
     }
-    tiechui_config::save_preference(path, key, text.into()).map_err(|e| e.to_string())?;
+    tiechui_config::save_preference_checked(path, key, text.into(), |path, candidate| {
+        validate_candidate_user_config(path, candidate, key)
+    })
+    .map_err(|e| e.to_string())?;
     Ok(true)
 }
 
@@ -438,4 +447,70 @@ pub(super) fn convert<T: DeserializeOwned>(from: impl Serialize) -> T {
     serde_json::to_value(from)
         .and_then(serde_json::from_value)
         .expect("the same name on both sides")
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_update_rejects_invalid_values_in_memory_without_touching_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let config_path = home.join("config.toml");
+
+        let err = update(
+            home,
+            ConfigUpdateParams {
+                key: "sessions.archive_after_days".into(),
+                value: serde_json::json!(0),
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("sessions.archive_after_days"), "{err}");
+        assert!(
+            !config_path.exists(),
+            "invalid update must not create config.toml"
+        );
+
+        let initial = "model = \"mock/alpha\"\n[sessions]\narchive_after_days = 14\n";
+        std::fs::write(&config_path, initial).unwrap();
+        #[cfg(unix)]
+        let inode_before = {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(&config_path).unwrap().ino()
+        };
+
+        for (key, value) in [
+            ("sessions.archive_after_days", serde_json::json!(0)),
+            (
+                "network.ca_cert",
+                serde_json::json!(home.join("does-not-exist.pem").display().to_string()),
+            ),
+            ("worktrees.auto_clean_idle_days", serde_json::json!(9999)),
+        ] {
+            assert!(
+                update(
+                    home,
+                    ConfigUpdateParams {
+                        key: key.into(),
+                        value,
+                    },
+                )
+                .is_err(),
+                "expected rejection for {key}"
+            );
+            assert_eq!(std::fs::read_to_string(&config_path).unwrap(), initial);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                assert_eq!(
+                    std::fs::metadata(&config_path).unwrap().ino(),
+                    inode_before,
+                    "invalid {key} update must never rewrite disk file"
+                );
+            }
+        }
+    }
 }

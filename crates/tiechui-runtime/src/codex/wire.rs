@@ -175,18 +175,44 @@ pub struct TurnError {
     pub additional_details: Option<String>,
 }
 
+fn parse_non_negative_i64(value: &Value) -> Option<i64> {
+    value.as_i64().filter(|&n| n >= 0)
+}
+
+fn parse_u64(value: &Value) -> Option<u64> {
+    value.as_u64()
+}
+
+fn deserialize_tolerant_i64<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    Ok(value.as_ref().and_then(parse_non_negative_i64))
+}
+
+fn deserialize_tolerant_u64<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    Ok(value.as_ref().and_then(parse_u64))
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ItemTiming {
+    #[serde(deserialize_with = "deserialize_tolerant_i64")]
     pub started_at_ms: Option<i64>,
+    #[serde(deserialize_with = "deserialize_tolerant_i64")]
     pub completed_at_ms: Option<i64>,
 }
 
 impl ItemTiming {
     pub fn from_value(item: &Value) -> Self {
         Self {
-            started_at_ms: item["startedAtMs"].as_i64(),
-            completed_at_ms: item["completedAtMs"].as_i64(),
+            started_at_ms: parse_non_negative_i64(&item["startedAtMs"]),
+            completed_at_ms: parse_non_negative_i64(&item["completedAtMs"]),
         }
     }
 
@@ -210,10 +236,12 @@ impl ItemTiming {
 #[serde(rename_all = "camelCase")]
 pub struct ItemNotification {
     pub thread_id: String,
+    #[serde(default)]
+    pub turn_id: Option<String>,
     pub item: Value,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_tolerant_i64")]
     pub started_at_ms: Option<i64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_tolerant_i64")]
     pub completed_at_ms: Option<i64>,
 }
 
@@ -283,6 +311,12 @@ pub struct Status {
     pub kind: String,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadClosedNotification {
+    pub thread_id: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpStartupStatusNotification {
@@ -291,7 +325,7 @@ pub struct McpStartupStatusNotification {
     pub name: String,
     #[serde(default)]
     pub status: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_tolerant_u64")]
     pub duration_ms: Option<u64>,
     #[serde(default)]
     pub error: Option<String>,
@@ -327,7 +361,7 @@ pub struct CommandItem {
     pub exit_code: Option<i64>,
     #[serde(default)]
     pub status: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_tolerant_u64")]
     pub duration_ms: Option<u64>,
     #[serde(flatten)]
     pub timing: ItemTiming,

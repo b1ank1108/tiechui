@@ -840,6 +840,43 @@ fn doctor_flags_degraded_non_security_config_sections_and_passes_valid_config() 
     );
 }
 
+#[test]
+fn doctor_reports_mixed_strict_error_with_field_path_and_fallback_diagnostics() {
+    let root = tempfile::tempdir().unwrap();
+    let debug = root.path().join("target/debug");
+    fs::create_dir_all(&debug).unwrap();
+    let binary = debug.join("chui");
+    fs::hard_link(env!("CARGO_BIN_EXE_chui"), &binary).unwrap();
+    let profile = root.path().join("profile");
+    make_dir_0700(&profile);
+
+    let config = profile.join("config.toml");
+    fs::write(
+        &config,
+        "[tui]\nthemex = \"dark\"\n[compaction.search]\ndefault_limit = 0\n[[permissions.rules]]\nsurface = \"path_wrote\"\npattern = \"*\"\naction = \"allow\"\n",
+    )
+    .unwrap();
+    let (code, mixed_out) = run_doctor_profile(&binary, &profile);
+    assert_eq!(code, Some(2), "{mixed_out}");
+    assert!(mixed_out.contains("tui.themex"), "{mixed_out}");
+    assert!(
+        mixed_out.contains("compaction.search.default_limit"),
+        "{mixed_out}"
+    );
+    assert!(
+        mixed_out.contains("invalid config schema (permissions.rules[0].surface:"),
+        "{mixed_out}"
+    );
+
+    fs::write(&config, "model = \"mock/a\"\n[broken\n").unwrap();
+    let (code, syntax_out) = run_doctor_profile(&binary, &profile);
+    assert_eq!(code, Some(2), "{syntax_out}");
+    assert!(
+        syntax_out.contains("invalid config schema (line 2, column"),
+        "{syntax_out}"
+    );
+}
+
 fn walk(path: &Path) -> Vec<(std::path::PathBuf, Vec<u8>, u32)> {
     let mut result = vec![];
     for entry in fs::read_dir(path).unwrap() {

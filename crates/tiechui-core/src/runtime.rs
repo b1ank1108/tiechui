@@ -205,27 +205,47 @@ impl SessionActor {
         format!("Wrapped up tool loop after reaching session.max_tool_steps ({limit}/{limit}).")
     }
 
+    pub(super) fn budget_wrap_up_failure_reason(limit: u64, error: &str) -> String {
+        format!(
+            "Stopped tool loop after reaching session.max_tool_steps ({limit}/{limit}); wrap-up request failed: {error}"
+        )
+    }
+
+    pub(super) fn steps_budget_exceeded(&self, tool_steps: u64) -> Option<String> {
+        let limit = self.config.session.max_tool_steps?;
+        (tool_steps >= limit).then(|| {
+            format!(
+                "Stopped tool loop after reaching session.max_tool_steps ({tool_steps}/{limit})."
+            )
+        })
+    }
+
+    pub(super) fn duration_budget_exceeded(
+        &self,
+        turn_started: std::time::Instant,
+    ) -> Option<String> {
+        let limit_sec = self.config.session.max_turn_duration_sec?;
+        let expired = self
+            .turn_deadline
+            .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
+            || turn_started.elapsed() >= std::time::Duration::from_secs(limit_sec);
+        if expired {
+            let elapsed = turn_started.elapsed().as_secs().max(limit_sec);
+            Some(format!(
+                "Stopped tool loop after reaching session.max_turn_duration_sec ({elapsed}s/{limit_sec}s)."
+            ))
+        } else {
+            None
+        }
+    }
+
     pub(super) fn budget_exceeded(
         &self,
         tool_steps: u64,
         turn_started: std::time::Instant,
     ) -> Option<String> {
-        if let Some(limit) = self.config.session.max_tool_steps
-            && tool_steps >= limit
-        {
-            return Some(format!(
-                "Stopped tool loop after reaching session.max_tool_steps ({tool_steps}/{limit})."
-            ));
-        }
-        if let Some(limit_sec) = self.config.session.max_turn_duration_sec
-            && turn_started.elapsed() >= std::time::Duration::from_secs(limit_sec)
-        {
-            let elapsed = turn_started.elapsed().as_secs();
-            return Some(format!(
-                "Stopped tool loop after reaching session.max_turn_duration_sec ({elapsed}s/{limit_sec}s)."
-            ));
-        }
-        None
+        self.steps_budget_exceeded(tool_steps)
+            .or_else(|| self.duration_budget_exceeded(turn_started))
     }
 
     async fn notify_budget_extension(

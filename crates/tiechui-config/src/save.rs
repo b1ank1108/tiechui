@@ -14,7 +14,18 @@ use crate::{
 
 /// Edit one dotted TOML key, retaining surrounding comments and unrelated formatting.
 /// Quoted key segments are supported. Configuration validation happens when loading.
-pub fn save_preference(path: &Path, key: &str, mut value: Value) -> Result<(), ConfigError> {
+pub fn save_preference(path: &Path, key: &str, value: Value) -> Result<(), ConfigError> {
+    save_preference_checked(path, key, value, |_, _| Ok(()))
+}
+
+/// Like [`save_preference`], but runs `check` on the candidate TOML text in memory before
+/// persisting atomically via CAS replacement. On validation error the file on disk is untouched.
+pub fn save_preference_checked(
+    path: &Path,
+    key: &str,
+    mut value: Value,
+    check: impl FnOnce(&Path, &str) -> Result<(), ConfigError>,
+) -> Result<(), ConfigError> {
     if key == "worktrees.post_create_script" {
         return Err(ConfigError::new(
             path,
@@ -27,7 +38,7 @@ pub fn save_preference(path: &Path, key: &str, mut value: Value) -> Result<(), C
     {
         match crate::normalize_terminal_shell(Some(raw)) {
             Some(normalized) => value = Value::from(normalized),
-            None => return remove_preference(path, key),
+            None => return remove_preference_checked(path, key, check),
         }
     }
     let mut force_private = false;
@@ -39,7 +50,7 @@ pub fn save_preference(path: &Path, key: &str, mut value: Value) -> Result<(), C
                 force_private = crate::proxy_has_credentials(&normalized);
                 value = Value::from(normalized);
             }
-            Ok(None) => return remove_preference(path, key),
+            Ok(None) => return remove_preference_checked(path, key, check),
             Err(message) => return Err(ConfigError::new(path, "network", message)),
         }
     }
@@ -65,11 +76,22 @@ pub fn save_preference(path: &Path, key: &str, mut value: Value) -> Result<(), C
             .map_err(|message| ConfigError::new(path, key, message))?;
         preserve_unchanged_text(text, &document.to_string())
     };
+    check(path, &rendered)?;
     replace_with_mode(path, key, original, &rendered, force_private)
 }
 
 /// Removes one dotted TOML key, retaining surrounding comments and unrelated formatting.
 pub fn remove_preference(path: &Path, key: &str) -> Result<(), ConfigError> {
+    remove_preference_checked(path, key, |_, _| Ok(()))
+}
+
+/// Like [`remove_preference`], but runs `check` on the candidate TOML text in memory before
+/// persisting atomically via CAS replacement. On validation error the file on disk is untouched.
+pub fn remove_preference_checked(
+    path: &Path,
+    key: &str,
+    check: impl FnOnce(&Path, &str) -> Result<(), ConfigError>,
+) -> Result<(), ConfigError> {
     let original = read_optional(path)?;
     let text = original.as_deref().unwrap_or("");
     let mut document: DocumentMut = text
@@ -85,9 +107,11 @@ pub fn remove_preference(path: &Path, key: &str) -> Result<(), ConfigError> {
         .and_then(Item::as_table_like_mut)
         .and_then(|table| table.remove(last.get()));
     if removed.is_none() {
+        check(path, text)?;
         return Ok(());
     }
     let rendered = preserve_unchanged_text(text, &document.to_string());
+    check(path, &rendered)?;
     replace(path, key, original, &rendered)
 }
 

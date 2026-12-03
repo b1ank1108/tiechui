@@ -11,16 +11,27 @@ use super::{
 use crate::agents::{self, ScopedItemId};
 use crate::backend::{BackendEvent, BackendItem, ChildOf, ScopedKnownItem, SubagentUpdate};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum SummarySource {
+    None = 0,
+    ActivityFallback = 1,
+    CachedSendMessage = 2,
+    CollabAgentsStates = 3,
+    TurnAgentsStates = 4,
+    TurnSendMessage = 5,
+    AgentMessage = 6,
+}
+
 pub struct Agent {
     parent_thread_id: String,
     parent_call_id: ItemId,
     name: Option<String>,
     state: SubagentState,
     message: Option<String>,
-    message_from_fallback: bool,
-    turn_send_to_parent: Option<String>,
-    turn_send_any: Option<String>,
-    turn_state_message: Option<String>,
+    message_source: SummarySource,
+    active_turn_id: Option<String>,
+    completed_turns: u64,
+    turn_send_to_parent: Option<(Option<String>, String)>,
 }
 
 impl Agent {
@@ -30,55 +41,125 @@ impl Agent {
 
     fn clear_turn_fallbacks(&mut self) {
         self.turn_send_to_parent = None;
-        self.turn_send_any = None;
-        self.turn_state_message = None;
     }
 
-    fn record_send_message(&mut self, item: &Value, text: String) {
-        if targets_thread(item, &self.parent_thread_id) {
-            self.turn_send_to_parent = Some(text.clone());
+    fn matches_active_turn(&self, turn_id: Option<&str>) -> bool {
+        match (self.active_turn_id.as_deref(), turn_id) {
+            (Some(active), Some(given)) => active == given,
+            _ => true,
         }
-        self.turn_send_any = Some(text);
     }
 
-    fn turn_fallback_message(&self) -> Option<String> {
-        self.turn_send_to_parent
-            .clone()
-            .or_else(|| self.turn_send_any.clone())
-            .or_else(|| self.turn_state_message.clone())
+    fn record_send_message(&mut self, turn_id: Option<&str>, item: &Value, text: String) {
+        if !self.running()
+            || !self.matches_active_turn(turn_id)
+            || !targets_thread(item, &self.parent_thread_id)
+        {
+            return;
+        }
+        let scoped_turn = turn_id
+            .map(str::to_owned)
+            .or_else(|| self.active_turn_id.clone());
+        self.turn_send_to_parent = Some((scoped_turn, text));
     }
 
-    fn takes_message(&self, message: &Option<String>, from_fallback: bool) -> bool {
-        message.is_some()
-            && *message != self.message
-            && (self.running()
-                || self.message.is_none()
-                || (!from_fallback && self.message_from_fallback))
+    fn turn_send_for(&self, turn_id: Option<&str>) -> Option<String> {
+        let (cached_turn, text) = self.turn_send_to_parent.as_ref()?;
+        if let (Some(cached), Some(expected)) = (cached_turn.as_deref(), turn_id)
+            && cached != expected
+        {
+            return None;
+        }
+        Some(text.clone())
+    }
+
+    fn takes_message(&self, message: &Option<String>, source: SummarySource) -> bool {
+        let Some(next) = message else {
+            return false;
+        };
+        if self.message.as_deref() == Some(next.as_str()) {
+            return false;
+        }
+        self.running() || self.message.is_none() || source > self.message_source
     }
 
     fn transition(
         &mut self,
         state: SubagentState,
         message: Option<String>,
-        from_fallback: bool,
+        source: SummarySource,
     ) -> bool {
-        let new_message = self.takes_message(&message, from_fallback);
-        if self.state == state && !new_message {
-            return false;
-        }
-        let restarting = !self.running() && state == SubagentState::Running;
-        self.state = state;
         if state == SubagentState::Running {
+            if self.state == SubagentState::Running {
+                return false;
+            }
+            let restarting = !self.running();
+            self.state = SubagentState::Running;
             self.message = None;
-            self.message_from_fallback = false;
+            self.message_source = SummarySource::None;
             if restarting {
                 self.clear_turn_fallbacks();
             }
-        } else if new_message {
+            return true;
+        }
+        if state == SubagentState::Waiting {
+            if self.state == SubagentState::Waiting {
+                return false;
+            }
+            self.state = SubagentState::Waiting;
+            return true;
+        }
+        if !self.running() && self.state != state {
+            return false;
+        }
+        let new_message = self.takes_message(&message, source);
+        if self.state == state {
+            if new_message {
+                self.message = message;
+                self.message_source = source;
+                return true;
+            }
+            if message.is_some() && message == self.message && source > self.message_source {
+                self.message_source = source;
+            }
+            return false;
+        }
+        self.state = state;
+        if message.is_some() {
             self.message = message;
-            self.message_from_fallback = from_fallback;
+            self.message_source = source;
+        } else {
+            self.message = None;
+            self.message_source = SummarySource::None;
         }
         true
+    }
+
+    fn settle_turn(
+        &mut self,
+        state: SubagentState,
+        message: Option<String>,
+        source: SummarySource,
+    ) -> bool {
+        if self.state != state {
+            self.state = state;
+            self.message_source = if message.is_some() {
+                source
+            } else {
+                SummarySource::None
+            };
+            self.message = message;
+            return true;
+        }
+        if self.takes_message(&message, source) {
+            self.message = message;
+            self.message_source = source;
+            return true;
+        }
+        if message.is_some() && message == self.message && source > self.message_source {
+            self.message_source = source;
+        }
+        false
     }
 }
 
@@ -120,62 +201,55 @@ fn turn_agent_message(items: &[Value]) -> Option<String> {
         .find_map(|item| non_empty_str(&item["text"]))
 }
 
-fn turn_send_message(
-    items: &[Value],
-    thread: &str,
-    parent: &str,
-) -> (Option<String>, Option<String>) {
-    let mut to_parent = None;
-    let mut any = None;
-    for item in items.iter().rev() {
-        let Some(text) = completed_send_message(item, thread) else {
-            continue;
-        };
-        if any.is_none() {
-            any = Some(text.clone());
-        }
-        if targets_thread(item, parent) {
-            to_parent = Some(text);
-            break;
-        }
-    }
-    (to_parent, any)
+fn turn_send_message_to_parent(items: &[Value], thread: &str, parent: &str) -> Option<String> {
+    items.iter().rev().find_map(|item| {
+        let text = completed_send_message(item, thread)?;
+        targets_thread(item, parent).then_some(text)
+    })
 }
 
-fn turn_agent_state_message(items: &[Value], thread: &str) -> Option<String> {
+fn turn_terminal_agent_state_message(
+    items: &[Value],
+    thread: &str,
+    expected_state: SubagentState,
+) -> Option<String> {
     items
         .iter()
         .rev()
         .filter(|item| item["type"] == "collabAgentToolCall")
         .find_map(|item| {
-            item["agentsStates"]
-                .get(thread)
-                .and_then(|state| non_empty_str(&state["message"]))
+            let entry = item["agentsStates"].get(thread)?;
+            let entry_state = entry["status"].as_str().and_then(state_of)?;
+            (entry_state == expected_state)
+                .then(|| non_empty_str(&entry["message"]))
+                .flatten()
         })
 }
 
 fn resolve_turn_summary(
     agent: &Agent,
     thread: &str,
+    turn_id: &str,
     state: SubagentState,
     items: &[Value],
-) -> (Option<String>, bool) {
+) -> (Option<String>, SummarySource) {
     if let Some(message) = turn_agent_message(items) {
-        return (Some(message), false);
+        return (Some(message), SummarySource::AgentMessage);
     }
-    if state == SubagentState::Completed {
-        let (to_parent, any) = turn_send_message(items, thread, &agent.parent_thread_id);
-        if let Some(message) = to_parent
-            .or_else(|| agent.turn_send_to_parent.clone())
-            .or(any)
-            .or_else(|| agent.turn_send_any.clone())
-        {
-            return (Some(message), true);
-        }
+    if state == SubagentState::Completed
+        && let Some(message) = turn_send_message_to_parent(items, thread, &agent.parent_thread_id)
+    {
+        return (Some(message), SummarySource::TurnSendMessage);
     }
-    let from_state =
-        turn_agent_state_message(items, thread).or_else(|| agent.turn_state_message.clone());
-    (from_state, true)
+    if let Some(message) = turn_terminal_agent_state_message(items, thread, state) {
+        return (Some(message), SummarySource::TurnAgentsStates);
+    }
+    if state == SubagentState::Completed
+        && let Some(message) = agent.turn_send_for(Some(turn_id))
+    {
+        return (Some(message), SummarySource::CachedSendMessage);
+    }
+    (None, SummarySource::None)
 }
 
 fn snake(camel: &str) -> String {
@@ -325,6 +399,7 @@ impl Translator {
     pub(super) async fn child_item(
         &mut self,
         thread: &str,
+        turn_id: Option<&str>,
         item: &Value,
         timing: ItemTiming,
         started: bool,
@@ -346,7 +421,7 @@ impl Translator {
             }
             _ => self.child_tool_done(thread, kind, item, timing).await,
         };
-        ok && self.collab_effects(thread, item).await
+        ok && self.collab_effects(thread, turn_id, item, started).await
     }
 
     async fn child_text(&mut self, thread: &str, kind: &str, item: &Value) -> bool {
@@ -471,45 +546,60 @@ impl Translator {
             return true;
         };
         let path = item["agentPath"].as_str().unwrap_or_default();
-        match item["kind"].as_str().unwrap_or_default() {
-            "started" => {
-                if self.agents.contains_key(agent) {
-                    return true;
-                }
-                let stub = ToolStub {
-                    id: id.to_owned(),
-                    name: "spawn_agent".into(),
-                    arguments: json!({"agent": path}),
-                };
-                if !self
-                    .complete_call_in(sender, stub, &format!("Started {path}"))
-                    .await
-                {
-                    return false;
-                }
-                let name = path.rsplit('/').next().filter(|name| !name.is_empty());
-                self.register_agent(sender, agent, id, name).await
+        let kind = item["kind"].as_str().unwrap_or_default();
+        if kind == "started" {
+            if self.agents.contains_key(agent) {
+                return true;
             }
+            let stub = ToolStub {
+                id: id.to_owned(),
+                name: "spawn_agent".into(),
+                arguments: json!({"agent": path}),
+            };
+            if !self
+                .complete_call_in(sender, stub, &format!("Started {path}"))
+                .await
+            {
+                return false;
+            }
+            let name = path.rsplit('/').next().filter(|name| !name.is_empty());
+            return self.register_agent(sender, agent, id, name).await;
+        }
+        let Some(existing) = self.agents.get(agent) else {
+            return true;
+        };
+        if sender != existing.parent_thread_id && sender != agent {
+            return true;
+        }
+        match kind {
             "completed" => {
-                let fallback = self
-                    .agents
-                    .get(agent)
-                    .and_then(Agent::turn_fallback_message);
-                self.set_state(agent, SubagentState::Completed, fallback, true)
+                let fallback = existing.turn_send_for(existing.active_turn_id.as_deref());
+                let source = if fallback.is_some() {
+                    SummarySource::ActivityFallback
+                } else {
+                    SummarySource::None
+                };
+                self.set_state(agent, SubagentState::Completed, fallback, source)
                     .await
             }
             "interrupted" => {
-                self.set_state(agent, SubagentState::Interrupted, None, false)
+                self.set_state(agent, SubagentState::Interrupted, None, SummarySource::None)
                     .await
             }
             _ => {
-                self.set_state(agent, SubagentState::Running, None, false)
+                self.set_state(agent, SubagentState::Running, None, SummarySource::None)
                     .await
             }
         }
     }
 
-    pub(super) async fn collab_effects(&mut self, thread: &str, item: &Value) -> bool {
+    pub(super) async fn collab_effects(
+        &mut self,
+        thread: &str,
+        turn_id: Option<&str>,
+        item: &Value,
+        started: bool,
+    ) -> bool {
         if item["type"] != "collabAgentToolCall" {
             return true;
         }
@@ -523,34 +613,63 @@ impl Translator {
                 }
             }
         }
-        self.record_collab_send_message(thread, item);
-        self.apply_agents_states(item).await
+        if started {
+            return true;
+        }
+        self.record_collab_send_message(thread, turn_id, item);
+        self.apply_agents_states(thread, turn_id, item).await
     }
 
-    async fn apply_agents_states(&mut self, item: &Value) -> bool {
+    async fn apply_agents_states(
+        &mut self,
+        source_thread: &str,
+        turn_id: Option<&str>,
+        item: &Value,
+    ) -> bool {
+        if let Some(sender) = item["senderThreadId"].as_str()
+            && sender != source_thread
+        {
+            return true;
+        }
         for (agent_id, state) in item["agentsStates"].as_object().into_iter().flatten() {
-            let message = non_empty_str(&state["message"]);
-            if let Some(text) = &message
-                && let Some(agent) = self.agents.get_mut(agent_id)
-            {
-                agent.turn_state_message = Some(text.clone());
-            }
             let Some(next) = state["status"].as_str().and_then(state_of) else {
                 continue;
             };
-            if !self.set_state(agent_id, next, message, true).await {
+            let allowed = self.agents.get(agent_id).is_some_and(|agent| {
+                let valid_source =
+                    source_thread == agent.parent_thread_id || source_thread == agent_id;
+                if !valid_source {
+                    return false;
+                }
+                if source_thread == agent_id && !agent.matches_active_turn(turn_id) {
+                    return false;
+                }
+                if source_thread != agent_id && agent.running() && agent.completed_turns > 0 {
+                    return false;
+                }
+                agent.running() || agent.state == next
+            });
+            if !allowed {
+                continue;
+            }
+            let message = non_empty_str(&state["message"]);
+            let source = if message.is_some() {
+                SummarySource::CollabAgentsStates
+            } else {
+                SummarySource::None
+            };
+            if !self.set_state(agent_id, next, message, source).await {
                 return false;
             }
         }
         true
     }
 
-    fn record_collab_send_message(&mut self, thread: &str, item: &Value) {
-        let sender = item["senderThreadId"].as_str().unwrap_or(thread);
-        if let Some(text) = completed_send_message(item, sender)
-            && let Some(agent) = self.agents.get_mut(sender)
+    fn record_collab_send_message(&mut self, thread: &str, turn_id: Option<&str>, item: &Value) {
+        if let Some(text) = completed_send_message(item, thread)
+            && let Some(agent) = self.agents.get_mut(thread)
         {
-            agent.record_send_message(item, text);
+            agent.record_send_message(turn_id, item, text);
         }
     }
 
@@ -574,10 +693,10 @@ impl Translator {
                 name: name.clone(),
                 state: SubagentState::Running,
                 message: None,
-                message_from_fallback: false,
+                message_source: SummarySource::None,
+                active_turn_id: None,
+                completed_turns: 0,
                 turn_send_to_parent: None,
-                turn_send_any: None,
-                turn_state_message: None,
             },
         );
         self.note_derived();
@@ -592,24 +711,15 @@ impl Translator {
             .await
     }
 
-    async fn set_state(
-        &mut self,
-        thread: &str,
-        state: SubagentState,
-        message: Option<String>,
-        from_fallback: bool,
-    ) -> bool {
-        let Some(agent) = self.agents.get_mut(thread) else {
+    async fn emit_agent_state(&mut self, thread: &str) -> bool {
+        let Some(agent) = self.agents.get(thread) else {
             return true;
         };
-        if !agent.transition(state, message, from_fallback) {
-            return true;
-        }
         let update = SubagentUpdate {
             agent_id: thread.to_owned(),
             parent_call_id: agent.parent_call_id.clone(),
             name: agent.name.clone(),
-            state,
+            state: agent.state,
             message: agent.message.clone(),
         };
         self.note_derived();
@@ -619,11 +729,44 @@ impl Translator {
             && self.maybe_idle().await
     }
 
-    pub(super) async fn agent_turn_started(&mut self, thread: &str) -> bool {
+    async fn set_state(
+        &mut self,
+        thread: &str,
+        state: SubagentState,
+        message: Option<String>,
+        source: SummarySource,
+    ) -> bool {
+        let Some(agent) = self.agents.get_mut(thread) else {
+            return true;
+        };
+        if !agent.transition(state, message, source) {
+            return true;
+        }
+        self.emit_agent_state(thread).await
+    }
+
+    async fn settle_turn_state(
+        &mut self,
+        thread: &str,
+        state: SubagentState,
+        message: Option<String>,
+        source: SummarySource,
+    ) -> bool {
+        let Some(agent) = self.agents.get_mut(thread) else {
+            return true;
+        };
+        if !agent.settle_turn(state, message, source) {
+            return true;
+        }
+        self.emit_agent_state(thread).await
+    }
+
+    pub(super) async fn agent_turn_started(&mut self, thread: &str, turn_id: &str) -> bool {
         if let Some(agent) = self.agents.get_mut(thread) {
+            agent.active_turn_id = Some(turn_id.to_owned());
             agent.clear_turn_fallbacks();
         }
-        self.set_state(thread, SubagentState::Running, None, false)
+        self.set_state(thread, SubagentState::Running, None, SummarySource::None)
             .await
     }
 
@@ -632,19 +775,59 @@ impl Translator {
             debug(&format!("dropped a turn/completed of thread {thread}"));
             return true;
         };
+        if agent
+            .active_turn_id
+            .as_deref()
+            .is_some_and(|active| active != turn.id)
+        {
+            debug(&format!(
+                "dropped stale turn/completed {} of thread {thread}",
+                turn.id
+            ));
+            return true;
+        }
         let state = state_of(&turn.status).unwrap_or(SubagentState::Completed);
-        let (message, from_fallback) = resolve_turn_summary(agent, thread, state, &turn.items);
+        let (message, source) = resolve_turn_summary(agent, thread, &turn.id, state, &turn.items);
+        if let Some(agent) = self.agents.get_mut(thread) {
+            agent.clear_turn_fallbacks();
+            agent.active_turn_id = None;
+            agent.completed_turns += 1;
+        }
         if !self.withdraw_approvals_of(Some(thread)).await {
             return false;
         }
         self.child_tools.retain(|id, _| !id.belongs_to(thread));
-        self.set_state(thread, state, message, from_fallback).await
+        self.settle_turn_state(thread, state, message, source).await
+    }
+
+    pub(super) async fn agent_thread_closed(&mut self, thread: &str) -> bool {
+        let Some(running) = self.agents.get(thread).map(Agent::running) else {
+            return true;
+        };
+        if !self.withdraw_approvals_of(Some(thread)).await {
+            return false;
+        }
+        self.child_tools.retain(|id, _| !id.belongs_to(thread));
+        if running
+            && !self
+                .set_state(
+                    thread,
+                    SubagentState::Interrupted,
+                    None,
+                    SummarySource::None,
+                )
+                .await
+        {
+            return false;
+        }
+        self.agents.remove(thread);
+        self.maybe_idle().await
     }
 
     pub(super) async fn agent_waits(&mut self, thread: &str) -> bool {
         match self.agents.get(thread) {
             Some(agent) if agent.state == SubagentState::Running => {
-                self.set_state(thread, SubagentState::Waiting, None, false)
+                self.set_state(thread, SubagentState::Waiting, None, SummarySource::None)
                     .await
             }
             _ => true,
@@ -663,7 +846,7 @@ impl Translator {
             .any(|pending| pending.thread == thread);
         if waiting && !open {
             return self
-                .set_state(thread, SubagentState::Running, None, false)
+                .set_state(thread, SubagentState::Running, None, SummarySource::None)
                 .await;
         }
         self.maybe_idle().await
@@ -938,7 +1121,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn v3_subagent_uses_non_terminal_agents_states_recorded_before_turn_completed() {
+    async fn non_terminal_agents_states_is_not_cached_and_does_not_leak_into_turn_completion() {
         let mut h = Harness::new();
         h.spawn_child(CHILD, "/root/worker").await;
         h.notify(
@@ -962,7 +1145,7 @@ mod tests {
         .await;
         let _ = h.drain();
         h.finish_child_turn("turn-c1", "completed", json!([])).await;
-        h.assert_single_child_update(SubagentState::Completed, Some("Interim state message"));
+        h.assert_single_child_update(SubagentState::Completed, None);
     }
 
     #[tokio::test]
@@ -1171,10 +1354,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn send_message_fallback_survives_mid_turn_approval_wait_and_falls_back_to_any_target() {
+    async fn parent_send_message_survives_mid_turn_approval_wait_and_peer_send_does_not_override_agents_states()
+     {
         let mut h = Harness::new();
         h.spawn_child(CHILD, "/root/worker").await;
-        h.send_message_item("send-peer", "completed", "thr-other", "Report sent to peer")
+        h.send_message_item("send-parent", "completed", ROOT, "Report sent to parent")
             .await;
         let approval_req = json!({
             "id": 99,
@@ -1197,6 +1381,387 @@ mod tests {
         .await;
         let _ = h.drain();
         h.finish_child_turn("turn-c1", "completed", json!([])).await;
-        h.assert_single_child_update(SubagentState::Completed, Some("Report sent to peer"));
+        h.assert_single_child_update(SubagentState::Completed, Some("Report sent to parent"));
+
+        let mut h2 = Harness::new();
+        h2.spawn_child(CHILD, "/root/worker").await;
+        h2.send_message_item(
+            "send-peer",
+            "completed",
+            "thr-peer",
+            "Asking peer for status",
+        )
+        .await;
+        let _ = h2.drain();
+        h2.finish_child_turn("turn-c1", "completed", json!([]))
+            .await;
+        h2.assert_single_child_update(SubagentState::Completed, None);
+        h2.notify(
+            "item/completed",
+            json!({
+                "threadId": ROOT,
+                "turnId": "turn-root",
+                "item": {
+                    "type": "collabAgentToolCall",
+                    "id": "wait-after-peer",
+                    "tool": "wait",
+                    "status": "completed",
+                    "senderThreadId": ROOT,
+                    "receiverThreadIds": [CHILD],
+                    "agentsStates": {
+                        CHILD: {"status": "completed", "message": "Authoritative completion summary"}
+                    }
+                }
+            }),
+        )
+        .await;
+        h2.assert_single_child_update(
+            SubagentState::Completed,
+            Some("Authoritative completion summary"),
+        );
+    }
+
+    #[tokio::test]
+    async fn authoritative_completion_snapshot_promotes_earlier_activity_fallback() {
+        let mut h = Harness::new();
+        h.spawn_child(CHILD, "/root/worker").await;
+        h.send_message_item("send-early", "completed", ROOT, "Early progress note")
+            .await;
+        let _ = h.drain();
+        h.notify(
+            "item/completed",
+            json!({
+                "threadId": ROOT,
+                "turnId": "turn-root",
+                "item": {
+                    "type": "subAgentActivity",
+                    "id": "activity-done-1",
+                    "kind": "completed",
+                    "agentThreadId": CHILD,
+                    "agentPath": "/root/worker"
+                }
+            }),
+        )
+        .await;
+        h.assert_single_child_update(SubagentState::Completed, Some("Early progress note"));
+
+        h.finish_child_turn(
+            "turn-c1",
+            "completed",
+            json!([
+                {
+                    "type": "collabAgentToolCall",
+                    "id": "wait-final",
+                    "tool": "wait",
+                    "status": "completed",
+                    "senderThreadId": ROOT,
+                    "receiverThreadIds": [CHILD],
+                    "agentsStates": {
+                        CHILD: {"status": "completed", "message": "Authoritative turn snapshot"}
+                    }
+                }
+            ]),
+        )
+        .await;
+        h.assert_single_child_update(
+            SubagentState::Completed,
+            Some("Authoritative turn snapshot"),
+        );
+
+        let mut h2 = Harness::new();
+        h2.spawn_child(CHILD, "/root/worker").await;
+        h2.send_message_item(
+            "send-early-2",
+            "completed",
+            ROOT,
+            "Speculative activity text",
+        )
+        .await;
+        let _ = h2.drain();
+        h2.notify(
+            "item/completed",
+            json!({
+                "threadId": ROOT,
+                "turnId": "turn-root",
+                "item": {
+                    "type": "subAgentActivity",
+                    "id": "activity-done-2",
+                    "kind": "completed",
+                    "agentThreadId": CHILD,
+                    "agentPath": "/root/worker"
+                }
+            }),
+        )
+        .await;
+        h2.assert_single_child_update(SubagentState::Completed, Some("Speculative activity text"));
+        h2.notify(
+            "item/completed",
+            json!({
+                "threadId": ROOT,
+                "turnId": "turn-root",
+                "item": {
+                    "type": "collabAgentToolCall",
+                    "id": "wait-parent-promote",
+                    "tool": "wait",
+                    "status": "completed",
+                    "senderThreadId": ROOT,
+                    "receiverThreadIds": [CHILD],
+                    "agentsStates": {
+                        CHILD: {"status": "completed", "message": "Parent wait snapshot"}
+                    }
+                }
+            }),
+        )
+        .await;
+        h2.assert_single_child_update(SubagentState::Completed, Some("Parent wait snapshot"));
+    }
+
+    #[tokio::test]
+    async fn multi_turn_isolation_blocks_stale_turn_items_spoofed_sender_and_old_parent_snapshot() {
+        let mut h = Harness::new();
+        h.spawn_child(CHILD, "/root/worker").await;
+        h.spawn_child("thr-sibling", "/root/sibling").await;
+
+        h.send_message_item("send-t1", "completed", ROOT, "Turn 1 report")
+            .await;
+        h.finish_child_turn("turn-c1", "completed", json!([])).await;
+        let t1 = h.subagent_updates(CHILD);
+        assert_eq!(t1.last().unwrap().message.as_deref(), Some("Turn 1 report"));
+        assert!(
+            h.translator.agents[CHILD].turn_send_to_parent.is_none(),
+            "turn/completed must clear per-turn fallback cache"
+        );
+
+        h.notify(
+            "turn/started",
+            json!({
+                "threadId": CHILD,
+                "turn": {"id": "turn-c2", "items": [], "status": "inProgress"}
+            }),
+        )
+        .await;
+        let _ = h.drain();
+
+        // Delayed Turn 1 parent snapshot while Turn 2 is running must not flip Turn 2 or leak.
+        h.notify(
+            "item/completed",
+            json!({
+                "threadId": ROOT,
+                "turnId": "turn-root",
+                "item": {
+                    "type": "collabAgentToolCall",
+                    "id": "stale-wait-t1",
+                    "tool": "wait",
+                    "status": "completed",
+                    "senderThreadId": ROOT,
+                    "receiverThreadIds": [CHILD],
+                    "agentsStates": {
+                        CHILD: {"status": "completed", "message": "Stale turn 1 snapshot"}
+                    }
+                }
+            }),
+        )
+        .await;
+        // Delayed Turn 1 item notification on CHILD with old turnId must be rejected.
+        h.notify(
+            "item/completed",
+            json!({
+                "threadId": CHILD,
+                "turnId": "turn-c1",
+                "item": {
+                    "type": "collabAgentToolCall",
+                    "id": "late-send-t1",
+                    "tool": "sendMessage",
+                    "status": "completed",
+                    "senderThreadId": CHILD,
+                    "receiverThreadIds": [ROOT],
+                    "prompt": "Late turn 1 sendMessage",
+                    "agentsStates": {}
+                }
+            }),
+        )
+        .await;
+        // Spoofed senderThreadId on sibling thread must not mutate CHILD.
+        h.notify(
+            "item/completed",
+            json!({
+                "threadId": "thr-sibling",
+                "turnId": "turn-c2",
+                "item": {
+                    "type": "collabAgentToolCall",
+                    "id": "spoofed-send",
+                    "tool": "sendMessage",
+                    "status": "completed",
+                    "senderThreadId": CHILD,
+                    "receiverThreadIds": [ROOT],
+                    "prompt": "Spoofed summary from sibling",
+                    "agentsStates": {
+                        CHILD: {"status": "completed", "message": "Spoofed state from sibling"}
+                    }
+                }
+            }),
+        )
+        .await;
+        assert!(h.subagent_updates(CHILD).is_empty());
+
+        h.finish_child_turn("turn-c2", "failed", json!([])).await;
+        h.assert_single_child_update(SubagentState::Failed, None);
+
+        // Even a late parent completed snapshot after Turn 2 failed must not overwrite Failed.
+        h.notify(
+            "item/completed",
+            json!({
+                "threadId": ROOT,
+                "turnId": "turn-root",
+                "item": {
+                    "type": "collabAgentToolCall",
+                    "id": "post-fail-stale-wait",
+                    "tool": "wait",
+                    "status": "completed",
+                    "senderThreadId": ROOT,
+                    "receiverThreadIds": [CHILD],
+                    "agentsStates": {
+                        CHILD: {"status": "completed", "message": "Stale completed after fail"}
+                    }
+                }
+            }),
+        )
+        .await;
+        assert!(h.subagent_updates(CHILD).is_empty());
+    }
+
+    #[tokio::test]
+    async fn thread_closed_cleans_up_agent_tracking_and_child_tools() {
+        let mut h = Harness::new();
+        h.spawn_child(CHILD, "/root/worker").await;
+        h.notify(
+            "item/started",
+            json!({
+                "threadId": CHILD,
+                "turnId": "turn-c1",
+                "item": {
+                    "type": "commandExecution",
+                    "id": "exec-open",
+                    "command": "sleep 10",
+                    "commandActions": [],
+                    "status": "inProgress"
+                }
+            }),
+        )
+        .await;
+        assert!(h.translator.agents.contains_key(CHILD));
+        assert!(
+            h.translator
+                .child_tools
+                .keys()
+                .any(|id| id.belongs_to(CHILD))
+        );
+        let _ = h.drain();
+
+        h.notify("thread/closed", json!({"threadId": CHILD})).await;
+        assert!(!h.translator.agents.contains_key(CHILD));
+        assert!(
+            !h.translator
+                .child_tools
+                .keys()
+                .any(|id| id.belongs_to(CHILD))
+        );
+        h.assert_single_child_update(SubagentState::Interrupted, None);
+    }
+
+    #[tokio::test]
+    async fn out_of_range_and_negative_telemetry_timestamps_preserve_command_result_and_mcp_status()
+    {
+        let mut h = Harness::new();
+        h.notify(
+            "item/started",
+            json!({
+                "threadId": ROOT,
+                "turnId": "turn-1",
+                "startedAtMs": 9_223_372_036_854_775_808_u64,
+                "item": {
+                    "type": "commandExecution",
+                    "id": "exec-overflow",
+                    "command": "echo resilient",
+                    "commandActions": [],
+                    "status": "inProgress",
+                    "startedAtMs": 9_223_372_036_854_775_808_u64
+                }
+            }),
+        )
+        .await;
+        h.notify(
+            "item/completed",
+            json!({
+                "threadId": ROOT,
+                "turnId": "turn-1",
+                "startedAtMs": 9_223_372_036_854_775_808_u64,
+                "completedAtMs": -10,
+                "item": {
+                    "type": "commandExecution",
+                    "id": "exec-overflow",
+                    "command": "echo resilient",
+                    "commandActions": [],
+                    "status": "completed",
+                    "exitCode": 0,
+                    "aggregatedOutput": "resilient output\n",
+                    "durationMs": -5,
+                    "startedAtMs": 9_223_372_036_854_775_808_u64,
+                    "completedAtMs": -10
+                }
+            }),
+        )
+        .await;
+        let events = h.drain();
+        let output = events
+            .into_iter()
+            .find_map(|event| match event {
+                BackendEvent::ItemCompleted(BackendItem::Root(KnownItem::ToolResult {
+                    output,
+                    is_error,
+                    ..
+                })) => {
+                    assert!(!is_error);
+                    Some(output)
+                }
+                _ => None,
+            })
+            .expect("command result must not be dropped by out-of-range telemetry");
+        assert!(
+            output["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("resilient output"),
+            "{output}"
+        );
+        assert!(
+            output["structured_content"]
+                .get("wall_time_seconds")
+                .is_none(),
+            "invalid timestamps should degrade to absent wall_time_seconds: {output}"
+        );
+
+        let parsed_mcp: crate::codex::wire::McpStartupStatusNotification =
+            serde_json::from_value(json!({
+                "threadId": ROOT,
+                "name": "neg_duration_srv",
+                "status": "ready",
+                "durationMs": -5
+            }))
+            .expect("negative durationMs must degrade to None");
+        assert_eq!(parsed_mcp.name, "neg_duration_srv");
+        assert_eq!(parsed_mcp.duration_ms, None);
+
+        h.notify(
+            "mcpServer/startupStatus/updated",
+            json!({
+                "threadId": ROOT,
+                "name": "neg_duration_srv",
+                "status": "ready",
+                "durationMs": -5
+            }),
+        )
+        .await;
+        assert!(h.drain().is_empty());
     }
 }

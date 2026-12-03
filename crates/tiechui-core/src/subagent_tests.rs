@@ -4313,3 +4313,86 @@ async fn subagent_frontmatter_max_tool_steps_overrides_parent_budget() {
     assert_eq!(record.tasks[0].output, "WIDER_SUMMARY");
     h2.stop().await;
 }
+
+#[tokio::test]
+async fn child_request_with_zero_max_tool_steps_settles_without_executing_tools() {
+    use tiechui_plugin_api::{ChildMode, ChildRequest, ChildRunner};
+
+    let root = tempfile::tempdir().unwrap();
+    let (req_tx, mut req_rx) = mpsc::unbounded_channel();
+    let provider: Arc<dyn ModelProvider> = Arc::new(FakeProvider {
+        scripts: Mutex::new(VecDeque::from([
+            invoke("write", json!({"path": "never.txt", "content": "nope"})),
+            answer("must not run"),
+        ])),
+        requests: req_tx,
+    });
+    let mut providers = BTreeMap::new();
+    providers.insert("fake".to_owned(), provider);
+    let runner = actors::Runner {
+        providers,
+        model: ModelRef {
+            provider: "fake".into(),
+            model: ModelId("fake/a".into()),
+        },
+        thinking: None,
+        session: tiechui_plugin_api::SessionBudgetConfig {
+            max_tool_steps: Some(5),
+            max_turn_duration_sec: None,
+        },
+        retry: Arc::new(BoundedRetry {
+            max_retries: 0,
+            ..Default::default()
+        }),
+        fork_snapshot: Arc::default(),
+        media_cache: Arc::new(media_retry::RejectedMediaCache::new(16)),
+    };
+    let mut child_registry = Registry::default();
+    tiechui_module_editing::EditingModule
+        .register(&mut child_registry, &ModuleConfig::default())
+        .unwrap();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let events_sink = events.clone();
+    runner
+        .run(
+            ChildRequest {
+                mode: ChildMode::Standard,
+                store_path: Some(root.path().join("child-zero.jsonl")),
+                cwd: root.path().to_path_buf(),
+                system: String::new(),
+                tools: None,
+                model: None,
+                thinking: None,
+                max_tool_steps: Some(0),
+                task: "try writing with zero budget".into(),
+                steer: None,
+            },
+            child_registry,
+            CancellationToken::new(),
+            Arc::new(move |event| events_sink.lock().unwrap().push(event)),
+        )
+        .await
+        .unwrap();
+
+    assert!(req_rx.try_recv().is_ok());
+    assert!(
+        req_rx.try_recv().is_err(),
+        "child must stop after zero budget"
+    );
+    assert!(
+        !root.path().join("never.txt").exists(),
+        "zero tool-step budget must reject first tool dispatch"
+    );
+    let seen = events.lock().unwrap();
+    assert!(
+        seen.iter().any(|e| matches!(
+            &e.event,
+            EventKind::Extension { name, data }
+                if name == "session.budget_exceeded"
+                    && data["reason"]
+                        .as_str()
+                        .is_some_and(|r| r.contains("session.max_tool_steps (0/0)"))
+        )),
+        "expected session.budget_exceeded (0/0) event"
+    );
+}
