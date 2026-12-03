@@ -22,15 +22,17 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 pub use load::{
-    ProjectPostCreate, load, load_providers, load_with_mandatory_modules,
-    project_post_create_script, providers_schema, schema,
+    ProjectPostCreate, UserConfigReport, diagnose_user_config, inspect_user_config, load,
+    load_providers, load_user_from_str, load_with_mandatory_modules, project_post_create_script,
+    providers_schema, schema,
 };
 pub use mcp::McpServerConfig;
 pub use paths::ConfigPaths;
 pub use permissions::{PermissionAction, PermissionMode, PermissionRule, PermissionsConfig};
 pub use save::{
-    add_provider, remove_mcp_server, remove_model, remove_preference, remove_provider,
-    save_mcp_server, save_model, save_preference, save_provider, save_status_line,
+    add_provider, remove_mcp_server, remove_model, remove_preference, remove_preference_checked,
+    remove_provider, save_mcp_server, save_model, save_preference, save_preference_checked,
+    save_provider, save_status_line,
 };
 pub use trust::{TrustEntry, TrustStore};
 
@@ -126,6 +128,8 @@ pub struct Config {
     pub session: SessionBudgetConfig,
     /// User configuration only.
     pub sessions: SessionsConfig,
+    /// User configuration only.
+    pub retention: RetentionConfig,
     /// User configuration only.
     pub skills: SkillsConfig,
     /// User configuration only.
@@ -622,6 +626,35 @@ pub struct SessionsConfig {
     pub archive_after_days: Option<u64>,
 }
 
+pub const DEFAULT_SUBAGENT_OUTPUT_MAX_DAYS: u32 = 30;
+pub const DEFAULT_SUBAGENT_OUTPUT_MAX_MB: u32 = 256;
+pub const MAX_RETENTION_DAYS: u32 = 3650;
+pub const MAX_RETENTION_MB: u32 = 102_400;
+
+/// User configuration only: automatic retention cleanup for local archive directories.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct RetentionConfig {
+    /// Enable automatic local archive retention sweeps in `chui app-server` (default: true).
+    pub enabled: bool,
+    /// Days after which unreferenced subagent output archives are removed (`0` disables age-based expiry; default: 30).
+    #[schemars(range(min = 0, max = 3650))]
+    pub subagent_output_max_days: u32,
+    /// Maximum total MiB kept for subagent output archives (`0` disables size-based eviction; default: 256).
+    #[schemars(range(min = 0, max = 102400))]
+    pub subagent_output_max_mb: u32,
+}
+
+impl Default for RetentionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            subagent_output_max_days: DEFAULT_SUBAGENT_OUTPUT_MAX_DAYS,
+            subagent_output_max_mb: DEFAULT_SUBAGENT_OUTPUT_MAX_MB,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct SkillsConfig {
@@ -1111,7 +1144,7 @@ pub struct ConfigError {
 }
 
 impl ConfigError {
-    pub(crate) fn new(
+    pub fn new(
         file: impl Into<PathBuf>,
         key: impl Into<String>,
         message: impl Into<String>,
@@ -1146,6 +1179,7 @@ pub enum IgnoredReason {
     ProjectPermissionsInvalid,
     UserOnly,
     ProjectOnly,
+    SectionFallback,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1153,6 +1187,65 @@ pub struct Diagnostic {
     pub file: PathBuf,
     pub key: String,
     pub reason: IgnoredReason,
+    pub detail: Option<String>,
+}
+
+impl Diagnostic {
+    pub(crate) fn ignored(
+        file: impl Into<PathBuf>,
+        key: impl Into<String>,
+        reason: IgnoredReason,
+    ) -> Self {
+        Self {
+            file: file.into(),
+            key: key.into(),
+            reason,
+            detail: None,
+        }
+    }
+
+    pub(crate) fn section_fallback(
+        file: impl Into<PathBuf>,
+        key: impl Into<String>,
+        section: &str,
+        message: &str,
+    ) -> Self {
+        Self {
+            file: file.into(),
+            key: key.into(),
+            reason: IgnoredReason::SectionFallback,
+            detail: Some(format!(
+                "section `{section}` fell back to defaults: {message}"
+            )),
+        }
+    }
+
+    pub fn to_json(&self) -> serde_json::Value {
+        let mut entry = serde_json::json!({
+            "path": self.file,
+            "key": self.key,
+            "reason": format!("{:?}", self.reason),
+        });
+        if let Some(detail) = &self.detail {
+            entry["detail"] = serde_json::json!(detail);
+        }
+        entry
+    }
+}
+
+impl fmt::Display for Diagnostic {
+    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.detail {
+            Some(detail) => write!(output, "{}: {}: {}", self.file.display(), self.key, detail),
+            None => write!(
+                output,
+                "{}: {}: {:?}",
+                self.file.display(),
+                self.key,
+                self.reason
+            ),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

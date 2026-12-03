@@ -3,10 +3,12 @@
 mod search;
 
 use std::collections::BTreeMap;
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use tiechui_plugin_api::{
-    Concurrency, Module, ModuleConfig, PresentationContext, Registry, Tool, ToolContext, ToolError,
-    ToolOutput, ToolPresentation, async_trait,
+    CancellationToken, Concurrency, Module, ModuleConfig, PresentationContext, Registry, Tool,
+    ToolContext, ToolError, ToolOutput, ToolPresentation, async_trait,
     model::{Content, ToolCall, ToolSpec},
     serde_json::{Value, json},
     tools::output::OutputAccumulator,
@@ -17,13 +19,8 @@ const CALL_DESCRIPTION: &str = "Call a tool from tool_search's list by its exact
 
 pub struct ToolSearchModule;
 
-impl Module for ToolSearchModule {
-    fn id(&self) -> &str {
-        "tool-search"
-    }
-
-    fn register(&self, registry: &mut Registry, _: &ModuleConfig) -> Result<(), ToolError> {
-        let state = Arc::new(State::default());
+impl ToolSearchModule {
+    fn register_with_state(registry: &mut Registry, state: Arc<State>) -> Result<(), ToolError> {
         registry.register_presentation(state.clone())?;
         registry.register_tool(Arc::new(SearchTool {
             spec: search_spec(),
@@ -33,63 +30,196 @@ impl Module for ToolSearchModule {
     }
 }
 
-#[derive(Clone)]
+impl Module for ToolSearchModule {
+    fn id(&self) -> &str {
+        "tool-search"
+    }
+
+    fn register(&self, registry: &mut Registry, _: &ModuleConfig) -> Result<(), ToolError> {
+        Self::register_with_state(registry, Arc::new(State::default()))
+    }
+}
+
 struct Candidate {
-    tool: Arc<dyn Tool>,
+    spec: ToolSpec,
     source: String,
 }
 
-#[derive(Clone, Default)]
-struct Snapshot {
-    enabled: bool,
-    candidates: Vec<Candidate>,
-    visible: Vec<ToolSpec>,
+#[derive(Default)]
+struct LazyCatalogIndex {
+    index: RwLock<Option<Arc<search::CatalogIndex>>>,
+}
+
+impl LazyCatalogIndex {
+    fn get_or_build(
+        &self,
+        snapshot: &Snapshot,
+        cancel: &CancellationToken,
+        #[cfg(test)] builds: &AtomicUsize,
+    ) -> Result<Arc<search::CatalogIndex>, ToolError> {
+        if let Some(index) = self
+            .index
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+        {
+            return Ok(Arc::clone(index));
+        }
+        let mut guard = self
+            .index
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(index) = guard.as_ref() {
+            return Ok(Arc::clone(index));
+        }
+        let deferred: Vec<_> = snapshot
+            .candidates
+            .iter()
+            .map(|candidate| &candidate.spec)
+            .collect();
+        let direct: Vec<_> = snapshot.direct.iter().collect();
+        let built = Arc::new(search::CatalogIndex::build(&deferred, &direct, cancel)?);
+        #[cfg(test)]
+        builds.fetch_add(1, Ordering::SeqCst);
+        *guard = Some(Arc::clone(&built));
+        Ok(built)
+    }
+
+    #[cfg(test)]
+    fn is_built(&self) -> bool {
+        self.index
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .is_some()
+    }
 }
 
 #[derive(Default)]
-struct State(RwLock<Snapshot>);
+struct Snapshot {
+    version: u64,
+    enabled: bool,
+    candidates: Vec<Candidate>,
+    direct: Vec<ToolSpec>,
+    visible: Vec<ToolSpec>,
+    index: Arc<LazyCatalogIndex>,
+}
+
+#[derive(Default)]
+struct State {
+    snapshot: RwLock<Arc<Snapshot>>,
+    #[cfg(test)]
+    index_builds: AtomicUsize,
+}
+
+impl State {
+    fn snapshot(&self) -> Arc<Snapshot> {
+        Arc::clone(
+            &self
+                .snapshot
+                .read()
+                .unwrap_or_else(|error| error.into_inner()),
+        )
+    }
+
+    fn index_for(
+        &self,
+        snapshot: &Snapshot,
+        cancel: &CancellationToken,
+    ) -> Result<Arc<search::CatalogIndex>, ToolError> {
+        snapshot.index.get_or_build(
+            snapshot,
+            cancel,
+            #[cfg(test)]
+            &self.index_builds,
+        )
+    }
+
+    #[cfg(test)]
+    fn index_build_count(&self) -> usize {
+        self.index_builds.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    fn has_cached_index(&self) -> bool {
+        self.snapshot().index.is_built()
+    }
+
+    #[cfg(test)]
+    fn snapshot_version(&self) -> u64 {
+        self.snapshot().version
+    }
+}
+
+fn same_catalog(prev: &Snapshot, candidates: &[Candidate], direct: &[ToolSpec]) -> bool {
+    prev.version > 0
+        && prev.candidates.len() == candidates.len()
+        && prev.direct.len() == direct.len()
+        && prev
+            .candidates
+            .iter()
+            .zip(candidates)
+            .all(|(a, b)| a.spec == b.spec)
+        && prev.direct == direct
+}
 
 impl ToolPresentation for State {
     fn present(&self, ctx: PresentationContext) -> Vec<ToolSpec> {
-        let candidates: Vec<_> = ctx
-            .tools
-            .iter()
-            .filter(|tool| tool.deferrable())
-            .map(|tool| Candidate {
-                source: tool.source().unwrap_or_else(|| "Tools".into()),
-                tool: tool.clone(),
-            })
-            .collect();
+        let mut candidates = Vec::new();
+        let mut direct = Vec::new();
+        let mut non_meta = Vec::new();
+        let mut has_search = false;
+        let mut has_call = false;
+        for tool in ctx.tools {
+            let spec = tool.spec().clone();
+            match spec.name.as_str() {
+                "tool_search" => has_search = true,
+                "call_tool" => has_call = true,
+                _ => {
+                    if tool.deferrable() {
+                        candidates.push(Candidate {
+                            source: tool.source().unwrap_or_else(|| "Tools".into()),
+                            spec: spec.clone(),
+                        });
+                    } else {
+                        direct.push(spec.clone());
+                    }
+                    non_meta.push(spec);
+                }
+            }
+        }
         let specs: Vec<_> = candidates
             .iter()
-            .map(|candidate| candidate.tool.spec().clone())
+            .map(|candidate| candidate.spec.clone())
             .collect();
         let threshold = if ctx.window == 0 {
             20_000
         } else {
             ctx.window / 10
         };
-        let enabled = (ctx.estimate_tools)(&specs) > threshold
-            && ["tool_search", "call_tool"]
-                .iter()
-                .all(|name| ctx.tools.iter().any(|tool| tool.spec().name == *name));
-        let mut visible: Vec<_> = ctx
-            .tools
-            .iter()
-            .filter(|tool| !matches!(tool.spec().name.as_str(), "tool_search" | "call_tool"))
-            .filter(|tool| !enabled || !tool.deferrable())
-            .map(|tool| tool.spec().clone())
-            .collect();
+        let enabled = (ctx.estimate_tools)(&specs) > threshold && has_search && has_call;
+        let mut visible = if enabled { direct.clone() } else { non_meta };
         if enabled {
             let mut search = search_spec();
             search.description.push_str(&catalog(&candidates));
             visible.extend([search, call_spec()]);
         }
-        *self.0.write().unwrap_or_else(|error| error.into_inner()) = Snapshot {
+        let mut guard = self
+            .snapshot
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        let (version, index) = if same_catalog(&guard, &candidates, &direct) {
+            (guard.version, Arc::clone(&guard.index))
+        } else {
+            (guard.version + 1, Arc::new(LazyCatalogIndex::default()))
+        };
+        *guard = Arc::new(Snapshot {
+            version,
             enabled,
             candidates,
+            direct,
             visible: visible.clone(),
-        };
+            index,
+        });
         visible
     }
 }
@@ -100,7 +230,7 @@ fn catalog(candidates: &[Candidate]) -> String {
         groups
             .entry(&candidate.source)
             .or_default()
-            .push(&candidate.tool.spec().name);
+            .push(&candidate.spec.name);
     }
     for names in groups.values_mut() {
         names.sort_unstable();
@@ -170,12 +300,7 @@ impl Tool for SearchTool {
         if ctx.cancel.is_cancelled() {
             return Err(ToolError("Operation aborted".into()));
         }
-        let snapshot = self
-            .state
-            .0
-            .read()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone();
+        let snapshot = self.state.snapshot();
         if !snapshot.enabled {
             return Ok(ToolOutput {
                 details: Some(json!({"found":[], "visible":[], "not_found":[]})),
@@ -194,9 +319,9 @@ impl Tool for SearchTool {
                     if let Some(candidate) = snapshot
                         .candidates
                         .iter()
-                        .find(|candidate| candidate.tool.spec().name == name)
+                        .find(|candidate| candidate.spec.name == name)
                     {
-                        if !found.contains(&candidate.tool.spec().name) {
+                        if !found.contains(&candidate.spec.name) {
                             found.push(name.to_owned());
                         }
                     } else if snapshot.visible.iter().any(|visible| visible.name == name) {
@@ -215,18 +340,8 @@ impl Tool for SearchTool {
                     .map_or(Some(5), Value::as_u64)
                     .filter(|limit| (1..=10).contains(limit))
                     .ok_or_else(|| ToolError("limit must be between 1 and 10".into()))?;
-                let deferred: Vec<_> = snapshot
-                    .candidates
-                    .iter()
-                    .map(|candidate| candidate.tool.spec())
-                    .collect();
-                let direct: Vec<_> = snapshot
-                    .visible
-                    .iter()
-                    .filter(|spec| !matches!(spec.name.as_str(), "tool_search" | "call_tool"))
-                    .collect();
-                found = search::rank(&deferred, query, limit as usize, &ctx.cancel)?;
-                visible = search::rank(&direct, query, limit as usize, &ctx.cancel)?;
+                let index = self.state.index_for(&snapshot, &ctx.cancel)?;
+                (found, visible) = index.search(query, limit as usize, &ctx.cancel)?;
             }
             _ => {
                 return Err(ToolError(
@@ -246,9 +361,9 @@ impl Tool for SearchTool {
             if let Some(candidate) = snapshot
                 .candidates
                 .iter()
-                .find(|candidate| candidate.tool.spec().name == *name)
+                .find(|candidate| candidate.spec.name == *name)
             {
-                let spec = candidate.tool.spec();
+                let spec = &candidate.spec;
                 text.push_str(&format!(
                     "\n\n{} ({})\n{}\n{}",
                     spec.name, candidate.source, spec.description, spec.input_schema

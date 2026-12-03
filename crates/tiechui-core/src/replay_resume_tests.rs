@@ -41,7 +41,7 @@ async fn context_inspection_preserves_http_request_bodies_on_both_wires() {
                 if inspect {
                     handle
                         .submissions
-                        .send(Submission {
+                        .send(Box::new(Submission {
                             id: SubmissionId("inspect".into()),
                             thread_id: thread_id.clone(),
                             epoch: SessionEpoch(0),
@@ -49,14 +49,14 @@ async fn context_inspection_preserves_http_request_bodies_on_both_wires() {
                                 name: "context".into(),
                                 arguments: "injections".into(),
                             },
-                        })
+                        }))
                         .await
                         .unwrap();
                     while !matches!(event(&mut handle).await, EventKind::CommandPanel { .. }) {}
                 }
                 handle
                     .submissions
-                    .send(Submission {
+                    .send(Box::new(Submission {
                         id: SubmissionId(prompt.into()),
                         thread_id: thread_id.clone(),
                         epoch: SessionEpoch(0),
@@ -66,7 +66,7 @@ async fn context_inspection_preserves_http_request_bodies_on_both_wires() {
                             }],
                             delivery: InputDelivery::FollowUp,
                         },
-                    })
+                    }))
                     .await
                     .unwrap();
                 while !matches!(event(&mut handle).await, EventKind::TurnCompleted { .. }) {}
@@ -858,12 +858,12 @@ async fn failed_request_resumes_manually_without_a_user_message_on_both_wires() 
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
         handle
             .submissions
-            .send(Submission {
+            .send(Box::new(Submission {
                 id: SubmissionId("retry".into()),
                 thread_id,
                 epoch: SessionEpoch(0),
                 op: Op::Retry,
-            })
+            }))
             .await
             .unwrap();
         loop {
@@ -1026,7 +1026,7 @@ async fn context_clamping_uses_successful_usage_and_only_estimates_trailing_mess
             let mut handle = SessionActor::spawn(store, config(provider), cancel.clone());
             handle
                 .submissions
-                .send(Submission {
+                .send(Box::new(Submission {
                     id: SubmissionId("trailing".into()),
                     thread_id,
                     epoch: SessionEpoch(0),
@@ -1036,7 +1036,7 @@ async fn context_clamping_uses_successful_usage_and_only_estimates_trailing_mess
                         }],
                         delivery: InputDelivery::Steer,
                     },
-                })
+                }))
                 .await
                 .unwrap();
             loop {
@@ -1101,7 +1101,7 @@ async fn recovered_request(
     let mut handle = SessionActor::spawn(store, config, cancel.clone());
     handle
         .submissions
-        .send(Submission {
+        .send(Box::new(Submission {
             id: SubmissionId("input".into()),
             thread_id: thread_id.clone(),
             epoch: SessionEpoch(0),
@@ -1111,7 +1111,7 @@ async fn recovered_request(
                 }],
                 delivery: InputDelivery::Steer,
             },
-        })
+        }))
         .await
         .unwrap();
     let mut events = Vec::new();
@@ -1126,14 +1126,14 @@ async fn recovered_request(
         {
             handle
                 .submissions
-                .send(Submission {
+                .send(Box::new(Submission {
                     id: SubmissionId("esc".into()),
                     thread_id: thread_id.clone(),
                     epoch: SessionEpoch(0),
                     op: Op::Interrupt {
                         turn_id: turn_id.clone(),
                     },
-                })
+                }))
                 .await
                 .unwrap();
         }
@@ -1452,7 +1452,7 @@ async fn both_wires_keep_partial_usage_on_cut_and_cancel_without_counting_finish
             let mut handle = SessionActor::spawn(store, config(adapter.clone()), cancel.clone());
             handle
                 .submissions
-                .send(Submission {
+                .send(Box::new(Submission {
                     id: SubmissionId("input".into()),
                     thread_id: thread_id.clone(),
                     epoch: SessionEpoch(0),
@@ -1462,7 +1462,7 @@ async fn both_wires_keep_partial_usage_on_cut_and_cancel_without_counting_finish
                         }],
                         delivery: InputDelivery::Steer,
                     },
-                })
+                }))
                 .await
                 .unwrap();
             let expected = tokens(Usage {
@@ -1505,14 +1505,14 @@ async fn both_wires_keep_partial_usage_on_cut_and_cancel_without_counting_finish
             if outcome == TurnStatus::Interrupted {
                 handle
                     .submissions
-                    .send(Submission {
+                    .send(Box::new(Submission {
                         id: SubmissionId("esc".into()),
                         thread_id,
                         epoch: SessionEpoch(0),
                         op: Op::Interrupt {
                             turn_id: active_turn,
                         },
-                    })
+                    }))
                     .await
                     .unwrap();
             }
@@ -1913,7 +1913,7 @@ async fn range_projection_without_state_preserves_http_request_bodies_on_both_wi
                 if inspect {
                     handle
                         .submissions
-                        .send(Submission {
+                        .send(Box::new(Submission {
                             id: SubmissionId("inspect".into()),
                             thread_id: thread_id.clone(),
                             epoch: SessionEpoch(0),
@@ -1921,14 +1921,14 @@ async fn range_projection_without_state_preserves_http_request_bodies_on_both_wi
                                 name: "context".into(),
                                 arguments: "injections".into(),
                             },
-                        })
+                        }))
                         .await
                         .unwrap();
                     while !matches!(event(&mut handle).await, EventKind::CommandPanel { .. }) {}
                 }
                 handle
                     .submissions
-                    .send(Submission {
+                    .send(Box::new(Submission {
                         id: SubmissionId(prompt.into()),
                         thread_id: thread_id.clone(),
                         epoch: SessionEpoch(0),
@@ -1938,7 +1938,7 @@ async fn range_projection_without_state_preserves_http_request_bodies_on_both_wi
                             }],
                             delivery: InputDelivery::FollowUp,
                         },
-                    })
+                    }))
                     .await
                     .unwrap();
                 while !matches!(event(&mut handle).await, EventKind::TurnCompleted { .. }) {}

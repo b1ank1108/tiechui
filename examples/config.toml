@@ -170,6 +170,14 @@ icons = []
 # chui app-server archives sessions without a message for this many days. User config only.
 # archive_after_days = 30
 
+[retention]
+# Local archive retention cleanup during chui app-server sweeps. User config only.
+enabled = true
+# Days after which unreferenced subagent output archives are removed (0 disables age expiry; 0..=3650).
+subagent_output_max_days = 30
+# Maximum total MiB kept for subagent output archives (0 disables size eviction; 0..=102400).
+subagent_output_max_mb = 256
+
 [skills]
 # Names of discovered skills that sessions leave out. User config only.
 # disabled = ["release-notes"]

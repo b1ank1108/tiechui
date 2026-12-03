@@ -557,6 +557,46 @@ fn walk_dir(
     Ok(())
 }
 
+fn sanitize_config_text(raw: &str) -> String {
+    let redacted = tiechui_config::redact_proxy_secrets(raw);
+    let mut collapsed = String::with_capacity(redacted.len());
+    let mut prev_space = false;
+    for ch in redacted.chars() {
+        if ch.is_control() || ch.is_whitespace() {
+            if !prev_space && !collapsed.is_empty() {
+                collapsed.push(' ');
+                prev_space = true;
+            }
+        } else {
+            collapsed.push(ch);
+            prev_space = false;
+        }
+    }
+    while collapsed.ends_with(' ') {
+        collapsed.pop();
+    }
+    collapsed
+}
+
+fn check_config_toml(path: &Path, findings: &mut Vec<String>) -> Result<()> {
+    let report = tiechui_config::inspect_user_config(path);
+    for diagnostic in report.diagnostics {
+        if diagnostic.reason == tiechui_config::IgnoredReason::SectionFallback {
+            findings.push(sanitize_config_text(&diagnostic.to_string()));
+        }
+    }
+    if let Some(error) = report.error {
+        let message = sanitize_config_text(&error.message);
+        let detail = if error.key.is_empty() || error.key == "<document>" || error.key == "<file>" {
+            message
+        } else {
+            format!("{}: {message}", error.key)
+        };
+        return Err(format!("invalid config schema ({detail})").into());
+    }
+    Ok(())
+}
+
 fn walk(
     path: &Path,
     profile: &Path,
@@ -591,16 +631,7 @@ fn walk(
         // Only metadata is inspected: credential bytes are never opened.
         mode(path, 0o600, findings)?;
     } else if relative == Path::new("config.toml") {
-        let paths = tiechui_config::ConfigPaths {
-            user: path.to_owned(),
-            project: None,
-        };
-        // A sibling providers.toml failure is reported by its own entry.
-        if tiechui_config::load(&paths, false, &toml::Table::new())
-            .is_err_and(|error| error.file == path)
-        {
-            return Err("invalid config schema or unsupported version".into());
-        }
+        check_config_toml(path, findings)?;
     } else if relative == Path::new("providers.toml") {
         let providers =
             tiechui_config::load_providers(path).map_err(|_| "invalid providers schema")?;

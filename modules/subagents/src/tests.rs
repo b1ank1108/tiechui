@@ -25,6 +25,7 @@ struct RecordedRequest {
     model: Option<String>,
     thinking: Option<ThinkingLevel>,
     tools: Option<Vec<String>>,
+    max_tool_steps: Option<u64>,
     mode: ChildMode,
     store_path: Option<PathBuf>,
 }
@@ -110,6 +111,7 @@ impl ChildRunner for Runner {
             model: request.model.clone(),
             thinking: request.thinking,
             tools: request.tools.clone(),
+            max_tool_steps: request.max_tool_steps,
             mode: request.mode,
             store_path: request.store_path.clone(),
         });
@@ -786,6 +788,7 @@ async fn rendered_definitions_read_back_and_keep_other_frontmatter() {
         model: Some("fake/b".into()),
         thinking: Some(ChildThinking::Level(ThinkingLevel::Medium)),
         background: Some(true),
+        max_tool_steps: None,
         project: false,
         path: PathBuf::new(),
     };
@@ -1055,6 +1058,7 @@ async fn definition_background_parses_renders_and_rejects_non_booleans() {
         model: None,
         thinking: None,
         background: Some(true),
+        max_tool_steps: None,
         project: false,
         path: PathBuf::new(),
     };
@@ -2405,4 +2409,542 @@ fn settlement_and_dispatch_state_prevent_duplicate_or_stopped_notifications() {
     assert_eq!(bg, DispatchState::Detached);
     assert!(bg.is_detached());
     assert!(bg.can_notify());
+}
+
+#[tokio::test]
+async fn definition_max_tool_steps_parses_renders_validates_and_forwards_to_child_request() {
+    let h = Harness::new();
+    let directory = h.service.home.join("agents");
+    std::fs::create_dir_all(&directory).unwrap();
+
+    let existing = "---\nname: limited\ndescription: old\nmax_tool_steps: 9\npermission:\n  mode: rules\n# keep comment\n---\nOld";
+    let mut def = definitions::Definition {
+        name: "limited".into(),
+        description: "Bounded worker".into(),
+        prompt: "Stop within budget".into(),
+        tools: None,
+        model: None,
+        thinking: None,
+        background: None,
+        max_tool_steps: Some(4),
+        project: false,
+        path: PathBuf::new(),
+    };
+    let rendered = definitions::render(existing, &def);
+    assert!(rendered.contains("max_tool_steps: 4\n"), "{rendered}");
+    assert_eq!(rendered.matches("max_tool_steps:").count(), 1, "{rendered}");
+    assert!(rendered.contains("# keep comment\n"), "{rendered}");
+    assert!(
+        rendered.contains("permission:\n  mode: rules\n"),
+        "{rendered}"
+    );
+    std::fs::write(directory.join("limited.md"), &rendered).unwrap();
+    let agents = definitions::discover(&h.service.home, &h.ctx.cwd, "user", &h.ctx.cancel).unwrap();
+    assert_eq!(agents["limited"].max_tool_steps, Some(4));
+
+    let dispatch = h
+        .run_id(
+            "use-limited",
+            json!({"agent": "limited", "task": "bounded"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(h.runner.requests.lock().unwrap()[0].max_tool_steps, Some(4));
+
+    let send = manage::ManageTool::send(h.service.clone());
+    let resumed = send
+        .run(
+            ToolCall {
+                id: "resume-limited".into(),
+                name: "subagent_send".into(),
+                arguments: json!({
+                    "to": dispatch.tasks[0].id,
+                    "message": "continue bounded",
+                    "background": false
+                }),
+                opaque: None,
+            },
+            h.ctx.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(!resumed.is_error);
+    assert_eq!(h.runner.requests.lock().unwrap()[1].max_tool_steps, Some(4));
+
+    def.max_tool_steps = None;
+    let cleared = definitions::render(&rendered, &def);
+    assert!(!cleared.contains("max_tool_steps:"), "{cleared}");
+    std::fs::write(directory.join("limited.md"), &cleared).unwrap();
+    let agents = definitions::discover(&h.service.home, &h.ctx.cwd, "user", &h.ctx.cancel).unwrap();
+    assert_eq!(agents["limited"].max_tool_steps, None);
+
+    h.run_id(
+        "use-cleared",
+        json!({"agent": "limited", "task": "inherit"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(h.runner.requests.lock().unwrap()[2].max_tool_steps, None);
+
+    for (raw, expected) in [
+        ("1", Some(1)),
+        ("9007199254740991", Some(9_007_199_254_740_991)),
+        ("null", None),
+    ] {
+        std::fs::write(
+            directory.join("edge_ok.md"),
+            format!("---\nname: edge_ok\ndescription: ok\nmax_tool_steps: {raw}\n---\nBody"),
+        )
+        .unwrap();
+        let agents =
+            definitions::discover(&h.service.home, &h.ctx.cwd, "user", &h.ctx.cancel).unwrap();
+        assert_eq!(agents["edge_ok"].max_tool_steps, expected, "raw={raw}");
+    }
+
+    for bad in ["0", "-1", "9007199254740992", "1.5", "\"3\"", "true", "[3]"] {
+        let path = directory.join("bad_steps.md");
+        std::fs::write(
+            &path,
+            format!("---\nname: bad_steps\ndescription: bad\nmax_tool_steps: {bad}\n---\nBody"),
+        )
+        .unwrap();
+        let agents =
+            definitions::discover(&h.service.home, &h.ctx.cwd, "user", &h.ctx.cancel).unwrap();
+        assert!(!agents.contains_key("bad_steps"), "accepted {bad}");
+        let err = h
+            .run_id("bad-steps", json!({"agent": "bad_steps", "task": "check"}))
+            .await
+            .unwrap_err()
+            .0;
+        assert!(err.contains(&path.display().to_string()), "{err}");
+        assert!(err.contains("max_tool_steps"), "{err}");
+    }
+
+    for quoted in [
+        "---\nname: limited\ndescription: old\n\"max_tool_steps\": 4\n---\nOld",
+        "---\nname: limited\ndescription: old\n'max_tool_steps': 4\n---\nOld",
+        "---\nname: limited\ndescription: old\n\"max_tool_steps\" : 4\n---\nOld",
+    ] {
+        assert_eq!(
+            definitions::existing_max_tool_steps(quoted),
+            Ok(Some(4)),
+            "quoted={quoted}"
+        );
+        let updated = definitions::Definition {
+            max_tool_steps: Some(6),
+            ..def.clone()
+        };
+        let rendered = definitions::render(quoted, &updated);
+        assert_eq!(
+            rendered.matches("max_tool_steps").count(),
+            1,
+            "quoted key should not duplicate: {rendered}"
+        );
+        assert_eq!(definitions::existing_max_tool_steps(&rendered), Ok(Some(6)));
+        std::fs::write(directory.join("limited.md"), &rendered).unwrap();
+        let agents =
+            definitions::discover(&h.service.home, &h.ctx.cwd, "user", &h.ctx.cancel).unwrap();
+        assert_eq!(agents["limited"].max_tool_steps, Some(6));
+    }
+    for adjacent in [
+        "---\nname: limited\ndescription: old\n\"max_tool_steps\":4\n---\nOld",
+        "---\nname: limited\ndescription: old\n'max_tool_steps':4\n---\nOld",
+    ] {
+        let updated = definitions::Definition {
+            max_tool_steps: Some(6),
+            ..def.clone()
+        };
+        let rendered = definitions::render(adjacent, &updated);
+        assert_eq!(
+            rendered.matches("max_tool_steps").count(),
+            1,
+            "adjacent colon quoted key should not duplicate: {rendered}"
+        );
+        assert_eq!(definitions::existing_max_tool_steps(&rendered), Ok(Some(6)));
+    }
+    for bad in ["0", "\"three\""] {
+        let raw = format!("---\nname: limited\ndescription: old\nmax_tool_steps: {bad}\n---\nOld");
+        let err = definitions::existing_max_tool_steps(&raw).unwrap_err();
+        assert!(err.contains("max_tool_steps"), "{err}");
+    }
+}
+
+#[test]
+fn output_archive_retention_prunes_expired_and_oversized_while_preserving_protected_and_symlinks() {
+    use std::collections::HashSet;
+    use std::ffi::OsString;
+    use std::fs::{self, File};
+    use std::io::Write;
+    use std::path::Path;
+    use std::time::{Duration, SystemTime};
+
+    fn write_with_age(dir: &Path, name: &str, bytes: usize, now: SystemTime, age_days: u64) {
+        let path = dir.join(name);
+        let mut file = File::create(&path).unwrap();
+        file.write_all(&vec![b'a'; bytes]).unwrap();
+        let mtime = now
+            .checked_sub(Duration::from_secs(age_days * 86_400))
+            .unwrap();
+        file.set_modified(mtime).unwrap();
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let missing = root.path().join("does-not-exist");
+    let now = SystemTime::now();
+    let empty_report = prune_output_archives(
+        &missing,
+        ArchiveRetentionPolicy {
+            enabled: true,
+            max_days: 7,
+            max_mb: 10,
+        },
+        &HashSet::new(),
+        now,
+    )
+    .unwrap();
+    assert_eq!(empty_report, PruneReport::default());
+
+    let dir = root.path().join("output");
+    fs::create_dir_all(&dir).unwrap();
+    write_with_age(&dir, "subagent-expired01.out", 1024, now, 30);
+    write_with_age(&dir, ".tmpOldProtected", 2048, now, 30);
+    write_with_age(&dir, "subagent-fresh01.out", 512, now, 1);
+    write_with_age(&dir, "session.jsonl", 512, now, 30);
+    write_with_age(&dir, "notes.txt", 512, now, 30);
+    fs::create_dir_all(dir.join("nested-dir")).unwrap();
+    #[cfg(unix)]
+    {
+        let outside = root.path().join("outside.txt");
+        fs::write(&outside, "keep me").unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("subagent-symlink01.out")).unwrap();
+        let hard_target = root.path().join("hard-target.dat");
+        write_with_age(root.path(), "hard-target.dat", 512, now, 30);
+        fs::hard_link(&hard_target, dir.join("subagent-hardlink01.out")).unwrap();
+    }
+
+    let protected = HashSet::from([OsString::from(".tmpOldProtected")]);
+
+    let disabled = prune_output_archives(
+        &dir,
+        ArchiveRetentionPolicy {
+            enabled: false,
+            max_days: 7,
+            max_mb: 1,
+        },
+        &protected,
+        now,
+    )
+    .unwrap();
+    assert_eq!(disabled, PruneReport::default());
+    assert!(dir.join("subagent-expired01.out").is_file());
+
+    let report = prune_output_archives(
+        &dir,
+        ArchiveRetentionPolicy {
+            enabled: true,
+            max_days: 7,
+            max_mb: 0,
+        },
+        &protected,
+        now,
+    )
+    .unwrap();
+    assert_eq!(report.scanned_files, 3);
+    assert_eq!(report.deleted_files, 1);
+    assert_eq!(report.deleted_bytes, 1024);
+    assert_eq!(report.skipped_protected, 1);
+    assert!(!dir.join("subagent-expired01.out").exists());
+    assert!(dir.join(".tmpOldProtected").is_file());
+    assert!(dir.join("subagent-fresh01.out").is_file());
+    assert!(dir.join("session.jsonl").is_file());
+    assert!(dir.join("notes.txt").is_file());
+    assert!(dir.join("nested-dir").is_dir());
+    #[cfg(unix)]
+    {
+        assert!(fs::symlink_metadata(dir.join("subagent-symlink01.out")).is_ok());
+        assert!(root.path().join("outside.txt").is_file());
+        assert!(dir.join("subagent-hardlink01.out").is_file());
+        assert!(root.path().join("hard-target.dat").is_file());
+    }
+
+    let size_dir = root.path().join("size-evict");
+    fs::create_dir_all(&size_dir).unwrap();
+    let chunk = 600 * 1024;
+    write_with_age(&size_dir, "subagent-a-oldest.out", chunk, now, 5);
+    write_with_age(&size_dir, "subagent-b-second.out", chunk, now, 4);
+    write_with_age(&size_dir, "subagent-c-unprot.out", chunk, now, 3);
+    write_with_age(&size_dir, "subagent-d-newer0.out", chunk, now, 2);
+
+    let size_protected = HashSet::from([
+        OsString::from("subagent-a-oldest.out"),
+        OsString::from("subagent-b-second.out"),
+    ]);
+    let size_report = prune_output_archives(
+        &size_dir,
+        ArchiveRetentionPolicy {
+            enabled: true,
+            max_days: 0,
+            max_mb: 1,
+        },
+        &size_protected,
+        now,
+    )
+    .unwrap();
+    assert_eq!(size_report.scanned_files, 4);
+    assert_eq!(size_report.deleted_files, 2);
+    assert_eq!(size_report.deleted_bytes, (2 * chunk) as u64);
+    assert_eq!(size_report.skipped_protected, 2);
+    assert!(size_dir.join("subagent-a-oldest.out").is_file());
+    assert!(size_dir.join("subagent-b-second.out").is_file());
+    assert!(!size_dir.join("subagent-c-unprot.out").exists());
+    assert!(!size_dir.join("subagent-d-newer0.out").exists());
+}
+
+#[test]
+fn output_archive_size_eviction_keeps_newest_unprotected_once_under_budget() {
+    use std::collections::HashSet;
+    use std::fs::{self, File};
+    use std::io::Write;
+    use std::time::{Duration, SystemTime};
+
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("budget");
+    fs::create_dir_all(&dir).unwrap();
+    let now = SystemTime::now();
+    let chunk = 400 * 1024;
+    let base_age = 2 * 3600;
+    for (name, age_secs) in [
+        ("subagent-oldest01.out", base_age + 300),
+        ("subagent-tie-a001.out", base_age + 200),
+        ("subagent-tie-b001.out", base_age + 200),
+        ("subagent-newest01.out", base_age + 100),
+    ] {
+        let mut file = File::create(dir.join(name)).unwrap();
+        file.write_all(&vec![b'z'; chunk]).unwrap();
+        file.set_modified(now.checked_sub(Duration::from_secs(age_secs)).unwrap())
+            .unwrap();
+    }
+
+    let report = prune_output_archives(
+        &dir,
+        ArchiveRetentionPolicy {
+            enabled: true,
+            max_days: 0,
+            max_mb: 1,
+        },
+        &HashSet::new(),
+        now,
+    )
+    .unwrap();
+    assert_eq!(report.deleted_files, 2);
+    assert!(!dir.join("subagent-oldest01.out").exists());
+    assert!(!dir.join("subagent-tie-a001.out").exists());
+    assert!(dir.join("subagent-tie-b001.out").is_file());
+    assert!(dir.join("subagent-newest01.out").is_file());
+}
+
+#[test]
+fn output_archive_size_eviction_skips_recent_and_future_files_within_grace_window() {
+    use std::collections::HashSet;
+    use std::ffi::OsString;
+    use std::fs::{self, File};
+    use std::io::Write;
+    use std::time::{Duration, SystemTime};
+
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("grace");
+    fs::create_dir_all(&dir).unwrap();
+    let now = SystemTime::now();
+    let chunk = 600 * 1024;
+
+    let write_mtime = |name: &str, mtime: SystemTime| {
+        let mut file = File::create(dir.join(name)).unwrap();
+        file.write_all(&vec![b'g'; chunk]).unwrap();
+        file.set_modified(mtime).unwrap();
+    };
+
+    write_mtime(
+        "subagent-oldprot1.out",
+        now.checked_sub(Duration::from_secs(5 * 3600)).unwrap(),
+    );
+    write_mtime(
+        "subagent-oldunpr1.out",
+        now.checked_sub(Duration::from_secs(4 * 3600)).unwrap(),
+    );
+    write_mtime(
+        "subagent-halfhour.out",
+        now.checked_sub(Duration::from_secs(30 * 60)).unwrap(),
+    );
+    write_mtime(
+        ".tmpInFlight",
+        now.checked_sub(Duration::from_secs(10)).unwrap(),
+    );
+    write_mtime(
+        "subagent-future01.out",
+        now.checked_add(Duration::from_secs(60)).unwrap(),
+    );
+
+    let protected = HashSet::from([OsString::from("subagent-oldprot1.out")]);
+    let report = prune_output_archives(
+        &dir,
+        ArchiveRetentionPolicy {
+            enabled: true,
+            max_days: 0,
+            max_mb: 1,
+        },
+        &protected,
+        now,
+    )
+    .unwrap();
+
+    assert_eq!(report.deleted_files, 1);
+    assert_eq!(report.deleted_bytes, chunk as u64);
+    assert_eq!(report.skipped_protected, 1);
+    assert!(!dir.join("subagent-oldunpr1.out").exists());
+    assert!(dir.join("subagent-oldprot1.out").is_file());
+    assert!(dir.join("subagent-halfhour.out").is_file());
+    assert!(dir.join(".tmpInFlight").is_file());
+    assert!(dir.join("subagent-future01.out").is_file());
+}
+
+#[test]
+fn output_archive_active_lease_and_concurrent_mtime_refresh_block_pruning() {
+    use std::collections::HashSet;
+    use std::fs::File;
+    use std::io::Write;
+    use std::time::{Duration, SystemTime};
+
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("profile");
+    let output_dir = home.join(OUTPUT_SUBDIR);
+    let mut live_output = output::Output::new(&output_dir);
+    let payload = "x".repeat(output::PREVIEW_BYTES + 128);
+    live_output.push(&payload).unwrap();
+    let leased_path = live_output.path.clone().unwrap();
+    let leased_name = leased_path.file_name().unwrap().to_os_string();
+    assert!(is_archive_filename(&leased_name), "{leased_name:?}");
+    assert!(is_archive_leased(&leased_name));
+
+    let now = SystemTime::now();
+    let old_mtime = now.checked_sub(Duration::from_secs(30 * 86_400)).unwrap();
+    File::options()
+        .write(true)
+        .open(&leased_path)
+        .unwrap()
+        .set_modified(old_mtime)
+        .unwrap();
+
+    let refreshed_path = output_dir.join("subagent-refreshed1.out");
+    let mut refreshed = File::create(&refreshed_path).unwrap();
+    refreshed.write_all(b"initial").unwrap();
+    refreshed.set_modified(old_mtime).unwrap();
+    drop(refreshed);
+
+    let pinned = open_output_dir(&home).unwrap().unwrap();
+    let cancel = CancellationToken::new();
+    let scanned = scan_output_dir(&pinned, &cancel).unwrap();
+    assert_eq!(scanned.len(), 2);
+
+    // Simulate concurrent append + mtime refresh after scan, before delete.
+    let mut reopened = File::options().append(true).open(&refreshed_path).unwrap();
+    reopened.write_all(b"-more").unwrap();
+    reopened.set_modified(now).unwrap();
+    drop(reopened);
+
+    let report = prune_output_archives_in_dir(
+        &pinned,
+        scanned,
+        ArchiveRetentionPolicy {
+            enabled: true,
+            max_days: 7,
+            max_mb: 10,
+        },
+        &HashSet::new(),
+        now,
+        &cancel,
+        delete_verified_archive,
+    )
+    .unwrap();
+    assert_eq!(report.deleted_files, 0, "{report:?}");
+    assert!(leased_path.is_file());
+    assert!(refreshed_path.is_file());
+    assert_eq!(live_output.full().unwrap(), payload);
+
+    drop(live_output);
+    assert!(!is_archive_leased(&leased_name));
+}
+
+#[cfg(unix)]
+#[test]
+fn output_archive_rejects_ancestor_symlinks_and_directory_swap() {
+    use std::collections::HashSet;
+    use std::fs::{self, File};
+    use std::io::Write;
+    use std::os::unix::fs::symlink;
+    use std::time::{Duration, SystemTime};
+
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("profile");
+    let outside = root.path().join("outside");
+    let outside_output = outside.join("output");
+    fs::create_dir_all(&outside_output).unwrap();
+    let now = SystemTime::now();
+    let old_mtime = now.checked_sub(Duration::from_secs(30 * 86_400)).unwrap();
+
+    for name in ["subagent-victim01.out", "session.jsonl"] {
+        let mut f = File::create(outside_output.join(name)).unwrap();
+        f.write_all(b"precious").unwrap();
+        f.set_modified(old_mtime).unwrap();
+    }
+
+    fs::create_dir_all(home.join("state")).unwrap();
+    symlink(&outside, home.join("state/subagents")).unwrap();
+    assert!(
+        open_output_dir(&home).is_err(),
+        "ancestor symlink at state/subagents must fail closed"
+    );
+    assert!(outside_output.join("subagent-victim01.out").is_file());
+    assert!(outside_output.join("session.jsonl").is_file());
+
+    // Now test directory swap between scan and delete: deletion stays pinned to the original dir handle.
+    fs::remove_file(home.join("state/subagents")).unwrap();
+    let real_output = home.join(OUTPUT_SUBDIR);
+    fs::create_dir_all(&real_output).unwrap();
+    let mut real_file = File::create(real_output.join("subagent-victim01.out")).unwrap();
+    real_file.write_all(b"real-archive").unwrap();
+    real_file.set_modified(old_mtime).unwrap();
+    drop(real_file);
+
+    let pinned = open_output_dir(&home).unwrap().unwrap();
+    let cancel = CancellationToken::new();
+    let scanned = scan_output_dir(&pinned, &cancel).unwrap();
+    assert_eq!(scanned.len(), 1);
+
+    let moved_real = root.path().join("moved-subagents");
+    fs::rename(home.join("state/subagents"), &moved_real).unwrap();
+    symlink(&outside, home.join("state/subagents")).unwrap();
+
+    let report = prune_output_archives_in_dir(
+        &pinned,
+        scanned,
+        ArchiveRetentionPolicy {
+            enabled: true,
+            max_days: 7,
+            max_mb: 10,
+        },
+        &HashSet::new(),
+        now,
+        &cancel,
+        delete_verified_archive,
+    )
+    .unwrap();
+    assert_eq!(report.deleted_files, 1);
+    assert!(
+        outside_output.join("subagent-victim01.out").is_file(),
+        "swapped external target must never be deleted"
+    );
+    assert!(
+        !moved_real.join("output/subagent-victim01.out").exists(),
+        "only the pinned original directory entry may be removed"
+    );
 }

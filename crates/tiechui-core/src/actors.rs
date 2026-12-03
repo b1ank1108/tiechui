@@ -132,6 +132,7 @@ pub(super) struct Runner {
     pub providers: BTreeMap<String, Arc<dyn ModelProvider>>,
     pub model: ModelRef,
     pub thinking: Option<ReasoningLevel>,
+    pub session: tiechui_plugin_api::SessionBudgetConfig,
     pub retry: Arc<dyn RetryPolicy>,
     pub fork_snapshot: Arc<std::sync::Mutex<Option<Arc<ForkSnapshot>>>>,
     pub media_cache: Arc<media_retry::RejectedMediaCache>,
@@ -570,7 +571,7 @@ fn deliver(
 }
 
 async fn send_child_input(
-    submissions: &mpsc::Sender<Submission>,
+    submissions: &mpsc::Sender<Box<Submission>>,
     progress: &mut ChildProgress,
     text: String,
     delivery: InputDelivery,
@@ -578,7 +579,7 @@ async fn send_child_input(
 ) {
     let id = SubmissionId(format!("child-input-{}", progress.submitted_users));
     let sent = submissions
-        .send(Submission {
+        .send(Box::new(Submission {
             id,
             thread_id: progress.thread_id.clone(),
             epoch: SessionEpoch(0),
@@ -586,7 +587,7 @@ async fn send_child_input(
                 content: vec![InputContent::Text { text }],
                 delivery,
             },
-        })
+        }))
         .await;
     if sent.is_ok() {
         progress.submitted_users += 1;
@@ -597,7 +598,7 @@ async fn send_child_input(
 
 async fn drain_ready_steers(
     steer: &mut Option<mpsc::UnboundedReceiver<String>>,
-    submissions: &mpsc::Sender<Submission>,
+    submissions: &mpsc::Sender<Box<Submission>>,
     progress: &mut ChildProgress,
     shutdown: &CancellationToken,
 ) {
@@ -642,7 +643,7 @@ fn should_deliver_child_event(event: &EventKind, progress: &ChildProgress) -> bo
 async fn handle_broadcast_event(
     result: Result<Event, broadcast::error::RecvError>,
     steer: &mut Option<mpsc::UnboundedReceiver<String>>,
-    submissions: &mpsc::Sender<Submission>,
+    submissions: &mpsc::Sender<Box<Submission>>,
     events: &Arc<dyn Fn(Event) + Send + Sync>,
     shutdown: &CancellationToken,
     progress: &mut ChildProgress,
@@ -753,7 +754,10 @@ impl ChildRunner for Runner {
             prepared.store,
             SessionConfig {
                 compaction: Default::default(),
-                session: Default::default(),
+                session: tiechui_plugin_api::SessionBudgetConfig {
+                    max_tool_steps: request.max_tool_steps.or(self.session.max_tool_steps),
+                    ..Default::default()
+                },
                 model: prepared.model,
                 thinking: prepared.thinking,
                 providers: self.providers.clone(),

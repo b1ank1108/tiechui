@@ -4,6 +4,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io;
 use std::path::Path;
+use std::time::SystemTime;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EntryKind {
@@ -13,11 +14,27 @@ pub enum EntryKind {
     Other,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FileIdentity {
+    pub volume: u64,
+    pub file_id: u128,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EntryInfo {
     pub kind: EntryKind,
     pub owned_by_current_user: bool,
     pub link_count: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EntryStat {
+    pub kind: EntryKind,
+    pub owned_by_current_user: bool,
+    pub link_count: u64,
+    pub size: u64,
+    pub modified: Option<SystemTime>,
+    pub identity: FileIdentity,
 }
 
 /// An opened private directory handle anchoring child operations to the verified inode.
@@ -51,7 +68,14 @@ impl PrivateDir {
     /// Opens a direct child ancestor subdirectory without requiring a private ACL on the child itself.
     pub fn open_parent_subdir(&self, name: &str) -> io::Result<Option<Self>> {
         self.inner
-            .open_subdir(name, false)
+            .open_subdir_os(OsStr::new(name), false)
+            .map(|opt| opt.map(|inner| Self { inner }))
+    }
+
+    /// Opens a direct child ancestor subdirectory by OS filename without following links.
+    pub fn open_parent_subdir_os(&self, name: &OsStr) -> io::Result<Option<Self>> {
+        self.inner
+            .open_subdir_os(name, false)
             .map(|opt| opt.map(|inner| Self { inner }))
     }
 
@@ -110,10 +134,39 @@ impl PrivateDir {
         self.inner.entry_names()
     }
 
+    /// Opens an existing regular child file read-only without following links or blocking on FIFOs.
+    /// Does not require a protected DACL on Windows; intended for read-only inspection.
+    pub fn open_regular_read(&self, name: &OsStr) -> io::Result<Option<(File, EntryStat)>> {
+        self.inner.open_regular_read(name)
+    }
+
+    /// Removes a regular file entry relative to this directory handle only if it is still a
+    /// single-link regular file owned by the current user matching `expected_identity` and
+    /// (when supplied) `expected_modified`.
+    pub fn unlink_verified_file(
+        &self,
+        name: &OsStr,
+        expected_identity: FileIdentity,
+        expected_modified: Option<SystemTime>,
+    ) -> io::Result<bool> {
+        self.inner
+            .unlink_verified_file(name, expected_identity, expected_modified)
+    }
+
     /// Inspects a direct child entry without following symlinks or reparse points.
     pub fn inspect_entry(&self, name: &OsStr) -> io::Result<EntryInfo> {
         self.inner.inspect_entry(name)
     }
+
+    /// Returns detailed metadata and file identity for a direct child entry without following links.
+    pub fn stat_entry(&self, name: &OsStr) -> io::Result<EntryStat> {
+        self.inner.stat_entry(name)
+    }
+}
+
+/// Opens a regular file read-only without following symlinks/reparse points or blocking on FIFOs.
+pub fn open_regular_read_nonblocking(path: &Path) -> io::Result<(File, EntryStat)> {
+    platform::open_regular_read_nonblocking(path)
 }
 
 /// Creates missing parents privately and tightens the requested directory.
@@ -139,7 +192,7 @@ pub fn create_temp(path: &Path) -> io::Result<File> {
 
 #[cfg(unix)]
 mod platform {
-    use super::{EntryInfo, EntryKind};
+    use super::{EntryInfo, EntryKind, EntryStat, FileIdentity};
     use std::ffi::{CStr, CString, OsStr, OsString};
     use std::fs::{self, File, OpenOptions};
     use std::io;
@@ -147,6 +200,7 @@ mod platform {
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
     use std::path::Path;
+    use std::time::{Duration, SystemTime};
 
     pub(super) struct DirHandle {
         file: File,
@@ -191,9 +245,17 @@ mod platform {
         pub(super) fn open_subdir(
             &self,
             name: &str,
+            require_acl: bool,
+        ) -> io::Result<Option<Self>> {
+            self.open_subdir_os(OsStr::new(name), require_acl)
+        }
+
+        pub(super) fn open_subdir_os(
+            &self,
+            name: &OsStr,
             _require_acl: bool,
         ) -> io::Result<Option<Self>> {
-            let c_name = validate_entry_name(OsStr::new(name))?;
+            let c_name = validate_entry_name(name)?;
             let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
             let Some(file) = openat_optional(self.fd(), &c_name, flags, 0)? else {
                 return Ok(None);
@@ -307,7 +369,59 @@ mod platform {
             read_dir_stream(stream.0)
         }
 
+        pub(super) fn open_regular_read(
+            &self,
+            name: &OsStr,
+        ) -> io::Result<Option<(File, EntryStat)>> {
+            let c_name = validate_entry_name(name)?;
+            let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+            let Some(file) = openat_optional(self.fd(), &c_name, flags, 0)? else {
+                return Ok(None);
+            };
+            let stat = fstat_file(&file)?;
+            if stat.kind != EntryKind::File {
+                return Err(io::Error::other("Profile entry is not a regular file"));
+            }
+            Ok(Some((file, stat)))
+        }
+
+        pub(super) fn unlink_verified_file(
+            &self,
+            name: &OsStr,
+            expected_identity: FileIdentity,
+            expected_modified: Option<SystemTime>,
+        ) -> io::Result<bool> {
+            let c_name = validate_entry_name(name)?;
+            let stat = match self.stat_entry(name) {
+                Ok(stat) => stat,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+                Err(err) => return Err(err),
+            };
+            if stat.kind != EntryKind::File
+                || !stat.owned_by_current_user
+                || stat.link_count != 1
+                || stat.identity != expected_identity
+                || expected_modified.is_some_and(|exp| stat.modified != Some(exp))
+            {
+                return Ok(false);
+            }
+            match check_posix(unsafe { libc::unlinkat(self.fd(), c_name.as_ptr(), 0) }) {
+                Ok(()) => Ok(true),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+                Err(err) => Err(err),
+            }
+        }
+
         pub(super) fn inspect_entry(&self, name: &OsStr) -> io::Result<EntryInfo> {
+            let stat = self.stat_entry(name)?;
+            Ok(EntryInfo {
+                kind: stat.kind,
+                owned_by_current_user: stat.owned_by_current_user,
+                link_count: stat.link_count,
+            })
+        }
+
+        pub(super) fn stat_entry(&self, name: &OsStr) -> io::Result<EntryStat> {
             let c_name = validate_entry_name(name)?;
             let mut st: libc::stat = unsafe { std::mem::zeroed() };
             let rc = unsafe {
@@ -319,7 +433,7 @@ mod platform {
                 )
             };
             check_posix(rc)?;
-            Ok(stat_to_entry_info(&st))
+            Ok(stat_to_entry_stat(&st))
         }
 
         fn fd(&self) -> RawFd {
@@ -360,6 +474,18 @@ mod platform {
             .open(path)?;
         verify_regular_file(&file, "Profile file")?;
         Ok(file)
+    }
+
+    pub(super) fn open_regular_read_nonblocking(path: &Path) -> io::Result<(File, EntryStat)> {
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(path)?;
+        let stat = fstat_file(&file)?;
+        if stat.kind != EntryKind::File {
+            return Err(io::Error::other("Profile entry is not a regular file"));
+        }
+        Ok((file, stat))
     }
 
     pub(super) fn create_temp(path: &Path) -> io::Result<File> {
@@ -474,17 +600,46 @@ mod platform {
         Ok(())
     }
 
-    fn stat_to_entry_info(st: &libc::stat) -> EntryInfo {
+    fn fstat_file(file: &File) -> io::Result<EntryStat> {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        check_posix(unsafe { libc::fstat(file.as_raw_fd(), &mut st) })?;
+        Ok(stat_to_entry_stat(&st))
+    }
+
+    #[allow(clippy::unnecessary_cast)]
+    fn stat_mtime(st: &libc::stat) -> Option<SystemTime> {
+        let secs = st.st_mtime as i64;
+        let nsecs = st.st_mtime_nsec as i64;
+        if !(0..1_000_000_000).contains(&nsecs) {
+            return None;
+        }
+        if secs >= 0 {
+            SystemTime::UNIX_EPOCH.checked_add(Duration::new(secs as u64, nsecs as u32))
+        } else {
+            let base =
+                SystemTime::UNIX_EPOCH.checked_sub(Duration::from_secs(secs.unsigned_abs()))?;
+            base.checked_add(Duration::from_nanos(nsecs as u64))
+        }
+    }
+
+    #[allow(clippy::unnecessary_cast)]
+    fn stat_to_entry_stat(st: &libc::stat) -> EntryStat {
         let kind = match st.st_mode & libc::S_IFMT {
             libc::S_IFREG => EntryKind::File,
             libc::S_IFDIR => EntryKind::Dir,
             libc::S_IFLNK => EntryKind::Symlink,
             _ => EntryKind::Other,
         };
-        EntryInfo {
+        EntryStat {
             kind,
             owned_by_current_user: st.st_uid == current_euid(),
-            link_count: u64::from(st.st_nlink),
+            link_count: st.st_nlink as u64,
+            size: u64::try_from(st.st_size).unwrap_or(0),
+            modified: stat_mtime(st),
+            identity: FileIdentity {
+                volume: st.st_dev as u64,
+                file_id: st.st_ino as u128,
+            },
         }
     }
 
@@ -530,7 +685,7 @@ mod platform {
 
 #[cfg(windows)]
 mod platform {
-    use super::{EntryInfo, EntryKind};
+    use super::{EntryInfo, EntryKind, EntryStat, FileIdentity};
     use std::ffi::{OsStr, OsString};
     use std::fs::{self, File, OpenOptions};
     use std::io;
@@ -538,9 +693,10 @@ mod platform {
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::{AsRawHandle, FromRawHandle};
     use std::path::{Path, PathBuf};
+    use std::time::{Duration, SystemTime};
 
     use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_INSUFFICIENT_BUFFER, GENERIC_READ, GENERIC_WRITE, HANDLE,
+        CloseHandle, ERROR_INSUFFICIENT_BUFFER, FILETIME, GENERIC_READ, GENERIC_WRITE, HANDLE,
         INVALID_HANDLE_VALUE,
     };
     use windows_sys::Win32::Security::{
@@ -555,13 +711,14 @@ mod platform {
         WinLocalSystemSid,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, CreateFileW, DeleteFileW, FILE_ALL_ACCESS,
-        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED,
-        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        GetFileInformationByHandle, GetFinalPathNameByHandleW, MOVEFILE_REPLACE_EXISTING,
-        MoveFileExW, OPEN_EXISTING, READ_CONTROL, RemoveDirectoryW, SYNCHRONIZE, VOLUME_NAME_DOS,
-        WRITE_DAC,
+        BY_HANDLE_FILE_INFORMATION, CreateFileW, DELETE, DeleteFileW, FILE_ALL_ACCESS,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY,
+        FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, FILE_TYPE_DISK, FileDispositionInfo, GetFileInformationByHandle,
+        GetFileType, GetFinalPathNameByHandleW, MOVEFILE_REPLACE_EXISTING, MoveFileExW,
+        OPEN_EXISTING, READ_CONTROL, RemoveDirectoryW, SYNCHRONIZE, SetFileInformationByHandle,
+        VOLUME_NAME_DOS, WRITE_DAC,
     };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -614,8 +771,17 @@ mod platform {
             name: &str,
             require_acl: bool,
         ) -> io::Result<Option<Self>> {
-            validate_entry_name(OsStr::new(name))?;
-            Self::open_existing(&self.path.join(name), require_acl)
+            self.open_subdir_os(OsStr::new(name), require_acl)
+        }
+
+        pub(super) fn open_subdir_os(
+            &self,
+            name: &OsStr,
+            require_acl: bool,
+        ) -> io::Result<Option<Self>> {
+            validate_entry_name(name)?;
+            let dir_path = final_path_for_handle(&self._file)?;
+            Self::open_existing(&dir_path.join(name), require_acl)
         }
 
         pub(super) fn ensure_subdir(&self, name: &str) -> io::Result<Self> {
@@ -709,35 +875,85 @@ mod platform {
         }
 
         pub(super) fn entry_names(&self) -> io::Result<Vec<OsString>> {
+            let dir_path = final_path_for_handle(&self._file)?;
             let mut names = Vec::new();
-            for entry in fs::read_dir(&self.path)? {
+            for entry in fs::read_dir(&dir_path)? {
                 names.push(entry?.file_name());
             }
             Ok(names)
         }
 
-        pub(super) fn inspect_entry(&self, name: &OsStr) -> io::Result<EntryInfo> {
+        pub(super) fn open_regular_read(
+            &self,
+            name: &OsStr,
+        ) -> io::Result<Option<(File, EntryStat)>> {
             validate_entry_name(name)?;
+            let dir_path = final_path_for_handle(&self._file)?;
+            match open_regular_read_nonblocking(&dir_path.join(name)) {
+                Ok(found) => Ok(Some(found)),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(err) => Err(err),
+            }
+        }
+
+        pub(super) fn unlink_verified_file(
+            &self,
+            name: &OsStr,
+            expected_identity: FileIdentity,
+            expected_modified: Option<SystemTime>,
+        ) -> io::Result<bool> {
+            validate_entry_name(name)?;
+            let dir_path = final_path_for_handle(&self._file)?;
+            let access = DELETE | FILE_READ_ATTRIBUTES | READ_CONTROL;
+            let Some(file) = open_no_follow_existing(&dir_path.join(name), access, 0)? else {
+                return Ok(false);
+            };
+            let stat = file_handle_stat(&file)?;
+            let same_parent = final_path_for_handle(&file)
+                .ok()
+                .and_then(|p| p.parent().map(Path::to_path_buf))
+                .is_some_and(|parent| parent == dir_path);
+            if stat.kind != EntryKind::File
+                || !stat.owned_by_current_user
+                || stat.link_count != 1
+                || stat.identity != expected_identity
+                || expected_modified.is_some_and(|exp| stat.modified != Some(exp))
+                || !same_parent
+            {
+                return Ok(false);
+            }
+            let disp = FILE_DISPOSITION_INFO { DeleteFile: true };
+            check_win32(unsafe {
+                SetFileInformationByHandle(
+                    file.as_raw_handle() as HANDLE,
+                    FileDispositionInfo,
+                    (&disp as *const FILE_DISPOSITION_INFO).cast(),
+                    std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+                )
+            })?;
+            Ok(true)
+        }
+
+        pub(super) fn inspect_entry(&self, name: &OsStr) -> io::Result<EntryInfo> {
+            let stat = self.stat_entry(name)?;
+            Ok(EntryInfo {
+                kind: stat.kind,
+                owned_by_current_user: stat.owned_by_current_user,
+                link_count: stat.link_count,
+            })
+        }
+
+        pub(super) fn stat_entry(&self, name: &OsStr) -> io::Result<EntryStat> {
+            validate_entry_name(name)?;
+            let dir_path = final_path_for_handle(&self._file)?;
             let access = FILE_READ_ATTRIBUTES | READ_CONTROL;
-            let Some(file) = open_dir_file(&self.path.join(name), access)? else {
+            let Some(file) = open_dir_file(&dir_path.join(name), access)? else {
                 return Err(io::Error::new(
                     io::ErrorKind::NotFound,
                     "Private directory entry does not exist",
                 ));
             };
-            let info = handle_file_info(&file)?;
-            let kind = if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-                EntryKind::Symlink
-            } else if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
-                EntryKind::Dir
-            } else {
-                EntryKind::File
-            };
-            Ok(EntryInfo {
-                kind,
-                owned_by_current_user: verify_owner(&file).is_ok(),
-                link_count: u64::from(info.nNumberOfLinks),
-            })
+            file_handle_stat(&file)
         }
     }
 
@@ -773,6 +989,92 @@ mod platform {
         verify_regular_file_info(&file, "Profile file")?;
         verify_private_dacl(&file)?;
         Ok(file)
+    }
+
+    pub(super) fn open_regular_read_nonblocking(path: &Path) -> io::Result<(File, EntryStat)> {
+        let access = GENERIC_READ | FILE_READ_ATTRIBUTES | READ_CONTROL;
+        let file = open_no_follow_existing(path, access, 0)?.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "Profile entry does not exist")
+        })?;
+        let stat = file_handle_stat(&file)?;
+        if stat.kind != EntryKind::File {
+            return Err(io::Error::other("Profile entry is not a regular file"));
+        }
+        Ok((file, stat))
+    }
+
+    fn open_no_follow_existing(
+        path: &Path,
+        access: u32,
+        extra_flags: u32,
+    ) -> io::Result<Option<File>> {
+        let wide = encode_wide(path.as_os_str());
+        let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+        let flags = FILE_FLAG_OPEN_REPARSE_POINT | extra_flags;
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                access,
+                share,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                flags,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::NotFound {
+                return Ok(None);
+            }
+            return Err(err);
+        }
+        Ok(Some(unsafe { File::from_raw_handle(handle as _) }))
+    }
+
+    fn filetime_to_system_time(ft: FILETIME) -> Option<SystemTime> {
+        const WINDOWS_EPOCH_OFFSET_100NS: u64 = 116_444_736_000_000_000;
+        let ticks = (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime);
+        if ticks == 0 {
+            return None;
+        }
+        if let Some(since_unix) = ticks.checked_sub(WINDOWS_EPOCH_OFFSET_100NS) {
+            let secs = since_unix / 10_000_000;
+            let nanos = ((since_unix % 10_000_000) * 100) as u32;
+            SystemTime::UNIX_EPOCH.checked_add(Duration::new(secs, nanos))
+        } else {
+            let before_unix = WINDOWS_EPOCH_OFFSET_100NS - ticks;
+            let secs = before_unix / 10_000_000;
+            let nanos = ((before_unix % 10_000_000) * 100) as u32;
+            SystemTime::UNIX_EPOCH.checked_sub(Duration::new(secs, nanos))
+        }
+    }
+
+    fn file_handle_stat(file: &File) -> io::Result<EntryStat> {
+        let info = handle_file_info(file)?;
+        let file_type = unsafe { GetFileType(file.as_raw_handle() as HANDLE) };
+        let kind = if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            EntryKind::Symlink
+        } else if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+            EntryKind::Dir
+        } else if file_type == FILE_TYPE_DISK {
+            EntryKind::File
+        } else {
+            EntryKind::Other
+        };
+        let size = (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow);
+        let file_id = (u128::from(info.nFileIndexHigh) << 32) | u128::from(info.nFileIndexLow);
+        Ok(EntryStat {
+            kind,
+            owned_by_current_user: verify_owner(file).is_ok(),
+            link_count: u64::from(info.nNumberOfLinks),
+            size,
+            modified: filetime_to_system_time(info.ftLastWriteTime),
+            identity: FileIdentity {
+                volume: u64::from(info.dwVolumeSerialNumber),
+                file_id,
+            },
+        })
     }
 
     pub(super) fn create_temp(path: &Path) -> io::Result<File> {

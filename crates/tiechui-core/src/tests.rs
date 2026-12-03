@@ -504,12 +504,12 @@ impl Harness {
         self.next += 1;
         self.handle
             .submissions
-            .send(Submission {
+            .send(Box::new(Submission {
                 id: SubmissionId(self.next.to_string()),
                 thread_id: self.thread.clone(),
                 epoch: self.epoch,
                 op,
-            })
+            }))
             .await
             .unwrap();
     }
@@ -2171,7 +2171,7 @@ async fn model_and_thinking_changes_survive_reload_and_resume_without_changing_o
     assert!(rx.try_recv().is_err(), "resume must not request the model");
     resumed
         .submissions
-        .send(Submission {
+        .send(Box::new(Submission {
             id: SubmissionId("resume".into()),
             thread_id: h.thread.clone(),
             epoch: SessionEpoch(4),
@@ -2181,7 +2181,7 @@ async fn model_and_thinking_changes_survive_reload_and_resume_without_changing_o
                 }],
                 delivery: InputDelivery::Steer,
             },
-        })
+        }))
         .await
         .unwrap();
     let request = recv(&mut rx).await;
@@ -5234,12 +5234,12 @@ async fn actor_resolves_epoch_mismatch_receipt_when_branch_beats_stale_submissio
         .expect("native SessionActor must track receipts");
     h.handle
         .submissions
-        .send(Submission {
+        .send(Box::new(Submission {
             id: branch_id,
             thread_id: h.thread.clone(),
             epoch: SessionEpoch(0),
             op: Op::Branch { entry_id },
-        })
+        }))
         .await
         .unwrap();
 
@@ -5251,7 +5251,7 @@ async fn actor_resolves_epoch_mismatch_receipt_when_branch_beats_stale_submissio
         .expect("native SessionActor must track receipts");
     h.handle
         .submissions
-        .send(Submission {
+        .send(Box::new(Submission {
             id: stale_id,
             thread_id: h.thread.clone(),
             epoch: SessionEpoch(0),
@@ -5261,7 +5261,7 @@ async fn actor_resolves_epoch_mismatch_receipt_when_branch_beats_stale_submissio
                 }],
                 delivery: InputDelivery::FollowUp,
             },
-        })
+        }))
         .await
         .unwrap();
 
@@ -5345,7 +5345,7 @@ async fn interactive_command_rejects_command_input_receipt_instead_of_accepting(
         .expect("native SessionActor must track receipts");
     h.handle
         .submissions
-        .send(Submission {
+        .send(Box::new(Submission {
             id: btw_id,
             thread_id: h.thread.clone(),
             epoch: SessionEpoch(0),
@@ -5353,7 +5353,7 @@ async fn interactive_command_rejects_command_input_receipt_instead_of_accepting(
                 name: "btw".into(),
                 data: json!({"__btw_rpc": 1}),
             },
-        })
+        }))
         .await
         .unwrap();
     match btw_receipt.recv().await {
@@ -5372,16 +5372,27 @@ async fn interactive_command_rejects_command_input_receipt_instead_of_accepting(
         .expect("native SessionActor must track receipts");
     h.handle
         .submissions
-        .send(Submission {
+        .send(Box::new(Submission {
             id: state_id,
             thread_id: h.thread.clone(),
             epoch: SessionEpoch(0),
             op: Op::InputState { blocked: true },
-        })
+        }))
         .await
         .unwrap();
     assert_eq!(state_receipt.recv().await, SubmissionReceipt::Accepted);
 
     let _ = release_tx.send(());
     h.stop().await;
+}
+
+#[test]
+fn submission_channel_uses_boxed_submissions() {
+    assert_eq!(
+        std::mem::size_of::<Box<Submission>>(),
+        std::mem::size_of::<usize>()
+    );
+    assert!(std::mem::size_of::<Box<Submission>>() < std::mem::size_of::<Submission>());
+    let _assert_sender_type: fn(&SessionHandle) -> &mpsc::Sender<Box<Submission>> =
+        |handle| &handle.submissions;
 }

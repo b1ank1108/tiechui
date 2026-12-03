@@ -71,7 +71,7 @@ pub struct SessionConfig {
 }
 
 pub struct SessionHandle {
-    pub submissions: mpsc::Sender<Submission>,
+    pub submissions: mpsc::Sender<Box<Submission>>,
     pub events: broadcast::Receiver<Event>,
     pub state: Arc<SessionState>,
     /// Dropping all submission senders or cancelling shutdown settles the active turn.
@@ -162,9 +162,10 @@ pub struct SessionActor {
     submitted: u64,
     navigation: Option<Submission>,
     cancel: CancellationToken,
+    turn_deadline: Option<tokio::time::Instant>,
     shutdown: CancellationToken,
     closing: bool,
-    ops: mpsc::Receiver<Submission>,
+    ops: mpsc::Receiver<Box<Submission>>,
     events: EventBus,
     updates_tx: mpsc::UnboundedSender<ToolUpdate>,
     updates: mpsc::UnboundedReceiver<ToolUpdate>,
@@ -241,7 +242,7 @@ impl SessionActor {
         shutdown: CancellationToken,
     ) -> (
         Self,
-        mpsc::Sender<Submission>,
+        mpsc::Sender<Box<Submission>>,
         broadcast::Receiver<Event>,
         Arc<SessionState>,
     ) {
@@ -292,6 +293,7 @@ impl SessionActor {
             submitted: 0,
             navigation: None,
             cancel: CancellationToken::new(),
+            turn_deadline: None,
             shutdown: shutdown.clone(),
             closing: false,
             ops,
@@ -497,6 +499,7 @@ impl SessionActor {
             providers: self.config.providers.clone(),
             model: self.model.clone(),
             thinking: self.requested,
+            session: self.config.session.clone(),
             retry: self.config.retry.clone(),
             fork_snapshot: self.fork_snapshot.clone(),
             media_cache: self.media_cache.clone(),
@@ -841,7 +844,7 @@ impl SessionActor {
                     _ = self.shutdown.cancelled() => { self.closing = true; None }
                     message = interactions::next(&mut self.inbox) => { self.interaction(message); continue; }
                     Some(request) = self.commands_rx.recv() => { self.command_request(request).await; continue; }
-                    op = self.ops.recv() => op,
+                    op = self.ops.recv() => op.map(|submission| *submission),
                     _ = resources_tick.tick() => { self.publish_resources(); self.runtime(tiechui_plugin_api::RuntimeEvent::Tick).await?; continue; }
                     _ = tokio::time::sleep(std::time::Duration::from_millis(25)), if !self.registry.runtime_extensions().is_empty() => { self.continue_idle().await?; continue; }
                     update = self.updates.recv() => { if let Some(update) = update { self.tool_update(update); } continue; }
@@ -1275,7 +1278,7 @@ impl SessionActor {
                 message = interactions::next(&mut self.inbox) => self.interaction(message),
                 op = self.ops.recv(), if !self.closing => {
                     if let Some(op) = op {
-                        if let Err(error) = self.busy(op).await { self.cancel.cancel(); failure.get_or_insert(error); }
+                        if let Err(error) = self.busy(*op).await { self.cancel.cancel(); failure.get_or_insert(error); }
                     }
                     else { self.closing = true; self.cancel.cancel(); }
                 }
@@ -1346,7 +1349,7 @@ impl SessionActor {
 
     async fn drain_submissions(&mut self) -> Result<(), String> {
         while let Ok(submission) = self.ops.try_recv() {
-            self.busy(submission).await?;
+            self.busy(*submission).await?;
         }
         if self.shutdown.is_cancelled() {
             self.closing = true;
@@ -2121,13 +2124,17 @@ impl SessionActor {
     > {
         let mut media_fallback = media_retry::MediaFallbackState::default();
         let (output, outcome) = self
-            .request_attempt(now, &mut media_fallback, false)
+            .request_attempt(now, &mut media_fallback, false, false)
             .await?;
         let result = match outcome {
             stream::RequestOutcome::Finished(reason) => Ok(reason),
             stream::RequestOutcome::LoopDetected(trip) => Err(provider_error(
                 ErrorKind::InvalidRequest,
                 &trip.error_message(),
+            )),
+            stream::RequestOutcome::BudgetTimeout => Err(provider_error(
+                ErrorKind::Cancelled,
+                "turn duration budget exceeded",
             )),
             stream::RequestOutcome::Error(error) => Err(error),
         };
@@ -2145,6 +2152,7 @@ impl SessionActor {
         now: std::time::Instant,
         media_fallback: &mut media_retry::MediaFallbackState,
         buffer_pre_commit_thinking: bool,
+        forbid_tools: bool,
     ) -> Result<(stream::AttemptOutput, stream::RequestOutcome), String> {
         let requested_model = self.model.clone();
         let reasoning = self.thinking;
@@ -2159,10 +2167,23 @@ impl SessionActor {
                 reasoning,
                 request_cancel.clone(),
                 media_fallback,
+                forbid_tools,
             )
             .await?
         {
-            Ok(stream) => stream,
+            Ok(Some(stream)) => stream,
+            Ok(None) => {
+                return Ok((
+                    stream::AttemptOutput {
+                        message: stream::Response::default().message(),
+                        requested_model: requested_model.clone(),
+                        origin: requested_model,
+                        usage: stream::partial_usage(),
+                        reasoning,
+                    },
+                    stream::RequestOutcome::BudgetTimeout,
+                ));
+            }
             Err(error) => {
                 return Ok((
                     stream::AttemptOutput {
@@ -2209,8 +2230,11 @@ impl SessionActor {
         reasoning: Option<ReasoningLevel>,
         request_cancel: CancellationToken,
         media_fallback: &mut media_retry::MediaFallbackState,
-    ) -> Result<Result<BoxStream<'static, Result<StreamEvent, ProviderError>>, ProviderError>, String>
-    {
+        forbid_tools: bool,
+    ) -> Result<
+        Result<Option<BoxStream<'static, Result<StreamEvent, ProviderError>>>, ProviderError>,
+        String,
+    > {
         let Some(provider) = self
             .config
             .providers
@@ -2257,16 +2281,21 @@ impl SessionActor {
             model: requested_model.model.clone(),
             messages: view.messages,
             tools: view.tools,
-            forbid_tools: false,
+            forbid_tools,
             max_output: None,
             reasoning,
         };
         let open_cancel = request_cancel.clone();
+        let deadline = self.turn_deadline;
         self.drive(async move {
             tokio::select! {
                 biased;
                 _ = open_cancel.cancelled() => Err(provider_error(ErrorKind::Cancelled, "request cancelled")),
-                stream = provider.stream(request, open_cancel.clone()) => stream,
+                _ = sleep_until_deadline(deadline) => {
+                    open_cancel.cancel();
+                    Ok(None)
+                }
+                stream = provider.stream(request, open_cancel.clone()) => stream.map(Some),
             }
         })
         .await
@@ -2297,15 +2326,21 @@ impl SessionActor {
             stream::StreamState::new(requested_model.clone(), buffer_pre_commit_thinking);
         let outcome = loop {
             let cancel = self.cancel.clone();
-            let next = self
+            let deadline = self.turn_deadline;
+            let step = self
                 .drive(async {
                     tokio::select! {
                         biased;
-                        _ = cancel.cancelled() => Some(Err(provider_error(ErrorKind::Cancelled, "request cancelled"))),
-                        event = stream.next() => event,
+                        _ = cancel.cancelled() => Some(Some(Err(provider_error(ErrorKind::Cancelled, "request cancelled")))),
+                        _ = sleep_until_deadline(deadline) => None,
+                        event = stream.next() => Some(event),
                     }
                 })
                 .await?;
+            let Some(next) = step else {
+                request_cancel.cancel();
+                break stream::RequestOutcome::BudgetTimeout;
+            };
             if let Some(outcome) = self
                 .apply_stream_step(next, &request_cancel, &mut state)
                 .await?
@@ -2860,6 +2895,7 @@ impl SessionActor {
         self.sequence += 1;
         self.submission = Some(submission.clone());
         self.cancel = CancellationToken::new();
+        self.turn_deadline = None;
         self.turn_context.clear();
         self.turn_total = Usage::default();
         self.turn_anchor = None;
@@ -3114,8 +3150,16 @@ impl SessionActor {
             self.emit(EventKind::TurnCompleted { turn });
         }
         self.turn_total = Usage::default();
+        self.turn_deadline = None;
         self.clear_fork_snapshot();
         self.submission = None;
+    }
+}
+
+pub(crate) async fn sleep_until_deadline(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
     }
 }
 

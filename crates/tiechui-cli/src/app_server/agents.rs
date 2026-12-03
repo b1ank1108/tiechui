@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 use tiechui_module_subagents::definitions::{
-    Definition, RESERVED_DEFAULT_ERROR, directories, discover, is_reserved_name, render,
+    Definition, RESERVED_DEFAULT_ERROR, directories, discover, existing_max_tool_steps,
+    is_reserved_name, render,
 };
 use tiechui_plugin_api::parse_child_thinking;
 use tiechui_protocol::app::*;
@@ -124,6 +125,7 @@ fn save(home: &Path, p: AgentSaveParams) -> Result<(), String> {
         model: p.model,
         thinking,
         background: p.background,
+        max_tool_steps: existing_max_tool_steps(&existing)?,
         project: in_project,
         path: target.clone(),
     };
@@ -153,7 +155,7 @@ mod tests {
         let existing_path = home.join("agents/bg-worker.md");
         fs::write(
             &existing_path,
-            "---\nname: bg-worker\ndescription: initial\npermission:\n  mode: rules\n# preserve comment\n---\nInitial prompt\n",
+            "---\nname: bg-worker\ndescription: initial\nmax_tool_steps: 5\npermission:\n  mode: rules\n# preserve comment\n---\nInitial prompt\n",
         )
         .unwrap();
         fs::write(
@@ -183,6 +185,7 @@ mod tests {
 
         let text = fs::read_to_string(&existing_path).unwrap();
         assert!(text.contains("background: true\n"), "{text}");
+        assert!(text.contains("max_tool_steps: 5\n"), "{text}");
         assert!(text.contains("# preserve comment\n"), "{text}");
         assert!(text.contains("permission:\n  mode: rules\n"), "{text}");
 
@@ -316,5 +319,98 @@ mod tests {
             .filter_map(|a| a["name"].as_str())
             .collect();
         assert_eq!(names, vec!["helper"]);
+    }
+
+    #[tokio::test]
+    async fn agents_save_rejects_invalid_existing_max_tool_steps_and_deduplicates_quoted_keys() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let work = root.path().join("work");
+        fs::create_dir_all(home.join("agents")).unwrap();
+        fs::create_dir_all(&work).unwrap();
+
+        for (file, raw) in [
+            (
+                "zero-budget.md",
+                "---\nname: zero-budget\ndescription: bad\nmax_tool_steps: 0\n---\nBody\n",
+            ),
+            (
+                "str-budget.md",
+                "---\nname: str-budget\ndescription: bad\nmax_tool_steps: \"four\"\n---\nBody\n",
+            ),
+        ] {
+            let path = home.join("agents").join(file);
+            fs::write(&path, raw).unwrap();
+            let err = handle(
+                &home,
+                "agents/save",
+                json!({
+                    "cwd": work,
+                    "scope": "user",
+                    "name": file.trim_end_matches(".md"),
+                    "description": "Updated description",
+                    "prompt": "Updated prompt",
+                    "previous": path,
+                }),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                err.message.contains("max_tool_steps"),
+                "expected validation error for {file}: {err:?}"
+            );
+            assert_eq!(
+                fs::read_to_string(&path).unwrap(),
+                raw,
+                "rejected save must not mutate {file}"
+            );
+        }
+
+        for (name, quoted_line, expected_steps) in [
+            ("dq-agent", "\"max_tool_steps\": 4", 4u64),
+            ("sq-agent", "'max_tool_steps': 6", 6u64),
+        ] {
+            let path = home.join("agents").join(format!("{name}.md"));
+            fs::write(
+                &path,
+                format!(
+                    "---\nname: {name}\ndescription: old\n{quoted_line}\npermission:\n  mode: rules\n---\nOld\n"
+                ),
+            )
+            .unwrap();
+            handle(
+                &home,
+                "agents/save",
+                json!({
+                    "cwd": work,
+                    "scope": "user",
+                    "name": name,
+                    "description": "Updated",
+                    "prompt": "New body",
+                    "previous": path,
+                }),
+            )
+            .await
+            .unwrap();
+
+            let saved = fs::read_to_string(&path).unwrap();
+            assert_eq!(
+                saved.matches("max_tool_steps").count(),
+                1,
+                "must not duplicate quoted key for {name}: {saved}"
+            );
+            assert!(
+                saved.contains(&format!("max_tool_steps: {expected_steps}\n")),
+                "{saved}"
+            );
+            let agents = discover(
+                &home,
+                &work,
+                "user",
+                &tiechui_plugin_api::CancellationToken::new(),
+            )
+            .unwrap();
+            assert_eq!(agents[name].max_tool_steps, Some(expected_steps));
+        }
     }
 }

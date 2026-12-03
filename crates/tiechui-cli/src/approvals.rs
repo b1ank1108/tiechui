@@ -213,7 +213,7 @@ mod tests {
                 {
                     self.handle
                         .submissions
-                        .send(Submission {
+                        .send(Box::new(Submission {
                             id: SubmissionId("test".into()),
                             thread_id: self.thread.clone(),
                             epoch: SessionEpoch(0),
@@ -222,7 +222,7 @@ mod tests {
                                 turn_id: turn_id.clone(),
                                 decision,
                             },
-                        })
+                        }))
                         .await
                         .expect("send approval response");
                     return (turn_id, request);

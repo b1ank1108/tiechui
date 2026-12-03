@@ -25,6 +25,7 @@ mod multi_client_tests;
 mod projection;
 mod prompts;
 mod providers;
+mod retention;
 mod skills;
 mod textgen;
 #[cfg(all(test, feature = "workspace"))]
@@ -219,7 +220,7 @@ struct Live {
     cwd: PathBuf,
     runtime: String,
     capabilities: RuntimeCapabilities,
-    submissions: mpsc::Sender<Submission>,
+    submissions: mpsc::Sender<Box<Submission>>,
     shutdown: CancellationToken,
     state: Arc<SessionState>,
     projection: Arc<Mutex<Projection>>,
@@ -248,7 +249,7 @@ impl Live {
     fn native_for_test(
         path: PathBuf,
         cwd: PathBuf,
-        submissions: mpsc::Sender<Submission>,
+        submissions: mpsc::Sender<Box<Submission>>,
         projection: Arc<Mutex<Projection>>,
         started: watch::Receiver<Option<SessionEpoch>>,
     ) -> Arc<Self> {
@@ -265,7 +266,7 @@ impl Live {
     fn native_with_state_for_test(
         path: PathBuf,
         cwd: PathBuf,
-        submissions: mpsc::Sender<Submission>,
+        submissions: mpsc::Sender<Box<Submission>>,
         state: Arc<SessionState>,
         projection: Arc<Mutex<Projection>>,
         started: watch::Receiver<Option<SessionEpoch>>,
@@ -315,7 +316,7 @@ struct Server {
     client_limits: ClientLimits,
     clients: Arc<Mutex<HashMap<u64, ClientOut>>>,
     next_client: AtomicU64,
-    sessions: Mutex<HashMap<ThreadId, Arc<Live>>>,
+    sessions: Arc<Mutex<HashMap<ThreadId, Arc<Live>>>>,
     reloading: tokio::sync::Mutex<()>,
     config_gen: AtomicU64,
     schedules: tiechui_module_loop::Schedules,
@@ -328,6 +329,9 @@ struct Server {
     shutdown: CancellationToken,
     cancels: Mutex<textgen::CancelRegistry>,
     title_tasks: Mutex<Vec<JoinHandle<()>>>,
+    retention_lock: tokio::sync::Mutex<()>,
+    retention_coordinator: Arc<retention::LiveCoordinator>,
+    retention_task: Mutex<Option<JoinHandle<()>>>,
     bot_sessions: Arc<bot_sessions::BotSessionHub>,
     #[cfg(feature = "workspace")]
     bot_groups: Arc<bot_groups::BotGroupEngine>,
@@ -840,6 +844,8 @@ impl Server {
                     }),
                 )
             };
+            let sessions = Arc::new(Mutex::default());
+            let retention_coordinator = Arc::new(retention::LiveCoordinator::new(sessions.clone()));
             Self {
                 runtimes: Registry::builtin(tiechui_runtime::Launch::from_env()),
                 home,
@@ -847,7 +853,7 @@ impl Server {
                 client_limits,
                 clients,
                 next_client: AtomicU64::new(1),
-                sessions: Mutex::default(),
+                sessions,
                 reloading: tokio::sync::Mutex::new(()),
                 config_gen: AtomicU64::new(0),
                 schedules: Default::default(),
@@ -859,6 +865,9 @@ impl Server {
                 shutdown: CancellationToken::new(),
                 cancels: Mutex::default(),
                 title_tasks: Mutex::default(),
+                retention_lock: tokio::sync::Mutex::new(()),
+                retention_coordinator,
+                retention_task: Mutex::default(),
                 bot_sessions,
                 #[cfg(feature = "workspace")]
                 bot_groups,
@@ -876,6 +885,7 @@ impl Server {
                 workspace,
             }
         });
+        server.spawn_retention_sweep();
         #[cfg(feature = "workspace")]
         server.spawn_worktree_cleanup();
         server
@@ -1035,6 +1045,10 @@ impl Server {
 
     async fn shutdown_all(&self) {
         self.shutdown.cancel();
+        let retention = lock(&self.retention_task).take();
+        if let Some(handle) = retention {
+            let _ = handle.await;
+        }
         #[cfg(feature = "workspace")]
         self.bot_groups.shutdown().await;
         #[cfg(feature = "workspace")]
@@ -1930,6 +1944,10 @@ impl Server {
         projection: Option<Arc<Mutex<Projection>>>,
         holder: AttachHolder,
     ) -> Result<(ThreadId, Arc<Live>), rpc::Error> {
+        let _opening_guard = match &open {
+            Open::Path(path) => Some(self.retention_coordinator.begin_open(path.clone())),
+            _ => None,
+        };
         if let Open::Path(path) = &open
             && let Some(runtime) = stored_external_runtime(path).await?
         {
@@ -2016,6 +2034,10 @@ impl Server {
         projection: Option<Arc<Mutex<Projection>>>,
         holder: AttachHolder,
     ) -> Result<(ThreadId, Arc<Live>), rpc::Error> {
+        let _opening_guard = match &open {
+            ExternalOpen::Path(path) => Some(self.retention_coordinator.begin_open(path.clone())),
+            _ => None,
+        };
         let driver = self
             .runtimes
             .driver(runtime)
@@ -2415,12 +2437,12 @@ impl Server {
         };
         if live
             .submissions
-            .send(Submission {
+            .send(Box::new(Submission {
                 id: id.clone(),
                 thread_id: thread.clone(),
                 epoch,
                 op,
-            })
+            }))
             .await
             .is_err()
         {
@@ -2536,6 +2558,7 @@ impl Server {
             waiter.wait().await;
         }
         let carried = lock(&live.clients).carry_over();
+        let _reload_guard = self.retention_coordinator.begin_open(live.path.clone());
         self.force_close(thread).await;
         let reloaded = self
             .start(
@@ -2547,6 +2570,7 @@ impl Server {
             )
             .await?
             .1;
+        drop(_reload_guard);
         let (should_close, needs_block_sync) =
             self.merge_reloaded_clients(thread, &reloaded, carried, initiator);
         drop(guard);
@@ -2891,6 +2915,43 @@ impl Server {
         if let Some(status) = guard.as_mut() {
             tiechui_workspace::prune_cleanup_status(&self.home, status);
         }
+    }
+
+    fn spawn_retention_sweep(self: &Arc<Self>) {
+        if let Some(rt) = self.runtime_handle() {
+            let server = self.clone();
+            *lock(&self.retention_task) = Some(rt.spawn(server.retention_loop()));
+        }
+    }
+
+    async fn retention_loop(self: Arc<Self>) {
+        loop {
+            if let Err(error) = self.run_retention_sweep().await {
+                eprintln!("chui app-server: retention sweep: {}", error.message);
+            }
+            tokio::select! {
+                () = self.shutdown.cancelled() => break,
+                () = tokio::time::sleep(retention::SWEEP_INTERVAL) => {}
+            }
+        }
+    }
+
+    pub(super) async fn run_retention_sweep(
+        &self,
+    ) -> Result<tiechui_module_subagents::PruneReport, rpc::Error> {
+        let _guard = self.retention_lock.lock().await;
+        if self.shutdown.is_cancelled() {
+            return Ok(tiechui_module_subagents::PruneReport::default());
+        }
+        let home = self.home.clone();
+        let cancel = self.shutdown.clone();
+        let coordinator = self.retention_coordinator.clone();
+        tokio::task::spawn_blocking(move || {
+            retention::sweep_with_coordinator(&home, &coordinator, &cancel)
+        })
+        .await
+        .map_err(internal)?
+        .map_err(internal)
     }
 
     #[cfg(feature = "workspace")]

@@ -26,6 +26,7 @@ pub(crate) struct AttemptOutput {
 pub(crate) enum RequestOutcome {
     Finished(StopReason),
     LoopDetected(LoopTrip),
+    BudgetTimeout,
     Error(ProviderError),
 }
 

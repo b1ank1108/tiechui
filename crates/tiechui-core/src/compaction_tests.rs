@@ -1509,7 +1509,7 @@ fn multi_model_actor(
 ) -> (
     tempfile::TempDir,
     SessionActor,
-    mpsc::Sender<Submission>,
+    mpsc::Sender<Box<Submission>>,
     mpsc::UnboundedReceiver<ModelRequest>,
 ) {
     let root = tempfile::tempdir().unwrap();
@@ -1943,7 +1943,7 @@ async fn warm_actor(
 ) -> (
     tempfile::TempDir,
     SessionActor,
-    mpsc::Sender<Submission>,
+    mpsc::Sender<Box<Submission>>,
     mpsc::UnboundedReceiver<ModelRequest>,
 ) {
     let root = tempfile::tempdir().unwrap();

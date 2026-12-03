@@ -46,7 +46,7 @@ pub fn command_result(item: &CommandItem) -> (Value, bool) {
         (Some(status), false) => format!("{output}\n\n{status}"),
     };
     let mut value = tool_output(&text, status.is_some(), Value::Null);
-    if let Some(ms) = item.duration_ms {
+    if let Some(ms) = item.effective_duration_ms() {
         value["structured_content"] = json!({
             "output": output,
             "exit_code": item.exit_code,
@@ -591,6 +591,64 @@ mod tests {
         let (declined, failed) = command_result(&command("declined", None, None));
         assert!(failed);
         assert_eq!(declined["content"][0]["text"], "Command declined");
+    }
+
+    #[test]
+    fn command_result_falls_back_to_item_timestamps_when_duration_ms_is_missing() {
+        let from_timestamps: CommandItem = serde_json::from_value(json!({
+            "id": "c-v3",
+            "command": "echo hi",
+            "status": "completed",
+            "exitCode": 0,
+            "aggregatedOutput": "hi\n",
+            "startedAtMs": 1_700_000_000_000_i64,
+            "completedAtMs": 1_700_000_001_250_i64,
+        }))
+        .unwrap();
+        let (ok, failed) = command_result(&from_timestamps);
+        assert!(!failed);
+        assert_eq!(ok["structured_content"]["wall_time_seconds"], 1.3);
+
+        let explicit_null_duration: CommandItem = serde_json::from_value(json!({
+            "id": "c-v3-null",
+            "command": "echo hi",
+            "status": "completed",
+            "exitCode": 0,
+            "aggregatedOutput": "hi\n",
+            "durationMs": null,
+            "startedAtMs": 1000,
+            "completedAtMs": 2500,
+        }))
+        .unwrap();
+        let (ok, _) = command_result(&explicit_null_duration);
+        assert_eq!(ok["structured_content"]["wall_time_seconds"], 1.5);
+
+        let prefers_duration: CommandItem = serde_json::from_value(json!({
+            "id": "c-both",
+            "command": "echo hi",
+            "status": "completed",
+            "exitCode": 0,
+            "aggregatedOutput": "hi\n",
+            "durationMs": 400,
+            "startedAtMs": 1000,
+            "completedAtMs": 5000,
+        }))
+        .unwrap();
+        let (ok, _) = command_result(&prefers_duration);
+        assert_eq!(ok["structured_content"]["wall_time_seconds"], 0.4);
+
+        let reversed_timestamps: CommandItem = serde_json::from_value(json!({
+            "id": "c-bad",
+            "command": "echo hi",
+            "status": "completed",
+            "exitCode": 0,
+            "aggregatedOutput": "hi\n",
+            "startedAtMs": 5000,
+            "completedAtMs": 4000,
+        }))
+        .unwrap();
+        let (ok, _) = command_result(&reversed_timestamps);
+        assert!(ok.get("structured_content").is_none());
     }
 
     #[test]

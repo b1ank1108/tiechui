@@ -118,7 +118,7 @@ impl AcpRig {
 
 struct LiveSession {
     opened: Opened,
-    submissions: mpsc::Sender<Submission>,
+    submissions: mpsc::Sender<Box<Submission>>,
     events: broadcast::Receiver<Event>,
     shutdown: CancellationToken,
     seq: u64,
@@ -158,12 +158,12 @@ impl LiveSession {
         self.seq += 1;
         let id = SubmissionId(format!("sub-{}", self.seq));
         self.submissions
-            .send(Submission {
+            .send(Box::new(Submission {
                 id: id.clone(),
                 thread_id: ThreadId(self.opened.id.clone()),
                 epoch: SessionEpoch(0),
                 op,
-            })
+            }))
             .await
             .unwrap();
         id

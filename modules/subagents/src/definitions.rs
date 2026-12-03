@@ -7,13 +7,16 @@ use tiechui_plugin_api::{
     CancellationToken, ChildThinking, ToolError, parse_child_thinking, serde_json,
 };
 
-const MANAGED_KEYS: [&str; 6] = [
+const MAX_SAFE_INT: u64 = 9_007_199_254_740_991;
+
+const MANAGED_KEYS: [&str; 7] = [
     "name",
     "description",
     "tools",
     "model",
     "thinking",
     "background",
+    "max_tool_steps",
 ];
 
 pub const RESERVED_DEFAULT_NAME: &str = "default";
@@ -33,6 +36,7 @@ pub struct Definition {
     pub model: Option<String>,
     pub thinking: Option<ChildThinking>,
     pub background: Option<bool>,
+    pub max_tool_steps: Option<u64>,
     pub project: bool,
     pub path: PathBuf,
 }
@@ -68,6 +72,33 @@ fn parse_background(value: Option<&YamlOwned>) -> Result<Option<bool>, String> {
         .as_bool()
         .map(Some)
         .ok_or_else(|| "invalid `background`: expected a boolean".into())
+}
+
+fn parse_max_tool_steps(value: Option<&YamlOwned>) -> Result<Option<u64>, String> {
+    let Some(value) = value.filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    let Some(raw) = value.as_integer() else {
+        return Err(
+            "invalid `max_tool_steps`: expected a positive integer between 1 and 9007199254740991"
+                .into(),
+        );
+    };
+    let Ok(steps) = u64::try_from(raw) else {
+        return Err("invalid `max_tool_steps`: must be positive".into());
+    };
+    if steps == 0 || steps > MAX_SAFE_INT {
+        return Err("invalid `max_tool_steps`: must be between 1 and 9007199254740991".into());
+    }
+    Ok(Some(steps))
+}
+
+pub fn existing_max_tool_steps(existing: &str) -> Result<Option<u64>, String> {
+    if existing.trim().is_empty() {
+        return Ok(None);
+    }
+    let (doc, _) = extract_frontmatter(existing).map_err(|failure| failure.reason)?;
+    parse_max_tool_steps(doc.as_mapping_get("max_tool_steps"))
 }
 
 fn parse_optional_string(doc: &YamlOwned, key: &str) -> Result<Option<String>, String> {
@@ -128,10 +159,9 @@ fn extract_frontmatter(text: &str) -> Result<(YamlOwned, String), ParseFailure> 
     Ok((doc, prompt.trim().to_owned()))
 }
 
-fn parse(text: &str, project: bool, path: PathBuf) -> Result<Definition, ParseFailure> {
-    let (doc, prompt) = extract_frontmatter(text)?;
-    let raw_name = parse_required_string(&doc, "name")
-        .map_err(|reason| ParseFailure { name: None, reason })?;
+fn parse_agent_name(doc: &YamlOwned) -> Result<String, ParseFailure> {
+    let raw_name =
+        parse_required_string(doc, "name").map_err(|reason| ParseFailure { name: None, reason })?;
     let name = raw_name.trim().to_owned();
     if name.is_empty() {
         return Err(ParseFailure {
@@ -145,6 +175,12 @@ fn parse(text: &str, project: bool, path: PathBuf) -> Result<Definition, ParseFa
             reason: RESERVED_DEFAULT_ERROR.into(),
         });
     }
+    Ok(name)
+}
+
+fn parse(text: &str, project: bool, path: PathBuf) -> Result<Definition, ParseFailure> {
+    let (doc, prompt) = extract_frontmatter(text)?;
+    let name = parse_agent_name(&doc)?;
     let with_name = |reason: String| ParseFailure {
         name: Some(name.clone()),
         reason,
@@ -153,6 +189,8 @@ fn parse(text: &str, project: bool, path: PathBuf) -> Result<Definition, ParseFa
     let model = parse_optional_string(&doc, "model").map_err(with_name)?;
     let thinking = parse_thinking(doc.as_mapping_get("thinking")).map_err(with_name)?;
     let background = parse_background(doc.as_mapping_get("background")).map_err(with_name)?;
+    let max_tool_steps =
+        parse_max_tool_steps(doc.as_mapping_get("max_tool_steps")).map_err(with_name)?;
     Ok(Definition {
         name,
         description,
@@ -161,6 +199,7 @@ fn parse(text: &str, project: bool, path: PathBuf) -> Result<Definition, ParseFa
         model,
         thinking,
         background,
+        max_tool_steps,
         project,
         path,
     })
@@ -272,11 +311,66 @@ pub fn directories(home: &Path, cwd: &Path) -> Vec<(PathBuf, bool)> {
     directories
 }
 
-fn top_level_frontmatter_key(line: &str) -> Option<&str> {
-    if line.starts_with([' ', '\t', '-', '#']) {
+fn split_yaml_mapping_key(line: &str) -> Option<&str> {
+    if line.is_empty() || line.starts_with([' ', '\t', '-', '#']) {
         return None;
     }
-    line.split_once(':').map(|(key, _)| key.trim())
+    let bytes = line.as_bytes();
+    if matches!(bytes[0], b'"' | b'\'') {
+        let quote = bytes[0];
+        let mut escaped = false;
+        let mut idx = 1;
+        while idx < bytes.len() {
+            let b = bytes[idx];
+            if quote == b'"' {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    break;
+                }
+            } else if b == b'\'' {
+                if bytes.get(idx + 1) == Some(&b'\'') {
+                    idx += 1;
+                } else {
+                    break;
+                }
+            }
+            idx += 1;
+        }
+        if idx >= bytes.len() {
+            return None;
+        }
+        let end_quote = idx + 1;
+        let rest = &bytes[end_quote..];
+        let ws = rest
+            .iter()
+            .take_while(|b| matches!(b, b' ' | b'\t'))
+            .count();
+        return (rest.get(ws) == Some(&b':')).then_some(&line[..end_quote]);
+    }
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b':'
+            && bytes
+                .get(idx + 1)
+                .is_none_or(|next| next.is_ascii_whitespace())
+        {
+            let key = line[..idx].trim();
+            return (!key.is_empty()).then_some(key);
+        }
+    }
+    None
+}
+
+fn top_level_frontmatter_key(line: &str) -> Option<String> {
+    let raw = split_yaml_mapping_key(line)?;
+    if let Ok(docs) = YamlOwned::load_from_str(raw)
+        && let Some(key) = docs.first().and_then(YamlOwned::as_str)
+    {
+        return Some(key.to_owned());
+    }
+    Some(raw.to_owned())
 }
 
 fn retained_frontmatter(existing: &str) -> String {
@@ -292,7 +386,7 @@ fn retained_frontmatter(existing: &str) -> String {
     for line in header.lines() {
         let is_comment = line.starts_with('#');
         if let Some(key) = top_level_frontmatter_key(line) {
-            kept = !MANAGED_KEYS.contains(&key);
+            kept = !MANAGED_KEYS.contains(&key.as_str());
         }
         if kept || is_comment {
             out.push_str(line);
@@ -303,7 +397,7 @@ fn retained_frontmatter(existing: &str) -> String {
 }
 
 /// A definition file with these fields; frontmatter keys other than `name`, `description`,
-/// `tools`, `model`, `thinking` and `background` in `existing` are kept.
+/// `tools`, `model`, `thinking`, `background` and `max_tool_steps` in `existing` are kept.
 pub fn render(existing: &str, definition: &Definition) -> String {
     let quote = |value: &str| serde_json::Value::from(value.replace('\n', " ")).to_string();
     let mut text = format!(
@@ -327,6 +421,9 @@ pub fn render(existing: &str, definition: &Definition) -> String {
     }
     if let Some(background) = definition.background {
         text.push_str(&format!("background: {background}\n"));
+    }
+    if let Some(max_tool_steps) = definition.max_tool_steps {
+        text.push_str(&format!("max_tool_steps: {max_tool_steps}\n"));
     }
     text.push_str(&retained_frontmatter(existing));
     text.push_str("---\n\n");
