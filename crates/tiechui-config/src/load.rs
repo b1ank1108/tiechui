@@ -39,6 +39,7 @@ struct Layer {
     ask: Option<crate::AskConfig>,
     session: SessionLayer,
     sessions: Option<crate::SessionsConfig>,
+    retention: Option<crate::RetentionConfig>,
     skills: Option<crate::SkillsConfig>,
     terminal: Option<crate::TerminalConfig>,
     worktrees: WorktreesLayer,
@@ -169,6 +170,7 @@ const FALLBACK_SECTIONS: &[&str] = &[
     "ask",
     "session",
     "sessions",
+    "retention",
     "skills",
     "terminal",
     "worktrees",
@@ -385,6 +387,7 @@ fn build_config(
             max_turn_duration_sec: merged.session.max_turn_duration_sec,
         },
         sessions: merged.sessions.unwrap_or_default(),
+        retention: merged.retention.unwrap_or_default(),
         skills: merged.skills.unwrap_or_default(),
         terminal: crate::TerminalConfig {
             shell: crate::normalize_terminal_shell(
@@ -423,6 +426,7 @@ fn strip_user_only(
     for (present, key) in [
         (project_layer.network.take().is_some(), "network"),
         (project_layer.sessions.take().is_some(), "sessions"),
+        (project_layer.retention.take().is_some(), "retention"),
         (project_layer.skills.take().is_some(), "skills"),
         (project_layer.terminal.take().is_some(), "terminal"),
         (
@@ -748,7 +752,32 @@ fn validate_compaction_overrides(
 
 fn validate_layer_semantics(layer: &Layer, path: &Path) -> Result<(), ConfigError> {
     validate_models_and_permissions(layer, path)?;
-    validate_worktrees(&layer.worktrees, path)
+    validate_worktrees(&layer.worktrees, path)?;
+    validate_retention(layer.retention.as_ref(), path)
+}
+
+fn validate_retention(
+    retention: Option<&crate::RetentionConfig>,
+    path: &Path,
+) -> Result<(), ConfigError> {
+    let Some(retention) = retention else {
+        return Ok(());
+    };
+    if retention.subagent_output_max_days > crate::MAX_RETENTION_DAYS {
+        return Err(ConfigError::new(
+            path,
+            "retention.subagent_output_max_days",
+            format!("must be between 0 and {}", crate::MAX_RETENTION_DAYS),
+        ));
+    }
+    if retention.subagent_output_max_mb > crate::MAX_RETENTION_MB {
+        return Err(ConfigError::new(
+            path,
+            "retention.subagent_output_max_mb",
+            format!("must be between 0 and {}", crate::MAX_RETENTION_MB),
+        ));
+    }
+    Ok(())
 }
 
 fn validate_worktrees(worktrees: &WorktreesLayer, path: &Path) -> Result<(), ConfigError> {
@@ -833,6 +862,7 @@ fn merge(
         .max_turn_duration_sec
         .or(base.session.max_turn_duration_sec);
     base.sessions = layer.sessions.or(base.sessions.take());
+    base.retention = layer.retention.or(base.retention.take());
     base.skills = layer.skills.or(base.skills.take());
     base.terminal = layer.terminal.or(base.terminal.take());
     base.worktrees.post_create_script = layer

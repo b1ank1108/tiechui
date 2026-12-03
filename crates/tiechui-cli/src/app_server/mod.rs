@@ -25,6 +25,7 @@ mod multi_client_tests;
 mod projection;
 mod prompts;
 mod providers;
+mod retention;
 mod skills;
 mod textgen;
 #[cfg(all(test, feature = "workspace"))]
@@ -328,6 +329,8 @@ struct Server {
     shutdown: CancellationToken,
     cancels: Mutex<textgen::CancelRegistry>,
     title_tasks: Mutex<Vec<JoinHandle<()>>>,
+    retention_lock: tokio::sync::Mutex<()>,
+    retention_task: Mutex<Option<JoinHandle<()>>>,
     bot_sessions: Arc<bot_sessions::BotSessionHub>,
     #[cfg(feature = "workspace")]
     bot_groups: Arc<bot_groups::BotGroupEngine>,
@@ -859,6 +862,8 @@ impl Server {
                 shutdown: CancellationToken::new(),
                 cancels: Mutex::default(),
                 title_tasks: Mutex::default(),
+                retention_lock: tokio::sync::Mutex::new(()),
+                retention_task: Mutex::default(),
                 bot_sessions,
                 #[cfg(feature = "workspace")]
                 bot_groups,
@@ -876,6 +881,7 @@ impl Server {
                 workspace,
             }
         });
+        server.spawn_retention_sweep();
         #[cfg(feature = "workspace")]
         server.spawn_worktree_cleanup();
         server
@@ -1035,6 +1041,10 @@ impl Server {
 
     async fn shutdown_all(&self) {
         self.shutdown.cancel();
+        let retention = lock(&self.retention_task).take();
+        if let Some(handle) = retention {
+            let _ = handle.await;
+        }
         #[cfg(feature = "workspace")]
         self.bot_groups.shutdown().await;
         #[cfg(feature = "workspace")]
@@ -2891,6 +2901,35 @@ impl Server {
         if let Some(status) = guard.as_mut() {
             tiechui_workspace::prune_cleanup_status(&self.home, status);
         }
+    }
+
+    fn spawn_retention_sweep(self: &Arc<Self>) {
+        if let Some(rt) = self.runtime_handle() {
+            let server = self.clone();
+            *lock(&self.retention_task) = Some(rt.spawn(server.retention_loop()));
+        }
+    }
+
+    async fn retention_loop(self: Arc<Self>) {
+        loop {
+            if let Err(error) = self.run_retention_sweep().await {
+                eprintln!("chui app-server: retention sweep: {}", error.message);
+            }
+            tokio::select! {
+                () = self.shutdown.cancelled() => break,
+                () = tokio::time::sleep(retention::SWEEP_INTERVAL) => {}
+            }
+        }
+    }
+
+    pub(super) async fn run_retention_sweep(
+        &self,
+    ) -> Result<tiechui_module_subagents::PruneReport, rpc::Error> {
+        let _guard = self.retention_lock.lock().await;
+        let home = self.home.clone();
+        let (open_sessions, live_archives) = retention::collect_live_state(&lock(&self.sessions));
+        blocking(move |cancel| retention::sweep(&home, &open_sessions, &live_archives, cancel))
+            .await
     }
 
     #[cfg(feature = "workspace")]

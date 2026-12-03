@@ -2663,3 +2663,140 @@ fn security_syntax_version_and_provider_errors_stay_strict_even_with_fallback_se
     let err = load(&bad_providers, false, &toml::Table::new()).unwrap_err();
     assert_eq!(err.file, bad_providers.providers());
 }
+
+#[test]
+fn retention_defaults_bounds_user_only_and_section_fallback() {
+    let defaults = RetentionConfig::default();
+    assert!(defaults.enabled);
+    assert_eq!(defaults.subagent_output_max_days, 30);
+    assert_eq!(defaults.subagent_output_max_mb, 256);
+
+    let temp = temp_dir();
+    let user = "[retention]\nsubagent_output_max_days = 7\nsubagent_output_max_mb = 64\n";
+    let project =
+        "[retention]\nenabled = false\nsubagent_output_max_days = 1\nsubagent_output_max_mb = 1\n";
+    let paths = paths(temp.path(), user, project);
+    let loaded = load(&paths, true, &toml::Table::new()).unwrap();
+    assert_eq!(
+        loaded.config.retention,
+        RetentionConfig {
+            enabled: true,
+            subagent_output_max_days: 7,
+            subagent_output_max_mb: 64,
+        }
+    );
+    assert!(
+        loaded
+            .diagnostics
+            .iter()
+            .any(|d| d.key == "retention" && d.reason == IgnoredReason::UserOnly),
+        "{:?}",
+        loaded.diagnostics
+    );
+
+    let disabled_temp = temp_dir();
+    let disabled_paths = self::paths(
+        disabled_temp.path(),
+        "[retention]\nenabled = false\nsubagent_output_max_days = 0\nsubagent_output_max_mb = 0\n",
+        "",
+    );
+    let disabled = load(&disabled_paths, false, &toml::Table::new())
+        .unwrap()
+        .config
+        .retention;
+    assert_eq!(
+        disabled,
+        RetentionConfig {
+            enabled: false,
+            subagent_output_max_days: 0,
+            subagent_output_max_mb: 0,
+        }
+    );
+
+    let max_temp = temp_dir();
+    let max_paths = self::paths(
+        max_temp.path(),
+        "[retention]\nsubagent_output_max_days = 3650\nsubagent_output_max_mb = 102400\n",
+        "",
+    );
+    let maxed = load(&max_paths, false, &toml::Table::new())
+        .unwrap()
+        .config
+        .retention;
+    assert_eq!(maxed.subagent_output_max_days, 3650);
+    assert_eq!(maxed.subagent_output_max_mb, 102400);
+
+    for (invalid, expected_key) in [
+        (
+            "subagent_output_max_days = 3651",
+            "retention.subagent_output_max_days",
+        ),
+        (
+            "subagent_output_max_mb = 102401",
+            "retention.subagent_output_max_mb",
+        ),
+        (
+            "subagent_output_max_days = -1",
+            "retention.subagent_output_max_days",
+        ),
+        (
+            "subagent_output_max_mb = -1",
+            "retention.subagent_output_max_mb",
+        ),
+        ("enabled = 'yes'", "retention.enabled"),
+        ("unknown_key = 1", "retention.unknown_key"),
+    ] {
+        let cli = toml::from_str(&format!("[retention]\n{invalid}\n")).unwrap();
+        let err = load(&paths, false, &cli).unwrap_err();
+        assert_eq!(err.key, expected_key, "{invalid}: {err}");
+
+        let fallback_temp = temp_dir();
+        let fallback_paths = self::paths(
+            fallback_temp.path(),
+            &format!("model = 'mock/alpha'\n[retention]\n{invalid}\n"),
+            "",
+        );
+        let fallback = load(&fallback_paths, false, &toml::Table::new()).unwrap();
+        assert_eq!(fallback.config.model.as_deref(), Some("mock/alpha"));
+        assert_eq!(fallback.config.retention, RetentionConfig::default());
+        assert!(
+            fallback.diagnostics.iter().any(|d| {
+                d.key == expected_key
+                    && d.reason == IgnoredReason::SectionFallback
+                    && d.detail
+                        .as_deref()
+                        .is_some_and(|s| s.contains("section `retention`"))
+            }),
+            "{invalid}: {:?}",
+            fallback.diagnostics
+        );
+        let user_diags = diagnose_user_config(&fallback_paths.user).unwrap();
+        assert_eq!(user_diags.len(), 1, "{invalid}: {user_diags:?}");
+    }
+
+    let root_schema = serde_json::to_value(schema()).unwrap();
+    let props = &root_schema["definitions"]["RetentionConfig"]["properties"];
+    for field in [
+        "enabled",
+        "subagent_output_max_days",
+        "subagent_output_max_mb",
+    ] {
+        assert!(props[field]["description"].is_string(), "{field}");
+    }
+    assert_eq!(
+        props["subagent_output_max_days"]["minimum"].as_f64(),
+        Some(0.0)
+    );
+    assert_eq!(
+        props["subagent_output_max_days"]["maximum"].as_f64(),
+        Some(3650.0)
+    );
+    assert_eq!(
+        props["subagent_output_max_mb"]["minimum"].as_f64(),
+        Some(0.0)
+    );
+    assert_eq!(
+        props["subagent_output_max_mb"]["maximum"].as_f64(),
+        Some(102400.0)
+    );
+}

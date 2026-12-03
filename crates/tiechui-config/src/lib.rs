@@ -127,6 +127,8 @@ pub struct Config {
     /// User configuration only.
     pub sessions: SessionsConfig,
     /// User configuration only.
+    pub retention: RetentionConfig,
+    /// User configuration only.
     pub skills: SkillsConfig,
     /// User configuration only.
     pub terminal: TerminalConfig,
@@ -620,6 +622,35 @@ pub struct SessionsConfig {
     /// Days without activity after which `chui app-server` archives a session; unset keeps them.
     #[schemars(range(min = 1, max = 9007199254740991u64))]
     pub archive_after_days: Option<u64>,
+}
+
+pub const DEFAULT_SUBAGENT_OUTPUT_MAX_DAYS: u32 = 30;
+pub const DEFAULT_SUBAGENT_OUTPUT_MAX_MB: u32 = 256;
+pub const MAX_RETENTION_DAYS: u32 = 3650;
+pub const MAX_RETENTION_MB: u32 = 102_400;
+
+/// User configuration only: automatic retention cleanup for local archive directories.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct RetentionConfig {
+    /// Enable automatic local archive retention sweeps in `chui app-server` (default: true).
+    pub enabled: bool,
+    /// Days after which unreferenced subagent output archives are removed (`0` disables age-based expiry; default: 30).
+    #[schemars(range(min = 0, max = 3650))]
+    pub subagent_output_max_days: u32,
+    /// Maximum total MiB kept for subagent output archives (`0` disables size-based eviction; default: 256).
+    #[schemars(range(min = 0, max = 102400))]
+    pub subagent_output_max_mb: u32,
+}
+
+impl Default for RetentionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            subagent_output_max_days: DEFAULT_SUBAGENT_OUTPUT_MAX_DAYS,
+            subagent_output_max_mb: DEFAULT_SUBAGENT_OUTPUT_MAX_MB,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

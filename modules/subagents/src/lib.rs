@@ -31,6 +31,8 @@ use dispatch::result;
 use state::ENTRY;
 use state::{CONTINUATION, State};
 
+pub use output::{ArchiveRetentionPolicy, OUTPUT_SUBDIR, PruneReport, prune_output_archives};
+
 pub(crate) const MAX_PARALLEL_TASKS: usize = 8;
 pub(crate) const MAX_CONCURRENT_TASKS: usize = 8;
 

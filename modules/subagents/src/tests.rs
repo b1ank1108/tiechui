@@ -2520,3 +2520,167 @@ async fn definition_max_tool_steps_parses_renders_validates_and_forwards_to_chil
         assert!(err.contains("max_tool_steps"), "{err}");
     }
 }
+
+#[test]
+fn output_archive_retention_prunes_expired_and_oversized_while_preserving_protected_and_symlinks() {
+    use std::collections::HashSet;
+    use std::ffi::OsString;
+    use std::fs::{self, File};
+    use std::io::Write;
+    use std::path::Path;
+    use std::time::{Duration, SystemTime};
+
+    fn write_with_age(dir: &Path, name: &str, bytes: usize, now: SystemTime, age_days: u64) {
+        let path = dir.join(name);
+        let mut file = File::create(&path).unwrap();
+        file.write_all(&vec![b'a'; bytes]).unwrap();
+        let mtime = now
+            .checked_sub(Duration::from_secs(age_days * 86_400))
+            .unwrap();
+        file.set_modified(mtime).unwrap();
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let missing = root.path().join("does-not-exist");
+    let now = SystemTime::now();
+    let empty_report = prune_output_archives(
+        &missing,
+        ArchiveRetentionPolicy {
+            enabled: true,
+            max_days: 7,
+            max_mb: 10,
+        },
+        &HashSet::new(),
+        now,
+    )
+    .unwrap();
+    assert_eq!(empty_report, PruneReport::default());
+
+    let dir = root.path().join("output");
+    fs::create_dir_all(&dir).unwrap();
+    write_with_age(&dir, "expired.txt", 1024, now, 30);
+    write_with_age(&dir, ".tmpOldProtected", 2048, now, 30);
+    write_with_age(&dir, "fresh.txt", 512, now, 1);
+    fs::create_dir_all(dir.join("nested-dir")).unwrap();
+    #[cfg(unix)]
+    {
+        let outside = root.path().join("outside.txt");
+        fs::write(&outside, "keep me").unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("old-link.txt")).unwrap();
+    }
+
+    let protected = HashSet::from([OsString::from(".tmpOldProtected")]);
+
+    let disabled = prune_output_archives(
+        &dir,
+        ArchiveRetentionPolicy {
+            enabled: false,
+            max_days: 7,
+            max_mb: 1,
+        },
+        &protected,
+        now,
+    )
+    .unwrap();
+    assert_eq!(disabled, PruneReport::default());
+    assert!(dir.join("expired.txt").is_file());
+
+    let report = prune_output_archives(
+        &dir,
+        ArchiveRetentionPolicy {
+            enabled: true,
+            max_days: 7,
+            max_mb: 0,
+        },
+        &protected,
+        now,
+    )
+    .unwrap();
+    assert_eq!(report.scanned_files, 3);
+    assert_eq!(report.deleted_files, 1);
+    assert_eq!(report.deleted_bytes, 1024);
+    assert_eq!(report.skipped_protected, 1);
+    assert!(!dir.join("expired.txt").exists());
+    assert!(dir.join(".tmpOldProtected").is_file());
+    assert!(dir.join("fresh.txt").is_file());
+    assert!(dir.join("nested-dir").is_dir());
+    #[cfg(unix)]
+    {
+        assert!(fs::symlink_metadata(dir.join("old-link.txt")).is_ok());
+        assert!(root.path().join("outside.txt").is_file());
+    }
+
+    let size_dir = root.path().join("size-evict");
+    fs::create_dir_all(&size_dir).unwrap();
+    let chunk = 600 * 1024;
+    write_with_age(&size_dir, "a-oldest-protected.txt", chunk, now, 5);
+    write_with_age(&size_dir, "b-second-protected.txt", chunk, now, 4);
+    write_with_age(&size_dir, "c-oldest-unprotected.txt", chunk, now, 3);
+    write_with_age(&size_dir, "d-newer-unprotected.txt", chunk, now, 2);
+
+    let size_protected = HashSet::from([
+        OsString::from("a-oldest-protected.txt"),
+        OsString::from("b-second-protected.txt"),
+    ]);
+    let size_report = prune_output_archives(
+        &size_dir,
+        ArchiveRetentionPolicy {
+            enabled: true,
+            max_days: 0,
+            max_mb: 1,
+        },
+        &size_protected,
+        now,
+    )
+    .unwrap();
+    assert_eq!(size_report.scanned_files, 4);
+    assert_eq!(size_report.deleted_files, 2);
+    assert_eq!(size_report.deleted_bytes, (2 * chunk) as u64);
+    assert_eq!(size_report.skipped_protected, 2);
+    assert!(size_dir.join("a-oldest-protected.txt").is_file());
+    assert!(size_dir.join("b-second-protected.txt").is_file());
+    assert!(!size_dir.join("c-oldest-unprotected.txt").exists());
+    assert!(!size_dir.join("d-newer-unprotected.txt").exists());
+}
+
+#[test]
+fn output_archive_size_eviction_keeps_newest_unprotected_once_under_budget() {
+    use std::collections::HashSet;
+    use std::fs::{self, File};
+    use std::io::Write;
+    use std::time::{Duration, SystemTime};
+
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("budget");
+    fs::create_dir_all(&dir).unwrap();
+    let now = SystemTime::now();
+    let chunk = 400 * 1024;
+    for (name, age_secs) in [
+        ("oldest.txt", 300),
+        ("tie-a.txt", 200),
+        ("tie-b.txt", 200),
+        ("newest.txt", 100),
+    ] {
+        let mut file = File::create(dir.join(name)).unwrap();
+        file.write_all(&vec![b'z'; chunk]).unwrap();
+        file.set_modified(now.checked_sub(Duration::from_secs(age_secs)).unwrap())
+            .unwrap();
+    }
+
+    let report = prune_output_archives(
+        &dir,
+        ArchiveRetentionPolicy {
+            enabled: true,
+            max_days: 0,
+            max_mb: 1,
+        },
+        &HashSet::new(),
+        now,
+    )
+    .unwrap();
+    assert_eq!(report.deleted_files, 2);
+    assert!(!dir.join("oldest.txt").exists());
+    assert!(!dir.join("tie-a.txt").exists());
+    assert!(dir.join("tie-b.txt").is_file());
+    assert!(dir.join("newest.txt").is_file());
+}
