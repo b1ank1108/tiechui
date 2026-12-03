@@ -1,5 +1,3 @@
-//! Unified disk discovery, incremental caching, attribution, subagent merging, and cross-source dedup.
-
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -7,7 +5,7 @@ use std::path::{Component, Path, PathBuf};
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::cache::{PhysicalFileId, load_cache, save_cache_atomic};
+use super::cache::{LoadedCache, PhysicalFileId, load_cache, save_cache_atomic};
 use super::external_claude::parse_claude_jsonl_file;
 use super::external_codex::parse_codex_jsonl_file;
 use super::tiechui_parser::parse_tiechui_session_file;
@@ -16,7 +14,6 @@ use super::types::{
     USAGE_CACHE_PROJECTION_VERSION, UsageCacheFile, UsageProjectKind, UsageRecordSource,
 };
 
-/// Configurable root paths for scanning Tiechui and external CLI usage logs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UsageScanPaths {
     pub tiechui_home: PathBuf,
@@ -38,7 +35,6 @@ impl UsageScanPaths {
         Self::new(tiechui_home, claude_dir, codex_dir)
     }
 
-    /// Construct scan paths with explicit directories (ideal for isolated tests).
     pub fn new(
         tiechui_home: PathBuf,
         claude_dir: Option<PathBuf>,
@@ -68,7 +64,6 @@ pub(crate) struct ProjectAttribution {
     pub avatar: Option<String>,
 }
 
-/// One deduplicated session in memory after subagent merging and cross-source dedup.
 #[derive(Debug, Clone)]
 pub struct ScannedSession {
     pub id: String,
@@ -84,7 +79,6 @@ pub struct ScannedSession {
     pub turns: Vec<ParsedUsageTurn>,
 }
 
-/// Result of one full incremental scan pass, ready for fast in-memory aggregation.
 #[derive(Debug, Clone, Default)]
 pub struct ScannedCorpus {
     pub sessions: Vec<ScannedSession>,
@@ -232,10 +226,11 @@ impl AttributionIndex {
     }
 }
 
-/// Scan all Tiechui sessions, subagent sessions, and external Claude/Codex logs using the
-/// incremental cache at `paths.cache_path`.
 pub fn scan_all(paths: &UsageScanPaths) -> (ScannedCorpus, ScanStats) {
-    let (old_cache, cache_invalidated) = load_cache(&paths.cache_path);
+    let LoadedCache {
+        cache: old_cache,
+        invalidated: cache_invalidated,
+    } = load_cache(&paths.cache_path);
     let discovered = discover_all_files(paths);
     let mut stats = ScanStats {
         files_discovered: discovered.len(),

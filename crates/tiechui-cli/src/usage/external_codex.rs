@@ -1,5 +1,3 @@
-//! Parser for external Codex CLI rollout JSONL logs (`$CODEX_HOME/sessions` / `~/.codex/sessions`).
-
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
@@ -40,8 +38,6 @@ struct CodexParseContext {
     first_message: Option<String>,
 }
 
-/// Parse one external Codex CLI rollout JSONL file using cumulative-to-delta subtraction
-/// and subtracting cached input tokens from total input tokens.
 pub fn parse_codex_jsonl_file(path: &Path) -> Result<ParsedUsageFile, String> {
     let file = File::open(path).map_err(|err| format!("{}: {err}", path.display()))?;
     let mut reader = BufReader::with_capacity(64 * 1024, file);

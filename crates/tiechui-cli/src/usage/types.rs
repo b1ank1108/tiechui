@@ -1,5 +1,3 @@
-//! Data types for usage scanning, incremental caching, and snapshot aggregation.
-
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
@@ -9,7 +7,6 @@ pub use tiechui_protocol::usage::{
     UsageSource, UsageSummary, UsageTokens,
 };
 
-/// Counters produced by one incremental scan pass.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ScanStats {
     pub files_discovered: usize,
@@ -19,7 +16,6 @@ pub struct ScanStats {
     pub parse_errors: usize,
 }
 
-/// Persisted incremental cache schema version. Bump whenever parsed turn layout changes.
 pub const USAGE_CACHE_PROJECTION_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

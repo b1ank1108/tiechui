@@ -1,5 +1,3 @@
-//! `usage/*`: host-scoped token, cache efficiency, and estimated cost snapshots.
-
 use std::sync::Arc;
 
 use serde_json::Value;

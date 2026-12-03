@@ -1,5 +1,3 @@
-//! Unified usage log scanning, incremental caching, cross-source deduplication, and aggregation.
-
 mod aggregate;
 mod cache;
 mod external_claude;
@@ -16,7 +14,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 pub use aggregate::aggregate;
-pub use cache::{load_cache, save_cache_atomic};
+pub use cache::{LoadedCache, load_cache, save_cache_atomic};
 pub use external_claude::parse_claude_jsonl_file;
 pub use external_codex::parse_codex_jsonl_file;
 pub use scanner::{ScannedCorpus, ScannedSession, UsageScanPaths, scan_all};
@@ -40,7 +38,6 @@ struct ServiceState {
     last_stats: Option<ScanStats>,
 }
 
-/// Stateful host-scoped usage service with TTL caching, ready for `chui app-server` RPC handlers.
 pub struct UsageService {
     paths: UsageScanPaths,
     ttl_ms: u64,
@@ -67,7 +64,6 @@ impl UsageService {
         self.snapshot_at(params, tiechui_session::now_ms())
     }
 
-    /// Deterministic-clock variant of [`Self::snapshot`].
     pub fn snapshot_at(&self, params: UsageQueryParams, now_ms: u64) -> UsageSnapshot {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let stale = guard
@@ -90,7 +86,6 @@ impl UsageService {
         self.refresh_at(params, tiechui_session::now_ms())
     }
 
-    /// Deterministic-clock variant of [`Self::refresh`].
     pub fn refresh_at(&self, params: UsageQueryParams, now_ms: u64) -> UsageSnapshot {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let (corpus, stats) = scan_all(&self.paths);
@@ -101,7 +96,6 @@ impl UsageService {
         snapshot
     }
 
-    /// Stats from the most recent incremental disk scan, if any has executed.
     pub fn last_scan_stats(&self) -> Option<ScanStats> {
         self.state
             .lock()

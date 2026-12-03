@@ -1,11 +1,8 @@
-//! Read-only usage analytics contracts for `usage/snapshot` and `usage/refresh`.
-
 use std::collections::BTreeMap;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-/// Source filter for a usage query.
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -18,7 +15,6 @@ pub enum UsageSource {
     Agy,
 }
 
-/// Concrete runtime source of a usage record.
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -60,7 +56,6 @@ pub enum UsageScope {
     All,
 }
 
-/// Calendar range filter for a usage snapshot.
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 pub enum UsageRange {
@@ -86,7 +81,6 @@ impl UsageRange {
     }
 }
 
-/// Classification of the project or assistant a session is attributed to.
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -96,7 +90,6 @@ pub enum UsageProjectKind {
     External,
 }
 
-/// Filter parameters for `usage/snapshot` and `usage/refresh`.
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 pub struct UsageQueryParams {
@@ -263,7 +256,6 @@ pub struct UsageRecentSession {
     pub unpriced: bool,
 }
 
-/// Host-scoped usage snapshot returned by `usage/snapshot` and `usage/refresh`.
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct UsageSnapshot {

@@ -1,8 +1,5 @@
-//! Local calendar date conversion and ISO-8601 timestamp parsing without extra crates.
-
 use std::fmt;
 
-/// Host-local calendar date (`YYYY-MM-DD`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct LocalDate {
     pub year: i32,
@@ -15,7 +12,6 @@ impl LocalDate {
         Self { year, month, day }
     }
 
-    /// Convert Unix milliseconds to the host's local calendar date.
     pub fn from_unix_ms(unix_ms: u64) -> Self {
         let secs = (unix_ms / 1_000) as i64;
         if let Some(local) = unix_secs_to_local_date(secs) {
@@ -24,7 +20,6 @@ impl LocalDate {
         Self::from_days_since_epoch(secs.div_euclid(86_400))
     }
 
-    /// Convert a civil date to days since 1970-01-01 (Howard Hinnant's algorithm).
     pub fn to_days_since_epoch(self) -> i64 {
         let y = i64::from(self.year) - i64::from(self.month <= 2);
         let era = y.div_euclid(400);
@@ -36,7 +31,6 @@ impl LocalDate {
         era * 146_097 + doe - 719_468
     }
 
-    /// Convert days since 1970-01-01 to a civil date (Howard Hinnant's algorithm).
     pub fn from_days_since_epoch(days: i64) -> Self {
         let z = days + 719_468;
         let era = z.div_euclid(146_097);
@@ -90,8 +84,6 @@ fn unix_secs_to_local_date(secs: i64) -> Option<LocalDate> {
     Some(LocalDate::new(year, month, day))
 }
 
-/// Parse an RFC 3339 / ISO-8601 timestamp string into Unix milliseconds.
-/// Supports `Z`, `±HH:MM`, `±HHMM`, and optional fractional seconds.
 pub fn parse_iso8601_to_unix_ms(raw: &str) -> Option<u64> {
     let s = raw.trim();
     if s.len() < 19 || !s.is_ascii() {

@@ -1,5 +1,3 @@
-//! Static reference pricing table for mainstream model families and model ID normalization.
-
 use tiechui_model::Usage;
 
 /// Per-million-token USD reference rates.
@@ -7,13 +5,9 @@ use tiechui_model::Usage;
 pub struct TokenRates {
     /// Uncached input tokens ($ / 1M tokens).
     pub input: f64,
-    /// Output tokens ($ / 1M tokens).
     pub output: f64,
-    /// Prompt cache read tokens ($ / 1M tokens).
     pub cache_read: f64,
-    /// Short-lived (5-minute) prompt cache write tokens ($ / 1M tokens).
     pub cache_write_5m: f64,
-    /// Long-lived (1-hour) prompt cache write tokens ($ / 1M tokens).
     pub cache_write_1h: f64,
 }
 
@@ -53,21 +47,18 @@ pub struct LongContextTier {
     pub rates: TokenRates,
 }
 
-/// Built-in static reference pricing entry for a model.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ModelPricing {
     pub standard: TokenRates,
     pub long_context: Option<LongContextTier>,
 }
 
-/// Token counts for pricing a single turn or request.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct BillableTokens {
     /// Uncached new input tokens.
     pub input: u64,
     /// Output tokens (includes reasoning tokens; reasoning is not billed separately).
     pub output: u64,
-    /// Prompt cache read tokens.
     pub cache_read: u64,
     /// Total prompt cache write tokens (including `cache_write_1h`).
     pub cache_write: u64,
@@ -109,7 +100,6 @@ impl ModelPricing {
         }
     }
 
-    /// Estimate turn cost in USD, applying `long_context` when prompt tokens exceed the threshold.
     pub fn estimate_cost_usd(&self, tokens: BillableTokens) -> f64 {
         let prompt_tokens = tokens
             .input
@@ -581,11 +571,6 @@ const TRAILING_EFFORT_AND_SNAPSHOT_TAGS: &[&str] = &[
     "-beta",
 ];
 
-/// Normalize a raw model identifier for static pricing lookup.
-///
-/// Strips provider namespaces, date/version/effort suffixes, and normalizes family-specific
-/// dot/hyphen separators without collapsing distinct model tiers such as `o4-mini` or
-/// `gemini-2.5-flash-lite`.
 pub fn normalize_model_id(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() || !trimmed.is_ascii() {
@@ -607,8 +592,6 @@ pub fn normalize_model_id(raw: &str) -> String {
     current
 }
 
-/// Look up static reference pricing for `model` after normalizing its identifier.
-/// Returns `None` for unpriced or unknown models.
 pub fn model_pricing(model: &str) -> Option<ModelPricing> {
     let normalized = normalize_model_id(model);
     if normalized.is_empty() {
@@ -617,8 +600,6 @@ pub fn model_pricing(model: &str) -> Option<ModelPricing> {
     exact_pricing(&normalized)
 }
 
-/// Estimate turn cost in USD using only the built-in static reference table.
-/// Returns `None` if `model` is not in the reference table.
 pub fn estimate_cost_usd(model: &str, tokens: BillableTokens) -> Option<f64> {
     model_pricing(model).map(|pricing| pricing.estimate_cost_usd(tokens))
 }
@@ -638,7 +619,6 @@ pub fn resolve_cost_usd(
     estimate_cost_usd(model, tokens)
 }
 
-/// Convenience wrapper over [`resolve_cost_usd`] taking a [`tiechui_model::Usage`].
 pub fn resolve_usage_cost_usd(model: &str, usage: Usage) -> Option<f64> {
     resolve_cost_usd(model, usage.into(), usage.cost_nano_usd)
 }
@@ -744,8 +724,6 @@ fn canonicalize_family(raw: &str) -> String {
     raw.to_owned()
 }
 
-/// Normalize hyphen-written `<major>-<minor>` into `<major>.<minor>` for families whose
-/// canonical IDs use dots (`gpt-5.4`, `gemini-2.5-pro`, `deepseek-v3.2`, `glm-4.5`, `kimi-k2.5`, `qwen2.5`).
 fn normalize_dotted_version_family(raw: &str) -> Option<String> {
     const PREFIXES: &[&str] = &["gpt-", "gemini-", "deepseek-v", "glm-", "kimi-k", "qwen"];
     let prefix = PREFIXES.iter().copied().find(|p| raw.starts_with(p))?;

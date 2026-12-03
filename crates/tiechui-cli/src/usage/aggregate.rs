@@ -1,6 +1,5 @@
-//! Usage aggregation, Orca cache efficiency metrics, 42-day heatmap, and cost resolution.
-
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ops::RangeInclusive;
 
 use tiechui_providers::pricing::{BillableTokens, resolve_cost_usd};
 
@@ -59,6 +58,12 @@ struct ProjectAcc {
     has_unpriced: bool,
 }
 
+#[derive(Default)]
+struct ModelStat {
+    total_tokens: u64,
+    latest_timestamp_ms: u64,
+}
+
 struct SessionRangeAcc<'a> {
     session: &'a ScannedSession,
     tokens: UsageTokens,
@@ -67,11 +72,9 @@ struct SessionRangeAcc<'a> {
     cost_usd: f64,
     has_priced: bool,
     has_unpriced: bool,
-    /// model -> (total_tokens, latest_timestamp_ms)
-    model_stats: HashMap<String, (u64, u64)>,
+    model_stats: HashMap<String, ModelStat>,
 }
 
-/// Aggregate a [`ScannedCorpus`] into a [`UsageSnapshot`] for the requested filters and clock.
 pub fn aggregate(
     corpus: &ScannedCorpus,
     params: UsageQueryParams,
@@ -84,6 +87,7 @@ pub fn aggregate(
         .window_days()
         .map(|days| today.shift_days(-(days - 1)));
     let heatmap_start = today.shift_days(-(HEATMAP_DAYS - 1));
+    let heatmap_window = heatmap_start..=today;
 
     let mut summary_tokens = UsageTokens::default();
     let mut summary_turns: u64 = 0;
@@ -121,18 +125,14 @@ pub fn aggregate(
             let turn_date = LocalDate::from_unix_ms(turn.timestamp_ms);
             let turn_cost = resolve_turn_cost(turn);
 
-            // Heatmap always covers the trailing 42 local calendar days for the selected
-            // scope and source, independent of the shorter `range` filter.
-            if turn_date >= heatmap_start && turn_date <= today {
-                let slot = heatmap_map.entry(turn_date).or_default();
-                slot.total_tokens = slot.total_tokens.saturating_add(turn_tokens.total);
-                slot.sessions.insert(session_idx);
-                slot.turns += 1;
-                if let Some(cost) = turn_cost {
-                    slot.cost_usd += cost;
-                    slot.has_priced = true;
-                }
-            }
+            record_heatmap_turn(
+                &mut heatmap_map,
+                &heatmap_window,
+                turn_date,
+                session_idx,
+                turn_tokens.total,
+                turn_cost,
+            );
 
             if let Some(min_date) = min_range_date
                 && (turn_date < min_date || turn_date > today)
@@ -228,12 +228,9 @@ pub fn aggregate(
             } else {
                 s_acc.has_unpriced = true;
             }
-            let model_stat = s_acc
-                .model_stats
-                .entry(turn.model.clone())
-                .or_insert((0, 0));
-            model_stat.0 = model_stat.0.saturating_add(turn_tokens.total);
-            model_stat.1 = model_stat.1.max(turn.timestamp_ms);
+            let model_stat = s_acc.model_stats.entry(turn.model.clone()).or_default();
+            model_stat.total_tokens = model_stat.total_tokens.saturating_add(turn_tokens.total);
+            model_stat.latest_timestamp_ms = model_stat.latest_timestamp_ms.max(turn.timestamp_ms);
         }
 
         if let Some(acc) = session_acc {
@@ -285,6 +282,27 @@ pub fn aggregate(
         by_model,
         by_project,
         recent_sessions,
+    }
+}
+
+fn record_heatmap_turn(
+    heatmap_map: &mut HashMap<LocalDate, HeatmapAcc>,
+    trailing_42_days: &RangeInclusive<LocalDate>,
+    turn_date: LocalDate,
+    session_idx: usize,
+    total_tokens: u64,
+    turn_cost: Option<f64>,
+) {
+    if !trailing_42_days.contains(&turn_date) {
+        return;
+    }
+    let slot = heatmap_map.entry(turn_date).or_default();
+    slot.total_tokens = slot.total_tokens.saturating_add(total_tokens);
+    slot.sessions.insert(session_idx);
+    slot.turns += 1;
+    if let Some(cost) = turn_cost {
+        slot.cost_usd += cost;
+        slot.has_priced = true;
     }
 }
 
@@ -512,13 +530,14 @@ fn build_recent_sessions(mut candidates: Vec<SessionRangeAcc<'_>>) -> Vec<UsageR
         .collect()
 }
 
-fn dominant_model(model_stats: &HashMap<String, (u64, u64)>) -> String {
+fn dominant_model(model_stats: &HashMap<String, ModelStat>) -> String {
     model_stats
         .iter()
-        .max_by(|(m_a, (tok_a, ts_a)), (m_b, (tok_b, ts_b))| {
-            tok_a
-                .cmp(tok_b)
-                .then_with(|| ts_a.cmp(ts_b))
+        .max_by(|(m_a, stat_a), (m_b, stat_b)| {
+            stat_a
+                .total_tokens
+                .cmp(&stat_b.total_tokens)
+                .then_with(|| stat_a.latest_timestamp_ms.cmp(&stat_b.latest_timestamp_ms))
                 .then_with(|| m_b.cmp(m_a))
         })
         .map_or_else(|| "unknown".to_owned(), |(model, _)| model.clone())

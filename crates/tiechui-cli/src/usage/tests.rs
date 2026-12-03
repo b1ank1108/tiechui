@@ -19,14 +19,10 @@ fn approx_eq(actual: f64, expected: f64) {
     );
 }
 
-/// Fixed local noon timestamp for `days_before` relative to `base_ms` (which is chosen at noon
-/// local-safe UTC so `base_ms - k * 86_400_000` always falls on distinct consecutive local days).
 fn ts_days_ago(base_ms: u64, days_ago: u64) -> u64 {
     base_ms - days_ago * 86_400_000
 }
 
-/// Reference anchor: 2026-12-03T12:00:00Z (safe from midnight boundary in almost all timezones,
-/// and all relative assertions use `LocalDate::from_unix_ms`).
 const NOW_MS: u64 = 1_796_299_200_000;
 
 fn write_raw_tiechui_session(
@@ -216,7 +212,7 @@ fn tiechui_native_request_id_dedup_and_meta_title() {
                 cache_write: 500,
                 reasoning: 150,
                 cache_write_1h: 0,
-                cost_nano_usd: Some(50_000_000), // $0.05 recorded
+                cost_nano_usd: Some(50_000_000),
                 partial: false,
             },
         ),
@@ -510,8 +506,8 @@ fn tiechui_bots_bot_groups_worktrees_and_subagents_merge_accurately() {
         .find(|p| p.kind == UsageProjectKind::Project)
         .unwrap();
     assert_eq!(proj_row.name, "tiechui-desktop");
-    assert_eq!(proj_row.sessions, 2); // sess-wt-parent (with merged ag1) + orphan
-    assert_eq!(proj_row.turns, 3); // p1 + s1 + o1
+    assert_eq!(proj_row.sessions, 2);
+    assert_eq!(proj_row.turns, 3);
     assert_eq!(proj_row.tokens.input, 1_000 + 500 + 300);
 
     let parent_recent = snap
@@ -847,7 +843,7 @@ fn external_claude_codex_parsing_and_cross_source_runtime_thread_dedup() {
         NOW_MS,
     );
     assert_eq!(all_snap.summary.sessions, 4);
-    assert_eq!(all_snap.summary.turns, 5); // 2 tiechui + 1 claude-ext + 2 codex-ext
+    assert_eq!(all_snap.summary.turns, 5);
     assert!(tiechui_snap.summary.tokens.total < all_snap.summary.tokens.total);
 
     let ext_claude_row = all_snap
@@ -869,11 +865,11 @@ fn external_claude_codex_parsing_and_cross_source_runtime_thread_dedup() {
         .find(|s| s.external_cli && s.source == UsageRecordSource::Codex)
         .unwrap();
     assert_eq!(ext_codex_row.turns, 2);
-    assert_eq!(ext_codex_row.tokens.input, 4_000 + 1_000); // 15_000 - 10_000 cached = 5_000 uncached!
-    assert_eq!(ext_codex_row.tokens.cache_read, 6_000 + 4_000); // 10_000 cached
+    assert_eq!(ext_codex_row.tokens.input, 4_000 + 1_000);
+    assert_eq!(ext_codex_row.tokens.cache_read, 6_000 + 4_000);
     assert_eq!(ext_codex_row.tokens.output, 1_500);
     assert_eq!(ext_codex_row.tokens.reasoning, 400);
-    assert_eq!(ext_codex_row.tokens.total, 5_000 + 1_500 + 10_000); // reasoning NOT added!
+    assert_eq!(ext_codex_row.tokens.total, 5_000 + 1_500 + 10_000);
     assert!(ext_codex_row.session_id.is_none());
     assert!(ext_codex_row.session_path.is_none());
 }
@@ -1501,5 +1497,139 @@ fn empty_corpus_and_corrupt_cache_recovery_and_limits() {
     assert_eq!(
         snap.recent_sessions[19].session_id.as_deref(),
         Some("many-05")
+    );
+}
+
+#[test]
+fn usage_cache_projection_version_matches_persisted_schema_layout() {
+    assert_eq!(USAGE_CACHE_PROJECTION_VERSION, 1);
+
+    let turn = ParsedUsageTurn {
+        timestamp_ms: NOW_MS,
+        model: "claude-sonnet-4-5".to_owned(),
+        input: 100,
+        output: 50,
+        cache_read: 200,
+        cache_write: 40,
+        cache_write_1h: 10,
+        reasoning: 5,
+        cost_nano_usd: Some(1_000),
+        dedupe_key: Some("k".to_owned()),
+        cwd: Some("/tmp/proj".to_owned()),
+    };
+    let parsed = ParsedUsageFile {
+        session_id: "s1".to_owned(),
+        source: UsageRecordSource::Tiechui,
+        parent_session_id: None,
+        runtime_thread_ids: vec!["rt1".to_owned()],
+        cwd: Some("/tmp/proj".to_owned()),
+        first_message: Some("hello".to_owned()),
+        turns: vec![turn],
+    };
+    let fingerprint = FileFingerprint {
+        byte_len: 128,
+        mtime_secs: 1_700_000_000,
+        mtime_nanos: 42,
+        dev: Some(1),
+        ino: Some(2),
+        canonical_path: None,
+    };
+    let entry = CachedFileEntry {
+        kind: ScannedFileKind::TiechuiSession,
+        fingerprint,
+        parsed,
+    };
+    let mut files = std::collections::BTreeMap::new();
+    files.insert("/tmp/s1.jsonl".to_owned(), entry);
+    let cache = UsageCacheFile {
+        projection_version: USAGE_CACHE_PROJECTION_VERSION,
+        files,
+    };
+
+    let encoded = serde_json::to_vec(&cache).unwrap();
+    let decoded: UsageCacheFile = serde_json::from_slice(&encoded).unwrap();
+
+    let UsageCacheFile {
+        projection_version,
+        mut files,
+    } = decoded;
+    assert_eq!(projection_version, USAGE_CACHE_PROJECTION_VERSION);
+
+    let CachedFileEntry {
+        kind,
+        fingerprint,
+        parsed,
+    } = files.remove("/tmp/s1.jsonl").unwrap();
+    assert_eq!(kind, ScannedFileKind::TiechuiSession);
+
+    let FileFingerprint {
+        byte_len,
+        mtime_secs,
+        mtime_nanos,
+        dev,
+        ino,
+        canonical_path,
+    } = fingerprint;
+    assert_eq!(
+        (byte_len, mtime_secs, mtime_nanos, dev, ino, canonical_path),
+        (128, 1_700_000_000, 42, Some(1), Some(2), None)
+    );
+
+    let ParsedUsageFile {
+        session_id,
+        source,
+        parent_session_id,
+        runtime_thread_ids,
+        cwd,
+        first_message,
+        mut turns,
+    } = parsed;
+    assert_eq!(session_id, "s1");
+    assert_eq!(source, UsageRecordSource::Tiechui);
+    assert_eq!(parent_session_id, None);
+    assert_eq!(runtime_thread_ids, vec!["rt1"]);
+    assert_eq!(cwd.as_deref(), Some("/tmp/proj"));
+    assert_eq!(first_message.as_deref(), Some("hello"));
+
+    let ParsedUsageTurn {
+        timestamp_ms,
+        model,
+        input,
+        output,
+        cache_read,
+        cache_write,
+        cache_write_1h,
+        reasoning,
+        cost_nano_usd,
+        dedupe_key,
+        cwd,
+    } = turns.pop().unwrap();
+    assert_eq!(
+        (
+            timestamp_ms,
+            model.as_str(),
+            input,
+            output,
+            cache_read,
+            cache_write,
+            cache_write_1h,
+            reasoning,
+            cost_nano_usd,
+            dedupe_key.as_deref(),
+            cwd.as_deref(),
+        ),
+        (
+            NOW_MS,
+            "claude-sonnet-4-5",
+            100,
+            50,
+            200,
+            40,
+            10,
+            5,
+            Some(1_000),
+            Some("k"),
+            Some("/tmp/proj"),
+        )
     );
 }

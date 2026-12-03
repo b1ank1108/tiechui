@@ -1,5 +1,3 @@
-//! Parser for Tiechui native, external-runtime, Bot, and subagent JSONL session files.
-
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
@@ -16,7 +14,6 @@ const RUNTIME_TURN_END_ENTRY: &str = "runtime.turn_end";
 const FAILED_SUMMARY_USAGE_KIND: &str = "failed_summary_usage";
 const MAX_TITLE_CHARS: usize = 96;
 
-/// Parse one Tiechui JSONL session file (either under `sessions/` or `state/subagents/sessions/`).
 pub fn parse_tiechui_session_file(
     path: &Path,
     is_subagent: bool,

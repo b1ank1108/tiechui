@@ -1,5 +1,3 @@
-//! Parser for external Claude Code JSONL logs (`~/.claude/projects` and `~/.claude/transcripts`).
-
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
@@ -65,7 +63,6 @@ struct ClaudeOutputDetails {
     thinking_tokens: u64,
 }
 
-/// Parse one external Claude Code JSONL transcript or project session file.
 pub fn parse_claude_jsonl_file(path: &Path) -> Result<ParsedUsageFile, String> {
     let file = File::open(path).map_err(|err| format!("{}: {err}", path.display()))?;
     let mut reader = BufReader::with_capacity(64 * 1024, file);

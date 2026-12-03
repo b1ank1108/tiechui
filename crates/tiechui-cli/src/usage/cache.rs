@@ -1,5 +1,3 @@
-//! Incremental scan cache persistence (`$TIECHUI_HOME/state/usage-cache.json`).
-
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
@@ -11,7 +9,6 @@ use super::types::{FileFingerprint, USAGE_CACHE_PROJECTION_VERSION, UsageCacheFi
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 impl FileFingerprint {
-    /// Build a cross-platform cache fingerprint from a file's path and filesystem metadata.
     pub fn from_path_and_meta(path: &Path, meta: &fs::Metadata) -> Self {
         let (mtime_secs, mtime_nanos) = extract_mtime(meta);
         let byte_len = meta.len();
@@ -48,7 +45,6 @@ impl FileFingerprint {
     }
 }
 
-/// Physical file identity key used to deduplicate hardlinked/symlinked paths during discovery.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum PhysicalFileId {
     #[cfg(unix)]
@@ -97,24 +93,37 @@ fn extract_mtime(meta: &fs::Metadata) -> (i64, u32) {
     }
 }
 
-/// Load the incremental scan cache from `path`.
-///
-/// Returns `(cache, invalidated)` where `invalidated` is `true` if the cache file did not exist,
-/// could not be parsed, or had a mismatched `projection_version`.
-pub fn load_cache(path: &Path) -> (UsageCacheFile, bool) {
-    let Ok(bytes) = fs::read(path) else {
-        return (UsageCacheFile::default(), true);
-    };
-    let Ok(cache) = serde_json::from_slice::<UsageCacheFile>(&bytes) else {
-        return (UsageCacheFile::default(), true);
-    };
-    if cache.projection_version != USAGE_CACHE_PROJECTION_VERSION {
-        return (UsageCacheFile::default(), true);
-    }
-    (cache, false)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedCache {
+    pub cache: UsageCacheFile,
+    pub invalidated: bool,
 }
 
-/// Atomically persist the incremental scan cache with `0600` permissions on Unix.
+pub fn load_cache(path: &Path) -> LoadedCache {
+    let Ok(bytes) = fs::read(path) else {
+        return LoadedCache {
+            cache: UsageCacheFile::default(),
+            invalidated: true,
+        };
+    };
+    let Ok(cache) = serde_json::from_slice::<UsageCacheFile>(&bytes) else {
+        return LoadedCache {
+            cache: UsageCacheFile::default(),
+            invalidated: true,
+        };
+    };
+    if cache.projection_version != USAGE_CACHE_PROJECTION_VERSION {
+        return LoadedCache {
+            cache: UsageCacheFile::default(),
+            invalidated: true,
+        };
+    }
+    LoadedCache {
+        cache,
+        invalidated: false,
+    }
+}
+
 pub fn save_cache_atomic(path: &Path, cache: &UsageCacheFile) -> Result<(), String> {
     if let Ok(meta) = fs::symlink_metadata(path)
         && meta.file_type().is_symlink()
