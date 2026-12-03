@@ -13,6 +13,7 @@ const FORK_RECURSION_ERROR: &str = "Forked subagents cannot spawn or manage suba
 pub(super) struct ActorOverrides {
     pub system: Option<Option<String>>,
     pub tools: Option<Vec<tiechui_model::ToolSpec>>,
+    pub frozen_tool_window: Option<tool_window::FrozenToolWindow>,
     pub cache_key: Option<String>,
     pub is_child: bool,
     pub media_cache: Option<Arc<media_retry::RejectedMediaCache>>,
@@ -38,6 +39,7 @@ pub(super) struct ForkSnapshot {
     pub assistant: ForkAssistant,
     pub model: ModelRef,
     pub thinking: Option<ReasoningLevel>,
+    pub frozen_tool_window: Option<tool_window::FrozenToolWindow>,
 }
 
 #[derive(Clone)]
@@ -528,6 +530,9 @@ impl Runner {
         cancel: &CancellationToken,
     ) -> Result<PreparedChild, ToolError> {
         let snapshot = self.snapshot_for_fork(request.store_path.as_deref())?;
+        let parent_frozen = snapshot
+            .as_ref()
+            .and_then(|snap| snap.frozen_tool_window.clone());
         let store_path = request.store_path.clone();
         let cwd = request.cwd.clone();
         let store_cancel = cancel.clone();
@@ -548,6 +553,7 @@ impl Runner {
             overrides: ActorOverrides {
                 system: Some(config.system),
                 tools: Some(config.tools),
+                frozen_tool_window: parent_frozen,
                 cache_key: config.cache_key,
                 is_child: true,
                 media_cache: Some(self.media_cache.clone()),

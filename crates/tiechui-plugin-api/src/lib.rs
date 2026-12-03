@@ -2,6 +2,7 @@
 
 mod actors;
 mod compaction;
+pub mod notice;
 pub mod process;
 pub use actors::*;
 mod projection;
@@ -321,9 +322,35 @@ pub struct PresentationContext {
     pub estimate_tools: fn(&[model::ToolSpec]) -> u64,
 }
 
+pub struct PresentationSync {
+    pub tools: Vec<Arc<dyn Tool>>,
+    pub visible: Vec<model::ToolSpec>,
+    pub enabled: bool,
+}
+
 pub trait ToolPresentation: Send + Sync {
     /// The definitions this request carries; every tool stays callable.
     fn present(&self, ctx: PresentationContext) -> Vec<model::ToolSpec>;
+
+    /// Computes definitions without mutating any shared search snapshot.
+    /// When `reserve_gateways` is true, gateway tools (`tool_search` and `call_tool`)
+    /// stay present even below the deferral threshold so later dynamic additions remain
+    /// discoverable without changing the frozen tool list.
+    fn present_specs(
+        &self,
+        ctx: PresentationContext,
+        _reserve_gateways: bool,
+    ) -> Vec<model::ToolSpec> {
+        self.present(ctx)
+    }
+
+    /// Publishes a discovery snapshot matching an already-chosen visible tool list.
+    fn sync_snapshot(&self, _sync: PresentationSync) {}
+
+    /// Builds an isolated read-only `tool_search` tool bound to an independent snapshot.
+    fn isolated_search_tool(&self, _sync: PresentationSync) -> Option<Arc<dyn Tool>> {
+        None
+    }
 }
 
 pub trait ToolSpecTransform: Send + Sync {

@@ -1,12 +1,21 @@
 use jsonschema::error::{TypeKind, ValidationErrorKind};
 use serde_json::{Number, Value};
 use tiechui_model::ToolCall;
+#[cfg(test)]
 use tiechui_tools::ToolRegistry;
 
+#[cfg(test)]
 pub(crate) fn validate(registry: &ToolRegistry, call: &ToolCall) -> Result<Value, String> {
     let tool = registry
         .get(&call.name)
         .ok_or_else(|| format!("Tool {} not found", call.name))?;
+    validate_tool(tool.as_ref(), call)
+}
+
+pub(crate) fn validate_tool(
+    tool: &dyn tiechui_tools::Tool,
+    call: &ToolCall,
+) -> Result<Value, String> {
     // Remote schema retrieval is disabled at the dependency's feature boundary.
     let validator =
         jsonschema::validator_for(&tool.spec().input_schema).map_err(|error| error.to_string())?;

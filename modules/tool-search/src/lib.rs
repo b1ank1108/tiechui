@@ -7,14 +7,15 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use tiechui_plugin_api::{
-    CancellationToken, Concurrency, Module, ModuleConfig, PresentationContext, Registry, Tool,
-    ToolContext, ToolError, ToolOutput, ToolPresentation, async_trait,
+    CancellationToken, Concurrency, Module, ModuleConfig, PresentationContext, PresentationSync,
+    Registry, Tool, ToolContext, ToolError, ToolOutput, ToolPresentation, async_trait,
     model::{Content, ToolCall, ToolSpec},
     serde_json::{self, Value, json},
 };
 
 const MAX_RESULT_BYTES: usize = 32 * 1024;
 const MAX_SELECT_NAMES: usize = 64;
+const MAX_RAW_SELECT_ITEMS: usize = 256;
 const METADATA_HEADROOM_BYTES: usize = 512;
 
 const SEARCH_DESCRIPTION: &str = "Some tools are kept out of your tool list to save space; they are listed below. To use one, get its\ndefinition with this tool, then call it with call_tool. Pass {\"names\": [...]} with exact names from the list,\n{\"query\": \"select:<name1>,<name2>\"} for exact multi-select, or {\"query\": \"...\"} to search names,\ndescriptions and parameters (`limit` default 5, max 10). Responses are JSON bounded to 32 KiB; pass\n`offset` with `next_offset` to read more pages. Finding a tool grants no permission.";
@@ -27,9 +28,12 @@ impl ToolSearchModule {
         registry.register_presentation(state.clone())?;
         registry.register_tool(Arc::new(SearchTool {
             spec: search_spec(),
-            state,
+            state: state.clone(),
         }))?;
-        registry.register_tool(Arc::new(CallTool(call_spec())))
+        registry.register_tool(Arc::new(CallTool {
+            spec: call_spec(),
+            state,
+        }))
     }
 }
 
@@ -137,6 +141,34 @@ impl State {
         )
     }
 
+    fn publish(
+        &self,
+        enabled: bool,
+        candidates: Vec<Candidate>,
+        direct: Vec<ToolSpec>,
+        visible: Vec<ToolSpec>,
+    ) -> Arc<Snapshot> {
+        let mut guard = self
+            .snapshot
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        let (version, index) = if same_catalog(&guard, &candidates, &direct) {
+            (guard.version, Arc::clone(&guard.index))
+        } else {
+            (guard.version + 1, Arc::new(LazyCatalogIndex::default()))
+        };
+        let next = Arc::new(Snapshot {
+            version,
+            enabled,
+            candidates,
+            direct,
+            visible,
+            index,
+        });
+        *guard = Arc::clone(&next);
+        next
+    }
+
     #[cfg(test)]
     fn index_build_count(&self) -> usize {
         self.index_builds.load(Ordering::SeqCst)
@@ -165,69 +197,134 @@ fn same_catalog(prev: &Snapshot, candidates: &[Candidate], direct: &[ToolSpec]) 
         && prev.direct == direct
 }
 
-impl ToolPresentation for State {
-    fn present(&self, ctx: PresentationContext) -> Vec<ToolSpec> {
-        let mut candidates = Vec::new();
-        let mut direct = Vec::new();
-        let mut non_meta = Vec::new();
-        let mut has_search = false;
-        let mut has_call = false;
-        for tool in ctx.tools {
-            let spec = tool.spec().clone();
-            match spec.name.as_str() {
-                "tool_search" => has_search = true,
-                "call_tool" => has_call = true,
-                _ => {
-                    if tool.deferrable() {
-                        candidates.push(Candidate {
-                            source: tool.source().unwrap_or_else(|| "Tools".into()),
-                            spec: spec.clone(),
-                        });
-                    } else {
-                        direct.push(spec.clone());
-                    }
-                    non_meta.push(spec);
+fn is_dynamic_candidate(tool: &dyn Tool) -> bool {
+    tool.deferrable()
+        || tool
+            .source()
+            .is_some_and(|source| source.starts_with("MCP "))
+}
+
+fn partition_for_visible(
+    tools: &[Arc<dyn Tool>],
+    visible: &[ToolSpec],
+) -> (Vec<Candidate>, Vec<ToolSpec>) {
+    let visible_names: HashSet<&str> = visible.iter().map(|spec| spec.name.as_str()).collect();
+    let mut candidates = Vec::new();
+    let mut direct = Vec::new();
+    for tool in tools {
+        let spec = tool.spec().clone();
+        if matches!(spec.name.as_str(), "tool_search" | "call_tool") {
+            continue;
+        }
+        if visible_names.contains(spec.name.as_str()) {
+            direct.push(spec);
+        } else if is_dynamic_candidate(tool.as_ref()) {
+            candidates.push(Candidate {
+                source: tool.source().unwrap_or_else(|| "Tools".into()),
+                spec,
+            });
+        }
+    }
+    (candidates, direct)
+}
+
+struct ComputedPresentation {
+    enabled: bool,
+    candidates: Vec<Candidate>,
+    direct: Vec<ToolSpec>,
+    visible: Vec<ToolSpec>,
+}
+
+fn compute_presentation(ctx: PresentationContext, reserve_gateways: bool) -> ComputedPresentation {
+    let mut deferrable = Vec::new();
+    let mut direct = Vec::new();
+    let mut non_meta = Vec::new();
+    let mut has_search = false;
+    let mut has_call = false;
+    for tool in ctx.tools {
+        let spec = tool.spec().clone();
+        match spec.name.as_str() {
+            "tool_search" => has_search = true,
+            "call_tool" => has_call = true,
+            _ => {
+                if tool.deferrable() {
+                    deferrable.push(Candidate {
+                        source: tool.source().unwrap_or_else(|| "Tools".into()),
+                        spec: spec.clone(),
+                    });
+                } else {
+                    direct.push(spec.clone());
                 }
+                non_meta.push(spec);
             }
         }
-        let specs: Vec<_> = candidates
-            .iter()
-            .map(|candidate| candidate.spec.clone())
-            .collect();
-        let threshold = if ctx.window == 0 {
-            20_000
-        } else {
-            ctx.window / 10
-        };
-        let enabled = (ctx.estimate_tools)(&specs) > threshold && has_search && has_call;
-        let mut visible = if enabled { direct.clone() } else { non_meta };
-        if enabled {
-            let mut search = search_spec();
-            search.description.push_str(&catalog(&candidates));
-            visible.extend([search, call_spec()]);
-        }
-        let mut guard = self
-            .snapshot
-            .write()
-            .unwrap_or_else(|error| error.into_inner());
-        let (version, index) = if same_catalog(&guard, &candidates, &direct) {
-            (guard.version, Arc::clone(&guard.index))
-        } else {
-            (guard.version + 1, Arc::new(LazyCatalogIndex::default()))
-        };
-        *guard = Arc::new(Snapshot {
-            version,
-            enabled,
-            candidates,
-            direct,
-            visible: visible.clone(),
-            index,
-        });
-        visible
+    }
+    let specs: Vec<_> = deferrable
+        .iter()
+        .map(|candidate| candidate.spec.clone())
+        .collect();
+    let threshold = if ctx.window == 0 {
+        20_000
+    } else {
+        ctx.window / 10
+    };
+    let defer_existing = (ctx.estimate_tools)(&specs) > threshold && has_search && has_call;
+    let enabled = has_search && has_call && (defer_existing || reserve_gateways);
+    let (candidates, direct, mut visible) = if defer_existing {
+        (deferrable, direct.clone(), direct)
+    } else if enabled {
+        (Vec::new(), non_meta.clone(), non_meta)
+    } else {
+        (deferrable, direct, non_meta)
+    };
+    if enabled {
+        let mut search = search_spec();
+        search.description.push_str(&catalog(&candidates));
+        visible.extend([search, call_spec()]);
+    }
+    ComputedPresentation {
+        enabled,
+        candidates,
+        direct,
+        visible,
+    }
+}
+
+impl ToolPresentation for State {
+    fn present(&self, ctx: PresentationContext) -> Vec<ToolSpec> {
+        let computed = compute_presentation(ctx, false);
+        self.publish(
+            computed.enabled,
+            computed.candidates,
+            computed.direct,
+            computed.visible.clone(),
+        );
+        computed.visible
+    }
+
+    fn present_specs(&self, ctx: PresentationContext, reserve_gateways: bool) -> Vec<ToolSpec> {
+        compute_presentation(ctx, reserve_gateways).visible
+    }
+
+    fn sync_snapshot(&self, sync: PresentationSync) {
+        let (candidates, direct) = partition_for_visible(&sync.tools, &sync.visible);
+        self.publish(sync.enabled, candidates, direct, sync.visible);
+    }
+
+    fn isolated_search_tool(&self, sync: PresentationSync) -> Option<Arc<dyn Tool>> {
+        let state = Arc::new(State::default());
+        state.sync_snapshot(sync);
+        Some(Arc::new(SearchTool {
+            spec: search_spec(),
+            state,
+        }))
     }
 }
 
 fn catalog(candidates: &[Candidate]) -> String {
+    if candidates.is_empty() {
+        return "\n\nAvailable through call_tool (0 tools):\nNone initially; tools added later in this session will be announced in tool-availability updates.".into();
+    }
     let mut groups: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for candidate in candidates {
         groups
@@ -293,7 +390,7 @@ struct SearchTool {
 
 enum SearchQuery<'a> {
     Names(Vec<&'a str>),
-    Select { names: Vec<String>, ignored: usize },
+    Select(Vec<String>),
     Keyword { query: &'a str, limit: usize },
 }
 
@@ -324,8 +421,11 @@ struct PageEnvelope {
 }
 
 impl PageEnvelope {
-    fn has_metadata(&self) -> bool {
-        !self.not_found.is_empty() || !self.visible.is_empty()
+    fn has_optional_metadata(&self) -> bool {
+        !self.not_found.is_empty()
+            || !self.visible.is_empty()
+            || self.metadata_truncated
+            || self.ignored_select > 0
     }
 
     fn pop_metadata(&mut self) -> bool {
@@ -337,16 +437,16 @@ impl PageEnvelope {
         }
     }
 
-    fn without_metadata(&self) -> Self {
+    fn bare_required(&self) -> Self {
         Self {
             total: self.total,
             offset: self.offset,
             is_keyword: self.is_keyword,
             empty_select: self.empty_select,
-            ignored_select: self.ignored_select,
+            ignored_select: 0,
             visible: Vec::new(),
             not_found: Vec::new(),
-            metadata_truncated: true,
+            metadata_truncated: false,
         }
     }
 }
@@ -389,7 +489,7 @@ fn unquote_outer(text: &str) -> &str {
     trimmed
 }
 
-fn parse_select_query(query: &str) -> Option<(Vec<String>, usize)> {
+fn parse_select_query(query: &str) -> Option<Vec<String>> {
     let unquoted = unquote_outer(query);
     let prefix = unquoted.get(..7)?;
     if !prefix.eq_ignore_ascii_case("select:") {
@@ -397,7 +497,7 @@ fn parse_select_query(query: &str) -> Option<(Vec<String>, usize)> {
     }
     let mut deduped = Vec::new();
     let mut seen = HashSet::new();
-    for raw in unquoted[7..].split(',') {
+    for raw in unquoted[7..].split(',').take(MAX_RAW_SELECT_ITEMS) {
         let name = raw
             .trim()
             .trim_matches(|ch| matches!(ch, '"' | '\'' | '`'))
@@ -406,9 +506,7 @@ fn parse_select_query(query: &str) -> Option<(Vec<String>, usize)> {
             deduped.push(name.to_owned());
         }
     }
-    let ignored = deduped.len().saturating_sub(MAX_SELECT_NAMES);
-    deduped.truncate(MAX_SELECT_NAMES);
-    Some((deduped, ignored))
+    Some(deduped)
 }
 
 const INVALID_SEARCH_INPUT: &str =
@@ -434,7 +532,7 @@ fn parse_text_query(query: &str, limit: usize) -> Result<SearchQuery<'_>, ToolEr
         return Err(ToolError(INVALID_SEARCH_INPUT.into()));
     }
     Ok(match parse_select_query(query) {
-        Some((names, ignored)) => SearchQuery::Select { names, ignored },
+        Some(names) => SearchQuery::Select(names),
         None => SearchQuery::Keyword { query, limit },
     })
 }
@@ -465,32 +563,54 @@ fn find_unique_by_name<'a, T>(
     folded.next().is_none().then_some(first)
 }
 
+#[derive(PartialEq, Eq, Hash)]
+enum ResolvedIdentity<'a> {
+    Candidate(&'a str),
+    Visible(&'a str),
+    Missing(&'a str),
+}
+
 fn resolve_exact<'a, 'b>(
     snapshot: &'a Snapshot,
     names: impl Iterator<Item = &'b str>,
     empty_select: bool,
-    ignored_select: usize,
+    max_unique: Option<usize>,
 ) -> ResolvedSearch<'a> {
     let mut matches = Vec::new();
     let mut visible = Vec::new();
     let mut not_found = Vec::new();
-    let mut seen_found = HashSet::new();
-    let mut seen_visible = HashSet::new();
-    let mut seen_missing = HashSet::new();
+    let mut seen_accepted = HashSet::new();
+    let mut seen_ignored = HashSet::new();
+    let mut ignored_select = 0usize;
     for name in names {
-        if let Some(candidate) =
-            find_unique_by_name(&snapshot.candidates, name, |c| c.spec.name.as_str())
-        {
-            if seen_found.insert(candidate.spec.name.as_str()) {
-                matches.push(candidate);
-            }
-        } else if let Some(direct) =
+        let candidate = find_unique_by_name(&snapshot.candidates, name, |c| c.spec.name.as_str());
+        let direct = if candidate.is_none() {
             find_unique_by_name(&snapshot.visible, name, |spec| spec.name.as_str())
-        {
-            if seen_visible.insert(direct.name.as_str()) {
-                visible.push(direct.name.clone());
+        } else {
+            None
+        };
+        let identity = if let Some(candidate) = candidate {
+            ResolvedIdentity::Candidate(candidate.spec.name.as_str())
+        } else if let Some(direct) = direct {
+            ResolvedIdentity::Visible(direct.name.as_str())
+        } else {
+            ResolvedIdentity::Missing(name)
+        };
+        if seen_accepted.contains(&identity) {
+            continue;
+        }
+        if max_unique.is_some_and(|cap| seen_accepted.len() >= cap) {
+            if seen_ignored.insert(identity) {
+                ignored_select += 1;
             }
-        } else if seen_missing.insert(name) {
+            continue;
+        }
+        seen_accepted.insert(identity);
+        if let Some(candidate) = candidate {
+            matches.push(candidate);
+        } else if let Some(direct) = direct {
+            visible.push(direct.name.clone());
+        } else {
             not_found.push(name.to_owned());
         }
     }
@@ -513,12 +633,14 @@ fn resolve_search<'a>(
     cancel: &CancellationToken,
 ) -> Result<ResolvedSearch<'a>, ToolError> {
     match &request.query {
-        SearchQuery::Names(names) => Ok(resolve_exact(snapshot, names.iter().copied(), false, 0)),
-        SearchQuery::Select { names, ignored } => Ok(resolve_exact(
+        SearchQuery::Names(names) => {
+            Ok(resolve_exact(snapshot, names.iter().copied(), false, None))
+        }
+        SearchQuery::Select(names) => Ok(resolve_exact(
             snapshot,
             names.iter().map(String::as_str),
             names.is_empty(),
-            *ignored,
+            Some(MAX_SELECT_NAMES),
         )),
         SearchQuery::Keyword { query, limit } => {
             let index = state.index_for(snapshot, cancel)?;
@@ -720,8 +842,8 @@ impl<'a> PageBuilder<'a> {
         )
     }
 
-    fn fits_without_metadata(&self, sole: &Value) -> Result<bool, ToolError> {
-        let bare = self.envelope.without_metadata();
+    fn fits_bare(&self, sole: &Value) -> Result<bool, ToolError> {
+        let bare = self.envelope.bare_required();
         let payload = serialize_page(&bare, std::slice::from_ref(sole), &[], self.consumed + 1)?;
         Ok(payload.len() <= MAX_RESULT_BYTES)
     }
@@ -730,29 +852,31 @@ impl<'a> PageBuilder<'a> {
         if self.consumed == self.start {
             return Ok(false);
         }
-        let payload = serialize_page(
-            self.envelope,
-            std::slice::from_ref(sole),
-            &[],
-            self.consumed + 1,
-        )?;
-        if payload.len() <= MAX_RESULT_BYTES {
-            return Ok(true);
-        }
-        if !self.envelope.has_metadata() {
-            return Ok(false);
-        }
-        self.fits_without_metadata(sole)
+        self.fits_bare(sole)
     }
 
     fn trim_metadata_for_first_hit(&mut self) -> Result<Option<String>, ToolError> {
-        if self.consumed != self.start || !self.envelope.has_metadata() {
+        if self.consumed != self.start || !self.envelope.has_optional_metadata() {
             return Ok(None);
         }
-        if !self.fits_without_metadata(&self.hits[0])? {
+        if !self.fits_bare(&self.hits[0])? {
             return Ok(None);
         }
         while self.envelope.pop_metadata() {
+            let payload = self.serialize_next()?;
+            if payload.len() <= MAX_RESULT_BYTES {
+                return Ok(Some(payload));
+            }
+        }
+        if self.envelope.metadata_truncated {
+            self.envelope.metadata_truncated = false;
+            let payload = self.serialize_next()?;
+            if payload.len() <= MAX_RESULT_BYTES {
+                return Ok(Some(payload));
+            }
+        }
+        if self.envelope.ignored_select > 0 {
+            self.envelope.ignored_select = 0;
             let payload = self.serialize_next()?;
             if payload.len() <= MAX_RESULT_BYTES {
                 return Ok(Some(payload));
@@ -875,12 +999,24 @@ impl Tool for SearchTool {
         if ctx.cancel.is_cancelled() {
             return Err(ToolError("Operation aborted".into()));
         }
-        let snapshot = self.state.snapshot();
+        let mut snapshot = self.state.snapshot();
         if !snapshot.enabled {
             return Ok(ToolOutput {
                 details: Some(json!({"found":[], "visible":[], "not_found":[]})),
                 ..ToolOutput::text("All tools are already in your tool list; call them directly.")
             });
+        }
+        if let Some(live_tools) = ctx
+            .invoker
+            .as_ref()
+            .and_then(|invoker| invoker.live_tools())
+        {
+            let (candidates, direct) = partition_for_visible(&live_tools, &snapshot.visible);
+            if !same_catalog(&snapshot, &candidates, &direct) {
+                snapshot = self
+                    .state
+                    .publish(true, candidates, direct, snapshot.visible.clone());
+            }
         }
         let request = parse_search_request(&call.arguments)?;
         let resolved = resolve_search(&self.state, &snapshot, &request, &ctx.cancel)?;
@@ -909,12 +1045,15 @@ impl Tool for SearchTool {
     }
 }
 
-struct CallTool(ToolSpec);
+struct CallTool {
+    spec: ToolSpec,
+    state: Arc<State>,
+}
 
 #[async_trait]
 impl Tool for CallTool {
     fn spec(&self) -> &ToolSpec {
-        &self.0
+        &self.spec
     }
     fn concurrency(&self, _: &Value) -> Concurrency {
         Concurrency::Delegated
@@ -933,7 +1072,14 @@ impl Tool for CallTool {
                 "Unknown tool {name}; use tool_search to find tools."
             )));
         };
-        if !tool.deferrable() {
+        let is_deferred_candidate = !tool.deferrable()
+            && self
+                .state
+                .snapshot()
+                .candidates
+                .iter()
+                .any(|candidate| candidate.spec.name == name);
+        if !tool.deferrable() && !is_deferred_candidate {
             return Ok(failure(format!(
                 "{name} is in your tool list; call it directly."
             )));

@@ -9,7 +9,7 @@ mod resources;
 #[cfg(test)]
 mod window;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -24,8 +24,9 @@ use tiechui_plugin_api::process::{KillHandle, ProcessGroup};
 use tiechui_plugin_api::protocol::{CommandInfo, TurnId};
 use tiechui_plugin_api::tools::ToolSource;
 use tiechui_plugin_api::{
-    CancellationToken, Command, McpOrigin, McpServerDefinition, Module, ModuleConfig,
-    NetworkConfig, Registry, Tool, ToolError, async_trait, serde_json,
+    BranchView, CancellationToken, Command, McpOrigin, McpServerDefinition, Module, ModuleConfig,
+    NetworkConfig, Registry, RuntimeEvent, RuntimeExtension, RuntimeOutput, Tool, ToolError,
+    async_trait, serde_json,
 };
 
 pub use client::{DeclineElicitation, ElicitationHandler};
@@ -62,19 +63,112 @@ pub(crate) struct LazyServer {
 
 struct Server {
     generation: u64,
+    definition: McpServerDefinition,
     cancel: CancellationToken,
     oauth: Option<oauth::OAuthStore>,
     status: ServerStatus,
     peer: Option<Peer<RoleClient>>,
     lazy: Option<Arc<LazyServer>>,
     tools: Vec<rmcp::model::Tool>,
+    tools_revision: u64,
+    refresh_pending: bool,
     resources: bool,
     timeout: Duration,
     active_turns: Arc<Mutex<Vec<TurnId>>>,
 }
 
+#[derive(Default)]
+struct AliasBindings {
+    public_to_identity: BTreeMap<String, (String, String)>,
+    identity_to_public: BTreeMap<(String, String), String>,
+}
+
+impl AliasBindings {
+    fn resolve_for_servers(
+        lock: &RwLock<Self>,
+        servers: &BTreeMap<String, Server>,
+    ) -> BTreeMap<(String, String), String> {
+        let mut live_ids = Vec::new();
+        let mut counts = BTreeMap::<String, usize>::new();
+        for (server_name, server) in servers {
+            if server.peer.is_none() && server.lazy.is_none() {
+                continue;
+            }
+            for tool in &server.tools {
+                let raw = tool.name.to_string();
+                let base = tool_name(server_name, &raw, false);
+                *counts.entry(base).or_default() += 1;
+                live_ids.push((server_name.clone(), raw));
+            }
+        }
+        {
+            let bindings = lock.read().unwrap_or_else(|e| e.into_inner());
+            if live_ids
+                .iter()
+                .all(|id| bindings.identity_to_public.contains_key(id))
+            {
+                return live_ids
+                    .into_iter()
+                    .filter_map(|id| {
+                        let public = bindings.identity_to_public.get(&id)?.clone();
+                        Some((id, public))
+                    })
+                    .collect();
+            }
+        }
+        let mut bindings = lock.write().unwrap_or_else(|e| e.into_inner());
+        let mut resolved = BTreeMap::new();
+        for (server_name, raw_name) in live_ids {
+            let id = (server_name.clone(), raw_name.clone());
+            if let Some(existing) = bindings.identity_to_public.get(&id) {
+                resolved.insert(id, existing.clone());
+                continue;
+            }
+            let base = tool_name(&server_name, &raw_name, false);
+            let can_use_base = counts.get(&base).copied().unwrap_or(0) <= 1
+                && !bindings.public_to_identity.contains_key(&base);
+            let mut public = if can_use_base {
+                base
+            } else {
+                tool_name(&server_name, &raw_name, true)
+            };
+            let mut salt = 1u64;
+            while bindings
+                .public_to_identity
+                .get(&public)
+                .is_some_and(|owner| owner != &id)
+            {
+                let digest =
+                    Sha256::digest(format!("{server_name}\0{raw_name}\0{salt}").as_bytes());
+                let hash = format!("{digest:x}");
+                let base_prefix = tool_name(&server_name, &raw_name, false);
+                public = format!(
+                    "{}_{}",
+                    &base_prefix[..base_prefix.len().min(55)],
+                    &hash[..8]
+                );
+                salt += 1;
+            }
+            bindings
+                .public_to_identity
+                .insert(public.clone(), id.clone());
+            bindings
+                .identity_to_public
+                .insert(id.clone(), public.clone());
+            resolved.insert(id, public);
+        }
+        resolved
+    }
+
+    fn clear(&mut self) {
+        self.public_to_identity.clear();
+        self.identity_to_public.clear();
+    }
+}
+
 struct Inner {
     servers: RwLock<BTreeMap<String, Server>>,
+    alias_bindings: RwLock<AliasBindings>,
     live_groups: Mutex<BTreeMap<u64, KillHandle>>,
     next_group_id: AtomicU64,
     next_server_generation: AtomicU64,
@@ -203,6 +297,7 @@ impl McpModule {
         let cancel = cancel.child_token();
         let inner = Arc::new(Inner {
             servers: RwLock::default(),
+            alias_bindings: RwLock::default(),
             live_groups: Mutex::default(),
             next_group_id: AtomicU64::new(1),
             next_server_generation: AtomicU64::new(1),
@@ -366,21 +461,11 @@ impl McpModule {
             .map(|server| {
                 let mut status = server.status.clone();
                 status.oauth = server.oauth.as_ref().map(|store| store.status().into());
-                let names: BTreeSet<_> = server
-                    .tools
-                    .iter()
-                    .flat_map(|raw| {
-                        [
-                            tool_name(&status.name, &raw.name, false),
-                            tool_name(&status.name, &raw.name, true),
-                        ]
-                    })
-                    .collect();
                 status.tools = tools
                     .iter()
                     .filter_map(|tool| {
-                        let name = tool.spec().name.clone();
-                        names.contains(&name).then_some(name)
+                        let (srv, _) = tool.remote_identity()?;
+                        (srv == status.name).then(|| tool.spec().name.clone())
                     })
                     .collect();
                 status
@@ -461,6 +546,80 @@ impl McpModule {
             false
         }
     }
+
+    pub fn reset_alias_bindings(&self) {
+        self.inner
+            .alias_bindings
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    /// Reconciles live servers against a reloaded configuration in place, preserving unchanged
+    /// servers and the session's frozen prefix windows. Returns whether any server was added,
+    /// replaced, or removed.
+    pub fn reconcile_config(
+        &self,
+        config: &ModuleConfig,
+        cwd: &Path,
+        project: Option<&Path>,
+        project_trusted: bool,
+        elicitation: Arc<dyn ElicitationHandler>,
+    ) -> bool {
+        let desired: BTreeMap<String, McpServerDefinition> = collect_definitions(config, project)
+            .into_iter()
+            .map(|def| (def.name.clone(), def))
+            .collect();
+        let existing: Vec<(String, McpServerDefinition, ServerState)> = {
+            let servers = self.inner.servers.read().unwrap_or_else(|e| e.into_inner());
+            servers
+                .iter()
+                .map(|(name, server)| {
+                    (
+                        name.clone(),
+                        server.definition.clone(),
+                        server.status.state.clone(),
+                    )
+                })
+                .collect()
+        };
+        let mut changed = false;
+        let mut keep = BTreeMap::new();
+        for (name, current_def, state) in existing {
+            match desired.get(&name) {
+                Some(next_def) if next_def == &current_def && state != ServerState::Stopped => {
+                    keep.insert(name, ());
+                }
+                _ => {
+                    changed |= self.remove_server(&name);
+                }
+            }
+        }
+        for (name, def) in desired {
+            if keep.contains_key(&name) {
+                continue;
+            }
+            changed |= self.add_server(def, cwd, project_trusted, elicitation.clone());
+        }
+        changed
+    }
+}
+
+impl RuntimeExtension for McpModule {
+    fn event(&self, event: &RuntimeEvent, _: &BranchView) -> Result<RuntimeOutput, ToolError> {
+        if let RuntimeEvent::Extension { name, data } = event {
+            if data["is_child"].as_bool() == Some(true) {
+                return Ok(RuntimeOutput::default());
+            }
+            let reset = name == "runtime.prefix_window_reset"
+                || (name == "runtime.prefix_window_sync"
+                    && data["navigation"].as_bool() != Some(true));
+            if reset {
+                self.reset_alias_bindings();
+            }
+        }
+        Ok(RuntimeOutput::default())
+    }
 }
 
 impl Module for McpModule {
@@ -470,6 +629,7 @@ impl Module for McpModule {
     fn register(&self, registry: &mut Registry, _: &ModuleConfig) -> Result<(), ToolError> {
         registry.register_tool_source(Arc::new(self.clone()));
         registry.register_resources(Arc::new(self.clone()));
+        registry.register_runtime(Arc::new(self.clone()));
         registry.register_command(Arc::new(StatusCommand(self.clone())));
         Ok(())
     }
@@ -518,21 +678,19 @@ impl Command for StatusCommand {
 impl ToolSource for McpModule {
     fn tools(&self) -> Vec<Arc<dyn Tool>> {
         let servers = self.inner.servers.read().unwrap_or_else(|e| e.into_inner());
-        let mut counts = BTreeMap::<String, usize>::new();
-        for (name, server) in servers.iter() {
-            for tool in &server.tools {
-                *counts
-                    .entry(tool_name(name, &tool.name, false))
-                    .or_default() += 1;
-            }
-        }
+        let resolved_names =
+            AliasBindings::resolve_for_servers(&self.inner.alias_bindings, &servers);
         let mut tools: Vec<Arc<dyn Tool>> = Vec::new();
         for (name, server) in servers.iter() {
             if server.peer.is_none() && server.lazy.is_none() {
                 continue;
             }
             for tool in &server.tools {
-                let base = tool_name(name, &tool.name, false);
+                let raw_name = tool.name.to_string();
+                let public_name = resolved_names
+                    .get(&(name.clone(), raw_name.clone()))
+                    .cloned()
+                    .unwrap_or_else(|| tool_name(name, &raw_name, true));
                 let mut schema = Value::Object((*tool.input_schema).clone());
                 if let Some(schema) = schema.as_object_mut() {
                     schema.entry("type").or_insert(json!("object"));
@@ -542,7 +700,7 @@ impl ToolSource for McpModule {
                     read_only: tool.annotations.as_ref().and_then(|a| a.read_only_hint)
                         == Some(true),
                     spec: ToolSpec {
-                        name: tool_name(name, &tool.name, counts[&base] > 1),
+                        name: public_name,
                         description: tool
                             .description
                             .as_deref()
@@ -555,7 +713,8 @@ impl ToolSource for McpModule {
                         input_schema: schema,
                     },
                     server: name.clone(),
-                    tool: tool.name.to_string(),
+                    tool: raw_name,
+                    server_generation: server.generation,
                     cached_tool: tool.clone(),
                     inner: Arc::downgrade(&self.inner),
                     session: self.inner.cancel.clone(),
@@ -735,6 +894,7 @@ fn register_server(
         name.clone(),
         Server {
             generation,
+            definition: definition.clone(),
             cancel: server_cancel.clone(),
             oauth: oauth.clone(),
             status: ServerStatus {
@@ -749,6 +909,8 @@ fn register_server(
             peer: None,
             lazy,
             tools,
+            tools_revision: 0,
+            refresh_pending: false,
             resources,
             timeout,
             active_turns: Arc::new(Mutex::new(Vec::new())),

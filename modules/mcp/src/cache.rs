@@ -2,7 +2,8 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -14,6 +15,13 @@ pub(crate) const CACHE_VERSION: u32 = 1;
 pub(crate) const MAX_CACHED_SERVERS: usize = 64;
 
 static WRITE_LOCK: Mutex<()> = Mutex::new(());
+static NEXT_WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
+static LAST_WRITE_SEQ: LazyLock<Mutex<BTreeMap<(PathBuf, String), u64>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+pub(crate) fn next_write_seq() -> u64 {
+    NEXT_WRITE_SEQ.fetch_add(1, Ordering::SeqCst)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct CachedServer {
@@ -180,15 +188,26 @@ fn write_atomic(dir: &Path, target: &Path, bytes: &[u8]) {
     let _ = temp.persist(target);
 }
 
-pub(crate) fn save_entry(
+pub(crate) fn save_entry_guarded(
     home: &Path,
     fingerprint: &str,
     tools: &[rmcp::model::Tool],
     resources: bool,
-) {
-    save_entry_with_limit(home, fingerprint, tools, resources, MAX_CACHED_SERVERS);
+    write_seq: u64,
+    is_current: impl FnOnce() -> bool,
+) -> bool {
+    save_entry_guarded_with_limit(
+        home,
+        fingerprint,
+        tools,
+        resources,
+        MAX_CACHED_SERVERS,
+        write_seq,
+        is_current,
+    )
 }
 
+#[cfg(test)]
 pub(crate) fn save_entry_with_limit(
     home: &Path,
     fingerprint: &str,
@@ -196,19 +215,49 @@ pub(crate) fn save_entry_with_limit(
     resources: bool,
     max_entries: usize,
 ) {
+    let _ = save_entry_guarded_with_limit(
+        home,
+        fingerprint,
+        tools,
+        resources,
+        max_entries,
+        next_write_seq(),
+        || true,
+    );
+}
+
+pub(crate) fn save_entry_guarded_with_limit(
+    home: &Path,
+    fingerprint: &str,
+    tools: &[rmcp::model::Tool],
+    resources: bool,
+    max_entries: usize,
+    write_seq: u64,
+    is_current: impl FnOnce() -> bool,
+) -> bool {
     let _guard = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !is_current() {
+        return false;
+    }
+    let key = (home.to_owned(), fingerprint.to_owned());
+    {
+        let seqs = LAST_WRITE_SEQ.lock().unwrap_or_else(|e| e.into_inner());
+        if seqs.get(&key).is_some_and(|&prev| write_seq <= prev) {
+            return false;
+        }
+    }
     let target = path(home);
     if fs::symlink_metadata(&target).is_ok_and(|meta| meta.file_type().is_symlink()) {
-        return;
+        return false;
     }
     let Some(dir) = target.parent() else {
-        return;
+        return false;
     };
     if tiechui_plugin_api::private::create_dir_all(dir).is_err() {
-        return;
+        return false;
     }
     let Some(_file_lock) = open_lock_file(home) else {
-        return;
+        return false;
     };
     let mut cache = load(home);
     cache.version = CACHE_VERSION;
@@ -231,7 +280,13 @@ pub(crate) fn save_entry_with_limit(
     evict_excess(&mut cache, max_entries);
     if let Ok(bytes) = serde_json::to_vec(&cache) {
         write_atomic(dir, &target, &bytes);
+        LAST_WRITE_SEQ
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, write_seq);
+        return true;
     }
+    false
 }
 
 #[cfg(test)]
@@ -320,5 +375,57 @@ mod tests {
         });
         let merged = load(&home2);
         assert_eq!(merged.servers.len(), 16);
+    }
+
+    #[test]
+    fn guarded_save_rejects_stale_sequence_and_outdated_generation_under_write_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let tool_v1: rmcp::model::Tool = serde_json::from_value(json!({
+            "name": "v1",
+            "inputSchema": {"type": "object"}
+        }))
+        .unwrap();
+        let tool_v2: rmcp::model::Tool = serde_json::from_value(json!({
+            "name": "v2",
+            "inputSchema": {"type": "object"}
+        }))
+        .unwrap();
+
+        let seq_old = next_write_seq();
+        let seq_new = next_write_seq();
+        assert!(save_entry_guarded(
+            &home,
+            "same-fp",
+            std::slice::from_ref(&tool_v2),
+            false,
+            seq_new,
+            || true
+        ));
+        assert!(
+            !save_entry_guarded(
+                &home,
+                "same-fp",
+                std::slice::from_ref(&tool_v1),
+                false,
+                seq_old,
+                || true
+            ),
+            "late older write_seq must not overwrite newer cache entry"
+        );
+        let seq_stale_gen = next_write_seq();
+        assert!(
+            !save_entry_guarded(
+                &home,
+                "same-fp",
+                std::slice::from_ref(&tool_v1),
+                false,
+                seq_stale_gen,
+                || false
+            ),
+            "outdated generation predicate must reject write under lock"
+        );
+        let loaded = load(&home);
+        assert_eq!(loaded.servers["same-fp"].tools[0].name.as_ref(), "v2");
     }
 }

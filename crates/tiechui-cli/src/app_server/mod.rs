@@ -234,6 +234,7 @@ struct Live {
     input_sync: tokio::sync::Mutex<()>,
     end_snapshots: Option<tiechui_runtime::SnapshotWaiter>,
     bot_lease: Mutex<Option<Arc<dyn crate::bot::BotCredentialHandle>>>,
+    mcp_hot: Option<crate::prepare::McpHotReload>,
 }
 
 impl Live {
@@ -288,6 +289,7 @@ impl Live {
             input_sync: tokio::sync::Mutex::new(()),
             end_snapshots: None,
             bot_lease: Mutex::new(None),
+            mcp_hot: None,
         })
     }
 }
@@ -301,6 +303,7 @@ struct Attached {
     capabilities: RuntimeCapabilities,
     end_snapshots: Option<tiechui_runtime::SnapshotWaiter>,
     bot_lease: Option<Arc<dyn crate::bot::BotCredentialHandle>>,
+    mcp_hot: Option<crate::prepare::McpHotReload>,
 }
 
 struct SessionConfigParams {
@@ -1335,10 +1338,70 @@ impl Server {
     async fn dispatch_mcp(self: &Arc<Self>, method: &str, params: Value) -> Reply {
         let notify = |authorize| self.notify("mcp/authorize", authorize);
         let reply = mcp::handle(&self.home, method, params, notify).await;
-        if reply.is_ok() && mcp::edits(method) {
-            self.refresh();
+        if reply.is_ok() {
+            if matches!(method, "mcp/save" | "mcp/delete") {
+                self.hot_apply_mcp().await;
+            } else if mcp::edits(method) {
+                self.refresh();
+            }
         }
         reply
+    }
+
+    async fn hot_apply_mcp(self: &Arc<Self>) {
+        let open: Vec<_> = lock(&self.sessions)
+            .iter()
+            .map(|(thread, live)| (thread.clone(), live.clone()))
+            .collect();
+        let mut fallback = Vec::new();
+        for (thread, live) in open {
+            let Some(hot) = live.mcp_hot.clone() else {
+                fallback.push((thread, live));
+                continue;
+            };
+            let home = self.home.clone();
+            let cwd = hot.cwd.clone();
+            let trusted = hot.trusted;
+            let loaded = tokio::task::spawn_blocking(move || {
+                let paths = tiechui_config::ConfigPaths::for_home(&home, &cwd)?;
+                tiechui_config::load_with_mandatory_modules(
+                    &paths,
+                    trusted,
+                    &toml::Table::new(),
+                    &["permissions"],
+                )
+            })
+            .await;
+            let Ok(Ok(loaded)) = loaded else {
+                fallback.push((thread, live));
+                continue;
+            };
+            if loaded.config.modules.get("mcp") == Some(&false) {
+                fallback.push((thread, live));
+                continue;
+            }
+            hot.mcp.reconcile_config(
+                &loaded.config,
+                &hot.cwd,
+                hot.project.as_deref(),
+                hot.trusted,
+                hot.elicitation.clone(),
+            );
+            if hot.mcp.has_starting() {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    hot.mcp.wait_for_startup(live.shutdown.clone()),
+                )
+                .await;
+            }
+        }
+        if !fallback.is_empty() {
+            self.config_gen.fetch_add(1, Ordering::SeqCst);
+            for (thread, live) in fallback {
+                live.stale.store(true, Ordering::SeqCst);
+                self.settle(&thread, &live);
+            }
+        }
     }
 
     async fn dispatch_extensions(self: &Arc<Self>, method: &str, params: Value) -> Reply {
@@ -1990,6 +2053,7 @@ impl Server {
             cwd,
             path,
             bot_lease,
+            mcp_hot,
             ..
         } = prepared.map_err(|(_, message)| internal(message))?;
         let session = Attached {
@@ -2001,6 +2065,7 @@ impl Server {
             capabilities: RuntimeCapabilities::native(),
             end_snapshots: None,
             bot_lease,
+            mcp_hot,
         };
         self.attach(session, shutdown, epoch, projection, holder)
             .await
@@ -2065,6 +2130,7 @@ impl Server {
             capabilities,
             end_snapshots: Some(opened.end_snapshots),
             bot_lease: lock(&lease_slot).take(),
+            mcp_hot: None,
         };
         self.attach(session, shutdown, epoch, projection, holder)
             .await
@@ -2113,6 +2179,7 @@ impl Server {
             capabilities,
             end_snapshots,
             bot_lease,
+            mcp_hot,
         } = session;
         let thread = ThreadId(id);
         let projection = projection.unwrap_or_default();
@@ -2135,6 +2202,7 @@ impl Server {
             input_sync: tokio::sync::Mutex::new(()),
             end_snapshots,
             bot_lease: Mutex::new(bot_lease),
+            mcp_hot,
         });
         if !self.register_attached_session(&thread, &live, holder) {
             live.revoke_bot_credential();
@@ -3880,6 +3948,7 @@ pub(super) mod tests {
             input_sync: tokio::sync::Mutex::new(()),
             end_snapshots: None,
             bot_lease: Mutex::new(None),
+            mcp_hot: None,
         })
     }
 

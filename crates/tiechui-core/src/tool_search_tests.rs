@@ -178,6 +178,22 @@ impl ToolPresentation for PresentationCounter {
         self.count.fetch_add(1, Ordering::SeqCst);
         self.inner.present(ctx)
     }
+
+    fn present_specs(&self, ctx: PresentationContext, reserve_gateways: bool) -> Vec<ToolSpec> {
+        self.inner.present_specs(ctx, reserve_gateways)
+    }
+
+    fn sync_snapshot(&self, sync: tiechui_plugin_api::PresentationSync) {
+        self.count.fetch_add(1, Ordering::SeqCst);
+        self.inner.sync_snapshot(sync);
+    }
+
+    fn isolated_search_tool(
+        &self,
+        sync: tiechui_plugin_api::PresentationSync,
+    ) -> Option<Arc<dyn tiechui_tools::Tool>> {
+        self.inner.isolated_search_tool(sync)
+    }
 }
 struct Projection(Arc<Mutex<Vec<Vec<ToolSpec>>>>);
 #[async_trait]
@@ -434,7 +450,7 @@ async fn thousand_mcp_tools_have_stable_requests_through_search_and_calls_until_
             .iter()
             .map(|tool| tool.name.as_str())
             .collect::<Vec<_>>(),
-        ["probe"]
+        ["probe", "tool_search", "call_tool"]
     );
     assert_eq!(after_reset.temporary_tail, 0);
     harness.stop().await;

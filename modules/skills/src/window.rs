@@ -1,11 +1,17 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
+#[cfg(test)]
+use tiechui_plugin_api::notice::{
+    DEFAULT_NOTICE_BUDGET_TOKENS, MAX_NOTICE_BUDGET_TOKENS, MIN_NOTICE_BUDGET_TOKENS,
+};
+use tiechui_plugin_api::notice::{
+    budget_for_window as resolve_notice_budget_tokens, estimate_tokens, quote_data,
+};
 use tiechui_plugin_api::serde_json;
 
-pub(crate) const DEFAULT_NOTICE_BUDGET_TOKENS: usize = 2_000;
-pub(crate) const MIN_NOTICE_BUDGET_TOKENS: usize = 512;
-pub(crate) const MAX_NOTICE_BUDGET_TOKENS: usize = 4_096;
+pub(crate) const PREFIX_WINDOW_STAGE_EVENT: &str = "runtime.prefix_window_stage";
 pub(crate) const PREFIX_WINDOW_COMMIT_EVENT: &str = "runtime.prefix_window_commit";
+pub(crate) const PREFIX_WINDOW_DISCARD_EVENT: &str = "runtime.prefix_window_discard";
 pub(crate) const PREFIX_WINDOW_RESET_EVENT: &str = "runtime.prefix_window_reset";
 pub(crate) const PREFIX_WINDOW_SYNC_EVENT: &str = "runtime.prefix_window_sync";
 
@@ -16,6 +22,7 @@ pub(crate) struct SkillEntry {
     pub name: String,
     pub description: String,
     pub location: String,
+    pub content_hash: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -58,16 +65,80 @@ struct FrozenCatalog {
     anchor: WindowAnchor,
 }
 
+#[derive(Debug, Clone)]
+struct StagedAttempt {
+    anchor: WindowAnchor,
+    new_frozen: Option<FrozenCatalog>,
+    notice: Option<String>,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct SkillWindow {
     frozen: Option<FrozenCatalog>,
     current_anchor: WindowAnchor,
     pending_notice: Option<String>,
+    staged_attempt: Option<StagedAttempt>,
 }
 
 impl SkillWindow {
     pub(crate) fn frozen_catalog(&self) -> Option<&str> {
         self.frozen.as_ref().map(|frozen| frozen.catalog.as_str())
+    }
+
+    pub(crate) fn stage_attempt(
+        &mut self,
+        data: &serde_json::Value,
+        live: &[SkillEntry],
+        catalog: String,
+    ) {
+        let anchor = if data.as_object().is_some_and(|map| !map.is_empty()) {
+            anchor_from_json(data)
+        } else {
+            self.current_anchor.clone()
+        };
+        let budget = resolve_notice_budget_tokens(anchor.context_window);
+        if let Some(frozen) = &self.frozen {
+            let deviation = compute_deviation(&frozen.baseline, live);
+            let notice = render_availability_notice(&deviation, budget);
+            self.staged_attempt = Some(StagedAttempt {
+                anchor,
+                new_frozen: None,
+                notice,
+            });
+        } else {
+            self.staged_attempt = Some(StagedAttempt {
+                anchor: anchor.clone(),
+                new_frozen: Some(FrozenCatalog {
+                    catalog,
+                    baseline: live.to_vec(),
+                    anchor,
+                }),
+                notice: None,
+            });
+        }
+    }
+
+    pub(crate) fn commit_staged_attempt(&mut self, data: &serde_json::Value) -> bool {
+        let Some(staged) = self.staged_attempt.take() else {
+            return false;
+        };
+        self.current_anchor = if data.as_object().is_some_and(|map| !map.is_empty()) {
+            anchor_from_json(data)
+        } else {
+            staged.anchor
+        };
+        if let Some(mut frozen) = staged.new_frozen {
+            frozen.anchor = self.current_anchor.clone();
+            self.frozen = Some(frozen);
+            self.pending_notice = None;
+        } else {
+            self.pending_notice = staged.notice;
+        }
+        true
+    }
+
+    pub(crate) fn discard_staged_attempt(&mut self) {
+        self.staged_attempt = None;
     }
 
     pub(crate) fn commit_staged(&mut self, live: &[SkillEntry], catalog: String) {
@@ -84,6 +155,7 @@ impl SkillWindow {
         if data.as_object().is_some_and(|map| !map.is_empty()) {
             self.current_anchor = anchor_from_json(data);
         }
+        self.staged_attempt = None;
         self.commit_staged(live, catalog);
     }
 
@@ -132,12 +204,16 @@ impl SkillWindow {
     }
 
     pub(crate) fn pending_notice(&self) -> Option<&str> {
-        self.pending_notice.as_deref()
+        match &self.staged_attempt {
+            Some(staged) => staged.notice.as_deref(),
+            None => self.pending_notice.as_deref(),
+        }
     }
 
     pub(crate) fn reset(&mut self) {
         self.frozen = None;
         self.pending_notice = None;
+        self.staged_attempt = None;
     }
 
     pub(crate) fn on_reset_event(&mut self, data: &serde_json::Value) {
@@ -149,6 +225,7 @@ impl SkillWindow {
         let navigation = data["navigation"].as_bool().unwrap_or(false);
         self.current_anchor = anchor_from_json(data);
         self.pending_notice = None;
+        self.staged_attempt = None;
         let anchor_changed = self
             .frozen
             .as_ref()
@@ -160,6 +237,7 @@ impl SkillWindow {
 
     pub(crate) fn on_restore(&mut self, navigation: bool) {
         self.pending_notice = None;
+        self.staged_attempt = None;
         if !navigation {
             self.frozen = None;
         }
@@ -167,6 +245,7 @@ impl SkillWindow {
 
     pub(crate) fn clear_pending_notice(&mut self) {
         self.pending_notice = None;
+        self.staged_attempt = None;
     }
 
     #[cfg(test)]
@@ -190,43 +269,6 @@ fn anchor_from_json(data: &serde_json::Value) -> WindowAnchor {
         provider: data["provider"].as_str().map(str::to_owned),
         model: data["model"].as_str().map(str::to_owned),
         context_window: data["context_window"].as_u64().filter(|&w| w > 0),
-    }
-}
-
-pub(crate) fn quote_data(value: &str) -> String {
-    let json = serde_json::to_string(value).unwrap_or_else(|_| "\"\"".into());
-    let mut escaped = String::with_capacity(json.len());
-    for ch in json.chars() {
-        match ch {
-            '<' => escaped.push_str("\\u003c"),
-            '>' => escaped.push_str("\\u003e"),
-            '&' => escaped.push_str("\\u0026"),
-            other => escaped.push(other),
-        }
-    }
-    escaped
-}
-
-pub(crate) fn estimate_tokens(text: &str) -> usize {
-    let mut ascii = 0usize;
-    let mut non_ascii = 0usize;
-    for ch in text.chars() {
-        if ch.is_ascii() {
-            ascii += 1;
-        } else {
-            non_ascii += 1;
-        }
-    }
-    ascii.div_ceil(3) + non_ascii
-}
-
-pub(crate) fn resolve_notice_budget_tokens(context_window: Option<u64>) -> usize {
-    match context_window.filter(|&window| window > 0) {
-        Some(window) => {
-            let one_percent = usize::try_from(window / 100).unwrap_or(MAX_NOTICE_BUDGET_TOKENS);
-            one_percent.clamp(MIN_NOTICE_BUDGET_TOKENS, MAX_NOTICE_BUDGET_TOKENS)
-        }
-        None => DEFAULT_NOTICE_BUDGET_TOKENS,
     }
 }
 
@@ -262,7 +304,7 @@ fn match_exact_locations<'a>(
             .find(|(idx, l)| !live_matched[*idx] && l.location == b.location);
         if let Some((idx, &l)) = found {
             live_matched[idx] = true;
-            if b.description != l.description {
+            if b.description != l.description || b.content_hash != l.content_hash {
                 out.changed.push(ChangedSkill {
                     entry: l.clone(),
                     location_changed: false,
@@ -408,7 +450,7 @@ fn push_changed_section(
         return;
     }
     lines.push(
-        "Changed skills; current details (use the read tool with the new location if moved):"
+        "Changed skills; current details (re-read the skill file if already loaded, using the new location if moved):"
             .into(),
     );
     let offset = deviation.added.len();
@@ -546,7 +588,16 @@ fn trim_items_to_budget(
         }
     }
     layout.set_item_limit(deviation, low);
-    render_notice_text(deviation, layout)
+    let rendered = render_notice_text(deviation, layout);
+    if estimate_tokens(&rendered) <= budget_tokens {
+        return rendered;
+    }
+    format!(
+        "<system-reminder>\n<skill-availability-update>\nSkill availability changed ({} added, {} changed, {} removed).\n</skill-availability-update>\n</system-reminder>",
+        deviation.added.len(),
+        deviation.changed.len(),
+        deviation.removed.len()
+    )
 }
 
 pub(crate) fn render_availability_notice(
@@ -587,6 +638,7 @@ mod tests {
             name: name.into(),
             description: description.into(),
             location: location.into(),
+            content_hash: "sha256:body-v1".into(),
         }
     }
 
@@ -884,5 +936,80 @@ mod tests {
         assert!(notice.contains(&quote_data("skill-000")));
         assert!(notice.contains("more"));
         assert!(notice.ends_with("</skill-availability-update>\n</system-reminder>"));
+    }
+
+    #[test]
+    fn body_content_hash_change_triggers_changed_skill_and_revert_clears_it() {
+        let mut alpha_v1 = entry("alpha", "Same desc", "/w/alpha/SKILL.md");
+        alpha_v1.content_hash = "sha256:v1".into();
+        let mut alpha_v2 = alpha_v1.clone();
+        alpha_v2.content_hash = "sha256:v2".into();
+
+        let dev = compute_deviation(&[alpha_v1.clone()], &[alpha_v2.clone()]);
+        assert_eq!(dev.added.len(), 0);
+        assert_eq!(dev.removed.len(), 0);
+        assert_eq!(
+            dev.changed,
+            vec![ChangedSkill {
+                entry: alpha_v2,
+                location_changed: false,
+            }]
+        );
+        assert!(compute_deviation(&[alpha_v1.clone()], &[alpha_v1]).is_empty());
+    }
+
+    #[test]
+    fn staged_attempt_discard_leaves_window_unfrozen_and_preserves_committed_notice() {
+        let alpha = entry("alpha", "v1", "/w/alpha/SKILL.md");
+        let beta = entry("beta", "v1", "/w/beta/SKILL.md");
+        let anchor = json!({ "provider": "p", "model": "m1", "context_window": 200_000 });
+
+        let mut window = SkillWindow::default();
+        window.stage_attempt(&anchor, std::slice::from_ref(&alpha), "CAT_V1".into());
+        assert!(!window.is_frozen());
+        window.discard_staged_attempt();
+        assert!(!window.is_frozen());
+        assert_eq!(window.frozen_catalog(), None);
+
+        window.stage_attempt(&anchor, &[alpha.clone(), beta.clone()], "CAT_V2".into());
+        assert!(window.commit_staged_attempt(&anchor));
+        assert!(window.is_frozen());
+        assert_eq!(window.frozen_catalog(), Some("CAT_V2"));
+
+        window.stage_attempt(&anchor, std::slice::from_ref(&alpha), "UNUSED".into());
+        assert!(window.pending_notice().unwrap().contains("\"beta\""));
+        assert!(window.commit_staged_attempt(&anchor));
+        assert!(window.pending_notice().unwrap().contains("\"beta\""));
+
+        window.stage_attempt(&anchor, &[alpha.clone(), beta.clone()], "UNUSED".into());
+        assert_eq!(window.pending_notice(), None);
+        window.discard_staged_attempt();
+        assert!(window.pending_notice().unwrap().contains("\"beta\""));
+    }
+
+    #[test]
+    fn notice_escapes_c1_unicode_line_separators_and_bidi_controls() {
+        let hostile = entry(
+            "bidi\u{202e}name\u{0085}",
+            "desc\u{2028}line\u{2029}para\u{2066}iso\u{009f}",
+            "/tmp/s/SKILL.md",
+        );
+        let dev = SkillDeviation {
+            added: vec![hostile],
+            changed: vec![],
+            removed: vec![],
+        };
+        let notice = render_availability_notice(&dev, 2_000).unwrap();
+        for forbidden in [
+            '\u{202e}', '\u{0085}', '\u{2028}', '\u{2029}', '\u{2066}', '\u{009f}',
+        ] {
+            assert!(!notice.contains(forbidden));
+        }
+        assert!(notice.contains("\\u202e"));
+        assert!(notice.contains("\\u2028"));
+        assert!(notice.contains("\\u2029"));
+        assert!(notice.contains("\\u2066"));
+        assert!(notice.contains("\\u0085"));
+        assert!(notice.contains("\\u009f"));
     }
 }

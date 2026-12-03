@@ -578,6 +578,7 @@ impl Permissions {
         &self,
         call: &ToolCall,
         cwd: &Path,
+        remote_identity: Option<&(String, String)>,
         cancel: &CancellationToken,
     ) -> Result<Vec<Gate>, ToolError> {
         check(cancel)?;
@@ -640,14 +641,12 @@ impl Permissions {
                 let access = Access::new(raw, cwd, &self.home, None, "both")?;
                 self.access_gates(&access, cwd, &mut gates, None);
             }
-            let values = mcp_targets(call, &self.servers);
-            gates.push(self.gate(
-                "mcp",
-                values,
-                vec![call.name.clone()],
-                Some(call.name.clone()),
-                false,
-            ));
+            let values = mcp_targets(call, &self.servers, remote_identity);
+            let patterns = match remote_identity {
+                Some((server, tool)) => vec![format!("{server}:{tool}")],
+                None => vec![call.name.clone()],
+            };
+            gates.push(self.gate("mcp", values, patterns, Some(call.name.clone()), false));
         } else {
             let path_tool = matches!(
                 call.name.as_str(),
@@ -688,15 +687,16 @@ impl Permissions {
         gate: &Gate,
         call: &ToolCall,
         ctx: &ToolContext,
+        resolved_tool: Option<&Arc<dyn tiechui_plugin_api::Tool>>,
     ) -> Result<Option<String>, ToolError> {
         if gate.surface != call.name || gate.rule.origin == "fail-closed" {
             return Ok(None);
         }
-        let Some(tool) = ctx
-            .invoker
-            .as_ref()
-            .and_then(|invoker| invoker.get(&call.name))
-        else {
+        let Some(tool) = resolved_tool.cloned().or_else(|| {
+            ctx.invoker
+                .as_ref()
+                .and_then(|invoker| invoker.get(&call.name))
+        }) else {
             return Ok(None);
         };
         let preflight_call = call.clone();
@@ -736,12 +736,25 @@ impl Permissions {
         ctx: &ToolContext,
         audit: &mut Audit<'_>,
     ) -> Result<BeforeToolCall, ToolError> {
+        let resolved_tool = ctx
+            .invoker
+            .as_ref()
+            .and_then(|invoker| invoker.get(&call.name));
+        let remote_identity = resolved_tool
+            .as_ref()
+            .and_then(|tool| tool.remote_identity());
         let inspector = self.clone();
         let inspected_call = call.clone();
         let inspected_cwd = ctx.cwd.clone();
+        let inspected_identity = remote_identity.clone();
         let inspected_cancel = ctx.cancel.clone();
         let inspection = tokio::task::spawn_blocking(move || {
-            inspector.gates(&inspected_call, &inspected_cwd, &inspected_cancel)
+            inspector.gates(
+                &inspected_call,
+                &inspected_cwd,
+                inspected_identity.as_ref(),
+                &inspected_cancel,
+            )
         });
         let mut gates = tokio::select! {
             biased;
@@ -755,11 +768,7 @@ impl Permissions {
         }
         let mode = self.mode.get();
         if mode == PermissionMode::Auto {
-            let read_only = ctx
-                .invoker
-                .as_ref()
-                .and_then(|invoker| invoker.get(&call.name))
-                .is_some_and(|tool| tool.read_only());
+            let read_only = resolved_tool.as_ref().is_some_and(|tool| tool.read_only());
             for gate in &mut gates {
                 let default_ask = gate.rule.surface == "*"
                     && gate.rule.action == Action::Ask
@@ -825,7 +834,10 @@ impl Permissions {
             }) {
                 continue;
             }
-            if let Some(reason) = self.preflight_denial(gate, call, ctx).await? {
+            if let Some(reason) = self
+                .preflight_denial(gate, call, ctx, resolved_tool.as_ref())
+                .await?
+            {
                 return Ok(BeforeToolCall::Deny(reason));
             }
             let request = ApprovalRequest {
@@ -1148,9 +1160,22 @@ fn command_pattern(command: &str) -> String {
     format!("{head} *")
 }
 
-fn mcp_targets(call: &ToolCall, servers: &[String]) -> Vec<String> {
+fn mcp_targets(
+    call: &ToolCall,
+    servers: &[String],
+    remote_identity: Option<&(String, String)>,
+) -> Vec<String> {
     let mut values = Vec::new();
-    if let Some(rest) = call.name.strip_prefix("mcp__") {
+    if let Some((server, tool)) = remote_identity {
+        values.extend([
+            format!("{server}_{tool}"),
+            format!("{server}:{tool}"),
+            server.clone(),
+            tool.clone(),
+            call.name.clone(),
+            "mcp_call".into(),
+        ]);
+    } else if let Some(rest) = call.name.strip_prefix("mcp__") {
         let configured = servers
             .iter()
             .filter(|server| rest.starts_with(&format!("{}__", sanitize(server))))

@@ -54,6 +54,23 @@ pub fn assemble_system_prompt(fragments: &[String]) -> String {
     fragments.join("\n\n")
 }
 
+fn extract_selected_skill_blocks(system: &str) -> Vec<String> {
+    const OPEN: &str = "<selected_skill ";
+    const CLOSE: &str = "</selected_skill>";
+    let mut blocks = Vec::new();
+    let mut rest = system;
+    while let Some(start) = rest.find(OPEN) {
+        let after = &rest[start..];
+        let Some(end) = after.find(CLOSE) else {
+            break;
+        };
+        let block_end = end + CLOSE.len();
+        blocks.push(after[..block_end].to_owned());
+        rest = &after[block_end..];
+    }
+    blocks
+}
+
 pub struct SessionConfig {
     pub compaction: tiechui_plugin_api::CompactionConfig,
     pub session: tiechui_plugin_api::SessionBudgetConfig,
@@ -119,6 +136,13 @@ struct PreparedRequest {
     pub meta: estimate::UsageAnchorMeta,
 }
 
+#[derive(Clone)]
+struct CommittedRequestPrefix {
+    model: ModelRef,
+    system: Option<Message>,
+    tools: Vec<tiechui_model::ToolSpec>,
+}
+
 /// All mutable session and turn state lives in this task. Worker callbacks carry epochs.
 pub struct SessionActor {
     published_resources: std::sync::Mutex<Option<Vec<tiechui_protocol::Resource>>>,
@@ -142,7 +166,11 @@ pub struct SessionActor {
     system: String,
     system_fragments: Vec<tiechui_plugin_api::PromptFragment>,
     system_stale: bool,
+    system_uncommitted: bool,
     last_turn_input: Option<TurnInput>,
+    preserved_retry_selected_skills: Vec<String>,
+    staged_prefix: Option<CommittedRequestPrefix>,
+    last_committed_prefix: Option<CommittedRequestPrefix>,
     last_request: Option<tiechui_plugin_api::RequestObservation>,
     request_meta: estimate::UsageAnchorMeta,
     usage_prefixes: VecDeque<(String, estimate::UsageAnchorMeta)>,
@@ -258,7 +286,7 @@ impl SessionActor {
         let inbox = config.interactions.take();
         let epoch = config.epoch;
         let sequence = store.entries().len() as u64;
-        let actor = Self {
+        let mut actor = Self {
             published_resources: std::sync::Mutex::new(None),
             branch_view_cache: std::sync::Mutex::new(None),
             cached_projection: None,
@@ -269,7 +297,11 @@ impl SessionActor {
             system: String::new(),
             system_fragments: vec![],
             system_stale: false,
+            system_uncommitted: false,
             last_turn_input: None,
+            preserved_retry_selected_skills: vec![],
+            staged_prefix: None,
+            last_committed_prefix: None,
             last_request: None,
             request_meta: estimate::UsageAnchorMeta::default(),
             usage_prefixes: VecDeque::new(),
@@ -330,6 +362,7 @@ impl SessionActor {
             overrides,
             tool_window: tool_window::ToolWindow::default(),
         };
+        actor.sync_inherited_tool_window();
         (actor, submissions, receiver, state)
     }
 
@@ -666,6 +699,8 @@ impl SessionActor {
         let mut retry_notification = None;
         let mut retry_system = String::new();
         let mut retry_context = Vec::new();
+        let mut retry_input: Option<Vec<InputContent>> = None;
+        let mut last_user_content: Option<Vec<InputContent>> = None;
         for entry in path {
             match &entry.kind {
                 EntryKind::Custom { kind, data } if kind == "request_recovery" => {
@@ -678,8 +713,24 @@ impl SessionActor {
                         .flatten()
                         .filter_map(|value| value.as_str().map(str::to_owned))
                         .collect();
+                    retry_input = data
+                        .get("input")
+                        .and_then(|value| serde_json::from_value(value.clone()).ok());
                 }
-                EntryKind::Message { .. } | EntryKind::Compaction { .. } => retry_available = false,
+                EntryKind::Message { message, .. } => {
+                    retry_available = false;
+                    retry_input = None;
+                    if message.role == Role::User {
+                        let content = input_content(&message.content);
+                        if !content.is_empty() {
+                            last_user_content = Some(content);
+                        }
+                    }
+                }
+                EntryKind::Compaction { .. } => {
+                    retry_available = false;
+                    retry_input = None;
+                }
                 _ => {}
             }
             match &entry.kind {
@@ -726,6 +777,12 @@ impl SessionActor {
                 replace_usage(&mut total, previous, *usage);
             }
         }
+        let cwd = PathBuf::from(&store.header().cwd);
+        let restored_content = if retry_available {
+            retry_input.or(last_user_content)
+        } else {
+            last_user_content
+        };
         self.thinking = clamp(thinking, &self.levels(&model));
         self.requested = thinking;
         self.model = model;
@@ -733,9 +790,17 @@ impl SessionActor {
         self.turn_anchor = None;
         self.notification_turn = retry_notification.filter(|_| retry_available);
         self.retry_available = retry_available;
+        self.last_turn_input = restored_content.map(|content| TurnInput { cwd, content });
         if retry_available {
+            self.preserved_retry_selected_skills = if self.last_turn_input.is_none() {
+                extract_selected_skill_blocks(&retry_system)
+            } else {
+                Vec::new()
+            };
             self.system = retry_system;
             self.turn_context = retry_context;
+        } else {
+            self.preserved_retry_selected_skills.clear();
         }
         self.total = total;
         self.turn_total = Usage::default();
@@ -1148,12 +1213,17 @@ impl SessionActor {
         self.command_cancel.cancel();
         self.command_cancel = self.shutdown.child_token();
         self.last_request = None;
+        self.staged_prefix = None;
+        self.last_committed_prefix = None;
         self.cached_projection = None;
         self.cache_touch.clear();
         self.clear_fork_snapshot();
         self.invalidate_branch_view();
         self.system_fragments.clear();
         self.system_stale = self.overrides.system.is_none();
+        self.system_uncommitted = false;
+        self.last_turn_input = None;
+        self.preserved_retry_selected_skills.clear();
         let shown = self.shown();
         self.prompts.clear();
         self.publish_prompts(shown);
@@ -1481,6 +1551,7 @@ impl SessionActor {
                 return Ok(false);
             }
             self.turn_context.extend(outcome.context);
+            self.preserved_retry_selected_skills.clear();
             if self.overrides.system.is_none() {
                 let input = TurnInput {
                     cwd: PathBuf::from(&self.store()?.header().cwd),
@@ -1557,6 +1628,9 @@ impl SessionActor {
         });
         if let Some(anchor) = &self.notification_turn {
             data["notification_turn"] = anchor.clone().into();
+        }
+        if let Some(input) = &self.last_turn_input {
+            data["input"] = serde_json::to_value(&input.content).map_err(|e| e.to_string())?;
         }
         self.append(EntryKind::Custom {
             kind: "request_recovery".into(),
@@ -2029,9 +2103,22 @@ impl SessionActor {
         target_model: &ModelRef,
         mode: tool_window::WindowMode,
     ) -> Result<PreparedRequest, String> {
-        let provider = self.config.providers.get(&target_model.provider).cloned();
         let tools = self.visible_tools_with_mode(target_model, mode)?;
         let system = self.system_message();
+        self.assemble_request_view_for_model(now, allow_project, target_model, mode, tools, system)
+            .await
+    }
+
+    async fn assemble_request_view_for_model(
+        &mut self,
+        now: std::time::Instant,
+        allow_project: bool,
+        target_model: &ModelRef,
+        mode: tool_window::WindowMode,
+        tools: Vec<tiechui_model::ToolSpec>,
+        system: Option<Message>,
+    ) -> Result<PreparedRequest, String> {
+        let provider = self.config.providers.get(&target_model.provider).cloned();
         let assembled_system = system.is_some();
         let wire_system = system
             .as_ref()
@@ -2123,16 +2210,28 @@ impl SessionActor {
             .request_attempt(now, &mut media_fallback, false, false)
             .await?;
         let result = match outcome {
-            stream::RequestOutcome::Finished(reason) => Ok(reason),
-            stream::RequestOutcome::LoopDetected(trip) => Err(provider_error(
-                ErrorKind::InvalidRequest,
-                &trip.error_message(),
-            )),
-            stream::RequestOutcome::BudgetTimeout => Err(provider_error(
-                ErrorKind::Cancelled,
-                "turn duration budget exceeded",
-            )),
-            stream::RequestOutcome::Error(error) => Err(error),
+            stream::RequestOutcome::Finished(reason) => {
+                self.commit_staged_prefix_windows().await?;
+                Ok(reason)
+            }
+            stream::RequestOutcome::LoopDetected(trip) => {
+                self.discard_staged_prefix_windows().await?;
+                Err(provider_error(
+                    ErrorKind::InvalidRequest,
+                    &trip.error_message(),
+                ))
+            }
+            stream::RequestOutcome::BudgetTimeout => {
+                self.discard_staged_prefix_windows().await?;
+                Err(provider_error(
+                    ErrorKind::Cancelled,
+                    "turn duration budget exceeded",
+                ))
+            }
+            stream::RequestOutcome::Error(error) => {
+                self.discard_staged_prefix_windows().await?;
+                Err(error)
+            }
         };
         Ok((
             output.message,
@@ -2242,7 +2341,8 @@ impl SessionActor {
                 "unknown provider",
             )));
         };
-        if !self.refresh_and_commit_prefix_windows().await? {
+        if !self.stage_prefix_windows().await? {
+            self.discard_staged_prefix_windows().await?;
             return Ok(Err(provider_error(
                 ErrorKind::Cancelled,
                 "request cancelled",
@@ -2253,9 +2353,14 @@ impl SessionActor {
                 now,
                 true,
                 requested_model,
-                tool_window::WindowMode::Commit,
+                tool_window::WindowMode::Stage,
             )
             .await?;
+        self.staged_prefix = Some(CommittedRequestPrefix {
+            model: requested_model.clone(),
+            system: view.assembled_system.then(|| view.messages[0].clone()),
+            tools: view.tools.clone(),
+        });
         let durable_prefix = self
             .can_capture_fork_snapshot()
             .then(|| view.messages[usize::from(view.assembled_system)..view.durable].to_vec());
@@ -2719,14 +2824,14 @@ impl SessionActor {
         }
         let registry = self.registry.clone();
         let scheduler = self.scheduler.clone();
-        let unavailable_stubs = self.tool_window.unavailable_stubs();
+        let stub_resolver = self.tool_window.stub_resolver();
         let mut results = self
             .drive(async move {
                 futures::future::join_all(ready.into_iter().map(|call| {
                     interception::execute_call_with_stubs(
                         &registry,
                         &scheduler,
-                        Some(&unavailable_stubs),
+                        Some(&stub_resolver),
                         call,
                         ctx.clone(),
                     )
@@ -2791,6 +2896,7 @@ impl SessionActor {
                     },
                     model: self.model.clone(),
                     thinking: self.thinking,
+                    frozen_tool_window: self.tool_window.frozen_snapshot(),
                 }));
         }
     }
@@ -2818,6 +2924,10 @@ impl SessionActor {
         if let Some(navigation) = navigation {
             map.insert("navigation".into(), serde_json::json!(navigation));
         }
+        map.insert(
+            "is_child".into(),
+            serde_json::json!(self.overrides.is_child),
+        );
         map.insert("provider".into(), serde_json::json!(self.model.provider));
         map.insert("model".into(), serde_json::json!(self.model.model.0));
         map.insert(
@@ -2847,6 +2957,10 @@ impl SessionActor {
     pub(crate) async fn notify_prefix_window_reset(&mut self, reason: &str) -> Result<(), String> {
         let anchor = self.tool_window_anchor_for_model(&self.model)?;
         self.tool_window.on_reset(anchor);
+        self.staged_prefix = None;
+        if reason == "model_change" {
+            self.last_committed_prefix = None;
+        }
         let data = self.prefix_window_payload(Some(reason), None)?;
         self.runtime(tiechui_plugin_api::RuntimeEvent::Extension {
             name: "runtime.prefix_window_reset".into(),
@@ -2859,7 +2973,7 @@ impl SessionActor {
         Ok(())
     }
 
-    async fn refresh_and_commit_prefix_windows(&mut self) -> Result<bool, String> {
+    async fn stage_prefix_windows(&mut self) -> Result<bool, String> {
         if self.system_stale && self.overrides.system.is_none() {
             let input = self.last_turn_input.clone().unwrap_or(TurnInput {
                 cwd: PathBuf::from(&self.store()?.header().cwd),
@@ -2869,22 +2983,65 @@ impl SessionActor {
                 return Ok(false);
             }
         }
-        self.commit_prefix_windows().await?;
+        let data = self.prefix_window_payload(None, None)?;
+        self.runtime(tiechui_plugin_api::RuntimeEvent::Extension {
+            name: "runtime.prefix_window_stage".into(),
+            data,
+        })
+        .await?;
         Ok(true)
     }
 
-    async fn commit_prefix_windows(&mut self) -> Result<(), String> {
+    async fn commit_staged_prefix_windows(&mut self) -> Result<(), String> {
+        self.tool_window.commit_staged(self.registry.presentation());
         let data = self.prefix_window_payload(None, None)?;
         self.runtime(tiechui_plugin_api::RuntimeEvent::Extension {
             name: "runtime.prefix_window_commit".into(),
             data,
         })
-        .await
+        .await?;
+        if let Some(prefix) = self.staged_prefix.take() {
+            self.last_committed_prefix = Some(prefix);
+        }
+        self.system_uncommitted = false;
+        Ok(())
+    }
+
+    async fn discard_staged_prefix_windows(&mut self) -> Result<(), String> {
+        self.tool_window.discard_staged();
+        self.staged_prefix = None;
+        let data = self.prefix_window_payload(None, None)?;
+        self.runtime(tiechui_plugin_api::RuntimeEvent::Extension {
+            name: "runtime.prefix_window_discard".into(),
+            data,
+        })
+        .await?;
+        if self.system_uncommitted && self.overrides.system.is_none() {
+            self.system_stale = true;
+        }
+        Ok(())
+    }
+
+    fn sync_inherited_tool_window(&mut self) {
+        let Some(inherited) = self.overrides.tools.as_deref() else {
+            return;
+        };
+        let callable = self.registry.tools().callable();
+        self.tool_window.seed_from_inherited_specs(
+            inherited,
+            self.overrides.frozen_tool_window.as_ref(),
+            &callable,
+            self.registry.presentation(),
+        );
     }
 
     async fn sync_prefix_window(&mut self, navigation: bool) -> Result<(), String> {
-        let anchor = self.tool_window_anchor_for_model(&self.model)?;
-        self.tool_window.on_sync(navigation, anchor);
+        if self.overrides.tools.is_some() {
+            self.sync_inherited_tool_window();
+        } else {
+            let anchor = self.tool_window_anchor_for_model(&self.model)?;
+            self.tool_window.on_sync(navigation, anchor);
+        }
         let data = self.prefix_window_payload(None, Some(navigation))?;
         self.runtime(tiechui_plugin_api::RuntimeEvent::Extension {
             name: "runtime.prefix_window_sync".into(),
@@ -2896,6 +3053,7 @@ impl SessionActor {
     async fn rebuild_system_prompt(&mut self, input: TurnInput) -> Result<bool, String> {
         let registry = self.registry.clone();
         let cancel = self.cancel.clone();
+        let preserved = self.preserved_retry_selected_skills.clone();
         let system = self
             .drive(async move {
                 let mut fragments = Vec::new();
@@ -2909,6 +3067,11 @@ impl SessionActor {
                     descriptions.extend(provider.describe(&contribution));
                     fragments.extend(contribution);
                 }
+                for block in preserved {
+                    if !fragments.iter().any(|existing| existing == &block) {
+                        fragments.push(block);
+                    }
+                }
                 Ok((assemble_system_prompt(&fragments), descriptions))
             })
             .await?;
@@ -2917,6 +3080,7 @@ impl SessionActor {
         }
         (self.system, self.system_fragments) = system?;
         self.system_stale = false;
+        self.system_uncommitted = true;
         Ok(true)
     }
 
@@ -2958,7 +3122,7 @@ impl SessionActor {
         for extension in self.registry.runtime_extensions() {
             messages.extend(extension.messages());
         }
-        if mode == tool_window::WindowMode::Commit
+        if mode == tool_window::WindowMode::Stage
             && let Some(notice) = self.tool_window.pending_notice_message()
         {
             messages.push(notice);
@@ -2985,12 +3149,14 @@ impl SessionActor {
             return tools.clone();
         }
         let callable = self.registry.tools().callable();
+        let reserve_gateways = self.registry.tools().has_sources();
         let window = self.model_info(&self.model).context_window;
         self.tool_window.read_only_specs(
             &callable,
             self.registry.presentation(),
             self.registry.tool_transforms(),
             window,
+            reserve_gateways,
         )
     }
 
@@ -2999,10 +3165,14 @@ impl SessionActor {
         target_model: &ModelRef,
         mode: tool_window::WindowMode,
     ) -> Result<Vec<tiechui_model::ToolSpec>, String> {
-        if let Some(tools) = &self.overrides.tools {
-            return Ok(tools.clone());
+        if let Some(tools) = self.overrides.tools.clone() {
+            if mode == tool_window::WindowMode::Stage {
+                self.sync_inherited_tool_window();
+            }
+            return Ok(tools);
         }
         let callable = self.registry.tools().callable();
+        let reserve_gateways = self.registry.tools().has_sources();
         let window = self.model_info(target_model).context_window;
         match mode {
             tool_window::WindowMode::ReadOnly => Ok(self.tool_window.read_only_specs(
@@ -3010,6 +3180,7 @@ impl SessionActor {
                 self.registry.presentation(),
                 self.registry.tool_transforms(),
                 window,
+                reserve_gateways,
             )),
             tool_window::WindowMode::Preview => {
                 let anchor = self.tool_window_anchor_for_model(target_model)?;
@@ -3019,16 +3190,18 @@ impl SessionActor {
                     self.registry.tool_transforms(),
                     &anchor,
                     window,
+                    reserve_gateways,
                 ))
             }
-            tool_window::WindowMode::Commit => {
+            tool_window::WindowMode::Stage => {
                 let anchor = self.tool_window_anchor_for_model(target_model)?;
-                Ok(self.tool_window.commit_turn(
+                Ok(self.tool_window.stage_turn(
                     &callable,
                     self.registry.presentation(),
                     self.registry.tool_transforms(),
                     anchor,
                     window,
+                    reserve_gateways,
                 ))
             }
         }
@@ -3062,7 +3235,7 @@ impl SessionActor {
                     providers: self.config.providers.clone(),
                     session_path: Some(self.store()?.path().to_path_buf()),
                 },
-                unavailable_stubs: self.tool_window.unavailable_stubs(),
+                stub_resolver: self.tool_window.stub_resolver(),
             })),
             branch: Arc::new(self.branch_view()?.entries.to_vec()),
             parent_session: self.store()?.header().parent_session.clone(),

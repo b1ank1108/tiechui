@@ -33,6 +33,7 @@ pub struct Skill {
     pub path: PathBuf,
     pub root: Root,
     pub disable_model_invocation: bool,
+    pub(crate) content_hash: String,
 }
 
 #[derive(Debug, Clone)]
@@ -57,6 +58,7 @@ pub struct SkillsModule {
     pub skills: Vec<Skill>,
     pub diagnostics: Vec<Diagnostic>,
     roots: Option<Vec<Root>>,
+    symlink_policy: discovery::SymlinkPolicy,
 }
 
 impl SkillsModule {
@@ -95,8 +97,9 @@ impl SkillsModule {
                 ));
             }
         }
-        discovery::load(&roots, &mut result, cancel)?;
+        let symlink_policy = discovery::load(&roots, &mut result, cancel)?;
         result.roots = Some(roots);
+        result.symlink_policy = symlink_policy;
         Ok(result)
     }
 
@@ -132,6 +135,7 @@ impl Module for SkillsModule {
         let controller = Arc::new(SkillWindowController::new(
             module.skills.clone(),
             self.roots.clone(),
+            self.symlink_policy.clone(),
             disabled,
         ));
         registry.register_resources(Arc::new(SkillResources(controller.clone())));
@@ -376,7 +380,11 @@ impl ContextProvider for SkillsModule {
         } else {
             vec![catalog]
         };
-        append_selected_skills(&self.skills, input, &cancel, &mut fragments).await?;
+        let policy = self
+            .roots
+            .as_deref()
+            .map(|roots| (roots, &self.symlink_policy));
+        append_selected_skills(&self.skills, input, policy, &cancel, &mut fragments).await?;
         check(&cancel)?;
         Ok(fragments)
     }
@@ -422,8 +430,15 @@ fn describe_fragments(fragments: &[String]) -> Vec<tiechui_plugin_api::PromptFra
         .collect()
 }
 
-async fn read_skill_file(skill: &Skill, cancel: &CancellationToken) -> Result<String, ToolError> {
+async fn read_skill_file(
+    skill: &Skill,
+    policy: Option<(&[Root], &discovery::SymlinkPolicy)>,
+    cancel: &CancellationToken,
+) -> Result<String, ToolError> {
     use tokio::io::AsyncReadExt;
+    if let Some((roots, symlink_policy)) = policy {
+        discovery::verify_skill_path_allowed(skill, roots, symlink_policy)?;
+    }
     let mut bytes = Vec::new();
     tokio::select! {
         _ = cancel.cancelled() => return Err(ToolError("Operation aborted".into())),
@@ -450,6 +465,7 @@ async fn read_skill_file(skill: &Skill, cancel: &CancellationToken) -> Result<St
 async fn append_selected_skills(
     skills: &[Skill],
     input: &TurnInput,
+    policy: Option<(&[Root], &discovery::SymlinkPolicy)>,
     cancel: &CancellationToken,
     fragments: &mut Vec<String>,
 ) -> Result<(), ToolError> {
@@ -464,7 +480,7 @@ async fn append_selected_skills(
             .iter()
             .any(|part| matches!(part, InputContent::Text { text } if selected(skill, text, unambiguous)));
         if is_selected {
-            fragments.push(read_skill_file(skill, cancel).await?);
+            fragments.push(read_skill_file(skill, policy, cancel).await?);
         }
     }
     Ok(())
@@ -483,6 +499,7 @@ struct ControllerState {
 
 struct SkillWindowController {
     roots: Option<Vec<Root>>,
+    symlink_policy: discovery::SymlinkPolicy,
     disabled: HashSet<String>,
     state: Mutex<ControllerState>,
 }
@@ -491,10 +508,12 @@ impl SkillWindowController {
     fn new(
         initial_skills: Vec<Skill>,
         roots: Option<Vec<Root>>,
+        symlink_policy: discovery::SymlinkPolicy,
         disabled: HashSet<String>,
     ) -> Self {
         Self {
             roots,
+            symlink_policy,
             disabled,
             state: Mutex::new(ControllerState {
                 window: window::SkillWindow::default(),
@@ -508,16 +527,62 @@ impl SkillWindowController {
         let Some(roots) = self.roots.clone() else {
             return Ok(self.latest_skills());
         };
+        let policy = self.symlink_policy.clone();
         let scan_cancel = cancel.clone();
-        let mut skills = tokio::select! {
+        let scan_roots = roots.clone();
+        let mut report = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(ToolError("Operation aborted".into())),
-            result = tokio::task::spawn_blocking(move || discovery::scan(&roots, &scan_cancel)) => {
+            result = tokio::task::spawn_blocking(move || discovery::rescan(&scan_roots, &policy, &scan_cancel)) => {
                 result.map_err(|e| ToolError(format!("Skill scan failed: {e}")))??
             }
         };
-        skills.retain(|skill| !self.disabled.contains(&skill.name));
-        Ok(skills)
+        report
+            .skills
+            .retain(|skill| !self.disabled.contains(&skill.name));
+        if report.incomplete_dirs.is_empty() && report.incomplete_files.is_empty() {
+            return Ok(report.skills);
+        }
+        let previous = self.latest_skills();
+        let loaded_paths: HashSet<PathBuf> = report.skills.iter().map(|s| s.path.clone()).collect();
+        let mut merged = report.skills;
+        for prev in previous {
+            if self.disabled.contains(&prev.name) || loaded_paths.contains(&prev.path) {
+                continue;
+            }
+            if report
+                .rejected_symlink_paths
+                .iter()
+                .any(|rejected| prev.path == *rejected || prev.path.starts_with(rejected))
+            {
+                continue;
+            }
+            let covered_by_incomplete = report.incomplete_files.contains(&prev.path)
+                || report
+                    .incomplete_dirs
+                    .iter()
+                    .any(|dir| prev.path.starts_with(dir));
+            if covered_by_incomplete {
+                merged.push(prev);
+            }
+        }
+        let root_order: HashMap<&Path, usize> = roots
+            .iter()
+            .enumerate()
+            .map(|(index, root)| (root.path.as_path(), index))
+            .collect();
+        merged.sort_by(|a, b| {
+            let ra = root_order
+                .get(a.root.path.as_path())
+                .copied()
+                .unwrap_or(usize::MAX);
+            let rb = root_order
+                .get(b.root.path.as_path())
+                .copied()
+                .unwrap_or(usize::MAX);
+            ra.cmp(&rb).then(a.path.cmp(&b.path))
+        });
+        Ok(merged)
     }
 
     fn stage_scan(&self, live: Vec<Skill>) -> String {
@@ -528,6 +593,7 @@ impl SkillWindowController {
                 name: skill.name.clone(),
                 description: skill.description.clone(),
                 location: skill.path.to_string_lossy().into_owned(),
+                content_hash: skill.content_hash.clone(),
             })
             .collect();
         let live_catalog = render_catalog(&live);
@@ -592,12 +658,25 @@ impl SkillWindowController {
 
 fn handle_extension_event(state: &mut ControllerState, name: &str, data: &serde_json::Value) {
     match name {
-        window::PREFIX_WINDOW_COMMIT_EVENT => {
+        window::PREFIX_WINDOW_STAGE_EVENT => {
             if let Some(staged) = state.staged.take() {
+                state
+                    .window
+                    .stage_attempt(data, &staged.entries, staged.catalog);
+            }
+        }
+        window::PREFIX_WINDOW_COMMIT_EVENT => {
+            if !state.window.commit_staged_attempt(data)
+                && let Some(staged) = state.staged.take()
+            {
                 state
                     .window
                     .on_commit_event(data, &staged.entries, staged.catalog);
             }
+        }
+        window::PREFIX_WINDOW_DISCARD_EVENT => {
+            state.staged = None;
+            state.window.discard_staged_attempt();
         }
         window::PREFIX_WINDOW_RESET_EVENT => {
             state.staged = None;
@@ -627,7 +706,12 @@ impl ContextProvider for SkillWindowContext {
         check(&cancel)?;
         let live = self.0.scan_live(&cancel).await?;
         let mut selected_fragments = Vec::new();
-        append_selected_skills(&live, input, &cancel, &mut selected_fragments).await?;
+        let policy = self
+            .0
+            .roots
+            .as_deref()
+            .map(|roots| (roots, &self.0.symlink_policy));
+        append_selected_skills(&live, input, policy, &cancel, &mut selected_fragments).await?;
         check(&cancel)?;
         let catalog = self.0.stage_scan(live);
         let mut fragments = if catalog.is_empty() {
@@ -785,7 +869,7 @@ mod tests {
         }
     }
 
-    fn commit_window(reg: &Registry, cwd: &Path) {
+    fn emit_event(reg: &Registry, cwd: &Path, name: &str) {
         let branch = BranchView {
             session_id: "test".into(),
             leaf: "leaf".into(),
@@ -796,12 +880,16 @@ mod tests {
         reg.runtime_extensions()[0]
             .event(
                 &RuntimeEvent::Extension {
-                    name: window::PREFIX_WINDOW_COMMIT_EVENT.into(),
+                    name: name.into(),
                     data: serde_json::json!({}),
                 },
                 &branch,
             )
             .unwrap();
+    }
+
+    fn commit_window(reg: &Registry, cwd: &Path) {
+        emit_event(reg, cwd, window::PREFIX_WINDOW_COMMIT_EVENT);
     }
 
     fn alpha_skill_workspace() -> (tempfile::TempDir, PathBuf, SkillsModule) {
@@ -907,6 +995,7 @@ mod tests {
                 source: "user",
             },
             disable_model_invocation: false,
+            content_hash: "sha256:static".into(),
         });
         let mut reg = Registry::default();
         module.register(&mut reg, &ModuleConfig::default()).unwrap();
@@ -986,5 +1075,242 @@ mod tests {
         let msgs = reg.runtime_extensions()[0].messages();
         assert_eq!(msgs.len(), 1);
         assert!(notice_text(&msgs[0]).contains("\"gamma\""));
+    }
+
+    #[tokio::test]
+    async fn body_only_skill_edit_emits_availability_notice_and_revert_clears_it() {
+        let (_temp, cwd, module) = alpha_skill_workspace();
+        let mut reg = Registry::default();
+        module.register(&mut reg, &ModuleConfig::default()).unwrap();
+        let input = TurnInput {
+            cwd: cwd.clone(),
+            content: vec![],
+        };
+
+        let f1 = reg.context_providers()[0]
+            .fragments(&input, CancellationToken::new())
+            .await
+            .unwrap();
+        emit_event(&reg, &cwd, window::PREFIX_WINDOW_STAGE_EVENT);
+        commit_window(&reg, &cwd);
+        assert!(reg.runtime_extensions()[0].messages().is_empty());
+
+        write_skill(
+            &cwd.join(".agents/skills/alpha/SKILL.md"),
+            "alpha",
+            "Alpha v1",
+            "ALPHA BODY REVISED",
+        );
+
+        let f2 = reg.context_providers()[0]
+            .fragments(&input, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(f2, f1);
+        emit_event(&reg, &cwd, window::PREFIX_WINDOW_STAGE_EVENT);
+        let msgs = reg.runtime_extensions()[0].messages();
+        assert_eq!(msgs.len(), 1);
+        let notice = notice_text(&msgs[0]);
+        assert!(notice.contains("Changed skills"));
+        assert!(notice.contains("\"alpha\""));
+        commit_window(&reg, &cwd);
+
+        write_skill(
+            &cwd.join(".agents/skills/alpha/SKILL.md"),
+            "alpha",
+            "Alpha v1",
+            "ALPHA BODY",
+        );
+        let _ = reg.context_providers()[0]
+            .fragments(&input, CancellationToken::new())
+            .await
+            .unwrap();
+        emit_event(&reg, &cwd, window::PREFIX_WINDOW_STAGE_EVENT);
+        assert!(reg.runtime_extensions()[0].messages().is_empty());
+        commit_window(&reg, &cwd);
+    }
+
+    #[tokio::test]
+    async fn incomplete_scan_from_bad_yaml_and_unreadable_dir_does_not_report_false_deletion() {
+        let (_temp, cwd, _module) = alpha_skill_workspace();
+        write_skill(
+            &cwd.join(".agents/skills/beta/SKILL.md"),
+            "beta",
+            "Beta v1",
+            "BETA BODY",
+        );
+        let module = SkillsModule::load(
+            &cwd,
+            &cwd.parent().unwrap().join("user"),
+            &cwd.parent().unwrap().join("user/.tiechui"),
+            true,
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        let mut reg = Registry::default();
+        module.register(&mut reg, &ModuleConfig::default()).unwrap();
+        let input = TurnInput {
+            cwd: cwd.clone(),
+            content: vec![],
+        };
+
+        let _ = reg.context_providers()[0]
+            .fragments(&input, CancellationToken::new())
+            .await
+            .unwrap();
+        emit_event(&reg, &cwd, window::PREFIX_WINDOW_STAGE_EVENT);
+        commit_window(&reg, &cwd);
+        assert!(reg.runtime_extensions()[0].messages().is_empty());
+
+        std::fs::write(
+            cwd.join(".agents/skills/alpha/SKILL.md"),
+            "---\nname: [unclosed\n---\nBROKEN",
+        )
+        .unwrap();
+
+        #[cfg(unix)]
+        let beta_dir = cwd.join(".agents/skills/beta");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&beta_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+        }
+
+        let _ = reg.context_providers()[0]
+            .fragments(&input, CancellationToken::new())
+            .await
+            .unwrap();
+        emit_event(&reg, &cwd, window::PREFIX_WINDOW_STAGE_EVENT);
+        let msgs = reg.runtime_extensions()[0].messages();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&beta_dir, std::fs::Permissions::from_mode(0o755));
+        }
+
+        assert!(
+            msgs.is_empty(),
+            "incomplete scan (bad YAML / chmod 000) must not emit false deletion notice: {msgs:?}"
+        );
+        assert_eq!(reg.resources().len(), 2);
+
+        std::fs::remove_file(cwd.join(".agents/skills/beta/SKILL.md")).unwrap();
+        let _ = reg.context_providers()[0]
+            .fragments(&input, CancellationToken::new())
+            .await
+            .unwrap();
+        emit_event(&reg, &cwd, window::PREFIX_WINDOW_STAGE_EVENT);
+        let msgs = reg.runtime_extensions()[0].messages();
+        assert_eq!(msgs.len(), 1);
+        assert!(notice_text(&msgs[0]).contains("\"beta\""));
+        assert!(!notice_text(&msgs[0]).contains("\"alpha\""));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rescan_rejects_new_and_retargeted_symlinks_outside_approved_roots() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().join("project");
+        let user = temp.path().join("user");
+        let home = user.join(".tiechui");
+        let approved_outside = temp.path().join("approved_outside");
+        let evil_outside = temp.path().join("evil_outside");
+        for dir in [&cwd, &user, &home, &approved_outside, &evil_outside] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        write_skill(
+            &approved_outside.join("SKILL.md"),
+            "approved",
+            "Approved startup link",
+            "APPROVED BODY",
+        );
+        write_skill(
+            &evil_outside.join("SKILL.md"),
+            "evil",
+            "Untrusted escaped skill",
+            "EVIL BODY",
+        );
+        let skills_root = cwd.join(".agents/skills");
+        std::fs::create_dir_all(&skills_root).unwrap();
+        let approved_link = skills_root.join("approved_link");
+        symlink(&approved_outside, &approved_link).unwrap();
+
+        let module =
+            SkillsModule::load(&cwd, &user, &home, true, &CancellationToken::new()).unwrap();
+        assert_eq!(module.skills.len(), 1);
+        assert_eq!(module.skills[0].name, "approved");
+
+        let mut reg = Registry::default();
+        module.register(&mut reg, &ModuleConfig::default()).unwrap();
+        let input = TurnInput {
+            cwd: cwd.clone(),
+            content: vec![],
+        };
+        let _ = reg.context_providers()[0]
+            .fragments(&input, CancellationToken::new())
+            .await
+            .unwrap();
+        emit_event(&reg, &cwd, window::PREFIX_WINDOW_STAGE_EVENT);
+        commit_window(&reg, &cwd);
+
+        symlink(&evil_outside, skills_root.join("new_escape")).unwrap();
+        std::fs::remove_file(&approved_link).unwrap();
+        symlink(&evil_outside, &approved_link).unwrap();
+
+        let _ = reg.context_providers()[0]
+            .fragments(&input, CancellationToken::new())
+            .await
+            .unwrap();
+        emit_event(&reg, &cwd, window::PREFIX_WINDOW_STAGE_EVENT);
+        let msgs = reg.runtime_extensions()[0].messages();
+        assert_eq!(msgs.len(), 1);
+        let notice = notice_text(&msgs[0]);
+        assert!(
+            !notice.contains("\"evil\""),
+            "escaped symlink target must never be added on rescan: {notice}"
+        );
+        assert!(
+            notice.contains("\"approved\""),
+            "retargeted startup symlink must be treated as removed rather than accepting new target: {notice}"
+        );
+        assert!(reg.resources().is_empty());
+    }
+
+    #[tokio::test]
+    async fn stage_then_discard_leaves_window_unfrozen_for_next_attempt() {
+        let (_temp, cwd, module) = alpha_skill_workspace();
+        let mut reg = Registry::default();
+        module.register(&mut reg, &ModuleConfig::default()).unwrap();
+        let input = TurnInput {
+            cwd: cwd.clone(),
+            content: vec![],
+        };
+
+        let f1 = reg.context_providers()[0]
+            .fragments(&input, CancellationToken::new())
+            .await
+            .unwrap();
+        emit_event(&reg, &cwd, window::PREFIX_WINDOW_STAGE_EVENT);
+        emit_event(&reg, &cwd, window::PREFIX_WINDOW_DISCARD_EVENT);
+
+        write_skill(
+            &cwd.join(".agents/skills/beta/SKILL.md"),
+            "beta",
+            "Beta added after failed attempt",
+            "BETA BODY",
+        );
+
+        let f2 = reg.context_providers()[0]
+            .fragments(&input, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_ne!(f2[0], f1[0]);
+        assert!(f2[0].contains("<name>beta</name>"));
+        emit_event(&reg, &cwd, window::PREFIX_WINDOW_STAGE_EVENT);
+        commit_window(&reg, &cwd);
+        assert!(reg.runtime_extensions()[0].messages().is_empty());
     }
 }

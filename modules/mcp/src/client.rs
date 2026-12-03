@@ -101,7 +101,7 @@ fn apply_refreshed_tools(
     server_name: &str,
     generation: u64,
     tools: &[rmcp::model::Tool],
-) -> Option<bool> {
+) -> Option<(bool, u64, u64)> {
     let mut servers = inner.servers.write().unwrap_or_else(|e| e.into_inner());
     let server = servers.get_mut(server_name)?;
     if server.generation != generation
@@ -111,19 +111,150 @@ fn apply_refreshed_tools(
         return None;
     }
     server.tools = tools.to_vec();
-    Some(server.resources)
+    server.tools_revision = server.tools_revision.saturating_add(1);
+    Some((
+        server.resources,
+        server.tools_revision,
+        crate::cache::next_write_seq(),
+    ))
 }
 
-struct Handler {
+enum RefreshReadiness {
+    Ready,
+    DeferredUntilReady,
+    Stopped,
+}
+
+fn check_refresh_readiness(inner: &Inner, server_name: &str, generation: u64) -> RefreshReadiness {
+    let mut servers = inner.servers.write().unwrap_or_else(|e| e.into_inner());
+    let Some(server) = servers
+        .get_mut(server_name)
+        .filter(|server| server.generation == generation)
+    else {
+        return RefreshReadiness::Stopped;
+    };
+    match server.status.state {
+        ServerState::Ready if server.peer.is_some() => RefreshReadiness::Ready,
+        ServerState::Starting => {
+            server.refresh_pending = true;
+            RefreshReadiness::DeferredUntilReady
+        }
+        _ => RefreshReadiness::Stopped,
+    }
+}
+
+#[derive(Default)]
+struct RefreshState {
+    running: bool,
+    dirty: bool,
+}
+
+pub(super) struct ToolRefresher {
     server: String,
     generation: u64,
     definition: McpServerDefinition,
     cwd: PathBuf,
     inner: Weak<Inner>,
     server_cancel: CancellationToken,
+    state: Mutex<RefreshState>,
+}
+
+struct RefreshRunGuard {
+    refresher: Arc<ToolRefresher>,
+    active: bool,
+}
+
+impl Drop for RefreshRunGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let mut state = self
+                .refresher
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            state.running = false;
+            state.dirty = false;
+        }
+    }
+}
+
+impl ToolRefresher {
+    fn trigger(self: &Arc<Self>, peer: Peer<RoleClient>) {
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.running {
+                state.dirty = true;
+                return;
+            }
+            state.running = true;
+            state.dirty = false;
+        }
+        let refresher = Arc::clone(self);
+        tokio::spawn(async move {
+            refresher.run_loop(peer).await;
+        });
+    }
+
+    async fn run_loop(self: Arc<Self>, peer: Peer<RoleClient>) {
+        let mut guard = RefreshRunGuard {
+            refresher: Arc::clone(&self),
+            active: true,
+        };
+        loop {
+            if self.server_cancel.is_cancelled() {
+                break;
+            }
+            let Some(inner) = self.inner.upgrade() else {
+                break;
+            };
+            match check_refresh_readiness(&inner, &self.server, self.generation) {
+                RefreshReadiness::Stopped | RefreshReadiness::DeferredUntilReady => break,
+                RefreshReadiness::Ready => {}
+            }
+            let timeout = seconds(self.definition.config.startup_timeout_sec, 10.0)
+                .unwrap_or(Duration::from_secs(10));
+            if let Ok(mut tools) = deadline(timeout, self.server_cancel.clone(), async {
+                peer.list_all_tools().await.map_err(error)
+            })
+            .await
+            {
+                filter_tools(&mut tools, &self.definition.config);
+                if let Some((resources, tools_revision, write_seq)) =
+                    apply_refreshed_tools(&inner, &self.server, self.generation, &tools)
+                {
+                    spawn_save_stdio_cache(
+                        Arc::clone(&inner),
+                        self.server.clone(),
+                        ServerLease {
+                            generation: self.generation,
+                            cancel: self.server_cancel.clone(),
+                        },
+                        tools_revision,
+                        write_seq,
+                        self.definition.clone(),
+                        self.cwd.clone(),
+                        tools,
+                        resources,
+                    );
+                }
+            }
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.dirty {
+                state.dirty = false;
+                continue;
+            }
+            state.running = false;
+            guard.active = false;
+            break;
+        }
+    }
+}
+
+struct Handler {
+    server: String,
     elicitation: Arc<dyn ElicitationHandler>,
     active_turns: Arc<Mutex<Vec<TurnId>>>,
-    refresh_lock: Arc<tokio::sync::Mutex<()>>,
+    refresher: Arc<ToolRefresher>,
 }
 impl ClientHandler for Handler {
     fn get_info(&self) -> ClientConfig {
@@ -152,28 +283,7 @@ impl ClientHandler for Handler {
     }
 
     async fn on_tool_list_changed(&self, context: NotificationContext<RoleClient>) {
-        let _guard = self.refresh_lock.lock().await;
-        let Some(inner) = self.inner.upgrade() else {
-            return;
-        };
-        if self.server_cancel.is_cancelled() {
-            return;
-        }
-        let timeout = seconds(self.definition.config.startup_timeout_sec, 10.0)
-            .unwrap_or(Duration::from_secs(10));
-        let Ok(mut tools) = deadline(timeout, self.server_cancel.clone(), async {
-            context.peer.list_all_tools().await.map_err(error)
-        })
-        .await
-        else {
-            return;
-        };
-        filter_tools(&mut tools, &self.definition.config);
-        if let Some(resources) =
-            apply_refreshed_tools(&inner, &self.server, self.generation, &tools)
-        {
-            save_stdio_cache(&inner, &self.definition, &self.cwd, &tools, resources).await;
-        }
+        self.refresher.trigger(context.peer);
     }
 }
 
@@ -287,6 +397,7 @@ type ConnectedServer = (
     Vec<rmcp::model::Tool>,
     bool,
     Duration,
+    Arc<ToolRefresher>,
 );
 
 async fn connect_and_discover(
@@ -302,16 +413,20 @@ async fn connect_and_discover(
     let tool_timeout = seconds(definition.config.tool_timeout_sec, 60.0)?;
     let active_turns = inner.active_turns(&name);
     let startup = async {
-        let handler = Handler {
-            server: name,
+        let refresher = Arc::new(ToolRefresher {
+            server: name.clone(),
             generation: lease.generation,
             definition: definition.clone(),
             cwd: cwd.clone(),
             inner: Arc::downgrade(inner),
             server_cancel: lease.cancel.clone(),
+            state: Mutex::default(),
+        });
+        let handler = Handler {
+            server: name,
             elicitation,
             active_turns,
-            refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
+            refresher: Arc::clone(&refresher),
         };
         let (service, group) = connect(
             inner,
@@ -335,13 +450,35 @@ async fn connect_and_discover(
             vec![]
         };
         filter_tools(&mut tools, &definition.config);
-        Ok::<_, ToolError>((service, group, tools, resources, tool_timeout))
+        Ok::<_, ToolError>((service, group, tools, resources, tool_timeout, refresher))
     };
     deadline(startup_timeout, lease.cancel.clone(), startup).await
 }
 
-async fn save_stdio_cache(
+fn cache_snapshot_is_current(
     inner: &Inner,
+    server_name: &str,
+    lease: &ServerLease,
+    expected_revision: u64,
+) -> bool {
+    !lease.cancel.is_cancelled()
+        && inner
+            .servers
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(server_name)
+            .is_some_and(|server| {
+                server.generation == lease.generation && server.tools_revision == expected_revision
+            })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn save_stdio_cache_guarded(
+    inner: Arc<Inner>,
+    server_name: String,
+    lease: ServerLease,
+    expected_revision: u64,
+    write_seq: u64,
     definition: &McpServerDefinition,
     cwd: &std::path::Path,
     tools: &[rmcp::model::Tool],
@@ -354,10 +491,43 @@ async fn save_stdio_cache(
         let fp = crate::cache::fingerprint(definition, cwd, &inner.network);
         let tools = tools.to_vec();
         let _ = tokio::task::spawn_blocking(move || {
-            crate::cache::save_entry(&home, &fp, &tools, resources);
+            crate::cache::save_entry_guarded(&home, &fp, &tools, resources, write_seq, || {
+                cache_snapshot_is_current(&inner, &server_name, &lease, expected_revision)
+            });
         })
         .await;
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_save_stdio_cache(
+    inner: Arc<Inner>,
+    server_name: String,
+    lease: ServerLease,
+    expected_revision: u64,
+    write_seq: u64,
+    definition: McpServerDefinition,
+    cwd: PathBuf,
+    tools: Vec<rmcp::model::Tool>,
+    resources: bool,
+) {
+    if inner.home.is_none() || !crate::cache::is_stdio(&definition.config) {
+        return;
+    }
+    tokio::spawn(async move {
+        save_stdio_cache_guarded(
+            inner,
+            server_name,
+            lease,
+            expected_revision,
+            write_seq,
+            &definition,
+            &cwd,
+            &tools,
+            resources,
+        )
+        .await;
+    });
 }
 
 fn finish_server(inner: &Inner, name: &str, lease: &ServerLease, result: Result<(), ToolError>) {
@@ -404,14 +574,10 @@ struct ConnectedPayload {
     timeout: Duration,
 }
 
-fn lease_is_active(inner: &Inner, name: &str, lease: &ServerLease) -> bool {
-    !lease.cancel.is_cancelled()
-        && inner
-            .servers
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(name)
-            .is_some_and(|server| server.generation == lease.generation)
+struct InstalledServer {
+    needs_refresh: bool,
+    tools_revision: u64,
+    write_seq: u64,
 }
 
 fn install_connected_server(
@@ -419,17 +585,14 @@ fn install_connected_server(
     name: &str,
     lease: &ServerLease,
     payload: ConnectedPayload,
-) -> bool {
+) -> Option<InstalledServer> {
     if lease.cancel.is_cancelled() {
-        return false;
+        return None;
     }
     let mut servers = inner.servers.write().unwrap_or_else(|e| e.into_inner());
-    let Some(server) = servers
+    let server = servers
         .get_mut(name)
-        .filter(|server| server.generation == lease.generation)
-    else {
-        return false;
-    };
+        .filter(|server| server.generation == lease.generation)?;
     server.status.state = ServerState::Ready;
     server.status.error = None;
     server.peer = Some(payload.peer);
@@ -437,7 +600,13 @@ fn install_connected_server(
     server.tools = payload.tools;
     server.resources = payload.resources;
     server.timeout = payload.timeout;
-    true
+    server.tools_revision = server.tools_revision.saturating_add(1);
+    let needs_refresh = std::mem::take(&mut server.refresh_pending);
+    Some(InstalledServer {
+        needs_refresh,
+        tools_revision: server.tools_revision,
+        write_seq: crate::cache::next_write_seq(),
+    })
 }
 
 pub(super) async fn run_server(
@@ -462,11 +631,23 @@ pub(super) async fn run_server(
         ) => result,
     };
     match outcome {
-        Ok((service, mut group, tools, resources, timeout)) => {
-            if lease_is_active(&inner, &name, &lease) {
-                save_stdio_cache(&inner, &definition, &cwd, &tools, resources).await;
+        Ok((service, mut group, tools, resources, timeout, refresher)) => {
+            let initial_seq = crate::cache::next_write_seq();
+            if cache_snapshot_is_current(&inner, &name, &lease, 0) {
+                save_stdio_cache_guarded(
+                    Arc::clone(&inner),
+                    name.clone(),
+                    lease.clone(),
+                    0,
+                    initial_seq,
+                    &definition,
+                    &cwd,
+                    &tools,
+                    resources,
+                )
+                .await;
             }
-            let installed = install_connected_server(
+            let Some(installed) = install_connected_server(
                 &inner,
                 &name,
                 &lease,
@@ -476,18 +657,41 @@ pub(super) async fn run_server(
                     resources,
                     timeout,
                 },
-            );
-            if !installed {
+            ) else {
                 service.cancellation_token().cancel();
                 if let Some(group) = group.as_mut() {
                     group.kill_and_wait().await;
                 }
                 return;
+            };
+            if installed.needs_refresh {
+                refresher.trigger(service.peer().clone());
             }
             monitor_server(inner, name, lease, service, group).await;
         }
         Err(error) => finish_server(&inner, &name, &lease, Err(error)),
     }
+}
+
+type PermissionAnnotations = (Option<bool>, Option<bool>, Option<bool>, Option<bool>);
+
+fn permission_annotations(tool: &rmcp::model::Tool) -> PermissionAnnotations {
+    tool.annotations
+        .as_ref()
+        .map_or((None, None, None, None), |annotations| {
+            (
+                annotations.read_only_hint,
+                annotations.destructive_hint,
+                annotations.idempotent_hint,
+                annotations.open_world_hint,
+            )
+        })
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ExpectedTool<'a> {
+    pub tool: &'a rmcp::model::Tool,
+    pub server_generation: u64,
 }
 
 fn check_tool_drift(
@@ -507,23 +711,36 @@ fn check_tool_drift(
             expected.name, server_name
         )));
     }
+    if permission_annotations(actual) != permission_annotations(expected) {
+        return Err(ToolError(format!(
+            "MCP tool '{}' on server '{}' changed its permission annotations after approval; retry to re-evaluate permissions.",
+            expected.name, server_name
+        )));
+    }
     Ok(())
 }
 
 fn connected_peer(
     inner: &Inner,
     server_name: &str,
-    expected: Option<&rmcp::model::Tool>,
+    expected: Option<ExpectedTool<'_>>,
 ) -> Result<Option<(Peer<RoleClient>, bool, Duration)>, ToolError> {
     let servers = inner.servers.read().unwrap_or_else(|e| e.into_inner());
     let Some(server) = servers.get(server_name) else {
         return Err(ToolError(format!("Unknown MCP server {server_name}")));
     };
+    if let Some(expected) = expected
+        && server.generation != expected.server_generation
+    {
+        return Err(ToolError(format!(
+            "MCP server '{server_name}' reconnected or changed generation after approval; retry to re-evaluate permissions."
+        )));
+    }
     let Some(peer) = &server.peer else {
         return Ok(None);
     };
     if let Some(expected) = expected {
-        check_tool_drift(server_name, expected, &server.tools)?;
+        check_tool_drift(server_name, expected.tool, &server.tools)?;
     }
     Ok(Some((peer.clone(), server.resources, server.timeout)))
 }
@@ -535,9 +752,9 @@ async fn commit_lazy_connection(
     lazy: &crate::LazyServer,
     connected: ConnectedServer,
 ) -> Result<(Peer<RoleClient>, Vec<rmcp::model::Tool>, bool, Duration), ToolError> {
-    let (service, mut group, tools, resources, timeout) = connected;
+    let (service, mut group, tools, resources, timeout, refresher) = connected;
     let peer = service.peer().clone();
-    if !install_connected_server(
+    let Some(installed) = install_connected_server(
         inner,
         server_name,
         &lease,
@@ -547,21 +764,43 @@ async fn commit_lazy_connection(
             resources,
             timeout,
         },
-    ) {
+    ) else {
         service.cancellation_token().cancel();
         if let Some(group) = group.as_mut() {
             group.kill_and_wait().await;
         }
         return Err(ToolError(format!("MCP server {server_name} stopped")));
-    }
+    };
     if let Some(home) = &inner.home {
         let home = home.clone();
         let fp = lazy.fingerprint.clone();
         let cached_tools = tools.clone();
+        let inner_for_save = Arc::clone(inner);
+        let server_for_save = server_name.to_owned();
+        let lease_for_save = lease.clone();
+        let expected_rev = installed.tools_revision;
+        let write_seq = installed.write_seq;
         let _ = tokio::task::spawn_blocking(move || {
-            crate::cache::save_entry(&home, &fp, &cached_tools, resources);
+            crate::cache::save_entry_guarded(
+                &home,
+                &fp,
+                &cached_tools,
+                resources,
+                write_seq,
+                || {
+                    cache_snapshot_is_current(
+                        &inner_for_save,
+                        &server_for_save,
+                        &lease_for_save,
+                        expected_rev,
+                    )
+                },
+            );
         })
         .await;
+    }
+    if installed.needs_refresh {
+        refresher.trigger(peer.clone());
     }
     tokio::spawn(monitor_server(
         inner.clone(),
@@ -576,7 +815,7 @@ async fn commit_lazy_connection(
 pub(super) async fn ensure_connected(
     inner: &Arc<Inner>,
     server_name: &str,
-    expected: Option<&rmcp::model::Tool>,
+    expected: Option<ExpectedTool<'_>>,
     call_cancel: &CancellationToken,
 ) -> Result<(Peer<RoleClient>, bool, Duration), ToolError> {
     if let Some(ready) = connected_peer(inner, server_name, expected)? {
@@ -584,17 +823,28 @@ pub(super) async fn ensure_connected(
     }
     let (lazy, lease) = {
         let servers = inner.servers.read().unwrap_or_else(|e| e.into_inner());
-        servers.get(server_name).and_then(|s| {
-            Some((
-                s.lazy.clone()?,
-                ServerLease {
-                    generation: s.generation,
-                    cancel: s.cancel.clone(),
-                },
-            ))
-        })
-    }
-    .ok_or_else(|| ToolError(format!("MCP server {server_name} is not connected")))?;
+        let server = servers
+            .get(server_name)
+            .ok_or_else(|| ToolError(format!("Unknown MCP server {server_name}")))?;
+        if let Some(expected) = expected
+            && server.generation != expected.server_generation
+        {
+            return Err(ToolError(format!(
+                "MCP server '{server_name}' reconnected or changed generation after approval; retry to re-evaluate permissions."
+            )));
+        }
+        let lazy = server
+            .lazy
+            .clone()
+            .ok_or_else(|| ToolError(format!("MCP server {server_name} is not connected")))?;
+        (
+            lazy,
+            ServerLease {
+                generation: server.generation,
+                cancel: server.cancel.clone(),
+            },
+        )
+    };
 
     let _guard = tokio::select! {
         biased;
@@ -630,7 +880,7 @@ pub(super) async fn ensure_connected(
     let (peer, tools, resources, timeout) =
         commit_lazy_connection(inner, server_name, lease, &lazy, connected).await?;
     if let Some(expected) = expected {
-        check_tool_drift(server_name, expected, &tools)?;
+        check_tool_drift(server_name, expected.tool, &tools)?;
     }
     Ok((peer, resources, timeout))
 }
@@ -657,6 +907,7 @@ pub(super) struct McpTool {
     pub spec: ToolSpec,
     pub server: String,
     pub tool: String,
+    pub server_generation: u64,
     pub cached_tool: rmcp::model::Tool,
     pub inner: Weak<Inner>,
     pub session: CancellationToken,
@@ -671,6 +922,32 @@ impl Tool for McpTool {
     }
     fn read_only(&self) -> bool {
         self.read_only
+    }
+    fn remote_identity(&self) -> Option<(String, String)> {
+        Some((self.server.clone(), self.tool.clone()))
+    }
+    fn verify_dispatch(&self) -> Result<(), ToolError> {
+        let inner = self
+            .inner
+            .upgrade()
+            .ok_or_else(|| ToolError("MCP session ended".into()))?;
+        let servers = inner.servers.read().unwrap_or_else(|e| e.into_inner());
+        let server = servers
+            .get(&self.server)
+            .ok_or_else(|| ToolError(format!("Unknown MCP server {}", self.server)))?;
+        if server.generation != self.server_generation {
+            return Err(ToolError(format!(
+                "MCP server '{}' reconnected or changed generation after approval; retry to re-evaluate permissions.",
+                self.server
+            )));
+        }
+        if server.peer.is_none() && server.lazy.is_none() {
+            return Err(ToolError(format!(
+                "MCP server {} is not connected",
+                self.server
+            )));
+        }
+        check_tool_drift(&self.server, &self.cached_tool, &server.tools)
     }
     fn source(&self) -> Option<String> {
         Some(format!("MCP server: {}", self.server))
@@ -690,8 +967,12 @@ impl Tool for McpTool {
             .inner
             .upgrade()
             .ok_or_else(|| ToolError("MCP session ended".into()))?;
+        let expected = ExpectedTool {
+            tool: &self.cached_tool,
+            server_generation: self.server_generation,
+        };
         let (peer, readable_resources, timeout) =
-            ensure_connected(&inner, &self.server, Some(&self.cached_tool), &ctx.cancel).await?;
+            ensure_connected(&inner, &self.server, Some(expected), &ctx.cancel).await?;
         let _active_turn =
             ActiveTurnGuard::push(inner.active_turns(&self.server), ctx.scope.turn_id);
         let result = request(

@@ -1,24 +1,152 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use tiechui_plugin_api::{CancellationToken, ToolError};
 
+use crate::frontmatter::LoadOutcome;
 use crate::{Diagnostic, Root, Skill, SkillsModule, check, frontmatter};
 
-pub(crate) fn scan(roots: &[Root], cancel: &CancellationToken) -> Result<Vec<Skill>, ToolError> {
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SymlinkPolicy {
+    pub approved_symlinks: HashMap<PathBuf, PathBuf>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct RescanReport {
+    pub skills: Vec<Skill>,
+    pub incomplete_dirs: Vec<PathBuf>,
+    pub incomplete_files: Vec<PathBuf>,
+    pub rejected_symlink_paths: Vec<PathBuf>,
+}
+
+struct RescanPolicy<'a> {
+    allowed_roots: Vec<PathBuf>,
+    approved_symlinks: &'a HashMap<PathBuf, PathBuf>,
+}
+
+impl<'a> RescanPolicy<'a> {
+    fn from_roots(roots: &[Root], policy: &'a SymlinkPolicy) -> Self {
+        let mut allowed_roots = Vec::new();
+        for root in roots {
+            let Ok(meta) = fs::symlink_metadata(&root.path) else {
+                continue;
+            };
+            let Ok(real) = root.path.canonicalize() else {
+                continue;
+            };
+            if !meta.file_type().is_symlink()
+                || policy.approved_symlinks.get(&root.path) == Some(&real)
+            {
+                allowed_roots.push(real);
+            }
+        }
+        Self {
+            allowed_roots,
+            approved_symlinks: &policy.approved_symlinks,
+        }
+    }
+
+    fn allows_symlink(&self, link_path: &Path, real_target: &Path, is_root: bool) -> bool {
+        if self.approved_symlinks.get(link_path) == Some(&real_target.to_path_buf()) {
+            return true;
+        }
+        if is_root {
+            return false;
+        }
+        self.allowed_roots
+            .iter()
+            .any(|allowed| real_target.starts_with(allowed))
+    }
+
+    fn allows_resolved_file(&self, real_file: &Path) -> bool {
+        self.allowed_roots
+            .iter()
+            .any(|allowed| real_file.starts_with(allowed))
+            || self
+                .approved_symlinks
+                .values()
+                .any(|approved| real_file.starts_with(approved))
+    }
+}
+
+pub(crate) fn verify_skill_path_allowed(
+    skill: &Skill,
+    roots: &[Root],
+    policy: &SymlinkPolicy,
+) -> Result<(), ToolError> {
+    let rescan_policy = RescanPolicy::from_roots(roots, policy);
+    let mut cursor = Some(skill.path.as_path());
+    while let Some(path) = cursor {
+        let is_root = path == skill.root.path;
+        if let Ok(meta) = fs::symlink_metadata(path)
+            && meta.file_type().is_symlink()
+        {
+            let real = path
+                .canonicalize()
+                .map_err(|e| ToolError(format!("Cannot load skill {}: {e}", skill.name)))?;
+            if !rescan_policy.allows_symlink(path, &real, is_root) {
+                return Err(ToolError(format!(
+                    "Skill {} symlink target escapes approved skill roots",
+                    skill.name
+                )));
+            }
+        }
+        if is_root {
+            break;
+        }
+        cursor = path.parent();
+    }
+    let real = skill
+        .path
+        .canonicalize()
+        .map_err(|e| ToolError(format!("Cannot load skill {}: {e}", skill.name)))?;
+    if !rescan_policy.allows_resolved_file(&real) {
+        return Err(ToolError(format!(
+            "Skill {} path escapes approved skill roots",
+            skill.name
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn rescan(
+    roots: &[Root],
+    policy: &SymlinkPolicy,
+    cancel: &CancellationToken,
+) -> Result<RescanReport, ToolError> {
     let mut loaded = SkillsModule::default();
-    load(roots, &mut loaded, cancel)?;
-    Ok(loaded.skills)
+    let mut files = HashSet::new();
+    let rescan_policy = RescanPolicy::from_roots(roots, policy);
+    let mut report = RescanReport::default();
+    for root in roots {
+        check(cancel)?;
+        let mut scan = Scan {
+            root,
+            cancel,
+            result: &mut loaded,
+            files: &mut files,
+            active: HashSet::new(),
+            rules: Vec::new(),
+            record_symlinks: None,
+            rescan_policy: Some(&rescan_policy),
+            report: Some(&mut report),
+        };
+        scan.directory(&root.path, true, true)?;
+    }
+    report.skills = loaded.skills;
+    Ok(report)
 }
 
 pub(crate) fn load(
     roots: &[Root],
     result: &mut SkillsModule,
     cancel: &CancellationToken,
-) -> Result<(), ToolError> {
+) -> Result<SymlinkPolicy, ToolError> {
     let mut files = HashSet::new();
+    let mut policy = SymlinkPolicy::default();
     for root in roots {
         check(cancel)?;
         let mut scan = Scan {
@@ -28,10 +156,13 @@ pub(crate) fn load(
             files: &mut files,
             active: HashSet::new(),
             rules: Vec::new(),
+            record_symlinks: Some(&mut policy.approved_symlinks),
+            rescan_policy: None,
+            report: None,
         };
-        scan.directory(&root.path, true)?;
+        scan.directory(&root.path, true, true)?;
     }
-    Ok(())
+    Ok(policy)
 }
 
 struct Scan<'a> {
@@ -41,14 +172,66 @@ struct Scan<'a> {
     files: &'a mut HashSet<PathBuf>,
     active: HashSet<PathBuf>,
     rules: Vec<String>,
+    record_symlinks: Option<&'a mut HashMap<PathBuf, PathBuf>>,
+    rescan_policy: Option<&'a RescanPolicy<'a>>,
+    report: Option<&'a mut RescanReport>,
 }
 
 impl Scan<'_> {
-    fn directory(&mut self, dir: &Path, root_files: bool) -> Result<(), ToolError> {
+    fn mark_incomplete_dir(&mut self, dir: &Path) {
+        if let Some(report) = self.report.as_deref_mut() {
+            report.incomplete_dirs.push(dir.to_owned());
+        }
+    }
+
+    fn mark_incomplete_file(&mut self, path: &Path) {
+        if let Some(report) = self.report.as_deref_mut() {
+            report.incomplete_files.push(path.to_owned());
+        }
+    }
+
+    fn mark_rejected_symlink(&mut self, path: &Path) {
+        self.result.diagnostics.push(Diagnostic::warning(
+            path,
+            "rejecting skill symlink target outside approved roots",
+        ));
+        if let Some(report) = self.report.as_deref_mut() {
+            report.rejected_symlink_paths.push(path.to_owned());
+        }
+    }
+
+    fn directory(&mut self, dir: &Path, root_files: bool, is_root: bool) -> Result<(), ToolError> {
         check(self.cancel)?;
-        let Ok(real) = dir.canonicalize() else {
-            return Ok(());
+        let meta = match fs::symlink_metadata(dir) {
+            Ok(meta) => meta,
+            Err(error) => {
+                if error.kind() != ErrorKind::NotFound {
+                    self.mark_incomplete_dir(dir);
+                }
+                return Ok(());
+            }
         };
+        let is_symlink = meta.file_type().is_symlink();
+        let real = match dir.canonicalize() {
+            Ok(real) => real,
+            Err(error) => {
+                if error.kind() != ErrorKind::NotFound {
+                    self.mark_incomplete_dir(dir);
+                }
+                return Ok(());
+            }
+        };
+        if is_symlink {
+            if let Some(approved) = self.record_symlinks.as_deref_mut() {
+                approved.insert(dir.to_owned(), real.clone());
+            }
+            if let Some(policy) = self.rescan_policy
+                && !policy.allows_symlink(dir, &real, is_root)
+            {
+                self.mark_rejected_symlink(dir);
+                return Ok(());
+            }
+        }
         if !self.active.insert(real.clone()) {
             self.result.diagnostics.push(Diagnostic::warning(
                 dir,
@@ -62,22 +245,42 @@ impl Scan<'_> {
     }
 
     fn entries(&mut self, dir: &Path, root_files: bool) -> Result<(), ToolError> {
-        let Ok(entries) = fs::read_dir(dir) else {
-            return Ok(());
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(error) => {
+                if error.kind() != ErrorKind::NotFound {
+                    self.mark_incomplete_dir(dir);
+                }
+                return Ok(());
+            }
         };
         let mut paths = Vec::new();
         for entry in entries {
             check(self.cancel)?;
-            if let Ok(entry) = entry {
-                paths.push(entry.path());
+            match entry {
+                Ok(entry) => paths.push(entry.path()),
+                Err(error) => {
+                    if error.kind() != ErrorKind::NotFound {
+                        self.mark_incomplete_dir(dir);
+                    }
+                }
             }
         }
         paths.sort();
         let matcher = self.matcher(dir)?;
         let declared = dir.join("SKILL.md");
-        if paths.contains(&declared) && declared.is_file() && !ignored(&matcher, &declared, false) {
-            self.file(&declared)?;
-            return Ok(());
+        if paths.contains(&declared) {
+            match fs::metadata(&declared) {
+                Ok(meta) if meta.is_file() && !ignored(&matcher, &declared, false) => {
+                    self.file(&declared)?;
+                    return Ok(());
+                }
+                Err(error) if error.kind() != ErrorKind::NotFound => {
+                    self.mark_incomplete_file(&declared);
+                    return Ok(());
+                }
+                _ => {}
+            }
         }
         for path in paths {
             check(self.cancel)?;
@@ -85,14 +288,21 @@ impl Scan<'_> {
             if name.starts_with('.') || name == "node_modules" {
                 continue;
             }
-            let Ok(metadata) = path.metadata() else {
-                continue;
+            let metadata = match path.metadata() {
+                Ok(metadata) => metadata,
+                Err(error) => {
+                    if error.kind() != ErrorKind::NotFound {
+                        self.mark_incomplete_dir(&path);
+                        self.mark_incomplete_file(&path);
+                    }
+                    continue;
+                }
             };
             if ignored(&matcher, &path, metadata.is_dir()) {
                 continue;
             }
             if metadata.is_dir() {
-                self.directory(&path, false)?;
+                self.directory(&path, false, false)?;
             } else if metadata.is_file() && root_files && name.ends_with(".md") {
                 self.file(&path)?;
             }
@@ -101,16 +311,44 @@ impl Scan<'_> {
     }
 
     fn file(&mut self, path: &Path) -> Result<(), ToolError> {
-        let real = path.canonicalize().unwrap_or_else(|_| path.to_owned());
+        let meta = match fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(error) => {
+                if error.kind() != ErrorKind::NotFound {
+                    self.mark_incomplete_file(path);
+                }
+                return Ok(());
+            }
+        };
+        let is_symlink = meta.file_type().is_symlink();
+        let real = match path.canonicalize() {
+            Ok(real) => real,
+            Err(error) => {
+                if error.kind() != ErrorKind::NotFound {
+                    self.mark_incomplete_file(path);
+                }
+                return Ok(());
+            }
+        };
+        if is_symlink {
+            if let Some(approved) = self.record_symlinks.as_deref_mut() {
+                approved.insert(path.to_owned(), real.clone());
+            }
+            if let Some(policy) = self.rescan_policy
+                && !policy.allows_symlink(path, &real, false)
+            {
+                self.mark_rejected_symlink(path);
+                return Ok(());
+            }
+        }
         if !self.files.insert(real) {
             return Ok(());
         }
-        let Some(skill) =
-            frontmatter::load(path, self.root, &mut self.result.diagnostics, self.cancel)?
-        else {
-            return Ok(());
-        };
-        self.result.skills.push(skill);
+        match frontmatter::load(path, self.root, &mut self.result.diagnostics, self.cancel)? {
+            LoadOutcome::Loaded(skill) => self.result.skills.push(skill),
+            LoadOutcome::Skipped => {}
+            LoadOutcome::Incomplete => self.mark_incomplete_file(path),
+        }
         Ok(())
     }
 

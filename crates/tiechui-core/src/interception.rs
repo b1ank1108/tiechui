@@ -15,7 +15,7 @@ use tiechui_tools::{
     Concurrency, ModelStream, Tool, ToolContext, ToolError, ToolInvoker, ToolOutput, ToolScheduler,
 };
 
-use crate::tool_window::UnavailableStubMap;
+use crate::tool_window::{ResolvedTool, StubResolver};
 use crate::{error_output, validation};
 
 pub(crate) struct Invoker {
@@ -28,15 +28,51 @@ pub(crate) struct Invoker {
 
 pub(crate) struct SessionInvoker {
     pub inner: Invoker,
-    pub unavailable_stubs: UnavailableStubMap,
+    pub stub_resolver: StubResolver,
 }
 
-fn lookup_stub(stubs: Option<&UnavailableStubMap>, name: &str) -> Option<Arc<dyn Tool>> {
-    stubs?
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(name)
-        .cloned()
+struct PinnedInvoker {
+    pinned_name: String,
+    pinned_tool: Arc<dyn Tool>,
+    inner: Arc<dyn ToolInvoker>,
+}
+
+#[async_trait]
+impl ToolInvoker for PinnedInvoker {
+    fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {
+        if name == self.pinned_name {
+            Some(Arc::clone(&self.pinned_tool))
+        } else {
+            self.inner.get(name)
+        }
+    }
+    fn live_tools(&self) -> Option<Vec<Arc<dyn Tool>>> {
+        self.inner.live_tools()
+    }
+    async fn invoke(&self, call: ToolCall, ctx: ToolContext) -> ToolOutput {
+        self.inner.invoke(call, ctx).await
+    }
+    fn session_path(&self) -> Option<PathBuf> {
+        self.inner.session_path()
+    }
+    fn model(&self) -> Option<ModelId> {
+        self.inner.model()
+    }
+    async fn model_stream(
+        &self,
+        request: ModelRequest,
+        cancel: CancellationToken,
+    ) -> Result<ModelStream, ToolError> {
+        self.inner.model_stream(request, cancel).await
+    }
+    async fn model_stream_on(
+        &self,
+        model: &str,
+        request: ModelRequest,
+        cancel: CancellationToken,
+    ) -> Result<ModelStream, ToolError> {
+        self.inner.model_stream_on(model, request, cancel).await
+    }
 }
 
 async fn stream_on(
@@ -58,6 +94,9 @@ async fn stream_on(
 impl ToolInvoker for Invoker {
     fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {
         self.registry.tools().get(name)
+    }
+    fn live_tools(&self) -> Option<Vec<Arc<dyn Tool>>> {
+        Some(self.registry.tools().callable())
     }
     async fn invoke(&self, call: ToolCall, ctx: ToolContext) -> ToolOutput {
         execute_call(&self.registry, &self.scheduler, call, ctx).await
@@ -101,15 +140,19 @@ impl ToolInvoker for Invoker {
 #[async_trait]
 impl ToolInvoker for SessionInvoker {
     fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {
-        self.inner
-            .get(name)
-            .or_else(|| lookup_stub(Some(&self.unavailable_stubs), name))
+        self.stub_resolver.get_tool(name, self.inner.get(name))
+    }
+    fn live_tools(&self) -> Option<Vec<Arc<dyn Tool>>> {
+        Some(
+            self.stub_resolver
+                .filter_live_tools(self.inner.registry.tools().callable()),
+        )
     }
     async fn invoke(&self, call: ToolCall, ctx: ToolContext) -> ToolOutput {
         execute_call_with_stubs(
             &self.inner.registry,
             &self.inner.scheduler,
-            Some(&self.unavailable_stubs),
+            Some(&self.stub_resolver),
             call,
             ctx,
         )
@@ -190,7 +233,18 @@ pub(crate) async fn execute_call(
 pub(crate) async fn execute_call_with_stubs(
     registry: &Registry,
     scheduler: &ToolScheduler,
-    stubs: Option<&UnavailableStubMap>,
+    stubs: Option<&StubResolver>,
+    call: ToolCall,
+    ctx: ToolContext,
+) -> ToolOutput {
+    execute_call_with_override(registry, scheduler, stubs, None, call, ctx).await
+}
+
+pub(crate) async fn execute_call_with_override(
+    registry: &Registry,
+    scheduler: &ToolScheduler,
+    stubs: Option<&StubResolver>,
+    tool_override: Option<Arc<dyn Tool>>,
     call: ToolCall,
     ctx: ToolContext,
 ) -> ToolOutput {
@@ -199,6 +253,7 @@ pub(crate) async fn execute_call_with_stubs(
         registry,
         scheduler,
         stubs,
+        tool_override,
         call.clone(),
         ctx.clone(),
     ))
@@ -300,22 +355,45 @@ async fn execute_unavailable_stub(
 async fn execute_inner(
     registry: &Registry,
     scheduler: &ToolScheduler,
-    stubs: Option<&UnavailableStubMap>,
+    stubs: Option<&StubResolver>,
+    tool_override: Option<Arc<dyn Tool>>,
     mut call: ToolCall,
-    ctx: ToolContext,
+    mut ctx: ToolContext,
 ) -> ToolOutput {
-    if registry.tools().get(&call.name).is_none()
-        && let Some(stub) = lookup_stub(stubs, &call.name)
-    {
-        return execute_unavailable_stub(registry, stub, &call, &ctx).await;
+    let resolved = if let Some(tool) = tool_override {
+        ResolvedTool::Live(tool)
+    } else {
+        let live = registry.tools().get(&call.name);
+        match stubs {
+            Some(resolver) => resolver.resolve(&call.name, live),
+            None => match live {
+                Some(tool) => ResolvedTool::Live(tool),
+                None => ResolvedTool::Missing,
+            },
+        }
+    };
+    let resolved_tool = match resolved {
+        ResolvedTool::Stub(stub) => {
+            return execute_unavailable_stub(registry, stub, &call, &ctx).await;
+        }
+        ResolvedTool::Live(tool) => Some(tool),
+        ResolvedTool::Missing => None,
+    };
+    if let (Some(tool), Some(inner)) = (&resolved_tool, ctx.invoker.take()) {
+        ctx.invoker = Some(Arc::new(PinnedInvoker {
+            pinned_name: call.name.clone(),
+            pinned_tool: Arc::clone(tool),
+            inner,
+        }));
     }
     // Policies inspect coerced arguments whenever the original call is valid.
-    if let Ok(arguments) = validation::validate(registry.tools(), &call) {
+    if let Some(tool) = &resolved_tool
+        && let Ok(arguments) = validation::validate_tool(tool.as_ref(), &call)
+    {
         call.arguments = arguments;
     }
-    let delegated = registry
-        .tools()
-        .get(&call.name)
+    let delegated = resolved_tool
+        .as_ref()
         .is_some_and(|tool| tool.concurrency(&call.arguments) == Concurrency::Delegated);
     for registration in registry.interceptors() {
         if delegated && registration.interceptor.stage() == InterceptorStage::Policy {
@@ -331,7 +409,11 @@ async fn execute_inner(
             Ok(BeforeToolCall::Deny(message)) => return error_output(message),
             Ok(BeforeToolCall::Rewrite(arguments)) => {
                 call.arguments = arguments;
-                match validation::validate(registry.tools(), &call) {
+                let validation = match &resolved_tool {
+                    Some(tool) => validation::validate_tool(tool.as_ref(), &call),
+                    None => Err(format!("Tool {} not found", call.name)),
+                };
+                match validation {
                     Ok(arguments) => call.arguments = arguments,
                     Err(error) => return error_output(error),
                 }
@@ -341,20 +423,25 @@ async fn execute_inner(
             }
         }
     }
-    let output = match validation::validate(registry.tools(), &call) {
-        Err(error) => error_output(error),
-        Ok(arguments) => {
-            call.arguments = arguments;
-            match scheduler
-                .run_batch(registry.tools(), vec![call.clone()], ctx.clone())
-                .await
-                .pop()
-            {
-                Some(Ok(output)) => output,
-                Some(Err(error)) => error_output(error.to_string()),
-                None => error_output("missing tool result"),
+    let output = match &resolved_tool {
+        None => error_output(format!("Tool {} not found", call.name)),
+        Some(tool) => match validation::validate_tool(tool.as_ref(), &call) {
+            Err(error) => error_output(error),
+            Ok(arguments) => {
+                call.arguments = arguments;
+                if let Err(error) = tool.verify_dispatch() {
+                    error_output(error.to_string())
+                } else {
+                    match scheduler
+                        .run_resolved(Arc::clone(tool), call.clone(), ctx.clone())
+                        .await
+                    {
+                        Ok(output) => output,
+                        Err(error) => error_output(error.to_string()),
+                    }
+                }
             }
-        }
+        },
     };
     run_after_interceptors(registry, delegated, &call, output, &ctx).await
 }

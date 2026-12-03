@@ -511,10 +511,13 @@ async fn unknown_and_nondeferrable_targets_do_not_invoke() {
             "call_tool is in your tool list; call it directly.",
         ),
     ] {
-        let output = CallTool(call_spec())
-            .run(call("call_tool", json!({"name":name})), ctx.clone())
-            .await
-            .unwrap();
+        let output = CallTool {
+            spec: call_spec(),
+            state: Arc::new(State::default()),
+        }
+        .run(call("call_tool", json!({"name":name})), ctx.clone())
+        .await
+        .unwrap();
         assert!(output.is_error);
         assert_eq!(text(&output), message);
     }
@@ -760,7 +763,10 @@ async fn order_change_in_presentation_invalidates_cached_index() {
         spec: search_spec(),
         state: state.clone(),
     });
-    let call_tool: Arc<dyn Tool> = Arc::new(CallTool(call_spec()));
+    let call_tool: Arc<dyn Tool> = Arc::new(CallTool {
+        spec: call_spec(),
+        state: state.clone(),
+    });
     let a = fixture("mcp__a__alpha", "MCP", "Alpha operation");
     let b = fixture("mcp__b__beta", "MCP", "Beta operation");
 
@@ -1613,4 +1619,225 @@ async fn large_metadata_trims_instead_of_marking_normal_tool_oversized() {
     assert_eq!(body2["returned"], json!(1));
     assert_eq!(body2["hits"][0]["name"], json!("mcp__demo__normal_12k"));
     assert!(body2.get("oversized").is_none());
+}
+
+#[tokio::test]
+async fn exact_32768_byte_candidate_with_unknown_not_found_is_not_misclassified_oversized() {
+    let mut probe_reg =
+        Registry::from_modules(&[&ToolSearchModule], &ModuleConfig::default()).unwrap();
+    probe_reg
+        .register_tool(fixture("read", "Built-in", "Read a file."))
+        .unwrap();
+    probe_reg
+        .register_tool(fixture("mcp__demo__exact", "MCP server: demo", ""))
+        .unwrap();
+    present(&probe_reg, 1, |_| 1);
+    let empty_len = text(&search(&probe_reg, json!({"names": ["mcp__demo__exact"]})).await).len();
+    let pad = MAX_RESULT_BYTES - empty_len;
+
+    let mut reg = Registry::from_modules(&[&ToolSearchModule], &ModuleConfig::default()).unwrap();
+    reg.register_tool(fixture("read", "Built-in", "Read a file."))
+        .unwrap();
+    reg.register_tool(fixture("mcp__demo__small", "MCP server: demo", "Small."))
+        .unwrap();
+    reg.register_tool(fixture(
+        "mcp__demo__exact",
+        "MCP server: demo",
+        &"a".repeat(pad),
+    ))
+    .unwrap();
+    present(&reg, 1, |_| 1);
+
+    let output = search(
+        &reg,
+        json!({"names": ["mcp__demo__exact", "unknown_extra_tool"]}),
+    )
+    .await;
+    assert_eq!(text(&output).len(), MAX_RESULT_BYTES);
+    let body = parse_json_output(&output);
+    assert_eq!(body["returned"], json!(1));
+    assert_eq!(body["hits"][0]["name"], json!("mcp__demo__exact"));
+    assert!(
+        body.get("oversized").is_none(),
+        "exact 32 KiB tool must not be classified as oversized when not_found is present: {body}"
+    );
+
+    let page1 = search(
+        &reg,
+        json!({"names": ["mcp__demo__small", "mcp__demo__exact", "unknown_extra_tool"]}),
+    )
+    .await;
+    let body1 = parse_json_output(&page1);
+    assert_eq!(body1["returned"], json!(1));
+    assert_eq!(body1["hits"][0]["name"], json!("mcp__demo__small"));
+    assert!(body1.get("oversized").is_none());
+    assert_eq!(body1["next_offset"], json!(1));
+
+    let page2 = search(
+        &reg,
+        json!({"names": ["mcp__demo__small", "mcp__demo__exact", "unknown_extra_tool"], "offset": 1}),
+    )
+    .await;
+    let body2 = parse_json_output(&page2);
+    assert_eq!(body2["returned"], json!(1));
+    assert_eq!(body2["hits"][0]["name"], json!("mcp__demo__exact"));
+    assert!(body2.get("oversized").is_none());
+}
+
+#[tokio::test]
+async fn select_applies_64_item_cap_after_alias_resolution_and_deduplication() {
+    let mut reg = Registry::from_modules(&[&ToolSearchModule], &ModuleConfig::default()).unwrap();
+    reg.register_tool(fixture("read", "Built-in", "Read a file."))
+        .unwrap();
+    reg.register_tool(fixture("foobar", "MCP server: demo", "Six letter tool."))
+        .unwrap();
+    reg.register_tool(fixture(
+        "other",
+        "MCP server: demo",
+        "Second distinct tool.",
+    ))
+    .unwrap();
+    present(&reg, 1, |_| 1);
+
+    let mut variants = Vec::with_capacity(65);
+    let base = b"foobar";
+    for mask in 0u8..64 {
+        let mut s = String::with_capacity(6);
+        for (bit, &byte) in base.iter().enumerate() {
+            let ch = byte as char;
+            if (mask >> bit) & 1 == 1 {
+                s.push(ch.to_ascii_uppercase());
+            } else {
+                s.push(ch);
+            }
+        }
+        variants.push(s);
+    }
+    variants.push("other".into());
+    let query = format!("select:{}", variants.join(","));
+    assert!(query.chars().count() <= 512);
+
+    let output = search(&reg, json!({"query": query})).await;
+    let body = parse_json_output(&output);
+    assert_eq!(body["total"], json!(2));
+    assert_eq!(body["returned"], json!(2));
+    let hit_names: Vec<&str> = body["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|hit| hit["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(hit_names, vec!["foobar", "other"]);
+    assert!(
+        !body["notice"]
+            .as_str()
+            .unwrap_or("")
+            .contains("were ignored"),
+        "deduped aliases must not consume the 64-item select cap: {body}"
+    );
+}
+
+#[tokio::test]
+async fn present_specs_is_read_only_and_reserve_gateways_exposes_search_below_threshold() {
+    let (registry, state, _source) = dynamic_registry(default_tools());
+    assert_eq!(state.snapshot_version(), 0);
+
+    let ro = registry.presentation().unwrap().present_specs(
+        PresentationContext {
+            tools: registry.tools().callable(),
+            window: 1,
+            estimate_tools: |_| 1,
+        },
+        false,
+    );
+    assert!(ro.iter().any(|spec| spec.name == "tool_search"));
+    assert_eq!(
+        state.snapshot_version(),
+        0,
+        "present_specs must not mutate shared State.snapshot"
+    );
+
+    let reserved = registry.presentation().unwrap().present_specs(
+        PresentationContext {
+            tools: registry.tools().callable(),
+            window: 200_000,
+            estimate_tools: |_| 10,
+        },
+        true,
+    );
+    let names: Vec<&str> = reserved.iter().map(|spec| spec.name.as_str()).collect();
+    assert!(names.contains(&"mcp__github__addComment"));
+    assert!(names.contains(&"tool_search"));
+    assert!(names.contains(&"call_tool"));
+    assert_eq!(state.snapshot_version(), 0);
+}
+
+struct LiveTestInvoker(Arc<DynamicSource>);
+
+#[async_trait]
+impl ToolInvoker for LiveTestInvoker {
+    fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {
+        self.0
+            .tools()
+            .into_iter()
+            .find(|tool| tool.spec().name == name)
+    }
+    fn live_tools(&self) -> Option<Vec<Arc<dyn Tool>>> {
+        Some(self.0.tools())
+    }
+    async fn invoke(&self, _: ToolCall, _: ToolContext) -> ToolOutput {
+        unreachable!()
+    }
+}
+
+#[tokio::test]
+async fn tool_search_immediately_filters_tools_disconnected_after_snapshot_publish() {
+    let (registry, state, source) = dynamic_registry(default_tools());
+    present(&registry, 1, |_| 1);
+    let invoker = Arc::new(LiveTestInvoker(source.clone()));
+    let mut ctx = context();
+    ctx.invoker = Some(invoker);
+
+    let before = registry
+        .tools()
+        .get("tool_search")
+        .unwrap()
+        .run(
+            call("tool_search", json!({"query": "comment"})),
+            ctx.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(parse_json_output(&before)["returned"], json!(1));
+    assert_eq!(state.index_build_count(), 1);
+
+    source
+        .0
+        .write()
+        .unwrap()
+        .retain(|tool| tool.spec().name != "mcp__github__addComment");
+
+    let exact_after = registry
+        .tools()
+        .get("tool_search")
+        .unwrap()
+        .run(
+            call("tool_search", json!({"names": ["mcp__github__addComment"]})),
+            ctx.clone(),
+        )
+        .await
+        .unwrap();
+    let exact_body = parse_json_output(&exact_after);
+    assert_eq!(exact_body["returned"], json!(0));
+    assert_eq!(exact_body["not_found"], json!(["mcp__github__addComment"]));
+
+    let bm25_after = registry
+        .tools()
+        .get("tool_search")
+        .unwrap()
+        .run(call("tool_search", json!({"query": "comment"})), ctx)
+        .await
+        .unwrap();
+    let bm25_body = parse_json_output(&bm25_after);
+    assert_eq!(bm25_body["returned"], json!(0));
 }

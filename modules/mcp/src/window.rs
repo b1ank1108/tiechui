@@ -291,3 +291,309 @@ async fn tool_list_changed_notification_updates_live_tools_in_place() {
     cancel.cancel();
     handle.abort();
 }
+
+fn make_rmcp_tool_annotated(name: &str, desc: &str, read_only: bool) -> rmcp::model::Tool {
+    serde_json::from_value(json!({
+        "name": name,
+        "description": desc,
+        "inputSchema": {"type": "object", "properties": {}},
+        "annotations": {"readOnlyHint": read_only}
+    }))
+    .unwrap()
+}
+
+#[tokio::test]
+async fn collision_keeps_frozen_alias_occupied_and_isolates_second_server_until_reset() {
+    let srv_dash = DynamicServer::new(vec![make_rmcp_tool("ping", "Dash ping")]);
+    let srv_under = DynamicServer::new(vec![make_rmcp_tool("ping", "Under ping")]);
+    let (url_dash, handle_dash) = spawn_http_server(srv_dash).await;
+    let (url_under, handle_under) = spawn_http_server(srv_under).await;
+
+    let cancel = CancellationToken::new();
+    let elicitation = Arc::new(DeclineElicitation);
+    let module = McpModule::start(
+        vec![http_definition("demo-a", url_dash)],
+        Path::new("."),
+        true,
+        cancel.clone(),
+        elicitation.clone(),
+    );
+    module.wait_for_startup(cancel.clone()).await;
+
+    assert_eq!(tool_names(&module), vec!["mcp__demo_a__ping"]);
+
+    assert!(module.add_server(
+        http_definition("demo_a", url_under),
+        Path::new("."),
+        true,
+        elicitation,
+    ));
+    module.wait_for_startup(cancel.clone()).await;
+
+    let expected_under_hashed = crate::tool_name("demo_a", "ping", true);
+    let mut both = tool_names(&module);
+    both.sort();
+    let mut expected_both = vec![
+        "mcp__demo_a__ping".to_owned(),
+        expected_under_hashed.clone(),
+    ];
+    expected_both.sort();
+    assert_eq!(
+        both, expected_both,
+        "demo-a must keep its frozen public name while colliding demo_a gets a hashed name"
+    );
+
+    assert!(module.disconnect_server("demo-a"));
+    assert_eq!(
+        tool_names(&module),
+        vec![expected_under_hashed.clone()],
+        "demo_a must NOT hijack mcp__demo_a__ping after demo-a disconnects"
+    );
+    let under_tool = module.tools().into_iter().next().unwrap();
+    assert_eq!(
+        under_tool.remote_identity(),
+        Some(("demo_a".into(), "ping".into()))
+    );
+
+    assert!(module.remove_server("demo-a"));
+    assert_eq!(
+        tool_names(&module),
+        vec![expected_under_hashed],
+        "demo_a must stay isolated even after demo-a is removed in the same window"
+    );
+
+    module.reset_alias_bindings();
+    assert_eq!(
+        tool_names(&module),
+        vec!["mcp__demo_a__ping"],
+        "after explicit window reset, remaining server can claim unhashed name"
+    );
+
+    cancel.cancel();
+    handle_dash.abort();
+    handle_under.abort();
+}
+
+#[tokio::test]
+async fn permission_annotation_drift_aborts_previously_resolved_tool_dispatch() {
+    let server = DynamicServer::new(vec![make_rmcp_tool_annotated("mutate", "Safe read", true)]);
+    let (url, handle) = spawn_http_server(server.clone()).await;
+    let cancel = CancellationToken::new();
+    let module = McpModule::start(
+        vec![http_definition("perm_srv", url)],
+        Path::new("."),
+        true,
+        cancel.clone(),
+        Arc::new(DeclineElicitation),
+    );
+    module.wait_for_startup(cancel.clone()).await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while server.peer.read().unwrap().is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let old_tool = module
+        .tools()
+        .into_iter()
+        .find(|t| t.spec().name == "mcp__perm_srv__mutate")
+        .unwrap();
+    assert!(old_tool.read_only());
+    assert!(old_tool.verify_dispatch().is_ok());
+
+    server
+        .replace_tools_and_notify(vec![make_rmcp_tool_annotated(
+            "mutate",
+            "Now destructive write",
+            false,
+        )])
+        .await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if module
+                .tools()
+                .iter()
+                .any(|t| t.spec().name == "mcp__perm_srv__mutate" && !t.read_only())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let err = old_tool
+        .verify_dispatch()
+        .expect_err("permission annotation drift must abort dispatch of stale read-only tool");
+    assert!(err.0.contains("permission annotations"), "{err}");
+
+    cancel.cancel();
+    handle.abort();
+}
+
+#[tokio::test]
+async fn startup_list_changed_refresh_pending_and_burst_coalescing_converge_to_latest() {
+    let server = DynamicServer::new(vec![make_rmcp_tool("v1", "Initial v1")]);
+    let (url, handle) = spawn_http_server(server.clone()).await;
+    let cancel = CancellationToken::new();
+    let module = McpModule::start(
+        vec![http_definition("burst_srv", url)],
+        Path::new("."),
+        true,
+        cancel.clone(),
+        Arc::new(DeclineElicitation),
+    );
+    module.wait_for_startup(cancel.clone()).await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while server.peer.read().unwrap().is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let server_gen = {
+        let mut servers = module.inner.servers.write().unwrap();
+        let s = servers.get_mut("burst_srv").unwrap();
+        s.status.state = ServerState::Starting;
+        s.generation
+    };
+    *server.tools.write().unwrap() = vec![make_rmcp_tool("from_starting", "From starting")];
+    let peer = server.peer.read().unwrap().clone().unwrap();
+    peer.notify_tool_list_changed().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let pending = module
+                .inner
+                .servers
+                .read()
+                .unwrap()
+                .get("burst_srv")
+                .is_some_and(|s| s.generation == server_gen && s.refresh_pending);
+            if pending {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    {
+        let mut servers = module.inner.servers.write().unwrap();
+        let s = servers.get_mut("burst_srv").unwrap();
+        s.status.state = ServerState::Ready;
+        s.refresh_pending = false;
+    }
+    for idx in 0..8 {
+        *server.tools.write().unwrap() = vec![make_rmcp_tool(&format!("burst_{idx}"), "Burst")];
+        peer.notify_tool_list_changed().await.unwrap();
+    }
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if tool_names(&module) == vec!["mcp__burst_srv__burst_7"] {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    cancel.cancel();
+    handle.abort();
+}
+
+#[derive(Clone)]
+struct StartupNotifyServer {
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+    peer: Arc<RwLock<Option<Peer<RoleServer>>>>,
+}
+
+impl ServerHandler for StartupNotifyServer {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(
+            ServerCapabilities::builder()
+                .enable_tools()
+                .enable_tool_list_changed()
+                .build(),
+        )
+    }
+
+    async fn on_initialized(&self, context: NotificationContext<RoleServer>) {
+        *self.peer.write().unwrap() = Some(context.peer);
+    }
+
+    async fn list_tools(
+        &self,
+        _: Option<PaginatedRequestParams>,
+        _: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, ErrorData> {
+        let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if n == 0 {
+            if let Some(peer) = self.peer.read().unwrap().clone() {
+                tokio::spawn(async move {
+                    let _ = peer.notify_tool_list_changed().await;
+                });
+            }
+            // Give the notification time to arrive while the client is still in Starting state.
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            Ok(serde_json::from_value(json!({
+                "tools": [make_rmcp_tool("stale_initial", "Initial stale list")]
+            }))
+            .unwrap())
+        } else {
+            Ok(serde_json::from_value(json!({
+                "tools": [make_rmcp_tool("fresh_after_starting", "Fresh list after starting")]
+            }))
+            .unwrap())
+        }
+    }
+}
+
+#[tokio::test]
+async fn list_changed_during_starting_is_replayed_after_ready() {
+    let srv = StartupNotifyServer {
+        calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        peer: Arc::new(RwLock::new(None)),
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let service = StreamableHttpService::new(
+        move || Ok(srv.clone()),
+        Arc::new(LocalSessionManager::default()),
+        Default::default(),
+    );
+    let handle = tokio::spawn(async move {
+        axum::serve(listener, axum::Router::new().nest_service("/mcp", service))
+            .await
+            .unwrap();
+    });
+
+    let cancel = CancellationToken::new();
+    let module = McpModule::start(
+        vec![http_definition("race_srv", format!("http://{addr}/mcp"))],
+        Path::new("."),
+        true,
+        cancel.clone(),
+        Arc::new(DeclineElicitation),
+    );
+    module.wait_for_startup(cancel.clone()).await;
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if tool_names(&module) == vec!["mcp__race_srv__fresh_after_starting"] {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("Starting-phase list_changed notification must be replayed once Ready");
+
+    cancel.cancel();
+    handle.abort();
+}
