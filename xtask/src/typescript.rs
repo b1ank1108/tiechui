@@ -109,6 +109,8 @@ pub fn run(root: &Path, check: bool) -> Result<()> {
         d.visit::<tiechui_protocol::BotWorktreeApproveResult>();
         d.visit::<tiechui_protocol::BotWorktreeReleaseParams>();
         d.visit::<tiechui_protocol::BotWorktreeReleaseResult>();
+        d.visit::<tiechui_protocol::BotWorktreeAdoptParams>();
+        d.visit::<tiechui_protocol::BotWorktreeAdoptResult>();
         d.visit::<app::SessionWorktree>();
         d.visit::<app::SessionSummary>();
         d.visit::<app::SessionOpenParams>();

@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 pub use crate::bot_groups::*;
 use crate::{
     ApprovalDecision, ApprovalId, Event, InputContent, Op, RuntimeCapabilities, SubmissionId,
-    ThinkingLevel, ThreadId, TurnId,
+    ThinkingLevel, ThreadId, TurnId, is_false,
 };
 
 pub use crate::bot_worktree::*;
@@ -21,6 +21,8 @@ pub const APP_MIN_COMPATIBLE_VERSION: u32 = 1;
 
 /// The JSON-RPC error code of `ProtocolIncompatible`.
 pub const PROTOCOL_INCOMPATIBLE_CODE: i64 = -32011;
+/// JSON-RPC error code returned when bots are disabled on the execution host.
+pub const BOTS_DISABLED_CODE: i64 = -32048;
 
 fn default_min_compatible_version() -> u32 {
     1
@@ -223,6 +225,10 @@ pub struct BotRecord {
     pub model: Option<String>,
     pub thinking: Option<ThinkingLevel>,
     pub permission_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub paused: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub first_run: bool,
     pub chat_session_id: Option<ThreadId>,
     /// Computed dynamically from `$TIECHUI_HOME/bots/<slug>`.
     pub path: PathBuf,
@@ -307,6 +313,9 @@ pub struct BotUpdateParams {
     pub avatar: Option<Option<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sidebar_order: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub paused: Option<bool>,
     #[serde(flatten)]
     #[cfg_attr(feature = "typescript", ts(flatten))]
     pub defaults: BotSessionDefaults,
@@ -359,9 +368,21 @@ pub struct BotDeleteResult {
 
 /// The `bots/changed` notification.
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct BotsChanged {
     pub bots: Vec<BotRecord>,
+    #[serde(default = "default_true")]
+    #[cfg_attr(feature = "typescript", ts(optional, as = "Option<bool>"))]
+    pub bots_enabled: bool,
+}
+
+impl Default for BotsChanged {
+    fn default() -> Self {
+        Self {
+            bots: Vec::new(),
+            bots_enabled: true,
+        }
+    }
 }
 
 /// On-disk `bot.json` schema inside `$TIECHUI_HOME/bots/<slug>/bot.json`.
@@ -376,6 +397,10 @@ pub struct BotDiskRecord {
     pub model: Option<String>,
     pub thinking: Option<ThinkingLevel>,
     pub permission_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub paused: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub first_run: bool,
     pub chat_session_id: Option<ThreadId>,
     #[serde(default)]
     pub sidebar_order: i64,
@@ -394,6 +419,8 @@ impl BotDiskRecord {
             model: record.model.clone(),
             thinking: record.thinking,
             permission_mode: record.permission_mode.clone(),
+            paused: record.paused,
+            first_run: record.first_run,
             chat_session_id: record.chat_session_id.clone(),
             sidebar_order: record.sidebar_order,
             created_at: record.created_at,
@@ -412,6 +439,8 @@ impl BotDiskRecord {
             model: self.model,
             thinking: self.thinking,
             permission_mode: self.permission_mode,
+            paused: self.paused,
+            first_run: self.first_run,
             chat_session_id: self.chat_session_id,
             sidebar_order: self.sidebar_order,
             created_at: self.created_at,
@@ -816,6 +845,9 @@ pub struct ConfigValues {
     pub auto_clean_on_session_delete: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal_shell: Option<String>,
+    #[serde(default = "default_true")]
+    #[cfg_attr(feature = "typescript", ts(optional, as = "Option<bool>"))]
+    pub bots_enabled: bool,
 }
 
 /// A server of `[mcp_servers]` in the user's `config.toml`, as far as clients edit it; saving

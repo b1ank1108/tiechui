@@ -17,9 +17,13 @@ pub const BOT_ITEM_OPTIONS_MAX_COUNT: usize = 8;
 pub const BOT_ITEM_QUESTION_PROMPT_MAX_CHARS: usize = 500;
 pub const BOT_ITEM_OPTION_LABEL_MAX_CHARS: usize = 150;
 pub const BOT_ITEM_OPTION_DETAIL_MAX_CHARS: usize = 500;
+pub const BOT_ITEM_WAIT_NOTE_MAX_CHARS: usize = 200;
+pub const BOT_ITEM_COMMENT_FILES_MAX_COUNT: usize = 20;
 
 /// JSON-RPC error code returned when a user submits an answer against a stale question version.
 pub const BOT_ITEM_QUESTION_CONFLICT_CODE: i64 = -32049;
+/// JSON-RPC error code returned when an update carries a stale `expected_version`.
+pub const BOT_ITEM_VERSION_CONFLICT_CODE: i64 = -32050;
 
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -27,6 +31,7 @@ pub const BOT_ITEM_QUESTION_CONFLICT_CODE: i64 = -32049;
 pub enum BotItemStatus {
     Planned,
     Working,
+    Waiting,
     NeedsYou,
     Done,
     Canceled,
@@ -34,13 +39,17 @@ pub enum BotItemStatus {
 
 impl BotItemStatus {
     pub fn is_open(self) -> bool {
-        matches!(self, Self::Planned | Self::Working | Self::NeedsYou)
+        matches!(
+            self,
+            Self::Planned | Self::Working | Self::Waiting | Self::NeedsYou
+        )
     }
 
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Planned => "planned",
             Self::Working => "working",
+            Self::Waiting => "waiting",
             Self::NeedsYou => "needs_you",
             Self::Done => "done",
             Self::Canceled => "canceled",
@@ -170,6 +179,8 @@ pub enum BotItemEventKind {
         answered_event_id: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         answers: Vec<BotItemAnswerEntry>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        files: Vec<String>,
     },
     Linked {
         link: BotItemLink,
@@ -205,6 +216,8 @@ pub struct BotItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub done_means: Option<String>,
     pub status: BotItemStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chat_session_id: Option<ThreadId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -268,6 +281,9 @@ pub struct BotItemCreateParams {
     pub status: Option<BotItemStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "typescript", ts(optional))]
+    pub wait_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
     pub chat_session_id: Option<ThreadId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "typescript", ts(optional))]
@@ -295,6 +311,9 @@ pub struct BotItemUpdateParams {
     pub item_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "typescript", ts(optional))]
+    pub expected_version: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
     pub title: Option<String>,
     #[serde(
         default,
@@ -315,6 +334,14 @@ pub struct BotItemUpdateParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "typescript", ts(optional))]
     pub status: Option<BotItemStatus>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_patch"
+    )]
+    #[cfg_attr(feature = "typescript", ts(optional = nullable, as = "Option<String>"))]
+    #[schemars(with = "Option<String>")]
+    pub wait_note: Option<Option<String>>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -368,6 +395,9 @@ pub struct BotItemCommentParams {
         ts(optional, as = "Option<Vec<BotItemAnswerEntry>>")
     )]
     pub answers: Vec<BotItemAnswerEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "typescript", ts(optional, as = "Option<Vec<String>>"))]
+    pub files: Vec<String>,
 }
 
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
@@ -539,6 +569,7 @@ mod tests {
         let statuses = [
             BotItemStatus::Planned,
             BotItemStatus::Working,
+            BotItemStatus::Waiting,
             BotItemStatus::NeedsYou,
             BotItemStatus::Done,
             BotItemStatus::Canceled,
@@ -546,10 +577,18 @@ mod tests {
         let encoded = serde_json::to_value(statuses).unwrap();
         assert_eq!(
             encoded,
-            json!(["planned", "working", "needs_you", "done", "canceled"])
+            json!([
+                "planned",
+                "working",
+                "waiting",
+                "needs_you",
+                "done",
+                "canceled"
+            ])
         );
         assert!(BotItemStatus::Planned.is_open());
         assert!(BotItemStatus::Working.is_open());
+        assert!(BotItemStatus::Waiting.is_open());
         assert!(BotItemStatus::NeedsYou.is_open());
         assert!(!BotItemStatus::Done.is_open());
         assert!(!BotItemStatus::Canceled.is_open());
