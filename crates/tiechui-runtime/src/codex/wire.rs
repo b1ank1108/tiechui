@@ -175,11 +175,52 @@ pub struct TurnError {
     pub additional_details: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ItemTiming {
+    pub started_at_ms: Option<i64>,
+    pub completed_at_ms: Option<i64>,
+}
+
+impl ItemTiming {
+    pub fn from_value(item: &Value) -> Self {
+        Self {
+            started_at_ms: item["startedAtMs"].as_i64(),
+            completed_at_ms: item["completedAtMs"].as_i64(),
+        }
+    }
+
+    pub fn merge(self, started: Option<i64>, completed: Option<i64>) -> Self {
+        Self {
+            started_at_ms: self.started_at_ms.or(started),
+            completed_at_ms: self.completed_at_ms.or(completed),
+        }
+    }
+
+    pub fn elapsed_ms(&self) -> Option<u64> {
+        let (start, end) = (self.started_at_ms?, self.completed_at_ms?);
+        if start < 0 || end < start {
+            return None;
+        }
+        Some((end - start) as u64)
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ItemNotification {
     pub thread_id: String,
     pub item: Value,
+    #[serde(default)]
+    pub started_at_ms: Option<i64>,
+    #[serde(default)]
+    pub completed_at_ms: Option<i64>,
+}
+
+impl ItemNotification {
+    pub fn timing(&self) -> ItemTiming {
+        ItemTiming::from_value(&self.item).merge(self.started_at_ms, self.completed_at_ms)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -242,6 +283,20 @@ pub struct Status {
     pub kind: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpStartupStatusNotification {
+    #[serde(default)]
+    pub thread_id: Option<String>,
+    pub name: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct AgentMessageItem {
     pub id: String,
@@ -274,6 +329,14 @@ pub struct CommandItem {
     pub status: String,
     #[serde(default)]
     pub duration_ms: Option<u64>,
+    #[serde(flatten)]
+    pub timing: ItemTiming,
+}
+
+impl CommandItem {
+    pub fn effective_duration_ms(&self) -> Option<u64> {
+        self.duration_ms.or_else(|| self.timing.elapsed_ms())
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -427,4 +490,106 @@ pub struct UserInputOption {
     pub label: String,
     #[serde(default)]
     pub description: String,
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn item_notification_and_command_item_accept_legacy_and_v3_timing_fields() {
+        let legacy: ItemNotification = serde_json::from_value(json!({
+            "threadId": "thr-1",
+            "turnId": "turn-1",
+            "item": {"type": "commandExecution", "id": "c1", "command": "ls", "status": "completed"}
+        }))
+        .unwrap();
+        assert_eq!(legacy.timing(), ItemTiming::default());
+
+        let v3: ItemNotification = serde_json::from_value(json!({
+            "threadId": "thr-1",
+            "turnId": "turn-1",
+            "startedAtMs": 1_700_000_000_000_i64,
+            "completedAtMs": 1_700_000_001_500_i64,
+            "item": {
+                "type": "commandExecution",
+                "id": "c2",
+                "command": "ls",
+                "status": "completed",
+                "durationMs": null,
+                "startedAtMs": 1_700_000_000_100_i64,
+                "completedAtMs": 1_700_000_001_600_i64,
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            v3.timing(),
+            ItemTiming {
+                started_at_ms: Some(1_700_000_000_100),
+                completed_at_ms: Some(1_700_000_001_600),
+            }
+        );
+        let cmd: CommandItem = serde_json::from_value(v3.item).unwrap();
+        assert_eq!(cmd.effective_duration_ms(), Some(1500));
+
+        let envelope_only: ItemNotification = serde_json::from_value(json!({
+            "threadId": "thr-1",
+            "turnId": "turn-1",
+            "completedAtMs": 2500,
+            "item": {
+                "type": "commandExecution",
+                "id": "c3",
+                "command": "ls",
+                "status": "completed",
+                "startedAtMs": null,
+                "completedAtMs": null,
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            envelope_only.timing().merge(Some(1000), None).elapsed_ms(),
+            Some(1500)
+        );
+    }
+
+    #[test]
+    fn mcp_startup_status_accepts_legacy_and_v3_duration_ms() {
+        let legacy: McpStartupStatusNotification = serde_json::from_value(json!({
+            "name": "optional_broken",
+            "status": "failed",
+            "error": "handshake failed"
+        }))
+        .unwrap();
+        assert_eq!(legacy.thread_id, None);
+        assert_eq!(legacy.name, "optional_broken");
+        assert_eq!(legacy.status, "failed");
+        assert_eq!(legacy.duration_ms, None);
+        assert_eq!(legacy.error.as_deref(), Some("handshake failed"));
+
+        let v3: McpStartupStatusNotification = serde_json::from_value(json!({
+            "threadId": "thr-1",
+            "name": "docs",
+            "environmentId": "local",
+            "status": "ready",
+            "durationMs": 482,
+            "error": null,
+            "failureReason": null
+        }))
+        .unwrap();
+        assert_eq!(v3.thread_id.as_deref(), Some("thr-1"));
+        assert_eq!(v3.name, "docs");
+        assert_eq!(v3.status, "ready");
+        assert_eq!(v3.duration_ms, Some(482));
+        assert_eq!(v3.error, None);
+
+        let null_duration: McpStartupStatusNotification = serde_json::from_value(json!({
+            "threadId": null,
+            "name": "docs",
+            "status": "starting",
+            "durationMs": null
+        }))
+        .unwrap();
+        assert_eq!(null_duration.duration_ms, None);
+    }
 }
