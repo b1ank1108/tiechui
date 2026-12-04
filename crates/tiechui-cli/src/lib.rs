@@ -15,6 +15,7 @@ mod setup;
 mod skills;
 mod subagents;
 mod trust;
+pub mod usage;
 
 use clap::{Arg, Command};
 

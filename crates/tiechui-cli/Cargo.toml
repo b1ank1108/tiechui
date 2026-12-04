@@ -44,6 +44,7 @@ tiechui-module-hooks.workspace = true
 tiechui-plugin-api.workspace = true
 clap.workspace = true
 futures.workspace = true
+libc.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -103,9 +104,6 @@ required-features = ["fake-runtime"]
 name = "claude"
 path = "../../tests/e2e/claude.rs"
 required-features = ["fake-runtime"]
-
-[target.'cfg(unix)'.dependencies]
-libc.workspace = true
 
 [lints]
 workspace = true
