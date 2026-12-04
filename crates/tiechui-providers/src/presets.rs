@@ -491,6 +491,13 @@ const SPECS: &[Spec] = &[
         levels: HIGH_ONLY,
     },
     Spec {
+        ids: &["glm-5.4"],
+        context_window: 1_000_000,
+        max_output: 131_072,
+        images: true,
+        levels: OFF_LOW_HIGH_MAX,
+    },
+    Spec {
         ids: &["glm-5.3"],
         context_window: 1_000_000,
         max_output: 128_000,
