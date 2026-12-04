@@ -533,11 +533,15 @@ impl ProjectTaskStore {
             let Some(name_str) = name.to_str() else {
                 continue;
             };
-            if name_str.starts_with('.') || !name_str.ends_with(".json") {
+            if name_str.starts_with('.') {
                 continue;
             }
+            let Some(key) = name_str.strip_suffix(".json") else {
+                continue;
+            };
             let path = entry.path();
-            if let Some(disk) = read_tasks_file(&path)? {
+            let lock_path = lock_path_for_key(&root, key);
+            if let Ok(Some(disk)) = with_task_file_lock(&lock_path, || read_tasks_file(&path)) {
                 all.extend(disk.tasks);
             }
         }
@@ -988,11 +992,12 @@ fn project_json_path(root: &Path, canonical_project_path: &str) -> PathBuf {
     ))
 }
 
+fn lock_path_for_key(root: &Path, key: &str) -> PathBuf {
+    root.join(format!(".{key}.lock"))
+}
+
 fn project_lock_path(root: &Path, canonical_project_path: &str) -> PathBuf {
-    root.join(format!(
-        ".{}.lock",
-        project_storage_key(canonical_project_path)
-    ))
+    lock_path_for_key(root, &project_storage_key(canonical_project_path))
 }
 
 fn with_task_file_lock<T>(
@@ -1772,5 +1777,109 @@ mod tests {
                 })
                 .is_err()
         );
+    }
+
+    #[test]
+    fn project_task_store_list_all_locks_and_skips_invalid_project_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let store = ProjectTaskStore::new(home.clone());
+
+        let good_project = tmp.path().join("good-repo");
+        let corrupt_project = tmp.path().join("corrupt-repo");
+        let future_project = tmp.path().join("future-repo");
+        fs::create_dir_all(&good_project).unwrap();
+        fs::create_dir_all(&corrupt_project).unwrap();
+        fs::create_dir_all(&future_project).unwrap();
+
+        let good_proj = good_project.display().to_string();
+        let corrupt_proj = corrupt_project.display().to_string();
+        let future_proj = future_project.display().to_string();
+
+        let created = store
+            .create(&ProjectTaskCreateParams {
+                project_path: good_proj,
+                title: "正常项目任务".into(),
+                description: None,
+                status: None,
+                priority: None,
+                labels: None,
+                steps: None,
+                created_by: None,
+                linked_sessions: None,
+            })
+            .unwrap()
+            .task;
+
+        let root = tasks_root(&home).unwrap();
+        let good_lock = project_lock_path(&root, &created.project_path);
+        fs::remove_file(&good_lock).unwrap();
+        assert!(!good_lock.exists());
+
+        let corrupt_file = store.project_file_path(&corrupt_proj).unwrap();
+        fs::write(&corrupt_file, "{ not valid json").unwrap();
+
+        let future_file = store.project_file_path(&future_proj).unwrap();
+        let canonical_future = store.normalize_project_path(&future_proj).unwrap();
+        fs::write(
+            &future_file,
+            serde_json::json!({
+                "format_version": TASKS_FORMAT_VERSION + 1,
+                "project_path": canonical_future,
+                "next_number": 1,
+                "tasks": []
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        fs::create_dir_all(root.join("directory-entry.json")).unwrap();
+
+        #[cfg(unix)]
+        let symlink_proj = {
+            let symlink_project = tmp.path().join("symlink-repo");
+            let decoy = tmp.path().join("decoy.json");
+            fs::create_dir_all(&symlink_project).unwrap();
+            fs::write(&decoy, "{}\n").unwrap();
+            let proj = symlink_project.display().to_string();
+            let symlink_file = store.project_file_path(&proj).unwrap();
+            std::os::unix::fs::symlink(&decoy, &symlink_file).unwrap();
+            proj
+        };
+
+        let listed = store.list(&ProjectTaskListParams::default()).unwrap();
+        assert_eq!(listed, vec![created]);
+        assert!(good_lock.exists());
+
+        let corrupt_err = store
+            .list(&ProjectTaskListParams {
+                project_path: Some(corrupt_proj.clone()),
+                project_paths: None,
+            })
+            .unwrap_err();
+        assert_eq!(corrupt_err.kind, ProjectTaskErrorKind::Internal);
+        assert_eq!(
+            store.get_by_ref(&corrupt_proj, "#1").unwrap_err().kind,
+            ProjectTaskErrorKind::Internal
+        );
+
+        let future_err = store
+            .list(&ProjectTaskListParams {
+                project_path: Some(future_proj),
+                project_paths: None,
+            })
+            .unwrap_err();
+        assert_eq!(future_err.kind, ProjectTaskErrorKind::Internal);
+
+        #[cfg(unix)]
+        {
+            let symlink_err = store
+                .list(&ProjectTaskListParams {
+                    project_path: Some(symlink_proj),
+                    project_paths: None,
+                })
+                .unwrap_err();
+            assert_eq!(symlink_err.kind, ProjectTaskErrorKind::InvalidInput);
+        }
     }
 }
