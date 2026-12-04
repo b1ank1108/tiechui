@@ -217,15 +217,14 @@ pub fn render_hot_sync_fragment(
     }
     if let Some(soul_text) = soul {
         changes.push("soul");
-        sections.push(format!(
-            "最新 SOUL.md：\n{}",
-            escape_fence_body(soul_text)
-        ));
+        sections.push(format!("最新 SOUL.md：\n{}", escape_fence_body(soul_text)));
     }
     if let Some((excerpt, remaining)) = memory_excerpt {
         changes.push("memory");
         let extra = if remaining > 0 {
-            format!("\n[MEMORY.md 仅附前 {MEMORY_PROMPT_MAX_LINES} 行，剩余 {remaining} 行未展开。]")
+            format!(
+                "\n[MEMORY.md 仅附前 {MEMORY_PROMPT_MAX_LINES} 行，剩余 {remaining} 行未展开。]"
+            )
         } else {
             String::new()
         };

@@ -214,15 +214,8 @@ pub(crate) fn command() -> Command {
         .subcommand(
             Command::new("forget")
                 .about("Explicitly remove a fact line from MEMORY.md")
-                .arg(
-                    Arg::new("fact")
-                        .long("fact")
-                        .allow_hyphen_values(true),
-                )
-                .arg(
-                    Arg::new("positional_fact")
-                        .allow_hyphen_values(false),
-                )
+                .arg(Arg::new("fact").long("fact").allow_hyphen_values(true))
+                .arg(Arg::new("positional_fact").allow_hyphen_values(false))
                 .arg(json_flag()),
         );
     Command::new("bot")
@@ -303,7 +296,10 @@ fn parse_cli_action(sub: &str, args: &ArgMatches) -> Result<(BotSessionAction, b
     Ok((action, json_out))
 }
 
-fn parse_memory_cli_action(sub: &str, args: &ArgMatches) -> Result<(BotSessionAction, bool), String> {
+fn parse_memory_cli_action(
+    sub: &str,
+    args: &ArgMatches,
+) -> Result<(BotSessionAction, bool), String> {
     let json_out = args.get_flag("json");
     match sub {
         "forget" => {
@@ -473,11 +469,7 @@ fn format_memory_forget_value(value: &Value) -> String {
     let removed = value
         .get("removed")
         .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .collect::<Vec<_>>()
-        })
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect::<Vec<_>>())
         .unwrap_or_default();
     let remaining = value
         .get("remaining_facts")

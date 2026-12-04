@@ -835,10 +835,9 @@ fn parse_tool_add(args: &Value) -> Result<BotItemAction, ToolError> {
 fn parse_tool_set(args: &Value) -> Result<BotItemAction, ToolError> {
     let expected_version = match args.get("expected_version") {
         None | Some(Value::Null) => None,
-        Some(v) => Some(
-            v.as_u64()
-                .ok_or_else(|| ToolError("`expected_version` must be a non-negative integer".into()))?,
-        ),
+        Some(v) => Some(v.as_u64().ok_or_else(|| {
+            ToolError("`expected_version` must be a non-negative integer".into())
+        })?),
     };
     let status = opt_tool_str(args, "status")
         .as_deref()

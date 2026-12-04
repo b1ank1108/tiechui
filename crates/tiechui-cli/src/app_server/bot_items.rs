@@ -225,13 +225,8 @@ async fn comment(server: &Arc<Server>, params: Value) -> Reply {
             _ => None,
         })
         .unwrap_or_default();
-    let prompt = format_comment_wakeup_prompt(
-        &detail.item,
-        &latest_text,
-        plain,
-        &answers,
-        &latest_files,
-    );
+    let prompt =
+        format_comment_wakeup_prompt(&detail.item, &latest_text, plain, &answers, &latest_files);
     wake_bot_session_best_effort(server, &bot, &detail.item, prompt).await;
     value(detail)
 }

@@ -147,13 +147,7 @@ pub(super) async fn broadcast_bots_changed(server: &Arc<Server>) -> Result<(), r
         Ok((bots, bots_enabled))
     })
     .await?;
-    server.notify(
-        "bots/changed",
-        BotsChanged {
-            bots,
-            bots_enabled,
-        },
-    );
+    server.notify("bots/changed", BotsChanged { bots, bots_enabled });
     Ok(())
 }
 
@@ -186,8 +180,8 @@ pub(super) async fn maybe_complete_first_run(
         if is_group_session {
             return false;
         }
-        let is_main = bot.chat_session_id.as_ref() == Some(&thread_id)
-            || bot.chat_session_id.is_none();
+        let is_main =
+            bot.chat_session_id.as_ref() == Some(&thread_id) || bot.chat_session_id.is_none();
         if !is_main {
             return false;
         }
@@ -273,10 +267,9 @@ async fn update(server: &Arc<Server>, params: Value) -> Reply {
         || old_bot.thinking != updated.thinking
         || old_bot.permission_mode != updated.permission_mode;
     if settings_changed {
-        server.bot_sessions.mark_context_dirty(
-            &updated.id,
-            super::bot_sessions::BotContextChange::Settings,
-        );
+        server
+            .bot_sessions
+            .mark_context_dirty(&updated.id, super::bot_sessions::BotContextChange::Settings);
     }
     let sessions_touched = sync_main_chat_titles(
         server,

@@ -11,8 +11,8 @@ use tiechui_protocol::app::{
 use tiechui_protocol::bot_items::{
     BOT_ITEM_VERSION_CONFLICT_CODE, BotItemDetail, BotItemEventKind, BotItemStatus,
 };
-use tiechui_protocol::{BotWorktreeAdoptResult, InputContent, InputDelivery, Op};
 use tiechui_protocol::workspace::WorktreeEntry;
+use tiechui_protocol::{BotWorktreeAdoptResult, InputContent, InputDelivery, Op};
 use wiremock::matchers::method;
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -698,10 +698,7 @@ async fn bots_p0_host_enabled_switch_and_paused_guard() {
 
     // Pause Beta -> group send skips Beta, item answer skips wakeup
     let paused_beta: BotRecord = client
-        .call_ok(
-            "bots/update",
-            json!({ "bot_id": beta.id, "paused": true }),
-        )
+        .call_ok("bots/update", json!({ "bot_id": beta.id, "paused": true }))
         .await;
     assert!(paused_beta.paused);
 
@@ -1056,15 +1053,11 @@ async fn bots_p0_items_waiting_version_files_journal_and_worktree_adopt() {
         .map(|r| String::from_utf8_lossy(&r.body).into_owned())
         .collect();
     assert!(
-        bodies
-            .iter()
-            .any(|b| b.contains("补齐回归测试并修复 lint")),
+        bodies.iter().any(|b| b.contains("补齐回归测试并修复 lint")),
         "missing goal handoff request"
     );
     assert!(
-        bodies
-            .iter()
-            .any(|b| b.contains("不要擅自修改代码")),
+        bodies.iter().any(|b| b.contains("不要擅自修改代码")),
         "missing no-goal cautious handoff request"
     );
 

@@ -2299,7 +2299,8 @@ impl Server {
             let _ = handle.task.await;
             return Err(internal("client disconnected"));
         }
-        self.bot_sessions.register_session_context(&thread, &live.cwd);
+        self.bot_sessions
+            .register_session_context(&thread, &live.cwd);
         let pump = tokio::spawn(self.clone().pump(
             thread.clone(),
             handle.events,
@@ -2378,7 +2379,8 @@ impl Server {
                 let hub = self.bot_sessions.clone();
                 let tid = thread.clone();
                 let cwd = live.cwd.clone();
-                let _ = tokio::task::spawn_blocking(move || hub.begin_memory_turn(&tid, &cwd)).await;
+                let _ =
+                    tokio::task::spawn_blocking(move || hub.begin_memory_turn(&tid, &cwd)).await;
             }
             EventKind::TurnCompleted { turn } => {
                 let hub = self.bot_sessions.clone();
@@ -2558,10 +2560,11 @@ impl Server {
         };
         let home = self.home.clone();
         let cwd = live.cwd.clone();
-        let is_bot_session =
-            tokio::task::spawn_blocking(move || tiechui_workspace::bot_for_cwd(&home, &cwd).is_some())
-                .await
-                .unwrap_or(false);
+        let is_bot_session = tokio::task::spawn_blocking(move || {
+            tiechui_workspace::bot_for_cwd(&home, &cwd).is_some()
+        })
+        .await
+        .unwrap_or(false);
         if !is_bot_session {
             return Ok(Op::UserInput { content, delivery });
         }
@@ -2574,10 +2577,7 @@ impl Server {
                 tokio::task::spawn_blocking(move || hub.take_context_update_for_cwd(&tid, &cwd))
                     .await
             {
-                content.insert(
-                    0,
-                    tiechui_protocol::InputContent::Text { text: update_xml },
-                );
+                content.insert(0, tiechui_protocol::InputContent::Text { text: update_xml });
             }
         }
         Ok(Op::UserInput { content, delivery })

@@ -583,7 +583,8 @@ fn apply_item_update(
     }
     let prev_status = disk.items[idx].status;
     let next_status = resolve_target_status(&disk.items[idx], params, actor)?;
-    let next_wait_note = resolve_updated_wait_note(&disk.items[idx], next_status, &params.wait_note)?;
+    let next_wait_note =
+        resolve_updated_wait_note(&disk.items[idx], next_status, &params.wait_note)?;
     let validated_question = validate_question_patch(next_status, &params.question)?;
     let next_close_note = resolve_updated_close_note(
         &disk.items[idx],
@@ -1380,7 +1381,10 @@ fn append_closed_item_journal(bot_dir: &Path, item: &BotItem, now: u64) -> BotRe
         Err(err) if err.kind() == ErrorKind::NotFound => String::new(),
         Err(err) => return Err(err.into()),
     };
-    if existing.lines().any(|existing_line| existing_line.trim() == line) {
+    if existing
+        .lines()
+        .any(|existing_line| existing_line.trim() == line)
+    {
         return Ok(());
     }
     let mut next = existing;

@@ -175,7 +175,10 @@ impl BotSessionHub {
     pub(super) fn register_session_context_for_bot(&self, thread_id: &ThreadId, bot_id: &str) {
         let mut state = lock(&self.hot_sync);
         let current = state.bots.get(bot_id).map_or(0, |track| track.rev);
-        state.session_revs.entry(thread_id.clone()).or_insert(current);
+        state
+            .session_revs
+            .entry(thread_id.clone())
+            .or_insert(current);
     }
 
     pub(super) fn register_session_context(&self, thread_id: &ThreadId, cwd: &Path) {
@@ -242,15 +245,11 @@ impl BotSessionHub {
         let memory_raw = memory_dirty
             .then(|| fs::read_to_string(bot.path.join("MEMORY.md")).ok())
             .flatten();
-        let memory_sliced = memory_raw
-            .as_deref()
-            .and_then(|full| {
-                let (excerpt, rem) = tiechui_workspace::slice_memory_lines(full);
-                excerpt.map(|ex| (ex, rem))
-            });
-        let memory_ref = memory_sliced
-            .as_ref()
-            .map(|(ex, rem)| (ex.as_str(), *rem));
+        let memory_sliced = memory_raw.as_deref().and_then(|full| {
+            let (excerpt, rem) = tiechui_workspace::slice_memory_lines(full);
+            excerpt.map(|ex| (ex, rem))
+        });
+        let memory_ref = memory_sliced.as_ref().map(|(ex, rem)| (ex.as_str(), *rem));
         if !settings && soul.is_none() && memory_ref.is_none() {
             return None;
         }
@@ -437,7 +436,8 @@ impl BotSessionHost for BotSessionHub {
             .ok_or_else(|| "app-server is shutting down".to_owned())?;
         let caller_bot = self.verify_caller(&server, caller_session_id)?;
         #[cfg(feature = "workspace")]
-        if action_requires_bots_enabled(&action) && !super::bots::bots_enabled_for_home(&server.home)
+        if action_requires_bots_enabled(&action)
+            && !super::bots::bots_enabled_for_home(&server.home)
         {
             return Err("当前主机已停用 Bot，请在「设置 → Bots」重新开启。".into());
         }
@@ -521,7 +521,9 @@ async fn exec_memory_forget(
         .map_err(|e| e.to_string())?
         .map_err(|e| e.message)?;
         if !res.removed.is_empty() {
-            server.bot_sessions.record_forgotten_facts(&bot_id, &res.removed);
+            server
+                .bot_sessions
+                .record_forgotten_facts(&bot_id, &res.removed);
             server
                 .bot_sessions
                 .mark_context_dirty(&bot_id, BotContextChange::Memory);
@@ -549,9 +551,10 @@ async fn exec_take_context_update(
         let thread = ThreadId(caller_id.to_owned());
         let bot = caller_bot.clone();
         let hub = server.bot_sessions.clone();
-        let ctx = tokio::task::spawn_blocking(move || hub.take_context_update_for_bot(&thread, &bot))
-            .await
-            .map_err(|e| e.to_string())?;
+        let ctx =
+            tokio::task::spawn_blocking(move || hub.take_context_update_for_bot(&thread, &bot))
+                .await
+                .map_err(|e| e.to_string())?;
         Ok(serde_json::json!({ "context": ctx }))
     }
 }

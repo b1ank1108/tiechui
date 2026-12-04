@@ -666,8 +666,8 @@ pub fn adopt_worktree_bot_owner(
             })
             .ok_or_else(|| crate::Error(format!("{} is not a managed worktree", path.display())))?;
         let next_owner = Some(bot_id.to_owned());
-        let changed =
-            record.owner_bot_id != next_owner || record.coordinator_session_id != coordinator_session_id;
+        let changed = record.owner_bot_id != next_owner
+            || record.coordinator_session_id != coordinator_session_id;
         if changed {
             record.owner_bot_id = next_owner;
             record.coordinator_session_id = coordinator_session_id;

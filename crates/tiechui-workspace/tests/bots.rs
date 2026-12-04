@@ -694,9 +694,15 @@ fn bot_paused_first_run_and_memory_guard_behave_as_specified() {
     assert!(bot.first_run);
     let agents_before = fs::read_to_string(bot.path.join("AGENTS.md")).unwrap();
     assert!(agents_before.contains("首次对话引导"), "{agents_before}");
-    assert!(agents_before.contains("bot memory forget --fact"), "{agents_before}");
+    assert!(
+        agents_before.contains("bot memory forget --fact"),
+        "{agents_before}"
+    );
     assert!(agents_before.contains("--wait-note"), "{agents_before}");
-    assert!(agents_before.contains("--expected-version"), "{agents_before}");
+    assert!(
+        agents_before.contains("--expected-version"),
+        "{agents_before}"
+    );
 
     let paused_bot = registry
         .update(
@@ -716,7 +722,12 @@ fn bot_paused_first_run_and_memory_guard_behave_as_specified() {
         .unwrap()
         .expect("should flip first_run");
     assert!(!after_first.first_run);
-    assert!(registry.mark_first_run_complete(&bot.id, &chui_exe).unwrap().is_none());
+    assert!(
+        registry
+            .mark_first_run_complete(&bot.id, &chui_exe)
+            .unwrap()
+            .is_none()
+    );
     let agents_after = fs::read_to_string(bot.path.join("AGENTS.md")).unwrap();
     assert!(!agents_after.contains("首次对话引导"), "{agents_after}");
 
@@ -745,7 +756,15 @@ fn bot_paused_first_run_and_memory_guard_behave_as_specified() {
     let final_mem = fs::read_to_string(&mem_path).unwrap();
     let final_facts = extract_memory_fact_lines(&final_mem);
     assert!(final_facts.iter().any(|l| l.contains("默认使用 pnpm 构建")));
-    assert!(final_facts.iter().any(|l| l.contains("新增事实：端口用 5173")));
-    assert!(final_facts.iter().any(|l| l.contains("发布前先跑 smoke 测试")));
+    assert!(
+        final_facts
+            .iter()
+            .any(|l| l.contains("新增事实：端口用 5173"))
+    );
+    assert!(
+        final_facts
+            .iter()
+            .any(|l| l.contains("发布前先跑 smoke 测试"))
+    );
     assert!(!final_facts.iter().any(|l| l.contains("旧仓库已归档")));
 }

@@ -99,7 +99,10 @@ fn notify_bot_file_written(server: &Server, root: &str, rel_path: &str) {
     let Some(bot) = ws::bot_for_cwd(&server.home, &root_path) else {
         return;
     };
-    let normalized = rel_path.trim().trim_start_matches("./").trim_start_matches('/');
+    let normalized = rel_path
+        .trim()
+        .trim_start_matches("./")
+        .trim_start_matches('/');
     if normalized.eq_ignore_ascii_case("SOUL.md") {
         server
             .bot_sessions

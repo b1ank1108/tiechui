@@ -109,7 +109,10 @@ async fn adopt_worktree(server: &Arc<Server>, params: Value) -> Reply {
         .map_err(internal)?
         .map_err(super::bots::map_bot_err)?;
     if bot.paused {
-        return Err(invalid(format!("Bot「{}」已暂停，无法接管 Worktree", bot.name)));
+        return Err(invalid(format!(
+            "Bot「{}」已暂停，无法接管 Worktree",
+            bot.name
+        )));
     }
     let coord_id = if params.notify {
         Some(
@@ -192,11 +195,7 @@ async fn adopt_worktree(server: &Arc<Server>, params: Value) -> Reply {
 }
 
 #[cfg(feature = "workspace")]
-async fn build_adopt_wakeup_message(
-    server: &Server,
-    wt_path: &str,
-    goal: Option<&str>,
-) -> String {
+async fn build_adopt_wakeup_message(server: &Server, wt_path: &str, goal: Option<&str>) -> String {
     let home = server.home.clone();
     let path_owned = wt_path.to_owned();
     let live_snaps = snapshot_open_sessions(server);
@@ -207,9 +206,10 @@ async fn build_adopt_wakeup_message(
             .map(|entry| resolve_worktree_project_label(&home, entry))
             .unwrap_or_else(|| path_owned.clone());
         let env = super::workspace::git_env(&home);
-        let entry = tiechui_workspace::managed_worktree_with_env(&home, Path::new(&path_owned), &env)
-            .ok()
-            .flatten();
+        let entry =
+            tiechui_workspace::managed_worktree_with_env(&home, Path::new(&path_owned), &env)
+                .ok()
+                .flatten();
         let projects = tiechui_workspace::load_bot_projects(&home).unwrap_or_default();
         let cancel = CancellationToken::new();
         let summaries = tiechui_session::summaries_without_text(&home, None, &cancel)
