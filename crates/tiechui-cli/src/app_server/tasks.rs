@@ -71,7 +71,11 @@ async fn run_tasks_op<T: Send + 'static>(
 }
 
 #[cfg(feature = "workspace")]
-fn notify_tasks_changed(server: &Arc<Server>, project_path: String, tasks: Vec<ProjectTask>) {
+pub(super) fn notify_tasks_changed(
+    server: &Arc<Server>,
+    project_path: String,
+    tasks: Vec<ProjectTask>,
+) {
     server.notify(
         "tasks/changed",
         ProjectTasksChanged {

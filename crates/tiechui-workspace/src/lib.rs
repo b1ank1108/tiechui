@@ -35,7 +35,7 @@ pub use bot_groups::{
 };
 pub use bot_items::{BotItemLookup, BotItemsStore, is_silent_bot_reply};
 pub use bot_projects::{
-    BOT_PROJECTS_FILENAME, bot_projects_file_path, load_bot_projects,
+    BOT_PROJECTS_FILENAME, bot_projects_file_path, load_bot_open_projects, load_bot_projects,
     resolve_registered_bot_project, sync_bot_projects,
 };
 pub use bots::{
@@ -50,7 +50,7 @@ pub use git::{
 };
 pub use project_tasks::{
     ProjectTaskError, ProjectTaskErrorKind, ProjectTaskLookup, ProjectTaskMutation,
-    ProjectTaskResult, ProjectTaskStore,
+    ProjectTaskResult, ProjectTaskStore, validate_tasks_disk_file,
 };
 pub use search::{search, search_with_home};
 use tiechui_protocol::workspace::{
@@ -59,6 +59,7 @@ use tiechui_protocol::workspace::{
     UploadFinishResult, UploadStartParams, UploadStartResult, UploadWriteParams, UploadWriteResult,
 };
 pub use transfer::stat_many;
+pub use win_path::paths_equal;
 pub use worktree::{
     CreateWorktreeOptions, create_bot_worktree_with_options, create_worktree_with_env,
     create_worktree_with_options, ensure_worktree_checkout, list_worktrees_with_env,

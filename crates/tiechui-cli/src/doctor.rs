@@ -356,7 +356,42 @@ fn check_bot_projects(path: &Path, findings: &mut Vec<String>) -> Result<()> {
     }
     serde_json::from_value::<Vec<tiechui_protocol::BotProjectEntry>>(value["projects"].clone())
         .map_err(|_| "invalid bot projects schema")?;
+    if let Some(open) = value.get("open_projects") {
+        if !open.is_array() {
+            return Err("invalid bot projects schema".into());
+        }
+        serde_json::from_value::<Vec<tiechui_protocol::BotProjectEntry>>(open.clone())
+            .map_err(|_| "invalid bot projects schema")?;
+    }
     Ok(())
+}
+
+fn check_project_tasks_file(path: &Path, findings: &mut Vec<String>) -> Result<()> {
+    mode(path, 0o600, findings)?;
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return Err("unexpected file in tasks directory".into());
+    };
+    if name.starts_with('.') && name.ends_with(".lock") {
+        return Ok(());
+    }
+    if !name.starts_with('.') && name.ends_with(".json") {
+        #[cfg(feature = "workspace")]
+        {
+            tiechui_workspace::validate_tasks_disk_file(path)?;
+        }
+        #[cfg(not(feature = "workspace"))]
+        {
+            let value = json(path)?;
+            if value["format_version"] != 1
+                || !value["project_path"].is_string()
+                || !value["tasks"].is_array()
+            {
+                return Err("invalid project tasks schema".into());
+            }
+        }
+        return Ok(());
+    }
+    Err("unexpected file in tasks directory".into())
 }
 
 fn check_mcp_tools_cache(path: &Path, findings: &mut Vec<String>) -> Result<()> {
@@ -380,6 +415,18 @@ fn is_bot_session_credential(relative: &Path) -> bool {
         .is_some_and(|id| !id.is_empty())
 }
 
+fn is_task_session_credential(relative: &Path) -> bool {
+    if relative.parent() != Some(Path::new("run")) {
+        return false;
+    }
+    relative
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|s| s.strip_prefix("task-session-"))
+        .and_then(|s| s.strip_suffix(".json"))
+        .is_some_and(|id| !id.is_empty())
+}
+
 fn is_private_metadata_only(relative: &Path) -> bool {
     relative == Path::new("secrets.env")
         || relative == Path::new("bots/.lock")
@@ -387,6 +434,7 @@ fn is_private_metadata_only(relative: &Path) -> bool {
         || relative.starts_with("mcp-oauth")
         || relative.starts_with("tokens")
         || is_bot_session_credential(relative)
+        || is_task_session_credential(relative)
 }
 
 enum PtcDoctorLock {
@@ -620,6 +668,9 @@ fn walk(
     }
     if relative == Path::new("bots/projects.json") {
         return check_bot_projects(path, findings);
+    }
+    if relative.parent() == Some(Path::new("tasks")) {
+        return check_project_tasks_file(path, findings);
     }
     if relative == Path::new("cache/mcp-tools.json") {
         return check_mcp_tools_cache(path, findings);
@@ -970,6 +1021,49 @@ mod tests {
                 .iter()
                 .any(|f| f.contains("unexpected file") || f.contains("invalid PTC store JSONL")),
             "{findings:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn task_credential_and_project_task_files_pass_doctor_and_fail_on_bad_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = setup_ptc_profile();
+        let tasks_dir = fixture.profile.join("tasks");
+        let run_dir = fixture.profile.join("run");
+        make_dir_0700(&tasks_dir);
+        make_dir_0700(&run_dir);
+        let task_json = tasks_dir.join("abcd.json");
+        let task_lock = tasks_dir.join(".abcd.lock");
+        let cred_file = run_dir.join("task-session-s1.json");
+        write_file_0600(
+            &task_json,
+            r#"{"format_version":1,"project_path":"/tmp/demo","next_number":1,"tasks":[]}"#,
+        );
+        write_file_0600(&task_lock, "");
+        write_file_0600(&cred_file, r#"{"token":"SECRET_DO_NOT_LEAK"}"#);
+
+        let findings = fixture.inspect();
+        assert!(findings.is_empty(), "{findings:?}");
+
+        fs::set_permissions(&cred_file, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(&task_json, fs::Permissions::from_mode(0o644)).unwrap();
+        let findings = fixture.inspect();
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.contains("task-session-s1.json") && f.contains("0600")),
+            "{findings:?}"
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.contains("abcd.json") && f.contains("0600")),
+            "{findings:?}"
+        );
+        assert!(
+            !findings.iter().any(|f| f.contains("SECRET_DO_NOT_LEAK")),
+            "doctor must not read or print credential content: {findings:?}"
         );
     }
 }

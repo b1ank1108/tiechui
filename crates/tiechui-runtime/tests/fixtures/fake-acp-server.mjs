@@ -19,6 +19,8 @@ function logEntry(entry) {
 const capturedEnv = {
   AGY_CLI_DISABLE_AUTO_UPDATE: process.env.AGY_CLI_DISABLE_AUTO_UPDATE ?? null,
   CHUI_BOT_SESSION_FILE: process.env.CHUI_BOT_SESSION_FILE ?? null,
+  TIECHUI_TASK_CREDENTIAL: process.env.TIECHUI_TASK_CREDENTIAL ?? null,
+  TIECHUI_TASK_CHUI: process.env.TIECHUI_TASK_CHUI ?? null,
   GEMINI_API_KEY: process.env.GEMINI_API_KEY ?? null,
   GOOGLE_API_KEY: process.env.GOOGLE_API_KEY ?? null,
   envKeys: Object.keys(process.env),

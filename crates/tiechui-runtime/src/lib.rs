@@ -22,7 +22,8 @@ pub use agents::ScopedItemId;
 pub use agy::AgyDriver;
 pub use backend::{
     BOT_SESSION_FILE_ENV, Backend, BackendEvent, BackendItem, ChildOf, CommandAction,
-    ScopedKnownItem, StartParams, Started, Steered, SubagentUpdate,
+    ScopedKnownItem, StartParams, Started, Steered, SubagentUpdate, TASK_CHUI_ENV,
+    TASK_CREDENTIAL_ENV,
 };
 pub use claude::ClaudeDriver;
 pub use codex::CodexDriver;

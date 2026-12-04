@@ -445,3 +445,429 @@ async fn project_task_rpc_normalizes_managed_worktree_and_broadcasts_to_multiple
     client_a.close().await;
     client_b.close().await;
 }
+
+fn find_tool_result(
+    events: &[tiechui_protocol::EventKind],
+    target_call_id: &str,
+) -> (serde_json::Value, bool) {
+    for ev in events {
+        if let tiechui_protocol::EventKind::TurnCompleted { turn } = ev {
+            for item in &turn.items {
+                if let tiechui_protocol::Item::Known(tiechui_protocol::KnownItem::ToolResult {
+                    call_id,
+                    output,
+                    is_error,
+                    ..
+                }) = item
+                    && call_id.0 == target_call_id
+                {
+                    return (output.clone(), *is_error);
+                }
+            }
+        }
+    }
+    panic!("missing tool result for {target_call_id}");
+}
+
+#[tokio::test]
+async fn project_task_native_tools_auto_approve_normalize_worktree_auto_link_and_reject_cross_project()
+ {
+    use super::tests::sse_chat;
+    use super::worktree_tests::sse_tool_calls;
+    use tiechui_protocol::app::Snapshot;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    tiechui_config::private::create_dir_all(&home).unwrap();
+    let repo_a = dir.path().join("repo-a");
+    let repo_b = dir.path().join("repo-b");
+    init_repo(&repo_a);
+    init_repo(&repo_b);
+
+    let canonical_a = repo_a.canonicalize().unwrap().display().to_string();
+    let canonical_b = repo_b.canonicalize().unwrap().display().to_string();
+
+    let (mock, mut client_a) = super::worktree_tests::setup_mock_server_and_client(
+        &home,
+        vec![
+            sse_tool_calls(&[
+                (
+                    "call-add",
+                    "project_task_add",
+                    json!({
+                        "title": "在 Worktree 内由 Agent 建任务",
+                        "description": "自动归一到主项目并关联当前会话",
+                        "priority": "high",
+                        "labels": ["agent", "worktree"],
+                        "steps": [
+                            { "title": "编写实现", "done": true },
+                            { "title": "补齐测试", "done": false }
+                        ]
+                    }),
+                ),
+                (
+                    "call-cross",
+                    "project_task_add",
+                    json!({
+                        "project_path": canonical_b,
+                        "title": "跨项目越权任务"
+                    }),
+                ),
+            ]),
+            sse_tool_calls(&[
+                (
+                    "call-update",
+                    "project_task_update",
+                    json!({
+                        "task": 1,
+                        "status": "in_progress",
+                        "priority": "urgent"
+                    }),
+                ),
+                ("call-list", "project_task_list", json!({})),
+                ("call-show", "project_task_show", json!({ "task": "#1" })),
+            ]),
+            sse_chat("全部完成"),
+        ],
+    )
+    .await;
+
+    let mut observer = TestClient::new(client_a.server_clone());
+
+    let wt: WorktreeEntry = client_a
+        .call_ok("worktree/create", json!({ "root": repo_a }))
+        .await;
+    let snap: Snapshot = client_a
+        .call_ok("session/open", json!({ "cwd": wt.path, "mode": "rules" }))
+        .await;
+    observer.drain_notices();
+
+    let _: serde_json::Value = client_a
+        .call_ok(
+            "session/submit",
+            json!({
+                "thread_id": &snap.thread_id,
+                "op": {
+                    "kind": "user_input",
+                    "delivery": "follow_up",
+                    "content": [{ "kind": "text", "text": "创建并更新任务" }]
+                }
+            }),
+        )
+        .await;
+    let events = client_a.wait_turn_completed(&snap.thread_id).await;
+    assert!(
+        !events
+            .iter()
+            .any(|ev| matches!(ev, tiechui_protocol::EventKind::ApprovalRequested { .. })),
+        "native project_task_* tools must be auto-approved in rules mode: {events:?}"
+    );
+
+    let (add_out, add_err) = find_tool_result(&events, "call-add");
+    assert!(!add_err, "project_task_add failed: {add_out}");
+    let created: ProjectTask =
+        serde_json::from_value(add_out["structured_content"].clone()).unwrap();
+    assert_eq!(created.number, 1);
+    assert_eq!(created.project_path, canonical_a);
+    assert_eq!(
+        created.created_by,
+        ProjectTaskCreator::Agent {
+            session_id: snap.thread_id.clone(),
+            runtime: tiechui_protocol::DEFAULT_RUNTIME.into(),
+        }
+    );
+    assert_eq!(created.linked_sessions.len(), 1);
+    assert_eq!(created.linked_sessions[0].session_id, snap.thread_id);
+    assert_eq!(
+        created.linked_sessions[0].worktree_path.as_deref(),
+        Some(wt.path.as_str())
+    );
+    assert_eq!(
+        created.linked_sessions[0].branch.as_deref(),
+        Some(wt.branch.as_str())
+    );
+
+    let (cross_out, cross_err) = find_tool_result(&events, "call-cross");
+    assert!(cross_err, "cross-project task add must fail: {cross_out}");
+
+    let (upd_out, upd_err) = find_tool_result(&events, "call-update");
+    assert!(!upd_err, "project_task_update failed: {upd_out}");
+    let updated: ProjectTask =
+        serde_json::from_value(upd_out["structured_content"].clone()).unwrap();
+    assert_eq!(updated.status, ProjectTaskStatus::InProgress);
+    assert_eq!(updated.priority, ProjectTaskPriority::Urgent);
+
+    let (list_out, list_err) = find_tool_result(&events, "call-list");
+    assert!(!list_err, "{list_out}");
+    let listed: Vec<ProjectTask> =
+        serde_json::from_value(list_out["structured_content"].clone()).unwrap();
+    assert_eq!(listed.len(), 1);
+
+    let (show_out, show_err) = find_tool_result(&events, "call-show");
+    assert!(!show_err, "{show_out}");
+    let shown: ProjectTask =
+        serde_json::from_value(show_out["structured_content"].clone()).unwrap();
+    assert_eq!(shown.id, created.id);
+
+    let note_add = wait_tasks_changed(&mut observer).await;
+    assert_eq!(note_add.project_path, canonical_a);
+    assert_eq!(note_add.tasks.len(), 1);
+    let note_upd = wait_tasks_changed(&mut observer).await;
+    assert_eq!(note_upd.project_path, canonical_a);
+    assert_eq!(note_upd.tasks[0].status, ProjectTaskStatus::InProgress);
+
+    let tasks_b: Vec<ProjectTask> = client_a
+        .call_ok("tasks/list", json!({ "project_path": repo_b }))
+        .await;
+    assert!(tasks_b.is_empty());
+
+    let requests = mock.received_requests().await.unwrap();
+    let first_body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+    let tool_names: Vec<&str> = first_body["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["function"]["name"].as_str())
+        .collect();
+    for required in [
+        "project_task_list",
+        "project_task_show",
+        "project_task_add",
+        "project_task_update",
+    ] {
+        assert!(
+            tool_names.contains(&required),
+            "missing {required} in {tool_names:?}"
+        );
+    }
+    assert!(
+        !tool_names.iter().any(|name| name.contains("task_delete")),
+        "delete tool must not be registered: {tool_names:?}"
+    );
+    let system_prompt = first_body["messages"][0]["content"].as_str().unwrap_or("");
+    assert!(
+        system_prompt.contains("<project_tasks_guidelines>")
+            && system_prompt.contains("project_task_add"),
+        "missing project task instructions in system prompt:\n{system_prompt}"
+    );
+
+    assert!(!repo_a.join("AGENTS.md").exists());
+    assert!(!repo_a.join("CLAUDE.md").exists());
+    assert_eq!(git_status_short(&repo_a), "");
+    assert_eq!(git_status_short(Path::new(&wt.path)), "");
+
+    observer.close().await;
+    client_a.close().await;
+}
+
+#[tokio::test]
+async fn project_task_native_bot_session_scopes_to_opened_projects_without_auto_link() {
+    use super::tests::sse_chat;
+    use super::worktree_tests::sse_tool_calls;
+    use tiechui_protocol::app::{BotRecord, Snapshot};
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    tiechui_config::private::create_dir_all(&home).unwrap();
+    let git_proj = dir.path().join("open-git");
+    let plain_proj = dir.path().join("open-plain");
+    let closed_proj = dir.path().join("unopened-repo");
+    init_repo(&git_proj);
+    fs::create_dir_all(&plain_proj).unwrap();
+    init_repo(&closed_proj);
+
+    let canonical_git = git_proj.canonicalize().unwrap().display().to_string();
+    let canonical_plain = plain_proj.canonicalize().unwrap().display().to_string();
+    let canonical_closed = closed_proj.canonicalize().unwrap().display().to_string();
+
+    let (mock, mut client) = super::worktree_tests::setup_mock_server_and_client(
+        &home,
+        vec![
+            sse_tool_calls(&[
+                (
+                    "bot-add-git",
+                    "project_task_add",
+                    json!({
+                        "project_path": canonical_git,
+                        "title": "Bot 为 Git 项目建任务",
+                        "priority": "medium"
+                    }),
+                ),
+                (
+                    "bot-add-plain",
+                    "project_task_add",
+                    json!({
+                        "project_path": canonical_plain,
+                        "title": "Bot 为非 Git 打开项目建任务"
+                    }),
+                ),
+                (
+                    "bot-add-closed",
+                    "project_task_add",
+                    json!({
+                        "project_path": canonical_closed,
+                        "title": "未打开项目应被拒"
+                    }),
+                ),
+                (
+                    "bot-add-missing",
+                    "project_task_add",
+                    json!({
+                        "title": "缺少 project_path 应被拒"
+                    }),
+                ),
+            ]),
+            sse_tool_calls(&[
+                (
+                    "bot-update",
+                    "project_task_update",
+                    json!({
+                        "project_path": canonical_git,
+                        "task": 1,
+                        "status": "in_review"
+                    }),
+                ),
+                ("bot-list-all", "project_task_list", json!({})),
+            ]),
+            sse_chat("Bot 任务操作完成"),
+        ],
+    )
+    .await;
+
+    let mut observer = TestClient::new(client.server_clone());
+
+    let _: ProjectTask = client
+        .call_ok(
+            "tasks/create",
+            json!({
+                "project_path": closed_proj,
+                "title": "未打开项目已有任务"
+            }),
+        )
+        .await;
+
+    let bot: BotRecord = client
+        .call_ok(
+            "bots/create",
+            json!({ "name": "Task Coordinator", "permission_mode": "rules" }),
+        )
+        .await;
+    let _: serde_json::Value = client
+        .call_ok(
+            "bots/sync_projects",
+            json!({
+                "projects": [
+                    { "id": "p-git", "name": "OpenGit", "path": git_proj },
+                    { "id": "p-plain", "name": "OpenPlain", "path": plain_proj }
+                ]
+            }),
+        )
+        .await;
+
+    let bot_agents = fs::read_to_string(bot.path.join("AGENTS.md")).unwrap();
+    assert!(
+        bot_agents.contains("\"$TIECHUI_TASK_CHUI\" task list")
+            && bot_agents.contains("\"$TIECHUI_TASK_CHUI\" task show")
+            && bot_agents.contains("\"$TIECHUI_TASK_CHUI\" task add")
+            && bot_agents.contains("\"$TIECHUI_TASK_CHUI\" task update"),
+        "Bot managed AGENTS.md must document $TIECHUI_TASK_CHUI task usage:\n{bot_agents}"
+    );
+    assert!(!git_proj.join("AGENTS.md").exists());
+    assert!(!plain_proj.join("AGENTS.md").exists());
+
+    let snap: Snapshot = client
+        .call_ok("session/open", json!({ "cwd": bot.path, "mode": "rules" }))
+        .await;
+    observer.drain_notices();
+
+    let _: serde_json::Value = client
+        .call_ok(
+            "session/submit",
+            json!({
+                "thread_id": &snap.thread_id,
+                "op": {
+                    "kind": "user_input",
+                    "delivery": "follow_up",
+                    "content": [{ "kind": "text", "text": "帮已打开项目建任务" }]
+                }
+            }),
+        )
+        .await;
+    let events = client.wait_turn_completed(&snap.thread_id).await;
+    assert!(
+        !events
+            .iter()
+            .any(|ev| matches!(ev, tiechui_protocol::EventKind::ApprovalRequested { .. })),
+        "native project_task_* tools in Bot session must be auto-approved"
+    );
+
+    let (git_out, git_err) = find_tool_result(&events, "bot-add-git");
+    assert!(!git_err, "{git_out}");
+    let git_task: ProjectTask =
+        serde_json::from_value(git_out["structured_content"].clone()).unwrap();
+    assert_eq!(git_task.project_path, canonical_git);
+    assert_eq!(
+        git_task.created_by,
+        ProjectTaskCreator::Agent {
+            session_id: snap.thread_id.clone(),
+            runtime: tiechui_protocol::DEFAULT_RUNTIME.into(),
+        }
+    );
+    assert!(
+        git_task.linked_sessions.is_empty(),
+        "Bot-created tasks must not auto-link Bot session"
+    );
+
+    let (plain_out, plain_err) = find_tool_result(&events, "bot-add-plain");
+    assert!(!plain_err, "{plain_out}");
+    let plain_task: ProjectTask =
+        serde_json::from_value(plain_out["structured_content"].clone()).unwrap();
+    assert_eq!(plain_task.project_path, canonical_plain);
+    assert!(plain_task.linked_sessions.is_empty());
+
+    let (closed_out, closed_err) = find_tool_result(&events, "bot-add-closed");
+    assert!(
+        closed_err,
+        "unopened project must be rejected: {closed_out}"
+    );
+    let (missing_out, missing_err) = find_tool_result(&events, "bot-add-missing");
+    assert!(
+        missing_err,
+        "Bot add without project_path must be rejected: {missing_out}"
+    );
+
+    let (upd_out, upd_err) = find_tool_result(&events, "bot-update");
+    assert!(!upd_err, "{upd_out}");
+    let updated: ProjectTask =
+        serde_json::from_value(upd_out["structured_content"].clone()).unwrap();
+    assert_eq!(updated.status, ProjectTaskStatus::InReview);
+
+    let (list_out, list_err) = find_tool_result(&events, "bot-list-all");
+    assert!(!list_err, "{list_out}");
+    let listed: Vec<ProjectTask> =
+        serde_json::from_value(list_out["structured_content"].clone()).unwrap();
+    assert_eq!(listed.len(), 2);
+    assert!(
+        !listed.iter().any(|t| t.project_path == canonical_closed),
+        "Bot list must not leak unopened project tasks: {listed:?}"
+    );
+
+    let _ = wait_tasks_changed(&mut observer).await;
+    let _ = wait_tasks_changed(&mut observer).await;
+    let last_note = wait_tasks_changed(&mut observer).await;
+    assert_eq!(last_note.project_path, canonical_git);
+    assert_eq!(last_note.tasks[0].status, ProjectTaskStatus::InReview);
+
+    let requests = mock.received_requests().await.unwrap();
+    let first_body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+    let system_prompt = first_body["messages"][0]["content"].as_str().unwrap_or("");
+    assert!(
+        system_prompt.contains("<project_tasks_guidelines>")
+            && system_prompt.contains("OpenGit")
+            && system_prompt.contains("OpenPlain"),
+        "Bot system prompt must include project task guidelines and opened projects:\n{system_prompt}"
+    );
+
+    observer.close().await;
+    client.close().await;
+}

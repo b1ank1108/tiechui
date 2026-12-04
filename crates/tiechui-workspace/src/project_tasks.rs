@@ -1034,6 +1034,20 @@ fn read_tasks_file(path: &Path) -> ProjectTaskResult<Option<ProjectTasksDiskFile
     Ok(Some(disk))
 }
 
+pub fn validate_tasks_disk_file(path: &Path) -> std::result::Result<(), String> {
+    let bytes = fs::read(path).map_err(|err| err.to_string())?;
+    let disk: ProjectTasksDiskFile =
+        serde_json::from_slice(&bytes).map_err(|_| "invalid project tasks schema".to_owned())?;
+    if disk.format_version != TASKS_FORMAT_VERSION
+        || disk.project_path.trim().is_empty()
+        || !Path::new(&disk.project_path).is_absolute()
+        || disk.next_number == 0
+    {
+        return Err("invalid project tasks schema".into());
+    }
+    Ok(())
+}
+
 fn write_tasks_file(path: &Path, disk: &ProjectTasksDiskFile) -> ProjectTaskResult<()> {
     let mut bytes = serde_json::to_vec_pretty(disk)?;
     bytes.push(b'\n');

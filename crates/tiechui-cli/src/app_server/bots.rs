@@ -3,7 +3,8 @@ use std::cmp::Reverse;
 #[cfg(feature = "workspace")]
 use std::collections::{HashMap, HashSet};
 #[cfg(feature = "workspace")]
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -77,7 +78,6 @@ async fn run_bot_op<T: Send + 'static>(
         .map_err(map_bot_err)
 }
 
-#[cfg(feature = "workspace")]
 pub(super) fn resolve_chui_exe() -> PathBuf {
     let Ok(exe) = std::env::current_exe() else {
         return PathBuf::from("chui");
@@ -92,7 +92,7 @@ pub(super) fn resolve_chui_exe() -> PathBuf {
     let bin_name = if cfg!(windows) { "chui.exe" } else { "chui" };
     if let Some(sibling) = exe
         .parent()
-        .and_then(Path::parent)
+        .and_then(std::path::Path::parent)
         .map(|d| d.join(bin_name))
         && sibling.is_file()
     {

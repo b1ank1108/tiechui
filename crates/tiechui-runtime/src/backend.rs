@@ -8,6 +8,8 @@ use tiechui_protocol::{
 use tokio::sync::mpsc;
 
 pub const BOT_SESSION_FILE_ENV: &str = "CHUI_BOT_SESSION_FILE";
+pub const TASK_CREDENTIAL_ENV: &str = "TIECHUI_TASK_CREDENTIAL";
+pub const TASK_CHUI_ENV: &str = "TIECHUI_TASK_CHUI";
 
 /// What `Backend::start` is given.
 #[derive(Debug, Clone)]
