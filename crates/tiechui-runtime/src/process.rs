@@ -156,6 +156,8 @@ fn should_remove_var(
         return false;
     };
     name.eq_ignore_ascii_case(crate::backend::BOT_SESSION_FILE_ENV)
+        || name.eq_ignore_ascii_case(crate::backend::TASK_CREDENTIAL_ENV)
+        || name.eq_ignore_ascii_case(crate::backend::TASK_CHUI_ENV)
         || strip(name)
         || is_windows_shadow(name, set)
 }
@@ -540,5 +542,32 @@ mod tests {
         let (_dir, process, grandchild) = spawn_with_grandchild().await;
         drop(process);
         assert_gone(grandchild, "the dropped process").await;
+    }
+
+    #[test]
+    fn task_credential_env_vars_are_always_stripped_from_inherited_env() {
+        let no_strip = |_: &str| false;
+        assert!(should_remove_var(
+            Some(crate::backend::TASK_CREDENTIAL_ENV),
+            &no_strip,
+            &[]
+        ));
+        assert!(should_remove_var(
+            Some("tiechui_task_credential"),
+            &no_strip,
+            &[]
+        ));
+        assert!(should_remove_var(
+            Some(crate::backend::TASK_CHUI_ENV),
+            &no_strip,
+            &[]
+        ));
+        assert!(should_remove_var(Some("tiechui_task_chui"), &no_strip, &[]));
+        assert!(should_remove_var(
+            Some(crate::backend::BOT_SESSION_FILE_ENV),
+            &no_strip,
+            &[]
+        ));
+        assert!(!should_remove_var(Some("UNRELATED_VAR"), &no_strip, &[]));
     }
 }

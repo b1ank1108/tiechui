@@ -38,7 +38,7 @@ fn declarations(visit: impl FnOnce(&mut Declarations)) -> String {
 }
 
 pub fn run(root: &Path, check: bool) -> Result<()> {
-    use tiechui_protocol::{app, workspace};
+    use tiechui_protocol::{app, usage, workspace};
     let generated = declarations(|d| {
         d.visit::<tiechui_protocol::ProtocolMessage>();
         d.visit::<app::InitializeParams>();
@@ -111,6 +111,25 @@ pub fn run(root: &Path, check: bool) -> Result<()> {
         d.visit::<tiechui_protocol::BotWorktreeReleaseResult>();
         d.visit::<tiechui_protocol::BotWorktreeAdoptParams>();
         d.visit::<tiechui_protocol::BotWorktreeAdoptResult>();
+        d.visit::<tiechui_protocol::ProjectTaskStatus>();
+        d.visit::<tiechui_protocol::ProjectTaskPriority>();
+        d.visit::<tiechui_protocol::ProjectTaskSource>();
+        d.visit::<tiechui_protocol::ProjectTaskExternalRef>();
+        d.visit::<tiechui_protocol::ProjectTaskCreator>();
+        d.visit::<tiechui_protocol::ProjectTaskStep>();
+        d.visit::<tiechui_protocol::ProjectTaskStepInput>();
+        d.visit::<tiechui_protocol::ProjectTaskLinkedSession>();
+        d.visit::<tiechui_protocol::ProjectTask>();
+        d.visit::<tiechui_protocol::ProjectTaskListParams>();
+        d.visit::<tiechui_protocol::ProjectTaskGetParams>();
+        d.visit::<tiechui_protocol::ProjectTaskCreateParams>();
+        d.visit::<tiechui_protocol::ProjectTaskUpdateParams>();
+        d.visit::<tiechui_protocol::ProjectTaskReorderParams>();
+        d.visit::<tiechui_protocol::ProjectTaskDeleteParams>();
+        d.visit::<tiechui_protocol::ProjectTaskDeleteResult>();
+        d.visit::<tiechui_protocol::ProjectTaskLinkSessionParams>();
+        d.visit::<tiechui_protocol::ProjectTaskUnlinkSessionParams>();
+        d.visit::<tiechui_protocol::ProjectTasksChanged>();
         d.visit::<app::SessionWorktree>();
         d.visit::<app::SessionSummary>();
         d.visit::<app::SessionOpenParams>();
@@ -255,6 +274,20 @@ pub fn run(root: &Path, check: bool) -> Result<()> {
         d.visit::<tiechui_protocol::BtwMessage>();
         d.visit::<tiechui_protocol::BtwEvent>();
         d.visit::<tiechui_protocol::BtwAction>();
+        d.visit::<usage::UsageSource>();
+        d.visit::<usage::UsageRecordSource>();
+        d.visit::<usage::UsageScope>();
+        d.visit::<usage::UsageRange>();
+        d.visit::<usage::UsageProjectKind>();
+        d.visit::<usage::UsageQueryParams>();
+        d.visit::<usage::UsageTokens>();
+        d.visit::<usage::UsageSummary>();
+        d.visit::<usage::UsageDailyPoint>();
+        d.visit::<usage::UsageHeatmapDay>();
+        d.visit::<usage::UsageModelBreakdown>();
+        d.visit::<usage::UsageProjectBreakdown>();
+        d.visit::<usage::UsageRecentSession>();
+        d.visit::<usage::UsageSnapshot>();
     });
     let relative = "schema/app-server.ts";
     let path = root.join(relative);

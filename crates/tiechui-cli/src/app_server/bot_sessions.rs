@@ -609,7 +609,7 @@ async fn serve_connection(hub: Arc<BotSessionHub>, mut stream: TcpStream) {
 }
 
 async fn handle_connection(hub: &BotSessionHub, stream: &mut TcpStream) -> Result<Value, String> {
-    let line = tokio::time::timeout(LOOPBACK_IO_TIMEOUT, read_request_line(stream))
+    let line = tokio::time::timeout(LOOPBACK_IO_TIMEOUT, read_request_line(stream, "bot"))
         .await
         .map_err(|_| "bot loopback request timed out".to_owned())??;
     let req: BotLoopbackRequest =
@@ -618,7 +618,10 @@ async fn handle_connection(hub: &BotSessionHub, stream: &mut TcpStream) -> Resul
     hub.execute(&caller_id, req.action).await
 }
 
-async fn read_request_line(stream: &mut TcpStream) -> Result<String, String> {
+pub(super) async fn read_request_line(
+    stream: &mut TcpStream,
+    label: &str,
+) -> Result<String, String> {
     let mut reader = BufReader::new(stream).take(MAX_LOOPBACK_FRAME + 1);
     let mut buf = Vec::new();
     let n = reader
@@ -626,15 +629,15 @@ async fn read_request_line(stream: &mut TcpStream) -> Result<String, String> {
         .await
         .map_err(|e| e.to_string())?;
     if n == 0 {
-        return Err("empty bot loopback request".into());
+        return Err(format!("empty {label} loopback request"));
     }
     if buf.len() as u64 > MAX_LOOPBACK_FRAME {
-        return Err("bot loopback request exceeds 1 MiB".into());
+        return Err(format!("{label} loopback request exceeds 1 MiB"));
     }
-    String::from_utf8(buf).map_err(|e| format!("invalid UTF-8 in bot request: {e}"))
+    String::from_utf8(buf).map_err(|e| format!("invalid UTF-8 in {label} request: {e}"))
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub(super) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
@@ -645,7 +648,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-fn generate_secret_token(seed: u64) -> Result<String, String> {
+pub(super) fn generate_secret_token(seed: u64) -> Result<String, String> {
     let bytes = random_32_bytes(seed)?;
     let mut out = String::with_capacity(64);
     for byte in bytes {
@@ -681,7 +684,7 @@ fn random_32_bytes(seed: u64) -> Result<[u8; 32], String> {
     Ok(hasher.finalize().into())
 }
 
-fn validate_session_filename_id(session_id: &str) -> Result<(), String> {
+pub(super) fn validate_session_filename_id(session_id: &str) -> Result<(), String> {
     let bad = session_id.is_empty()
         || session_id == "."
         || session_id == ".."
@@ -719,7 +722,7 @@ fn write_credential_atomic(
     Ok(target)
 }
 
-fn reject_if_symlink(path: &Path) -> Result<(), String> {
+pub(super) fn reject_if_symlink(path: &Path) -> Result<(), String> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => {
             Err(format!("refusing to overwrite symlink {}", path.display()))
@@ -730,7 +733,7 @@ fn reject_if_symlink(path: &Path) -> Result<(), String> {
     }
 }
 
-fn write_private_temp(tmp: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(super) fn write_private_temp(tmp: &Path, bytes: &[u8]) -> Result<(), String> {
     remove_file_quietly(tmp);
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
@@ -756,17 +759,17 @@ fn write_private_temp(tmp: &Path, bytes: &[u8]) -> Result<(), String> {
         })
 }
 
-fn remove_file_quietly(path: &Path) {
+pub(super) fn remove_file_quietly(path: &Path) {
     let _ = fs::remove_file(path);
 }
 
 #[cfg(feature = "workspace")]
-fn resolve_bot(home: &Path, cwd: &Path) -> Option<BotRecord> {
+pub(super) fn resolve_bot(home: &Path, cwd: &Path) -> Option<BotRecord> {
     tiechui_workspace::bot_for_cwd(home, cwd)
 }
 
 #[cfg(not(feature = "workspace"))]
-fn resolve_bot(_home: &Path, _cwd: &Path) -> Option<BotRecord> {
+pub(super) fn resolve_bot(_home: &Path, _cwd: &Path) -> Option<BotRecord> {
     None
 }
 

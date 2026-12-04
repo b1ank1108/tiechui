@@ -171,6 +171,7 @@ struct EnvironmentStage {
     inbox: Inbox,
     prompts: Arc<Prompts>,
     bot_host: Option<crate::bot::BotHostRef>,
+    task_host: Option<crate::task_cli::TaskHostRef>,
     bot_session_file: std::sync::Mutex<Option<PathBuf>>,
 }
 
@@ -357,6 +358,7 @@ async fn resolve_environment(
         inbox,
         prompts,
         bot_host: options.bot_host.clone(),
+        task_host: options.task_host.clone(),
         bot_session_file: std::sync::Mutex::new(None),
     })
 }
@@ -543,6 +545,9 @@ fn register_builtin_modules(
     };
     if env.bot_host.is_some() {
         crate::bot::register_bot_approval_interceptor(registry);
+    }
+    if env.task_host.is_some() {
+        crate::task_cli::register_task_approval_interceptor(registry);
     }
     let ptc = tiechui_module_ptc::PtcModule::for_home(&env.home);
     let modules: [&dyn Module; 13] = [
@@ -996,6 +1001,24 @@ fn attach_bot_tools(env: &EnvironmentStage, registry: &mut Registry) -> Result<(
     Ok(())
 }
 
+fn attach_task_tools(
+    env: &EnvironmentStage,
+    registry: &mut Registry,
+    is_bot: bool,
+) -> Result<(), Failure> {
+    if let Some(host_ref) = &env.task_host {
+        crate::task_cli::register_native_task_tools(
+            registry,
+            host_ref.0.clone(),
+            env.home.clone(),
+            env.cwd.clone(),
+            is_bot,
+        )
+        .map_err(runtime_error)?;
+    }
+    Ok(())
+}
+
 async fn register_bot_context_provider(
     env: &EnvironmentStage,
     registry: &mut Registry,
@@ -1005,6 +1028,7 @@ async fn register_bot_context_provider(
     #[cfg(not(feature = "workspace"))]
     {
         let _ = warnings;
+        attach_task_tools(env, registry, false)?;
         Ok(())
     }
     #[cfg(feature = "workspace")]
@@ -1015,6 +1039,8 @@ async fn register_bot_context_provider(
         })
         .await
         .map_err(runtime_error)?;
+        let is_bot = matches!(loaded, Ok(Some(_)));
+        attach_task_tools(env, registry, is_bot)?;
         match loaded {
             Ok(Some(ctx)) => {
                 registry.register_context_provider(Arc::new(BotContextProvider {

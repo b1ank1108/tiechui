@@ -14,6 +14,17 @@
         }
       ]
     },
+    "bots": {
+      "default": null,
+      "anyOf": [
+        {
+          "$ref": "#/definitions/BotsConfig"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "compaction": {
       "default": null,
       "anyOf": [
@@ -207,6 +218,18 @@
       "enum": [
         "auto"
       ]
+    },
+    "BotsConfig": {
+      "description": "User configuration only: host-wide Bot controls.",
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "description": "Enable Bot runtime operations on this execution host (default: true).",
+          "default": true,
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
     },
     "CompactionConfig": {
       "type": "object",

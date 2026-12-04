@@ -72,6 +72,7 @@ pub(crate) struct Options {
     pub mode: Option<String>,
     pub approval: Option<String>,
     pub bot_host: Option<crate::bot::BotHostRef>,
+    pub task_host: Option<crate::task_cli::TaskHostRef>,
 }
 
 impl Options {
@@ -92,6 +93,7 @@ impl Options {
             },
             approval: get("approval"),
             bot_host: None,
+            task_host: None,
         }
     }
 }

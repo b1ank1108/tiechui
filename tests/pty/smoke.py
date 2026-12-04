@@ -27,6 +27,9 @@ ROOT = Path(__file__).resolve().parents[2]
 
 BIN = Path(os.environ.get("TIECHUI_BIN", ROOT / "target/debug/chui")).resolve()
 ESC = "\x1b"
+SGR_BOLD = 1
+SGR_REVERSE = 2
+FOLLOW_NOISE = ("Back to bottom", "New activity", "↓ Bottom", "esc latest", "pgup/pgdn")
 
 
 class Screen:
@@ -40,6 +43,8 @@ class Screen:
         self.alt_scroll_initial = alt_scroll_initial
         self.columns, self.rows = columns, rows
         self.cells = self.blank()
+        self.attrs = self.blank(0)
+        self.sgr = 0
         self.row = self.col = 0
         self.saved = None
         self.updating = False
@@ -48,17 +53,18 @@ class Screen:
         self.replies = []
         self.queries = set()
 
-    def blank(self):
-        return [[" "] * self.columns for _ in range(self.rows)]
+    def blank(self, fill=" "):
+        return [[fill] * self.columns for _ in range(self.rows)]
 
     def resize(self, columns, rows):
-        def fit(cells):
-            return [(line[:columns] + [" "] * columns)[:columns] for line in
-                    (cells[:rows] + [[" "] * columns for _ in range(rows)])[:rows]]
-        self.cells = fit(self.cells)
+        def fit(grid, fill):
+            return [(line[:columns] + [fill] * columns)[:columns] for line in
+                    (grid[:rows] + [[fill] * columns for _ in range(rows)])[:rows]]
+        self.cells = fit(self.cells, " ")
+        self.attrs = fit(self.attrs, 0)
         if self.saved:
-            cells, row, col = self.saved
-            self.saved = (fit(cells), min(row, rows - 1), min(col, columns - 1))
+            cells, attrs, row, col = self.saved
+            self.saved = (fit(cells, " "), fit(attrs, 0), min(row, rows - 1), min(col, columns - 1))
         self.columns, self.rows = columns, rows
         self.row, self.col = min(self.row, rows - 1), min(self.col, columns - 1)
 
@@ -67,7 +73,37 @@ class Screen:
         if self.row == self.rows:
             self.cells.pop(0)
             self.cells.append([" "] * self.columns)
+            self.attrs.pop(0)
+            self.attrs.append([0] * self.columns)
             self.row -= 1
+
+    def apply_sgr(self, params):
+        raw = params.split(";") if params else ["0"]
+        index = 0
+        while index < len(raw):
+            token = raw[index]
+            if not token:
+                code = 0
+            elif token.isdigit():
+                code = int(token)
+            else:
+                index += 1
+                continue
+            if code in (38, 48, 58) and index + 1 < len(raw) and raw[index + 1].isdigit():
+                sub = int(raw[index + 1])
+                index += 3 if sub == 5 else 5 if sub == 2 else 2
+                continue
+            if code == 0:
+                self.sgr = 0
+            elif code == 1:
+                self.sgr |= SGR_BOLD
+            elif code == 7:
+                self.sgr |= SGR_REVERSE
+            elif code == 22:
+                self.sgr &= ~SGR_BOLD
+            elif code == 27:
+                self.sgr &= ~SGR_REVERSE
+            index += 1
 
     def csi(self, params, final):
         if params == "?" and final == "u":
@@ -86,13 +122,15 @@ class Screen:
                 self.updating = final == "h"
             if params == "?1049":
                 if final == "h" and self.saved is None:
-                    self.saved = (self.cells, self.row, self.col)
-                    self.cells, self.row, self.col = self.blank(), 0, 0
+                    self.saved = (self.cells, self.attrs, self.row, self.col)
+                    self.cells, self.attrs, self.row, self.col = self.blank(), self.blank(0), 0, 0
                 elif final == "l" and self.saved is not None:
-                    self.cells, self.row, self.col = self.saved
+                    self.cells, self.attrs, self.row, self.col = self.saved
                     self.saved = None
             return
         elif final == "m":
+            if not params.startswith((">", "<", "=")):
+                self.apply_sgr(params)
             return
         elif not params.startswith((">", "<", "=")):
             values = [int(p or 0) for p in params.split(";") if p.isdigit() or not p]
@@ -112,16 +150,19 @@ class Screen:
             elif final == "J":
                 if mode == 2:
                     self.cells = self.blank()
+                    self.attrs = self.blank(0)
                 elif mode in (0, 1):
                     for row in range(self.rows):
                         for col in range(self.columns):
                             if ((row, col) >= (self.row, self.col) if mode == 0 else
                                     (row, col) <= (self.row, self.col)):
                                 self.cells[row][col] = " "
+                                self.attrs[row][col] = 0
             elif final == "K":
                 start, end = ((0, self.columns) if mode == 2 else
                               (0, self.col + 1) if mode == 1 else (self.col, self.columns))
                 self.cells[self.row][start:end] = [" "] * (end - start)
+                self.attrs[self.row][start:end] = [0] * (end - start)
             self.row = max(0, min(self.row, self.rows - 1))
             self.col = max(0, min(self.col, self.columns - 1))
 
@@ -169,8 +210,10 @@ class Screen:
                     self.col = 0
                     self.newline()
                 self.cells[self.row][self.col] = char
+                self.attrs[self.row][self.col] = self.sgr
                 if width == 2:
                     self.cells[self.row][self.col + 1] = ""
+                    self.attrs[self.row][self.col + 1] = self.sgr
                 self.col += width
 
     def text(self):
@@ -265,12 +308,17 @@ class Mock:
 
 
 class Session:
-    def __init__(self, fixture, *args, alt_scroll_initial=None):
+    def __init__(self, fixture, *args, columns=100, rows=32, alt_scroll_initial=None):
         self.fixture = fixture
-        self.screen = Screen(background=fixture.background, alt_scroll_initial=alt_scroll_initial)
+        self.screen = Screen(
+            columns=columns,
+            rows=rows,
+            background=fixture.background,
+            alt_scroll_initial=alt_scroll_initial,
+        )
         self.master, slave = pty.openpty()
         self.original_termios = termios.tcgetattr(slave)
-        self.resize(100, 32)
+        self.resize(columns, rows)
         self.process = subprocess.Popen([str(BIN), *args], cwd=fixture.cwd, env=fixture.env,
                                         stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
         os.close(slave)
@@ -313,6 +361,18 @@ class Session:
             if self.process.poll() is not None:
                 break
         self.check(False, "Timed out waiting for %r (absent=%r)" % (expected, absent))
+
+    def wait_until(self, predicate, message, timeout=10):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            self.pump()
+            if not self.screen.updating:
+                result = predicate()
+                if result:
+                    return result
+            if self.process.poll() is not None:
+                break
+        self.check(False, "Timed out waiting for " + message)
 
     def draft(self, text):
         self.send(ESC + "[200~" + text + ESC + "[201~")
@@ -376,8 +436,14 @@ class Fixture:
                                       '{id = "%s", context_window = 10000, max_output = 512}' % model
                                       for model in self.mock.models)), encoding="utf-8")
 
-    def start(self, *args, alt_scroll_initial=None):
-        session = Session(self, *args, alt_scroll_initial=alt_scroll_initial)
+    def start(self, *args, columns=100, rows=32, alt_scroll_initial=None):
+        session = Session(
+            self,
+            *args,
+            columns=columns,
+            rows=rows,
+            alt_scroll_initial=alt_scroll_initial,
+        )
         session.wait("── Resume ──" if "--resume" in args else "alpha")
         return session
 
@@ -413,6 +479,30 @@ def startup(f):
     s.exit()
 
 
+def mouse_click(s, row, col):
+    s.send(f"\x1b[<0;{col + 1};{row + 1}M\x1b[<0;{col + 1};{row + 1}m")
+
+
+def mouse_double_click(s, row, col):
+    mouse_click(s, row, col)
+    s.pump(0.05)
+    mouse_click(s, row, col)
+
+
+def wait_pill(s, pill):
+    start = (s.screen.columns - len(pill)) // 2
+    end = start + len(pill)
+
+    def match():
+        for row in range(s.screen.rows - 1, -1, -1):
+            line = "".join(s.screen.cells[row])
+            if line[start:end] == pill and not line[:start].strip() and not line[end:].strip():
+                return (row, start, end)
+        return None
+
+    return s.wait_until(match, "centered pill %r at width %d" % (pill, s.screen.columns))
+
+
 def fullscreen(f):
     s = Session(f)
     s.screen.feed(b"SHELL_HISTORY\r\n")
@@ -425,14 +515,108 @@ def fullscreen(f):
     s.wait("preserved draft")
     composer_row = s.screen.row
     s.send("\x1b[5~")
-    s.wait("esc latest", absent="FULL_HOLD")
+    pill_row, _, _ = wait_pill(s, " ↓ Back to bottom · esc ")
+    s.check("FULL_HOLD" not in s.screen.text(), "PageUp did not scroll away from bottom")
+    s.check("FULL_ROW_" in "".join(s.screen.cells[pill_row - 1]),
+            "Back to bottom pill is not on the transcript bottom row")
     s.check(s.screen.row == composer_row, "Scrolling moved the composer")
+    s.send(ESC)
+    s.wait("FULL_HOLD", absent="Back to bottom")
+    s.check("preserved draft" in s.screen.text(), "Esc back to bottom cleared draft")
+    s.check("Conversation interrupted" not in s.screen.text(),
+            "Esc back to bottom interrupted the running turn")
+
+    s.send("\x1b[5~")
+    wait_pill(s, " ↓ Back to bottom · esc ")
     before = s.screen.text().splitlines()[:20]
     f.mock.replies[0].release.set()
-    s.pump(0.4)
+    wait_pill(s, " New activity · ↓ Back to bottom · esc ")
     s.check(s.screen.text().splitlines()[:20] == before, "New output moved the paused transcript")
-    s.send("\x1b")
-    s.wait("FULL_DONE")
+    for columns, expected in [
+        (80, " New activity · ↓ Back to bottom · esc "),
+        (30, " New activity · ↓ Bottom "),
+        (16, " New · ↓ Bottom "),
+        (100, " New activity · ↓ Back to bottom · esc "),
+    ]:
+        s.resize(columns, 32)
+        wait_pill(s, expected)
+        s.check(s.screen.saved is not None, "Resize left fullscreen mode")
+
+    pill_row, start, end = wait_pill(s, " New activity · ↓ Back to bottom · esc ")
+    hover_mask = SGR_REVERSE | SGR_BOLD
+    s.send(f"\x1b[<35;{start};{pill_row + 1}M")
+    s.wait_until(lambda: (s.screen.attrs[pill_row][start + 2] & hover_mask) == 0,
+                 "unhovered pill style")
+    s.send(f"\x1b[<35;{start + 3};{pill_row + 1}M")
+    s.wait_until(lambda: (s.screen.attrs[pill_row][start + 2] & hover_mask) == hover_mask,
+                 "hovered pill reverse+bold style")
+    s.send(f"\x1b[<35;{start};{pill_row + 1}M")
+    s.wait_until(lambda: (s.screen.attrs[pill_row][start + 2] & hover_mask) == 0,
+                 "cleared hover style")
+
+    s.send(f"\x1b[<0;{start + 3};{pill_row + 1}M")
+    s.send(f"\x1b[<32;{end + 3};{pill_row + 1}M")
+    s.send(f"\x1b[<0;{end + 3};{pill_row + 1}m")
+    s.pump(0.15)
+    s.check("FULL_DONE" not in s.screen.text() and "New activity · ↓ Back to bottom · esc" in s.screen.text(),
+            "Drag-out release on pill jumped to bottom")
+
+    s.send("\x03")
+    s.wait("New activity · ↓ Back to bottom · esc", absent="preserved draft")
+    s.send("/")
+    s.wait("/resume")
+    s.check("Back to bottom" not in s.screen.text() and "New activity" not in s.screen.text(),
+            "Slash menu did not hide follow pill")
+    mouse_click(s, pill_row, start + 2)
+    s.pump(0.15)
+    s.check("FULL_DONE" not in s.screen.text(), "Click on hidden pill under slash menu jumped to bottom")
+    s.send(ESC)
+    s.pump(0.05)
+    s.send("\x7f")
+    pill_row, start, _ = wait_pill(s, " New activity · ↓ Back to bottom · esc ")
+
+    mouse_click(s, pill_row, start + 2)
+    s.wait("FULL_DONE", absent="Back to bottom")
+    s.send("\x1b[5~")
+    wait_pill(s, " ↓ Back to bottom · esc ")
+    s.check("New activity" not in s.screen.text(), "Clicking pill did not clear New activity")
+
+    s.send("?")
+    s.wait("pgup / pgdn")
+    s.wait("alt+< / alt+>")
+    s.check("FULL_DONE" not in s.screen.text(), "Opening help jumped to bottom")
+    s.send(ESC)
+    s.wait("↓ Back to bottom · esc", absent="alt+< / alt+>")
+    s.check("FULL_DONE" not in s.screen.text(), "First Esc from help also jumped to bottom")
+    s.draft("preserved draft")
+    s.wait("preserved draft")
+    s.send(ESC)
+    s.wait("FULL_DONE", absent="Back to bottom")
+    s.wait("preserved draft")
+
+    for top_seq, bottom_seq in [("\x1b<", "\x1b>"), ("\x1b[44;4u", "\x1b[46;4u"), ("\x1b[1;5H", "\x1b[1;5F")]:
+        s.send(top_seq)
+        s.wait("FULL_ROW_00", absent="FULL_DONE")
+        wait_pill(s, " ↓ Back to bottom · esc ")
+        s.check("› preserved draft" in s.screen.text(), "Top jump leaked into draft")
+        s.send(bottom_seq)
+        s.wait("FULL_DONE", absent="Back to bottom")
+        s.check("› preserved draft" in s.screen.text(), "Bottom jump leaked into draft")
+
+    s.send("\x03")
+    s.wait("FULL_DONE", absent="preserved draft")
+    s.send("\x1b[5~")
+    wait_pill(s, " ↓ Back to bottom · esc ")
+    for noop in ("\t", "\x1b\r", "\x1b[13;3u"):
+        s.send(noop)
+        s.pump(0.1)
+        s.check("FULL_DONE" not in s.screen.text() and "↓ Back to bottom · esc" in s.screen.text(),
+                "Empty composer key %r unexpectedly jumped to bottom" % (noop,))
+    s.send("\r")
+    s.wait("FULL_DONE", absent="Back to bottom")
+    s.check(len(f.mock.requests) == 1, "Empty Enter back-to-bottom sent a request")
+
+    s.draft("preserved draft")
     s.wait("preserved draft")
     for columns, rows in [(40, 18), (100, 32)]:
         s.resize(columns, rows)
@@ -458,6 +642,17 @@ def fullscreen(f):
     s.exit()
     s.check("SHELL_HISTORY" in s.screen.text(), "Exit destroyed the shell history")
     s.check("FULL_DONE" not in s.screen.text(), "Fullscreen output leaked into the shell")
+
+    narrow = f.start("--resume")
+    narrow.send("\r")
+    narrow.wait("FULL_DONE", absent="── Resume ──")
+    narrow.send("\x1b[5~")
+    wait_pill(narrow, " ↓ Back to bottom · esc ")
+    for columns, expected in [(12, " ↓ Bottom "), (8, " ↓ ")]:
+        narrow.resize(columns, 32)
+        wait_pill(narrow, expected)
+        narrow.check(narrow.screen.saved is not None, "Narrow resize left fullscreen mode")
+    narrow.exit()
 
 
 def inline(f):
@@ -782,6 +977,7 @@ def selection_copy_config(f):
     s.send(ESC)
     s.pump(0.1)
     s.command("/new", "New session started")
+    s.wait("Tiechui  v", absent="COPY_CONFIG_TEXT")
     s.command("new copy session", "COPY_NEW_TEXT")
     mouse_copy(s, "COPY_NEW_TEXT")
     s.send(ESC)
@@ -819,6 +1015,16 @@ def assert_scroll_rows(s, text, lo, hi):
         pos = nxt
 
 
+def assert_no_follow_text(s, text, context):
+    for forbidden in FOLLOW_NOISE:
+        s.check(forbidden not in text, "Follow text %r leaked into %s" % (forbidden, context))
+
+
+def visible_scroll_rows(s):
+    return [(r, "".join(cells).rstrip()) for r, cells in enumerate(s.screen.cells)
+            if "SCROLL_ROW_" in "".join(cells)]
+
+
 def selection_scroll(f):
     s = f.start()
     s.command("long scroll reply", "SCROLL_ROW_59_END")
@@ -832,10 +1038,11 @@ def selection_scroll(f):
     for _ in range(10):
         s.send(f"\x1b[<64;{end_col59};{row59 + 1}M")
         s.pump(0.04)
-    s.wait("esc latest")
+    s.wait("SCROLL_ROW_", absent="SCROLL_ROW_59_END")
     s.pump(0.25)
     s.check("SCROLL_ROW_59_END" not in s.screen.text(),
             "Bottom-row wheel scroll auto-scrolled back to bottom")
+    assert_no_follow_text(s, s.screen.text(), "screen during wheel drag selection")
     s.check(b"\x1b]52;" not in s.raw[start:], "Wheel drag emitted OSC 52 before release")
     row_top, col_top = next(
         (r, "".join(cells).index("SCROLL_ROW_"))
@@ -849,13 +1056,14 @@ def selection_scroll(f):
     copies = copied_texts(s, start)
     s.check(len(copies) == 1, "Expected 1 OSC 52 copy after wheel drag, got %d" % len(copies))
     assert_scroll_rows(s, copies[0], top_idx, 59)
-    s.check("esc latest" not in copies[0] and "pgup/pgdn" not in copies[0],
-            "Scroll hint leaked into wheel drag copy")
+    assert_no_follow_text(s, copies[0], "wheel drag copy")
 
+    during_sel = visible_scroll_rows(s)
     s.send(ESC)
-    s.pump(0.05)
+    wait_pill(s, " ↓ Back to bottom · esc ")
+    s.check(visible_scroll_rows(s) == during_sel, "Showing follow pill after clearing selection shifted rows")
     s.send(ESC)
-    s.wait("SCROLL_ROW_59_END", absent="esc latest")
+    s.wait("SCROLL_ROW_59_END", absent="Back to bottom")
 
     row59, col59 = find_cell(s, "SCROLL_ROW_59_END")
     start = len(s.raw)
@@ -863,21 +1071,24 @@ def selection_scroll(f):
     s.pump(0.05)
     s.send("\x1b[<32;1;1M")
     s.wait("SCROLL_ROW_00_END")
+    assert_no_follow_text(s, s.screen.text(), "screen during top auto-scroll selection")
     s.check(b"\x1b]52;" not in s.raw[start:], "Top edge auto-scroll emitted OSC 52 before release")
     s.send("\x1b[<0;1;1m")
     s.pump(0.15)
     copies = copied_texts(s, start)
     s.check(len(copies) == 1, "Expected 1 OSC 52 copy after top auto-scroll, got %d" % len(copies))
     assert_scroll_rows(s, copies[0], 0, 59)
-    s.check("esc latest" not in copies[0], "Scroll hint leaked into top auto-scroll copy")
+    assert_no_follow_text(s, copies[0], "top auto-scroll copy")
 
     s.send(ESC)
     s.wait("SCROLL_ROW_00_END")
-    s.wait("esc latest")
+    wait_pill(s, " ↓ Back to bottom · esc ")
+    before_sel = visible_scroll_rows(s)
     row01, col01 = find_cell(s, "SCROLL_ROW_01_END")
     start = len(s.raw)
     s.send(f"\x1b[<0;{col01 + 1};{row01 + 1}M")
-    s.pump(0.05)
+    s.wait("SCROLL_ROW_00_END", absent="Back to bottom")
+    s.check(visible_scroll_rows(s) == before_sel, "Hiding follow pill on selection press shifted rows")
     s.send(f"\x1b[<32;5;{s.screen.rows - 1}M")
     s.wait("SCROLL_ROW_59_END")
     s.check(b"\x1b]52;" not in s.raw[start:], "Bottom edge auto-scroll emitted OSC 52 before release")
@@ -886,8 +1097,8 @@ def selection_scroll(f):
     copies = copied_texts(s, start)
     s.check(len(copies) == 1, "Expected 1 OSC 52 copy after bottom auto-scroll, got %d" % len(copies))
     assert_scroll_rows(s, copies[0], 1, 59)
-    s.check("esc latest" not in copies[0] and "alpha" not in copies[0],
-            "Bottom chrome/hint leaked into bottom auto-scroll copy")
+    assert_no_follow_text(s, copies[0], "bottom auto-scroll copy")
+    s.check("alpha" not in copies[0], "Bottom chrome leaked into bottom auto-scroll copy")
 
     s.send(ESC)
     s.pump(0.05)
@@ -897,6 +1108,11 @@ def selection_scroll(f):
     s.send(f"\x1b[<0;{col56 + 1 + len('SCROLL_ROW_56_END')};{row56 + 1}m")
     s.wait("chars to clipboard")
     after_release = len(s.raw)
+    s.send("\x1b<")
+    s.wait("SCROLL_ROW_00_END")
+    assert_no_follow_text(s, s.screen.text(), "screen during selection Alt+<")
+    s.send("\x1b>")
+    s.wait("SCROLL_ROW_59_END")
     for seq in ["\x1b[<64;10;10M", "\x1b[<65;10;10M", "\x1b[5~", "\x1b[6~", "\x1b[1;5F", "\x1b[1;5H"]:
         s.send(seq)
         s.pump(0.1)
@@ -913,12 +1129,12 @@ def selection_scroll(f):
     s.check(copies[0].startswith("SCROLL_ROW_02_END") and copies[0].endswith("SCROLL_ROW_56_END"),
             "Shift+Click extension bounds mismatch: " + repr(copies[0]))
     assert_scroll_rows(s, copies[0], 2, 56)
-    s.check("esc latest" not in copies[0], "Scroll hint leaked into Shift+Click copy")
+    assert_no_follow_text(s, copies[0], "Shift+Click copy")
 
     s.send(ESC)
     s.pump(0.05)
     s.send(ESC)
-    s.wait("SCROLL_ROW_59_END", absent="esc latest")
+    s.wait("SCROLL_ROW_59_END", absent="Back to bottom")
     s.send("\x0f")
     s.wait("T R A N S C R I P T")
     s.wait("SCROLL_ROW_59_END")
@@ -1113,47 +1329,145 @@ def theme(f):
     s.exit()
 
 
+def resume_list_row(s, title):
+    for row, cells in enumerate(s.screen.cells):
+        left = "".join(cells).split("│", 1)[0].lstrip()
+        if left.startswith("› "):
+            left = left[2:]
+        if left.startswith(title):
+            return row
+    return None
+
+
+def resume_order(s, first, second):
+    a, b = resume_list_row(s, first), resume_list_row(s, second)
+    return a is not None and b is not None and a < b
+
+
 def resume(f):
     alias = f.root / "linked-work"
     alias.symlink_to(f.cwd, target_is_directory=True)
+    other = f.root / "other-proj"
+    other.mkdir()
     f.cli("exec", "--cwd", str(alias), "RESUME_ALPHA")
+    alpha_id = json.loads(next(f.home.rglob("*.jsonl")).read_text().splitlines()[0])["id"]
     f.cli("exec", "RESUME_BETA")
+    f.cli("exec", "--cwd", str(other), "OTHER_FOLDER_PROMPT")
+    f.cli("exec", "--cwd", str(alias), "--resume", alpha_id, "ALPHA_SECOND_PROMPT")
     before = {p: p.read_bytes() for p in f.home.rglob("*.jsonl")}
-    s = f.start("--cwd", str(alias), "--resume")
+
+    s = f.start("--cwd", str(alias), "--resume", columns=114, rows=30)
     s.check(any(json.loads(data.splitlines()[0])["cwd"] == str(alias) for data in before.values()),
             "Session header lost the lexical cwd")
     s.wait("RESUME_ALPHA")
     s.wait("RESUME_BETA")
-    s.send("ALPHA")
-    s.wait("RESUME_ALPHA", absent="RESUME_BETA")
+    s.wait("2 turns")
+    s.wait("1. RESUME_ALPHA")
+    s.wait("2. ALPHA_SECOND_PROMPT")
+    s.wait("• ALPHA_HISTORY")
+    s.wait("ctrl+t to view full conversation")
+
+    text = s.screen.text()
+    s.check("●" not in text and "○" not in text, "Legacy radio bullets appeared in /resume")
+    s.check("creat..." not in text and "creat…" not in text, "Truncated created label appeared in /resume")
+    s.check("ALPHA_TURN1_LINE_00" not in text, "Right pane showed older turn body instead of latest reply summary")
+    search_row, search_col = find_cell(s, "type to filter…")
+    s.check(all((s.screen.attrs[search_row][search_col + i] & SGR_REVERSE) == 0
+                for i in range(len("type to filter…"))),
+            "Empty search placeholder had reversed cursor highlight")
+
+    header_line = "".join(s.screen.cells[1]).rstrip()
+    s.check(header_line.endswith("Scope This folder  All    Sort Updated  Created") and len(header_line) == 112,
+            "Unexpected /resume toolbar margin: %r" % (header_line,))
+    r_alpha = resume_list_row(s, "RESUME_ALPHA")
+    r_beta = resume_list_row(s, "RESUME_BETA")
+    s.check(r_alpha is not None and r_beta == r_alpha + 1,
+            "Left session list is not compact single-line: alpha=%r beta=%r" % (r_alpha, r_beta))
+    alpha_line = "".join(s.screen.cells[r_alpha])
+    bar_col = alpha_line.index("│")
+    s.check(bar_col == 114 * 42 // 100 and alpha_line[:bar_col].endswith("now  ")
+            and alpha_line[bar_col:].startswith("│  "),
+            "Unexpected split/right-alignment on list row: %r" % (alpha_line,))
+
+    mouse_click(s, r_beta, 8)
+    s.wait("› RESUME_BETA")
+    s.wait("1. RESUME_BETA")
+    s.wait("• BETA_HISTORY")
     s.wait("1 turn")
-    s.wait("ALPHA_HISTORY")
+
+    this_col = header_line.index("This folder")
+    all_col = header_line.index("All")
+    updated_col = header_line.index("Updated")
+    created_col = header_line.index("Created")
+
+    mouse_click(s, 1, all_col)
+    s.wait("all folders")
+    s.wait("OTHER_FOLDER_PROMPT")
+    s.wait("other-proj")
+
+    mouse_click(s, 1, this_col)
+    s.wait("linked-work", absent="OTHER_FOLDER_PROMPT")
+
+    mouse_click(s, 1, created_col)
+    s.wait_until(lambda: resume_order(s, "RESUME_BETA", "RESUME_ALPHA"), "Created sort order")
+    s.check((s.screen.attrs[1][created_col] & SGR_BOLD) != 0
+            and (s.screen.attrs[1][updated_col] & SGR_BOLD) == 0,
+            "Created sort option was not highlighted bold")
+
+    mouse_click(s, 1, updated_col)
+    s.wait_until(lambda: resume_order(s, "RESUME_ALPHA", "RESUME_BETA"), "Updated sort order")
+
+    s.send(f"\x1b[<64;10;{r_alpha + 1}M")
+    s.wait("› RESUME_ALPHA")
+    s.wait("• ALPHA_HISTORY")
+
+    old_beta_row = resume_list_row(s, "RESUME_BETA")
     s.send("\x14")
     s.wait("── Transcript ·")
-    s.wait("ALPHA_HISTORY")
+    s.wait("ALPHA_TURN1_LINE_00")
+    s.wait("1 / ")
+    mouse_click(s, 1, all_col)
+    mouse_double_click(s, old_beta_row, 8)
+    s.pump(0.15)
+    s.check("── Transcript ·" in s.screen.text(), "Clicking old hit coords misfired inside Ctrl+T view")
+    s.send("\x1b[<65;10;6M")
+    s.wait("4 / ")
+    mouse_copy(s, "ALPHA_TURN1_LINE_05")
+    s.send(ESC)
+    s.pump(0.1)
+    s.check("── Transcript ·" in s.screen.text(), "First Esc closed Ctrl+T instead of clearing selection")
     s.send(ESC)
     s.wait("── Resume ──")
+    s.check("linked-work" in "".join(s.screen.cells[0]) and "OTHER_FOLDER_PROMPT" not in s.screen.text(),
+            "Old toolbar click inside Ctrl+T changed scope")
+    s.check("› RESUME_ALPHA" in s.screen.text() and "ALPHA_HISTORY" in s.screen.text(),
+            "Old list click inside Ctrl+T changed selection")
+
+    s.send("ALPHA")
+    s.wait("RESUME_ALPHA", absent="RESUME_BETA")
     s.send(ESC)
     s.wait("RESUME_BETA")
     s.send(ESC)
     s.wait("alpha", absent="── Resume ──")
     s.wait("linked-work")
     s.check(all(p.read_bytes() == data for p, data in before.items()), "Browsing modified old history")
+
     s.command("/resume", "── Resume ──")
-    s.send("ALPHA")
-    s.wait("RESUME_ALPHA", absent="RESUME_BETA")
-    s.send("\r")
+    s.wait("RESUME_ALPHA")
+    s.wait("RESUME_BETA")
+    mouse_double_click(s, resume_list_row(s, "RESUME_ALPHA"), 8)
     s.wait("ALPHA_HISTORY", absent="── Resume ──")
     s.wait("linked-work")
     s.command("continue resumed", "RESUMED_DONE")
     s.check("ALPHA_HISTORY" in json.dumps(f.mock.requests[-1]["messages"]), "Resumed history absent from request")
     s.exit()
-    startup = f.start("--resume")
-    startup.send("BETA")
-    startup.wait("RESUME_BETA", absent="RESUME_ALPHA")
-    startup.send("\r")
+
+    startup = f.start("--resume", columns=114, rows=30)
+    startup.wait("RESUME_ALPHA")
+    startup.wait("RESUME_BETA")
+    mouse_double_click(startup, resume_list_row(startup, "RESUME_BETA"), 8)
     startup.wait("BETA_HISTORY", absent="── Resume ──")
-    startup.check(len(f.mock.requests) == 3, "Picker made a provider request")
+    startup.check(len(f.mock.requests) == 5, "Picker made a provider request")
     startup.exit()
 
 
@@ -1889,7 +2203,7 @@ def wheel_progress(f):
     before_up = len(s.raw)
     started = time.monotonic()
     s.send("\x1b[<64;20;10M" * 20)
-    s.wait("esc latest", absent="BURST_ROW_89", timeout=3)
+    s.wait("Back to bottom", absent="BURST_ROW_89", timeout=3)
     s.pump(0.15)
     elapsed_up = time.monotonic() - started
     frames_up = s.raw[before_up:].count(b"\x1b[?2026h")
@@ -1898,7 +2212,7 @@ def wheel_progress(f):
     s.check("BURST_ROW_25" in s.screen.text(), "20 wheel-up burst did not scroll ~60 rows")
 
     s.send("\x1b[<65;20;10M" * 25)
-    s.wait("BURST_ROW_89", absent="esc latest", timeout=3)
+    s.wait("BURST_ROW_89", absent="Back to bottom", timeout=3)
 
     s.command("run progress", "PROGRESS_DONE")
     s.wait("Progress 100%", absent="Progress 10%")
@@ -2157,7 +2471,13 @@ CASES = {
         Reply("M2_COMPLETE"),
     ]),
     "theme": (theme, lambda: [Reply("```rs\nlet value = 42;\n```\n\nTHEME_HISTORY")]),
-    "resume": (resume, lambda: [Reply("ALPHA_HISTORY"), Reply("BETA_HISTORY"), Reply("RESUMED_DONE")]),
+    "resume": (resume, lambda: [
+        Reply("\n".join("ALPHA_TURN1_LINE_%02d" % n for n in range(30))),
+        Reply("BETA_HISTORY"),
+        Reply("OTHER_HISTORY"),
+        Reply("ALPHA_HISTORY"),
+        Reply("RESUMED_DONE"),
+    ]),
     "model": (model, lambda: [Reply("BETA_DONE"), Reply("ALPHA_DONE")]),
     "approval": (approval, lambda: [
         Reply(tools=[("bash", {"command": "printf approved > allowed.txt"})]),

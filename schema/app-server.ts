@@ -730,6 +730,44 @@ export type PostCreateResult = { status: PostCreateStatus, command?: string | nu
 
 export type PostCreateStatus = "none" | "succeeded" | "failed" | "skipped_untrusted";
 
+export type ProjectTask = { id: string, number: number, project_path: string, order: number, title: string, description: string, status: ProjectTaskStatus, priority: ProjectTaskPriority, labels: Array<string>, steps: Array<ProjectTaskStep>, linked_sessions: Array<ProjectTaskLinkedSession>, created_by: ProjectTaskCreator, source: ProjectTaskSource, external_ref: ProjectTaskExternalRef | null, created_at: number, updated_at: number, };
+
+export type ProjectTaskCreateParams = { project_path: string, title: string, description?: string, status?: ProjectTaskStatus, priority?: ProjectTaskPriority, labels?: Array<string>, steps?: Array<ProjectTaskStepInput>, created_by?: ProjectTaskCreator, linked_sessions?: Array<ProjectTaskLinkedSession>, };
+
+export type ProjectTaskCreator = { "kind": "user" } | { "kind": "agent", session_id: ThreadId, runtime: string, };
+
+export type ProjectTaskDeleteParams = { project_path: string, task_id: string, };
+
+export type ProjectTaskDeleteResult = { project_path: string, task_id: string, number: number, };
+
+export type ProjectTaskExternalRef = { provider: string, external_id: string, url?: string, };
+
+export type ProjectTaskGetParams = { project_path: string, task_id?: string, number?: number, };
+
+export type ProjectTaskLinkSessionParams = { project_path: string, task_id: string, session_id: ThreadId, worktree_path?: string, branch?: string, advance_to_in_progress?: boolean, };
+
+export type ProjectTaskLinkedSession = { session_id: ThreadId, worktree_path?: string, branch?: string, };
+
+export type ProjectTaskListParams = { project_path?: string, project_paths?: Array<string>, };
+
+export type ProjectTaskPriority = "none" | "low" | "medium" | "high" | "urgent";
+
+export type ProjectTaskReorderParams = { project_path: string, status: ProjectTaskStatus, task_ids: Array<string>, };
+
+export type ProjectTaskSource = "local";
+
+export type ProjectTaskStatus = "todo" | "in_progress" | "in_review" | "done" | "canceled";
+
+export type ProjectTaskStep = { id: string, title: string, done: boolean, };
+
+export type ProjectTaskStepInput = { id?: string, title: string, done?: boolean, };
+
+export type ProjectTaskUnlinkSessionParams = { project_path: string, task_id: string, session_id: ThreadId, };
+
+export type ProjectTaskUpdateParams = { project_path: string, task_id: string, title?: string, description?: string, status?: ProjectTaskStatus, priority?: ProjectTaskPriority, labels?: Array<string>, steps?: Array<ProjectTaskStepInput>, };
+
+export type ProjectTasksChanged = { project_path: string, tasks: Array<ProjectTask>, };
+
 export type PromptDeleteParams = { cwd: string | null, path: string, };
 
 export type PromptEntry = { name: string, description: string, argument_hint: string | null, 
@@ -1262,6 +1300,46 @@ export type UploadWriteParams = { transfer_id: string,
 data: string, };
 
 export type UploadWriteResult = { bytes_written: number, };
+
+export type UsageDailyPoint = { date: string, tokens: UsageTokens, sessions: number, turns: number, cost_usd: number | null, by_model: { [key in string]: number }, };
+
+export type UsageHeatmapDay = { date: string, total_tokens: number, sessions: number, turns: number, cost_usd: number | null, 
+/**
+ * Intensity bucket (`0..=4`) relative to the 42-day peak day.
+ */
+level: 0 | 1 | 2 | 3 | 4, is_peak: boolean, };
+
+export type UsageModelBreakdown = { model: string, tokens: UsageTokens, sessions: number, turns: number, cache_reuse_rate: number | null, overview_cache_ratio: number | null, cost_usd: number | null, unpriced: boolean, share: number, };
+
+export type UsageProjectBreakdown = { id: string, name: string, kind: UsageProjectKind, avatar?: string | null, tokens: UsageTokens, sessions: number, turns: number, cache_reuse_rate: number | null, overview_cache_ratio: number | null, cost_usd: number | null, has_unpriced: boolean, share: number, };
+
+export type UsageProjectKind = "project" | "bot" | "external";
+
+export type UsageQueryParams = { source: UsageSource, scope: UsageScope, range: UsageRange, };
+
+export type UsageRange = "7d" | "30d" | "90d" | "all";
+
+export type UsageRecentSession = { id: string, session_id: string | null, session_path: string | null, title: string, 
+/**
+ * Unix milliseconds of the most recent turn in range.
+ */
+timestamp: number, project_name: string, project_kind: UsageProjectKind, bot_avatar?: string | null, source: UsageRecordSource, external_cli: boolean, model: string, turns: number, tokens: UsageTokens, cache_reuse_rate: number | null, cost_usd: number | null, unpriced: boolean, };
+
+export type UsageRecordSource = "tiechui" | "claude" | "codex" | "agy";
+
+export type UsageScope = "tiechui" | "all";
+
+export type UsageSnapshot = { source: UsageSource, scope: UsageScope, range: UsageRange, 
+/**
+ * Unix milliseconds when the underlying disk scan completed.
+ */
+scanned_at: number, top_models: Array<string>, summary: UsageSummary, daily: Array<UsageDailyPoint>, heatmap: Array<UsageHeatmapDay>, by_model: Array<UsageModelBreakdown>, by_project: Array<UsageProjectBreakdown>, recent_sessions: Array<UsageRecentSession>, };
+
+export type UsageSource = "all" | "tiechui" | "claude" | "codex" | "agy";
+
+export type UsageSummary = { tokens: UsageTokens, sessions: number, turns: number, active_days: number, zero_cache_read_turns: number, cache_reuse_rate: number | null, overview_cache_ratio: number | null, zero_cache_read_rate: number | null, cost_usd: number | null, priced_models: number, unpriced_models: Array<string>, };
+
+export type UsageTokens = { input: number, output: number, cache_read: number, cache_write: number, reasoning: number, total: number, };
 
 export type Version = "2.0";
 

@@ -5489,3 +5489,259 @@ for line in sys.stdin:
         "live session MCP registry must match final on-disk config after concurrent save/delete"
     );
 }
+
+#[tokio::test]
+async fn usage_snapshot_and_refresh_work_over_app_server_stdio() {
+    use tiechui_model::{ModelId, Usage};
+    use tiechui_protocol::app::{APP_PROTOCOL_VERSION, InitializeResult};
+    use tiechui_protocol::usage::{UsageRange, UsageScope, UsageSnapshot, UsageSource};
+    use tiechui_session::{Entry, EntryKind, FORMAT_VERSION, Header, ModelRef};
+
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let cwd = root.path().join("work");
+    let claude_dir = root.path().join("claude-cfg");
+    let codex_dir = root.path().join("codex-home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&cwd).unwrap();
+
+    let now = tiechui_session::now_ms();
+    let ts_recent = now - 60_000;
+    let iso_recent = {
+        let secs = (ts_recent / 1_000) as i64;
+        let millis = ts_recent % 1_000;
+        let date = tiechui_cli::usage::LocalDate::from_days_since_epoch(secs.div_euclid(86_400));
+        let rem = secs.rem_euclid(86_400);
+        format!(
+            "{date}T{:02}:{:02}:{:02}.{millis:03}Z",
+            rem / 3_600,
+            (rem % 3_600) / 60,
+            rem % 60
+        )
+    };
+
+    let sess_dir = tiechui_session::session_dir(&home, &cwd).unwrap();
+    std::fs::create_dir_all(&sess_dir).unwrap();
+    let header = Header {
+        format_version: FORMAT_VERSION,
+        id: "sess-e2e-claude".into(),
+        cwd: cwd.canonicalize().unwrap(),
+        created_at: ts_recent,
+        parent_session: None,
+        runtime: Some("claude".into()),
+    };
+    let rt_entry = Entry {
+        id: "rt1".into(),
+        parent_id: None,
+        timestamp: ts_recent,
+        kind: EntryKind::Custom {
+            kind: "runtime.thread".into(),
+            data: json!({ "id": "claude-linked-e2e", "turn_end": true }),
+        },
+    };
+    let u_entry = Entry {
+        id: "u1".into(),
+        parent_id: Some("rt1".into()),
+        timestamp: ts_recent + 100,
+        kind: EntryKind::Usage {
+            usage: Usage {
+                input: 1_000,
+                output: 300,
+                cache_read: 4_000,
+                cache_write: 500,
+                ..Usage::default()
+            },
+            model: Some(ModelRef {
+                provider: "claude".into(),
+                model: ModelId("claude-sonnet-4-5".into()),
+            }),
+            request_id: None,
+            prefix: None,
+            tail_tokens: None,
+        },
+    };
+    std::fs::write(
+        sess_dir.join("sess-e2e-claude.jsonl"),
+        format!(
+            "{}\n{}\n{}\n",
+            serde_json::to_string(&header).unwrap(),
+            serde_json::to_string(&rt_entry).unwrap(),
+            serde_json::to_string(&u_entry).unwrap()
+        ),
+    )
+    .unwrap();
+
+    let claude_proj = claude_dir.join("projects/work");
+    std::fs::create_dir_all(&claude_proj).unwrap();
+    std::fs::write(
+        claude_proj.join("claude-linked-e2e.jsonl"),
+        format!(
+            "{}\n",
+            json!({
+                "type": "assistant",
+                "sessionId": "claude-linked-e2e",
+                "timestamp": iso_recent,
+                "cwd": cwd,
+                "requestId": "req-linked",
+                "message": {
+                    "id": "msg-linked",
+                    "model": "claude-sonnet-4-5-20250929",
+                    "usage": {
+                        "input_tokens": 1_000,
+                        "output_tokens": 300,
+                        "cache_read_input_tokens": 4_000,
+                        "cache_creation_input_tokens": 500
+                    }
+                }
+            })
+        ),
+    )
+    .unwrap();
+
+    let codex_day = codex_dir.join("sessions/2026/12/03");
+    std::fs::create_dir_all(&codex_day).unwrap();
+    std::fs::write(
+        codex_day.join("rollout-ext-e2e.jsonl"),
+        format!(
+            "{}\n{}\n{}\n",
+            json!({
+                "timestamp": iso_recent,
+                "type": "session_meta",
+                "payload": { "id": "codex-ext-e2e", "cwd": cwd }
+            }),
+            json!({
+                "timestamp": iso_recent,
+                "type": "turn_context",
+                "payload": { "turn_id": "t-1", "model": "gpt-5.3-codex" }
+            }),
+            json!({
+                "timestamp": iso_recent,
+                "type": "event_msg",
+                "payload": {
+                    "type": "token_count",
+                    "info": {
+                        "total_token_usage": {
+                            "input_tokens": 7_000,
+                            "cached_input_tokens": 5_000,
+                            "output_tokens": 600,
+                            "reasoning_output_tokens": 100
+                        }
+                    }
+                }
+            })
+        ),
+    )
+    .unwrap();
+
+    let mut command = support::command();
+    command
+        .env("TIECHUI_HOME", &home)
+        .env("HOME", root.path())
+        .env("CLAUDE_CONFIG_DIR", &claude_dir)
+        .env("CODEX_HOME", &codex_dir)
+        .current_dir(&cwd)
+        .arg("app-server")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = command.spawn().unwrap();
+    let stdin = child.stdin.take().unwrap();
+    let lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut client = Client {
+        _child: child,
+        stdin,
+        lines,
+        next: 0,
+        events: Vec::new(),
+        notices: Vec::new(),
+    };
+
+    let init: InitializeResult = serde_json::from_value(
+        client
+            .ok("initialize", json!({ "protocol_version": 1 }))
+            .await,
+    )
+    .unwrap();
+    assert_eq!(init.protocol_version, APP_PROTOCOL_VERSION);
+
+    let tiechui_snap: UsageSnapshot = serde_json::from_value(
+        client
+            .ok(
+                "usage/snapshot",
+                json!({ "source": "all", "scope": "tiechui", "range": "30d" }),
+            )
+            .await,
+    )
+    .unwrap();
+    assert_eq!(tiechui_snap.source, UsageSource::All);
+    assert_eq!(tiechui_snap.scope, UsageScope::Tiechui);
+    assert_eq!(tiechui_snap.range, UsageRange::Days30);
+    assert_eq!(tiechui_snap.summary.sessions, 1);
+    assert_eq!(tiechui_snap.summary.tokens.input, 1_000);
+    assert!(home.join("state/usage-cache.json").is_file());
+
+    let all_snap: UsageSnapshot = serde_json::from_value(
+        client
+            .ok(
+                "usage/snapshot",
+                json!({ "source": "all", "scope": "all", "range": "30d" }),
+            )
+            .await,
+    )
+    .unwrap();
+    assert_eq!(all_snap.scanned_at, tiechui_snap.scanned_at);
+    assert_eq!(all_snap.summary.sessions, 2);
+    assert_eq!(all_snap.summary.tokens.input, 1_000 + 2_000);
+    assert_eq!(all_snap.summary.tokens.cache_read, 4_000 + 5_000);
+
+    let claude_transcripts = claude_dir.join("transcripts");
+    std::fs::create_dir_all(&claude_transcripts).unwrap();
+    std::fs::write(
+        claude_transcripts.join("claude-added-e2e.jsonl"),
+        format!(
+            "{}\n",
+            json!({
+                "type": "assistant",
+                "sessionId": "claude-added-e2e",
+                "timestamp": iso_recent,
+                "cwd": cwd,
+                "requestId": "req-added",
+                "message": {
+                    "id": "msg-added",
+                    "model": "claude-sonnet-4-5-20250929",
+                    "usage": {
+                        "input_tokens": 750,
+                        "output_tokens": 250,
+                        "cache_read_input_tokens": 1_500,
+                        "cache_creation_input_tokens": 0
+                    }
+                }
+            })
+        ),
+    )
+    .unwrap();
+
+    let cached_again: UsageSnapshot = serde_json::from_value(
+        client
+            .ok(
+                "usage/snapshot",
+                json!({ "source": "all", "scope": "all", "range": "30d" }),
+            )
+            .await,
+    )
+    .unwrap();
+    assert_eq!(cached_again.summary.sessions, 2);
+
+    let refreshed: UsageSnapshot = serde_json::from_value(
+        client
+            .ok(
+                "usage/refresh",
+                json!({ "source": "all", "scope": "all", "range": "30d" }),
+            )
+            .await,
+    )
+    .unwrap();
+    assert_eq!(refreshed.summary.sessions, 3);
+    assert_eq!(refreshed.summary.tokens.input, 1_000 + 2_000 + 750);
+    assert_eq!(refreshed.summary.tokens.output, 300 + 600 + 250);
+}

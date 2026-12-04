@@ -168,7 +168,7 @@ pub(crate) fn path_key(path: &Path) -> PathBuf {
     }
 }
 
-pub(crate) fn paths_equal(a: &Path, b: &Path) -> bool {
+pub fn paths_equal(a: &Path, b: &Path) -> bool {
     #[cfg(windows)]
     {
         normalize_windows_path_key(&a.to_string_lossy())

@@ -60,8 +60,29 @@ impl EnvHook {
         Self(Arc::new(f))
     }
 
-    fn resolve(&self, id: &str, cwd: &std::path::Path) -> Result<Vec<(String, String)>, String> {
+    pub fn resolve(
+        &self,
+        id: &str,
+        cwd: &std::path::Path,
+    ) -> Result<Vec<(String, String)>, String> {
         (self.0)(id, cwd)
+    }
+
+    pub fn chain(self, next: Self) -> Self {
+        Self::new(move |id, cwd| {
+            let mut merged = self.resolve(id, cwd)?;
+            for (key, value) in next.resolve(id, cwd)? {
+                if let Some((_, existing)) = merged
+                    .iter_mut()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(&key))
+                {
+                    *existing = value;
+                } else {
+                    merged.push((key, value));
+                }
+            }
+            Ok(merged)
+        })
     }
 }
 
@@ -100,6 +121,13 @@ impl SessionConfig {
             #[cfg(test)]
             end_snapshot_delay: None,
         }
+    }
+
+    pub fn push_env_hook(&mut self, hook: EnvHook) {
+        self.env_hook = Some(match self.env_hook.take() {
+            Some(existing) => existing.chain(hook),
+            None => hook,
+        });
     }
 }
 
@@ -3894,5 +3922,46 @@ mod tests {
 
         h.shutdown.cancel();
         let _ = h.task.await;
+    }
+
+    #[test]
+    fn task_credential_env_hook_composes_multiple_hooks_without_overwriting() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = SessionConfig::new(
+            dir.path().to_path_buf(),
+            Open::New {
+                cwd: dir.path().to_path_buf(),
+            },
+        );
+        config.push_env_hook(EnvHook::new(|id, _| {
+            Ok(vec![(
+                crate::backend::BOT_SESSION_FILE_ENV.into(),
+                format!("/tmp/bot-session-{id}.json"),
+            )])
+        }));
+        config.push_env_hook(EnvHook::new(|id, _| {
+            Ok(vec![
+                (
+                    crate::backend::TASK_CREDENTIAL_ENV.into(),
+                    format!("/tmp/task-session-{id}.json"),
+                ),
+                (crate::backend::TASK_CHUI_ENV.into(), "/usr/bin/chui".into()),
+            ])
+        }));
+        let merged = resolve_start_env(config.env_hook.as_ref(), "sess-42", dir.path()).unwrap();
+        assert_eq!(
+            merged,
+            vec![
+                (
+                    crate::backend::BOT_SESSION_FILE_ENV.into(),
+                    "/tmp/bot-session-sess-42.json".into()
+                ),
+                (
+                    crate::backend::TASK_CREDENTIAL_ENV.into(),
+                    "/tmp/task-session-sess-42.json".into()
+                ),
+                (crate::backend::TASK_CHUI_ENV.into(), "/usr/bin/chui".into()),
+            ]
+        );
     }
 }

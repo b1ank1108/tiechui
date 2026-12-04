@@ -207,6 +207,13 @@ fn exact_hits_cover_all_seven_model_families() {
     check("qwq-plus", 131_072, 16_384, false, &[Some(R::High)]);
 
     check(
+        "glm-5.4",
+        1_000_000,
+        131_072,
+        true,
+        &[None, Some(R::Low), Some(R::High), Some(R::Max)],
+    );
+    check(
         "glm-5.3",
         1_000_000,
         128_000,

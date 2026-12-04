@@ -4,57 +4,57 @@ expression: "shots.join(\"\\n\\n\")"
 ---
 120x16 all=false
 ── Resume ──────────────────────────────────────────────────────────────────────────────────── /work/app · 3 sessions ──
-  Search  type to filter…                                        Scope ● This folder  ○ All    Sort ● Updated  ○ Created
+  Search  type to filter…                                              Scope This folder  All    Sort Updated  Created
 
-  › fix the login form                                    │ fix the login form
-    5m ago                                                │ /work/app · 1 turn · updated 5m ago · created 3d ago
-    write release notes                                   │ ────────────────────────────────────────────────────────────
-    2h ago                                                │ › fix the login form
-    resume 界面还要美化一下，现在有点乱，标题很长的时候…  │   ◦ Ran 1 command · Context compacted
-    5h ago                                                │ • Done: the form now checks the email.
-                                                          │
-                                                          │
-                                                          │
-                                                          │
-                                                          │
+  › fix the login form                    5m ago  │  fix the login form
+    write release notes                   2h ago  │  2 turns · updated 5m ago · created 3d ago
+    resume 界面还要美化一下，现在有点乱…  5h ago  │  ─────────────────────────────────────────────────────────────────
+                                                  │
+                                                  │  1. fix the login form
+                                                  │  2. add regression tests for empty passwords
+                                                  │
+                                                  │  • Done: the form now checks the email and tests pass.
+                                                  │
+                                                  │  ctrl+t to view full conversation
+                                                  │
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-  enter resume · tab scope/sort · ←→ toggle · ctrl+t transcript · esc back                                         1 / 3
+  enter resume · tab scope/sort · ←→ toggle · ctrl+t transcript · esc back                                       1 / 3
 
 120x16 all=true
 ── Resume ────────────────────────────────────────────────────────────────────────────────── all folders · 4 sessions ──
-  Search  type to filter…                                        Scope ○ This folder  ● All    Sort ● Updated  ○ Created
+  Search  type to filter…                                              Scope This folder  All    Sort Updated  Created
 
-  › tune the build                                        │ tune the build
-    site · 1m ago                                         │ /elsewhere/site · updated 1m ago · created 1m ago
-    fix the login form                                    │ ────────────────────────────────────────────────────────────
-    app · 5m ago                                          │ Loading conversation…
-    write release notes                                   │
-    app · 2h ago                                          │
-    resume 界面还要美化一下，现在有点乱，标题很长的时候…  │
-    app · 5h ago                                          │
-                                                          │
-                                                          │
-                                                          │
+  › tune the build                 site · 1m ago  │  tune the build
+    fix the login form              app · 5m ago  │  /elsewhere/site · updated 1m ago
+    write release notes             app · 2h ago  │  ─────────────────────────────────────────────────────────────────
+    resume 界面还要美化一下，现在…  app · 5h ago  │
+                                                  │  Loading conversation…
+                                                  │
+                                                  │
+                                                  │
+                                                  │
+                                                  │
+                                                  │
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-  enter resume · tab scope/sort · ←→ toggle · ctrl+t transcript · esc back                                         1 / 4
+  enter resume · tab scope/sort · ←→ toggle · ctrl+t transcript · esc back                                       1 / 4
 
 88x16 all=false
 ── Resume ──────────────────────────────────────────────────── /work/app · 3 sessions ──
-  Search  type to filter…        Scope ● This folder  ○ All    Sort ● Updated  ○ Created
+  Search  type to filter…              Scope This folder  All    Sort Updated  Created
 
   › fix the login form                                                          5m ago
     write release notes                                                         2h ago
     resume 界面还要美化一下，现在有点乱，标题很长的时候要按显示宽度截断         5h ago
 
-  ── Preview ──────────────────────────────────────────────── 1 turn · created 3d ago ──
-  › fix the login form
-    ◦ Ran 1 command · Context compacted
-  • Done: the form now checks the email.
+  ── Preview ───────────────────────────────────────────── 2 turns · created 3d ago ──
+  1. fix the login form
+  2. add regression tests for empty passwords
 
+  • Done: the form now checks the email and tests pass.
 
-
+  ctrl+t to view full conversation
 ────────────────────────────────────────────────────────────────────────────────────────
-  enter resume · tab scope/sort · ←→ toggle · ctrl+t transcript · esc back         1 / 3
+  enter resume · tab scope/sort · ←→ toggle · ctrl+t transcript · esc back       1 / 3
 
 40x9 all=false
 ── Resume ──── /work/app · 3 sessions ──
@@ -65,4 +65,4 @@ expression: "shots.join(\"\\n\\n\")"
     resume 界面还要美化一下，…  5h ago
 
 ────────────────────────────────────────
-  enter resume · esc back          1 / 3
+  enter resume · esc back        1 / 3
