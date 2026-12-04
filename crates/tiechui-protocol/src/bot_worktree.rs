@@ -171,6 +171,9 @@ fn default_true() -> bool {
 pub struct BotWorktreeAdoptParams {
     pub path: String,
     pub bot_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub goal: Option<String>,
     #[serde(default = "default_true")]
     #[cfg_attr(feature = "typescript", ts(optional, as = "Option<bool>"))]
     pub notify: bool,

@@ -238,7 +238,7 @@ export type BotSyncProjectsResult = { projects: Array<BotProjectEntry>, };
 
 export type BotUpdateParams = { bot_id: string, name?: string | null, avatar?: string | null, sidebar_order?: number | null, paused?: boolean, chat_session_id?: ThreadId | null, runtime?: string | null, model?: string | null, thinking?: ThinkingLevel | null, permission_mode?: string | null, };
 
-export type BotWorktreeAdoptParams = { path: string, bot_id: string, notify?: boolean, };
+export type BotWorktreeAdoptParams = { path: string, bot_id: string, goal?: string, notify?: boolean, };
 
 export type BotWorktreeAdoptResult = { path: string, bot_id: string, coordinator_session_id?: ThreadId, adopted: boolean, notified: boolean, };
 
