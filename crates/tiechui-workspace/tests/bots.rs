@@ -9,8 +9,9 @@ use tiechui_protocol::app::{
 };
 use tiechui_protocol::{ThinkingLevel, ThreadId};
 use tiechui_workspace::{
-    BotError, BotErrorKind, BotRegistry, MEMORY_PROMPT_MAX_LINES, bot_for_cwd, is_under_bots_root,
-    list_bots, load_bot_prompt_context,
+    BotError, BotErrorKind, BotRegistry, MEMORY_PROMPT_MAX_LINES, bot_for_cwd,
+    extract_memory_fact_lines, forget_bot_memory_fact, is_under_bots_root, list_bots,
+    load_bot_prompt_context, restore_missing_memory_facts, snapshot_bot_memory_facts,
 };
 
 #[test]
@@ -244,6 +245,7 @@ fn update_preserves_seed_files_keeps_slug_and_supports_clearing_optional_fields(
                 name: Some("Alpha Renamed".into()),
                 avatar: Some(None),
                 sidebar_order: Some(1),
+                paused: None,
                 defaults: BotSessionDefaults {
                     runtime: Some("chui".into()),
                     model: Some(None),
@@ -670,4 +672,80 @@ fn sync_bot_projects_writes_0600_filters_non_git_and_bot_dirs_and_injects_prompt
         )
         .is_err()
     );
+}
+
+#[test]
+fn bot_paused_first_run_and_memory_guard_behave_as_specified() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let chui_exe = temp.path().join("bin/chui");
+    let registry = BotRegistry::new(home.clone());
+
+    let bot = registry
+        .create(
+            &BotCreateParams {
+                name: "Memory Guard Bot".into(),
+                ..Default::default()
+            },
+            &chui_exe,
+        )
+        .unwrap();
+    assert!(!bot.paused);
+    assert!(bot.first_run);
+    let agents_before = fs::read_to_string(bot.path.join("AGENTS.md")).unwrap();
+    assert!(agents_before.contains("首次对话引导"), "{agents_before}");
+    assert!(agents_before.contains("bot memory forget --fact"), "{agents_before}");
+    assert!(agents_before.contains("--wait-note"), "{agents_before}");
+    assert!(agents_before.contains("--expected-version"), "{agents_before}");
+
+    let paused_bot = registry
+        .update(
+            &BotUpdateParams {
+                bot_id: bot.id.clone(),
+                paused: Some(true),
+                ..Default::default()
+            },
+            &chui_exe,
+        )
+        .unwrap();
+    assert!(paused_bot.paused);
+    assert!(paused_bot.first_run);
+
+    let after_first = registry
+        .mark_first_run_complete(&bot.id, &chui_exe)
+        .unwrap()
+        .expect("should flip first_run");
+    assert!(!after_first.first_run);
+    assert!(registry.mark_first_run_complete(&bot.id, &chui_exe).unwrap().is_none());
+    let agents_after = fs::read_to_string(bot.path.join("AGENTS.md")).unwrap();
+    assert!(!agents_after.contains("首次对话引导"), "{agents_after}");
+
+    let mem_path = bot.path.join("MEMORY.md");
+    fs::write(
+        &mem_path,
+        "# 长期记忆\n\n<!-- note -->\n- 默认使用 pnpm 构建\n- 发布前先跑 smoke 测试\n- 旧仓库已归档\n",
+    )
+    .unwrap();
+    let baseline = snapshot_bot_memory_facts(&bot.path);
+    assert_eq!(baseline.len(), 3);
+
+    // Explicit forget removes only the targeted fact.
+    let forgot = forget_bot_memory_fact(&bot.path, "旧仓库已归档").unwrap();
+    assert_eq!(forgot.removed, vec!["- 旧仓库已归档".to_owned()]);
+    assert_eq!(forgot.remaining_facts, 2);
+
+    // Simulate accidental model overwrite deleting "- 发布前先跑 smoke 测试".
+    fs::write(
+        &mem_path,
+        "# 长期记忆\n\n- 默认使用 pnpm 构建\n- 新增事实：端口用 5173\n",
+    )
+    .unwrap();
+    let restored = restore_missing_memory_facts(&bot.path, &baseline, &forgot.removed).unwrap();
+    assert_eq!(restored, vec!["- 发布前先跑 smoke 测试".to_owned()]);
+    let final_mem = fs::read_to_string(&mem_path).unwrap();
+    let final_facts = extract_memory_fact_lines(&final_mem);
+    assert!(final_facts.iter().any(|l| l.contains("默认使用 pnpm 构建")));
+    assert!(final_facts.iter().any(|l| l.contains("新增事实：端口用 5173")));
+    assert!(final_facts.iter().any(|l| l.contains("发布前先跑 smoke 测试")));
+    assert!(!final_facts.iter().any(|l| l.contains("旧仓库已归档")));
 }

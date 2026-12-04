@@ -135,6 +135,8 @@ pub struct Config {
     /// User configuration only.
     pub terminal: TerminalConfig,
     pub worktrees: WorktreesConfig,
+    /// User configuration only.
+    pub bots: BotsConfig,
     #[serde(skip)]
     #[schemars(skip)]
     pub mcp_origins: BTreeMap<String, PathBuf>,
@@ -691,6 +693,20 @@ pub struct WorktreesConfig {
     /// User configuration only: remove clean session worktrees whose sessions have all been deleted during `chui app-server` cleanup sweeps.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub auto_clean_on_session_delete: bool,
+}
+
+/// User configuration only: host-wide Bot controls.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct BotsConfig {
+    /// Enable Bot runtime operations on this execution host (default: true).
+    pub enabled: bool,
+}
+
+impl Default for BotsConfig {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

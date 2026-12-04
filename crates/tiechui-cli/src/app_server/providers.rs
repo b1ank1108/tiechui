@@ -265,11 +265,12 @@ fn values(config: tiechui_config::Config) -> ConfigValues {
         auto_clean_idle_days: config.worktrees.auto_clean_idle_days,
         auto_clean_on_session_delete: config.worktrees.auto_clean_on_session_delete,
         terminal_shell: config.terminal.shell,
+        bots_enabled: config.bots.enabled,
     }
 }
 
 /// Keys besides `model` and `thinking`, which null removes.
-const OPTIONAL: [&str; 10] = [
+const OPTIONAL: [&str; 11] = [
     "lightweight_model",
     "permissions.classifier_model",
     "network.proxy",
@@ -280,6 +281,7 @@ const OPTIONAL: [&str; 10] = [
     "terminal.shell",
     "worktrees.auto_clean_idle_days",
     "worktrees.auto_clean_on_session_delete",
+    "bots.enabled",
 ];
 
 const MODEL_KEYS: [&str; 3] = ["model", "lightweight_model", "permissions.classifier_model"];
@@ -377,7 +379,10 @@ fn save_scalar_preference(path: &Path, key: &str, value: Value) -> Result<(), St
             .ok_or_else(|| format!("{key} has the wrong type"))?;
         return save(number.into());
     }
-    if key == "worktrees.auto_clean_on_session_delete" {
+    if matches!(
+        key,
+        "worktrees.auto_clean_on_session_delete" | "bots.enabled"
+    ) {
         let enabled = value
             .as_bool()
             .ok_or_else(|| format!("{key} has the wrong type"))?;

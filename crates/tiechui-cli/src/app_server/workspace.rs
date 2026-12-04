@@ -75,6 +75,9 @@ pub(super) async fn dispatch(
     let home = server.home.clone();
     let workspace = server.workspace.clone();
     let method_owned = method.to_owned();
+    let write_target = (method == "fs/write")
+        .then(|| serde_json::from_value::<WriteParams>(params.clone()).ok())
+        .flatten();
     let reply = tokio::task::spawn_blocking(move || {
         handle(&home, &workspace, client_id, &method_owned, params)
     })
@@ -83,7 +86,32 @@ pub(super) async fn dispatch(
     if method == "worktree/remove" {
         server.prune_worktree_cleanup_cache();
     }
+    if let Some(written) = write_target {
+        notify_bot_file_written(server, &written.root, &written.path);
+    }
     Ok(reply)
+}
+
+fn notify_bot_file_written(server: &Server, root: &str, rel_path: &str) {
+    let Ok(root_path) = ws::root(root) else {
+        return;
+    };
+    let Some(bot) = ws::bot_for_cwd(&server.home, &root_path) else {
+        return;
+    };
+    let normalized = rel_path.trim().trim_start_matches("./").trim_start_matches('/');
+    if normalized.eq_ignore_ascii_case("SOUL.md") {
+        server
+            .bot_sessions
+            .mark_context_dirty(&bot.id, super::bot_sessions::BotContextChange::Soul);
+    } else if normalized.eq_ignore_ascii_case("MEMORY.md") {
+        server
+            .bot_sessions
+            .refresh_memory_baseline_for_bot(&bot.id, &bot.path);
+        server
+            .bot_sessions
+            .mark_context_dirty(&bot.id, super::bot_sessions::BotContextChange::Memory);
+    }
 }
 
 pub(super) fn sweep_worktrees(

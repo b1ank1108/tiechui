@@ -225,7 +225,9 @@ impl BotGroupEngine {
 #[cfg(feature = "workspace")]
 fn map_bot_err(error: BotError) -> rpc::Error {
     match error.kind {
-        BotErrorKind::InvalidInput | BotErrorKind::Conflict => invalid(error.message),
+        BotErrorKind::InvalidInput | BotErrorKind::Conflict | BotErrorKind::VersionConflict => {
+            invalid(error.message)
+        }
         BotErrorKind::Internal => internal(error.message),
     }
 }
@@ -459,6 +461,7 @@ fn create_room_members_for_bots(
 
 #[cfg(feature = "workspace")]
 async fn create(server: &Arc<Server>, params: Value) -> Reply {
+    super::bots::require_bots_enabled(server)?;
     let params: BotGroupCreateParams = parse(params)?;
     let _guard = server.bots_lock.lock().await;
     let home = server.home.clone();
@@ -792,6 +795,7 @@ pub(super) async fn on_bot_deleting(server: &Arc<Server>, bot_id: &str) -> Resul
 
 #[cfg(feature = "workspace")]
 async fn create_thread(server: &Arc<Server>, params: Value) -> Reply {
+    super::bots::require_bots_enabled(server)?;
     let params: BotGroupCreateThreadParams = parse(params)?;
     let group_mutex = server.bot_groups.group_mutex(&params.group_id);
     let _group_guard = group_mutex.lock().await;
@@ -1079,6 +1083,9 @@ fn prepare_send_in_group(
         let Some(bot) = bot_by_id.get(target_bot_id.as_str()).copied() else {
             continue;
         };
+        if bot.paused {
+            continue;
+        }
         let turn = build_queued_turn(engine, member, bot, msg_event_seq);
         jobs.push(QueuedTurnJob {
             group_id: group.id.clone(),
@@ -1161,6 +1168,7 @@ async fn parse_send_params(
 
 #[cfg(feature = "workspace")]
 async fn send(server: &Arc<Server>, params: Value) -> Reply {
+    super::bots::require_bots_enabled(server)?;
     let (params, text, has_image) =
         parse_send_params(params, server.shutdown.child_token()).await?;
     if server.shutdown.is_cancelled() {
@@ -2130,9 +2138,12 @@ fn resolve_allowed_handoffs(
     resolve_reply_handoffs(reply_text, speaker_bot_id, &named_members)
         .into_iter()
         .filter(|target| {
-            members_snapshot
-                .iter()
-                .any(|m| m.bot_id == target.bot_id && m.stopped_through_seq < eff_root_seq)
+            bot_by_id
+                .get(target.bot_id.as_str())
+                .is_some_and(|bot| !bot.paused)
+                && members_snapshot
+                    .iter()
+                    .any(|m| m.bot_id == target.bot_id && m.stopped_through_seq < eff_root_seq)
         })
         .collect()
 }

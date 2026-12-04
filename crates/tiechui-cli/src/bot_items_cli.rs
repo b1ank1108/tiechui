@@ -34,10 +34,14 @@ pub(crate) enum BotItemAction {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         status: Option<BotItemStatus>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        wait_note: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         question: Option<BotItemQuestionInput>,
     },
     Set {
         item: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_version: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         title: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -47,6 +51,8 @@ pub(crate) enum BotItemAction {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         status: Option<BotItemStatus>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        wait_note: Option<Option<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         close_note: Option<Option<String>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         question: Option<Option<BotItemQuestionInput>>,
@@ -54,6 +60,8 @@ pub(crate) enum BotItemAction {
     Comment {
         item: String,
         text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        files: Vec<String>,
     },
     Done {
         item: String,
@@ -158,7 +166,12 @@ fn build_add_cmd() -> Command {
                     .long("done-means")
                     .allow_hyphen_values(true),
             )
-            .arg(Arg::new("status").long("status")),
+            .arg(Arg::new("status").long("status"))
+            .arg(
+                Arg::new("wait_note")
+                    .long("wait-note")
+                    .allow_hyphen_values(true),
+            ),
     )
     .arg(json_flag())
 }
@@ -167,6 +180,11 @@ fn build_set_cmd() -> Command {
     attach_question_cli_args(
         Command::new("set")
             .arg(Arg::new("item").required(true))
+            .arg(
+                Arg::new("expected_version")
+                    .long("expected-version")
+                    .value_parser(clap::value_parser!(u64)),
+            )
             .arg(Arg::new("title").long("title").allow_hyphen_values(true))
             .arg(
                 Arg::new("description")
@@ -179,6 +197,11 @@ fn build_set_cmd() -> Command {
                     .allow_hyphen_values(true),
             )
             .arg(Arg::new("status").long("status"))
+            .arg(
+                Arg::new("wait_note")
+                    .long("wait-note")
+                    .allow_hyphen_values(true),
+            )
             .arg(Arg::new("reason").long("reason").allow_hyphen_values(true))
             .arg(Arg::new("note").long("note").allow_hyphen_values(true)),
     )
@@ -190,6 +213,12 @@ fn build_comment_cmd() -> Command {
         .arg(Arg::new("item").required(true))
         .arg(Arg::new("positional_text").allow_hyphen_values(true))
         .arg(Arg::new("text").long("text").allow_hyphen_values(true))
+        .arg(
+            Arg::new("file")
+                .long("file")
+                .action(ArgAction::Append)
+                .allow_hyphen_values(true),
+        )
         .arg(json_flag())
 }
 
@@ -255,11 +284,16 @@ fn dispatch_cli_subcommand(sub: &str, args: &ArgMatches) -> Result<BotItemAction
 }
 
 fn parse_comment_cli(args: &ArgMatches) -> Result<BotItemAction, String> {
+    let files = args
+        .get_many::<String>("file")
+        .map(|it| it.cloned().collect())
+        .unwrap_or_default();
     Ok(BotItemAction::Comment {
         item: req_str(args, "item")?,
         text: opt_str(args, "text")
             .or_else(|| opt_str(args, "positional_text"))
             .ok_or_else(|| "missing comment text".to_owned())?,
+        files,
     })
 }
 
@@ -322,16 +356,19 @@ fn parse_add_cli(args: &ArgMatches) -> Result<BotItemAction, String> {
         description: opt_str(args, "description"),
         done_means: opt_str(args, "done_means"),
         status,
+        wait_note: opt_str(args, "wait_note"),
         question,
     })
 }
 
 fn parse_set_cli(args: &ArgMatches) -> Result<BotItemAction, String> {
     let item = req_str(args, "item")?;
+    let expected_version = args.get_one::<u64>("expected_version").copied();
     let status = opt_str(args, "status")
         .as_deref()
         .map(parse_status_str)
         .transpose()?;
+    let wait_note = opt_str(args, "wait_note").map(|s| (!s.is_empty()).then_some(s));
     let close_note = opt_str(args, "reason")
         .or_else(|| opt_str(args, "note"))
         .map(|s| if s.is_empty() { None } else { Some(s) });
@@ -340,10 +377,12 @@ fn parse_set_cli(args: &ArgMatches) -> Result<BotItemAction, String> {
     let done_means = opt_str(args, "done_means").map(|s| (!s.is_empty()).then_some(s));
     Ok(BotItemAction::Set {
         item,
+        expected_version,
         title: opt_str(args, "title"),
         description,
         done_means,
         status,
+        wait_note,
         close_note,
         question,
     })
@@ -431,11 +470,12 @@ pub(crate) fn parse_status_str(raw: &str) -> Result<BotItemStatus, String> {
     match raw.trim() {
         "planned" => Ok(BotItemStatus::Planned),
         "working" | "in_progress" | "in-progress" => Ok(BotItemStatus::Working),
+        "waiting" => Ok(BotItemStatus::Waiting),
         "needs_you" | "needs-you" => Ok(BotItemStatus::NeedsYou),
         "done" => Ok(BotItemStatus::Done),
         "canceled" | "cancelled" => Ok(BotItemStatus::Canceled),
         other => Err(format!(
-            "invalid status '{other}' (expected planned|working|needs_you|done|canceled)"
+            "invalid status '{other}' (expected planned|working|waiting|needs_you|done|canceled)"
         )),
     }
 }
@@ -499,7 +539,16 @@ fn format_items_list(value: &Value) -> String {
 }
 
 fn format_item_summary_line(item: &BotItem) -> String {
-    let mut line = format!("#{} [{}] {}", item.number, item.status.as_str(), item.title);
+    let mut line = format!(
+        "#{} [{}] (v{}) {}",
+        item.number,
+        item.status.as_str(),
+        item.version,
+        item.title
+    );
+    if let Some(wait_note) = &item.wait_note {
+        line.push_str(&format!(" — 等待：{wait_note}"));
+    }
     if let Some(q) = &item.question {
         line.push_str(&format!(" ({} question(s) pending)", q.questions.len()));
     }
@@ -530,6 +579,9 @@ fn format_item_detail(value: &Value) -> String {
     }
     if let Some(done) = &item.done_means {
         lines.push(format!("done_means: {done}"));
+    }
+    if let Some(wait_note) = &item.wait_note {
+        lines.push(format!("wait_note: {wait_note}"));
     }
     if let Some(note) = &item.close_note {
         lines.push(format!("close_note: {note}"));
@@ -567,9 +619,15 @@ fn format_event_line(ev: &BotItemEvent) -> String {
         BotItemEventKind::QuestionAsked { question } => {
             format!("question_asked ({} question(s))", question.questions.len())
         }
-        BotItemEventKind::Commented { text, plain, .. } => {
+        BotItemEventKind::Commented {
+            text, plain, files, ..
+        } => {
             let tag = if *plain { "comment" } else { "answer" };
-            format!("{tag}: {text}")
+            if files.is_empty() {
+                format!("{tag}: {text}")
+            } else {
+                format!("{tag}: {text} [files: {}]", files.join(", "))
+            }
         }
         BotItemEventKind::Linked { link } => format!("linked {:?}:{}", link.kind, link.target),
         BotItemEventKind::Snoozed { snoozed_until } => format!("snoozed until {snoozed_until}"),
@@ -687,9 +745,22 @@ fn parse_item_tool_call(kind: ItemToolKind, args: &Value) -> Result<BotItemActio
 }
 
 fn parse_tool_comment(args: &Value) -> Result<BotItemAction, ToolError> {
+    let files = match args.get("files") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| ToolError("`files` entries must be strings".into()))
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+        Some(_) => return Err(ToolError("`files` must be an array of file paths".into())),
+    };
     Ok(BotItemAction::Comment {
         item: item_ref_field(args)?,
         text: req_tool_str(args, "text")?,
+        files,
     })
 }
 
@@ -756,16 +827,25 @@ fn parse_tool_add(args: &Value) -> Result<BotItemAction, ToolError> {
         description: opt_tool_str(args, "description"),
         done_means: opt_tool_str(args, "done_means"),
         status,
+        wait_note: opt_tool_str(args, "wait_note"),
         question,
     })
 }
 
 fn parse_tool_set(args: &Value) -> Result<BotItemAction, ToolError> {
+    let expected_version = match args.get("expected_version") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_u64()
+                .ok_or_else(|| ToolError("`expected_version` must be a non-negative integer".into()))?,
+        ),
+    };
     let status = opt_tool_str(args, "status")
         .as_deref()
         .map(parse_status_str)
         .transpose()
         .map_err(ToolError)?;
+    let wait_note = opt_nullable_str(args, "wait_note");
     let close_note =
         opt_nullable_str(args, "reason").or_else(|| opt_nullable_str(args, "close_note"));
     let question = match args.get("question") {
@@ -778,10 +858,12 @@ fn parse_tool_set(args: &Value) -> Result<BotItemAction, ToolError> {
     };
     Ok(BotItemAction::Set {
         item: item_ref_field(args)?,
+        expected_version,
         title: opt_tool_str(args, "title"),
         description: opt_nullable_str(args, "description"),
         done_means: opt_nullable_str(args, "done_means"),
         status,
+        wait_note,
         close_note,
         question,
     })
@@ -839,7 +921,7 @@ fn item_tool_specs() -> [(ItemToolKind, &'static str, &'static str, Value); 8] {
         (
             ItemToolKind::Add,
             "bot_item_add",
-            "Create a durable Bot item (planned | working | needs_you) to track multi-turn deliverables or structured decisions.",
+            "Create a durable Bot item (planned | working | waiting | needs_you) to track multi-turn deliverables, external waits, or structured decisions.",
             json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -848,7 +930,8 @@ fn item_tool_specs() -> [(ItemToolKind, &'static str, &'static str, Value); 8] {
                     "title": { "type": "string" },
                     "description": { "type": "string" },
                     "done_means": { "type": "string" },
-                    "status": { "type": "string", "enum": ["planned", "working", "needs_you"] },
+                    "status": { "type": "string", "enum": ["planned", "working", "waiting", "needs_you"] },
+                    "wait_note": { "type": "string" },
                     "question": q_schema.clone()
                 }
             }),
@@ -856,17 +939,19 @@ fn item_tool_specs() -> [(ItemToolKind, &'static str, &'static str, Value); 8] {
         (
             ItemToolKind::Set,
             "bot_item_set",
-            "Update an existing Bot item's title, description, done_means, status, or structured needs_you decision questions.",
+            "Update an existing Bot item's title, description, done_means, status, wait_note, or structured needs_you decision questions; optionally pass expected_version for optimistic concurrency.",
             json!({
                 "type": "object",
                 "additionalProperties": false,
                 "required": ["item"],
                 "properties": {
                     "item": item_ref.clone(),
+                    "expected_version": { "type": "integer", "minimum": 1 },
                     "title": { "type": "string" },
                     "description": { "type": ["string", "null"] },
                     "done_means": { "type": ["string", "null"] },
-                    "status": { "type": "string", "enum": ["planned", "working", "needs_you", "done", "canceled"] },
+                    "status": { "type": "string", "enum": ["planned", "working", "waiting", "needs_you", "done", "canceled"] },
+                    "wait_note": { "type": ["string", "null"] },
                     "reason": { "type": ["string", "null"] },
                     "close_note": { "type": ["string", "null"] },
                     "question": { "anyOf": [q_schema, { "type": "null" }] }
@@ -876,14 +961,19 @@ fn item_tool_specs() -> [(ItemToolKind, &'static str, &'static str, Value); 8] {
         (
             ItemToolKind::Comment,
             "bot_item_comment",
-            "Append a progress comment or summary to a Bot item without spamming the chat transcript.",
+            "Append a progress comment or summary to a Bot item without spamming the chat transcript, optionally attaching same-host file paths.",
             json!({
                 "type": "object",
                 "additionalProperties": false,
                 "required": ["item", "text"],
                 "properties": {
                     "item": item_ref.clone(),
-                    "text": { "type": "string" }
+                    "text": { "type": "string" },
+                    "files": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "maxItems": 20
+                    }
                 }
             }),
         ),
@@ -939,7 +1029,7 @@ fn item_tool_specs() -> [(ItemToolKind, &'static str, &'static str, Value); 8] {
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
-                    "status": { "type": "string", "enum": ["planned", "working", "needs_you", "done", "canceled"] },
+                    "status": { "type": "string", "enum": ["planned", "working", "waiting", "needs_you", "done", "canceled"] },
                     "all": { "type": "boolean" }
                 }
             }),
@@ -970,7 +1060,7 @@ impl ApprovalInterceptor for BotToolsApprovalInterceptor {
         call: &ToolCall,
         _: ToolContext,
     ) -> Result<Option<ApprovalVerdict>, ToolError> {
-        if call.name.starts_with("bot_item_") {
+        if call.name.starts_with("bot_item_") || call.name == "bot_memory_forget" {
             return Ok(Some(ApprovalVerdict::Allow));
         }
         Ok(None)
@@ -1416,7 +1506,7 @@ mod tests {
     fn cli_subcommands_parse_comment_done_and_cancel() {
         let (comment, _) = parse_cmd(&["item", "comment", "2", "已完成预热压测"]);
         assert!(
-            matches!(comment, BotItemAction::Comment { item, text } if item == "2" && text == "已完成预热压测")
+            matches!(comment, BotItemAction::Comment { item, text, files } if item == "2" && text == "已完成预热压测" && files.is_empty())
         );
 
         let (done, _) = parse_cmd(&["item", "done", "#2", "--note", "指标全部达标"]);

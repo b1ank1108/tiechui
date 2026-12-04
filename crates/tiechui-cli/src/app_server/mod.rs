@@ -2229,6 +2229,7 @@ impl Server {
             let _ = handle.task.await;
             return Err(internal("client disconnected"));
         }
+        self.bot_sessions.register_session_context(&thread, &live.cwd);
         let pump = tokio::spawn(self.clone().pump(
             thread.clone(),
             handle.events,
@@ -2256,6 +2257,9 @@ impl Server {
         loop {
             match events.recv().await {
                 Ok(event) => {
+                    #[cfg(feature = "workspace")]
+                    self.before_forward_bot_event(&thread, &live, &event.event)
+                        .await;
                     self.forward_event(&thread, &live.projection, &ready, event);
                     live.applied.notify_waiters();
                 }
@@ -2277,6 +2281,7 @@ impl Server {
             Err(error) => Some(error.to_string()),
         };
         live.revoke_bot_credential();
+        self.bot_sessions.unregister_session_context(&thread);
         if !live.shutdown.is_cancelled() {
             lock(&self.sessions).remove(&thread);
             self.notify(
@@ -2289,6 +2294,30 @@ impl Server {
         }
         live.applied.notify_waiters();
         self.touch();
+    }
+
+    #[cfg(feature = "workspace")]
+    async fn before_forward_bot_event(
+        self: &Arc<Self>,
+        thread: &ThreadId,
+        live: &Arc<Live>,
+        event: &EventKind,
+    ) {
+        match event {
+            EventKind::TurnStarted { .. } => {
+                let hub = self.bot_sessions.clone();
+                let tid = thread.clone();
+                let cwd = live.cwd.clone();
+                let _ = tokio::task::spawn_blocking(move || hub.begin_memory_turn(&tid, &cwd)).await;
+            }
+            EventKind::TurnCompleted { turn } => {
+                let hub = self.bot_sessions.clone();
+                let tid = thread.clone();
+                let _ = tokio::task::spawn_blocking(move || hub.finish_memory_turn(&tid)).await;
+                bots::maybe_complete_first_run(self, thread, &live.cwd, turn).await;
+            }
+            _ => {}
+        }
     }
 
     fn apply_resync(
@@ -2437,8 +2466,51 @@ impl Server {
 
     async fn submit(&self, thread: &ThreadId, op: Op) -> Result<SubmitResult, rpc::Error> {
         let (live, expected_epoch) = self.live_with_epoch(thread)?;
+        #[cfg(feature = "workspace")]
+        let op = self.prepare_bot_submission(thread, &live, op).await?;
         self.submit_with_normalizer(thread, live, expected_epoch, op, media::normalize_op)
             .await
+    }
+
+    #[cfg(feature = "workspace")]
+    async fn prepare_bot_submission(
+        &self,
+        thread: &ThreadId,
+        live: &Arc<Live>,
+        op: Op,
+    ) -> Result<Op, rpc::Error> {
+        let Op::UserInput {
+            mut content,
+            delivery,
+        } = op
+        else {
+            return Ok(op);
+        };
+        let home = self.home.clone();
+        let cwd = live.cwd.clone();
+        let is_bot_session =
+            tokio::task::spawn_blocking(move || tiechui_workspace::bot_for_cwd(&home, &cwd).is_some())
+                .await
+                .unwrap_or(false);
+        if !is_bot_session {
+            return Ok(Op::UserInput { content, delivery });
+        }
+        bots::require_bots_enabled(self)?;
+        if live.runtime != tiechui_protocol::DEFAULT_RUNTIME {
+            let hub = self.bot_sessions.clone();
+            let tid = thread.clone();
+            let cwd = live.cwd.clone();
+            if let Ok(Some(update_xml)) =
+                tokio::task::spawn_blocking(move || hub.take_context_update_for_cwd(&tid, &cwd))
+                    .await
+            {
+                content.insert(
+                    0,
+                    tiechui_protocol::InputContent::Text { text: update_xml },
+                );
+            }
+        }
+        Ok(Op::UserInput { content, delivery })
     }
 
     async fn submit_with_normalizer<F, Fut>(
@@ -2711,6 +2783,7 @@ impl Server {
         let archiving = params["key"] == "sessions.archive_after_days";
         let worktree_cleanup = method == "config/update" && worktree_cleanup_key(&params);
         let runtime_config = method == "config/update" && runtime_config_key(&params);
+        let bots_enabled_toggled = method == "config/update" && params["key"] == "bots.enabled";
         let reply = providers::handle(&self.home, method, params).await;
         if reply.is_ok() {
             if method == "providers/reload" {
@@ -2723,6 +2796,10 @@ impl Server {
             }
             if worktree_cleanup {
                 self.invalidate_and_wake_worktree_cleanup();
+            }
+            #[cfg(feature = "workspace")]
+            if bots_enabled_toggled {
+                let _ = bots::broadcast_bots_changed(self).await;
             }
         }
         reply

@@ -11,13 +11,13 @@ use serde_json::Value;
 use tiechui_model::{ModelId, ReasoningLevel};
 #[cfg(feature = "workspace")]
 use tiechui_protocol::app::{
-    BotCreateParams, BotDeleteParams, BotListParams, BotRecord, BotResetHomeParams,
-    BotResetHomeResult, BotSessionDefaults, BotUpdateParams, BotsChanged, LiveState,
-    SessionSummary,
+    BOTS_DISABLED_CODE, BotCreateParams, BotDeleteParams, BotListParams, BotRecord,
+    BotResetHomeParams, BotResetHomeResult, BotSessionDefaults, BotUpdateParams, BotsChanged,
+    LiveState, SessionSummary,
 };
 use tiechui_protocol::rpc;
 #[cfg(feature = "workspace")]
-use tiechui_protocol::{DEFAULT_RUNTIME, ThinkingLevel, ThreadId};
+use tiechui_protocol::{DEFAULT_RUNTIME, ThinkingLevel, ThreadId, Turn, TurnStatus};
 #[cfg(feature = "workspace")]
 use tiechui_session::{EntryKind, ModelRef, SessionStore, Summary};
 #[cfg(feature = "workspace")]
@@ -55,10 +55,29 @@ pub(super) async fn handle(server: &Arc<Server>, method: &str, params: Value) ->
 }
 
 #[cfg(feature = "workspace")]
+pub(super) fn bots_enabled_for_home(home: &Path) -> bool {
+    crate::setup::user_config(&home.join("config.toml"))
+        .map(|cfg| cfg.bots.enabled)
+        .unwrap_or(true)
+}
+
+#[cfg(feature = "workspace")]
+pub(super) fn require_bots_enabled(server: &Server) -> Result<(), rpc::Error> {
+    if !bots_enabled_for_home(&server.home) {
+        return Err(failure(
+            BOTS_DISABLED_CODE,
+            "当前主机已停用 Bot，请在「设置 → Bots」重新开启。",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "workspace")]
 pub(super) fn map_bot_err(error: tiechui_workspace::BotError) -> rpc::Error {
     match error.kind {
         tiechui_workspace::BotErrorKind::InvalidInput
-        | tiechui_workspace::BotErrorKind::Conflict => invalid(error.message),
+        | tiechui_workspace::BotErrorKind::Conflict
+        | tiechui_workspace::BotErrorKind::VersionConflict => invalid(error.message),
         tiechui_workspace::BotErrorKind::Internal => internal(error.message),
     }
 }
@@ -121,9 +140,68 @@ pub(super) fn validate_runtime_and_model(
 #[cfg(feature = "workspace")]
 pub(super) async fn broadcast_bots_changed(server: &Arc<Server>) -> Result<(), rpc::Error> {
     let ws = server.workspace.clone();
-    let bots = blocking(move |_| ws.bots().and_then(|b| b.list()).map_err(|e| e.message)).await?;
-    server.notify("bots/changed", BotsChanged { bots });
+    let home = server.home.clone();
+    let (bots, bots_enabled) = blocking(move |_| {
+        let bots = ws.bots().and_then(|b| b.list()).map_err(|e| e.message)?;
+        let bots_enabled = bots_enabled_for_home(&home);
+        Ok((bots, bots_enabled))
+    })
+    .await?;
+    server.notify(
+        "bots/changed",
+        BotsChanged {
+            bots,
+            bots_enabled,
+        },
+    );
     Ok(())
+}
+
+#[cfg(feature = "workspace")]
+pub(super) async fn maybe_complete_first_run(
+    server: &Arc<Server>,
+    thread: &ThreadId,
+    cwd: &Path,
+    turn: &Turn,
+) {
+    if turn.status != TurnStatus::Completed {
+        return;
+    }
+    let home = server.home.clone();
+    let cwd = cwd.to_path_buf();
+    let thread_id = thread.clone();
+    let ws = server.workspace.clone();
+    let exe = resolve_chui_exe();
+    let flipped = tokio::task::spawn_blocking(move || {
+        let Some(bot) = tiechui_workspace::bot_for_cwd(&home, &cwd) else {
+            return false;
+        };
+        if !bot.first_run {
+            return false;
+        }
+        let is_group_session = tiechui_workspace::BotGroupRegistry::new(home.clone())
+            .all_group_session_ids()
+            .ok()
+            .is_some_and(|ids| ids.contains(&thread_id));
+        if is_group_session {
+            return false;
+        }
+        let is_main = bot.chat_session_id.as_ref() == Some(&thread_id)
+            || bot.chat_session_id.is_none();
+        if !is_main {
+            return false;
+        }
+        ws.bots()
+            .and_then(|reg| reg.mark_first_run_complete(&bot.id, &exe))
+            .ok()
+            .flatten()
+            .is_some()
+    })
+    .await
+    .unwrap_or(false);
+    if flipped {
+        let _ = broadcast_bots_changed(server).await;
+    }
 }
 
 #[cfg(feature = "workspace")]
@@ -137,6 +215,7 @@ async fn list(server: &Server, params: Value) -> Reply {
 
 #[cfg(feature = "workspace")]
 async fn create(server: &Arc<Server>, params: Value) -> Reply {
+    require_bots_enabled(server)?;
     let params: BotCreateParams = parse(params)?;
     let _guard = server.bots_lock.lock().await;
     let effective_rt = params
@@ -188,6 +267,17 @@ async fn update(server: &Arc<Server>, params: Value) -> Reply {
     validate_update_target(server, &old_bot, &params)?;
     let exe = resolve_chui_exe();
     let updated = run_bot_op(server, move |bots| bots.update(&params, &exe)).await?;
+    let settings_changed = old_bot.name != updated.name
+        || old_bot.runtime != updated.runtime
+        || old_bot.model != updated.model
+        || old_bot.thinking != updated.thinking
+        || old_bot.permission_mode != updated.permission_mode;
+    if settings_changed {
+        server.bot_sessions.mark_context_dirty(
+            &updated.id,
+            super::bot_sessions::BotContextChange::Settings,
+        );
+    }
     let sessions_touched = sync_main_chat_titles(
         server,
         &updated.path,
@@ -327,6 +417,7 @@ fn resolve_reset_defaults(
 
 #[cfg(feature = "workspace")]
 async fn reset_home(server: &Arc<Server>, params: Value) -> Reply {
+    require_bots_enabled(server)?;
     let params: BotResetHomeParams = parse(params)?;
     let _guard = server.bots_lock.lock().await;
     let old_bot = load_bot(server, &params.bot_id).await?;
@@ -340,6 +431,7 @@ async fn reset_home(server: &Arc<Server>, params: Value) -> Reply {
         name: None,
         avatar: None,
         sidebar_order: None,
+        paused: None,
         defaults: BotSessionDefaults {
             runtime: Some(defaults.runtime),
             model: Some(defaults.model),
@@ -601,6 +693,7 @@ pub(super) async fn ensure_bot_main_chat(
         name: None,
         avatar: None,
         sidebar_order: None,
+        paused: None,
         defaults: BotSessionDefaults::default(),
         chat_session_id: Some(Some(main_id.clone())),
     };

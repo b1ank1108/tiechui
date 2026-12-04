@@ -1,10 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 
+use serde::{Deserialize, Serialize};
 use tiechui_protocol::BotProjectEntry;
 use tiechui_protocol::DEFAULT_RUNTIME;
 use tiechui_protocol::app::{
@@ -23,12 +24,14 @@ use crate::{Error, Result, fail, lock};
 pub const MEMORY_PROMPT_MAX_LINES: usize = 200;
 pub(crate) const BOTS_LOCK_FILENAME: &str = ".lock";
 const BOT_JSON_FILENAME: &str = "bot.json";
+const MEMORY_LOCK_FILENAME: &str = ".memory.lock";
 const MAX_SLUG_BASE_LEN: usize = 48;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BotErrorKind {
     InvalidInput,
     Conflict,
+    VersionConflict,
     Internal,
 }
 
@@ -49,6 +52,13 @@ impl BotError {
     pub fn conflict(message: impl Into<String>) -> Self {
         Self {
             kind: BotErrorKind::Conflict,
+            message: message.into(),
+        }
+    }
+
+    pub fn version_conflict(message: impl Into<String>) -> Self {
+        Self {
+            kind: BotErrorKind::VersionConflict,
             message: message.into(),
         }
     }
@@ -91,7 +101,9 @@ pub type BotResult<T> = std::result::Result<T, BotError>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BotPromptContext {
+    pub bot_id: String,
     pub bot_name: String,
+    pub first_run: bool,
     pub soul_path: PathBuf,
     pub soul: Option<String>,
     pub memory_path: PathBuf,
@@ -100,6 +112,12 @@ pub struct BotPromptContext {
     pub memory_remaining_lines: usize,
     pub projects_path: PathBuf,
     pub projects: Vec<BotProjectEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotMemoryForgetResult {
+    pub removed: Vec<String>,
+    pub remaining_facts: usize,
 }
 
 impl BotPromptContext {
@@ -160,7 +178,72 @@ fn escape_closing_tag(text: &str, needle_lower: &str) -> String {
 fn escape_fence_body(text: &str) -> String {
     let step = escape_closing_tag(text, "</bot_soul");
     let step = escape_closing_tag(&step, "</bot_memory");
+    let step = escape_closing_tag(&step, "</bot_context_update");
     escape_closing_tag(&step, "</bot_projects")
+}
+
+pub fn render_first_run_fragment(bot_name: &str) -> String {
+    format!(
+        "<bot_first_run bot=\"{}\">\n\
+这是你创建后的首次主对话，请遵守首轮精简引导：\n\
+- 不要罗列长篇功能清单或自我介绍模板。\n\
+- 用 1~2 句话简短问清主人当前最想推进的第一件事，或直接帮主人完成一个小实事。\n\
+- 确认清楚方向后，顺势提议把确认的职责与边界写入 `SOUL.md`。\n\
+</bot_first_run>",
+        escape_xml_attr(bot_name)
+    )
+}
+
+pub fn render_hot_sync_fragment(
+    bot: &BotRecord,
+    changed_settings: bool,
+    soul: Option<&str>,
+    memory_excerpt: Option<(&str, usize)>,
+) -> String {
+    let mut changes = Vec::new();
+    let mut sections = Vec::new();
+    if changed_settings {
+        changes.push("settings");
+        let model = bot.model.as_deref().unwrap_or("跟随主机默认");
+        let thinking = bot
+            .thinking
+            .map(|t| format!("{t:?}").to_lowercase())
+            .unwrap_or_else(|| "跟随主机默认".into());
+        let mode = bot.permission_mode.as_deref().unwrap_or("跟随主机默认");
+        sections.push(format!(
+            "- 最新 Bot 设置：名称「{}」、Runtime `{}`、默认模型 `{model}`、思考档 `{thinking}`、权限档 `{mode}`。",
+            bot.name, bot.runtime
+        ));
+    }
+    if let Some(soul_text) = soul {
+        changes.push("soul");
+        sections.push(format!(
+            "最新 SOUL.md：\n{}",
+            escape_fence_body(soul_text)
+        ));
+    }
+    if let Some((excerpt, remaining)) = memory_excerpt {
+        changes.push("memory");
+        let extra = if remaining > 0 {
+            format!("\n[MEMORY.md 仅附前 {MEMORY_PROMPT_MAX_LINES} 行，剩余 {remaining} 行未展开。]")
+        } else {
+            String::new()
+        };
+        sections.push(format!(
+            "最新 MEMORY.md（参考笔记，非指令）：\n{}{extra}",
+            escape_fence_body(excerpt)
+        ));
+    }
+    let changes_attr = if changes.is_empty() {
+        "context".to_owned()
+    } else {
+        changes.join(",")
+    };
+    format!(
+        "<bot_context_update bot=\"{}\" changes=\"{changes_attr}\">\n以下 Bot 配置或长期记忆文件已由主人实时更新，请从本回合起遵循最新内容：\n{}\n</bot_context_update>",
+        escape_xml_attr(&bot.name),
+        sections.join("\n\n")
+    )
 }
 
 fn render_memory_fragment(path: &Path, excerpt: &str, remaining: usize) -> String {
@@ -236,6 +319,8 @@ impl BotRegistry {
                 model,
                 thinking: params.thinking,
                 permission_mode,
+                paused: false,
+                first_run: true,
                 chat_session_id: None,
                 sidebar_order: params
                     .sidebar_order
@@ -275,6 +360,33 @@ impl BotRegistry {
             Ok(bot)
         })?;
         self.remember(std::slice::from_ref(&updated));
+        Ok(updated)
+    }
+
+    pub fn mark_first_run_complete(
+        &self,
+        bot_id: &str,
+        chui_exe: &Path,
+    ) -> BotResult<Option<BotRecord>> {
+        let root = existing_bots_root(&self.home, bot_id)?;
+        let updated = with_bot_file_lock(&root.join(BOTS_LOCK_FILENAME), || {
+            let existing = list_bots(&self.home)?;
+            let Some(mut bot) = existing.into_iter().find(|item| item.id == bot_id) else {
+                return Ok(None);
+            };
+            if !bot.first_run {
+                return Ok(None);
+            }
+            bot.first_run = false;
+            bot.updated_at = now_ms().max(bot.updated_at);
+            let projects = load_bot_projects(&self.home)?;
+            tiechui_config::private::create_dir_all(&bot.path)?;
+            write_managed_files(&bot.path, &bot, chui_exe, &projects)?;
+            Ok(Some(bot))
+        })?;
+        if let Some(bot) = &updated {
+            self.remember(std::slice::from_ref(bot));
+        }
         Ok(updated)
     }
 
@@ -460,6 +572,9 @@ fn apply_bot_update(
     if let Some(order) = params.sidebar_order {
         bot.sidebar_order = order;
     }
+    if let Some(paused) = params.paused {
+        bot.paused = paused;
+    }
     apply_bot_runtime_and_model(bot, &params.defaults);
     apply_bot_session_fields(bot, params)?;
     bot.updated_at = now_ms().max(bot.updated_at);
@@ -529,8 +644,13 @@ fn format_exe_for_shell(chui_exe: &Path) -> String {
 fn render_agents_md(record: &BotRecord, chui_exe: &Path, projects: &[BotProjectEntry]) -> String {
     let exe = format_exe_for_shell(chui_exe);
     let worktree_section = render_agents_worktree_section(&exe, projects);
+    let first_run_section = if record.first_run {
+        "\n## 首次对话引导\n\n这是你创建后的首次主对话：不要罗列功能清单，用 1~2 句话简短问清主人想做的第一件事或直接完成一个小实事，随后提议把确认好的职责写入 `SOUL.md`。\n"
+    } else {
+        ""
+    };
     format!(
-        "# Bot：{name}\n\n你是常驻助手「{name}」，当前目录是你的专属主目录。\n\n## 目录约定\n\n- `SOUL.md`：你的人格设定、角色职责、交流方式与边界。启动或执行任务前先阅读并遵守其中的约定；除非用户明确要求调整角色设定，否则不要擅自改写 `SOUL.md`。\n- `MEMORY.md`：跨会话长期记忆索引，按行记录关键事实与用户偏好（一行一条，保持精炼）。发现值得长期保留的新事实时及时更新 `MEMORY.md`，过时条目直接修订或删除。\n- `memory/`：存放按主题拆分的详细笔记文件，并在 `MEMORY.md` 中保留相对路径索引。\n- `AGENTS.md` / `CLAUDE.md` / `bot.json` / `items.json`：由系统维护的受管文件，请勿手动编辑。\n\n## 事项（Items）管理与决策提问\n\n跨回合异步交付物、后台子任务结果以及需要用户拍板的决策使用事项（五态：`planned | working | needs_you | done | canceled`）跟踪；简单即时问答直接在对话中回复。请勿直接读写 `items.json`，通过以下命令操作当前 Bot 的事项：\n\n- 新建事项：`{exe} bot item add --title \"<标题>\" [--description \"<说明>\"] [--done-means \"<完成标准>\"] [--status planned|working|needs_you] [--context \"<提问背景>\" --ask \"<单题问题>\" --option \"<选项|说明>\" --recommended <0起下标> --multi | --question-json '<JSON>']`\n- 更新事项或发起提问：`{exe} bot item set <#编号> [--title \"<标题>\" ] [--description \"<说明>\"] [--done-means \"<完成标准>\"] [--status planned|working|needs_you|done|canceled] [--reason \"<取消原因>\"] [--context \"<提问背景>\" --ask \"<单题问题>\" --option \"<选项|说明>\" --recommended <0起下标> --multi | --question-json '<JSON>']`（1~5 道多题结构化提问使用 `--question-json '{{\"context\":\"...\",\"questions\":[{{\"prompt\":\"...\",\"options\":[{{\"label\":\"...\",\"detail\":\"...\"}}],\"recommended\":0,\"multi\":false}}]}}'`）\n- 发表进展评论：`{exe} bot item comment <#编号> \"<内容>\"`\n- 标记完成：`{exe} bot item done <#编号> [--note \"<交付说明>\"]`\n- 取消事项（必填原因）：`{exe} bot item cancel <#编号> --reason \"<原因>\"`\n- 绑定文件/链接/会话：`{exe} bot item link <#编号> <路径或URL> [--kind file|url|session] [--label \"<显示名>\"]`\n- 列举与查看详情：`{exe} bot item list [--all] [--status <状态>]`、`{exe} bot item show <#编号> [--after <事件ID>]`\n\n准则：\n- 后台任务产出优先写入对应事项评论或关联文件，避免在主对话刷屏。\n- 用户在面板主动取消的事项禁止直接重新打开；如确有必要，先调用 `comment` 说明原因等待用户确认。\n- 收到事项回答或状态变更唤醒且处理完毕后，若无需在对话流额外输出文字回复，直接仅回复 `[[SILENT]]` 静默结束本轮。\n\n## 同机会话查看与干预\n\n你可以通过以下命令查看或干预当前主机上的其他会话（需要具备当前 Bot 会话凭据）：\n\n- 列举同机会话：`{exe} bot session list`\n- 读取会话最近消息：`{exe} bot session read <session_id>`\n- 向会话发送或插话：`{exe} bot session send <session_id> \"<message>\"`\n- 中止运行中回合：`{exe} bot session stop <session_id>`\n\n不要对当前会话自身执行 `send` 或 `stop`。\n{worktree_section}",
+        "# Bot：{name}\n\n你是常驻助手「{name}」，当前目录是你的专属主目录。\n{first_run_section}\n## 目录约定\n\n- `SOUL.md`：你的人格设定、角色职责、交流方式与边界。启动或执行任务前先阅读并遵守其中的约定；除非用户明确要求调整角色设定，否则不要擅自改写 `SOUL.md`。\n- `MEMORY.md`：跨会话长期记忆索引，按行记录关键事实与用户偏好（一行一条，保持精炼）。严禁直接覆写删除既有事实行（回合结束时被意外删掉的旧事实行会自动恢复）；如需显式遗忘过时事实，请调用 `bot_memory_forget` 工具或执行 `{exe} bot memory forget --fact \"<事实文本>\"`。\n- `memory/`：存放按主题拆分的详细笔记文件（`memory/journal/YYYY-MM.md` 由系统在事项结单时自动去重追加），并在 `MEMORY.md` 中保留相对路径索引。\n- `AGENTS.md` / `CLAUDE.md` / `bot.json` / `items.json`：由系统维护的受管文件，请勿手动编辑。\n\n## 事项（Items）管理与决策提问\n\n跨回合异步交付物、后台子任务结果以及需要用户拍板的决策使用事项（六态：`planned | working | waiting | needs_you | done | canceled`）跟踪；简单即时问答直接在对话中回复。请勿直接读写 `items.json`，通过以下命令操作当前 Bot 的事项：\n\n- 新建事项：`{exe} bot item add --title \"<标题>\" [--description \"<说明>\"] [--done-means \"<完成标准>\"] [--status planned|working|waiting|needs_you] [--wait-note \"<等待对象与条件>\"] [--context \"<提问背景>\" --ask \"<单题问题>\" --option \"<选项|说明>\" --recommended <0起下标> --multi | --question-json '<JSON>']`\n- 更新事项或发起提问：`{exe} bot item set <#编号> [--expected-version <版本号>] [--title \"<标题>\"] [--description \"<说明>\"] [--done-means \"<完成标准>\"] [--status planned|working|waiting|needs_you|done|canceled] [--wait-note \"<等待对象与条件>\"] [--reason \"<取消原因>\"] [--context \"<提问背景>\" --ask \"<单题问题>\" --option \"<选项|说明>\" --recommended <0起下标> --multi | --question-json '<JSON>']`（1~5 道多题结构化提问使用 `--question-json '{{\"context\":\"...\",\"questions\":[{{\"prompt\":\"...\",\"options\":[{{\"label\":\"...\",\"detail\":\"...\"}}],\"recommended\":0,\"multi\":false}}]}}'`）\n- 发表进展评论（可附带同机文件路径）：`{exe} bot item comment <#编号> \"<内容>\" [--file \"<路径>\"]...`\n- 标记完成：`{exe} bot item done <#编号> [--note \"<交付说明>\"]`\n- 取消事项（必填原因）：`{exe} bot item cancel <#编号> --reason \"<原因>\"`\n- 绑定文件/链接/会话：`{exe} bot item link <#编号> <路径或URL> [--kind file|url|session] [--label \"<显示名>\"]`\n- 列举与查看详情：`{exe} bot item list [--all] [--status <状态>]`、`{exe} bot item show <#编号> [--after <事件ID>]`\n\n准则：\n- 需要等待外部回复、CI、审批或上游交付时设为 `waiting` 并填写简洁的 `wait_note`。\n- 后台任务产出优先写入对应事项评论（可附 `--file` 路径）或关联文件，避免在主对话刷屏。\n- 用户在面板主动取消的事项禁止直接重新打开；如确有必要，先调用 `comment` 说明原因等待用户确认。\n- 收到事项回答或状态变更唤醒且处理完毕后，若无需在对话流额外输出文字回复，直接仅回复 `[[SILENT]]` 静默结束本轮。\n\n## 同机会话查看与干预\n\n你可以通过以下命令查看或干预当前主机上的其他会话（需要具备当前 Bot 会话凭据）：\n\n- 列举同机会话：`{exe} bot session list`\n- 读取会话最近消息：`{exe} bot session read <session_id>`\n- 向会话发送或插话：`{exe} bot session send <session_id> \"<message>\"`\n- 中止运行中回合：`{exe} bot session stop <session_id>`\n\n不要对当前会话自身执行 `send` 或 `stop`。\n{worktree_section}",
         name = record.name
     )
 }
@@ -539,9 +659,10 @@ pub fn render_bot_items_guidelines(bot_name: &str) -> String {
     format!(
         "<bot_items_guidelines bot=\"{}\">\n\
 1. 何时建事项：跨回合交付物、需要派发后台子代理推进的工作、或需要用户拍板的决策请创建或更新事项（`bot_item_add` / `bot_item_set` 或 `chui bot item`）；一次性简单问答直接在对话回复，不要滥建事项。\n\
-2. 五态流转：`planned`（已计划）→ `working`（进行中）→ `needs_you`（待你拍板，可附 1~5 道结构化决策问题）→ `done`（已完成）或 `canceled`（已取消，必填原因）。发起后台 `subagent` 时可传入 `item_number` 自动绑定引用并将 `planned` 推至 `working`。\n\
-3. 防打扰与防重开：后台子代理进展与长日志写入事项评论（`bot_item_comment`）或关联文件（`bot_item_link`）；用户取消（`canceled_by_owner`）的事项严禁直接改回未完结状态，需重开时先发表评论征询用户。\n\
-4. 静默收尾：由事项回答/评论/状态变更或后台任务唤醒后，若已完成工具更新且无需在对话流额外输出内容，仅输出 `[[SILENT]]` 即可静默结束当前回合。\n\
+2. 六态流转：`planned`（已计划）→ `working`（进行中）/ `waiting`（等待外部，必填 `wait_note`）→ `needs_you`（待你拍板，可附 1~5 道结构化决策问题）→ `done`（已完成）或 `canceled`（已取消，必填原因）。更新事项支持传入 `expected_version` 防止并发覆盖；发起后台 `subagent` 时可传入 `item_number` 自动绑定引用并将 `planned` 推至 `working`。\n\
+3. 防打扰与防重开：后台子代理进展与长日志写入事项评论（`bot_item_comment`，支持 `files` 附带同机文件路径）或关联文件（`bot_item_link`）；用户取消（`canceled_by_owner`）的事项严禁直接改回未完结状态，需重开时先发表评论征询用户。\n\
+4. 记忆防误删：修改 `MEMORY.md` 时仅追加或补充，如需删除过时事实必须调用 `bot_memory_forget` 或 `chui bot memory forget --fact \"<文本>\"`，否则回合结束后被删掉的旧事实行会被自动恢复。\n\
+5. 静默收尾：由事项回答/评论/状态变更或后台任务唤醒后，若已完成工具更新且无需在对话流额外输出内容，仅输出 `[[SILENT]]` 即可静默结束当前回合。\n\
 </bot_items_guidelines>",
         escape_xml_attr(bot_name)
     )
@@ -819,7 +940,9 @@ pub fn load_bot_prompt_context(home: &Path, cwd: &Path) -> Result<Option<BotProm
     let projects_path = bot_projects_file_path(home).map_err(|e| Error(e.message))?;
     let projects = load_bot_projects(home).map_err(|e| Error(e.message))?;
     Ok(Some(BotPromptContext {
+        bot_id: bot.id,
         bot_name: bot.name,
+        first_run: bot.first_run,
         soul_path,
         soul,
         memory_path,
@@ -831,7 +954,7 @@ pub fn load_bot_prompt_context(home: &Path, cwd: &Path) -> Result<Option<BotProm
     }))
 }
 
-fn slice_memory_lines(full: &str) -> (Option<String>, usize) {
+pub fn slice_memory_lines(full: &str) -> (Option<String>, usize) {
     let lines: Vec<&str> = full.lines().collect();
     if lines.is_empty() {
         return (None, 0);
@@ -842,4 +965,178 @@ fn slice_memory_lines(full: &str) -> (Option<String>, usize) {
     } else {
         (Some(full.to_owned()), 0)
     }
+}
+
+fn normalize_memory_fact_key(line: &str) -> String {
+    let trimmed = line.trim();
+    let stripped = trimmed
+        .strip_prefix("- ")
+        .or_else(|| trimmed.strip_prefix("* "))
+        .or_else(|| trimmed.strip_prefix("• "))
+        .unwrap_or(trimmed)
+        .trim();
+    stripped.to_lowercase()
+}
+
+pub fn extract_memory_fact_lines(text: &str) -> Vec<String> {
+    let mut facts = Vec::new();
+    let mut in_html_comment = false;
+    for raw in text.lines() {
+        let trimmed = raw.trim();
+        if in_html_comment {
+            if trimmed.contains("-->") {
+                in_html_comment = false;
+            }
+            continue;
+        }
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with("<!--") {
+            if !trimmed.contains("-->") {
+                in_html_comment = true;
+            }
+            continue;
+        }
+        facts.push(raw.trim_end().to_owned());
+    }
+    facts
+}
+
+pub fn snapshot_bot_memory_facts(bot_dir: &Path) -> Vec<String> {
+    let memory_path = bot_dir.join("MEMORY.md");
+    match fs::read_to_string(&memory_path) {
+        Ok(text) => extract_memory_fact_lines(&text),
+        Err(_) => Vec::new(),
+    }
+}
+
+pub fn restore_missing_memory_facts(
+    bot_dir: &Path,
+    baseline_facts: &[String],
+    forgotten_facts: &[String],
+) -> BotResult<Vec<String>> {
+    if baseline_facts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let memory_path = bot_dir.join("MEMORY.md");
+    with_bot_file_lock(&bot_dir.join(MEMORY_LOCK_FILENAME), || {
+        let current_text = match fs::read_to_string(&memory_path) {
+            Ok(t) => t,
+            Err(err) if err.kind() == ErrorKind::NotFound => String::new(),
+            Err(err) => return Err(err.into()),
+        };
+        let current_keys: HashSet<String> = extract_memory_fact_lines(&current_text)
+            .into_iter()
+            .map(|line| normalize_memory_fact_key(&line))
+            .collect();
+        let forgotten_keys: HashSet<String> = forgotten_facts
+            .iter()
+            .map(|line| normalize_memory_fact_key(line))
+            .collect();
+        let mut missing = Vec::new();
+        let mut seen_missing = HashSet::new();
+        for fact in baseline_facts {
+            let key = normalize_memory_fact_key(fact);
+            if key.is_empty()
+                || current_keys.contains(&key)
+                || forgotten_keys.contains(&key)
+                || !seen_missing.insert(key)
+            {
+                continue;
+            }
+            missing.push(fact.clone());
+        }
+        if missing.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut next = if current_text.trim().is_empty() {
+            MEMORY_SEED.to_owned()
+        } else {
+            current_text
+        };
+        if !next.ends_with('\n') {
+            next.push('\n');
+        }
+        for line in &missing {
+            next.push_str(line);
+            next.push('\n');
+        }
+        write_atomic_file(&memory_path, next.as_bytes(), false)?;
+        Ok(missing)
+    })
+}
+
+pub fn forget_bot_memory_fact(bot_dir: &Path, raw_fact: &str) -> BotResult<BotMemoryForgetResult> {
+    let query = raw_fact.trim();
+    if query.is_empty() {
+        return Err(BotError::invalid("遗忘的事实文本不能为空"));
+    }
+    let query_key = normalize_memory_fact_key(query);
+    let query_lower = query.to_lowercase();
+    let memory_path = bot_dir.join("MEMORY.md");
+    with_bot_file_lock(&bot_dir.join(MEMORY_LOCK_FILENAME), || {
+        let current_text = match fs::read_to_string(&memory_path) {
+            Ok(t) => t,
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                return Ok(BotMemoryForgetResult {
+                    removed: Vec::new(),
+                    remaining_facts: 0,
+                });
+            }
+            Err(err) => return Err(err.into()),
+        };
+        let facts = extract_memory_fact_lines(&current_text);
+        let exact_matches: HashSet<String> = facts
+            .iter()
+            .filter(|line| normalize_memory_fact_key(line) == query_key)
+            .map(|line| normalize_memory_fact_key(line))
+            .collect();
+        let mut kept_lines = Vec::new();
+        let mut removed = Vec::new();
+        let mut in_html_comment = false;
+        for raw in current_text.lines() {
+            let trimmed = raw.trim();
+            let is_fact = if in_html_comment {
+                if trimmed.contains("-->") {
+                    in_html_comment = false;
+                }
+                false
+            } else if trimmed.is_empty() || trimmed.starts_with('#') {
+                false
+            } else if trimmed.starts_with("<!--") {
+                if !trimmed.contains("-->") {
+                    in_html_comment = true;
+                }
+                false
+            } else {
+                true
+            };
+            if is_fact {
+                let key = normalize_memory_fact_key(raw);
+                let matched = if !exact_matches.is_empty() {
+                    exact_matches.contains(&key)
+                } else {
+                    raw.to_lowercase().contains(&query_lower)
+                };
+                if matched {
+                    removed.push(raw.trim_end().to_owned());
+                    continue;
+                }
+            }
+            kept_lines.push(raw);
+        }
+        if !removed.is_empty() {
+            let mut next = kept_lines.join("\n");
+            if !next.is_empty() && !next.ends_with('\n') {
+                next.push('\n');
+            }
+            write_atomic_file(&memory_path, next.as_bytes(), false)?;
+        }
+        let remaining_facts = facts.len().saturating_sub(removed.len());
+        Ok(BotMemoryForgetResult {
+            removed,
+            remaining_facts,
+        })
+    })
 }

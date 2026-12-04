@@ -640,6 +640,43 @@ pub fn release_worktree_bot_owner(home: &Path, path: &Path) -> Result<bool> {
     })
 }
 
+pub fn adopt_worktree_bot_owner(
+    home: &Path,
+    path: &Path,
+    bot_id: &str,
+    coordinator_session_id: Option<ThreadId>,
+) -> Result<bool> {
+    if !path.is_absolute() {
+        return fail(format!("{} is not an absolute path", path.display()));
+    }
+    let wt_dir = worktrees_dir(home);
+    if !wt_dir.exists() {
+        return fail(format!("{} is not a managed worktree", path.display()));
+    }
+    let target_key = resolve_existing_prefix(path);
+    with_file_lock(&wt_dir.join(REGISTRY_LOCK_FILENAME), || {
+        let mut records = load_registry_file(&wt_dir.join(REGISTRY_FILENAME))?;
+        let record = records
+            .iter_mut()
+            .find(|item| {
+                crate::win_path::paths_equal(
+                    &resolve_existing_prefix(Path::new(&item.path)),
+                    &target_key,
+                )
+            })
+            .ok_or_else(|| crate::Error(format!("{} is not a managed worktree", path.display())))?;
+        let next_owner = Some(bot_id.to_owned());
+        let changed =
+            record.owner_bot_id != next_owner || record.coordinator_session_id != coordinator_session_id;
+        if changed {
+            record.owner_bot_id = next_owner;
+            record.coordinator_session_id = coordinator_session_id;
+            save_registry_file(&wt_dir, &records)?;
+        }
+        Ok(changed)
+    })
+}
+
 pub fn release_all_bot_worktrees(home: &Path, bot_id: &str) -> Result<usize> {
     let wt_dir = worktrees_dir(home);
     if !wt_dir.exists() {
