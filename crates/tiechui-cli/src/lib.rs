@@ -14,6 +14,7 @@ mod prepare;
 mod setup;
 mod skills;
 mod subagents;
+mod task_cli;
 mod trust;
 pub mod usage;
 
@@ -178,6 +179,7 @@ pub fn run(name: &'static str) {
                 ),
         )
         .subcommand(bot::command())
+        .subcommand(task_cli::command())
         .get_matches();
     if let Some(("doctor", args)) = matches.subcommand() {
         if let Err(error) = doctor::run(args) {
@@ -234,6 +236,7 @@ pub fn run(name: &'static str) {
     }
     let code = match matches.subcommand() {
         Some(("bot", args)) => runtime.block_on(bot::run_cli(name, args)),
+        Some(("task", args)) => runtime.block_on(task_cli::run_cli(name, args)),
         Some(("exec", args)) => runtime.block_on(exec::run(args)),
         Some(("setup", _)) => runtime.block_on(setup::command()),
         Some(("app-server", args)) => runtime.block_on(app_server::run(args)),

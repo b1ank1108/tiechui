@@ -17,6 +17,8 @@ mod bot_groups;
 pub mod bot_items;
 pub use bot_items::*;
 pub mod bot_worktree;
+pub mod project_tasks;
+pub use project_tasks::*;
 mod context;
 pub mod rpc;
 mod runtime;

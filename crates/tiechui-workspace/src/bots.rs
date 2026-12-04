@@ -13,8 +13,8 @@ use tiechui_protocol::app::{
 };
 
 use crate::bot_projects::{
-    bot_projects_file_path, load_bot_projects, render_agents_worktree_section,
-    render_bot_projects_fragment,
+    bot_projects_file_path, load_bot_open_projects, load_bot_projects, render_agents_tasks_section,
+    render_agents_worktree_section, render_bot_projects_fragment,
 };
 use crate::ports::{clean_path, resolve_existing_prefix};
 use crate::worktree::{now_ms, random_short_id, remove_worktree_dir_safely, with_file_lock};
@@ -244,12 +244,14 @@ impl BotRegistry {
                 updated_at: now,
             };
             let projects = load_bot_projects(&self.home)?;
+            let open_projects = load_bot_open_projects(&self.home)?;
             init_bot_directory(
                 &bot_dir,
                 description.as_deref(),
                 &record,
                 chui_exe,
                 &projects,
+                &open_projects,
             )?;
             Ok(record)
         })?;
@@ -270,8 +272,9 @@ impl BotRegistry {
                 })?;
             apply_bot_update(&mut bot, params, &existing)?;
             let projects = load_bot_projects(&self.home)?;
+            let open_projects = load_bot_open_projects(&self.home)?;
             tiechui_config::private::create_dir_all(&bot.path)?;
-            write_managed_files(&bot.path, &bot, chui_exe, &projects)?;
+            write_managed_files(&bot.path, &bot, chui_exe, &projects, &open_projects)?;
             Ok(bot)
         })?;
         self.remember(std::slice::from_ref(&updated));
@@ -286,9 +289,10 @@ impl BotRegistry {
         with_bot_file_lock(&root.join(BOTS_LOCK_FILENAME), || {
             let bots = list_bots(&self.home)?;
             let projects = load_bot_projects(&self.home)?;
+            let open_projects = load_bot_open_projects(&self.home)?;
             for bot in &bots {
                 if bot.path.is_dir() {
-                    write_managed_files(&bot.path, bot, chui_exe, &projects)?;
+                    write_managed_files(&bot.path, bot, chui_exe, &projects, &open_projects)?;
                 }
             }
             Ok(())
@@ -500,12 +504,13 @@ fn init_bot_directory(
     record: &BotRecord,
     chui_exe: &Path,
     projects: &[BotProjectEntry],
+    open_projects: &[BotProjectEntry],
 ) -> Result<()> {
     tiechui_config::private::create_dir_all(bot_dir)?;
     fs::create_dir_all(bot_dir.join("memory"))?;
     write_seed_if_missing(&bot_dir.join("SOUL.md"), &render_soul_seed(description))?;
     write_seed_if_missing(&bot_dir.join("MEMORY.md"), MEMORY_SEED)?;
-    write_managed_files(bot_dir, record, chui_exe, projects)
+    write_managed_files(bot_dir, record, chui_exe, projects, open_projects)
 }
 
 const MEMORY_SEED: &str = "# 长期记忆\n\n<!-- 按行记录值得跨会话保留的关键事实与偏好，一行一条；专题内容放入 memory/ 目录并在下方留相对路径索引。 -->\n";
@@ -526,11 +531,17 @@ fn format_exe_for_shell(chui_exe: &Path) -> String {
     }
 }
 
-fn render_agents_md(record: &BotRecord, chui_exe: &Path, projects: &[BotProjectEntry]) -> String {
+fn render_agents_md(
+    record: &BotRecord,
+    chui_exe: &Path,
+    projects: &[BotProjectEntry],
+    open_projects: &[BotProjectEntry],
+) -> String {
     let exe = format_exe_for_shell(chui_exe);
     let worktree_section = render_agents_worktree_section(&exe, projects);
+    let tasks_section = render_agents_tasks_section(open_projects);
     format!(
-        "# Bot：{name}\n\n你是常驻助手「{name}」，当前目录是你的专属主目录。\n\n## 目录约定\n\n- `SOUL.md`：你的人格设定、角色职责、交流方式与边界。启动或执行任务前先阅读并遵守其中的约定；除非用户明确要求调整角色设定，否则不要擅自改写 `SOUL.md`。\n- `MEMORY.md`：跨会话长期记忆索引，按行记录关键事实与用户偏好（一行一条，保持精炼）。发现值得长期保留的新事实时及时更新 `MEMORY.md`，过时条目直接修订或删除。\n- `memory/`：存放按主题拆分的详细笔记文件，并在 `MEMORY.md` 中保留相对路径索引。\n- `AGENTS.md` / `CLAUDE.md` / `bot.json` / `items.json`：由系统维护的受管文件，请勿手动编辑。\n\n## 事项（Items）管理与决策提问\n\n跨回合异步交付物、后台子任务结果以及需要用户拍板的决策使用事项（五态：`planned | working | needs_you | done | canceled`）跟踪；简单即时问答直接在对话中回复。请勿直接读写 `items.json`，通过以下命令操作当前 Bot 的事项：\n\n- 新建事项：`{exe} bot item add --title \"<标题>\" [--description \"<说明>\"] [--done-means \"<完成标准>\"] [--status planned|working|needs_you] [--context \"<提问背景>\" --ask \"<单题问题>\" --option \"<选项|说明>\" --recommended <0起下标> --multi | --question-json '<JSON>']`\n- 更新事项或发起提问：`{exe} bot item set <#编号> [--title \"<标题>\" ] [--description \"<说明>\"] [--done-means \"<完成标准>\"] [--status planned|working|needs_you|done|canceled] [--reason \"<取消原因>\"] [--context \"<提问背景>\" --ask \"<单题问题>\" --option \"<选项|说明>\" --recommended <0起下标> --multi | --question-json '<JSON>']`（1~5 道多题结构化提问使用 `--question-json '{{\"context\":\"...\",\"questions\":[{{\"prompt\":\"...\",\"options\":[{{\"label\":\"...\",\"detail\":\"...\"}}],\"recommended\":0,\"multi\":false}}]}}'`）\n- 发表进展评论：`{exe} bot item comment <#编号> \"<内容>\"`\n- 标记完成：`{exe} bot item done <#编号> [--note \"<交付说明>\"]`\n- 取消事项（必填原因）：`{exe} bot item cancel <#编号> --reason \"<原因>\"`\n- 绑定文件/链接/会话：`{exe} bot item link <#编号> <路径或URL> [--kind file|url|session] [--label \"<显示名>\"]`\n- 列举与查看详情：`{exe} bot item list [--all] [--status <状态>]`、`{exe} bot item show <#编号> [--after <事件ID>]`\n\n准则：\n- 后台任务产出优先写入对应事项评论或关联文件，避免在主对话刷屏。\n- 用户在面板主动取消的事项禁止直接重新打开；如确有必要，先调用 `comment` 说明原因等待用户确认。\n- 收到事项回答或状态变更唤醒且处理完毕后，若无需在对话流额外输出文字回复，直接仅回复 `[[SILENT]]` 静默结束本轮。\n\n## 同机会话查看与干预\n\n你可以通过以下命令查看或干预当前主机上的其他会话（需要具备当前 Bot 会话凭据）：\n\n- 列举同机会话：`{exe} bot session list`\n- 读取会话最近消息：`{exe} bot session read <session_id>`\n- 向会话发送或插话：`{exe} bot session send <session_id> \"<message>\"`\n- 中止运行中回合：`{exe} bot session stop <session_id>`\n\n不要对当前会话自身执行 `send` 或 `stop`。\n{worktree_section}",
+        "# Bot：{name}\n\n你是常驻助手「{name}」，当前目录是你的专属主目录。\n\n## 目录约定\n\n- `SOUL.md`：你的人格设定、角色职责、交流方式与边界。启动或执行任务前先阅读并遵守其中的约定；除非用户明确要求调整角色设定，否则不要擅自改写 `SOUL.md`。\n- `MEMORY.md`：跨会话长期记忆索引，按行记录关键事实与用户偏好（一行一条，保持精炼）。发现值得长期保留的新事实时及时更新 `MEMORY.md`，过时条目直接修订或删除。\n- `memory/`：存放按主题拆分的详细笔记文件，并在 `MEMORY.md` 中保留相对路径索引。\n- `AGENTS.md` / `CLAUDE.md` / `bot.json` / `items.json`：由系统维护的受管文件，请勿手动编辑。\n\n## 事项（Items）管理与决策提问\n\n跨回合异步交付物、后台子任务结果以及需要用户拍板的决策使用事项（五态：`planned | working | needs_you | done | canceled`）跟踪；简单即时问答直接在对话中回复。请勿直接读写 `items.json`，通过以下命令操作当前 Bot 的事项：\n\n- 新建事项：`{exe} bot item add --title \"<标题>\" [--description \"<说明>\"] [--done-means \"<完成标准>\"] [--status planned|working|needs_you] [--context \"<提问背景>\" --ask \"<单题问题>\" --option \"<选项|说明>\" --recommended <0起下标> --multi | --question-json '<JSON>']`\n- 更新事项或发起提问：`{exe} bot item set <#编号> [--title \"<标题>\" ] [--description \"<说明>\"] [--done-means \"<完成标准>\"] [--status planned|working|needs_you|done|canceled] [--reason \"<取消原因>\"] [--context \"<提问背景>\" --ask \"<单题问题>\" --option \"<选项|说明>\" --recommended <0起下标> --multi | --question-json '<JSON>']`（1~5 道多题结构化提问使用 `--question-json '{{\"context\":\"...\",\"questions\":[{{\"prompt\":\"...\",\"options\":[{{\"label\":\"...\",\"detail\":\"...\"}}],\"recommended\":0,\"multi\":false}}]}}'`）\n- 发表进展评论：`{exe} bot item comment <#编号> \"<内容>\"`\n- 标记完成：`{exe} bot item done <#编号> [--note \"<交付说明>\"]`\n- 取消事项（必填原因）：`{exe} bot item cancel <#编号> --reason \"<原因>\"`\n- 绑定文件/链接/会话：`{exe} bot item link <#编号> <路径或URL> [--kind file|url|session] [--label \"<显示名>\"]`\n- 列举与查看详情：`{exe} bot item list [--all] [--status <状态>]`、`{exe} bot item show <#编号> [--after <事件ID>]`\n\n准则：\n- 后台任务产出优先写入对应事项评论或关联文件，避免在主对话刷屏。\n- 用户在面板主动取消的事项禁止直接重新打开；如确有必要，先调用 `comment` 说明原因等待用户确认。\n- 收到事项回答或状态变更唤醒且处理完毕后，若无需在对话流额外输出文字回复，直接仅回复 `[[SILENT]]` 静默结束本轮。\n\n## 同机会话查看与干预\n\n你可以通过以下命令查看或干预当前主机上的其他会话（需要具备当前 Bot 会话凭据）：\n\n- 列举同机会话：`{exe} bot session list`\n- 读取会话最近消息：`{exe} bot session read <session_id>`\n- 向会话发送或插话：`{exe} bot session send <session_id> \"<message>\"`\n- 中止运行中回合：`{exe} bot session stop <session_id>`\n\n不要对当前会话自身执行 `send` 或 `stop`。\n{worktree_section}{tasks_section}",
         name = record.name
     )
 }
@@ -564,6 +575,7 @@ fn write_managed_files(
     record: &BotRecord,
     chui_exe: &Path,
     projects: &[BotProjectEntry],
+    open_projects: &[BotProjectEntry],
 ) -> Result<()> {
     let disk = BotDiskRecord::from_record(record);
     let mut json_bytes = serde_json::to_vec_pretty(&disk)?;
@@ -571,7 +583,7 @@ fn write_managed_files(
     write_atomic_file(&bot_dir.join(BOT_JSON_FILENAME), &json_bytes, true)?;
     write_atomic_file(
         &bot_dir.join("AGENTS.md"),
-        render_agents_md(record, chui_exe, projects).as_bytes(),
+        render_agents_md(record, chui_exe, projects, open_projects).as_bytes(),
         false,
     )?;
     write_atomic_file(&bot_dir.join("CLAUDE.md"), b"@AGENTS.md\n", false)

@@ -27,10 +27,16 @@ pub fn sync_bot_projects(
 ) -> BotResult<Vec<BotProjectEntry>> {
     let root = ensure_bots_root(home)?;
     with_bot_file_lock(&root.join(BOTS_LOCK_FILENAME), || {
-        let normalized = normalize_projects(home, incoming, env);
+        let open_projects = normalize_open_projects(home, incoming);
+        let normalized: Vec<BotProjectEntry> = open_projects
+            .iter()
+            .filter(|entry| git_common_dir(Path::new(&entry.path), env).is_ok())
+            .cloned()
+            .collect();
         let mut bytes = serde_json::to_vec_pretty(&json!({
             "version": BOT_PROJECTS_VERSION,
             "projects": &normalized,
+            "open_projects": &open_projects,
         }))?;
         bytes.push(b'\n');
         write_atomic_file(&root.join(BOT_PROJECTS_FILENAME), &bytes, true)?;
@@ -61,6 +67,14 @@ fn is_valid_bot_project_path(home: &Path, raw_path: &str) -> bool {
 }
 
 pub fn load_bot_projects(home: &Path) -> BotResult<Vec<BotProjectEntry>> {
+    load_bot_projects_field(home, false)
+}
+
+pub fn load_bot_open_projects(home: &Path) -> BotResult<Vec<BotProjectEntry>> {
+    load_bot_projects_field(home, true)
+}
+
+fn load_bot_projects_field(home: &Path, prefer_open: bool) -> BotResult<Vec<BotProjectEntry>> {
     let path = bot_projects_file_path(home)?;
     let Some(root) = read_bot_projects_value(&path)? else {
         return Ok(Vec::new());
@@ -70,10 +84,13 @@ pub fn load_bot_projects(home: &Path) -> BotResult<Vec<BotProjectEntry>> {
             "unsupported bots/projects.json schema version",
         ));
     }
-    let projects_val = root
-        .get("projects")
-        .cloned()
-        .ok_or_else(|| BotError::invalid("invalid bots/projects.json schema"))?;
+    let projects_val = if prefer_open {
+        root.get("open_projects").or_else(|| root.get("projects"))
+    } else {
+        root.get("projects")
+    }
+    .cloned()
+    .ok_or_else(|| BotError::invalid("invalid bots/projects.json schema"))?;
     let projects: Vec<BotProjectEntry> = serde_json::from_value(projects_val)
         .map_err(|_| BotError::invalid("invalid bots/projects.json schema"))?;
     Ok(projects
@@ -146,11 +163,7 @@ fn find_project_match(registered: &[BotProjectEntry], needle: &str) -> BotResult
     }
 }
 
-fn normalize_projects(
-    home: &Path,
-    incoming: &[BotProjectEntry],
-    env: &BTreeMap<String, String>,
-) -> Vec<BotProjectEntry> {
+fn normalize_open_projects(home: &Path, incoming: &[BotProjectEntry]) -> Vec<BotProjectEntry> {
     let mut seen_paths: Vec<PathBuf> = Vec::new();
     let mut out = Vec::new();
     for item in incoming {
@@ -161,9 +174,6 @@ fn normalize_projects(
         }
         let cleaned = clean_path(path);
         if is_under_bots_root(home, &cleaned) {
-            continue;
-        }
-        if git_common_dir(&cleaned, env).is_err() {
             continue;
         }
         let resolved = resolve_existing_prefix(&cleaned);
@@ -236,5 +246,20 @@ pub fn render_agents_worktree_section(exe: &str, projects: &[BotProjectEntry]) -
     };
     format!(
         "\n## 跨项目受管 Worktree 派发\n\n你的工作目录始终锁定在当前 Bot 主目录，严禁直接把业务仓库加入当前会话可写目录。需要在同机已打开的 Git 项目上阅读或修改代码时，请派发独立的受管 Worktree 后台工作会话：\n\n- 创建受管 Worktree 并后台派发任务：`{exe} bot worktree start <project> \"<prompt>\" [--base <branch>] [--runtime <rt>] [--model <model>] [--thinking <level>]`\n- 查看当前 Bot 关联的受管 Worktree 与运行状态：`{exe} bot worktree list [--project <project>]`\n- 向已有 Worktree 工作会话追加指令：`{exe} bot worktree send <session_id|worktree> \"<message>\"`\n- 中止正在运行的 Worktree 工作会话回合：`{exe} bot worktree stop <session_id|worktree>`\n- 附理由拒绝等待中的工具审批（允许操作仅限桌面端真人确认，禁止代点 `--allow`）：`{exe} bot worktree approve <session_id|worktree> --deny \"<reason>\"`\n\n### 同机可派发 Git 项目\n\n{project_lines}\n"
+    )
+}
+
+pub fn render_agents_tasks_section(open_projects: &[BotProjectEntry]) -> String {
+    let project_lines = if open_projects.is_empty() {
+        "- （当前暂无已同步的同机已打开项目）".to_owned()
+    } else {
+        open_projects
+            .iter()
+            .map(|p| format!("- `{}`：`{}`", p.name, p.path))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    format!(
+        "\n## 项目任务（Project Tasks）管理\n\n项目任务归属同机已打开的代码项目（与当前 Bot 私有事项 `bot_item_*` 独立）。原生 `chui` 会话优先直接调用内置工具 `project_task_list`、`project_task_show`、`project_task_add`、`project_task_update`；外部 Runtime（Codex / Claude Code / Antigravity）会话通过 `\"$TIECHUI_TASK_CHUI\" task` 子命令查询、创建或更新同机已打开项目的任务（`show` / `add` / `update` 必须通过 `--project <项目根路径>` 指定目标项目，`list` 省略时返回同机全部已打开项目任务；不提供永久删除入口）：\n\n- 列举项目任务：`\"$TIECHUI_TASK_CHUI\" task list [--project <项目路径>] [--status todo|in_progress|in_review|done|canceled] [--json]`\n- 查看任务详情：`\"$TIECHUI_TASK_CHUI\" task show <#编号或ID> --project <项目路径> [--json]`\n- 创建项目任务：`\"$TIECHUI_TASK_CHUI\" task add --project <项目路径> --title \"<标题>\" [--description \"<说明>\"] [--status todo|in_progress|in_review|done|canceled] [--priority none|low|medium|high|urgent] [--label \"<标签>\"] [--step \"<子步骤>\"] [--steps-json '<JSON>'] [--json]`\n- 更新项目任务：`\"$TIECHUI_TASK_CHUI\" task update <#编号或ID> --project <项目路径> [--title \"<标题>\"] [--description \"<说明>\"] [--status <状态>] [--priority <优先级>] [--label \"<标签>\"] [--labels-json '<JSON>'] [--step \"<子步骤>\"] [--steps-json '<JSON>'] [--json]`\n\n### 同机已打开项目\n\n{project_lines}\n"
     )
 }

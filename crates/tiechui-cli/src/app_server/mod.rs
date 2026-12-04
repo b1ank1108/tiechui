@@ -27,6 +27,10 @@ mod prompts;
 mod providers;
 mod retention;
 mod skills;
+mod task_sessions;
+mod tasks;
+#[cfg(all(test, feature = "workspace"))]
+mod tasks_tests;
 mod textgen;
 #[cfg(all(test, feature = "workspace"))]
 mod textgen_tests;
@@ -237,12 +241,16 @@ struct Live {
     input_sync: tokio::sync::Mutex<()>,
     end_snapshots: Option<tiechui_runtime::SnapshotWaiter>,
     bot_lease: Mutex<Option<Arc<dyn crate::bot::BotCredentialHandle>>>,
+    task_lease: Mutex<Option<Arc<dyn crate::task_cli::TaskCredentialHandle>>>,
     mcp_hot: Option<crate::prepare::McpHotReload>,
 }
 
 impl Live {
     fn revoke_bot_credential(&self) {
         if let Some(lease) = lock(&self.bot_lease).take() {
+            lease.revoke();
+        }
+        if let Some(lease) = lock(&self.task_lease).take() {
             lease.revoke();
         }
     }
@@ -292,6 +300,7 @@ impl Live {
             input_sync: tokio::sync::Mutex::new(()),
             end_snapshots: None,
             bot_lease: Mutex::new(None),
+            task_lease: Mutex::new(None),
             mcp_hot: None,
         })
     }
@@ -306,6 +315,7 @@ struct Attached {
     capabilities: RuntimeCapabilities,
     end_snapshots: Option<tiechui_runtime::SnapshotWaiter>,
     bot_lease: Option<Arc<dyn crate::bot::BotCredentialHandle>>,
+    task_lease: Option<Arc<dyn crate::task_cli::TaskCredentialHandle>>,
     mcp_hot: Option<crate::prepare::McpHotReload>,
 }
 
@@ -341,6 +351,7 @@ struct Server {
     retention_coordinator: Arc<retention::LiveCoordinator>,
     retention_task: Mutex<Option<JoinHandle<()>>>,
     bot_sessions: Arc<bot_sessions::BotSessionHub>,
+    task_sessions: Arc<task_sessions::TaskSessionHub>,
     #[cfg(feature = "workspace")]
     bot_groups: Arc<bot_groups::BotGroupEngine>,
     #[cfg(feature = "workspace")]
@@ -847,6 +858,7 @@ impl Server {
         let activity_seq = Arc::new(AtomicU64::new(0));
         let server = Arc::new_cyclic(|weak: &std::sync::Weak<Self>| {
             let bot_sessions = bot_sessions::BotSessionHub::new(home.clone(), weak.clone());
+            let task_sessions = task_sessions::TaskSessionHub::new(home.clone(), weak.clone());
             #[cfg(feature = "workspace")]
             let bot_groups = bot_groups::BotGroupEngine::new(weak.clone());
             #[cfg(feature = "workspace")]
@@ -895,6 +907,7 @@ impl Server {
                 retention_coordinator,
                 retention_task: Mutex::default(),
                 bot_sessions,
+                task_sessions,
                 #[cfg(feature = "workspace")]
                 bot_groups,
                 #[cfg(feature = "workspace")]
@@ -1089,6 +1102,7 @@ impl Server {
             self.force_close(&thread).await;
         }
         self.bot_sessions.shutdown();
+        self.task_sessions.shutdown();
         self.drain_title_tasks().await;
         #[cfg(feature = "workspace")]
         self.workspace.close();
@@ -1349,6 +1363,9 @@ impl Server {
         }
         if bot_worktrees::handles(method) {
             return bot_worktrees::handle(self, method, params).await;
+        }
+        if tasks::handles(method) {
+            return tasks::handle(self, method, params).await;
         }
         if mcp::handles(method) {
             return self.dispatch_mcp(method, params).await;
@@ -2075,6 +2092,7 @@ impl Server {
         }
         options.home.get_or_insert_with(|| self.home.clone());
         options.bot_host = Some(crate::bot::BotHostRef(self.bot_sessions.clone()));
+        options.task_host = Some(crate::task_cli::TaskHostRef(self.task_sessions.clone()));
         let shutdown = CancellationToken::new();
         let mut warnings = Vec::new();
         let prepared = prepare(
@@ -2108,6 +2126,7 @@ impl Server {
             capabilities: RuntimeCapabilities::native(),
             end_snapshots: None,
             bot_lease,
+            task_lease: None,
             mcp_hot,
         };
         self.attach(session, shutdown, epoch, projection, holder)
@@ -2121,7 +2140,7 @@ impl Server {
         let slot = Arc::new(Mutex::new(None));
         let hub = self.bot_sessions.clone();
         let slot_ref = slot.clone();
-        config.env_hook = Some(tiechui_runtime::EnvHook::new(move |id, cwd| {
+        config.push_env_hook(tiechui_runtime::EnvHook::new(move |id, cwd| {
             use crate::bot::BotSessionHost as _;
             let Some(binding) = hub.issue_session_file(id, cwd)? else {
                 return Ok(Vec::new());
@@ -2129,6 +2148,29 @@ impl Server {
             let path = binding.file_path.display().to_string();
             *lock(&slot_ref) = Some(binding.lease);
             Ok(vec![(tiechui_runtime::BOT_SESSION_FILE_ENV.into(), path)])
+        }));
+        slot
+    }
+
+    fn configure_external_task_env(
+        &self,
+        config: &mut SessionConfig,
+        runtime: &str,
+    ) -> Arc<Mutex<Option<Arc<dyn crate::task_cli::TaskCredentialHandle>>>> {
+        let slot = Arc::new(Mutex::new(None));
+        let hub = self.task_sessions.clone();
+        let slot_ref = slot.clone();
+        let runtime_id = runtime.to_owned();
+        config.push_env_hook(tiechui_runtime::EnvHook::new(move |id, cwd| {
+            use crate::task_cli::TaskSessionHost as _;
+            let binding = hub.issue_session_file(id, cwd, &runtime_id)?;
+            let cred_path = binding.file_path.display().to_string();
+            let chui_exe = binding.chui_exe.display().to_string();
+            *lock(&slot_ref) = Some(binding.lease);
+            Ok(vec![
+                (tiechui_runtime::TASK_CREDENTIAL_ENV.into(), cred_path),
+                (tiechui_runtime::TASK_CHUI_ENV.into(), chui_exe),
+            ])
         }));
         slot
     }
@@ -2158,7 +2200,8 @@ impl Server {
         config.model = params.model;
         config.thinking = params.thinking;
         config.mode = params.mode;
-        let lease_slot = self.configure_external_bot_env(&mut config);
+        let bot_lease_slot = self.configure_external_bot_env(&mut config);
+        let task_lease_slot = self.configure_external_task_env(&mut config, runtime);
         let capabilities = driver.capabilities();
         let opened =
             tiechui_runtime::open_session(runtime, capabilities, backend, config, shutdown.clone())
@@ -2172,7 +2215,8 @@ impl Server {
             runtime: runtime.to_owned(),
             capabilities,
             end_snapshots: Some(opened.end_snapshots),
-            bot_lease: lock(&lease_slot).take(),
+            bot_lease: lock(&bot_lease_slot).take(),
+            task_lease: lock(&task_lease_slot).take(),
             mcp_hot: None,
         };
         self.attach(session, shutdown, epoch, projection, holder)
@@ -2222,6 +2266,7 @@ impl Server {
             capabilities,
             end_snapshots,
             bot_lease,
+            task_lease,
             mcp_hot,
         } = session;
         let thread = ThreadId(id);
@@ -2245,6 +2290,7 @@ impl Server {
             input_sync: tokio::sync::Mutex::new(()),
             end_snapshots,
             bot_lease: Mutex::new(bot_lease),
+            task_lease: Mutex::new(task_lease),
             mcp_hot,
         });
         if !self.register_attached_session(&thread, &live, holder) {
@@ -3753,6 +3799,11 @@ pub(super) mod tests {
             }
         }
 
+        #[cfg(feature = "workspace")]
+        pub(in crate::app_server) fn server_clone(&self) -> Arc<Server> {
+            self.server.clone()
+        }
+
         pub(in crate::app_server) async fn call(
             &mut self,
             method: &str,
@@ -3991,6 +4042,7 @@ pub(super) mod tests {
             input_sync: tokio::sync::Mutex::new(()),
             end_snapshots: None,
             bot_lease: Mutex::new(None),
+            task_lease: Mutex::new(None),
             mcp_hot: None,
         })
     }
