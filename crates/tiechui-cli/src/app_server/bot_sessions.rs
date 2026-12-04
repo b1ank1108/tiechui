@@ -36,6 +36,34 @@ const MAX_READ_LIMIT: usize = 50;
 const MAX_PERSISTED_LIST: usize = 50;
 const SUMMARY_CHARS: usize = 160;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BotContextChange {
+    Settings,
+    Soul,
+    Memory,
+}
+
+#[derive(Default)]
+struct BotContextTrack {
+    rev: u64,
+    history: Vec<(u64, BotContextChange)>,
+}
+
+#[derive(Default)]
+struct BotHotSyncState {
+    bots: HashMap<String, BotContextTrack>,
+    session_revs: HashMap<ThreadId, u64>,
+}
+
+#[cfg(feature = "workspace")]
+#[derive(Clone)]
+struct MemoryTurnGuard {
+    bot_id: String,
+    bot_dir: PathBuf,
+    baseline_facts: Vec<String>,
+    forgotten_facts: Vec<String>,
+}
+
 #[derive(Clone)]
 struct ActiveCredential {
     lease_id: u64,
@@ -82,6 +110,9 @@ pub(super) struct BotSessionHub {
     listener_task: Mutex<Option<JoinHandle<()>>>,
     active: Mutex<HashMap<ThreadId, ActiveCredential>>,
     next_lease: AtomicU64,
+    hot_sync: Mutex<BotHotSyncState>,
+    #[cfg(feature = "workspace")]
+    memory_turns: Mutex<HashMap<ThreadId, MemoryTurnGuard>>,
 }
 
 impl BotSessionHub {
@@ -94,6 +125,9 @@ impl BotSessionHub {
             listener_task: Mutex::new(None),
             active: Mutex::default(),
             next_lease: AtomicU64::new(1),
+            hot_sync: Mutex::default(),
+            #[cfg(feature = "workspace")]
+            memory_turns: Mutex::default(),
         })
     }
 
@@ -107,6 +141,9 @@ impl BotSessionHub {
         for cred in drained {
             remove_file_quietly(&cred.file_path);
         }
+        lock(&self.hot_sync).session_revs.clear();
+        #[cfg(feature = "workspace")]
+        lock(&self.memory_turns).clear();
     }
 
     fn release_lease(&self, thread_id: &ThreadId, lease_id: u64) -> bool {
@@ -116,9 +153,181 @@ impl BotSessionHub {
             .is_some_and(|c| c.lease_id == lease_id)
         {
             active.remove(thread_id);
+            drop(active);
+            self.unregister_session_context(thread_id);
             return true;
         }
         !active.contains_key(thread_id)
+    }
+
+    pub(super) fn mark_context_dirty(&self, bot_id: &str, change: BotContextChange) {
+        let mut state = lock(&self.hot_sync);
+        let track = state.bots.entry(bot_id.to_owned()).or_default();
+        track.rev = track.rev.saturating_add(1);
+        let rev = track.rev;
+        track.history.push((rev, change));
+        if track.history.len() > 64 {
+            let excess = track.history.len() - 64;
+            track.history.drain(..excess);
+        }
+    }
+
+    pub(super) fn register_session_context_for_bot(&self, thread_id: &ThreadId, bot_id: &str) {
+        let mut state = lock(&self.hot_sync);
+        let current = state.bots.get(bot_id).map_or(0, |track| track.rev);
+        state
+            .session_revs
+            .entry(thread_id.clone())
+            .or_insert(current);
+    }
+
+    pub(super) fn register_session_context(&self, thread_id: &ThreadId, cwd: &Path) {
+        if let Some(bot) = resolve_bot(&self.home, cwd) {
+            self.register_session_context_for_bot(thread_id, &bot.id);
+        }
+    }
+
+    pub(super) fn unregister_session_context(&self, thread_id: &ThreadId) {
+        lock(&self.hot_sync).session_revs.remove(thread_id);
+        #[cfg(feature = "workspace")]
+        lock(&self.memory_turns).remove(thread_id);
+    }
+
+    fn take_pending_context_changes(
+        &self,
+        thread_id: &ThreadId,
+        bot_id: &str,
+    ) -> Option<(bool, bool, bool)> {
+        let mut state = lock(&self.hot_sync);
+        let (latest_rev, changes) = {
+            let track = state.bots.get(bot_id)?;
+            let synced = state.session_revs.get(thread_id).copied().unwrap_or(0);
+            if synced >= track.rev {
+                return None;
+            }
+            let mut settings = false;
+            let mut soul = false;
+            let mut memory = false;
+            let oldest_tracked = track.history.first().map_or(track.rev, |(r, _)| *r);
+            if synced + 1 < oldest_tracked {
+                settings = true;
+                soul = true;
+                memory = true;
+            } else {
+                for &(rev, kind) in &track.history {
+                    if rev > synced {
+                        match kind {
+                            BotContextChange::Settings => settings = true,
+                            BotContextChange::Soul => soul = true,
+                            BotContextChange::Memory => memory = true,
+                        }
+                    }
+                }
+            }
+            (track.rev, (settings, soul, memory))
+        };
+        state.session_revs.insert(thread_id.clone(), latest_rev);
+        Some(changes)
+    }
+
+    #[cfg(feature = "workspace")]
+    pub(super) fn take_context_update_for_bot(
+        &self,
+        thread_id: &ThreadId,
+        bot: &BotRecord,
+    ) -> Option<String> {
+        let (settings, soul_dirty, memory_dirty) =
+            self.take_pending_context_changes(thread_id, &bot.id)?;
+        let soul = soul_dirty
+            .then(|| fs::read_to_string(bot.path.join("SOUL.md")).ok())
+            .flatten()
+            .filter(|s| !s.trim().is_empty());
+        let memory_raw = memory_dirty
+            .then(|| fs::read_to_string(bot.path.join("MEMORY.md")).ok())
+            .flatten();
+        let memory_sliced = memory_raw.as_deref().and_then(|full| {
+            let (excerpt, rem) = tiechui_workspace::slice_memory_lines(full);
+            excerpt.map(|ex| (ex, rem))
+        });
+        let memory_ref = memory_sliced.as_ref().map(|(ex, rem)| (ex.as_str(), *rem));
+        if !settings && soul.is_none() && memory_ref.is_none() {
+            return None;
+        }
+        Some(tiechui_workspace::render_hot_sync_fragment(
+            bot,
+            settings,
+            soul.as_deref(),
+            memory_ref,
+        ))
+    }
+
+    #[cfg(feature = "workspace")]
+    pub(super) fn take_context_update_for_cwd(
+        &self,
+        thread_id: &ThreadId,
+        cwd: &Path,
+    ) -> Option<String> {
+        let bot = resolve_bot(&self.home, cwd)?;
+        self.take_context_update_for_bot(thread_id, &bot)
+    }
+
+    #[cfg(feature = "workspace")]
+    pub(super) fn begin_memory_turn(&self, thread_id: &ThreadId, cwd: &Path) {
+        let Some(bot) = resolve_bot(&self.home, cwd) else {
+            return;
+        };
+        let baseline_facts = tiechui_workspace::snapshot_bot_memory_facts(&bot.path);
+        lock(&self.memory_turns).insert(
+            thread_id.clone(),
+            MemoryTurnGuard {
+                bot_id: bot.id,
+                bot_dir: bot.path,
+                baseline_facts,
+                forgotten_facts: Vec::new(),
+            },
+        );
+    }
+
+    #[cfg(feature = "workspace")]
+    pub(super) fn finish_memory_turn(&self, thread_id: &ThreadId) {
+        let Some(guard) = lock(&self.memory_turns).remove(thread_id) else {
+            return;
+        };
+        if let Err(err) = tiechui_workspace::restore_missing_memory_facts(
+            &guard.bot_dir,
+            &guard.baseline_facts,
+            &guard.forgotten_facts,
+        ) {
+            eprintln!(
+                "chui: failed to restore MEMORY.md facts for bot {}: {}",
+                guard.bot_id, err.message
+            );
+        }
+    }
+
+    #[cfg(feature = "workspace")]
+    pub(super) fn refresh_memory_baseline_for_bot(&self, bot_id: &str, bot_dir: &Path) {
+        let snapshot = tiechui_workspace::snapshot_bot_memory_facts(bot_dir);
+        let mut turns = lock(&self.memory_turns);
+        for guard in turns.values_mut() {
+            if guard.bot_id == bot_id {
+                guard.baseline_facts = snapshot.clone();
+                guard.forgotten_facts.clear();
+            }
+        }
+    }
+
+    #[cfg(feature = "workspace")]
+    pub(super) fn record_forgotten_facts(&self, bot_id: &str, removed: &[String]) {
+        if removed.is_empty() {
+            return;
+        }
+        let mut turns = lock(&self.memory_turns);
+        for guard in turns.values_mut() {
+            if guard.bot_id == bot_id {
+                guard.forgotten_facts.extend(removed.iter().cloned());
+            }
+        }
     }
 
     fn ensure_endpoint(&self) -> Result<SocketAddr, String> {
@@ -195,6 +404,7 @@ impl BotSessionHost for BotSessionHub {
         let run_dir = self.home.join("run");
         let file_path = write_credential_atomic(&run_dir, session_id, lease_id, &cred)?;
         let thread_id = ThreadId(session_id.to_owned());
+        self.register_session_context_for_bot(&thread_id, &cred.bot_id);
         lock(&self.active).insert(
             thread_id.clone(),
             ActiveCredential {
@@ -225,9 +435,31 @@ impl BotSessionHost for BotSessionHub {
             .upgrade()
             .ok_or_else(|| "app-server is shutting down".to_owned())?;
         let caller_bot = self.verify_caller(&server, caller_session_id)?;
+        #[cfg(feature = "workspace")]
+        if action_requires_bots_enabled(&action)
+            && !super::bots::bots_enabled_for_home(&server.home)
+        {
+            return Err("当前主机已停用 Bot，请在「设置 → Bots」重新开启。".into());
+        }
         server.touch();
         dispatch_action(&server, caller_session_id, &caller_bot, action).await
     }
+}
+
+#[cfg(feature = "workspace")]
+fn action_requires_bots_enabled(action: &BotSessionAction) -> bool {
+    !matches!(
+        action,
+        BotSessionAction::List
+            | BotSessionAction::Read { .. }
+            | BotSessionAction::WorktreeList(_)
+            | BotSessionAction::TakeContextUpdate
+            | BotSessionAction::Item(
+                crate::bot_items_cli::BotItemAction::List { .. }
+                    | crate::bot_items_cli::BotItemAction::Show { .. }
+                    | crate::bot_items_cli::BotItemAction::ResolveCompletedSubagents { .. },
+            )
+    )
 }
 
 async fn dispatch_action(
@@ -253,10 +485,77 @@ async fn dispatch_action(
             let id = reject_self_target(caller_id, &session_id)?;
             exec_stop(server, &id).await
         }
+        BotSessionAction::MemoryForget { fact } => {
+            exec_memory_forget(server, caller_id, caller_bot, &fact).await
+        }
+        BotSessionAction::TakeContextUpdate => {
+            exec_take_context_update(server, caller_id, caller_bot).await
+        }
         BotSessionAction::Item(item_action) => {
             super::bot_items::exec_bot_item_action(server, caller_id, caller_bot, item_action).await
         }
         other => super::bot_worktrees::dispatch_action(server, caller_id, caller_bot, other).await,
+    }
+}
+
+async fn exec_memory_forget(
+    server: &Arc<Server>,
+    caller_id: &str,
+    caller_bot: &BotRecord,
+    fact: &str,
+) -> Result<Value, String> {
+    #[cfg(not(feature = "workspace"))]
+    {
+        let _ = (server, caller_id, caller_bot, fact);
+        Err("workspace feature is disabled".into())
+    }
+    #[cfg(feature = "workspace")]
+    {
+        let bot_dir = caller_bot.path.clone();
+        let bot_id = caller_bot.id.clone();
+        let fact_owned = fact.to_owned();
+        let res = tokio::task::spawn_blocking(move || {
+            tiechui_workspace::forget_bot_memory_fact(&bot_dir, &fact_owned)
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.message)?;
+        if !res.removed.is_empty() {
+            server
+                .bot_sessions
+                .record_forgotten_facts(&bot_id, &res.removed);
+            server
+                .bot_sessions
+                .mark_context_dirty(&bot_id, BotContextChange::Memory);
+            let caller_thread = ThreadId(caller_id.to_owned());
+            let _ = server
+                .bot_sessions
+                .take_pending_context_changes(&caller_thread, &bot_id);
+        }
+        serde_json::to_value(res).map_err(|e| e.to_string())
+    }
+}
+
+async fn exec_take_context_update(
+    server: &Arc<Server>,
+    caller_id: &str,
+    caller_bot: &BotRecord,
+) -> Result<Value, String> {
+    #[cfg(not(feature = "workspace"))]
+    {
+        let _ = (server, caller_id, caller_bot);
+        Ok(serde_json::json!({ "context": Value::Null }))
+    }
+    #[cfg(feature = "workspace")]
+    {
+        let thread = ThreadId(caller_id.to_owned());
+        let bot = caller_bot.clone();
+        let hub = server.bot_sessions.clone();
+        let ctx =
+            tokio::task::spawn_blocking(move || hub.take_context_update_for_bot(&thread, &bot))
+                .await
+                .map_err(|e| e.to_string())?;
+        Ok(serde_json::json!({ "context": ctx }))
     }
 }
 

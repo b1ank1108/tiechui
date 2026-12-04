@@ -879,6 +879,7 @@ async fn load_prompts_module(
 #[cfg(feature = "workspace")]
 struct BotContextProvider {
     home: PathBuf,
+    cwd: PathBuf,
     ctx: tiechui_workspace::BotPromptContext,
 }
 
@@ -901,11 +902,14 @@ impl tiechui_plugin_api::ContextProvider for BotContextProvider {
             return Err(tiechui_plugin_api::ToolError("Operation aborted".into()));
         }
         let home = self.home.clone();
-        let projects =
-            tokio::task::spawn_blocking(move || tiechui_workspace::load_bot_projects(&home))
-                .await
-                .ok()
-                .and_then(Result::ok);
+        let cwd = self.cwd.clone();
+        let (projects, live_bot) = tokio::task::spawn_blocking(move || {
+            let projects = tiechui_workspace::load_bot_projects(&home).ok();
+            let bot = tiechui_workspace::bot_for_cwd(&home, &cwd);
+            (projects, bot)
+        })
+        .await
+        .unwrap_or((None, None));
         let mut out = match projects {
             Some(list) => self.ctx.render_fragments_with_projects(&list),
             None => self.ctx.render_fragments(),
@@ -913,6 +917,13 @@ impl tiechui_plugin_api::ContextProvider for BotContextProvider {
         out.push(tiechui_workspace::render_bot_items_guidelines(
             &self.ctx.bot_name,
         ));
+        if live_bot.as_ref().is_some_and(|bot| bot.first_run) {
+            out.push(tiechui_workspace::render_first_run_fragment(
+                live_bot
+                    .as_ref()
+                    .map_or(&self.ctx.bot_name, |b| b.name.as_str()),
+            ));
+        }
         Ok(out)
     }
 }
@@ -922,6 +933,15 @@ fn describe_bot_fragment(
     ctx: &tiechui_workspace::BotPromptContext,
     text: &str,
 ) -> tiechui_plugin_api::PromptFragment {
+    if text.starts_with("<bot_first_run") {
+        return tiechui_plugin_api::PromptFragment {
+            label: "bot_first_run".into(),
+            category: "Instructions".into(),
+            source: "bot-context".into(),
+            text: text.to_owned(),
+            references: Vec::new(),
+        };
+    }
     if text.starts_with("<bot_items_guidelines") {
         return tiechui_plugin_api::PromptFragment {
             label: "bot_items_guidelines".into(),
@@ -1025,6 +1045,7 @@ async fn register_bot_context_provider(
             Ok(Some(ctx)) => {
                 registry.register_context_provider(Arc::new(BotContextProvider {
                     home: env.home.clone(),
+                    cwd: env.cwd.clone(),
                     ctx,
                 }));
             }

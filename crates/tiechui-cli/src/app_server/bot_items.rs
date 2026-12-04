@@ -8,10 +8,10 @@ use tiechui_protocol::app::BotRecord;
 use tiechui_protocol::app::LiveState;
 #[cfg(feature = "workspace")]
 use tiechui_protocol::bot_items::{
-    BOT_ITEM_QUESTION_CONFLICT_CODE, BotItem, BotItemActor, BotItemAnswerEntry,
-    BotItemCancelBatchParams, BotItemCommentParams, BotItemCreateParams, BotItemDetail,
-    BotItemGetParams, BotItemLinkKind, BotItemLinkParams, BotItemSnoozeParams, BotItemSource,
-    BotItemStatus, BotItemUpdateParams, BotItemsListParams, BotsItemsChanged,
+    BOT_ITEM_QUESTION_CONFLICT_CODE, BOT_ITEM_VERSION_CONFLICT_CODE, BotItem, BotItemActor,
+    BotItemAnswerEntry, BotItemCancelBatchParams, BotItemCommentParams, BotItemCreateParams,
+    BotItemDetail, BotItemGetParams, BotItemLinkKind, BotItemLinkParams, BotItemSnoozeParams,
+    BotItemSource, BotItemStatus, BotItemUpdateParams, BotItemsListParams, BotsItemsChanged,
 };
 #[cfg(feature = "workspace")]
 use tiechui_protocol::{
@@ -71,6 +71,9 @@ fn map_item_err(error: tiechui_workspace::BotError) -> tiechui_protocol::rpc::Er
         tiechui_workspace::BotErrorKind::InvalidInput => invalid(error.message),
         tiechui_workspace::BotErrorKind::Conflict => {
             failure(BOT_ITEM_QUESTION_CONFLICT_CODE, error.message)
+        }
+        tiechui_workspace::BotErrorKind::VersionConflict => {
+            failure(BOT_ITEM_VERSION_CONFLICT_CODE, error.message)
         }
         tiechui_workspace::BotErrorKind::Internal => internal(error.message),
     }
@@ -143,6 +146,7 @@ async fn get(server: &Arc<Server>, params: Value) -> Reply {
 
 #[cfg(feature = "workspace")]
 async fn create(server: &Arc<Server>, params: Value) -> Reply {
+    super::bots::require_bots_enabled(server)?;
     let mut params: BotItemCreateParams = parse(params)?;
     let bot = load_bot(server, &params.bot_id).await?;
     if params.chat_session_id.is_none() {
@@ -160,6 +164,7 @@ async fn create(server: &Arc<Server>, params: Value) -> Reply {
 
 #[cfg(feature = "workspace")]
 async fn update(server: &Arc<Server>, params: Value) -> Reply {
+    super::bots::require_bots_enabled(server)?;
     let params: BotItemUpdateParams = parse(params)?;
     let bot = load_bot(server, &params.bot_id).await?;
     let prev_id = params.item_id.clone();
@@ -184,6 +189,7 @@ async fn update(server: &Arc<Server>, params: Value) -> Reply {
 
 #[cfg(feature = "workspace")]
 async fn cancel_batch(server: &Arc<Server>, params: Value) -> Reply {
+    super::bots::require_bots_enabled(server)?;
     let params: BotItemCancelBatchParams = parse(params)?;
     let bot_id = params.bot_id.clone();
     let _ = run_items_op(server, move |store| {
@@ -196,6 +202,7 @@ async fn cancel_batch(server: &Arc<Server>, params: Value) -> Reply {
 
 #[cfg(feature = "workspace")]
 async fn comment(server: &Arc<Server>, params: Value) -> Reply {
+    super::bots::require_bots_enabled(server)?;
     let params: BotItemCommentParams = parse(params)?;
     let bot = load_bot(server, &params.bot_id).await?;
     let plain = params.plain;
@@ -207,24 +214,26 @@ async fn comment(server: &Arc<Server>, params: Value) -> Reply {
     .await?;
     enrich_single_item(server, &bot, &mut detail.item).await;
     let _ = broadcast_items_changed(server, &bot_id).await?;
-    let latest_text = detail
+    let (latest_text, latest_files) = detail
         .events
         .iter()
         .rev()
         .find_map(|ev| match &ev.event {
-            tiechui_protocol::bot_items::BotItemEventKind::Commented { text, .. } => {
-                Some(text.clone())
+            tiechui_protocol::bot_items::BotItemEventKind::Commented { text, files, .. } => {
+                Some((text.clone(), files.clone()))
             }
             _ => None,
         })
         .unwrap_or_default();
-    let prompt = format_comment_wakeup_prompt(&detail.item, &latest_text, plain, &answers);
+    let prompt =
+        format_comment_wakeup_prompt(&detail.item, &latest_text, plain, &answers, &latest_files);
     wake_bot_session_best_effort(server, &bot, &detail.item, prompt).await;
     value(detail)
 }
 
 #[cfg(feature = "workspace")]
 async fn snooze(server: &Arc<Server>, params: Value) -> Reply {
+    super::bots::require_bots_enabled(server)?;
     let params: BotItemSnoozeParams = parse(params)?;
     let bot = load_bot(server, &params.bot_id).await?;
     let bot_id = params.bot_id.clone();
@@ -236,6 +245,7 @@ async fn snooze(server: &Arc<Server>, params: Value) -> Reply {
 
 #[cfg(feature = "workspace")]
 async fn link(server: &Arc<Server>, params: Value) -> Reply {
+    super::bots::require_bots_enabled(server)?;
     let params: BotItemLinkParams = parse(params)?;
     let bot = load_bot(server, &params.bot_id).await?;
     let bot_id = params.bot_id.clone();
@@ -279,6 +289,7 @@ async fn exec_bot_item_action_ws(
             description,
             done_means,
             status,
+            wait_note,
             question,
         } => {
             let create_req = BotItemCreateParams {
@@ -287,6 +298,7 @@ async fn exec_bot_item_action_ws(
                 description,
                 done_means,
                 status,
+                wait_note,
                 chat_session_id: Some(ThreadId(caller_id.to_owned())),
                 source: Some(BotItemSource::Manual),
                 question,
@@ -296,26 +308,30 @@ async fn exec_bot_item_action_ws(
         }
         BotItemAction::Set {
             item,
+            expected_version,
             title,
             description,
             done_means,
             status,
+            wait_note,
             close_note,
             question,
         } => {
             let update_req = BotItemUpdateParams {
                 bot_id: caller_bot.id.clone(),
                 item_id: item,
+                expected_version,
                 title,
                 description,
                 done_means,
                 status,
+                wait_note,
                 close_note,
                 question,
             };
             bot_mutate_and_notify(server, caller_bot, move |s| s.update(&update_req, actor)).await
         }
-        BotItemAction::Comment { item, text } => {
+        BotItemAction::Comment { item, text, files } => {
             let req = BotItemCommentParams {
                 bot_id: caller_bot.id.clone(),
                 item_id: item,
@@ -323,6 +339,7 @@ async fn exec_bot_item_action_ws(
                 plain: true,
                 question_event_id: None,
                 answers: Vec::new(),
+                files,
             };
             bot_mutate_and_notify(server, caller_bot, move |s| s.comment(&req, actor)).await
         }
@@ -604,6 +621,7 @@ fn status_zh(status: BotItemStatus) -> &'static str {
     match status {
         BotItemStatus::Planned => "已计划",
         BotItemStatus::Working => "进行中",
+        BotItemStatus::Waiting => "等待外部",
         BotItemStatus::NeedsYou => "待你拍板",
         BotItemStatus::Done => "已完成",
         BotItemStatus::Canceled => "已取消",
@@ -612,10 +630,15 @@ fn status_zh(status: BotItemStatus) -> &'static str {
 
 #[cfg(feature = "workspace")]
 fn format_status_wakeup_prompt(item: &BotItem, prev: BotItemStatus) -> String {
-    let note_part = item
-        .close_note
-        .as_deref()
-        .map_or_else(String::new, |n| format!("（说明：{n}）"));
+    let note_part = if item.status == BotItemStatus::Waiting {
+        item.wait_note
+            .as_deref()
+            .map_or_else(String::new, |n| format!("（等待说明：{n}）"))
+    } else {
+        item.close_note
+            .as_deref()
+            .map_or_else(String::new, |n| format!("（说明：{n}）"))
+    };
     format!(
         "[事项 #{}] 用户将事项「{}」的状态从「{}」调整为「{}」{}。\n若无需在对话中额外回复用户，请直接仅回复 [[SILENT]]。",
         item.number,
@@ -632,10 +655,16 @@ fn format_comment_wakeup_prompt(
     text: &str,
     plain: bool,
     answers: &[BotItemAnswerEntry],
+    files: &[String],
 ) -> String {
+    let files_hint = if files.is_empty() {
+        String::new()
+    } else {
+        format!("\n附加文件：{}", files.join("、"))
+    };
     if plain {
         return format!(
-            "[事项 #{}] 用户对事项「{}」发表了补充评论（状态保持为「{}」）：\n{}\n请结合补充说明跟进事项 #{}；若无需在对话中额外回复用户，请直接仅回复 [[SILENT]]。",
+            "[事项 #{}] 用户对事项「{}」发表了补充评论（状态保持为「{}」）：\n{}{files_hint}\n请结合补充说明跟进事项 #{}；若无需在对话中额外回复用户，请直接仅回复 [[SILENT]]。",
             item.number,
             item.title,
             status_zh(item.status),
@@ -654,7 +683,7 @@ fn format_comment_wakeup_prompt(
         format!("\n（用户跳过了未作答的问题：{}）", skipped.join("、"))
     };
     format!(
-        "[事项 #{}] 用户已回答事项「{}」的待拍板问题（状态已推进为「{}」）：\n{}{}\n请按回答继续推进事项 #{}；若无需在对话中额外回复用户，请直接仅回复 [[SILENT]]。",
+        "[事项 #{}] 用户已回答事项「{}」的待拍板问题（状态已推进为「{}」）：\n{}{files_hint}{}\n请按回答继续推进事项 #{}；若无需在对话中额外回复用户，请直接仅回复 [[SILENT]]。",
         item.number,
         item.title,
         status_zh(item.status),
@@ -671,6 +700,9 @@ async fn wake_bot_session_best_effort(
     item: &BotItem,
     prompt: String,
 ) {
+    if bot.paused || !super::bots::bots_enabled_for_home(&server.home) {
+        return;
+    }
     let Ok((target_thread, live, woke)) = resolve_wakeup_target(server, bot, item).await else {
         return;
     };

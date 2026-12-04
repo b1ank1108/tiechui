@@ -39,9 +39,11 @@ pub use bot_projects::{
     resolve_registered_bot_project, sync_bot_projects,
 };
 pub use bots::{
-    BotError, BotErrorKind, BotPromptContext, BotRegistry, BotResult, MEMORY_PROMPT_MAX_LINES,
-    bot_for_cwd, is_path_within, is_under_bots_root, list_bots, load_bot_prompt_context,
-    render_bot_items_guidelines,
+    BotError, BotErrorKind, BotMemoryForgetResult, BotPromptContext, BotRegistry, BotResult,
+    MEMORY_PROMPT_MAX_LINES, bot_for_cwd, extract_memory_fact_lines, forget_bot_memory_fact,
+    is_path_within, is_under_bots_root, list_bots, load_bot_prompt_context,
+    render_bot_items_guidelines, render_first_run_fragment, render_hot_sync_fragment,
+    restore_missing_memory_facts, slice_memory_lines, snapshot_bot_memory_facts,
 };
 pub use fs::{create, delete, list, mkdir, read, rename, tree, tree_with_home, write};
 pub use git::{
@@ -61,11 +63,11 @@ use tiechui_protocol::workspace::{
 pub use transfer::stat_many;
 pub use win_path::paths_equal;
 pub use worktree::{
-    CreateWorktreeOptions, create_bot_worktree_with_options, create_worktree_with_env,
-    create_worktree_with_options, ensure_worktree_checkout, list_worktrees_with_env,
-    managed_worktree_with_env, project_worktree_paths, prune_orphan_worktree_records,
-    release_all_bot_worktrees, release_worktree_bot_owner, remove_worktree_with_env,
-    session_worktree, update_worktree_coordinator, worktree_project_root,
+    CreateWorktreeOptions, adopt_worktree_bot_owner, create_bot_worktree_with_options,
+    create_worktree_with_env, create_worktree_with_options, ensure_worktree_checkout,
+    list_worktrees_with_env, managed_worktree_with_env, project_worktree_paths,
+    prune_orphan_worktree_records, release_all_bot_worktrees, release_worktree_bot_owner,
+    remove_worktree_with_env, session_worktree, update_worktree_coordinator, worktree_project_root,
 };
 pub use worktree_cleanup::{
     LiveWorktreeSession, WorktreeCleanupPolicy, cleanup_worktrees, cleanup_worktrees_with_env,

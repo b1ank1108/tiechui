@@ -593,7 +593,8 @@ async fn user_settings_round_trip_and_inactive_sessions_are_archived() {
     session(tiechui_session::now_ms());
 
     let get = json!({"model": "fixture/model", "thinking": null, "proxy": null, "no_proxy": null,
-        "ca_cert": null, "auto_continue_after_sec": null, "archive_after_days": null});
+        "ca_cert": null, "auto_continue_after_sec": null, "archive_after_days": null,
+        "bots_enabled": true});
     assert_eq!(client.ok("config/get", json!({})).await, get);
     for (key, value) in [
         ("network.proxy", json!("http://127.0.0.1:9")),

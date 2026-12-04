@@ -5,8 +5,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use tiechui_protocol::app::BotRecord;
 use tiechui_protocol::bot_items::{
-    BOT_ITEM_DESCRIPTION_MAX_CHARS, BOT_ITEM_DONE_MEANS_MAX_CHARS, BOT_ITEM_LINK_LABEL_MAX_CHARS,
-    BOT_ITEM_LINK_TARGET_MAX_CHARS, BOT_ITEM_LINKS_MAX_COUNT, BOT_ITEM_TEXT_MAX_CHARS, BotItem,
+    BOT_ITEM_COMMENT_FILES_MAX_COUNT, BOT_ITEM_DESCRIPTION_MAX_CHARS,
+    BOT_ITEM_DONE_MEANS_MAX_CHARS, BOT_ITEM_LINK_LABEL_MAX_CHARS, BOT_ITEM_LINK_TARGET_MAX_CHARS,
+    BOT_ITEM_LINKS_MAX_COUNT, BOT_ITEM_TEXT_MAX_CHARS, BOT_ITEM_WAIT_NOTE_MAX_CHARS, BotItem,
     BotItemActor, BotItemAnswerEntry, BotItemCancelBatchParams, BotItemCommentParams,
     BotItemCreateParams, BotItemDetail, BotItemEvent, BotItemEventKind, BotItemGetParams,
     BotItemLink, BotItemLinkKind, BotItemLinkParams, BotItemQuestion, BotItemQuestionInput,
@@ -184,6 +185,12 @@ impl BotItemsStore {
         self.mutate_bot(&bot, |disk| {
             expire_due_snoozes(disk, now);
             let idx = append_created_item(disk, &bot.id, validated, actor, now)?;
+            if matches!(
+                disk.items[idx].status,
+                BotItemStatus::Done | BotItemStatus::Canceled
+            ) {
+                append_closed_item_journal(&bot.path, &disk.items[idx], now)?;
+            }
             Ok(detail_for_item(disk, idx))
         })
     }
@@ -207,7 +214,14 @@ impl BotItemsStore {
             expire_due_snoozes(disk, now);
             let lookup = BotItemLookup::parse_flexible(&params.item_id)?;
             let idx = find_item_index(&disk.items, lookup)?;
+            let prev_status = disk.items[idx].status;
             apply_item_update(disk, idx, params, &actor, now)?;
+            let next_status = disk.items[idx].status;
+            if prev_status != next_status
+                && matches!(next_status, BotItemStatus::Done | BotItemStatus::Canceled)
+            {
+                append_closed_item_journal(&bot.path, &disk.items[idx], now)?;
+            }
             Ok(detail_for_item(disk, idx))
         })
     }
@@ -232,7 +246,10 @@ impl BotItemsStore {
         let bot = self.resolve_bot(&params.bot_id)?;
         self.mutate_bot(&bot, |disk| {
             expire_due_snoozes(disk, now);
-            apply_batch_cancels(disk, params, &actor, now)?;
+            let newly_canceled = apply_batch_cancels(disk, params, &actor, now)?;
+            for idx in newly_canceled {
+                append_closed_item_journal(&bot.path, &disk.items[idx], now)?;
+            }
             Ok(sorted_items(&disk.items))
         })
     }
@@ -362,10 +379,36 @@ struct ValidatedCreate {
     description: Option<String>,
     done_means: Option<String>,
     status: BotItemStatus,
+    wait_note: Option<String>,
     source: BotItemSource,
     chat_session_id: Option<tiechui_protocol::ThreadId>,
     question: Option<BotItemQuestionInput>,
     close_note: Option<String>,
+}
+
+fn validate_wait_note_for_status(
+    status: BotItemStatus,
+    raw_note: Option<&str>,
+) -> BotResult<Option<String>> {
+    if status == BotItemStatus::Waiting {
+        let note = validate_required_bounded_text(
+            raw_note.unwrap_or(""),
+            "等待说明",
+            BOT_ITEM_WAIT_NOTE_MAX_CHARS,
+        )
+        .map_err(|_| {
+            BotError::invalid(format!(
+                "waiting 状态必须填写等待说明（最长 {BOT_ITEM_WAIT_NOTE_MAX_CHARS} 字符）"
+            ))
+        })?;
+        return Ok(Some(note));
+    }
+    if let Some(raw) = raw_note
+        && !raw.trim().is_empty()
+    {
+        return Err(BotError::invalid("仅在 waiting 状态下允许设置等待说明"));
+    }
+    Ok(None)
 }
 
 fn validate_create_fields(params: &BotItemCreateParams) -> BotResult<ValidatedCreate> {
@@ -395,6 +438,7 @@ fn validate_create_fields(params: &BotItemCreateParams) -> BotResult<ValidatedCr
     if question.is_some() && status != BotItemStatus::NeedsYou {
         return Err(BotError::invalid("仅在 needs_you 状态下允许附带决策问题"));
     }
+    let wait_note = validate_wait_note_for_status(status, params.wait_note.as_deref())?;
     let close_note = validate_close_note_for_status(status, params.close_note.as_deref())?;
     let chat_session_id = params
         .chat_session_id
@@ -406,6 +450,7 @@ fn validate_create_fields(params: &BotItemCreateParams) -> BotResult<ValidatedCr
         description,
         done_means,
         status,
+        wait_note,
         source: params.source.unwrap_or_default(),
         chat_session_id,
         question,
@@ -483,6 +528,7 @@ fn append_created_item(
         description: input.description,
         done_means: input.done_means,
         status: input.status,
+        wait_note: input.wait_note,
         chat_session_id: input.chat_session_id,
         chat_title: None,
         source: input.source,
@@ -527,9 +573,18 @@ fn apply_item_update(
     actor: &BotItemActor,
     now: u64,
 ) -> BotResult<()> {
+    if let Some(expected) = params.expected_version
+        && disk.items[idx].version != expected
+    {
+        return Err(BotError::version_conflict(format!(
+            "事项 #{} 已被更新（期望版本 v{expected}，当前版本 v{}），请刷新后再操作。",
+            disk.items[idx].number, disk.items[idx].version
+        )));
+    }
     let prev_status = disk.items[idx].status;
     let next_status = resolve_target_status(&disk.items[idx], params, actor)?;
-    let changed_fields = update_metadata_fields(&mut disk.items[idx], params)?;
+    let next_wait_note =
+        resolve_updated_wait_note(&disk.items[idx], next_status, &params.wait_note)?;
     let validated_question = validate_question_patch(next_status, &params.question)?;
     let next_close_note = resolve_updated_close_note(
         &disk.items[idx],
@@ -537,6 +592,13 @@ fn apply_item_update(
         next_status,
         &params.close_note,
     )?;
+    let mut changed_fields = update_metadata_fields(&mut disk.items[idx], params)?;
+    if disk.items[idx].wait_note != next_wait_note {
+        disk.items[idx].wait_note = next_wait_note;
+        if next_status == BotItemStatus::Waiting {
+            changed_fields.push("wait_note".into());
+        }
+    }
 
     clear_snooze_for_actor(disk, idx, actor, now);
     let mut touched = !changed_fields.is_empty();
@@ -565,6 +627,26 @@ fn apply_item_update(
         bump_item_activity(&mut disk.items[idx], now);
     }
     Ok(())
+}
+
+fn resolve_updated_wait_note(
+    item: &BotItem,
+    next_status: BotItemStatus,
+    patch: &Option<Option<String>>,
+) -> BotResult<Option<String>> {
+    if next_status == BotItemStatus::Waiting {
+        let candidate = match patch {
+            Some(opt) => opt.as_deref(),
+            None => item.wait_note.as_deref(),
+        };
+        return validate_wait_note_for_status(BotItemStatus::Waiting, candidate);
+    }
+    if let Some(Some(raw)) = patch
+        && !raw.trim().is_empty()
+    {
+        return Err(BotError::invalid("仅在 waiting 状态下允许设置等待说明"));
+    }
+    Ok(None)
 }
 
 fn resolve_target_status(
@@ -733,7 +815,7 @@ fn apply_batch_cancels(
     params: &BotItemCancelBatchParams,
     actor: &BotItemActor,
     now: u64,
-) -> BotResult<()> {
+) -> BotResult<Vec<usize>> {
     let mut resolved = Vec::with_capacity(params.entries.len());
     for entry in &params.entries {
         let lookup = BotItemLookup::parse_flexible(&entry.item_id)?;
@@ -743,6 +825,7 @@ fn apply_batch_cancels(
                 .map_err(BotError::invalid)?;
         resolved.push((idx, reason));
     }
+    let mut newly_canceled = Vec::new();
     for (idx, reason) in resolved {
         if disk.items[idx].status == BotItemStatus::Canceled {
             continue;
@@ -750,8 +833,33 @@ fn apply_batch_cancels(
         clear_snooze_for_actor(disk, idx, actor, now);
         transition_item_status(disk, idx, BotItemStatus::Canceled, Some(reason), actor, now);
         bump_item_activity(&mut disk.items[idx], now);
+        newly_canceled.push(idx);
     }
-    Ok(())
+    Ok(newly_canceled)
+}
+
+fn sanitize_comment_files(raw: &[String]) -> BotResult<Vec<String>> {
+    let mut out = Vec::with_capacity(raw.len());
+    for entry in raw {
+        let Some(cleaned) = validate_optional_bounded_text(
+            Some(entry.as_str()),
+            "附件路径",
+            BOT_ITEM_LINK_TARGET_MAX_CHARS,
+        )
+        .map_err(BotError::invalid)?
+        else {
+            continue;
+        };
+        if !out.contains(&cleaned) {
+            out.push(cleaned);
+        }
+    }
+    if out.len() > BOT_ITEM_COMMENT_FILES_MAX_COUNT {
+        return Err(BotError::invalid(format!(
+            "单条评论最多附带 {BOT_ITEM_COMMENT_FILES_MAX_COUNT} 个文件路径"
+        )));
+    }
+    Ok(out)
 }
 
 fn apply_item_comment(
@@ -761,8 +869,9 @@ fn apply_item_comment(
     actor: &BotItemActor,
     now: u64,
 ) -> BotResult<()> {
+    let files = sanitize_comment_files(&params.files)?;
     if matches!(actor, BotItemActor::Owner) {
-        apply_owner_comment(disk, idx, params, now)
+        apply_owner_comment(disk, idx, params, files, now)
     } else {
         let text =
             validate_required_bounded_text(&params.text, "评论内容", BOT_ITEM_TEXT_MAX_CHARS)
@@ -777,6 +886,7 @@ fn apply_item_comment(
                 plain: true,
                 answered_event_id: None,
                 answers: Vec::new(),
+                files,
             },
             now,
         );
@@ -789,11 +899,12 @@ fn apply_owner_comment(
     disk: &mut BotItemsDiskFile,
     idx: usize,
     params: &BotItemCommentParams,
+    files: Vec<String>,
     now: u64,
 ) -> BotResult<()> {
     let answered_event_id = verify_owner_question_version(&disk.items[idx], params)?;
     let answers = sanitize_answer_entries(&params.answers)?;
-    let text = resolve_owner_comment_text(&params.text, &answers)?;
+    let text = resolve_owner_comment_text(&params.text, &answers, &files)?;
 
     clear_snooze_for_actor(disk, idx, &BotItemActor::Owner, now);
     record_event(
@@ -805,6 +916,7 @@ fn apply_owner_comment(
             plain: params.plain,
             answered_event_id,
             answers,
+            files,
         },
         now,
     );
@@ -878,7 +990,11 @@ fn sanitize_answer_entries(raw: &[BotItemAnswerEntry]) -> BotResult<Vec<BotItemA
     Ok(out)
 }
 
-fn resolve_owner_comment_text(raw_text: &str, answers: &[BotItemAnswerEntry]) -> BotResult<String> {
+fn resolve_owner_comment_text(
+    raw_text: &str,
+    answers: &[BotItemAnswerEntry],
+    files: &[String],
+) -> BotResult<String> {
     if let Some(explicit) =
         validate_optional_bounded_text(Some(raw_text), "评论内容", BOT_ITEM_TEXT_MAX_CHARS)
             .map_err(BotError::invalid)?
@@ -886,6 +1002,9 @@ fn resolve_owner_comment_text(raw_text: &str, answers: &[BotItemAnswerEntry]) ->
         return Ok(explicit);
     }
     if answers.is_empty() || answers.iter().all(|a| a.skipped) {
+        if !files.is_empty() {
+            return Ok(format!("附加了 {} 个文件", files.len()));
+        }
         return Err(BotError::invalid("回答或评论内容不能为空"));
     }
     let synthesized = answers
@@ -1220,5 +1339,60 @@ fn write_items_file(path: &Path, disk: &BotItemsDiskFile) -> BotResult<()> {
     let mut bytes = serde_json::to_vec_pretty(disk)?;
     bytes.push(b'\n');
     write_atomic_file(path, &bytes, true)?;
+    Ok(())
+}
+
+fn utc_ymd_from_ms(epoch_ms: u64) -> (i32, u32, u32) {
+    let days = (epoch_ms / 86_400_000) as i64;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = (y + i64::from(m <= 2)) as i32;
+    (year, m as u32, d as u32)
+}
+
+fn sanitize_journal_title(title: &str) -> String {
+    title
+        .replace(['\r', '\n'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn append_closed_item_journal(bot_dir: &Path, item: &BotItem, now: u64) -> BotResult<()> {
+    let (year, month, day) = utc_ymd_from_ms(now);
+    let journal_dir = bot_dir.join("memory").join("journal");
+    tiechui_config::private::create_dir_all(&journal_dir)?;
+    let journal_path = journal_dir.join(format!("{year:04}-{month:02}.md"));
+    let line = format!(
+        "- {year:04}-{month:02}-{day:02} | #{} | {} | {}",
+        item.number,
+        item.status.as_str(),
+        sanitize_journal_title(&item.title)
+    );
+    let existing = match fs::read_to_string(&journal_path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == ErrorKind::NotFound => String::new(),
+        Err(err) => return Err(err.into()),
+    };
+    if existing
+        .lines()
+        .any(|existing_line| existing_line.trim() == line)
+    {
+        return Ok(());
+    }
+    let mut next = existing;
+    if !next.is_empty() && !next.ends_with('\n') {
+        next.push('\n');
+    }
+    next.push_str(&line);
+    next.push('\n');
+    write_atomic_file(&journal_path, next.as_bytes(), true)?;
     Ok(())
 }

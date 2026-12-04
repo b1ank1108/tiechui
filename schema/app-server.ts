@@ -160,7 +160,7 @@ export type BotGroupWaitingMember = { thread_id?: string | null, bot_id: string,
 
 export type BotGroupsChanged = { groups: Array<BotGroupRecord>, };
 
-export type BotItem = { id: string, bot_id: string, number: number, title: string, description?: string | null, done_means?: string | null, status: BotItemStatus, chat_session_id?: ThreadId | null, chat_title?: string | null, source: BotItemSource, links: Array<BotItemLink>, question?: BotItemQuestion | null, close_note?: string | null, canceled_by_owner?: boolean, snoozed_until?: number | null, version: number, last_event_id: string, created_at: number, updated_at: number, last_activity_at: number, };
+export type BotItem = { id: string, bot_id: string, number: number, title: string, description?: string | null, done_means?: string | null, status: BotItemStatus, wait_note?: string | null, chat_session_id?: ThreadId | null, chat_title?: string | null, source: BotItemSource, links: Array<BotItemLink>, question?: BotItemQuestion | null, close_note?: string | null, canceled_by_owner?: boolean, snoozed_until?: number | null, version: number, last_event_id: string, created_at: number, updated_at: number, last_activity_at: number, };
 
 export type BotItemActor = { "kind": "owner" } | { "kind": "bot", session_id?: ThreadId | null, } | { "kind": "system", reason: string, };
 
@@ -170,15 +170,15 @@ export type BotItemCancelBatchParams = { bot_id: string, entries: Array<BotItemC
 
 export type BotItemCancelEntry = { item_id: string, reason: string, };
 
-export type BotItemCommentParams = { bot_id: string, item_id: string, text: string, plain?: boolean, question_event_id?: string, answers?: Array<BotItemAnswerEntry>, };
+export type BotItemCommentParams = { bot_id: string, item_id: string, text: string, plain?: boolean, question_event_id?: string, answers?: Array<BotItemAnswerEntry>, files?: Array<string>, };
 
-export type BotItemCreateParams = { bot_id: string, title: string, description?: string, done_means?: string, status?: BotItemStatus, chat_session_id?: ThreadId, source?: BotItemSource, question?: BotItemQuestionInput, close_note?: string, };
+export type BotItemCreateParams = { bot_id: string, title: string, description?: string, done_means?: string, status?: BotItemStatus, wait_note?: string, chat_session_id?: ThreadId, source?: BotItemSource, question?: BotItemQuestionInput, close_note?: string, };
 
 export type BotItemDetail = { item: BotItem, events: Array<BotItemEvent>, };
 
 export type BotItemEvent = { id: string, item_id: string, item_number: number, actor: BotItemActor, event: BotItemEventKind, at: number, };
 
-export type BotItemEventKind = { "kind": "created", status: BotItemStatus, source: BotItemSource, } | { "kind": "updated", fields: Array<string>, } | { "kind": "status_changed", from: BotItemStatus, to: BotItemStatus, note?: string | null, } | { "kind": "question_asked", question: BotItemQuestion, } | { "kind": "commented", text: string, plain?: boolean, answered_event_id?: string | null, answers?: Array<BotItemAnswerEntry>, } | { "kind": "linked", link: BotItemLink, } | { "kind": "snoozed", snoozed_until: number, } | { "kind": "unsnoozed", reason: string, };
+export type BotItemEventKind = { "kind": "created", status: BotItemStatus, source: BotItemSource, } | { "kind": "updated", fields: Array<string>, } | { "kind": "status_changed", from: BotItemStatus, to: BotItemStatus, note?: string | null, } | { "kind": "question_asked", question: BotItemQuestion, } | { "kind": "commented", text: string, plain?: boolean, answered_event_id?: string | null, answers?: Array<BotItemAnswerEntry>, files?: Array<string>, } | { "kind": "linked", link: BotItemLink, } | { "kind": "snoozed", snoozed_until: number, } | { "kind": "unsnoozed", reason: string, };
 
 export type BotItemGetParams = { bot_id: string, item_id?: string, number?: number, };
 
@@ -204,9 +204,9 @@ export type BotItemSnoozeParams = { bot_id: string, item_id: string, snoozed_unt
 
 export type BotItemSource = "manual" | "subagent" | "schedule";
 
-export type BotItemStatus = "planned" | "working" | "needs_you" | "done" | "canceled";
+export type BotItemStatus = "planned" | "working" | "waiting" | "needs_you" | "done" | "canceled";
 
-export type BotItemUpdateParams = { bot_id: string, item_id: string, title?: string, description?: string | null, done_means?: string | null, status?: BotItemStatus, close_note?: string | null, question?: BotItemQuestionInput | null, };
+export type BotItemUpdateParams = { bot_id: string, item_id: string, expected_version?: number, title?: string, description?: string | null, done_means?: string | null, status?: BotItemStatus, wait_note?: string | null, close_note?: string | null, question?: BotItemQuestionInput | null, };
 
 export type BotItemsListParams = { bot_id: string, };
 
@@ -214,7 +214,7 @@ export type BotListParams = Record<string, never>;
 
 export type BotProjectEntry = { id: string, name: string, path: string, };
 
-export type BotRecord = { id: string, name: string, slug: string, avatar: string | null, runtime: string, model: string | null, thinking: ThinkingLevel | null, permission_mode: string | null, chat_session_id: ThreadId | null, 
+export type BotRecord = { id: string, name: string, slug: string, avatar: string | null, runtime: string, model: string | null, thinking: ThinkingLevel | null, permission_mode: string | null, paused?: boolean, first_run?: boolean, chat_session_id: ThreadId | null, 
 /**
  * Computed dynamically from `$TIECHUI_HOME/bots/<slug>`.
  */
@@ -236,7 +236,11 @@ export type BotSyncProjectsParams = { projects: Array<BotProjectEntry>, };
 
 export type BotSyncProjectsResult = { projects: Array<BotProjectEntry>, };
 
-export type BotUpdateParams = { bot_id: string, name?: string | null, avatar?: string | null, sidebar_order?: number | null, chat_session_id?: ThreadId | null, runtime?: string | null, model?: string | null, thinking?: ThinkingLevel | null, permission_mode?: string | null, };
+export type BotUpdateParams = { bot_id: string, name?: string | null, avatar?: string | null, sidebar_order?: number | null, paused?: boolean, chat_session_id?: ThreadId | null, runtime?: string | null, model?: string | null, thinking?: ThinkingLevel | null, permission_mode?: string | null, };
+
+export type BotWorktreeAdoptParams = { path: string, bot_id: string, goal?: string, notify?: boolean, };
+
+export type BotWorktreeAdoptResult = { path: string, bot_id: string, coordinator_session_id?: ThreadId, adopted: boolean, notified: boolean, };
 
 export type BotWorktreeApproveParams = { 
 /**
@@ -280,7 +284,7 @@ target: string, };
 
 export type BotWorktreeStopResult = { session_id: ThreadId, turn_id: TurnId, submission_id: SubmissionId, };
 
-export type BotsChanged = { bots: Array<BotRecord>, };
+export type BotsChanged = { bots: Array<BotRecord>, bots_enabled?: boolean, };
 
 export type BotsItemsChanged = { bot_id: string, items: Array<BotItem>, };
 
@@ -352,7 +356,7 @@ behind: number, files: Array<CommitFile>, };
 
 export type ConfigUpdateParams = { key: string, value: JsonValue, };
 
-export type ConfigValues = { model: string | null, lightweight_model?: string | null, classifier_model?: string | null, thinking: ThinkingLevel | null, proxy: string | null, no_proxy: string | null, ca_cert: string | null, auto_continue_after_sec: number | null, archive_after_days: number | null, auto_clean_idle_days?: number | null, auto_clean_on_session_delete?: boolean, terminal_shell?: string | null, };
+export type ConfigValues = { model: string | null, lightweight_model?: string | null, classifier_model?: string | null, thinking: ThinkingLevel | null, proxy: string | null, no_proxy: string | null, ca_cert: string | null, auto_continue_after_sec: number | null, archive_after_days: number | null, auto_clean_idle_days?: number | null, auto_clean_on_session_delete?: boolean, terminal_shell?: string | null, bots_enabled?: boolean, };
 
 export type ContextItem = { label: string, category: string, source: string, tokens: number, text: string, group: string, json: boolean, };
 

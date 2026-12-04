@@ -12,11 +12,12 @@ use tiechui_protocol::workspace::WorktreeEntry;
 #[cfg(feature = "workspace")]
 use tiechui_protocol::{
     ApprovalDecision, ApprovalId, ApprovalRequest, BotProjectEntry, BotSyncProjectsParams,
-    BotSyncProjectsResult, BotWorktreeApproveParams, BotWorktreeApproveResult, BotWorktreeItem,
-    BotWorktreeListResult, BotWorktreeReleaseParams, BotWorktreeReleaseResult,
-    BotWorktreeSendParams, BotWorktreeSendResult, BotWorktreeStartParams, BotWorktreeStartResult,
-    BotWorktreeStopParams, BotWorktreeStopResult, DEFAULT_RUNTIME, EventKind, InputContent,
-    InputDelivery, Item, KnownItem, Op, ThreadId, Turn, TurnStatus,
+    BotSyncProjectsResult, BotWorktreeAdoptParams, BotWorktreeAdoptResult,
+    BotWorktreeApproveParams, BotWorktreeApproveResult, BotWorktreeItem, BotWorktreeListResult,
+    BotWorktreeReleaseParams, BotWorktreeReleaseResult, BotWorktreeSendParams,
+    BotWorktreeSendResult, BotWorktreeStartParams, BotWorktreeStartResult, BotWorktreeStopParams,
+    BotWorktreeStopResult, DEFAULT_RUNTIME, EventKind, InputContent, InputDelivery, Item,
+    KnownItem, Op, ThreadId, Turn, TurnStatus,
 };
 #[cfg(feature = "workspace")]
 use tiechui_session::Summary;
@@ -35,7 +36,10 @@ use super::{Reply, Server};
 use crate::bot::BotSessionAction;
 
 pub(super) fn handles(method: &str) -> bool {
-    matches!(method, "bots/sync_projects" | "bots/worktree_release")
+    matches!(
+        method,
+        "bots/sync_projects" | "bots/worktree_release" | "bots/worktree_adopt"
+    )
 }
 
 pub(super) async fn handle(server: &Arc<Server>, method: &str, params: Value) -> Reply {
@@ -48,6 +52,7 @@ pub(super) async fn handle(server: &Arc<Server>, method: &str, params: Value) ->
     match method {
         "bots/sync_projects" => sync_projects(server, params).await,
         "bots/worktree_release" => release_worktree(server, params).await,
+        "bots/worktree_adopt" => adopt_worktree(server, params).await,
         _ => Err(failure(-32601, format!("unknown method {method}"))),
     }
 }
@@ -91,6 +96,158 @@ async fn release_worktree(server: &Arc<Server>, params: Value) -> Reply {
         path: params.path,
         released,
     })
+}
+
+#[cfg(feature = "workspace")]
+async fn adopt_worktree(server: &Arc<Server>, params: Value) -> Reply {
+    super::bots::require_bots_enabled(server)?;
+    let params: BotWorktreeAdoptParams = parse(params)?;
+    let ws = server.workspace.clone();
+    let bot_id = params.bot_id.clone();
+    let bot = tokio::task::spawn_blocking(move || ws.bots()?.get(&bot_id))
+        .await
+        .map_err(internal)?
+        .map_err(super::bots::map_bot_err)?;
+    if bot.paused {
+        return Err(invalid(format!(
+            "Bot「{}」已暂停，无法接管 Worktree",
+            bot.name
+        )));
+    }
+    let coord_id = if params.notify {
+        Some(
+            super::bots::ensure_bot_main_chat(server, &bot)
+                .await
+                .map_err(internal)?,
+        )
+    } else {
+        bot.chat_session_id.clone()
+    };
+    let home = server.home.clone();
+    let wt_path_str = params.path.clone();
+    let owner_id = bot.id.clone();
+    let coord_for_reg = coord_id.clone();
+    let adopted = tokio::task::spawn_blocking(move || {
+        tiechui_workspace::adopt_worktree_bot_owner(
+            &home,
+            Path::new(&wt_path_str),
+            &owner_id,
+            coord_for_reg,
+        )
+    })
+    .await
+    .map_err(internal)?
+    .map_err(|e| invalid(e.0))?;
+    if adopted {
+        server.notify("sessions/changed", Value::Null);
+    }
+    let mut notified = false;
+    if adopted
+        && params.notify
+        && let Some(target_thread) = &coord_id
+    {
+        let goal = params
+            .goal
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let notice = build_adopt_wakeup_message(server, &params.path, goal.as_deref()).await;
+        match ensure_target_open(server, target_thread).await {
+            Ok(_) => {
+                match server
+                    .submit(
+                        target_thread,
+                        Op::UserInput {
+                            content: vec![InputContent::Text { text: notice }],
+                            delivery: InputDelivery::FollowUp,
+                        },
+                    )
+                    .await
+                {
+                    Ok(_) => {
+                        notified = true;
+                        server.notify("sessions/changed", Value::Null);
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "chui: failed to submit worktree adopt wakeup to {}: {}",
+                            target_thread.0, err.message
+                        );
+                    }
+                }
+            }
+            Err(err) => {
+                eprintln!(
+                    "chui: failed to open bot main chat {} for worktree adopt wakeup: {err}",
+                    target_thread.0
+                );
+            }
+        }
+    }
+    value(BotWorktreeAdoptResult {
+        path: params.path,
+        bot_id: bot.id,
+        coordinator_session_id: coord_id,
+        adopted,
+        notified,
+    })
+}
+
+#[cfg(feature = "workspace")]
+async fn build_adopt_wakeup_message(server: &Server, wt_path: &str, goal: Option<&str>) -> String {
+    let home = server.home.clone();
+    let path_owned = wt_path.to_owned();
+    let live_snaps = snapshot_open_sessions(server);
+    let info = tokio::task::spawn_blocking(move || {
+        let wt = tiechui_workspace::session_worktree(&home, Path::new(&path_owned));
+        let project_label = wt
+            .as_ref()
+            .map(|entry| resolve_worktree_project_label(&home, entry))
+            .unwrap_or_else(|| path_owned.clone());
+        let env = super::workspace::git_env(&home);
+        let entry =
+            tiechui_workspace::managed_worktree_with_env(&home, Path::new(&path_owned), &env)
+                .ok()
+                .flatten();
+        let projects = tiechui_workspace::load_bot_projects(&home).unwrap_or_default();
+        let cancel = CancellationToken::new();
+        let summaries = tiechui_session::summaries_without_text(&home, None, &cancel)
+            .map(|(s, _)| s)
+            .unwrap_or_default();
+        let item = entry.map(|e| assemble_worktree_item(e, &projects, &live_snaps, &summaries));
+        (wt, project_label, item)
+    })
+    .await
+    .ok();
+    let (branch, base_branch, project_label, session_line) = match info {
+        Some((Some(wt), proj, item)) => {
+            let sess = item
+                .and_then(|it| {
+                    it.session_id.map(|sid| {
+                        let title = it.title.unwrap_or_else(|| "未命名会话".into());
+                        format!("{}（{}，状态：{}）", sid.0, title, it.state)
+                    })
+                })
+                .unwrap_or_else(|| "尚无既有工作会话".into());
+            (wt.branch, wt.base_branch, proj, sess)
+        }
+        _ => (
+            "unknown".into(),
+            "HEAD".into(),
+            wt_path.to_owned(),
+            "尚无既有工作会话".into(),
+        ),
+    };
+    let instruction = match goal {
+        Some(g) => format!(
+            "- 交接目标：{g}\n请按交接目标查看该 Worktree 既有会话与代码上下文，并通过 `bot_session_read` / `bot_worktree_send` 继续推进。"
+        ),
+        None => "- 交接目标：（未指定）\n用户暂未填写具体交接目标。请简短确认已接管该 Worktree，并向用户询问接下来希望如何处理；在得到用户明确指示前不要擅自修改代码或向该 Worktree 派发写操作。".into(),
+    };
+    format!(
+        "<bot_worktree_notification event=\"adopted\" branch=\"{branch}\" worktree_path=\"{wt_path}\">\n用户已将一个项目受管 Worktree 移交给你负责跟进：\n- 所属项目：{project_label}\n- Worktree 分支：{branch}（基准：{base_branch}，路径：{wt_path}）\n- 关联会话：{session_line}\n{instruction}\n</bot_worktree_notification>"
+    )
 }
 
 pub(super) async fn dispatch_action(
@@ -873,6 +1030,9 @@ async fn deliver_wakeup_to_bot(
     else {
         return Ok(());
     };
+    if bot.paused || !super::bots::bots_enabled_for_home(&server.home) {
+        return Ok(());
+    }
     let (target_thread, fell_back) = resolve_wakeup_target(server, &bot, wt).await?;
     let final_text = if fell_back {
         format!("[原发起附加会话已关闭或删除，通知已自动回退至主对话]\n{message}")

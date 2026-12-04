@@ -4,10 +4,15 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 use tiechui_protocol::app::{
-    BotDeleteResult, BotRecord, BotResetHomeResult, BotsChanged, DaemonStatus, LiveState,
-    SessionSummary, Snapshot, TrashResult,
+    BOTS_DISABLED_CODE, BotDeleteResult, BotGroupRecord, BotGroupSendResult, BotRecord,
+    BotResetHomeResult, BotsChanged, ConfigValues, DaemonStatus, LiveState, SessionSummary,
+    Snapshot, TrashResult,
+};
+use tiechui_protocol::bot_items::{
+    BOT_ITEM_VERSION_CONFLICT_CODE, BotItemDetail, BotItemEventKind, BotItemStatus,
 };
 use tiechui_protocol::workspace::WorktreeEntry;
+use tiechui_protocol::{BotWorktreeAdoptResult, InputContent, InputDelivery, Op};
 use wiremock::matchers::method;
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -581,6 +586,480 @@ async fn bots_update_resets_cross_runtime_model_when_switching_runtime_without_m
         .await
         .unwrap_err();
     assert_eq!(bad_explicit["code"], -32602);
+
+    client.close().await;
+}
+
+#[tokio::test]
+async fn bots_p0_host_enabled_switch_and_paused_guard() {
+    let Some(home) = isolated_home_child(
+        "TC_BOTS_P0_ENABLED_PAUSED_HOME",
+        "app_server::bots_tests::bots_p0_host_enabled_switch_and_paused_guard",
+    ) else {
+        return;
+    };
+    tiechui_config::private::create_dir_all(&home).unwrap();
+    let (_mock, mut client) = setup_mock_server_and_client(
+        &home,
+        vec![sse_chat("alpha replied"), sse_chat("alpha replied 2")],
+    )
+    .await;
+
+    let initial_cfg: ConfigValues = client.call_ok("config/get", json!({})).await;
+    assert!(initial_cfg.bots_enabled);
+
+    let alpha: BotRecord = client
+        .call_ok("bots/create", json!({ "name": "Alpha" }))
+        .await;
+    let beta: BotRecord = client
+        .call_ok("bots/create", json!({ "name": "Beta" }))
+        .await;
+    let opened: Snapshot = client
+        .call_ok("session/open", json!({ "cwd": alpha.path, "mode": "yolo" }))
+        .await;
+    let group: BotGroupRecord = client
+        .call_ok(
+            "bots/groups/create",
+            json!({
+                "name": "P0 测试群",
+                "member_bot_ids": [alpha.id, beta.id]
+            }),
+        )
+        .await;
+
+    // Disable bots on this host
+    client.drain_notices();
+    let _: Value = client
+        .call_ok(
+            "config/update",
+            json!({ "key": "bots.enabled", "value": false }),
+        )
+        .await;
+    let disabled_notice = wait_bots_changed(&mut client).await;
+    assert!(!disabled_notice.bots_enabled);
+    let cfg_off: ConfigValues = client.call_ok("config/get", json!({})).await;
+    assert!(!cfg_off.bots_enabled);
+    let toml_text = std::fs::read_to_string(home.join("config.toml")).unwrap();
+    assert!(toml_text.contains("enabled = false"), "{toml_text}");
+
+    // Mutations and sends return BOTS_DISABLED_CODE (-32048)
+    for (method, params) in [
+        ("bots/create", json!({ "name": "Blocked" })),
+        ("bots/reset_home", json!({ "bot_id": alpha.id })),
+        (
+            "bots/items/create",
+            json!({ "bot_id": alpha.id, "title": "不应创建" }),
+        ),
+        (
+            "bots/groups/create",
+            json!({ "name": "新群", "member_bot_ids": [alpha.id, beta.id] }),
+        ),
+        (
+            "bots/groups/send",
+            json!({
+                "group_id": group.id,
+                "content": [{ "kind": "text", "text": "hello" }]
+            }),
+        ),
+        (
+            "session/submit",
+            json!({
+                "thread_id": opened.thread_id,
+                "op": Op::UserInput {
+                    content: vec![InputContent::Text { text: "ping".into() }],
+                    delivery: InputDelivery::FollowUp,
+                }
+            }),
+        ),
+    ] {
+        let err = client.call(method, params).await.unwrap_err();
+        assert_eq!(
+            err["code"],
+            json!(BOTS_DISABLED_CODE),
+            "expected BOTS_DISABLED_CODE for {method}, got {err}"
+        );
+    }
+
+    // List and files remain intact
+    let listed: Vec<BotRecord> = client.call_ok("bots/list", json!({})).await;
+    assert_eq!(listed.len(), 2);
+    assert!(alpha.path.join("SOUL.md").is_file());
+
+    // Re-enable bots
+    client.drain_notices();
+    let _: Value = client
+        .call_ok(
+            "config/update",
+            json!({ "key": "bots.enabled", "value": true }),
+        )
+        .await;
+    let enabled_notice = wait_bots_changed(&mut client).await;
+    assert!(enabled_notice.bots_enabled);
+
+    // Pause Beta -> group send skips Beta, item answer skips wakeup
+    let paused_beta: BotRecord = client
+        .call_ok("bots/update", json!({ "bot_id": beta.id, "paused": true }))
+        .await;
+    assert!(paused_beta.paused);
+
+    let sent: BotGroupSendResult = client
+        .call_ok(
+            "bots/groups/send",
+            json!({
+                "group_id": group.id,
+                "content": [{ "kind": "text", "text": "@Alpha @Beta 同步状态" }]
+            }),
+        )
+        .await;
+    assert_eq!(sent.message.turns.len(), 1);
+    assert_eq!(sent.message.turns[0].bot_id, alpha.id);
+
+    let beta_item: BotItemDetail = client
+        .call_ok(
+            "bots/items/create",
+            json!({
+                "bot_id": beta.id,
+                "title": "暂停态不唤醒",
+                "status": "needs_you",
+                "question": { "questions": [{ "prompt": "确认吗？" }] }
+            }),
+        )
+        .await;
+    let _: BotItemDetail = client
+        .call_ok(
+            "bots/items/comment",
+            json!({
+                "bot_id": beta.id,
+                "item_id": beta_item.item.id,
+                "text": "确认"
+            }),
+        )
+        .await;
+    let beta_sessions: Vec<SessionSummary> = client
+        .call_ok("session/list", json!({ "cwd": beta.path }))
+        .await;
+    assert!(
+        beta_sessions.is_empty(),
+        "paused bot should not auto-create/wake main chat on item answer"
+    );
+
+    client.close().await;
+}
+
+#[tokio::test]
+async fn bots_p0_memory_guard_forget_first_run_and_hot_sync() {
+    let Some(home) = isolated_home_child(
+        "TC_BOTS_P0_MEMORY_HOTSYNC_HOME",
+        "app_server::bots_tests::bots_p0_memory_guard_forget_first_run_and_hot_sync",
+    ) else {
+        return;
+    };
+    tiechui_config::private::create_dir_all(&home).unwrap();
+    let (mock, mut client) = setup_mock_server_and_client(
+        &home,
+        vec![
+            sse_tool_calls(&[
+                (
+                    "call-forget",
+                    "bot_memory_forget",
+                    json!({ "fact": "临时事实待忘" }),
+                ),
+                (
+                    "call-clobber",
+                    "bash",
+                    json!({ "command": "printf '# 长期记忆\\n\\n- 新写入事实\\n' > MEMORY.md" }),
+                ),
+            ]),
+            sse_chat("第一轮完成"),
+            sse_chat("第二轮已收到热同步上下文"),
+        ],
+    )
+    .await;
+
+    let bot: BotRecord = client
+        .call_ok(
+            "bots/create",
+            json!({
+                "name": "记忆助手",
+                "description": "初始职责：日常巡检。"
+            }),
+        )
+        .await;
+    assert!(bot.first_run);
+    std::fs::write(
+        bot.path.join("MEMORY.md"),
+        "# 长期记忆\n\n- 保持零警告\n- 临时事实待忘\n",
+    )
+    .unwrap();
+
+    let opened: Snapshot = client
+        .call_ok("session/open", json!({ "cwd": bot.path, "mode": "yolo" }))
+        .await;
+    let _: BotRecord = client
+        .call_ok(
+            "bots/update",
+            json!({ "bot_id": bot.id, "chat_session_id": opened.thread_id }),
+        )
+        .await;
+
+    // Turn 1: model explicitly forgets one line and accidentally deletes another via bash
+    let _ = run_user_turn(&mut client, &opened.thread_id, "执行首轮记忆更新").await;
+
+    // first_run flipped to false immediately upon TurnCompleted
+    let bots_after_t1: Vec<BotRecord> = client.call_ok("bots/list", json!({})).await;
+    assert!(!bots_after_t1[0].first_run);
+
+    // MEMORY.md restored accidentally deleted line while keeping forgotten line removed
+    let mem_after_t1 = std::fs::read_to_string(bot.path.join("MEMORY.md")).unwrap();
+    assert!(mem_after_t1.contains("保持零警告"), "{mem_after_t1}");
+    assert!(mem_after_t1.contains("新写入事实"), "{mem_after_t1}");
+    assert!(!mem_after_t1.contains("临时事实待忘"), "{mem_after_t1}");
+
+    // Update Bot settings & SOUL.md while session stays open
+    let _: BotRecord = client
+        .call_ok(
+            "bots/update",
+            json!({ "bot_id": bot.id, "name": "热同步巡检官" }),
+        )
+        .await;
+    let _: Value = client
+        .call_ok(
+            "fs/write",
+            json!({
+                "root": bot.path,
+                "path": "SOUL.md",
+                "text": "# 角色与职责\n\n热更新后的新职责：专攻发布验收。\n"
+            }),
+        )
+        .await;
+
+    // Turn 2 on the same live session
+    let _ = run_user_turn(&mut client, &opened.thread_id, "确认最新配置").await;
+
+    let requests = mock.received_requests().await.unwrap();
+    assert!(requests.len() >= 3, "expected at least 3 model requests");
+    let turn1_sys = request_system_text(&requests[0]);
+    assert!(turn1_sys.contains("<bot_first_run"), "{turn1_sys}");
+
+    let turn2_body = String::from_utf8_lossy(&requests.last().unwrap().body);
+    assert!(!turn2_body.contains("<bot_first_run"), "{turn2_body}");
+    assert!(turn2_body.contains("<bot_context_update"), "{turn2_body}");
+    assert!(turn2_body.contains("热同步巡检官"), "{turn2_body}");
+    assert!(
+        turn2_body.contains("热更新后的新职责：专攻发布验收。"),
+        "{turn2_body}"
+    );
+
+    client.close().await;
+}
+
+#[tokio::test]
+async fn bots_p0_items_waiting_version_files_journal_and_worktree_adopt() {
+    let Some(home) = isolated_home_child(
+        "TC_BOTS_P0_ITEMS_ADOPT_HOME",
+        "app_server::bots_tests::bots_p0_items_waiting_version_files_journal_and_worktree_adopt",
+    ) else {
+        return;
+    };
+    tiechui_config::private::create_dir_all(&home).unwrap();
+    let (mock, mut client) = setup_mock_server_and_client(
+        &home,
+        vec![
+            sse_chat("[[SILENT]]"),
+            sse_chat("[[SILENT]]"),
+            sse_chat("已收到带目标交接"),
+            sse_chat("已接管，请问接下来怎么处理？"),
+        ],
+    )
+    .await;
+
+    let bot: BotRecord = client
+        .call_ok("bots/create", json!({ "name": "交接助手" }))
+        .await;
+    let paused_bot: BotRecord = client
+        .call_ok("bots/create", json!({ "name": "休眠助手" }))
+        .await;
+    let _: BotRecord = client
+        .call_ok(
+            "bots/update",
+            json!({ "bot_id": paused_bot.id, "paused": true }),
+        )
+        .await;
+
+    // Bot Item: waiting + wait_note, optimistic lock conflict (-32050), comment files, closed journal
+    let item: BotItemDetail = client
+        .call_ok(
+            "bots/items/create",
+            json!({
+                "bot_id": bot.id,
+                "title": "等待外部发布窗口",
+                "status": "waiting",
+                "wait_note": "等待运维放行 20:00 窗口"
+            }),
+        )
+        .await;
+    assert_eq!(item.item.status, BotItemStatus::Waiting);
+    assert_eq!(
+        item.item.wait_note.as_deref(),
+        Some("等待运维放行 20:00 窗口")
+    );
+
+    let conflict = client
+        .call(
+            "bots/items/update",
+            json!({
+                "bot_id": bot.id,
+                "item_id": item.item.id,
+                "expected_version": 999,
+                "status": "working"
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(conflict["code"], json!(BOT_ITEM_VERSION_CONFLICT_CODE));
+
+    let commented: BotItemDetail = client
+        .call_ok(
+            "bots/items/comment",
+            json!({
+                "bot_id": bot.id,
+                "item_id": item.item.id,
+                "text": "附上变更清单",
+                "plain": true,
+                "files": ["docs/release.md", "scripts/check.sh"]
+            }),
+        )
+        .await;
+    assert!(commented.events.iter().any(|ev| matches!(
+        &ev.event,
+        BotItemEventKind::Commented { files, .. }
+            if files == &vec!["docs/release.md".to_owned(), "scripts/check.sh".to_owned()]
+    )));
+    let bot_after_comment: Vec<BotRecord> = client.call_ok("bots/list", json!({})).await;
+    let main_chat_id = bot_after_comment
+        .iter()
+        .find(|b| b.id == bot.id)
+        .and_then(|b| b.chat_session_id.clone())
+        .expect("comment wakeup should create main chat");
+    loop {
+        let ev = client.next_event(&main_chat_id).await;
+        if matches!(ev, tiechui_protocol::EventKind::TurnCompleted { .. }) {
+            break;
+        }
+    }
+
+    let done: BotItemDetail = client
+        .call_ok(
+            "bots/items/update",
+            json!({
+                "bot_id": bot.id,
+                "item_id": item.item.id,
+                "expected_version": commented.item.version,
+                "status": "done",
+                "close_note": "已发布"
+            }),
+        )
+        .await;
+    assert_eq!(done.item.status, BotItemStatus::Done);
+    assert_eq!(done.item.wait_note, None);
+    loop {
+        let ev = client.next_event(&main_chat_id).await;
+        if matches!(ev, tiechui_protocol::EventKind::TurnCompleted { .. }) {
+            break;
+        }
+    }
+    let journal_dir = bot.path.join("memory/journal");
+    let entries: Vec<_> = std::fs::read_dir(&journal_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .collect();
+    assert_eq!(entries.len(), 1);
+    let journal_text = std::fs::read_to_string(entries[0].path()).unwrap();
+    assert!(
+        journal_text.contains("| #1 | done | 等待外部发布窗口"),
+        "{journal_text}"
+    );
+
+    // Worktree adopt: create project repo & managed worktree
+    let repo = home.join("sample-repo");
+    init_repo(&repo);
+    let wt: WorktreeEntry = client
+        .call_ok("worktree/create", json!({ "root": repo }))
+        .await;
+    assert_eq!(wt.owner_bot_id, None);
+
+    // Paused bot cannot adopt
+    assert!(
+        client
+            .call(
+                "bots/worktree_adopt",
+                json!({ "path": wt.path, "bot_id": paused_bot.id }),
+            )
+            .await
+            .is_err()
+    );
+
+    // Adopt with explicit goal
+    let adopted_with_goal: BotWorktreeAdoptResult = client
+        .call_ok(
+            "bots/worktree_adopt",
+            json!({
+                "path": wt.path,
+                "bot_id": bot.id,
+                "goal": "补齐回归测试并修复 lint"
+            }),
+        )
+        .await;
+    assert!(adopted_with_goal.adopted);
+    assert!(adopted_with_goal.notified);
+    let coord_id = adopted_with_goal.coordinator_session_id.unwrap();
+    let wt_after = tiechui_workspace::session_worktree(&home, Path::new(&wt.path)).unwrap();
+    assert_eq!(wt_after.owner_bot_id.as_deref(), Some(bot.id.as_str()));
+    assert_eq!(wt_after.coordinator_session_id.as_ref(), Some(&coord_id));
+
+    // Wait for wakeup turn to complete on Bot main chat
+    loop {
+        let ev = client.next_event(&coord_id).await;
+        if matches!(ev, tiechui_protocol::EventKind::TurnCompleted { .. }) {
+            break;
+        }
+    }
+
+    // Release and re-adopt WITHOUT goal
+    let _: Value = client
+        .call_ok("bots/worktree_release", json!({ "path": wt.path }))
+        .await;
+    let adopted_no_goal: BotWorktreeAdoptResult = client
+        .call_ok(
+            "bots/worktree_adopt",
+            json!({
+                "path": wt.path,
+                "bot_id": bot.id
+            }),
+        )
+        .await;
+    assert!(adopted_no_goal.adopted);
+    assert!(adopted_no_goal.notified);
+    loop {
+        let ev = client.next_event(&coord_id).await;
+        if matches!(ev, tiechui_protocol::EventKind::TurnCompleted { .. }) {
+            break;
+        }
+    }
+
+    let requests = mock.received_requests().await.unwrap();
+    let bodies: Vec<String> = requests
+        .iter()
+        .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+        .collect();
+    assert!(
+        bodies.iter().any(|b| b.contains("补齐回归测试并修复 lint")),
+        "missing goal handoff request"
+    );
+    assert!(
+        bodies.iter().any(|b| b.contains("不要擅自修改代码")),
+        "missing no-goal cautious handoff request"
+    );
 
     client.close().await;
 }

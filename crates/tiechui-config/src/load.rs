@@ -43,6 +43,7 @@ struct Layer {
     skills: Option<crate::SkillsConfig>,
     terminal: Option<crate::TerminalConfig>,
     worktrees: WorktreesLayer,
+    bots: Option<crate::BotsConfig>,
 }
 
 #[derive(Default, Serialize, Deserialize, JsonSchema)]
@@ -177,6 +178,7 @@ pub(crate) const FALLBACK_SECTIONS: &[&str] = &[
     "skills",
     "terminal",
     "worktrees",
+    "bots",
 ];
 
 /// Merge defaults, user, trusted project, then CLI settings; module keys merge
@@ -462,6 +464,7 @@ fn build_config(
                 .auto_clean_on_session_delete
                 .unwrap_or(false),
         },
+        bots: merged.bots.unwrap_or_default(),
         providers,
     }
 }
@@ -489,6 +492,7 @@ fn strip_user_only(
         (project_layer.retention.take().is_some(), "retention"),
         (project_layer.skills.take().is_some(), "skills"),
         (project_layer.terminal.take().is_some(), "terminal"),
+        (project_layer.bots.take().is_some(), "bots"),
         (
             project_layer
                 .worktrees
@@ -948,6 +952,7 @@ fn merge(
         .worktrees
         .auto_clean_on_session_delete
         .or(base.worktrees.auto_clean_on_session_delete);
+    base.bots = layer.bots.or(base.bots.take());
     base.tui.theme = layer.tui.theme.or(base.tui.theme.take());
     base.tui.copy_on_select = layer.tui.copy_on_select.or(base.tui.copy_on_select);
     let (line, next) = (&mut base.tui.status_line, layer.tui.status_line);

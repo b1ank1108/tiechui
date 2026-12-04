@@ -6,9 +6,10 @@ use std::path::Path;
 use tiechui_protocol::ThreadId;
 use tiechui_protocol::app::BotCreateParams;
 use tiechui_protocol::bot_items::{
-    BOT_ITEM_DESCRIPTION_MAX_CHARS, BOT_ITEM_TITLE_MAX_CHARS, BotItemActor, BotItemAnswerEntry,
-    BotItemCancelBatchParams, BotItemCancelEntry, BotItemCommentParams, BotItemCreateParams,
-    BotItemEventKind, BotItemGetParams, BotItemLinkKind, BotItemLinkParams, BotItemQuestionInput,
+    BOT_ITEM_COMMENT_FILES_MAX_COUNT, BOT_ITEM_DESCRIPTION_MAX_CHARS, BOT_ITEM_TITLE_MAX_CHARS,
+    BOT_ITEM_WAIT_NOTE_MAX_CHARS, BotItemActor, BotItemAnswerEntry, BotItemCancelBatchParams,
+    BotItemCancelEntry, BotItemCommentParams, BotItemCreateParams, BotItemEventKind,
+    BotItemGetParams, BotItemLinkKind, BotItemLinkParams, BotItemQuestionInput,
     BotItemQuestionItem, BotItemQuestionOption, BotItemSnoozeParams, BotItemSource, BotItemStatus,
     BotItemUpdateParams,
 };
@@ -51,6 +52,7 @@ fn five_state_storage_permissions_limits_and_anti_reopen_guard() {
                 description: None,
                 done_means: None,
                 status: None,
+                wait_note: None,
                 chat_session_id: None,
                 source: None,
                 question: None,
@@ -72,6 +74,7 @@ fn five_state_storage_permissions_limits_and_anti_reopen_guard() {
                     description: Some(overlong_desc),
                     done_means: None,
                     status: None,
+                    wait_note: None,
                     chat_session_id: None,
                     source: None,
                     question: None,
@@ -91,6 +94,7 @@ fn five_state_storage_permissions_limits_and_anti_reopen_guard() {
                 description: Some("梳理增量冷备逻辑".into()),
                 done_means: Some("演练恢复耗时 < 5 分钟".into()),
                 status: None,
+                wait_note: None,
                 chat_session_id: Some(ThreadId("sess-main".into())),
                 source: Some(BotItemSource::Schedule),
                 question: None,
@@ -167,6 +171,7 @@ fn five_state_storage_permissions_limits_and_anti_reopen_guard() {
     for reopen_status in [
         BotItemStatus::Planned,
         BotItemStatus::Working,
+        BotItemStatus::Waiting,
         BotItemStatus::NeedsYou,
     ] {
         let blocked = store
@@ -196,6 +201,7 @@ fn five_state_storage_permissions_limits_and_anti_reopen_guard() {
                 plain: true,
                 question_event_id: None,
                 answers: vec![],
+                files: vec![],
             },
             BotItemActor::Bot {
                 session_id: Some(ThreadId("sess-main".into())),
@@ -273,6 +279,7 @@ fn structured_questions_plain_comments_version_conflicts_snooze_and_batch_cancel
                 description: None,
                 done_means: Some("分区表读写验证通过".into()),
                 status: Some(BotItemStatus::NeedsYou),
+                wait_note: None,
                 chat_session_id: Some(ThreadId("sess-extra".into())),
                 source: Some(BotItemSource::Manual),
                 question: Some(q1),
@@ -308,6 +315,7 @@ fn structured_questions_plain_comments_version_conflicts_snooze_and_batch_cancel
                 plain: true,
                 question_event_id: None,
                 answers: vec![],
+                files: vec![],
             },
             BotItemActor::Owner,
             12_000,
@@ -391,6 +399,7 @@ fn structured_questions_plain_comments_version_conflicts_snooze_and_batch_cancel
                 plain: false,
                 question_event_id: Some(first_q_event_id),
                 answers: vec![],
+                files: vec![],
             },
             BotItemActor::Owner,
             63_000,
@@ -412,6 +421,7 @@ fn structured_questions_plain_comments_version_conflicts_snooze_and_batch_cancel
                     custom_text: Some("执行前先快照".into()),
                     skipped: false,
                 }],
+                files: vec![],
             },
             BotItemActor::Owner,
             64_000,
@@ -451,6 +461,7 @@ fn structured_questions_plain_comments_version_conflicts_snooze_and_batch_cancel
                 description: None,
                 done_means: None,
                 status: Some(BotItemStatus::Planned),
+                wait_note: None,
                 chat_session_id: None,
                 source: None,
                 question: None,
@@ -524,6 +535,7 @@ fn owner_canceled_blocks_done_bypass_and_url_link_requires_http_scheme() {
                 description: None,
                 done_means: None,
                 status: None,
+                wait_note: None,
                 chat_session_id: None,
                 source: None,
                 question: None,
@@ -537,10 +549,12 @@ fn owner_canceled_blocks_done_bypass_and_url_link_requires_http_scheme() {
             &BotItemUpdateParams {
                 bot_id: bot_id.clone(),
                 item_id: created.item.id.clone(),
+                expected_version: None,
                 title: None,
                 description: None,
                 done_means: None,
                 status: Some(BotItemStatus::Canceled),
+                wait_note: None,
                 question: None,
                 close_note: Some(Some("用户取消".into())),
             },
@@ -553,10 +567,12 @@ fn owner_canceled_blocks_done_bypass_and_url_link_requires_http_scheme() {
             &BotItemUpdateParams {
                 bot_id: bot_id.clone(),
                 item_id: created.item.id.clone(),
+                expected_version: None,
                 title: None,
                 description: None,
                 done_means: None,
                 status: Some(BotItemStatus::Done),
+                wait_note: None,
                 question: None,
                 close_note: Some(Some("试图改成已完成再重开".into())),
             },
@@ -578,4 +594,221 @@ fn owner_canceled_blocks_done_bypass_and_url_link_requires_http_scheme() {
         )
         .unwrap_err();
     assert_eq!(bad_url_err.kind, BotErrorKind::InvalidInput);
+}
+
+#[test]
+fn waiting_status_expected_version_comment_files_and_closed_journal_work() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let bot_id = create_test_bot(&home);
+    let store = BotItemsStore::new(home.clone());
+
+    // 2026-12-04T00:00:00Z in ms
+    let dec4_2026_ms: u64 = 1_796_342_400_000;
+
+    // waiting requires wait_note and rejects > 200 chars
+    assert!(
+        store
+            .create_at(
+                &BotItemCreateParams {
+                    bot_id: bot_id.clone(),
+                    title: "等待外部审批".into(),
+                    description: None,
+                    done_means: None,
+                    status: Some(BotItemStatus::Waiting),
+                    wait_note: None,
+                    chat_session_id: None,
+                    source: None,
+                    question: None,
+                    close_note: None,
+                },
+                BotItemActor::Owner,
+                dec4_2026_ms,
+            )
+            .is_err()
+    );
+    assert!(
+        store
+            .create_at(
+                &BotItemCreateParams {
+                    bot_id: bot_id.clone(),
+                    title: "等待外部审批".into(),
+                    description: None,
+                    done_means: None,
+                    status: Some(BotItemStatus::Waiting),
+                    wait_note: Some("等".repeat(BOT_ITEM_WAIT_NOTE_MAX_CHARS + 1)),
+                    chat_session_id: None,
+                    source: None,
+                    question: None,
+                    close_note: None,
+                },
+                BotItemActor::Owner,
+                dec4_2026_ms,
+            )
+            .is_err()
+    );
+
+    let waiting = store
+        .create_at(
+            &BotItemCreateParams {
+                bot_id: bot_id.clone(),
+                title: "等待上游镜像发布".into(),
+                description: None,
+                done_means: Some("构建镜像拉取成功".into()),
+                status: Some(BotItemStatus::Waiting),
+                wait_note: Some("等待上游发布 v2.4 镜像 tag".into()),
+                chat_session_id: None,
+                source: None,
+                question: None,
+                close_note: None,
+            },
+            BotItemActor::Bot { session_id: None },
+            dec4_2026_ms,
+        )
+        .unwrap();
+    assert_eq!(waiting.item.status, BotItemStatus::Waiting);
+    assert_eq!(
+        waiting.item.wait_note.as_deref(),
+        Some("等待上游发布 v2.4 镜像 tag")
+    );
+    assert_eq!(waiting.item.version, 1);
+
+    // Optimistic locking conflict
+    let stale_err = store
+        .update_at(
+            &BotItemUpdateParams {
+                bot_id: bot_id.clone(),
+                item_id: "#1".into(),
+                expected_version: Some(99),
+                status: Some(BotItemStatus::Working),
+                ..Default::default()
+            },
+            BotItemActor::Owner,
+            dec4_2026_ms + 1_000,
+        )
+        .unwrap_err();
+    assert_eq!(stale_err.kind, BotErrorKind::VersionConflict);
+
+    // Matching expected_version transitions out of waiting and clears wait_note
+    let working = store
+        .update_at(
+            &BotItemUpdateParams {
+                bot_id: bot_id.clone(),
+                item_id: "#1".into(),
+                expected_version: Some(1),
+                status: Some(BotItemStatus::Working),
+                ..Default::default()
+            },
+            BotItemActor::Owner,
+            dec4_2026_ms + 2_000,
+        )
+        .unwrap();
+    assert_eq!(working.item.status, BotItemStatus::Working);
+    assert_eq!(working.item.wait_note, None);
+    assert_eq!(working.item.version, 2);
+
+    // Comment files limit (>20 rejected) & valid deduped attachment
+    let too_many_files: Vec<String> = (0..=BOT_ITEM_COMMENT_FILES_MAX_COUNT)
+        .map(|i| format!("logs/file-{i}.txt"))
+        .collect();
+    assert!(
+        store
+            .comment_at(
+                &BotItemCommentParams {
+                    bot_id: bot_id.clone(),
+                    item_id: "#1".into(),
+                    text: "太多附件".into(),
+                    plain: true,
+                    question_event_id: None,
+                    answers: vec![],
+                    files: too_many_files,
+                },
+                BotItemActor::Owner,
+                dec4_2026_ms + 3_000,
+            )
+            .is_err()
+    );
+    let commented = store
+        .comment_at(
+            &BotItemCommentParams {
+                bot_id: bot_id.clone(),
+                item_id: "#1".into(),
+                text: "附上构建日志".into(),
+                plain: true,
+                question_event_id: None,
+                answers: vec![],
+                files: vec![
+                    "logs/build.log".into(),
+                    "logs/build.log".into(),
+                    "docs/release.md".into(),
+                ],
+            },
+            BotItemActor::Owner,
+            dec4_2026_ms + 4_000,
+        )
+        .unwrap();
+    assert!(commented.events.iter().any(|ev| matches!(
+        &ev.event,
+        BotItemEventKind::Commented { files, .. }
+            if files == &vec!["logs/build.log".to_owned(), "docs/release.md".to_owned()]
+    )));
+
+    // Closing appends deduplicated journal entry
+    let done = store
+        .update_at(
+            &BotItemUpdateParams {
+                bot_id: bot_id.clone(),
+                item_id: "#1".into(),
+                status: Some(BotItemStatus::Done),
+                close_note: Some(Some("镜像已验证通过".into())),
+                ..Default::default()
+            },
+            BotItemActor::Bot { session_id: None },
+            dec4_2026_ms + 5_000,
+        )
+        .unwrap();
+    assert_eq!(done.item.status, BotItemStatus::Done);
+    let journal_path = home.join("bots/ops-assistant/memory/journal/2026-12.md");
+    let journal_text = fs::read_to_string(&journal_path).unwrap();
+    assert_eq!(
+        journal_text,
+        "- 2026-12-04 | #1 | done | 等待上游镜像发布\n"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&journal_path).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // Reopen and close again on the same day -> journal stays deduplicated
+    let _ = store
+        .update_at(
+            &BotItemUpdateParams {
+                bot_id: bot_id.clone(),
+                item_id: "#1".into(),
+                status: Some(BotItemStatus::Working),
+                ..Default::default()
+            },
+            BotItemActor::Owner,
+            dec4_2026_ms + 6_000,
+        )
+        .unwrap();
+    let _ = store
+        .update_at(
+            &BotItemUpdateParams {
+                bot_id,
+                item_id: "#1".into(),
+                status: Some(BotItemStatus::Done),
+                ..Default::default()
+            },
+            BotItemActor::Owner,
+            dec4_2026_ms + 7_000,
+        )
+        .unwrap();
+    let journal_after = fs::read_to_string(&journal_path).unwrap();
+    assert_eq!(
+        journal_after,
+        "- 2026-12-04 | #1 | done | 等待上游镜像发布\n"
+    );
 }

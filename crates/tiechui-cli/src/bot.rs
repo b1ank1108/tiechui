@@ -8,12 +8,14 @@ use clap::{Arg, ArgAction, ArgMatches, Command};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tiechui_plugin_api::{
-    BeforeToolCall, Concurrency, InterceptorStage, Registry, Tool, ToolContext, ToolError,
+    BeforeToolCall, Concurrency, InterceptorStage, LifecycleContext, LifecycleEvent,
+    LifecycleInterceptor, LifecycleOutcome, Registry, Tool, ToolContext, ToolError,
     ToolInterceptor, ToolOutput, async_trait,
     model::{ToolCall, ToolSpec},
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
+use tokio_util::sync::CancellationToken;
 
 #[path = "bot_worktree_cli.rs"]
 mod worktree_cli;
@@ -55,6 +57,10 @@ pub(crate) enum BotSessionAction {
     WorktreeSend(tiechui_protocol::BotWorktreeSendParams),
     WorktreeStop(tiechui_protocol::BotWorktreeStopParams),
     WorktreeApprove(tiechui_protocol::BotWorktreeApproveParams),
+    MemoryForget {
+        fact: String,
+    },
+    TakeContextUpdate,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -202,10 +208,21 @@ pub(crate) fn command() -> Command {
                 .arg(Arg::new("session_id").required(true))
                 .arg(json_flag()),
         );
+    let memory_cmd = Command::new("memory")
+        .about("Manage durable Bot MEMORY.md entries")
+        .subcommand_required(true)
+        .subcommand(
+            Command::new("forget")
+                .about("Explicitly remove a fact line from MEMORY.md")
+                .arg(Arg::new("fact").long("fact").allow_hyphen_values(true))
+                .arg(Arg::new("positional_fact").allow_hyphen_values(false))
+                .arg(json_flag()),
+        );
     Command::new("bot")
         .about("Bot session autonomy commands")
         .subcommand_required(true)
         .subcommand(session_cmd)
+        .subcommand(memory_cmd)
         .subcommand(crate::bot_items_cli::item_subcommand())
         .subcommand(worktree_cli::worktree_subcommand())
 }
@@ -239,6 +256,12 @@ pub(crate) async fn run(args: &ArgMatches) -> Result<(), String> {
             };
             worktree_cli::parse_worktree_cli_action(sub, sub_args)?
         }
+        Some(("memory", mem_args)) => {
+            let Some((sub, sub_args)) = mem_args.subcommand() else {
+                return Err("missing bot memory subcommand".into());
+            };
+            parse_memory_cli_action(sub, sub_args)?
+        }
         _ => return Err("missing bot subcommand".into()),
     };
     let cred = load_credential_from_env()?;
@@ -271,6 +294,24 @@ fn parse_cli_action(sub: &str, args: &ArgMatches) -> Result<(BotSessionAction, b
         other => return Err(format!("unknown bot session command {other}")),
     };
     Ok((action, json_out))
+}
+
+fn parse_memory_cli_action(
+    sub: &str,
+    args: &ArgMatches,
+) -> Result<(BotSessionAction, bool), String> {
+    let json_out = args.get_flag("json");
+    match sub {
+        "forget" => {
+            let fact = args
+                .get_one::<String>("fact")
+                .or_else(|| args.get_one::<String>("positional_fact"))
+                .cloned()
+                .ok_or_else(|| "missing --fact".to_owned())?;
+            Ok((BotSessionAction::MemoryForget { fact }, json_out))
+        }
+        other => Err(format!("unknown bot memory command {other}")),
+    }
 }
 
 fn load_credential_from_env() -> Result<BotSessionCredential, String> {
@@ -419,6 +460,33 @@ pub(crate) fn format_action_value(action: &BotSessionAction, value: &Value) -> S
         BotSessionAction::WorktreeSend(_) => worktree_cli::format_worktree_send(value),
         BotSessionAction::WorktreeStop(_) => worktree_cli::format_worktree_stop(value),
         BotSessionAction::WorktreeApprove(_) => worktree_cli::format_worktree_approve(value),
+        BotSessionAction::MemoryForget { .. } => format_memory_forget_value(value),
+        BotSessionAction::TakeContextUpdate => value.to_string(),
+    }
+}
+
+fn format_memory_forget_value(value: &Value) -> String {
+    let removed = value
+        .get("removed")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect::<Vec<_>>())
+        .unwrap_or_default();
+    let remaining = value
+        .get("remaining_facts")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if removed.is_empty() {
+        format!("未在 MEMORY.md 中找到匹配的记忆事实（当前剩余 {remaining} 条）。")
+    } else {
+        format!(
+            "已从 MEMORY.md 显式遗忘 {} 条事实（剩余 {remaining} 条）：\n{}",
+            removed.len(),
+            removed
+                .iter()
+                .map(|line| format!("- {line}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        )
     }
 }
 
@@ -546,6 +614,7 @@ enum ToolKind {
     WorktreeSend,
     WorktreeStop,
     WorktreeApprove,
+    MemoryForget,
 }
 
 struct BotSessionTool {
@@ -621,11 +690,14 @@ fn parse_tool_action(kind: ToolKind, args: &Value) -> Result<BotSessionAction, T
         ToolKind::Stop => Ok(BotSessionAction::Stop {
             session_id: str_field(args, "session_id")?,
         }),
+        ToolKind::MemoryForget => Ok(BotSessionAction::MemoryForget {
+            fact: str_field(args, "fact")?,
+        }),
         _ => Err(ToolError("unsupported bot tool kind".into())),
     }
 }
 
-fn tool_specs() -> [(ToolKind, &'static str, &'static str, Value); 4] {
+fn tool_specs() -> [(ToolKind, &'static str, &'static str, Value); 5] {
     [
         (
             ToolKind::List,
@@ -680,6 +752,22 @@ fn tool_specs() -> [(ToolKind, &'static str, &'static str, Value); 4] {
                 "required": ["session_id"],
                 "properties": {
                     "session_id": { "type": "string" }
+                }
+            }),
+        ),
+        (
+            ToolKind::MemoryForget,
+            "bot_memory_forget",
+            "Explicitly forget and remove an outdated fact line from this Bot's MEMORY.md so the end-of-turn memory deletion guard does not restore it.",
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["fact"],
+                "properties": {
+                    "fact": {
+                        "type": "string",
+                        "description": "Exact fact line or distinctive substring to remove from MEMORY.md."
+                    }
                 }
             }),
         ),
@@ -757,6 +845,38 @@ pub(crate) fn register_bash_env(registry: &mut Registry, session_file: &Path) {
 
 pub(crate) use crate::bot_items_cli::register_bot_approval_interceptor;
 
+struct BotContextHotSyncHook {
+    host: Arc<dyn BotSessionHost>,
+}
+
+#[async_trait]
+impl LifecycleInterceptor for BotContextHotSyncHook {
+    async fn on_event(
+        &self,
+        event: &LifecycleEvent,
+        ctx: &LifecycleContext,
+        cancel: CancellationToken,
+    ) -> Result<LifecycleOutcome, ToolError> {
+        if !matches!(event, LifecycleEvent::BeforeRequest) || cancel.is_cancelled() {
+            return Ok(LifecycleOutcome::default());
+        }
+        let Ok(res) = self
+            .host
+            .execute(&ctx.session_id, BotSessionAction::TakeContextUpdate)
+            .await
+        else {
+            return Ok(LifecycleOutcome::default());
+        };
+        let mut out = LifecycleOutcome::default();
+        if let Some(fragment) = res.get("context").and_then(Value::as_str)
+            && !fragment.is_empty()
+        {
+            out.context.push(fragment.to_owned());
+        }
+        Ok(out)
+    }
+}
+
 pub(crate) fn register_native_bot_tools(
     registry: &mut Registry,
     host: Arc<dyn BotSessionHost>,
@@ -776,7 +896,8 @@ pub(crate) fn register_native_bot_tools(
             },
         }))?;
     }
-    crate::bot_items_cli::register_item_tools_and_hooks(registry, host)?;
+    crate::bot_items_cli::register_item_tools_and_hooks(registry, host.clone())?;
+    registry.register_lifecycle_interceptor(Arc::new(BotContextHotSyncHook { host }));
     register_bash_env(registry, session_file);
     Ok(())
 }
