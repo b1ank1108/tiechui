@@ -726,6 +726,44 @@ export type PostCreateResult = { status: PostCreateStatus, command?: string | nu
 
 export type PostCreateStatus = "none" | "succeeded" | "failed" | "skipped_untrusted";
 
+export type ProjectTask = { id: string, number: number, project_path: string, order: number, title: string, description: string, status: ProjectTaskStatus, priority: ProjectTaskPriority, labels: Array<string>, steps: Array<ProjectTaskStep>, linked_sessions: Array<ProjectTaskLinkedSession>, created_by: ProjectTaskCreator, source: ProjectTaskSource, external_ref: ProjectTaskExternalRef | null, created_at: number, updated_at: number, };
+
+export type ProjectTaskCreateParams = { project_path: string, title: string, description?: string, status?: ProjectTaskStatus, priority?: ProjectTaskPriority, labels?: Array<string>, steps?: Array<ProjectTaskStepInput>, created_by?: ProjectTaskCreator, linked_sessions?: Array<ProjectTaskLinkedSession>, };
+
+export type ProjectTaskCreator = { "kind": "user" } | { "kind": "agent", session_id: ThreadId, runtime: string, };
+
+export type ProjectTaskDeleteParams = { project_path: string, task_id: string, };
+
+export type ProjectTaskDeleteResult = { project_path: string, task_id: string, number: number, };
+
+export type ProjectTaskExternalRef = { provider: string, external_id: string, url?: string, };
+
+export type ProjectTaskGetParams = { project_path: string, task_id?: string, number?: number, };
+
+export type ProjectTaskLinkSessionParams = { project_path: string, task_id: string, session_id: ThreadId, worktree_path?: string, branch?: string, advance_to_in_progress?: boolean, };
+
+export type ProjectTaskLinkedSession = { session_id: ThreadId, worktree_path?: string, branch?: string, };
+
+export type ProjectTaskListParams = { project_path?: string, project_paths?: Array<string>, };
+
+export type ProjectTaskPriority = "none" | "low" | "medium" | "high" | "urgent";
+
+export type ProjectTaskReorderParams = { project_path: string, status: ProjectTaskStatus, task_ids: Array<string>, };
+
+export type ProjectTaskSource = "local";
+
+export type ProjectTaskStatus = "todo" | "in_progress" | "in_review" | "done" | "canceled";
+
+export type ProjectTaskStep = { id: string, title: string, done: boolean, };
+
+export type ProjectTaskStepInput = { id?: string, title: string, done?: boolean, };
+
+export type ProjectTaskUnlinkSessionParams = { project_path: string, task_id: string, session_id: ThreadId, };
+
+export type ProjectTaskUpdateParams = { project_path: string, task_id: string, title?: string, description?: string, status?: ProjectTaskStatus, priority?: ProjectTaskPriority, labels?: Array<string>, steps?: Array<ProjectTaskStepInput>, };
+
+export type ProjectTasksChanged = { project_path: string, tasks: Array<ProjectTask>, };
+
 export type PromptDeleteParams = { cwd: string | null, path: string, };
 
 export type PromptEntry = { name: string, description: string, argument_hint: string | null, 

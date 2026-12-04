@@ -27,6 +27,9 @@ mod prompts;
 mod providers;
 mod retention;
 mod skills;
+mod tasks;
+#[cfg(all(test, feature = "workspace"))]
+mod tasks_tests;
 mod textgen;
 #[cfg(all(test, feature = "workspace"))]
 mod textgen_tests;
@@ -1349,6 +1352,9 @@ impl Server {
         }
         if bot_worktrees::handles(method) {
             return bot_worktrees::handle(self, method, params).await;
+        }
+        if tasks::handles(method) {
+            return tasks::handle(self, method, params).await;
         }
         if mcp::handles(method) {
             return self.dispatch_mcp(method, params).await;

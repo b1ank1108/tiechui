@@ -8,6 +8,7 @@ mod bots;
 mod fs;
 mod git;
 mod ports;
+mod project_tasks;
 mod search;
 mod shell;
 mod terminal;
@@ -46,6 +47,10 @@ pub use fs::{create, delete, list, mkdir, read, rename, tree, tree_with_home, wr
 pub use git::{
     branches_with_env, commit_diff_with_env, compare_with_env, log_with_env, pull_request_with_env,
     run_with_env, show_with_env, status_with_env,
+};
+pub use project_tasks::{
+    ProjectTaskError, ProjectTaskErrorKind, ProjectTaskLookup, ProjectTaskMutation,
+    ProjectTaskResult, ProjectTaskStore,
 };
 pub use search::{search, search_with_home};
 use tiechui_protocol::workspace::{
@@ -114,6 +119,7 @@ pub struct Workspace {
     bots: Option<bots::BotRegistry>,
     bot_groups: Option<bot_groups::BotGroupRegistry>,
     bot_items: Option<bot_items::BotItemsStore>,
+    project_tasks: Option<project_tasks::ProjectTaskStore>,
     sink: Sink,
     watches: Mutex<HashMap<PathBuf, watch::Watch>>,
     terminals: Mutex<HashMap<String, Arc<terminal::Terminal>>>,
@@ -134,6 +140,7 @@ impl Workspace {
         let bots = home.clone().map(bots::BotRegistry::new);
         let bot_groups = home.clone().map(bot_groups::BotGroupRegistry::new);
         let bot_items = home.clone().map(bot_items::BotItemsStore::new);
+        let project_tasks = home.clone().map(project_tasks::ProjectTaskStore::new);
         let ports = ports::PortMonitor::new(home.clone(), sink.clone());
         let transfers = Arc::new(transfer::TransferManager::new(home.clone()));
         Self {
@@ -141,6 +148,7 @@ impl Workspace {
             bots,
             bot_groups,
             bot_items,
+            project_tasks,
             sink,
             watches: Mutex::default(),
             terminals: Mutex::default(),
@@ -165,6 +173,12 @@ impl Workspace {
         self.bot_items
             .as_ref()
             .ok_or_else(|| BotError::internal("workspace has no home directory"))
+    }
+
+    pub fn project_tasks(&self) -> ProjectTaskResult<&project_tasks::ProjectTaskStore> {
+        self.project_tasks
+            .as_ref()
+            .ok_or_else(|| ProjectTaskError::internal("workspace has no home directory"))
     }
 
     fn configured_terminal_shell(&self) -> Option<String> {
