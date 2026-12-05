@@ -319,8 +319,7 @@ fn strip_trailing_separators(raw: &str) -> String {
     }
 }
 
-/// Pure prefix-rewrite helper used by [`PathRelocator`] and direct cross-platform unit tests.
-pub fn rewrite_str_with_variants(
+fn rewrite_str_with_variants(
     raw: &str,
     source_variants: &[String],
     target_home: &str,
@@ -901,4 +900,73 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
     #[cfg(not(unix))]
     let _ = dir;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rewrite_str_with_variants;
+
+    #[test]
+    fn relocate_path_matcher_enforces_boundaries_trailing_slashes_and_windows_separators() {
+        let variants = vec!["/old/home".to_owned()];
+        assert_eq!(
+            rewrite_str_with_variants("/old/home", &variants, "/new/home/").as_deref(),
+            Some("/new/home")
+        );
+        assert_eq!(
+            rewrite_str_with_variants("/old/home/bots/a", &variants, "/new/home").as_deref(),
+            Some("/new/home/bots/a")
+        );
+        assert_eq!(
+            rewrite_str_with_variants("/old/home2/bots/a", &variants, "/new/home"),
+            None
+        );
+        assert_eq!(
+            rewrite_str_with_variants("/old/home-backup", &variants, "/new/home"),
+            None
+        );
+        assert_eq!(
+            rewrite_str_with_variants("/unrelated/path", &variants, "/new/home"),
+            None
+        );
+
+        let win_variants = vec![r"C:\Users\Alice\.tiechui".to_owned()];
+        assert_eq!(
+            rewrite_str_with_variants(
+                "c:/users/ALICE/.tiechui/bots/alpha",
+                &win_variants,
+                r"D:\TiechuiData\",
+            )
+            .as_deref(),
+            Some(r"D:\TiechuiData\bots\alpha")
+        );
+        assert_eq!(
+            rewrite_str_with_variants(
+                r"\\?\C:\Users\Alice\.tiechui\worktrees\p\wt",
+                &win_variants,
+                r"D:\TiechuiData",
+            )
+            .as_deref(),
+            Some(r"\\?\D:\TiechuiData\worktrees\p\wt")
+        );
+        assert_eq!(
+            rewrite_str_with_variants(
+                r"C:\Users\Alice\.tiechui2\bots\alpha",
+                &win_variants,
+                r"D:\TiechuiData",
+            ),
+            None
+        );
+
+        let unc_variants = vec![r"\\fileserver\share\old-home".to_owned()];
+        assert_eq!(
+            rewrite_str_with_variants(
+                r"\\?\UNC\FileServer\Share\Old-Home\bots\a",
+                &unc_variants,
+                r"\\fileserver\share\new-home",
+            )
+            .as_deref(),
+            Some(r"\\?\UNC\fileserver\share\new-home\bots\a")
+        );
+    }
 }

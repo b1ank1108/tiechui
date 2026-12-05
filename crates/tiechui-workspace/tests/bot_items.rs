@@ -7,11 +7,10 @@ use tiechui_protocol::ThreadId;
 use tiechui_protocol::app::BotCreateParams;
 use tiechui_protocol::bot_items::{
     BOT_ITEM_COMMENT_FILES_MAX_COUNT, BOT_ITEM_DESCRIPTION_MAX_CHARS, BOT_ITEM_TITLE_MAX_CHARS,
-    BOT_ITEM_WAIT_NOTE_MAX_CHARS, BotItemActor, BotItemAnswerEntry, BotItemCancelBatchParams,
-    BotItemCancelEntry, BotItemCommentParams, BotItemCreateParams, BotItemEventKind,
-    BotItemGetParams, BotItemLinkKind, BotItemLinkParams, BotItemQuestionInput,
-    BotItemQuestionItem, BotItemQuestionOption, BotItemSnoozeParams, BotItemSource, BotItemStatus,
-    BotItemUpdateParams,
+    BOT_ITEM_WAIT_NOTE_MAX_CHARS, BotItemActor, BotItemAnswerEntry, BotItemCommentParams,
+    BotItemCreateParams, BotItemEventKind, BotItemGetParams, BotItemLinkKind, BotItemLinkParams,
+    BotItemQuestionInput, BotItemQuestionItem, BotItemQuestionOption, BotItemSnoozeParams,
+    BotItemSource, BotItemStatus, BotItemUpdateParams,
 };
 use tiechui_workspace::{
     BotErrorKind, BotItemsStore, BotRegistry, is_silent_bot_reply, render_bot_items_guidelines,
@@ -229,7 +228,7 @@ fn five_state_storage_permissions_limits_and_anti_reopen_guard() {
 }
 
 #[test]
-fn structured_questions_plain_comments_version_conflicts_snooze_and_batch_cancel() {
+fn structured_questions_plain_comments_version_conflicts_and_snooze() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("home");
     let bot_id = create_test_bot(&home);
@@ -453,7 +452,7 @@ fn structured_questions_plain_comments_version_conflicts_snooze_and_batch_cancel
         .unwrap();
     assert_eq!(linked.item.links.len(), 1);
 
-    let stale_item = store
+    let second_item = store
         .create_at(
             &BotItemCreateParams {
                 bot_id: bot_id.clone(),
@@ -471,29 +470,6 @@ fn structured_questions_plain_comments_version_conflicts_snooze_and_batch_cancel
             1_000,
         )
         .unwrap();
-    let batch_after = store
-        .cancel_batch_at(
-            &BotItemCancelBatchParams {
-                bot_id: bot_id.clone(),
-                entries: vec![BotItemCancelEntry {
-                    item_id: stale_item.item.id.clone(),
-                    reason: "超过 15 天无活动".into(),
-                }],
-            },
-            BotItemActor::Owner,
-            70_000,
-        )
-        .unwrap();
-    let canceled_stale = batch_after
-        .iter()
-        .find(|i| i.id == stale_item.item.id)
-        .unwrap();
-    assert_eq!(canceled_stale.status, BotItemStatus::Canceled);
-    assert!(canceled_stale.canceled_by_owner);
-    assert_eq!(
-        canceled_stale.close_note.as_deref(),
-        Some("超过 15 天无活动")
-    );
 
     let fetched = store
         .get_at(
@@ -505,7 +481,7 @@ fn structured_questions_plain_comments_version_conflicts_snooze_and_batch_cancel
             70_000,
         )
         .unwrap();
-    assert_eq!(fetched.item.id, stale_item.item.id);
+    assert_eq!(fetched.item.id, second_item.item.id);
 }
 
 #[test]

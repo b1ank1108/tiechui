@@ -89,7 +89,6 @@ pub fn run(root: &Path, check: bool) -> Result<()> {
         d.visit::<tiechui_protocol::BotItemDetail>();
         d.visit::<tiechui_protocol::BotItemCreateParams>();
         d.visit::<tiechui_protocol::BotItemUpdateParams>();
-        d.visit::<tiechui_protocol::BotItemCancelBatchParams>();
         d.visit::<tiechui_protocol::BotItemCancelStaleParams>();
         d.visit::<tiechui_protocol::BotItemCancelStaleResult>();
         d.visit::<tiechui_protocol::BotItemCommentParams>();

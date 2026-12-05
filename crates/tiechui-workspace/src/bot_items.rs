@@ -8,13 +8,12 @@ use tiechui_protocol::bot_items::{
     BOT_ITEM_COMMENT_FILES_MAX_COUNT, BOT_ITEM_DESCRIPTION_MAX_CHARS,
     BOT_ITEM_DONE_MEANS_MAX_CHARS, BOT_ITEM_LINK_LABEL_MAX_CHARS, BOT_ITEM_LINK_TARGET_MAX_CHARS,
     BOT_ITEM_LINKS_MAX_COUNT, BOT_ITEM_TEXT_MAX_CHARS, BOT_ITEM_WAIT_NOTE_MAX_CHARS, BotItem,
-    BotItemActor, BotItemAnswerEntry, BotItemCancelBatchParams, BotItemCommentParams,
-    BotItemCreateParams, BotItemDetail, BotItemEvent, BotItemEventKind, BotItemGetParams,
-    BotItemLink, BotItemLinkKind, BotItemLinkParams, BotItemQuestion, BotItemQuestionInput,
-    BotItemSnoozeParams, BotItemSource, BotItemStatus, BotItemUpdateParams, bot_item_stale_days,
-    bot_item_stale_days_with_activity, format_stale_cancel_reason,
-    validate_bot_item_question_input, validate_bot_item_title, validate_optional_bounded_text,
-    validate_required_bounded_text,
+    BotItemActor, BotItemAnswerEntry, BotItemCommentParams, BotItemCreateParams, BotItemDetail,
+    BotItemEvent, BotItemEventKind, BotItemGetParams, BotItemLink, BotItemLinkKind,
+    BotItemLinkParams, BotItemQuestion, BotItemQuestionInput, BotItemSnoozeParams, BotItemSource,
+    BotItemStatus, BotItemUpdateParams, bot_item_stale_days, bot_item_stale_days_with_activity,
+    format_stale_cancel_reason, validate_bot_item_question_input, validate_bot_item_title,
+    validate_optional_bounded_text, validate_required_bounded_text,
 };
 
 use crate::bots::{
@@ -230,34 +229,6 @@ impl BotItemsStore {
                 append_closed_item_journal(&bot.path, &disk.items[idx], now)?;
             }
             Ok(detail_for_item_at(disk, idx, now))
-        })
-    }
-
-    pub fn cancel_batch(
-        &self,
-        params: &BotItemCancelBatchParams,
-        actor: BotItemActor,
-    ) -> BotResult<Vec<BotItem>> {
-        self.cancel_batch_at(params, actor, now_ms())
-    }
-
-    pub fn cancel_batch_at(
-        &self,
-        params: &BotItemCancelBatchParams,
-        actor: BotItemActor,
-        now: u64,
-    ) -> BotResult<Vec<BotItem>> {
-        if params.entries.is_empty() {
-            return self.list_at(&params.bot_id, now);
-        }
-        let bot = self.resolve_bot(&params.bot_id)?;
-        self.mutate_bot(&bot, |disk| {
-            expire_due_snoozes(disk, now);
-            let newly_canceled = apply_batch_cancels(disk, params, &actor, now)?;
-            for idx in newly_canceled {
-                append_closed_item_journal(&bot.path, &disk.items[idx], now)?;
-            }
-            Ok(sorted_items_at(&disk.items, now))
         })
     }
 
@@ -870,34 +841,6 @@ fn apply_question_patch(
             true
         }
     }
-}
-
-fn apply_batch_cancels(
-    disk: &mut BotItemsDiskFile,
-    params: &BotItemCancelBatchParams,
-    actor: &BotItemActor,
-    now: u64,
-) -> BotResult<Vec<usize>> {
-    let mut resolved = Vec::with_capacity(params.entries.len());
-    for entry in &params.entries {
-        let lookup = BotItemLookup::parse_flexible(&entry.item_id)?;
-        let idx = find_item_index(&disk.items, lookup)?;
-        let reason =
-            validate_required_bounded_text(&entry.reason, "取消原因", BOT_ITEM_TEXT_MAX_CHARS)
-                .map_err(BotError::invalid)?;
-        resolved.push((idx, reason));
-    }
-    let mut newly_canceled = Vec::new();
-    for (idx, reason) in resolved {
-        if disk.items[idx].status == BotItemStatus::Canceled {
-            continue;
-        }
-        clear_snooze_for_actor(disk, idx, actor, now);
-        transition_item_status(disk, idx, BotItemStatus::Canceled, Some(reason), actor, now);
-        bump_item_activity(&mut disk.items[idx], now);
-        newly_canceled.push(idx);
-    }
-    Ok(newly_canceled)
 }
 
 fn apply_stale_cancels(

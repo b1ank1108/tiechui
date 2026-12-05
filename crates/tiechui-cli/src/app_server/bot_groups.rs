@@ -14,11 +14,11 @@ use tiechui_protocol::app::{
     BOT_GROUP_MAX_MEMBERS, BOT_GROUP_MIN_MEMBERS, BotGroupAuthor, BotGroupCreateParams,
     BotGroupCreateThreadParams, BotGroupCreateThreadResult, BotGroupDeleteParams,
     BotGroupDeleteThreadParams, BotGroupEvent, BotGroupEventKind, BotGroupHandoffSource,
-    BotGroupLatest, BotGroupListParams, BotGroupMember, BotGroupMessage, BotGroupReadParams,
-    BotGroupReadResult, BotGroupRecord, BotGroupRenameThreadParams, BotGroupSendParams,
-    BotGroupSendResult, BotGroupStopParams, BotGroupThread, BotGroupTurn, BotGroupTurnStatus,
-    BotGroupUpdateParams, BotGroupWaitingMember, BotGroupsChanged, BotRecord, LiveState,
-    validate_bot_group_name_str,
+    BotGroupLatest, BotGroupListParams, BotGroupMember, BotGroupMentionSpan, BotGroupMessage,
+    BotGroupReadParams, BotGroupReadResult, BotGroupRecord, BotGroupRenameThreadParams,
+    BotGroupSendParams, BotGroupSendResult, BotGroupStopParams, BotGroupThread, BotGroupTurn,
+    BotGroupTurnStatus, BotGroupUpdateParams, BotGroupWaitingMember, BotGroupsChanged, BotRecord,
+    LiveState, validate_bot_group_name_str,
 };
 use tiechui_protocol::rpc;
 #[cfg(feature = "workspace")]
@@ -386,10 +386,10 @@ fn build_mention_roster_for_message(
     let bot_by_id: HashMap<&str, &BotRecord> =
         all_bots.iter().map(|b| (b.id.as_str(), b)).collect();
     let members = room_members_slice(group, thread_id).unwrap_or(&group.members);
-    let mut seen: HashSet<String> = HashSet::with_capacity(members.len());
+    let mut seen: HashSet<(String, String)> = HashSet::with_capacity(members.len());
     let mut named: Vec<BotGroupNamedMember> = Vec::with_capacity(members.len());
     let mut push_member = |bot_id: &str, name: &str| {
-        if !name.is_empty() && seen.insert(bot_id.to_owned()) {
+        if !name.is_empty() && seen.insert((bot_id.to_owned(), name.to_lowercase())) {
             named.push(BotGroupNamedMember {
                 bot_id: bot_id.to_owned(),
                 name: name.to_owned(),
@@ -397,7 +397,9 @@ fn build_mention_roster_for_message(
         }
     };
     for member in members {
-        if let Some(bot) = bot_by_id.get(member.bot_id.as_str()) {
+        if let Some(bot) = bot_by_id.get(member.bot_id.as_str())
+            && !bot.paused
+        {
             push_member(&bot.id, &bot.name);
         }
     }
@@ -423,16 +425,34 @@ fn build_mention_roster_for_message(
 }
 
 #[cfg(feature = "workspace")]
-fn enrich_message_mentions(
+pub(super) fn enrich_message_mentions(
     group: &BotGroupRecord,
     thread_id: Option<&str>,
     all_bots: &[BotRecord],
     msg: &mut BotGroupMessage,
 ) {
     let roster = build_mention_roster_for_message(group, thread_id, all_bots, msg);
-    msg.mention_spans = compute_message_mention_spans(msg, &roster);
+    let woken_ids: HashSet<&str> = msg.turns.iter().map(|t| t.bot_id.as_str()).collect();
+    let mut msg_spans = compute_message_mention_spans(msg, &roster);
+    msg_spans.retain(|span| match span {
+        BotGroupMentionSpan::All { .. } => {
+            matches!(msg.author, BotGroupAuthor::User) && !woken_ids.is_empty()
+        }
+        BotGroupMentionSpan::Member { bot_id, .. } => woken_ids.contains(bot_id.as_str()),
+    });
+    msg.mention_spans = msg_spans;
     for turn in &mut msg.turns {
-        turn.mention_spans = compute_turn_mention_spans(turn, &roster);
+        let handed_off: HashSet<&str> = turn.handed_off.iter().map(String::as_str).collect();
+        if handed_off.is_empty() {
+            turn.mention_spans.clear();
+            continue;
+        }
+        let mut turn_spans = compute_turn_mention_spans(turn, &roster);
+        turn_spans.retain(|span| match span {
+            BotGroupMentionSpan::Member { bot_id, .. } => handed_off.contains(bot_id.as_str()),
+            BotGroupMentionSpan::All { .. } => false,
+        });
+        turn.mention_spans = turn_spans;
     }
 }
 

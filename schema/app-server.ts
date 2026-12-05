@@ -180,10 +180,6 @@ export type BotItemActor = { "kind": "owner" } | { "kind": "bot", session_id?: T
 
 export type BotItemAnswerEntry = { prompt: string, selected?: Array<string>, custom_text?: string | null, skipped?: boolean, };
 
-export type BotItemCancelBatchParams = { bot_id: string, entries: Array<BotItemCancelEntry>, };
-
-export type BotItemCancelEntry = { item_id: string, reason: string, };
-
 export type BotItemCancelStaleParams = { bot_id: string, };
 
 export type BotItemCancelStaleResult = { canceled_ids: Array<string>, items: Array<BotItem>, };

@@ -372,20 +372,6 @@ pub struct BotItemUpdateParams {
 
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct BotItemCancelEntry {
-    pub item_id: String,
-    pub reason: String,
-}
-
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct BotItemCancelBatchParams {
-    pub bot_id: String,
-    pub entries: Vec<BotItemCancelEntry>,
-}
-
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct BotItemCancelStaleParams {
     pub bot_id: String,
 }

@@ -9,10 +9,10 @@ use tiechui_protocol::app::LiveState;
 #[cfg(feature = "workspace")]
 use tiechui_protocol::bot_items::{
     BOT_ITEM_QUESTION_CONFLICT_CODE, BOT_ITEM_VERSION_CONFLICT_CODE, BotItem, BotItemActor,
-    BotItemAnswerEntry, BotItemCancelBatchParams, BotItemCancelStaleParams,
-    BotItemCancelStaleResult, BotItemCommentParams, BotItemCreateParams, BotItemDetail,
-    BotItemGetParams, BotItemLinkKind, BotItemLinkParams, BotItemSnoozeParams, BotItemSource,
-    BotItemStatus, BotItemUpdateParams, BotItemsListParams, BotsItemsChanged, bot_item_stale_days,
+    BotItemAnswerEntry, BotItemCancelStaleParams, BotItemCancelStaleResult, BotItemCommentParams,
+    BotItemCreateParams, BotItemDetail, BotItemGetParams, BotItemLinkKind, BotItemLinkParams,
+    BotItemSnoozeParams, BotItemSource, BotItemStatus, BotItemUpdateParams, BotItemsListParams,
+    BotsItemsChanged, bot_item_stale_days,
 };
 #[cfg(feature = "workspace")]
 use tiechui_protocol::{
@@ -39,7 +39,6 @@ pub(super) fn handles(method: &str) -> bool {
             | "bots/items/get"
             | "bots/items/create"
             | "bots/items/update"
-            | "bots/items/cancel_batch"
             | "bots/items/cancel_stale"
             | "bots/items/comment"
             | "bots/items/snooze"
@@ -59,7 +58,6 @@ pub(super) async fn handle(server: &Arc<Server>, method: &str, params: Value) ->
         "bots/items/get" => get(server, params).await,
         "bots/items/create" => create(server, params).await,
         "bots/items/update" => update(server, params).await,
-        "bots/items/cancel_batch" => cancel_batch(server, params).await,
         "bots/items/cancel_stale" => cancel_stale(server, params).await,
         "bots/items/comment" => comment(server, params).await,
         "bots/items/snooze" => snooze(server, params).await,
@@ -188,19 +186,6 @@ async fn update(server: &Arc<Server>, params: Value) -> Reply {
         wake_bot_session_best_effort(server, &bot, &detail.item, prompt).await;
     }
     value(detail)
-}
-
-#[cfg(feature = "workspace")]
-async fn cancel_batch(server: &Arc<Server>, params: Value) -> Reply {
-    super::bots::require_bots_enabled(server)?;
-    let params: BotItemCancelBatchParams = parse(params)?;
-    let bot_id = params.bot_id.clone();
-    let _ = run_items_op(server, move |store| {
-        store.cancel_batch(&params, BotItemActor::Owner)
-    })
-    .await?;
-    let items = broadcast_items_changed(server, &bot_id).await?;
-    value(items)
 }
 
 #[cfg(feature = "workspace")]

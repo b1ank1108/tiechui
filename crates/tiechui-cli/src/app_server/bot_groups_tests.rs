@@ -646,6 +646,12 @@ async fn bot_groups_concurrent_approvals_and_atomic_stop() {
         .unwrap();
     assert_eq!(turn_a.status, BotGroupTurnStatus::Completed);
     assert_eq!(turn_b.status, BotGroupTurnStatus::Interrupted);
+    assert!(turn_a.handed_off.is_empty());
+    assert!(
+        turn_a.mention_spans.is_empty(),
+        "stopped handoff target must not be highlighted: {:?}",
+        turn_a.mention_spans
+    );
 
     let evt: BotGroupEvent = client
         .wait_matching("bots/group_event", |msg| {
@@ -811,6 +817,174 @@ async fn bot_groups_mention_spans_utf16_boundaries_relay_and_history_reload() {
         !raw_log.contains("mention_spans"),
         "mention_spans must never be persisted to messages.jsonl"
     );
+
+    client.close().await;
+}
+
+#[tokio::test]
+async fn bot_groups_mention_spans_align_with_paused_stopped_and_renamed_members() {
+    let Some(home) = isolated_home_child(
+        "TC_BOT_GROUPS_MENTION_INVARIANT_HOME",
+        "app_server::bot_groups_tests::bot_groups_mention_spans_align_with_paused_stopped_and_renamed_members",
+    ) else {
+        return;
+    };
+    tiechui_config::private::create_dir_all(&home).unwrap();
+
+    let (_mock, mut client) = setup_mock_server_and_client(
+        &home,
+        vec![
+            sse_chat("确认方案，请 @暂停员 复核（但已暂停不应接力也不应高亮）。"),
+            sse_chat("只由在线成员处理完成。"),
+        ],
+    )
+    .await;
+
+    let bot_arch: BotRecord = client
+        .call_ok(
+            "bots/create",
+            json!({ "name": "旧架构", "permission_mode": "yolo" }),
+        )
+        .await;
+    let bot_sec: BotRecord = client
+        .call_ok(
+            "bots/create",
+            json!({ "name": "安全审计", "permission_mode": "yolo" }),
+        )
+        .await;
+    let bot_paused: BotRecord = client
+        .call_ok(
+            "bots/create",
+            json!({ "name": "暂停员", "permission_mode": "yolo" }),
+        )
+        .await;
+
+    let group: BotGroupRecord = client
+        .call_ok(
+            "bots/groups/create",
+            json!({
+                "name": "点名不变量验证群",
+                "member_bot_ids": [bot_arch.id, bot_sec.id, bot_paused.id],
+                "reply_mode": { "kind": "mentions" }
+            }),
+        )
+        .await;
+
+    let _: BotRecord = client
+        .call_ok(
+            "bots/update",
+            json!({ "bot_id": bot_paused.id, "paused": true }),
+        )
+        .await;
+
+    let paused_only: BotGroupSendResult = client
+        .call_ok(
+            "bots/groups/send",
+            json!({
+                "group_id": group.id,
+                "content": [{ "kind": "text", "text": "请 @暂停员 看看" }]
+            }),
+        )
+        .await;
+    assert!(paused_only.message.turns.is_empty());
+    assert!(paused_only.message.mention_spans.is_empty());
+
+    let msg_old_name_text = "请 @旧架构 审查方案";
+    let arch_send: BotGroupSendResult = client
+        .call_ok(
+            "bots/groups/send",
+            json!({
+                "group_id": group.id,
+                "content": [{ "kind": "text", "text": msg_old_name_text }]
+            }),
+        )
+        .await;
+    assert_eq!(arch_send.message.turns.len(), 1);
+    assert_eq!(arch_send.message.turns[0].bot_id, bot_arch.id);
+    assert_eq!(arch_send.message.mention_spans.len(), 1);
+    wait_group_settled(&mut client, &group.id, None).await;
+
+    let mixed_text = "请 @旧架构 和 @暂停员 一起看";
+    let mixed_send: BotGroupSendResult = client
+        .call_ok(
+            "bots/groups/send",
+            json!({
+                "group_id": group.id,
+                "content": [{ "kind": "text", "text": mixed_text }]
+            }),
+        )
+        .await;
+    assert_eq!(mixed_send.message.turns.len(), 1);
+    assert_eq!(mixed_send.message.turns[0].bot_id, bot_arch.id);
+    assert_eq!(mixed_send.message.mention_spans.len(), 1);
+    wait_group_settled(&mut client, &group.id, None).await;
+
+    for bid in [&bot_arch.id, &bot_sec.id] {
+        let _: BotRecord = client
+            .call_ok("bots/update", json!({ "bot_id": bid, "paused": true }))
+            .await;
+    }
+    let all_paused: BotGroupSendResult = client
+        .call_ok(
+            "bots/groups/send",
+            json!({
+                "group_id": group.id,
+                "content": [{ "kind": "text", "text": "@all 全体暂停测试" }]
+            }),
+        )
+        .await;
+    assert!(all_paused.message.turns.is_empty());
+    assert!(all_paused.message.mention_spans.is_empty());
+
+    let _: BotRecord = client
+        .call_ok(
+            "bots/update",
+            json!({ "bot_id": bot_arch.id, "name": "新架构", "paused": false }),
+        )
+        .await;
+    let _: BotRecord = client
+        .call_ok(
+            "bots/update",
+            json!({ "bot_id": bot_paused.id, "paused": false }),
+        )
+        .await;
+
+    let reread: BotGroupReadResult = client
+        .call_ok("bots/groups/read", json!({ "group_id": group.id }))
+        .await;
+    assert_eq!(reread.messages.len(), 4);
+    assert!(reread.messages[0].mention_spans.is_empty());
+
+    let m1 = &reread.messages[1];
+    assert_eq!(m1.mention_spans.len(), 1);
+    match &m1.mention_spans[0] {
+        tiechui_protocol::app::BotGroupMentionSpan::Member { start, end, bot_id } => {
+            assert_eq!(bot_id, &bot_arch.id);
+            assert_eq!(slice_utf16(msg_old_name_text, *start, *end), "@旧架构");
+        }
+        other => panic!("expected member span, got {other:?}"),
+    }
+    assert!(m1.turns[0].handed_off.is_empty());
+    assert!(m1.turns[0].mention_spans.is_empty());
+
+    let m2 = &reread.messages[2];
+    assert_eq!(m2.mention_spans.len(), 1);
+    match &m2.mention_spans[0] {
+        tiechui_protocol::app::BotGroupMentionSpan::Member { start, end, bot_id } => {
+            assert_eq!(bot_id, &bot_arch.id);
+            assert_eq!(slice_utf16(mixed_text, *start, *end), "@旧架构");
+        }
+        other => panic!("expected member span, got {other:?}"),
+    }
+
+    assert!(reread.messages[3].mention_spans.is_empty());
+
+    let mut capped_msg = m1.clone();
+    capped_msg.turns[0].reply = Some("超出接力上限时请 @安全审计 和 @新架构 查看".into());
+    capped_msg.turns[0].handed_off.clear();
+    let bots_now: Vec<BotRecord> = client.call_ok("bots/list", json!({})).await;
+    super::bot_groups::enrich_message_mentions(&reread.group, None, &bots_now, &mut capped_msg);
+    assert!(capped_msg.turns[0].mention_spans.is_empty());
 
     client.close().await;
 }

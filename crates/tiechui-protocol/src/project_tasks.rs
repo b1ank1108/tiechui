@@ -299,7 +299,6 @@ pub struct ProjectTaskUnlinkSessionParams {
     pub session_id: ThreadId,
 }
 
-/// The `tasks/resolve_paths` request.
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
