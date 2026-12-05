@@ -1634,3 +1634,284 @@ fn summaries_cache_invalidates_on_append_rewrite_and_meta_updates() {
     assert_eq!(diags.len(), 1);
     assert_eq!(diags[0].path, path);
 }
+
+fn rewrite_prefix(old: &Path, new: &Path) -> impl Fn(&Path) -> Option<PathBuf> {
+    let mut variants = vec![old.to_path_buf()];
+    if let Ok(canon) = fs::canonicalize(old)
+        && canon != old
+    {
+        variants.push(canon);
+    }
+    let new = fs::canonicalize(new).unwrap_or_else(|_| new.to_path_buf());
+    move |path: &Path| {
+        for base in &variants {
+            if let Ok(rel) = path.strip_prefix(base) {
+                return Some(if rel.as_os_str().is_empty() {
+                    new.clone()
+                } else {
+                    new.join(rel)
+                });
+            }
+        }
+        None
+    }
+}
+
+#[test]
+fn relocate_sessions_renames_short_and_long_hashed_dirs_and_preserves_body_bytes() {
+    let temp = tempfile::tempdir().unwrap();
+    let old_home = temp.path().join("old");
+    let new_home = temp.path().join("new");
+    let long_seg = "very-long-bot-workspace-directory-name-0123456789abcdef-0123456789abcdef";
+    let old_short = old_home.join("bots/a");
+    let old_long = old_home.join("bots").join(long_seg);
+    let new_short = new_home.join("bots/a");
+    let new_long = new_home.join("bots").join(long_seg);
+    fs::create_dir_all(&old_short).unwrap();
+    fs::create_dir_all(&old_long).unwrap();
+    fs::create_dir_all(&new_short).unwrap();
+    fs::create_dir_all(&new_long).unwrap();
+    let cancel = CancellationToken::new();
+
+    let mut short_store = SessionStore::create(&old_home, &old_short, &cancel).unwrap();
+    let e1 = add(
+        &mut short_store,
+        &format!("keep {} raw body", old_home.display()),
+        &cancel,
+    );
+    save_meta(
+        short_store.path(),
+        &Meta {
+            title: Some("Short Session".into()),
+            archived_at: None,
+        },
+    )
+    .unwrap();
+    let short_parent_file = short_store.path().file_name().unwrap().to_owned();
+    let short_fork = short_store.fork(&e1, &cancel).unwrap();
+    let short_fork_file = short_fork.path().file_name().unwrap().to_owned();
+    let short_raw = fs::read(short_store.path()).unwrap();
+    let short_body = short_raw[short_raw.iter().position(|&b| b == b'\n').unwrap() + 1..].to_vec();
+    drop(short_store);
+    drop(short_fork);
+
+    let mut long_store = SessionStore::create(&old_home, &old_long, &cancel).unwrap();
+    let le1 = add(&mut long_store, "long hashed body", &cancel);
+    let long_fork = long_store.fork(&le1, &cancel).unwrap();
+    let long_old_dir_name = long_store
+        .path()
+        .parent()
+        .unwrap()
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(long_old_dir_name.len() > 120);
+    let long_fork_file = long_fork.path().file_name().unwrap().to_owned();
+    let long_parent_file = long_store.path().file_name().unwrap().to_owned();
+    drop(long_store);
+    drop(long_fork);
+
+    fs::rename(old_home.join("sessions"), new_home.join("sessions")).unwrap();
+    let canonical_new = fs::canonicalize(&new_home).unwrap();
+    let rewriter = rewrite_prefix(&old_home, &new_home);
+
+    let report = relocate_sessions(
+        &canonical_new,
+        &rewriter,
+        &std::collections::BTreeMap::new(),
+    )
+    .unwrap();
+    assert_eq!(report.dirs_renamed, 2);
+    assert_eq!(report.files_rewritten, 4);
+    assert_eq!(report.paths_rewritten, 6);
+
+    let new_short_dir = session_dir(&canonical_new, &new_short).unwrap();
+    let new_long_dir = session_dir(&canonical_new, &new_long).unwrap();
+    assert!(new_short_dir.is_dir());
+    assert!(new_long_dir.is_dir());
+    assert!(
+        !canonical_new
+            .join("sessions")
+            .join(&long_old_dir_name)
+            .exists()
+    );
+
+    let relocated_short_bytes = fs::read(new_short_dir.join(&short_parent_file)).unwrap();
+    let nl = relocated_short_bytes
+        .iter()
+        .position(|&b| b == b'\n')
+        .unwrap();
+    assert_eq!(&relocated_short_bytes[nl + 1..], short_body.as_slice());
+    assert_eq!(
+        meta(&new_short_dir.join(&short_parent_file))
+            .unwrap()
+            .title
+            .as_deref(),
+        Some("Short Session")
+    );
+
+    let fork_hdr = read_header(&new_short_dir.join(&short_fork_file)).unwrap();
+    assert_eq!(
+        fork_hdr.parent_session.as_deref(),
+        Some(new_short_dir.join(&short_parent_file).as_path())
+    );
+    let long_fork_hdr = read_header(&new_long_dir.join(&long_fork_file)).unwrap();
+    assert_eq!(
+        long_fork_hdr.parent_session.as_deref(),
+        Some(new_long_dir.join(&long_parent_file).as_path())
+    );
+
+    let report2 = relocate_sessions(
+        &canonical_new,
+        &rewriter,
+        &std::collections::BTreeMap::new(),
+    )
+    .unwrap();
+    assert_eq!(report2.dirs_renamed, 0);
+    assert_eq!(report2.files_rewritten, 0);
+    assert_eq!(report2.paths_rewritten, 0);
+}
+
+#[test]
+fn relocate_sessions_rewrites_parent_session_in_non_renamed_dir_and_handles_edge_cases() {
+    let temp = tempfile::tempdir().unwrap();
+    let old_home = temp.path().join("old");
+    let new_home = temp.path().join("new");
+    let ext_dir = temp.path().join("ext-project");
+    fs::create_dir_all(&old_home).unwrap();
+    fs::create_dir_all(&new_home).unwrap();
+    fs::create_dir_all(&ext_dir).unwrap();
+    let canonical_old = fs::canonicalize(&old_home).unwrap();
+    let canonical_new = fs::canonicalize(&new_home).unwrap();
+    let canonical_ext = fs::canonicalize(&ext_dir).unwrap();
+
+    let ext_encoded = encode_cwd_dir_name(&canonical_ext);
+    let ext_sess_dir = canonical_new.join("sessions").join(&ext_encoded);
+    fs::create_dir_all(&ext_sess_dir).unwrap();
+    let child_path = ext_sess_dir.join("child.jsonl");
+    let old_parent = canonical_old
+        .join("sessions")
+        .join(&ext_encoded)
+        .join("parent.jsonl");
+    let single_line = serde_json::to_vec(&Header {
+        format_version: FORMAT_VERSION,
+        id: "child-1".into(),
+        cwd: canonical_ext.clone(),
+        created_at: 42,
+        parent_session: Some(old_parent),
+        runtime: None,
+    })
+    .unwrap();
+    fs::write(&child_path, &single_line).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&child_path, fs::Permissions::from_mode(0o640)).unwrap();
+    }
+
+    let old_empty_cwd = canonical_old.join("bots/empty");
+    let empty_dir_name = encode_cwd_bytes(old_empty_cwd.as_os_str().as_encoded_bytes());
+    fs::create_dir_all(canonical_new.join("sessions").join(&empty_dir_name)).unwrap();
+
+    let rewriter = rewrite_prefix(&canonical_old, &canonical_new);
+    let report = relocate_sessions(
+        &canonical_new,
+        &rewriter,
+        &std::collections::BTreeMap::new(),
+    )
+    .unwrap();
+    assert_eq!(report.dirs_renamed, 1);
+    assert_eq!(report.files_rewritten, 1);
+    assert_eq!(report.paths_rewritten, 1);
+
+    let raw_after = fs::read(&child_path).unwrap();
+    assert!(!raw_after.ends_with(b"\n"));
+    let hdr_after = read_header(&child_path).unwrap();
+    assert_eq!(hdr_after.cwd, canonical_ext);
+    assert_eq!(
+        hdr_after.parent_session.as_deref(),
+        Some(ext_sess_dir.join("parent.jsonl").as_path())
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::symlink_metadata(&child_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o640
+        );
+    }
+
+    let expected_empty = encode_cwd_dir_name(&canonical_new.join("bots/empty"));
+    assert!(
+        canonical_new
+            .join("sessions")
+            .join(&expected_empty)
+            .is_dir()
+    );
+    assert!(
+        !canonical_new
+            .join("sessions")
+            .join(&empty_dir_name)
+            .exists()
+    );
+}
+
+#[test]
+fn relocate_sessions_merges_into_existing_target_dir() {
+    let temp = tempfile::tempdir().unwrap();
+    let old_home = temp.path().join("old");
+    let new_home = temp.path().join("new");
+    let new_bot = new_home.join("bots/merged");
+    fs::create_dir_all(&old_home).unwrap();
+    fs::create_dir_all(&new_bot).unwrap();
+    let canonical_old = fs::canonicalize(&old_home).unwrap();
+    let canonical_new = fs::canonicalize(&new_home).unwrap();
+    let canonical_new_bot = fs::canonicalize(&new_bot).unwrap();
+    let old_bot = canonical_old.join("bots/merged");
+
+    let old_enc = encode_cwd_bytes(old_bot.as_os_str().as_encoded_bytes());
+    let new_enc = encode_cwd_dir_name(&canonical_new_bot);
+    let old_dir = canonical_new.join("sessions").join(&old_enc);
+    let new_dir = canonical_new.join("sessions").join(&new_enc);
+    fs::create_dir_all(&old_dir).unwrap();
+    fs::create_dir_all(&new_dir).unwrap();
+
+    let write_hdr = |path: &Path, id: &str, cwd: &Path| {
+        let mut bytes = serde_json::to_vec(&Header {
+            format_version: FORMAT_VERSION,
+            id: id.into(),
+            cwd: cwd.to_path_buf(),
+            created_at: 1,
+            parent_session: None,
+            runtime: None,
+        })
+        .unwrap();
+        bytes.push(b'\n');
+        fs::write(path, bytes).unwrap();
+    };
+    write_hdr(&old_dir.join("s-old.jsonl"), "s-old", &old_bot);
+    write_hdr(&new_dir.join("s-new.jsonl"), "s-new", &canonical_new_bot);
+
+    let rewriter = rewrite_prefix(&canonical_old, &canonical_new);
+    let report = relocate_sessions(
+        &canonical_new,
+        &rewriter,
+        &std::collections::BTreeMap::new(),
+    )
+    .unwrap();
+    assert_eq!(report.dirs_renamed, 1);
+    assert_eq!(report.files_rewritten, 1);
+    assert!(!old_dir.exists());
+    assert!(new_dir.join("s-old.jsonl").is_file());
+    assert!(new_dir.join("s-new.jsonl").is_file());
+    assert_eq!(
+        read_header(&new_dir.join("s-old.jsonl")).unwrap().cwd,
+        canonical_new_bot
+    );
+}

@@ -9,6 +9,7 @@ mod fs;
 mod git;
 mod ports;
 mod project_tasks;
+mod relocate;
 mod search;
 mod shell;
 mod terminal;
@@ -28,12 +29,13 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 pub use bot_groups::{
     BotGroupNamedMember, BotGroupRegistry, MemberTurnPromptInput, ReplyHandoffTarget,
-    append_group_message_snapshot, build_member_turn_prompt, ensure_unique_group_name,
-    freeze_member_turns_in_room, is_silent_reply, list_bot_groups, mask_non_mention_bytes,
-    read_group_room_messages, read_group_room_page, resolve_reply_handoffs,
-    resolve_updated_reply_mode, resolve_user_audience, room_log_filename,
+    append_group_message_snapshot, build_member_turn_prompt, compute_message_mention_spans,
+    compute_turn_mention_spans, ensure_unique_group_name, freeze_member_turns_in_room,
+    is_silent_reply, list_bot_groups, mask_non_mention_bytes, read_group_room_messages,
+    read_group_room_page, resolve_reply_handoffs, resolve_updated_reply_mode,
+    resolve_user_audience, room_log_filename, scan_mention_spans,
 };
-pub use bot_items::{BotItemLookup, BotItemsStore, is_silent_bot_reply};
+pub use bot_items::{BotItemCancelStaleOutcome, BotItemLookup, BotItemsStore, is_silent_bot_reply};
 pub use bot_projects::{
     BOT_PROJECTS_FILENAME, bot_projects_file_path, load_bot_open_projects, load_bot_projects,
     resolve_registered_bot_project, sync_bot_projects,
@@ -53,6 +55,10 @@ pub use git::{
 pub use project_tasks::{
     ProjectTaskError, ProjectTaskErrorKind, ProjectTaskLookup, ProjectTaskMutation,
     ProjectTaskResult, ProjectTaskStore, validate_tasks_disk_file,
+};
+pub use relocate::{
+    FileRewriteStats, PathRelocator, RewindRelocateReport, relocate_bot_groups,
+    relocate_rewind_manifests, relocate_worktree_registry,
 };
 pub use search::{search, search_with_home};
 use tiechui_protocol::workspace::{

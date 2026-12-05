@@ -19,6 +19,9 @@ pub const BOT_ITEM_OPTION_LABEL_MAX_CHARS: usize = 150;
 pub const BOT_ITEM_OPTION_DETAIL_MAX_CHARS: usize = 500;
 pub const BOT_ITEM_WAIT_NOTE_MAX_CHARS: usize = 200;
 pub const BOT_ITEM_COMMENT_FILES_MAX_COUNT: usize = 20;
+pub const BOT_ITEM_STALE_ACTIVE_DAYS: u32 = 5;
+pub const BOT_ITEM_STALE_PLANNED_DAYS: u32 = 15;
+pub const BOT_ITEM_DAY_MS: u64 = 86_400_000;
 
 /// JSON-RPC error code returned when a user submits an answer against a stale question version.
 pub const BOT_ITEM_QUESTION_CONFLICT_CODE: i64 = -32049;
@@ -233,6 +236,10 @@ pub struct BotItem {
     pub canceled_by_owner: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snoozed_until: Option<u64>,
+    /// Stale threshold in days (`5` or `15`) when stale; computed on read and never persisted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub stale_days: Option<u32>,
     pub version: u64,
     pub last_event_id: String,
     pub created_at: u64,
@@ -365,16 +372,15 @@ pub struct BotItemUpdateParams {
 
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct BotItemCancelEntry {
-    pub item_id: String,
-    pub reason: String,
+pub struct BotItemCancelStaleParams {
+    pub bot_id: String,
 }
 
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct BotItemCancelBatchParams {
-    pub bot_id: String,
-    pub entries: Vec<BotItemCancelEntry>,
+pub struct BotItemCancelStaleResult {
+    pub canceled_ids: Vec<String>,
+    pub items: Vec<BotItem>,
 }
 
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
@@ -427,6 +433,46 @@ pub struct BotItemLinkParams {
 pub struct BotsItemsChanged {
     pub bot_id: String,
     pub items: Vec<BotItem>,
+}
+
+pub fn bot_item_has_active_session_link(item: &BotItem) -> bool {
+    item.links
+        .iter()
+        .any(|link| link.kind == BotItemLinkKind::Session && link.active == Some(true))
+}
+
+pub fn bot_item_stale_days_with_activity(
+    item: &BotItem,
+    now_ms: u64,
+    has_active_session: bool,
+) -> Option<u32> {
+    if !item.status.is_open() {
+        return None;
+    }
+    if item.snoozed_until.is_some_and(|until| until > now_ms) {
+        return None;
+    }
+    let threshold = match item.status {
+        BotItemStatus::Planned => BOT_ITEM_STALE_PLANNED_DAYS,
+        BotItemStatus::NeedsYou => BOT_ITEM_STALE_ACTIVE_DAYS,
+        BotItemStatus::Working | BotItemStatus::Waiting => {
+            if has_active_session {
+                return None;
+            }
+            BOT_ITEM_STALE_ACTIVE_DAYS
+        }
+        BotItemStatus::Done | BotItemStatus::Canceled => return None,
+    };
+    let threshold_ms = u64::from(threshold) * BOT_ITEM_DAY_MS;
+    (now_ms.saturating_sub(item.last_activity_at) >= threshold_ms).then_some(threshold)
+}
+
+pub fn bot_item_stale_days(item: &BotItem, now_ms: u64) -> Option<u32> {
+    bot_item_stale_days_with_activity(item, now_ms, bot_item_has_active_session_link(item))
+}
+
+pub fn format_stale_cancel_reason(stale_days: u32) -> String {
+    format!("超过 {stale_days} 天无活动")
 }
 
 pub fn validate_bot_item_title(raw: &str) -> Result<String, String> {
@@ -681,5 +727,93 @@ mod tests {
         assert_eq!(parsed.done_means, Some(Some("全部检查通过".into())));
         assert_eq!(parsed.close_note, None);
         assert_eq!(parsed.question, None);
+    }
+
+    fn sample_item(status: BotItemStatus, last_activity_at: u64) -> BotItem {
+        BotItem {
+            id: "item-1".into(),
+            bot_id: "bot-1".into(),
+            number: 1,
+            title: "测试事项".into(),
+            description: None,
+            done_means: None,
+            status,
+            wait_note: None,
+            chat_session_id: None,
+            chat_title: None,
+            source: BotItemSource::Manual,
+            links: Vec::new(),
+            question: None,
+            close_note: None,
+            canceled_by_owner: false,
+            snoozed_until: None,
+            stale_days: None,
+            version: 1,
+            last_event_id: "e1".into(),
+            created_at: last_activity_at,
+            updated_at: last_activity_at,
+            last_activity_at,
+        }
+    }
+
+    #[test]
+    fn bot_item_stale_days_enforces_thresholds_snooze_and_active_subagent_exemption() {
+        let now = 30 * BOT_ITEM_DAY_MS;
+
+        let working_just_under = sample_item(BotItemStatus::Working, now - 5 * BOT_ITEM_DAY_MS + 1);
+        assert_eq!(bot_item_stale_days(&working_just_under, now), None);
+
+        let working_exact = sample_item(BotItemStatus::Working, now - 5 * BOT_ITEM_DAY_MS);
+        assert_eq!(bot_item_stale_days(&working_exact, now), Some(5));
+
+        let waiting_exact = sample_item(BotItemStatus::Waiting, now - 5 * BOT_ITEM_DAY_MS);
+        assert_eq!(bot_item_stale_days(&waiting_exact, now), Some(5));
+
+        let mut working_with_active =
+            sample_item(BotItemStatus::Working, now - 10 * BOT_ITEM_DAY_MS);
+        working_with_active.links.push(BotItemLink {
+            kind: BotItemLinkKind::Session,
+            target: "sess-1/ag-1".into(),
+            label: None,
+            active: Some(true),
+        });
+        assert_eq!(bot_item_stale_days(&working_with_active, now), None);
+
+        let mut needs_you_with_active =
+            sample_item(BotItemStatus::NeedsYou, now - 5 * BOT_ITEM_DAY_MS);
+        needs_you_with_active.links.push(BotItemLink {
+            kind: BotItemLinkKind::Session,
+            target: "sess-1/ag-1".into(),
+            label: None,
+            active: Some(true),
+        });
+        assert_eq!(bot_item_stale_days(&needs_you_with_active, now), Some(5));
+
+        let planned_just_under =
+            sample_item(BotItemStatus::Planned, now - 15 * BOT_ITEM_DAY_MS + 1);
+        assert_eq!(bot_item_stale_days(&planned_just_under, now), None);
+
+        let planned_exact = sample_item(BotItemStatus::Planned, now - 15 * BOT_ITEM_DAY_MS);
+        assert_eq!(bot_item_stale_days(&planned_exact, now), Some(15));
+
+        let mut snoozed = sample_item(BotItemStatus::Working, now - 10 * BOT_ITEM_DAY_MS);
+        snoozed.snoozed_until = Some(now + 1);
+        assert_eq!(bot_item_stale_days(&snoozed, now), None);
+        snoozed.snoozed_until = Some(now);
+        assert_eq!(bot_item_stale_days(&snoozed, now), Some(5));
+
+        let done = sample_item(BotItemStatus::Done, now - 20 * BOT_ITEM_DAY_MS);
+        assert_eq!(bot_item_stale_days(&done, now), None);
+        let canceled = sample_item(BotItemStatus::Canceled, now - 20 * BOT_ITEM_DAY_MS);
+        assert_eq!(bot_item_stale_days(&canceled, now), None);
+
+        let encoded_none = serde_json::to_value(&working_exact).unwrap();
+        assert!(encoded_none.get("stale_days").is_none());
+        let mut with_stale = working_exact;
+        with_stale.stale_days = Some(5);
+        let encoded_some = serde_json::to_value(&with_stale).unwrap();
+        assert_eq!(encoded_some["stale_days"], json!(5));
+        assert_eq!(format_stale_cancel_reason(5), "超过 5 天无活动");
+        assert_eq!(format_stale_cancel_reason(15), "超过 15 天无活动");
     }
 }

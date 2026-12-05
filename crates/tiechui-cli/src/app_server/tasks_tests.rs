@@ -871,3 +871,92 @@ async fn project_task_native_bot_session_scopes_to_opened_projects_without_auto_
     observer.close().await;
     client.close().await;
 }
+
+#[tokio::test]
+async fn tasks_resolve_paths_normalizes_symlinks_tmp_and_managed_worktrees() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let repo = dir.path().join("repo-main");
+    init_repo(&repo);
+    let canonical_repo = repo.canonicalize().unwrap().display().to_string();
+
+    let server = Server::new(home.clone());
+    let mut client = TestClient::new(server);
+
+    let empty: serde_json::Value = client
+        .call_ok("tasks/resolve_paths", json!({ "project_paths": [] }))
+        .await;
+    assert_eq!(empty["resolved"], json!({}));
+    assert!(!home.join("tasks").exists());
+
+    let wt: WorktreeEntry = client
+        .call_ok("worktree/create", json!({ "root": repo }))
+        .await;
+    let wt_sub = Path::new(&wt.path).join("nested/sub");
+    fs::create_dir_all(&wt_sub).unwrap();
+
+    let mut inputs = vec![
+        repo.display().to_string(),
+        wt.path.clone(),
+        wt_sub.display().to_string(),
+    ];
+
+    #[cfg(unix)]
+    let link_str = {
+        let link = dir.path().join("tc-link-repo");
+        std::os::unix::fs::symlink(&repo, &link).unwrap();
+        let s = link.display().to_string();
+        inputs.push(s.clone());
+        s
+    };
+
+    #[cfg(target_os = "macos")]
+    let tmp_alias_str = {
+        let tmp_name = format!(
+            "tc-resolve-paths-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let alias = Path::new("/tmp").join(&tmp_name);
+        fs::create_dir_all(&alias).unwrap();
+        let s = alias.display().to_string();
+        inputs.push(s.clone());
+        s
+    };
+
+    let result: serde_json::Value = client
+        .call_ok("tasks/resolve_paths", json!({ "project_paths": inputs }))
+        .await;
+    let resolved = result["resolved"].as_object().unwrap();
+    assert_eq!(resolved[&repo.display().to_string()], canonical_repo);
+    assert_eq!(resolved[&wt.path], canonical_repo);
+    assert_eq!(resolved[&wt_sub.display().to_string()], canonical_repo);
+
+    #[cfg(unix)]
+    assert_eq!(resolved[&link_str], canonical_repo);
+
+    #[cfg(target_os = "macos")]
+    {
+        let expected_tmp = Path::new(&tmp_alias_str)
+            .canonicalize()
+            .unwrap()
+            .display()
+            .to_string();
+        assert_eq!(resolved[&tmp_alias_str], expected_tmp);
+        assert!(expected_tmp.starts_with("/private/tmp/"));
+        let _ = fs::remove_dir_all(&tmp_alias_str);
+    }
+
+    let err = client
+        .call(
+            "tasks/resolve_paths",
+            json!({ "project_paths": ["relative/path"] }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err["code"], -32602);
+
+    client.close().await;
+}

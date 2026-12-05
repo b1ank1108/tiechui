@@ -14,11 +14,11 @@ use tiechui_protocol::app::{
     BOT_GROUP_MAX_MEMBERS, BOT_GROUP_MIN_MEMBERS, BotGroupAuthor, BotGroupCreateParams,
     BotGroupCreateThreadParams, BotGroupCreateThreadResult, BotGroupDeleteParams,
     BotGroupDeleteThreadParams, BotGroupEvent, BotGroupEventKind, BotGroupHandoffSource,
-    BotGroupLatest, BotGroupListParams, BotGroupMember, BotGroupMessage, BotGroupReadParams,
-    BotGroupReadResult, BotGroupRecord, BotGroupRenameThreadParams, BotGroupSendParams,
-    BotGroupSendResult, BotGroupStopParams, BotGroupThread, BotGroupTurn, BotGroupTurnStatus,
-    BotGroupUpdateParams, BotGroupWaitingMember, BotGroupsChanged, BotRecord, LiveState,
-    validate_bot_group_name_str,
+    BotGroupLatest, BotGroupListParams, BotGroupMember, BotGroupMentionSpan, BotGroupMessage,
+    BotGroupReadParams, BotGroupReadResult, BotGroupRecord, BotGroupRenameThreadParams,
+    BotGroupSendParams, BotGroupSendResult, BotGroupStopParams, BotGroupThread, BotGroupTurn,
+    BotGroupTurnStatus, BotGroupUpdateParams, BotGroupWaitingMember, BotGroupsChanged, BotRecord,
+    LiveState, validate_bot_group_name_str,
 };
 use tiechui_protocol::rpc;
 #[cfg(feature = "workspace")]
@@ -32,9 +32,9 @@ use tiechui_session::SessionStore;
 use tiechui_workspace::{
     BotError, BotErrorKind, BotGroupNamedMember, BotGroupRegistry, BotResult,
     MemberTurnPromptInput, append_group_message_snapshot, build_member_turn_prompt,
-    ensure_unique_group_name, freeze_member_turns_in_room, is_silent_reply,
-    read_group_room_messages, read_group_room_page, resolve_reply_handoffs,
-    resolve_updated_reply_mode, resolve_user_audience,
+    compute_message_mention_spans, compute_turn_mention_spans, ensure_unique_group_name,
+    freeze_member_turns_in_room, is_silent_reply, read_group_room_messages, read_group_room_page,
+    resolve_reply_handoffs, resolve_updated_reply_mode, resolve_user_audience,
 };
 #[cfg(feature = "workspace")]
 use tokio::sync::mpsc;
@@ -377,12 +377,94 @@ fn emit_group_event(
 }
 
 #[cfg(feature = "workspace")]
+fn build_mention_roster_for_message(
+    group: &BotGroupRecord,
+    thread_id: Option<&str>,
+    all_bots: &[BotRecord],
+    msg: &BotGroupMessage,
+) -> Vec<BotGroupNamedMember> {
+    let bot_by_id: HashMap<&str, &BotRecord> =
+        all_bots.iter().map(|b| (b.id.as_str(), b)).collect();
+    let members = room_members_slice(group, thread_id).unwrap_or(&group.members);
+    let mut seen: HashSet<(String, String)> = HashSet::with_capacity(members.len());
+    let mut named: Vec<BotGroupNamedMember> = Vec::with_capacity(members.len());
+    let mut push_member = |bot_id: &str, name: &str| {
+        if !name.is_empty() && seen.insert((bot_id.to_owned(), name.to_lowercase())) {
+            named.push(BotGroupNamedMember {
+                bot_id: bot_id.to_owned(),
+                name: name.to_owned(),
+            });
+        }
+    };
+    for member in members {
+        if let Some(bot) = bot_by_id.get(member.bot_id.as_str())
+            && !bot.paused
+        {
+            push_member(&bot.id, &bot.name);
+        }
+    }
+    if let BotGroupAuthor::Bot {
+        bot_id, bot_name, ..
+    } = &msg.author
+    {
+        push_member(bot_id, bot_name);
+    }
+    if let Some(handoff) = &msg.handoff_from {
+        push_member(&handoff.bot_id, &handoff.bot_name);
+        push_member(&handoff.target_bot_id, &handoff.target_bot_name);
+    }
+    for turn in &msg.turns {
+        push_member(&turn.bot_id, &turn.bot_name);
+        for target_id in &turn.handed_off {
+            if let Some(bot) = bot_by_id.get(target_id.as_str()) {
+                push_member(&bot.id, &bot.name);
+            }
+        }
+    }
+    named
+}
+
+#[cfg(feature = "workspace")]
+pub(super) fn enrich_message_mentions(
+    group: &BotGroupRecord,
+    thread_id: Option<&str>,
+    all_bots: &[BotRecord],
+    msg: &mut BotGroupMessage,
+) {
+    let roster = build_mention_roster_for_message(group, thread_id, all_bots, msg);
+    let woken_ids: HashSet<&str> = msg.turns.iter().map(|t| t.bot_id.as_str()).collect();
+    let mut msg_spans = compute_message_mention_spans(msg, &roster);
+    msg_spans.retain(|span| match span {
+        BotGroupMentionSpan::All { .. } => {
+            matches!(msg.author, BotGroupAuthor::User) && !woken_ids.is_empty()
+        }
+        BotGroupMentionSpan::Member { bot_id, .. } => woken_ids.contains(bot_id.as_str()),
+    });
+    msg.mention_spans = msg_spans;
+    for turn in &mut msg.turns {
+        let handed_off: HashSet<&str> = turn.handed_off.iter().map(String::as_str).collect();
+        if handed_off.is_empty() {
+            turn.mention_spans.clear();
+            continue;
+        }
+        let mut turn_spans = compute_turn_mention_spans(turn, &roster);
+        turn_spans.retain(|span| match span {
+            BotGroupMentionSpan::Member { bot_id, .. } => handed_off.contains(bot_id.as_str()),
+            BotGroupMentionSpan::All { .. } => false,
+        });
+        turn.mention_spans = turn_spans;
+    }
+}
+
+#[cfg(feature = "workspace")]
 fn emit_message_upserted(
     server: &Arc<Server>,
     thread_id: Option<&str>,
     group: BotGroupRecord,
-    message: BotGroupMessage,
-) {
+    mut message: BotGroupMessage,
+    all_bots: &[BotRecord],
+) -> BotGroupMessage {
+    enrich_message_mentions(&group, thread_id, all_bots, &mut message);
     let group_id = group.id.clone();
     emit_group_event(
         server,
@@ -390,9 +472,10 @@ fn emit_message_upserted(
         thread_id,
         BotGroupEventKind::MessageUpserted {
             group: Box::new(group),
-            message: Box::new(message),
+            message: Box::new(message.clone()),
         },
     );
+    message
 }
 
 #[cfg(feature = "workspace")]
@@ -493,7 +576,7 @@ async fn read(server: &Server, params: Value) -> Reply {
     let thread_id = params.thread_id.clone();
     let before_seq = params.before_seq;
     let limit = params.limit.map_or(DEFAULT_PAGE_LIMIT, |n| n as usize);
-    let (mut group, bots, messages, has_earlier) = run_group_op(server, move |groups, bots| {
+    let (mut group, bots, mut messages, has_earlier) = run_group_op(server, move |groups, bots| {
         let group = groups.get(&group_id)?;
         if let Some(tid) = thread_id.as_deref()
             && !group.threads.iter().any(|t| t.id == tid)
@@ -506,6 +589,9 @@ async fn read(server: &Server, params: Value) -> Reply {
     })
     .await?;
     enrich_group_live_state(server, &mut group, &bots);
+    for msg in &mut messages {
+        enrich_message_mentions(&group, params.thread_id.as_deref(), &bots, msg);
+    }
     value(BotGroupReadResult {
         group,
         messages,
@@ -735,15 +821,7 @@ async fn update(server: &Arc<Server>, params: Value) -> Reply {
     }
     enrich_group_live_state(server, &mut updated, &all_bots);
     for (tid, msg) in diff.upserted_messages {
-        emit_group_event(
-            server,
-            &updated.id,
-            tid.as_deref(),
-            BotGroupEventKind::MessageUpserted {
-                group: Box::new(updated.clone()),
-                message: Box::new(msg),
-            },
-        );
+        emit_message_upserted(server, tid.as_deref(), updated.clone(), msg, &all_bots);
     }
     emit_group_event(
         server,
@@ -1031,6 +1109,7 @@ fn build_queued_turn(
         snapshot_event_seq: snapshot_seq,
         completed_event_seq: None,
         frozen_turn: None,
+        mention_spans: Vec::new(),
     }
 }
 
@@ -1114,6 +1193,7 @@ fn prepare_send_in_group(
         root_seq: None,
         handoff_from: None,
         turns,
+        mention_spans: Vec::new(),
     };
     append_group_message_snapshot(&group.path, thread_id, &message)?;
     update_room_latest_and_title(group, thread_id, None, &text, has_image, now);
@@ -1192,14 +1272,12 @@ async fn send(server: &Arc<Server>, params: Value) -> Reply {
         server.bot_groups.enqueue_job(job);
     }
     enrich_group_live_state(server, &mut updated, &all_bots);
-    emit_group_event(
+    let message = emit_message_upserted(
         server,
-        &updated.id,
         thread_id.as_deref(),
-        BotGroupEventKind::MessageUpserted {
-            group: Box::new(updated.clone()),
-            message: Box::new(message.clone()),
-        },
+        updated.clone(),
+        message,
+        &all_bots,
     );
     let _ = broadcast_groups_changed(server).await?;
     value(BotGroupSendResult {
@@ -1287,9 +1365,10 @@ fn emit_stopped_room_events(
     thread_id: Option<&str>,
     updated: &BotGroupRecord,
     upserted_msgs: Vec<BotGroupMessage>,
+    all_bots: &[BotRecord],
 ) {
     for msg in upserted_msgs {
-        emit_message_upserted(server, thread_id, updated.clone(), msg);
+        emit_message_upserted(server, thread_id, updated.clone(), msg, all_bots);
     }
     emit_group_event(
         server,
@@ -1328,7 +1407,13 @@ async fn stop(server: &Arc<Server>, params: Value) -> Reply {
 
     interrupt_live_sessions(server, target_sessions).await;
     enrich_group_live_state(server, &mut updated, &all_bots);
-    emit_stopped_room_events(server, params.thread_id.as_deref(), &updated, upserted_msgs);
+    emit_stopped_room_events(
+        server,
+        params.thread_id.as_deref(),
+        &updated,
+        upserted_msgs,
+        &all_bots,
+    );
     let _ = broadcast_groups_changed(server).await?;
     value(updated)
 }
@@ -1700,7 +1785,7 @@ async fn execute_queued_turn(
         Ok(PreflightOutcome::Aborted(Some(boxed))) => {
             let (mut grp, msg, bots) = *boxed;
             enrich_group_live_state(server, &mut grp, &bots);
-            emit_message_upserted(server, job.thread_id.as_deref(), grp, msg);
+            emit_message_upserted(server, job.thread_id.as_deref(), grp, msg, &bots);
             return;
         }
         _ => return,
@@ -1834,7 +1919,7 @@ async fn fail_job_turn(
     .await
     {
         enrich_group_live_state(server, &mut grp, &bots);
-        emit_message_upserted(server, job.thread_id.as_deref(), grp, msg);
+        emit_message_upserted(server, job.thread_id.as_deref(), grp, msg, &bots);
     }
 }
 
@@ -1856,7 +1941,7 @@ async fn abort_interrupted_job(server: &Arc<Server>, engine: &BotGroupEngine, jo
     .await
     {
         enrich_group_live_state(server, &mut grp, &bots);
-        emit_message_upserted(server, job.thread_id.as_deref(), grp, msg);
+        emit_message_upserted(server, job.thread_id.as_deref(), grp, msg, &bots);
     }
 }
 
@@ -1913,7 +1998,7 @@ async fn update_running_turn_metadata(
     .await
     {
         enrich_group_live_state(server, &mut grp, &bots);
-        emit_message_upserted(server, job.thread_id.as_deref(), grp, msg);
+        emit_message_upserted(server, job.thread_id.as_deref(), grp, msg, &bots);
         let _ = broadcast_groups_changed(server).await;
     }
 }
@@ -2069,7 +2154,7 @@ async fn sync_in_progress_turn(
     .await
     {
         enrich_group_live_state(server, &mut grp, &bots);
-        emit_message_upserted(server, job.thread_id.as_deref(), grp, msg);
+        emit_message_upserted(server, job.thread_id.as_deref(), grp, msg, &bots);
         let _ = broadcast_groups_changed(server).await;
     }
 }
@@ -2239,6 +2324,7 @@ fn append_handoff_messages(
                 target_bot_name: target_bot.name.clone(),
             }),
             turns: vec![woken_turn],
+            mention_spans: Vec::new(),
         };
         append_group_message_snapshot(&group.path, thread_id, &h_msg)?;
         handoff_jobs.push(QueuedTurnJob {
@@ -2431,25 +2517,15 @@ async fn finalize_completed_member_turn(
         engine.enqueue_job(next_job);
     }
     enrich_group_live_state(server, &mut grp, &bots);
-    emit_group_event(
+    emit_message_upserted(
         server,
-        &grp.id,
         job.thread_id.as_deref(),
-        BotGroupEventKind::MessageUpserted {
-            group: Box::new(grp.clone()),
-            message: Box::new(commit.source_message),
-        },
+        grp.clone(),
+        commit.source_message,
+        &bots,
     );
     for h_msg in commit.handoff_messages {
-        emit_group_event(
-            server,
-            &grp.id,
-            job.thread_id.as_deref(),
-            BotGroupEventKind::MessageUpserted {
-                group: Box::new(grp.clone()),
-                message: Box::new(h_msg),
-            },
-        );
+        emit_message_upserted(server, job.thread_id.as_deref(), grp.clone(), h_msg, &bots);
     }
     let _ = broadcast_groups_changed(server).await;
 }

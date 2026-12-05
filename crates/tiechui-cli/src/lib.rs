@@ -7,6 +7,7 @@ mod bot_items_cli;
 mod diagnostics;
 mod doctor;
 mod exec;
+mod home;
 mod hooks;
 mod interactive;
 mod mcp;
@@ -179,10 +180,18 @@ pub fn run(name: &'static str) {
                 ),
         )
         .subcommand(bot::command())
+        .subcommand(home::command())
         .subcommand(task_cli::command())
         .get_matches();
     if let Some(("doctor", args)) = matches.subcommand() {
         if let Err(error) = doctor::run(args) {
+            eprintln!("{name}: {error}");
+            std::process::exit(2);
+        }
+        return;
+    }
+    if let Some(("home", args)) = matches.subcommand() {
+        if let Err(error) = home::run(args) {
             eprintln!("{name}: {error}");
             std::process::exit(2);
         }

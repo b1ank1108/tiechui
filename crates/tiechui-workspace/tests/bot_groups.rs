@@ -3,14 +3,15 @@
 use std::path::Path;
 
 use tiechui_protocol::app::{
-    BOT_GROUP_CONTEXT_MAX_CHARS, BotGroupAuthor, BotGroupMember, BotGroupMessage,
-    BotGroupReplyMode, BotGroupTurn, BotGroupTurnStatus,
+    BOT_GROUP_CONTEXT_MAX_CHARS, BotGroupAuthor, BotGroupMember, BotGroupMentionSpan,
+    BotGroupMessage, BotGroupReplyMode, BotGroupTurn, BotGroupTurnStatus,
 };
 use tiechui_protocol::{InputContent, ThreadId, Turn, TurnId, TurnStatus};
 use tiechui_workspace::{
     BotGroupNamedMember, BotGroupRegistry, MemberTurnPromptInput, append_group_message_snapshot,
-    build_member_turn_prompt, freeze_member_turns_in_room, is_silent_reply, read_group_room_page,
-    resolve_reply_handoffs, resolve_updated_reply_mode, resolve_user_audience,
+    build_member_turn_prompt, compute_message_mention_spans, compute_turn_mention_spans,
+    freeze_member_turns_in_room, is_silent_reply, read_group_room_page, resolve_reply_handoffs,
+    resolve_updated_reply_mode, resolve_user_audience, scan_mention_spans,
 };
 
 #[cfg(unix)]
@@ -133,7 +134,9 @@ fn registry_enforces_private_modes_bounds_moderator_degradation_and_freeze() {
             snapshot_event_seq: 1,
             completed_event_seq: Some(2),
             frozen_turn: None,
+            mention_spans: vec![],
         }],
+        mention_spans: vec![],
     };
     append_group_message_snapshot(&created.path, None, &msg).unwrap();
 
@@ -258,7 +261,9 @@ fn incremental_history_respects_cursor_and_24k_budget_preserving_trigger() {
             snapshot_event_seq: 1,
             completed_event_seq: Some(2),
             frozen_turn: None,
+            mention_spans: vec![],
         }],
+        mention_spans: vec![],
     };
     let m2 = BotGroupMessage {
         id: "m2".into(),
@@ -274,6 +279,7 @@ fn incremental_history_respects_cursor_and_24k_budget_preserving_trigger() {
         root_seq: None,
         handoff_from: None,
         turns: vec![],
+        mention_spans: vec![],
     };
 
     let prompt = build_member_turn_prompt(&MemberTurnPromptInput {
@@ -305,4 +311,132 @@ fn incremental_history_respects_cursor_and_24k_budget_preserving_trigger() {
     );
     assert!(!inner.contains(&"甲".repeat(20_000)));
     assert!(inner.contains("架构师补充："));
+}
+
+fn slice_utf16(text: &str, start: usize, end: usize) -> String {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    String::from_utf16(&units[start..end]).unwrap()
+}
+
+#[test]
+fn mention_spans_utf16_handles_cjk_punctuation_emojis_masks_and_member_relay() {
+    let members = roster();
+
+    let text = concat!(
+        "```ts\n",
+        "const ignored = '@安全审计 @all';\n",
+        "```\n",
+        "\n",
+        "行内 `@安全审计`、引号 \"@SQL Bot\" 与 “@all”、路径 @src/a.ts 与邮箱a@架构师 均不命中。\n",
+        "\n",
+        "> 引用块里的 @SQL Bot\n",
+        "\n",
+        "🚀 请@架构师，看下！🎉 再喊 @all 一起确认。"
+    );
+
+    let audience = resolve_user_audience(text, &BotGroupReplyMode::Mentions, &members).unwrap();
+    assert_eq!(audience, vec!["b-arch", "b-sec", "b-sql"]);
+
+    let spans = scan_mention_spans(text, &members, true, None);
+    assert_eq!(spans.len(), 2, "spans={spans:?}");
+    match &spans[0] {
+        BotGroupMentionSpan::Member { start, end, bot_id } => {
+            assert_eq!(bot_id, "b-arch");
+            assert_eq!(slice_utf16(text, *start, *end), "@架构师");
+        }
+        other => panic!("expected member span, got {other:?}"),
+    }
+    match &spans[1] {
+        BotGroupMentionSpan::All { start, end } => {
+            assert_eq!(slice_utf16(text, *start, *end), "@all");
+        }
+        other => panic!("expected all span, got {other:?}"),
+    }
+
+    let reply = concat!(
+        "<quoted_room_history>@SQL Bot</quoted_room_history>\n",
+        "```sh\necho @SQL Bot\n```\n",
+        "🚀 我是架构师：自引用 @架构师 和 @all 不接力，请 @安全审计、@SQL Bot 复核！"
+    );
+    let handoffs = resolve_reply_handoffs(reply, "b-arch", &members);
+    let handoff_ids: Vec<&str> = handoffs.iter().map(|h| h.bot_id.as_str()).collect();
+    assert_eq!(handoff_ids, vec!["b-sec", "b-sql"]);
+
+    let reply_spans = scan_mention_spans(reply, &members, false, Some("b-arch"));
+    assert_eq!(reply_spans.len(), 2, "reply_spans={reply_spans:?}");
+    let sliced: Vec<(&str, String)> = reply_spans
+        .iter()
+        .map(|span| match span {
+            BotGroupMentionSpan::Member { start, end, bot_id } => {
+                (bot_id.as_str(), slice_utf16(reply, *start, *end))
+            }
+            BotGroupMentionSpan::All { .. } => panic!("@all must not appear in member replies"),
+        })
+        .collect();
+    assert_eq!(
+        sliced,
+        vec![
+            ("b-sec", "@安全审计".to_owned()),
+            ("b-sql", "@SQL Bot".to_owned()),
+        ]
+    );
+
+    let msg = BotGroupMessage {
+        id: "m-spans".into(),
+        group_id: "g1".into(),
+        thread_id: None,
+        seq: 1,
+        event_seq: 1,
+        author: BotGroupAuthor::User,
+        content: vec![],
+        text: text.into(),
+        created_at: 1,
+        root_message_id: None,
+        root_seq: None,
+        handoff_from: None,
+        turns: vec![BotGroupTurn {
+            operation_id: "op-1".into(),
+            bot_id: "b-arch".into(),
+            bot_name: "架构师".into(),
+            avatar: None,
+            runtime: "chui".into(),
+            model: None,
+            session_id: ThreadId("s1".into()),
+            session_path: "/tmp/s1.jsonl".into(),
+            session_turn_id: None,
+            submission_id: None,
+            status: BotGroupTurnStatus::Completed,
+            reply: Some(reply.into()),
+            error: None,
+            handed_off: vec!["b-sec".into(), "b-sql".into()],
+            revoked: false,
+            snapshot_event_seq: 1,
+            completed_event_seq: Some(2),
+            frozen_turn: None,
+            mention_spans: vec![],
+        }],
+        mention_spans: vec![],
+    };
+    assert_eq!(compute_message_mention_spans(&msg, &members), spans);
+    assert_eq!(
+        compute_turn_mention_spans(&msg.turns[0], &members),
+        reply_spans
+    );
+
+    let bot_msg = BotGroupMessage {
+        author: BotGroupAuthor::Bot {
+            bot_id: "b-arch".into(),
+            bot_name: "架构师".into(),
+            avatar: None,
+        },
+        text: reply.into(),
+        ..msg
+    };
+    assert_eq!(
+        compute_message_mention_spans(&bot_msg, &members),
+        reply_spans
+    );
+
+    assert!(scan_mention_spans("```bash\n@安全审计 @all", &members, true, None).is_empty());
+    assert!(scan_mention_spans("~~~bash\n@安全审计 @all", &members, true, None).is_empty());
 }

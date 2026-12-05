@@ -646,6 +646,12 @@ async fn bot_groups_concurrent_approvals_and_atomic_stop() {
         .unwrap();
     assert_eq!(turn_a.status, BotGroupTurnStatus::Completed);
     assert_eq!(turn_b.status, BotGroupTurnStatus::Interrupted);
+    assert!(turn_a.handed_off.is_empty());
+    assert!(
+        turn_a.mention_spans.is_empty(),
+        "stopped handoff target must not be highlighted: {:?}",
+        turn_a.mention_spans
+    );
 
     let evt: BotGroupEvent = client
         .wait_matching("bots/group_event", |msg| {
@@ -660,5 +666,325 @@ async fn bot_groups_concurrent_approvals_and_atomic_stop() {
 
     set_mode_0600(&home.join("providers.toml"));
     assert_doctor_ok(&home).await;
+    client.close().await;
+}
+
+fn slice_utf16(text: &str, start: usize, end: usize) -> String {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    String::from_utf16(&units[start..end]).unwrap()
+}
+
+#[tokio::test]
+async fn bot_groups_mention_spans_utf16_boundaries_relay_and_history_reload() {
+    let Some(home) = isolated_home_child(
+        "TC_BOT_GROUPS_MENTION_SPANS_HOME",
+        "app_server::bot_groups_tests::bot_groups_mention_spans_utf16_boundaries_relay_and_history_reload",
+    ) else {
+        return;
+    };
+    tiechui_config::private::create_dir_all(&home).unwrap();
+
+    let (_mock, mut client) = setup_mock_server_and_client(
+        &home,
+        vec![
+            sse_chat("🚀 主理回复：忽略 `@观察员` 和 @架构师 与 @all，请 @安全审计，复核一下！"),
+            sse_chat("NO_REPLY"),
+            sse_chat("NO_REPLY"),
+            sse_chat("NO_REPLY"),
+            sse_chat("NO_REPLY"),
+        ],
+    )
+    .await;
+
+    let bot_arch: BotRecord = client
+        .call_ok(
+            "bots/create",
+            json!({ "name": "架构师", "permission_mode": "yolo" }),
+        )
+        .await;
+    let bot_sec: BotRecord = client
+        .call_ok(
+            "bots/create",
+            json!({ "name": "安全审计", "permission_mode": "yolo" }),
+        )
+        .await;
+    let bot_obs: BotRecord = client
+        .call_ok(
+            "bots/create",
+            json!({ "name": "观察员", "permission_mode": "yolo" }),
+        )
+        .await;
+
+    let group: BotGroupRecord = client
+        .call_ok(
+            "bots/groups/create",
+            json!({
+                "name": "点名边界测试群",
+                "member_bot_ids": [bot_arch.id, bot_sec.id, bot_obs.id],
+                "reply_mode": { "kind": "mentions" }
+            }),
+        )
+        .await;
+
+    let boundary_text = concat!(
+        "```ts\n",
+        "const ignored = '@安全审计 @all';\n",
+        "```\n",
+        "\n",
+        "行内 `@观察员`、引号 \"@安全审计\" 与 “@观察员”、路径 @src/a.ts 与邮箱a@观察员 都不算。\n",
+        "\n",
+        "> 引用块里的 @安全审计\n",
+        "\n",
+        "🚀 请@架构师，看下方案！"
+    );
+
+    client.drain_notices();
+    let send_val: Value = client
+        .call_ok(
+            "bots/groups/send",
+            json!({
+                "group_id": group.id,
+                "content": [{ "kind": "text", "text": boundary_text }]
+            }),
+        )
+        .await;
+
+    let sent_spans = send_val["message"]["mention_spans"].as_array().unwrap();
+    assert_eq!(sent_spans.len(), 1, "send_val={send_val}");
+    assert_eq!(sent_spans[0]["kind"], "member");
+    assert_eq!(sent_spans[0]["bot_id"], bot_arch.id);
+    let s0 = sent_spans[0]["start"].as_u64().unwrap() as usize;
+    let e0 = sent_spans[0]["end"].as_u64().unwrap() as usize;
+    assert_eq!(slice_utf16(boundary_text, s0, e0), "@架构师");
+
+    let evt_msg = client
+        .wait_matching("message_upserted with mention_spans", |msg| {
+            if msg.get("method") != Some(&json!("bots/group_event")) {
+                return None;
+            }
+            if msg.pointer("/params/event/kind") != Some(&json!("message_upserted")) {
+                return None;
+            }
+            Some(msg.pointer("/params/event/message")?.clone())
+        })
+        .await;
+    assert_eq!(
+        evt_msg["mention_spans"],
+        send_val["message"]["mention_spans"]
+    );
+
+    wait_group_settled(&mut client, &group.id, None).await;
+
+    let all_text = "🎉 通知 @all 同步一下";
+    let all_send: Value = client
+        .call_ok(
+            "bots/groups/send",
+            json!({
+                "group_id": group.id,
+                "content": [{ "kind": "text", "text": all_text }]
+            }),
+        )
+        .await;
+    let all_spans = all_send["message"]["mention_spans"].as_array().unwrap();
+    assert_eq!(all_spans.len(), 1, "all_send={all_send}");
+    assert_eq!(all_spans[0]["kind"], "all");
+    let sa = all_spans[0]["start"].as_u64().unwrap() as usize;
+    let ea = all_spans[0]["end"].as_u64().unwrap() as usize;
+    assert_eq!(slice_utf16(all_text, sa, ea), "@all");
+
+    wait_group_settled(&mut client, &group.id, None).await;
+
+    let read_val: Value = client
+        .call_ok("bots/groups/read", json!({ "group_id": group.id }))
+        .await;
+    let msgs = read_val["messages"].as_array().unwrap();
+    assert_eq!(
+        msgs[0]["mention_spans"],
+        send_val["message"]["mention_spans"]
+    );
+    let arch_turn = &msgs[0]["turns"][0];
+    let reply_text = arch_turn["reply"].as_str().unwrap();
+    let reply_spans = arch_turn["mention_spans"].as_array().unwrap();
+    assert_eq!(reply_spans.len(), 1, "arch_turn={arch_turn}");
+    assert_eq!(reply_spans[0]["kind"], "member");
+    assert_eq!(reply_spans[0]["bot_id"], bot_sec.id);
+    let rs = reply_spans[0]["start"].as_u64().unwrap() as usize;
+    let re = reply_spans[0]["end"].as_u64().unwrap() as usize;
+    assert_eq!(slice_utf16(reply_text, rs, re), "@安全审计");
+
+    let raw_log = std::fs::read_to_string(group.path.join("messages.jsonl")).unwrap();
+    assert!(
+        !raw_log.contains("mention_spans"),
+        "mention_spans must never be persisted to messages.jsonl"
+    );
+
+    client.close().await;
+}
+
+#[tokio::test]
+async fn bot_groups_mention_spans_align_with_paused_stopped_and_renamed_members() {
+    let Some(home) = isolated_home_child(
+        "TC_BOT_GROUPS_MENTION_INVARIANT_HOME",
+        "app_server::bot_groups_tests::bot_groups_mention_spans_align_with_paused_stopped_and_renamed_members",
+    ) else {
+        return;
+    };
+    tiechui_config::private::create_dir_all(&home).unwrap();
+
+    let (_mock, mut client) = setup_mock_server_and_client(
+        &home,
+        vec![
+            sse_chat("确认方案，请 @暂停员 复核（但已暂停不应接力也不应高亮）。"),
+            sse_chat("只由在线成员处理完成。"),
+        ],
+    )
+    .await;
+
+    let bot_arch: BotRecord = client
+        .call_ok(
+            "bots/create",
+            json!({ "name": "旧架构", "permission_mode": "yolo" }),
+        )
+        .await;
+    let bot_sec: BotRecord = client
+        .call_ok(
+            "bots/create",
+            json!({ "name": "安全审计", "permission_mode": "yolo" }),
+        )
+        .await;
+    let bot_paused: BotRecord = client
+        .call_ok(
+            "bots/create",
+            json!({ "name": "暂停员", "permission_mode": "yolo" }),
+        )
+        .await;
+
+    let group: BotGroupRecord = client
+        .call_ok(
+            "bots/groups/create",
+            json!({
+                "name": "点名不变量验证群",
+                "member_bot_ids": [bot_arch.id, bot_sec.id, bot_paused.id],
+                "reply_mode": { "kind": "mentions" }
+            }),
+        )
+        .await;
+
+    let _: BotRecord = client
+        .call_ok(
+            "bots/update",
+            json!({ "bot_id": bot_paused.id, "paused": true }),
+        )
+        .await;
+
+    let paused_only: BotGroupSendResult = client
+        .call_ok(
+            "bots/groups/send",
+            json!({
+                "group_id": group.id,
+                "content": [{ "kind": "text", "text": "请 @暂停员 看看" }]
+            }),
+        )
+        .await;
+    assert!(paused_only.message.turns.is_empty());
+    assert!(paused_only.message.mention_spans.is_empty());
+
+    let msg_old_name_text = "请 @旧架构 审查方案";
+    let arch_send: BotGroupSendResult = client
+        .call_ok(
+            "bots/groups/send",
+            json!({
+                "group_id": group.id,
+                "content": [{ "kind": "text", "text": msg_old_name_text }]
+            }),
+        )
+        .await;
+    assert_eq!(arch_send.message.turns.len(), 1);
+    assert_eq!(arch_send.message.turns[0].bot_id, bot_arch.id);
+    assert_eq!(arch_send.message.mention_spans.len(), 1);
+    wait_group_settled(&mut client, &group.id, None).await;
+
+    let mixed_text = "请 @旧架构 和 @暂停员 一起看";
+    let mixed_send: BotGroupSendResult = client
+        .call_ok(
+            "bots/groups/send",
+            json!({
+                "group_id": group.id,
+                "content": [{ "kind": "text", "text": mixed_text }]
+            }),
+        )
+        .await;
+    assert_eq!(mixed_send.message.turns.len(), 1);
+    assert_eq!(mixed_send.message.turns[0].bot_id, bot_arch.id);
+    assert_eq!(mixed_send.message.mention_spans.len(), 1);
+    wait_group_settled(&mut client, &group.id, None).await;
+
+    for bid in [&bot_arch.id, &bot_sec.id] {
+        let _: BotRecord = client
+            .call_ok("bots/update", json!({ "bot_id": bid, "paused": true }))
+            .await;
+    }
+    let all_paused: BotGroupSendResult = client
+        .call_ok(
+            "bots/groups/send",
+            json!({
+                "group_id": group.id,
+                "content": [{ "kind": "text", "text": "@all 全体暂停测试" }]
+            }),
+        )
+        .await;
+    assert!(all_paused.message.turns.is_empty());
+    assert!(all_paused.message.mention_spans.is_empty());
+
+    let _: BotRecord = client
+        .call_ok(
+            "bots/update",
+            json!({ "bot_id": bot_arch.id, "name": "新架构", "paused": false }),
+        )
+        .await;
+    let _: BotRecord = client
+        .call_ok(
+            "bots/update",
+            json!({ "bot_id": bot_paused.id, "paused": false }),
+        )
+        .await;
+
+    let reread: BotGroupReadResult = client
+        .call_ok("bots/groups/read", json!({ "group_id": group.id }))
+        .await;
+    assert_eq!(reread.messages.len(), 4);
+    assert!(reread.messages[0].mention_spans.is_empty());
+
+    let m1 = &reread.messages[1];
+    assert_eq!(m1.mention_spans.len(), 1);
+    match &m1.mention_spans[0] {
+        tiechui_protocol::app::BotGroupMentionSpan::Member { start, end, bot_id } => {
+            assert_eq!(bot_id, &bot_arch.id);
+            assert_eq!(slice_utf16(msg_old_name_text, *start, *end), "@旧架构");
+        }
+        other => panic!("expected member span, got {other:?}"),
+    }
+    assert!(m1.turns[0].handed_off.is_empty());
+    assert!(m1.turns[0].mention_spans.is_empty());
+
+    let m2 = &reread.messages[2];
+    assert_eq!(m2.mention_spans.len(), 1);
+    match &m2.mention_spans[0] {
+        tiechui_protocol::app::BotGroupMentionSpan::Member { start, end, bot_id } => {
+            assert_eq!(bot_id, &bot_arch.id);
+            assert_eq!(slice_utf16(mixed_text, *start, *end), "@旧架构");
+        }
+        other => panic!("expected member span, got {other:?}"),
+    }
+
+    assert!(reread.messages[3].mention_spans.is_empty());
+
+    let mut capped_msg = m1.clone();
+    capped_msg.turns[0].reply = Some("超出接力上限时请 @安全审计 和 @新架构 查看".into());
+    capped_msg.turns[0].handed_off.clear();
+    let bots_now: Vec<BotRecord> = client.call_ok("bots/list", json!({})).await;
+    super::bot_groups::enrich_message_mentions(&reread.group, None, &bots_now, &mut capped_msg);
+    assert!(capped_msg.turns[0].mention_spans.is_empty());
+
     client.close().await;
 }

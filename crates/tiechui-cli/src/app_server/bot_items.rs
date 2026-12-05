@@ -9,9 +9,10 @@ use tiechui_protocol::app::LiveState;
 #[cfg(feature = "workspace")]
 use tiechui_protocol::bot_items::{
     BOT_ITEM_QUESTION_CONFLICT_CODE, BOT_ITEM_VERSION_CONFLICT_CODE, BotItem, BotItemActor,
-    BotItemAnswerEntry, BotItemCancelBatchParams, BotItemCommentParams, BotItemCreateParams,
-    BotItemDetail, BotItemGetParams, BotItemLinkKind, BotItemLinkParams, BotItemSnoozeParams,
-    BotItemSource, BotItemStatus, BotItemUpdateParams, BotItemsListParams, BotsItemsChanged,
+    BotItemAnswerEntry, BotItemCancelStaleParams, BotItemCancelStaleResult, BotItemCommentParams,
+    BotItemCreateParams, BotItemDetail, BotItemGetParams, BotItemLinkKind, BotItemLinkParams,
+    BotItemSnoozeParams, BotItemSource, BotItemStatus, BotItemUpdateParams, BotItemsListParams,
+    BotsItemsChanged, bot_item_stale_days,
 };
 #[cfg(feature = "workspace")]
 use tiechui_protocol::{
@@ -38,7 +39,7 @@ pub(super) fn handles(method: &str) -> bool {
             | "bots/items/get"
             | "bots/items/create"
             | "bots/items/update"
-            | "bots/items/cancel_batch"
+            | "bots/items/cancel_stale"
             | "bots/items/comment"
             | "bots/items/snooze"
             | "bots/items/link"
@@ -57,7 +58,7 @@ pub(super) async fn handle(server: &Arc<Server>, method: &str, params: Value) ->
         "bots/items/get" => get(server, params).await,
         "bots/items/create" => create(server, params).await,
         "bots/items/update" => update(server, params).await,
-        "bots/items/cancel_batch" => cancel_batch(server, params).await,
+        "bots/items/cancel_stale" => cancel_stale(server, params).await,
         "bots/items/comment" => comment(server, params).await,
         "bots/items/snooze" => snooze(server, params).await,
         "bots/items/link" => link(server, params).await,
@@ -188,16 +189,31 @@ async fn update(server: &Arc<Server>, params: Value) -> Reply {
 }
 
 #[cfg(feature = "workspace")]
-async fn cancel_batch(server: &Arc<Server>, params: Value) -> Reply {
+async fn cancel_stale(server: &Arc<Server>, params: Value) -> Reply {
     super::bots::require_bots_enabled(server)?;
-    let params: BotItemCancelBatchParams = parse(params)?;
+    let params: BotItemCancelStaleParams = parse(params)?;
     let bot_id = params.bot_id.clone();
-    let _ = run_items_op(server, move |store| {
-        store.cancel_batch(&params, BotItemActor::Owner)
+    let (live_states, active_subagents) = snapshot_live_activity(server);
+    let op_bot_id = bot_id.clone();
+    let outcome = run_items_op(server, move |store| {
+        store.cancel_stale_with_active(&op_bot_id, BotItemActor::Owner, |target| {
+            is_session_link_active(target, &live_states, &active_subagents)
+        })
     })
     .await?;
-    let items = broadcast_items_changed(server, &bot_id).await?;
-    value(items)
+    let items = if outcome.changed {
+        broadcast_items_changed(server, &bot_id).await?
+    } else {
+        let bot = load_bot(server, &bot_id).await?;
+        let list_id = bot.id.clone();
+        let mut items = run_items_op(server, move |store| store.list(&list_id)).await?;
+        enrich_items(server, &bot, &mut items).await;
+        items
+    };
+    value(BotItemCancelStaleResult {
+        canceled_ids: outcome.canceled_ids,
+        items,
+    })
 }
 
 #[cfg(feature = "workspace")]
@@ -522,6 +538,7 @@ async fn enrich_items(server: &Server, bot: &BotRecord, items: &mut [BotItem]) {
     }
     let (live_states, active_subagents) = snapshot_live_activity(server);
     let titles = resolve_bot_session_titles(server, bot).await;
+    let now = tiechui_session::now_ms();
     for item in items {
         if let Some(chat_id) = &item.chat_session_id {
             item.chat_title = titles.get(&chat_id.0).cloned();
@@ -535,6 +552,7 @@ async fn enrich_items(server: &Server, bot: &BotRecord, items: &mut [BotItem]) {
                 ));
             }
         }
+        item.stale_days = bot_item_stale_days(item, now);
     }
 }
 

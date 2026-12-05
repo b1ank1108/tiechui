@@ -7,11 +7,10 @@ use tiechui_protocol::ThreadId;
 use tiechui_protocol::app::BotCreateParams;
 use tiechui_protocol::bot_items::{
     BOT_ITEM_COMMENT_FILES_MAX_COUNT, BOT_ITEM_DESCRIPTION_MAX_CHARS, BOT_ITEM_TITLE_MAX_CHARS,
-    BOT_ITEM_WAIT_NOTE_MAX_CHARS, BotItemActor, BotItemAnswerEntry, BotItemCancelBatchParams,
-    BotItemCancelEntry, BotItemCommentParams, BotItemCreateParams, BotItemEventKind,
-    BotItemGetParams, BotItemLinkKind, BotItemLinkParams, BotItemQuestionInput,
-    BotItemQuestionItem, BotItemQuestionOption, BotItemSnoozeParams, BotItemSource, BotItemStatus,
-    BotItemUpdateParams,
+    BOT_ITEM_WAIT_NOTE_MAX_CHARS, BotItemActor, BotItemAnswerEntry, BotItemCommentParams,
+    BotItemCreateParams, BotItemEventKind, BotItemGetParams, BotItemLinkKind, BotItemLinkParams,
+    BotItemQuestionInput, BotItemQuestionItem, BotItemQuestionOption, BotItemSnoozeParams,
+    BotItemSource, BotItemStatus, BotItemUpdateParams,
 };
 use tiechui_workspace::{
     BotErrorKind, BotItemsStore, BotRegistry, is_silent_bot_reply, render_bot_items_guidelines,
@@ -229,7 +228,7 @@ fn five_state_storage_permissions_limits_and_anti_reopen_guard() {
 }
 
 #[test]
-fn structured_questions_plain_comments_version_conflicts_snooze_and_batch_cancel() {
+fn structured_questions_plain_comments_version_conflicts_and_snooze() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("home");
     let bot_id = create_test_bot(&home);
@@ -453,7 +452,7 @@ fn structured_questions_plain_comments_version_conflicts_snooze_and_batch_cancel
         .unwrap();
     assert_eq!(linked.item.links.len(), 1);
 
-    let stale_item = store
+    let second_item = store
         .create_at(
             &BotItemCreateParams {
                 bot_id: bot_id.clone(),
@@ -471,29 +470,6 @@ fn structured_questions_plain_comments_version_conflicts_snooze_and_batch_cancel
             1_000,
         )
         .unwrap();
-    let batch_after = store
-        .cancel_batch_at(
-            &BotItemCancelBatchParams {
-                bot_id: bot_id.clone(),
-                entries: vec![BotItemCancelEntry {
-                    item_id: stale_item.item.id.clone(),
-                    reason: "超过 15 天无活动".into(),
-                }],
-            },
-            BotItemActor::Owner,
-            70_000,
-        )
-        .unwrap();
-    let canceled_stale = batch_after
-        .iter()
-        .find(|i| i.id == stale_item.item.id)
-        .unwrap();
-    assert_eq!(canceled_stale.status, BotItemStatus::Canceled);
-    assert!(canceled_stale.canceled_by_owner);
-    assert_eq!(
-        canceled_stale.close_note.as_deref(),
-        Some("超过 15 天无活动")
-    );
 
     let fetched = store
         .get_at(
@@ -505,7 +481,7 @@ fn structured_questions_plain_comments_version_conflicts_snooze_and_batch_cancel
             70_000,
         )
         .unwrap();
-    assert_eq!(fetched.item.id, stale_item.item.id);
+    assert_eq!(fetched.item.id, second_item.item.id);
 }
 
 #[test]
@@ -811,4 +787,159 @@ fn waiting_status_expected_version_comment_files_and_closed_journal_work() {
         journal_after,
         "- 2026-12-04 | #1 | done | 等待上游镜像发布\n"
     );
+}
+
+#[test]
+fn stale_detection_and_cancel_stale_respect_thresholds_active_links_snooze_and_journal() {
+    use tiechui_protocol::bot_items::BOT_ITEM_DAY_MS;
+
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let bot_id = create_test_bot(&home);
+    let store = BotItemsStore::new(home.clone());
+
+    let t0 = 1_796_000_000_000_u64;
+    let create = |title: &str, status: BotItemStatus, wait_note: Option<&str>, at: u64| {
+        store
+            .create_at(
+                &BotItemCreateParams {
+                    bot_id: bot_id.clone(),
+                    title: title.into(),
+                    description: None,
+                    done_means: None,
+                    status: Some(status),
+                    wait_note: wait_note.map(str::to_owned),
+                    chat_session_id: None,
+                    source: None,
+                    question: None,
+                    close_note: None,
+                },
+                BotItemActor::Owner,
+                at,
+            )
+            .unwrap()
+            .item
+    };
+
+    let planned_stale = create("planned-15d", BotItemStatus::Planned, None, t0);
+    let planned_fresh = create(
+        "planned-14d",
+        BotItemStatus::Planned,
+        None,
+        t0 + BOT_ITEM_DAY_MS + 1,
+    );
+    let working_stale = create(
+        "working-5d",
+        BotItemStatus::Working,
+        None,
+        t0 + 10 * BOT_ITEM_DAY_MS,
+    );
+    let working_active = create(
+        "working-active-10d",
+        BotItemStatus::Working,
+        None,
+        t0 + 5 * BOT_ITEM_DAY_MS,
+    );
+    let _ = store
+        .link_at(
+            &BotItemLinkParams {
+                bot_id: bot_id.clone(),
+                item_id: working_active.id.clone(),
+                kind: BotItemLinkKind::Session,
+                target: "sess-1/sub-active".into(),
+                label: None,
+            },
+            BotItemActor::Bot { session_id: None },
+            t0 + 5 * BOT_ITEM_DAY_MS,
+        )
+        .unwrap();
+    let waiting_stale = create(
+        "waiting-6d",
+        BotItemStatus::Waiting,
+        Some("等待上游 PR"),
+        t0 + 9 * BOT_ITEM_DAY_MS,
+    );
+    let needs_you_stale = create(
+        "needs-you-5d",
+        BotItemStatus::NeedsYou,
+        None,
+        t0 + 10 * BOT_ITEM_DAY_MS,
+    );
+    let snoozed_old = create(
+        "working-snoozed",
+        BotItemStatus::Working,
+        None,
+        t0 + 5 * BOT_ITEM_DAY_MS,
+    );
+    let now = t0 + 15 * BOT_ITEM_DAY_MS;
+    let _ = store
+        .snooze_at(
+            &BotItemSnoozeParams {
+                bot_id: bot_id.clone(),
+                item_id: snoozed_old.id.clone(),
+                snoozed_until: Some(now + 10_000),
+            },
+            now - 1_000,
+        )
+        .unwrap();
+
+    let listed = store.list_at(&bot_id, now).unwrap();
+    let stale_for = |id: &str| listed.iter().find(|i| i.id == id).unwrap().stale_days;
+    assert_eq!(stale_for(&planned_stale.id), Some(15));
+    assert_eq!(stale_for(&planned_fresh.id), None);
+    assert_eq!(stale_for(&working_stale.id), Some(5));
+    assert_eq!(stale_for(&waiting_stale.id), Some(5));
+    assert_eq!(stale_for(&needs_you_stale.id), Some(5));
+    assert_eq!(stale_for(&snoozed_old.id), None);
+
+    let outcome = store
+        .cancel_stale_at(&bot_id, BotItemActor::Owner, now, |target| {
+            target == "sess-1/sub-active"
+        })
+        .unwrap();
+    assert!(outcome.changed);
+    assert_eq!(outcome.canceled_ids.len(), 4);
+    assert!(outcome.canceled_ids.contains(&planned_stale.id));
+    assert!(outcome.canceled_ids.contains(&working_stale.id));
+    assert!(outcome.canceled_ids.contains(&waiting_stale.id));
+    assert!(outcome.canceled_ids.contains(&needs_you_stale.id));
+    assert!(!outcome.canceled_ids.contains(&working_active.id));
+    assert!(!outcome.canceled_ids.contains(&snoozed_old.id));
+
+    let after = store.list_at(&bot_id, now).unwrap();
+    let by_id = |id: &str| after.iter().find(|i| i.id == id).unwrap();
+    assert_eq!(by_id(&planned_stale.id).status, BotItemStatus::Canceled);
+    assert!(by_id(&planned_stale.id).canceled_by_owner);
+    assert_eq!(
+        by_id(&planned_stale.id).close_note.as_deref(),
+        Some("超过 15 天无活动")
+    );
+    assert_eq!(by_id(&waiting_stale.id).wait_note, None);
+    assert_eq!(
+        by_id(&waiting_stale.id).close_note.as_deref(),
+        Some("超过 5 天无活动")
+    );
+    assert_eq!(by_id(&working_active.id).status, BotItemStatus::Working);
+    assert_eq!(by_id(&snoozed_old.id).status, BotItemStatus::Working);
+
+    let items_json = fs::read_to_string(home.join("bots/ops-assistant/items.json")).unwrap();
+    assert!(!items_json.contains("stale_days"));
+
+    let journal_dir = home.join("bots/ops-assistant/memory/journal");
+    let journal_entries: String = fs::read_dir(&journal_dir)
+        .unwrap()
+        .map(|entry| fs::read_to_string(entry.unwrap().path()).unwrap())
+        .collect();
+    assert!(journal_entries.contains("| canceled | planned-15d"));
+    assert!(journal_entries.contains("| canceled | working-5d"));
+    assert!(journal_entries.contains("| canceled | waiting-6d"));
+    assert!(journal_entries.contains("| canceled | needs-you-5d"));
+
+    let second = store
+        .cancel_stale_at(&bot_id, BotItemActor::Owner, now, |target| {
+            target == "sess-1/sub-active"
+        })
+        .unwrap();
+    assert!(second.canceled_ids.is_empty());
+    assert!(!second.changed);
 }

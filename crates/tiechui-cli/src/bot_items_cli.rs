@@ -546,6 +546,9 @@ fn format_item_summary_line(item: &BotItem) -> String {
         item.version,
         item.title
     );
+    if let Some(days) = item.stale_days {
+        line.push_str(&format!(" [stale >={days}d]"));
+    }
     if let Some(wait_note) = &item.wait_note {
         line.push_str(&format!(" — 等待：{wait_note}"));
     }
@@ -574,6 +577,9 @@ fn format_item_detail(value: &Value) -> String {
         format!("#{} [{}] {}", item.number, item.status.as_str(), item.title),
         format!("id: {}  source: {:?}", item.id, item.source),
     ];
+    if let Some(days) = item.stale_days {
+        lines.push(format!("stale: >={days}d"));
+    }
     if let Some(desc) = &item.description {
         lines.push(format!("description: {desc}"));
     }
@@ -1551,5 +1557,82 @@ mod tests {
             "item_number": 1
         }));
         assert!(fg_err.is_err());
+    }
+
+    #[test]
+    fn cli_and_tool_formatter_marks_stale_items_consistently() {
+        let val = json!({
+            "items": [
+                {
+                    "id": "i1",
+                    "bot_id": "b1",
+                    "number": 1,
+                    "title": "久置进行中",
+                    "status": "working",
+                    "source": "manual",
+                    "links": [],
+                    "stale_days": 5,
+                    "version": 2,
+                    "last_event_id": "e1",
+                    "created_at": 1,
+                    "updated_at": 1,
+                    "last_activity_at": 1
+                },
+                {
+                    "id": "i2",
+                    "bot_id": "b1",
+                    "number": 2,
+                    "title": "久置已计划",
+                    "status": "planned",
+                    "source": "manual",
+                    "links": [],
+                    "stale_days": 15,
+                    "version": 1,
+                    "last_event_id": "e2",
+                    "created_at": 1,
+                    "updated_at": 1,
+                    "last_activity_at": 1
+                },
+                {
+                    "id": "i3",
+                    "bot_id": "b1",
+                    "number": 3,
+                    "title": "正常推进中",
+                    "status": "working",
+                    "source": "manual",
+                    "links": [],
+                    "version": 1,
+                    "last_event_id": "e3",
+                    "created_at": 1,
+                    "updated_at": 1,
+                    "last_activity_at": 1
+                }
+            ]
+        });
+        let rendered = format_item_action_value(
+            &BotItemAction::List {
+                status: None,
+                all: false,
+            },
+            &val,
+        );
+        let lines: Vec<&str> = rendered.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].contains("[stale >=5d]"), "{}", lines[0]);
+        assert!(lines[1].contains("[stale >=15d]"), "{}", lines[1]);
+        assert!(!lines[2].contains("stale"), "{}", lines[2]);
+
+        let detail_val = json!({
+            "item": val["items"][0],
+            "events": []
+        });
+        let shown = format_item_action_value(
+            &BotItemAction::Show {
+                item: "#1".into(),
+                after: None,
+            },
+            &detail_val,
+        );
+        assert!(shown.contains("stale: >=5d"), "{shown}");
     }
 }
