@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::io::ErrorKind;
@@ -11,11 +11,12 @@ use tiechui_protocol::project_tasks::{
     ProjectTask, ProjectTaskCreateParams, ProjectTaskCreator, ProjectTaskDeleteParams,
     ProjectTaskDeleteResult, ProjectTaskGetParams, ProjectTaskLinkSessionParams,
     ProjectTaskLinkedSession, ProjectTaskListParams, ProjectTaskPriority, ProjectTaskReorderParams,
-    ProjectTaskSource, ProjectTaskStatus, ProjectTaskStep, ProjectTaskStepInput,
-    ProjectTaskUnlinkSessionParams, ProjectTaskUpdateParams, validate_project_task_creator,
-    validate_project_task_description, validate_project_task_labels,
-    validate_project_task_linked_session, validate_project_task_linked_sessions,
-    validate_project_task_step_inputs, validate_project_task_title,
+    ProjectTaskResolvePathsParams, ProjectTaskResolvePathsResult, ProjectTaskSource,
+    ProjectTaskStatus, ProjectTaskStep, ProjectTaskStepInput, ProjectTaskUnlinkSessionParams,
+    ProjectTaskUpdateParams, validate_project_task_creator, validate_project_task_description,
+    validate_project_task_labels, validate_project_task_linked_session,
+    validate_project_task_linked_sessions, validate_project_task_step_inputs,
+    validate_project_task_title,
 };
 
 use crate::bots::write_atomic_file;
@@ -211,6 +212,18 @@ impl ProjectTaskStore {
         let canonical = self.normalize_project_path(raw_project_path)?;
         let root = tasks_root(&self.home)?;
         Ok(project_json_path(&root, &canonical))
+    }
+
+    pub fn resolve_paths(
+        &self,
+        params: &ProjectTaskResolvePathsParams,
+    ) -> ProjectTaskResult<ProjectTaskResolvePathsResult> {
+        let mut resolved = BTreeMap::new();
+        for raw in &params.project_paths {
+            let canonical = self.normalize_project_path(raw)?;
+            resolved.insert(raw.clone(), canonical);
+        }
+        Ok(ProjectTaskResolvePathsResult { resolved })
     }
 
     pub fn list(&self, params: &ProjectTaskListParams) -> ProjectTaskResult<Vec<ProjectTask>> {
@@ -1881,5 +1894,57 @@ mod tests {
                 .unwrap_err();
             assert_eq!(symlink_err.kind, ProjectTaskErrorKind::InvalidInput);
         }
+    }
+
+    #[test]
+    fn project_task_store_resolve_paths_normalizes_symlinks_and_worktrees() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let repo = tmp.path().join("resolve-main");
+        init_git_repo(&repo);
+        let wt = create_worktree_with_env(&home, &repo, None, &BTreeMap::new()).unwrap();
+        let wt_sub = PathBuf::from(&wt.path).join("src/deep");
+        fs::create_dir_all(&wt_sub).unwrap();
+
+        let store = ProjectTaskStore::new(home.clone());
+        let canonical_repo = resolve_existing_prefix(&clean_path(&repo))
+            .display()
+            .to_string();
+
+        let mut inputs = vec![
+            repo.display().to_string(),
+            wt.path.clone(),
+            wt_sub.display().to_string(),
+        ];
+        #[cfg(unix)]
+        let link_str = {
+            let link = tmp.path().join("resolve-link");
+            std::os::unix::fs::symlink(&repo, &link).unwrap();
+            let s = link.display().to_string();
+            inputs.push(s.clone());
+            s
+        };
+
+        let result = store
+            .resolve_paths(&ProjectTaskResolvePathsParams {
+                project_paths: inputs,
+            })
+            .unwrap();
+        assert_eq!(result.resolved[&repo.display().to_string()], canonical_repo);
+        assert_eq!(result.resolved[&wt.path], canonical_repo);
+        assert_eq!(
+            result.resolved[&wt_sub.display().to_string()],
+            canonical_repo
+        );
+        #[cfg(unix)]
+        assert_eq!(result.resolved[&link_str], canonical_repo);
+        assert!(!home.join("tasks").exists());
+
+        let invalid = store
+            .resolve_paths(&ProjectTaskResolvePathsParams {
+                project_paths: vec!["not/absolute".into()],
+            })
+            .unwrap_err();
+        assert_eq!(invalid.kind, ProjectTaskErrorKind::InvalidInput);
     }
 }

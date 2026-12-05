@@ -9,8 +9,8 @@ use regex::Regex;
 use serde_json::json;
 use tiechui_protocol::app::{
     BOT_GROUP_CONTEXT_MAX_CHARS, BOT_GROUP_MAX_MEMBERS, BOT_GROUP_MIN_MEMBERS, BotGroupAuthor,
-    BotGroupDeleteResult, BotGroupDiskRecord, BotGroupMember, BotGroupMessage, BotGroupRecord,
-    BotGroupReplyMode, BotGroupTurn, BotGroupTurnStatus, is_valid_bot_group_slug,
+    BotGroupDeleteResult, BotGroupDiskRecord, BotGroupMember, BotGroupMentionSpan, BotGroupMessage,
+    BotGroupRecord, BotGroupReplyMode, BotGroupTurn, BotGroupTurnStatus, is_valid_bot_group_slug,
     validate_bot_group_name_str,
 };
 use tiechui_protocol::{ThreadId, Turn};
@@ -307,7 +307,15 @@ pub fn append_group_message_snapshot(
         use std::os::unix::fs::PermissionsExt;
         file.set_permissions(fs::Permissions::from_mode(0o600))?;
     }
-    let mut line = serde_json::to_vec(message)?;
+    let mut line = if message.mention_spans.is_empty()
+        && message.turns.iter().all(|t| t.mention_spans.is_empty())
+    {
+        serde_json::to_vec(message)?
+    } else {
+        let mut clean = message.clone();
+        clear_message_mention_spans(&mut clean);
+        serde_json::to_vec(&clean)?
+    };
     line.push(b'\n');
     file.write_all(&line)?;
     file.sync_data()?;
@@ -333,8 +341,9 @@ pub fn read_group_room_messages(
         if line.trim().is_empty() {
             continue;
         }
-        let parsed: BotGroupMessage = serde_json::from_str(&line)
+        let mut parsed: BotGroupMessage = serde_json::from_str(&line)
             .map_err(|e| BotError::internal(format!("invalid {}: {e}", path.display())))?;
+        clear_message_mention_spans(&mut parsed);
         by_id.insert(parsed.id.clone(), parsed);
     }
     let mut messages: Vec<BotGroupMessage> = by_id.into_values().collect();
@@ -421,11 +430,87 @@ pub fn mask_non_mention_bytes(text: &str) -> Vec<bool> {
         return masked;
     }
     mark_markdown_code_and_quotes(text, &mut masked);
-    mark_regex_matches(unclosed_fence_regex(), text, &mut masked);
     mark_regex_matches(quoted_history_regex(), text, &mut masked);
     mark_regex_matches(quoted_string_regex(), text, &mut masked);
     mark_regex_matches(file_path_mention_regex(), text, &mut masked);
     masked
+}
+
+pub fn scan_mention_spans(
+    text: &str,
+    members: &[BotGroupNamedMember],
+    allow_all: bool,
+    exclude_bot_id: Option<&str>,
+) -> Vec<BotGroupMentionSpan> {
+    if !text.contains('@') {
+        return Vec::new();
+    }
+    let masked = mask_non_mention_bytes(text);
+    let mentions = scan_mentions(text, &masked, members, allow_all);
+    scanned_mentions_to_utf16_spans(text, mentions, exclude_bot_id)
+}
+
+pub fn compute_message_mention_spans(
+    message: &BotGroupMessage,
+    members: &[BotGroupNamedMember],
+) -> Vec<BotGroupMentionSpan> {
+    match &message.author {
+        BotGroupAuthor::User => scan_mention_spans(&message.text, members, true, None),
+        BotGroupAuthor::Bot { bot_id, .. } => {
+            scan_mention_spans(&message.text, members, false, Some(bot_id.as_str()))
+        }
+    }
+}
+
+pub fn compute_turn_mention_spans(
+    turn: &BotGroupTurn,
+    members: &[BotGroupNamedMember],
+) -> Vec<BotGroupMentionSpan> {
+    let Some(reply) = turn.reply.as_deref() else {
+        return Vec::new();
+    };
+    scan_mention_spans(reply, members, false, Some(&turn.bot_id))
+}
+
+fn clear_message_mention_spans(message: &mut BotGroupMessage) {
+    message.mention_spans.clear();
+    for turn in &mut message.turns {
+        turn.mention_spans.clear();
+    }
+}
+
+fn utf16_len(slice: &str) -> usize {
+    slice.chars().map(char::len_utf16).sum()
+}
+
+fn scanned_mentions_to_utf16_spans(
+    text: &str,
+    mentions: Vec<ScannedMention>,
+    exclude_bot_id: Option<&str>,
+) -> Vec<BotGroupMentionSpan> {
+    let mut spans = Vec::with_capacity(mentions.len());
+    let mut byte_cursor = 0_usize;
+    let mut utf16_cursor = 0_usize;
+    for mention in mentions {
+        if let ScannedMentionKind::Member(ref bot_id) = mention.kind
+            && exclude_bot_id == Some(bot_id.as_str())
+        {
+            continue;
+        }
+        utf16_cursor += utf16_len(&text[byte_cursor..mention.start_byte]);
+        let start = utf16_cursor;
+        utf16_cursor += utf16_len(&text[mention.start_byte..mention.end_byte]);
+        let end = utf16_cursor;
+        byte_cursor = mention.end_byte;
+        let span = match mention.kind {
+            ScannedMentionKind::All => BotGroupMentionSpan::All { start, end },
+            ScannedMentionKind::Member(bot_id) => {
+                BotGroupMentionSpan::Member { start, end, bot_id }
+            }
+        };
+        spans.push(span);
+    }
+    spans
 }
 
 pub fn resolve_user_audience(
@@ -909,14 +994,6 @@ fn mark_regex_matches(regex: &Regex, text: &str, masked: &mut [bool]) {
     for found in regex.find_iter(text) {
         masked[found.start()..found.end()].fill(true);
     }
-}
-
-fn unclosed_fence_regex() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"(?ms)^[ \t]*(?:`{3,}|~{3,})[^\n]*\n[\s\S]*$")
-            .unwrap_or_else(|_| unreachable!())
-    })
 }
 
 fn quoted_history_regex() -> &'static Regex {

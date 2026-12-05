@@ -63,6 +63,7 @@ pub fn run(root: &Path, check: bool) -> Result<()> {
         d.visit::<app::BotGroupRecord>();
         d.visit::<app::BotGroupAuthor>();
         d.visit::<app::BotGroupTurnStatus>();
+        d.visit::<app::BotGroupMentionSpan>();
         d.visit::<app::BotGroupTurn>();
         d.visit::<app::BotGroupHandoffSource>();
         d.visit::<app::BotGroupMessage>();
@@ -89,6 +90,8 @@ pub fn run(root: &Path, check: bool) -> Result<()> {
         d.visit::<tiechui_protocol::BotItemCreateParams>();
         d.visit::<tiechui_protocol::BotItemUpdateParams>();
         d.visit::<tiechui_protocol::BotItemCancelBatchParams>();
+        d.visit::<tiechui_protocol::BotItemCancelStaleParams>();
+        d.visit::<tiechui_protocol::BotItemCancelStaleResult>();
         d.visit::<tiechui_protocol::BotItemCommentParams>();
         d.visit::<tiechui_protocol::BotItemSnoozeParams>();
         d.visit::<tiechui_protocol::BotItemLinkParams>();
@@ -120,6 +123,8 @@ pub fn run(root: &Path, check: bool) -> Result<()> {
         d.visit::<tiechui_protocol::ProjectTaskStepInput>();
         d.visit::<tiechui_protocol::ProjectTaskLinkedSession>();
         d.visit::<tiechui_protocol::ProjectTask>();
+        d.visit::<tiechui_protocol::ProjectTaskResolvePathsParams>();
+        d.visit::<tiechui_protocol::ProjectTaskResolvePathsResult>();
         d.visit::<tiechui_protocol::ProjectTaskListParams>();
         d.visit::<tiechui_protocol::ProjectTaskGetParams>();
         d.visit::<tiechui_protocol::ProjectTaskCreateParams>();

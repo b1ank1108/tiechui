@@ -126,7 +126,13 @@ export type BotGroupListParams = Record<string, never>;
 
 export type BotGroupMember = { bot_id: string, session_id: ThreadId, session_path: string, stopped_through_seq: number, cursor_event_seq: number, };
 
-export type BotGroupMessage = { id: string, group_id: string, thread_id?: string | null, seq: number, event_seq: number, author: BotGroupAuthor, content: Array<InputContent>, text: string, created_at: number, root_message_id?: string | null, root_seq?: number | null, handoff_from?: BotGroupHandoffSource | null, turns: Array<BotGroupTurn>, };
+export type BotGroupMentionSpan = { "kind": "member", start: number, end: number, bot_id: string, } | { "kind": "all", start: number, end: number, };
+
+export type BotGroupMessage = { id: string, group_id: string, thread_id?: string | null, seq: number, event_seq: number, author: BotGroupAuthor, content: Array<InputContent>, text: string, created_at: number, root_message_id?: string | null, root_seq?: number | null, handoff_from?: BotGroupHandoffSource | null, turns: Array<BotGroupTurn>, 
+/**
+ * Computed on read/event for `text` (never persisted to disk).
+ */
+mention_spans?: Array<BotGroupMentionSpan>, };
 
 export type BotGroupReadParams = { group_id: string, thread_id?: string | null, before_seq?: number | null, limit?: number | null, };
 
@@ -150,7 +156,11 @@ export type BotGroupStopParams = { group_id: string, thread_id?: string | null, 
 
 export type BotGroupThread = { id: string, title?: string | null, members: Array<BotGroupMember>, former_session_ids?: Array<ThreadId>, latest?: BotGroupLatest | null, live_status?: LiveState | null, created_at: number, updated_at: number, };
 
-export type BotGroupTurn = { operation_id: string, bot_id: string, bot_name: string, avatar?: string | null, runtime: string, model?: string | null, session_id: ThreadId, session_path: string, session_turn_id?: TurnId | null, submission_id?: SubmissionId | null, status: BotGroupTurnStatus, reply?: string | null, error?: string | null, handed_off?: Array<string>, revoked?: boolean, snapshot_event_seq: number, completed_event_seq?: number | null, frozen_turn?: Turn | null, };
+export type BotGroupTurn = { operation_id: string, bot_id: string, bot_name: string, avatar?: string | null, runtime: string, model?: string | null, session_id: ThreadId, session_path: string, session_turn_id?: TurnId | null, submission_id?: SubmissionId | null, status: BotGroupTurnStatus, reply?: string | null, error?: string | null, handed_off?: Array<string>, revoked?: boolean, snapshot_event_seq: number, completed_event_seq?: number | null, frozen_turn?: Turn | null, 
+/**
+ * Computed on read/event for `reply` (never persisted to disk).
+ */
+mention_spans?: Array<BotGroupMentionSpan>, };
 
 export type BotGroupTurnStatus = "queued" | "running" | "waiting" | "completed" | "silent" | "interrupted" | "failed";
 
@@ -160,7 +170,11 @@ export type BotGroupWaitingMember = { thread_id?: string | null, bot_id: string,
 
 export type BotGroupsChanged = { groups: Array<BotGroupRecord>, };
 
-export type BotItem = { id: string, bot_id: string, number: number, title: string, description?: string | null, done_means?: string | null, status: BotItemStatus, wait_note?: string | null, chat_session_id?: ThreadId | null, chat_title?: string | null, source: BotItemSource, links: Array<BotItemLink>, question?: BotItemQuestion | null, close_note?: string | null, canceled_by_owner?: boolean, snoozed_until?: number | null, version: number, last_event_id: string, created_at: number, updated_at: number, last_activity_at: number, };
+export type BotItem = { id: string, bot_id: string, number: number, title: string, description?: string | null, done_means?: string | null, status: BotItemStatus, wait_note?: string | null, chat_session_id?: ThreadId | null, chat_title?: string | null, source: BotItemSource, links: Array<BotItemLink>, question?: BotItemQuestion | null, close_note?: string | null, canceled_by_owner?: boolean, snoozed_until?: number | null, 
+/**
+ * Stale threshold in days (`5` or `15`) when stale; computed on read and never persisted.
+ */
+stale_days?: number, version: number, last_event_id: string, created_at: number, updated_at: number, last_activity_at: number, };
 
 export type BotItemActor = { "kind": "owner" } | { "kind": "bot", session_id?: ThreadId | null, } | { "kind": "system", reason: string, };
 
@@ -169,6 +183,10 @@ export type BotItemAnswerEntry = { prompt: string, selected?: Array<string>, cus
 export type BotItemCancelBatchParams = { bot_id: string, entries: Array<BotItemCancelEntry>, };
 
 export type BotItemCancelEntry = { item_id: string, reason: string, };
+
+export type BotItemCancelStaleParams = { bot_id: string, };
+
+export type BotItemCancelStaleResult = { canceled_ids: Array<string>, items: Array<BotItem>, };
 
 export type BotItemCommentParams = { bot_id: string, item_id: string, text: string, plain?: boolean, question_event_id?: string, answers?: Array<BotItemAnswerEntry>, files?: Array<string>, };
 
@@ -753,6 +771,10 @@ export type ProjectTaskListParams = { project_path?: string, project_paths?: Arr
 export type ProjectTaskPriority = "none" | "low" | "medium" | "high" | "urgent";
 
 export type ProjectTaskReorderParams = { project_path: string, status: ProjectTaskStatus, task_ids: Array<string>, };
+
+export type ProjectTaskResolvePathsParams = { project_paths: Array<string>, };
+
+export type ProjectTaskResolvePathsResult = { resolved: { [key in string]: string }, };
 
 export type ProjectTaskSource = "local";
 

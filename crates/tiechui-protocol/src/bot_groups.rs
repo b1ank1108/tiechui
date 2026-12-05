@@ -322,6 +322,23 @@ pub enum BotGroupTurnStatus {
     Failed,
 }
 
+/// A resolved `@member` or `@all` mention span in a group message or reply,
+/// using UTF-16 code unit indices (`start` inclusive, `end` exclusive).
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum BotGroupMentionSpan {
+    Member {
+        start: usize,
+        end: usize,
+        bot_id: String,
+    },
+    All {
+        start: usize,
+        end: usize,
+    },
+}
+
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct BotGroupTurn {
@@ -354,6 +371,9 @@ pub struct BotGroupTurn {
     pub completed_event_seq: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frozen_turn: Option<Turn>,
+    /// Computed on read/event for `reply` (never persisted to disk).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mention_spans: Vec<BotGroupMentionSpan>,
 }
 
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
@@ -386,6 +406,9 @@ pub struct BotGroupMessage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff_from: Option<BotGroupHandoffSource>,
     pub turns: Vec<BotGroupTurn>,
+    /// Computed on read/event for `text` (never persisted to disk).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mention_spans: Vec<BotGroupMentionSpan>,
 }
 
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
@@ -707,7 +730,9 @@ mod tests {
                 snapshot_event_seq: 3,
                 completed_event_seq: Some(5),
                 frozen_turn: None,
+                mention_spans: vec![],
             }],
+            mention_spans: vec![],
         };
 
         let evt = BotGroupEvent {
@@ -715,11 +740,32 @@ mod tests {
             thread_id: None,
             event: BotGroupEventKind::MessageUpserted {
                 group: Box::new(rec),
-                message: Box::new(msg),
+                message: Box::new(msg.clone()),
             },
         };
         let encoded = serde_json::to_string(&evt).unwrap();
+        assert!(!encoded.contains("mention_spans"));
         let decoded: BotGroupEvent = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, evt);
+
+        let mut with_spans = msg;
+        with_spans.mention_spans = vec![
+            BotGroupMentionSpan::Member {
+                start: 0,
+                end: 4,
+                bot_id: "b-1".into(),
+            },
+            BotGroupMentionSpan::All { start: 5, end: 9 },
+        ];
+        let span_val = serde_json::to_value(&with_spans.mention_spans).unwrap();
+        assert_eq!(
+            span_val,
+            json!([
+                { "kind": "member", "start": 0, "end": 4, "bot_id": "b-1" },
+                { "kind": "all", "start": 5, "end": 9 }
+            ])
+        );
+        let parsed_spans: Vec<BotGroupMentionSpan> = serde_json::from_value(span_val).unwrap();
+        assert_eq!(parsed_spans, with_spans.mention_spans);
     }
 }

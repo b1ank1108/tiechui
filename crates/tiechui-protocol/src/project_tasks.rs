@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -297,6 +297,21 @@ pub struct ProjectTaskUnlinkSessionParams {
     pub project_path: String,
     pub task_id: String,
     pub session_id: ThreadId,
+}
+
+/// The `tasks/resolve_paths` request.
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct ProjectTaskResolvePathsParams {
+    pub project_paths: Vec<String>,
+}
+
+/// The `tasks/resolve_paths` result: maps each input path to its canonical project root.
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProjectTaskResolvePathsResult {
+    pub resolved: BTreeMap<String, String>,
 }
 
 /// The `tasks/changed` notification.
@@ -629,5 +644,25 @@ mod tests {
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].worktree_path.as_deref(), Some("/wt/a"));
         assert_eq!(sessions[0].branch.as_deref(), Some("tiechui/wt-a"));
+    }
+
+    #[test]
+    fn project_task_resolve_paths_serde_roundtrip() {
+        let params: ProjectTaskResolvePathsParams = serde_json::from_value(json!({
+            "project_paths": ["/tmp/demo", "/Users/dev/link"]
+        }))
+        .unwrap();
+        assert_eq!(params.project_paths, vec!["/tmp/demo", "/Users/dev/link"]);
+
+        let mut resolved = BTreeMap::new();
+        resolved.insert("/tmp/demo".into(), "/private/tmp/demo".into());
+        let result = ProjectTaskResolvePathsResult { resolved };
+        let encoded = serde_json::to_value(&result).unwrap();
+        assert_eq!(
+            encoded,
+            json!({ "resolved": { "/tmp/demo": "/private/tmp/demo" } })
+        );
+        let decoded: ProjectTaskResolvePathsResult = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, result);
     }
 }

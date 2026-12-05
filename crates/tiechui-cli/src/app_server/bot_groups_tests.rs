@@ -662,3 +662,155 @@ async fn bot_groups_concurrent_approvals_and_atomic_stop() {
     assert_doctor_ok(&home).await;
     client.close().await;
 }
+
+fn slice_utf16(text: &str, start: usize, end: usize) -> String {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    String::from_utf16(&units[start..end]).unwrap()
+}
+
+#[tokio::test]
+async fn bot_groups_mention_spans_utf16_boundaries_relay_and_history_reload() {
+    let Some(home) = isolated_home_child(
+        "TC_BOT_GROUPS_MENTION_SPANS_HOME",
+        "app_server::bot_groups_tests::bot_groups_mention_spans_utf16_boundaries_relay_and_history_reload",
+    ) else {
+        return;
+    };
+    tiechui_config::private::create_dir_all(&home).unwrap();
+
+    let (_mock, mut client) = setup_mock_server_and_client(
+        &home,
+        vec![
+            sse_chat("🚀 主理回复：忽略 `@观察员` 和 @架构师 与 @all，请 @安全审计，复核一下！"),
+            sse_chat("NO_REPLY"),
+            sse_chat("NO_REPLY"),
+            sse_chat("NO_REPLY"),
+            sse_chat("NO_REPLY"),
+        ],
+    )
+    .await;
+
+    let bot_arch: BotRecord = client
+        .call_ok(
+            "bots/create",
+            json!({ "name": "架构师", "permission_mode": "yolo" }),
+        )
+        .await;
+    let bot_sec: BotRecord = client
+        .call_ok(
+            "bots/create",
+            json!({ "name": "安全审计", "permission_mode": "yolo" }),
+        )
+        .await;
+    let bot_obs: BotRecord = client
+        .call_ok(
+            "bots/create",
+            json!({ "name": "观察员", "permission_mode": "yolo" }),
+        )
+        .await;
+
+    let group: BotGroupRecord = client
+        .call_ok(
+            "bots/groups/create",
+            json!({
+                "name": "点名边界测试群",
+                "member_bot_ids": [bot_arch.id, bot_sec.id, bot_obs.id],
+                "reply_mode": { "kind": "mentions" }
+            }),
+        )
+        .await;
+
+    let boundary_text = concat!(
+        "```ts\n",
+        "const ignored = '@安全审计 @all';\n",
+        "```\n",
+        "\n",
+        "行内 `@观察员`、引号 \"@安全审计\" 与 “@观察员”、路径 @src/a.ts 与邮箱a@观察员 都不算。\n",
+        "\n",
+        "> 引用块里的 @安全审计\n",
+        "\n",
+        "🚀 请@架构师，看下方案！"
+    );
+
+    client.drain_notices();
+    let send_val: Value = client
+        .call_ok(
+            "bots/groups/send",
+            json!({
+                "group_id": group.id,
+                "content": [{ "kind": "text", "text": boundary_text }]
+            }),
+        )
+        .await;
+
+    let sent_spans = send_val["message"]["mention_spans"].as_array().unwrap();
+    assert_eq!(sent_spans.len(), 1, "send_val={send_val}");
+    assert_eq!(sent_spans[0]["kind"], "member");
+    assert_eq!(sent_spans[0]["bot_id"], bot_arch.id);
+    let s0 = sent_spans[0]["start"].as_u64().unwrap() as usize;
+    let e0 = sent_spans[0]["end"].as_u64().unwrap() as usize;
+    assert_eq!(slice_utf16(boundary_text, s0, e0), "@架构师");
+
+    let evt_msg = client
+        .wait_matching("message_upserted with mention_spans", |msg| {
+            if msg.get("method") != Some(&json!("bots/group_event")) {
+                return None;
+            }
+            if msg.pointer("/params/event/kind") != Some(&json!("message_upserted")) {
+                return None;
+            }
+            Some(msg.pointer("/params/event/message")?.clone())
+        })
+        .await;
+    assert_eq!(
+        evt_msg["mention_spans"],
+        send_val["message"]["mention_spans"]
+    );
+
+    wait_group_settled(&mut client, &group.id, None).await;
+
+    let all_text = "🎉 通知 @all 同步一下";
+    let all_send: Value = client
+        .call_ok(
+            "bots/groups/send",
+            json!({
+                "group_id": group.id,
+                "content": [{ "kind": "text", "text": all_text }]
+            }),
+        )
+        .await;
+    let all_spans = all_send["message"]["mention_spans"].as_array().unwrap();
+    assert_eq!(all_spans.len(), 1, "all_send={all_send}");
+    assert_eq!(all_spans[0]["kind"], "all");
+    let sa = all_spans[0]["start"].as_u64().unwrap() as usize;
+    let ea = all_spans[0]["end"].as_u64().unwrap() as usize;
+    assert_eq!(slice_utf16(all_text, sa, ea), "@all");
+
+    wait_group_settled(&mut client, &group.id, None).await;
+
+    let read_val: Value = client
+        .call_ok("bots/groups/read", json!({ "group_id": group.id }))
+        .await;
+    let msgs = read_val["messages"].as_array().unwrap();
+    assert_eq!(
+        msgs[0]["mention_spans"],
+        send_val["message"]["mention_spans"]
+    );
+    let arch_turn = &msgs[0]["turns"][0];
+    let reply_text = arch_turn["reply"].as_str().unwrap();
+    let reply_spans = arch_turn["mention_spans"].as_array().unwrap();
+    assert_eq!(reply_spans.len(), 1, "arch_turn={arch_turn}");
+    assert_eq!(reply_spans[0]["kind"], "member");
+    assert_eq!(reply_spans[0]["bot_id"], bot_sec.id);
+    let rs = reply_spans[0]["start"].as_u64().unwrap() as usize;
+    let re = reply_spans[0]["end"].as_u64().unwrap() as usize;
+    assert_eq!(slice_utf16(reply_text, rs, re), "@安全审计");
+
+    let raw_log = std::fs::read_to_string(group.path.join("messages.jsonl")).unwrap();
+    assert!(
+        !raw_log.contains("mention_spans"),
+        "mention_spans must never be persisted to messages.jsonl"
+    );
+
+    client.close().await;
+}

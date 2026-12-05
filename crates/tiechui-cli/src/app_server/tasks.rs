@@ -5,7 +5,8 @@ use serde_json::Value;
 use tiechui_protocol::project_tasks::{
     ProjectTask, ProjectTaskCreateParams, ProjectTaskDeleteParams, ProjectTaskGetParams,
     ProjectTaskLinkSessionParams, ProjectTaskListParams, ProjectTaskReorderParams,
-    ProjectTaskUnlinkSessionParams, ProjectTaskUpdateParams, ProjectTasksChanged,
+    ProjectTaskResolvePathsParams, ProjectTaskUnlinkSessionParams, ProjectTaskUpdateParams,
+    ProjectTasksChanged,
 };
 
 #[cfg(not(feature = "workspace"))]
@@ -16,7 +17,8 @@ use super::{Reply, Server, failure, internal, invalid, parse, value};
 pub(super) fn handles(method: &str) -> bool {
     matches!(
         method,
-        "tasks/list"
+        "tasks/resolve_paths"
+            | "tasks/list"
             | "tasks/get"
             | "tasks/create"
             | "tasks/update"
@@ -35,6 +37,7 @@ pub(super) async fn handle(server: &Arc<Server>, method: &str, params: Value) ->
     }
     #[cfg(feature = "workspace")]
     match method {
+        "tasks/resolve_paths" => resolve_paths(server, params).await,
         "tasks/list" => list(server, params).await,
         "tasks/get" => get(server, params).await,
         "tasks/create" => create(server, params).await,
@@ -83,6 +86,17 @@ pub(super) fn notify_tasks_changed(
             tasks,
         },
     );
+}
+
+#[cfg(feature = "workspace")]
+async fn resolve_paths(server: &Arc<Server>, params: Value) -> Reply {
+    let params: ProjectTaskResolvePathsParams = if params.is_null() {
+        ProjectTaskResolvePathsParams::default()
+    } else {
+        parse(params)?
+    };
+    let resolved = run_tasks_op(server, move |store| store.resolve_paths(&params)).await?;
+    value(resolved)
 }
 
 #[cfg(feature = "workspace")]

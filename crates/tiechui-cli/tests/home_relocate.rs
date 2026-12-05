@@ -380,7 +380,9 @@ fn relocate_rewrites_all_four_categories_and_passes_doctor() {
             snapshot_event_seq: 1,
             completed_event_seq: Some(2),
             frozen_turn: None,
+            mention_spans: Vec::new(),
         }],
+        mention_spans: Vec::new(),
     };
     let mut main_log = serde_json::to_vec(&make_group_msg("m1", None, &bot_a_parent_path)).unwrap();
     main_log.push(b'\n');

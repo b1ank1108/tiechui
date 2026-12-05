@@ -11,7 +11,8 @@ use tiechui_protocol::bot_items::{
     BotItemActor, BotItemAnswerEntry, BotItemCancelBatchParams, BotItemCommentParams,
     BotItemCreateParams, BotItemDetail, BotItemEvent, BotItemEventKind, BotItemGetParams,
     BotItemLink, BotItemLinkKind, BotItemLinkParams, BotItemQuestion, BotItemQuestionInput,
-    BotItemSnoozeParams, BotItemSource, BotItemStatus, BotItemUpdateParams,
+    BotItemSnoozeParams, BotItemSource, BotItemStatus, BotItemUpdateParams, bot_item_stale_days,
+    bot_item_stale_days_with_activity, format_stale_cancel_reason,
     validate_bot_item_question_input, validate_bot_item_title, validate_optional_bounded_text,
     validate_required_bounded_text,
 };
@@ -98,6 +99,12 @@ pub struct BotItemsStore {
     home: PathBuf,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotItemCancelStaleOutcome {
+    pub canceled_ids: Vec<String>,
+    pub changed: bool,
+}
+
 impl BotItemsStore {
     pub fn new(home: PathBuf) -> Self {
         Self { home }
@@ -120,7 +127,7 @@ impl BotItemsStore {
             if expire_due_snoozes(&mut disk, now) {
                 write_items_file(&items_path, &disk)?;
             }
-            Ok(sorted_items(&disk.items))
+            Ok(sorted_items_at(&disk.items, now))
         })
     }
 
@@ -162,7 +169,7 @@ impl BotItemsStore {
                 write_items_file(&items_path, &disk)?;
             }
             let idx = find_item_index(&disk.items, lookup)?;
-            Ok(detail_for_item(&disk, idx))
+            Ok(detail_for_item_at(&disk, idx, now))
         })
     }
 
@@ -191,7 +198,7 @@ impl BotItemsStore {
             ) {
                 append_closed_item_journal(&bot.path, &disk.items[idx], now)?;
             }
-            Ok(detail_for_item(disk, idx))
+            Ok(detail_for_item_at(disk, idx, now))
         })
     }
 
@@ -222,7 +229,7 @@ impl BotItemsStore {
             {
                 append_closed_item_journal(&bot.path, &disk.items[idx], now)?;
             }
-            Ok(detail_for_item(disk, idx))
+            Ok(detail_for_item_at(disk, idx, now))
         })
     }
 
@@ -250,7 +257,58 @@ impl BotItemsStore {
             for idx in newly_canceled {
                 append_closed_item_journal(&bot.path, &disk.items[idx], now)?;
             }
-            Ok(sorted_items(&disk.items))
+            Ok(sorted_items_at(&disk.items, now))
+        })
+    }
+
+    pub fn cancel_stale_with_active(
+        &self,
+        bot_id: &str,
+        actor: BotItemActor,
+        is_link_active: impl Fn(&str) -> bool,
+    ) -> BotResult<BotItemCancelStaleOutcome> {
+        self.cancel_stale_at(bot_id, actor, now_ms(), is_link_active)
+    }
+
+    pub fn cancel_stale_at(
+        &self,
+        bot_id: &str,
+        actor: BotItemActor,
+        now: u64,
+        is_link_active: impl Fn(&str) -> bool,
+    ) -> BotResult<BotItemCancelStaleOutcome> {
+        let bot = self.resolve_bot(bot_id)?;
+        let items_path = bot.path.join(ITEMS_JSON_FILENAME);
+        if !items_file_exists(&items_path)? {
+            return Ok(BotItemCancelStaleOutcome {
+                canceled_ids: Vec::new(),
+                changed: false,
+            });
+        }
+        with_bot_file_lock(&bot.path.join(ITEMS_LOCK_FILENAME), || {
+            let Some(mut disk) = read_items_file(&items_path)? else {
+                return Ok(BotItemCancelStaleOutcome {
+                    canceled_ids: Vec::new(),
+                    changed: false,
+                });
+            };
+            let expired = expire_due_snoozes(&mut disk, now);
+            let newly_canceled = apply_stale_cancels(&mut disk, &actor, now, &is_link_active);
+            for &idx in &newly_canceled {
+                append_closed_item_journal(&bot.path, &disk.items[idx], now)?;
+            }
+            let changed = expired || !newly_canceled.is_empty();
+            if changed {
+                write_items_file(&items_path, &disk)?;
+            }
+            let canceled_ids = newly_canceled
+                .into_iter()
+                .map(|idx| disk.items[idx].id.clone())
+                .collect();
+            Ok(BotItemCancelStaleOutcome {
+                canceled_ids,
+                changed,
+            })
         })
     }
 
@@ -274,7 +332,7 @@ impl BotItemsStore {
             let lookup = BotItemLookup::parse_flexible(&params.item_id)?;
             let idx = find_item_index(&disk.items, lookup)?;
             apply_item_comment(disk, idx, params, &actor, now)?;
-            Ok(detail_for_item(disk, idx))
+            Ok(detail_for_item_at(disk, idx, now))
         })
     }
 
@@ -289,7 +347,7 @@ impl BotItemsStore {
             let lookup = BotItemLookup::parse_flexible(&params.item_id)?;
             let idx = find_item_index(&disk.items, lookup)?;
             apply_item_snooze(disk, idx, params.snoozed_until, now)?;
-            Ok(detail_for_item(disk, idx))
+            Ok(detail_for_item_at(disk, idx, now))
         })
     }
 
@@ -314,7 +372,7 @@ impl BotItemsStore {
             let lookup = BotItemLookup::parse_flexible(&params.item_id)?;
             let idx = find_item_index(&disk.items, lookup)?;
             apply_item_link(disk, idx, link, &actor, now)?;
-            Ok(detail_for_item(disk, idx))
+            Ok(detail_for_item_at(disk, idx, now))
         })
     }
 
@@ -348,7 +406,7 @@ impl BotItemsStore {
             };
             let idx = find_item_index(&disk.items, lookup)?;
             apply_subagent_binding(disk, idx, link, &actor, now)?;
-            Ok(detail_for_item(disk, idx))
+            Ok(detail_for_item_at(disk, idx, now))
         })
     }
 
@@ -537,6 +595,7 @@ fn append_created_item(
         close_note: input.close_note,
         canceled_by_owner,
         snoozed_until: None,
+        stale_days: None,
         version: 1,
         last_event_id,
         created_at: now,
@@ -758,6 +817,9 @@ fn transition_item_status(
     if prev == BotItemStatus::NeedsYou && next_status != BotItemStatus::NeedsYou {
         disk.items[idx].question = None;
     }
+    if prev == BotItemStatus::Waiting && next_status != BotItemStatus::Waiting {
+        disk.items[idx].wait_note = None;
+    }
     if next_status == BotItemStatus::Canceled {
         disk.items[idx].canceled_by_owner = matches!(actor, BotItemActor::Owner);
         disk.items[idx].snoozed_until = None;
@@ -836,6 +898,32 @@ fn apply_batch_cancels(
         newly_canceled.push(idx);
     }
     Ok(newly_canceled)
+}
+
+fn apply_stale_cancels(
+    disk: &mut BotItemsDiskFile,
+    actor: &BotItemActor,
+    now: u64,
+    is_link_active: &impl Fn(&str) -> bool,
+) -> Vec<usize> {
+    let mut newly_canceled = Vec::new();
+    for idx in 0..disk.items.len() {
+        let has_active_session = disk.items[idx]
+            .links
+            .iter()
+            .any(|link| link.kind == BotItemLinkKind::Session && is_link_active(&link.target));
+        let Some(days) =
+            bot_item_stale_days_with_activity(&disk.items[idx], now, has_active_session)
+        else {
+            continue;
+        };
+        let reason = format_stale_cancel_reason(days);
+        clear_snooze_for_actor(disk, idx, actor, now);
+        transition_item_status(disk, idx, BotItemStatus::Canceled, Some(reason), actor, now);
+        bump_item_activity(&mut disk.items[idx], now);
+        newly_canceled.push(idx);
+    }
+    newly_canceled
 }
 
 fn sanitize_comment_files(raw: &[String]) -> BotResult<Vec<String>> {
@@ -1281,8 +1369,9 @@ fn not_found_error(lookup: BotItemLookup<'_>) -> BotError {
     }
 }
 
-fn detail_for_item(disk: &BotItemsDiskFile, idx: usize) -> BotItemDetail {
-    let item = disk.items[idx].clone();
+fn detail_for_item_at(disk: &BotItemsDiskFile, idx: usize, now: u64) -> BotItemDetail {
+    let mut item = disk.items[idx].clone();
+    item.stale_days = bot_item_stale_days(&item, now);
     let events = disk
         .events
         .iter()
@@ -1292,8 +1381,11 @@ fn detail_for_item(disk: &BotItemsDiskFile, idx: usize) -> BotItemDetail {
     BotItemDetail { item, events }
 }
 
-fn sorted_items(items: &[BotItem]) -> Vec<BotItem> {
+fn sorted_items_at(items: &[BotItem], now: u64) -> Vec<BotItem> {
     let mut out = items.to_vec();
+    for item in &mut out {
+        item.stale_days = bot_item_stale_days(item, now);
+    }
     out.sort_by(|a, b| {
         b.last_activity_at
             .cmp(&a.last_activity_at)
@@ -1323,7 +1415,7 @@ fn read_items_file(path: &Path) -> BotResult<Option<BotItemsDiskFile>> {
         return Ok(None);
     }
     let bytes = fs::read(path)?;
-    let parsed: BotItemsDiskFile = serde_json::from_slice(&bytes)
+    let mut parsed: BotItemsDiskFile = serde_json::from_slice(&bytes)
         .map_err(|e| BotError::internal(format!("invalid {}: {e}", path.display())))?;
     if parsed.format_version != ITEMS_FORMAT_VERSION {
         return Err(BotError::internal(format!(
@@ -1331,11 +1423,15 @@ fn read_items_file(path: &Path) -> BotResult<Option<BotItemsDiskFile>> {
             parsed.format_version
         )));
     }
+    for item in &mut parsed.items {
+        item.stale_days = None;
+    }
     Ok(Some(parsed))
 }
 
 fn write_items_file(path: &Path, disk: &BotItemsDiskFile) -> BotResult<()> {
     ensure_not_symlink(path)?;
+    debug_assert!(disk.items.iter().all(|item| item.stale_days.is_none()));
     let mut bytes = serde_json::to_vec_pretty(disk)?;
     bytes.push(b'\n');
     write_atomic_file(path, &bytes, true)?;

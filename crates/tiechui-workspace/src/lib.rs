@@ -29,12 +29,13 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 pub use bot_groups::{
     BotGroupNamedMember, BotGroupRegistry, MemberTurnPromptInput, ReplyHandoffTarget,
-    append_group_message_snapshot, build_member_turn_prompt, ensure_unique_group_name,
-    freeze_member_turns_in_room, is_silent_reply, list_bot_groups, mask_non_mention_bytes,
-    read_group_room_messages, read_group_room_page, resolve_reply_handoffs,
-    resolve_updated_reply_mode, resolve_user_audience, room_log_filename,
+    append_group_message_snapshot, build_member_turn_prompt, compute_message_mention_spans,
+    compute_turn_mention_spans, ensure_unique_group_name, freeze_member_turns_in_room,
+    is_silent_reply, list_bot_groups, mask_non_mention_bytes, read_group_room_messages,
+    read_group_room_page, resolve_reply_handoffs, resolve_updated_reply_mode,
+    resolve_user_audience, room_log_filename, scan_mention_spans,
 };
-pub use bot_items::{BotItemLookup, BotItemsStore, is_silent_bot_reply};
+pub use bot_items::{BotItemCancelStaleOutcome, BotItemLookup, BotItemsStore, is_silent_bot_reply};
 pub use bot_projects::{
     BOT_PROJECTS_FILENAME, bot_projects_file_path, load_bot_open_projects, load_bot_projects,
     resolve_registered_bot_project, sync_bot_projects,

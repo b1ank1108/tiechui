@@ -288,7 +288,9 @@ fn relocate_bot_groups_rewrites_group_json_and_turn_logs_preserving_modes() {
             snapshot_event_seq: 1,
             completed_event_seq: Some(2),
             frozen_turn: None,
+            mention_spans: Vec::new(),
         }],
+        mention_spans: Vec::new(),
     };
     let msg_no_turns = BotGroupMessage {
         id: "m2".into(),
