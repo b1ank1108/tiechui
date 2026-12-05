@@ -9,6 +9,7 @@ mod fs;
 mod git;
 mod ports;
 mod project_tasks;
+mod relocate;
 mod search;
 mod shell;
 mod terminal;
@@ -53,6 +54,10 @@ pub use git::{
 pub use project_tasks::{
     ProjectTaskError, ProjectTaskErrorKind, ProjectTaskLookup, ProjectTaskMutation,
     ProjectTaskResult, ProjectTaskStore, validate_tasks_disk_file,
+};
+pub use relocate::{
+    FileRewriteStats, PathRelocator, RewindRelocateReport, relocate_bot_groups,
+    relocate_rewind_manifests, relocate_worktree_registry, rewrite_str_with_variants,
 };
 pub use search::{search, search_with_home};
 use tiechui_protocol::workspace::{

@@ -66,12 +66,22 @@ pub fn session_dir(home: &Path, cwd: &Path) -> Result<PathBuf, SessionError> {
 }
 
 pub(crate) fn session_dir_lenient(home: &Path, cwd: &Path) -> PathBuf {
+    home.join("sessions").join(encode_cwd_dir_name(cwd))
+}
+
+/// Percent-encode `cwd` (canonicalized best-effort) into its `sessions/` directory name.
+pub fn encode_cwd_dir_name(cwd: &Path) -> String {
     let resolved = if let Ok(canon) = cwd.canonicalize() {
         canon
     } else {
         best_effort_canonical(cwd)
     };
-    encoded_session_dir(home, &resolved)
+    encode_cwd(resolved.as_os_str().as_encoded_bytes())
+}
+
+/// Percent-encode raw path bytes into a `sessions/` directory name, shortening long names with FNV-1a.
+pub fn encode_cwd_bytes(bytes: &[u8]) -> String {
+    encode_cwd(bytes)
 }
 
 fn encoded_session_dir(home: &Path, canonical_cwd: &Path) -> PathBuf {
@@ -553,7 +563,7 @@ impl SessionStore {
     }
 }
 
-fn parse_header(path: &Path, line: &[u8]) -> Result<Header, SessionError> {
+pub(crate) fn parse_header(path: &Path, line: &[u8]) -> Result<Header, SessionError> {
     let header: Header =
         serde_json::from_slice(line).map_err(|error| SessionError::at_line(path, 1, error))?;
     if header.format_version != FORMAT_VERSION || header.id.is_empty() || !header.cwd.is_absolute()

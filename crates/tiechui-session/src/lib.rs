@@ -3,6 +3,7 @@
 mod browse;
 mod entry;
 mod meta;
+mod relocate;
 mod storage;
 
 use std::collections::{HashMap, HashSet};
@@ -22,7 +23,11 @@ pub use entry::{
     normalize_permission_mode, permission_mode_entry, stored_permission_mode,
 };
 pub use meta::{Meta, meta, save_meta, set_initial_title, trash, update_meta};
-pub use storage::{SessionInfo, SessionList, list, now_ms, resolve_cwd, session_dir};
+pub use relocate::{SessionRelocateReport, relocate_sessions, rewrite_session_file_path};
+pub use storage::{
+    SessionInfo, SessionList, encode_cwd_bytes, encode_cwd_dir_name, list, now_ms, resolve_cwd,
+    session_dir,
+};
 
 #[derive(Debug)]
 pub struct SessionError {
