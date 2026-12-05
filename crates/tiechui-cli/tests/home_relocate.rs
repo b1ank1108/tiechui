@@ -987,3 +987,157 @@ fn relocate_preserves_custom_unix_modes_and_handles_symlinked_from_alias() {
         }
     }
 }
+
+fn run_chui_relocate_json(home: &Path, from: &Path) -> std::process::Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_chui"));
+    cmd.env_clear();
+    if let Some(path) = std::env::var_os("PATH") {
+        cmd.env("PATH", path);
+    }
+    cmd.env("TIECHUI_HOME", home)
+        .args(["home", "relocate", "--from"])
+        .arg(from)
+        .arg("--json");
+    cmd.output().unwrap()
+}
+
+#[test]
+fn relocate_json_emits_session_dir_renames_and_is_idempotent() {
+    let temp = tempfile::tempdir().unwrap();
+    let old_home = temp.path().join("o");
+    let new_home = temp.path().join("n");
+    mkdir_private(&old_home);
+    let cancel = CancellationToken::new();
+
+    let normal_bot_dir = write_bot_fixture(&old_home, "bot-normal", "b", "NormalBot");
+    let mut normal_store = SessionStore::create(&old_home, &normal_bot_dir, &cancel).unwrap();
+    append_user_message(&mut normal_store, "normal bot session", &cancel);
+    let old_normal_dir = normal_store
+        .path()
+        .parent()
+        .unwrap()
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        old_normal_dir.len() <= 120,
+        "expected unhashed percent-encoded bot dir, got {old_normal_dir}"
+    );
+    drop(normal_store);
+
+    let long_wt_dir = old_home
+        .join("worktrees")
+        .join("very-long-legacy-worktree-project-0123456789abcdef-0123456789abcdef")
+        .join("20261205-wt1-0123456789abcdef");
+    mkdir_private(&old_home.join("worktrees"));
+    mkdir_private(long_wt_dir.parent().unwrap());
+    mkdir_private(&long_wt_dir);
+    let mut hashed_store = SessionStore::create(&old_home, &long_wt_dir, &cancel).unwrap();
+    append_user_message(&mut hashed_store, "hashed worktree session", &cancel);
+    let old_hashed_dir = hashed_store
+        .path()
+        .parent()
+        .unwrap()
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        old_hashed_dir.len() > 120 && old_hashed_dir.contains('-'),
+        "expected long-path FNV-1a hashed dir, got {old_hashed_dir}"
+    );
+    drop(hashed_store);
+
+    let registry = json!({
+        "version": 1,
+        "worktrees": [{
+            "name": "20261205-wt1",
+            "path": fs::canonicalize(&long_wt_dir).unwrap().display().to_string(),
+            "project_root": temp.path().join("repo").display().to_string(),
+            "branch": "tiechui/20261205-wt1",
+            "base_branch": "main",
+            "created_at": 1000,
+            "post_create": { "status": "none" }
+        }]
+    });
+    write_private(
+        &old_home.join("worktrees/registry.json"),
+        &serde_json::to_vec_pretty(&registry).unwrap(),
+    );
+
+    copy_tree_preserving_modes(&old_home, &new_home);
+    fs::remove_dir_all(&old_home).unwrap();
+
+    let out = run_chui_relocate_json(&new_home, &old_home);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let canonical_new = fs::canonicalize(&new_home).unwrap();
+    assert_eq!(
+        parsed["target_home"].as_str().unwrap(),
+        canonical_new.display().to_string()
+    );
+
+    let new_normal_dir = tiechui_session::session_dir(&new_home, &new_home.join("bots/b"))
+        .unwrap()
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let new_hashed_dir = tiechui_session::session_dir(
+        &new_home,
+        &new_home
+            .join("worktrees")
+            .join("very-long-legacy-worktree-project-0123456789abcdef-0123456789abcdef")
+            .join("20261205-wt1-0123456789abcdef"),
+    )
+    .unwrap()
+    .file_name()
+    .unwrap()
+    .to_str()
+    .unwrap()
+    .to_owned();
+    assert_ne!(new_normal_dir, old_normal_dir);
+    assert_ne!(new_hashed_dir, old_hashed_dir);
+
+    let renames = parsed["session_dir_renames"].as_object().unwrap();
+    assert_eq!(
+        renames.get(&old_normal_dir).and_then(Value::as_str),
+        Some(new_normal_dir.as_str())
+    );
+    assert_eq!(
+        renames.get(&old_hashed_dir).and_then(Value::as_str),
+        Some(new_hashed_dir.as_str())
+    );
+    assert_eq!(parsed["worktrees"]["files_rewritten"].as_u64(), Some(1));
+    assert_eq!(parsed["worktrees"]["paths_rewritten"].as_u64(), Some(1));
+    assert_eq!(parsed["bot_groups"]["files_rewritten"].as_u64(), Some(0));
+    assert_eq!(parsed["bot_groups"]["paths_rewritten"].as_u64(), Some(0));
+    assert_eq!(parsed["sessions"]["dirs_renamed"].as_u64(), Some(2));
+    assert_eq!(parsed["sessions"]["files_rewritten"].as_u64(), Some(2));
+    assert_eq!(parsed["sessions"]["paths_rewritten"].as_u64(), Some(2));
+    assert_eq!(parsed["rewind"]["dirs_moved"].as_u64(), Some(0));
+    assert_eq!(parsed["rewind"]["files_rewritten"].as_u64(), Some(0));
+    assert_eq!(parsed["rewind"]["paths_rewritten"].as_u64(), Some(0));
+    assert_eq!(parsed["total_paths"].as_u64(), Some(3));
+    assert_eq!(parsed["total_dirs"].as_u64(), Some(2));
+
+    let snap_before_second = snapshot_tree(&new_home);
+    let out2 = run_chui_relocate_json(&new_home, &old_home);
+    assert_eq!(out2.status.code(), Some(0));
+    let parsed2: Value = serde_json::from_slice(&out2.stdout).unwrap();
+    assert_eq!(parsed2["total_paths"].as_u64(), Some(0));
+    assert_eq!(parsed2["total_dirs"].as_u64(), Some(0));
+    assert_eq!(parsed2["sessions"]["dirs_renamed"].as_u64(), Some(0));
+    assert_eq!(parsed2["worktrees"]["paths_rewritten"].as_u64(), Some(0));
+    assert_eq!(snap_before_second, snapshot_tree(&new_home));
+}

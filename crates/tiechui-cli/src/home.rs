@@ -1,9 +1,11 @@
 #[cfg(feature = "workspace")]
+use std::collections::BTreeMap;
+#[cfg(feature = "workspace")]
 use std::io::Write;
 #[cfg(feature = "workspace")]
 use std::path::{Path, PathBuf};
 
-use clap::{Arg, ArgMatches, Command};
+use clap::{Arg, ArgAction, ArgMatches, Command};
 
 #[cfg(feature = "workspace")]
 use tiechui_session::{
@@ -37,6 +39,12 @@ pub(crate) fn command() -> Command {
                         .help(
                             "Target Tiechui data directory (defaults to TIECHUI_HOME or ~/.tiechui)",
                         ),
+                )
+                .arg(
+                    Arg::new("json")
+                        .long("json")
+                        .action(ArgAction::SetTrue)
+                        .help("Emit structured JSON output"),
                 ),
         )
 }
@@ -74,6 +82,7 @@ fn resolve_cli_path(raw: &str, flag: &str) -> Result<PathBuf, String> {
 #[cfg(feature = "workspace")]
 struct HomeRelocateReport {
     target_home: PathBuf,
+    session_dir_renames: BTreeMap<String, String>,
     worktrees: FileRewriteStats,
     bot_groups: FileRewriteStats,
     sessions: SessionRelocateReport,
@@ -133,6 +142,7 @@ fn relocate_home(profile: &Path, from: &Path) -> Result<HomeRelocateReport, Stri
 
     Ok(HomeRelocateReport {
         target_home,
+        session_dir_renames: combined_renames,
         worktrees,
         bot_groups,
         sessions,
@@ -141,15 +151,41 @@ fn relocate_home(profile: &Path, from: &Path) -> Result<HomeRelocateReport, Stri
 }
 
 #[cfg(feature = "workspace")]
-fn run_relocate(args: &ArgMatches) -> Result<(), String> {
-    let profile = resolve_profile(args)?;
-    let from_raw = args
-        .get_one::<String>("from")
-        .ok_or("missing --from directory")?;
-    let from = resolve_cli_path(from_raw, "--from")?;
-    let report = relocate_home(&profile, &from)?;
+fn write_relocate_json(output: &mut impl Write, report: &HomeRelocateReport) -> Result<(), String> {
+    let payload = serde_json::json!({
+        "target_home": report.target_home.display().to_string(),
+        "session_dir_renames": &report.session_dir_renames,
+        "worktrees": {
+            "files_rewritten": report.worktrees.files_rewritten,
+            "paths_rewritten": report.worktrees.paths_rewritten,
+        },
+        "bot_groups": {
+            "files_rewritten": report.bot_groups.files_rewritten,
+            "paths_rewritten": report.bot_groups.paths_rewritten,
+        },
+        "sessions": {
+            "dirs_renamed": report.sessions.dirs_renamed,
+            "files_rewritten": report.sessions.files_rewritten,
+            "paths_rewritten": report.sessions.paths_rewritten,
+        },
+        "rewind": {
+            "dirs_moved": report.rewind.dirs_moved,
+            "files_rewritten": report.rewind.files_rewritten,
+            "paths_rewritten": report.rewind.paths_rewritten,
+        },
+        "total_paths": report.total_paths(),
+        "total_dirs": report.total_dirs(),
+    });
+    serde_json::to_writer(&mut *output, &payload).map_err(|e| e.to_string())?;
+    writeln!(output).map_err(|e| e.to_string())
+}
 
-    let mut output = std::io::stdout().lock();
+#[cfg(feature = "workspace")]
+fn write_relocate_text(
+    output: &mut impl Write,
+    from: &Path,
+    report: &HomeRelocateReport,
+) -> Result<(), String> {
     writeln!(
         output,
         "Relocated home: {} -> {}",
@@ -189,8 +225,23 @@ fn run_relocate(args: &ArgMatches) -> Result<(), String> {
         report.total_paths(),
         report.total_dirs()
     )
-    .map_err(|e| e.to_string())?;
-    Ok(())
+    .map_err(|e| e.to_string())
+}
+
+#[cfg(feature = "workspace")]
+fn run_relocate(args: &ArgMatches) -> Result<(), String> {
+    let profile = resolve_profile(args)?;
+    let from_raw = args
+        .get_one::<String>("from")
+        .ok_or("missing --from directory")?;
+    let from = resolve_cli_path(from_raw, "--from")?;
+    let report = relocate_home(&profile, &from)?;
+
+    let mut output = std::io::stdout().lock();
+    if args.get_flag("json") {
+        return write_relocate_json(&mut output, &report);
+    }
+    write_relocate_text(&mut output, &from, &report)
 }
 
 #[cfg(not(feature = "workspace"))]
