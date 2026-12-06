@@ -1554,7 +1554,9 @@ impl Server {
                 server_version: env!("CARGO_PKG_VERSION").into(),
             }));
         }
-        tiechui_config::private::create_dir_all(&self.home).map_err(internal)?;
+        if !self.home.exists() {
+            tiechui_config::private::create_dir_all(&self.home).map_err(internal)?;
+        }
         value(InitializeResult {
             protocol_version: server_protocol_version,
             min_compatible_version: server_min_compatible_version,
