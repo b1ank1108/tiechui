@@ -4,7 +4,7 @@ use std::cmp::Reverse;
 use std::ops::Range;
 
 use ratatui_core::text::{Line, Span};
-use tiechui_protocol::{CommandInfo, ModelInfo, ThinkingLevel};
+use tiechui_protocol::{CommandInfo, CommandKind, ModelInfo, ThinkingLevel};
 
 use crate::command_usage::CommandUsage;
 use crate::completion::{self, Row};
@@ -125,9 +125,41 @@ pub fn parse<'a>(commands: &'a [Command], text: &'a str) -> Option<(&'a Command,
         .map(|command| (command, arguments))
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Availability {
+    pub thinking: bool,
+    pub retry: bool,
+}
+
+impl Availability {
+    pub fn allows(&self, command: &Command) -> bool {
+        match command.action {
+            Action::Builtin(Builtin::Thinking) => self.thinking,
+            Action::Builtin(Builtin::Retry) => self.retry,
+            _ => true,
+        }
+    }
+}
+
+pub fn supports_thinking(levels: Option<&[ThinkingLevel]>) -> bool {
+    levels.is_some_and(|levels| levels.iter().any(|level| *level != ThinkingLevel::Off))
+}
+
 /// Prefix matches in catalog order, then other subsequence matches.
 pub fn search(commands: &[Command], query: &str) -> Vec<usize> {
     search_ranked(commands, query, &CommandUsage::default())
+}
+
+pub fn search_available(
+    commands: &[Command],
+    query: &str,
+    usage: &CommandUsage,
+    availability: Availability,
+) -> Vec<usize> {
+    search_ranked(commands, query, usage)
+        .into_iter()
+        .filter(|&index| availability.allows(&commands[index]))
+        .collect()
 }
 
 /// Ranks exact matches first, then prefix, subsequence, and description tiers,
@@ -174,16 +206,6 @@ pub struct ArgumentCompletion {
     pub range: Range<usize>,
     pub choices: Vec<ArgumentChoice>,
 }
-
-const DEFAULT_THINKING_LEVELS: [ThinkingLevel; 7] = [
-    ThinkingLevel::Off,
-    ThinkingLevel::Minimal,
-    ThinkingLevel::Low,
-    ThinkingLevel::Medium,
-    ThinkingLevel::High,
-    ThinkingLevel::Xhigh,
-    ThinkingLevel::Max,
-];
 
 fn static_argument_choices(command: &str) -> &'static [(&'static str, &'static str)] {
     match command {
@@ -311,9 +333,10 @@ fn resolve_argument_choices(
         return Vec::new();
     }
     if command == "thinking" {
-        let levels = thinking_levels
-            .filter(|levels| !levels.is_empty())
-            .unwrap_or(&DEFAULT_THINKING_LEVELS);
+        if !supports_thinking(thinking_levels) {
+            return Vec::new();
+        }
+        let levels = thinking_levels.unwrap_or(&[]);
         let items = levels.iter().map(|&level| {
             (
                 thinking_name(level).to_owned(),
@@ -443,9 +466,10 @@ pub fn popup(
                         .map_or(String::new(), |hint| format!(" [{hint}]"))
                 ),
                 description: command.info.description.clone(),
-                source: match command.action {
-                    Action::Builtin(_) => "built-in",
-                    Action::Module => "module",
+                source: match (command.info.kind, &command.action) {
+                    (CommandKind::Skill, _) => "skill",
+                    (CommandKind::Command, Action::Builtin(_)) => "built-in",
+                    (CommandKind::Command, Action::Module) => "module",
                 }
                 .into(),
                 indices: {
@@ -655,5 +679,104 @@ mod tests {
         assert_eq!(values("/thinking zzz"), None);
         assert_eq!(values("/goal edit something"), None);
         assert_eq!(values("/unknown a"), None);
+
+        assert_eq!(
+            argument_completion(
+                &commands,
+                "/thinking ",
+                "/thinking ".len(),
+                &models,
+                Some(&[ThinkingLevel::Off]),
+            ),
+            None
+        );
+        assert_eq!(
+            argument_completion(&commands, "/thinking ", "/thinking ".len(), &models, None),
+            None
+        );
+    }
+
+    #[test]
+    fn availability_gates_thinking_and_retry() {
+        let commands = catalog(&[]);
+        let usage = CommandUsage::default();
+        let names = |query, availability| {
+            search_available(&commands, query, &usage, availability)
+                .into_iter()
+                .map(|index| commands[index].info.name.as_str())
+                .collect::<Vec<_>>()
+        };
+
+        assert!(!supports_thinking(None));
+        assert!(!supports_thinking(Some(&[])));
+        assert!(!supports_thinking(Some(&[ThinkingLevel::Off])));
+        assert!(supports_thinking(Some(&[
+            ThinkingLevel::Off,
+            ThinkingLevel::High
+        ])));
+        assert!(supports_thinking(Some(&[ThinkingLevel::Low])));
+
+        let restricted = Availability {
+            thinking: false,
+            retry: false,
+        };
+        assert!(!names("", restricted).contains(&"thinking"));
+        assert!(!names("", restricted).contains(&"retry"));
+        assert!(names("think", restricted).is_empty());
+        assert!(names("retry", restricted).is_empty());
+
+        let enabled = Availability {
+            thinking: true,
+            retry: true,
+        };
+        assert!(names("think", enabled).contains(&"thinking"));
+        assert!(names("retry", enabled).contains(&"retry"));
+    }
+
+    #[test]
+    fn popup_labels_external_skills_from_command_kind() {
+        use crate::palette::ColorLevel;
+        let commands = catalog(&[
+            CommandInfo {
+                name: "review".into(),
+                description: "Review a PR".into(),
+                argument_hint: None,
+                kind: CommandKind::Skill,
+            },
+            module("status"),
+        ]);
+        let theme = Theme::fixture(ColorLevel::TrueColor, false);
+        let render_query = |query: &str| -> String {
+            let matches = search(&commands, query);
+            popup(&commands, &matches, 0, query, 80, 20, &theme)
+                .into_iter()
+                .map(|line| {
+                    line.spans
+                        .into_iter()
+                        .map(|span| span.content.into_owned())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let review_line = render_query("review")
+            .lines()
+            .find(|line| line.contains("/review"))
+            .expect("review line")
+            .to_owned();
+        assert!(review_line.contains("skill"), "{review_line}");
+        assert!(!review_line.contains("module"), "{review_line}");
+        let status_line = render_query("status")
+            .lines()
+            .find(|line| line.contains("/status "))
+            .expect("status line")
+            .to_owned();
+        assert!(status_line.contains("module"), "{status_line}");
+        let model_line = render_query("model")
+            .lines()
+            .find(|line| line.contains("/model"))
+            .expect("model line")
+            .to_owned();
+        assert!(model_line.contains("built-in"), "{model_line}");
     }
 }
