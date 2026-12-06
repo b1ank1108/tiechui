@@ -5,6 +5,7 @@ import base64
 import codecs
 import errno
 import fcntl
+import hashlib
 import http.server
 import json
 import os
@@ -1715,6 +1716,7 @@ def btw(f):
     s.command("MAIN_CONTEXT", "MAIN_RUNNING")
     s.command("/btw SIDE_QUESTION", "SIDE_PARTIAL")
     s.wait("── Side ──")
+    s.wait("ctrl+s share")
     s.check(len(f.mock.requests) == 2, "Side request missing")
     side = f.mock.requests[1]
     s.check(bool(side.get("tools")), "Side request is missing tools")
@@ -1723,7 +1725,7 @@ def btw(f):
     s.check("MAIN_CONTEXT" in system and "<main_instructions>" in system,
             "Side request lacks frozen main snapshot")
     s.draft("SIDE_DRAFT")
-    s.send("\x1f")
+    s.send(ESC + "[47;5u")
     s.wait("Side working · ctrl+/ for side")
     f.mock.replies[0].release.set()
     s.wait("MAIN_DONE")
@@ -1748,6 +1750,25 @@ def btw(f):
     s.check(all("Side conversation result" not in message_text(m) for m in f.mock.requests[0]["messages"]), "Sharing changed the in-flight main request")
     s.command("/btw", "Ask a follow-up question")
     s.check("SIDE_QUESTION" not in s.screen.text(), "Close retained side history")
+    s.check("ctrl+s share" in s.screen.text(), "Side footer missing ctrl+s share")
+    s.send(ESC)
+    s.wait("ctrl+/ for side", absent="── Side ──")
+    s.check("›" in s.screen.text(), "Idle empty Esc did not return to main prompt")
+    s.send("\x1f")
+    s.wait("Ask a follow-up question")
+    s.draft("/model fixture/beta")
+    s.send("\r")
+    s.wait("beta")
+    s.check("── Side ──" in s.screen.text(), "/model left the side panel")
+    s.check(len(f.mock.requests) == 3, "Side /model sent a request to the model")
+    s.draft("SIDE_KEEP ")
+    s.draft("SIDE_UNDO")
+    s.wait("SIDE_KEEP SIDE_UNDO")
+    s.send("\x1f")
+    s.wait("SIDE_KEEP", absent="SIDE_UNDO")
+    s.check("── Side ──" in s.screen.text(), "Legacy Ctrl+_ with non-empty draft left the side panel")
+    s.send("\x03")
+    s.wait("Ask a follow-up question")
     s.send("\x04")
     s.wait("›", absent="── Side ──")
     s.exit()
@@ -1785,7 +1806,7 @@ def btw_ask(f):
     f.mock.replies[0].release.set()
     s.wait("main needs input")
     s.check("SIDE_DRAFT" in s.screen.text() and "Choose a path" not in s.screen.text(), "Main Ask replaced the side view")
-    s.send("\x1f")
+    s.send(ESC + "[47;5u")
     s.wait("Choose a path")
     s.send("\r")
     s.wait("MAIN_RESUMED")
@@ -2381,6 +2402,107 @@ def exit_restore(f):
                  "Unexpected ?1007h emitted when initial ?1007 was %s" % label)
 
 
+def ux_polish(f):
+    os.chmod(f.home, 0o700)
+    s = f.start()
+    s.wait("›")
+
+    s.send(ESC)
+    s.pump(0.15)
+    s.check("esc again to rewind" not in s.screen.text(),
+            "Empty session showed rewind hint on Esc")
+
+    s.draft("/think")
+    s.wait("No matching commands")
+    s.check("/thinking" not in s.screen.text(),
+            "Non-reasoning model listed /thinking in / menu")
+    s.send("\x03")
+    s.wait("alpha", absent="No matching commands")
+
+    s.draft("/retry")
+    s.wait("No matching commands")
+    s.check("/retry " not in s.screen.text() and "Retry the failed request" not in s.screen.text(),
+            "Healthy session listed /retry in / menu")
+    s.send("\x03")
+    s.wait("alpha", absent="No matching commands")
+
+    s.draft("CTRL_C_RECOVER")
+    s.wait("CTRL_C_RECOVER")
+    s.send("\x03")
+    s.wait("alpha", absent="CTRL_C_RECOVER")
+    s.send("\x1f")
+    s.wait("CTRL_C_RECOVER")
+    s.send("\x03")
+    s.wait("alpha", absent="CTRL_C_RECOVER")
+
+    s.draft("!echo shell_recover")
+    s.wait("echo shell_recover")
+    s.send(ESC)
+    s.wait("alpha", absent="echo shell_recover")
+    s.send("\x1f")
+    s.wait("echo shell_recover")
+    s.send("\x03")
+    s.wait("alpha", absent="echo shell_recover")
+
+    s.draft("DOUBLE_ESC_RECOVER")
+    s.wait("DOUBLE_ESC_RECOVER")
+    s.send(ESC)
+    s.wait("esc again to clear input")
+    s.send(ESC)
+    s.wait("alpha", absent="DOUBLE_ESC_RECOVER")
+    s.send("\x1f")
+    s.wait("DOUBLE_ESC_RECOVER")
+    s.send("\x03")
+    s.wait("alpha", absent="DOUBLE_ESC_RECOVER")
+
+    before_hash = hashlib.sha256(f.config.read_bytes()).hexdigest()
+    s.command("/permissions", "Permissions")
+    s.check("workspace edits" in s.screen.text(),
+            "auto permission description omitted workspace edits")
+    s.send("3")
+    s.wait("Enable yolo mode?")
+    s.check(hashlib.sha256(f.config.read_bytes()).hexdigest() == before_hash,
+            "Selecting yolo wrote config.toml before confirmation")
+    s.send(ESC)
+    s.wait("alpha", absent="Enable yolo mode?")
+    s.check(hashlib.sha256(f.config.read_bytes()).hexdigest() == before_hash,
+            "Cancelling yolo confirmation modified config.toml")
+
+    s.command("/permissions", "Permissions")
+    s.send("3")
+    s.wait("Enable yolo mode?")
+    s.send("1")
+    s.wait("⏵⏵ yolo")
+    s.wait_until(lambda: 'mode = "yolo"' in f.config.read_text(encoding="utf-8"),
+                 'config.toml permissions.mode = "yolo"')
+    s.exit()
+
+
+def project_agent_confirm(f):
+    os.chmod(f.home, 0o700)
+    agents = f.cwd / ".agents" / "agents"
+    agents.mkdir(parents=True)
+    (agents / "reviewer.md").write_text(
+        "---\nname: reviewer\ndescription: Review repo changes\n---\nReview the workspace.\n",
+        encoding="utf-8",
+    )
+    f.cli("trust", "--cwd", str(f.cwd), "deny")
+    s = f.start("--yolo")
+    s.wait("⏵⏵ yolo")
+    s.command("run project reviewer", "Project agents")
+    s.wait("1. Run")
+    s.wait("2. Cancel")
+    screen = s.screen.text()
+    s.check("Other" not in screen, "Project agent confirmation showed Other choice")
+    s.check("add note" not in screen, "Project agent confirmation showed add note hint")
+    s.send("3")
+    s.pump(0.15)
+    s.check("Project agents" in s.screen.text(), "Digit 3 dismissed fixed-option confirmation")
+    s.send("2")
+    s.wait("AGENT_CANCELLED")
+    s.exit()
+
+
 CASES = {
     "fullscreen": (fullscreen, lambda: [Reply("\n".join("FULL_ROW_%02d" % n for n in range(70)) + "\nFULL_HOLD", hold=True, tail=" FULL_DONE")]),
     "inline": (inline, lambda: [Reply("INLINE_DONE")]),
@@ -2491,6 +2613,11 @@ CASES = {
         Reply("YOLO_DONE"),
     ]),
     "statusline": (statusline, lambda: [Reply("USAGE_DONE", usage=1000)]),
+    "ux-polish": (ux_polish, lambda: []),
+    "project-agent-confirm": (project_agent_confirm, lambda: [
+        Reply(tools=[("subagent", {"task": "check repo", "agent": "reviewer", "agentScope": "project"})]),
+        Reply("AGENT_CANCELLED"),
+    ]),
 }
 
 
