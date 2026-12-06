@@ -75,7 +75,15 @@ fn panel_snapshots_at_both_widths_and_palettes() {
 #[test]
 fn modal_keys_draft_busy_and_close_are_isolated() {
     let mut panel = Panel::new(view());
+    assert!(plain(&render(&mut panel, 80, 20, false)).contains("ctrl+s share"));
+    assert!(plain(&render(&mut panel, 40, 20, false)).contains("ctrl+s share"));
     panel.paste("draft");
+    panel.view.busy = false;
+    assert!(matches!(
+        key(&mut panel, KeyCode::Esc, KeyModifiers::NONE),
+        Outcome::Open
+    ));
+    assert!(plain(&render(&mut panel, 80, 20, false)).contains("draft"));
     panel.view.busy = true;
     assert!(matches!(
         key(&mut panel, KeyCode::Enter, KeyModifiers::NONE),
@@ -100,6 +108,11 @@ fn modal_keys_draft_busy_and_close_are_isolated() {
         Outcome::Action(BtwAction::Stop)
     ));
     key(&mut panel, KeyCode::Char('c'), KeyModifiers::CONTROL);
+    panel.view.busy = false;
+    assert!(matches!(
+        key(&mut panel, KeyCode::Esc, KeyModifiers::NONE),
+        Outcome::Switch
+    ));
     assert!(matches!(
         panel.key(
             KeyEvent::new_with_kind(
@@ -251,8 +264,11 @@ fn main_approval_waits_behind_panel_and_switch_preserves_draft() {
     app.event(event(EventKind::ApprovalResolved {
         approval_id: ApprovalId("ask".into()),
     }));
+    app.key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::CONTROL));
+    assert!(plain(&app.pager_frame(24).unwrap()).contains("SIDE_DRAFT"));
+    app.key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::CONTROL));
+    assert!(app.pager_frame(24).is_none());
     for code in [
-        KeyCode::Char('/'),
         KeyCode::Char('7'),
         KeyCode::Char('_'),
         KeyCode::Char('\x1f'),
@@ -260,7 +276,16 @@ fn main_approval_waits_behind_panel_and_switch_preserves_draft() {
         app.key(KeyEvent::new(code, KeyModifiers::CONTROL));
         assert!(plain(&app.pager_frame(24).unwrap()).contains("SIDE_DRAFT"));
         app.key(KeyEvent::new(code, KeyModifiers::CONTROL));
+        let frame = plain(&app.pager_frame(24).unwrap());
+        assert!(
+            !frame.contains("SIDE_DRAFT"),
+            "legacy {code:?} with non-empty draft must undo inside side panel"
+        );
+        app.key(KeyEvent::new(code, KeyModifiers::CONTROL));
         assert!(app.pager_frame(24).is_none());
+        app.key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::CONTROL));
+        app.paste("SIDE_DRAFT");
+        app.key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::CONTROL));
     }
     app.key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::CONTROL));
     app.event(event(EventKind::ApprovalRequested {
@@ -370,4 +395,127 @@ fn thinking_control_row_flips_one_reply_and_ctrl_t_resets_all() {
         };
         assert_eq!(narrow[row].spans[1].style, style, "narrow column {column}");
     }
+}
+
+fn ops(app: &mut App) -> Vec<Op> {
+    app.take_submissions().into_iter().map(|s| s.op).collect()
+}
+
+fn app_with_side() -> App {
+    let mut app = App::new(
+        Theme::fixture(ColorLevel::TrueColor, false),
+        80,
+        Options::default(),
+    );
+    app.event(event(EventKind::ThreadStarted {
+        thread: Thread {
+            id: ThreadId("main".into()),
+            epoch: SessionEpoch(0),
+            turns: vec![],
+        },
+        replay: false,
+    }));
+    app.event(event(EventKind::Extension {
+        name: BTW_EVENT.into(),
+        data: serde_json::to_value(BtwEvent::Update {
+            view: view(),
+            open: true,
+        })
+        .expect("serialize btw update"),
+    }));
+    app
+}
+
+#[test]
+fn side_panel_model_command_esc_and_legacy_undo_stay_isolated() {
+    let mut app = app_with_side();
+    let _ = ops(&mut app);
+
+    app.paste("/model fixture/beta");
+    app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(
+        ops(&mut app),
+        vec![Op::RunCommand {
+            name: "btw".into(),
+            arguments: "model fixture/beta".into(),
+        }]
+    );
+    assert!(app.pager_frame(24).is_some());
+
+    app.paste("/model invalid");
+    app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(ops(&mut app).is_empty());
+    let screen = plain(&app.pager_frame(24).unwrap());
+    assert!(screen.contains("Usage: /model <provider>/<id>"));
+    app.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+
+    app.paste("first ");
+    for key in [
+        KeyEvent::new(KeyCode::Char('-'), KeyModifiers::CONTROL),
+        KeyEvent::new(KeyCode::Char('_'), KeyModifiers::CONTROL),
+        KeyEvent::new(KeyCode::Char('7'), KeyModifiers::CONTROL),
+        KeyEvent::new(KeyCode::Char('\x1f'), KeyModifiers::NONE),
+    ] {
+        app.paste("second");
+        app.key(key);
+        let screen = plain(&app.pager_frame(24).unwrap());
+        assert!(
+            screen.contains("first") && !screen.contains("second"),
+            "{key:?}"
+        );
+    }
+    app.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.pager_frame(24).is_none());
+
+    app.paste("main1 ");
+    for key in [
+        KeyEvent::new(KeyCode::Char('_'), KeyModifiers::CONTROL),
+        KeyEvent::new(KeyCode::Char('7'), KeyModifiers::CONTROL),
+        KeyEvent::new(KeyCode::Char('\x1f'), KeyModifiers::CONTROL),
+        KeyEvent::new(KeyCode::Char('\x1f'), KeyModifiers::NONE),
+    ] {
+        app.paste("main2");
+        app.key(key);
+        assert!(
+            app.pager_frame(24).is_none(),
+            "{key:?} switched out of main"
+        );
+        let live = plain(&app.live().0);
+        assert!(live.contains("main1") && !live.contains("main2"), "{key:?}");
+    }
+    app.key(KeyEvent::new(
+        KeyCode::Char('7'),
+        KeyModifiers::CONTROL | KeyModifiers::ALT,
+    ));
+    assert!(app.pager_frame(24).is_none());
+    assert!(plain(&app.live().0).contains("main1 main2"));
+
+    app.key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::CONTROL));
+    assert!(app.pager_frame(24).is_some());
+
+    app.paste("/model");
+    app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(
+        ops(&mut app),
+        vec![Op::RunCommand {
+            name: "btw".into(),
+            arguments: "model".into(),
+        }]
+    );
+    assert!(app.pager_frame(24).is_none());
+}
+
+#[test]
+fn side_panel_model_command_rejected_while_busy() {
+    let mut panel = Panel::new(view());
+    panel.view.busy = true;
+    panel.paste("/model fixture/beta");
+    assert!(matches!(
+        key(&mut panel, KeyCode::Enter, KeyModifiers::NONE),
+        Outcome::Open
+    ));
+    let screen = plain(&render(&mut panel, 80, 24, false));
+    assert!(screen.contains("Stop the side reply before changing its model."));
+    assert!(screen.contains("/model fixture/beta"));
 }

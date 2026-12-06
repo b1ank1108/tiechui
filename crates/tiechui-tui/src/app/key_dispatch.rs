@@ -140,7 +140,7 @@ const PANEL_RULES: [PanelRule; 10] = [
 
 type ComposerEdit = fn(&mut Composer);
 
-const CTRL_EDIT_BINDINGS: [(char, ComposerEdit); 12] = [
+const CTRL_EDIT_BINDINGS: [(char, ComposerEdit); 13] = [
     ('a', Composer::home),
     ('e', Composer::end),
     ('b', Composer::left),
@@ -154,6 +154,7 @@ const CTRL_EDIT_BINDINGS: [(char, ComposerEdit); 12] = [
     ('-', Composer::undo),
     ('_', Composer::undo),
     ('7', Composer::undo),
+    ('\x1f', Composer::undo),
 ];
 
 impl PanelSlot {
@@ -470,6 +471,19 @@ impl App {
                     });
                 }
             }
+            crate::btw::Outcome::Model(spec) => {
+                let arguments = match spec {
+                    Some(spec) => format!("model {spec}"),
+                    None => {
+                        self.side_visible = false;
+                        "model".into()
+                    }
+                };
+                self.send(Op::RunCommand {
+                    name: "btw".into(),
+                    arguments,
+                });
+            }
         }
         Exit::Running
     }
@@ -593,7 +607,7 @@ impl App {
         {
             return KeyRoute::Handled(Exit::Running);
         }
-        if self.side.is_some() && crate::btw::switch_key(key) {
+        if self.side.is_some() && crate::btw::switch_key(key, self.composer.is_empty()) {
             self.flush_and_clear_paste_burst();
             self.side_visible = true;
             return KeyRoute::Handled(Exit::Running);
@@ -858,6 +872,10 @@ impl App {
         }
         if modifiers.contains(KeyModifiers::ALT) {
             self.dispatch_alt_char(ch, modifiers.contains(KeyModifiers::SHIFT));
+            return None;
+        }
+        if ch == '\x1f' {
+            self.composer.undo();
             return None;
         }
         if ch == '?' && self.composer.is_empty() {

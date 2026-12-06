@@ -26,7 +26,7 @@ expression: "snapshots.join(\"\\n\\n\")"
 [fg#a99ccf]────────────────────────────────────────
 [-]  [fg#9aa0aa]side-model[fg#666c77] (high)[-]     [fg#9aa0aa]99% left[fg#666c77] / 10k
 [-]  [fg#d6b07a]main needs input
-[-]  [fg#9aa0aa]ctrl+/[fg#666c77] switch · [fg#9aa0aa]ctrl+c[fg#666c77] close
+[-]  [fg#9aa0aa]ctrl+/[fg#666c77] switch · [fg#9aa0aa]ctrl+s[fg#666c77] share · [fg#9aa0aa]ctrl+c[fg#9aa0aa]…
 
 80 columns / dark
 
@@ -52,7 +52,7 @@ expression: "snapshots.join(\"\\n\\n\")"
 [-]› [fg#666c77]Ask a follow-up question
 [fg#a99ccf]────────────────────────────────────────────────────────────────────────────────
 [-]  [fg#9aa0aa]side-model[fg#666c77] (high) · [fg#9aa0aa]/project[-]                                  [fg#9aa0aa]99% left[fg#666c77] / 10k
-[-]  [fg#d6b07a]main needs input[fg#666c77] · [fg#9aa0aa]ctrl+/[fg#666c77] switch · [fg#9aa0aa]ctrl+c[fg#666c77] close
+[-]  [fg#d6b07a]main needs input[fg#666c77] · [fg#9aa0aa]ctrl+/[fg#666c77] switch · [fg#9aa0aa]ctrl+s[fg#666c77] share · [fg#9aa0aa]ctrl+c[fg#666c77] close
 
 40 columns / light
 
@@ -78,7 +78,7 @@ expression: "snapshots.join(\"\\n\\n\")"
 [fg#7a68a8]────────────────────────────────────────
 [-]  [fg#5f6672]side-model[fg#9aa1ac] (high)[-]     [fg#5f6672]99% left[fg#9aa1ac] / 10k
 [-]  [fg#a87a2f]main needs input
-[-]  [fg#5f6672]ctrl+/[fg#9aa1ac] switch · [fg#5f6672]ctrl+c[fg#9aa1ac] close
+[-]  [fg#5f6672]ctrl+/[fg#9aa1ac] switch · [fg#5f6672]ctrl+s[fg#9aa1ac] share · [fg#5f6672]ctrl+c[fg#5f6672]…
 
 80 columns / light
 
@@ -104,4 +104,4 @@ expression: "snapshots.join(\"\\n\\n\")"
 [-]› [fg#9aa1ac]Ask a follow-up question
 [fg#7a68a8]────────────────────────────────────────────────────────────────────────────────
 [-]  [fg#5f6672]side-model[fg#9aa1ac] (high) · [fg#5f6672]/project[-]                                  [fg#5f6672]99% left[fg#9aa1ac] / 10k
-[-]  [fg#a87a2f]main needs input[fg#9aa1ac] · [fg#5f6672]ctrl+/[fg#9aa1ac] switch · [fg#5f6672]ctrl+c[fg#9aa1ac] close
+[-]  [fg#a87a2f]main needs input[fg#9aa1ac] · [fg#5f6672]ctrl+/[fg#9aa1ac] switch · [fg#5f6672]ctrl+s[fg#9aa1ac] share · [fg#5f6672]ctrl+c[fg#9aa1ac] close

@@ -25,12 +25,18 @@ pub enum Outcome {
     Open,
     Switch,
     Action(BtwAction),
+    Model(Option<String>),
     Save(StatusLineConfig),
 }
-pub fn switch_key(key: KeyEvent) -> bool {
-    key.modifiers.contains(KeyModifiers::CONTROL)
-        && matches!(key.code, KeyCode::Char('/' | '7' | '_'))
-        || key.code == KeyCode::Char('\x1f')
+pub fn switch_key(key: KeyEvent, draft_empty: bool) -> bool {
+    let ctrl_only =
+        key.modifiers.contains(KeyModifiers::CONTROL) && !key.modifiers.contains(KeyModifiers::ALT);
+    match key.code {
+        KeyCode::Char('/') => ctrl_only,
+        KeyCode::Char('7' | '_') => ctrl_only && draft_empty,
+        KeyCode::Char('\x1f') => !key.modifiers.contains(KeyModifiers::ALT) && draft_empty,
+        _ => false,
+    }
 }
 
 pub struct Panel {
@@ -191,7 +197,7 @@ impl Panel {
             self.help = false;
             return Outcome::Open;
         }
-        if switch_key(key) {
+        if switch_key(key, self.composer.is_empty()) {
             return Outcome::Switch;
         }
         let c = &mut self.composer;
@@ -209,6 +215,7 @@ impl Panel {
             }
             KeyCode::Char('o') if control => self.full = Some(Pager::default()),
             KeyCode::Esc if self.view.busy => return Outcome::Action(BtwAction::Stop),
+            KeyCode::Esc if c.is_empty() => return Outcome::Switch,
             KeyCode::PageUp | KeyCode::PageDown => {
                 self.scroll.key(key);
             }
@@ -217,14 +224,20 @@ impl Panel {
             }
             KeyCode::Enter if !shift && !alt => {
                 let (text, images) = c.submission_without_image_labels();
-                if text.trim() == "/statusline" {
+                let trimmed = text.trim();
+                if trimmed == "/statusline" {
                     c.clear();
                     self.picker = Some(StatusPicker::new(config));
-                } else if text.trim() == "/btw" || text.trim().starts_with("/btw ") {
+                } else if let Some(rest) = trimmed
+                    .strip_prefix("/model")
+                    .filter(|r| r.is_empty() || r.starts_with(char::is_whitespace))
+                {
+                    return self.handle_model_command(rest);
+                } else if trimmed == "/btw" || trimmed.starts_with("/btw ") {
                     self.error = Some("A side conversation is already open. Type a follow-up here, or press ctrl + / to return to main.".into());
                 } else if self.view.busy {
                     self.error = Some("Side reply is still running. Wait for it or press Esc in the side panel before sending another question.".into());
-                } else if !text.trim().is_empty() || !images.is_empty() {
+                } else if !trimmed.is_empty() || !images.is_empty() {
                     c.clear();
                     self.error = None;
                     self.history = None;
@@ -260,7 +273,8 @@ impl Panel {
             KeyCode::Char('k') if control => c.delete_to_line_end(),
             KeyCode::Char('y') if control => c.yank(),
             KeyCode::Char('j') if control => c.newline(),
-            KeyCode::Char('-') if control => c.undo(),
+            KeyCode::Char('-' | '_' | '7') if control && !alt => c.undo(),
+            KeyCode::Char('\x1f') if !alt => c.undo(),
             KeyCode::Char('b') if alt => c.word_backward(),
             KeyCode::Char('f') if alt => c.word_forward(),
             KeyCode::Char('d') if alt => c.delete_word_forward(),
@@ -303,6 +317,33 @@ impl Panel {
             _ => {}
         }
         Outcome::Open
+    }
+
+    fn handle_model_command(&mut self, rest: &str) -> Outcome {
+        if self.view.busy {
+            self.error = Some("Stop the side reply before changing its model.".into());
+            return Outcome::Open;
+        }
+        let spec = rest.trim();
+        if spec.is_empty() {
+            self.composer.clear();
+            self.error = None;
+            self.history = None;
+            return Outcome::Model(None);
+        }
+        let valid = !spec.contains(char::is_whitespace)
+            && spec
+                .split_once('/')
+                .is_some_and(|(p, m)| !p.is_empty() && !m.is_empty());
+        if valid {
+            self.composer.clear();
+            self.error = None;
+            self.history = None;
+            Outcome::Model(Some(spec.into()))
+        } else {
+            self.error = Some("Usage: /model <provider>/<id> (or /model to choose).".into());
+            Outcome::Open
+        }
     }
     pub fn render(
         &mut self,
@@ -415,7 +456,7 @@ impl Panel {
             for text in [
                 "enter / ctrl+enter send · shift+enter newline",
                 "ctrl+t thinking · ctrl+o transcript · ctrl+s share",
-                "/statusline configure footer · alt+s stash draft · esc close shortcuts",
+                "/model switch model · /statusline configure footer · alt+s stash · esc back",
             ] {
                 footer.extend(wrap::wrap(
                     &[Span::styled(text, theme.dim)],
@@ -429,6 +470,8 @@ impl Panel {
         let keys = [
             Span::styled("ctrl+/", theme.secondary),
             Span::styled(" switch · ", theme.dim),
+            Span::styled("ctrl+s", theme.secondary),
+            Span::styled(" share · ", theme.dim),
             Span::styled("ctrl+c", theme.secondary),
             Span::styled(" close", theme.dim),
         ];
