@@ -1032,7 +1032,7 @@ impl App {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
@@ -1041,7 +1041,7 @@ mod tests {
     use crate::theme::Theme;
     use tiechui_protocol::*;
 
-    fn test_app() -> App {
+    pub(in crate::app) fn test_app() -> App {
         let mut app = App::new(
             Theme::fixture(ColorLevel::TrueColor, false),
             80,

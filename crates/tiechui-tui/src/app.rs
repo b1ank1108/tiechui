@@ -3813,31 +3813,9 @@ impl App {
 
 #[cfg(test)]
 mod command_gating_tests {
+    use super::key_dispatch::tests::test_app as sample_app;
     use super::*;
-    use crate::palette::ColorLevel;
-    use tiechui_protocol::{CommandInfo, CommandKind, Thread};
-
-    fn sample_app() -> App {
-        let mut app = App::new(
-            Theme::fixture(ColorLevel::TrueColor, false),
-            80,
-            Options::default(),
-        );
-        app.event(Event {
-            submission_id: None,
-            thread_id: ThreadId("t1".into()),
-            epoch: SessionEpoch(0),
-            event: EventKind::ThreadStarted {
-                thread: Thread {
-                    id: ThreadId("t1".into()),
-                    epoch: SessionEpoch(0),
-                    turns: vec![],
-                },
-                replay: false,
-            },
-        });
-        app
-    }
+    use tiechui_protocol::{CommandInfo, CommandKind};
 
     fn set_model(app: &mut App, levels: Vec<ThinkingLevel>) {
         app.event(Event {
@@ -3999,6 +3977,20 @@ mod command_gating_tests {
         assert_eq!(app.take_permission_mode_save().as_deref(), Some("yolo"));
     }
 
+    fn assert_double_esc_undo(app: &mut App, text: &str) {
+        app.composer.clear();
+        app.paste(text);
+        let now = Instant::now();
+        app.key_at(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), now);
+        app.key_at(
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            now + Duration::from_millis(50),
+        );
+        assert!(app.composer.is_empty());
+        app.key(KeyEvent::new(KeyCode::Char('-'), KeyModifiers::CONTROL));
+        assert_eq!(app.composer.text(), text);
+    }
+
     #[test]
     fn composer_discard_can_be_undone_after_ctrl_c_shell_esc_and_double_esc() {
         let mut app = sample_app();
@@ -4015,17 +4007,7 @@ mod command_gating_tests {
         app.key(KeyEvent::new(KeyCode::Char('-'), KeyModifiers::CONTROL));
         assert_eq!(app.composer.text(), "!echo hello");
 
-        app.composer.clear();
-        app.paste("double esc plain");
-        let now = Instant::now();
-        app.key_at(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), now);
-        app.key_at(
-            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
-            now + Duration::from_millis(50),
-        );
-        assert!(app.composer.is_empty());
-        app.key(KeyEvent::new(KeyCode::Char('-'), KeyModifiers::CONTROL));
-        assert_eq!(app.composer.text(), "double esc plain");
+        assert_double_esc_undo(&mut app, "double esc plain");
 
         app.event(Event {
             submission_id: None,
@@ -4040,15 +4022,6 @@ mod command_gating_tests {
                 }],
             },
         });
-        app.composer.clear();
-        app.paste("double esc rewind");
-        app.key_at(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), now);
-        app.key_at(
-            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
-            now + Duration::from_millis(50),
-        );
-        assert!(app.composer.is_empty());
-        app.key(KeyEvent::new(KeyCode::Char('-'), KeyModifiers::CONTROL));
-        assert_eq!(app.composer.text(), "double esc rewind");
+        assert_double_esc_undo(&mut app, "double esc rewind");
     }
 }
