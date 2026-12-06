@@ -370,8 +370,8 @@ async fn resolve_locations(
 ) -> Result<(PathBuf, PathBuf, ConfigPaths, PathBuf), Failure> {
     match open {
         Open::Args => {
-            let opts = options.clone();
-            tokio::task::spawn_blocking(move || locations(&opts))
+            let (opts, resume_cancel) = (options.clone(), cancel.clone());
+            tokio::task::spawn_blocking(move || resolve_args_locations(&opts, &resume_cancel))
                 .await
                 .map_err(runtime_error)?
         }
@@ -393,6 +393,28 @@ async fn resolve_locations(
             .await
             .map_err(runtime_error)?
         }
+    }
+}
+
+fn resolve_args_locations(
+    options: &Options,
+    cancel: &CancellationToken,
+) -> Result<(PathBuf, PathBuf, ConfigPaths, PathBuf), Failure> {
+    let (given, cwd, paths, home) = locations(options)?;
+    let Some(id) = options.resume.as_deref().filter(|id| !id.is_empty()) else {
+        return Ok((given, cwd, paths, home));
+    };
+    let session = find_resume_session(&home, &cwd, id, cancel)?;
+    if same_dir(&session.header.cwd, &cwd) {
+        return Ok((given, cwd, paths, home));
+    }
+    locations_with_home(session.header.cwd, options.home.as_deref())
+}
+
+fn same_dir(left: &Path, right: &Path) -> bool {
+    match (left.canonicalize(), right.canonicalize()) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => left == right,
     }
 }
 
@@ -1263,6 +1285,52 @@ fn permission_mode_str(mode: PermissionMode) -> &'static str {
     }
 }
 
+pub(crate) fn resume_scope_cwds(home: &Path, cwd: &Path) -> Vec<PathBuf> {
+    #[cfg(feature = "workspace")]
+    {
+        let mut cwds = vec![cwd.to_path_buf()];
+        cwds.extend(
+            tiechui_workspace::project_worktree_paths(home, cwd)
+                .into_iter()
+                .filter(|path| !tiechui_workspace::is_under_bots_root(home, path)),
+        );
+        cwds
+    }
+    #[cfg(not(feature = "workspace"))]
+    {
+        let _ = home;
+        vec![cwd.to_path_buf()]
+    }
+}
+
+pub(crate) fn is_non_bot_session_cwd(home: &Path, cwd: &Path) -> bool {
+    #[cfg(feature = "workspace")]
+    {
+        !tiechui_workspace::is_under_bots_root(home, cwd)
+    }
+    #[cfg(not(feature = "workspace"))]
+    {
+        let _ = (home, cwd);
+        true
+    }
+}
+
+fn find_resume_session(
+    home: &Path,
+    cwd: &Path,
+    id: &str,
+    cancel: &CancellationToken,
+) -> Result<tiechui_session::SessionInfo, Failure> {
+    let cwds = resume_scope_cwds(home, cwd);
+    let sessions = tiechui_session::list_in(home, &cwds, cancel).map_err(runtime_error)?;
+    sessions
+        .sessions
+        .into_iter()
+        .filter(|session| is_non_bot_session_cwd(home, &session.header.cwd))
+        .find(|session| session.header.id == id)
+        .ok_or_else(|| config_error(format!("unknown session {id} for {}", cwd.display())))
+}
+
 fn load_session_store(
     home: &Path,
     cwd: &Path,
@@ -1275,12 +1343,7 @@ fn load_session_store(
         return SessionStore::open(path, cancel).map_err(runtime_error);
     }
     if let Some(id) = resume {
-        let sessions = tiechui_session::list(home, cwd, cancel).map_err(runtime_error)?;
-        let session = sessions
-            .sessions
-            .into_iter()
-            .find(|session| session.header.id == id)
-            .ok_or_else(|| config_error(format!("unknown session {id} for {}", cwd.display())))?;
+        let session = find_resume_session(home, cwd, id, cancel)?;
         return SessionStore::open(&session.path, cancel).map_err(runtime_error);
     }
     SessionStore::create(home, session_cwd, cancel).map_err(runtime_error)
@@ -1670,5 +1733,141 @@ time.sleep(60)
             token
         };
         assert!(!token.is_cancelled());
+    }
+}
+
+#[cfg(all(test, feature = "workspace"))]
+pub(crate) mod resume_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use std::fs;
+
+    use super::*;
+
+    pub(crate) struct ResumeFixture {
+        _temp: tempfile::TempDir,
+        pub(crate) home: PathBuf,
+        pub(crate) project: PathBuf,
+        pub(crate) other: PathBuf,
+        pub(crate) bot_dir: PathBuf,
+        pub(crate) wt_path: PathBuf,
+    }
+
+    impl ResumeFixture {
+        pub(crate) fn new() -> Self {
+            let temp = tempfile::tempdir().unwrap();
+            let home = temp.path().join("home");
+            let project = temp.path().join("project");
+            let other = temp.path().join("other");
+            let bot_dir = home.join("bots").join("helper");
+            for dir in [&home, &project, &other, &bot_dir] {
+                fs::create_dir_all(dir).unwrap();
+            }
+            let run_git = |args: &[&str]| {
+                let out = std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(&project)
+                    .env("GIT_AUTHOR_NAME", "test")
+                    .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                    .env("GIT_COMMITTER_NAME", "test")
+                    .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "git {args:?} failed");
+            };
+            run_git(&["init", "-q", "-b", "main"]);
+            fs::write(project.join("README.md"), "hello\n").unwrap();
+            run_git(&["add", "README.md"]);
+            run_git(&["commit", "-q", "-m", "init"]);
+            let wt = tiechui_workspace::create_worktree_with_env(
+                &home,
+                &project,
+                None,
+                &BTreeMap::new(),
+            )
+            .unwrap();
+            Self {
+                _temp: temp,
+                home,
+                project,
+                other,
+                bot_dir,
+                wt_path: PathBuf::from(&wt.path),
+            }
+        }
+    }
+
+    #[test]
+    fn resume_load_session_store_finds_managed_worktree_and_excludes_bots() {
+        let fx = ResumeFixture::new();
+        let cancel = CancellationToken::new();
+
+        let wt_id = SessionStore::create(&fx.home, &fx.wt_path, &cancel)
+            .unwrap()
+            .header()
+            .id
+            .clone();
+        let other_id = SessionStore::create(&fx.home, &fx.other, &cancel)
+            .unwrap()
+            .header()
+            .id
+            .clone();
+        let bot_id = SessionStore::create(&fx.home, &fx.bot_dir, &cancel)
+            .unwrap()
+            .header()
+            .id
+            .clone();
+
+        let opened = load_session_store(
+            &fx.home,
+            &fx.project,
+            &fx.project,
+            None,
+            Some(&wt_id),
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(opened.header().id, wt_id);
+        assert_eq!(
+            opened.header().cwd.canonicalize().unwrap(),
+            fx.wt_path.canonicalize().unwrap()
+        );
+        drop(opened);
+
+        let err = load_session_store(
+            &fx.home,
+            &fx.project,
+            &fx.project,
+            None,
+            Some(&other_id),
+            &cancel,
+        )
+        .unwrap_err();
+        assert_eq!(err.0, 2);
+
+        let err = load_session_store(
+            &fx.home,
+            &fx.bot_dir,
+            &fx.bot_dir,
+            None,
+            Some(&bot_id),
+            &cancel,
+        )
+        .unwrap_err();
+        assert_eq!(err.0, 2);
+
+        let options = Options {
+            home: Some(fx.home.clone()),
+            cwd: Some(fx.project.clone()),
+            resume: Some(wt_id),
+            ..Options::default()
+        };
+        let (resolved_given, resolved_cwd, _, _) =
+            resolve_args_locations(&options, &cancel).unwrap();
+        assert_eq!(
+            resolved_given.canonicalize().unwrap(),
+            fx.wt_path.canonicalize().unwrap()
+        );
+        assert_eq!(resolved_cwd, fx.wt_path.canonicalize().unwrap());
     }
 }

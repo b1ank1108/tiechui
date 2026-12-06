@@ -15,8 +15,8 @@ use tiechui_model::{Content, Message, Role, StopReason};
 use tokio_util::sync::CancellationToken;
 
 pub use browse::{
-    Part, Summary, preview, read_header, strip_pasted_text_envelopes, summaries, summaries_in,
-    summaries_in_without_text, summaries_without_text,
+    Part, Summary, list_in, preview, read_header, strip_pasted_text_envelopes, summaries,
+    summaries_in, summaries_in_without_text, summaries_without_text,
 };
 pub use entry::{
     Entry, EntryKind, FORMAT_VERSION, Header, ModelRef, PERMISSION_MODE_ENTRY,

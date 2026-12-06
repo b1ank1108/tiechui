@@ -16,8 +16,10 @@ use serde_json::Value;
 use tiechui_model::{Content, Role};
 use tokio_util::sync::CancellationToken;
 
-use crate::storage::session_dir_lenient;
-use crate::{EntryKind, FORMAT_VERSION, Header, Meta, SessionError, SessionStore, check_cancel};
+use crate::storage::{list_in as list_dir, session_dir_lenient};
+use crate::{
+    EntryKind, FORMAT_VERSION, Header, Meta, SessionError, SessionList, SessionStore, check_cancel,
+};
 
 const SUMMARY_CACHE_LIMIT: usize = 2048;
 const SUMMARY_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
@@ -116,6 +118,7 @@ fn entry_approx_bytes(path: &Path, summary: Option<&CachedSummary>) -> usize {
     };
     base + summary.header.id.len()
         + summary.header.cwd.as_os_str().len()
+        + summary.header.runtime.as_deref().map_or(0, str::len)
         + summary.first_message.len()
         + summary.text.as_deref().map_or(0, str::len)
 }
@@ -300,21 +303,52 @@ pub fn summaries_in_without_text(
     summaries_in_opts(home, cwds, cancel, false)
 }
 
-fn summaries_in_opts(
-    home: &Path,
-    cwds: &[PathBuf],
-    cancel: &CancellationToken,
-    include_text: bool,
-) -> Result<(Vec<Summary>, Vec<SessionError>), SessionError> {
+fn session_dirs_in(home: &Path, cwds: &[PathBuf]) -> Result<Vec<PathBuf>, SessionError> {
     let Some((first, rest)) = cwds.split_first() else {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok(Vec::new());
     };
     let mut dirs = BTreeSet::new();
     dirs.insert(crate::session_dir(home, first)?);
     for extra in rest {
         dirs.insert(session_dir_lenient(home, extra));
     }
-    let dirs: Vec<PathBuf> = dirs.into_iter().collect();
+    Ok(dirs.into_iter().collect())
+}
+
+/// Read only the first-line headers across multiple working directories.
+/// The first directory must exist; secondary directories (such as removed worktrees) are
+/// resolved best-effort and deduplicated by canonical session directory.
+pub fn list_in(
+    home: &Path,
+    cwds: &[PathBuf],
+    cancel: &CancellationToken,
+) -> Result<SessionList, SessionError> {
+    let dirs = session_dirs_in(home, cwds)?;
+    let mut result = SessionList::default();
+    for dir in dirs {
+        let part = list_dir(&dir, cancel)?;
+        result.sessions.extend(part.sessions);
+        result.diagnostics.extend(part.diagnostics);
+    }
+    result
+        .sessions
+        .sort_by(|left, right| left.path.cmp(&right.path));
+    result
+        .diagnostics
+        .sort_by(|left, right| left.path.cmp(&right.path));
+    Ok(result)
+}
+
+fn summaries_in_opts(
+    home: &Path,
+    cwds: &[PathBuf],
+    cancel: &CancellationToken,
+    include_text: bool,
+) -> Result<(Vec<Summary>, Vec<SessionError>), SessionError> {
+    let dirs = session_dirs_in(home, cwds)?;
+    if dirs.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
     summarize_dirs(home, &dirs, cancel, include_text)
 }
 
