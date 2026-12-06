@@ -3952,4 +3952,46 @@ mod command_gating_tests {
         assert!(row.contains("skill"), "{row}");
         assert!(!row.contains("module"), "{row}");
     }
+
+    #[test]
+    fn permissions_yolo_confirmation_delays_config_save_until_confirmed() {
+        let mut app = sample_app();
+        app.event(Event {
+            submission_id: None,
+            thread_id: ThreadId("t1".into()),
+            epoch: SessionEpoch(0),
+            event: EventKind::CommandsUpdated {
+                commands: vec![CommandInfo {
+                    name: "permissions".into(),
+                    description: "Switch mode".into(),
+                    argument_hint: None,
+                    kind: CommandKind::Command,
+                }],
+            },
+        });
+        type_text(&mut app, "/permissions");
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        app.key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE));
+        assert!(app.take_submissions().is_empty());
+        assert!(app.take_permission_mode_save().is_none());
+        assert!(live_text(&mut app).contains("Enable yolo mode?"));
+
+        app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.take_submissions().is_empty());
+        assert!(app.take_permission_mode_save().is_none());
+
+        type_text(&mut app, "/permissions");
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        app.key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE));
+        app.key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
+        let ops: Vec<_> = app.take_submissions().into_iter().map(|s| s.op).collect();
+        assert_eq!(
+            ops,
+            vec![Op::RunCommand {
+                name: "permissions".into(),
+                arguments: "yolo".into(),
+            }]
+        );
+        assert_eq!(app.take_permission_mode_save().as_deref(), Some("yolo"));
+    }
 }

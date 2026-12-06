@@ -211,7 +211,10 @@ fn static_argument_choices(command: &str) -> &'static [(&'static str, &'static s
     match command {
         "permissions" => &[
             ("rules", "Ask about anything the rules do not allow"),
-            ("auto", "The model reviews what the rules would ask about"),
+            (
+                "auto",
+                "Allow workspace edits; the model reviews other asks",
+            ),
             ("yolo", "Approve everything except explicit denies"),
             ("show", "Show effective rules and recent decisions"),
         ],
