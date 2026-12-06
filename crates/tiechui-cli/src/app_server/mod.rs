@@ -1554,6 +1554,9 @@ impl Server {
                 server_version: env!("CARGO_PKG_VERSION").into(),
             }));
         }
+        if !self.home.exists() {
+            tiechui_config::private::create_dir_all(&self.home).map_err(internal)?;
+        }
         value(InitializeResult {
             protocol_version: server_protocol_version,
             min_compatible_version: server_min_compatible_version,
@@ -4286,6 +4289,81 @@ pub(super) mod tests {
         assert_eq!(data.reason, ProtocolIncompatibleReason::ServerTooOld);
         assert_eq!(data.server_protocol_version, 3);
         assert_eq!(data.server_min_compatible_version, 2);
+
+        client.close().await;
+    }
+
+    #[tokio::test]
+    async fn initialize_creates_missing_home_privately_for_global_instructions_without_creating_missing_project_roots()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("nested").join("profile");
+        assert!(!home.exists());
+
+        let server = Server::new(home.clone());
+        let mut client = TestClient::new(server);
+
+        let incompatible = client
+            .call("initialize", json!({ "protocol_version": 0 }))
+            .await
+            .unwrap_err();
+        assert_eq!(incompatible["code"], PROTOCOL_INCOMPATIBLE_CODE);
+        assert!(!home.exists());
+
+        let init: InitializeResult = client
+            .call_ok("initialize", json!({ "protocol_version": 1 }))
+            .await;
+        assert_eq!(init.home, home.display().to_string());
+        assert!(home.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::symlink_metadata(&home)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777;
+            assert_eq!(
+                mode,
+                0o700,
+                "expected 0700 on {}, got {mode:04o}",
+                home.display()
+            );
+        }
+
+        #[cfg(feature = "workspace")]
+        {
+            let written: tiechui_protocol::workspace::WriteResult = client
+                .call_ok(
+                    "fs/write",
+                    json!({
+                        "root": home,
+                        "path": "AGENTS.md",
+                        "text": "# Global instructions\n",
+                    }),
+                )
+                .await;
+            assert!(!written.hash.is_empty());
+            assert_eq!(
+                std::fs::read_to_string(home.join("AGENTS.md")).unwrap(),
+                "# Global instructions\n"
+            );
+
+            let missing_project = dir.path().join("missing-project");
+            let err = client
+                .call(
+                    "fs/write",
+                    json!({
+                        "root": missing_project,
+                        "path": "README.md",
+                        "text": "hello\n",
+                    }),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err["code"], -32000);
+            assert!(!missing_project.exists());
+        }
 
         client.close().await;
     }

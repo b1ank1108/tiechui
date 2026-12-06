@@ -70,37 +70,35 @@ async fn bot_items_rpc_native_tools_cli_subagent_binding_conflict_and_wakeup_fal
     };
     tiechui_config::private::create_dir_all(&home).unwrap();
 
-    let tool_step_1 = sse_tool_calls(&[
-        (
-            "c1",
-            "bot_item_add",
-            json!({
-                "title": "重构认证中间件",
-                "done_means": "全量鉴权回归通过",
-                "status": "planned"
-            }),
-        ),
-        (
-            "c2",
-            "bot_item_add",
-            json!({
-                "title": "确认灰度策略",
-                "status": "needs_you",
-                "question": {
-                    "context": "请选择首轮流量比例",
-                    "questions": [{
-                        "prompt": "首轮灰度百分比？",
-                        "options": [
-                            { "label": "5%", "detail": "最稳妥" },
-                            { "label": "20%" }
-                        ],
-                        "recommended": 0,
-                        "multi": false
-                    }]
-                }
-            }),
-        ),
-    ]);
+    let tool_step_1a = sse_tool_calls(&[(
+        "c1",
+        "bot_item_add",
+        json!({
+            "title": "重构认证中间件",
+            "done_means": "全量鉴权回归通过",
+            "status": "planned"
+        }),
+    )]);
+    let tool_step_1b = sse_tool_calls(&[(
+        "c2",
+        "bot_item_add",
+        json!({
+            "title": "确认灰度策略",
+            "status": "needs_you",
+            "question": {
+                "context": "请选择首轮流量比例",
+                "questions": [{
+                    "prompt": "首轮灰度百分比？",
+                    "options": [
+                        { "label": "5%", "detail": "最稳妥" },
+                        { "label": "20%" }
+                    ],
+                    "recommended": 0,
+                    "multi": false
+                }]
+            }
+        }),
+    )]);
     let tool_step_2 = sse_tool_calls(&[(
         "c3",
         "subagent",
@@ -114,7 +112,8 @@ async fn bot_items_rpc_native_tools_cli_subagent_binding_conflict_and_wakeup_fal
     let (_mock, mut client) = setup_mock_server_and_client(
         &home,
         vec![
-            tool_step_1,
+            tool_step_1a,
+            tool_step_1b,
             tool_step_2,
             sse_chat("已建事项并派发后台子代理"),
             sse_chat("子代理统计完成"),
@@ -171,13 +170,16 @@ async fn bot_items_rpc_native_tools_cli_subagent_binding_conflict_and_wakeup_fal
         .call_ok("bots/items/list", json!({ "bot_id": bot.id }))
         .await;
     assert_eq!(listed.len(), 2);
-    let item1 = listed.iter().find(|i| i.number == 1).unwrap();
-    let item2 = listed.iter().find(|i| i.number == 2).unwrap();
+    let item1 = listed.iter().find(|i| i.title == "重构认证中间件").unwrap();
+    let item2 = listed.iter().find(|i| i.title == "确认灰度策略").unwrap();
+    assert_eq!(item1.number, 1);
+    assert_eq!(item2.number, 2);
     assert_eq!(item1.status, BotItemStatus::Working);
     assert_eq!(item1.links.len(), 1);
     assert_eq!(item2.status, BotItemStatus::NeedsYou);
     let q_v1 = item2.question.as_ref().unwrap().event_id.clone();
 
+    let _ = client.wait_turn_completed(&extra_snap.thread_id).await;
     let _: Value = client
         .call_ok(
             "session/close",
@@ -198,6 +200,7 @@ async fn bot_items_rpc_native_tools_cli_subagent_binding_conflict_and_wakeup_fal
         )
         .await;
     let _ = wait_items_changed(&mut client).await;
+    let _ = client.wait_turn_completed(&main_snap.thread_id).await;
     assert_eq!(after_plain.item.status, BotItemStatus::NeedsYou);
     assert_eq!(after_plain.item.question.as_ref().unwrap().event_id, q_v1);
 
@@ -236,7 +239,7 @@ async fn bot_items_rpc_native_tools_cli_subagent_binding_conflict_and_wakeup_fal
     assert_eq!(answered.item.status, BotItemStatus::Working);
     assert!(answered.item.question.is_none());
 
-    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    let _ = client.wait_turn_completed(&main_snap.thread_id).await;
     let refreshed_main: Snapshot = client
         .call_ok(
             "session/snapshot",
@@ -265,7 +268,7 @@ async fn bot_items_rpc_native_tools_cli_subagent_binding_conflict_and_wakeup_fal
     assert_eq!(canceled.item.status, BotItemStatus::Canceled);
     assert!(canceled.item.canceled_by_owner);
 
-    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    let _ = client.wait_turn_completed(&main_snap.thread_id).await;
     let _ = run_user_turn(&mut client, &main_snap.thread_id, "请尝试直接重开 #1").await;
     let item1_after: BotItemDetail = client
         .call_ok("bots/items/get", json!({ "bot_id": bot.id, "number": 1 }))

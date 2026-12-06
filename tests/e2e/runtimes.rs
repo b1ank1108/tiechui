@@ -114,6 +114,7 @@ fn stub(dir: &std::path::Path, name: &str, body: &str) {
     let path = dir.join(name);
     std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let _ = std::process::Command::new(&path).arg("--version").output();
 }
 
 fn runtime<'a>(list: &'a Value, id: &str) -> &'a Value {

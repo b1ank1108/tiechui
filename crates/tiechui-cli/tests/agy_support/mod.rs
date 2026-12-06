@@ -241,7 +241,7 @@ fn find_node() -> PathBuf {
 fn install_fake_agy(bin_dir: &Path, mjs_path: &Path) {
     let node = find_node();
     #[cfg(unix)]
-    {
+    let wrapper = {
         use std::os::unix::fs::PermissionsExt;
         let wrapper = bin_dir.join("agy");
         let script = format!(
@@ -251,9 +251,10 @@ fn install_fake_agy(bin_dir: &Path, mjs_path: &Path) {
         );
         std::fs::write(&wrapper, script).unwrap();
         std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+        wrapper
+    };
     #[cfg(windows)]
-    {
+    let wrapper = {
         let wrapper = bin_dir.join("agy.cmd");
         let script = format!(
             "@echo off\r\n\"{}\" \"{}\" %*\r\n",
@@ -261,7 +262,17 @@ fn install_fake_agy(bin_dir: &Path, mjs_path: &Path) {
             mjs_path.display()
         );
         std::fs::write(&wrapper, script).unwrap();
-    }
+        wrapper
+    };
+    let out = std::process::Command::new(&wrapper)
+        .arg("--version")
+        .env_remove("FAKE_AGY_SCENARIO")
+        .env_remove("FAKE_ACP_SCENARIO")
+        .env_remove("FAKE_AGY_LOG")
+        .env_remove("FAKE_ACP_LOG")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "warm fake agy failed: {out:?}");
 }
 
 pub fn snapshot(value: Value) -> Snapshot {
