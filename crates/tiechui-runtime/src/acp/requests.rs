@@ -312,6 +312,7 @@ pub fn interaction_permission_as_questions(params: &Value) -> Option<CustomAppro
                 question: prompt_text,
                 options: Some(q_options),
                 secret: false,
+                fixed_options: false,
             }],
         },
         respond: Box::new(move |decision| {
@@ -483,6 +484,7 @@ fn to_protocol_question(idx: usize, field: &FormQuestionField, message: &str) ->
         question: question_text,
         options,
         secret: false,
+        fixed_options: false,
     }
 }
 

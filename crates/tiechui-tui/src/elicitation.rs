@@ -162,8 +162,11 @@ impl Elicitation {
                     },
                 }
                 match key.code {
-                    KeyCode::PageUp => step = Some(false),
-                    KeyCode::PageDown => step = Some(true),
+                    KeyCode::PageUp | KeyCode::BackTab => step = Some(false),
+                    KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                        step = Some(false);
+                    }
+                    KeyCode::PageDown | KeyCode::Tab => step = Some(true),
                     KeyCode::Enter if *current + 1 < count => step = Some(true),
                     KeyCode::Enter => return self.submit(),
                     _ => {}
@@ -310,8 +313,8 @@ impl Elicitation {
                 }];
                 if fields.len() > 1 {
                     tips.push(match field.kind {
-                        Kind::Select { .. } => "←/→ to navigate fields",
-                        Kind::Text(_) => "ctrl+p / ctrl+n change field",
+                        Kind::Select { .. } => "tab/shift+tab or ←/→ to navigate fields",
+                        Kind::Text(_) => "tab/shift+tab or ctrl+p/n change field",
                     });
                 }
                 tips.push("esc to cancel");
@@ -416,4 +419,57 @@ fn field(id: &str, property: &Value, required: bool) -> Option<Field> {
         required,
         kind,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::palette::ColorLevel;
+    use serde_json::json;
+
+    fn rendered(form: &mut Elicitation) -> String {
+        let theme = Theme::fixture(ColorLevel::TrueColor, false);
+        form.render(80, 24, &theme)
+            .0
+            .into_iter()
+            .map(|line| {
+                line.spans
+                    .into_iter()
+                    .map(|span| span.content.into_owned())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn tab_and_shift_tab_navigate_multifield_forms() {
+        let request = json!({
+            "mode": "form",
+            "message": "Deploy config",
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "env": {"type": "string", "title": "Environment", "enum": ["dev", "prod"]},
+                    "owner": {"type": "string", "title": "Owner"},
+                    "note": {"type": "string", "title": "Note"}
+                },
+                "required": ["env", "owner"]
+            }
+        });
+        let mut form = Elicitation::new("deploy", &request);
+        assert!(rendered(&mut form).contains("1/3 · Environment"));
+
+        form.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert!(rendered(&mut form).contains("2/3 · Note"));
+
+        form.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert!(rendered(&mut form).contains("3/3 · Owner"));
+
+        form.key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
+        assert!(rendered(&mut form).contains("2/3 · Note"));
+
+        form.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT));
+        assert!(rendered(&mut form).contains("1/3 · Environment"));
+    }
 }

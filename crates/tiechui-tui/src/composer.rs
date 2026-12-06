@@ -248,6 +248,22 @@ impl Composer {
         draft
     }
 
+    pub fn discard(&mut self) -> Draft {
+        if self.is_empty() {
+            return Draft::default();
+        }
+        self.checkpoint(Edit::Other);
+        let draft = std::mem::take(&mut self.draft);
+        if !draft.fragment.text.is_empty() {
+            self.kills.push(draft.fragment.clone());
+            if self.kills.len() > 32 {
+                self.kills.remove(0);
+            }
+        }
+        self.changed();
+        draft
+    }
+
     /// Replaces the content with `text` and puts the cursor at the end, recollapsing long text.
     pub fn set_text(&mut self, text: &str) {
         self.clear();
@@ -1248,6 +1264,30 @@ mod tests {
         c.home();
         assert!(!c.vertical(8, true));
         assert!(c.vertical(8, false));
+    }
+
+    #[test]
+    fn discard_preserves_undo_redo_and_kill_ring() {
+        let mut c = Composer::default();
+        c.insert("important ");
+        c.insert_paste(&"x".repeat(1001));
+        let full = c.text().to_owned();
+        let expanded = c.submission().0;
+
+        let removed = c.discard();
+        assert_eq!(removed.fragment.text, full);
+        assert!(c.is_empty());
+
+        c.undo();
+        assert_eq!(c.text(), full);
+        assert_eq!(c.submission().0, expanded);
+
+        c.redo();
+        assert!(c.is_empty());
+
+        c.yank();
+        assert_eq!(c.text(), full);
+        assert_eq!(c.submission().0, expanded);
     }
 
     #[test]

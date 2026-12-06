@@ -866,7 +866,11 @@ export type Question = { id: string, header: string, question: string, options?:
 /**
  * Whether the answer may be sensitive, such as a token or secret.
  */
-secret?: boolean, };
+secret?: boolean, 
+/**
+ * Whether `options` is closed (omit the free-text `Other` choice and notes).
+ */
+fixed_options?: boolean, };
 
 export type QuestionOption = { label: string, description: string, };
 

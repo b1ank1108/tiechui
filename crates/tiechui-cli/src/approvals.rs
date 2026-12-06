@@ -354,6 +354,7 @@ mod tests {
                     question: "Which env?".into(),
                     options: None,
                     secret: false,
+                    fixed_options: false,
                 }],
                 q_cancel,
             )
@@ -388,7 +389,13 @@ mod tests {
                 content: Some(json!({"answers": {"project-agents": {"answers": ["Run"]}}})),
             })
             .await;
-        assert!(matches!(seen, ApprovalRequest::Questions { .. }));
+        assert!(matches!(
+            seen,
+            ApprovalRequest::Questions { ref questions }
+                if questions.len() == 1
+                    && questions[0].fixed_options
+                    && questions[0].options.as_ref().is_some_and(|opts| opts.len() == 2)
+        ));
         assert!(confirm.await.unwrap());
 
         let requester = h.requester.clone();

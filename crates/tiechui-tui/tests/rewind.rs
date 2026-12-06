@@ -125,12 +125,73 @@ fn ready() -> App {
     app.take_submissions();
     app
 }
+fn ready_with_turn() -> App {
+    let mut app = ready();
+    app.event(event(EventKind::ThreadStarted {
+        replay: false,
+        thread: Thread {
+            id: ThreadId("session".into()),
+            epoch: SessionEpoch(0),
+            turns: vec![Turn {
+                started_at: 0,
+                ended_at: Some(1),
+                error: None,
+                model: None,
+                id: TurnId("seed".into()),
+                status: TurnStatus::Completed,
+                items: vec![Item::Known(KnownItem::UserMessage {
+                    id: ItemId("seed-user".into()),
+                    content: vec![InputContent::Text {
+                        text: "hello".into(),
+                    }],
+                })],
+            }],
+        },
+    }));
+    app.take_submissions();
+    app
+}
 fn esc(app: &mut App, now: Instant) {
     app.key_at(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), now);
 }
 #[test]
-fn double_escape_timing_input_focus_interruptions_and_draft_payloads() {
+fn empty_session_escape_does_not_arm_rewind() {
     let mut app = ready();
+    let now = Instant::now();
+    esc(&mut app, now);
+    assert!(!app.escape_pending());
+    assert!(!support::dump(&app.live().0).contains("esc again to rewind"));
+    esc(&mut app, now + Duration::from_millis(100));
+    assert!(app.take_submissions().is_empty());
+    app.key_at(KeyEvent::new(KeyCode::Esc, KeyModifiers::ALT), now);
+    assert!(app.take_submissions().is_empty());
+
+    app.paste("unsent draft");
+    esc(&mut app, now);
+    assert!(app.escape_pending());
+    assert!(support::dump(&app.live().0).contains("esc again to clear input"));
+    esc(&mut app, now + Duration::from_millis(100));
+    assert!(!support::dump(&app.live().0).contains("unsent draft"));
+    assert!(app.take_submissions().is_empty());
+
+    let mut populated = ready_with_turn();
+    esc(&mut populated, now);
+    assert!(support::dump(&populated.live().0).contains("esc again to rewind"));
+    populated.event(event(EventKind::ThreadStarted {
+        replay: true,
+        thread: Thread {
+            id: ThreadId("session".into()),
+            epoch: SessionEpoch(0),
+            turns: vec![],
+        },
+    }));
+    esc(&mut populated, now);
+    assert!(!populated.escape_pending());
+    assert!(!support::dump(&populated.live().0).contains("esc again to rewind"));
+}
+#[test]
+fn double_escape_timing_input_focus_interruptions_and_draft_payloads() {
+    let mut app = ready_with_turn();
     let now = Instant::now();
     esc(&mut app, now);
     assert!(support::dump(&app.live().0).contains("esc again to rewind"));
@@ -201,7 +262,7 @@ fn double_escape_timing_input_focus_interruptions_and_draft_payloads() {
 }
 #[test]
 fn panels_and_bash_escape_do_not_arm_and_rapid_packet_opens_once() {
-    let mut app = ready();
+    let mut app = ready_with_turn();
     let now = Instant::now();
     app.event(event(EventKind::ApprovalRequested {
         turn_id: None,

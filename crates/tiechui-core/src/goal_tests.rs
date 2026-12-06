@@ -354,6 +354,7 @@ async fn main_questions_block_idle_work_until_answered() {
                         question: "Which?".into(),
                         options: None,
                         secret: false,
+                        fixed_options: false,
                     }],
                 },
                 CancellationToken::new(),

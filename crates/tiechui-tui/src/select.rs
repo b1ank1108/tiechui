@@ -20,6 +20,67 @@ pub struct Thinking {
     index: usize,
 }
 
+struct ConfirmPrompt {
+    title: &'static str,
+    message: &'static str,
+    confirm_label: &'static str,
+    confirm_detail: &'static str,
+    cancel_label: &'static str,
+    cancel_detail: &'static str,
+}
+
+#[derive(Clone, Copy)]
+enum ConfirmAction {
+    Toggle,
+    Confirm,
+    Cancel,
+    Ignore,
+}
+
+fn confirm_char(ch: char) -> ConfirmAction {
+    if "jk".contains(ch) {
+        ConfirmAction::Toggle
+    } else if "1yY".contains(ch) {
+        ConfirmAction::Confirm
+    } else if "2nN".contains(ch) {
+        ConfirmAction::Cancel
+    } else {
+        ConfirmAction::Ignore
+    }
+}
+
+fn confirm_ctrl(code: KeyCode) -> ConfirmAction {
+    match code {
+        KeyCode::Char('c') => ConfirmAction::Cancel,
+        KeyCode::Char(ch) if "pn".contains(ch) => ConfirmAction::Toggle,
+        _ => ConfirmAction::Ignore,
+    }
+}
+
+fn confirm_action(key: KeyEvent, selected: usize) -> ConfirmAction {
+    if key.modifiers.contains(KeyModifiers::CONTROL) {
+        return confirm_ctrl(key.code);
+    }
+    match key.code {
+        KeyCode::Up | KeyCode::Down => ConfirmAction::Toggle,
+        KeyCode::Esc => ConfirmAction::Cancel,
+        KeyCode::Enter => {
+            if selected == 0 {
+                ConfirmAction::Confirm
+            } else {
+                ConfirmAction::Cancel
+            }
+        }
+        KeyCode::Char(ch) => confirm_char(ch),
+        _ => ConfirmAction::Ignore,
+    }
+}
+
+struct Confirming {
+    choice: usize,
+    selected: usize,
+}
+
 pub struct Choice {
     /// What an exact query picks, and what search matches with the rest.
     pub name: String,
@@ -32,6 +93,7 @@ pub struct Choice {
     caution: bool,
     /// A blank row before it.
     gap: bool,
+    confirm: Option<ConfirmPrompt>,
     pub op: Op,
     pub thinking: Option<Thinking>,
 }
@@ -47,6 +109,7 @@ impl Choice {
             current: false,
             caution: false,
             gap: false,
+            confirm: None,
             op,
             thinking: None,
         }
@@ -155,7 +218,7 @@ pub fn permissions(current: PermissionMode) -> Vec<Choice> {
         (
             PermissionMode::Auto,
             "auto",
-            "The model reviews what the rules would ask about",
+            "Allow workspace edits; the model reviews other asks",
         ),
         (
             PermissionMode::Yolo,
@@ -168,6 +231,16 @@ pub fn permissions(current: PermissionMode) -> Vec<Choice> {
         let mut choice = Choice::new(label, detail, command(label));
         choice.current = mode == current;
         choice.caution = mode == PermissionMode::Yolo;
+        if mode == PermissionMode::Yolo {
+            choice.confirm = Some(ConfirmPrompt {
+                title: "Enable yolo mode?",
+                message: "Approve all tool calls except explicit denies and save permissions.mode = \"yolo\" to user config.toml for future sessions.",
+                confirm_label: "Enable yolo",
+                confirm_detail: "Switch now and save to config.toml",
+                cancel_label: "Cancel",
+                cancel_detail: "Keep current permission mode",
+            });
+        }
         choice
     })
     .collect();
@@ -193,6 +266,7 @@ pub struct Select {
     choices: Vec<Choice>,
     search: String,
     selected: usize,
+    confirming: Option<Confirming>,
 }
 
 impl Select {
@@ -212,6 +286,7 @@ impl Select {
             choices,
             search: query.to_owned(),
             selected: 0,
+            confirming: None,
         };
         if query.is_empty() {
             select.selected = select.choices.iter().position(|c| c.current).unwrap_or(0);
@@ -256,20 +331,85 @@ impl Select {
             .filter(|index| self.choices[*index].thinking.is_some())
     }
 
+    fn choose_index(&mut self, index: usize) -> Outcome {
+        if self.choices[index].confirm.is_some() {
+            self.confirming = Some(Confirming {
+                choice: index,
+                selected: 1,
+            });
+            Outcome::Open
+        } else {
+            Outcome::Pick(self.choices[index].ops())
+        }
+    }
+
+    fn confirm_key(&mut self, key: KeyEvent) -> Outcome {
+        let Some(state) = &mut self.confirming else {
+            return Outcome::Open;
+        };
+        match confirm_action(key, state.selected) {
+            ConfirmAction::Toggle => {
+                state.selected = 1 - state.selected;
+                Outcome::Open
+            }
+            ConfirmAction::Confirm => Outcome::Pick(self.choices[state.choice].ops()),
+            ConfirmAction::Cancel => Outcome::Cancel,
+            ConfirmAction::Ignore => Outcome::Open,
+        }
+    }
+
+    fn render_confirm(
+        &self,
+        state: &Confirming,
+        width: usize,
+        height: usize,
+        theme: &Theme,
+    ) -> (Vec<Line<'static>>, Option<(usize, usize)>) {
+        let Some(prompt) = self.choices[state.choice].confirm.as_ref() else {
+            return (Vec::new(), None);
+        };
+        let indent = [Span::raw("  ")];
+        let mut body = wrap::wrap(
+            &[Span::styled(prompt.message, theme.dim)],
+            width,
+            &indent,
+            &indent,
+        );
+        body.push(Line::default());
+        let mut confirm = Row::new(prompt.confirm_label, prompt.confirm_detail, theme);
+        confirm.label[0].style = theme.warning;
+        let cancel = Row::new(prompt.cancel_label, prompt.cancel_detail, theme);
+        let rows = [confirm, cancel];
+        body.extend(sheet::options(&rows, state.selected, width, false, theme));
+        let pairs = [("enter", "confirm"), ("1-2", "pick"), ("esc", "cancel")];
+        let mut lines = sheet::frame(
+            theme.warning,
+            sheet::rule(theme.warning, &[sheet::title(prompt.title)], &[], width),
+            body,
+            sheet::hints(theme, &pairs, None, width),
+            width,
+        );
+        lines.truncate(height.max(1));
+        (lines, None)
+    }
+
     pub fn key(&mut self, key: KeyEvent) -> Outcome {
+        if self.confirming.is_some() {
+            return self.confirm_key(key);
+        }
         let filtered = self.filtered();
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Esc => return Outcome::Cancel,
             KeyCode::Char('c') if control => return Outcome::Cancel,
             KeyCode::Enter => {
-                return filtered.get(self.selected).map_or(Outcome::Open, |index| {
-                    Outcome::Pick(self.choices[*index].ops())
-                });
+                return filtered
+                    .get(self.selected)
+                    .map_or(Outcome::Open, |index| self.choose_index(*index));
             }
             KeyCode::Char(c @ '1'..='9') if self.direct_pick() && !control => {
                 if let Some(index) = filtered.get(c as usize - '1' as usize) {
-                    return Outcome::Pick(self.choices[*index].ops());
+                    return self.choose_index(*index);
                 }
             }
             KeyCode::Left | KeyCode::Right => {
@@ -350,6 +490,9 @@ impl Select {
         height: usize,
         theme: &Theme,
     ) -> (Vec<Line<'static>>, Option<(usize, usize)>) {
+        if let Some(state) = &self.confirming {
+            return self.render_confirm(state, width, height, theme);
+        }
         let filtered = self.filtered();
         let mut body = Vec::new();
         let mut cursor = None;
@@ -615,6 +758,99 @@ mod tests {
                 }]
             ),
             _ => panic!("expected digit 5 to pick fifth row when search is empty"),
+        }
+    }
+
+    #[test]
+    fn permissions_auto_description_mentions_workspace_edits() {
+        let Err(select) = Select::open(
+            "Permissions",
+            String::new(),
+            super::permissions(crate::status::PermissionMode::Rules),
+            "",
+        ) else {
+            panic!("expected permissions picker");
+        };
+        let lines = rendered_lines(&select);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("auto") && line.contains("workspace edits")),
+            "{lines:#?}"
+        );
+    }
+
+    #[test]
+    fn permissions_yolo_requires_confirmation_before_picking() {
+        let open = || {
+            let Err(select) = Select::open(
+                "Permissions",
+                String::new(),
+                super::permissions(crate::status::PermissionMode::Rules),
+                "",
+            ) else {
+                panic!("expected permissions picker");
+            };
+            select
+        };
+
+        let mut select = open();
+        assert!(matches!(
+            select.key(press(KeyCode::Char('3'))),
+            Outcome::Open
+        ));
+        let confirm_lines = rendered_lines(&select);
+        assert!(
+            confirm_lines
+                .iter()
+                .any(|line| line.contains("Enable yolo") && line.contains("?")),
+            "{confirm_lines:#?}"
+        );
+        assert!(
+            confirm_lines
+                .iter()
+                .any(|line| line.contains("config.toml")),
+            "{confirm_lines:#?}"
+        );
+        assert!(matches!(select.key(press(KeyCode::Enter)), Outcome::Cancel));
+
+        let mut select = open();
+        assert!(matches!(
+            select.key(press(KeyCode::Char('3'))),
+            Outcome::Open
+        ));
+        assert!(matches!(select.key(press(KeyCode::Esc)), Outcome::Cancel));
+
+        let mut select = open();
+        assert!(matches!(select.key(press(KeyCode::Down)), Outcome::Open));
+        assert!(matches!(select.key(press(KeyCode::Down)), Outcome::Open));
+        assert!(matches!(select.key(press(KeyCode::Enter)), Outcome::Open));
+        match select.key(press(KeyCode::Char('1'))) {
+            Outcome::Pick(ops) => assert_eq!(
+                ops,
+                vec![Op::RunCommand {
+                    name: "permissions".into(),
+                    arguments: "yolo".into(),
+                }]
+            ),
+            _ => panic!("expected confirmation to pick yolo"),
+        }
+
+        let mut select = open();
+        assert!(matches!(
+            select.key(press(KeyCode::Char('3'))),
+            Outcome::Open
+        ));
+        assert!(matches!(select.key(press(KeyCode::Up)), Outcome::Open));
+        match select.key(press(KeyCode::Enter)) {
+            Outcome::Pick(ops) => assert_eq!(
+                ops,
+                vec![Op::RunCommand {
+                    name: "permissions".into(),
+                    arguments: "yolo".into(),
+                }]
+            ),
+            _ => panic!("expected Up+Enter in confirmation to pick yolo"),
         }
     }
 }

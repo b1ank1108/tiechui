@@ -108,6 +108,7 @@ impl tiechui_module_subagents::ProjectConfirmation for super::approvals::Prompts
                     },
                 ]),
                 secret: false,
+                fixed_options: true,
             }],
         };
         Ok(

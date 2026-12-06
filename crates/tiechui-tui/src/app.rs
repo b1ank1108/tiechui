@@ -107,6 +107,7 @@ pub struct App {
     compaction: Option<(tiechui_protocol::CompactionReason, Instant, String)>,
     retry_countdown: Option<(u32, Option<u32>, Instant)>,
     retry_available: bool,
+    has_turns: bool,
     paused: Option<Instant>,
     /// Animation phase origin.
     epoch: Instant,
@@ -334,6 +335,7 @@ impl App {
             compaction: None,
             retry_countdown: None,
             retry_available: false,
+            has_turns: false,
             paused: None,
             epoch: Instant::now(),
             transcript,
@@ -620,6 +622,7 @@ impl App {
             self.follow.reset();
             self.expanded = (0, 0, Vec::new());
             self.banner_due = self.banner;
+            self.has_turns = false;
         }
         self.goal_status = None;
         self.loop_status = None;
@@ -811,6 +814,7 @@ impl App {
                 self.on_thread_started(thread, replay, now);
             }
             EventKind::TurnStarted { turn } => {
+                self.has_turns = true;
                 self.composer.reset_escape();
                 self.clear_steer_guard();
                 self.compaction = None;
@@ -820,11 +824,13 @@ impl App {
                 self.turn = Some(turn.id);
                 self.started = Some(now);
                 self.paused = None;
+                self.refresh_menu();
             }
             EventKind::ItemStarted {
                 item: Item::Known(item),
                 ..
             } => {
+                self.has_turns = true;
                 self.note_steer_item_receipt(submission_id.as_ref(), &item, now);
                 self.transcript.started(item, now);
             }
@@ -833,6 +839,7 @@ impl App {
                 self.on_item_completed(submission_id.as_ref(), item, now);
             }
             EventKind::TurnCompleted { turn } => {
+                self.has_turns = true;
                 self.release_index();
                 self.retry_waiting = false;
                 self.retry_countdown = None;
@@ -850,6 +857,7 @@ impl App {
                     self.git_fields = None;
                 }
                 self.transcript.turn_completed(turn.status, worked);
+                self.refresh_menu();
                 self.refresh_mention();
             }
             EventKind::CompactionStarted { reason } => {
@@ -914,6 +922,7 @@ impl App {
                 if available && !self.running() {
                     self.notice = Some("/retry retry the failed request".into());
                 }
+                self.refresh_menu();
             }
             EventKind::RequestRetry {
                 attempt,
@@ -929,6 +938,7 @@ impl App {
                 } else {
                     self.resume_activity(now);
                 }
+                self.refresh_menu();
             }
             EventKind::SessionUpdated {
                 model,
@@ -942,6 +952,7 @@ impl App {
                 self.session.compacted &= context.is_none();
                 self.session.context = context;
                 self.session.total = total;
+                self.refresh_menu();
                 self.refresh_arg_menu();
                 self.print_header();
             }
@@ -1153,6 +1164,7 @@ impl App {
         self.composer.reset_escape();
         let first = std::mem::take(&mut self.fresh) | self.thread.is_none();
         self.thread = Some((thread.id, thread.epoch));
+        self.has_turns = !thread.turns.is_empty();
         if first && std::mem::take(&mut self.banner_due) {
             self.transcript.hold_header();
         }
@@ -1197,6 +1209,7 @@ impl App {
         item: Item,
         now: Instant,
     ) {
+        self.has_turns = true;
         match item {
             Item::Known(item) => {
                 self.note_steer_item_receipt(submission_id, &item, now);
@@ -1606,6 +1619,10 @@ impl App {
                 self.choose("Model", meta, choices, &arguments);
             }
             Action::Builtin(Builtin::Thinking) => {
+                if arguments.is_empty() && !self.thinking_supported() {
+                    self.notice = Some("Current model does not support thinking levels.".into());
+                    return;
+                }
                 let levels = self
                     .session
                     .model
@@ -1644,14 +1661,18 @@ impl App {
             }
             Action::Builtin(Builtin::Quit) => self.quit = true,
             Action::Builtin(Builtin::Help) => {
-                let width = self
+                let availability = self.command_availability();
+                let visible: Vec<_> = self
                     .commands
+                    .iter()
+                    .filter(|c| availability.allows(c))
+                    .collect();
+                let width = visible
                     .iter()
                     .map(|c| wrap::width(&c.info.name) + 1)
                     .max()
                     .unwrap_or(0);
-                let mut text: Vec<String> = self
-                    .commands
+                let mut text: Vec<String> = visible
                     .iter()
                     .map(|c| {
                         format!(
@@ -1753,13 +1774,44 @@ impl App {
             return;
         }
         self.menu_dismissed = None;
-        let matches = commands::search_ranked(&self.commands, query, &self.command_usage);
+        let matches = commands::search_available(
+            &self.commands,
+            query,
+            &self.command_usage,
+            self.command_availability(),
+        );
         let selected = self
             .menu
             .as_ref()
             .map_or(0, |menu| menu.selected)
             .min(matches.len().saturating_sub(1));
         self.menu = Some(Menu { matches, selected });
+    }
+
+    fn thinking_supported(&self) -> bool {
+        commands::supports_thinking(
+            self.session
+                .model
+                .as_ref()
+                .map(|model| model.thinking_levels.as_slice()),
+        )
+    }
+
+    fn command_availability(&self) -> commands::Availability {
+        commands::Availability {
+            thinking: self.thinking_supported(),
+            retry: self.retry_available || self.retry_countdown.is_some(),
+        }
+    }
+
+    fn can_double_escape(&self) -> bool {
+        self.commands
+            .iter()
+            .any(|command| command.info.name == "rewind")
+            && self.focused
+            && self.steering.is_empty()
+            && self.follow_up.is_empty()
+            && (!self.composer.is_empty() || self.has_turns)
     }
 
     pub(super) fn refresh_popups(&mut self) {
@@ -1960,16 +2012,9 @@ impl App {
         if self.running() {
             self.escape_running(now);
         } else if self.composer.text().trim_start().starts_with('!') {
-            self.composer.clear();
+            self.composer.discard();
             self.browsing = None;
-        } else if self
-            .commands
-            .iter()
-            .any(|command| command.info.name == "rewind")
-            && self.focused
-            && self.steering.is_empty()
-            && self.follow_up.is_empty()
-        {
+        } else if self.can_double_escape() {
             if self.composer.escape(now) {
                 if self.composer.is_empty() {
                     self.send(Op::RunCommand {
@@ -1977,13 +2022,13 @@ impl App {
                         arguments: String::new(),
                     });
                 } else {
-                    self.composer.clear();
+                    self.composer.discard();
                     self.browsing = None;
                 }
             }
         } else if !self.composer.is_empty() {
             if armed == Some(Armed::Clear) {
-                self.composer.clear();
+                self.composer.discard();
                 self.browsing = None;
             } else {
                 self.armed = Some(Armed::Clear);
@@ -3763,5 +3808,220 @@ impl App {
             menu_height,
             &self.theme,
         )
+    }
+}
+
+#[cfg(test)]
+mod command_gating_tests {
+    use super::key_dispatch::tests::test_app as sample_app;
+    use super::*;
+    use tiechui_protocol::{CommandInfo, CommandKind};
+
+    fn set_model(app: &mut App, levels: Vec<ThinkingLevel>) {
+        app.event(Event {
+            submission_id: None,
+            thread_id: ThreadId("t1".into()),
+            epoch: SessionEpoch(0),
+            event: EventKind::SessionUpdated {
+                model: ModelInfo {
+                    provider: "fixture".into(),
+                    id: "m".into(),
+                    context_window: 100_000,
+                    reasoning: levels.len() > 1,
+                    thinking_levels: levels,
+                },
+                thinking: ThinkingLevel::Off,
+                context: None,
+                total: TokenUsage::default(),
+            },
+        });
+    }
+
+    fn live_text(app: &mut App) -> String {
+        app.live()
+            .0
+            .into_iter()
+            .map(|line| {
+                line.spans
+                    .into_iter()
+                    .map(|span| span.content.into_owned())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn type_text(app: &mut App, text: &str) {
+        let mut at = Instant::now();
+        for ch in text.chars() {
+            at += Duration::from_millis(50);
+            app.key_at(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), at);
+        }
+    }
+
+    #[test]
+    fn commands_popup_hides_thinking_until_model_reports_levels() {
+        let mut app = sample_app();
+        type_text(&mut app, "/think");
+        assert!(live_text(&mut app).contains("No matching commands"));
+
+        set_model(&mut app, vec![]);
+        assert!(live_text(&mut app).contains("No matching commands"));
+
+        set_model(&mut app, vec![ThinkingLevel::Off]);
+        assert!(live_text(&mut app).contains("No matching commands"));
+
+        set_model(&mut app, vec![ThinkingLevel::Off, ThinkingLevel::High]);
+        assert!(live_text(&mut app).contains("/thinking"));
+
+        set_model(&mut app, vec![ThinkingLevel::Off]);
+        app.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        type_text(&mut app, "/thinking");
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(live_text(&mut app).contains("does not support thinking levels"));
+        assert!(app.select.is_none());
+
+        type_text(&mut app, "/thinking off");
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.take_thinking_save().as_deref(), Some("off"));
+    }
+
+    #[test]
+    fn commands_popup_hides_retry_unless_retry_is_available() {
+        let mut app = sample_app();
+        type_text(&mut app, "/ret");
+        assert!(live_text(&mut app).contains("No matching commands"));
+
+        app.event(Event {
+            submission_id: None,
+            thread_id: ThreadId("t1".into()),
+            epoch: SessionEpoch(0),
+            event: EventKind::RetryAvailable { available: true },
+        });
+        assert!(live_text(&mut app).contains("/retry"));
+
+        app.event(Event {
+            submission_id: None,
+            thread_id: ThreadId("t1".into()),
+            epoch: SessionEpoch(0),
+            event: EventKind::RetryAvailable { available: false },
+        });
+        assert!(live_text(&mut app).contains("No matching commands"));
+    }
+
+    #[test]
+    fn commands_popup_shows_skill_tag_for_external_skill() {
+        let mut app = sample_app();
+        app.event(Event {
+            submission_id: None,
+            thread_id: ThreadId("t1".into()),
+            epoch: SessionEpoch(0),
+            event: EventKind::CommandsUpdated {
+                commands: vec![CommandInfo {
+                    name: "review".into(),
+                    description: "Review changes".into(),
+                    argument_hint: None,
+                    kind: CommandKind::Skill,
+                }],
+            },
+        });
+        type_text(&mut app, "/rev");
+        let rendered = live_text(&mut app);
+        let row = rendered
+            .lines()
+            .find(|line| line.contains("/review"))
+            .expect("review row");
+        assert!(row.contains("skill"), "{row}");
+        assert!(!row.contains("module"), "{row}");
+    }
+
+    #[test]
+    fn permissions_yolo_confirmation_delays_config_save_until_confirmed() {
+        let mut app = sample_app();
+        app.event(Event {
+            submission_id: None,
+            thread_id: ThreadId("t1".into()),
+            epoch: SessionEpoch(0),
+            event: EventKind::CommandsUpdated {
+                commands: vec![CommandInfo {
+                    name: "permissions".into(),
+                    description: "Switch mode".into(),
+                    argument_hint: None,
+                    kind: CommandKind::Command,
+                }],
+            },
+        });
+        type_text(&mut app, "/permissions");
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        app.key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE));
+        assert!(app.take_submissions().is_empty());
+        assert!(app.take_permission_mode_save().is_none());
+        assert!(live_text(&mut app).contains("Enable yolo mode?"));
+
+        app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.take_submissions().is_empty());
+        assert!(app.take_permission_mode_save().is_none());
+
+        type_text(&mut app, "/permissions");
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        app.key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE));
+        app.key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
+        let ops: Vec<_> = app.take_submissions().into_iter().map(|s| s.op).collect();
+        assert_eq!(
+            ops,
+            vec![Op::RunCommand {
+                name: "permissions".into(),
+                arguments: "yolo".into(),
+            }]
+        );
+        assert_eq!(app.take_permission_mode_save().as_deref(), Some("yolo"));
+    }
+
+    fn assert_double_esc_undo(app: &mut App, text: &str) {
+        app.composer.clear();
+        app.paste(text);
+        let now = Instant::now();
+        app.key_at(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), now);
+        app.key_at(
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            now + Duration::from_millis(50),
+        );
+        assert!(app.composer.is_empty());
+        app.key(KeyEvent::new(KeyCode::Char('-'), KeyModifiers::CONTROL));
+        assert_eq!(app.composer.text(), text);
+    }
+
+    #[test]
+    fn composer_discard_can_be_undone_after_ctrl_c_shell_esc_and_double_esc() {
+        let mut app = sample_app();
+        app.paste("keep this draft");
+        app.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(app.composer.is_empty());
+        app.key(KeyEvent::new(KeyCode::Char('-'), KeyModifiers::CONTROL));
+        assert_eq!(app.composer.text(), "keep this draft");
+
+        app.composer.clear();
+        app.paste("!echo hello");
+        app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.composer.is_empty());
+        app.key(KeyEvent::new(KeyCode::Char('-'), KeyModifiers::CONTROL));
+        assert_eq!(app.composer.text(), "!echo hello");
+
+        assert_double_esc_undo(&mut app, "double esc plain");
+
+        app.event(Event {
+            submission_id: None,
+            thread_id: ThreadId("t1".into()),
+            epoch: SessionEpoch(0),
+            event: EventKind::CommandsUpdated {
+                commands: vec![CommandInfo {
+                    name: "rewind".into(),
+                    description: "Rewind".into(),
+                    argument_hint: None,
+                    kind: CommandKind::Command,
+                }],
+            },
+        });
+        assert_double_esc_undo(&mut app, "double esc rewind");
     }
 }

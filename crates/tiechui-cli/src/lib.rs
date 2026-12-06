@@ -152,7 +152,7 @@ pub fn run(name: &'static str) {
                         .long("approval")
                         .value_parser(["deny", "allow-listed", "yolo"])
                         .default_value("allow-listed")
-                        .help("deny all calls, deny asks the mode leaves open, or use --mode yolo when --mode is absent"),
+                        .help("headless approval policy: deny blocks all tool calls (including read-only); allow-listed follows the effective --mode/config permissions.mode and rejects remaining asks (auto/yolo still approve per mode); yolo selects --mode yolo when --mode is omitted"),
                 )
                 .arg(
                     Arg::new("json")
