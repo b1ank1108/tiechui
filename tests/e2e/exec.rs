@@ -574,6 +574,182 @@ async fn locked_session_is_a_runtime_failure() {
 }
 
 #[tokio::test]
+async fn resume_rejects_external_runtime_sessions_in_exec_and_cli_without_modifying_file() {
+    let fixture = Fixture::new("anthropic-messages", "failure.json").await;
+    let cancel = CancellationToken::new();
+    let (id, path) = {
+        let mut store =
+            SessionStore::create_for_runtime(&fixture.home, &fixture.cwd, "codex", &cancel)
+                .unwrap();
+        store
+            .append(
+                tiechui_session::EntryKind::ModelChange {
+                    model: tiechui_session::ModelRef {
+                        provider: "codex".into(),
+                        model: tiechui_model::ModelId("codex/gpt-5".into()),
+                    },
+                },
+                &cancel,
+            )
+            .unwrap();
+        store
+            .append(
+                tiechui_session::EntryKind::Message {
+                    message: tiechui_model::Message {
+                        role: tiechui_model::Role::User,
+                        content: vec![tiechui_model::Content::Text {
+                            text: "from desktop codex".into(),
+                            opaque: None,
+                        }],
+                        opaque: None,
+                    },
+                    usage: None,
+                    model: None,
+                    stop_reason: None,
+                    reasoning: None,
+                    details: None,
+                },
+                &cancel,
+            )
+            .unwrap();
+        (store.header().id.clone(), store.path().to_path_buf())
+    };
+    let before = std::fs::read(&path).unwrap();
+
+    let exec_out = fixture
+        .run("Continue", &["--resume", &id, "--mode", "yolo", "--json"])
+        .await;
+    assert_eq!(exec_out.status.code(), Some(2), "{exec_out:?}");
+    assert!(exec_out.stdout.is_empty(), "{exec_out:?}");
+    let exec_err = String::from_utf8_lossy(&exec_out.stderr);
+    assert!(
+        exec_err.contains("Cannot resume codex session in terminal")
+            && exec_err.contains("desktop app"),
+        "unexpected exec stderr: {exec_err}"
+    );
+    assert!(
+        !exec_err.contains("unknown provider"),
+        "must not leak provider lookup error: {exec_err}"
+    );
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        before,
+        "exec --resume must not modify external session file"
+    );
+
+    let cli_out = tokio::time::timeout(
+        Duration::from_secs(15),
+        support::command()
+            .env("TIECHUI_HOME", &fixture.home)
+            .env("HOME", fixture.root.path())
+            .env("TC_E2E_FAKE_KEY", "not-a-real-key")
+            .args(["--cwd"])
+            .arg(&fixture.cwd)
+            .args(["--resume", &id])
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(cli_out.status.code(), Some(2), "{cli_out:?}");
+    let cli_err = String::from_utf8_lossy(&cli_out.stderr);
+    assert!(
+        cli_err.contains("Cannot resume codex session in terminal")
+            && cli_err.contains("desktop app"),
+        "unexpected cli stderr: {cli_err}"
+    );
+    assert!(
+        !cli_err.contains("unknown provider"),
+        "must not leak provider lookup error: {cli_err}"
+    );
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        before,
+        "chui --resume must not modify external session file"
+    );
+}
+
+#[cfg(feature = "workspace")]
+#[tokio::test]
+async fn resume_exec_continues_managed_worktree_session_from_project_root() {
+    let script = tempfile::tempdir().unwrap();
+    std::fs::write(
+        script.path().join("answer.sse"),
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"worktree resumed\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+    )
+    .unwrap();
+    let script_path = script.path().join("script.json");
+    std::fs::write(
+        &script_path,
+        r#"[{"path":"/v1/chat/completions","status":200,"body_file":"answer.sse"},
+            {"path":"/v1/chat/completions","status":200,"body_file":"answer.sse"}]"#,
+    )
+    .unwrap();
+    let fixture = Fixture::new("openai-completions", script_path.to_str().unwrap()).await;
+
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&fixture.cwd)
+            .env("GIT_AUTHOR_NAME", "test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?} failed");
+    };
+    run_git(&["init", "-q", "-b", "main"]);
+    std::fs::write(fixture.cwd.join("README.md"), "hello\n").unwrap();
+    run_git(&["add", "README.md"]);
+    run_git(&["commit", "-q", "-m", "init"]);
+
+    let wt = tiechui_workspace::create_worktree_with_env(
+        &fixture.home,
+        &fixture.cwd,
+        None,
+        &std::collections::BTreeMap::new(),
+    )
+    .unwrap();
+    let wt_path = PathBuf::from(&wt.path);
+
+    let first = tokio::time::timeout(
+        Duration::from_secs(15),
+        support::command()
+            .env("TIECHUI_HOME", &fixture.home)
+            .env("HOME", fixture.root.path())
+            .env("TC_E2E_FAKE_KEY", "not-a-real-key")
+            .args(["exec", "first in worktree", "--cwd"])
+            .arg(&wt_path)
+            .arg("--json")
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(first.status.code(), Some(0), "{first:?}");
+    let wt_id = events(&first)
+        .into_iter()
+        .find_map(|event| match event.event {
+            EventKind::ThreadStarted { thread, .. } => Some(thread.id.0),
+            _ => None,
+        })
+        .expect("thread_started event");
+
+    let resumed = fixture
+        .run("second from project root", &["--resume", &wt_id, "--json"])
+        .await;
+    assert_eq!(resumed.status.code(), Some(0), "{resumed:?}");
+    assert!(events(&resumed).iter().any(|event| {
+        matches!(
+            &event.event,
+            EventKind::TurnCompleted { turn } if turn.status == TurnStatus::Completed
+        )
+    }));
+    fixture.server.verify().unwrap();
+}
+
+#[tokio::test]
 async fn model_override_is_saved_and_restored_on_resume() {
     let fixture = Fixture::new("anthropic-messages", "model.json").await;
     let providers_path = fixture.home.join("providers.toml");

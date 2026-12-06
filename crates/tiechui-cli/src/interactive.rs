@@ -294,6 +294,52 @@ struct Services {
     config: PathBuf,
 }
 
+fn is_managed_worktree_cwd(home: &Path, cwd: &Path) -> bool {
+    #[cfg(feature = "workspace")]
+    {
+        tiechui_workspace::session_worktree(home, cwd).is_some()
+    }
+    #[cfg(not(feature = "workspace"))]
+    {
+        let _ = (home, cwd);
+        false
+    }
+}
+
+fn list_resume_summaries(
+    home: &Path,
+    cwd: &Path,
+    all: bool,
+    cancel: &CancellationToken,
+) -> Result<Vec<tiechui_tui::resume::Summary>, String> {
+    let (sessions, _) = if all {
+        tiechui_session::summaries(home, None, cancel)
+    } else {
+        let cwds = crate::prepare::resume_scope_cwds(home, cwd);
+        tiechui_session::summaries_in(home, &cwds, cancel)
+    }
+    .map_err(|error| error.to_string())?;
+    Ok(sessions
+        .into_iter()
+        .filter(|session| crate::app_server::is_non_bot_session_cwd(home, &session.header.cwd))
+        .map(|session| {
+            let worktree = is_managed_worktree_cwd(home, &session.header.cwd);
+            tiechui_tui::resume::Summary {
+                path: session.path,
+                id: session.header.id,
+                cwd: session.header.cwd,
+                created_at: session.header.created_at,
+                modified: session.modified,
+                // A title set in the desktop app replaces the opening message.
+                first_message: session.meta.title.unwrap_or(session.first_message),
+                text: session.text,
+                runtime: session.header.runtime,
+                worktree,
+            }
+        })
+        .collect())
+}
+
 impl tiechui_tui::Services for Services {
     fn read(
         &self,
@@ -301,27 +347,11 @@ impl tiechui_tui::Services for Services {
         read: tiechui_tui::resume::Read,
         cancel: &CancellationToken,
     ) -> tiechui_tui::resume::Loaded {
-        use tiechui_tui::resume::{Loaded, Part, Read, Summary};
+        use tiechui_tui::resume::{Loaded, Part, Read};
         match read {
             Read::List { all } => Loaded::List {
                 all,
-                sessions: tiechui_session::summaries(&self.home, (!all).then_some(cwd), cancel)
-                    .map(|(sessions, _)| {
-                        sessions
-                            .into_iter()
-                            .map(|session| Summary {
-                                path: session.path,
-                                id: session.header.id,
-                                cwd: session.header.cwd,
-                                created_at: session.header.created_at,
-                                modified: session.modified,
-                                // A title set in the desktop app replaces the opening message.
-                                first_message: session.meta.title.unwrap_or(session.first_message),
-                                text: session.text,
-                            })
-                            .collect()
-                    })
-                    .map_err(|error| error.to_string()),
+                sessions: list_resume_summaries(&self.home, cwd, all, cancel),
             },
             Read::Preview(path) => Loaded::Preview {
                 parts: tiechui_session::preview(&path, cancel)
@@ -405,5 +435,131 @@ fn trust(home: &Path, cwd: &Path, arguments: &str) -> String {
         ),
         Ok(None) => format!("unknown: {}", cwd.display()),
         Err(error) => error.to_string(),
+    }
+}
+
+#[cfg(all(test, feature = "workspace"))]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use std::path::Path;
+
+    use tiechui_model::{Content, Message, ModelId, Role};
+    use tiechui_session::{EntryKind, ModelRef, SessionStore};
+    use tiechui_tui::Services as _;
+    use tiechui_tui::resume::{Loaded, Read};
+    use tokio_util::sync::CancellationToken;
+
+    use super::Services;
+    use crate::prepare::resume_tests::ResumeFixture;
+
+    fn seed_session(home: &Path, cwd: &Path, prompt: &str, runtime: Option<&str>) -> String {
+        let cancel = CancellationToken::new();
+        let mut store = match runtime {
+            Some(rt) => SessionStore::create_for_runtime(home, cwd, rt, &cancel).unwrap(),
+            None => SessionStore::create(home, cwd, &cancel).unwrap(),
+        };
+        store
+            .append(
+                EntryKind::Message {
+                    message: Message {
+                        role: Role::User,
+                        content: vec![Content::Text {
+                            text: prompt.into(),
+                            opaque: None,
+                        }],
+                        opaque: None,
+                    },
+                    usage: None,
+                    model: None,
+                    stop_reason: None,
+                    reasoning: None,
+                    details: None,
+                },
+                &cancel,
+            )
+            .unwrap();
+        store
+            .append(
+                EntryKind::Message {
+                    message: Message {
+                        role: Role::Assistant,
+                        content: vec![Content::Text {
+                            text: "ok".into(),
+                            opaque: None,
+                        }],
+                        opaque: None,
+                    },
+                    usage: None,
+                    model: Some(ModelRef {
+                        provider: "p".into(),
+                        model: ModelId("p/m".into()),
+                    }),
+                    stop_reason: None,
+                    reasoning: None,
+                    details: None,
+                },
+                &cancel,
+            )
+            .unwrap();
+        store.header().id.clone()
+    }
+
+    #[test]
+    fn resume_services_list_includes_project_worktrees_and_excludes_bots() {
+        let fx = ResumeFixture::new();
+
+        let root_id = seed_session(&fx.home, &fx.project, "root prompt", None);
+        let wt_id = seed_session(&fx.home, &fx.wt_path, "worktree prompt", None);
+        let codex_id = seed_session(&fx.home, &fx.project, "codex prompt", Some("codex"));
+        let other_id = seed_session(&fx.home, &fx.other, "other prompt", None);
+        let bot_id = seed_session(&fx.home, &fx.bot_dir, "bot prompt", None);
+
+        let services = Services {
+            home: fx.home.clone(),
+            config: fx.home.join("config.toml"),
+        };
+        let cancel = CancellationToken::new();
+
+        let Loaded::List {
+            all: false,
+            sessions: Ok(folder_sessions),
+        } = services.read(&fx.project, Read::List { all: false }, &cancel)
+        else {
+            panic!("expected This folder list");
+        };
+        let mut folder_ids: Vec<&str> = folder_sessions.iter().map(|s| s.id.as_str()).collect();
+        folder_ids.sort_unstable();
+        let mut expected_folder = vec![root_id.as_str(), wt_id.as_str(), codex_id.as_str()];
+        expected_folder.sort_unstable();
+        assert_eq!(folder_ids, expected_folder);
+        let root_summary = folder_sessions.iter().find(|s| s.id == root_id).unwrap();
+        assert!(!root_summary.worktree);
+        assert_eq!(root_summary.runtime, None);
+        let wt_summary = folder_sessions.iter().find(|s| s.id == wt_id).unwrap();
+        assert!(wt_summary.worktree);
+        assert_eq!(wt_summary.runtime, None);
+        let codex_summary = folder_sessions.iter().find(|s| s.id == codex_id).unwrap();
+        assert!(!codex_summary.worktree);
+        assert_eq!(codex_summary.runtime.as_deref(), Some("codex"));
+
+        let Loaded::List {
+            all: true,
+            sessions: Ok(all_sessions),
+        } = services.read(&fx.project, Read::List { all: true }, &cancel)
+        else {
+            panic!("expected All list");
+        };
+        let mut all_ids: Vec<&str> = all_sessions.iter().map(|s| s.id.as_str()).collect();
+        all_ids.sort_unstable();
+        let mut expected_all = vec![
+            root_id.as_str(),
+            wt_id.as_str(),
+            codex_id.as_str(),
+            other_id.as_str(),
+        ];
+        expected_all.sort_unstable();
+        assert_eq!(all_ids, expected_all);
+        assert!(!all_ids.contains(&bot_id.as_str()));
     }
 }

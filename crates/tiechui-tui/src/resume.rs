@@ -101,6 +101,26 @@ pub struct Summary {
     pub modified: u64,
     pub first_message: String,
     pub text: String,
+    pub runtime: Option<String>,
+    pub worktree: bool,
+}
+
+impl Summary {
+    pub fn external_runtime(&self) -> Option<&str> {
+        external_runtime(self.runtime.as_deref())
+    }
+}
+
+/// The runtime id of a session an external runtime owns; `None` for native sessions.
+pub fn external_runtime(runtime: Option<&str>) -> Option<&str> {
+    runtime
+        .map(str::trim)
+        .filter(|rt| !rt.is_empty() && *rt != tiechui_protocol::DEFAULT_RUNTIME)
+}
+
+/// Terminal refusal message shared by the TUI picker and CLI `--resume`.
+pub fn external_runtime_notice(runtime: &str) -> String {
+    format!("Cannot resume {runtime} session in terminal; open it in the desktop app.")
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -432,11 +452,7 @@ impl Resume {
         let step = self.height.max(1);
         let last = self.filtered.len().saturating_sub(1);
         match key.code {
-            KeyCode::Enter => {
-                if let Some(session) = self.current() {
-                    return Outcome::Pick(session.path.clone());
-                }
-            }
+            KeyCode::Enter => return self.pick_current(),
             KeyCode::Tab | KeyCode::BackTab => self.sort_focused = !self.sort_focused,
             KeyCode::Left | KeyCode::Right => self.toggle_option(),
             KeyCode::Char('t') if control => {
@@ -472,6 +488,21 @@ impl Resume {
         self.selected = self.selected.min(self.filtered.len().saturating_sub(1));
         self.follow();
         Outcome::Open
+    }
+
+    fn pick_session(&mut self, index: usize) -> Outcome {
+        let Some(session) = self.filtered.get(index).and_then(|i| self.list().get(*i)) else {
+            return Outcome::Open;
+        };
+        if let Some(runtime) = session.external_runtime() {
+            self.error = Some(external_runtime_notice(runtime));
+            return Outcome::Open;
+        }
+        Outcome::Pick(session.path.clone())
+    }
+
+    fn pick_current(&mut self) -> Outcome {
+        self.pick_session(self.selected)
     }
 
     fn select(&mut self, index: usize) {
@@ -555,7 +586,7 @@ impl Resume {
         });
         if double {
             self.last_click = None;
-            return Outcome::Pick(path);
+            return self.pick_session(index);
         }
         self.last_click = Some((path, now));
         Outcome::Open
@@ -931,7 +962,8 @@ impl Resume {
         let Some(session) = self.current() else {
             return lines;
         };
-        let mut meta = self.turn_count(&session.path);
+        let mut meta = session_meta_tags(session);
+        meta.extend(self.turn_count(&session.path));
         if let Some(created) = self.distinct_created(session) {
             meta.push(format!("created {created}"));
         }
@@ -1104,7 +1136,7 @@ impl Resume {
     }
 
     fn detail_meta(&self, session: &Summary) -> String {
-        let mut meta = Vec::new();
+        let mut meta = session_meta_tags(session);
         if self.all {
             let folder = compact_path(&session.cwd, self.home.as_deref());
             if !folder.is_empty() {
@@ -1345,19 +1377,44 @@ fn narrow_meta(
     right
 }
 
+fn session_meta_tags(session: &Summary) -> Vec<String> {
+    let mut tags = Vec::new();
+    if let Some(runtime) = session.external_runtime() {
+        tags.push(format!("{runtime} · desktop only"));
+    }
+    if session.worktree {
+        tags.push("worktree".into());
+    }
+    tags
+}
+
+fn session_badges(session: &Summary, selected: bool, theme: &Theme) -> Vec<Span<'static>> {
+    let tone = if selected { theme.secondary } else { theme.dim };
+    let mut spans = Vec::new();
+    if let Some(runtime) = session.external_runtime() {
+        spans.push(Span::styled(format!("[{runtime}] "), tone));
+    }
+    if session.worktree {
+        spans.push(Span::styled("[worktree] ", tone));
+    }
+    spans
+}
+
 fn session_title(session: &Summary, selected: bool, theme: &Theme) -> Vec<Span<'static>> {
-    let bold = Style::default().add_modifier(Modifier::BOLD);
-    vec![
-        if selected {
-            Span::styled("› ", theme.accent.add_modifier(Modifier::BOLD))
-        } else {
-            Span::raw("  ")
-        },
-        Span::styled(
-            title(session),
-            if selected { bold } else { Style::default() },
-        ),
-    ]
+    let mut spans = vec![if selected {
+        Span::styled("› ", theme.accent.add_modifier(Modifier::BOLD))
+    } else {
+        Span::raw("  ")
+    }];
+    spans.extend(session_badges(session, selected, theme));
+    let style = match (session.external_runtime().is_some(), selected) {
+        (true, true) => theme.dim.add_modifier(Modifier::BOLD),
+        (true, false) => theme.dim,
+        (false, true) => Style::default().add_modifier(Modifier::BOLD),
+        (false, false) => Style::default(),
+    };
+    spans.push(Span::styled(title(session), style));
+    spans
 }
 
 fn session_row(
@@ -1739,11 +1796,13 @@ fn matches(sessions: &[Summary], query: &str, created: bool) -> Vec<usize> {
         .filter(|index| {
             let session = &sessions[*index];
             let text = format!(
-                "{} {} {} {}",
+                "{} {} {} {} {} {}",
                 session.first_message,
                 session.cwd.display(),
                 session.id,
-                session.text
+                session.text,
+                session.external_runtime().unwrap_or_default(),
+                if session.worktree { "worktree" } else { "" },
             )
             .to_lowercase();
             words.iter().all(|word| text.contains(word.as_str()))
@@ -1870,6 +1929,8 @@ mod tests {
             modified: REFERENCE - modified_min * 60_000,
             first_message: title.into(),
             text: title.into(),
+            runtime: None,
+            worktree: false,
         }
     }
 
@@ -2907,5 +2968,99 @@ Extra trailing paragraph that must be clipped out of the four-line summary.";
             ]),
         });
         check_surface(&mut full_loading, "full-ready");
+    }
+
+    #[test]
+    fn resume_badges_render_worktree_and_external_runtime_and_block_selection() {
+        let theme = test_theme();
+        let t0 = Instant::now();
+        let mut wt = summary("w1", "/home/worktrees/app/wt-1", "ship fix", 2, 10);
+        wt.worktree = true;
+        let mut codex = summary("x1", "/work/app", "codex task", 1, 5);
+        codex.runtime = Some("codex".into());
+        let mut explicit_native = summary("n1", "/work/app", "native task", 4, 20);
+        explicit_native.runtime = Some("chui".into());
+        let mut resume = picker_with(
+            vec![codex, wt, explicit_native],
+            Some(("x1", vec![Part::User("codex task".into())])),
+        );
+
+        let lines = resume.render(114, 18, &theme);
+        let row0 = line_text(&lines[3]);
+        let row1 = line_text(&lines[4]);
+        let row2 = line_text(&lines[5]);
+        assert!(row0.starts_with("  › [codex] codex task"), "{row0:?}");
+        assert!(row1.starts_with("    [worktree] ship fix"), "{row1:?}");
+        assert!(row2.starts_with("    native task"), "{row2:?}");
+        assert!(!row2.contains("[chui]"), "{row2:?}");
+        assert!(
+            lines[3]
+                .spans
+                .iter()
+                .any(|span| span.content.contains("codex task") && span.style.fg == theme.dim.fg),
+            "external session title should be dimmed: {:?}",
+            lines[3]
+        );
+        let meta_row = line_text(&lines[4]);
+        assert!(
+            meta_row.contains("codex · desktop only"),
+            "detail meta should note external runtime: {meta_row:?}"
+        );
+
+        assert_eq!(
+            resume.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            Outcome::Open
+        );
+        let after_enter = resume.render(114, 18, &theme);
+        let notice = line_text(&after_enter[1]);
+        assert!(
+            notice.contains("Cannot resume codex session in terminal")
+                && notice.contains("desktop app"),
+            "{notice:?}"
+        );
+
+        assert_eq!(
+            resume.mouse(mouse(MouseEventKind::Down(MouseButton::Left), 6, 4), t0),
+            MouseOutcome::Handled(Outcome::Open)
+        );
+        assert_eq!(
+            resume.mouse(
+                mouse(MouseEventKind::Down(MouseButton::Left), 6, 4),
+                t0 + Duration::from_millis(100)
+            ),
+            MouseOutcome::Handled(Outcome::Open),
+            "double-clicking an external session must not pick it"
+        );
+        assert!(
+            resume
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("codex") && e.contains("desktop app")),
+            "{:?}",
+            resume.error
+        );
+
+        resume.key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
+        assert!(
+            resume.full_view(),
+            "read-only transcript stays available for external sessions"
+        );
+        resume.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+
+        resume.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(
+            resume.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            Outcome::Pick("/sessions/w1.jsonl".into())
+        );
+
+        resume.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(
+            resume.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            Outcome::Pick("/sessions/n1.jsonl".into())
+        );
+
+        resume.paste("worktree");
+        assert_eq!(resume.filtered.len(), 1);
+        assert_eq!(resume.current().map(|s| s.id.as_str()), Some("w1"));
     }
 }

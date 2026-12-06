@@ -3703,7 +3703,7 @@ fn chui_options(
     }
 }
 
-fn is_non_bot_session_cwd(home: &Path, cwd: &Path) -> bool {
+pub(crate) fn is_non_bot_session_cwd(home: &Path, cwd: &Path) -> bool {
     #[cfg(feature = "workspace")]
     {
         !tiechui_workspace::is_under_bots_root(home, cwd)
