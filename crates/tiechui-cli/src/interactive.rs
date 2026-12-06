@@ -294,6 +294,22 @@ struct Services {
     config: PathBuf,
 }
 
+fn is_managed_worktree_cwd(home: &Path, cwd: &Path) -> bool {
+    #[cfg(feature = "workspace")]
+    {
+        tiechui_workspace::session_worktree(home, cwd).is_some()
+    }
+    #[cfg(not(feature = "workspace"))]
+    {
+        let _ = (home, cwd);
+        false
+    }
+}
+
+fn external_runtime(runtime: Option<String>) -> Option<String> {
+    runtime.filter(|rt| !rt.is_empty() && rt != tiechui_protocol::DEFAULT_RUNTIME)
+}
+
 fn list_resume_summaries(
     home: &Path,
     cwd: &Path,
@@ -310,15 +326,20 @@ fn list_resume_summaries(
     Ok(sessions
         .into_iter()
         .filter(|session| crate::prepare::is_non_bot_session_cwd(home, &session.header.cwd))
-        .map(|session| tiechui_tui::resume::Summary {
-            path: session.path,
-            id: session.header.id,
-            cwd: session.header.cwd,
-            created_at: session.header.created_at,
-            modified: session.modified,
-            // A title set in the desktop app replaces the opening message.
-            first_message: session.meta.title.unwrap_or(session.first_message),
-            text: session.text,
+        .map(|session| {
+            let worktree = is_managed_worktree_cwd(home, &session.header.cwd);
+            tiechui_tui::resume::Summary {
+                path: session.path,
+                id: session.header.id,
+                cwd: session.header.cwd,
+                created_at: session.header.created_at,
+                modified: session.modified,
+                // A title set in the desktop app replaces the opening message.
+                first_message: session.meta.title.unwrap_or(session.first_message),
+                text: session.text,
+                runtime: external_runtime(session.header.runtime),
+                worktree,
+            }
         })
         .collect())
 }
@@ -494,6 +515,7 @@ mod tests {
 
         let root_id = seed_session(&fx.home, &fx.project, "root prompt", None);
         let wt_id = seed_session(&fx.home, &fx.wt_path, "worktree prompt", None);
+        let codex_id = seed_session(&fx.home, &fx.project, "codex prompt", Some("codex"));
         let other_id = seed_session(&fx.home, &fx.other, "other prompt", None);
         let bot_id = seed_session(&fx.home, &fx.bot_dir, "bot prompt", None);
 
@@ -512,9 +534,18 @@ mod tests {
         };
         let mut folder_ids: Vec<&str> = folder_sessions.iter().map(|s| s.id.as_str()).collect();
         folder_ids.sort_unstable();
-        let mut expected_folder = vec![root_id.as_str(), wt_id.as_str()];
+        let mut expected_folder = vec![root_id.as_str(), wt_id.as_str(), codex_id.as_str()];
         expected_folder.sort_unstable();
         assert_eq!(folder_ids, expected_folder);
+        let root_summary = folder_sessions.iter().find(|s| s.id == root_id).unwrap();
+        assert!(!root_summary.worktree);
+        assert_eq!(root_summary.runtime, None);
+        let wt_summary = folder_sessions.iter().find(|s| s.id == wt_id).unwrap();
+        assert!(wt_summary.worktree);
+        assert_eq!(wt_summary.runtime, None);
+        let codex_summary = folder_sessions.iter().find(|s| s.id == codex_id).unwrap();
+        assert!(!codex_summary.worktree);
+        assert_eq!(codex_summary.runtime.as_deref(), Some("codex"));
 
         let Loaded::List {
             all: true,
@@ -525,7 +556,12 @@ mod tests {
         };
         let mut all_ids: Vec<&str> = all_sessions.iter().map(|s| s.id.as_str()).collect();
         all_ids.sort_unstable();
-        let mut expected_all = vec![root_id.as_str(), wt_id.as_str(), other_id.as_str()];
+        let mut expected_all = vec![
+            root_id.as_str(),
+            wt_id.as_str(),
+            codex_id.as_str(),
+            other_id.as_str(),
+        ];
         expected_all.sort_unstable();
         assert_eq!(all_ids, expected_all);
         assert!(!all_ids.contains(&bot_id.as_str()));

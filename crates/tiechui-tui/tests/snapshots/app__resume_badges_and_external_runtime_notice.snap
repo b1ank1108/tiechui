@@ -1,0 +1,39 @@
+---
+source: crates/tiechui-tui/tests/app.rs
+expression: "format!(\"list\\n{before}\\n\\nafter_enter_on_codex\\n{after}\")"
+---
+list
+── Resume ──────────────────────────────────────────────────────────────────────────────────── /work/app · 4 sessions ──
+  Search  type to filter…                                              Scope This folder  All    Sort Updated  Created
+
+  › [codex] refactor parser               1m ago  │  refactor parser
+    [worktree] fix login in worktree      2m ago  │  codex · desktop only · 1 turn · updated 1m ago · created 5m ago
+    [claude] [worktree] draft release p…  3m ago  │  ─────────────────────────────────────────────────────────────────
+    update docs                           5m ago  │
+                                                  │  1. refactor parser
+                                                  │
+                                                  │  • Updated the parser module.
+                                                  │
+                                                  │  ctrl+t to view full conversation
+                                                  │
+                                                  │
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  enter resume · tab scope/sort · ←→ toggle · ctrl+t transcript · esc back                                       1 / 4
+
+after_enter_on_codex
+── Resume ──────────────────────────────────────────────────────────────────────────────────── /work/app · 4 sessions ──
+  Cannot resume codex session in terminal; open it in the desktop app.
+  Search  type to filter…                                              Scope This folder  All    Sort Updated  Created
+
+  › [codex] refactor parser               1m ago  │  refactor parser
+    [worktree] fix login in worktree      2m ago  │  codex · desktop only · 1 turn · updated 1m ago · created 5m ago
+    [claude] [worktree] draft release p…  3m ago  │  ─────────────────────────────────────────────────────────────────
+    update docs                           5m ago  │
+                                                  │  1. refactor parser
+                                                  │
+                                                  │  • Updated the parser module.
+                                                  │
+                                                  │  ctrl+t to view full conversation
+                                                  │
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  enter resume · tab scope/sort · ←→ toggle · ctrl+t transcript · esc back                                       1 / 4

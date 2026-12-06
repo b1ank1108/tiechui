@@ -2035,6 +2035,8 @@ fn summary(id: &str, cwd: &str, first: &str, modified_ago: u64, created_ago: u64
         modified: now - modified_ago * 60_000,
         first_message: first.into(),
         text: format!("{first} answer about {id}"),
+        runtime: None,
+        worktree: false,
     }
 }
 
@@ -2488,6 +2490,67 @@ fn resume_layouts() {
         ));
     }
     insta::assert_snapshot!(shots.join("\n\n"));
+}
+
+#[test]
+fn resume_badges_and_external_runtime_notice() {
+    let mut wt = summary(
+        "w1",
+        "/home/.tiechui/worktrees/app/20261206-abc",
+        "fix login in worktree",
+        2,
+        10,
+    );
+    wt.worktree = true;
+    let mut codex = summary("x1", "/work/app", "refactor parser", 1, 5);
+    codex.runtime = Some("codex".into());
+    let mut claude_wt = summary(
+        "x2",
+        "/home/.tiechui/worktrees/app/20261206-def",
+        "draft release plan",
+        3,
+        15,
+    );
+    claude_wt.runtime = Some("claude".into());
+    claude_wt.worktree = true;
+    let root = summary("r1", "/work/app", "update docs", 5, 30);
+
+    let mut app = app_with(
+        120,
+        Options {
+            cwd: "/work/app".into(),
+            ..options()
+        },
+    );
+    app.event(event(started(vec![])));
+    typed(&mut app, "/resume");
+    app.key(key(KeyCode::Enter));
+    let (generation, _) = reads(&mut app);
+    app.loaded(
+        generation,
+        Loaded::List {
+            all: false,
+            sessions: Ok(vec![codex, wt, claude_wt, root]),
+        },
+    );
+    app.loaded(
+        generation,
+        Loaded::Preview {
+            path: "/sessions/x1.jsonl".into(),
+            parts: Ok(vec![
+                Part::User("refactor parser".into()),
+                Part::Assistant("Updated the parser module.".into()),
+            ]),
+        },
+    );
+    let before = page(&mut app, 16).join("\n");
+    app.key(key(KeyCode::Enter));
+    assert!(
+        app.take_switch().is_none(),
+        "external runtime session must not switch or open"
+    );
+    let after = page(&mut app, 16).join("\n");
+    insta::assert_snapshot!(format!("list\n{before}\n\nafter_enter_on_codex\n{after}"));
 }
 
 #[test]
