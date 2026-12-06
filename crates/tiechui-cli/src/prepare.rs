@@ -382,13 +382,11 @@ async fn resolve_locations(
                 .map_err(runtime_error)?
         }
         Open::Path(path) => {
-            let (path, header_cancel, explicit_home) =
-                (path.clone(), cancel.clone(), options.home.clone());
+            let (path, explicit_home) = (path.clone(), options.home.clone());
             tokio::task::spawn_blocking(move || {
-                let cwd = SessionStore::open_read_only(&path, &header_cancel)
-                    .map(|store| store.header().cwd.clone())
-                    .map_err(runtime_error)?;
-                locations_with_home(cwd, explicit_home.as_deref())
+                let header = tiechui_session::read_header(&path).map_err(runtime_error)?;
+                reject_external_runtime(&header)?;
+                locations_with_home(header.cwd, explicit_home.as_deref())
             })
             .await
             .map_err(runtime_error)?
@@ -405,6 +403,7 @@ fn resolve_args_locations(
         return Ok((given, cwd, paths, home));
     };
     let session = find_resume_session(&home, &cwd, id, cancel)?;
+    reject_external_runtime(&session.header)?;
     if same_dir(&session.header.cwd, &cwd) {
         return Ok((given, cwd, paths, home));
     }
@@ -1331,6 +1330,20 @@ fn find_resume_session(
         .ok_or_else(|| config_error(format!("unknown session {id} for {}", cwd.display())))
 }
 
+fn reject_external_runtime(header: &tiechui_session::Header) -> Result<(), Failure> {
+    if let Some(runtime) = header
+        .runtime
+        .as_deref()
+        .map(str::trim)
+        .filter(|rt| !rt.is_empty() && *rt != tiechui_protocol::DEFAULT_RUNTIME)
+    {
+        return Err(config_error(tiechui_tui::resume::external_runtime_notice(
+            runtime,
+        )));
+    }
+    Ok(())
+}
+
 fn load_session_store(
     home: &Path,
     cwd: &Path,
@@ -1340,10 +1353,13 @@ fn load_session_store(
     cancel: &CancellationToken,
 ) -> Result<SessionStore, Failure> {
     if let Some(path) = session {
+        let header = tiechui_session::read_header(path).map_err(runtime_error)?;
+        reject_external_runtime(&header)?;
         return SessionStore::open(path, cancel).map_err(runtime_error);
     }
     if let Some(id) = resume {
         let session = find_resume_session(home, cwd, id, cancel)?;
+        reject_external_runtime(&session.header)?;
         return SessionStore::open(&session.path, cancel).map_err(runtime_error);
     }
     SessionStore::create(home, session_cwd, cancel).map_err(runtime_error)
@@ -1869,5 +1885,51 @@ pub(crate) mod resume_tests {
             fx.wt_path.canonicalize().unwrap()
         );
         assert_eq!(resolved_cwd, fx.wt_path.canonicalize().unwrap());
+
+        let (codex_id, codex_path) = {
+            let store =
+                SessionStore::create_for_runtime(&fx.home, &fx.project, "codex", &cancel).unwrap();
+            (store.header().id.clone(), store.path().to_path_buf())
+        };
+        let by_id = load_session_store(
+            &fx.home,
+            &fx.project,
+            &fx.project,
+            None,
+            Some(&codex_id),
+            &cancel,
+        )
+        .unwrap_err();
+        assert_eq!(by_id.0, 2);
+        assert!(by_id.1.contains("codex") && by_id.1.contains("desktop app"));
+
+        let by_path = load_session_store(
+            &fx.home,
+            &fx.project,
+            &fx.project,
+            Some(&codex_path),
+            None,
+            &cancel,
+        )
+        .unwrap_err();
+        assert_eq!(by_path.0, 2);
+        assert!(by_path.1.contains("codex") && by_path.1.contains("desktop app"));
+
+        let native_explicit_id =
+            SessionStore::create_for_runtime(&fx.home, &fx.project, "chui", &cancel)
+                .unwrap()
+                .header()
+                .id
+                .clone();
+        let opened_native = load_session_store(
+            &fx.home,
+            &fx.project,
+            &fx.project,
+            None,
+            Some(&native_explicit_id),
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(opened_native.header().id, native_explicit_id);
     }
 }
