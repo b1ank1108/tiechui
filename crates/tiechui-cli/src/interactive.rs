@@ -306,10 +306,6 @@ fn is_managed_worktree_cwd(home: &Path, cwd: &Path) -> bool {
     }
 }
 
-fn external_runtime(runtime: Option<String>) -> Option<String> {
-    runtime.filter(|rt| !rt.is_empty() && rt != tiechui_protocol::DEFAULT_RUNTIME)
-}
-
 fn list_resume_summaries(
     home: &Path,
     cwd: &Path,
@@ -325,7 +321,7 @@ fn list_resume_summaries(
     .map_err(|error| error.to_string())?;
     Ok(sessions
         .into_iter()
-        .filter(|session| crate::prepare::is_non_bot_session_cwd(home, &session.header.cwd))
+        .filter(|session| crate::app_server::is_non_bot_session_cwd(home, &session.header.cwd))
         .map(|session| {
             let worktree = is_managed_worktree_cwd(home, &session.header.cwd);
             tiechui_tui::resume::Summary {
@@ -337,7 +333,7 @@ fn list_resume_summaries(
                 // A title set in the desktop app replaces the opening message.
                 first_message: session.meta.title.unwrap_or(session.first_message),
                 text: session.text,
-                runtime: external_runtime(session.header.runtime),
+                runtime: session.header.runtime,
                 worktree,
             }
         })

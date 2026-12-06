@@ -106,13 +106,16 @@ pub struct Summary {
 }
 
 impl Summary {
-    /// Returns the non-native runtime id when this session is owned by an external runtime.
     pub fn external_runtime(&self) -> Option<&str> {
-        self.runtime
-            .as_deref()
-            .map(str::trim)
-            .filter(|rt| !rt.is_empty() && *rt != tiechui_protocol::DEFAULT_RUNTIME)
+        external_runtime(self.runtime.as_deref())
     }
+}
+
+/// The runtime id of a session an external runtime owns; `None` for native sessions.
+pub fn external_runtime(runtime: Option<&str>) -> Option<&str> {
+    runtime
+        .map(str::trim)
+        .filter(|rt| !rt.is_empty() && *rt != tiechui_protocol::DEFAULT_RUNTIME)
 }
 
 /// Terminal refusal message shared by the TUI picker and CLI `--resume`.

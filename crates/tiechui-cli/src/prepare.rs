@@ -1302,18 +1302,6 @@ pub(crate) fn resume_scope_cwds(home: &Path, cwd: &Path) -> Vec<PathBuf> {
     }
 }
 
-pub(crate) fn is_non_bot_session_cwd(home: &Path, cwd: &Path) -> bool {
-    #[cfg(feature = "workspace")]
-    {
-        !tiechui_workspace::is_under_bots_root(home, cwd)
-    }
-    #[cfg(not(feature = "workspace"))]
-    {
-        let _ = (home, cwd);
-        true
-    }
-}
-
 fn find_resume_session(
     home: &Path,
     cwd: &Path,
@@ -1325,18 +1313,13 @@ fn find_resume_session(
     sessions
         .sessions
         .into_iter()
-        .filter(|session| is_non_bot_session_cwd(home, &session.header.cwd))
+        .filter(|session| crate::app_server::is_non_bot_session_cwd(home, &session.header.cwd))
         .find(|session| session.header.id == id)
         .ok_or_else(|| config_error(format!("unknown session {id} for {}", cwd.display())))
 }
 
 fn reject_external_runtime(header: &tiechui_session::Header) -> Result<(), Failure> {
-    if let Some(runtime) = header
-        .runtime
-        .as_deref()
-        .map(str::trim)
-        .filter(|rt| !rt.is_empty() && *rt != tiechui_protocol::DEFAULT_RUNTIME)
-    {
+    if let Some(runtime) = tiechui_tui::resume::external_runtime(header.runtime.as_deref()) {
         return Err(config_error(tiechui_tui::resume::external_runtime_notice(
             runtime,
         )));
