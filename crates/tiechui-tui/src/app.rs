@@ -1619,7 +1619,7 @@ impl App {
                 self.choose("Model", meta, choices, &arguments);
             }
             Action::Builtin(Builtin::Thinking) => {
-                if !self.thinking_supported() {
+                if arguments.is_empty() && !self.thinking_supported() {
                     self.notice = Some("Current model does not support thinking levels.".into());
                     return;
                 }
@@ -3902,6 +3902,10 @@ mod command_gating_tests {
         app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(live_text(&mut app).contains("does not support thinking levels"));
         assert!(app.select.is_none());
+
+        type_text(&mut app, "/thinking off");
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.take_thinking_save().as_deref(), Some("off"));
     }
 
     #[test]
