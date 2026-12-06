@@ -114,13 +114,28 @@ impl Ask {
         Outcome::Open
     }
 
+    fn allows_other(&self, index: usize) -> bool {
+        let question = &self.questions[index];
+        question.options.is_some() && !question.fixed_options
+    }
+
+    fn choice_count(&self, index: usize) -> usize {
+        let options = self.questions[index].options.as_ref().map_or(0, Vec::len);
+        options + usize::from(self.allows_other(index))
+    }
+
     fn sync_focus(&mut self) {
+        let allow_other = self.allows_other(self.current);
         let draft = &mut self.drafts[self.current];
         match &self.questions[self.current].options {
             None => self.text_focus = true,
-            Some(options) if draft.selected == Some(options.len()) => {
+            Some(options) if allow_other && draft.selected == Some(options.len()) => {
                 draft.notes = true;
                 self.text_focus = true;
+            }
+            Some(_) if !allow_other => {
+                draft.notes = false;
+                self.text_focus = false;
             }
             Some(_) if !draft.notes => self.text_focus = false,
             _ => {}
@@ -128,15 +143,16 @@ impl Ask {
     }
 
     fn choose(&mut self, selected: usize) {
+        let allow_other = self.allows_other(self.current);
         let draft = &mut self.drafts[self.current];
         let count = self.questions[self.current]
             .options
             .as_ref()
             .map_or(0, Vec::len);
-        let was_other = draft.selected == Some(count);
+        let was_other = allow_other && draft.selected == Some(count);
         draft.selected = Some(selected);
         draft.committed = false;
-        if selected == count {
+        if allow_other && selected == count {
             draft.notes = true;
             self.text_focus = true;
         } else if was_other {
@@ -189,6 +205,8 @@ impl Ask {
             .options
             .as_ref()
             .map_or(0, Vec::len);
+        let total = self.choice_count(self.current);
+        let allow_other = self.allows_other(self.current);
         let notes = self.text_focus;
         if key.code == KeyCode::Esc {
             if self.drafts[self.current].notes && options > 0 {
@@ -214,7 +232,7 @@ impl Ask {
             self.sync_focus();
             return Outcome::Open;
         }
-        if options > 0
+        if total > 0
             && (matches!(key.code, KeyCode::Up | KeyCode::Down)
                 || (!notes && matches!(key.code, KeyCode::Char('j' | 'k'))))
         {
@@ -222,13 +240,13 @@ impl Ask {
             let selected =
                 self.drafts[self.current]
                     .selected
-                    .unwrap_or(if down { options } else { 0 });
-            self.choose((selected + if down { 1 } else { options }) % (options + 1));
+                    .unwrap_or(if down { total - 1 } else { 0 });
+            self.choose((selected + if down { 1 } else { total - 1 }) % total);
             return Outcome::Open;
         }
         let draft = &mut self.drafts[self.current];
         match key.code {
-            KeyCode::Tab if options > 0 && draft.selected.is_some() => {
+            KeyCode::Tab if allow_other && draft.selected.is_some() => {
                 if notes {
                     draft.editor.clear();
                     draft.committed = false;
@@ -236,7 +254,7 @@ impl Ask {
                 draft.notes = !notes;
                 self.text_focus = !notes;
             }
-            KeyCode::Enter if !notes && draft.selected == Some(options) => {
+            KeyCode::Enter if !notes && allow_other && draft.selected == Some(options) => {
                 draft.notes = true;
                 self.text_focus = true;
             }
@@ -260,7 +278,7 @@ impl Ask {
                 self.text_focus = false;
             }
             KeyCode::Char(digit @ '1'..='9')
-                if !notes && (digit as usize - '1' as usize) <= options =>
+                if !notes && (digit as usize - '1' as usize) < total =>
             {
                 let selected = digit as usize - '1' as usize;
                 self.choose(selected);
@@ -292,7 +310,12 @@ impl Ask {
     }
 
     pub fn paste(&mut self, text: &str) {
-        if self.confirmation.is_some() {
+        if self.confirmation.is_some()
+            || self
+                .questions
+                .get(self.current)
+                .is_some_and(|q| q.options.is_some() && q.fixed_options)
+        {
             return;
         }
         if let Some(draft) = self.drafts.get_mut(self.current) {
@@ -310,13 +333,13 @@ impl Ask {
 
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
         let draft = &self.drafts[self.current];
-        let options = self.questions[self.current].options.is_some();
+        let allow_other = self.allows_other(self.current);
         let many = self.questions.len() > 1;
         let last = self.current + 1 == self.questions.len();
         let mut pairs = vec![("enter", if last && many { "submit all" } else { "answer" })];
-        if options && draft.notes {
+        if allow_other && draft.notes {
             pairs.push(("tab/esc", "clear note"));
-        } else if options && draft.selected.is_some() {
+        } else if allow_other && draft.selected.is_some() {
             pairs.push(("tab", "add note"));
         }
         if many {
@@ -326,7 +349,7 @@ impl Ask {
                 ("←→", "question")
             });
         }
-        if !(options && draft.notes) {
+        if !(allow_other && draft.notes) {
             pairs.push(("esc", "interrupt"));
         }
         pairs
@@ -444,6 +467,7 @@ impl Ask {
                 question
                     .options
                     .as_ref()
+                    .filter(|_| !question.fixed_options)
                     .map(|_| Row::new("Other", "Type your own answer", theme)),
             )
             .collect();
@@ -600,5 +624,62 @@ mod tests {
         let mut rows = vec![Line::from("1234567890"), Line::from("continued")];
         limit_lines(&mut rows, 1, 10);
         assert_eq!(text(&rows[0]), "123456789…");
+    }
+
+    #[test]
+    fn fixed_options_omits_other_row_and_free_text_notes() {
+        use crate::palette::ColorLevel;
+        use tiechui_protocol::QuestionOption;
+
+        let question = Question {
+            id: "project-agents".into(),
+            header: "Project agents".into(),
+            question: "Run these untrusted project agent definitions?".into(),
+            options: Some(vec![
+                QuestionOption {
+                    label: "Run".into(),
+                    description: "Use these definitions for this dispatch.".into(),
+                },
+                QuestionOption {
+                    label: "Cancel".into(),
+                    description: "Do not run project agents.".into(),
+                },
+            ]),
+            secret: false,
+            fixed_options: true,
+        };
+        let theme = Theme::fixture(ColorLevel::TrueColor, false);
+        let mut ask = Ask::new(vec![question]);
+        let rendered: String = ask
+            .render(80, 20, &theme)
+            .0
+            .iter()
+            .map(text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("1. Run"), "{rendered}");
+        assert!(rendered.contains("2. Cancel"), "{rendered}");
+        assert!(!rendered.contains("Other"), "{rendered}");
+        assert!(!rendered.contains("add note"), "{rendered}");
+
+        assert!(matches!(
+            ask.key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE)),
+            Outcome::Open
+        ));
+        assert!(matches!(
+            ask.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)),
+            Outcome::Open
+        ));
+        ask.paste("ignored free text");
+        assert!(!ask.text_focus);
+
+        ask.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        ask.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        match ask.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)) {
+            Outcome::Answer(ApprovalDecision::Accept { content: Some(v) }) => {
+                assert_eq!(v["answers"]["project-agents"]["answers"], json!(["Run"]));
+            }
+            _ => panic!("expected Down twice to wrap back to Run"),
+        }
     }
 }

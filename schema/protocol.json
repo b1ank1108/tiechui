@@ -2243,6 +2243,10 @@
         "question"
       ],
       "properties": {
+        "fixed_options": {
+          "description": "Whether `options` is closed (omit the free-text `Other` choice and notes).",
+          "type": "boolean"
+        },
         "header": {
           "type": "string"
         },

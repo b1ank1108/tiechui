@@ -543,6 +543,7 @@ async fn user_input_request_maps_questions_writes_answers_and_ignores_duplicate_
                     },
                 ]),
                 secret: false,
+                fixed_options: false,
             },
             Question {
                 id: "notes".into(),
@@ -550,6 +551,7 @@ async fn user_input_request_maps_questions_writes_answers_and_ignores_duplicate_
                 question: "Any extra details?".into(),
                 options: None,
                 secret: false,
+                fixed_options: false,
             },
             Question {
                 id: "token".into(),
@@ -557,6 +559,7 @@ async fn user_input_request_maps_questions_writes_answers_and_ignores_duplicate_
                 question: "Paste token".into(),
                 options: None,
                 secret: true,
+                fixed_options: false,
             },
         ]
     );

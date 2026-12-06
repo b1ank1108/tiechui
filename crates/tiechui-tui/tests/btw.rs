@@ -250,6 +250,7 @@ fn main_approval_waits_behind_panel_and_switch_preserves_draft() {
                 question: "MAIN_QUESTION".into(),
                 options: None,
                 secret: false,
+                fixed_options: false,
             }],
         },
     }));

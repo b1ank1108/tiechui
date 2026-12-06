@@ -464,6 +464,7 @@ pub fn user_input_questions(questions: Vec<UserInputQuestion>) -> Vec<Question> 
                 question: question.question,
                 options,
                 secret: question.is_secret,
+                fixed_options: false,
             }
         })
         .collect()
@@ -851,6 +852,7 @@ mod tests {
                         },
                     ]),
                     secret: false,
+                    fixed_options: false,
                 },
                 Question {
                     id: "secret_text".into(),
@@ -858,6 +860,7 @@ mod tests {
                     question: "Paste token".into(),
                     options: None,
                     secret: true,
+                    fixed_options: false,
                 },
                 Question {
                     id: "empty_opts".into(),
@@ -865,6 +868,7 @@ mod tests {
                     question: "Anything else?".into(),
                     options: None,
                     secret: false,
+                    fixed_options: false,
                 },
             ]
         );

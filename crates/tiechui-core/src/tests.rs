@@ -1365,6 +1365,7 @@ async fn ask_and_approvals_serialize_and_block_retry_until_interrupt() {
                 question: "Which?".into(),
                 options: None,
                 secret: false,
+                fixed_options: false,
             }],
         },
         CancellationToken::new(),

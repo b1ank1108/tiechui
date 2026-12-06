@@ -105,11 +105,13 @@ fn questions_and_retry_round_trip() {
             question: "What should change?".into(),
             options: None,
             secret: false,
+            fixed_options: false,
         }],
     };
     let serialized = round_trip(&request);
     assert_eq!(serialized["kind"], "questions");
     assert!(serialized["questions"][0].get("secret").is_none());
+    assert!(serialized["questions"][0].get("fixed_options").is_none());
 
     let legacy: Question = serde_json::from_value(json!({
         "id": "detail",
@@ -118,12 +120,16 @@ fn questions_and_retry_round_trip() {
     }))
     .expect("legacy question deserializes");
     assert!(!legacy.secret);
+    assert!(!legacy.fixed_options);
 
     let secret_question = Question {
         secret: true,
+        fixed_options: true,
         ..legacy
     };
-    assert_eq!(round_trip(&secret_question)["secret"], true);
+    let round = round_trip(&secret_question);
+    assert_eq!(round["secret"], true);
+    assert_eq!(round["fixed_options"], true);
 
     let failed = Turn {
         status: TurnStatus::Failed,

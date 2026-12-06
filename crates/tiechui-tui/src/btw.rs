@@ -203,7 +203,7 @@ impl Panel {
         let c = &mut self.composer;
         match key.code {
             KeyCode::Char('c') if control && !c.is_empty() => {
-                c.clear();
+                c.discard();
             }
             KeyCode::Char('c' | 'd') if control && c.is_empty() => {
                 return Outcome::Action(BtwAction::Close);

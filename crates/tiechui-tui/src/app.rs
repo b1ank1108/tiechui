@@ -2012,7 +2012,7 @@ impl App {
         if self.running() {
             self.escape_running(now);
         } else if self.composer.text().trim_start().starts_with('!') {
-            self.composer.clear();
+            self.composer.discard();
             self.browsing = None;
         } else if self.can_double_escape() {
             if self.composer.escape(now) {
@@ -2022,13 +2022,13 @@ impl App {
                         arguments: String::new(),
                     });
                 } else {
-                    self.composer.clear();
+                    self.composer.discard();
                     self.browsing = None;
                 }
             }
         } else if !self.composer.is_empty() {
             if armed == Some(Armed::Clear) {
-                self.composer.clear();
+                self.composer.discard();
                 self.browsing = None;
             } else {
                 self.armed = Some(Armed::Clear);
@@ -3993,5 +3993,58 @@ mod command_gating_tests {
             }]
         );
         assert_eq!(app.take_permission_mode_save().as_deref(), Some("yolo"));
+    }
+
+    #[test]
+    fn composer_discard_can_be_undone_after_ctrl_c_shell_esc_and_double_esc() {
+        let mut app = sample_app();
+        app.paste("keep this draft");
+        app.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(app.composer.is_empty());
+        app.key(KeyEvent::new(KeyCode::Char('-'), KeyModifiers::CONTROL));
+        assert_eq!(app.composer.text(), "keep this draft");
+
+        app.composer.clear();
+        app.paste("!echo hello");
+        app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.composer.is_empty());
+        app.key(KeyEvent::new(KeyCode::Char('-'), KeyModifiers::CONTROL));
+        assert_eq!(app.composer.text(), "!echo hello");
+
+        app.composer.clear();
+        app.paste("double esc plain");
+        let now = Instant::now();
+        app.key_at(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), now);
+        app.key_at(
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            now + Duration::from_millis(50),
+        );
+        assert!(app.composer.is_empty());
+        app.key(KeyEvent::new(KeyCode::Char('-'), KeyModifiers::CONTROL));
+        assert_eq!(app.composer.text(), "double esc plain");
+
+        app.event(Event {
+            submission_id: None,
+            thread_id: ThreadId("t1".into()),
+            epoch: SessionEpoch(0),
+            event: EventKind::CommandsUpdated {
+                commands: vec![CommandInfo {
+                    name: "rewind".into(),
+                    description: "Rewind".into(),
+                    argument_hint: None,
+                    kind: CommandKind::Command,
+                }],
+            },
+        });
+        app.composer.clear();
+        app.paste("double esc rewind");
+        app.key_at(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), now);
+        app.key_at(
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            now + Duration::from_millis(50),
+        );
+        assert!(app.composer.is_empty());
+        app.key(KeyEvent::new(KeyCode::Char('-'), KeyModifiers::CONTROL));
+        assert_eq!(app.composer.text(), "double esc rewind");
     }
 }

@@ -157,6 +157,9 @@ pub struct Question {
     /// Whether the answer may be sensitive, such as a token or secret.
     #[serde(default, skip_serializing_if = "is_false")]
     pub secret: bool,
+    /// Whether `options` is closed (omit the free-text `Other` choice and notes).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub fixed_options: bool,
 }
 
 /// What the user is asked; at most one request is open at a time.

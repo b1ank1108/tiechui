@@ -922,7 +922,7 @@ impl App {
 
     fn handle_ctrl_c(&mut self, armed: Option<Armed>, now: Instant) -> Option<Exit> {
         if !self.composer.is_empty() {
-            self.composer.clear();
+            self.composer.discard();
             self.browsing = None;
             None
         } else if self.running() {
