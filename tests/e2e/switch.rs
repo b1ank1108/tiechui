@@ -790,3 +790,73 @@ async fn switch_rejected_when_unsafe_running_approval_and_subagent() {
         client.finish().await;
     }
 }
+
+#[tokio::test]
+async fn switch_from_external_with_foreign_model_change_to_native() {
+    let mock_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(sse_reply("native-after-fake"))
+        .up_to_n_times(1)
+        .mount(&mock_server)
+        .await;
+
+    let fixture = MultiRuntimeFixture::new(&mock_server.uri());
+    std::fs::write(
+        &fixture.fake_script,
+        json!({"turns": [{"steps": [{"op": "text", "text": "fake-turn-1"}]}]}).to_string(),
+    )
+    .unwrap();
+
+    let mut client = fixture.spawn_client();
+    let opened = snapshot(
+        client
+            .ok(
+                "session/open",
+                json!({"cwd": fixture.cwd, "runtime": "fake", "model": "fake/fake-model"}),
+            )
+            .await,
+    );
+    let thread_id = opened.thread_id.0.clone();
+    client
+        .ok(
+            "session/submit",
+            json!({"thread_id": thread_id, "op": user_input("started-in-fake")}),
+        )
+        .await;
+    client
+        .until(|k| matches!(k, EventKind::TurnCompleted { .. }))
+        .await;
+
+    // Switching to native chui must ignore fake/fake-model ModelChange and fall back to configured provider.
+    client
+        .ok(
+            "session/submit",
+            json!({"thread_id": thread_id, "op": switch_op("chui")}),
+        )
+        .await;
+    let snap = snapshot(
+        client
+            .ok("session/snapshot", json!({"thread_id": thread_id}))
+            .await,
+    );
+    assert_eq!(snap_runtime(&snap), "chui");
+
+    client
+        .ok(
+            "session/submit",
+            json!({"thread_id": thread_id, "op": user_input("now-in-chui")}),
+        )
+        .await;
+    client
+        .until(|k| matches!(k, EventKind::TurnCompleted { .. }))
+        .await;
+
+    let requests = mock_server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    let body = String::from_utf8(requests[0].body.clone()).unwrap();
+    assert!(body.contains("started-in-fake"));
+    assert!(body.contains("fake-turn-1"));
+    assert!(body.contains("now-in-chui"));
+    client.finish().await;
+}

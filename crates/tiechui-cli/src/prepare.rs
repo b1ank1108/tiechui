@@ -690,7 +690,11 @@ fn resolve_session_model(
         .into_iter()
         .rev()
         .find_map(|entry| match &entry.kind {
-            EntryKind::ModelChange { model } => Some(model.clone()),
+            EntryKind::ModelChange { model }
+                if env.loaded.config.providers.contains_key(&model.provider) =>
+            {
+                Some(model.clone())
+            }
             _ => None,
         });
     let configured = env

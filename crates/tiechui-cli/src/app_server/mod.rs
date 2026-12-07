@@ -3723,19 +3723,20 @@ impl Server {
 
 fn check_switch_safety(live: &Live) -> Result<(), rpc::Error> {
     let projection = lock(&live.projection);
-    if projection.has_pending_approval() {
+    let (core_live, _) = live.state.resync();
+    if projection.has_pending_approval() || core_live.has_pending_approval() {
         return Err(invalid("存在待决审批，无法切换运行时"));
     }
-    if projection.state() == LiveState::Running {
+    if projection.state() == LiveState::Running || core_live.state() == LiveState::Running {
         return Err(invalid("回合运行中，无法切换运行时"));
     }
     if projection.has_active_subagent() || live.has_background_work() {
         return Err(invalid("后台子代理仍在运行，无法切换运行时"));
     }
-    if projection.side_busy() {
+    if projection.side_busy() || core_live.side_busy() {
         return Err(invalid("旁路对话运行中，无法切换运行时"));
     }
-    if projection.busy() {
+    if projection.busy() || core_live.busy() {
         return Err(invalid("当前会话忙，无法切换运行时"));
     }
     Ok(())
