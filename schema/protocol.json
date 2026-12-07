@@ -1366,6 +1366,14 @@
         }
       }
     },
+    "HandoffStrategy": {
+      "description": "How a cross-runtime handoff selects prior conversation turns.",
+      "type": "string",
+      "enum": [
+        "full_thread_summary",
+        "delta_since_target_last_seen"
+      ]
+    },
     "Id": {
       "anyOf": [
         {
@@ -2183,6 +2191,31 @@
               ]
             }
           }
+        },
+        {
+          "description": "Switch the session's active agent runtime mid-conversation with context handoff.",
+          "type": "object",
+          "required": [
+            "kind",
+            "runtime"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "switch_runtime"
+              ]
+            },
+            "model": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "runtime": {
+              "type": "string"
+            }
+          }
         }
       ]
     },
@@ -2484,6 +2517,70 @@
           "type": "integer",
           "format": "uint64",
           "minimum": 0.0
+        }
+      }
+    },
+    "RuntimeHandoff": {
+      "description": "Typed `Item::Custom` payload (`kind: \"runtime.handoff\"`) recorded at each runtime switch.",
+      "type": "object",
+      "required": [
+        "covered_turns",
+        "from_runtime",
+        "id",
+        "strategy",
+        "text",
+        "to_runtime"
+      ],
+      "properties": {
+        "covered_turns": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "first_entry_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "from_runtime": {
+          "type": "string"
+        },
+        "from_thread_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "last_entry_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "omitted_items": {
+          "default": 0,
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "strategy": {
+          "$ref": "#/definitions/HandoffStrategy"
+        },
+        "text": {
+          "type": "string"
+        },
+        "to_runtime": {
+          "type": "string"
+        },
+        "to_thread_id": {
+          "type": [
+            "string",
+            "null"
+          ]
         }
       }
     },

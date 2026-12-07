@@ -213,6 +213,8 @@ pub fn run(root: &Path, check: bool) -> Result<()> {
         d.visit::<tiechui_protocol::DerivedReason>();
         d.visit::<tiechui_protocol::DerivedTurnMarker>();
         d.visit::<tiechui_protocol::BackgroundNotification>();
+        d.visit::<tiechui_protocol::HandoffStrategy>();
+        d.visit::<tiechui_protocol::RuntimeHandoff>();
         d.visit::<workspace::RootParams>();
         d.visit::<workspace::FileParams>();
         d.visit::<workspace::FileTree>();
