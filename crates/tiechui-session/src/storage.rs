@@ -296,6 +296,8 @@ fn write_initial_header(
     File::open(directory)
         .and_then(|dir| dir.sync_all())
         .map_err(|error| SessionError::new(directory, error))?;
+    #[cfg(not(unix))]
+    let _ = directory;
     Ok(line.len() as u64)
 }
 

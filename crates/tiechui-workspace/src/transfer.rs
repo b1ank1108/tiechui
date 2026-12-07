@@ -587,6 +587,8 @@ fn canonical_root_dir(root: &Path) -> Result<PathBuf> {
 fn parse_relative_parts(raw: &str) -> Result<Vec<OsString>> {
     #[cfg(windows)]
     let normalized = raw.replace('\\', "/");
+    #[cfg(windows)]
+    let normalized = normalized.as_str();
     #[cfg(not(windows))]
     let normalized = raw;
     let parts: Option<Vec<OsString>> = Path::new(normalized)

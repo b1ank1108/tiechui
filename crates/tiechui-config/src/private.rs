@@ -707,8 +707,8 @@ mod platform {
         GetTokenInformation, InitializeAcl, InitializeSecurityDescriptor,
         OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSID, SE_DACL_PRESENT,
         SE_DACL_PROTECTED, SECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE, SetKernelObjectSecurity,
-        SetSecurityDescriptorDacl, TOKEN_OWNER, TOKEN_QUERY, TOKEN_USER, TokenOwner, TokenUser,
-        WinLocalSystemSid,
+        SetSecurityDescriptorControl, SetSecurityDescriptorDacl, TOKEN_OWNER, TOKEN_QUERY,
+        TOKEN_USER, TokenOwner, TokenUser, WinLocalSystemSid,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, CreateFileW, DELETE, DeleteFileW, FILE_ALL_ACCESS,
@@ -839,8 +839,8 @@ mod platform {
         pub(super) fn rename_entry(&self, from: &str, to: &str) -> io::Result<()> {
             validate_entry_name(OsStr::new(from))?;
             validate_entry_name(OsStr::new(to))?;
-            let src = encode_wide(self.path.join(from).as_os_str());
-            let dst = encode_wide(self.path.join(to).as_os_str());
+            let src = encode_wide_path(&self.path.join(from))?;
+            let dst = encode_wide_path(&self.path.join(to))?;
             check_win32(unsafe {
                 MoveFileExW(src.as_ptr(), dst.as_ptr(), MOVEFILE_REPLACE_EXISTING)
             })
@@ -854,7 +854,7 @@ mod platform {
                     "Refusing to unlink unverified profile file",
                 ));
             }
-            let wide = encode_wide(self.path.join(name).as_os_str());
+            let wide = encode_wide_path(&self.path.join(name))?;
             check_win32(unsafe { DeleteFileW(wide.as_ptr()) })
         }
 
@@ -866,7 +866,7 @@ mod platform {
                     "Refusing to remove unverified profile directory",
                 ));
             }
-            let wide = encode_wide(self.path.join(name).as_os_str());
+            let wide = encode_wide_path(&self.path.join(name))?;
             check_win32(unsafe { RemoveDirectoryW(wide.as_ptr()) })
         }
 
@@ -958,9 +958,31 @@ mod platform {
     }
 
     pub(super) fn create_dir_all(path: &Path) -> io::Result<()> {
-        let mut builder = fs::DirBuilder::new();
-        builder.recursive(true);
-        builder.create(path)?;
+        let mut missing = Vec::new();
+        let mut cur = path;
+        loop {
+            match fs::symlink_metadata(cur) {
+                Ok(_) => break,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    missing.push(cur.to_path_buf());
+                    match cur.parent() {
+                        Some(parent) if !parent.as_os_str().is_empty() && parent != cur => {
+                            cur = parent;
+                        }
+                        _ => break,
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        for dir in missing.into_iter().rev() {
+            if let Err(err) = fs::create_dir(&dir)
+                && err.kind() != io::ErrorKind::AlreadyExists
+            {
+                return Err(err);
+            }
+            let _ = open_and_tighten_dir(&dir)?;
+        }
         let _ = open_and_tighten_dir(path)?;
         Ok(())
     }
@@ -1008,7 +1030,7 @@ mod platform {
         access: u32,
         extra_flags: u32,
     ) -> io::Result<Option<File>> {
-        let wide = encode_wide(path.as_os_str());
+        let wide = encode_wide_path(path)?;
         let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
         let flags = FILE_FLAG_OPEN_REPARSE_POINT | extra_flags;
         let handle = unsafe {
@@ -1107,7 +1129,7 @@ mod platform {
     }
 
     fn open_dir_file(path: &Path, access: u32) -> io::Result<Option<File>> {
-        let wide = encode_wide(path.as_os_str());
+        let wide = encode_wide_path(path)?;
         let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
         let flags = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT;
         let handle = unsafe {
@@ -1150,8 +1172,36 @@ mod platform {
         Ok(())
     }
 
-    fn encode_wide(raw: &OsStr) -> Vec<u16> {
-        raw.encode_wide().chain(Some(0)).collect()
+    fn encode_wide_path(path: &Path) -> io::Result<Vec<u16>> {
+        const VERBATIM_PREFIX: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+        const DEVICE_PREFIX: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'.' as u16, b'\\' as u16];
+        const UNC_PREFIX: [u16; 2] = [b'\\' as u16, b'\\' as u16];
+
+        let mut raw: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if raw.starts_with(&VERBATIM_PREFIX) || raw.starts_with(&DEVICE_PREFIX) || raw.len() < 248 {
+            raw.push(0);
+            return Ok(raw);
+        }
+        let abs = std::path::absolute(path)?;
+        let mut abs_units: Vec<u16> = abs
+            .as_os_str()
+            .encode_wide()
+            .map(|u| if u == b'/' as u16 { b'\\' as u16 } else { u })
+            .collect();
+        if abs_units.starts_with(&VERBATIM_PREFIX) || abs_units.starts_with(&DEVICE_PREFIX) {
+            abs_units.push(0);
+            return Ok(abs_units);
+        }
+        let mut wide = Vec::with_capacity(abs_units.len() + 9);
+        if abs_units.starts_with(&UNC_PREFIX) {
+            wide.extend(r"\\?\UNC\".encode_utf16());
+            wide.extend_from_slice(&abs_units[2..]);
+        } else {
+            wide.extend(r"\\?\".encode_utf16());
+            wide.extend_from_slice(&abs_units);
+        }
+        wide.push(0);
+        Ok(wide)
     }
 
     fn check_win32(ok: i32) -> io::Result<()> {
@@ -1371,6 +1421,9 @@ mod platform {
         let sd_ptr = (&mut sd as *mut SECURITY_DESCRIPTOR).cast();
         check_win32(unsafe { InitializeSecurityDescriptor(sd_ptr, SECURITY_DESCRIPTOR_REVISION) })?;
         check_win32(unsafe { SetSecurityDescriptorDacl(sd_ptr, 1, acl_ptr, 0) })?;
+        check_win32(unsafe {
+            SetSecurityDescriptorControl(sd_ptr, SE_DACL_PROTECTED, SE_DACL_PROTECTED)
+        })?;
         let info = DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION;
         check_win32(unsafe {
             SetKernelObjectSecurity(file.as_raw_handle() as HANDLE, info, sd_ptr)

@@ -188,6 +188,9 @@ fn assert_mode_0600(path: &Path) {
     assert_eq!(mode, 0o600, "expected 0600 on {}", path.display());
 }
 
+#[cfg(not(unix))]
+fn assert_mode_0600(_path: &Path) {}
+
 fn run_doctor_ok(root: &Path, home: &Path) {
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_chui"))
         .env("HOME", root)

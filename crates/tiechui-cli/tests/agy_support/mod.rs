@@ -196,20 +196,39 @@ impl AgyFixture {
     }
 
     pub fn client_with(&self, extra_env: &[(&str, &str)], include_bin: bool) -> Client {
-        let mut dirs: Vec<&Path> = Vec::new();
+        let mut dirs: Vec<PathBuf> = Vec::new();
         if include_bin {
-            dirs.push(self.bin.as_path());
+            dirs.push(self.bin.clone());
         }
         #[cfg(unix)]
         {
-            dirs.push(Path::new("/usr/bin"));
-            dirs.push(Path::new("/bin"));
+            dirs.push(PathBuf::from("/usr/bin"));
+            dirs.push(PathBuf::from("/bin"));
+        }
+        #[cfg(windows)]
+        {
+            if let Some(path) = std::env::var_os("PATH")
+                && let Some(git_dir) =
+                    std::env::split_paths(&path).find(|dir| dir.join("git.exe").is_file())
+            {
+                dirs.push(git_dir);
+            }
+            if let Some(sys_root) = std::env::var_os("SYSTEMROOT")
+                .or_else(|| std::env::var_os("WINDIR"))
+                .filter(|v| !v.is_empty())
+            {
+                let sys32 = PathBuf::from(sys_root).join("System32");
+                if sys32.is_dir() {
+                    dirs.push(sys32);
+                }
+            }
         }
         let search = std::env::join_paths(dirs).unwrap();
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_chui"));
         cmd.env("PATH", search)
             .env("TIECHUI_HOME", &self.home)
             .env("HOME", self.root.path())
+            .env("USERPROFILE", self.root.path())
             .env("TC_AGY_TEST_KEY", "fake-native-key")
             .env("FAKE_AGY_SCENARIO", &self.scenario_path)
             .env("FAKE_AGY_LOG", &self.log_path)

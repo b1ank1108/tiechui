@@ -2168,12 +2168,14 @@ async fn store_binds_and_verifies_session_path_ownership() {
     assert!(h.run("load('secret');").await.is_error);
 
     let unowned_dir = h.state_root().join("legacy-unowned");
-    fs::create_dir_all(&unowned_dir).unwrap();
-    fs::write(
-        unowned_dir.join("store.jsonl"),
-        "{\"op\":\"set\",\"key\":\"k\",\"value\":1}\n",
-    )
-    .unwrap();
+    tiechui_plugin_api::private::create_dir_all(&unowned_dir).unwrap();
+    {
+        use std::io::Write;
+        let mut f =
+            tiechui_plugin_api::private::open_lock(&unowned_dir.join("store.jsonl")).unwrap();
+        f.write_all(b"{\"op\":\"set\",\"key\":\"k\",\"value\":1}\n")
+            .unwrap();
+    }
     h.set_session("legacy-unowned");
     h.set_session_path(Some(orig));
     let unowned_err = h.run("load('k');").await;

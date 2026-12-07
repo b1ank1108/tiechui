@@ -110,12 +110,22 @@ fn relocate_worktree_registry_rewrites_atomically_and_is_idempotent() {
     let parsed: Value = serde_json::from_slice(&fs::read(&reg_path).unwrap()).unwrap();
     assert_eq!(
         parsed["worktrees"][0]["path"].as_str().unwrap(),
-        format!("{}/worktrees/p/wt-legacy", canon_new.display())
+        canon_new
+            .join("worktrees")
+            .join("p")
+            .join("wt-legacy")
+            .display()
+            .to_string()
     );
     assert_eq!(parsed["worktrees"][0]["owner_bot_id"], "bot-1");
     assert_eq!(
         parsed["worktrees"][1]["project_root"].as_str().unwrap(),
-        format!("{}/bots/a", canon_new.display())
+        relocator
+            .target_home()
+            .join("bots")
+            .join("a")
+            .display()
+            .to_string()
     );
     assert_eq!(
         parsed["worktrees"][2]["path"].as_str().unwrap(),
@@ -264,11 +274,21 @@ fn relocate_bot_groups_rewrites_group_json_and_turn_logs_preserving_modes() {
         serde_json::from_slice(&fs::read(&group_json_path).unwrap()).unwrap();
     assert_eq!(
         parsed_group.members[0].session_path,
-        format!("{}/sessions/new-enc/s1.jsonl", canon_new.display())
+        canon_new
+            .join("sessions")
+            .join("new-enc")
+            .join("s1.jsonl")
+            .display()
+            .to_string()
     );
     assert_eq!(
         parsed_group.threads[0].members[0].session_path,
-        format!("{}/sessions/new-enc/s3.jsonl", canon_new.display())
+        canon_new
+            .join("sessions")
+            .join("new-enc")
+            .join("s3.jsonl")
+            .display()
+            .to_string()
     );
 
     let log_after = fs::read_to_string(&log_path).unwrap();
@@ -277,7 +297,12 @@ fn relocate_bot_groups_rewrites_group_json_and_turn_logs_preserving_modes() {
     let m1_after: BotGroupMessage = serde_json::from_str(lines[0]).unwrap();
     assert_eq!(
         m1_after.turns[0].session_path,
-        format!("{}/sessions/new-enc/s1.jsonl", canon_new.display())
+        canon_new
+            .join("sessions")
+            .join("new-enc")
+            .join("s1.jsonl")
+            .display()
+            .to_string()
     );
     assert_eq!(lines[1].as_bytes(), line2.as_slice());
 

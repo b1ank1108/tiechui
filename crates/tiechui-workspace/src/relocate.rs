@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -171,7 +171,8 @@ impl PathRelocator {
             if old_enc != new_dir {
                 out.insert(old_enc, new_dir.clone());
             }
-            if let Ok(rel) = Path::new(&new_path).strip_prefix(&self.target_home) {
+            let stripped_new = crate::win_path::strip_windows_verbatim_str(&new_path);
+            if let Ok(rel) = Path::new(stripped_new.as_str()).strip_prefix(&self.target_home) {
                 self.insert_old_variant_mappings(rel, &new_dir, encode_bytes, out);
             }
         }
@@ -328,7 +329,7 @@ fn rewrite_str_with_variants(
     let had_verbatim = stripped.len() != raw.len();
     let effective = stripped.as_str();
     let clean_target = strip_trailing_separators(target_home);
-    let windows_target = cfg!(windows) || crate::win_path::is_windows_absolute(&clean_target);
+    let windows_target = crate::win_path::is_windows_absolute(&clean_target);
     for variant in source_variants {
         let clean_variant = strip_trailing_separators(variant);
         if let Some(rest) = strip_path_prefix(effective, &clean_variant) {
@@ -895,7 +896,7 @@ fn write_atomic_preserving_mode(target: &Path, meta: &fs::Metadata, bytes: &[u8]
 fn sync_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
-        File::open(dir)?.sync_all()?;
+        fs::File::open(dir)?.sync_all()?;
     }
     #[cfg(not(unix))]
     let _ = dir;

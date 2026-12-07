@@ -438,9 +438,14 @@ mod tests {
             &work,
             &work
         ));
-        let suffix_like = work
-            .join(custom.strip_prefix("/").unwrap_or(&custom))
-            .join("f.txt");
+        let relative_custom: PathBuf = custom
+            .components()
+            .filter_map(|c| match c {
+                std::path::Component::Normal(part) => Some(part),
+                _ => None,
+            })
+            .collect();
+        let suffix_like = work.join(relative_custom).join("f.txt");
         assert!(!check(suffix_like.to_str().unwrap(), &work, &work));
 
         #[cfg(unix)]

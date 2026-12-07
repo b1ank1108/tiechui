@@ -2,7 +2,7 @@
 //! `availableCommands` entries that carry no wire kind metadata.
 
 use std::collections::HashSet;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -78,7 +78,7 @@ fn is_regular_non_symlink(path: &Path) -> bool {
 #[cfg(unix)]
 fn open_regular_nonblocking(path: &Path) -> Option<File> {
     use std::os::unix::fs::OpenOptionsExt;
-    let file = OpenOptions::new()
+    let file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)

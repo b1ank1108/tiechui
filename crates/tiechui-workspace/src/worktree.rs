@@ -1063,6 +1063,11 @@ fn unlink_single_entry(path: &Path, meta: &fs::Metadata) -> std::io::Result<()> 
     }
 }
 
+#[cfg(windows)]
+fn is_transient_windows_lock_error(err: &std::io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(5 | 32 | 33 | 145))
+}
+
 fn remove_with_readonly_retry(path: &Path, is_dir: bool) -> std::io::Result<()> {
     let remove = || {
         if is_dir {
@@ -1078,10 +1083,28 @@ fn remove_with_readonly_retry(path: &Path, is_dir: bool) -> std::io::Result<()> 
             if let Ok(meta) = fs::symlink_metadata(path) {
                 clear_readonly(path, &meta);
             }
-            match remove() {
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                other => other,
+            #[cfg_attr(not(windows), allow(unused_mut))]
+            let mut last_err = match remove() {
+                Ok(()) => return Ok(()),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(err) => err,
+            };
+            #[cfg(windows)]
+            for delay_ms in [25_u64, 50, 100, 200, 400, 800, 1500] {
+                if !is_transient_windows_lock_error(&last_err) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(delay_ms));
+                if let Ok(meta) = fs::symlink_metadata(path) {
+                    clear_readonly(path, &meta);
+                }
+                match remove() {
+                    Ok(()) => return Ok(()),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                    Err(err) => last_err = err,
+                }
             }
+            Err(last_err)
         }
     }
 }

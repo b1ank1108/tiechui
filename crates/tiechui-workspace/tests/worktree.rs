@@ -1793,9 +1793,11 @@ fn in_project_worktree_isolates_main_tree_search_watch_carry_and_preserves_legac
             .map(|w| w.branch.as_str()),
         Some("tiechui/20261101-deadbeef")
     );
-    assert_eq!(
-        ws::worktree_project_root(&home, &legacy_path),
-        Some(repo.canonicalize().unwrap())
+    let actual_root = ws::worktree_project_root(&home, &legacy_path).unwrap();
+    let expected_root = repo.canonicalize().unwrap();
+    assert!(
+        ws::paths_equal(&actual_root, &expected_root),
+        "expected {expected_root:?}, got {actual_root:?}"
     );
 
     let legacy_listener = SpawnedListener::start(

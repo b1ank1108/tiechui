@@ -1662,7 +1662,7 @@ fn relocate_sessions_renames_short_and_long_hashed_dirs_and_preserves_body_bytes
     let temp = tempfile::tempdir().unwrap();
     let old_home = temp.path().join("old");
     let new_home = temp.path().join("new");
-    let long_seg = "very-long-bot-workspace-directory-name-0123456789abcdef-0123456789abcdef";
+    let long_seg = "very-long-bot-workspace-directory-name-0123456789abcdef-0123456789abcdef-0123456789abcdef-0123456789abcdef";
     let old_short = old_home.join("bots/a");
     let old_long = old_home.join("bots").join(long_seg);
     let new_short = new_home.join("bots/a");

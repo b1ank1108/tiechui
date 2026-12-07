@@ -41,6 +41,20 @@ async fn wait_tasks_changed(client: &mut TestClient) -> ProjectTasksChanged {
         .await
 }
 
+fn canonical_display(path: &Path) -> String {
+    let raw = path.canonicalize().unwrap().display().to_string();
+    #[cfg(windows)]
+    if let Some(unc) = raw
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| raw.strip_prefix(r"\\?\unc\"))
+    {
+        return format!(r"\\{unc}");
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        return rest.to_owned();
+    }
+    raw
+}
+
 fn git_status_short(dir: &Path) -> String {
     let out = Command::new("git")
         .current_dir(dir)
@@ -350,7 +364,7 @@ async fn project_task_rpc_normalizes_managed_worktree_and_broadcasts_to_multiple
         .await;
     let wt_subdir = Path::new(&wt.path).join("src/nested");
     fs::create_dir_all(&wt_subdir).unwrap();
-    let canonical_repo = repo.canonicalize().unwrap().display().to_string();
+    let canonical_repo = canonical_display(&repo);
 
     client_a.drain_notices();
     client_b.drain_notices();
@@ -484,8 +498,8 @@ async fn project_task_native_tools_auto_approve_normalize_worktree_auto_link_and
     init_repo(&repo_a);
     init_repo(&repo_b);
 
-    let canonical_a = repo_a.canonicalize().unwrap().display().to_string();
-    let canonical_b = repo_b.canonicalize().unwrap().display().to_string();
+    let canonical_a = canonical_display(&repo_a);
+    let canonical_b = canonical_display(&repo_b);
 
     let (mock, mut client_a) = super::worktree_tests::setup_mock_server_and_client(
         &home,
@@ -676,9 +690,9 @@ async fn project_task_native_bot_session_scopes_to_opened_projects_without_auto_
     fs::create_dir_all(&plain_proj).unwrap();
     init_repo(&closed_proj);
 
-    let canonical_git = git_proj.canonicalize().unwrap().display().to_string();
-    let canonical_plain = plain_proj.canonicalize().unwrap().display().to_string();
-    let canonical_closed = closed_proj.canonicalize().unwrap().display().to_string();
+    let canonical_git = canonical_display(&git_proj);
+    let canonical_plain = canonical_display(&plain_proj);
+    let canonical_closed = canonical_display(&closed_proj);
 
     let (mock, mut client) = super::worktree_tests::setup_mock_server_and_client(
         &home,
@@ -878,7 +892,7 @@ async fn tasks_resolve_paths_normalizes_symlinks_tmp_and_managed_worktrees() {
     let home = dir.path().join("home");
     let repo = dir.path().join("repo-main");
     init_repo(&repo);
-    let canonical_repo = repo.canonicalize().unwrap().display().to_string();
+    let canonical_repo = canonical_display(&repo);
 
     let server = Server::new(home.clone());
     let mut client = TestClient::new(server);

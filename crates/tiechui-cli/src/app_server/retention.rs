@@ -27,8 +27,10 @@ const MAX_HEADER_LINE_BYTES: usize = 64 * 1024;
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 const STREAM_OVERLAP_BYTES: usize = 256;
 
-const OUTPUT_BYTE_MARKERS: [(&[u8], &[u8]); 3] = [
+const OUTPUT_BYTE_MARKERS: [(&[u8], &[u8]); 5] = [
     (b"state/subagents/output/", b"/"),
+    (b"state/subagents/output\\\\", b"\\\\"),
+    (b"state/subagents/output\\", b"\\"),
     (b"state\\\\subagents\\\\output\\\\", b"\\\\"),
     (b"state\\subagents\\output\\", b"\\"),
 ];
@@ -1118,8 +1120,12 @@ mod tests {
             r#"{"win":"C:\\Users\\a\\.tiechui\\state\\subagents\\output\\subagent-winesc.out\nnext"}"#,
             "\n",
             "plain C:\\tiechui\\state\\subagents\\output\\subagent-winpln.out (retrieve)\n",
+            r#"{"winmix":"C:\\Users\\a\\.tiechui\\state/subagents/output\\subagent-winmixesc.out\nnext"}"#,
+            "\n",
+            "plain C:\\tiechui\\state/subagents/output\\subagent-winmixpln.out (retrieve)\n",
             "dir only /tmp/p/state/subagents/output\n",
             "nested /tmp/p/state/subagents/output/sub/ignored.out\n",
+            "nested C:\\tiechui\\state/subagents/output\\sub\\ignored2.out\n",
         );
         extract_archive_refs_from_str(sample, &mut found);
         for expected in [
@@ -1128,20 +1134,20 @@ mod tests {
             "subagent-prose01.out",
             "subagent-winesc.out",
             "subagent-winpln.out",
+            "subagent-winmixesc.out",
+            "subagent-winmixpln.out",
         ] {
             assert!(
                 found.contains(&normalize_archive_name(OsStr::new(expected))),
                 "missing {expected} in {found:?}"
             );
         }
-        assert!(
-            !found.contains(&normalize_archive_name(OsStr::new("sub"))),
-            "{found:?}"
-        );
-        assert!(
-            !found.contains(&normalize_archive_name(OsStr::new("ignored.out"))),
-            "{found:?}"
-        );
+        for rejected in ["sub", "ignored.out", "ignored2.out"] {
+            assert!(
+                !found.contains(&normalize_archive_name(OsStr::new(rejected))),
+                "{found:?}"
+            );
+        }
     }
 
     struct RetentionFixture {

@@ -5272,6 +5272,19 @@ for line in sys.stdin:
         )
         .await;
 
+    let mcp_cache = fixture.home.join("cache/mcp-tools.json");
+    let wait_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while tokio::time::Instant::now() < wait_deadline {
+        if std::fs::read_to_string(&mcp_cache)
+            .map(|raw| raw.contains("\"ping\""))
+            .unwrap_or(false)
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
     client
         .ok(
             "session/submit",

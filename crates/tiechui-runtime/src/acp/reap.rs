@@ -51,6 +51,8 @@ pub struct DescendantTracker {
 
 impl DescendantTracker {
     pub fn new(root_pid: Option<u32>) -> Self {
+        #[cfg(not(unix))]
+        let _ = root_pid;
         #[cfg(unix)]
         let pid = root_pid.and_then(|raw| i32::try_from(raw).ok());
         #[cfg(unix)]
@@ -79,6 +81,9 @@ impl DescendantTracker {
 
     #[cfg(not(unix))]
     pub fn record_async(self: &std::sync::Arc<Self>) {}
+
+    #[cfg(not(unix))]
+    pub fn record_now(&self) {}
 
     #[cfg(unix)]
     pub fn record_now(&self) {

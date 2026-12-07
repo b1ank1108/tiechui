@@ -26,6 +26,22 @@ fn set_mode(path: &Path, mode: u32) {
 #[cfg(not(unix))]
 fn set_mode(_path: &Path, _mode: u32) {}
 
+fn strip_verbatim(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(raw) = path.to_str() {
+        if let Some(unc) = raw
+            .strip_prefix(r"\\?\UNC\")
+            .or_else(|| raw.strip_prefix(r"\\?\unc\"))
+        {
+            return PathBuf::from(format!(r"\\{unc}"));
+        }
+        if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    path.to_path_buf()
+}
+
 #[cfg(unix)]
 fn get_mode(path: &Path) -> u32 {
     fs::symlink_metadata(path).unwrap().permissions().mode() & 0o7777
@@ -456,7 +472,6 @@ fn relocate_rewrites_all_four_categories_and_passes_doctor() {
 
     let canonical_new_home = fs::canonicalize(&new_home).unwrap();
     let old_canon_str = canonical_old_home.display().to_string();
-    let new_canon_str = canonical_new_home.display().to_string();
 
     let reg_path = new_home.join("worktrees/registry.json");
     #[cfg(unix)]
@@ -465,7 +480,12 @@ fn relocate_rewrites_all_four_categories_and_passes_doctor() {
     let wts = reg_val["worktrees"].as_array().unwrap();
     assert_eq!(
         wts[0]["path"].as_str().unwrap(),
-        format!("{new_canon_str}/worktrees/external-project-deadbeef/20261205-1111")
+        canonical_new_home
+            .join("worktrees")
+            .join("external-project-deadbeef")
+            .join("20261205-1111")
+            .display()
+            .to_string()
     );
     assert_eq!(
         wts[0]["project_root"].as_str().unwrap(),
@@ -476,11 +496,22 @@ fn relocate_rewrites_all_four_categories_and_passes_doctor() {
     );
     assert_eq!(
         wts[1]["path"].as_str().unwrap(),
-        format!("{new_canon_str}/bots/alpha/.tiechui/worktrees/20261205-2222")
+        canonical_new_home
+            .join("bots")
+            .join("alpha")
+            .join(".tiechui")
+            .join("worktrees")
+            .join("20261205-2222")
+            .display()
+            .to_string()
     );
     assert_eq!(
         wts[1]["project_root"].as_str().unwrap(),
-        format!("{new_canon_str}/bots/alpha")
+        canonical_new_home
+            .join("bots")
+            .join("alpha")
+            .display()
+            .to_string()
     );
     assert_eq!(wts[2]["path"].as_str().unwrap(), sibling_prefix_path);
     assert_eq!(
@@ -520,7 +551,7 @@ fn relocate_rewrites_all_four_categories_and_passes_doctor() {
     );
     assert_eq!(
         new_a_fork_info.header.cwd,
-        fs::canonicalize(&new_bot_a_dir).unwrap()
+        strip_verbatim(&fs::canonicalize(&new_bot_a_dir).unwrap())
     );
     assert_eq!(
         tiechui_session::meta(&new_a_parent_path)
@@ -639,7 +670,11 @@ fn relocate_rewrites_all_four_categories_and_passes_doctor() {
     .unwrap();
     assert_eq!(
         syn_val["root"].as_str().unwrap(),
-        format!("{new_canon_str}/worktrees/synthetic")
+        canonical_new_home
+            .join("worktrees")
+            .join("synthetic")
+            .display()
+            .to_string()
     );
 
     let doc = run_chui_doctor(&new_home);
@@ -1080,7 +1115,7 @@ fn relocate_json_emits_session_dir_renames_and_is_idempotent() {
         String::from_utf8_lossy(&out.stderr)
     );
     let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
-    let canonical_new = fs::canonicalize(&new_home).unwrap();
+    let canonical_new = strip_verbatim(&fs::canonicalize(&new_home).unwrap());
     assert_eq!(
         parsed["target_home"].as_str().unwrap(),
         canonical_new.display().to_string()

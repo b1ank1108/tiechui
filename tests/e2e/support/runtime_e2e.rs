@@ -88,14 +88,13 @@ impl RuntimeFixture {
 
     pub fn app_server(&self) -> tokio::process::Command {
         let bin = self.path("bin");
-        let search =
-            std::env::join_paths([bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")])
-                .unwrap();
+        let search = support::minimal_search_path(&[bin.as_path()]);
         let mut command = support::command();
         command
             .env("PATH", search)
             .env("TIECHUI_HOME", self.path("home"))
             .env("HOME", self.root.path())
+            .env("USERPROFILE", self.root.path())
             .env(self.spec.script_env, self.path("script.ndjson"))
             .env(self.spec.log_env, self.path("fake.log"))
             .current_dir(&self.cwd)

@@ -2278,6 +2278,17 @@ async fn output_and_an_approval_of_a_subagent_after_the_root_turn_open_one_deriv
         })
         .expect("a derived turn opened");
     assert_ne!(derived_start.id, root_turn);
+    let waiting = client
+        .until(|kind| {
+            matches!(
+                kind,
+                EventKind::ItemCompleted { item, .. }
+                    if SubagentStatus::from_item(item)
+                        .is_some_and(|s| s.state == SubagentState::Waiting)
+            )
+        })
+        .await;
+    live.extend(waiting.iter().map(|e| e.event.clone()));
     let mid = snapshot(
         client
             .ok("session/snapshot", json!({"thread_id": thread}))

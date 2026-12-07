@@ -619,9 +619,24 @@ fn watch_preserves_backslashes_in_filenames() {
             .collect()
     };
 
+    let settle_and_clear = || {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut last_len = notices.lock().unwrap().len();
+        let mut quiet_since = Instant::now();
+        while quiet_since.elapsed() < Duration::from_millis(250) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
+            let len = notices.lock().unwrap().len();
+            if len != last_len {
+                last_len = len;
+                quiet_since = Instant::now();
+            }
+        }
+        notices.lock().unwrap().clear();
+    };
+
     write(&root, "watch-ready.txt", "ready\n");
     wait_changed("watch-ready.txt");
-    notices.lock().unwrap().clear();
+    settle_and_clear();
 
     write(&root, r"a\b.txt", "updated backslash\n");
     wait_changed(r"a\b.txt");
@@ -637,7 +652,7 @@ fn watch_preserves_backslashes_in_filenames() {
         Some("initial slash\n")
     );
 
-    notices.lock().unwrap().clear();
+    settle_and_clear();
     write(&root, "a/b.txt", "updated slash\n");
     wait_changed("a/b.txt");
     let after_slash = changed_paths();

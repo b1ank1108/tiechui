@@ -572,6 +572,8 @@ async fn create(server: &Arc<Server>, params: Value) -> Reply {
 #[cfg(feature = "workspace")]
 async fn read(server: &Server, params: Value) -> Reply {
     let params: BotGroupReadParams = parse(params)?;
+    let group_mutex = server.bot_groups.group_mutex(&params.group_id);
+    let _group_guard = group_mutex.lock().await;
     let group_id = params.group_id.clone();
     let thread_id = params.thread_id.clone();
     let before_seq = params.before_seq;

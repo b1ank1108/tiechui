@@ -7,10 +7,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .build()?;
     runtime.block_on(async {
         if let Ok(path) = std::env::var("MCP_PID_FILE") {
-            let child = std::process::Command::new("/bin/sh")
-                .args(["-c", "sleep 300 & wait"])
-                .spawn()?;
-            std::fs::write(path, format!("{} {}", std::process::id(), child.id()))?;
+            #[cfg(unix)]
+            {
+                let child = std::process::Command::new("/bin/sh")
+                    .args(["-c", "sleep 300 & wait"])
+                    .spawn()?;
+                std::fs::write(path, format!("{} {}", std::process::id(), child.id()))?;
+            }
+            #[cfg(not(unix))]
+            {
+                std::fs::write(path, std::process::id().to_string())?;
+            }
         }
         let delay = std::env::args()
             .nth(1)

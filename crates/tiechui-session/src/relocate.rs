@@ -54,13 +54,45 @@ pub fn rewrite_session_file_path(
     (updated != path).then_some(updated)
 }
 
+fn strip_windows_verbatim(path: &Path) -> (PathBuf, bool) {
+    #[cfg(windows)]
+    if let Some(raw) = path.to_str() {
+        if let Some(unc) = raw
+            .strip_prefix(r"\\?\UNC\")
+            .or_else(|| raw.strip_prefix(r"\\?\unc\"))
+        {
+            return (PathBuf::from(format!(r"\\{unc}")), true);
+        }
+        if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            let b = rest.as_bytes();
+            if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+                return (PathBuf::from(rest), true);
+            }
+        }
+    }
+    (path.to_path_buf(), false)
+}
+
+#[cfg(windows)]
+fn prepend_windows_verbatim(path: &Path) -> PathBuf {
+    if let Some(raw) = path.to_str() {
+        if let Some(unc) = raw.strip_prefix(r"\\") {
+            return PathBuf::from(format!(r"\\?\UNC\{unc}"));
+        }
+        return PathBuf::from(format!(r"\\?\{raw}"));
+    }
+    path.to_path_buf()
+}
+
 fn rewrite_sessions_segment(
     rewritten: &Path,
     new_home: &Path,
     rewrite_path: &dyn Fn(&Path) -> Option<PathBuf>,
     dir_renames: &BTreeMap<String, String>,
 ) -> Option<PathBuf> {
-    let rel = rewritten.strip_prefix(new_home).ok()?;
+    let (stripped_rewritten, had_verbatim) = strip_windows_verbatim(rewritten);
+    let (stripped_home, _) = strip_windows_verbatim(new_home);
+    let rel = stripped_rewritten.strip_prefix(&stripped_home).ok()?;
     let mut comps = rel.components();
     match comps.next()? {
         Component::Normal(name) if name == "sessions" => {}
@@ -82,7 +114,18 @@ fn rewrite_sessions_segment(
     if next_dir == dir_name {
         return None;
     }
-    Some(new_home.join("sessions").join(next_dir).join(rest))
+    #[cfg(windows)]
+    let base = if had_verbatim {
+        prepend_windows_verbatim(&stripped_home)
+    } else {
+        stripped_home
+    };
+    #[cfg(not(windows))]
+    let base = {
+        let _ = had_verbatim;
+        stripped_home
+    };
+    Some(base.join("sessions").join(next_dir).join(rest))
 }
 
 fn decode_unhashed_cwd(encoded: &str) -> Option<PathBuf> {

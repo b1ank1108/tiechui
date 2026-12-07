@@ -283,7 +283,7 @@ async fn the_probe_runs_only_version_and_reports_the_version_and_path() {
     assert_eq!(claude["label"], "Claude Code");
     assert_eq!(claude["available"], true, "{claude}");
     assert_eq!(claude["version"], "2.1.322");
-    assert!(claude["path"].as_str().unwrap().ends_with("claude"));
+    assert!(claude["path"].as_str().unwrap().ends_with(SPEC.bin_name));
     assert_eq!(claude["capabilities"]["steering"], "inject");
     for gated in ["commands", "thinking", "model", "permissions"] {
         assert_eq!(claude["capabilities"][gated], true, "{gated}");

@@ -66,6 +66,7 @@ impl PhysicalFileId {
         }
         #[cfg(not(unix))]
         {
+            let _ = meta;
             let canonical = path
                 .canonicalize()
                 .unwrap_or_else(|_| path.to_path_buf())

@@ -1855,7 +1855,9 @@ async fn idle_cleanup_retains_session_attribution_reopens_checkout_and_trash_pru
             json!({ "key": "worktrees.auto_clean_idle_days", "value": 0 }),
         )
         .await;
-    let cleaned: WorktreeCleanupStatus = after_idle.call_ok("worktree/cleanup", json!({})).await;
+    let cleaned: WorktreeCleanupStatus = after_idle
+        .call_ok("worktree/cleanup_status", json!({}))
+        .await;
     assert_eq!(cleaned.removed.len(), 1);
     assert!(!wt_path.exists());
 

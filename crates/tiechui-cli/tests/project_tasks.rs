@@ -62,9 +62,24 @@ fn tighten_fixture_profile_permissions(home: &Path) {
     }
 }
 
+fn canonical_display(path: &Path) -> String {
+    let raw = path.canonicalize().unwrap().display().to_string();
+    #[cfg(windows)]
+    if let Some(unc) = raw
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| raw.strip_prefix(r"\\?\unc\"))
+    {
+        return format!(r"\\{unc}");
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        return rest.to_owned();
+    }
+    raw
+}
+
 fn run_doctor_ok(root: &Path, home: &Path) {
     let out = StdCommand::new(env!("CARGO_BIN_EXE_chui"))
         .env("HOME", root)
+        .env("USERPROFILE", root)
         .env("TIECHUI_HOME", home)
         .args(["doctor", "--profile"])
         .arg(home)
@@ -105,6 +120,7 @@ async fn run_task_cli(
 ) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_chui"))
         .env("HOME", root)
+        .env("USERPROFILE", root)
         .env("TIECHUI_HOME", home)
         .env("TIECHUI_TASK_CREDENTIAL", cred_path)
         .arg("task")
@@ -294,7 +310,7 @@ async fn task_credential_external_project_and_bot_sessions_loopback_cli_scope_gu
         String::from_utf8_lossy(&add_out.stderr)
     );
     let created: ProjectTask = serde_json::from_slice(&add_out.stdout).unwrap();
-    let canonical_repo = fixture.cwd.canonicalize().unwrap().display().to_string();
+    let canonical_repo = canonical_display(&fixture.cwd);
     assert_eq!(created.number, 1);
     assert_eq!(created.project_path, canonical_repo);
     assert_eq!(created.priority, ProjectTaskPriority::High);

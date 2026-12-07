@@ -57,19 +57,24 @@ impl Fixture {
     }
 
     async fn client(&self) -> Client {
-        self.client_on_path("/usr/bin:/bin").await
+        self.client_on_path(support::minimal_search_path(&[])).await
     }
 
-    async fn client_on_path(&self, path: &str) -> Client {
+    async fn client_on_path(&self, path: impl AsRef<std::ffi::OsStr>) -> Client {
         self.client_with_env(path, &[]).await
     }
 
-    async fn client_with_env(&self, path: &str, extra_env: &[(&str, &str)]) -> Client {
+    async fn client_with_env(
+        &self,
+        path: impl AsRef<std::ffi::OsStr>,
+        extra_env: &[(&str, &str)],
+    ) -> Client {
         let mut command = support::command();
         command
             .env("PATH", path)
             .env("TIECHUI_HOME", &self.home)
             .env("HOME", self.root.path())
+            .env("USERPROFILE", self.root.path())
             .env("TC_E2E_FAKE_KEY", "not-a-real-key")
             .env(
                 "CHUI_FAKE_RUNTIME_SCRIPT",
@@ -1315,7 +1320,7 @@ async fn delayed_end_snapshot_emits_turn_completed_immediately_while_turn_change
     ]}));
     let mut client = fixture
         .client_with_env(
-            "/usr/bin:/bin",
+            support::minimal_search_path(&[]),
             &[("CHUI_EXTERNAL_END_SNAPSHOT_DELAY_MS", "500")],
         )
         .await;
