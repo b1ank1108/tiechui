@@ -576,7 +576,9 @@ impl SessionActor {
         let mut turn_usage: Vec<notification_history::TurnUsage> = Vec::new();
         let mut requests = std::collections::HashMap::new();
         let mut branch_total = Usage::default();
+        let mut seen_entry_ids = HashSet::new();
         for entry in path {
+            let entry_id = entry.id.clone();
             if record_history_usage(
                 entry,
                 turns.last_mut(),
@@ -584,10 +586,104 @@ impl SessionActor {
                 &mut branch_total,
                 &mut turn_usage,
             ) {
+                seen_entry_ids.insert(entry_id);
                 continue;
             }
             if notification_history::replay(&mut turns, &mut turn_usage, entry) {
+                seen_entry_ids.insert(entry_id);
                 continue;
+            }
+            if let EntryKind::Custom { kind, data } = &entry.kind {
+                if kind == tiechui_protocol::HANDOFF_KIND
+                    && let Ok(handoff) =
+                        serde_json::from_value::<tiechui_protocol::RuntimeHandoff>(data.clone())
+                {
+                    let valid = handoff
+                        .first_entry_id
+                        .as_deref()
+                        .is_none_or(|id| seen_entry_ids.contains(id))
+                        && handoff
+                            .last_entry_id
+                            .as_deref()
+                            .is_none_or(|id| seen_entry_ids.contains(id));
+                    if valid {
+                        turns.push(Turn {
+                            id: TurnId(entry.id.clone()),
+                            status: TurnStatus::Completed,
+                            items: vec![handoff.into_item()],
+                            started_at: entry.timestamp,
+                            ended_at: Some(entry.timestamp),
+                            error: None,
+                            model: None,
+                        });
+                    }
+                    seen_entry_ids.insert(entry_id);
+                    continue;
+                }
+                if kind == tiechui_protocol::DERIVED_TURN_KIND
+                    && let Some(derived_from) = data.get("derived_from").and_then(|v| v.as_str())
+                    && let Some(reason) = data
+                        .get("reason")
+                        .and_then(|v| serde_json::from_value(v.clone()).ok())
+                {
+                    let marker = tiechui_protocol::DerivedTurnMarker {
+                        id: ItemId(format!("{}-derived", entry.id)),
+                        derived_from: TurnId(derived_from.to_owned()),
+                        reason,
+                    };
+                    turns.push(Turn {
+                        id: TurnId(entry.id.clone()),
+                        status: TurnStatus::Completed,
+                        items: vec![marker.into_item()],
+                        started_at: entry.timestamp,
+                        ended_at: Some(entry.timestamp),
+                        error: None,
+                        model: None,
+                    });
+                    seen_entry_ids.insert(entry_id);
+                    continue;
+                }
+                if kind == "runtime.item"
+                    && let (Some(turn), Ok(item)) = (
+                        turns.last_mut(),
+                        serde_json::from_value::<Item>(data.clone()),
+                    )
+                {
+                    let id = item.id();
+                    match id
+                        .and_then(|id| turn.items.iter().position(|k| k.id().as_ref() == Some(&id)))
+                    {
+                        Some(index) => turn.items[index] = item,
+                        None => turn.items.push(item),
+                    }
+                    turn.ended_at = Some(entry.timestamp);
+                    seen_entry_ids.insert(entry_id);
+                    continue;
+                }
+                if kind == "runtime.turn_end"
+                    && let Some(turn_id) = data.get("turn").and_then(|v| v.as_str())
+                    && let Some(status) = data
+                        .get("status")
+                        .and_then(|v| serde_json::from_value::<TurnStatus>(v.clone()).ok())
+                    && let Some(turn) = turns.iter_mut().rev().find(|t| t.id.0 == turn_id)
+                {
+                    turn.status = status;
+                    turn.error = (status == TurnStatus::Failed)
+                        .then(|| data.get("error").and_then(|v| v.as_str()))
+                        .flatten()
+                        .filter(|msg| !msg.is_empty())
+                        .map(str::to_owned);
+                    if turn.model.is_none() {
+                        turn.model = data
+                            .get("model")
+                            .and_then(|v| v.as_str())
+                            .filter(|m| !m.is_empty())
+                            .map(str::to_owned);
+                    }
+                    turn.ended_at = Some(entry.timestamp);
+                    seen_entry_ids.insert(entry_id);
+                    continue;
+                }
             }
             if let EntryKind::Compaction {
                 summary,
@@ -613,8 +709,10 @@ impl SessionActor {
                     model: None,
                 });
                 record_compaction_usage(*usage, turn_id, &mut branch_total, &mut turn_usage);
+                seen_entry_ids.insert(entry_id);
                 continue;
             }
+            seen_entry_ids.insert(entry_id);
             if matches!(entry.kind, EntryKind::CustomMessage { hidden: true, .. }) {
                 continue;
             }
@@ -732,13 +830,17 @@ impl SessionActor {
             match &entry.kind {
                 EntryKind::Usage { usage, .. } => context = Some(*usage),
                 EntryKind::Compaction { .. } => context = None,
-                EntryKind::ModelChange { model: next } => {
+                EntryKind::ModelChange { model: next }
+                    if self.config.providers.contains_key(&next.provider) =>
+                {
                     model = next.clone();
                     explicit_model = true;
                 }
                 EntryKind::Message {
                     model: Some(next), ..
-                } if !explicit_model => model = next.clone(),
+                } if !explicit_model && self.config.providers.contains_key(&next.provider) => {
+                    model = next.clone();
+                }
                 EntryKind::ThinkingChange { level } => thinking = *level,
                 EntryKind::Custom { kind, data } if kind == "request_omission" => {
                     if let Some(ids) = data.as_array() {
@@ -1117,6 +1219,9 @@ impl SessionActor {
             Op::CommandInput { name, data } => self.command_input(name, data).await,
             Op::RunShell { .. } => self.emit(EventKind::Error {
                 message: "shell commands run between turns".into(),
+            }),
+            Op::SwitchRuntime { .. } => self.emit(EventKind::Error {
+                message: "runtime switching is handled by app-server".into(),
             }),
             Op::ApprovalResponse {
                 approval_id,

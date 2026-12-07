@@ -394,9 +394,13 @@ async fn resolve_locations(
         Open::Path(path) => {
             let (path, explicit_home) = (path.clone(), options.home.clone());
             tokio::task::spawn_blocking(move || {
-                let header = tiechui_session::read_header(&path).map_err(runtime_error)?;
-                reject_external_runtime(&header)?;
-                locations_with_home(header.cwd, explicit_home.as_deref())
+                let ro = SessionStore::open_read_only(&path, &CancellationToken::new())
+                    .map_err(runtime_error)?;
+                let runtime = tiechui_session::stored_runtime(&ro);
+                reject_external_runtime(runtime.as_deref())?;
+                let cwd = ro.header().cwd.clone();
+                drop(ro);
+                locations_with_home(cwd, explicit_home.as_deref())
             })
             .await
             .map_err(runtime_error)?
@@ -413,7 +417,10 @@ fn resolve_args_locations(
         return Ok((given, cwd, paths, home));
     };
     let session = find_resume_session(&home, &cwd, id, cancel)?;
-    reject_external_runtime(&session.header)?;
+    let ro = SessionStore::open_read_only(&session.path, cancel).map_err(runtime_error)?;
+    let runtime = tiechui_session::stored_runtime(&ro);
+    reject_external_runtime(runtime.as_deref())?;
+    drop(ro);
     if same_dir(&session.header.cwd, &cwd) {
         return Ok((given, cwd, paths, home));
     }
@@ -1345,8 +1352,8 @@ fn find_resume_session(
         .ok_or_else(|| config_error(format!("unknown session {id} for {}", cwd.display())))
 }
 
-fn reject_external_runtime(header: &tiechui_session::Header) -> Result<(), Failure> {
-    if let Some(runtime) = tiechui_tui::resume::external_runtime(header.runtime.as_deref()) {
+fn reject_external_runtime(runtime: Option<&str>) -> Result<(), Failure> {
+    if let Some(runtime) = tiechui_tui::resume::external_runtime(runtime) {
         return Err(config_error(tiechui_tui::resume::external_runtime_notice(
             runtime,
         )));
@@ -1363,13 +1370,18 @@ fn load_session_store(
     cancel: &CancellationToken,
 ) -> Result<SessionStore, Failure> {
     if let Some(path) = session {
-        let header = tiechui_session::read_header(path).map_err(runtime_error)?;
-        reject_external_runtime(&header)?;
+        let ro = SessionStore::open_read_only(path, cancel).map_err(runtime_error)?;
+        let runtime = tiechui_session::stored_runtime(&ro);
+        reject_external_runtime(runtime.as_deref())?;
+        drop(ro);
         return SessionStore::open(path, cancel).map_err(runtime_error);
     }
     if let Some(id) = resume {
         let session = find_resume_session(home, cwd, id, cancel)?;
-        reject_external_runtime(&session.header)?;
+        let ro = SessionStore::open_read_only(&session.path, cancel).map_err(runtime_error)?;
+        let runtime = tiechui_session::stored_runtime(&ro);
+        reject_external_runtime(runtime.as_deref())?;
+        drop(ro);
         return SessionStore::open(&session.path, cancel).map_err(runtime_error);
     }
     SessionStore::create(home, session_cwd, cancel).map_err(runtime_error)

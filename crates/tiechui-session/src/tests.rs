@@ -1188,6 +1188,7 @@ fn meta_survives_a_held_writer_reaches_summaries_and_moves_to_trash() {
     let renamed = Meta {
         title: Some("Renamed".into()),
         archived_at: Some(7),
+        runtime: None,
     };
     save_meta(&path, &renamed).unwrap();
     let (listed, _) = summaries(&fixture.home, Some(&fixture.cwd), &fixture.cancel).unwrap();
@@ -1611,6 +1612,7 @@ fn summaries_cache_invalidates_on_append_rewrite_and_meta_updates() {
         &Meta {
             title: Some("Updated Title".into()),
             archived_at: Some(99),
+            runtime: None,
         },
     )
     .unwrap();
@@ -1684,6 +1686,7 @@ fn relocate_sessions_renames_short_and_long_hashed_dirs_and_preserves_body_bytes
         &Meta {
             title: Some("Short Session".into()),
             archived_at: None,
+            runtime: None,
         },
     )
     .unwrap();

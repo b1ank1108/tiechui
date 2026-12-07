@@ -2,13 +2,33 @@
 //! of other models is dropped, their tool call ids are normalized for the target wire, and
 //! images become placeholders for models without vision.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
+use serde_json::json;
 use tiechui_model::{Content, Message, OpaqueData, Role, StopReason, ToolResult};
 use tiechui_session::ModelRef;
 
 const USER_IMAGE: &str = "(image omitted: model does not support images)";
 const TOOL_IMAGE: &str = "(tool image omitted: model does not support images)";
+
+fn unique_call_id(base: String, used: &mut HashSet<String>) -> String {
+    let base = if base.is_empty() {
+        "call".to_owned()
+    } else {
+        base
+    };
+    if used.insert(base.clone()) {
+        return base;
+    }
+    let mut suffix = 2u64;
+    loop {
+        let candidate = format!("{base}_{suffix}");
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+        suffix += 1;
+    }
+}
 
 pub fn prepare(
     history: Vec<(Message, Option<ModelRef>, Option<StopReason>)>,
@@ -19,6 +39,7 @@ pub fn prepare(
     normalize: impl Fn(&str) -> String,
 ) -> Vec<Message> {
     let mut ids = HashMap::new();
+    let mut used_ids = HashSet::new();
     let transformed = history
         .into_iter()
         .map(|(mut message, origin, reason)| {
@@ -27,6 +48,14 @@ pub fn prepare(
                     message.content.retain(|block| {
                         !matches!(block, Content::Thinking { text, redacted: false, opaque: None } if text.trim().is_empty())
                     });
+                    for block in &mut message.content {
+                        if let Content::ToolCall(call) = block {
+                            let id = unique_call_id(call.id.clone(), &mut used_ids);
+                            if id != call.id {
+                                ids.insert(std::mem::replace(&mut call.id, id.clone()), id);
+                            }
+                        }
+                    }
                 }
                 // Signatures and reasoning are valid only for the model that produced them,
                 // and readable thinking sent as text would read as part of the reply.
@@ -40,7 +69,18 @@ pub fn prepare(
                             Content::Text { text, .. } => Some(Content::Text { text, opaque: None }),
                             Content::ToolCall(mut call) => {
                                 call.opaque = foreign_call_opaque.cloned();
-                                let id = normalize(&call.id);
+                                if call.name.is_empty() {
+                                    call.name = "tool".into();
+                                }
+                                if !call.arguments.is_object() {
+                                    call.arguments = if call.arguments.is_null() {
+                                        json!({})
+                                    } else {
+                                        json!({ "value": call.arguments })
+                                    };
+                                }
+                                let normalized = normalize(&call.id);
+                                let id = unique_call_id(normalized, &mut used_ids);
                                 if id != call.id {
                                     ids.insert(std::mem::replace(&mut call.id, id.clone()), id);
                                 }
@@ -87,7 +127,9 @@ fn repair(
             Role::Assistant | Role::User => {
                 close(&mut out, &mut pending, &mut attachments, &mut held);
                 if message.role == Role::Assistant {
-                    if matches!(reason, Some(StopReason::Cancelled | StopReason::Error)) {
+                    if matches!(reason, Some(StopReason::Cancelled | StopReason::Error))
+                        || message.content.is_empty()
+                    {
                         continue;
                     }
                     pending.extend(message.content.iter().filter_map(|block| match block {
@@ -383,5 +425,73 @@ mod tests {
                 text(TOOL_IMAGE)
             ]
         );
+    }
+
+    #[test]
+    fn foreign_history_deduplicates_call_ids_normalizes_args_and_drops_empty_assistant() {
+        let foreign_call = |id: &str, name: &str, args: serde_json::Value| {
+            message(
+                Role::Assistant,
+                vec![Content::ToolCall(ToolCall {
+                    id: id.into(),
+                    name: name.into(),
+                    arguments: args,
+                    opaque: None,
+                })],
+            )
+        };
+        let tool_res = |id: &str| {
+            message(
+                Role::Tool,
+                vec![Content::ToolResult(ToolResult {
+                    call_id: id.into(),
+                    content: vec![text("ok")],
+                    is_error: false,
+                })],
+            )
+        };
+        let thinking_only = message(
+            Role::Assistant,
+            vec![Content::Thinking {
+                text: "foreign thought".into(),
+                redacted: false,
+                opaque: None,
+            }],
+        );
+        let history = vec![
+            (thinking_only, Some(model("claude")), None),
+            (
+                foreign_call("dup", "", json!("raw")),
+                Some(model("claude")),
+                None,
+            ),
+            (tool_res("dup"), None, None),
+            (
+                foreign_call("dup", "bash", json!({"cmd": "ls"})),
+                Some(model("codex")),
+                None,
+            ),
+            (tool_res("dup"), None, None),
+        ];
+        let out = prepare(history, &model("local"), true, true, None, normalize);
+        // Empty thinking-only assistant was dropped; remaining 4 messages are 2 call+result pairs.
+        assert_eq!(out.len(), 4);
+        let Content::ToolCall(first_call) = &out[0].content[0] else {
+            panic!("first call expected");
+        };
+        let Content::ToolResult(first_res) = &out[1].content[0] else {
+            panic!("first result expected");
+        };
+        let Content::ToolCall(second_call) = &out[2].content[0] else {
+            panic!("second call expected");
+        };
+        let Content::ToolResult(second_res) = &out[3].content[0] else {
+            panic!("second result expected");
+        };
+        assert_eq!(first_call.name, "tool");
+        assert!(first_call.arguments.is_object());
+        assert_eq!(first_call.id, first_res.call_id);
+        assert_eq!(second_call.id, second_res.call_id);
+        assert_ne!(first_call.id, second_call.id);
     }
 }

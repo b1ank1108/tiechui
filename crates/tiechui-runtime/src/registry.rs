@@ -534,6 +534,7 @@ mod tests {
                 permissions: true,
                 thinking: true,
                 model: true,
+                handoff: true,
                 ..RuntimeCapabilities::minimal()
             })
         );
@@ -545,6 +546,7 @@ mod tests {
                 thinking: true,
                 commands: true,
                 permissions: true,
+                handoff: true,
                 ..RuntimeCapabilities::minimal()
             })
         );
@@ -555,6 +557,7 @@ mod tests {
                 commands: true,
                 permissions: true,
                 model: true,
+                handoff: true,
                 ..RuntimeCapabilities::minimal()
             })
         );

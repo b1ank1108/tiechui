@@ -110,5 +110,10 @@ name = "cross_runtime_subagents"
 path = "../../tests/e2e/cross_runtime_subagents.rs"
 required-features = ["fake-runtime"]
 
+[[test]]
+name = "switch"
+path = "../../tests/e2e/switch.rs"
+required-features = ["fake-runtime"]
+
 [lints]
 workspace = true

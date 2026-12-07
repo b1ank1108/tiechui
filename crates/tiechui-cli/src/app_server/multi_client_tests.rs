@@ -78,6 +78,7 @@ fn make_live(
         clients: Mutex::default(),
         input_sync: tokio::sync::Mutex::new(()),
         end_snapshots: None,
+        background_work: None,
         bot_lease: Mutex::new(None),
         task_lease: Mutex::new(None),
         mcp_hot: None,

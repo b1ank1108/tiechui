@@ -722,6 +722,14 @@ impl Backend for AcpBackend {
     }
 
     async fn start_turn(&mut self, input: &[InputContent]) -> Result<TurnStart, String> {
+        self.start_turn_with_handoff(input, None).await
+    }
+
+    async fn start_turn_with_handoff(
+        &mut self,
+        input: &[InputContent],
+        handoff: Option<&str>,
+    ) -> Result<TurnStart, String> {
         let session_id = self.session_id()?;
         if let Some(InputContent::Text { text }) = input.first()
             && let Some(name) = text.trim_start().strip_prefix('/')
@@ -730,10 +738,15 @@ impl Backend for AcpBackend {
         {
             return Err(format!("command /{name} is not available"));
         }
-        let blocks = wire::user_prompt_blocks(input);
-        if blocks.is_empty() {
+        let user_blocks = wire::user_prompt_blocks(input);
+        if user_blocks.is_empty() {
             return Err("a turn requires non-empty input".into());
         }
+        let mut blocks = Vec::with_capacity(user_blocks.len() + usize::from(handoff.is_some()));
+        if let Some(handoff) = handoff.filter(|text| !text.is_empty()) {
+            blocks.push(json!({ "type": "text", "text": handoff }));
+        }
+        blocks.extend(user_blocks);
         let run = self.running()?;
         let rpc_id = run.rpc.next_id();
         run.shared.begin_prompt(rpc_id);

@@ -72,6 +72,7 @@ impl Driver for FakeDriver {
             thinking: true,
             commands: true,
             permissions: true,
+            handoff: true,
             ..RuntimeCapabilities::minimal()
         }
     }
@@ -83,6 +84,7 @@ impl Driver for FakeDriver {
             "permissions",
             "set_thinking",
             "set_model",
+            "switch_runtime",
         ]
     }
 
@@ -239,7 +241,20 @@ impl Backend for FakeBackend {
         ))
     }
 
-    async fn start_turn(&mut self, _: &[InputContent]) -> Result<TurnStart, String> {
+    async fn start_turn(&mut self, input: &[InputContent]) -> Result<TurnStart, String> {
+        let joined: Vec<&str> = input
+            .iter()
+            .filter_map(|part| match part {
+                InputContent::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        if !joined.is_empty() {
+            self.log(&format!(
+                "start_turn {}",
+                serde_json::to_string(&joined.join("\n\n")).unwrap_or_default()
+            ));
+        }
         let steps = self.script["turns"][self.next_turn]["steps"]
             .as_array()
             .cloned()

@@ -77,6 +77,10 @@ impl SessionProjection {
             || self.latest.contains_key("compaction")
     }
 
+    pub fn has_pending_approval(&self) -> bool {
+        !self.approvals.is_empty()
+    }
+
     pub fn side_busy(&self) -> bool {
         self.side_busy_id.is_some()
     }

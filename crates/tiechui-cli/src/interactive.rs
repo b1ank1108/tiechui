@@ -324,6 +324,7 @@ fn list_resume_summaries(
         .filter(|session| crate::app_server::is_non_bot_session_cwd(home, &session.header.cwd))
         .map(|session| {
             let worktree = is_managed_worktree_cwd(home, &session.header.cwd);
+            let runtime = session.effective_runtime().map(str::to_owned);
             tiechui_tui::resume::Summary {
                 path: session.path,
                 id: session.header.id,
@@ -333,7 +334,7 @@ fn list_resume_summaries(
                 // A title set in the desktop app replaces the opening message.
                 first_message: session.meta.title.unwrap_or(session.first_message),
                 text: session.text,
-                runtime: session.header.runtime,
+                runtime,
                 worktree,
             }
         })

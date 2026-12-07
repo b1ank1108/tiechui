@@ -79,12 +79,19 @@ impl Driver for AgyDriver {
             commands: true,
             permissions: true,
             model: true,
+            handoff: true,
             ..RuntimeCapabilities::minimal()
         }
     }
 
     fn gated_ops(&self) -> &'static [&'static str] {
-        &["run_command", "command_input", "permissions", "set_model"]
+        &[
+            "run_command",
+            "command_input",
+            "permissions",
+            "set_model",
+            "switch_runtime",
+        ]
     }
 
     async fn probe(&self, launch: &Launch) -> Probe {

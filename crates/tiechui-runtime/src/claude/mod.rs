@@ -90,6 +90,7 @@ impl Driver for ClaudeDriver {
             thinking: true,
             commands: true,
             permissions: true,
+            handoff: true,
             ..RuntimeCapabilities::minimal()
         }
     }
@@ -101,6 +102,7 @@ impl Driver for ClaudeDriver {
             "run_command",
             "command_input",
             "permissions",
+            "switch_runtime",
         ]
     }
 
@@ -584,11 +586,27 @@ impl Backend for ClaudeBackend {
     }
 
     async fn start_turn(&mut self, input: &[InputContent]) -> Result<TurnStart, String> {
+        self.start_turn_with_handoff(input, None).await
+    }
+
+    async fn start_turn_with_handoff(
+        &mut self,
+        input: &[InputContent],
+        handoff: Option<&str>,
+    ) -> Result<TurnStart, String> {
         if self.running().is_err() {
             self.respawn_resuming().await?;
         }
-        let input = self.catalogue.lock().dispatch(input);
-        let input = input.as_slice();
+        let mut dispatched = self.catalogue.lock().dispatch(input);
+        if let Some(handoff) = handoff.filter(|text| !text.is_empty()) {
+            dispatched.insert(
+                0,
+                InputContent::Text {
+                    text: handoff.to_owned(),
+                },
+            );
+        }
+        let input = dispatched.as_slice();
         let run = self.running()?;
         let shared = &run.shared;
         shared.interrupt_sent.store(false, Ordering::SeqCst);
