@@ -42,6 +42,11 @@ pub enum Open {
     },
     /// This session file, in its own working directory.
     Path(PathBuf),
+    /// Open an existing session file at `path`, or create one privately there for this runtime.
+    At {
+        path: PathBuf,
+        cwd: PathBuf,
+    },
 }
 
 type EnvHookFn =
@@ -103,6 +108,7 @@ pub struct SessionConfig {
     pub mode: Option<String>,
     pub interrupt_window: Duration,
     pub env_hook: Option<EnvHook>,
+    pub record_snapshots: bool,
     #[cfg(test)]
     pub(crate) end_snapshot_delay: Option<Duration>,
 }
@@ -118,6 +124,7 @@ impl SessionConfig {
             mode: None,
             interrupt_window: crate::process::overridable(INTERRUPT_WINDOW, INTERRUPT_WINDOW_ENV),
             env_hook: None,
+            record_snapshots: true,
             #[cfg(test)]
             end_snapshot_delay: None,
         }
@@ -195,6 +202,9 @@ async fn open_runtime_store(
     let store = tokio::task::spawn_blocking(move || match open {
         Open::New { cwd } => SessionStore::create_for_runtime(&home, &cwd, &runtime_id, &cancel),
         Open::Path(path) => SessionStore::open(&path, &cancel),
+        Open::At { path, cwd } => {
+            SessionStore::open_or_create_for_runtime(&path, &cwd, &runtime_id, &cancel)
+        }
     })
     .await
     .map_err(|error| error.to_string())?
@@ -235,7 +245,8 @@ pub async fn open_session(
     let cwd = store.header().cwd.clone();
     let id = store.header().id.clone();
     let resume = history::external_id(&store);
-    let is_new = matches!(config.open, Open::New { .. });
+    let is_new = matches!(config.open, Open::New { .. })
+        || (matches!(config.open, Open::At { .. }) && store.entries().is_empty());
     let requested_model = config
         .model
         .as_deref()
@@ -314,6 +325,7 @@ pub async fn open_session(
         cwd: cwd.clone(),
         cancel: shutdown.clone(),
         end_snapshots: end_snapshots.clone(),
+        record_snapshots: config.record_snapshots,
         #[cfg(test)]
         end_snapshot_delay: config.end_snapshot_delay,
     };
@@ -790,6 +802,7 @@ struct Session {
     cwd: PathBuf,
     cancel: CancellationToken,
     end_snapshots: SnapshotWaiter,
+    record_snapshots: bool,
     #[cfg(test)]
     end_snapshot_delay: Option<Duration>,
 }
@@ -1102,6 +1115,9 @@ impl Session {
     }
 
     fn capture_snapshot(&self, anchor: &str) -> tokio::task::JoinHandle<()> {
+        if !self.record_snapshots {
+            return tokio::spawn(async {});
+        }
         let (home, cwd, anchor) = (self.home.clone(), self.cwd.clone(), anchor.to_owned());
         let (session, cancel) = (self.turns.thread().0.clone(), self.cancel.clone());
         tokio::task::spawn_blocking(move || {
@@ -1110,6 +1126,9 @@ impl Session {
     }
 
     fn spawn_end_snapshot(&self, anchor: String) {
+        if !self.record_snapshots {
+            return;
+        }
         let guard = self.end_snapshots.enter();
         let (home, cwd) = (self.home.clone(), self.cwd.clone());
         let (session, cancel) = (self.turns.thread().0.clone(), self.cancel.clone());

@@ -50,11 +50,43 @@ pub trait ProjectConfirmation: Send + Sync {
     ) -> Result<bool, ToolError>;
 }
 
+pub struct ExternalChildRequest {
+    pub runtime: String,
+    pub agent_id: String,
+    pub cwd: PathBuf,
+    pub task: String,
+    pub system: String,
+    pub model: Option<String>,
+    pub thinking: Option<ThinkingLevel>,
+    pub store_path: Option<PathBuf>,
+    pub steer: Option<tokio::sync::mpsc::UnboundedReceiver<String>>,
+    pub resumed: bool,
+}
+
+#[async_trait]
+pub trait ExternalRuntimes: Send + Sync {
+    /// External runtime IDs available when the session opened, listed in the tool description.
+    fn initial_available(&self) -> Vec<String>;
+
+    /// Live probe before dispatching or resuming an external runtime.
+    async fn check_available(&self, runtime: &str) -> Result<(), ToolError>;
+
+    /// Runs an external child session until settled or cancelled, emitting normalized protocol
+    /// events into `events`. Returns only after the child process group has exited.
+    async fn run(
+        &self,
+        request: ExternalChildRequest,
+        cancel: CancellationToken,
+        events: Arc<dyn Fn(Event) + Send + Sync>,
+    ) -> Result<(), ToolError>;
+}
+
 pub struct SubagentsModule {
     pub home: PathBuf,
     pub trusted: bool,
     pub confirmation: Option<Arc<dyn ProjectConfirmation>>,
     pub children: Arc<dyn ChildRegistry>,
+    pub external_runtimes: Option<Arc<dyn ExternalRuntimes>>,
 }
 
 impl Module for SubagentsModule {
@@ -62,11 +94,17 @@ impl Module for SubagentsModule {
         "subagents"
     }
     fn register(&self, registry: &mut Registry, _: &ModuleConfig) -> Result<(), ToolError> {
+        let available_runtimes = self
+            .external_runtimes
+            .as_ref()
+            .map(|rt| rt.initial_available())
+            .unwrap_or_default();
         let service = Arc::new(Service {
             home: self.home.clone(),
             trusted: self.trusted,
             confirmation: self.confirmation.clone(),
             children: self.children.clone(),
+            external_runtimes: self.external_runtimes.clone(),
             slots: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_TASKS)),
             runner: Mutex::new(None),
             state: Mutex::new(State::default()),
@@ -78,7 +116,10 @@ impl Module for SubagentsModule {
         registry.register_runtime(service.clone());
         registry.register_background_work(service.clone());
         registry.register_command(service.clone());
-        registry.register_tool(Arc::new(manage::ManageTool::dispatch(service.clone())))?;
+        registry.register_tool(Arc::new(manage::ManageTool::dispatch(
+            service.clone(),
+            &available_runtimes,
+        )))?;
         registry.register_tool(Arc::new(manage::ManageTool::send(service.clone())))?;
         registry.register_tool(Arc::new(manage::ManageTool::result(service.clone())))?;
         registry.register_tool(Arc::new(manage::ManageTool::stop(service.clone())))?;
@@ -91,6 +132,7 @@ pub(crate) struct Service {
     pub trusted: bool,
     pub confirmation: Option<Arc<dyn ProjectConfirmation>>,
     pub children: Arc<dyn ChildRegistry>,
+    pub external_runtimes: Option<Arc<dyn ExternalRuntimes>>,
     pub slots: Arc<tokio::sync::Semaphore>,
     pub runner: Mutex<Option<Arc<dyn ChildRunner>>>,
     pub state: Mutex<State>,

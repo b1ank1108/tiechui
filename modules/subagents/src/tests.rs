@@ -269,6 +269,7 @@ impl Harness {
             trusted: false,
             confirmation: None,
             children: children.clone(),
+            external_runtimes: None,
             slots: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_TASKS)),
             runner: Mutex::new(Some(runner.clone())),
             state: Mutex::new(State {
@@ -602,6 +603,7 @@ async fn context_provider_exposes_active_and_candidates_to_parent_only() {
         trusted: false,
         confirmation: None,
         children: Arc::new(RegistryProbe::default()),
+        external_runtimes: None,
     }
     .register(&mut registry, &ModuleConfig::default())
     .unwrap();
@@ -804,6 +806,7 @@ async fn rendered_definitions_read_back_and_keep_other_frontmatter() {
         model: Some("fake/b".into()),
         thinking: Some(ChildThinking::Level(ThinkingLevel::Medium)),
         background: Some(true),
+        runtime: None,
         max_tool_steps: None,
         project: false,
         path: PathBuf::new(),
@@ -1074,6 +1077,7 @@ async fn definition_background_parses_renders_and_rejects_non_booleans() {
         model: None,
         thinking: None,
         background: Some(true),
+        runtime: None,
         max_tool_steps: None,
         project: false,
         path: PathBuf::new(),
@@ -1220,6 +1224,7 @@ async fn agent_ids_names_restore_cursor_and_background_precedence() {
         tasks: vec![AgentTask {
             id: "ag9".into(),
             name: Some("old-name".into()),
+            runtime: None,
             background: false,
             fork: false,
             started_at: 1,
@@ -1272,6 +1277,7 @@ fn setup_bound_module(
         trusted: true,
         confirmation: None,
         children: Arc::new(RegistryProbe::default()),
+        external_runtimes: None,
     }
     .register(&mut registry, &ModuleConfig::default())
     .unwrap();
@@ -1503,7 +1509,7 @@ async fn fork_mode_validates_exclusions_defaults_background_and_wraps_initial_di
     )
     .unwrap();
 
-    let spec = params::dispatch_spec();
+    let spec = params::dispatch_spec(&[]);
     assert_eq!(spec.input_schema["properties"]["fork"]["type"], "boolean");
     assert_eq!(
         spec.input_schema["properties"]["tasks"]["items"]["properties"]["fork"]["type"],
@@ -2284,7 +2290,7 @@ async fn subagent_result_resolves_id_name_chain_overflow_resume_and_rejects_unkn
 fn tool_specs_omit_task_notification_and_include_subagent_result() {
     let legacy_tag = concat!("<", "task-notification>");
     for spec in [
-        params::dispatch_spec(),
+        params::dispatch_spec(&[]),
         params::send_spec(),
         params::stop_spec(),
         params::list_spec(),
@@ -2298,7 +2304,7 @@ fn tool_specs_omit_task_notification_and_include_subagent_result() {
         );
     }
     assert!(
-        params::dispatch_spec()
+        params::dispatch_spec(&[])
             .description
             .contains("subagent_result")
     );
@@ -2460,6 +2466,7 @@ async fn definition_max_tool_steps_parses_renders_validates_and_forwards_to_chil
         model: None,
         thinking: None,
         background: None,
+        runtime: None,
         max_tool_steps: Some(4),
         project: false,
         path: PathBuf::new(),
@@ -2981,4 +2988,107 @@ fn output_archive_rejects_ancestor_symlinks_and_directory_swap() {
         !moved_real.join("output/subagent-victim01.out").exists(),
         "only the pinned original directory entry may be removed"
     );
+}
+
+#[test]
+fn dispatch_spec_lists_available_external_runtimes_and_runtime_property() {
+    let spec = params::dispatch_spec(&["codex".into(), "claude".into()]);
+    assert!(
+        spec.description.contains("codex, claude"),
+        "{}",
+        spec.description
+    );
+    assert!(spec.input_schema["properties"].get("runtime").is_some());
+    assert!(
+        spec.input_schema["properties"]["tasks"]["items"]["properties"]
+            .get("runtime")
+            .is_some()
+    );
+    assert!(
+        spec.input_schema["properties"]["chain"]["items"]["properties"]
+            .get("runtime")
+            .is_some()
+    );
+}
+
+#[test]
+fn definition_frontmatter_parses_and_preserves_runtime() {
+    let dir = tempfile::tempdir().unwrap();
+    let agents_dir = dir.path().join("agents");
+    std::fs::create_dir_all(&agents_dir).unwrap();
+    std::fs::write(
+        agents_dir.join("codex-worker.md"),
+        "---\nname: codex-worker\ndescription: Delegates to codex\nruntime: codex\n---\nUse codex carefully.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        agents_dir.join("bad-rt.md"),
+        "---\nname: bad-rt\ndescription: Blank runtime\nruntime: \"   \"\n---\nNope\n",
+    )
+    .unwrap();
+
+    let catalog =
+        definitions::discover_catalog(dir.path(), dir.path(), "user", &CancellationToken::new())
+            .unwrap();
+    let def = &catalog.agents["codex-worker"];
+    assert_eq!(def.runtime.as_deref(), Some("codex"));
+    assert!(catalog.invalid.contains_key("bad-rt"));
+
+    let rendered = definitions::render("", def);
+    assert!(rendered.contains("runtime: \"codex\"\n"), "{rendered}");
+    assert_eq!(
+        definitions::existing_runtime(&rendered).unwrap().as_deref(),
+        Some("codex")
+    );
+}
+
+#[test]
+fn fork_with_external_runtime_is_rejected_while_native_fork_is_allowed() {
+    let err = params::parameters(&json!({
+        "task": "audit",
+        "fork": true,
+        "runtime": "codex"
+    }))
+    .err()
+    .expect("fork with external runtime must fail");
+    assert!(
+        err.0.contains("fork: true") && err.0.contains("codex"),
+        "{}",
+        err.0
+    );
+
+    let (_, _, tasks) = params::parameters(&json!({
+        "task": "audit",
+        "fork": true,
+        "runtime": "chui"
+    }))
+    .unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert!(tasks[0].fork);
+}
+
+#[test]
+fn collector_accepts_completed_assistant_and_thinking_without_item_started() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut collector = Collector::new(dir.path());
+    collector
+        .event(&EventKind::ItemCompleted {
+            turn_id: TurnId("t1".into()),
+            item: Item::Known(KnownItem::Thinking {
+                id: ItemId("th1".into()),
+                text: "plan".into(),
+            }),
+        })
+        .unwrap();
+    collector
+        .event(&EventKind::ItemCompleted {
+            turn_id: TurnId("t1".into()),
+            item: Item::Known(KnownItem::AssistantMessage {
+                id: ItemId("msg1".into()),
+                text: "final answer".into(),
+            }),
+        })
+        .unwrap();
+    assert_eq!(collector.thinking.text, "plan");
+    assert_eq!(collector.output.text, "final answer");
 }

@@ -42,6 +42,7 @@ async fn harness(scripts: Vec<Script>, home: &std::path::Path) -> Harness {
                 trusted: true,
                 confirmation: None,
                 children: Arc::new(Children(home.join("rewind"))),
+                external_runtimes: None,
             }
             .register(registry, &ModuleConfig::default())
             .unwrap();
@@ -267,6 +268,7 @@ async fn records_recover_after_actor_restart_and_follow_selected_branch() {
         trusted: true,
         confirmation: None,
         children: Arc::new(Children(root.path().join("rewind"))),
+        external_runtimes: None,
     }
     .register(&mut registry, &ModuleConfig::default())
     .unwrap();
@@ -1322,6 +1324,7 @@ async fn subagents_module_routes_cross_provider_exposes_catalog_and_queues_ten_c
         trusted: true,
         confirmation: None,
         children: Arc::new(Children(home.join("rewind"))),
+        external_runtimes: None,
     }
     .register(&mut registry, &ModuleConfig::default())
     .unwrap();
@@ -2448,6 +2451,7 @@ async fn respawn_split_actor_with(
         trusted: true,
         confirmation: None,
         children,
+        external_runtimes: None,
     }
     .register(&mut registry, &ModuleConfig::default())
     .unwrap();
@@ -3243,6 +3247,7 @@ async fn subagent_module_fork_mode_shares_1h_cache_prefix_wraps_boilerplate_once
         trusted: true,
         confirmation: None,
         children: Arc::new(Children(home.join("rewind"))),
+        external_runtimes: None,
     }
     .register(&mut registry, &ModuleConfig::default())
     .unwrap();
@@ -4137,6 +4142,7 @@ async fn subagent_budget_harness(
                 trusted: true,
                 confirmation: None,
                 children: Arc::new(Children(home.join("rewind"))),
+                external_runtimes: None,
             }
             .register(registry, &ModuleConfig::default())
             .unwrap();

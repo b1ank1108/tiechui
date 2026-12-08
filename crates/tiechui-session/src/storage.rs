@@ -368,6 +368,7 @@ impl SessionStore {
     pub(crate) fn create_at_path(
         path: &Path,
         cwd: &Path,
+        runtime: Option<String>,
         cancel: &CancellationToken,
     ) -> Result<Self, SessionError> {
         check_cancel(path, cancel)?;
@@ -389,7 +390,7 @@ impl SessionStore {
             cwd,
             created_at: now_ms(),
             parent_session: None,
-            runtime: None,
+            runtime,
         };
         init_created_store(&canonical_dir, full_path, header)
     }
@@ -397,13 +398,14 @@ impl SessionStore {
     pub(crate) fn open_or_create_path(
         path: &Path,
         cwd: &Path,
+        runtime: Option<String>,
         cancel: &CancellationToken,
     ) -> Result<Self, SessionError> {
         check_cancel(path, cancel)?;
         let (directory, _) = validate_explicit_path(path)?;
         inspect_not_symlink(directory, "session directory")?;
         match inspect_not_symlink(path, "session file")? {
-            None => Self::create_at_path(path, cwd, cancel),
+            None => Self::create_at_path(path, cwd, runtime, cancel),
             Some(meta) if meta.is_file() => Self::load(path, true, cancel),
             Some(_) => Err(SessionError::new(
                 path,

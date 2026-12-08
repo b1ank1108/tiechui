@@ -174,3 +174,136 @@ async fn subagent_read_replays_child_session_and_skips_fork_seed() {
     }
     client.close().await;
 }
+
+#[tokio::test]
+async fn subagent_read_replays_external_runtime_child_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let cwd = home.join("work");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let path = home
+        .join("state/subagents/sessions")
+        .join("thread-ext")
+        .join("ag1.jsonl");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let cancel = CancellationToken::new();
+    let mut store =
+        SessionStore::open_or_create_for_runtime(&path, &cwd, "codex", &cancel).unwrap();
+    store
+        .append(
+            EntryKind::Custom {
+                kind: tiechui_runtime::THREAD_ENTRY.into(),
+                data: json!({ "id": "thr-codex-1", "turn_end": true }),
+            },
+            &cancel,
+        )
+        .unwrap();
+    let user_entry_id = store
+        .append(message(Role::User, vec![text("run ls")]), &cancel)
+        .unwrap()
+        .id
+        .clone();
+    store
+        .append(
+            EntryKind::Message {
+                message: Message {
+                    role: Role::Assistant,
+                    content: vec![
+                        Content::Thinking {
+                            text: "check files".into(),
+                            redacted: false,
+                            opaque: None,
+                        },
+                        Content::ToolCall(ToolCall {
+                            id: "cmd-1".into(),
+                            name: "bash".into(),
+                            arguments: json!({ "command": "ls" }),
+                            opaque: None,
+                        }),
+                    ],
+                    opaque: None,
+                },
+                usage: None,
+                model: Some(ModelRef {
+                    provider: "codex".into(),
+                    model: ModelId("gpt-fake".into()),
+                }),
+                stop_reason: None,
+                reasoning: None,
+                details: None,
+            },
+            &cancel,
+        )
+        .unwrap();
+    store
+        .append(
+            EntryKind::Message {
+                message: Message {
+                    role: Role::Tool,
+                    content: vec![Content::ToolResult(ToolResult {
+                        call_id: "cmd-1".into(),
+                        content: vec![text("README.md")],
+                        is_error: false,
+                    })],
+                    opaque: None,
+                },
+                usage: None,
+                model: None,
+                stop_reason: None,
+                reasoning: None,
+                details: None,
+            },
+            &cancel,
+        )
+        .unwrap();
+    store
+        .append(
+            EntryKind::Message {
+                message: Message {
+                    role: Role::Assistant,
+                    content: vec![text("found README.md")],
+                    opaque: None,
+                },
+                usage: None,
+                model: Some(ModelRef {
+                    provider: "codex".into(),
+                    model: ModelId("gpt-fake".into()),
+                }),
+                stop_reason: None,
+                reasoning: None,
+                details: None,
+            },
+            &cancel,
+        )
+        .unwrap();
+    store
+        .append(
+            EntryKind::Custom {
+                kind: "runtime.turn_end".into(),
+                data: json!({
+                    "turn": user_entry_id,
+                    "status": "completed",
+                    "model": "gpt-fake"
+                }),
+            },
+            &cancel,
+        )
+        .unwrap();
+
+    let mut client = TestClient::new(Server::new(home));
+    let turns = read(&mut client, "thread-ext", "ag1").await.unwrap();
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0].status, tiechui_protocol::TurnStatus::Completed);
+    assert_eq!(turns[0].model.as_deref(), Some("gpt-fake"));
+    assert_eq!(
+        kinds(&turns),
+        [
+            "user:run ls",
+            "thinking:check files",
+            "call:bash",
+            "result:false",
+            "assistant:found README.md",
+        ]
+    );
+    client.close().await;
+}

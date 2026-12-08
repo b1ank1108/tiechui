@@ -332,7 +332,7 @@ struct Server {
     home: PathBuf,
     usage: Arc<crate::usage::UsageService>,
     rt: Option<tokio::runtime::Handle>,
-    runtimes: Registry,
+    runtimes: Arc<Registry>,
     client_limits: ClientLimits,
     clients: Arc<Mutex<HashMap<u64, ClientOut>>>,
     next_client: AtomicU64,
@@ -886,7 +886,7 @@ impl Server {
             let sessions = Arc::new(Mutex::default());
             let retention_coordinator = Arc::new(retention::LiveCoordinator::new(sessions.clone()));
             Self {
-                runtimes: Registry::builtin(tiechui_runtime::Launch::from_env()),
+                runtimes: Arc::new(Registry::builtin(tiechui_runtime::Launch::from_env())),
                 home,
                 usage,
                 rt,
@@ -2102,6 +2102,7 @@ impl Server {
         options.home.get_or_insert_with(|| self.home.clone());
         options.bot_host = Some(crate::bot::BotHostRef(self.bot_sessions.clone()));
         options.task_host = Some(crate::task_cli::TaskHostRef(self.task_sessions.clone()));
+        options.runtimes = Some(crate::exec::RuntimeRegistryRef(self.runtimes.clone()));
         let shutdown = CancellationToken::new();
         let mut warnings = Vec::new();
         let prepared = prepare(

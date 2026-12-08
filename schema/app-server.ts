@@ -58,7 +58,7 @@ previous: string | null, };
 
 export type AgentState = "Waiting" | "Running" | "Completed" | "Failed" | "Cancelled" | "Skipped";
 
-export type AgentTask = { id: string, name?: string | null, background: boolean, fork: boolean, started_at: number, agent: string, task: string, state: AgentState, output: string, thinking: string, diagnostic: string | null, output_path: string | null, thinking_path: string | null, usage: TokenUsage, turns: number, model: string, };
+export type AgentTask = { id: string, name?: string | null, runtime?: string, background: boolean, fork: boolean, started_at: number, agent: string, task: string, state: AgentState, output: string, thinking: string, diagnostic: string | null, output_path: string | null, thinking_path: string | null, usage: TokenUsage, turns: number, model: string, };
 
 export type AgentsListParams = { 
 /**

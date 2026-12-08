@@ -4,7 +4,7 @@ use std::{
 };
 use tiechui_plugin_api::{
     model::ToolSpec,
-    protocol::ThinkingLevel,
+    protocol::{DEFAULT_RUNTIME, ThinkingLevel},
     serde_json::{self, Value, json},
     *,
 };
@@ -21,10 +21,26 @@ fn item_number_schema() -> Value {
     })
 }
 
-fn task_item_schema(thinking: &Value, allow_fork: bool) -> Value {
+fn runtime_schema(available_runtimes: &[String]) -> Value {
+    let description = if available_runtimes.is_empty() {
+        "Optional execution runtime (`chui` by default; no external runtimes are currently available on this host).".to_owned()
+    } else {
+        format!(
+            "Optional execution runtime (`chui` by default). Available external runtimes on this host: {}. External runtimes do not support `fork: true`.",
+            available_runtimes.join(", ")
+        )
+    };
+    json!({
+        "type": "string",
+        "description": description,
+    })
+}
+
+fn task_item_schema(thinking: &Value, runtime: &Value, allow_fork: bool) -> Value {
     let mut props = serde_json::Map::from_iter([
         ("agent".into(), json!({"type": "string"})),
         ("name".into(), json!({"type": "string"})),
+        ("runtime".into(), runtime.clone()),
         ("background".into(), json!({"type": "boolean"})),
         ("task".into(), json!({"type": "string"})),
         ("cwd".into(), json!({"type": "string"})),
@@ -42,23 +58,33 @@ fn task_item_schema(thinking: &Value, allow_fork: bool) -> Value {
     })
 }
 
-pub(crate) fn dispatch_spec() -> ToolSpec {
+pub(crate) fn dispatch_spec(available_runtimes: &[String]) -> ToolSpec {
     let thinking = json!({
         "type": "string",
         "enum": ["off", "minimal", "low", "medium", "high", "xhigh", "max", "inherit"]
     });
-    let parallel_task = task_item_schema(&thinking, true);
-    let chain_task = task_item_schema(&thinking, false);
+    let runtime = runtime_schema(available_runtimes);
+    let parallel_task = task_item_schema(&thinking, &runtime, true);
+    let chain_task = task_item_schema(&thinking, &runtime, false);
+    let runtime_note = if available_runtimes.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " Pass `runtime` to delegate to an external runtime on this host instead of native `chui` (available external runtimes: {}; external runtimes do not support `fork: true`).",
+            available_runtimes.join(", ")
+        )
+    };
     ToolSpec {
         name: "subagent".into(),
         description: format!(
-            "Delegate isolated tasks to the default general-purpose subagent, a named user/project agent, or a context-sharing fork (`fork: true`, which reuses the parent prompt cache prefix and cannot invoke subagent tools). Use exactly one of task, tasks (at most {MAX_PARALLEL_TASKS}), or chain (supports {{previous}}). Subagents run in the background by default: the call returns at once, you can keep working or end your turn, and you will receive an automatic completion notification when finished (do not poll); then call `subagent_result` with the result_id in that notification to read that execution's output. Set background to false only when you must wait for the result before doing anything else. Use `subagent_send` to steer a running subagent or resume a finished one by agent_id or name. Up to {MAX_CONCURRENT_TASKS} child tasks run concurrently across the session; extras queue. Project definitions require user trust or interactive confirmation."
+            "Delegate isolated tasks to the default general-purpose subagent, a named user/project agent, or a context-sharing fork (`fork: true`, which reuses the parent prompt cache prefix and cannot invoke subagent tools). Use exactly one of task, tasks (at most {MAX_PARALLEL_TASKS}), or chain (supports {{previous}}). Subagents run in the background by default: the call returns at once, you can keep working or end your turn, and you will receive an automatic completion notification when finished (do not poll); then call `subagent_result` with the result_id in that notification to read that execution's output. Set background to false only when you must wait for the result before doing anything else. Use `subagent_send` to steer a running subagent or resume a finished one by agent_id or name. Up to {MAX_CONCURRENT_TASKS} child tasks run concurrently across the session; extras queue. Project definitions require user trust or interactive confirmation.{runtime_note}"
         ),
         input_schema: json!({
             "type": "object",
             "properties": {
                 "agent": {"type": "string"},
                 "name": {"type": "string"},
+                "runtime": runtime,
                 "fork": {"type": "boolean"},
                 "background": {"type": "boolean"},
                 "task": {"type": "string"},
@@ -181,6 +207,7 @@ pub(crate) fn parse_send_params(value: &Value) -> Result<SendParams, ToolError> 
 pub(crate) struct RawTask {
     pub agent: Option<String>,
     pub name: Option<String>,
+    pub runtime: Option<String>,
     pub fork: Option<bool>,
     pub background: Option<bool>,
     pub task: String,
@@ -192,6 +219,7 @@ pub(crate) struct RawTask {
 pub(crate) struct ValidatedTask {
     pub agent: Option<String>,
     pub name: Option<String>,
+    pub runtime: Option<String>,
     pub fork: bool,
     pub background: Option<bool>,
     pub task: String,
@@ -204,6 +232,7 @@ pub(crate) struct ValidatedTask {
 pub(crate) struct PreparedTask {
     pub id: String,
     pub name: Option<String>,
+    pub runtime: Option<String>,
     pub background: bool,
     pub fork: bool,
     pub resumed: bool,
@@ -258,9 +287,11 @@ fn reject_chain_fork_flag(value: &Value) -> Result<(), ToolError> {
 fn parse_mode(value: &Value) -> Result<(DispatchMode, Option<bool>, Vec<RawTask>), ToolError> {
     let top_bg = parse_top_background(value)?;
     reject_chain_fork_flag(value)?;
-    let single = ["task", "agent", "name", "fork", "cwd", "model", "thinking"]
-        .into_iter()
-        .any(|key| has_value(value, key));
+    let single = [
+        "task", "agent", "name", "runtime", "fork", "cwd", "model", "thinking",
+    ]
+    .into_iter()
+    .any(|key| has_value(value, key));
     let modes = usize::from(single)
         + usize::from(has_value(value, "tasks"))
         + usize::from(has_value(value, "chain"));
@@ -289,10 +320,31 @@ fn validate_name(raw: Option<String>) -> Result<Option<String>, ToolError> {
     Ok(Some(trimmed.to_owned()))
 }
 
+fn validate_runtime(raw: Option<String>) -> Result<Option<String>, ToolError> {
+    let Some(runtime) = raw else {
+        return Ok(None);
+    };
+    let trimmed = runtime.trim();
+    if trimmed.is_empty() {
+        return Err(ToolError("Subagent runtime must not be blank".into()));
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
 fn validate_fork_exclusions(raw: &RawTask) -> Result<bool, ToolError> {
     let fork = raw.fork.unwrap_or(false);
     if !fork {
         return Ok(false);
+    }
+    if let Some(rt) = raw
+        .runtime
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != DEFAULT_RUNTIME)
+    {
+        return Err(ToolError(format!(
+            "`fork: true` is not supported with external runtime '{rt}'"
+        )));
     }
     if raw.agent.is_some() {
         return Err(ToolError(
@@ -335,6 +387,7 @@ fn validate_raw_task(raw: RawTask) -> Result<ValidatedTask, ToolError> {
     let fork = validate_fork_exclusions(&raw)?;
     let agent = normalize_agent_param(raw.agent)?;
     let name = validate_name(raw.name)?;
+    let runtime = validate_runtime(raw.runtime)?;
     let thinking = raw
         .thinking
         .as_deref()
@@ -343,6 +396,7 @@ fn validate_raw_task(raw: RawTask) -> Result<ValidatedTask, ToolError> {
     Ok(ValidatedTask {
         agent,
         name,
+        runtime,
         fork,
         background: raw.background,
         task: raw.task,
@@ -441,6 +495,16 @@ pub(crate) fn resolve_thinking(
     }
 }
 
+pub(crate) fn resolve_runtime(
+    task_runtime: Option<&str>,
+    agent_runtime: Option<&str>,
+) -> Option<String> {
+    match task_runtime.or(agent_runtime) {
+        None | Some(DEFAULT_RUNTIME) => None,
+        Some(value) => Some(value.to_owned()),
+    }
+}
+
 fn prepare_task(
     task: ValidatedTask,
     top_bg: Option<bool>,
@@ -451,6 +515,7 @@ fn prepare_task(
         return Ok(PreparedTask {
             id: String::new(),
             name: task.name,
+            runtime: None,
             background: resolve_background(task.background, top_bg, None),
             fork: true,
             resumed: false,
@@ -473,15 +538,20 @@ fn prepare_task(
     let agent_model = custom_agent.as_ref().and_then(|def| def.model.as_deref());
     let agent_thinking = custom_agent.as_ref().and_then(|def| def.thinking);
     let agent_bg = custom_agent.as_ref().and_then(|def| def.background);
+    let agent_runtime = custom_agent.as_ref().and_then(|def| def.runtime.as_deref());
+    let runtime = resolve_runtime(task.runtime.as_deref(), agent_runtime);
     let model = resolve_model(task.model.as_deref(), agent_model);
     let thinking = resolve_thinking(task.thinking, agent_thinking);
     let background = resolve_background(task.background, top_bg, agent_bg);
-    if let Some(m) = model.as_deref() {
+    if runtime.is_none()
+        && let Some(m) = model.as_deref()
+    {
         runner.validate_model(m)?;
     }
     Ok(PreparedTask {
         id: String::new(),
         name: task.name,
+        runtime,
         background,
         fork: false,
         resumed: false,

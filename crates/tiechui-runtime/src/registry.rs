@@ -103,6 +103,14 @@ impl Registry {
         &self.launch
     }
 
+    pub fn drivers(&self) -> &[Arc<dyn Driver>] {
+        &self.drivers
+    }
+
+    pub fn driver_ids(&self) -> Vec<&'static str> {
+        self.drivers.iter().map(|driver| driver.id()).collect()
+    }
+
     pub fn driver(&self, id: &str) -> Option<&Arc<dyn Driver>> {
         self.drivers.iter().find(|driver| driver.id() == id)
     }

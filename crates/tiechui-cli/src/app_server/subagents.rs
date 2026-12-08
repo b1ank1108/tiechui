@@ -29,5 +29,8 @@ fn read(path: &Path, cancel: &CancellationToken) -> Result<Vec<Turn>, String> {
         return Ok(Vec::new());
     }
     let store = SessionStore::open_read_only(path, cancel).map_err(|e| e.to_string())?;
-    tiechui_core::child_turns(&store)
+    match store.header().runtime.as_deref() {
+        None | Some(tiechui_protocol::DEFAULT_RUNTIME) => tiechui_core::child_turns(&store),
+        Some(_) => Ok(tiechui_runtime::turns(&store)),
+    }
 }

@@ -14,11 +14,12 @@ use tiechui_plugin_api::{
 use tokio::sync::{mpsc, watch};
 
 use crate::{
-    MAX_PARALLEL_TASKS, Service,
+    ExternalChildRequest, MAX_PARALLEL_TASKS, Service,
     collector::{Collector, read_completed_output, resolve_task_state},
     definitions, output,
     params::{
-        PreparedTask, SendParams, parameters, parse_send_params, prepare_tasks, resolve_thinking,
+        PreparedTask, SendParams, parameters, parse_send_params, prepare_tasks, resolve_runtime,
+        resolve_thinking,
     },
     state::{ActiveDispatch, ActiveTask, DispatchMode, DispatchState, TaskSettlement, now_ms},
 };
@@ -83,6 +84,7 @@ enum WaitStep {
 
 struct PersistedChildMeta {
     cwd: PathBuf,
+    runtime: Option<String>,
     model: Option<String>,
     thinking: Option<ThinkingLevel>,
 }
@@ -90,6 +92,7 @@ struct PersistedChildMeta {
 struct ResumeSeed {
     id: String,
     name: Option<String>,
+    runtime: Option<String>,
     agent: String,
     model: String,
     fork: bool,
@@ -110,6 +113,7 @@ fn blank_agent_task(task: &PreparedTask, started_at: i64) -> AgentTask {
     AgentTask {
         id: task.id.clone(),
         name: task.name.clone(),
+        runtime: task.runtime.clone(),
         background: task.background,
         fork: task.fork,
         started_at,
@@ -188,6 +192,7 @@ fn fork_resumed_task(prev: ResumeSeed, cwd: PathBuf, params: SendParams) -> Prep
     PreparedTask {
         id: prev.id,
         name: prev.name,
+        runtime: None,
         background: params.background,
         fork: true,
         resumed: true,
@@ -238,7 +243,11 @@ fn open_persisted_file(path: &Path, task_id: &str) -> Result<std::fs::File, Tool
     Ok(std::fs::File::open(path)?)
 }
 
-fn parse_header_cwd(line: &str, task_id: &str, parent_cwd: &Path) -> Result<PathBuf, ToolError> {
+fn parse_header_meta(
+    line: &str,
+    task_id: &str,
+    parent_cwd: &Path,
+) -> Result<(PathBuf, Option<String>), ToolError> {
     let header: Value = serde_json::from_str(line)
         .map_err(|e| ToolError(format!("Invalid session header for '{task_id}': {e}")))?;
     let valid_id = header["id"].as_str().is_some_and(|s| !s.is_empty());
@@ -254,7 +263,12 @@ fn parse_header_cwd(line: &str, task_id: &str, parent_cwd: &Path) -> Result<Path
             "Invalid session cwd for subagent '{task_id}'"
         )));
     }
-    verify_workspace_cwd(parent_cwd, cwd)
+    let runtime = header["runtime"]
+        .as_str()
+        .map(str::trim)
+        .filter(|rt| !rt.is_empty() && *rt != DEFAULT_RUNTIME)
+        .map(str::to_owned);
+    Ok((verify_workspace_cwd(parent_cwd, cwd)?, runtime))
 }
 
 fn apply_persisted_entry(
@@ -291,7 +305,7 @@ fn inspect_persisted_child(
     let mut first = String::new();
     let mut head_reader = BufReader::new(&file).take(1024 * 1024);
     head_reader.read_line(&mut first)?;
-    let cwd = parse_header_cwd(&first, task_id, parent_cwd)?;
+    let (cwd, runtime) = parse_header_meta(&first, task_id, parent_cwd)?;
     let mut reader = head_reader.into_inner();
     let mut model = None;
     let mut thinking = None;
@@ -304,6 +318,7 @@ fn inspect_persisted_child(
     }
     Ok(PersistedChildMeta {
         cwd,
+        runtime,
         model,
         thinking,
     })
@@ -383,18 +398,22 @@ fn format_task_summary(task: &AgentTask) -> String {
 }
 
 pub(crate) fn task_json(task: &AgentTask) -> Value {
-    json!({
-        "agent_id": task.id,
-        "id": task.id,
-        "name": task.name,
-        "agent": task.agent,
-        "background": task.background,
-        "fork": task.fork,
-        "state": task.state,
-        "model": task.model,
-        "turns": task.turns,
-        "output_path": task.output_path,
-    })
+    let mut obj = serde_json::Map::from_iter([
+        ("agent_id".into(), json!(task.id)),
+        ("id".into(), json!(task.id)),
+        ("name".into(), json!(task.name)),
+        ("agent".into(), json!(task.agent)),
+        ("background".into(), json!(task.background)),
+        ("fork".into(), json!(task.fork)),
+        ("state".into(), json!(task.state)),
+        ("model".into(), json!(task.model)),
+        ("turns".into(), json!(task.turns)),
+        ("output_path".into(), json!(task.output_path)),
+    ]);
+    if let Some(runtime) = &task.runtime {
+        obj.insert("runtime".into(), json!(runtime));
+    }
+    Value::Object(obj)
 }
 
 pub(crate) fn result(record: &AgentDispatch) -> ToolOutput {
@@ -771,6 +790,25 @@ impl Service {
         Ok(classify_record_progress(&mut state, id, record))
     }
 
+    async fn check_external_runtime(&self, runtime: &str) -> Result<(), ToolError> {
+        let Some(external) = &self.external_runtimes else {
+            return Err(ToolError(format!(
+                "Unknown runtime '{runtime}': no external runtimes are registered"
+            )));
+        };
+        external.check_available(runtime).await
+    }
+
+    async fn check_task_runtimes(&self, tasks: &[PreparedTask]) -> Result<(), ToolError> {
+        let mut checked = std::collections::BTreeSet::new();
+        for rt in tasks.iter().filter_map(|task| task.runtime.as_deref()) {
+            if checked.insert(rt) {
+                self.check_external_runtime(rt).await?;
+            }
+        }
+        Ok(())
+    }
+
     async fn prepare_dispatch(
         &self,
         arguments: &Value,
@@ -784,6 +822,7 @@ impl Service {
         let catalog = definitions::discover_catalog(&self.home, &ctx.cwd, scope, &ctx.cancel)?;
         let runner = self.bound_runner()?;
         let tasks = prepare_tasks(mode, top_bg, raw_tasks, &catalog, runner.as_ref())?;
+        self.check_task_runtimes(&tasks).await?;
         self.confirm_project_agents(&tasks, &ctx.cancel).await?;
         Ok((mode, tasks, runner))
     }
@@ -853,6 +892,7 @@ impl Service {
         Ok(SteerAttempt::Resume(ResumeSeed {
             id: prev.id,
             name: resumed_name,
+            runtime: prev.runtime,
             agent: prev.agent,
             model: prev.model,
             fork: prev.fork,
@@ -888,10 +928,13 @@ impl Service {
         ctx: &ToolContext,
     ) -> Result<PreparedTask, ToolError> {
         let custom_agent = lookup_resume_agent(&self.home, &ctx.cwd, &prev.agent, &ctx.cancel)?;
+        let runtime = resolve_runtime(persisted.runtime.as_deref(), prev.runtime.as_deref());
         let model = (!prev.model.is_empty())
             .then_some(prev.model)
             .or(persisted.model);
-        if let Some(m) = model.as_deref() {
+        if runtime.is_none()
+            && let Some(m) = model.as_deref()
+        {
             runner.validate_model(m)?;
         }
         let thinking = persisted
@@ -900,6 +943,7 @@ impl Service {
         Ok(PreparedTask {
             id: prev.id,
             name: prev.name,
+            runtime,
             background: params.background,
             fork: false,
             resumed: true,
@@ -926,6 +970,9 @@ impl Service {
         }
         let prepared =
             self.build_standard_resumed_task(prev, persisted, params, runner.as_ref(), ctx)?;
+        if let Some(rt) = prepared.runtime.as_deref() {
+            self.check_external_runtime(rt).await?;
+        }
         self.confirm_project_agents(std::slice::from_ref(&prepared), &ctx.cancel)
             .await?;
         Ok((prepared, runner))
@@ -1162,6 +1209,39 @@ impl Service {
     ) -> Result<(), ToolError> {
         let cwd = resolve_task_cwd(run)?;
         let store_path = child_session_path(&self.home, &run.ctx.scope.thread_id.0, &run.task.id)?;
+        if let Some(runtime) = &run.task.runtime {
+            let external = self.external_runtimes.as_ref().ok_or_else(|| {
+                ToolError(format!(
+                    "Unknown runtime '{runtime}': no external runtimes are registered"
+                ))
+            })?;
+            let system = run
+                .task
+                .custom_agent
+                .as_ref()
+                .map(|agent| agent.prompt.clone())
+                .unwrap_or_default();
+            self.mark_running(run, &run.task.task)?;
+            let events = self.make_event_sink(run, collector, child_cancel.clone());
+            return external
+                .run(
+                    ExternalChildRequest {
+                        runtime: runtime.clone(),
+                        agent_id: run.task.id.clone(),
+                        cwd,
+                        task: run.task.task.clone(),
+                        system,
+                        model: run.task.model.clone(),
+                        thinking: run.task.thinking,
+                        store_path,
+                        steer,
+                        resumed: run.task.resumed,
+                    },
+                    child_cancel,
+                    events,
+                )
+                .await;
+        }
         let (registry, system, tools) = self.build_child_registry(run)?;
         let max_tool_steps = run
             .task

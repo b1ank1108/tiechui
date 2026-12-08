@@ -1,6 +1,8 @@
-use std::{path::PathBuf, sync::Arc};
+use std::{collections::HashMap, path::PathBuf, sync::Arc};
 use tiechui_module_permissions::PermissionsModule;
-use tiechui_plugin_api::*;
+use tiechui_module_subagents::{ExternalChildRequest, ExternalRuntimes};
+use tiechui_plugin_api::{protocol::*, *};
+use tokio::sync::{broadcast, mpsc};
 
 pub(crate) struct Children {
     pub home: PathBuf,
@@ -123,12 +125,507 @@ impl tiechui_module_subagents::ProjectConfirmation for super::approvals::Prompts
     }
 }
 
+pub(crate) struct ExternalChildren {
+    pub home: PathBuf,
+    pub runtimes: Arc<tiechui_runtime::Registry>,
+    pub initial_available: Vec<String>,
+    pub permission_mode: SharedPermissionMode,
+    pub interactions: Option<tiechui_core::Interactions>,
+}
+
+pub(crate) async fn probe_available_runtimes(runtimes: &tiechui_runtime::Registry) -> Vec<String> {
+    let launch = runtimes.launch();
+    let probes = runtimes.drivers().iter().map(|driver| async move {
+        let probe = driver.probe(launch).await;
+        probe.available.then(|| driver.id().to_owned())
+    });
+    futures::future::join_all(probes)
+        .await
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
+fn permission_mode_name(mode: PermissionMode) -> &'static str {
+    match mode {
+        PermissionMode::Rules => "rules",
+        PermissionMode::Auto => "auto",
+        PermissionMode::Yolo => "yolo",
+    }
+}
+
+fn rewrite_child_approval(request: ApprovalRequest, agent_id: &str) -> ApprovalRequest {
+    match request {
+        ApprovalRequest::Permission {
+            call_id,
+            tool,
+            arguments,
+            surface,
+            values,
+            matched_pattern,
+            origin,
+            session_patterns,
+            preview,
+            ..
+        } => ApprovalRequest::Permission {
+            actor: Some(agent_id.into()),
+            call_id,
+            tool,
+            arguments,
+            surface,
+            values,
+            matched_pattern,
+            origin,
+            session_patterns,
+            preview,
+        },
+        other => other,
+    }
+}
+
+fn auto_decline_decision(request: &ApprovalRequest) -> ApprovalDecision {
+    match request {
+        ApprovalRequest::Permission { .. } => ApprovalDecision::Deny {
+            reason: Some(
+                "External subagent approval is unavailable in non-interactive mode".into(),
+            ),
+        },
+        ApprovalRequest::Elicitation { .. } => ApprovalDecision::Decline,
+        _ => ApprovalDecision::Cancel,
+    }
+}
+
+struct ExternalChildProgress {
+    thread_id: ThreadId,
+    submitted_users: usize,
+    seen_users: usize,
+    started_turn: bool,
+    active_turn: bool,
+    terminal: bool,
+    failed_or_interrupted: bool,
+    diagnostic: Option<String>,
+}
+
+impl ExternalChildProgress {
+    fn new(thread_id: ThreadId) -> Self {
+        Self {
+            thread_id,
+            submitted_users: 0,
+            seen_users: 0,
+            started_turn: false,
+            active_turn: false,
+            terminal: false,
+            failed_or_interrupted: false,
+            diagnostic: None,
+        }
+    }
+
+    fn is_settled(&self) -> bool {
+        self.terminal
+            && !self.active_turn
+            && (self.failed_or_interrupted || self.seen_users >= self.submitted_users)
+    }
+}
+
+async fn send_external_input(
+    submissions: &mpsc::Sender<Box<Submission>>,
+    progress: &mut ExternalChildProgress,
+    text: String,
+    delivery: InputDelivery,
+    shutdown: &CancellationToken,
+) {
+    let id = SubmissionId(format!("ext-child-input-{}", progress.submitted_users));
+    let sent = submissions
+        .send(Box::new(Submission {
+            id,
+            thread_id: progress.thread_id.clone(),
+            epoch: SessionEpoch(0),
+            op: Op::UserInput {
+                content: vec![InputContent::Text { text }],
+                delivery,
+                client_id: None,
+            },
+        }))
+        .await;
+    if sent.is_ok() {
+        progress.submitted_users += 1;
+    } else {
+        shutdown.cancel();
+    }
+}
+
+async fn drain_external_steers(
+    steer: &mut Option<mpsc::UnboundedReceiver<String>>,
+    submissions: &mpsc::Sender<Box<Submission>>,
+    progress: &mut ExternalChildProgress,
+    shutdown: &CancellationToken,
+) {
+    while let Some(text) = steer.as_mut().and_then(|rx| rx.try_recv().ok()) {
+        send_external_input(submissions, progress, text, InputDelivery::Steer, shutdown).await;
+    }
+}
+
+async fn next_external_steer(steer: &mut Option<mpsc::UnboundedReceiver<String>>) -> String {
+    if let Some(rx) = steer.as_mut()
+        && let Some(text) = rx.recv().await
+    {
+        return text;
+    }
+    *steer = None;
+    std::future::pending().await
+}
+
+fn should_forward_external_event(
+    event: &EventKind,
+    progress: &ExternalChildProgress,
+    cancelled: bool,
+) -> bool {
+    match event {
+        EventKind::TokenUsageUpdated { .. } => progress.started_turn,
+        EventKind::Error { .. } => progress.started_turn && !cancelled,
+        EventKind::ItemStarted { .. }
+        | EventKind::ItemDelta { .. }
+        | EventKind::ItemCompleted { .. }
+        | EventKind::SessionUpdated { .. }
+        | EventKind::TurnCompleted { .. } => true,
+        _ => false,
+    }
+}
+
+fn deliver_external_event(
+    events: &Arc<dyn Fn(Event) + Send + Sync>,
+    event: Event,
+    shutdown: &CancellationToken,
+    diagnostic: &mut Option<String>,
+) {
+    if diagnostic.is_none()
+        && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| events(event))).is_err()
+    {
+        *diagnostic = Some("Child event consumer panicked".into());
+        shutdown.cancel();
+    }
+}
+
+fn cancel_pending_approvals(pending: &mut HashMap<ApprovalId, CancellationToken>) {
+    for (_, token) in pending.drain() {
+        token.cancel();
+    }
+}
+
+struct ChildApproval {
+    turn_id: Option<TurnId>,
+    approval_id: ApprovalId,
+    request: ApprovalRequest,
+}
+
+impl ExternalChildren {
+    fn bridge_approval(
+        &self,
+        agent_id: &str,
+        thread_id: ThreadId,
+        approval: ChildApproval,
+        submissions: mpsc::Sender<Box<Submission>>,
+        pending: &mut HashMap<ApprovalId, CancellationToken>,
+    ) {
+        let ChildApproval {
+            turn_id,
+            approval_id,
+            request,
+        } = approval;
+        let decline_immediately = self.interactions.is_none()
+            || (matches!(request, ApprovalRequest::Elicitation { .. })
+                && self.permission_mode.get() == PermissionMode::Yolo);
+        if decline_immediately {
+            let decision = auto_decline_decision(&request);
+            tokio::spawn(async move {
+                let _ = submissions
+                    .send(Box::new(Submission {
+                        id: SubmissionId(format!("ext-child-approval-{}", approval_id.0)),
+                        thread_id,
+                        epoch: SessionEpoch(0),
+                        op: Op::ApprovalResponse {
+                            approval_id,
+                            turn_id,
+                            decision,
+                        },
+                    }))
+                    .await;
+            });
+            return;
+        }
+        let Some(interactions) = self.interactions.clone() else {
+            return;
+        };
+        let rewritten = rewrite_child_approval(request, agent_id);
+        let approval_cancel = CancellationToken::new();
+        pending.insert(approval_id.clone(), approval_cancel.clone());
+        tokio::spawn(async move {
+            let decision = interactions
+                .ask_for_turn(turn_id.clone(), rewritten, approval_cancel.clone())
+                .await;
+            if approval_cancel.is_cancelled() {
+                return;
+            }
+            let decision = decision.unwrap_or(ApprovalDecision::Cancel);
+            let _ = submissions
+                .send(Box::new(Submission {
+                    id: SubmissionId(format!("ext-child-approval-{}", approval_id.0)),
+                    thread_id,
+                    epoch: SessionEpoch(0),
+                    op: Op::ApprovalResponse {
+                        approval_id,
+                        turn_id,
+                        decision,
+                    },
+                }))
+                .await;
+        });
+    }
+}
+
+#[async_trait]
+impl ExternalRuntimes for ExternalChildren {
+    fn initial_available(&self) -> Vec<String> {
+        self.initial_available.clone()
+    }
+
+    async fn check_available(&self, runtime: &str) -> Result<(), ToolError> {
+        let Some(driver) = self.runtimes.driver(runtime) else {
+            let mut known = vec![DEFAULT_RUNTIME];
+            known.extend(self.runtimes.driver_ids());
+            return Err(ToolError(format!(
+                "Unknown runtime '{runtime}'. Known runtimes: {}",
+                known.join(", ")
+            )));
+        };
+        let probe = driver.probe(self.runtimes.launch()).await;
+        if !probe.available {
+            let reason = probe.reason.unwrap_or_else(|| "probe failed".into());
+            return Err(ToolError(format!(
+                "Runtime '{runtime}' is unavailable: {reason}"
+            )));
+        }
+        Ok(())
+    }
+
+    async fn run(
+        &self,
+        mut request: ExternalChildRequest,
+        cancel: CancellationToken,
+        events: Arc<dyn Fn(Event) + Send + Sync>,
+    ) -> Result<(), ToolError> {
+        if cancel.is_cancelled() {
+            return Err(ToolError("Child cancelled".into()));
+        }
+        let driver = self
+            .runtimes
+            .driver(&request.runtime)
+            .ok_or_else(|| ToolError(format!("Unknown runtime '{}'", request.runtime)))?;
+        let capabilities = driver.capabilities();
+        let backend = driver.backend(self.runtimes.launch()).map_err(ToolError)?;
+        let store_path = request.store_path.take().ok_or_else(|| {
+            ToolError("External subagent requires a persisted child session path".into())
+        })?;
+        let open = tiechui_runtime::Open::At {
+            path: store_path,
+            cwd: request.cwd.clone(),
+        };
+        let mut config = tiechui_runtime::SessionConfig::new(self.home.clone(), open);
+        config.mode = Some(permission_mode_name(self.permission_mode.get()).into());
+        config.record_snapshots = false;
+        if !request.resumed {
+            config.model = request.model.clone();
+            config.thinking = request.thinking;
+        }
+        let session_shutdown = CancellationToken::new();
+        let opened = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(ToolError("Child cancelled".into())),
+            res = tiechui_runtime::open_session(
+                &request.runtime,
+                capabilities,
+                backend,
+                config,
+                session_shutdown.clone(),
+            ) => res.map_err(ToolError)?,
+        };
+        let thread_id = ThreadId(opened.id);
+        let mut handle = opened.handle;
+        let mut progress = ExternalChildProgress::new(thread_id.clone());
+        let mut pending_approvals: HashMap<ApprovalId, CancellationToken> = HashMap::new();
+        let mut steer = request.steer.take();
+        let prompt = if !request.resumed && !request.system.trim().is_empty() {
+            format!("{}\n\n{}", request.system.trim(), request.task)
+        } else {
+            request.task
+        };
+        let mut initial_prompt = Some(prompt);
+        let mut cancelled = false;
+
+        loop {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled(), if !cancelled => {
+                    cancelled = true;
+                    cancel_pending_approvals(&mut pending_approvals);
+                    session_shutdown.cancel();
+                }
+                text = next_external_steer(&mut steer), if !cancelled && initial_prompt.is_none() => {
+                    send_external_input(
+                        &handle.submissions,
+                        &mut progress,
+                        text,
+                        InputDelivery::Steer,
+                        &session_shutdown,
+                    )
+                    .await;
+                }
+                recv = handle.events.recv() => {
+                    match recv {
+                        Ok(event) => {
+                            match &event.event {
+                                EventKind::ThreadStarted { .. } => {
+                                    if let Some(prompt) = initial_prompt.take() {
+                                        send_external_input(
+                                            &handle.submissions,
+                                            &mut progress,
+                                            prompt,
+                                            InputDelivery::FollowUp,
+                                            &session_shutdown,
+                                        )
+                                        .await;
+                                    }
+                                    continue;
+                                }
+                                EventKind::ApprovalRequested {
+                                    turn_id,
+                                    approval_id,
+                                    request: approval_req,
+                                } => {
+                                    if !cancelled {
+                                        self.bridge_approval(
+                                            &request.agent_id,
+                                            thread_id.clone(),
+                                            ChildApproval {
+                                                turn_id: turn_id.clone(),
+                                                approval_id: approval_id.clone(),
+                                                request: approval_req.clone(),
+                                            },
+                                            handle.submissions.clone(),
+                                            &mut pending_approvals,
+                                        );
+                                    }
+                                    continue;
+                                }
+                                EventKind::ApprovalResolved { approval_id } => {
+                                    if let Some(token) = pending_approvals.remove(approval_id) {
+                                        token.cancel();
+                                    }
+                                    continue;
+                                }
+                                EventKind::TurnStarted { .. } => {
+                                    progress.started_turn = true;
+                                    progress.active_turn = true;
+                                }
+                                EventKind::ItemCompleted {
+                                    item: Item::Known(KnownItem::UserMessage { .. }),
+                                    ..
+                                } => progress.seen_users += 1,
+                                EventKind::TurnCompleted { turn } => {
+                                    progress.active_turn = false;
+                                    progress.terminal = true;
+                                    progress.failed_or_interrupted |=
+                                        turn.status != TurnStatus::Completed;
+                                    if !cancelled {
+                                        drain_external_steers(
+                                            &mut steer,
+                                            &handle.submissions,
+                                            &mut progress,
+                                            &session_shutdown,
+                                        )
+                                        .await;
+                                        if progress.is_settled()
+                                            && let Some(rx) = steer.as_mut()
+                                        {
+                                            rx.close();
+                                            drain_external_steers(
+                                                &mut steer,
+                                                &handle.submissions,
+                                                &mut progress,
+                                                &session_shutdown,
+                                            )
+                                            .await;
+                                        }
+                                        if progress.is_settled() {
+                                            session_shutdown.cancel();
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                            if should_forward_external_event(&event.event, &progress, cancelled) {
+                                deliver_external_event(
+                                    &events,
+                                    event,
+                                    &session_shutdown,
+                                    &mut progress.diagnostic,
+                                );
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            progress.diagnostic = Some("Child event stream overflowed".into());
+                            session_shutdown.cancel();
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+        }
+
+        cancel_pending_approvals(&mut pending_approvals);
+        drop(handle.submissions);
+        let task_result = handle.task.await;
+        while let Ok(event) = handle.events.try_recv() {
+            if let EventKind::TurnCompleted { turn } = &event.event {
+                progress.active_turn = false;
+                progress.terminal = true;
+                progress.failed_or_interrupted |= turn.status != TurnStatus::Completed;
+            }
+            if should_forward_external_event(&event.event, &progress, cancelled) {
+                deliver_external_event(&events, event, &session_shutdown, &mut progress.diagnostic);
+            }
+        }
+        if cancelled {
+            return Ok(());
+        }
+        match task_result {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                if progress.diagnostic.is_none() {
+                    progress.diagnostic = Some(error);
+                }
+            }
+            Err(error) => {
+                progress.diagnostic = Some(format!("External child task panicked: {error}"));
+            }
+        }
+        match progress.diagnostic.take() {
+            Some(error) => Err(ToolError(error)),
+            None if progress.terminal => Ok(()),
+            None => Err(ToolError(
+                "External child stopped before completing its turn".into(),
+            )),
+        }
+    }
+}
+
 pub(crate) fn register(
     registry: &mut Registry,
     children: Children,
     home: PathBuf,
     trusted: bool,
     prompts: Option<Arc<dyn tiechui_module_subagents::ProjectConfirmation>>,
+    external_runtimes: Option<Arc<dyn ExternalRuntimes>>,
 ) -> Result<(), ToolError> {
     if children.config.modules.get("subagents") == Some(&false) {
         return Ok(());
@@ -139,6 +636,7 @@ pub(crate) fn register(
         trusted,
         confirmation: prompts,
         children: Arc::new(children),
+        external_runtimes,
     }
     .register(registry, &config)
 }

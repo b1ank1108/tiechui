@@ -172,6 +172,7 @@ struct EnvironmentStage {
     prompts: Arc<Prompts>,
     bot_host: Option<crate::bot::BotHostRef>,
     task_host: Option<crate::task_cli::TaskHostRef>,
+    runtimes: Arc<tiechui_runtime::Registry>,
     bot_session_file: std::sync::Mutex<Option<PathBuf>>,
 }
 
@@ -359,6 +360,15 @@ async fn resolve_environment(
         prompts,
         bot_host: options.bot_host.clone(),
         task_host: options.task_host.clone(),
+        runtimes: options
+            .runtimes
+            .as_ref()
+            .map(|r| r.0.clone())
+            .unwrap_or_else(|| {
+                Arc::new(tiechui_runtime::Registry::builtin(
+                    tiechui_runtime::Launch::from_env(),
+                ))
+            }),
         bot_session_file: std::sync::Mutex::new(None),
     })
 }
@@ -726,6 +736,12 @@ async fn attach_runtime_modules(
 ) -> Result<(Option<PromptsModule>, Option<McpHotReload>), Failure> {
     let cancel = guard.token();
     let mcp_hot = start_mcp_module(env, interactive, guard, registry_slot).await?;
+    let available_runtimes = if env.loaded.config.modules.get("subagents") == Some(&false) {
+        Vec::new()
+    } else {
+        crate::subagents::probe_available_runtimes(&env.runtimes).await
+    };
+    check_stage_cancel(&cancel)?;
     {
         let registry = registry_slot
             .as_mut()
@@ -735,6 +751,7 @@ async fn attach_runtime_modules(
             store.header().id.as_str(),
             interactive,
             mcp_hot.as_ref().map(|hot| hot.mcp.clone()),
+            available_runtimes,
             guard,
             registry,
         )?;
@@ -818,6 +835,7 @@ fn register_subagents(
     session_id: &str,
     interactive: bool,
     mcp: Option<McpModule>,
+    available_runtimes: Vec<String>,
     guard: &mut StartupGuard,
     registry: &mut Registry,
 ) -> Result<(), Failure> {
@@ -827,6 +845,14 @@ fn register_subagents(
         .unwrap_or_else(|e| e.into_inner()) = bot_session_file.clone();
     let confirmation = interactive
         .then(|| env.prompts.clone() as Arc<dyn tiechui_module_subagents::ProjectConfirmation>);
+    let external_runtimes: Arc<dyn tiechui_module_subagents::ExternalRuntimes> =
+        Arc::new(crate::subagents::ExternalChildren {
+            home: env.home.clone(),
+            runtimes: env.runtimes.clone(),
+            initial_available: available_runtimes,
+            permission_mode: env.permissions.mode(),
+            interactions: interactive.then(|| env.prompts.interactions.clone()),
+        });
     crate::subagents::register(
         registry,
         crate::subagents::Children {
@@ -841,6 +867,7 @@ fn register_subagents(
         env.home.clone(),
         env.agent_trusted,
         confirmation,
+        Some(external_runtimes),
     )
     .map_err(runtime_error)
 }

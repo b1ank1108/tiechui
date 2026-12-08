@@ -32,11 +32,11 @@ pub(crate) struct ManageTool {
 }
 
 impl ManageTool {
-    pub fn dispatch(service: Arc<Service>) -> Self {
+    pub fn dispatch(service: Arc<Service>, available_runtimes: &[String]) -> Self {
         Self {
             service,
             kind: ManageKind::Dispatch,
-            spec: dispatch_spec(),
+            spec: dispatch_spec(available_runtimes),
         }
     }
 
@@ -164,6 +164,9 @@ fn merge_list_task(prev: &AgentTask, latest: &AgentTask) -> AgentTask {
     if merged.model.is_empty() {
         merged.model = prev.model.clone();
     }
+    if merged.runtime.is_none() {
+        merged.runtime = prev.runtime.clone();
+    }
     merged
 }
 
@@ -227,20 +230,24 @@ fn format_list_line(task: &AgentTask) -> String {
 }
 
 fn list_item_json(dispatch_id: &str, task: &AgentTask) -> Value {
-    json!({
-        "id": task.id,
-        "agent_id": task.id,
-        "dispatch_id": dispatch_id,
-        "name": task.name,
-        "agent": task.agent,
-        "background": task.background,
-        "fork": task.fork,
-        "state": task.state,
-        "model": task.model,
-        "turns": task.turns,
-        "summary": one_line_summary(&task.task),
-        "output_path": task.output_path,
-    })
+    let mut obj = serde_json::Map::from_iter([
+        ("id".into(), json!(task.id)),
+        ("agent_id".into(), json!(task.id)),
+        ("dispatch_id".into(), json!(dispatch_id)),
+        ("name".into(), json!(task.name)),
+        ("agent".into(), json!(task.agent)),
+        ("background".into(), json!(task.background)),
+        ("fork".into(), json!(task.fork)),
+        ("state".into(), json!(task.state)),
+        ("model".into(), json!(task.model)),
+        ("turns".into(), json!(task.turns)),
+        ("summary".into(), json!(one_line_summary(&task.task))),
+        ("output_path".into(), json!(task.output_path)),
+    ]);
+    if let Some(runtime) = &task.runtime {
+        obj.insert("runtime".into(), json!(runtime));
+    }
+    Value::Object(obj)
 }
 
 fn exact_result(state: &crate::state::State, id: &str) -> Option<ToolOutput> {
@@ -321,6 +328,7 @@ fn aggregate_task(
     let mut turns = 0u64;
     let mut usage = TokenUsage::default();
     let mut model = String::new();
+    let mut runtime = None;
     for task in state
         .ordered_records()
         .flat_map(|record| &record.tasks)
@@ -331,12 +339,18 @@ fn aggregate_task(
         if !task.model.is_empty() {
             model = task.model.clone();
         }
+        if task.runtime.is_some() {
+            runtime.clone_from(&task.runtime);
+        }
     }
     let mut merged = latest.clone();
     merged.turns = turns;
     merged.usage = usage;
     if merged.model.is_empty() {
         merged.model = model;
+    }
+    if merged.runtime.is_none() {
+        merged.runtime = runtime;
     }
     Some(merged)
 }
@@ -368,6 +382,9 @@ fn format_task_result(dispatch_id: &str, task: &AgentTask) -> ToolOutput {
     if let Some(name) = &task.name {
         lines.push(format!("name: {name}"));
     }
+    if let Some(runtime) = &task.runtime {
+        lines.push(format!("runtime: {runtime}"));
+    }
     lines.push(format!("agent: {}", task.agent));
     lines.push(format!("model: {model}"));
     lines.push(format!("state: {:?}", task.state));
@@ -386,22 +403,26 @@ fn format_task_result(dispatch_id: &str, task: &AgentTask) -> ToolOutput {
         lines.push(format!("diagnostic: {diag}"));
     }
     append_output_body(&mut lines, &preview, task.output_path.as_deref());
+    let mut structured = serde_json::Map::from_iter([
+        ("kind".into(), json!("task")),
+        ("agent_id".into(), json!(task.id)),
+        ("dispatch_id".into(), json!(dispatch_id)),
+        ("name".into(), json!(task.name)),
+        ("agent".into(), json!(task.agent)),
+        ("model".into(), json!(task.model)),
+        ("state".into(), json!(task.state)),
+        ("turns".into(), json!(task.turns)),
+        ("usage".into(), json!(task.usage)),
+        ("diagnostic".into(), json!(task.diagnostic)),
+        ("output".into(), json!(preview)),
+        ("truncated".into(), json!(truncated)),
+        ("output_path".into(), json!(task.output_path)),
+    ]);
+    if let Some(runtime) = &task.runtime {
+        structured.insert("runtime".into(), json!(runtime));
+    }
     ToolOutput {
-        structured_content: Some(json!({
-            "kind": "task",
-            "agent_id": task.id,
-            "dispatch_id": dispatch_id,
-            "name": task.name,
-            "agent": task.agent,
-            "model": task.model,
-            "state": task.state,
-            "turns": task.turns,
-            "usage": task.usage,
-            "diagnostic": task.diagnostic,
-            "output": preview,
-            "truncated": truncated,
-            "output_path": task.output_path,
-        })),
+        structured_content: Some(Value::Object(structured)),
         ..ToolOutput::text(lines.join("\n"))
     }
 }
