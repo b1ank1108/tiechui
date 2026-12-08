@@ -6,14 +6,22 @@ use std::time::Duration;
 struct RegistryProbe {
     named: Mutex<Vec<String>>,
     unnamed: AtomicUsize,
+    actors: Mutex<Vec<String>>,
 }
 impl ChildRegistry for RegistryProbe {
-    fn build(&self, _: &ToolContext, identity: &str) -> Result<Registry, ToolError> {
+    fn build(
+        &self,
+        _: &ToolContext,
+        identity: &str,
+        agent_id: &str,
+    ) -> Result<Registry, ToolError> {
         self.named.lock().unwrap().push(identity.to_owned());
+        self.actors.lock().unwrap().push(agent_id.to_owned());
         Ok(Registry::default())
     }
-    fn build_default(&self, _: &ToolContext) -> Result<Registry, ToolError> {
+    fn build_default(&self, _: &ToolContext, agent_id: &str) -> Result<Registry, ToolError> {
         self.unnamed.fetch_add(1, Ordering::SeqCst);
+        self.actors.lock().unwrap().push(agent_id.to_owned());
         Ok(Registry::default())
     }
 }
@@ -291,11 +299,15 @@ impl Harness {
     async fn run(&self, value: Value) -> Result<AgentDispatch, ToolError> {
         self.run_id("dispatch", value).await
     }
+    /// Waits for the result unless `value` sets `background` itself.
     async fn run_id(
         &self,
         id: impl Into<String>,
-        value: Value,
+        mut value: Value,
     ) -> Result<AgentDispatch, ToolError> {
+        if let Some(args) = value.as_object_mut() {
+            args.entry("background").or_insert(Value::Bool(false));
+        }
         let result = self
             .service
             .dispatch(
@@ -411,6 +423,10 @@ async fn default_subagent_uses_build_default_and_rejects_removed_builtins_or_bla
         .unwrap();
     assert_eq!(unnamed.tasks[0].agent, "default");
     assert_eq!(h.children.unnamed.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        *h.children.actors.lock().unwrap(),
+        [unnamed.tasks[0].id.clone()]
+    );
     assert!(h.children.named.lock().unwrap().is_empty());
     let req = h.runner.requests.lock().unwrap()[0].clone();
     assert_eq!(req.system, "");
@@ -1103,8 +1119,8 @@ async fn agent_ids_names_restore_cursor_and_background_precedence() {
     let directory = h.service.home.join("agents");
     std::fs::create_dir_all(&directory).unwrap();
     std::fs::write(
-        directory.join("bg_agent.md"),
-        "---\nname: bg_agent\ndescription: bg\nbackground: true\n---\nBG",
+        directory.join("fg_agent.md"),
+        "---\nname: fg_agent\ndescription: fg\nbackground: false\n---\nFG",
     )
     .unwrap();
 
@@ -1123,7 +1139,7 @@ async fn agent_ids_names_restore_cursor_and_background_precedence() {
             ToolCall {
                 id: "c1".into(),
                 name: "subagent".into(),
-                arguments: json!({"task": "done-1", "name": "reusable"}),
+                arguments: json!({"task": "done-1", "name": "reusable", "background": false}),
                 opaque: None,
             },
             h.ctx.clone(),
@@ -1141,7 +1157,7 @@ async fn agent_ids_names_restore_cursor_and_background_precedence() {
             ToolCall {
                 id: "c2".into(),
                 name: "subagent".into(),
-                arguments: json!({"agent": "bg_agent", "task": "wait", "name": "reusable"}),
+                arguments: json!({"task": "wait", "name": "reusable"}),
                 opaque: None,
             },
             h.ctx.clone(),
@@ -1164,16 +1180,33 @@ async fn agent_ids_names_restore_cursor_and_background_precedence() {
         .0;
     assert!(conflict.contains("reusable"), "{conflict}");
 
-    let override_fg = h
-        .run_id(
-            "c4",
-            json!({"agent": "bg_agent", "task": "sync-override", "background": false}),
+    let agent_fg = h
+        .service
+        .dispatch(
+            ToolCall {
+                id: "c4".into(),
+                name: "subagent".into(),
+                arguments: json!({"agent": "fg_agent", "task": "agent-default"}),
+                opaque: None,
+            },
+            h.ctx.clone(),
         )
         .await
         .unwrap();
-    assert!(!override_fg.background);
-    assert_eq!(override_fg.tasks[0].id, "ag3");
-    assert!(!override_fg.tasks[0].background);
+    let agent_fg: AgentDispatch = serde_json::from_value(agent_fg.details.unwrap()).unwrap();
+    assert!(!agent_fg.background);
+    assert_eq!(agent_fg.tasks[0].id, "ag3");
+    assert_eq!(agent_fg.tasks[0].state, AgentState::Completed);
+
+    let override_bg = h
+        .run_id(
+            "c4b",
+            json!({"agent": "fg_agent", "task": "wait", "background": true}),
+        )
+        .await
+        .unwrap();
+    assert!(override_bg.background);
+    assert_eq!(override_bg.tasks[0].id, "ag4");
 
     h.service.quiesce().await;
     assert_eq!(h.runner.current.load(Ordering::SeqCst), 0);
@@ -1598,7 +1631,7 @@ async fn subagent_send_validates_targets_steers_active_resumes_terminal_and_dedu
             ToolCall {
                 id: "chain-disp".into(),
                 name: "subagent".into(),
-                arguments: json!({"chain": [{"task": "fail"}, {"task": "skipped-step"}]}),
+                arguments: json!({"chain": [{"task": "fail"}, {"task": "skipped-step"}], "background": false}),
                 opaque: None,
             },
             ctx.clone(),
@@ -1771,7 +1804,7 @@ async fn subagent_send_validates_targets_steers_active_resumes_terminal_and_dedu
             ToolCall {
                 id: "custom-1".into(),
                 name: "subagent".into(),
-                arguments: json!({"agent": "ephemeral", "task": "first custom", "name": "eph"}),
+                arguments: json!({"agent": "ephemeral", "task": "first custom", "name": "eph", "background": false}),
                 opaque: None,
             },
             ctx.clone(),
@@ -2041,7 +2074,8 @@ async fn subagent_result_resolves_id_name_chain_overflow_resume_and_rejects_unkn
                     "chain": [
                         {"task": "alpha-step"},
                         {"task": "{previous} + beta-step"}
-                    ]
+                    ],
+                    "background": false
                 }),
                 opaque: None,
             },

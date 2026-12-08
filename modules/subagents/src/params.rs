@@ -52,7 +52,7 @@ pub(crate) fn dispatch_spec() -> ToolSpec {
     ToolSpec {
         name: "subagent".into(),
         description: format!(
-            "Delegate isolated tasks to the default general-purpose subagent, a named user/project agent, or a context-sharing fork (`fork: true`, which reuses the parent prompt cache prefix and cannot invoke subagent tools). Use exactly one of task, tasks (at most {MAX_PARALLEL_TASKS}), or chain (supports {{previous}}). Set background to true (default for `fork: true`) to launch asynchronously: you will receive an automatic completion notification when finished (do not poll), then call `subagent_result` with the result_id in that notification to read that execution's output. Use `subagent_send` to steer a running subagent or resume a finished one by agent_id or name. Up to {MAX_CONCURRENT_TASKS} child tasks run concurrently across the session; extras queue. Project definitions require user trust or interactive confirmation."
+            "Delegate isolated tasks to the default general-purpose subagent, a named user/project agent, or a context-sharing fork (`fork: true`, which reuses the parent prompt cache prefix and cannot invoke subagent tools). Use exactly one of task, tasks (at most {MAX_PARALLEL_TASKS}), or chain (supports {{previous}}). Subagents run in the background by default: the call returns at once, you can keep working or end your turn, and you will receive an automatic completion notification when finished (do not poll); then call `subagent_result` with the result_id in that notification to read that execution's output. Set background to false only when you must wait for the result before doing anything else. Use `subagent_send` to steer a running subagent or resume a finished one by agent_id or name. Up to {MAX_CONCURRENT_TASKS} child tasks run concurrently across the session; extras queue. Project definitions require user trust or interactive confirmation."
         ),
         input_schema: json!({
             "type": "object",
@@ -220,9 +220,8 @@ pub(crate) fn resolve_background(
     item: Option<bool>,
     top_level: Option<bool>,
     agent: Option<bool>,
-    fork: bool,
 ) -> bool {
-    item.or(top_level).or(agent).unwrap_or(fork)
+    item.or(top_level).or(agent).unwrap_or(true)
 }
 
 fn has_value(value: &Value, key: &str) -> bool {
@@ -452,7 +451,7 @@ fn prepare_task(
         return Ok(PreparedTask {
             id: String::new(),
             name: task.name,
-            background: resolve_background(task.background, top_bg, None, true),
+            background: resolve_background(task.background, top_bg, None),
             fork: true,
             resumed: false,
             label: "fork".into(),
@@ -476,7 +475,7 @@ fn prepare_task(
     let agent_bg = custom_agent.as_ref().and_then(|def| def.background);
     let model = resolve_model(task.model.as_deref(), agent_model);
     let thinking = resolve_thinking(task.thinking, agent_thinking);
-    let background = resolve_background(task.background, top_bg, agent_bg, false);
+    let background = resolve_background(task.background, top_bg, agent_bg);
     if let Some(m) = model.as_deref() {
         runner.validate_model(m)?;
     }

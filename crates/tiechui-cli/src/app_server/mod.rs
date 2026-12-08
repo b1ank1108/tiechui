@@ -27,6 +27,9 @@ mod prompts;
 mod providers;
 mod retention;
 mod skills;
+mod subagents;
+#[cfg(test)]
+mod subagents_tests;
 mod task_sessions;
 mod tasks;
 #[cfg(all(test, feature = "workspace"))]
@@ -1366,6 +1369,9 @@ impl Server {
         }
         if tasks::handles(method) {
             return tasks::handle(self, method, params).await;
+        }
+        if subagents::handles(method) {
+            return subagents::handle(self, params).await;
         }
         if mcp::handles(method) {
             return self.dispatch_mcp(method, params).await;

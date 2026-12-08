@@ -20,6 +20,7 @@ mod tool_window;
 mod turn;
 mod validation;
 
+pub use actors::child_turns;
 pub use interactions::{Inbox, Interactions};
 pub use retry::{BoundedRetry, RetryPolicy};
 pub use state::{
@@ -565,10 +566,12 @@ impl SessionActor {
 
     /// Clients render resumed sessions from the current branch.
     fn history_replay(&self) -> Result<(Vec<Turn>, Vec<notification_history::TurnUsage>), String> {
-        let store = self.store()?;
-        let path = store
-            .path_to_root(store.current_leaf().unwrap_or(&store.header().id))
-            .map_err(|error| error.to_string())?;
+        Self::replay_branch(current_branch(self.store()?)?)
+    }
+
+    fn replay_branch(
+        path: Vec<&tiechui_session::Entry>,
+    ) -> Result<(Vec<Turn>, Vec<notification_history::TurnUsage>), String> {
         let mut turns: Vec<Turn> = Vec::new();
         let mut turn_usage: Vec<notification_history::TurnUsage> = Vec::new();
         let mut requests = std::collections::HashMap::new();
@@ -3592,6 +3595,12 @@ pub fn model_display_id(model: &ModelRef) -> Option<String> {
         .strip_prefix(&format!("{}/", model.provider))
         .unwrap_or(qualified);
     (!id.is_empty()).then(|| id.to_owned())
+}
+
+fn current_branch(store: &SessionStore) -> Result<Vec<&tiechui_session::Entry>, String> {
+    store
+        .path_to_root(store.current_leaf().unwrap_or(&store.header().id))
+        .map_err(|error| error.to_string())
 }
 
 fn record_history_usage<'a>(

@@ -1434,7 +1434,7 @@ mod dual_subagents {
                     "run-single" => GatewayReply::Tools(vec![(
                         "call-single".into(),
                         "subagent".into(),
-                        json!({"task": "single-job"}),
+                        json!({"task": "single-job", "background": false}),
                     )]),
                     "run-chain" => GatewayReply::Tools(vec![(
                         "call-chain".into(),
@@ -1442,12 +1442,12 @@ mod dual_subagents {
                         json!({"chain": [
                             {"task": "chain-step-1"},
                             {"task": "chain-step-2:{previous}"}
-                        ]}),
+                        ], "background": false}),
                     )]),
                     "run-scout" => GatewayReply::Tools(vec![(
                         "call-scout".into(),
                         "subagent".into(),
-                        json!({"agent": "scout", "task": "explore repo"}),
+                        json!({"agent": "scout", "task": "explore repo", "background": false}),
                     )]),
                     other => panic!("unexpected parent prompt: {other}"),
                 }
@@ -1546,7 +1546,7 @@ mod dual_subagents {
                         {"agent": "custom", "task": "custom-inherit-task", "model": "inherit"},
                         {"agent": "judge_preset", "task": "preset-inherit-task", "model": "inherit"},
                         {"task": "beta-explicit-low", "model": "beta/judge", "thinking": "low"}
-                    ]}),
+                    ], "background": false}),
                 )])
             },
             |body| match last_user_text(body).as_str() {
@@ -1705,7 +1705,7 @@ mod dual_subagents {
                     "turn-two-resume" => GatewayReply::Tools(vec![(
                         "call-resumed-judge".into(),
                         "subagent".into(),
-                        json!({"task": "resumed-judge-task", "model": "beta/judge"}),
+                        json!({"task": "resumed-judge-task", "model": "beta/judge", "background": false}),
                     )]),
                     other => panic!("unexpected parent prompt: {other}"),
                 }
@@ -1767,7 +1767,7 @@ mod dual_subagents {
                         (
                             format!("call-ten-{index}"),
                             "subagent".to_owned(),
-                            json!({"task": format!("slot-job-{index}")}),
+                            json!({"task": format!("slot-job-{index}"), "background": false}),
                         )
                     })
                     .collect();

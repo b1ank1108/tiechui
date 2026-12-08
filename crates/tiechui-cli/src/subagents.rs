@@ -50,7 +50,12 @@ impl Children {
 }
 
 impl ChildRegistry for Children {
-    fn build(&self, parent: &ToolContext, identity: &str) -> Result<Registry, ToolError> {
+    fn build(
+        &self,
+        parent: &ToolContext,
+        identity: &str,
+        agent_id: &str,
+    ) -> Result<Registry, ToolError> {
         let mut registry = self.base_registry()?;
         if self.config.modules.get("permissions") != Some(&false) {
             self.permissions.register_child(
@@ -59,19 +64,20 @@ impl ChildRegistry for Children {
                 &self.home,
                 self.trusted,
                 identity,
+                agent_id,
             )?;
         }
         self.finish_registry(registry, parent)
     }
 
-    fn build_default(&self, parent: &ToolContext) -> Result<Registry, ToolError> {
+    fn build_default(&self, parent: &ToolContext, agent_id: &str) -> Result<Registry, ToolError> {
         let mut registry = self.base_registry()?;
         registry.register_context_provider(Arc::new(StaticContext(vec![
             super::exec::BASE_SYSTEM_PROMPT.into(),
         ])));
         if self.config.modules.get("permissions") != Some(&false) {
             self.permissions
-                .register_default_child(&mut registry, &self.config)?;
+                .register_default_child(&mut registry, &self.config, agent_id)?;
         }
         self.finish_registry(registry, parent)
     }
@@ -196,7 +202,7 @@ mod tests {
         )
         .unwrap();
 
-        let unnamed = children.build_default(&parent).unwrap();
+        let unnamed = children.build_default(&parent, "ag1").unwrap();
         assert!(unnamed.tools().get("read").is_some());
         assert!(unnamed.tools().get("bash").is_some());
         assert!(unnamed.tools().get("subagent").is_none());
@@ -228,7 +234,7 @@ mod tests {
             BeforeToolCall::Allow
         );
 
-        let named = children.build(&parent, "default").unwrap();
+        let named = children.build(&parent, "default", "ag2").unwrap();
         assert!(named.context_providers().is_empty());
         assert!(matches!(
             named.interceptors()[0]
@@ -258,7 +264,7 @@ mod tests {
         )
         .unwrap();
         let child = children
-            .build(&parent, &discovered["my-reviewer"].name)
+            .build(&parent, &discovered["my-reviewer"].name, "ag1")
             .unwrap();
         let call = model::ToolCall {
             id: "read".into(),

@@ -31,6 +31,7 @@ use dispatch::result;
 use state::ENTRY;
 use state::{CONTINUATION, State};
 
+pub use dispatch::child_session_path;
 pub use output::{
     ArchiveRetentionPolicy, OUTPUT_SUBDIR, PruneAction, PruneReport, ScannedArchive,
     delete_verified_archive, is_archive_filename, is_archive_leased, normalize_archive_name,

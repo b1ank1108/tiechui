@@ -154,7 +154,7 @@ fn validate_safe_segment(raw: &str, label: &str) -> Result<(), ToolError> {
     Ok(())
 }
 
-pub(crate) fn child_session_path(
+pub fn child_session_path(
     home: &Path,
     session_id: &str,
     agent_id: &str,
@@ -1140,11 +1140,15 @@ impl Service {
     ) -> Result<(Registry, String, Option<Vec<String>>), ToolError> {
         match &run.task.custom_agent {
             Some(agent) => Ok((
-                self.children.build(&run.ctx, &agent.name)?,
+                self.children.build(&run.ctx, &agent.name, &run.task.id)?,
                 agent.prompt.clone(),
                 agent.tools.clone(),
             )),
-            None => Ok((self.children.build_default(&run.ctx)?, String::new(), None)),
+            None => Ok((
+                self.children.build_default(&run.ctx, &run.task.id)?,
+                String::new(),
+                None,
+            )),
         }
     }
 

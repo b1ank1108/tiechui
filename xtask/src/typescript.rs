@@ -143,6 +143,7 @@ pub fn run(root: &Path, check: bool) -> Result<()> {
         d.visit::<app::SubmitResult>();
         d.visit::<app::TurnParams>();
         d.visit::<app::TurnsChangesParams>();
+        d.visit::<app::SubagentReadParams>();
         d.visit::<app::RenameParams>();
         d.visit::<app::ArchiveParams>();
         d.visit::<app::PathParams>();

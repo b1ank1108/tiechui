@@ -1177,6 +1177,8 @@ export type SubagentItem = { id: ItemId,
  */
 parent_call_id: ItemId, agent_id: string, item: KnownItem, };
 
+export type SubagentReadParams = { thread_id: ThreadId, agent_id: string, };
+
 export type SubagentState = "running" | "waiting" | "completed" | "failed" | "interrupted";
 
 export type SubagentStatus = { id: ItemId, parent_call_id: ItemId, agent_id: string, name?: string, state: SubagentState, message?: string, };
