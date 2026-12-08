@@ -15,8 +15,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tiechui_model::{Content, Message, ReasoningLevel, Role, Usage};
 use tiechui_protocol::{
-    DEFAULT_RUNTIME, DerivedReason, DerivedTurnMarker, HANDOFF_KIND, InputContent, InputDelivery,
-    Item, ItemId, KnownItem, RuntimeHandoff, ThinkingLevel, TokenUsage, Turn, TurnId, TurnStatus,
+    BackgroundNotification, DEFAULT_RUNTIME, DerivedReason, DerivedTurnMarker, HANDOFF_KIND,
+    InputContent, InputDelivery, Item, ItemId, KnownItem, NotificationItem, RuntimeHandoff,
+    ThinkingLevel, TokenUsage, Turn, TurnId, TurnStatus,
 };
 use tiechui_session::{Entry, EntryKind, SessionStore};
 
@@ -24,6 +25,9 @@ pub const THREAD_ENTRY: &str = "runtime.thread";
 pub const ITEM_ENTRY: &str = "runtime.item";
 pub const DERIVED_ENTRY: &str = "runtime.derived_turn";
 pub const TURN_END_ENTRY: &str = "runtime.turn_end";
+const NOTIFICATION_END_ENTRY: &str = "runtime.notification_end";
+const NOTIFICATION_RETRY_ENTRY: &str = "runtime.notification_retry";
+const TURN_RETRY_ENTRY: &str = "runtime.turn_retry";
 
 #[derive(Serialize, Deserialize)]
 struct ThreadData {
@@ -470,6 +474,7 @@ impl TurnBuilder {
     fn push_entry(&mut self, entry: &Entry) {
         match &entry.kind {
             EntryKind::Custom { kind, data } => self.push_custom(entry, kind, data),
+            EntryKind::CustomMessage { details, .. } => self.push_notification(entry, details),
             EntryKind::Compaction {
                 summary,
                 tokens_before,
@@ -550,12 +555,48 @@ impl TurnBuilder {
         }
     }
 
+    fn push_notification(&mut self, entry: &Entry, details: &Value) {
+        let Some(items) = details
+            .get("notifications")
+            .and_then(|value| serde_json::from_value::<Vec<NotificationItem>>(value.clone()).ok())
+            .filter(|items| !items.is_empty())
+        else {
+            return;
+        };
+        let mut turn = new_turn(
+            &entry.id,
+            entry.timestamp,
+            vec![
+                BackgroundNotification {
+                    id: ItemId(entry.id.clone()),
+                    notifications: items,
+                }
+                .into_item(),
+            ],
+        );
+        if details["record_turn_end"] == true {
+            turn.status = TurnStatus::Interrupted;
+        }
+        self.turns.push(BuiltTurn {
+            turn,
+            fallback_model: self.active_model.clone(),
+        });
+    }
+
     fn push_custom(&mut self, entry: &Entry, kind: &str, data: &Value) {
         match kind {
             THREAD_ENTRY if thread_tracks_turn_end(data) => {
                 self.tracks_turn_end = true;
             }
-            TURN_END_ENTRY => self.record_turn_end(entry, data),
+            TURN_END_ENTRY | NOTIFICATION_END_ENTRY => self.record_turn_end(entry, data),
+            TURN_RETRY_ENTRY | NOTIFICATION_RETRY_ENTRY => {
+                let mut turn = new_turn(&entry.id, entry.timestamp, Vec::new());
+                turn.status = TurnStatus::Interrupted;
+                self.turns.push(BuiltTurn {
+                    turn,
+                    fallback_model: self.active_model.clone(),
+                });
+            }
             DERIVED_ENTRY
                 if push_derived(&mut self.turns, entry, data, self.active_model.as_deref()) =>
             {
@@ -679,7 +720,11 @@ fn push_message(
     details: Option<&Value>,
     active_model: Option<&str>,
 ) -> bool {
-    let steer = details.and_then(|d| d.get("runtime.steer")) == Some(&Value::Bool(true));
+    let steer = details.and_then(|d| d.get("runtime.steer")) == Some(&Value::Bool(true))
+        || details
+            .and_then(|d| d.get("notification_turn"))
+            .and_then(Value::as_str)
+            .is_some_and(|anchor| turns.last().is_some_and(|b| b.turn.id.0 == anchor));
     let opened = turns.is_empty() || (message.role == Role::User && !steer);
     if opened {
         turns.push(BuiltTurn {
@@ -1198,5 +1243,107 @@ mod tests {
                 Some("fake-model"),
             ]
         );
+    }
+
+    #[test]
+    fn replays_native_notification_wakeup_turns_separately_on_external_runtime() {
+        let (_dir, mut store) = new_store();
+        let model = tiechui_session::ModelRef {
+            provider: "local".into(),
+            model: tiechui_model::ModelId("local/mock-model".into()),
+        };
+        let assistant = |text: &str| {
+            item_message(
+                &KnownItem::AssistantMessage {
+                    id: ItemId("a".into()),
+                    text: text.into(),
+                },
+                &model,
+            )
+            .unwrap()
+        };
+
+        let (t1, _) = append(&mut store, text_user("dispatch native subagent"));
+        append(&mut store, assistant("dispatched"));
+        append(
+            &mut store,
+            EntryKind::Custom {
+                kind: TURN_END_ENTRY.into(),
+                data: json!({"turn": t1, "status": "completed", "model": "mock-model"}),
+            },
+        );
+
+        let (notif_id, _) = append(
+            &mut store,
+            EntryKind::CustomMessage {
+                kind: "tiechui.subagents.completed".into(),
+                text: String::new(),
+                blocks: vec!["Background subagent finished.".into()],
+                hidden: true,
+                details: json!({
+                    "record_turn_end": true,
+                    "notifications": [{
+                        "source": "subagent",
+                        "task_id": "ag1",
+                        "name": "native-inspector",
+                        "outcome": "completed",
+                        "summary": "default (2 turns)",
+                        "timestamp": 100
+                    }]
+                }),
+            },
+        );
+        append(
+            &mut store,
+            EntryKind::Message {
+                message: Message {
+                    role: Role::User,
+                    content: vec![Content::Text {
+                        text: "steer during wakeup".into(),
+                        opaque: None,
+                    }],
+                    opaque: None,
+                },
+                usage: None,
+                model: None,
+                reasoning: None,
+                stop_reason: None,
+                details: Some(json!({"notification_turn": notif_id})),
+            },
+        );
+        append(&mut store, assistant("parent got result"));
+        append(
+            &mut store,
+            EntryKind::Custom {
+                kind: NOTIFICATION_END_ENTRY.into(),
+                data: json!({"turn": notif_id, "status": "completed", "model": "mock-model"}),
+            },
+        );
+
+        let restored = turns(&store);
+        assert_eq!(restored.len(), 2);
+        assert_eq!(restored[0].id.0, t1);
+        assert_eq!(restored[0].status, TurnStatus::Completed);
+        assert!(restored[0].items.iter().any(|item| matches!(
+            item,
+            Item::Known(KnownItem::AssistantMessage { text, .. }) if text == "dispatched"
+        )));
+        assert_eq!(restored[1].id.0, notif_id);
+        assert_eq!(restored[1].status, TurnStatus::Completed);
+        assert_eq!(restored[1].model.as_deref(), Some("mock-model"));
+        assert!(
+            BackgroundNotification::from_item(&restored[1].items[0]).is_some(),
+            "wakeup turn should start with BackgroundNotification"
+        );
+        assert!(
+            restored[1]
+                .items
+                .iter()
+                .any(|item| matches!(item, Item::Known(KnownItem::UserMessage { .. })))
+        );
+        assert!(restored[1].items.iter().any(|item| matches!(
+            item,
+            Item::Known(KnownItem::AssistantMessage { text, .. }) if text == "parent got result"
+        )));
     }
 }
