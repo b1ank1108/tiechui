@@ -435,6 +435,7 @@ async fn dynamic_turn_context_stays_in_ephemeral_tail_and_preserves_anthropic_pr
                         text: prompt.into(),
                     }],
                     delivery: InputDelivery::FollowUp,
+                    client_id: None,
                 },
             }))
             .await

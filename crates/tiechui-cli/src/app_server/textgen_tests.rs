@@ -146,6 +146,7 @@ fn user_item(id: &str, text: &str) -> Item {
     Item::Known(KnownItem::UserMessage {
         id: ItemId(id.into()),
         content: vec![InputContent::Text { text: text.into() }],
+        client_id: None,
     })
 }
 

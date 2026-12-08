@@ -857,6 +857,7 @@ impl MultiProviderFixture {
             Op::UserInput {
                 content: vec![InputContent::Text { text: text.into() }],
                 delivery: InputDelivery::FollowUp,
+                client_id: None,
             },
         )
         .await;
@@ -2164,6 +2165,7 @@ async fn fork_child_shares_byte_identical_wire_prefix_and_1h_long_cache_breakpoi
                     text: "Coordinate two parallel forks".into(),
                 }],
                 delivery: InputDelivery::FollowUp,
+                client_id: None,
             },
         }))
         .await
@@ -3268,6 +3270,7 @@ async fn subagent_module_fork_mode_shares_1h_cache_prefix_wraps_boilerplate_once
                     text: "Run two parallel forks".into(),
                 }],
                 delivery: InputDelivery::FollowUp,
+                client_id: None,
             },
         }))
         .await
@@ -3327,6 +3330,7 @@ async fn subagent_module_fork_mode_shares_1h_cache_prefix_wraps_boilerplate_once
                     text: "Resume Fork A synchronously".into(),
                 }],
                 delivery: InputDelivery::FollowUp,
+                client_id: None,
             },
         }))
         .await
@@ -4077,6 +4081,7 @@ async fn fork_child_jsonl_preserves_original_image_while_outbound_degrades_via_c
             },
         ],
         delivery: InputDelivery::Steer,
+        client_id: None,
     })
     .await;
 

@@ -1523,6 +1523,12 @@
             "kind"
           ],
           "properties": {
+            "client_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "content": {
               "type": "array",
               "items": {
@@ -1972,6 +1978,13 @@
             "kind"
           ],
           "properties": {
+            "client_id": {
+              "description": "Client-generated id echoed into this input's user message and queue entry.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "content": {
               "type": "array",
               "items": {
@@ -2297,6 +2310,12 @@
         "submission_id"
       ],
       "properties": {
+        "client_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "content": {
           "type": "array",
           "items": {

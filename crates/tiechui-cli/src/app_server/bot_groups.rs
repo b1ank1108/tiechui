@@ -1826,6 +1826,7 @@ async fn execute_queued_turn(
     let op = Op::UserInput {
         content: prepared.content,
         delivery: InputDelivery::FollowUp,
+        client_id: None,
     };
     let submission_id = match server.send_submission(&thread_id, &live, op, false).await {
         Ok(sub_id) => sub_id,

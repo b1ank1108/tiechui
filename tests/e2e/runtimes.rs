@@ -1294,6 +1294,106 @@ async fn async_steer_does_not_block_approval_and_rejected_steer_runs_as_follow_u
     );
 }
 
+fn user_client_ids(items: impl IntoIterator<Item = Item>) -> Vec<Option<String>> {
+    items
+        .into_iter()
+        .filter_map(|item| match item {
+            Item::Known(KnownItem::UserMessage { client_id, .. }) => Some(client_id),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn client_id_is_echoed_on_external_user_messages_queue_steer_and_reopen() {
+    let fixture = Fixture::new();
+    fixture.script(json!({
+        "turns": [
+            {"steps": [
+                {"op": "approval", "tool": "bash", "values": ["touch x"]},
+                {"op": "text", "text": "turn 1 done"},
+            ]},
+            {"steps": [{"op": "text", "text": "turn 2 ran"}]}
+        ]
+    }));
+    let mut client = fixture.client().await;
+    let opened = open_fake(&mut client, &fixture).await;
+    let thread = opened.thread_id.0.clone();
+    let input = |text: &str, delivery: &str, client_id: &str| {
+        json!({"thread_id": thread, "op": {"kind": "user_input", "delivery": delivery,
+            "client_id": client_id, "content": [{"kind": "text", "text": text}]}})
+    };
+    client
+        .ok("session/submit", input("first", "follow_up", "c-1"))
+        .await;
+    let mut events = client
+        .until(|kind| matches!(kind, EventKind::ApprovalRequested { .. }))
+        .await;
+    let EventKind::ApprovalRequested { approval_id, .. } = &events.last().unwrap().event.event
+    else {
+        unreachable!()
+    };
+    let approval_id = approval_id.clone();
+    client
+        .ok("session/submit", input("steered", "steer", "c-2"))
+        .await;
+    client
+        .ok("session/submit", input("queued", "follow_up", "c-3"))
+        .await;
+    events.extend(
+        client
+            .until(|kind| {
+                matches!(kind, EventKind::QueueUpdated { follow_up, .. }
+                    if follow_up.iter().any(|q| q.client_id.as_deref() == Some("c-3")))
+            })
+            .await,
+    );
+    client
+        .ok(
+            "session/submit",
+            json!({"thread_id": thread, "op": {
+                "kind": "approval_response",
+                "approval_id": approval_id,
+                "decision": {"kind": "allow_once"}
+            }}),
+        )
+        .await;
+    events.extend(client.until(is_completed).await);
+    events.extend(client.until(is_completed).await);
+    let live = user_client_ids(events.iter().filter_map(|e| match &e.event.event {
+        EventKind::ItemCompleted { item, .. } => Some(item.clone()),
+        _ => None,
+    }));
+    for id in ["c-1", "c-2", "c-3"] {
+        assert!(
+            live.contains(&Some(id.to_owned())),
+            "{id} missing in {live:?}"
+        );
+    }
+
+    client
+        .ok("session/close", json!({"thread_id": thread}))
+        .await;
+    let reopened = snapshot(
+        client
+            .ok("session/open", json!({"path": opened.path}))
+            .await,
+    );
+    let EventKind::ThreadStarted {
+        thread: history, ..
+    } = &reopened.events[0].event
+    else {
+        panic!("{:?}", reopened.events[0].event);
+    };
+    let replayed = user_client_ids(history.turns.iter().flat_map(|turn| turn.items.clone()));
+    for id in ["c-1", "c-2", "c-3"] {
+        assert!(
+            replayed.contains(&Some(id.to_owned())),
+            "{id} missing in {replayed:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn delayed_end_snapshot_emits_turn_completed_immediately_while_turn_changes_waits() {
     let fixture = Fixture::new();

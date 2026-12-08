@@ -258,6 +258,10 @@ pub enum Op {
     UserInput {
         content: Vec<InputContent>,
         delivery: InputDelivery,
+        /// Client-generated id echoed into this input's user message and queue entry.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "typescript", ts(optional))]
+        client_id: Option<String>,
     },
     Interrupt {
         turn_id: TurnId,
@@ -342,6 +346,9 @@ impl CommandKind {
 pub struct QueuedInput {
     pub submission_id: SubmissionId,
     pub content: Vec<InputContent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub client_id: Option<String>,
 }
 
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
@@ -441,6 +448,9 @@ pub enum KnownItem {
     UserMessage {
         id: ItemId,
         content: Vec<InputContent>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "typescript", ts(optional))]
+        client_id: Option<String>,
     },
     AssistantMessage {
         id: ItemId,

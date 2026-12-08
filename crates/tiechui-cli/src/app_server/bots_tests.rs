@@ -668,6 +668,7 @@ async fn bots_p0_host_enabled_switch_and_paused_guard() {
                 "op": Op::UserInput {
                     content: vec![InputContent::Text { text: "ping".into() }],
                     delivery: InputDelivery::FollowUp,
+                    client_id: None,
                 }
             }),
         ),

@@ -321,6 +321,7 @@ fn queued(id: &str, text: &str) -> QueuedInput {
     QueuedInput {
         submission_id: SubmissionId(id.into()),
         content: input(text),
+        client_id: None,
     }
 }
 
@@ -353,6 +354,7 @@ fn user(text: &str, delivery: InputDelivery) -> Op {
     Op::UserInput {
         content: input(text),
         delivery,
+        client_id: None,
     }
 }
 
@@ -447,6 +449,7 @@ fn resumed_history_replays_and_stale_epochs_are_ignored() {
         Item::Known(KnownItem::UserMessage {
             id: ItemId("u".into()),
             content: input("hello"),
+            client_id: None,
         }),
         Item::Known(KnownItem::AssistantMessage {
             id: ItemId("a".into()),
@@ -2358,6 +2361,7 @@ fn session_header_heads_each_opened_session() {
         history.items = vec![Item::Known(KnownItem::UserMessage {
             id: ItemId("u".into()),
             content: input("hello"),
+            client_id: None,
         })];
         app.event(event(started(vec![history])));
         assert!(

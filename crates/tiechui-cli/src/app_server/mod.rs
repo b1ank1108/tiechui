@@ -2563,6 +2563,7 @@ impl Server {
         let Op::UserInput {
             mut content,
             delivery,
+            client_id,
         } = op
         else {
             return Ok(op);
@@ -2575,7 +2576,11 @@ impl Server {
         .await
         .unwrap_or(false);
         if !is_bot_session {
-            return Ok(Op::UserInput { content, delivery });
+            return Ok(Op::UserInput {
+                content,
+                delivery,
+                client_id,
+            });
         }
         bots::require_bots_enabled(self)?;
         if live.runtime != tiechui_protocol::DEFAULT_RUNTIME {
@@ -2589,7 +2594,11 @@ impl Server {
                 content.insert(0, tiechui_protocol::InputContent::Text { text: update_xml });
             }
         }
-        Ok(Op::UserInput { content, delivery })
+        Ok(Op::UserInput {
+            content,
+            delivery,
+            client_id,
+        })
     }
 
     async fn submit_with_normalizer<F, Fut>(
@@ -5336,6 +5345,7 @@ pub(super) mod tests {
                 data: PNG_1X1_B64.into(),
             }],
             delivery: InputDelivery::FollowUp,
+            client_id: None,
         };
         let handle = tokio::spawn(async move {
             server_task
@@ -5390,6 +5400,7 @@ pub(super) mod tests {
                 data: PNG_1X1_B64.into(),
             }],
             delivery: InputDelivery::FollowUp,
+            client_id: None,
         };
         let handle2 = tokio::spawn(async move {
             server_task2
@@ -5426,6 +5437,7 @@ pub(super) mod tests {
                         data: PNG_1X1_B64.into(),
                     }],
                     delivery: InputDelivery::FollowUp,
+                    client_id: None,
                 },
             )
             .await
@@ -5475,6 +5487,7 @@ pub(super) mod tests {
                         data: PNG_1X1_B64.into(),
                     }],
                     delivery: InputDelivery::FollowUp,
+                    client_id: None,
                 },
             )
             .await
@@ -5525,6 +5538,7 @@ pub(super) mod tests {
                         data: PNG_1X1_B64.into(),
                     }],
                     delivery: InputDelivery::FollowUp,
+                    client_id: None,
                 },
             )
             .await

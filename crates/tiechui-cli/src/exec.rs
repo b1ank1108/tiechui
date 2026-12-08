@@ -404,6 +404,7 @@ impl DriveState {
             Op::UserInput {
                 content: vec![InputContent::Text { text }],
                 delivery: InputDelivery::FollowUp,
+                client_id: None,
             },
         )
         .await

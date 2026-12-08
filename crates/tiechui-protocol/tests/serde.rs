@@ -167,10 +167,12 @@ fn operation_variants() {
         Op::UserInput {
             content: input(),
             delivery: InputDelivery::Steer,
+            client_id: None,
         },
         Op::UserInput {
             content: input(),
             delivery: InputDelivery::FollowUp,
+            client_id: None,
         },
         Op::Interrupt {
             turn_id: TurnId("turn-1".into()),
@@ -239,6 +241,7 @@ fn known_item_variants() {
         KnownItem::UserMessage {
             id: ItemId("user-1".into()),
             content: input(),
+            client_id: None,
         },
         KnownItem::AssistantMessage {
             id: ItemId("assistant-1".into()),
@@ -420,6 +423,7 @@ fn protocol_message_variants() {
             op: Op::UserInput {
                 content: input(),
                 delivery: InputDelivery::FollowUp,
+                client_id: None,
             },
         }),
         ProtocolMessage::Event(Box::new(Event {

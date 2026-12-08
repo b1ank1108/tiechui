@@ -635,6 +635,7 @@ async fn send_child_input(
             op: Op::UserInput {
                 content: vec![InputContent::Text { text }],
                 delivery,
+                client_id: None,
             },
         }))
         .await;

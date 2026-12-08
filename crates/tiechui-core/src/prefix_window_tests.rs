@@ -263,6 +263,7 @@ impl SkillFixture {
                 text: prompt.into(),
             }],
             delivery: InputDelivery::FollowUp,
+            client_id: None,
         })
         .await;
         self.request().await
@@ -619,6 +620,7 @@ async fn auto_compaction_refreshes_system_prompt_before_request() {
             text: "trigger auto compact ".repeat(60),
         }],
         delivery: InputDelivery::FollowUp,
+        client_id: None,
     })
     .await;
 
@@ -1316,6 +1318,7 @@ mod mcp_window_integration {
                 text: "call disconnected inline tool".into(),
             }],
             delivery: InputDelivery::FollowUp,
+            client_id: None,
         })
         .await;
         let req2 = f.request().await;
@@ -1355,6 +1358,7 @@ mod mcp_window_integration {
                 text: "call reconnected inline tool".into(),
             }],
             delivery: InputDelivery::FollowUp,
+            client_id: None,
         })
         .await;
         let req3 = f.request().await;
@@ -1496,6 +1500,7 @@ return { ok, err };
                 text: "turn two check search, call_tool, and ptc".into(),
             }],
             delivery: InputDelivery::FollowUp,
+            client_id: None,
         })
         .await;
         let req2 = f.request().await;
@@ -1854,6 +1859,7 @@ return { ok, err };
                 text: "call disconnected tools".into(),
             }],
             delivery: InputDelivery::FollowUp,
+            client_id: None,
         })
         .await;
         let _req2 = f.request().await;
@@ -1992,6 +1998,7 @@ return { ok, err };
                 text: "discover fresh and call changed ping".into(),
             }],
             delivery: InputDelivery::FollowUp,
+            client_id: None,
         })
         .await;
         let req2 = f.request().await;
@@ -2210,6 +2217,7 @@ return { ok, err };
                 text: "invoke op".into(),
             }],
             delivery: InputDelivery::FollowUp,
+            client_id: None,
         })
         .await;
         let _req1 = f.request().await;
@@ -2318,6 +2326,7 @@ return { ok, err };
                 text: "ping original".into(),
             }],
             delivery: InputDelivery::FollowUp,
+            client_id: None,
         })
         .await;
         let req1 = f.request().await;
@@ -2363,6 +2372,7 @@ return { ok, err };
                 text: "call old alias".into(),
             }],
             delivery: InputDelivery::FollowUp,
+            client_id: None,
         })
         .await;
         let req2 = f.request().await;
@@ -2454,6 +2464,7 @@ return { ok, err };
                 text: "call demo_a".into(),
             }],
             delivery: InputDelivery::FollowUp,
+            client_id: None,
         })
         .await;
         let _ = f2.request().await;
@@ -2616,6 +2627,7 @@ return { ok, err };
                 text: "turn one".into(),
             }],
             delivery: InputDelivery::FollowUp,
+            client_id: None,
         })
         .await;
         let t1_attempt1 = f.request().await;
@@ -2649,6 +2661,7 @@ return { ok, err };
                 text: "turn two".into(),
             }],
             delivery: InputDelivery::FollowUp,
+            client_id: None,
         })
         .await;
         let t2_attempt1 = f.request().await;
@@ -2720,6 +2733,7 @@ return { ok, err };
                 ),
             }],
             delivery: InputDelivery::FollowUp,
+            client_id: None,
         })
         .await;
         let warm_summary_req = f.request().await;
@@ -2901,6 +2915,7 @@ return { ok, err };
                 text: "search and call drop tool".into(),
             }],
             delivery: InputDelivery::FollowUp,
+            client_id: None,
         })
         .await;
         let req1 = f.request().await;
@@ -3299,6 +3314,7 @@ return { ok, err };
                 text: "spawn fork".into(),
             }],
             delivery: InputDelivery::FollowUp,
+            client_id: None,
         })
         .await;
         let _parent_t2_req1 = f.request().await;
@@ -3494,6 +3510,7 @@ return { ok, err };
                 text: "run ping then continue".into(),
             }],
             delivery: InputDelivery::FollowUp,
+            client_id: None,
         })
         .await;
         let step1 = f.request().await;
@@ -3857,6 +3874,7 @@ return { ok, err };
                 text: "seed persisted fork".into(),
             }],
             delivery: InputDelivery::FollowUp,
+            client_id: None,
         })
         .await;
         let _p1 = f.request().await;
@@ -3891,6 +3909,7 @@ return { ok, err };
                 text: "resume persisted fork".into(),
             }],
             delivery: InputDelivery::FollowUp,
+            client_id: None,
         })
         .await;
         let _p2 = f.request().await;

@@ -6,9 +6,17 @@ use super::{internal, invalid};
 
 pub(super) async fn normalize_op(op: Op, cancel: CancellationToken) -> Result<Op, rpc::Error> {
     match op {
-        Op::UserInput { content, delivery } => {
+        Op::UserInput {
+            content,
+            delivery,
+            client_id,
+        } => {
             let content = normalize_input_content(content, cancel).await?;
-            Ok(Op::UserInput { content, delivery })
+            Ok(Op::UserInput {
+                content,
+                delivery,
+                client_id,
+            })
         }
         Op::CommandInput { name, data } if name == "btw" => {
             if let Ok(BtwAction::Send { content }) =
@@ -137,6 +145,7 @@ mod tests {
                 },
             ],
             delivery: InputDelivery::FollowUp,
+            client_id: None,
         };
         let normalized = normalize_op(op, cancel.clone()).await.unwrap();
         let Op::UserInput { content, .. } = normalized else {
@@ -157,6 +166,7 @@ mod tests {
                 data: PIXEL_BOMB_20000X20000_PNG_B64.into(),
             }],
             delivery: InputDelivery::FollowUp,
+            client_id: None,
         };
         let err = normalize_op(bomb_op, cancel.clone()).await.unwrap_err();
         assert_eq!(err.code, -32602);
