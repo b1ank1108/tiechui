@@ -173,6 +173,7 @@ impl LiveSession {
         self.submit(Op::UserInput {
             content,
             delivery: InputDelivery::FollowUp,
+            client_id: None,
         })
         .await
     }
@@ -1399,7 +1400,7 @@ async fn post_end_turn_updates_open_a_derived_turn_and_close_on_idle_or_next_tur
                     .items
                     .iter()
                     .map(|item| match item {
-                        Item::Known(KnownItem::UserMessage { id, content }) => {
+                        Item::Known(KnownItem::UserMessage { id, content, .. }) => {
                             json!({ "kind": "user", "id": id, "content": content })
                         }
                         Item::Known(KnownItem::AssistantMessage { text, .. }) => {

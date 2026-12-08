@@ -288,6 +288,7 @@ async fn image_only_refill_survives_restart_and_saved_removal_is_durable() {
     h.send(Op::UserInput {
         content: content.clone(),
         delivery: InputDelivery::FollowUp,
+        client_id: None,
     })
     .await;
     h.request().await;
@@ -458,6 +459,7 @@ async fn text_only_refill_writes_no_draft_and_image_refill_is_saved_once_then_cl
         h.send(Op::UserInput {
             content: content.clone(),
             delivery: InputDelivery::FollowUp,
+            client_id: None,
         })
         .await;
         h.request().await;
@@ -523,6 +525,7 @@ async fn text_only_refill_writes_no_draft_and_image_refill_is_saved_once_then_cl
         h.send(Op::UserInput {
             content,
             delivery: InputDelivery::FollowUp,
+            client_id: None,
         })
         .await;
         h.request().await;
@@ -594,6 +597,7 @@ async fn all_restore_modes_keep_old_branch_and_refill_images_across_reload() {
         h.send(Op::UserInput {
             content: content.clone(),
             delivery: InputDelivery::FollowUp,
+            client_id: None,
         })
         .await;
         h.request().await;

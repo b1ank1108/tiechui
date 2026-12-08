@@ -58,7 +58,7 @@ previous: string | null, };
 
 export type AgentState = "Waiting" | "Running" | "Completed" | "Failed" | "Cancelled" | "Skipped";
 
-export type AgentTask = { id: string, name?: string | null, background: boolean, fork: boolean, started_at: number, agent: string, task: string, state: AgentState, output: string, thinking: string, diagnostic: string | null, output_path: string | null, thinking_path: string | null, usage: TokenUsage, turns: number, model: string, };
+export type AgentTask = { id: string, name?: string | null, runtime?: string, background: boolean, fork: boolean, started_at: number, agent: string, task: string, state: AgentState, output: string, thinking: string, diagnostic: string | null, output_path: string | null, thinking_path: string | null, usage: TokenUsage, turns: number, model: string, };
 
 export type AgentsListParams = { 
 /**
@@ -635,7 +635,7 @@ export type KnownItem = { "kind": "compaction", id: ItemId, summary: string, tok
 /**
  * The summary omits earlier history that did not fit its request.
  */
-degraded?: boolean, } | { "kind": "user_message", id: ItemId, content: Array<InputContent>, } | { "kind": "assistant_message", id: ItemId, text: string, } | { "kind": "thinking", id: ItemId, text: string, } | { "kind": "tool_call", id: ItemId, name: string, arguments: JsonValue, } | { "kind": "tool_result", id: ItemId, call_id: ItemId, output: JsonValue, is_error: boolean, };
+degraded?: boolean, } | { "kind": "user_message", id: ItemId, content: Array<InputContent>, client_id?: string, } | { "kind": "assistant_message", id: ItemId, text: string, } | { "kind": "thinking", id: ItemId, text: string, } | { "kind": "tool_call", id: ItemId, name: string, arguments: JsonValue, } | { "kind": "tool_result", id: ItemId, call_id: ItemId, output: JsonValue, is_error: boolean, };
 
 export type LineStats = { added: number, removed: number, };
 
@@ -718,7 +718,11 @@ export type NotificationOutcome = "completed" | "failed" | "stopped";
 
 export type NotificationSource = "subagent" | "shell";
 
-export type Op = { "kind": "compact", instructions: string | null, } | { "kind": "input_state", blocked: boolean, } | { "kind": "interrupt_idle" } | { "kind": "command_input", name: string, data: JsonValue, } | { "kind": "clear_draft" } | { "kind": "retry" } | { "kind": "user_input", content: Array<InputContent>, delivery: InputDelivery, } | { "kind": "interrupt", turn_id: TurnId, } | { "kind": "set_model", provider: string, model: string, } | { "kind": "set_thinking", level: ThinkingLevel, } | { "kind": "branch", entry_id: string, } | { "kind": "reload" } | { "kind": "approval_response", approval_id: ApprovalId, turn_id?: TurnId | null, decision: ApprovalDecision, } | { "kind": "retract", submission_ids: Array<SubmissionId>, } | { "kind": "run_command", name: string, arguments: string, } | { "kind": "run_shell", command: string, };
+export type Op = { "kind": "compact", instructions: string | null, } | { "kind": "input_state", blocked: boolean, } | { "kind": "interrupt_idle" } | { "kind": "command_input", name: string, data: JsonValue, } | { "kind": "clear_draft" } | { "kind": "retry" } | { "kind": "user_input", content: Array<InputContent>, delivery: InputDelivery, 
+/**
+ * Client-generated id echoed into this input's user message and queue entry.
+ */
+client_id?: string, } | { "kind": "interrupt", turn_id: TurnId, } | { "kind": "set_model", provider: string, model: string, } | { "kind": "set_thinking", level: ThinkingLevel, } | { "kind": "branch", entry_id: string, } | { "kind": "reload" } | { "kind": "approval_response", approval_id: ApprovalId, turn_id?: TurnId | null, decision: ApprovalDecision, } | { "kind": "retract", submission_ids: Array<SubmissionId>, } | { "kind": "run_command", name: string, arguments: string, } | { "kind": "run_shell", command: string, };
 
 export type Params = Array<JsonValue> | { [key in string]: JsonValue };
 
@@ -874,7 +878,7 @@ fixed_options?: boolean, };
 
 export type QuestionOption = { label: string, description: string, };
 
-export type QueuedInput = { submission_id: SubmissionId, content: Array<InputContent>, };
+export type QueuedInput = { submission_id: SubmissionId, content: Array<InputContent>, client_id?: string, };
 
 export type RenameParams = { path: string, 
 /**
@@ -1176,6 +1180,8 @@ export type SubagentItem = { id: ItemId,
  * The `ToolCall` item that spawned the sub-agent.
  */
 parent_call_id: ItemId, agent_id: string, item: KnownItem, };
+
+export type SubagentReadParams = { thread_id: ThreadId, agent_id: string, };
 
 export type SubagentState = "running" | "waiting" | "completed" | "failed" | "interrupted";
 

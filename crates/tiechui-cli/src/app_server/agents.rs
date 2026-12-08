@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 use tiechui_module_subagents::definitions::{
     Definition, RESERVED_DEFAULT_ERROR, directories, discover, existing_max_tool_steps,
-    is_reserved_name, render,
+    existing_runtime, is_reserved_name, render,
 };
 use tiechui_plugin_api::parse_child_thinking;
 use tiechui_protocol::app::*;
@@ -125,6 +125,7 @@ fn save(home: &Path, p: AgentSaveParams) -> Result<(), String> {
         model: p.model,
         thinking,
         background: p.background,
+        runtime: existing_runtime(&existing)?,
         max_tool_steps: existing_max_tool_steps(&existing)?,
         project: in_project,
         path: target.clone(),

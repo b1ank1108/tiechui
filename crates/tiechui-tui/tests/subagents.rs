@@ -21,6 +21,7 @@ fn records() -> Vec<AgentDispatch> {
             AgentTask {
                 id: String::new(),
                 name: None,
+                runtime: None,
                 background: false,
                 fork: false,
                 started_at: 0,
@@ -43,6 +44,7 @@ fn records() -> Vec<AgentDispatch> {
             AgentTask {
                 id: String::new(),
                 name: None,
+                runtime: None,
                 background: false,
                 fork: false,
                 started_at: 0,
@@ -180,6 +182,7 @@ fn indicator_counts_active_background_agents_and_updates_status_bar() {
     let task = |id: &str, background: bool, state: AgentState| AgentTask {
         id: id.into(),
         name: None,
+        runtime: None,
         background,
         fork: false,
         started_at: 0,
@@ -357,6 +360,7 @@ fn background_cells_two_second_hint_task_ids_and_subagent_tools_render() {
     dispatch.tasks = vec![AgentTask {
         id: "ag1".into(),
         name: Some("worker".into()),
+        runtime: None,
         background: false,
         fork: false,
         started_at: 0,
@@ -486,6 +490,7 @@ fn panel_supports_background_and_stop_shortcuts_and_routes_command_input() {
             AgentTask {
                 id: "ag1".into(),
                 name: Some("fg".into()),
+                runtime: None,
                 background: false,
                 fork: false,
                 started_at: 0,
@@ -504,6 +509,7 @@ fn panel_supports_background_and_stop_shortcuts_and_routes_command_input() {
             AgentTask {
                 id: "ag2".into(),
                 name: None,
+                runtime: None,
                 background: true,
                 fork: true,
                 started_at: 0,
@@ -634,6 +640,7 @@ fn background_and_active_viewer_at_both_widths_and_palettes() {
             AgentTask {
                 id: "ag1".into(),
                 name: Some("audit".into()),
+                runtime: None,
                 background: false,
                 fork: false,
                 started_at: 0,
@@ -652,6 +659,7 @@ fn background_and_active_viewer_at_both_widths_and_palettes() {
             AgentTask {
                 id: "ag2".into(),
                 name: None,
+                runtime: None,
                 background: true,
                 fork: true,
                 started_at: 0,
@@ -1130,6 +1138,7 @@ fn settled_background_dispatch_updates_closed_cell_and_schedules_reflow() {
         tasks: vec![AgentTask {
             id: "ag3".into(),
             name: None,
+            runtime: None,
             background: true,
             fork: false,
             started_at: 0,

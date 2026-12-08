@@ -615,6 +615,7 @@ async fn bot_items_stale_exempts_active_background_subagent_but_not_completed_su
     let make_task = |id: &str, state: AgentState| AgentTask {
         id: id.into(),
         name: Some(id.into()),
+        runtime: None,
         background: true,
         fork: false,
         started_at: 1,

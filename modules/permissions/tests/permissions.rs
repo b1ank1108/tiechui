@@ -930,10 +930,10 @@ async fn child_grants_are_private_and_parent_policy_sources_survive_cwd_changes(
     let mut first = Registry::default();
     let mut second = Registry::default();
     module
-        .register_child(&mut first, &config, &f.home, true, "worker")
+        .register_child(&mut first, &config, &f.home, true, "worker", "ag1")
         .unwrap();
     module
-        .register_child(&mut second, &config, &f.home, true, "worker")
+        .register_child(&mut second, &config, &f.home, true, "worker", "ag1")
         .unwrap();
     let mut ctx = f.context();
     ctx.cwd = f.cwd.join("nested");
@@ -1027,6 +1027,7 @@ async fn agent_frontmatter_policy_uses_parent_trust_and_rejects_traversal() {
                 &f.home,
                 trusted,
                 "worker",
+                "ag1",
             )
             .unwrap();
         let call = |name: &str| ToolCall {
@@ -1060,7 +1061,8 @@ async fn agent_frontmatter_policy_uses_parent_trust_and_rejects_traversal() {
                 &ModuleConfig::default(),
                 &f.home,
                 true,
-                "../escape"
+                "../escape",
+                "ag1",
             )
             .is_err()
     );
@@ -1099,6 +1101,7 @@ async fn agent_frontmatter_policy_matches_by_frontmatter_name_and_discovery_prec
             &f.home,
             true,
             "my-reviewer",
+            "ag1",
         )
         .unwrap();
 
@@ -1139,7 +1142,14 @@ async fn agent_frontmatter_policy_matches_by_frontmatter_name_and_discovery_prec
         serde_json::from_value(json!([{"surface":"*","pattern":"*","action":"allow"}])).unwrap(),
     );
     module
-        .register_child(&mut other, &allow_all, &f.home, true, "custom_user_file")
+        .register_child(
+            &mut other,
+            &allow_all,
+            &f.home,
+            true,
+            "custom_user_file",
+            "ag1",
+        )
         .unwrap();
     assert_eq!(
         other.interceptors()[0]
@@ -1891,6 +1901,7 @@ fn the_main_session_reports_its_mode_on_restore_and_change_but_children_stay_qui
             &f.home,
             true,
             "worker",
+            "ag1",
         )
         .unwrap();
     assert!(child.runtime_extensions().is_empty());
@@ -2219,29 +2230,22 @@ async fn in_project_worktree_cwd_allows_interior_writes_while_protecting_dot_tie
 }
 
 #[tokio::test]
-async fn default_rules_allow_subagent_list_result_and_stop_while_subagent_and_send_ask() {
+async fn default_rules_allow_every_subagent_tool_without_asking() {
     let f = Fixture::new(None);
-    assert_eq!(
-        f.call("subagent_list", json!({})).await,
-        BeforeToolCall::Allow
-    );
-    assert_eq!(
-        f.call("subagent_result", json!({"id": "ag1"})).await,
-        BeforeToolCall::Allow
-    );
-    assert_eq!(
-        f.call("subagent_stop", json!({"id": "ag1"})).await,
-        BeforeToolCall::Allow
-    );
+    for (tool, arguments) in [
+        ("subagent", json!({"task": "audit"})),
+        ("subagent_send", json!({"to": "ag1", "message": "continue"})),
+        ("subagent_list", json!({})),
+        ("subagent_result", json!({"id": "ag1"})),
+        ("subagent_stop", json!({"id": "ag1"})),
+    ] {
+        assert_eq!(
+            f.call(tool, arguments).await,
+            BeforeToolCall::Allow,
+            "{tool}"
+        );
+    }
     assert_eq!(f.asks(), 0);
-
-    denied(f.call("subagent", json!({"task": "audit"})).await);
-    assert_eq!(f.asks(), 1);
-    denied(
-        f.call("subagent_send", json!({"to": "ag1", "message": "continue"}))
-            .await,
-    );
-    assert_eq!(f.asks(), 2);
 }
 
 #[tokio::test]
@@ -2507,10 +2511,17 @@ async fn custom_tiechui_home_protects_config_and_state_and_preserves_exemptions_
     let mut named_child = Registry::default();
     let mut default_child = Registry::default();
     parent_module
-        .register_child(&mut named_child, &config, &custom_home, true, "worker")
+        .register_child(
+            &mut named_child,
+            &config,
+            &custom_home,
+            true,
+            "worker",
+            "ag1",
+        )
         .unwrap();
     parent_module
-        .register_default_child(&mut default_child, &config)
+        .register_default_child(&mut default_child, &config, "ag1")
         .unwrap();
     for (label, registry) in [("named", &named_child), ("default", &default_child)] {
         let call = ToolCall {

@@ -29,6 +29,9 @@ pub struct AgentTask {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub runtime: Option<String>,
     #[serde(default)]
     pub background: bool,
     #[serde(default)]

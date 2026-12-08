@@ -101,8 +101,14 @@ pub trait ActorClient: Send + Sync {
 }
 
 pub trait ChildRegistry: Send + Sync {
-    fn build(&self, parent: &ToolContext, identity: &str) -> Result<Registry, ToolError>;
+    /// `agent_id` identifies the child in approval requests.
+    fn build(
+        &self,
+        parent: &ToolContext,
+        identity: &str,
+        agent_id: &str,
+    ) -> Result<Registry, ToolError>;
 
     /// Builds an unnamed default child registry without loading disk agent definitions.
-    fn build_default(&self, parent: &ToolContext) -> Result<Registry, ToolError>;
+    fn build_default(&self, parent: &ToolContext, agent_id: &str) -> Result<Registry, ToolError>;
 }

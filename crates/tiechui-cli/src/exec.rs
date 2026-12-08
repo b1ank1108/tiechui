@@ -61,6 +61,15 @@ pub(crate) async fn run(args: &ArgMatches) -> i32 {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct RuntimeRegistryRef(pub std::sync::Arc<tiechui_runtime::Registry>);
+
+impl std::fmt::Debug for RuntimeRegistryRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RuntimeRegistryRef(..)")
+    }
+}
+
 /// What the command line, or an app-server client, asks of the sessions it opens.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Options {
@@ -73,6 +82,7 @@ pub(crate) struct Options {
     pub approval: Option<String>,
     pub bot_host: Option<crate::bot::BotHostRef>,
     pub task_host: Option<crate::task_cli::TaskHostRef>,
+    pub runtimes: Option<RuntimeRegistryRef>,
 }
 
 impl Options {
@@ -94,6 +104,7 @@ impl Options {
             approval: get("approval"),
             bot_host: None,
             task_host: None,
+            runtimes: None,
         }
     }
 }
@@ -404,6 +415,7 @@ impl DriveState {
             Op::UserInput {
                 content: vec![InputContent::Text { text }],
                 delivery: InputDelivery::FollowUp,
+                client_id: None,
             },
         )
         .await

@@ -161,6 +161,7 @@ async fn adopt_worktree(server: &Arc<Server>, params: Value) -> Reply {
                         Op::UserInput {
                             content: vec![InputContent::Text { text: notice }],
                             delivery: InputDelivery::FollowUp,
+                            client_id: None,
                         },
                     )
                     .await
@@ -370,6 +371,7 @@ async fn launch_worker_session(
             Op::UserInput {
                 content: vec![InputContent::Text { text: prompt }],
                 delivery: InputDelivery::FollowUp,
+                client_id: None,
             },
         )
         .await
@@ -689,6 +691,7 @@ async fn exec_worktree_send(
             Op::UserInput {
                 content: vec![InputContent::Text { text: prefixed }],
                 delivery,
+                client_id: None,
             },
         )
         .await
@@ -1046,6 +1049,7 @@ async fn deliver_wakeup_to_bot(
             Op::UserInput {
                 content: vec![InputContent::Text { text: final_text }],
                 delivery: InputDelivery::FollowUp,
+                client_id: None,
             },
         )
         .await

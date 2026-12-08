@@ -3,11 +3,11 @@ use tiechui_plugin_api::{ChildRegistry, Module, ModuleConfig};
 
 struct Children(PathBuf);
 impl ChildRegistry for Children {
-    fn build(&self, parent: &ToolContext, _: &str) -> Result<Registry, ToolError> {
-        self.build_default(parent)
+    fn build(&self, parent: &ToolContext, _: &str, agent_id: &str) -> Result<Registry, ToolError> {
+        self.build_default(parent, agent_id)
     }
 
-    fn build_default(&self, parent: &ToolContext) -> Result<Registry, ToolError> {
+    fn build_default(&self, parent: &ToolContext, _: &str) -> Result<Registry, ToolError> {
         let mut registry = Registry::default();
         tiechui_module_editing::EditingModule
             .register_child(&mut registry, &ModuleConfig::default())?;
@@ -42,6 +42,7 @@ async fn harness(scripts: Vec<Script>, home: &std::path::Path) -> Harness {
                 trusted: true,
                 confirmation: None,
                 children: Arc::new(Children(home.join("rewind"))),
+                external_runtimes: None,
             }
             .register(registry, &ModuleConfig::default())
             .unwrap();
@@ -69,7 +70,7 @@ async fn actual_child_actor_edits_parent_checkpoint_inherits_model_and_isolates_
     let root = tempfile::tempdir().unwrap();
     let mut h = harness(
         vec![
-            invoke("subagent", json!({"task":"child task"})),
+            invoke("subagent", json!({"task":"child task","background":false})),
             invoke("write", json!({"path":"child.txt","content":"child edit"})),
             answer("CHILD_DONE"),
             answer("PARENT_DONE"),
@@ -137,7 +138,7 @@ async fn actor_panic_is_a_task_diagnostic_and_parent_continues() {
     let root = tempfile::tempdir().unwrap();
     let mut h = harness(
         vec![
-            invoke("subagent", json!({"task":"panic"})),
+            invoke("subagent", json!({"task":"panic","background":false})),
             Script {
                 error: None,
                 steps: VecDeque::from([Step::Panic]),
@@ -175,7 +176,7 @@ async fn real_parallel_cancel_settles_before_navigation_and_keeps_finished_resul
         vec![
             invoke(
                 "subagent",
-                json!({"tasks":[{"task":"quick"},{"task":"wait"}]}),
+                json!({"tasks":[{"task":"quick"},{"task":"wait"}],"background":false}),
             ),
             answer("FINISHED_CHILD"),
             Script {
@@ -216,7 +217,7 @@ async fn goal_accounts_child_totals_once() {
     let mut h = harness(
         vec![
             invoke("create_goal", json!({"objective":"explicit fixture goal"})),
-            invoke("subagent", json!({"task":"child"})),
+            invoke("subagent", json!({"task":"child","background":false})),
             answer("CHILD"),
             invoke("update_goal", json!({"status":"complete"})),
             answer("DONE"),
@@ -247,7 +248,7 @@ async fn records_recover_after_actor_restart_and_follow_selected_branch() {
     let root = tempfile::tempdir().unwrap();
     let mut h = harness(
         vec![
-            invoke("subagent", json!({"task":"plan"})),
+            invoke("subagent", json!({"task":"plan","background":false})),
             answer("SAVED_CHILD"),
             answer("DONE"),
         ],
@@ -267,6 +268,7 @@ async fn records_recover_after_actor_restart_and_follow_selected_branch() {
         trusted: true,
         confirmation: None,
         children: Arc::new(Children(root.path().join("rewind"))),
+        external_runtimes: None,
     }
     .register(&mut registry, &ModuleConfig::default())
     .unwrap();
@@ -857,6 +859,7 @@ impl MultiProviderFixture {
             Op::UserInput {
                 content: vec![InputContent::Text { text: text.into() }],
                 delivery: InputDelivery::FollowUp,
+                client_id: None,
             },
         )
         .await;
@@ -1266,7 +1269,7 @@ async fn subagents_module_routes_cross_provider_exposes_catalog_and_queues_ten_c
                 Content::ToolCall(ToolCall {
                     id: format!("conc-{i}"),
                     name: "subagent".into(),
-                    arguments: json!({"task": format!("work-{i}"), "model": "beta/judge"}),
+                    arguments: json!({"task": format!("work-{i}"), "model": "beta/judge", "background": false}),
                     opaque: None,
                 })
             })
@@ -1287,7 +1290,7 @@ async fn subagents_module_routes_cross_provider_exposes_catalog_and_queues_ten_c
                     {"task": "judge-inherit-thinking", "model": "beta/judge"},
                     {"agent": "pinned", "task": "override-inherit", "model": "inherit"},
                     {"task": "judge-low", "model": "beta/judge", "thinking": "low"}
-                ]}),
+                ], "background": false}),
             ),
             answer("ALPHA_INHERITED"),
             answer("TURN_ONE_DONE"),
@@ -1321,6 +1324,7 @@ async fn subagents_module_routes_cross_provider_exposes_catalog_and_queues_ten_c
         trusted: true,
         confirmation: None,
         children: Arc::new(Children(home.join("rewind"))),
+        external_runtimes: None,
     }
     .register(&mut registry, &ModuleConfig::default())
     .unwrap();
@@ -2164,6 +2168,7 @@ async fn fork_child_shares_byte_identical_wire_prefix_and_1h_long_cache_breakpoi
                     text: "Coordinate two parallel forks".into(),
                 }],
                 delivery: InputDelivery::FollowUp,
+                client_id: None,
             },
         }))
         .await
@@ -2446,6 +2451,7 @@ async fn respawn_split_actor_with(
         trusted: true,
         confirmation: None,
         children,
+        external_runtimes: None,
     }
     .register(&mut registry, &ModuleConfig::default())
     .unwrap();
@@ -2796,12 +2802,12 @@ struct SteerGateChildren {
 }
 
 impl ChildRegistry for SteerGateChildren {
-    fn build(&self, parent: &ToolContext, _: &str) -> Result<Registry, ToolError> {
-        self.build_default(parent)
+    fn build(&self, parent: &ToolContext, _: &str, agent_id: &str) -> Result<Registry, ToolError> {
+        self.build_default(parent, agent_id)
     }
 
-    fn build_default(&self, parent: &ToolContext) -> Result<Registry, ToolError> {
-        let mut registry = Children(self.rewind.clone()).build_default(parent)?;
+    fn build_default(&self, parent: &ToolContext, _: &str) -> Result<Registry, ToolError> {
+        let mut registry = Children(self.rewind.clone()).build_default(parent, "")?;
         registry.register_tool(self.gate.clone())?;
         Ok(registry)
     }
@@ -3241,6 +3247,7 @@ async fn subagent_module_fork_mode_shares_1h_cache_prefix_wraps_boilerplate_once
         trusted: true,
         confirmation: None,
         children: Arc::new(Children(home.join("rewind"))),
+        external_runtimes: None,
     }
     .register(&mut registry, &ModuleConfig::default())
     .unwrap();
@@ -3268,6 +3275,7 @@ async fn subagent_module_fork_mode_shares_1h_cache_prefix_wraps_boilerplate_once
                     text: "Run two parallel forks".into(),
                 }],
                 delivery: InputDelivery::FollowUp,
+                client_id: None,
             },
         }))
         .await
@@ -3327,6 +3335,7 @@ async fn subagent_module_fork_mode_shares_1h_cache_prefix_wraps_boilerplate_once
                     text: "Resume Fork A synchronously".into(),
                 }],
                 delivery: InputDelivery::FollowUp,
+                client_id: None,
             },
         }))
         .await
@@ -4077,6 +4086,7 @@ async fn fork_child_jsonl_preserves_original_image_while_outbound_degrades_via_c
             },
         ],
         delivery: InputDelivery::Steer,
+        client_id: None,
     })
     .await;
 
@@ -4132,6 +4142,7 @@ async fn subagent_budget_harness(
                 trusted: true,
                 confirmation: None,
                 children: Arc::new(Children(home.join("rewind"))),
+                external_runtimes: None,
             }
             .register(registry, &ModuleConfig::default())
             .unwrap();
@@ -4146,7 +4157,10 @@ async fn subagent_inherits_parent_max_tool_steps_for_default_and_fork_children()
     let root = tempfile::tempdir().unwrap();
     let mut h = subagent_budget_harness(
         vec![
-            invoke("subagent", json!({"task": "default bounded child"})),
+            invoke(
+                "subagent",
+                json!({"task": "default bounded child", "background": false}),
+            ),
             invoke("write", json!({"path": "c1.txt", "content": "one"})),
             answer("DEFAULT_CHILD_WRAPPED"),
             answer("PARENT_DONE"),
@@ -4234,7 +4248,10 @@ async fn subagent_frontmatter_max_tool_steps_overrides_parent_budget() {
 
     let mut h = subagent_budget_harness(
         vec![
-            invoke("subagent", json!({"agent": "tight", "task": "tight task"})),
+            invoke(
+                "subagent",
+                json!({"agent": "tight", "task": "tight task", "background": false}),
+            ),
             invoke("write", json!({"path": "t1.txt", "content": "a"})),
             invoke(
                 "write",
@@ -4281,7 +4298,10 @@ async fn subagent_frontmatter_max_tool_steps_overrides_parent_budget() {
 
     let mut h2 = subagent_budget_harness(
         vec![
-            invoke("subagent", json!({"agent": "wider", "task": "wider task"})),
+            invoke(
+                "subagent",
+                json!({"agent": "wider", "task": "wider task", "background": false}),
+            ),
             invoke("write", json!({"path": "w1.txt", "content": "a"})),
             invoke("write", json!({"path": "w2.txt", "content": "b"})),
             answer("WIDER_SUMMARY"),

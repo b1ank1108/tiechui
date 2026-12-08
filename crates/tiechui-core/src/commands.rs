@@ -440,6 +440,7 @@ impl SessionActor {
                     op: Op::UserInput {
                         content,
                         delivery: InputDelivery::FollowUp,
+                        client_id: None,
                     },
                 });
                 self.publish_queue();

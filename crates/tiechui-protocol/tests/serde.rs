@@ -167,10 +167,12 @@ fn operation_variants() {
         Op::UserInput {
             content: input(),
             delivery: InputDelivery::Steer,
+            client_id: None,
         },
         Op::UserInput {
             content: input(),
             delivery: InputDelivery::FollowUp,
+            client_id: None,
         },
         Op::Interrupt {
             turn_id: TurnId("turn-1".into()),
@@ -239,6 +241,7 @@ fn known_item_variants() {
         KnownItem::UserMessage {
             id: ItemId("user-1".into()),
             content: input(),
+            client_id: None,
         },
         KnownItem::AssistantMessage {
             id: ItemId("assistant-1".into()),
@@ -420,6 +423,7 @@ fn protocol_message_variants() {
             op: Op::UserInput {
                 content: input(),
                 delivery: InputDelivery::FollowUp,
+                client_id: None,
             },
         }),
         ProtocolMessage::Event(Box::new(Event {
@@ -668,6 +672,7 @@ fn subagent_task_dispatch_and_view_defaults_and_pending_work() {
                 AgentTask {
                     id: "ag1".into(),
                     name: Some("auditor".into()),
+                    runtime: None,
                     background: true,
                     fork: true,
                     started_at: 1_700_000_000_001,
@@ -686,6 +691,7 @@ fn subagent_task_dispatch_and_view_defaults_and_pending_work() {
                 AgentTask {
                     id: "ag2".into(),
                     name: None,
+                    runtime: Some("codex".into()),
                     background: true,
                     fork: false,
                     started_at: 1_700_000_000_002,
@@ -704,6 +710,7 @@ fn subagent_task_dispatch_and_view_defaults_and_pending_work() {
                 AgentTask {
                     id: "ag3".into(),
                     name: None,
+                    runtime: None,
                     background: true,
                     fork: false,
                     started_at: 1_700_000_000_003,
@@ -722,6 +729,7 @@ fn subagent_task_dispatch_and_view_defaults_and_pending_work() {
                 AgentTask {
                     id: "ag4".into(),
                     name: None,
+                    runtime: None,
                     background: false,
                     fork: false,
                     started_at: 1_700_000_000_004,

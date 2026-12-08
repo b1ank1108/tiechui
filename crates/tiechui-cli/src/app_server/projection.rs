@@ -320,6 +320,7 @@ mod tests {
                     text: (*part).into(),
                 })
                 .collect(),
+            client_id: None,
         })
     }
 

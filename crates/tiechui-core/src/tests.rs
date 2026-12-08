@@ -518,6 +518,7 @@ impl Harness {
         self.send(Op::UserInput {
             content: vec![InputContent::Text { text: text.into() }],
             delivery,
+            client_id: None,
         })
         .await;
     }
@@ -950,6 +951,7 @@ async fn steering_reaches_next_boundary_and_follow_ups_wait_fifo_with_images() {
             },
         ],
         delivery: InputDelivery::FollowUp,
+        client_id: None,
     })
     .await;
     h.input("f2", InputDelivery::FollowUp).await;
@@ -1014,6 +1016,7 @@ async fn queue_updates_are_published_and_retract_removes_only_unconsumed_inputs(
             inputs: vec![QueuedInput {
                 submission_id: SubmissionId("2".into()),
                 content: vec![InputContent::Text { text: "f1".into() }],
+                client_id: None,
             }],
         }
     );
@@ -2181,6 +2184,7 @@ async fn model_and_thinking_changes_survive_reload_and_resume_without_changing_o
                     text: "resume".into(),
                 }],
                 delivery: InputDelivery::Steer,
+                client_id: None,
             },
         }))
         .await
@@ -2642,6 +2646,7 @@ async fn interrupt_starts_single_queued_turn_and_demotes_remaining_steering_to_f
             inputs: vec![QueuedInput {
                 submission_id: SubmissionId("4".into()),
                 content: vec![InputContent::Text { text: "s3".into() }],
+                client_id: None,
             }],
         }
     );
@@ -4167,6 +4172,7 @@ async fn media_fallback_recovers_single_bad_user_image_caches_for_round_two_and_
             },
         ],
         delivery: InputDelivery::Steer,
+        client_id: None,
     })
     .await;
 
@@ -4295,6 +4301,7 @@ async fn media_fallback_escalates_across_multiple_images_when_earlier_image_is_b
             },
         ],
         delivery: InputDelivery::Steer,
+        client_id: None,
     })
     .await;
 
@@ -4344,6 +4351,7 @@ async fn media_fallback_escalates_across_multiple_images_when_earlier_image_is_b
             },
         ],
         delivery: InputDelivery::Steer,
+        client_id: None,
     })
     .await;
     let r_good = h2.request().await;
@@ -4381,6 +4389,7 @@ async fn media_fallback_ignores_non_media_invalid_request_errors() {
             },
         ],
         delivery: InputDelivery::Steer,
+        client_id: None,
     })
     .await;
 
@@ -4427,6 +4436,7 @@ async fn media_fallback_handles_too_many_images_without_poisoning_valid_fingerpr
             },
         ],
         delivery: InputDelivery::Steer,
+        client_id: None,
     })
     .await;
 
@@ -4500,6 +4510,7 @@ async fn terminal_rejection_code_with_invalid_image_message_sends_single_request
             },
         ],
         delivery: InputDelivery::Steer,
+        client_id: None,
     })
     .await;
 
@@ -4790,6 +4801,7 @@ async fn mid_flight_set_model_records_media_verdicts_under_originating_model() {
             },
         ],
         delivery: InputDelivery::Steer,
+        client_id: None,
     })
     .await;
     let r1 = h.request().await;
@@ -4874,6 +4886,7 @@ async fn terminal_rejection_skips_auto_compaction_even_when_compaction_enabled_a
                 },
             ],
             delivery: InputDelivery::Steer,
+            client_id: None,
         })
         .await;
         let _req = h.request().await;
@@ -5172,6 +5185,7 @@ async fn set_model_during_async_projection_keeps_replay_consistent_with_requeste
             },
         ],
         delivery: InputDelivery::Steer,
+        client_id: None,
     })
     .await;
 
@@ -5261,6 +5275,7 @@ async fn actor_resolves_epoch_mismatch_receipt_when_branch_beats_stale_submissio
                     text: "stale input".into(),
                 }],
                 delivery: InputDelivery::FollowUp,
+                client_id: None,
             },
         }))
         .await

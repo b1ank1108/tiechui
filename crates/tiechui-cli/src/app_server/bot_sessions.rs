@@ -1565,6 +1565,7 @@ async fn exec_send(
     let op = Op::UserInput {
         content: vec![InputContent::Text { text: prefixed }],
         delivery,
+        client_id: None,
     };
     let submitted = server
         .submit(&target_thread, op)
@@ -1688,6 +1689,7 @@ mod tests {
             content: vec![InputContent::Text {
                 text: "turn 1".into(),
             }],
+            client_id: None,
         });
         let assistant_1_start = Item::Known(KnownItem::AssistantMessage {
             id: ItemId("a1".into()),
@@ -1698,6 +1700,7 @@ mod tests {
             content: vec![InputContent::Text {
                 text: "turn 2".into(),
             }],
+            client_id: None,
         });
         let assistant_2 = Item::Known(KnownItem::AssistantMessage {
             id: ItemId("a2".into()),

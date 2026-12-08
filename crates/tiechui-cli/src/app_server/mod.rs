@@ -27,6 +27,9 @@ mod prompts;
 mod providers;
 mod retention;
 mod skills;
+mod subagents;
+#[cfg(test)]
+mod subagents_tests;
 mod task_sessions;
 mod tasks;
 #[cfg(all(test, feature = "workspace"))]
@@ -329,7 +332,7 @@ struct Server {
     home: PathBuf,
     usage: Arc<crate::usage::UsageService>,
     rt: Option<tokio::runtime::Handle>,
-    runtimes: Registry,
+    runtimes: Arc<Registry>,
     client_limits: ClientLimits,
     clients: Arc<Mutex<HashMap<u64, ClientOut>>>,
     next_client: AtomicU64,
@@ -883,7 +886,7 @@ impl Server {
             let sessions = Arc::new(Mutex::default());
             let retention_coordinator = Arc::new(retention::LiveCoordinator::new(sessions.clone()));
             Self {
-                runtimes: Registry::builtin(tiechui_runtime::Launch::from_env()),
+                runtimes: Arc::new(Registry::builtin(tiechui_runtime::Launch::from_env())),
                 home,
                 usage,
                 rt,
@@ -1366,6 +1369,9 @@ impl Server {
         }
         if tasks::handles(method) {
             return tasks::handle(self, method, params).await;
+        }
+        if subagents::handles(method) {
+            return subagents::handle(self, params).await;
         }
         if mcp::handles(method) {
             return self.dispatch_mcp(method, params).await;
@@ -2096,6 +2102,7 @@ impl Server {
         options.home.get_or_insert_with(|| self.home.clone());
         options.bot_host = Some(crate::bot::BotHostRef(self.bot_sessions.clone()));
         options.task_host = Some(crate::task_cli::TaskHostRef(self.task_sessions.clone()));
+        options.runtimes = Some(crate::exec::RuntimeRegistryRef(self.runtimes.clone()));
         let shutdown = CancellationToken::new();
         let mut warnings = Vec::new();
         let prepared = prepare(
@@ -2557,6 +2564,7 @@ impl Server {
         let Op::UserInput {
             mut content,
             delivery,
+            client_id,
         } = op
         else {
             return Ok(op);
@@ -2569,7 +2577,11 @@ impl Server {
         .await
         .unwrap_or(false);
         if !is_bot_session {
-            return Ok(Op::UserInput { content, delivery });
+            return Ok(Op::UserInput {
+                content,
+                delivery,
+                client_id,
+            });
         }
         bots::require_bots_enabled(self)?;
         if live.runtime != tiechui_protocol::DEFAULT_RUNTIME {
@@ -2583,7 +2595,11 @@ impl Server {
                 content.insert(0, tiechui_protocol::InputContent::Text { text: update_xml });
             }
         }
-        Ok(Op::UserInput { content, delivery })
+        Ok(Op::UserInput {
+            content,
+            delivery,
+            client_id,
+        })
     }
 
     async fn submit_with_normalizer<F, Fut>(
@@ -5330,6 +5346,7 @@ pub(super) mod tests {
                 data: PNG_1X1_B64.into(),
             }],
             delivery: InputDelivery::FollowUp,
+            client_id: None,
         };
         let handle = tokio::spawn(async move {
             server_task
@@ -5384,6 +5401,7 @@ pub(super) mod tests {
                 data: PNG_1X1_B64.into(),
             }],
             delivery: InputDelivery::FollowUp,
+            client_id: None,
         };
         let handle2 = tokio::spawn(async move {
             server_task2
@@ -5420,6 +5438,7 @@ pub(super) mod tests {
                         data: PNG_1X1_B64.into(),
                     }],
                     delivery: InputDelivery::FollowUp,
+                    client_id: None,
                 },
             )
             .await
@@ -5469,6 +5488,7 @@ pub(super) mod tests {
                         data: PNG_1X1_B64.into(),
                     }],
                     delivery: InputDelivery::FollowUp,
+                    client_id: None,
                 },
             )
             .await
@@ -5519,6 +5539,7 @@ pub(super) mod tests {
                         data: PNG_1X1_B64.into(),
                     }],
                     delivery: InputDelivery::FollowUp,
+                    client_id: None,
                 },
             )
             .await

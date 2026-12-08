@@ -127,7 +127,7 @@ impl SessionStore {
         cwd: &Path,
         cancel: &CancellationToken,
     ) -> Result<Self, SessionError> {
-        Self::create_at_path(path, cwd, cancel)
+        Self::create_at_path(path, cwd, None, cancel)
     }
 
     /// Open an existing regular `.jsonl` session file or create one privately at `path`, refusing symlinks.
@@ -136,7 +136,18 @@ impl SessionStore {
         cwd: &Path,
         cancel: &CancellationToken,
     ) -> Result<Self, SessionError> {
-        Self::open_or_create_path(path, cwd, cancel)
+        Self::open_or_create_path(path, cwd, None, cancel)
+    }
+
+    /// Open an existing regular `.jsonl` session file or create one privately at `path` for an
+    /// external agent runtime, refusing symlinks.
+    pub fn open_or_create_for_runtime(
+        path: &Path,
+        cwd: &Path,
+        runtime: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Self, SessionError> {
+        Self::open_or_create_path(path, cwd, Some(runtime.to_owned()), cancel)
     }
 
     /// Load a snapshot without locking or modifying the source, including a torn tail.

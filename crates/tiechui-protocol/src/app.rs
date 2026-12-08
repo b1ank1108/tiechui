@@ -545,6 +545,14 @@ pub struct TurnParams {
     pub item_id: String,
 }
 
+/// Names one subagent of a session for `subagents/read`.
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SubagentReadParams {
+    pub thread_id: ThreadId,
+    pub agent_id: String,
+}
+
 /// Names multiple turns by the ids of their user message items, live or replayed.
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

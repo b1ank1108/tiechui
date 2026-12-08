@@ -136,6 +136,7 @@ impl PermissionsModule {
         home: &Path,
         trusted: bool,
         name: &str,
+        actor: &str,
     ) -> Result<(), ToolError> {
         if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\']) {
             return Err(ToolError("Invalid agent policy name".into()));
@@ -148,16 +149,17 @@ impl PermissionsModule {
             agents::load(&mut config, &path);
         }
         let mut child = self.clone();
-        child.actor = Some(format!("Child {name}"));
+        child.actor = Some(actor.to_owned());
         child.register(registry, &config)
     }
     pub fn register_default_child(
         &self,
         registry: &mut Registry,
         config: &ModuleConfig,
+        actor: &str,
     ) -> Result<(), ToolError> {
         let mut child = self.clone();
-        child.actor = Some("Child default".into());
+        child.actor = Some(actor.to_owned());
         child.register(registry, config)
     }
     fn new(
@@ -1439,10 +1441,10 @@ mod tests {
         let mut unnamed_a = Registry::default();
         let mut unnamed_b = Registry::default();
         module
-            .register_default_child(&mut unnamed_a, &config)
+            .register_default_child(&mut unnamed_a, &config, "ag1")
             .unwrap();
         module
-            .register_default_child(&mut unnamed_b, &config)
+            .register_default_child(&mut unnamed_b, &config, "ag1")
             .unwrap();
         assert!(unnamed_a.runtime_extensions().is_empty());
 
@@ -1474,7 +1476,7 @@ mod tests {
         );
         assert_eq!(
             requester.requests.lock().unwrap()[0].actor.as_deref(),
-            Some("Child default")
+            Some("ag1")
         );
 
         *requester.decision.lock().unwrap() = ApprovalDecision::Deny { reason: None };
@@ -1489,7 +1491,7 @@ mod tests {
 
         let mut named = Registry::default();
         module
-            .register_child(&mut named, &config, &home, true, "default")
+            .register_child(&mut named, &config, &home, true, "default", "ag1")
             .unwrap();
         assert!(matches!(
             named.interceptors()[0]

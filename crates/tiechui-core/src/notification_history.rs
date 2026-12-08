@@ -175,6 +175,7 @@ fn append_steer(
     turn.items.push(Item::Known(KnownItem::UserMessage {
         id: ItemId(entry.id.clone()),
         content: input_content(&message.content),
+        client_id: None,
     }));
     turn.ended_at = Some(entry.timestamp);
     true

@@ -1500,7 +1500,11 @@ impl App {
         if interrupt_first {
             self.interrupt();
         }
-        let id = self.send(Op::UserInput { content, delivery });
+        let id = self.send(Op::UserInput {
+            content,
+            delivery,
+            client_id: None,
+        });
         if running {
             if delivery == InputDelivery::Steer {
                 self.pending_steers.insert(id.clone());

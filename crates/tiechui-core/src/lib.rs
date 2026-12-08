@@ -20,6 +20,7 @@ mod tool_window;
 mod turn;
 mod validation;
 
+pub use actors::child_turns;
 pub use interactions::{Inbox, Interactions};
 pub use retry::{BoundedRetry, RetryPolicy};
 pub use state::{
@@ -565,10 +566,12 @@ impl SessionActor {
 
     /// Clients render resumed sessions from the current branch.
     fn history_replay(&self) -> Result<(Vec<Turn>, Vec<notification_history::TurnUsage>), String> {
-        let store = self.store()?;
-        let path = store
-            .path_to_root(store.current_leaf().unwrap_or(&store.header().id))
-            .map_err(|error| error.to_string())?;
+        Self::replay_branch(current_branch(self.store()?)?)
+    }
+
+    fn replay_branch(
+        path: Vec<&tiechui_session::Entry>,
+    ) -> Result<(Vec<Turn>, Vec<notification_history::TurnUsage>), String> {
         let mut turns: Vec<Turn> = Vec::new();
         let mut turn_usage: Vec<notification_history::TurnUsage> = Vec::new();
         let mut requests = std::collections::HashMap::new();
@@ -626,6 +629,10 @@ impl SessionActor {
                 .and_then(|d| d.get("runtime.steer"))
                 .and_then(serde_json::Value::as_bool)
                 .unwrap_or(false);
+            let client_id = details
+                .and_then(|d| d.get("client_id"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
             let mut items = Vec::new();
             for (index, content) in message.content.iter().cloned().enumerate() {
                 let id = ItemId(format!("{}-{index}", entry.id));
@@ -634,12 +641,14 @@ impl SessionActor {
                         items.push(KnownItem::UserMessage {
                             id,
                             content: vec![InputContent::Text { text }],
+                            client_id: client_id.clone(),
                         })
                     }
                     (Role::User, Content::Image { mime_type, data }) => {
                         items.push(KnownItem::UserMessage {
                             id,
                             content: vec![InputContent::Image { mime_type, data }],
+                            client_id: client_id.clone(),
                         })
                     }
                     (Role::Tool, Content::ToolResult(result)) => {
@@ -1156,9 +1165,12 @@ impl SessionActor {
             queue
                 .iter()
                 .filter_map(|submission| match &submission.op {
-                    Op::UserInput { content, .. } => Some(QueuedInput {
+                    Op::UserInput {
+                        content, client_id, ..
+                    } => Some(QueuedInput {
                         submission_id: submission.id.clone(),
                         content: content.clone(),
+                        client_id: client_id.clone(),
                     }),
                     _ => None,
                 })
@@ -1174,7 +1186,10 @@ impl SessionActor {
         let mut inputs = Vec::new();
         for queue in [&mut self.steering, &mut self.follow_up] {
             queue.retain(|submission| {
-                let Op::UserInput { content, .. } = &submission.op else {
+                let Op::UserInput {
+                    content, client_id, ..
+                } = &submission.op
+                else {
                     return true;
                 };
                 if !ids.contains(&submission.id) {
@@ -1183,6 +1198,7 @@ impl SessionActor {
                 inputs.push(QueuedInput {
                     submission_id: submission.id.clone(),
                     content: content.clone(),
+                    client_id: client_id.clone(),
                 });
                 false
             });
@@ -1509,13 +1525,17 @@ impl SessionActor {
             self.item(KnownItem::UserMessage {
                 id: ItemId(id),
                 content,
+                client_id: None,
             });
         }
         Ok(())
     }
 
     async fn user(&mut self, submission: Submission, steered: bool) -> Result<bool, String> {
-        if let Op::UserInput { content, .. } = submission.op {
+        if let Op::UserInput {
+            content, client_id, ..
+        } = submission.op
+        {
             let automatic = self.automatic_input.take();
             let outcome = if automatic.is_some() {
                 LifecycleOutcome::default()
@@ -1569,6 +1589,9 @@ impl SessionActor {
             if let Some(id) = &self.notification_turn {
                 details.insert("notification_turn".into(), id.clone().into());
             }
+            if let Some(client_id) = &client_id {
+                details.insert("client_id".into(), client_id.clone().into());
+            }
             let details = (!details.is_empty()).then_some(serde_json::Value::Object(details));
             let id = self
                 .append(EntryKind::Message {
@@ -1589,6 +1612,7 @@ impl SessionActor {
             self.item(KnownItem::UserMessage {
                 id: ItemId(id),
                 content,
+                client_id,
             });
         }
         Ok(true)
@@ -3592,6 +3616,12 @@ pub fn model_display_id(model: &ModelRef) -> Option<String> {
         .strip_prefix(&format!("{}/", model.provider))
         .unwrap_or(qualified);
     (!id.is_empty()).then(|| id.to_owned())
+}
+
+fn current_branch(store: &SessionStore) -> Result<Vec<&tiechui_session::Entry>, String> {
+    store
+        .path_to_root(store.current_leaf().unwrap_or(&store.header().id))
+        .map_err(|error| error.to_string())
 }
 
 fn record_history_usage<'a>(

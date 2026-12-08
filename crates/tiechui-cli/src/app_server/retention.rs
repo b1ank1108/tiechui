@@ -1347,6 +1347,7 @@ mod tests {
                 tasks: vec![AgentTask {
                     id: "ag1".into(),
                     name: None,
+                    runtime: None,
                     background: true,
                     fork: false,
                     started_at: 1,

@@ -160,6 +160,7 @@ fn queued(id: &str, text: &str) -> QueuedInput {
     QueuedInput {
         submission_id: SubmissionId(id.into()),
         content: vec![InputContent::Text { text: text.into() }],
+        client_id: None,
     }
 }
 
@@ -270,6 +271,7 @@ fn slash_argument_tab_completion_works_for_all_commands_without_submitting_follo
                 text: "normal follow up".into(),
             }],
             delivery: InputDelivery::FollowUp,
+            client_id: None,
         }]
     );
 }
@@ -361,6 +363,7 @@ fn steer_confirmation_swallows_one_interrupt_then_second_interrupts_normally() {
                     content: vec![InputContent::Text {
                         text: "redirect".into(),
                     }],
+                    client_id: None,
                 }),
             },
         ),
@@ -389,6 +392,7 @@ fn steer_confirmation_swallows_one_interrupt_then_second_interrupts_normally() {
                     content: vec![InputContent::Text {
                         text: "inject steer".into(),
                     }],
+                    client_id: None,
                 }),
             },
         ),
@@ -511,6 +515,7 @@ fn unbracketed_burst_handles_crlf_and_bracketed_reset() {
                 text: "bracketed".into()
             }],
             delivery: InputDelivery::FollowUp,
+            client_id: None,
         }]
     );
 }
@@ -656,6 +661,7 @@ fn early_user_message_receipt_before_queue_clear_still_arms_steer_guard() {
                     content: vec![InputContent::Text {
                         text: "early receipt".into(),
                     }],
+                    client_id: None,
                 }),
             },
         ),
@@ -813,6 +819,7 @@ fn cjk_ime_commit_followed_by_enter_submits_without_inserting_newline() {
                 text: "你好".into(),
             }],
             delivery: InputDelivery::FollowUp,
+            client_id: None,
         }]
     );
 
@@ -830,6 +837,7 @@ fn cjk_ime_commit_followed_by_enter_submits_without_inserting_newline() {
                 text: "你好世界".into(),
             }],
             delivery: InputDelivery::FollowUp,
+            client_id: None,
         }]
     );
 }
@@ -845,6 +853,7 @@ fn fast_single_char_enter_submits_and_popup_tab_completes() {
         [Op::UserInput {
             content: vec![InputContent::Text { text: "y".into() }],
             delivery: InputDelivery::FollowUp,
+            client_id: None,
         }]
     );
 
@@ -881,6 +890,7 @@ fn shift_enter_after_fast_chars_inserts_newline_without_arming_burst_window() {
                 text: "ab\n".into(),
             }],
             delivery: InputDelivery::FollowUp,
+            client_id: None,
         }]
     );
 }

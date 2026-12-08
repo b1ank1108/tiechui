@@ -9,13 +9,14 @@ use tiechui_plugin_api::{
 
 const MAX_SAFE_INT: u64 = 9_007_199_254_740_991;
 
-const MANAGED_KEYS: [&str; 7] = [
+const MANAGED_KEYS: [&str; 8] = [
     "name",
     "description",
     "tools",
     "model",
     "thinking",
     "background",
+    "runtime",
     "max_tool_steps",
 ];
 
@@ -36,6 +37,7 @@ pub struct Definition {
     pub model: Option<String>,
     pub thinking: Option<ChildThinking>,
     pub background: Option<bool>,
+    pub runtime: Option<String>,
     pub max_tool_steps: Option<u64>,
     pub project: bool,
     pub path: PathBuf,
@@ -99,6 +101,28 @@ pub fn existing_max_tool_steps(existing: &str) -> Result<Option<u64>, String> {
     }
     let (doc, _) = extract_frontmatter(existing).map_err(|failure| failure.reason)?;
     parse_max_tool_steps(doc.as_mapping_get("max_tool_steps"))
+}
+
+fn parse_runtime(value: Option<&YamlOwned>) -> Result<Option<String>, String> {
+    let Some(value) = value.filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    let Some(raw) = value.as_str() else {
+        return Err("invalid `runtime`: expected a string".into());
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("invalid `runtime`: must not be blank".into());
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+pub fn existing_runtime(existing: &str) -> Result<Option<String>, String> {
+    if existing.trim().is_empty() {
+        return Ok(None);
+    }
+    let (doc, _) = extract_frontmatter(existing).map_err(|failure| failure.reason)?;
+    parse_runtime(doc.as_mapping_get("runtime"))
 }
 
 fn parse_optional_string(doc: &YamlOwned, key: &str) -> Result<Option<String>, String> {
@@ -189,6 +213,7 @@ fn parse(text: &str, project: bool, path: PathBuf) -> Result<Definition, ParseFa
     let model = parse_optional_string(&doc, "model").map_err(with_name)?;
     let thinking = parse_thinking(doc.as_mapping_get("thinking")).map_err(with_name)?;
     let background = parse_background(doc.as_mapping_get("background")).map_err(with_name)?;
+    let runtime = parse_runtime(doc.as_mapping_get("runtime")).map_err(with_name)?;
     let max_tool_steps =
         parse_max_tool_steps(doc.as_mapping_get("max_tool_steps")).map_err(with_name)?;
     Ok(Definition {
@@ -199,6 +224,7 @@ fn parse(text: &str, project: bool, path: PathBuf) -> Result<Definition, ParseFa
         model,
         thinking,
         background,
+        runtime,
         max_tool_steps,
         project,
         path,
@@ -421,6 +447,9 @@ pub fn render(existing: &str, definition: &Definition) -> String {
     }
     if let Some(background) = definition.background {
         text.push_str(&format!("background: {background}\n"));
+    }
+    if let Some(runtime) = definition.runtime.as_deref() {
+        text.push_str(&format!("runtime: {}\n", quote(runtime)));
     }
     if let Some(max_tool_steps) = definition.max_tool_steps {
         text.push_str(&format!("max_tool_steps: {max_tool_steps}\n"));

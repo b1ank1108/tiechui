@@ -110,12 +110,30 @@ impl Collector {
         Ok(())
     }
 
+    fn start_thinking(&mut self, id: &str, text: &str) -> Result<(), ToolError> {
+        if !self.thinking.text.is_empty() {
+            self.thinking.push("\n")?;
+        }
+        self.kinds.insert(id.to_owned(), true);
+        self.thinking_blocks.push((id.to_owned(), text.to_owned()));
+        self.thinking.push(text)
+    }
+
     fn complete_item(&mut self, item: &Item) -> Result<bool, ToolError> {
         match item {
-            Item::Known(
-                KnownItem::AssistantMessage { id, text } | KnownItem::Thinking { id, text },
-            ) => {
-                self.complete_text(&id.0, text)?;
+            Item::Known(KnownItem::AssistantMessage { id, text }) => {
+                if self.kinds.contains_key(&id.0) {
+                    self.complete_text(&id.0, text)?;
+                } else {
+                    self.start_assistant(&id.0, text)?;
+                }
+            }
+            Item::Known(KnownItem::Thinking { id, text }) => {
+                if self.kinds.contains_key(&id.0) {
+                    self.complete_text(&id.0, text)?;
+                } else {
+                    self.start_thinking(&id.0, text)?;
+                }
             }
             Item::Known(KnownItem::ToolResult {
                 output,

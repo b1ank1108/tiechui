@@ -42,6 +42,11 @@ pub enum Open {
     },
     /// This session file, in its own working directory.
     Path(PathBuf),
+    /// Open an existing session file at `path`, or create one privately there for this runtime.
+    At {
+        path: PathBuf,
+        cwd: PathBuf,
+    },
 }
 
 type EnvHookFn =
@@ -103,6 +108,7 @@ pub struct SessionConfig {
     pub mode: Option<String>,
     pub interrupt_window: Duration,
     pub env_hook: Option<EnvHook>,
+    pub record_snapshots: bool,
     #[cfg(test)]
     pub(crate) end_snapshot_delay: Option<Duration>,
 }
@@ -118,6 +124,7 @@ impl SessionConfig {
             mode: None,
             interrupt_window: crate::process::overridable(INTERRUPT_WINDOW, INTERRUPT_WINDOW_ENV),
             env_hook: None,
+            record_snapshots: true,
             #[cfg(test)]
             end_snapshot_delay: None,
         }
@@ -195,6 +202,9 @@ async fn open_runtime_store(
     let store = tokio::task::spawn_blocking(move || match open {
         Open::New { cwd } => SessionStore::create_for_runtime(&home, &cwd, &runtime_id, &cancel),
         Open::Path(path) => SessionStore::open(&path, &cancel),
+        Open::At { path, cwd } => {
+            SessionStore::open_or_create_for_runtime(&path, &cwd, &runtime_id, &cancel)
+        }
     })
     .await
     .map_err(|error| error.to_string())?
@@ -235,7 +245,8 @@ pub async fn open_session(
     let cwd = store.header().cwd.clone();
     let id = store.header().id.clone();
     let resume = history::external_id(&store);
-    let is_new = matches!(config.open, Open::New { .. });
+    let is_new = matches!(config.open, Open::New { .. })
+        || (matches!(config.open, Open::At { .. }) && store.entries().is_empty());
     let requested_model = config
         .model
         .as_deref()
@@ -314,6 +325,7 @@ pub async fn open_session(
         cwd: cwd.clone(),
         cancel: shutdown.clone(),
         end_snapshots: end_snapshots.clone(),
+        record_snapshots: config.record_snapshots,
         #[cfg(test)]
         end_snapshot_delay: config.end_snapshot_delay,
     };
@@ -627,6 +639,21 @@ struct QueuedEntry {
     content: Vec<InputContent>,
 }
 
+fn client_id_of(submission: &Submission) -> Option<String> {
+    match &submission.op {
+        Op::UserInput { client_id, .. } => client_id.clone(),
+        _ => None,
+    }
+}
+
+fn queued_input(submission: &Submission, content: &[InputContent]) -> QueuedInput {
+    QueuedInput {
+        submission_id: submission.id.clone(),
+        content: content.to_vec(),
+        client_id: client_id_of(submission),
+    }
+}
+
 struct PendingSteer {
     id: u64,
     order: u64,
@@ -639,6 +666,7 @@ struct StartingTurn {
     submission: SubmissionId,
     entry: String,
     content: Vec<InputContent>,
+    client_id: Option<String>,
     snapshot: tokio::task::JoinHandle<()>,
     queued_busy: Option<QueuedInput>,
 }
@@ -774,6 +802,7 @@ struct Session {
     cwd: PathBuf,
     cancel: CancellationToken,
     end_snapshots: SnapshotWaiter,
+    record_snapshots: bool,
     #[cfg(test)]
     end_snapshot_delay: Option<Duration>,
 }
@@ -842,7 +871,7 @@ impl Session {
             if self.turns.open_derived() {
                 self.close_derived(TurnStatus::Completed).await;
             }
-            self.open_persisted_root_turn(starting.submission, &starting.entry, &starting.content);
+            self.open_persisted_root_turn(&starting);
         }
         self.cancel_approvals(ApprovalDecision::Cancel).await;
         if let Some(message) = error.filter(|_| self.interrupt_at.is_none()) {
@@ -933,10 +962,7 @@ impl Session {
         let steering = self
             .pending_steers
             .iter()
-            .map(|pending| QueuedInput {
-                submission_id: pending.submission.id.clone(),
-                content: pending.content.clone(),
-            })
+            .map(|pending| queued_input(&pending.submission, &pending.content))
             .collect();
         let mut follow_up =
             Vec::with_capacity(self.follow_up.len() + usize::from(self.starting_turn.is_some()));
@@ -945,10 +971,11 @@ impl Session {
         {
             follow_up.push(busy.clone());
         }
-        follow_up.extend(self.follow_up.iter().map(|entry| QueuedInput {
-            submission_id: entry.submission.id.clone(),
-            content: entry.content.clone(),
-        }));
+        follow_up.extend(
+            self.follow_up
+                .iter()
+                .map(|entry| queued_input(&entry.submission, &entry.content)),
+        );
         self.turns.emit_queue_updated(steering, follow_up);
     }
 
@@ -989,10 +1016,7 @@ impl Session {
         let inputs: Vec<QueuedInput> = self
             .follow_up
             .drain(..)
-            .map(|entry| QueuedInput {
-                submission_id: entry.submission.id,
-                content: entry.content,
-            })
+            .map(|entry| queued_input(&entry.submission, &entry.content))
             .collect();
         if !inputs.is_empty() {
             self.turns.emit_input_retracted(inputs);
@@ -1009,39 +1033,41 @@ impl Session {
         Ok(())
     }
 
-    fn open_persisted_root_turn(
-        &mut self,
-        submission: SubmissionId,
-        entry: &str,
-        content: &[InputContent],
-    ) -> TurnId {
-        self.turns.set_submission(Some(submission));
-        let turn_id = TurnId(entry.to_owned());
+    fn open_persisted_root_turn(&mut self, starting: &StartingTurn) -> TurnId {
+        self.turns.set_submission(Some(starting.submission.clone()));
+        let turn_id = TurnId(starting.entry.clone());
         self.turns
             .start_turn(turn_id.clone(), false, self.model_ref.clone());
         self.turns.show_item(Item::Known(KnownItem::UserMessage {
-            id: history::user_item_id(entry),
-            content: content.to_vec(),
+            id: history::user_item_id(&starting.entry),
+            content: starting.content.clone(),
+            client_id: starting.client_id.clone(),
         }));
         turn_id
     }
 
     async fn begin_root_turn(
         &mut self,
-        submission: SubmissionId,
+        submission: &Submission,
         content: Vec<InputContent>,
         queued_busy: Option<QueuedInput>,
     ) -> Result<(), String> {
         self.ensure_turn_end_tracking().await?;
+        let client_id = client_id_of(submission);
         let entry = self
-            .append(history::user_entry(&content, InputDelivery::FollowUp))
+            .append(history::user_entry(
+                &content,
+                InputDelivery::FollowUp,
+                client_id.as_deref(),
+            ))
             .await?;
         let snapshot = self.capture_snapshot(&entry);
         let notify = queued_busy.is_some();
         self.starting_turn = Some(StartingTurn {
-            submission,
+            submission: submission.id.clone(),
             entry,
             content,
+            client_id,
             snapshot,
             queued_busy,
         });
@@ -1059,8 +1085,7 @@ impl Session {
             self.close_derived(TurnStatus::Completed).await;
         }
         let had_busy = starting.queued_busy.is_some();
-        let turn_id =
-            self.open_persisted_root_turn(starting.submission, &starting.entry, &starting.content);
+        let turn_id = self.open_persisted_root_turn(&starting);
         if had_busy {
             self.publish_queue();
         }
@@ -1090,6 +1115,9 @@ impl Session {
     }
 
     fn capture_snapshot(&self, anchor: &str) -> tokio::task::JoinHandle<()> {
+        if !self.record_snapshots {
+            return tokio::spawn(async {});
+        }
         let (home, cwd, anchor) = (self.home.clone(), self.cwd.clone(), anchor.to_owned());
         let (session, cancel) = (self.turns.thread().0.clone(), self.cancel.clone());
         tokio::task::spawn_blocking(move || {
@@ -1098,6 +1126,9 @@ impl Session {
     }
 
     fn spawn_end_snapshot(&self, anchor: String) {
+        if !self.record_snapshots {
+            return;
+        }
         let guard = self.end_snapshots.enter();
         let (home, cwd) = (self.home.clone(), self.cwd.clone());
         let (session, cancel) = (self.turns.thread().0.clone(), self.cancel.clone());
@@ -1175,11 +1206,8 @@ impl Session {
             return Ok(());
         }
         if let Some(entry) = self.follow_up.pop_front() {
-            let busy = QueuedInput {
-                submission_id: entry.submission.id.clone(),
-                content: entry.content.clone(),
-            };
-            self.begin_root_turn(entry.submission.id, entry.content, Some(busy))
+            let busy = queued_input(&entry.submission, &entry.content);
+            self.begin_root_turn(&entry.submission, entry.content, Some(busy))
                 .await?;
         }
         Ok(())
@@ -1192,9 +1220,9 @@ impl Session {
             return Ok(());
         }
         match submission.op.clone() {
-            Op::UserInput { content, delivery } => {
-                self.user_input(submission, content, delivery).await
-            }
+            Op::UserInput {
+                content, delivery, ..
+            } => self.user_input(submission, content, delivery).await,
             Op::Interrupt { turn_id } => self.interrupt_turn(&turn_id).await,
             Op::InterruptIdle => self.interrupt().await,
             Op::ApprovalResponse {
@@ -1322,13 +1350,23 @@ impl Session {
         Ok(())
     }
 
-    async fn accept_steer(&mut self, content: Vec<InputContent>) -> Result<(), String> {
+    async fn accept_steer(
+        &mut self,
+        submission: &Submission,
+        content: Vec<InputContent>,
+    ) -> Result<(), String> {
+        let client_id = client_id_of(submission);
         let entry = self
-            .append(history::user_entry(&content, InputDelivery::Steer))
+            .append(history::user_entry(
+                &content,
+                InputDelivery::Steer,
+                client_id.as_deref(),
+            ))
             .await?;
         self.turns.show_item(Item::Known(KnownItem::UserMessage {
             id: history::user_item_id(&entry),
             content,
+            client_id,
         }));
         Ok(())
     }
@@ -1344,7 +1382,8 @@ impl Session {
             self.turns.open_root() && self.turns.turn_id().as_ref() == Some(&pending.turn_id);
         if matches!(outcome, SteerOutcome::Accepted) && same_open_root {
             self.publish_queue();
-            self.accept_steer(pending.content).await?;
+            self.accept_steer(&pending.submission, pending.content)
+                .await?;
             return self.drain_queue().await;
         }
         self.queue_follow_up(QueuedEntry {
@@ -1366,7 +1405,7 @@ impl Session {
             || !self.pending_steers.is_empty()
             || !self.follow_up.is_empty();
         if !defer {
-            return self.begin_root_turn(submission.id, content, None).await;
+            return self.begin_root_turn(&submission, content, None).await;
         }
         let order = self.next_input_order;
         self.next_input_order += 1;
@@ -1393,7 +1432,7 @@ impl Session {
             delivery == InputDelivery::Steer && self.capabilities.steering == SteeringMode::Inject;
         if steer {
             match self.backend.steer(&content).await {
-                Ok(Steered::Accepted) => return self.accept_steer(content).await,
+                Ok(Steered::Accepted) => return self.accept_steer(&submission, content).await,
                 Ok(Steered::Pending(id)) => {
                     if let Some(turn_id) = self.turns.turn_id() {
                         self.pending_steers.push_back(PendingSteer {
@@ -1427,10 +1466,7 @@ impl Session {
                 return true;
             }
             cancelled_steers.push(pending.id);
-            inputs.push(QueuedInput {
-                submission_id: pending.submission.id.clone(),
-                content: pending.content.clone(),
-            });
+            inputs.push(queued_input(&pending.submission, &pending.content));
             false
         });
         for steer_id in cancelled_steers {
@@ -1440,10 +1476,7 @@ impl Session {
             if !ids.contains(&entry.submission.id) {
                 return true;
             }
-            inputs.push(QueuedInput {
-                submission_id: entry.submission.id.clone(),
-                content: entry.content.clone(),
-            });
+            inputs.push(queued_input(&entry.submission, &entry.content));
             false
         });
         self.turns.emit_input_retracted(inputs);
@@ -1459,7 +1492,7 @@ impl Session {
         if self.turns.open_derived() {
             self.close_derived(TurnStatus::Completed).await;
         }
-        self.open_persisted_root_turn(starting.submission, &starting.entry, &starting.content);
+        self.open_persisted_root_turn(&starting);
         if starting.queued_busy.is_some() {
             self.publish_queue();
         }
@@ -1983,6 +2016,7 @@ mod tests {
             self.submit(Op::UserInput {
                 content: vec![InputContent::Text { text: text.into() }],
                 delivery,
+                client_id: None,
             })
             .await
         }
@@ -2488,6 +2522,7 @@ mod tests {
                         text: "old turn".into(),
                     }],
                     InputDelivery::FollowUp,
+                    None,
                 ),
                 &CancellationToken::new(),
             )
@@ -2951,6 +2986,7 @@ mod tests {
         h.submit(Op::UserInput {
             content: vec![InputContent::Text { text: "go".into() }],
             delivery: InputDelivery::FollowUp,
+            client_id: None,
         })
         .await;
         h.backend
@@ -3314,6 +3350,7 @@ mod tests {
                 op: Op::UserInput {
                     content: vec![InputContent::Text { text: text.into() }],
                     delivery: InputDelivery::FollowUp,
+                    client_id: None,
                 },
             }))
             .await

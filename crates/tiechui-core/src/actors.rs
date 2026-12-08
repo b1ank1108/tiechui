@@ -210,6 +210,27 @@ fn find_fork_config(store: &SessionStore) -> Result<Option<PersistedForkConfig>,
     Ok(None)
 }
 
+/// Turns of a subagent's child session; a fork's copied parent context is left out.
+pub fn child_turns(store: &SessionStore) -> Result<Vec<Turn>, String> {
+    let path = current_branch(store)?;
+    let fork = path.first().is_some_and(
+        |entry| matches!(&entry.kind, EntryKind::Custom { kind, .. } if kind == FORK_CONFIG_ENTRY),
+    );
+    let seeded = path
+        .iter()
+        .rposition(|entry| fork && is_fork_placeholder(entry))
+        .map_or(0, |last| last + 1);
+    SessionActor::replay_branch(path[seeded..].to_vec()).map(|(turns, _)| turns)
+}
+
+fn is_fork_placeholder(entry: &tiechui_session::Entry) -> bool {
+    let EntryKind::Message { message, .. } = &entry.kind else {
+        return false;
+    };
+    matches!(message.content.as_slice(), [Content::ToolResult(result)]
+        if matches!(result.content.as_slice(), [Content::Text { text, .. }] if text == FORK_PLACEHOLDER))
+}
+
 fn append_store_entry(
     store: &mut SessionStore,
     kind: EntryKind,
@@ -614,6 +635,7 @@ async fn send_child_input(
             op: Op::UserInput {
                 content: vec![InputContent::Text { text }],
                 delivery,
+                client_id: None,
             },
         }))
         .await;

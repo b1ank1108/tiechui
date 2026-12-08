@@ -65,6 +65,7 @@ async fn context_inspection_preserves_http_request_bodies_on_both_wires() {
                                 text: prompt.into(),
                             }],
                             delivery: InputDelivery::FollowUp,
+                            client_id: None,
                         },
                     }))
                     .await
@@ -1035,6 +1036,7 @@ async fn context_clamping_uses_successful_usage_and_only_estimates_trailing_mess
                             text: "1234567".into(),
                         }],
                         delivery: InputDelivery::Steer,
+                        client_id: None,
                     },
                 }))
                 .await
@@ -1110,6 +1112,7 @@ async fn recovered_request(
                     text: "hello".into(),
                 }],
                 delivery: InputDelivery::Steer,
+                client_id: None,
             },
         }))
         .await
@@ -1461,6 +1464,7 @@ async fn both_wires_keep_partial_usage_on_cut_and_cancel_without_counting_finish
                             text: "hello".into(),
                         }],
                         delivery: InputDelivery::Steer,
+                        client_id: None,
                     },
                 }))
                 .await
@@ -1937,6 +1941,7 @@ async fn range_projection_without_state_preserves_http_request_bodies_on_both_wi
                                 text: prompt.into(),
                             }],
                             delivery: InputDelivery::FollowUp,
+                            client_id: None,
                         },
                     }))
                     .await

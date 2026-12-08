@@ -728,6 +728,7 @@ async fn wake_bot_session_best_effort(
     let op = Op::UserInput {
         content: vec![InputContent::Text { text: prompt }],
         delivery,
+        client_id: None,
     };
     let _ = server.submit(&target_thread, op).await;
 }

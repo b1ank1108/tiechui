@@ -361,6 +361,119 @@ async fn sessions_converse_ask_approvals_and_fork_through_app_server() {
     fixture.server.verify().unwrap();
 }
 
+fn client_ids(items: impl IntoIterator<Item = Item>) -> Vec<Option<String>> {
+    items
+        .into_iter()
+        .filter_map(|item| match item {
+            Item::Known(KnownItem::UserMessage { client_id, .. }) => Some(client_id),
+            _ => None,
+        })
+        .collect()
+}
+
+fn history_client_ids(snapshot: &Snapshot) -> Vec<Option<String>> {
+    match &snapshot.events[0].event {
+        EventKind::ThreadStarted { thread, .. } => {
+            client_ids(thread.turns.iter().flat_map(|turn| turn.items.clone()))
+        }
+        other => panic!("snapshot starts with {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn client_id_is_echoed_on_user_messages_and_queue_and_survives_reopen() {
+    let fixture = Fixture::new().await;
+    let mut client = fixture.client().await;
+    let opened = snapshot(
+        client
+            .ok(
+                "session/open",
+                json!({"cwd": fixture.cwd.display().to_string(), "mode": "rules"}),
+            )
+            .await,
+    );
+    let thread = json!(opened.thread_id);
+    let input = |text: &str, client_id: &str| {
+        json!({"thread_id": thread, "op": {"kind": "user_input", "delivery": "follow_up",
+            "client_id": client_id, "content": [{"kind": "text", "text": text}]}})
+    };
+    client
+        .ok("session/submit", input("Change hello.txt to after", "c-1"))
+        .await;
+    let asked = client
+        .until(|e| matches!(e, EventKind::ApprovalRequested { .. }))
+        .await;
+    assert_eq!(
+        client_ids(asked.iter().filter_map(|e| match &e.event.event {
+            EventKind::ItemCompleted { item, .. } => Some(item.clone()),
+            _ => None,
+        })),
+        [Some("c-1".to_owned())]
+    );
+    let EventKind::ApprovalRequested { approval_id, .. } = &asked.last().unwrap().event.event
+    else {
+        unreachable!()
+    };
+
+    client.ok("session/submit", input("queued", "c-2")).await;
+    let queued = client
+        .until(|e| matches!(e, EventKind::QueueUpdated { follow_up, .. } if !follow_up.is_empty()))
+        .await;
+    let EventKind::QueueUpdated { follow_up, .. } = &queued.last().unwrap().event.event else {
+        unreachable!()
+    };
+    assert_eq!(follow_up[0].client_id.as_deref(), Some("c-2"));
+    let live = snapshot(
+        client
+            .ok("session/snapshot", json!({"thread_id": thread}))
+            .await,
+    );
+    assert!(live.events.iter().any(|e| matches!(&e.event,
+        EventKind::QueueUpdated { follow_up, .. }
+            if follow_up.iter().any(|q| q.client_id.as_deref() == Some("c-2")))));
+    client
+        .ok(
+            "session/submit",
+            json!({"thread_id": thread, "op": {"kind": "retract",
+                "submission_ids": [follow_up[0].submission_id]}}),
+        )
+        .await;
+    let retracted = client
+        .until(|e| matches!(e, EventKind::InputRetracted { .. }))
+        .await;
+    let EventKind::InputRetracted { inputs } = &retracted.last().unwrap().event.event else {
+        unreachable!()
+    };
+    assert_eq!(inputs[0].client_id.as_deref(), Some("c-2"));
+
+    client
+        .ok(
+            "session/submit",
+            json!({"thread_id": thread, "op": {"kind": "approval_response",
+                "approval_id": approval_id, "decision": {"kind": "allow_once"}}}),
+        )
+        .await;
+    client
+        .until(|e| matches!(e, EventKind::TurnCompleted { .. }))
+        .await;
+    let done = snapshot(
+        client
+            .ok("session/snapshot", json!({"thread_id": thread}))
+            .await,
+    );
+    assert_eq!(history_client_ids(&done), [Some("c-1".to_owned())]);
+
+    client
+        .ok("session/close", json!({"thread_id": thread}))
+        .await;
+    let reopened = snapshot(
+        client
+            .ok("session/open", json!({"path": opened.path}))
+            .await,
+    );
+    assert_eq!(history_client_ids(&reopened), [Some("c-1".to_owned())]);
+}
+
 #[tokio::test]
 async fn workspace_services_through_app_server() {
     let fixture = Fixture::new().await;

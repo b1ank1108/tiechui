@@ -97,7 +97,18 @@ pub fn derived_entry(derived_from: &TurnId, reason: DerivedReason) -> EntryKind 
     }
 }
 
-pub fn user_entry(content: &[InputContent], delivery: InputDelivery) -> EntryKind {
+pub fn user_entry(
+    content: &[InputContent],
+    delivery: InputDelivery,
+    client_id: Option<&str>,
+) -> EntryKind {
+    let mut details = serde_json::Map::new();
+    if delivery == InputDelivery::Steer {
+        details.insert("runtime.steer".into(), Value::Bool(true));
+    }
+    if let Some(client_id) = client_id {
+        details.insert("client_id".into(), client_id.into());
+    }
     EntryKind::Message {
         message: Message {
             role: Role::User,
@@ -120,7 +131,7 @@ pub fn user_entry(content: &[InputContent], delivery: InputDelivery) -> EntryKin
         model: None,
         stop_reason: None,
         reasoning: None,
-        details: (delivery == InputDelivery::Steer).then(|| json!({ "runtime.steer": true })),
+        details: (!details.is_empty()).then_some(Value::Object(details)),
     }
 }
 
@@ -616,6 +627,10 @@ fn push_message(
         items.push(Item::Known(KnownItem::UserMessage {
             id: user_item_id(&entry.id),
             content: tiechui_core::input_content(&message.content),
+            client_id: details
+                .and_then(|d| d.get("client_id"))
+                .and_then(Value::as_str)
+                .map(str::to_owned),
         }));
     } else {
         for (index, content) in message.content.iter().enumerate() {
@@ -724,6 +739,7 @@ mod tests {
         user_entry(
             &[InputContent::Text { text: text.into() }],
             InputDelivery::FollowUp,
+            None,
         )
     }
 
@@ -945,6 +961,7 @@ mod tests {
                     text: "more".into(),
                 }],
                 InputDelivery::Steer,
+                None,
             ),
         );
         append(&mut store, assistant_text("partial output"));

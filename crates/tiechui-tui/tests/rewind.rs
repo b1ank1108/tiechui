@@ -144,6 +144,7 @@ fn ready_with_turn() -> App {
                     content: vec![InputContent::Text {
                         text: "hello".into(),
                     }],
+                    client_id: None,
                 })],
             }],
         },

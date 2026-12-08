@@ -1541,6 +1541,7 @@ pub(super) mod tests {
                         content: vec![InputContent::Text {
                             text: "redirect".into(),
                         }],
+                        client_id: None,
                     }],
                     follow_up: vec![],
                 },
