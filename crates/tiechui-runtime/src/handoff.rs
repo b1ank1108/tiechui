@@ -621,6 +621,7 @@ mod tests {
         history::user_entry(
             &[InputContent::Text { text: text.into() }],
             InputDelivery::FollowUp,
+            None,
         )
     }
 
