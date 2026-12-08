@@ -246,6 +246,23 @@ pub trait Backend: Send {
     /// Starts a turn on the thread. The turn ends with `BackendEvent::TurnCompleted`.
     async fn start_turn(&mut self, input: &[InputContent]) -> Result<TurnStart, String>;
 
+    /// Starts a turn with optional deterministic cross-runtime handoff context prepended.
+    async fn start_turn_with_handoff(
+        &mut self,
+        input: &[InputContent],
+        handoff: Option<&str>,
+    ) -> Result<TurnStart, String> {
+        let Some(handoff) = handoff.filter(|text| !text.is_empty()) else {
+            return self.start_turn(input).await;
+        };
+        let mut combined = Vec::with_capacity(input.len() + 1);
+        combined.push(InputContent::Text {
+            text: handoff.to_owned(),
+        });
+        combined.extend_from_slice(input);
+        self.start_turn(&combined).await
+    }
+
     /// Adds input to the running turn.
     async fn steer(&mut self, input: &[InputContent]) -> Result<Steered, String>;
 

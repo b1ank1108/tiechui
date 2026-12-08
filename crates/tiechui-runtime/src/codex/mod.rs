@@ -87,6 +87,7 @@ impl Driver for CodexDriver {
             thinking: true,
             commands: true,
             permissions: true,
+            handoff: true,
             ..RuntimeCapabilities::minimal()
         }
     }
@@ -98,6 +99,7 @@ impl Driver for CodexDriver {
             "permissions",
             "set_thinking",
             "set_model",
+            "switch_runtime",
         ]
     }
 
@@ -726,13 +728,26 @@ impl Backend for CodexBackend {
     }
 
     async fn start_turn(&mut self, input: &[InputContent]) -> Result<TurnStart, String> {
+        self.start_turn_with_handoff(input, None).await
+    }
+
+    async fn start_turn_with_handoff(
+        &mut self,
+        input: &[InputContent],
+        handoff: Option<&str>,
+    ) -> Result<TurnStart, String> {
         if self.run.as_ref().is_none_or(|run| run.shared.is_isolated()) {
             self.respawn_resuming().await?;
         }
         let thread = self.thread_id()?;
+        let mut wire_input = Vec::new();
+        if let Some(handoff) = handoff.filter(|text| !text.is_empty()) {
+            wire_input.push(json!({ "type": "text", "text": handoff }));
+        }
+        wire_input.extend(self.input(input));
         let params = serde_json::to_value(wire::TurnStartParams {
             thread_id: &thread,
-            input: self.input(input),
+            input: wire_input,
             cwd: &self.cwd,
             model: self.model.as_deref(),
             approval_policy: self.policy.approval,

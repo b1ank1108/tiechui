@@ -5,6 +5,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use tiechui_core::{EventBus, SessionHandle};
@@ -12,8 +13,9 @@ use tiechui_model::ModelId;
 use tiechui_protocol::{
     ApprovalDecision, ApprovalId, ApprovalRequest, CommandInfo, DerivedReason, InputContent,
     InputDelivery, Item, ItemId, KnownItem, ModelInfo, Op, PERMISSION_MODE_EVENT, QueuedInput,
-    RuntimeCapabilities, SessionEpoch, SteeringMode, SubagentItem, SubagentStatus, Submission,
-    SubmissionId, ThinkingLevel, ThreadId, TokenUsage, TurnId, TurnStatus,
+    RuntimeCapabilities, RuntimeHandoff, SessionEpoch, SteeringMode, SubagentItem, SubagentState,
+    SubagentStatus, Submission, SubmissionId, ThinkingLevel, ThreadId, TokenUsage, TurnId,
+    TurnStatus,
 };
 use tiechui_session::{EntryKind, ModelRef, SessionStore};
 #[cfg(test)]
@@ -97,6 +99,13 @@ impl std::fmt::Debug for EnvHook {
     }
 }
 
+/// Origin metadata when opening an existing session while switching runtimes.
+#[derive(Debug, Clone)]
+pub struct SwitchOrigin {
+    pub from_runtime: String,
+    pub from_thread_id: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct SessionConfig {
     pub home: PathBuf,
@@ -109,6 +118,7 @@ pub struct SessionConfig {
     pub interrupt_window: Duration,
     pub env_hook: Option<EnvHook>,
     pub record_snapshots: bool,
+    pub switch_from: Option<SwitchOrigin>,
     #[cfg(test)]
     pub(crate) end_snapshot_delay: Option<Duration>,
 }
@@ -125,6 +135,7 @@ impl SessionConfig {
             interrupt_window: crate::process::overridable(INTERRUPT_WINDOW, INTERRUPT_WINDOW_ENV),
             env_hook: None,
             record_snapshots: true,
+            switch_from: None,
             #[cfg(test)]
             end_snapshot_delay: None,
         }
@@ -190,6 +201,7 @@ pub struct Opened {
     pub path: PathBuf,
     pub cwd: PathBuf,
     pub end_snapshots: SnapshotWaiter,
+    pub background_work: Arc<AtomicBool>,
 }
 
 async fn open_runtime_store(
@@ -198,6 +210,7 @@ async fn open_runtime_store(
     shutdown: &CancellationToken,
 ) -> Result<SessionStore, String> {
     let runtime_id = runtime.to_owned();
+    let switching = config.switch_from.is_some();
     let (home, open, cancel) = (config.home.clone(), config.open.clone(), shutdown.clone());
     let store = tokio::task::spawn_blocking(move || match open {
         Open::New { cwd } => SessionStore::create_for_runtime(&home, &cwd, &runtime_id, &cancel),
@@ -209,7 +222,10 @@ async fn open_runtime_store(
     .await
     .map_err(|error| error.to_string())?
     .map_err(|error| error.to_string())?;
-    match store.header().runtime.as_deref() {
+    if switching {
+        return Ok(store);
+    }
+    match tiechui_session::stored_runtime(&store).as_deref() {
         Some(stored) if stored == runtime => Ok(store),
         stored => Err(format!(
             "{} belongs to runtime {}, not {runtime}",
@@ -244,7 +260,7 @@ pub async fn open_session(
     let path = store.path().to_owned();
     let cwd = store.header().cwd.clone();
     let id = store.header().id.clone();
-    let resume = history::external_id(&store);
+    let resume = history::external_id_for(&store, runtime);
     let is_new = matches!(config.open, Open::New { .. })
         || (matches!(config.open, Open::At { .. }) && store.entries().is_empty());
     let requested_model = config
@@ -254,7 +270,9 @@ pub async fn open_session(
         .filter(|m| !m.is_empty())
         .map(str::to_owned)
         .or_else(|| history::stored_model(&store, runtime));
-    let requested_thinking = config.thinking.or_else(|| history::stored_thinking(&store));
+    let requested_thinking = config
+        .thinking
+        .or_else(|| history::stored_thinking(&store, runtime));
     let stored_mode = tiechui_session::stored_permission_mode(&store);
     let explicit_mode = config
         .mode
@@ -292,12 +310,41 @@ pub async fn open_session(
     let initial_models = vec![started.model.clone()];
     let persist_initial_model = requested_model.is_some_and(|m| is_new || m != started.model.id);
     let end_snapshots = SnapshotWaiter::default();
+    let background_work = Arc::new(AtomicBool::new(false));
+    let (initial_switch, initial_handoff, pending_handoff) = if let Some(origin) =
+        config.switch_from.clone()
+    {
+        let handoff = crate::handoff::build_handoff(
+            &store,
+            &origin.from_runtime,
+            origin.from_thread_id.as_deref(),
+            runtime,
+            Some(&started.external_id),
+            started.resumed,
+        );
+        (Some(origin.from_runtime), handoff.clone(), handoff)
+    } else if resume.is_some() && !started.resumed {
+        let handoff = crate::handoff::build_handoff(
+            &store,
+            runtime,
+            resume.as_deref(),
+            runtime,
+            Some(&started.external_id),
+            false,
+        );
+        (None, handoff.clone(), handoff)
+    } else {
+        let pending = crate::handoff::pending_handoff_for(&store, runtime, &started.external_id);
+        (None, None, pending)
+    };
+    let replay_on_start = config.switch_from.is_some();
     let session = Session {
         runtime: runtime.to_owned(),
         capabilities,
         backend,
         backend_events,
         store: Some(store),
+        path: path.clone(),
         mode: effective_mode,
         persist_initial_mode,
         requested_thinking: requested_thinking.unwrap_or(started.thinking),
@@ -306,6 +353,11 @@ pub async fn open_session(
         commands: Vec::new(),
         model_ref,
         persist_initial_model,
+        initial_switch,
+        initial_handoff,
+        pending_handoff,
+        in_flight_handoff: None,
+        replay_on_start,
         tracks_turn_end,
         turns: turn_state::TurnLog::new(ThreadId(id.clone()), config.epoch, events),
         last_turn: None,
@@ -315,6 +367,8 @@ pub async fn open_session(
         pending_turn_start: None,
         pending_steers: VecDeque::new(),
         approvals: Vec::new(),
+        active_subagents: HashSet::new(),
+        background_work: background_work.clone(),
         context,
         total,
         interrupt_at: None,
@@ -341,6 +395,7 @@ pub async fn open_session(
         path,
         cwd,
         end_snapshots,
+        background_work,
     })
 }
 
@@ -523,7 +578,7 @@ mod turn_state {
             self.emit(EventKind::Error { message });
         }
 
-        pub(super) fn emit_thread_started(&mut self, turns: Vec<Turn>) {
+        pub(super) fn emit_thread_started(&mut self, turns: Vec<Turn>, replay: bool) {
             self.turn_totals.clear();
             self.emit(EventKind::ThreadStarted {
                 thread: Thread {
@@ -531,7 +586,7 @@ mod turn_state {
                     epoch: self.epoch,
                     turns,
                 },
-                replay: false,
+                replay,
             });
         }
 
@@ -775,6 +830,7 @@ struct Session {
     backend: Box<dyn Backend>,
     backend_events: mpsc::Receiver<BackendEvent>,
     store: Option<SessionStore>,
+    path: PathBuf,
     mode: String,
     persist_initial_mode: bool,
     requested_thinking: ThinkingLevel,
@@ -783,6 +839,11 @@ struct Session {
     commands: Vec<CommandInfo>,
     model_ref: ModelRef,
     persist_initial_model: bool,
+    initial_switch: Option<String>,
+    initial_handoff: Option<RuntimeHandoff>,
+    pending_handoff: Option<RuntimeHandoff>,
+    in_flight_handoff: Option<RuntimeHandoff>,
+    replay_on_start: bool,
     tracks_turn_end: bool,
     turns: turn_state::TurnLog,
     last_turn: Option<TurnId>,
@@ -792,6 +853,8 @@ struct Session {
     pending_turn_start: Option<(u64, TurnId)>,
     pending_steers: VecDeque<PendingSteer>,
     approvals: Vec<(String, Option<TurnId>)>,
+    active_subagents: HashSet<String>,
+    background_work: Arc<AtomicBool>,
     context: Option<TokenUsage>,
     total: TokenUsage,
     interrupt_at: Option<Instant>,
@@ -909,11 +972,33 @@ impl Session {
         self.started.model.clone()
     }
 
+    fn sync_background_work(&self) {
+        let busy = !self.active_subagents.is_empty() || self.backend.has_background_work();
+        self.background_work.store(busy, Ordering::SeqCst);
+    }
+
     async fn persist_initial_entries(&mut self) -> Result<(), String> {
+        let switched = self.initial_switch.take();
+        if let Some(from_runtime) = switched {
+            self.append(tiechui_session::runtime_switch_entry(
+                &from_runtime,
+                &self.runtime,
+            ))
+            .await?;
+            let path = self.path.clone();
+            let runtime = self.runtime.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                tiechui_session::update_meta(&path, |meta| meta.runtime = Some(runtime))
+            })
+            .await;
+        }
         if self.resume.as_deref() != Some(self.started.external_id.as_str()) {
-            let kind = history::thread_entry(&self.started.external_id);
+            let kind = history::thread_entry(&self.runtime, &self.started.external_id);
             self.append(kind).await?;
             self.tracks_turn_end = true;
+        }
+        if let Some(handoff) = self.initial_handoff.take() {
+            self.append(history::handoff_entry(&handoff)).await?;
         }
         if std::mem::take(&mut self.persist_initial_model) {
             self.append(EntryKind::ModelChange {
@@ -933,7 +1018,8 @@ impl Session {
         self.persist_initial_entries().await?;
         let (turns, turn_usage) = history::turns_with_usage(self.store()?);
         self.last_turn = turns.last().map(|turn| turn.id.clone());
-        self.turns.emit_thread_started(turns);
+        let replay = std::mem::take(&mut self.replay_on_start);
+        self.turns.emit_thread_started(turns, replay);
         for entry in turn_usage {
             self.turns.emit_replayed_token_usage(
                 entry.turn_id,
@@ -1026,7 +1112,7 @@ impl Session {
 
     async fn ensure_turn_end_tracking(&mut self) -> Result<(), String> {
         if !self.tracks_turn_end {
-            let kind = history::thread_entry(&self.started.external_id);
+            let kind = history::thread_entry(&self.runtime, &self.started.external_id);
             self.append(kind).await?;
             self.tracks_turn_end = true;
         }
@@ -1090,11 +1176,30 @@ impl Session {
             self.publish_queue();
         }
         self.interrupt_at = None;
-        match self.backend.start_turn(&starting.content).await {
-            Ok(TurnStart::Started) => self.pending_turn_start = None,
-            Ok(TurnStart::Pending(id)) => self.pending_turn_start = Some((id, turn_id)),
+        let handoff = self
+            .pending_handoff
+            .as_ref()
+            .filter(|h| !h.text.is_empty())
+            .cloned();
+        let handoff_text = handoff.as_ref().map(|h| h.text.as_str());
+        match self
+            .backend
+            .start_turn_with_handoff(&starting.content, handoff_text)
+            .await
+        {
+            Ok(TurnStart::Started) => {
+                self.pending_turn_start = None;
+                self.pending_handoff = None;
+                self.in_flight_handoff = None;
+            }
+            Ok(TurnStart::Pending(id)) => {
+                self.pending_turn_start = Some((id, turn_id));
+                self.pending_handoff = None;
+                self.in_flight_handoff = handoff;
+            }
             Err(error) => {
                 self.pending_turn_start = None;
+                self.in_flight_handoff = None;
                 self.turns.emit_error(error.clone());
                 self.complete(TurnStatus::Failed, Some(error)).await;
                 self.drain_queue().await?;
@@ -1175,6 +1280,7 @@ impl Session {
             self.interrupt_at = None;
         }
         self.pending_turn_start = None;
+        self.in_flight_handoff = None;
         if let Some(closing) = self.turns.begin_close(status, error) {
             self.last_turn = Some(closing.turn_id().clone());
             let entry = history::turn_end_entry(
@@ -1195,6 +1301,7 @@ impl Session {
         } else {
             self.turns.set_submission(None);
         }
+        self.sync_background_work();
     }
 
     async fn drain_queue(&mut self) -> Result<(), String> {
@@ -1661,6 +1768,9 @@ impl Session {
             });
         if matches {
             self.pending_turn_start = None;
+            if let Some(handoff) = self.in_flight_handoff.take() {
+                self.pending_handoff = Some(handoff);
+            }
             self.turns.emit_error(error.clone());
             self.requeue_pending_steers();
             self.complete(TurnStatus::Failed, Some(error)).await;
@@ -1670,6 +1780,7 @@ impl Session {
     }
 
     async fn handle_idle(&mut self) -> Result<(), String> {
+        self.sync_background_work();
         let status = if self.interrupt_at.is_some() {
             TurnStatus::Interrupted
         } else {
@@ -1757,6 +1868,15 @@ impl Session {
     }
 
     async fn subagent(&mut self, update: crate::backend::SubagentUpdate) -> Result<(), String> {
+        match update.state {
+            SubagentState::Running | SubagentState::Waiting => {
+                self.active_subagents.insert(update.agent_id.clone());
+            }
+            SubagentState::Completed | SubagentState::Failed | SubagentState::Interrupted => {
+                self.active_subagents.remove(&update.agent_id);
+            }
+        }
+        self.sync_background_work();
         self.ensure_turn(DerivedReason::Subagent).await?;
         let status = SubagentStatus {
             id: SubagentStatus::item_id(&update.agent_id),

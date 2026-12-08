@@ -34,6 +34,20 @@ pub struct Summary {
     /// Every user and assistant text, for search.
     pub text: String,
     pub meta: Meta,
+    /// Latest `runtime.switch` target scanned from the session file, if any.
+    pub switched_runtime: Option<String>,
+}
+
+impl Summary {
+    /// Effective current runtime: `.meta.json` override, else latest `runtime.switch`, else header.
+    pub fn effective_runtime(&self) -> Option<&str> {
+        self.meta
+            .runtime
+            .as_deref()
+            .or(self.switched_runtime.as_deref())
+            .or(self.header.runtime.as_deref())
+            .filter(|value| !value.is_empty())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -95,6 +109,7 @@ struct CachedSummary {
     modified: u64,
     first_message: String,
     text: Option<Arc<str>>,
+    switched_runtime: Option<String>,
 }
 
 struct CachedEntry {
@@ -119,6 +134,7 @@ fn entry_approx_bytes(path: &Path, summary: Option<&CachedSummary>) -> usize {
     base + summary.header.id.len()
         + summary.header.cwd.as_os_str().len()
         + summary.header.runtime.as_deref().map_or(0, str::len)
+        + summary.switched_runtime.as_deref().map_or(0, str::len)
         + summary.first_message.len()
         + summary.text.as_deref().map_or(0, str::len)
 }
@@ -492,6 +508,7 @@ fn summary_cached(
         first_message: cached.first_message.clone(),
         text,
         meta: crate::meta(canonical_path)?,
+        switched_runtime: cached.switched_runtime.clone(),
     }))
 }
 
@@ -621,6 +638,57 @@ impl<'de> Deserialize<'de> for ScanMessage {
     }
 }
 
+struct SwitchTargetOnly(Option<String>);
+
+impl<'de> Deserialize<'de> for SwitchTargetOnly {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct TargetVisitor;
+        impl<'de> Visitor<'de> for TargetVisitor {
+            type Value = SwitchTargetOnly;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(SwitchTargetOnly(None))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(SwitchTargetOnly(None))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(SwitchTargetOnly(None))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(SwitchTargetOnly(None))
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(SwitchTargetOnly(None))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(SwitchTargetOnly(None))
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(SwitchTargetOnly(None))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(SwitchTargetOnly(None))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut to = None;
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    if key == "to" {
+                        to = map.next_value::<Option<String>>()?;
+                    } else {
+                        let _ = map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(SwitchTargetOnly(to))
+            }
+        }
+        deserializer.deserialize_any(TargetVisitor)
+    }
+}
+
 #[derive(Deserialize)]
 struct ScanLine {
     id: String,
@@ -628,6 +696,10 @@ struct ScanLine {
     parent_id: Option<String>,
     timestamp: u64,
     kind: String,
+    #[serde(default)]
+    custom_kind: Option<String>,
+    #[serde(default)]
+    data: Option<SwitchTargetOnly>,
     #[serde(default)]
     message: Option<ScanMessage>,
     #[serde(default)]
@@ -641,6 +713,7 @@ struct SummaryAccumulator {
     modified: Option<u64>,
     first_message: Option<String>,
     text: String,
+    switched_runtime: Option<String>,
     seen_ids: HashSet<String>,
 }
 
@@ -651,6 +724,7 @@ impl SummaryAccumulator {
             modified: None,
             first_message: None,
             text: String::new(),
+            switched_runtime: None,
             seen_ids: HashSet::new(),
         }
     }
@@ -672,6 +746,18 @@ impl SummaryAccumulator {
     fn apply(&mut self, header_id: &str, entry: ScanLine) -> Result<(), &'static str> {
         validate_scan_line(header_id, &self.seen_ids, &entry)?;
         self.seen_ids.insert(entry.id);
+        if entry.kind == "custom"
+            && entry.custom_kind.as_deref() == Some(crate::RUNTIME_SWITCH_ENTRY)
+        {
+            if let Some(to) = entry
+                .data
+                .and_then(|d| d.0)
+                .filter(|value| !value.is_empty())
+            {
+                self.switched_runtime = Some(to);
+            }
+            return Ok(());
+        }
         if entry.kind != "message" {
             return Ok(());
         }
@@ -795,6 +881,7 @@ fn scan_summary_file(
         modified,
         first_message: acc.first_message.unwrap_or_default(),
         text: include_text.then(|| Arc::<str>::from(acc.text)),
+        switched_runtime: acc.switched_runtime,
     });
     Ok((summary, final_stamp))
 }
@@ -945,6 +1032,7 @@ mod tests {
             modified: 2,
             first_message: "hello".into(),
             text: Some(Arc::<str>::from("x".repeat(body_len))),
+            switched_runtime: None,
         })
     }
 

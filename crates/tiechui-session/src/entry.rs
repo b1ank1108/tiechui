@@ -6,6 +6,33 @@ use crate::SessionStore;
 
 pub const FORMAT_VERSION: u32 = 1;
 pub const PERMISSION_MODE_ENTRY: &str = "permissions.mode";
+pub const RUNTIME_SWITCH_ENTRY: &str = "runtime.switch";
+pub const RUNTIME_HANDOFF_ENTRY: &str = "runtime.handoff";
+
+pub fn runtime_switch_entry(from: &str, to: &str) -> EntryKind {
+    EntryKind::Custom {
+        kind: RUNTIME_SWITCH_ENTRY.into(),
+        data: serde_json::json!({ "from": from, "to": to }),
+    }
+}
+
+/// Active runtime on the current branch: the latest `runtime.switch` target, or the session header.
+pub fn stored_runtime(store: &SessionStore) -> Option<String> {
+    let leaf = store.current_leaf().unwrap_or(&store.header().id);
+    if let Ok(path) = store.path_to_root(leaf)
+        && let Some(switched) = path.into_iter().rev().find_map(|entry| match &entry.kind {
+            EntryKind::Custom { kind, data } if kind == RUNTIME_SWITCH_ENTRY => data
+                .get("to")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned),
+            _ => None,
+        })
+    {
+        return Some(switched);
+    }
+    store.header().runtime.clone()
+}
 
 pub fn normalize_permission_mode(raw: &str) -> Option<&'static str> {
     match raw.trim() {

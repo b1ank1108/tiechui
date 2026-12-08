@@ -514,6 +514,8 @@ head: string | null, upstream: string | null, ahead: number, behind: number, ope
  */
 conflicts: Array<string>, };
 
+export type HandoffStrategy = "full_thread_summary" | "delta_since_target_last_seen";
+
 export type HookApproveParams = { cwd: string | null, 
 /**
  * Handlers to approve as they are now; others and ones not awaiting approval are left alone.
@@ -722,7 +724,7 @@ export type Op = { "kind": "compact", instructions: string | null, } | { "kind":
 /**
  * Client-generated id echoed into this input's user message and queue entry.
  */
-client_id?: string, } | { "kind": "interrupt", turn_id: TurnId, } | { "kind": "set_model", provider: string, model: string, } | { "kind": "set_thinking", level: ThinkingLevel, } | { "kind": "branch", entry_id: string, } | { "kind": "reload" } | { "kind": "approval_response", approval_id: ApprovalId, turn_id?: TurnId | null, decision: ApprovalDecision, } | { "kind": "retract", submission_ids: Array<SubmissionId>, } | { "kind": "run_command", name: string, arguments: string, } | { "kind": "run_shell", command: string, };
+client_id?: string, } | { "kind": "interrupt", turn_id: TurnId, } | { "kind": "set_model", provider: string, model: string, } | { "kind": "set_thinking", level: ThinkingLevel, } | { "kind": "branch", entry_id: string, } | { "kind": "reload" } | { "kind": "approval_response", approval_id: ApprovalId, turn_id?: TurnId | null, decision: ApprovalDecision, } | { "kind": "retract", submission_ids: Array<SubmissionId>, } | { "kind": "run_command", name: string, arguments: string, } | { "kind": "run_shell", command: string, } | { "kind": "switch_runtime", runtime: string, model?: string, };
 
 export type Params = Array<JsonValue> | { [key in string]: JsonValue };
 
@@ -964,7 +966,13 @@ model: boolean,
 /**
  * `Op::RunShell`: the user's own shell command kept in the model context.
  */
-shell: boolean, };
+shell: boolean, 
+/**
+ * `Op::SwitchRuntime`: mid-session cross-runtime switching with context handoff.
+ */
+handoff: boolean, };
+
+export type RuntimeHandoff = { id: ItemId, from_runtime: string, to_runtime: string, from_thread_id?: string, to_thread_id?: string, strategy: HandoffStrategy, covered_turns: number, first_entry_id?: string, last_entry_id?: string, omitted_items: number, text: string, };
 
 export type RuntimeInfo = { id: string, label: string, available: boolean, version?: string, 
 /**

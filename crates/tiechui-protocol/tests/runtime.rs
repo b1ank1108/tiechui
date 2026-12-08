@@ -10,6 +10,10 @@ fn native_capabilities_allow_every_gated_entry() {
         Op::RunShell {
             command: "ls".into(),
         },
+        Op::SwitchRuntime {
+            runtime: "codex".into(),
+            model: None,
+        },
     ] {
         assert_eq!(native.unsupported_op(&op), None);
     }
@@ -42,6 +46,13 @@ fn a_runtime_lacking_a_capability_refuses_exactly_its_entries() {
             level: ThinkingLevel::High
         }),
         Some("set_thinking")
+    );
+    assert_eq!(
+        caps.unsupported_op(&Op::SwitchRuntime {
+            runtime: "codex".into(),
+            model: None
+        }),
+        Some("switch_runtime")
     );
     assert_eq!(caps.unsupported_op(&Op::Reload), None);
     assert_eq!(
@@ -184,6 +195,26 @@ fn subagent_and_derived_turn_items_are_custom_items_that_round_trip() {
             "derived_from": "t0", "reason": "subagent"})
     );
     assert!(DerivedTurnMarker::from_item(&marker).is_some());
+
+    let handoff = RuntimeHandoff {
+        id: ItemId("h1".into()),
+        from_runtime: "chui".into(),
+        to_runtime: "codex".into(),
+        from_thread_id: None,
+        to_thread_id: Some("ext-1".into()),
+        strategy: HandoffStrategy::FullThreadSummary,
+        covered_turns: 2,
+        first_entry_id: Some("e1".into()),
+        last_entry_id: Some("e4".into()),
+        omitted_items: 1,
+        text: "handoff body".into(),
+    };
+    let item = handoff.clone().into_item();
+    let wire = serde_json::to_value(&item).unwrap();
+    assert_eq!(wire["kind"], HANDOFF_KIND);
+    assert_eq!(wire["strategy"], "full_thread_summary");
+    assert_eq!(wire["covered_turns"], 2);
+    assert_eq!(RuntimeHandoff::from_item(&item), Some(handoff));
 }
 
 #[test]

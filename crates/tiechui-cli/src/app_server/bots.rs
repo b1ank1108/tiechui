@@ -914,11 +914,11 @@ fn summary_from_persisted(
     summary: Summary,
     live_map: &HashMap<ThreadId, LiveState>,
 ) -> SessionSummary {
-    let thread_id = ThreadId(summary.header.id);
     let runtime = summary
-        .header
-        .runtime
+        .effective_runtime()
+        .map(str::to_owned)
         .unwrap_or_else(|| DEFAULT_RUNTIME.into());
+    let thread_id = ThreadId(summary.header.id);
     SessionSummary {
         live: live_map.get(&thread_id).copied(),
         thread_id,
@@ -948,9 +948,9 @@ fn summary_from_header_file(
     let store = SessionStore::open_read_only(path, cancel).ok()?;
     let meta = tiechui_session::meta(path).ok().unwrap_or_default();
     let header = store.header();
-    let runtime = header
+    let runtime = meta
         .runtime
-        .clone()
+        .or_else(|| tiechui_session::stored_runtime(&store))
         .unwrap_or_else(|| DEFAULT_RUNTIME.into());
     Some(SessionSummary {
         thread_id: ThreadId(header.id.clone()),

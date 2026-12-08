@@ -12,6 +12,7 @@ mod claude;
 mod codex;
 #[cfg(feature = "fake-runtime")]
 pub mod fake;
+pub mod handoff;
 mod history;
 mod process;
 mod registry;
@@ -27,14 +28,18 @@ pub use backend::{
 };
 pub use claude::ClaudeDriver;
 pub use codex::CodexDriver;
-pub use history::{DERIVED_ENTRY, ITEM_ENTRY, THREAD_ENTRY, external_id, item_id, turns};
+pub use history::{
+    DERIVED_ENTRY, ITEM_ENTRY, THREAD_ENTRY, external_id, external_id_for, handoff_entry, item_id,
+    turns,
+};
 pub use process::{DeltaCoalescer, Frame, FrameReader, MAX_FRAME, Process};
 pub use registry::{
     Driver, Launch, PROBE_TIMEOUT, Probe, Registry, at_least, capabilities_of, parse_version,
     probe_binary, resolve_in_path,
 };
 pub use session::{
-    EnvHook, INTERRUPT_WINDOW, Open, Opened, SessionConfig, SnapshotWaiter, open_session,
+    EnvHook, INTERRUPT_WINDOW, Open, Opened, SessionConfig, SnapshotWaiter, SwitchOrigin,
+    open_session,
 };
 
 /// A tool result's `output` in the shape native tools use, so every client renders it alike.

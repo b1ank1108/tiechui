@@ -20,7 +20,8 @@ pub use browse::{
 };
 pub use entry::{
     Entry, EntryKind, FORMAT_VERSION, Header, ModelRef, PERMISSION_MODE_ENTRY,
-    normalize_permission_mode, permission_mode_entry, stored_permission_mode,
+    RUNTIME_HANDOFF_ENTRY, RUNTIME_SWITCH_ENTRY, normalize_permission_mode, permission_mode_entry,
+    runtime_switch_entry, stored_permission_mode, stored_runtime,
 };
 pub use meta::{Meta, meta, save_meta, set_initial_title, trash, update_meta};
 pub use relocate::{SessionRelocateReport, relocate_sessions, rewrite_session_file_path};

@@ -297,6 +297,13 @@ pub enum Op {
     RunShell {
         command: String,
     },
+    /// Switch the session's active agent runtime mid-conversation with context handoff.
+    SwitchRuntime {
+        runtime: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "typescript", ts(optional))]
+        model: Option<String>,
+    },
 }
 
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]

@@ -43,6 +43,57 @@ impl Projection {
         self.core.busy()
     }
 
+    pub(super) fn has_pending_approval(&self) -> bool {
+        self.core.has_pending_approval()
+    }
+
+    pub(super) fn has_active_subagent(&self) -> bool {
+        if let Some(data) = self.core.extension_data(tiechui_protocol::SUBAGENTS_EVENT)
+            && let Ok(view) =
+                serde_json::from_value::<tiechui_protocol::SubagentsView>(data.clone())
+            && view
+                .records
+                .iter()
+                .any(|record| record.tasks.iter().any(|task| task.state.active()))
+        {
+            return true;
+        }
+        let mut external_states: HashMap<String, tiechui_protocol::SubagentState> = HashMap::new();
+        for ev in self.core.snapshot() {
+            match &ev.event {
+                EventKind::ThreadStarted { thread, .. } => {
+                    for turn in &thread.turns {
+                        for item in &turn.items {
+                            if let Some(status) = tiechui_protocol::SubagentStatus::from_item(item)
+                            {
+                                external_states.insert(status.agent_id, status.state);
+                            }
+                        }
+                    }
+                }
+                EventKind::TurnStarted { turn } | EventKind::TurnCompleted { turn } => {
+                    for item in &turn.items {
+                        if let Some(status) = tiechui_protocol::SubagentStatus::from_item(item) {
+                            external_states.insert(status.agent_id, status.state);
+                        }
+                    }
+                }
+                EventKind::ItemStarted { item, .. } | EventKind::ItemCompleted { item, .. } => {
+                    if let Some(status) = tiechui_protocol::SubagentStatus::from_item(item) {
+                        external_states.insert(status.agent_id, status.state);
+                    }
+                }
+                _ => {}
+            }
+        }
+        external_states.values().any(|state| {
+            matches!(
+                state,
+                tiechui_protocol::SubagentState::Running | tiechui_protocol::SubagentState::Waiting
+            )
+        })
+    }
+
     pub(super) fn side_busy(&self) -> bool {
         self.core.side_busy()
     }

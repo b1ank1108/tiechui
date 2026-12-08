@@ -243,12 +243,19 @@ struct Live {
     clients: Mutex<SessionClients>,
     input_sync: tokio::sync::Mutex<()>,
     end_snapshots: Option<tiechui_runtime::SnapshotWaiter>,
+    background_work: Option<Arc<AtomicBool>>,
     bot_lease: Mutex<Option<Arc<dyn crate::bot::BotCredentialHandle>>>,
     task_lease: Mutex<Option<Arc<dyn crate::task_cli::TaskCredentialHandle>>>,
     mcp_hot: Option<crate::prepare::McpHotReload>,
 }
 
 impl Live {
+    fn has_background_work(&self) -> bool {
+        self.background_work
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::SeqCst))
+    }
+
     fn revoke_bot_credential(&self) {
         if let Some(lease) = lock(&self.bot_lease).take() {
             lease.revoke();
@@ -302,6 +309,7 @@ impl Live {
             clients: Mutex::default(),
             input_sync: tokio::sync::Mutex::new(()),
             end_snapshots: None,
+            background_work: None,
             bot_lease: Mutex::new(None),
             task_lease: Mutex::new(None),
             mcp_hot: None,
@@ -317,6 +325,7 @@ struct Attached {
     runtime: String,
     capabilities: RuntimeCapabilities,
     end_snapshots: Option<tiechui_runtime::SnapshotWaiter>,
+    background_work: Option<Arc<AtomicBool>>,
     bot_lease: Option<Arc<dyn crate::bot::BotCredentialHandle>>,
     task_lease: Option<Arc<dyn crate::task_cli::TaskCredentialHandle>>,
     mcp_hot: Option<crate::prepare::McpHotReload>,
@@ -1749,18 +1758,20 @@ impl Server {
         }
         let home = self.home.clone();
         let cwd = PathBuf::from(&params.cwd);
-        let live_entries: Vec<(ThreadId, PathBuf, PathBuf, LiveState)> = lock(&self.sessions)
-            .iter()
-            .filter(|(_, live)| !live.shutdown.is_cancelled())
-            .map(|(tid, live)| {
-                (
-                    tid.clone(),
-                    live.path.clone(),
-                    live.cwd.clone(),
-                    lock(&live.projection).state(),
-                )
-            })
-            .collect();
+        let live_entries: Vec<(ThreadId, PathBuf, PathBuf, LiveState, String)> =
+            lock(&self.sessions)
+                .iter()
+                .filter(|(_, live)| !live.shutdown.is_cancelled())
+                .map(|(tid, live)| {
+                    (
+                        tid.clone(),
+                        live.path.clone(),
+                        live.cwd.clone(),
+                        lock(&live.projection).state(),
+                        live.runtime.clone(),
+                    )
+                })
+                .collect();
         let listed = blocking(move |cancel| {
             let mut cwds = vec![cwd.clone()];
             #[cfg(feature = "workspace")]
@@ -1769,9 +1780,9 @@ impl Server {
                     .into_iter()
                     .filter(|p| !tiechui_workspace::is_under_bots_root(&home, p)),
             );
-            let live_map: HashMap<ThreadId, LiveState> = live_entries
+            let live_map: HashMap<ThreadId, (LiveState, String)> = live_entries
                 .iter()
-                .map(|(tid, _, _, st)| (tid.clone(), *st))
+                .map(|(tid, _, _, st, rt)| (tid.clone(), (*st, rt.clone())))
                 .collect();
             let (summaries, _) = tiechui_session::summaries_in_without_text(&home, &cwds, cancel)
                 .map_err(|e| e.to_string())?;
@@ -2135,6 +2146,7 @@ impl Server {
             runtime: tiechui_protocol::DEFAULT_RUNTIME.into(),
             capabilities: RuntimeCapabilities::native(),
             end_snapshots: None,
+            background_work: None,
             bot_lease,
             task_lease: None,
             mcp_hot,
@@ -2194,6 +2206,21 @@ impl Server {
         projection: Option<Arc<Mutex<Projection>>>,
         holder: AttachHolder,
     ) -> Result<(ThreadId, Arc<Live>), rpc::Error> {
+        self.start_external_with_switch(runtime, open, params, None, epoch, projection, holder)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn start_external_with_switch(
+        self: &Arc<Self>,
+        runtime: &str,
+        open: ExternalOpen,
+        params: SessionConfigParams,
+        switch_from: Option<tiechui_runtime::SwitchOrigin>,
+        epoch: SessionEpoch,
+        projection: Option<Arc<Mutex<Projection>>>,
+        holder: AttachHolder,
+    ) -> Result<(ThreadId, Arc<Live>), rpc::Error> {
         let _opening_guard = match &open {
             ExternalOpen::Path(path) => Some(self.retention_coordinator.begin_open(path.clone())),
             _ => None,
@@ -2210,6 +2237,7 @@ impl Server {
         config.model = params.model;
         config.thinking = params.thinking;
         config.mode = params.mode;
+        config.switch_from = switch_from;
         let bot_lease_slot = self.configure_external_bot_env(&mut config);
         let task_lease_slot = self.configure_external_task_env(&mut config, runtime);
         let capabilities = driver.capabilities();
@@ -2225,6 +2253,7 @@ impl Server {
             runtime: runtime.to_owned(),
             capabilities,
             end_snapshots: Some(opened.end_snapshots),
+            background_work: Some(opened.background_work),
             bot_lease: lock(&bot_lease_slot).take(),
             task_lease: lock(&task_lease_slot).take(),
             mcp_hot: None,
@@ -2275,6 +2304,7 @@ impl Server {
             runtime,
             capabilities,
             end_snapshots,
+            background_work,
             bot_lease,
             task_lease,
             mcp_hot,
@@ -2299,6 +2329,7 @@ impl Server {
             clients: Mutex::default(),
             input_sync: tokio::sync::Mutex::new(()),
             end_snapshots,
+            background_work,
             bot_lease: Mutex::new(bot_lease),
             task_lease: Mutex::new(task_lease),
             mcp_hot,
@@ -2488,7 +2519,7 @@ impl Server {
     }
 
     async fn submit_from_client(
-        &self,
+        self: &Arc<Self>,
         client_id: u64,
         inbound_seq: u64,
         thread: &ThreadId,
@@ -2499,7 +2530,268 @@ impl Server {
                 .set_client_input_state(client_id, inbound_seq, thread, blocked)
                 .await;
         }
+        if let Op::SwitchRuntime { runtime, model } = op {
+            return self.switch_runtime(client_id, thread, runtime, model).await;
+        }
         self.submit(thread, op).await
+    }
+
+    async fn switch_runtime(
+        self: &Arc<Self>,
+        client_id: u64,
+        thread: &ThreadId,
+        target: String,
+        model: Option<String>,
+    ) -> Result<SubmitResult, rpc::Error> {
+        let target = if target.trim().is_empty() {
+            tiechui_protocol::DEFAULT_RUNTIME.to_owned()
+        } else {
+            target.trim().to_owned()
+        };
+        let target_caps = self
+            .runtimes
+            .capabilities(&target)
+            .ok_or_else(|| invalid(format!("unknown runtime {target}")))?;
+        if !target_caps.handoff {
+            return Err(unsupported(&target, "switch_runtime"));
+        }
+
+        let guard = self.reloading.lock().await;
+        let live = self.live(thread)?;
+        if !live.capabilities.handoff {
+            return Err(unsupported(&live.runtime, "switch_runtime"));
+        }
+        check_switch_safety(&live)?;
+
+        if target == live.runtime {
+            drop(guard);
+            if let Some(model) = model
+                && live.capabilities.model
+            {
+                let parsed = crate::exec::parse_model(&model).map_err(|(_, m)| invalid(m))?;
+                return self
+                    .submit(
+                        thread,
+                        Op::SetModel {
+                            provider: parsed.provider,
+                            model: parsed.model.0,
+                        },
+                    )
+                    .await;
+            }
+            let id = SubmissionId(format!("app-{}", self.next.fetch_add(1, Ordering::Relaxed)));
+            return Ok(SubmitResult { submission_id: id });
+        }
+
+        if target != tiechui_protocol::DEFAULT_RUNTIME {
+            let driver = self
+                .runtimes
+                .driver(&target)
+                .ok_or_else(|| invalid(format!("unknown runtime {target}")))?
+                .clone();
+            let probe = driver.probe(self.runtimes.launch()).await;
+            if !probe.available {
+                return Err(internal(
+                    probe
+                        .reason
+                        .unwrap_or_else(|| format!("runtime {target} is not available")),
+                ));
+            }
+        }
+
+        if let Some(waiter) = &live.end_snapshots {
+            waiter.wait().await;
+        }
+        let from_runtime = live.runtime.clone();
+        let path = live.path.clone();
+        let projection = live.projection.clone();
+        let epoch = SessionEpoch(lock(&projection).epoch().0 + 1);
+        let carried = lock(&live.clients).carry_over();
+        let _switch_guard = self.retention_coordinator.begin_open(path.clone());
+        self.force_close(thread).await;
+
+        let started = self
+            .start_switched_runtime(
+                &from_runtime,
+                &target,
+                &path,
+                model,
+                epoch,
+                projection.clone(),
+                client_id,
+            )
+            .await;
+
+        let reloaded = match started {
+            Ok(reloaded) => reloaded,
+            Err(error) => {
+                // Best-effort restore of the previous runtime so the session stays open.
+                let restore_epoch = SessionEpoch(epoch.0 + 1);
+                if let Ok((_, restored)) = self
+                    .start(
+                        Options::default(),
+                        Open::Path(path.clone()),
+                        restore_epoch,
+                        Some(projection),
+                        AttachHolder::Reload(Some(client_id)),
+                    )
+                    .await
+                {
+                    let _ =
+                        self.merge_reloaded_clients(thread, &restored, carried, Some(client_id));
+                }
+                return Err(error);
+            }
+        };
+
+        drop(_switch_guard);
+        let (should_close, needs_block_sync) =
+            self.merge_reloaded_clients(thread, &reloaded, carried, Some(client_id));
+        drop(guard);
+        if should_close {
+            shutdown_live(reloaded).await;
+            return Err(internal("session ended"));
+        }
+        if needs_block_sync {
+            let _ = self.sync_input_state(thread, &reloaded).await;
+        }
+        let seq = lock(&reloaded.projection).seq;
+        self.notify(
+            "session/resync",
+            SessionResync {
+                thread_id: thread.clone(),
+                seq,
+                dropped: 0,
+            },
+        );
+        self.notify("sessions/changed", Value::Null);
+        let id = SubmissionId(format!("app-{}", self.next.fetch_add(1, Ordering::Relaxed)));
+        Ok(SubmitResult { submission_id: id })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn start_switched_runtime(
+        self: &Arc<Self>,
+        from_runtime: &str,
+        target: &str,
+        path: &Path,
+        model: Option<String>,
+        epoch: SessionEpoch,
+        projection: Arc<Mutex<Projection>>,
+        client_id: u64,
+    ) -> Result<Arc<Live>, rpc::Error> {
+        let holder = AttachHolder::Reload(Some(client_id));
+        if target == tiechui_protocol::DEFAULT_RUNTIME {
+            let path_buf = path.to_path_buf();
+            let from_rt = from_runtime.to_owned();
+            blocking(move |cancel| {
+                let mut store = SessionStore::open(&path_buf, cancel).map_err(|e| e.to_string())?;
+                let from_thread_id = (from_rt != tiechui_protocol::DEFAULT_RUNTIME)
+                    .then(|| tiechui_runtime::external_id_for(&store, &from_rt))
+                    .flatten();
+                let handoff = tiechui_runtime::handoff::build_handoff(
+                    &store,
+                    &from_rt,
+                    from_thread_id.as_deref(),
+                    tiechui_protocol::DEFAULT_RUNTIME,
+                    None,
+                    true,
+                );
+                store
+                    .append(
+                        tiechui_session::runtime_switch_entry(
+                            &from_rt,
+                            tiechui_protocol::DEFAULT_RUNTIME,
+                        ),
+                        cancel,
+                    )
+                    .map_err(|e| e.to_string())?;
+                if let Some(handoff) = handoff {
+                    store
+                        .append(tiechui_runtime::handoff_entry(&handoff), cancel)
+                        .map_err(|e| e.to_string())?;
+                }
+                tiechui_session::update_meta(&path_buf, |meta| {
+                    meta.runtime = Some(tiechui_protocol::DEFAULT_RUNTIME.into());
+                })
+                .map_err(|e| e.to_string())?;
+                Ok(())
+            })
+            .await?;
+            let options = Options {
+                model,
+                ..Default::default()
+            };
+            match self
+                .start(
+                    options,
+                    Open::Path(path.to_path_buf()),
+                    epoch,
+                    Some(projection),
+                    holder,
+                )
+                .await
+            {
+                Ok((_, live)) => Ok(live),
+                Err(error) => {
+                    let path_buf = path.to_path_buf();
+                    let from_rt = from_runtime.to_owned();
+                    let _ = blocking(move |cancel| {
+                        let mut store =
+                            SessionStore::open(&path_buf, cancel).map_err(|e| e.to_string())?;
+                        store
+                            .append(
+                                tiechui_session::runtime_switch_entry(
+                                    tiechui_protocol::DEFAULT_RUNTIME,
+                                    &from_rt,
+                                ),
+                                cancel,
+                            )
+                            .map_err(|e| e.to_string())?;
+                        tiechui_session::update_meta(&path_buf, |meta| {
+                            meta.runtime = Some(from_rt);
+                        })
+                        .map_err(|e| e.to_string())?;
+                        Ok(())
+                    })
+                    .await;
+                    Err(error)
+                }
+            }
+        } else {
+            let path_buf = path.to_path_buf();
+            let from_rt = from_runtime.to_owned();
+            let from_thread_id = blocking(move |cancel| {
+                if from_rt == tiechui_protocol::DEFAULT_RUNTIME {
+                    return Ok(None);
+                }
+                let store =
+                    SessionStore::open_read_only(&path_buf, cancel).map_err(|e| e.to_string())?;
+                Ok(tiechui_runtime::external_id_for(&store, &from_rt))
+            })
+            .await?;
+            let origin = tiechui_runtime::SwitchOrigin {
+                from_runtime: from_runtime.to_owned(),
+                from_thread_id,
+            };
+            let params = SessionConfigParams {
+                model,
+                thinking: None,
+                mode: None,
+            };
+            let (_, live) = self
+                .start_external_with_switch(
+                    target,
+                    ExternalOpen::Path(path.to_path_buf()),
+                    params,
+                    Some(origin),
+                    epoch,
+                    Some(projection),
+                    holder,
+                )
+                .await?;
+            Ok(live)
+        }
     }
 
     async fn set_client_input_state(
@@ -3429,11 +3721,32 @@ impl Server {
     }
 }
 
+fn check_switch_safety(live: &Live) -> Result<(), rpc::Error> {
+    let projection = lock(&live.projection);
+    let (core_live, _) = live.state.resync();
+    if projection.has_pending_approval() || core_live.has_pending_approval() {
+        return Err(invalid("存在待决审批，无法切换运行时"));
+    }
+    if projection.state() == LiveState::Running || core_live.state() == LiveState::Running {
+        return Err(invalid("回合运行中，无法切换运行时"));
+    }
+    if projection.has_active_subagent() || live.has_background_work() {
+        return Err(invalid("后台子代理仍在运行，无法切换运行时"));
+    }
+    if projection.side_busy() || core_live.side_busy() {
+        return Err(invalid("旁路对话运行中，无法切换运行时"));
+    }
+    if projection.busy() || core_live.busy() {
+        return Err(invalid("当前会话忙，无法切换运行时"));
+    }
+    Ok(())
+}
+
 async fn stored_external_runtime(path: &Path) -> Result<Option<String>, rpc::Error> {
     let path = path.to_owned();
     let runtime = blocking(move |cancel| {
         SessionStore::open_read_only(&path, cancel)
-            .map(|store| store.header().runtime.clone())
+            .map(|store| tiechui_session::stored_runtime(&store))
             .map_err(|e| e.to_string())
     })
     .await?;
@@ -3770,7 +4083,7 @@ fn build_session_summary(parts: SummaryParts) -> SessionSummary {
 fn summary_from_persisted(
     home: &Path,
     s: tiechui_session::Summary,
-    live_map: &HashMap<ThreadId, LiveState>,
+    live_map: &HashMap<ThreadId, (LiveState, String)>,
     seen: &mut HashSet<ThreadId>,
 ) -> SessionSummary {
     #[cfg(feature = "workspace")]
@@ -3780,12 +4093,15 @@ fn summary_from_persisted(
         let _ = home;
         None
     };
+    let persisted_runtime = s.effective_runtime().map(str::to_owned);
     let thread_id = ThreadId(s.header.id);
-    let live = live_map.get(&thread_id).copied();
+    let live_info = live_map.get(&thread_id);
+    let live = live_info.map(|(state, _)| *state);
+    let runtime = live_info.map(|(_, rt)| rt.clone()).or(persisted_runtime);
     seen.insert(thread_id.clone());
     build_session_summary(SummaryParts {
         thread_id,
-        runtime: s.header.runtime,
+        runtime,
         live,
         path: s.path.display().to_string(),
         cwd: s.header.cwd.display().to_string(),
@@ -3818,9 +4134,9 @@ fn matches_exact_cwd_list(target: &Path, cwds: &[PathBuf]) -> bool {
 #[cfg(feature = "workspace")]
 fn unspoken_bot_worktree_summary(
     ctx: &UnspokenWorktreeCtx<'_>,
-    entry: &(ThreadId, PathBuf, PathBuf, LiveState),
+    entry: &(ThreadId, PathBuf, PathBuf, LiveState, String),
 ) -> Option<SessionSummary> {
-    let (tid, path, live_cwd, state) = entry;
+    let (tid, path, live_cwd, state, live_runtime) = entry;
     if ctx.seen.contains(tid)
         || tiechui_workspace::is_under_bots_root(ctx.home, live_cwd)
         || !matches_exact_cwd_list(live_cwd, ctx.cwds)
@@ -3837,7 +4153,7 @@ fn unspoken_bot_worktree_summary(
     let header = store.header();
     Some(build_session_summary(SummaryParts {
         thread_id: tid.clone(),
-        runtime: header.runtime.clone(),
+        runtime: Some(live_runtime.clone()),
         live: Some(*state),
         path: path.display().to_string(),
         cwd: header.cwd.display().to_string(),
@@ -3857,7 +4173,7 @@ fn unspoken_bot_worktree_summary(
 #[cfg(feature = "workspace")]
 fn append_unspoken_bot_worktree_sessions(
     ctx: &UnspokenWorktreeCtx<'_>,
-    live_entries: &[(ThreadId, PathBuf, PathBuf, LiveState)],
+    live_entries: &[(ThreadId, PathBuf, PathBuf, LiveState, String)],
     out: &mut Vec<SessionSummary>,
 ) {
     for entry in live_entries {
@@ -4137,6 +4453,7 @@ pub(super) mod tests {
             clients: Mutex::default(),
             input_sync: tokio::sync::Mutex::new(()),
             end_snapshots: None,
+            background_work: None,
             bot_lease: Mutex::new(None),
             task_lease: Mutex::new(None),
             mcp_hot: None,

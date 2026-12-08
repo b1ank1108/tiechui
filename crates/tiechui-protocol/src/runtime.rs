@@ -22,6 +22,8 @@ pub const SUBAGENT_STATUS_KIND: &str = "runtime.subagent_status";
 pub const DERIVED_TURN_KIND: &str = "runtime.derived_turn";
 /// `Item::Custom` kind of a batched background completion notification; payload `BackgroundNotification`.
 pub const NOTIFICATION_KIND: &str = "runtime.notification";
+/// `Item::Custom` kind of a cross-runtime handoff divider; payload `RuntimeHandoff`.
+pub const HANDOFF_KIND: &str = "runtime.handoff";
 
 /// The `Op::RunCommand` name that switches the permission mode.
 pub const PERMISSIONS_COMMAND: &str = "permissions";
@@ -65,6 +67,9 @@ pub struct RuntimeCapabilities {
     pub model: bool,
     /// `Op::RunShell`: the user's own shell command kept in the model context.
     pub shell: bool,
+    /// `Op::SwitchRuntime`: mid-session cross-runtime switching with context handoff.
+    #[serde(default)]
+    pub handoff: bool,
 }
 
 /// A capability that gates entries.
@@ -81,10 +86,11 @@ pub enum Feature {
     Thinking,
     Model,
     Shell,
+    Handoff,
 }
 
 /// The ops `RuntimeCapabilities` gates, by the name `RuntimeUnsupported::feature` reports.
-pub const GATED_OPS: [(&str, Feature); 9] = [
+pub const GATED_OPS: [(&str, Feature); 10] = [
     ("branch", Feature::Branch),
     ("retry", Feature::Retry),
     ("compact", Feature::Compact),
@@ -94,6 +100,7 @@ pub const GATED_OPS: [(&str, Feature); 9] = [
     ("set_thinking", Feature::Thinking),
     ("set_model", Feature::Model),
     ("run_shell", Feature::Shell),
+    ("switch_runtime", Feature::Handoff),
 ];
 
 fn gated_op_name(op: &Op) -> Option<&'static str> {
@@ -107,6 +114,7 @@ fn gated_op_name(op: &Op) -> Option<&'static str> {
         Op::SetThinking { .. } => "set_thinking",
         Op::SetModel { .. } => "set_model",
         Op::RunShell { .. } => "run_shell",
+        Op::SwitchRuntime { .. } => "switch_runtime",
         _ => return None,
     })
 }
@@ -127,6 +135,7 @@ impl RuntimeCapabilities {
             thinking: true,
             model: true,
             shell: true,
+            handoff: true,
         }
     }
 
@@ -145,6 +154,7 @@ impl RuntimeCapabilities {
             thinking: false,
             model: false,
             shell: false,
+            handoff: false,
         }
     }
 
@@ -161,6 +171,7 @@ impl RuntimeCapabilities {
             Feature::Thinking => self.thinking,
             Feature::Model => self.model,
             Feature::Shell => self.shell,
+            Feature::Handoff => self.handoff,
         }
     }
 
@@ -371,6 +382,41 @@ pub struct BackgroundNotification {
     pub notifications: Vec<NotificationItem>,
 }
 
+/// How a cross-runtime handoff selects prior conversation turns.
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum HandoffStrategy {
+    FullThreadSummary,
+    DeltaSinceTargetLastSeen,
+}
+
+/// Typed `Item::Custom` payload (`kind: "runtime.handoff"`) recorded at each runtime switch.
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RuntimeHandoff {
+    pub id: ItemId,
+    pub from_runtime: String,
+    pub to_runtime: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub from_thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub to_thread_id: Option<String>,
+    pub strategy: HandoffStrategy,
+    pub covered_turns: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub first_entry_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub last_entry_id: Option<String>,
+    #[serde(default)]
+    pub omitted_items: u32,
+    pub text: String,
+}
+
 fn custom<T: Serialize>(kind: &str, payload: &T) -> crate::Item {
     let mut map = match serde_json::to_value(payload) {
         Ok(Value::Object(map)) => map,
@@ -429,5 +475,15 @@ impl BackgroundNotification {
 
     pub fn from_item(item: &crate::Item) -> Option<Self> {
         payload_of(item, NOTIFICATION_KIND)
+    }
+}
+
+impl RuntimeHandoff {
+    pub fn into_item(self) -> crate::Item {
+        custom(HANDOFF_KIND, &self)
+    }
+
+    pub fn from_item(item: &crate::Item) -> Option<Self> {
+        payload_of(item, HANDOFF_KIND)
     }
 }

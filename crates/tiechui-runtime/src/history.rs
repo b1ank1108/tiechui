@@ -9,11 +9,14 @@
 //! - `runtime.item` entry: an item messages cannot express (a sub-agent's item or status);
 //! - `runtime.derived_turn` entry: opens a derived turn.
 
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tiechui_model::{Content, Message, ReasoningLevel, Role, Usage};
 use tiechui_protocol::{
-    DerivedReason, DerivedTurnMarker, InputContent, InputDelivery, Item, ItemId, KnownItem,
+    BackgroundNotification, DEFAULT_RUNTIME, DerivedReason, DerivedTurnMarker, HANDOFF_KIND,
+    InputContent, InputDelivery, Item, ItemId, KnownItem, NotificationItem, RuntimeHandoff,
     ThinkingLevel, TokenUsage, Turn, TurnId, TurnStatus,
 };
 use tiechui_session::{Entry, EntryKind, SessionStore};
@@ -22,9 +25,14 @@ pub const THREAD_ENTRY: &str = "runtime.thread";
 pub const ITEM_ENTRY: &str = "runtime.item";
 pub const DERIVED_ENTRY: &str = "runtime.derived_turn";
 pub const TURN_END_ENTRY: &str = "runtime.turn_end";
+const NOTIFICATION_END_ENTRY: &str = "runtime.notification_end";
+const NOTIFICATION_RETRY_ENTRY: &str = "runtime.notification_retry";
+const TURN_RETRY_ENTRY: &str = "runtime.turn_retry";
 
 #[derive(Serialize, Deserialize)]
 struct ThreadData {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    runtime: Option<String>,
     id: String,
     #[serde(default, rename = "turn_end")]
     tracks_turn_end: bool,
@@ -54,14 +62,22 @@ pub fn turn_error(status: TurnStatus, error: Option<&str>) -> Option<String> {
         .map(str::to_owned)
 }
 
-pub fn thread_entry(external_id: &str) -> EntryKind {
+pub fn thread_entry(runtime: &str, external_id: &str) -> EntryKind {
     EntryKind::Custom {
         kind: THREAD_ENTRY.into(),
         data: serde_json::to_value(ThreadData {
+            runtime: (!runtime.is_empty()).then(|| runtime.to_owned()),
             id: external_id.into(),
             tracks_turn_end: true,
         })
         .unwrap_or(Value::Null),
+    }
+}
+
+pub fn handoff_entry(handoff: &RuntimeHandoff) -> EntryKind {
+    EntryKind::Custom {
+        kind: HANDOFF_KIND.into(),
+        data: serde_json::to_value(handoff).unwrap_or(Value::Null),
     }
 }
 
@@ -250,14 +266,20 @@ fn output_text(output: &Value) -> String {
 }
 
 pub fn external_id(store: &SessionStore) -> Option<String> {
+    let runtime = store.header().runtime.as_deref().unwrap_or(DEFAULT_RUNTIME);
+    external_id_for(store, runtime)
+}
+
+pub fn external_id_for(store: &SessionStore, runtime: &str) -> Option<String> {
+    let header_runtime = store.header().runtime.as_deref();
     on_branch(store)
         .iter()
         .rev()
         .find_map(|entry| match &entry.kind {
             EntryKind::Custom { kind, data } if kind == THREAD_ENTRY => {
-                serde_json::from_value::<ThreadData>(data.clone())
-                    .ok()
-                    .map(|data| data.id)
+                let parsed = serde_json::from_value::<ThreadData>(data.clone()).ok()?;
+                let owner = parsed.runtime.as_deref().or(header_runtime);
+                (owner == Some(runtime)).then_some(parsed.id)
             }
             _ => None,
         })
@@ -289,22 +311,36 @@ pub fn thinking_entry(level: ThinkingLevel) -> EntryKind {
     }
 }
 
-pub fn stored_thinking(store: &SessionStore) -> Option<ThinkingLevel> {
-    on_branch(store)
-        .iter()
-        .rev()
-        .find_map(|entry| match &entry.kind {
-            EntryKind::ThinkingChange { level } => Some(match level {
-                None => ThinkingLevel::Off,
-                Some(ReasoningLevel::Minimal) => ThinkingLevel::Minimal,
-                Some(ReasoningLevel::Low) => ThinkingLevel::Low,
-                Some(ReasoningLevel::Medium) => ThinkingLevel::Medium,
-                Some(ReasoningLevel::High) => ThinkingLevel::High,
-                Some(ReasoningLevel::Xhigh) => ThinkingLevel::Xhigh,
-                Some(ReasoningLevel::Max) => ThinkingLevel::Max,
-            }),
-            _ => None,
-        })
+pub fn stored_thinking(store: &SessionStore, runtime: &str) -> Option<ThinkingLevel> {
+    let mut current_runtime = store
+        .header()
+        .runtime
+        .as_deref()
+        .unwrap_or(tiechui_protocol::DEFAULT_RUNTIME)
+        .to_owned();
+    let mut found = None;
+    for entry in on_branch(store) {
+        match &entry.kind {
+            EntryKind::Custom { kind, data } if kind == tiechui_session::RUNTIME_SWITCH_ENTRY => {
+                if let Some(to) = data.get("to").and_then(Value::as_str) {
+                    current_runtime = to.to_owned();
+                }
+            }
+            EntryKind::ThinkingChange { level } if current_runtime == runtime => {
+                found = Some(match level {
+                    None => ThinkingLevel::Off,
+                    Some(ReasoningLevel::Minimal) => ThinkingLevel::Minimal,
+                    Some(ReasoningLevel::Low) => ThinkingLevel::Low,
+                    Some(ReasoningLevel::Medium) => ThinkingLevel::Medium,
+                    Some(ReasoningLevel::High) => ThinkingLevel::High,
+                    Some(ReasoningLevel::Xhigh) => ThinkingLevel::Xhigh,
+                    Some(ReasoningLevel::Max) => ThinkingLevel::Max,
+                });
+            }
+            _ => {}
+        }
+    }
+    found
 }
 
 pub fn usage(store: &SessionStore) -> (Option<TokenUsage>, TokenUsage) {
@@ -405,6 +441,7 @@ struct TurnBuilder {
     last_closed: Option<usize>,
     tracks_turn_end: bool,
     active_model: Option<String>,
+    seen_entry_ids: HashSet<String>,
 }
 
 impl TurnBuilder {
@@ -416,6 +453,7 @@ impl TurnBuilder {
             last_closed: None,
             tracks_turn_end: false,
             active_model: None,
+            seen_entry_ids: HashSet::new(),
         }
     }
 
@@ -436,6 +474,27 @@ impl TurnBuilder {
     fn push_entry(&mut self, entry: &Entry) {
         match &entry.kind {
             EntryKind::Custom { kind, data } => self.push_custom(entry, kind, data),
+            EntryKind::CustomMessage { details, .. } => self.push_notification(entry, details),
+            EntryKind::Compaction {
+                summary,
+                tokens_before,
+                details,
+                ..
+            } => {
+                self.turns.push(BuiltTurn {
+                    turn: new_turn(
+                        &entry.id,
+                        entry.timestamp,
+                        vec![Item::Known(KnownItem::Compaction {
+                            id: ItemId(entry.id.clone()),
+                            summary: summary.clone(),
+                            tokens_before: *tokens_before,
+                            degraded: details["degraded"] == true,
+                        })],
+                    ),
+                    fallback_model: None,
+                });
+            }
             EntryKind::ModelChange { model } => {
                 self.active_model = tiechui_core::model_display_id(model);
             }
@@ -458,6 +517,7 @@ impl TurnBuilder {
             EntryKind::Usage { usage, model, .. } => self.push_usage(usage, model.as_ref()),
             _ => {}
         }
+        self.seen_entry_ids.insert(entry.id.clone());
     }
 
     fn push_usage(&mut self, usage: &Usage, model: Option<&tiechui_session::ModelRef>) {
@@ -495,18 +555,64 @@ impl TurnBuilder {
         }
     }
 
+    fn push_notification(&mut self, entry: &Entry, details: &Value) {
+        let Some(items) = details
+            .get("notifications")
+            .and_then(|value| serde_json::from_value::<Vec<NotificationItem>>(value.clone()).ok())
+            .filter(|items| !items.is_empty())
+        else {
+            return;
+        };
+        let mut turn = new_turn(
+            &entry.id,
+            entry.timestamp,
+            vec![
+                BackgroundNotification {
+                    id: ItemId(entry.id.clone()),
+                    notifications: items,
+                }
+                .into_item(),
+            ],
+        );
+        if details["record_turn_end"] == true {
+            turn.status = TurnStatus::Interrupted;
+        }
+        self.turns.push(BuiltTurn {
+            turn,
+            fallback_model: self.active_model.clone(),
+        });
+    }
+
     fn push_custom(&mut self, entry: &Entry, kind: &str, data: &Value) {
         match kind {
             THREAD_ENTRY if thread_tracks_turn_end(data) => {
                 self.tracks_turn_end = true;
             }
-            TURN_END_ENTRY => self.record_turn_end(entry, data),
+            TURN_END_ENTRY | NOTIFICATION_END_ENTRY => self.record_turn_end(entry, data),
+            TURN_RETRY_ENTRY | NOTIFICATION_RETRY_ENTRY => {
+                let mut turn = new_turn(&entry.id, entry.timestamp, Vec::new());
+                turn.status = TurnStatus::Interrupted;
+                self.turns.push(BuiltTurn {
+                    turn,
+                    fallback_model: self.active_model.clone(),
+                });
+            }
             DERIVED_ENTRY
                 if push_derived(&mut self.turns, entry, data, self.active_model.as_deref()) =>
             {
                 self.mark_open();
             }
             ITEM_ENTRY => push_runtime_item(&mut self.turns, entry, data),
+            HANDOFF_KIND => {
+                if let Ok(handoff) = serde_json::from_value::<RuntimeHandoff>(data.clone())
+                    && crate::handoff::handoff_valid_for_branch(&handoff, &self.seen_entry_ids)
+                {
+                    self.turns.push(BuiltTurn {
+                        turn: new_turn(&entry.id, entry.timestamp, vec![handoff.into_item()]),
+                        fallback_model: None,
+                    });
+                }
+            }
             _ => {}
         }
     }
@@ -614,7 +720,11 @@ fn push_message(
     details: Option<&Value>,
     active_model: Option<&str>,
 ) -> bool {
-    let steer = details.and_then(|d| d.get("runtime.steer")) == Some(&Value::Bool(true));
+    let steer = details.and_then(|d| d.get("runtime.steer")) == Some(&Value::Bool(true))
+        || details
+            .and_then(|d| d.get("notification_turn"))
+            .and_then(Value::as_str)
+            .is_some_and(|anchor| turns.last().is_some_and(|b| b.turn.id.0 == anchor));
     let opened = turns.is_empty() || (message.role == Role::User && !steer);
     if opened {
         turns.push(BuiltTurn {
@@ -778,11 +888,14 @@ mod tests {
 
     #[test]
     fn thread_entry_sets_turn_end_flag_and_external_id_reads_legacy_entries() {
-        let EntryKind::Custom { kind, data } = thread_entry("ext-new") else {
+        let EntryKind::Custom { kind, data } = thread_entry("mock", "ext-new") else {
             panic!("expected custom thread entry");
         };
         assert_eq!(kind, THREAD_ENTRY);
-        assert_eq!(data, json!({ "id": "ext-new", "turn_end": true }));
+        assert_eq!(
+            data,
+            json!({ "runtime": "mock", "id": "ext-new", "turn_end": true })
+        );
 
         let (_dir, mut store) = new_store();
         append(&mut store, legacy_thread_entry("ext-legacy"));
@@ -824,7 +937,7 @@ mod tests {
     #[test]
     fn turns_restores_status_and_distinct_errors_for_root_and_derived_turns() {
         let (_dir, mut store) = new_store();
-        append(&mut store, thread_entry("ext-1"));
+        append(&mut store, thread_entry("mock", "ext-1"));
 
         let (t1, _) = append(&mut store, text_user("first"));
         append(&mut store, raw_turn_end(&t1, "failed", Some("err one")));
@@ -877,7 +990,7 @@ mod tests {
     #[test]
     fn turns_marks_unclosed_final_turn_interrupted_on_tracked_sessions_only() {
         let (_dir, mut tracked_new) = new_store();
-        append(&mut tracked_new, thread_entry("ext-1"));
+        append(&mut tracked_new, thread_entry("mock", "ext-1"));
         append(&mut tracked_new, text_user("crashed first turn"));
         let restored = turns(&tracked_new);
         assert_eq!(restored.len(), 1);
@@ -926,7 +1039,7 @@ mod tests {
         append(&mut reopened_legacy, legacy_thread_entry("ext-old"));
         append(&mut reopened_legacy, text_user("legacy turn"));
         append(&mut reopened_legacy, assistant_text("legacy answer"));
-        append(&mut reopened_legacy, thread_entry("ext-new"));
+        append(&mut reopened_legacy, thread_entry("mock", "ext-new"));
         let before_new_turn = turns(&reopened_legacy);
         assert_eq!(before_new_turn.len(), 1);
         assert_eq!(before_new_turn[0].status, TurnStatus::Completed);
@@ -938,7 +1051,7 @@ mod tests {
         assert_eq!(after_crash[1].status, TurnStatus::Interrupted);
 
         let (_dir, mut steered) = new_store();
-        append(&mut steered, thread_entry("ext-steer"));
+        append(&mut steered, thread_entry("mock", "ext-steer"));
         let (t1, _) = append(&mut steered, text_user("first"));
         append(&mut steered, text_user("steered"));
         append(&mut steered, assistant_text("both"));
@@ -952,7 +1065,7 @@ mod tests {
     #[test]
     fn crash_after_a_steer_keeps_both_messages_in_one_interrupted_turn() {
         let (_dir, mut store) = new_store();
-        append(&mut store, thread_entry("ext"));
+        append(&mut store, thread_entry("mock", "ext"));
         let (root, _) = append(&mut store, text_user("first"));
         append(
             &mut store,
@@ -975,7 +1088,7 @@ mod tests {
     #[test]
     fn turns_keeps_earlier_crashed_turn_interrupted_after_later_turn_completes() {
         let (_dir, mut store) = new_store();
-        append(&mut store, thread_entry("ext-crash-continue"));
+        append(&mut store, thread_entry("mock", "ext-crash-continue"));
         append(&mut store, text_user("crashed turn"));
         append(&mut store, assistant_text("partial"));
         let (t2, _) = append(&mut store, text_user("later completed turn"));
@@ -1007,7 +1120,7 @@ mod tests {
             output,
             ..Default::default()
         };
-        append(&mut store, thread_entry("ext-usage"));
+        append(&mut store, thread_entry("mock", "ext-usage"));
         let (t1, _) = append(&mut store, text_user("first"));
         append(&mut store, usage_entry(&u(10, 2), model.clone()));
         append(&mut store, text_user("legacy steer"));
@@ -1061,7 +1174,7 @@ mod tests {
             .unwrap()
         };
 
-        append(&mut store, thread_entry("ext-models"));
+        append(&mut store, thread_entry("mock", "ext-models"));
 
         let (t1, _) = append(&mut store, text_user("first"));
         append(
@@ -1130,5 +1243,107 @@ mod tests {
                 Some("fake-model"),
             ]
         );
+    }
+
+    #[test]
+    fn replays_native_notification_wakeup_turns_separately_on_external_runtime() {
+        let (_dir, mut store) = new_store();
+        let model = tiechui_session::ModelRef {
+            provider: "local".into(),
+            model: tiechui_model::ModelId("local/mock-model".into()),
+        };
+        let assistant = |text: &str| {
+            item_message(
+                &KnownItem::AssistantMessage {
+                    id: ItemId("a".into()),
+                    text: text.into(),
+                },
+                &model,
+            )
+            .unwrap()
+        };
+
+        let (t1, _) = append(&mut store, text_user("dispatch native subagent"));
+        append(&mut store, assistant("dispatched"));
+        append(
+            &mut store,
+            EntryKind::Custom {
+                kind: TURN_END_ENTRY.into(),
+                data: json!({"turn": t1, "status": "completed", "model": "mock-model"}),
+            },
+        );
+
+        let (notif_id, _) = append(
+            &mut store,
+            EntryKind::CustomMessage {
+                kind: "tiechui.subagents.completed".into(),
+                text: String::new(),
+                blocks: vec!["Background subagent finished.".into()],
+                hidden: true,
+                details: json!({
+                    "record_turn_end": true,
+                    "notifications": [{
+                        "source": "subagent",
+                        "task_id": "ag1",
+                        "name": "native-inspector",
+                        "outcome": "completed",
+                        "summary": "default (2 turns)",
+                        "timestamp": 100
+                    }]
+                }),
+            },
+        );
+        append(
+            &mut store,
+            EntryKind::Message {
+                message: Message {
+                    role: Role::User,
+                    content: vec![Content::Text {
+                        text: "steer during wakeup".into(),
+                        opaque: None,
+                    }],
+                    opaque: None,
+                },
+                usage: None,
+                model: None,
+                reasoning: None,
+                stop_reason: None,
+                details: Some(json!({"notification_turn": notif_id})),
+            },
+        );
+        append(&mut store, assistant("parent got result"));
+        append(
+            &mut store,
+            EntryKind::Custom {
+                kind: NOTIFICATION_END_ENTRY.into(),
+                data: json!({"turn": notif_id, "status": "completed", "model": "mock-model"}),
+            },
+        );
+
+        let restored = turns(&store);
+        assert_eq!(restored.len(), 2);
+        assert_eq!(restored[0].id.0, t1);
+        assert_eq!(restored[0].status, TurnStatus::Completed);
+        assert!(restored[0].items.iter().any(|item| matches!(
+            item,
+            Item::Known(KnownItem::AssistantMessage { text, .. }) if text == "dispatched"
+        )));
+        assert_eq!(restored[1].id.0, notif_id);
+        assert_eq!(restored[1].status, TurnStatus::Completed);
+        assert_eq!(restored[1].model.as_deref(), Some("mock-model"));
+        assert!(
+            BackgroundNotification::from_item(&restored[1].items[0]).is_some(),
+            "wakeup turn should start with BackgroundNotification"
+        );
+        assert!(
+            restored[1]
+                .items
+                .iter()
+                .any(|item| matches!(item, Item::Known(KnownItem::UserMessage { .. })))
+        );
+        assert!(restored[1].items.iter().any(|item| matches!(
+            item,
+            Item::Known(KnownItem::AssistantMessage { text, .. }) if text == "parent got result"
+        )));
     }
 }
