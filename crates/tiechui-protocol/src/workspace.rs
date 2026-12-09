@@ -584,6 +584,14 @@ pub struct TerminalCreateParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct TerminalParams {
     pub id: String,
+    /// Opaque resume token from an earlier `terminal/attach`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub resume_token: Option<String>,
+    /// Last output byte `seq` already applied by the client for `resume_token`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub since_seq: Option<u64>,
 }
 
 /// A candidate shell available for built-in terminals on this host.
@@ -607,7 +615,7 @@ pub struct TerminalShellsResult {
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct TerminalAttached {
-    /// The last 64 KiB.
+    /// The last 64 KiB on full attach, or only bytes after `since_seq` on delta attach.
     pub buffer: String,
     /// Output bytes so far; later `terminal/output` notifications have a greater `seq`.
     pub seq: u64,
@@ -617,6 +625,15 @@ pub struct TerminalAttached {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "typescript", ts(optional))]
     pub shell: Option<String>,
+    /// Whether `buffer` is the full retained ring or an incremental delta after `since_seq`.
+    /// Omitted by older servers, which always return the full retained ring.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub mode: Option<crate::app::ResumeMode>,
+    /// Opaque resume token identifying this live terminal instance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub resume_token: Option<String>,
 }
 
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]

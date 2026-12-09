@@ -199,6 +199,7 @@ pub fn run(root: &Path, check: bool) -> Result<()> {
         d.visit::<app::HookDeleteParams>();
         d.visit::<app::HookApproveParams>();
         d.visit::<app::SessionEvent>();
+        d.visit::<app::ResumeMode>();
         d.visit::<app::SessionClosed>();
         d.visit::<app::SessionResync>();
         d.visit::<app::BtwOpenParams>();

@@ -1,7 +1,8 @@
 //! One session's state as its events leave it, so a client that connects late, or again,
 //! starts from a snapshot instead of the session's whole history.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::time::{Duration, Instant};
 
 use tiechui_core::SessionProjection;
 pub(super) use tiechui_core::is_btw_settled;
@@ -10,22 +11,192 @@ use tiechui_protocol::{ApprovalId, BtwView, Event, EventKind, SessionEpoch, Subm
 
 use super::textgen::InitialTitleTrigger;
 
+/// Maximum serialized event bytes retained per live session for incremental resume.
+pub(super) const REPLAY_MAX_BYTES: usize = 256 * 1024;
+/// Maximum age of replayable events retained per live session.
+pub(super) const REPLAY_MAX_AGE: Duration = Duration::from_secs(300);
+
+struct ReplayEntry {
+    seq: u64,
+    event_json: String,
+    at: Instant,
+}
+
+struct ReplayBuffer {
+    entries: VecDeque<ReplayEntry>,
+    bytes: usize,
+    /// Minimum `since_seq` that can be replayed contiguously from `entries`.
+    base_seq: u64,
+    max_bytes: usize,
+    max_age: Duration,
+}
+
+impl Default for ReplayBuffer {
+    fn default() -> Self {
+        Self::with_limits(REPLAY_MAX_BYTES, REPLAY_MAX_AGE)
+    }
+}
+
+impl ReplayBuffer {
+    fn with_limits(max_bytes: usize, max_age: Duration) -> Self {
+        Self {
+            entries: VecDeque::new(),
+            bytes: 0,
+            base_seq: 0,
+            max_bytes,
+            max_age,
+        }
+    }
+
+    fn reset(&mut self, current_seq: u64) {
+        self.entries.clear();
+        self.bytes = 0;
+        self.base_seq = current_seq;
+    }
+
+    fn prune_expired(&mut self, now: Instant) {
+        while let Some(front) = self.entries.front() {
+            if now.saturating_duration_since(front.at) <= self.max_age {
+                break;
+            }
+            if let Some(evicted) = self.entries.pop_front() {
+                self.bytes = self.bytes.saturating_sub(evicted.event_json.len());
+                self.base_seq = evicted.seq;
+            }
+        }
+    }
+
+    fn push(&mut self, seq: u64, event_json: String, now: Instant) {
+        self.prune_expired(now);
+        let size = event_json.len();
+        if size > self.max_bytes {
+            self.entries.clear();
+            self.bytes = 0;
+            self.base_seq = seq;
+            return;
+        }
+        while self.bytes.saturating_add(size) > self.max_bytes {
+            let Some(evicted) = self.entries.pop_front() else {
+                break;
+            };
+            self.bytes = self.bytes.saturating_sub(evicted.event_json.len());
+            self.base_seq = evicted.seq;
+        }
+        self.bytes += size;
+        self.entries.push_back(ReplayEntry {
+            seq,
+            event_json,
+            at: now,
+        });
+    }
+
+    fn delta_since(
+        &mut self,
+        since_seq: u64,
+        current_seq: u64,
+        now: Instant,
+    ) -> Option<Vec<String>> {
+        self.prune_expired(now);
+        if since_seq == current_seq {
+            return Some(Vec::new());
+        }
+        if since_seq > current_seq || since_seq < self.base_seq {
+            return None;
+        }
+        let expected_len = usize::try_from(current_seq - self.base_seq).ok()?;
+        if self.entries.len() != expected_len {
+            return None;
+        }
+        let start = usize::try_from(since_seq - self.base_seq).ok()?;
+        let out: Vec<String> = self
+            .entries
+            .iter()
+            .skip(start)
+            .map(|entry| entry.event_json.clone())
+            .collect();
+        let wanted = usize::try_from(current_seq - since_seq).ok()?;
+        (out.len() == wanted).then_some(out)
+    }
+
+    #[cfg(test)]
+    fn retained_bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
 #[derive(Default)]
 struct TrackedSubmission {
     seen: u32,
     rebuilt: bool,
 }
 
-#[derive(Default)]
 pub(super) struct Projection {
     pub seq: u64,
     core: SessionProjection,
     pending_ready: Option<SessionEpoch>,
     tracked_submissions: HashMap<SubmissionId, TrackedSubmission>,
     initial_title: InitialTitleTrigger,
+    boot_id: String,
+    instance_seq: u64,
+    resume_gen: u64,
+    replay: ReplayBuffer,
+}
+
+impl Default for Projection {
+    fn default() -> Self {
+        Self::with_resume_identity("local".into(), 0)
+    }
 }
 
 impl Projection {
+    pub fn with_resume_identity(boot_id: String, instance_seq: u64) -> Self {
+        Self {
+            seq: 0,
+            core: SessionProjection::default(),
+            pending_ready: None,
+            tracked_submissions: HashMap::new(),
+            initial_title: InitialTitleTrigger::default(),
+            boot_id,
+            instance_seq,
+            resume_gen: 1,
+            replay: ReplayBuffer::default(),
+        }
+    }
+
+    pub fn resume_token(&self) -> String {
+        format!(
+            "s:{}:{}:{}",
+            self.boot_id, self.instance_seq, self.resume_gen
+        )
+    }
+
+    pub fn invalidate_resume(&mut self) {
+        self.resume_gen = self.resume_gen.saturating_add(1);
+        self.replay.reset(self.seq);
+    }
+
+    pub fn prune_expired_replay(&mut self, now: Instant) {
+        self.replay.prune_expired(now);
+    }
+
+    pub fn delta_since(
+        &mut self,
+        resume_token: &str,
+        since_seq: u64,
+        now: Instant,
+    ) -> Option<(u64, Vec<String>)> {
+        if resume_token != self.resume_token() {
+            return None;
+        }
+        let events = self.replay.delta_since(since_seq, self.seq, now)?;
+        Some((self.seq, events))
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_replay_limits_for_test(&mut self, max_bytes: usize, max_age: Duration) {
+        self.replay = ReplayBuffer::with_limits(max_bytes, max_age);
+        self.replay.base_seq = self.seq;
+    }
     pub fn epoch(&self) -> SessionEpoch {
         self.core.epoch
     }
@@ -146,21 +317,30 @@ impl Projection {
         }
     }
 
-    /// Numbers the event and folds it in.
-    pub fn apply(&mut self, event: &Event) -> u64 {
+    /// Numbers the event, folds it in, and records its serialized JSON for incremental replay.
+    pub fn apply_with_replay(&mut self, event: &Event, now: Instant) -> (u64, String) {
         self.seq += 1;
         self.bump_tracked(event);
         if matches!(&event.event, EventKind::ThreadStarted { .. }) {
             self.pending_ready = Some(event.epoch);
         }
         self.core.apply(event);
-        self.seq
+        let event_json = serde_json::to_string(event).unwrap_or_else(|_| "null".into());
+        self.replay.push(self.seq, event_json.clone(), now);
+        (self.seq, event_json)
+    }
+
+    /// Numbers the event and folds it in.
+    #[cfg(test)]
+    pub fn apply(&mut self, event: &Event) -> u64 {
+        self.apply_with_replay(event, Instant::now()).0
     }
 
     /// Replaces the folded state with an authoritative snapshot after broadcast lag.
     pub fn rebuild_from(&mut self, core: SessionProjection) -> (u64, Option<SessionEpoch>) {
         self.seq += 1;
         self.core = core;
+        self.invalidate_resume();
         for tracked in self.tracked_submissions.values_mut() {
             tracked.rebuilt = true;
         }
@@ -883,5 +1063,96 @@ mod tests {
             })
             .unwrap();
         assert_eq!(session, (None, usage(150)));
+    }
+
+    #[test]
+    fn session_resume_delta_boundaries_and_invalidation() {
+        let mut p = Projection::with_resume_identity("boot1".into(), 7);
+        let t0 = Instant::now();
+        let token1 = p.resume_token();
+        assert_eq!(token1, "s:boot1:7:1");
+
+        let (seq1, _) = p.apply_with_replay(
+            &event(EventKind::ThreadStarted {
+                thread: Thread {
+                    id: ThreadId("t".into()),
+                    epoch: SessionEpoch(1),
+                    turns: vec![],
+                },
+                replay: false,
+            }),
+            t0,
+        );
+        let (seq2, _) = p.apply_with_replay(&event(delta("a", "one")), t0);
+        let (seq3, _) = p.apply_with_replay(&event(delta("a", "two")), t0);
+        assert_eq!((seq1, seq2, seq3), (1, 2, 3));
+
+        // Zero-delta when client is already at current seq.
+        assert_eq!(p.delta_since(&token1, 3, t0), Some((3, vec![])));
+        // Exact contiguous slice after seq 1 returns events 2 and 3.
+        let (seq, evs) = p.delta_since(&token1, 1, t0).unwrap();
+        assert_eq!((seq, evs.len()), (3, 2));
+        let parsed: Vec<Event> = evs
+            .iter()
+            .map(|raw| serde_json::from_str(raw).unwrap())
+            .collect();
+        assert!(matches!(&parsed[0].event, EventKind::ItemDelta { delta, .. } if delta == "one"));
+        assert!(matches!(&parsed[1].event, EventKind::ItemDelta { delta, .. } if delta == "two"));
+
+        // Wrong token or ahead seq falls back to full.
+        assert!(p.delta_since("s:other:7:1", 1, t0).is_none());
+        assert!(p.delta_since(&token1, 4, t0).is_none());
+
+        // rebuild_from rotates generation and invalidates prior cursor.
+        let (rebuilt_seq, _) = p.rebuild_from(SessionProjection::default());
+        assert_eq!(rebuilt_seq, 4);
+        let token2 = p.resume_token();
+        assert_eq!(token2, "s:boot1:7:2");
+        assert!(p.delta_since(&token1, 3, t0).is_none());
+        assert!(p.delta_since(&token2, 3, t0).is_none());
+        assert_eq!(p.delta_since(&token2, 4, t0), Some((4, vec![])));
+    }
+
+    #[test]
+    fn session_resume_replay_caps_bytes_and_age() {
+        let mut p = Projection::with_resume_identity("boot2".into(), 1);
+        p.set_replay_limits_for_test(400, Duration::from_secs(10));
+        let token = p.resume_token();
+        let t0 = Instant::now();
+
+        let (s1, j1) = p.apply_with_replay(&event(delta("a", "1111111111")), t0);
+        let (s2, _) = p.apply_with_replay(&event(delta("a", "2222222222")), t0);
+        assert!(p.replay.retained_bytes() <= 400);
+        assert!(p.delta_since(&token, s1, t0).is_some());
+
+        // Push more events until byte cap evicts earlier ones.
+        let mut last = s2;
+        for i in 0..8 {
+            let (s, _) =
+                p.apply_with_replay(&event(delta("a", &format!("chunk-{i:04}-payload"))), t0);
+            last = s;
+            assert!(p.replay.retained_bytes() <= 400);
+        }
+        assert!(p.delta_since(&token, s1, t0).is_none());
+        assert!(p.delta_since(&token, last - 1, t0).is_some());
+
+        // Oversized single event clears buffer and advances base_seq.
+        let big = "x".repeat(450);
+        let (s_big, _) = p.apply_with_replay(&event(delta("a", &big)), t0);
+        assert_eq!(p.replay.retained_bytes(), 0);
+        assert!(p.delta_since(&token, last, t0).is_none());
+        assert_eq!(p.delta_since(&token, s_big, t0), Some((s_big, vec![])));
+
+        // Age cap expires buffered events and releases bytes.
+        let (s_fresh, _) = p.apply_with_replay(&event(delta("a", "fresh")), t0);
+        assert!(p.replay.retained_bytes() >= j1.len() / 2);
+        let expired_at = t0 + Duration::from_secs(11);
+        assert!(p.delta_since(&token, s_big, expired_at).is_none());
+        assert_eq!(p.replay.retained_bytes(), 0);
+        // Client already at `s_fresh` still gets zero-delta even after expiry.
+        assert_eq!(
+            p.delta_since(&token, s_fresh, expired_at),
+            Some((s_fresh, vec![]))
+        );
     }
 }

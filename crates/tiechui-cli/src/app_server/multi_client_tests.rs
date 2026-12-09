@@ -63,6 +63,7 @@ fn make_live(
     started: watch::Receiver<Option<SessionEpoch>>,
 ) -> Arc<Live> {
     Arc::new(Live {
+        thread_id: ThreadId("t-multi".into()),
         path,
         cwd,
         runtime: tiechui_protocol::DEFAULT_RUNTIME.into(),
@@ -722,6 +723,7 @@ fn spawn_os_overflow_worker(
                 &slow_out,
                 tiechui_protocol::rpc::Id::Number(1),
                 &live,
+                None,
             );
         }
     })
@@ -1190,7 +1192,13 @@ async fn verify_failed_reopen_after_peer_close(
     assert!(!lock(&server.sessions).contains_key(&thread));
 
     let (_dead_id, dead_out, mut dead_rx) = server.add_client();
-    assert!(!server.snapshot(99, &dead_out, tiechui_protocol::rpc::Id::Number(7), &live));
+    assert!(!server.snapshot(
+        99,
+        &dead_out,
+        tiechui_protocol::rpc::Id::Number(7),
+        &live,
+        None,
+    ));
     let dead_reply: Value = serde_json::from_str(&dead_rx.recv().await.unwrap()).unwrap();
     assert_eq!(dead_reply["error"]["code"], -32602);
     let _ = client_b;

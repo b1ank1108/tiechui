@@ -46,11 +46,13 @@ mod workspace;
 #[cfg(all(test, feature = "workspace"))]
 mod worktree_tests;
 
+use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasher, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -77,8 +79,19 @@ use projection::Projection;
 pub(crate) use textgen::watch_session_title;
 
 const MAX_FRAME: u64 = 16 << 20;
+const REPLAY_PRUNE_INTERVAL: Duration = Duration::from_secs(60);
 #[cfg(unix)]
 const DEFAULT_DAEMON_IDLE: Duration = Duration::from_secs(30 * 60);
+
+fn random_boot_id() -> String {
+    let part = |salt: u64| {
+        let mut hasher = RandomState::new().build_hasher();
+        hasher.write_u32(std::process::id());
+        hasher.write_u64(salt);
+        hasher.finish()
+    };
+    format!("{:016x}{:016x}", part(1), part(2))
+}
 
 type Reply = Result<Value, rpc::Error>;
 
@@ -226,6 +239,7 @@ struct DetachedSessions {
 }
 
 struct Live {
+    thread_id: ThreadId,
     path: PathBuf,
     cwd: PathBuf,
     runtime: String,
@@ -293,7 +307,13 @@ impl Live {
         projection: Arc<Mutex<Projection>>,
         started: watch::Receiver<Option<SessionEpoch>>,
     ) -> Arc<Self> {
+        let thread_id = lock(&projection)
+            .snapshot()
+            .first()
+            .map(|e| e.thread_id.clone())
+            .unwrap_or_else(|| ThreadId("t-test".into()));
         Arc::new(Self {
+            thread_id,
             path,
             cwd,
             runtime: tiechui_protocol::DEFAULT_RUNTIME.into(),
@@ -338,6 +358,8 @@ struct SessionConfigParams {
 }
 
 struct Server {
+    boot_id: String,
+    next_session_instance: AtomicU64,
     home: PathBuf,
     usage: Arc<crate::usage::UsageService>,
     rt: Option<tokio::runtime::Handle>,
@@ -802,6 +824,67 @@ fn enqueue_reply(out: &ClientOut, id: Id, reply: Reply) -> bool {
     out.try_send(message.to_string())
 }
 
+fn session_event_notification_line(seq: u64, event_json: &str) -> String {
+    format!(
+        r#"{{"jsonrpc":"2.0","method":"session/event","params":{{"seq":{seq},"event":{event_json}}}}}"#
+    )
+}
+
+#[derive(Serialize)]
+struct SnapshotEnvelope<'a> {
+    thread_id: &'a ThreadId,
+    path: String,
+    cwd: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    worktree: Option<SessionWorktree>,
+    seq: u64,
+    mode: ResumeMode,
+    resume_token: String,
+    runtime: &'a str,
+    capabilities: RuntimeCapabilities,
+}
+
+fn build_delta_reply_line(
+    id: &Id,
+    live: &Live,
+    projection: &Projection,
+    worktree: Option<SessionWorktree>,
+    seq: u64,
+    delta_events: &[String],
+) -> Result<String, rpc::Error> {
+    let header = SnapshotEnvelope {
+        thread_id: &live.thread_id,
+        path: live.path.display().to_string(),
+        cwd: live.cwd.display().to_string(),
+        worktree,
+        seq,
+        mode: ResumeMode::Delta,
+        resume_token: projection.resume_token(),
+        runtime: &live.runtime,
+        capabilities: live.capabilities,
+    };
+    let id_json = serde_json::to_string(id).map_err(internal)?;
+    let header_json = serde_json::to_string(&header).map_err(internal)?;
+    let prefix = header_json
+        .strip_suffix('}')
+        .ok_or_else(|| internal("invalid snapshot envelope json"))?;
+    let events_bytes: usize = delta_events.iter().map(|s| s.len() + 1).sum();
+    let mut line = String::with_capacity(prefix.len() + id_json.len() + events_bytes + 48);
+    line.push_str(r#"{"jsonrpc":"2.0","id":"#);
+    line.push_str(&id_json);
+    line.push_str(r#","result":"#);
+    line.push_str(prefix);
+    line.push_str(r#","events":["#);
+    for (idx, ev) in delta_events.iter().enumerate() {
+        if idx > 0 {
+            line.push(',');
+        }
+        line.push_str(ev);
+    }
+    line.push_str("]}}");
+    Ok(line)
+}
+
 fn build_snapshot_reply(
     live: &Live,
     projection: &Projection,
@@ -818,6 +901,8 @@ fn build_snapshot_reply(
         worktree,
         seq: projection.seq,
         events,
+        mode: Some(ResumeMode::Full),
+        resume_token: Some(projection.resume_token()),
         runtime: Some(live.runtime.clone()),
         capabilities: Some(live.capabilities),
     })
@@ -895,6 +980,8 @@ impl Server {
             let sessions = Arc::new(Mutex::default());
             let retention_coordinator = Arc::new(retention::LiveCoordinator::new(sessions.clone()));
             Self {
+                boot_id: random_boot_id(),
+                next_session_instance: AtomicU64::new(1),
                 runtimes: Arc::new(Registry::builtin(tiechui_runtime::Launch::from_env())),
                 home,
                 usage,
@@ -937,9 +1024,38 @@ impl Server {
             }
         });
         server.spawn_retention_sweep();
+        server.spawn_replay_prune();
         #[cfg(feature = "workspace")]
         server.spawn_worktree_cleanup();
         server
+    }
+
+    fn spawn_replay_prune(self: &Arc<Self>) {
+        let Some(rt) = self.runtime_handle() else {
+            return;
+        };
+        let weak = Arc::downgrade(self);
+        let shutdown = self.shutdown.clone();
+        rt.spawn(async move {
+            let mut ticker = tokio::time::interval(REPLAY_PRUNE_INTERVAL);
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    () = shutdown.cancelled() => break,
+                    _ = ticker.tick() => {
+                        let Some(server) = weak.upgrade() else {
+                            break;
+                        };
+                        let now = Instant::now();
+                        let lives: Vec<Arc<Live>> =
+                            lock(&server.sessions).values().cloned().collect();
+                        for live in lives {
+                            lock(&live.projection).prune_expired_replay(now);
+                        }
+                    }
+                }
+            }
+        });
     }
 
     fn touch(&self) {
@@ -1215,8 +1331,15 @@ impl Server {
             method,
             "session/open" | "session/fork" | "session/reload" | "session/snapshot"
         ) {
+            let resume = (method == "session/open")
+                .then(|| {
+                    serde_json::from_value::<SessionOpenParams>(params.clone())
+                        .ok()
+                        .and_then(|p| p.resume_token.zip(p.since_seq))
+                })
+                .flatten();
             let opened = self.open_snapshot(client_id, method, params).await;
-            self.respond_opened_snapshot(client_id, out, id, opened);
+            self.respond_opened_snapshot(client_id, out, id, opened, resume);
             return;
         }
         let reply = self
@@ -1252,10 +1375,11 @@ impl Server {
         out: &ClientOut,
         id: Id,
         opened: Result<(Arc<Live>, bool), rpc::Error>,
+        resume: Option<(String, u64)>,
     ) {
         match opened {
             Ok((live, changed)) => {
-                if self.snapshot(client_id, out, id, &live) && changed {
+                if self.snapshot(client_id, out, id, &live, resume) && changed {
                     self.notify("sessions/changed", Value::Null);
                 }
             }
@@ -1718,13 +1842,14 @@ impl Server {
         }
     }
 
-    /// Responds while holding the projection, so later events follow the snapshot.
+    /// Responds while holding the projection, so later events follow the snapshot or delta.
     fn snapshot(
         self: &Arc<Self>,
         client_id: u64,
         out: &ClientOut,
         id: Id,
         live: &Arc<Live>,
+        resume: Option<(String, u64)>,
     ) -> bool {
         let worktree = self.session_worktree_info(&live.cwd);
         let (active, sent) = {
@@ -1738,10 +1863,25 @@ impl Server {
                     enqueue_reply(out, id, Err(invalid("session is not open"))),
                 )
             } else {
-                let projection = lock(&live.projection);
+                let mut projection = lock(&live.projection);
                 drop(sessions);
-                let reply = build_snapshot_reply(live, &projection, worktree);
-                (true, enqueue_reply(out, id, reply))
+                let delta = resume.and_then(|(token, since_seq)| {
+                    projection.delta_since(&token, since_seq, Instant::now())
+                });
+                let sent = match delta {
+                    Some((seq, events)) => {
+                        match build_delta_reply_line(&id, live, &projection, worktree, seq, &events)
+                        {
+                            Ok(line) => out.try_send(line),
+                            Err(err) => enqueue_reply(out, id, Err(err)),
+                        }
+                    }
+                    None => {
+                        let reply = build_snapshot_reply(live, &projection, worktree);
+                        enqueue_reply(out, id, reply)
+                    }
+                };
+                (true, sent)
             }
         };
         if !sent {
@@ -2310,10 +2450,20 @@ impl Server {
             mcp_hot,
         } = session;
         let thread = ThreadId(id);
-        let projection = projection.unwrap_or_default();
+        let projection = match projection {
+            Some(existing) => {
+                lock(&existing).invalidate_resume();
+                existing
+            }
+            None => Arc::new(Mutex::new(Projection::with_resume_identity(
+                self.boot_id.clone(),
+                self.next_session_instance.fetch_add(1, Ordering::Relaxed),
+            ))),
+        };
         lock(&projection).set_epoch(epoch);
         let (ready, mut started) = watch::channel(None);
         let live = Arc::new(Live {
+            thread_id: thread.clone(),
             path,
             cwd,
             runtime,
@@ -2490,9 +2640,9 @@ impl Server {
         let (dropped_clients, title_texts) = {
             let mut projection = lock(projection);
             let title_texts = projection.take_initial_title_trigger(&event);
-            let seq = projection.apply(&event);
+            let (seq, event_json) = projection.apply_with_replay(&event, Instant::now());
             let epoch = projection.take_ready(&event);
-            let line = notification_line("session/event", SessionEvent { seq, event });
+            let line = session_event_notification_line(seq, &event_json);
             let dropped_clients = self.enqueue_broadcast(&line);
             if epoch.is_some() {
                 ready.send_replace(epoch);
@@ -4438,6 +4588,7 @@ pub(super) mod tests {
         let (submissions, _) = mpsc::channel(1);
         let (_, started) = watch::channel(None);
         Arc::new(Live {
+            thread_id: ThreadId("t-stub".into()),
             path: PathBuf::new(),
             cwd: PathBuf::new(),
             runtime: "stub".into(),
@@ -5863,5 +6014,214 @@ pub(super) mod tests {
             .expect("ready Accepted receipt must win over concurrent shutdown cancellation");
         actor.await.unwrap();
         assert!(!accepted_id.submission_id.0.is_empty());
+    }
+
+    #[tokio::test]
+    async fn app_server_session_resume_delta_and_fallback_rules() {
+        use tiechui_protocol::{Item, ItemId, KnownItem, Thread, Turn, TurnId, TurnStatus};
+
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::new(dir.path().to_path_buf());
+        let mut client = TestClient::new(server.clone());
+        let session_path = dir.path().join("resume-session.jsonl");
+        let thread = ThreadId("t-resume".into());
+        let projection = Arc::new(Mutex::new(Projection::with_resume_identity(
+            server.boot_id.clone(),
+            server.next_session_instance.fetch_add(1, Ordering::Relaxed),
+        )));
+        let (ready_tx, started) = watch::channel(Some(SessionEpoch(1)));
+        let (tx, _rx) = mpsc::channel(4);
+
+        let make_ev = |kind: EventKind| Event {
+            submission_id: None,
+            thread_id: thread.clone(),
+            epoch: SessionEpoch(1),
+            event: kind,
+        };
+        let delta_ev = |text: &str| {
+            make_ev(EventKind::ItemDelta {
+                turn_id: TurnId("turn-1".into()),
+                item_id: ItemId("a-1".into()),
+                delta: text.into(),
+            })
+        };
+
+        // Seed initial state in projection.
+        {
+            let mut p = lock(&projection);
+            p.apply(&make_ev(EventKind::ThreadStarted {
+                thread: Thread {
+                    id: thread.clone(),
+                    epoch: SessionEpoch(1),
+                    turns: vec![],
+                },
+                replay: false,
+            }));
+            p.apply(&make_ev(EventKind::TurnStarted {
+                turn: Turn {
+                    id: TurnId("turn-1".into()),
+                    status: TurnStatus::InProgress,
+                    items: vec![Item::Known(KnownItem::AssistantMessage {
+                        id: ItemId("a-1".into()),
+                        text: String::new(),
+                    })],
+                    started_at: 1,
+                    ended_at: None,
+                    error: None,
+                    model: None,
+                },
+            }));
+        }
+
+        let live = Live::native_for_test(
+            session_path.clone(),
+            dir.path().to_path_buf(),
+            tx,
+            projection.clone(),
+            started,
+        );
+        lock(&server.sessions).insert(thread.clone(), live.clone());
+
+        // 1. Initial open without cursor returns Full + resume_token.
+        let full: Snapshot = client
+            .call_ok("session/open", json!({ "path": session_path }))
+            .await;
+        assert_eq!(full.mode, Some(ResumeMode::Full));
+        let token1 = full.resume_token.clone().unwrap();
+        assert!(token1.starts_with("s:"));
+        assert_eq!(full.seq, 2);
+
+        // 2. Forward two live events while client is disconnected (simulated by new TestClient).
+        server.forward_event(&thread, &live.projection, &ready_tx, delta_ev("hello "));
+        server.forward_event(&thread, &live.projection, &ready_tx, delta_ev("world"));
+
+        let mut client2 = TestClient::new(server.clone());
+        let delta: Snapshot = client2
+            .call_ok(
+                "session/open",
+                json!({
+                    "path": session_path,
+                    "resume_token": token1,
+                    "since_seq": full.seq,
+                }),
+            )
+            .await;
+        assert_eq!(delta.mode, Some(ResumeMode::Delta));
+        assert_eq!(delta.resume_token.as_deref(), Some(token1.as_str()));
+        assert_eq!(delta.seq, 4);
+        assert_eq!(delta.events.len(), 2);
+        assert!(
+            matches!(&delta.events[0].event, EventKind::ItemDelta { delta, .. } if delta == "hello ")
+        );
+        assert!(
+            matches!(&delta.events[1].event, EventKind::ItemDelta { delta, .. } if delta == "world")
+        );
+
+        // 3. Zero-delta resume at current seq returns empty events with Delta mode.
+        let zero: Snapshot = client2
+            .call_ok(
+                "session/open",
+                json!({
+                    "path": session_path,
+                    "resume_token": token1,
+                    "since_seq": 4,
+                }),
+            )
+            .await;
+        assert_eq!(zero.mode, Some(ResumeMode::Delta));
+        assert!(zero.events.is_empty());
+        assert_eq!(zero.seq, 4);
+
+        // 4. Broadcast lag resync (rebuild_from) rotates resume_token and forces Full.
+        let mut rebuilt_core = SessionProjection::default();
+        rebuilt_core.apply(&make_ev(EventKind::ThreadStarted {
+            thread: Thread {
+                id: thread.clone(),
+                epoch: SessionEpoch(1),
+                turns: vec![],
+            },
+            replay: false,
+        }));
+        server.apply_resync(&thread, &live, &ready_tx, rebuilt_core, 3);
+        let after_resync: Snapshot = client2
+            .call_ok(
+                "session/open",
+                json!({
+                    "path": session_path,
+                    "resume_token": token1,
+                    "since_seq": 4,
+                }),
+            )
+            .await;
+        assert_eq!(after_resync.mode, Some(ResumeMode::Full));
+        let token2 = after_resync.resume_token.clone().unwrap();
+        assert_ne!(token1, token2);
+
+        // 5. Replay buffer overflow falls back to Full while keeping same token.
+        lock(&live.projection).set_replay_limits_for_test(300, Duration::from_secs(60));
+        let base_seq = after_resync.seq;
+        for i in 0..8 {
+            server.forward_event(
+                &thread,
+                &live.projection,
+                &ready_tx,
+                delta_ev(&format!("overflow-payload-{i:04}-0123456789")),
+            );
+        }
+        let overflowed: Snapshot = client2
+            .call_ok(
+                "session/open",
+                json!({
+                    "path": session_path,
+                    "resume_token": token2,
+                    "since_seq": base_seq,
+                }),
+            )
+            .await;
+        assert_eq!(overflowed.mode, Some(ResumeMode::Full));
+        assert_eq!(overflowed.resume_token.as_deref(), Some(token2.as_str()));
+
+        // 6. Recreated live session (new instance_seq) invalidates prior token.
+        lock(&server.sessions).remove(&thread);
+        let projection2 = Arc::new(Mutex::new(Projection::with_resume_identity(
+            server.boot_id.clone(),
+            server.next_session_instance.fetch_add(1, Ordering::Relaxed),
+        )));
+        lock(&projection2).apply(&make_ev(EventKind::ThreadStarted {
+            thread: Thread {
+                id: thread.clone(),
+                epoch: SessionEpoch(1),
+                turns: vec![],
+            },
+            replay: false,
+        }));
+        let (tx2, _rx2) = mpsc::channel(4);
+        let (_ready2, started2) = watch::channel(Some(SessionEpoch(1)));
+        let live2 = Live::native_for_test(
+            session_path.clone(),
+            dir.path().to_path_buf(),
+            tx2,
+            projection2,
+            started2,
+        );
+        lock(&server.sessions).insert(thread.clone(), live2);
+        let reopened: Snapshot = client2
+            .call_ok(
+                "session/open",
+                json!({
+                    "path": session_path,
+                    "resume_token": token2,
+                    "since_seq": overflowed.seq,
+                }),
+            )
+            .await;
+        assert_eq!(reopened.mode, Some(ResumeMode::Full));
+        assert_ne!(reopened.resume_token.as_deref(), Some(token2.as_str()));
+
+        // 7. New Server instance (daemon restart) has a different boot_id.
+        let server2 = Server::new(dir.path().to_path_buf());
+        assert_ne!(server.boot_id, server2.boot_id);
+        server.shutdown.cancel();
+        server2.shutdown.cancel();
     }
 }
