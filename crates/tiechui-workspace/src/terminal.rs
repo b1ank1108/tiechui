@@ -15,9 +15,118 @@ use crate::{Result, Sink, lock};
 
 const KEEP: usize = 64 << 10;
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum EscapeState {
+    #[default]
+    Ground,
+    Escape,
+    EscapeIntermediate,
+    Csi,
+    Osc,
+    OscEsc,
+    StringSeq,
+    StringEsc,
+}
+
+fn is_ignored_c0(byte: u8) -> bool {
+    byte < 0x20 && !matches!(byte, 0x18 | 0x1A | 0x1B)
+}
+
+fn step_from_escape(byte: u8) -> EscapeState {
+    match byte {
+        b'[' => EscapeState::Csi,
+        b']' => EscapeState::Osc,
+        b'P' | b'X' | b'^' | b'_' => EscapeState::StringSeq,
+        0x20..=0x2F => EscapeState::EscapeIntermediate,
+        0x1B => EscapeState::Escape,
+        b if is_ignored_c0(b) => EscapeState::Escape,
+        _ => EscapeState::Ground,
+    }
+}
+
+fn step_escape_intermediate(byte: u8) -> EscapeState {
+    if (0x20..=0x2F).contains(&byte) || is_ignored_c0(byte) {
+        EscapeState::EscapeIntermediate
+    } else if byte == 0x1B {
+        EscapeState::Escape
+    } else {
+        EscapeState::Ground
+    }
+}
+
+fn step_csi(byte: u8) -> EscapeState {
+    if (0x20..=0x3F).contains(&byte) || is_ignored_c0(byte) {
+        EscapeState::Csi
+    } else if byte == 0x1B {
+        EscapeState::Escape
+    } else {
+        EscapeState::Ground
+    }
+}
+
+fn step_osc(byte: u8) -> EscapeState {
+    if matches!(byte, 0x07 | 0x18 | 0x1A) {
+        EscapeState::Ground
+    } else if byte == 0x1B {
+        EscapeState::OscEsc
+    } else {
+        EscapeState::Osc
+    }
+}
+
+fn step_string_seq(byte: u8) -> EscapeState {
+    if matches!(byte, 0x18 | 0x1A) {
+        EscapeState::Ground
+    } else if byte == 0x1B {
+        EscapeState::StringEsc
+    } else {
+        EscapeState::StringSeq
+    }
+}
+
+impl EscapeState {
+    fn step(self, byte: u8) -> Self {
+        match self {
+            Self::Ground => {
+                if byte == 0x1B {
+                    Self::Escape
+                } else {
+                    Self::Ground
+                }
+            }
+            Self::Escape => step_from_escape(byte),
+            Self::EscapeIntermediate => step_escape_intermediate(byte),
+            Self::Csi => step_csi(byte),
+            Self::Osc => step_osc(byte),
+            Self::StringSeq => step_string_seq(byte),
+            Self::OscEsc | Self::StringEsc => {
+                if byte == b'\\' {
+                    Self::Ground
+                } else {
+                    step_from_escape(byte)
+                }
+            }
+        }
+    }
+}
+
+fn skip_partial_leading_escape(bytes: &[u8], mut state: EscapeState) -> usize {
+    if state == EscapeState::Ground {
+        return 0;
+    }
+    for (idx, &byte) in bytes.iter().enumerate() {
+        state = state.step(byte);
+        if state == EscapeState::Ground {
+            return idx + 1;
+        }
+    }
+    bytes.len()
+}
+
 #[derive(Default)]
 struct Output {
     buffer: VecDeque<u8>,
+    head_state: EscapeState,
     /// Bytes sent so far.
     seq: u64,
     exit: Option<i32>,
@@ -27,17 +136,21 @@ impl Output {
     fn append(&mut self, data: &str) {
         self.buffer.extend(data.as_bytes());
         let excess = self.buffer.len().saturating_sub(KEEP);
-        self.buffer.drain(..excess);
+        for byte in self.buffer.drain(..excess) {
+            self.head_state = self.head_state.step(byte);
+        }
         self.seq += data.len() as u64;
     }
 
     fn full_buffer(&self) -> String {
         let bytes: Vec<u8> = self.buffer.iter().copied().collect();
+        let after_esc = skip_partial_leading_escape(&bytes, self.head_state);
         // The kept bytes may start inside a character.
-        let start = bytes
-            .iter()
-            .position(|byte| byte & 0xC0 != 0x80)
-            .unwrap_or(bytes.len());
+        let start = after_esc
+            + bytes[after_esc..]
+                .iter()
+                .position(|byte| byte & 0xC0 != 0x80)
+                .unwrap_or(bytes.len() - after_esc);
         String::from_utf8_lossy(&bytes[start..]).into_owned()
     }
 
@@ -340,6 +453,76 @@ mod tests {
             out.slice_delta(tail_start).as_deref(),
             Some("aaaaaaaaaaaaaaaa")
         );
+    }
+
+    #[test]
+    fn full_buffer_skips_partial_leading_csi_osc_dcs_and_preserves_unterminated_tail() {
+        let mut out = Output::default();
+        let osc = "\x1b]8;;https://example.com/very/long/url\x07CLICK\x1b]8;;\x07\r\n";
+        out.append(osc);
+        out.append(&"x".repeat(KEEP - osc.len() + 10));
+        let buf = out.full_buffer();
+        assert!(
+            buf.starts_with("CLICK\x1b]8;;\x07\r\n"),
+            "expected OSC prefix skipped, got: {:?}",
+            &buf[..buf.len().min(60)]
+        );
+
+        let mut out_st = Output::default();
+        let osc_st = "\x1b]8;;https://example.com/st-path\x1b\\LINK\x1b]8;;\x1b\\\r\n";
+        out_st.append(osc_st);
+        out_st.append(&"y".repeat(KEEP - osc_st.len() + 12));
+        let buf_st = out_st.full_buffer();
+        assert!(
+            buf_st.starts_with("LINK\x1b]8;;\x1b\\\r\n"),
+            "expected ST-terminated OSC skipped, got: {:?}",
+            &buf_st[..buf_st.len().min(60)]
+        );
+
+        let mut out_csi = Output::default();
+        let csi = "\x1b[38;2;255;128;64mCOLORED\x1b[0m\r\n";
+        out_csi.append(csi);
+        out_csi.append(&"z".repeat(KEEP - csi.len() + 8));
+        let buf_csi = out_csi.full_buffer();
+        assert!(
+            buf_csi.starts_with("COLORED\x1b[0m\r\n"),
+            "expected CSI skipped, got: {:?}",
+            &buf_csi[..buf_csi.len().min(60)]
+        );
+
+        let mut out_dcs = Output::default();
+        let dcs = "\x1bP1$rpayload\x07more\x1b\\AFTER_DCS\r\n";
+        out_dcs.append(dcs);
+        out_dcs.append(&"w".repeat(KEEP - dcs.len() + 6));
+        let buf_dcs = out_dcs.full_buffer();
+        assert!(
+            buf_dcs.starts_with("AFTER_DCS\r\n"),
+            "expected DCS skipped, got: {:?}",
+            &buf_dcs[..buf_dcs.len().min(60)]
+        );
+
+        let mut out_tail = Output::default();
+        out_tail.append("hello\x1b[38;5;196");
+        let buf_tail = out_tail.full_buffer();
+        let seq_tail = out_tail.seq;
+        assert_eq!(buf_tail, "hello\x1b[38;5;196");
+        assert_eq!(seq_tail, 15);
+        out_tail.append("mRED\x1b[0m");
+        let continuation = out_tail.slice_delta(seq_tail).unwrap();
+        assert_eq!(continuation, "mRED\x1b[0m");
+        assert_eq!(
+            format!("{buf_tail}{continuation}"),
+            "hello\x1b[38;5;196mRED\x1b[0m"
+        );
+    }
+
+    #[test]
+    fn complete_only_splits_incomplete_utf8_and_never_holds_escapes() {
+        assert_eq!(complete(b"hello\x1b[31"), 9);
+        assert_eq!(complete(b"hello\x1b]8;;https://ex"), 20);
+        assert_eq!(complete(b"hello\x1bP1$r"), 10);
+        let partial_utf8 = b"hello\xe4\xb8";
+        assert_eq!(complete(partial_utf8), 5);
     }
 
     #[cfg(windows)]
