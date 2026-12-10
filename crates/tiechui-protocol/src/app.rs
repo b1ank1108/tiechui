@@ -180,6 +180,16 @@ pub struct SessionSummary {
     pub capabilities: Option<RuntimeCapabilities>,
 }
 
+/// Whether a `session/open` or `terminal/attach` reply is a full state transfer or an
+/// incremental delta from the caller's resume cursor.
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ResumeMode {
+    Full,
+    Delta,
+}
+
 /// Opens the session file at `path` or starts a new session in `cwd`.
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -197,6 +207,14 @@ pub struct SessionOpenParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "typescript", ts(optional))]
     pub runtime: Option<String>,
+    /// Opaque resume token from an earlier `session/open` or `session/snapshot`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub resume_token: Option<String>,
+    /// Last `seq` already applied by the client for `resume_token`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub since_seq: Option<u64>,
 }
 
 fn deserialize_patch<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
@@ -508,6 +526,15 @@ pub struct Snapshot {
     pub worktree: Option<SessionWorktree>,
     pub seq: u64,
     pub events: Vec<Event>,
+    /// Whether this reply is a full snapshot or an incremental delta after `since_seq`.
+    /// Omitted by older servers, which always return a full snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub mode: Option<ResumeMode>,
+    /// Opaque resume token identifying this live session instance and projection generation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub resume_token: Option<String>,
     /// The agent runtime that runs the session. Servers that predate runtimes omit it: `chui`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "typescript", ts(optional))]

@@ -894,6 +894,8 @@ export type Resource = { id: string, kind: ResourceKind, name: string, descripti
 
 export type ResourceKind = "Plugin" | "Skill" | "Task";
 
+export type ResumeMode = "full" | "delta";
+
 export type RewindCheck = { mode: RewindMode, 
 /**
  * Why whole-directory restore was refused (`chat_only`) or fell back to `patch`.
@@ -1039,7 +1041,15 @@ mode: string | null,
  * The agent runtime of a new session, one of `runtimes/list`; `chui` when absent. Opening
  * by `path` uses the runtime the session was created with.
  */
-runtime?: string, };
+runtime?: string, 
+/**
+ * Opaque resume token from an earlier `session/open` or `session/snapshot`.
+ */
+resume_token?: string, 
+/**
+ * Last `seq` already applied by the client for `resume_token`.
+ */
+since_seq?: number, };
 
 export type SessionResync = { thread_id: ThreadId, 
 /**
@@ -1171,6 +1181,15 @@ export type Snapshot = { thread_id: ThreadId, path: string, cwd: string,
  */
 worktree?: SessionWorktree | null, seq: number, events: Array<Event>, 
 /**
+ * Whether this reply is a full snapshot or an incremental delta after `since_seq`.
+ * Omitted by older servers, which always return a full snapshot.
+ */
+mode?: ResumeMode, 
+/**
+ * Opaque resume token identifying this live session instance and projection generation.
+ */
+resume_token?: string, 
+/**
  * The agent runtime that runs the session. Servers that predate runtimes omit it: `chui`.
  */
 runtime?: string, 
@@ -1209,7 +1228,7 @@ export type Success = { jsonrpc: Version, id: Id, result: JsonValue, };
 
 export type TerminalAttached = { 
 /**
- * The last 64 KiB.
+ * The last 64 KiB on full attach, or only bytes after `since_seq` on delta attach.
  */
 buffer: string, 
 /**
@@ -1223,7 +1242,16 @@ exit: number | null,
 /**
  * Short name of the shell started for this terminal.
  */
-shell?: string, };
+shell?: string, 
+/**
+ * Whether `buffer` is the full retained ring or an incremental delta after `since_seq`.
+ * Omitted by older servers, which always return the full retained ring.
+ */
+mode?: ResumeMode, 
+/**
+ * Opaque resume token identifying this live terminal instance.
+ */
+resume_token?: string, };
 
 export type TerminalCreateParams = { id: string, cwd: string, cols: number, rows: number, env?: { [key in string]: string }, };
 
@@ -1235,7 +1263,15 @@ export type TerminalOutput = { id: string,
  */
 seq: number, data: string, };
 
-export type TerminalParams = { id: string, };
+export type TerminalParams = { id: string, 
+/**
+ * Opaque resume token from an earlier `terminal/attach`.
+ */
+resume_token?: string, 
+/**
+ * Last output byte `seq` already applied by the client for `resume_token`.
+ */
+since_seq?: number, };
 
 export type TerminalResizeParams = { id: string, cols: number, rows: number, };
 

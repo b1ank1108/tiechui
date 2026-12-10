@@ -24,7 +24,10 @@ mod worktree_script;
 mod worktree_snapshot;
 
 use std::collections::HashMap;
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 pub use bot_groups::{
@@ -123,8 +126,20 @@ pub fn root(root: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
+fn random_boot_id() -> String {
+    let part = |salt: u64| {
+        let mut hasher = RandomState::new().build_hasher();
+        hasher.write_u32(std::process::id());
+        hasher.write_u64(salt);
+        hasher.finish()
+    };
+    format!("{:016x}{:016x}", part(1), part(2))
+}
+
 pub struct Workspace {
     home: Option<PathBuf>,
+    boot_id: String,
+    next_terminal_instance: AtomicU64,
     bots: Option<bots::BotRegistry>,
     bot_groups: Option<bot_groups::BotGroupRegistry>,
     bot_items: Option<bot_items::BotItemsStore>,
@@ -154,6 +169,8 @@ impl Workspace {
         let transfers = Arc::new(transfer::TransferManager::new(home.clone()));
         Self {
             home,
+            boot_id: random_boot_id(),
+            next_terminal_instance: AtomicU64::new(1),
             bots,
             bot_groups,
             bot_items,
@@ -227,8 +244,14 @@ impl Workspace {
         if terminals.contains_key(&params.id) {
             return fail(format!("terminal {} exists", params.id));
         }
-        let terminal =
-            terminal::Terminal::spawn(&params, configured.as_deref(), self.sink.clone())?;
+        let instance = self.next_terminal_instance.fetch_add(1, Ordering::Relaxed);
+        let resume_token = format!("t:{}:{instance}", self.boot_id);
+        let terminal = terminal::Terminal::spawn(
+            &params,
+            configured.as_deref(),
+            resume_token,
+            self.sink.clone(),
+        )?;
         terminals.insert(params.id, terminal);
         Ok(())
     }
@@ -241,7 +264,16 @@ impl Workspace {
     }
 
     pub fn attach_terminal(&self, id: &str) -> Result<TerminalAttached> {
-        Ok(self.terminal(id)?.attached())
+        self.attach_terminal_since(id, None, None)
+    }
+
+    pub fn attach_terminal_since(
+        &self,
+        id: &str,
+        resume_token: Option<&str>,
+        since_seq: Option<u64>,
+    ) -> Result<TerminalAttached> {
+        Ok(self.terminal(id)?.attached_since(resume_token, since_seq))
     }
 
     pub fn write_terminal(&self, id: &str, data: &str) -> Result<()> {
@@ -377,5 +409,91 @@ impl Workspace {
         for (_, terminal) in lock(&self.terminals).drain() {
             terminal.kill();
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod terminal_resume_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+    use tiechui_protocol::app::ResumeMode;
+
+    #[test]
+    fn workspace_terminal_resume_delta_and_recreate_invalidation() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::new(Arc::new(|_, _| {}));
+        let create = || TerminalCreateParams {
+            id: "term-resume".into(),
+            cwd: dir.path().display().to_string(),
+            cols: 80,
+            rows: 24,
+            env: None,
+        };
+        ws.create_terminal(create()).unwrap();
+        ws.write_terminal("term-resume", "echo MARKER_ONE\n")
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let first = loop {
+            let att = ws.attach_terminal("term-resume").unwrap();
+            if att.buffer.contains("MARKER_ONE") {
+                break att;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for MARKER_ONE"
+            );
+            std::thread::sleep(Duration::from_millis(30));
+        };
+        assert_eq!(first.mode, Some(ResumeMode::Full));
+        let token1 = first.resume_token.clone().unwrap();
+        assert!(token1.starts_with("t:"));
+
+        // Zero-delta attach returns empty buffer with delta mode.
+        let idle_delta = ws
+            .attach_terminal_since("term-resume", Some(&token1), Some(first.seq))
+            .unwrap();
+        assert_eq!(idle_delta.mode, Some(ResumeMode::Delta));
+        assert_eq!(idle_delta.resume_token.as_deref(), Some(token1.as_str()));
+
+        // Emit more output and resume from `first.seq`.
+        ws.write_terminal("term-resume", "echo MARKER_TWO\n")
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let delta = loop {
+            let att = ws
+                .attach_terminal_since("term-resume", Some(&token1), Some(first.seq))
+                .unwrap();
+            if att.buffer.contains("MARKER_TWO") {
+                break att;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for MARKER_TWO"
+            );
+            std::thread::sleep(Duration::from_millis(30));
+        };
+        assert_eq!(delta.mode, Some(ResumeMode::Delta));
+        assert!(!delta.buffer.contains("MARKER_ONE"));
+        assert!(delta.seq > first.seq);
+
+        // Wrong token falls back to full.
+        let wrong = ws
+            .attach_terminal_since("term-resume", Some("t:wrong:999"), Some(first.seq))
+            .unwrap();
+        assert_eq!(wrong.mode, Some(ResumeMode::Full));
+        assert!(wrong.buffer.contains("MARKER_ONE"));
+
+        // Recreating a terminal with the same id invalidates the previous token.
+        ws.kill_terminal("term-resume");
+        ws.create_terminal(create()).unwrap();
+        let recreated = ws
+            .attach_terminal_since("term-resume", Some(&token1), Some(delta.seq))
+            .unwrap();
+        assert_eq!(recreated.mode, Some(ResumeMode::Full));
+        let token2 = recreated.resume_token.unwrap();
+        assert_ne!(token1, token2);
+
+        ws.close();
     }
 }

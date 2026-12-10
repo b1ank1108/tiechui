@@ -270,7 +270,9 @@ fn handle(
         "terminal/create" => call(params, |p: TerminalCreateParams| {
             workspace.create_terminal(p)
         }),
-        "terminal/attach" => call(params, |p: TerminalParams| workspace.attach_terminal(&p.id)),
+        "terminal/attach" => call(params, |p: TerminalParams| {
+            workspace.attach_terminal_since(&p.id, p.resume_token.as_deref(), p.since_seq)
+        }),
         "terminal/write" => call(params, |p: TerminalWriteParams| {
             workspace.write_terminal(&p.id, &p.data)
         }),

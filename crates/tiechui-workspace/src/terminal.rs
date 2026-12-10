@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde_json::json;
+use tiechui_protocol::app::ResumeMode;
 use tiechui_protocol::workspace::{
     TerminalAttached, TerminalCreateParams, TerminalExit, TerminalOutput,
 };
@@ -22,9 +23,48 @@ struct Output {
     exit: Option<i32>,
 }
 
+impl Output {
+    fn append(&mut self, data: &str) {
+        self.buffer.extend(data.as_bytes());
+        let excess = self.buffer.len().saturating_sub(KEEP);
+        self.buffer.drain(..excess);
+        self.seq += data.len() as u64;
+    }
+
+    fn full_buffer(&self) -> String {
+        let bytes: Vec<u8> = self.buffer.iter().copied().collect();
+        // The kept bytes may start inside a character.
+        let start = bytes
+            .iter()
+            .position(|byte| byte & 0xC0 != 0x80)
+            .unwrap_or(bytes.len());
+        String::from_utf8_lossy(&bytes[start..]).into_owned()
+    }
+
+    fn slice_delta(&self, since_seq: u64) -> Option<String> {
+        if since_seq == self.seq {
+            return Some(String::new());
+        }
+        if since_seq > self.seq {
+            return None;
+        }
+        let oldest_seq = self.seq.saturating_sub(self.buffer.len() as u64);
+        if since_seq < oldest_seq {
+            return None;
+        }
+        let offset = usize::try_from(since_seq - oldest_seq).ok()?;
+        if self.buffer.get(offset).is_none_or(|b| b & 0xC0 == 0x80) {
+            return None;
+        }
+        let bytes: Vec<u8> = self.buffer.iter().skip(offset).copied().collect();
+        String::from_utf8(bytes).ok()
+    }
+}
+
 pub(crate) struct Terminal {
     cwd: PathBuf,
     shell: String,
+    resume_token: String,
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
     writer: Mutex<Box<dyn Write + Send>>,
     child: Mutex<Box<dyn Child + Send + Sync>>,
@@ -89,6 +129,7 @@ impl Terminal {
     pub(crate) fn spawn(
         params: &TerminalCreateParams,
         configured_shell: Option<&str>,
+        resume_token: String,
         sink: Sink,
     ) -> Result<Arc<Self>> {
         let pair = native_pty_system().openpty(size(params.cols, params.rows))?;
@@ -114,6 +155,7 @@ impl Terminal {
         let terminal = Arc::new(Self {
             cwd: resolve_existing_prefix(&clean_path(Path::new(&params.cwd))),
             shell: launched_name,
+            resume_token,
             writer: Mutex::new(pair.master.take_writer()?),
             master: Mutex::new(Some(pair.master)),
             child: Mutex::new(child),
@@ -166,10 +208,7 @@ impl Terminal {
                 let data = String::from_utf8_lossy(&pending[..end]).into_owned();
                 pending.drain(..end);
                 let mut output = lock(&output);
-                output.buffer.extend(data.as_bytes());
-                let excess = output.buffer.len().saturating_sub(KEEP);
-                output.buffer.drain(..excess);
-                output.seq += data.len() as u64;
+                output.append(&data);
                 // Sent under the lock, so `attached` falls between two notifications.
                 sink(
                     "terminal/output",
@@ -191,20 +230,39 @@ impl Terminal {
         Ok(terminal)
     }
 
-    pub(crate) fn attached(&self) -> TerminalAttached {
+    pub(crate) fn attached_since(
+        &self,
+        resume_token: Option<&str>,
+        since_seq: Option<u64>,
+    ) -> TerminalAttached {
         let output = lock(&self.output);
-        let bytes: Vec<u8> = output.buffer.iter().copied().collect();
-        // The kept bytes may start inside a character.
-        let start = bytes
-            .iter()
-            .position(|byte| byte & 0xC0 != 0x80)
-            .unwrap_or(bytes.len());
-        TerminalAttached {
-            buffer: String::from_utf8_lossy(&bytes[start..]).into_owned(),
-            seq: output.seq,
-            exit: output.exit,
-            shell: Some(self.shell.clone()),
+        let delta = match (resume_token, since_seq) {
+            (Some(token), Some(since)) if token == self.resume_token => output.slice_delta(since),
+            _ => None,
+        };
+        match delta {
+            Some(buffer) => TerminalAttached {
+                buffer,
+                seq: output.seq,
+                exit: output.exit,
+                shell: Some(self.shell.clone()),
+                mode: Some(ResumeMode::Delta),
+                resume_token: Some(self.resume_token.clone()),
+            },
+            None => TerminalAttached {
+                buffer: output.full_buffer(),
+                seq: output.seq,
+                exit: output.exit,
+                shell: Some(self.shell.clone()),
+                mode: Some(ResumeMode::Full),
+                resume_token: Some(self.resume_token.clone()),
+            },
         }
+    }
+
+    #[cfg(all(test, windows))]
+    pub(crate) fn attached(&self) -> TerminalAttached {
+        self.attached_since(None, None)
     }
 
     pub(crate) fn write(&self, data: &[u8]) -> Result<()> {
@@ -255,6 +313,35 @@ mod tests {
         }
     }
 
+    #[test]
+    fn terminal_resume_delta_slices_utf8_and_falls_back_on_overflow() {
+        let mut out = Output::default();
+        out.append("hello ");
+        assert_eq!(out.seq, 6);
+        assert_eq!(out.slice_delta(6).as_deref(), Some(""));
+        assert_eq!(out.slice_delta(0).as_deref(), Some("hello "));
+        assert_eq!(out.slice_delta(7), None);
+
+        out.append("世界\n");
+        let mid_seq = out.seq;
+        assert_eq!(out.slice_delta(6).as_deref(), Some("世界\n"));
+        // Byte 7 is inside the 3-byte UTF-8 sequence for '世', so it must fall back to full.
+        assert_eq!(out.slice_delta(7), None);
+
+        out.append("TICK1\n");
+        assert_eq!(out.slice_delta(mid_seq).as_deref(), Some("TICK1\n"));
+
+        // Overflow the 64 KiB ring past `mid_seq`.
+        let big = "a".repeat(KEEP + 128);
+        out.append(&big);
+        assert_eq!(out.slice_delta(mid_seq), None);
+        let tail_start = out.seq - 16;
+        assert_eq!(
+            out.slice_delta(tail_start).as_deref(),
+            Some("aaaaaaaaaaaaaaaa")
+        );
+    }
+
     #[cfg(windows)]
     #[test]
     fn ctrl_c_interrupts_the_foreground_program_under_a_launcher_that_ignores_it() {
@@ -269,7 +356,8 @@ mod tests {
             rows: 30,
             env: None,
         };
-        let terminal = Terminal::spawn(&params, Some("cmd"), Arc::new(|_, _| {})).unwrap();
+        let terminal =
+            Terminal::spawn(&params, Some("cmd"), "t:test:1".into(), Arc::new(|_, _| {})).unwrap();
         let wait_for = |needle: &str| {
             let deadline = Instant::now() + Duration::from_secs(20);
             while !terminal.attached().buffer.contains(needle) {
