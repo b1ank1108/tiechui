@@ -14,10 +14,139 @@ use crate::ports::{clean_path, resolve_existing_prefix};
 use crate::{Result, Sink, lock};
 
 const KEEP: usize = 64 << 10;
+const MAX_PENDING_ESCAPE: usize = 4 << 10;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum EscapeState {
+    #[default]
+    Ground,
+    Escape,
+    EscapeIntermediate,
+    Csi,
+    Osc,
+    OscEsc,
+    StringSeq,
+    StringEsc,
+}
+
+fn is_ignored_c0(byte: u8) -> bool {
+    byte < 0x20 && !matches!(byte, 0x18 | 0x1A | 0x1B)
+}
+
+fn step_from_escape(byte: u8) -> EscapeState {
+    match byte {
+        b'[' => EscapeState::Csi,
+        b']' => EscapeState::Osc,
+        b'P' | b'X' | b'^' | b'_' => EscapeState::StringSeq,
+        0x20..=0x2F => EscapeState::EscapeIntermediate,
+        0x1B => EscapeState::Escape,
+        b if is_ignored_c0(b) => EscapeState::Escape,
+        _ => EscapeState::Ground,
+    }
+}
+
+fn step_escape_intermediate(byte: u8) -> EscapeState {
+    if (0x20..=0x2F).contains(&byte) || is_ignored_c0(byte) {
+        EscapeState::EscapeIntermediate
+    } else if byte == 0x1B {
+        EscapeState::Escape
+    } else {
+        EscapeState::Ground
+    }
+}
+
+fn step_csi(byte: u8) -> EscapeState {
+    if (0x20..=0x3F).contains(&byte) || is_ignored_c0(byte) {
+        EscapeState::Csi
+    } else if byte == 0x1B {
+        EscapeState::Escape
+    } else {
+        EscapeState::Ground
+    }
+}
+
+fn step_osc(byte: u8) -> EscapeState {
+    if matches!(byte, 0x07 | 0x18 | 0x1A) {
+        EscapeState::Ground
+    } else if byte == 0x1B {
+        EscapeState::OscEsc
+    } else {
+        EscapeState::Osc
+    }
+}
+
+fn step_string_seq(byte: u8) -> EscapeState {
+    if matches!(byte, 0x18 | 0x1A) {
+        EscapeState::Ground
+    } else if byte == 0x1B {
+        EscapeState::StringEsc
+    } else {
+        EscapeState::StringSeq
+    }
+}
+
+impl EscapeState {
+    fn step(self, byte: u8) -> Self {
+        match self {
+            Self::Ground => {
+                if byte == 0x1B {
+                    Self::Escape
+                } else {
+                    Self::Ground
+                }
+            }
+            Self::Escape => step_from_escape(byte),
+            Self::EscapeIntermediate => step_escape_intermediate(byte),
+            Self::Csi => step_csi(byte),
+            Self::Osc => step_osc(byte),
+            Self::StringSeq => step_string_seq(byte),
+            Self::OscEsc | Self::StringEsc => {
+                if byte == b'\\' {
+                    Self::Ground
+                } else {
+                    step_from_escape(byte)
+                }
+            }
+        }
+    }
+}
+
+fn skip_partial_leading_escape(bytes: &[u8], mut state: EscapeState) -> usize {
+    if state == EscapeState::Ground {
+        return 0;
+    }
+    for (idx, &byte) in bytes.iter().enumerate() {
+        state = state.step(byte);
+        if state == EscapeState::Ground {
+            return idx + 1;
+        }
+    }
+    bytes.len()
+}
+
+fn unterminated_escape_start(bytes: &[u8]) -> Option<usize> {
+    let mut state = EscapeState::Ground;
+    let mut esc_start = None;
+    for (idx, &byte) in bytes.iter().enumerate() {
+        let prev = state;
+        state = prev.step(byte);
+        if prev == EscapeState::Ground && state != EscapeState::Ground {
+            esc_start = Some(idx);
+        } else if state == EscapeState::Ground {
+            esc_start = None;
+        }
+    }
+    if state == EscapeState::Ground {
+        None
+    } else {
+        esc_start
+    }
+}
 
 #[derive(Default)]
 struct Output {
     buffer: VecDeque<u8>,
+    head_state: EscapeState,
     /// Bytes sent so far.
     seq: u64,
     exit: Option<i32>,
@@ -27,18 +156,28 @@ impl Output {
     fn append(&mut self, data: &str) {
         self.buffer.extend(data.as_bytes());
         let excess = self.buffer.len().saturating_sub(KEEP);
-        self.buffer.drain(..excess);
+        for byte in self.buffer.drain(..excess) {
+            self.head_state = self.head_state.step(byte);
+        }
         self.seq += data.len() as u64;
     }
 
-    fn full_buffer(&self) -> String {
+    fn full_slice(&self) -> (String, u64) {
         let bytes: Vec<u8> = self.buffer.iter().copied().collect();
+        let after_esc = skip_partial_leading_escape(&bytes, self.head_state);
         // The kept bytes may start inside a character.
-        let start = bytes
-            .iter()
-            .position(|byte| byte & 0xC0 != 0x80)
-            .unwrap_or(bytes.len());
-        String::from_utf8_lossy(&bytes[start..]).into_owned()
+        let start = after_esc
+            + bytes[after_esc..]
+                .iter()
+                .position(|byte| byte & 0xC0 != 0x80)
+                .unwrap_or(bytes.len() - after_esc);
+        let end =
+            unterminated_escape_start(&bytes[start..]).map_or(bytes.len(), |offset| start + offset);
+        let trimmed_tail = (bytes.len() - end) as u64;
+        (
+            String::from_utf8_lossy(&bytes[start..end]).into_owned(),
+            self.seq.saturating_sub(trimmed_tail),
+        )
     }
 
     fn slice_delta(&self, since_seq: u64) -> Option<String> {
@@ -96,12 +235,21 @@ fn startup_query(pending: &mut Vec<u8>) -> Option<bool> {
     Some(found)
 }
 
-/// The longest prefix that is whole UTF-8, leaving a split character for the next read.
-fn complete(bytes: &[u8]) -> usize {
+fn complete_utf8(bytes: &[u8]) -> usize {
     match std::str::from_utf8(bytes) {
         Ok(_) => bytes.len(),
         Err(error) if error.error_len().is_none() => error.valid_up_to(),
         Err(_) => bytes.len(),
+    }
+}
+
+/// The longest prefix that is whole UTF-8 and ends outside an unterminated escape
+/// sequence (up to `MAX_PENDING_ESCAPE`), leaving split sequences for the next read.
+fn complete(bytes: &[u8]) -> usize {
+    let utf8_end = complete_utf8(bytes);
+    match unterminated_escape_start(&bytes[..utf8_end]) {
+        Some(esc_start) if bytes.len() - esc_start <= MAX_PENDING_ESCAPE => esc_start,
+        _ => utf8_end,
     }
 }
 
@@ -205,11 +353,27 @@ impl Terminal {
                     }
                 }
                 let end = complete(&pending);
+                if end == 0 {
+                    continue;
+                }
                 let data = String::from_utf8_lossy(&pending[..end]).into_owned();
                 pending.drain(..end);
                 let mut output = lock(&output);
                 output.append(&data);
                 // Sent under the lock, so `attached` falls between two notifications.
+                sink(
+                    "terminal/output",
+                    json!(TerminalOutput {
+                        id: id.clone(),
+                        seq: output.seq,
+                        data,
+                    }),
+                );
+            }
+            if !pending.is_empty() {
+                let data = String::from_utf8_lossy(&pending).into_owned();
+                let mut output = lock(&output);
+                output.append(&data);
                 sink(
                     "terminal/output",
                     json!(TerminalOutput {
@@ -249,14 +413,17 @@ impl Terminal {
                 mode: Some(ResumeMode::Delta),
                 resume_token: Some(self.resume_token.clone()),
             },
-            None => TerminalAttached {
-                buffer: output.full_buffer(),
-                seq: output.seq,
-                exit: output.exit,
-                shell: Some(self.shell.clone()),
-                mode: Some(ResumeMode::Full),
-                resume_token: Some(self.resume_token.clone()),
-            },
+            None => {
+                let (buffer, seq) = output.full_slice();
+                TerminalAttached {
+                    buffer,
+                    seq,
+                    exit: output.exit,
+                    shell: Some(self.shell.clone()),
+                    mode: Some(ResumeMode::Full),
+                    resume_token: Some(self.resume_token.clone()),
+                }
+            }
         }
     }
 
@@ -340,6 +507,79 @@ mod tests {
             out.slice_delta(tail_start).as_deref(),
             Some("aaaaaaaaaaaaaaaa")
         );
+    }
+
+    #[test]
+    fn full_buffer_skips_partial_leading_csi_osc_dcs_and_trims_unterminated_tail() {
+        let mut out = Output::default();
+        let osc = "\x1b]8;;https://example.com/very/long/url\x07CLICK\x1b]8;;\x07\r\n";
+        out.append(osc);
+        out.append(&"x".repeat(KEEP - osc.len() + 10));
+        let (buf, seq) = out.full_slice();
+        assert_eq!(seq, out.seq);
+        assert!(
+            buf.starts_with("CLICK\x1b]8;;\x07\r\n"),
+            "expected OSC prefix skipped, got: {:?}",
+            &buf[..buf.len().min(60)]
+        );
+
+        let mut out_st = Output::default();
+        let osc_st = "\x1b]8;;https://example.com/st-path\x1b\\LINK\x1b]8;;\x1b\\\r\n";
+        out_st.append(osc_st);
+        out_st.append(&"y".repeat(KEEP - osc_st.len() + 12));
+        let (buf_st, _) = out_st.full_slice();
+        assert!(
+            buf_st.starts_with("LINK\x1b]8;;\x1b\\\r\n"),
+            "expected ST-terminated OSC skipped, got: {:?}",
+            &buf_st[..buf_st.len().min(60)]
+        );
+
+        let mut out_csi = Output::default();
+        let csi = "\x1b[38;2;255;128;64mCOLORED\x1b[0m\r\n";
+        out_csi.append(csi);
+        out_csi.append(&"z".repeat(KEEP - csi.len() + 8));
+        let (buf_csi, _) = out_csi.full_slice();
+        assert!(
+            buf_csi.starts_with("COLORED\x1b[0m\r\n"),
+            "expected CSI skipped, got: {:?}",
+            &buf_csi[..buf_csi.len().min(60)]
+        );
+
+        let mut out_dcs = Output::default();
+        let dcs = "\x1bP1$rpayload\x07more\x1b\\AFTER_DCS\r\n";
+        out_dcs.append(dcs);
+        out_dcs.append(&"w".repeat(KEEP - dcs.len() + 6));
+        let (buf_dcs, _) = out_dcs.full_slice();
+        assert!(
+            buf_dcs.starts_with("AFTER_DCS\r\n"),
+            "expected DCS skipped, got: {:?}",
+            &buf_dcs[..buf_dcs.len().min(60)]
+        );
+
+        let mut out_tail = Output::default();
+        out_tail.append("hello\x1b[38;5;196");
+        let (buf_tail, seq_tail) = out_tail.full_slice();
+        assert_eq!(buf_tail, "hello");
+        assert_eq!(seq_tail, 5);
+        out_tail.append("mRED\x1b[0m");
+        assert_eq!(
+            out_tail.slice_delta(seq_tail).as_deref(),
+            Some("\x1b[38;5;196mRED\x1b[0m")
+        );
+    }
+
+    #[test]
+    fn complete_holds_unterminated_escape_for_live_stream_without_dropping() {
+        assert_eq!(complete(b"hello\x1b[31m"), 10);
+        assert_eq!(complete(b"hello\x1b[31"), 5);
+        assert_eq!(complete(b"hello\x1b]8;;https://ex"), 5);
+        assert_eq!(complete(b"hello\x1b]8;;https://ex\x1b"), 5);
+        assert_eq!(complete(b"hello\x1b]8;;https://ex\x1b\\"), 22);
+        assert_eq!(complete(b"hello\x1b]8;;https://ex\x07"), 21);
+        assert_eq!(complete(b"hello\x1bP1$r"), 5);
+        assert_eq!(complete(b"hello\x1b(B"), 8);
+        assert_eq!(complete(b"hello\x1b("), 5);
+        assert_eq!(complete(b"hello\x1b7"), 7);
     }
 
     #[cfg(windows)]
