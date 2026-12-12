@@ -76,6 +76,8 @@ pub fn run(root: &Path, check: bool) -> Result<()> {
         d.visit::<app::BotGroupCreateThreadResult>();
         d.visit::<app::BotGroupDeleteThreadParams>();
         d.visit::<app::BotGroupRenameThreadParams>();
+        d.visit::<app::BotGroupPreviewAudienceParams>();
+        d.visit::<app::BotGroupAudiencePreview>();
         d.visit::<app::BotGroupSendParams>();
         d.visit::<app::BotGroupSendResult>();
         d.visit::<app::BotGroupStopParams>();
@@ -297,6 +299,12 @@ pub fn run(root: &Path, check: bool) -> Result<()> {
         d.visit::<usage::UsageRecentSession>();
         d.visit::<usage::UsageSnapshot>();
     });
+    let generated = format!(
+        "{generated}\nexport const BOT_GROUP_MENTION_INVALID_CODE = {};\n\
+         export const BOT_GROUP_AUDIENCE_CHANGED_CODE = {};\n",
+        app::BOT_GROUP_MENTION_INVALID_CODE,
+        app::BOT_GROUP_AUDIENCE_CHANGED_CODE,
+    );
     let relative = "schema/app-server.ts";
     let path = root.join(relative);
     if check {

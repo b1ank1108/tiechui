@@ -100,6 +100,12 @@ export type BotDeleteParams = { bot_id: string, delete_folder: boolean, };
 
 export type BotDeleteResult = { bot_id: string, deleted_folder: boolean, path: string, };
 
+export type BotGroupAudiencePreview = { status: BotGroupAudienceStatus, source: BotGroupAudienceSource, everyone: boolean, targets: Array<string>, wake: Array<string>, paused: Array<string>, invalid?: Array<BotGroupInvalidMention>, };
+
+export type BotGroupAudienceSource = "mention" | "reply_mode";
+
+export type BotGroupAudienceStatus = "ok" | "invalid";
+
 export type BotGroupAuthor = { "kind": "user" } | { "kind": "bot", bot_id: string, bot_name: string, avatar?: string | null, };
 
 export type BotGroupCreateParams = { name: string, member_bot_ids: Array<string>, reply_mode?: BotGroupReplyMode | null, sidebar_order?: number | null, };
@@ -120,6 +126,10 @@ export type BotGroupEventKind = { "kind": "message_upserted", group: BotGroupRec
 
 export type BotGroupHandoffSource = { bot_id: string, bot_name: string, target_bot_id: string, target_bot_name: string, };
 
+export type BotGroupInvalidMention = { start: number, end: number, text: string, reason: BotGroupInvalidMentionReason, };
+
+export type BotGroupInvalidMentionReason = "unknown" | "ambiguous";
+
 export type BotGroupLatest = { author_name?: string | null, text: string, at: number, };
 
 export type BotGroupListParams = Record<string, never>;
@@ -133,6 +143,8 @@ export type BotGroupMessage = { id: string, group_id: string, thread_id?: string
  * Computed on read/event for `text` (never persisted to disk).
  */
 mention_spans?: Array<BotGroupMentionSpan>, };
+
+export type BotGroupPreviewAudienceParams = { group_id: string, thread_id?: string | null, text: string, };
 
 export type BotGroupReadParams = { group_id: string, thread_id?: string | null, before_seq?: number | null, limit?: number | null, };
 
@@ -148,7 +160,7 @@ export type BotGroupRenameThreadParams = { group_id: string, thread_id: string, 
 
 export type BotGroupReplyMode = { "kind": "bot", bot_id: string, } | { "kind": "all" } | { "kind": "mentions" };
 
-export type BotGroupSendParams = { group_id: string, thread_id?: string | null, message_id?: string | null, content: Array<InputContent>, };
+export type BotGroupSendParams = { group_id: string, thread_id?: string | null, message_id?: string | null, expected_wake?: Array<string> | null, content: Array<InputContent>, };
 
 export type BotGroupSendResult = { group: BotGroupRecord, message: BotGroupMessage, };
 
@@ -1460,3 +1472,6 @@ export type WriteParams = { root: string, path: string, text: string,
 expected: string | null, };
 
 export type WriteResult = { hash: string, };
+
+export const BOT_GROUP_MENTION_INVALID_CODE = -32051;
+export const BOT_GROUP_AUDIENCE_CHANGED_CODE = -32052;

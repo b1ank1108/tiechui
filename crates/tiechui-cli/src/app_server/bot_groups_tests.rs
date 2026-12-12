@@ -206,6 +206,53 @@ async fn bot_groups_preview_audience_reads_rooms_and_pauses_while_disabled() {
 }
 
 #[tokio::test]
+async fn bot_groups_thread_send_rechecks_pauses_before_confirming_an_empty_wake() {
+    let Some(home) = isolated_home_child(
+        "TC_GROUP_PAUSE_HOME",
+        "app_server::bot_groups_tests::bot_groups_thread_send_rechecks_pauses_before_confirming_an_empty_wake",
+    ) else {
+        return;
+    };
+    let (_mock, mut client) = setup_mock_server_and_client(&home, vec![]).await;
+    let (group, _, qa) = audience_group(&mut client).await;
+    let created: BotGroupCreateThreadResult = client
+        .call_ok("bots/groups/create_thread", json!({ "group_id": group.id }))
+        .await;
+    let text = "@测试验证";
+    let preview: Value = client
+        .call_ok(
+            "bots/groups/preview_audience",
+            json!({ "group_id": group.id, "thread_id": created.thread.id, "text": text }),
+        )
+        .await;
+    assert_eq!(preview["wake"], json!([qa.id]));
+    let _: BotRecord = client
+        .call_ok("bots/update", json!({ "bot_id": qa.id, "paused": true }))
+        .await;
+    let mut params = json!({
+        "group_id": group.id, "thread_id": created.thread.id, "message_id": "confirm",
+        "expected_wake": preview["wake"], "content": [{ "kind": "text", "text": text }]
+    });
+    let err = client
+        .call("bots/groups/send", params.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(err["code"], -32052);
+    assert_eq!(err["data"]["targets"], json!([qa.id]));
+    assert_eq!(err["data"]["paused"], json!([qa.id]));
+    assert_eq!(err["data"]["wake"], json!([]));
+    let log = group
+        .path
+        .join(format!("thread-{}.jsonl", created.thread.id));
+    assert!(!log.exists());
+    params["expected_wake"] = err["data"]["wake"].clone();
+    let sent: BotGroupSendResult = client.call_ok("bots/groups/send", params).await;
+    assert!(sent.message.turns.is_empty());
+    assert_eq!(std::fs::read_to_string(log).unwrap().lines().count(), 1);
+    client.close().await;
+}
+
+#[tokio::test]
 async fn bot_groups_send_rejects_invalid_then_changed_audience_without_writes() {
     let Some(home) = isolated_home_child(
         "TC_GROUP_REJECT_HOME",
@@ -246,6 +293,15 @@ async fn bot_groups_send_rejects_invalid_then_changed_audience_without_writes() 
             )
             .await;
         assert_eq!(err["data"], preview);
+        if code == -32051 {
+            assert_eq!(preview["status"], "invalid");
+            assert_eq!(
+                preview["invalid"],
+                json!([{ "start": 0, "end": 3, "text": "@测式", "reason": "unknown" }])
+            );
+        } else {
+            assert_eq!(preview["wake"], json!([dev.id, qa.id]));
+        }
         assert!(std::fs::read(&log).unwrap().is_empty());
         assert_eq!(std::fs::read(&metadata).unwrap(), before);
     }
