@@ -6,8 +6,9 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tiechui_protocol::app::{
     BotGroupCreateThreadResult, BotGroupDeleteResult, BotGroupEvent, BotGroupEventKind,
-    BotGroupItemEventKind, BotGroupMember, BotGroupReadResult, BotGroupRecord, BotGroupReplyMode,
-    BotGroupSendResult, BotGroupTurnStatus, BotRecord, LiveState, SessionSummary, Snapshot,
+    BotGroupItemEvent, BotGroupItemEventKind, BotGroupMember, BotGroupReadResult, BotGroupRecord,
+    BotGroupReplyMode, BotGroupSendResult, BotGroupTurnStatus, BotRecord, LiveState,
+    SessionSummary, Snapshot,
 };
 use tiechui_protocol::{ApprovalDecision, Op};
 use wiremock::Request;
@@ -595,6 +596,317 @@ async fn bot_items_group_member_live_and_stop_queued_wake() {
     let disk: Value =
         serde_json::from_slice(&std::fs::read(group.path.join("group.json")).unwrap()).unwrap();
     assert!(disk.get("member_live").is_none());
+    client.close().await;
+}
+
+async fn audience_group(client: &mut TestClient) -> (BotGroupRecord, BotRecord, BotRecord) {
+    let dev: BotRecord = client
+        .call_ok("bots/create", json!({ "name": "开发" }))
+        .await;
+    let qa: BotRecord = client
+        .call_ok("bots/create", json!({ "name": "测试" }))
+        .await;
+    let group = client
+        .call_ok(
+            "bots/groups/create",
+            json!({ "name": "评审", "member_bot_ids": [dev.id, qa.id] }),
+        )
+        .await;
+    (group, dev, qa)
+}
+
+#[tokio::test]
+async fn bot_items_group_wake_ignores_invalid_mentions_and_broadcasts() {
+    let Some(home) = isolated_home_child(
+        "TC_GROUP_WAKE_MENTIONS_HOME",
+        "app_server::bot_groups_tests::bot_items_group_wake_ignores_invalid_mentions_and_broadcasts",
+    ) else {
+        return;
+    };
+    let (mock, mut client) = setup_mock_server_and_client(&home, vec![sse_chat("NO_REPLY")]).await;
+    let (group, _, qa) = audience_group(&mut client).await;
+    let text = "@测式 @all @开发";
+    let error = client
+        .call(
+            "bots/groups/send",
+            json!({ "group_id": group.id, "content": [{ "kind": "text", "text": text }] }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error["code"], -32051);
+    let event = BotGroupItemEvent {
+        bot_id: qa.id,
+        item_id: "item-1".into(),
+        number: 1,
+        kind: BotGroupItemEventKind::Comment,
+    };
+    let sent = super::bot_groups::enqueue_member_wake(
+        &client.server_clone(),
+        group.id.clone(),
+        None,
+        event.clone(),
+        text,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(sent.message.item_event, Some(event));
+    assert!(sent.message.mention_spans.is_empty());
+    assert_eq!(sent.message.turns.len(), 1);
+    assert_eq!(
+        sent.message.turns[0].session_id,
+        group.members[1].session_id
+    );
+    wait_group_settled(&mut client, &group.id, None).await;
+    assert_eq!(mock.received_requests().await.unwrap().len(), 1);
+    client.close().await;
+}
+
+#[tokio::test]
+async fn bot_groups_preview_audience_reads_rooms_and_pauses_while_disabled() {
+    let Some(home) = isolated_home_child(
+        "TC_GROUP_PREVIEW_HOME",
+        "app_server::bot_groups_tests::bot_groups_preview_audience_reads_rooms_and_pauses_while_disabled",
+    ) else {
+        return;
+    };
+    let (_mock, mut client) = setup_mock_server_and_client(&home, vec![]).await;
+    let (group, dev, qa) = audience_group(&mut client).await;
+    let created: BotGroupCreateThreadResult = client
+        .call_ok("bots/groups/create_thread", json!({ "group_id": group.id }))
+        .await;
+    let _: BotRecord = client
+        .call_ok("bots/update", json!({ "bot_id": qa.id, "paused": true }))
+        .await;
+    let _: Value = client
+        .call_ok(
+            "config/update",
+            json!({ "key": "bots.enabled", "value": false }),
+        )
+        .await;
+    let metadata = group.path.join("group.json");
+    let before = std::fs::read(&metadata).unwrap();
+    let method = "bots/groups/preview_audience";
+    let main: Value = client
+        .call_ok(method, json!({ "group_id": group.id, "text": "" }))
+        .await;
+    assert_eq!(
+        main,
+        json!({
+            "status": "ok", "source": "reply_mode", "everyone": false,
+            "targets": [dev.id], "wake": [dev.id], "paused": []
+        })
+    );
+    let thread: Value = client
+        .call_ok(
+            method,
+            json!({
+                "group_id": group.id, "thread_id": created.thread.id, "text": "@测试，@all 看下"
+            }),
+        )
+        .await;
+    assert_eq!(
+        thread,
+        json!({
+            "status": "ok", "source": "mention", "everyone": true,
+            "targets": [qa.id, dev.id], "wake": [dev.id], "paused": [qa.id]
+        })
+    );
+    let missing = client
+        .call(
+            method,
+            json!({ "group_id": group.id, "thread_id": "missing", "text": "" }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(missing["code"], -32602);
+    assert_eq!(std::fs::read(metadata).unwrap(), before);
+    assert!(
+        std::fs::read(group.path.join("messages.jsonl"))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !group
+            .path
+            .join(format!("thread-{}.jsonl", created.thread.id))
+            .exists()
+    );
+    client.close().await;
+}
+
+#[tokio::test]
+async fn bot_groups_thread_send_rechecks_pauses_before_confirming_an_empty_wake() {
+    let Some(home) = isolated_home_child(
+        "TC_GROUP_PAUSE_HOME",
+        "app_server::bot_groups_tests::bot_groups_thread_send_rechecks_pauses_before_confirming_an_empty_wake",
+    ) else {
+        return;
+    };
+    let (_mock, mut client) = setup_mock_server_and_client(&home, vec![]).await;
+    let (group, _, qa) = audience_group(&mut client).await;
+    let created: BotGroupCreateThreadResult = client
+        .call_ok("bots/groups/create_thread", json!({ "group_id": group.id }))
+        .await;
+    let text = "@测试验证";
+    let preview: Value = client
+        .call_ok(
+            "bots/groups/preview_audience",
+            json!({ "group_id": group.id, "thread_id": created.thread.id, "text": text }),
+        )
+        .await;
+    assert_eq!(preview["wake"], json!([qa.id]));
+    let _: BotRecord = client
+        .call_ok("bots/update", json!({ "bot_id": qa.id, "paused": true }))
+        .await;
+    let mut params = json!({
+        "group_id": group.id, "thread_id": created.thread.id, "message_id": "confirm",
+        "expected_wake": preview["wake"], "content": [{ "kind": "text", "text": text }]
+    });
+    let err = client
+        .call("bots/groups/send", params.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(err["code"], -32052);
+    assert_eq!(err["data"]["targets"], json!([qa.id]));
+    assert_eq!(err["data"]["paused"], json!([qa.id]));
+    assert_eq!(err["data"]["wake"], json!([]));
+    let log = group
+        .path
+        .join(format!("thread-{}.jsonl", created.thread.id));
+    assert!(!log.exists());
+    params["expected_wake"] = err["data"]["wake"].clone();
+    let sent: BotGroupSendResult = client.call_ok("bots/groups/send", params).await;
+    assert!(sent.message.turns.is_empty());
+    assert_eq!(std::fs::read_to_string(log).unwrap().lines().count(), 1);
+    client.close().await;
+}
+
+#[tokio::test]
+async fn bot_groups_send_rejects_invalid_then_changed_audience_without_writes() {
+    let Some(home) = isolated_home_child(
+        "TC_GROUP_REJECT_HOME",
+        "app_server::bot_groups_tests::bot_groups_send_rejects_invalid_then_changed_audience_without_writes",
+    ) else {
+        return;
+    };
+    let (mock, mut client) =
+        setup_mock_server_and_client(&home, vec![sse_chat("NO_REPLY"); 2]).await;
+    let (group, dev, qa) = audience_group(&mut client).await;
+    let _: BotGroupRecord = client
+        .call_ok(
+            "bots/groups/update",
+            json!({
+                "group_id": group.id, "reply_mode": { "kind": "all" }
+            }),
+        )
+        .await;
+    let metadata = group.path.join("group.json");
+    let before = std::fs::read(&metadata).unwrap();
+    let log = group.path.join("messages.jsonl");
+    for (text, code) in [("@测式 验证", -32051), ("帮看下", -32052)] {
+        let err = client
+            .call(
+                "bots/groups/send",
+                json!({
+                    "group_id": group.id, "expected_wake": [dev.id], "message_id": "retry",
+                    "content": [{ "kind": "text", "text": text }]
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err["code"], code);
+        let preview: Value = client
+            .call_ok(
+                "bots/groups/preview_audience",
+                json!({ "group_id": group.id, "text": text }),
+            )
+            .await;
+        assert_eq!(err["data"], preview);
+        if code == -32051 {
+            assert_eq!(preview["status"], "invalid");
+            assert_eq!(
+                preview["invalid"],
+                json!([{ "start": 0, "end": 3, "text": "@测式", "reason": "unknown" }])
+            );
+        } else {
+            assert_eq!(preview["wake"], json!([dev.id, qa.id]));
+        }
+        assert!(std::fs::read(&log).unwrap().is_empty());
+        assert_eq!(std::fs::read(&metadata).unwrap(), before);
+    }
+    let sent: BotGroupSendResult = client
+        .call_ok("bots/groups/send", json!({
+            "group_id": group.id, "message_id": "retry", "expected_wake": [qa.id, dev.id, qa.id],
+            "content": [{ "kind": "text", "text": "帮看下" }]
+        }))
+        .await;
+    let woken: Vec<_> = sent.message.turns.iter().map(|turn| &turn.bot_id).collect();
+    assert_eq!(woken, [&dev.id, &qa.id]);
+    wait_group_settled(&mut client, &group.id, None).await;
+    assert_eq!(mock.received_requests().await.unwrap().len(), 2);
+    client.close().await;
+}
+
+#[tokio::test]
+async fn bot_groups_send_replays_before_validation_and_accepts_legacy_senders() {
+    let Some(home) = isolated_home_child(
+        "TC_GROUP_REPLAY_HOME",
+        "app_server::bot_groups_tests::bot_groups_send_replays_before_validation_and_accepts_legacy_senders",
+    ) else {
+        return;
+    };
+    let (mock, mut client) = setup_mock_server_and_client(&home, vec![sse_chat("NO_REPLY")]).await;
+    let (group, dev, qa) = audience_group(&mut client).await;
+    let sent: BotGroupSendResult = client
+        .call_ok(
+            "bots/groups/send",
+            json!({
+                "group_id": group.id, "message_id": "once",
+                "content": [{ "kind": "text", "text": "@测试，帮看下" }]
+            }),
+        )
+        .await;
+    assert_eq!(sent.message.turns.len(), 1);
+    assert_eq!(sent.message.turns[0].bot_id, qa.id);
+    wait_group_settled(&mut client, &group.id, None).await;
+    let original: BotGroupReadResult = client
+        .call_ok("bots/groups/read", json!({ "group_id": group.id }))
+        .await;
+    let log = group.path.join("messages.jsonl");
+    let metadata = group.path.join("group.json");
+    let before_log = std::fs::read(&log).unwrap();
+    let before_group = std::fs::read(&metadata).unwrap();
+    for text in ["@测式 验证", "@测试", ""] {
+        let replay: BotGroupSendResult = client
+            .call_ok(
+                "bots/groups/send",
+                json!({
+                    "group_id": group.id, "message_id": "once", "expected_wake": [dev.id],
+                    "content": [{ "kind": "text", "text": text }]
+                }),
+            )
+            .await;
+        assert_eq!(replay.message, original.messages[0]);
+    }
+    let _: Value = client
+        .call_ok(
+            "config/update",
+            json!({ "key": "bots.enabled", "value": false }),
+        )
+        .await;
+    let mut params = json!({
+        "group_id": group.id, "message_id": "once", "expected_wake": [dev.id],
+        "content": [{ "kind": "text", "text": "@测式 验证" }]
+    });
+    let replay: BotGroupSendResult = client.call_ok("bots/groups/send", params.clone()).await;
+    assert_eq!(replay.message, original.messages[0]);
+    params["message_id"] = json!("new");
+    let error = client.call("bots/groups/send", params).await.unwrap_err();
+    assert_eq!(error["code"], tiechui_protocol::app::BOTS_DISABLED_CODE);
+    assert_eq!(std::fs::read(&log).unwrap(), before_log);
+    assert_eq!(std::fs::read(&metadata).unwrap(), before_group);
+    assert_eq!(mock.received_requests().await.unwrap().len(), 1);
     client.close().await;
 }
 

@@ -3,8 +3,9 @@
 use std::path::Path;
 
 use tiechui_protocol::app::{
-    BOT_GROUP_CONTEXT_MAX_CHARS, BotGroupAuthor, BotGroupMember, BotGroupMentionSpan,
-    BotGroupMessage, BotGroupReplyMode, BotGroupTurn, BotGroupTurnStatus,
+    BOT_GROUP_CONTEXT_MAX_CHARS, BotGroupAudienceSource, BotGroupAudienceStatus, BotGroupAuthor,
+    BotGroupInvalidMentionReason, BotGroupMember, BotGroupMentionSpan, BotGroupMessage,
+    BotGroupReplyMode, BotGroupTurn, BotGroupTurnStatus,
 };
 use tiechui_protocol::{InputContent, ThreadId, Turn, TurnId, TurnStatus};
 use tiechui_workspace::{
@@ -171,6 +172,118 @@ fn registry_enforces_private_modes_bounds_moderator_degradation_and_freeze() {
 }
 
 #[test]
+fn bot_group_audience_validates_only_the_leading_address_list() {
+    let mut members = roster();
+    members[1].name = "测试".into();
+    let moderator = BotGroupReplyMode::Bot {
+        bot_id: "b-arch".into(),
+    };
+    for mode in [&moderator, &BotGroupReplyMode::All] {
+        let typo = resolve_user_audience("@测式 验证", mode, &members, |_| false);
+        assert_eq!(typo.status, BotGroupAudienceStatus::Invalid);
+        assert_eq!(typo.invalid.len(), 1);
+        assert_eq!(typo.invalid[0].text, "@测式");
+        assert_eq!(
+            typo.invalid[0].reason,
+            BotGroupInvalidMentionReason::Unknown
+        );
+        assert!(typo.wake.is_empty());
+        for text in [
+            "@测试，帮看下",
+            "请@测试 验证",
+            "@测试验证",
+            "请@测试 @老王",
+            "@测试。@老王",
+        ] {
+            let preview = resolve_user_audience(text, mode, &members, |_| false);
+            assert_eq!(preview.status, BotGroupAudienceStatus::Ok, "{text}");
+            assert_eq!(preview.source, BotGroupAudienceSource::Mention);
+            assert!(!preview.everyone);
+            assert_eq!(preview.wake, ["b-sec"]);
+        }
+    }
+    let text = "  @测试、@🚀错， @sql bot: @老王！@路人";
+    let mixed = resolve_user_audience(text, &moderator, &members, |_| false);
+    assert_eq!(mixed.status, BotGroupAudienceStatus::Invalid);
+    assert_eq!(mixed.targets, ["b-sec", "b-sql"]);
+    assert_eq!(mixed.invalid.len(), 2);
+    for (bad, expected) in mixed.invalid.iter().zip(["@🚀错", "@老王"]) {
+        assert_eq!(bad.text, expected);
+        assert_eq!(slice_utf16(text, bad.start, bad.end), expected);
+    }
+    for gap in [" ", "\n", ",", "，", "、", ":", "："] {
+        let text = format!("@测试{gap}@错【正文】");
+        let preview = resolve_user_audience(&text, &moderator, &members, |_| false);
+        assert_eq!(preview.invalid[0].text, "@错");
+    }
+}
+
+#[test]
+fn bot_group_audience_masks_non_mentions_and_falls_back_to_reply_mode() {
+    let mut members = roster();
+    members[1].name = "测试".into();
+    let moderator = BotGroupReplyMode::Bot {
+        bot_id: "b-arch".into(),
+    };
+    for text in [
+        "麻烦 @老王 也看看",
+        "a@测试",
+        "```\n@测试\n```",
+        "`@测试`",
+        "> @测试",
+        "@src/main.ts",
+        "“@测试”",
+        "\"@测试\"",
+        "<quoted_room_history>@测试</quoted_room_history>",
+    ] {
+        let preview = resolve_user_audience(text, &moderator, &members, |_| false);
+        assert_eq!(preview.status, BotGroupAudienceStatus::Ok, "{text}");
+        assert_eq!(preview.source, BotGroupAudienceSource::ReplyMode, "{text}");
+        assert_eq!(preview.wake, ["b-arch"]);
+    }
+    let all = resolve_user_audience("", &BotGroupReplyMode::All, &members, |id| id == "b-arch");
+    assert!(all.everyone);
+    assert_eq!(all.source, BotGroupAudienceSource::ReplyMode);
+    assert_eq!(all.targets, ["b-arch", "b-sec", "b-sql"]);
+    assert_eq!(all.wake, ["b-sec", "b-sql"]);
+    assert_eq!(all.paused, ["b-arch"]);
+    let paused = resolve_user_audience("@测试", &moderator, &members, |id| id == "b-sec");
+    assert_eq!(paused.targets, ["b-sec"]);
+    assert_eq!(paused.paused, ["b-sec"]);
+    assert!(paused.wake.is_empty());
+}
+
+#[test]
+fn bot_group_audience_distinguishes_broadcast_from_member_and_handoff() {
+    let mut members = roster();
+    let mode = BotGroupReplyMode::Mentions;
+    let all = resolve_user_audience("@SQL Bot, @ALL @sql bot", &mode, &members, |_| false);
+    assert!(all.everyone);
+    assert_eq!(all.source, BotGroupAudienceSource::Mention);
+    assert_eq!(all.wake, ["b-sql", "b-arch", "b-sec"]);
+    for text in ["@all人", "@all_2", "@SQL Bots"] {
+        let preview = resolve_user_audience(text, &mode, &members, |_| false);
+        assert_eq!(preview.status, BotGroupAudienceStatus::Invalid, "{text}");
+    }
+    members[1].name = "All".into();
+    for text in ["@ALL，检查", "🚀 请@ALL 看下"] {
+        let preview = resolve_user_audience(text, &mode, &members, |_| false);
+        assert_eq!(preview.status, BotGroupAudienceStatus::Invalid);
+        let bad = &preview.invalid[0];
+        assert_eq!(bad.reason, BotGroupInvalidMentionReason::Ambiguous);
+        assert_eq!(slice_utf16(text, bad.start, bad.end), "@ALL");
+    }
+    assert_eq!(
+        resolve_reply_handoffs("@all", "b-arch", &members)[0].bot_id,
+        "b-sec"
+    );
+    members[2].name = "All Hands".into();
+    let longest = resolve_user_audience("@all hands", &mode, &members, |_| false);
+    assert_eq!(longest.status, BotGroupAudienceStatus::Ok);
+    assert_eq!(longest.wake, ["b-sql"]);
+}
+
+#[test]
 fn mention_parser_masks_code_quotes_paths_and_resolves_handoffs() {
     let members = roster();
     let mode_mod = BotGroupReplyMode::Bot {
@@ -178,32 +291,51 @@ fn mention_parser_masks_code_quotes_paths_and_resolves_handoffs() {
     };
 
     assert_eq!(
-        resolve_user_audience("普通提问，无点名", &mode_mod, &members).unwrap(),
+        resolve_user_audience("普通提问，无点名", &mode_mod, &members, |_| false).wake,
         vec!["b-arch"]
     );
     assert_eq!(
-        resolve_user_audience("普通提问", &BotGroupReplyMode::All, &members).unwrap(),
+        resolve_user_audience("普通提问", &BotGroupReplyMode::All, &members, |_| false).wake,
         vec!["b-arch", "b-sec", "b-sql"]
     );
     assert!(
-        resolve_user_audience("普通提问", &BotGroupReplyMode::Mentions, &members)
-            .unwrap()
-            .is_empty()
+        resolve_user_audience(
+            "普通提问",
+            &BotGroupReplyMode::Mentions,
+            &members,
+            |_| false
+        )
+        .wake
+        .is_empty()
     );
 
     let masked_msg = "代码块 `@安全审计`、引号 \"@SQL Bot\"、弯引号 “@all”、路径 @/Users/all/file.ts\n```ts\nconst x = '@安全审计'\n```\n> 引用里的 @SQL Bot";
     assert!(
-        resolve_user_audience(masked_msg, &BotGroupReplyMode::Mentions, &members)
-            .unwrap()
-            .is_empty()
+        resolve_user_audience(masked_msg, &BotGroupReplyMode::Mentions, &members, |_| {
+            false
+        })
+        .wake
+        .is_empty()
     );
 
     assert_eq!(
-        resolve_user_audience("请@安全审计 和 @sql bot 一起看", &mode_mod, &members).unwrap(),
+        resolve_user_audience(
+            "请@安全审计 和 @sql bot 一起看",
+            &mode_mod,
+            &members,
+            |_| false
+        )
+        .wake,
         vec!["b-sec", "b-sql"]
     );
     assert_eq!(
-        resolve_user_audience("@ALL 请全员检查", &BotGroupReplyMode::Mentions, &members).unwrap(),
+        resolve_user_audience(
+            "@ALL 请全员检查",
+            &BotGroupReplyMode::Mentions,
+            &members,
+            |_| false
+        )
+        .wake,
         vec!["b-arch", "b-sec", "b-sql"]
     );
 
@@ -222,8 +354,8 @@ fn unclosed_fence_masks_trailing_mentions() {
     let members = roster();
     let unclosed = "示例代码：\n```bash\necho @安全审计 @all";
     assert!(
-        resolve_user_audience(unclosed, &BotGroupReplyMode::Mentions, &members)
-            .unwrap()
+        resolve_user_audience(unclosed, &BotGroupReplyMode::Mentions, &members, |_| false)
+            .wake
             .is_empty()
     );
 }
@@ -337,8 +469,8 @@ fn mention_spans_utf16_handles_cjk_punctuation_emojis_masks_and_member_relay() {
         "🚀 请@架构师，看下！🎉 再喊 @all 一起确认。"
     );
 
-    let audience = resolve_user_audience(text, &BotGroupReplyMode::Mentions, &members).unwrap();
-    assert_eq!(audience, vec!["b-arch", "b-sec", "b-sql"]);
+    let audience = resolve_user_audience(text, &BotGroupReplyMode::Mentions, &members, |_| false);
+    assert_eq!(audience.wake, vec!["b-arch", "b-sec", "b-sql"]);
 
     let spans = scan_mention_spans(text, &members, true, None);
     assert_eq!(spans.len(), 2, "spans={spans:?}");

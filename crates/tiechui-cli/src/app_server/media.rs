@@ -56,7 +56,7 @@ pub(super) async fn normalize_input_content(
     Ok(normalized)
 }
 
-fn normalize_blocking(
+pub(super) fn normalize_blocking(
     content: Vec<InputContent>,
     cancel: &CancellationToken,
 ) -> Result<Vec<InputContent>, rpc::Error> {

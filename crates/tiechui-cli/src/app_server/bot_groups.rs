@@ -11,14 +11,16 @@ use std::sync::{Mutex, Weak};
 use serde_json::Value;
 #[cfg(feature = "workspace")]
 use tiechui_protocol::app::{
-    BOT_GROUP_MAX_MEMBERS, BOT_GROUP_MIN_MEMBERS, BotGroupAuthor, BotGroupCreateParams,
-    BotGroupCreateThreadParams, BotGroupCreateThreadResult, BotGroupDeleteParams,
-    BotGroupDeleteThreadParams, BotGroupEvent, BotGroupEventKind, BotGroupHandoffSource,
-    BotGroupItemEvent, BotGroupLatest, BotGroupListParams, BotGroupMember, BotGroupMemberLive,
-    BotGroupMentionSpan, BotGroupMessage, BotGroupReadParams, BotGroupReadResult, BotGroupRecord,
-    BotGroupRenameThreadParams, BotGroupSendParams, BotGroupSendResult, BotGroupStopParams,
-    BotGroupThread, BotGroupTurn, BotGroupTurnStatus, BotGroupUpdateParams, BotGroupWaitingMember,
-    BotGroupsChanged, BotRecord, LiveState, validate_bot_group_name_str,
+    BOT_GROUP_AUDIENCE_CHANGED_CODE, BOT_GROUP_MAX_MEMBERS, BOT_GROUP_MENTION_INVALID_CODE,
+    BOT_GROUP_MIN_MEMBERS, BotGroupAudiencePreview, BotGroupAudienceStatus, BotGroupAuthor,
+    BotGroupCreateParams, BotGroupCreateThreadParams, BotGroupCreateThreadResult,
+    BotGroupDeleteParams, BotGroupDeleteThreadParams, BotGroupEvent, BotGroupEventKind,
+    BotGroupHandoffSource, BotGroupItemEvent, BotGroupLatest, BotGroupListParams, BotGroupMember,
+    BotGroupMemberLive, BotGroupMentionSpan, BotGroupMessage, BotGroupPreviewAudienceParams,
+    BotGroupReadParams, BotGroupReadResult, BotGroupRecord, BotGroupRenameThreadParams,
+    BotGroupSendParams, BotGroupSendResult, BotGroupStopParams, BotGroupThread, BotGroupTurn,
+    BotGroupTurnStatus, BotGroupUpdateParams, BotGroupWaitingMember, BotGroupsChanged, BotRecord,
+    LiveState, validate_bot_group_name_str,
 };
 use tiechui_protocol::rpc;
 #[cfg(feature = "workspace")]
@@ -62,6 +64,7 @@ pub(super) fn handles(method: &str) -> bool {
         "bots/groups/list"
             | "bots/groups/create"
             | "bots/groups/read"
+            | "bots/groups/preview_audience"
             | "bots/groups/update"
             | "bots/groups/create_thread"
             | "bots/groups/delete_thread"
@@ -78,6 +81,7 @@ async fn dispatch_group_crud(server: &Arc<Server>, method: &str, params: Value) 
         "bots/groups/list" => Some(list(server, params).await),
         "bots/groups/create" => Some(create(server, params).await),
         "bots/groups/read" => Some(read(server, params).await),
+        "bots/groups/preview_audience" => Some(preview_audience(server, params).await),
         "bots/groups/update" => Some(update(server, params).await),
         "bots/groups/delete" => Some(delete_group(server, params).await),
         _ => None,
@@ -614,6 +618,22 @@ async fn read(server: &Server, params: Value) -> Reply {
 }
 
 #[cfg(feature = "workspace")]
+async fn preview_audience(server: &Server, params: Value) -> Reply {
+    let params: BotGroupPreviewAudienceParams = parse(params)?;
+    let group_mutex = server.bot_groups.group_mutex(&params.group_id);
+    let _group_guard = group_mutex.lock().await;
+    let preview = run_group_op(server, move |groups, bots| {
+        let group = groups.get(&params.group_id)?;
+        let members = room_members_slice(&group, params.thread_id.as_deref())?;
+        let bots = bots.list()?;
+        let bot_by_id = bots.iter().map(|bot| (bot.id.as_str(), bot)).collect();
+        Ok(room_audience(&params.text, &group, members, &bot_by_id))
+    })
+    .await?;
+    value(preview)
+}
+
+#[cfg(feature = "workspace")]
 fn snapshot_frozen_turn_from_session(
     server: &Server,
     turn: &BotGroupTurn,
@@ -1128,62 +1148,114 @@ fn build_queued_turn(
 }
 
 #[cfg(feature = "workspace")]
+fn room_audience(
+    text: &str,
+    group: &BotGroupRecord,
+    members: &[BotGroupMember],
+    bot_by_id: &HashMap<&str, &BotRecord>,
+) -> BotGroupAudiencePreview {
+    let named: Vec<BotGroupNamedMember> = members
+        .iter()
+        .filter_map(|m| {
+            bot_by_id
+                .get(m.bot_id.as_str())
+                .map(|b| BotGroupNamedMember {
+                    bot_id: b.id.clone(),
+                    name: b.name.clone(),
+                })
+        })
+        .collect();
+    resolve_user_audience(text, &group.reply_mode, &named, |id| bot_by_id[id].paused)
+}
+
+#[cfg(feature = "workspace")]
+fn validate_audience(
+    preview: &BotGroupAudiencePreview,
+    expected_wake: Option<&[String]>,
+) -> Result<(), rpc::Error> {
+    let (code, message) = if preview.status == BotGroupAudienceStatus::Invalid {
+        (BOT_GROUP_MENTION_INVALID_CODE, "BOT_GROUP_MENTION_INVALID")
+    } else if let Some(expected) = expected_wake
+        && expected.iter().collect::<HashSet<_>>() != preview.wake.iter().collect::<HashSet<_>>()
+    {
+        (
+            BOT_GROUP_AUDIENCE_CHANGED_CODE,
+            "BOT_GROUP_AUDIENCE_CHANGED",
+        )
+    } else {
+        return Ok(());
+    };
+    Err(rpc::Error {
+        code,
+        message: message.into(),
+        data: Some(value(preview)?),
+    })
+}
+
+#[cfg(feature = "workspace")]
+enum GroupSend {
+    Appended(BotGroupMessage, Vec<QueuedTurnJob>),
+    Replay(BotGroupMessage),
+    Rejected(rpc::Error),
+}
+
+#[cfg(feature = "workspace")]
 fn prepare_send_in_group(
-    engine: &BotGroupEngine,
+    server: &Server,
     group: &mut BotGroupRecord,
     all_bots: &[BotRecord],
-    params: &BotGroupSendParams,
-    text: String,
-    has_image: bool,
+    params: BotGroupSendParams,
     item_event: Option<BotGroupItemEvent>,
-) -> BotResult<(BotGroupMessage, Vec<QueuedTurnJob>)> {
+) -> BotResult<GroupSend> {
     let thread_id = params.thread_id.as_deref();
-    let members = room_members_slice(group, thread_id)?.to_vec();
     let existing = read_group_room_messages(&group.path, thread_id)?;
     if let Some(msg_id) = params.message_id.as_deref()
         && let Some(found) = existing.iter().find(|m| m.id == msg_id)
     {
-        return Ok((found.clone(), Vec::new()));
+        return Ok(GroupSend::Replay(found.clone()));
     }
-    let bot_by_id: HashMap<&str, &BotRecord> =
-        all_bots.iter().map(|b| (b.id.as_str(), b)).collect();
-    let audience = if let Some(event) = &item_event {
+    if let Err(err) = super::bots::require_bots_enabled(server) {
+        return Ok(GroupSend::Rejected(err));
+    }
+    let (text, has_image) = extract_input_text(&params.content);
+    if text.trim().is_empty() && !has_image {
+        return Err(BotError::invalid("群聊消息不能为空"));
+    }
+    let members = room_members_slice(group, thread_id)?.to_vec();
+    let bot_by_id = all_bots.iter().map(|bot| (bot.id.as_str(), bot)).collect();
+    let wake = if let Some(event) = &item_event {
         vec![event.bot_id.clone()]
     } else {
-        let named: Vec<BotGroupNamedMember> = members
-            .iter()
-            .filter_map(|m| {
-                bot_by_id
-                    .get(m.bot_id.as_str())
-                    .map(|b| BotGroupNamedMember {
-                        bot_id: b.id.clone(),
-                        name: b.name.clone(),
-                    })
-            })
-            .collect();
-        resolve_user_audience(&text, &group.reply_mode, &named)?
+        let audience = room_audience(&text, group, &members, &bot_by_id);
+        if let Err(err) = validate_audience(&audience, params.expected_wake.as_deref()) {
+            return Ok(GroupSend::Rejected(err));
+        }
+        audience.wake
     };
+    let content = match super::media::normalize_blocking(params.content, &server.shutdown) {
+        Ok(content) => content,
+        Err(err) => return Ok(GroupSend::Rejected(err)),
+    };
+    let engine = &server.bot_groups;
     let next_seq = existing.last().map_or(1, |last| last.seq.saturating_add(1));
     group.event_seq = group.event_seq.saturating_add(1);
     let msg_event_seq = group.event_seq;
     let msg_id = params
         .message_id
-        .clone()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| engine.mint_id("gm"));
 
-    let mut turns = Vec::with_capacity(audience.len());
-    let mut jobs = Vec::with_capacity(audience.len());
-    for target_bot_id in audience {
-        let Some(member) = members.iter().find(|m| m.bot_id == target_bot_id) else {
-            continue;
-        };
-        let Some(bot) = bot_by_id.get(target_bot_id.as_str()).copied() else {
-            continue;
-        };
-        if bot.paused {
-            continue;
-        }
+    let mut turns = Vec::with_capacity(wake.len());
+    let mut jobs = Vec::with_capacity(wake.len());
+    for target_bot_id in wake {
+        let member = members
+            .iter()
+            .find(|m| m.bot_id == target_bot_id)
+            .ok_or_else(|| BotError::invalid("群聊成员已移出"))?;
+        let bot = bot_by_id
+            .get(target_bot_id.as_str())
+            .filter(|bot| !bot.paused)
+            .ok_or_else(|| BotError::invalid("群聊成员不存在或已暂停"))?;
         let turn = build_queued_turn(engine, member, bot, msg_event_seq);
         jobs.push(QueuedTurnJob {
             group_id: group.id.clone(),
@@ -1196,9 +1268,6 @@ fn prepare_send_in_group(
         });
         turns.push(turn);
     }
-    if item_event.is_some() && turns.is_empty() {
-        return Err(BotError::invalid("群聊成员已移出或已暂停"));
-    }
 
     let now = tiechui_session::now_ms();
     let message = BotGroupMessage {
@@ -1208,7 +1277,7 @@ fn prepare_send_in_group(
         seq: next_seq,
         event_seq: msg_event_seq,
         author: BotGroupAuthor::User,
-        content: params.content.clone(),
+        content,
         text: text.clone(),
         created_at: now,
         root_message_id: None,
@@ -1220,7 +1289,7 @@ fn prepare_send_in_group(
     };
     append_group_message_snapshot(&group.path, thread_id, &message)?;
     update_room_latest_and_title(group, thread_id, None, &text, has_image, now);
-    Ok((message, jobs))
+    Ok(GroupSend::Appended(message, jobs))
 }
 
 #[cfg(feature = "workspace")]
@@ -1256,26 +1325,9 @@ fn update_room_latest_and_title(
 }
 
 #[cfg(feature = "workspace")]
-async fn parse_send_params(
-    params: Value,
-    cancel: CancellationToken,
-) -> Result<(BotGroupSendParams, String, bool), rpc::Error> {
-    let mut params: BotGroupSendParams = parse(params)?;
-    let (text, has_image) = extract_input_text(&params.content);
-    if text.trim().is_empty() && !has_image {
-        return Err(invalid("群聊消息不能为空"));
-    }
-    params.content = super::media::normalize_input_content(params.content, cancel).await?;
-    Ok((params, text, has_image))
-}
-
-#[cfg(feature = "workspace")]
 async fn send(server: &Arc<Server>, params: Value) -> Reply {
-    super::bots::require_bots_enabled(server)?;
-    let (params, text, has_image) =
-        parse_send_params(params, server.shutdown.child_token()).await?;
-    let result = enqueue_root_message(server, params, text, has_image, None).await?;
-    value(result)
+    let params = parse(params)?;
+    value(enqueue_root_message(server, params, None).await?)
 }
 
 #[cfg(feature = "workspace")]
@@ -1290,24 +1342,26 @@ pub(super) async fn enqueue_member_wake(
         group_id,
         thread_id,
         message_id: None,
+        expected_wake: None,
         content: vec![InputContent::Text {
             text: text.to_owned(),
         }],
     };
-    enqueue_root_message(server, params, text.to_owned(), false, Some(event)).await
+    enqueue_root_message(server, params, Some(event)).await
 }
 
 #[cfg(feature = "workspace")]
 fn has_wake_member(
     groups: &BotGroupRegistry,
-    params: &BotGroupSendParams,
+    group_id: &str,
+    thread_id: Option<&str>,
     bot_id: &str,
 ) -> BotResult<bool> {
     let groups = groups.list()?;
     Ok(groups
         .iter()
-        .find(|group| group.id == params.group_id)
-        .and_then(|group| room_members_slice(group, params.thread_id.as_deref()).ok())
+        .find(|group| group.id == group_id)
+        .and_then(|group| room_members_slice(group, thread_id).ok())
         .is_some_and(|members| members.iter().any(|member| member.bot_id == bot_id)))
 }
 
@@ -1315,32 +1369,29 @@ fn has_wake_member(
 async fn enqueue_root_message(
     server: &Arc<Server>,
     params: BotGroupSendParams,
-    text: String,
-    has_image: bool,
     item_event: Option<BotGroupItemEvent>,
 ) -> Result<Option<BotGroupSendResult>, rpc::Error> {
-    if server.shutdown.is_cancelled() {
-        return Err(internal("session ended"));
-    }
     let group_mutex = server.bot_groups.group_mutex(&params.group_id);
     let _group_guard = group_mutex.lock().await;
-    let engine = server.bot_groups.clone();
+    let sender = server.clone();
     let group_id = params.group_id.clone();
-    let thread_id = params.thread_id.clone();
     let prepared = run_group_op(server, move |groups, bots| {
         let all_bots = bots.list()?;
+        let thread_id = params.thread_id.clone();
         let wake_bot = item_event.as_ref().map(|event| event.bot_id.clone());
-        let result = groups.mutate(&group_id, None, false, |group, _| {
-            prepare_send_in_group(
-                &engine, group, &all_bots, &params, text, has_image, item_event,
-            )
-        });
+        let result = groups.mutate_when(
+            &group_id,
+            None,
+            false,
+            |group, _| prepare_send_in_group(&sender, group, &all_bots, params, item_event),
+            |outcome| matches!(outcome, GroupSend::Appended(..)),
+        );
         match result {
-            Ok((group, (message, jobs))) => Ok(Some((group, message, jobs, all_bots))),
+            Ok((group, outcome)) => Ok(Some((group, outcome, all_bots, thread_id))),
             Err(err)
                 if err.kind == BotErrorKind::InvalidInput
                     && let Some(bot_id) = wake_bot
-                    && !has_wake_member(groups, &params, &bot_id)? =>
+                    && !has_wake_member(groups, &group_id, thread_id.as_deref(), &bot_id)? =>
             {
                 Ok(None)
             }
@@ -1348,10 +1399,22 @@ async fn enqueue_root_message(
         }
     })
     .await?;
-    let Some((mut updated, message, jobs, all_bots)) = prepared else {
+    let Some((mut updated, outcome, all_bots, thread_id)) = prepared else {
         return Ok(None);
     };
 
+    let (message, jobs) = match outcome {
+        GroupSend::Rejected(err) => return Err(err),
+        GroupSend::Replay(mut message) => {
+            enrich_group_live_state(server, &mut updated, &all_bots);
+            enrich_message_mentions(&updated, thread_id.as_deref(), &all_bots, &mut message);
+            return Ok(Some(BotGroupSendResult {
+                group: updated,
+                message,
+            }));
+        }
+        GroupSend::Appended(message, jobs) => (message, jobs),
+    };
     for job in jobs {
         server.bot_groups.enqueue_job(job);
     }
