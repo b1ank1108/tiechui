@@ -8,10 +8,11 @@ use pulldown_cmark::{Event as MdEvent, Options as MdOptions, Parser as MdParser,
 use regex::Regex;
 use serde_json::json;
 use tiechui_protocol::app::{
-    BOT_GROUP_CONTEXT_MAX_CHARS, BOT_GROUP_MAX_MEMBERS, BOT_GROUP_MIN_MEMBERS, BotGroupAuthor,
-    BotGroupDeleteResult, BotGroupDiskRecord, BotGroupMember, BotGroupMentionSpan, BotGroupMessage,
-    BotGroupRecord, BotGroupReplyMode, BotGroupTurn, BotGroupTurnStatus, is_valid_bot_group_slug,
-    validate_bot_group_name_str,
+    BOT_GROUP_CONTEXT_MAX_CHARS, BOT_GROUP_MAX_MEMBERS, BOT_GROUP_MIN_MEMBERS,
+    BotGroupAudiencePreview, BotGroupAudienceSource, BotGroupAudienceStatus, BotGroupAuthor,
+    BotGroupDeleteResult, BotGroupDiskRecord, BotGroupInvalidMention, BotGroupInvalidMentionReason,
+    BotGroupMember, BotGroupMentionSpan, BotGroupMessage, BotGroupRecord, BotGroupReplyMode,
+    BotGroupTurn, BotGroupTurnStatus, is_valid_bot_group_slug, validate_bot_group_name_str,
 };
 use tiechui_protocol::{ThreadId, Turn};
 
@@ -151,12 +152,25 @@ impl BotGroupRegistry {
         bump_revision: bool,
         edit: impl FnOnce(&mut BotGroupRecord, &[BotGroupRecord]) -> BotResult<T>,
     ) -> BotResult<(BotGroupRecord, T)> {
+        self.mutate_when(group_id, expected_revision, bump_revision, edit, |_| true)
+    }
+
+    pub fn mutate_when<T>(
+        &self,
+        group_id: &str,
+        expected_revision: Option<u64>,
+        bump_revision: bool,
+        edit: impl FnOnce(&mut BotGroupRecord, &[BotGroupRecord]) -> BotResult<T>,
+        should_persist: impl FnOnce(&T) -> bool,
+    ) -> BotResult<(BotGroupRecord, T)> {
         let root = existing_groups_root(&self.home, group_id)?;
         let (updated, out) = with_group_file_lock(&root.join(GROUPS_LOCK_FILENAME), || {
             let existing = list_bot_groups(&self.home)?;
             let mut group = find_mutable_group_checked(&existing, group_id, expected_revision)?;
             let out = edit(&mut group, &existing)?;
-            persist_mutated_group(&mut group, bump_revision)?;
+            if should_persist(&out) {
+                persist_mutated_group(&mut group, bump_revision)?;
+            }
             Ok((group, out))
         })?;
         self.remember(std::slice::from_ref(&updated));
@@ -483,30 +497,37 @@ fn utf16_len(slice: &str) -> usize {
     slice.chars().map(char::len_utf16).sum()
 }
 
+fn mentions_with_utf16_offsets(
+    text: &str,
+    mentions: Vec<ScannedMention>,
+) -> impl Iterator<Item = (ScannedMention, usize, usize)> {
+    let mut byte_cursor = 0_usize;
+    let mut utf16_cursor = 0_usize;
+    mentions.into_iter().map(move |mention| {
+        utf16_cursor += utf16_len(&text[byte_cursor..mention.start_byte]);
+        let start = utf16_cursor;
+        utf16_cursor += utf16_len(&text[mention.start_byte..mention.end_byte]);
+        byte_cursor = mention.end_byte;
+        (mention, start, utf16_cursor)
+    })
+}
+
 fn scanned_mentions_to_utf16_spans(
     text: &str,
     mentions: Vec<ScannedMention>,
     exclude_bot_id: Option<&str>,
 ) -> Vec<BotGroupMentionSpan> {
     let mut spans = Vec::with_capacity(mentions.len());
-    let mut byte_cursor = 0_usize;
-    let mut utf16_cursor = 0_usize;
-    for mention in mentions {
-        if let ScannedMentionKind::Member(ref bot_id) = mention.kind
-            && exclude_bot_id == Some(bot_id.as_str())
-        {
-            continue;
-        }
-        utf16_cursor += utf16_len(&text[byte_cursor..mention.start_byte]);
-        let start = utf16_cursor;
-        utf16_cursor += utf16_len(&text[mention.start_byte..mention.end_byte]);
-        let end = utf16_cursor;
-        byte_cursor = mention.end_byte;
+    for (mention, start, end) in mentions_with_utf16_offsets(text, mentions) {
         let span = match mention.kind {
             ScannedMentionKind::All => BotGroupMentionSpan::All { start, end },
             ScannedMentionKind::Member(bot_id) => {
+                if exclude_bot_id == Some(bot_id.as_str()) {
+                    continue;
+                }
                 BotGroupMentionSpan::Member { start, end, bot_id }
             }
+            ScannedMentionKind::Invalid(_) => continue,
         };
         spans.push(span);
     }
@@ -517,24 +538,53 @@ pub fn resolve_user_audience(
     text: &str,
     reply_mode: &BotGroupReplyMode,
     members: &[BotGroupNamedMember],
-) -> BotResult<Vec<String>> {
+    is_paused: impl Fn(&str) -> bool,
+) -> BotGroupAudiencePreview {
     let masked = mask_non_mention_bytes(text);
     let mentions = scan_mentions(text, &masked, members, true);
     let mut targets = Vec::new();
-    for mention in mentions {
+    let mut invalid = Vec::new();
+    let mut everyone = false;
+    for (mention, start, end) in mentions_with_utf16_offsets(text, mentions) {
         match mention.kind {
             ScannedMentionKind::All => {
+                everyone = true;
                 for member in members {
                     push_unique_id(&mut targets, &member.bot_id);
                 }
             }
             ScannedMentionKind::Member(bot_id) => push_unique_id(&mut targets, &bot_id),
+            ScannedMentionKind::Invalid(reason) => invalid.push(BotGroupInvalidMention {
+                start,
+                end,
+                text: text[mention.start_byte..mention.end_byte].to_owned(),
+                reason,
+            }),
         }
     }
-    if !targets.is_empty() {
-        return Ok(targets);
+    let source = if everyone || !targets.is_empty() {
+        BotGroupAudienceSource::Mention
+    } else {
+        if invalid.is_empty() {
+            targets = fallback_audience(reply_mode, members);
+            everyone = matches!(reply_mode, BotGroupReplyMode::All);
+        }
+        BotGroupAudienceSource::ReplyMode
+    };
+    let (paused, wake) = targets.iter().cloned().partition(|id| is_paused(id));
+    BotGroupAudiencePreview {
+        status: if invalid.is_empty() {
+            BotGroupAudienceStatus::Ok
+        } else {
+            BotGroupAudienceStatus::Invalid
+        },
+        source,
+        everyone,
+        targets,
+        wake,
+        paused,
+        invalid,
     }
-    Ok(fallback_audience(reply_mode, members))
 }
 
 pub fn resolve_reply_handoffs(
@@ -811,6 +861,7 @@ fn escape_closing_history_tag(text: &str) -> String {
 enum ScannedMentionKind {
     All,
     Member(String),
+    Invalid(BotGroupInvalidMentionReason),
 }
 
 #[derive(Debug, Clone)]
@@ -828,6 +879,7 @@ fn scan_mentions(
 ) -> Vec<ScannedMention> {
     let mut out: Vec<ScannedMention> = Vec::new();
     let mut prev_ch: Option<char> = None;
+    let mut leading_end = allow_all.then_some(0);
     for (byte_idx, ch) in text.char_indices() {
         let is_start = ch == '@'
             && !masked.get(byte_idx).copied().unwrap_or(false)
@@ -837,11 +889,35 @@ fn scan_mentions(
         if !is_start {
             continue;
         }
-        if let Some(matched) = match_mention_at(text, masked, byte_idx, members, allow_all) {
+        let leading = leading_end.is_some_and(|end| {
+            text[end..byte_idx].chars().all(|ch| {
+                ch.is_whitespace() || (end != 0 && matches!(ch, ',' | '，' | '、' | ':' | '：'))
+            })
+        });
+        let matched = match_mention_at(text, masked, byte_idx, members, allow_all)
+            .or_else(|| leading.then(|| unknown_mention_at(text, byte_idx)));
+        if let Some(matched) = matched {
+            leading_end = leading.then_some(matched.end_byte);
             out.push(matched);
+        } else {
+            leading_end = None;
         }
     }
     out
+}
+
+fn unknown_mention_at(text: &str, at_byte: usize) -> ScannedMention {
+    let rest = &text[at_byte + 1..];
+    let len = rest
+        .find(|ch: char| {
+            ch.is_whitespace() || "@，。、；：！？,.;:!?()（）[]【】\"'“”‘’".contains(ch)
+        })
+        .unwrap_or(rest.len());
+    ScannedMention {
+        start_byte: at_byte,
+        end_byte: at_byte + 1 + len,
+        kind: ScannedMentionKind::Invalid(BotGroupInvalidMentionReason::Unknown),
+    }
 }
 
 fn is_valid_mention_prefix(prev: Option<char>) -> bool {
@@ -901,7 +977,13 @@ fn match_mention_at(
     members: &[BotGroupNamedMember],
     allow_all: bool,
 ) -> Option<ScannedMention> {
-    if let Some(member_span) = match_best_member_at(text, masked, at_byte, members) {
+    if let Some(mut member_span) = match_best_member_at(text, masked, at_byte, members) {
+        if allow_all
+            && text[at_byte..member_span.end_byte].eq_ignore_ascii_case("@all")
+            && is_valid_keyword_suffix(&text[member_span.end_byte..])
+        {
+            member_span.kind = ScannedMentionKind::Invalid(BotGroupInvalidMentionReason::Ambiguous);
+        }
         return Some(member_span);
     }
     allow_all
