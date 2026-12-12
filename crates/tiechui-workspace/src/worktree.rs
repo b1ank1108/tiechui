@@ -1307,13 +1307,11 @@ pub(crate) fn with_file_lock<T>(lock_path: &Path, work: impl FnOnce() -> Result<
     result
 }
 
-fn process_mutex(key: &Path) -> Arc<Mutex<()>> {
+pub(crate) fn process_mutex(key: &Path) -> Arc<Mutex<()>> {
     static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
-    let map = LOCKS.get_or_init(Mutex::default);
-    lock(map)
-        .entry(key.to_path_buf())
-        .or_insert_with(|| Arc::new(Mutex::new(())))
-        .clone()
+    let mut locks = lock(LOCKS.get_or_init(Mutex::default));
+    locks.retain(|_, mutex| Arc::strong_count(mutex) > 1);
+    locks.entry(key.to_path_buf()).or_default().clone()
 }
 
 fn path_str(path: &Path) -> Result<&str> {

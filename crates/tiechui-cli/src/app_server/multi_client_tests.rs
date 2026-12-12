@@ -1203,3 +1203,165 @@ async fn verify_failed_reopen_after_peer_close(
     assert_eq!(dead_reply["error"]["code"], -32602);
     let _ = client_b;
 }
+
+#[cfg(feature = "workspace")]
+mod git_checkout {
+    use super::*;
+    use crate::app_server::worktree_tests::init_repo;
+    use tiechui_protocol::workspace::WorktreeEntry;
+    use tiechui_protocol::{SubagentState, SubagentStatus};
+
+    fn setup() -> (tempfile::TempDir, PathBuf, TestClient) {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        init_repo(&repo);
+        let server = Server::new(dir.path().join("home"));
+        (dir, repo, TestClient::new(server))
+    }
+
+    fn checkout(root: &Path) -> Value {
+        json!({"root": root, "op": {"kind": "checkout", "branch": "release/v1", "create": false}})
+    }
+
+    async fn refused(client: &mut TestClient, root: &Path, reason: &str) {
+        let branch = || {
+            tiechui_workspace::status_with_env(root, &Default::default())
+                .unwrap()
+                .unwrap()
+                .branch
+        };
+        let before = branch();
+        let err = client.call("git/run", checkout(root)).await.unwrap_err();
+        assert_eq!(err["message"], format!("{reason}，无法切换分支"));
+        assert_eq!(branch(), before);
+    }
+
+    #[tokio::test]
+    async fn running_turn_in_subdirectory_blocks_until_completion() {
+        let (_dir, repo, mut client) = setup();
+        let cwd = repo.join("src");
+        std::fs::create_dir(&cwd).unwrap();
+        let (thread, live, _rx) = insert_started_live(&client.server_clone(), &cwd, "running");
+        lock(&live.projection).apply(&make_event(
+            &thread,
+            1,
+            EventKind::TurnStarted {
+                turn: make_turn("one", TurnStatus::InProgress),
+            },
+        ));
+        refused(&mut client, &repo, "回合运行中").await;
+        lock(&live.projection).apply(&make_event(
+            &thread,
+            1,
+            EventKind::TurnCompleted {
+                turn: make_turn("one", TurnStatus::Completed),
+            },
+        ));
+        client.call_ok::<Value>("git/run", checkout(&repo)).await;
+    }
+
+    #[tokio::test]
+    async fn pending_approval_at_root_blocks_even_before_projection_catches_up() {
+        let (_dir, repo, mut client) = setup();
+        let (thread, _live, bus, _rx, _ready) =
+            setup_bus_session(&client.server_clone(), &repo, "approval", 4);
+        bus.emit(thread_started_event(&thread, 0));
+        let approval_id = ApprovalId("confirm".into());
+        bus.emit(make_event(
+            &thread,
+            0,
+            EventKind::ApprovalRequested {
+                turn_id: None,
+                approval_id: approval_id.clone(),
+                request: ApprovalRequest::Information {
+                    title: "confirm".into(),
+                    text: "proceed".into(),
+                },
+            },
+        ));
+        refused(&mut client, &repo, "存在待决审批").await;
+        bus.emit(make_event(
+            &thread,
+            0,
+            EventKind::ApprovalResolved { approval_id },
+        ));
+        client.call_ok::<Value>("git/run", checkout(&repo)).await;
+    }
+
+    #[tokio::test]
+    async fn manual_compaction_without_a_turn_allows_checkout() {
+        let (_dir, repo, mut client) = setup();
+        let (thread, live, _rx) = insert_started_live(&client.server_clone(), &repo, "compact");
+        lock(&live.projection).apply(&make_event(
+            &thread,
+            1,
+            EventKind::CompactionStarted {
+                reason: tiechui_protocol::CompactionReason::Manual,
+            },
+        ));
+        client.call_ok::<Value>("git/run", checkout(&repo)).await;
+    }
+
+    #[tokio::test]
+    async fn active_subagent_blocks_after_parent_turn_ends() {
+        let (_dir, repo, mut client) = setup();
+        let (thread, live, _rx) = insert_started_live(&client.server_clone(), &repo, "agent");
+        let mut turn = make_turn("one", TurnStatus::Completed);
+        turn.items.push(
+            SubagentStatus {
+                id: SubagentStatus::item_id("agent"),
+                parent_call_id: ItemId("call".into()),
+                agent_id: "agent".into(),
+                name: None,
+                state: SubagentState::Running,
+                message: None,
+            }
+            .into_item(),
+        );
+        lock(&live.projection).apply(&make_event(&thread, 1, EventKind::TurnCompleted { turn }));
+        refused(&mut client, &repo, "后台子代理仍在运行").await;
+    }
+
+    #[tokio::test]
+    async fn background_work_blocks_branch_creation_until_idle() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (_dir, repo, mut client) = setup();
+        let mut live = make_live(
+            repo.join("background.jsonl"),
+            repo.clone(),
+            mpsc::channel(1).0,
+            SessionState::empty(),
+            watch::channel(Some(SessionEpoch(1))).1,
+        );
+        let busy = Arc::new(AtomicBool::new(true));
+        Arc::get_mut(&mut live).unwrap().background_work = Some(busy.clone());
+        lock(&client.server_clone().sessions).insert(live.thread_id.clone(), live);
+        let params =
+            json!({"root": repo, "op": {"kind": "checkout", "branch": "new", "create": true}});
+        let err = client.call("git/run", params.clone()).await.unwrap_err();
+        assert_eq!(err["message"], "后台子代理仍在运行，无法切换分支");
+        busy.store(false, Ordering::SeqCst);
+        client.call_ok::<Value>("git/run", params).await;
+    }
+
+    #[tokio::test]
+    async fn managed_worktree_session_only_blocks_its_own_checkout() {
+        let (_dir, repo, mut client) = setup();
+        let wt: WorktreeEntry = client
+            .call_ok("worktree/create", json!({"root": repo}))
+            .await;
+        let cwd = Path::new(&wt.path);
+        assert!(tiechui_workspace::is_path_within(cwd, &repo));
+        let (thread, live, _rx) = insert_started_live(&client.server_clone(), cwd, "managed");
+        lock(&live.projection).apply(&make_event(
+            &thread,
+            1,
+            EventKind::TurnStarted {
+                turn: make_turn("one", TurnStatus::InProgress),
+            },
+        ));
+        refused(&mut client, cwd, "回合运行中").await;
+        client.call_ok::<Value>("git/run", checkout(&repo)).await;
+    }
+}
