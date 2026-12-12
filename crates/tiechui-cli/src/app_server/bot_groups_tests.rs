@@ -116,6 +116,390 @@ async fn wait_group_settled(client: &mut TestClient, group_id: &str, thread_id: 
     }
 }
 
+async fn item_group(client: &mut TestClient) -> (BotRecord, Snapshot, BotGroupRecord) {
+    let mut bots = Vec::new();
+    for name in ["开发", "测试", "运维"] {
+        bots.push(
+            client
+                .call_ok::<BotRecord>(
+                    "bots/create",
+                    json!({
+                        "name": name, "permission_mode": "rules"
+                    }),
+                )
+                .await,
+        );
+    }
+    let bot = &bots[1];
+    let main: Snapshot = client
+        .call_ok("session/open", json!({"cwd": bot.path}))
+        .await;
+    let bot = client
+        .call_ok(
+            "bots/update",
+            json!({
+                "bot_id": bot.id, "chat_session_id": main.thread_id
+            }),
+        )
+        .await;
+    let group: BotGroupRecord = client
+        .call_ok(
+            "bots/groups/create",
+            json!({
+                "name": "发布群", "member_bot_ids": [bots[0].id, bots[1].id, bots[2].id]
+            }),
+        )
+        .await;
+    let sub: BotGroupCreateThreadResult = client
+        .call_ok(
+            "bots/groups/create_thread",
+            json!({"group_id": group.id, "title": "发布检查"}),
+        )
+        .await;
+    (bot, main, sub.group)
+}
+
+async fn create_room_item(
+    client: &mut TestClient,
+    member: &tiechui_protocol::app::BotGroupMember,
+) -> Value {
+    let detail: Value = client.call_ok("bots/items/create", json!({
+        "bot_id": member.bot_id, "chat_session_id": member.session_id,
+        "title": "灰度发布", "status": "needs_you",
+        "question": {"questions": [{"prompt": "首轮流量", "options": [{"label":"5%"},{"label":"20%"}]}]}
+    })).await;
+    detail["item"].clone()
+}
+
+async fn comment_item(client: &mut TestClient, item: &Value, text: &str) {
+    let _: Value = client
+        .call_ok(
+            "bots/items/comment",
+            json!({
+                "bot_id": item["bot_id"], "item_id": item["id"], "text": text, "plain": true
+            }),
+        )
+        .await;
+}
+
+#[tokio::test]
+async fn bot_items_group_origin_native_and_owner_creation() {
+    let Some(home) = isolated_home_child(
+        "TC_GROUP_ORIGIN_HOME",
+        "app_server::bot_groups_tests::bot_items_group_origin_native_and_owner_creation",
+    ) else {
+        return;
+    };
+    let add = || sse_tool_calls(&[("add", "bot_item_add", json!({"title": "验收"}))]);
+    let (_mock, mut client) = setup_mock_server_and_client(
+        &home,
+        vec![add(), sse_chat("已记录"), add(), sse_chat("已记录")],
+    )
+    .await;
+    let (bot, main, group) = item_group(&mut client).await;
+    let thread = &group.threads[0];
+    for (tid, member) in [
+        (None, &group.members[1]),
+        (Some(&thread.id), &thread.members[1]),
+    ] {
+        let _: Value = client
+            .call_ok(
+                "bots/groups/send",
+                json!({
+                    "group_id": group.id, "thread_id": tid,
+                    "content": [{"kind": "text", "text": "@测试 新建事项"}]
+                }),
+            )
+            .await;
+        wait_group_settled(&mut client, &group.id, tid.map(String::as_str)).await;
+        let notice = client
+            .wait_matching("bots/items_changed", |msg| {
+                (msg["method"] == "bots/items_changed").then(|| msg["params"]["items"].clone())
+            })
+            .await;
+        let item = notice
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["chat_session_id"] == member.session_id.0)
+            .unwrap();
+        assert_eq!(item["group_origin"]["group_id"], group.id);
+        assert_eq!(item["group_origin"]["thread_id"], json!(tid));
+        let created = create_room_item(&mut client, member).await;
+        assert_eq!(created["group_origin"], item["group_origin"]);
+        client.drain_notices();
+    }
+    for session in [&main.thread_id, &thread.members[0].session_id] {
+        let detail: Value = client
+            .call_ok(
+                "bots/items/create",
+                json!({
+                    "bot_id": bot.id, "title": "私聊事项", "chat_session_id": session,
+                    "group_origin": {"group_id": group.id, "thread_id": thread.id}
+                }),
+            )
+            .await;
+        assert!(detail["item"].get("group_origin").is_none());
+    }
+    client.close().await;
+}
+
+#[tokio::test]
+async fn bot_items_group_answer_after_restart_and_live_comment() {
+    let Some(home) = isolated_home_child(
+        "TC_GROUP_ANSWER_HOME",
+        "app_server::bot_groups_tests::bot_items_group_answer_after_restart_and_live_comment",
+    ) else {
+        return;
+    };
+    let (mock, mut client) = setup_mock_server_and_client(
+        &home,
+        vec![
+            sse_chat("按 5% 发布"),
+            sse_chat("[[SILENT]]"),
+            sse_chat("请 @开发 跟进"),
+            sse_chat("NO_REPLY"),
+        ],
+    )
+    .await;
+    let (bot, main, group) = item_group(&mut client).await;
+    let thread = &group.threads[0];
+    let member = &thread.members[1];
+    let item = create_room_item(&mut client, member).await;
+    client.close().await;
+    let before = std::fs::read(&main.path).unwrap();
+    let mut client = TestClient::new(super::Server::new(home));
+    let room = json!({"group_id": group.id, "thread_id": thread.id});
+    let answered: Value = client
+        .call_ok(
+            "bots/items/comment",
+            json!({
+                "bot_id": bot.id, "item_id": item["id"], "text": "",
+                "question_event_id": item["question"]["event_id"],
+                "answers": [{"prompt": "首轮流量", "selected": ["5%"]}]
+            }),
+        )
+        .await;
+    assert_eq!(answered["item"]["status"], "working");
+    wait_group_settled(&mut client, &group.id, Some(&thread.id)).await;
+    let read: Value = client.call_ok("bots/groups/read", room.clone()).await;
+    assert_eq!(read["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(answered["item"]["group_origin"], room);
+    let msg = &read["messages"][0];
+    assert_eq!(msg["author"], json!({"kind": "user"}));
+    assert_eq!(
+        msg["item_event"],
+        json!({
+            "bot_id": bot.id, "item_id": item["id"], "number": 1, "kind": "answer"
+        })
+    );
+    assert_eq!(msg["turns"].as_array().unwrap().len(), 1);
+    assert_eq!(msg["turns"][0]["session_id"], member.session_id.0);
+    assert_eq!(msg["turns"][0]["reply"], "按 5% 发布");
+    let prompt = last_user_message_text(&mock.received_requests().await.unwrap()[0]);
+    assert!(prompt.contains("发布群 / 发布检查"), "{prompt}");
+    assert!(prompt.ends_with(msg["text"].as_str().unwrap()), "{prompt}");
+    assert_eq!(prompt.matches("首轮流量：5%").count(), 1);
+    assert!(!extract_quoted_history_block(&prompt).contains("首轮流量"));
+
+    comment_item(&mut client, &item, "记录 @all @开发 @测试 这些字样").await;
+    wait_group_settled(&mut client, &group.id, Some(&thread.id)).await;
+    let _: Value = client
+        .call_ok(
+            "bots/items/update",
+            json!({
+                "bot_id": bot.id, "item_id": item["id"], "status": "done"
+            }),
+        )
+        .await;
+    wait_group_settled(&mut client, &group.id, Some(&thread.id)).await;
+    let read: BotGroupReadResult = client.call_ok("bots/groups/read", room).await;
+    assert_eq!(read.messages.len(), 4);
+    let comment = &read.messages[1];
+    assert_eq!(json!(comment)["item_event"]["kind"], "comment");
+    assert!(comment.mention_spans.is_empty());
+    assert_eq!(comment.turns.len(), 1);
+    assert_eq!(comment.turns[0].session_id, member.session_id);
+    assert_eq!(comment.turns[0].status, BotGroupTurnStatus::Silent);
+    let status = &read.messages[2];
+    assert_eq!(json!(status)["item_event"]["kind"], "status");
+    assert_eq!(
+        status.turns[0].handed_off,
+        [group.members[0].bot_id.clone()]
+    );
+    assert_eq!(read.messages[3].turns[0].status, BotGroupTurnStatus::Silent);
+    assert_eq!(mock.received_requests().await.unwrap().len(), 4);
+    let root: BotGroupReadResult = client
+        .call_ok("bots/groups/read", json!({"group_id": group.id}))
+        .await;
+    assert!(root.messages.is_empty());
+    client.close().await;
+    assert_eq!(std::fs::read(main.path).unwrap(), before);
+}
+
+#[tokio::test]
+async fn bot_items_group_removed_destinations_fall_back_with_notice() {
+    let Some(home) = isolated_home_child(
+        "TC_GROUP_FALLBACK_HOME",
+        "app_server::bot_groups_tests::bot_items_group_removed_destinations_fall_back_with_notice",
+    ) else {
+        return;
+    };
+    let (mock, mut client) =
+        setup_mock_server_and_client(&home, vec![sse_chat("收到"), sse_chat("收到")]).await;
+    let (_, main, group) = item_group(&mut client).await;
+    let thread = &group.threads[0];
+    let sub_item = create_room_item(&mut client, &thread.members[1]).await;
+    let root_item = create_room_item(&mut client, &group.members[1]).await;
+    let _: Value = client
+        .call_ok(
+            "bots/groups/delete_thread",
+            json!({
+                "group_id": group.id, "thread_id": thread.id
+            }),
+        )
+        .await;
+    comment_item(&mut client, &sub_item, "话题删除后").await;
+    client.wait_turn_completed(&main.thread_id).await;
+    let _: Value = client.call_ok("bots/groups/update", json!({
+        "group_id": group.id, "member_bot_ids": [group.members[0].bot_id, group.members[2].bot_id]
+    })).await;
+    comment_item(&mut client, &root_item, "成员移出后").await;
+    client.wait_turn_completed(&main.thread_id).await;
+    let requests = mock.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 2);
+    for (request, text) in requests.iter().zip(["话题删除后", "成员移出后"]) {
+        let prompt = last_user_message_text(request);
+        assert!(
+            prompt.starts_with("[原群聊话题已删除或成员已移出，通知已回退至主对话]\n[事项"),
+            "{prompt}"
+        );
+        assert!(prompt.contains(text));
+    }
+    let read: BotGroupReadResult = client
+        .call_ok("bots/groups/read", json!({"group_id": group.id}))
+        .await;
+    assert!(read.messages.is_empty());
+    client.close().await;
+}
+
+#[tokio::test]
+async fn bot_items_group_legacy_live_session_uses_room_and_paused_skips_wake() {
+    let Some(home) = isolated_home_child(
+        "TC_GROUP_LEGACY_HOME",
+        "app_server::bot_groups_tests::bot_items_group_legacy_live_session_uses_room_and_paused_skips_wake",
+    ) else {
+        return;
+    };
+    let (mock, mut client) = setup_mock_server_and_client(&home, vec![sse_chat("已处理")]).await;
+    let (bot, main, group) = item_group(&mut client).await;
+    let member = &group.members[1];
+    let item = create_room_item(&mut client, member).await;
+    let path = bot.path.join("items.json");
+    let mut disk: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    disk["items"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("group_origin");
+    std::fs::write(path, serde_json::to_vec(&disk).unwrap()).unwrap();
+    let _: Snapshot = client
+        .call_ok("session/open", json!({"path": member.session_path}))
+        .await;
+    let before = std::fs::read(&main.path).unwrap();
+    comment_item(&mut client, &item, "旧事项跟进").await;
+    client.wait_turn_completed(&member.session_id).await;
+    wait_group_settled(&mut client, &group.id, None).await;
+    let _: Value = client
+        .call_ok("bots/update", json!({"bot_id": bot.id, "paused": true}))
+        .await;
+    comment_item(&mut client, &item, "暂停时不唤醒").await;
+    let read: BotGroupReadResult = client
+        .call_ok("bots/groups/read", json!({"group_id": group.id}))
+        .await;
+    assert_eq!(read.messages.len(), 1);
+    assert_eq!(read.messages[0].turns.len(), 1);
+    assert_eq!(read.messages[0].turns[0].session_id, member.session_id);
+    assert_eq!(read.messages[0].turns[0].reply.as_deref(), Some("已处理"));
+    let requests = mock.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(last_user_message_text(&requests[0]).contains("<quoted_room_history>"));
+    assert_eq!(std::fs::read(main.path).unwrap(), before);
+    client.close().await;
+}
+
+#[tokio::test]
+async fn bot_items_group_member_live_and_stop_queued_wake() {
+    let Some(home) = isolated_home_child(
+        "TC_GROUP_STOP_HOME",
+        "app_server::bot_groups_tests::bot_items_group_member_live_and_stop_queued_wake",
+    ) else {
+        return;
+    };
+    let (mock, mut client) = setup_mock_server_and_client(
+        &home,
+        vec![sse_tool_calls(&[(
+            "review",
+            "bash",
+            json!({"command": "echo SHOULD_NOT_ARRIVE > review.txt"}),
+        )])],
+    )
+    .await;
+    let (bot, _, group) = item_group(&mut client).await;
+    let _: Value = client
+        .call_ok("trust", json!({"cwd": bot.path, "allow": true}))
+        .await;
+    let thread = &group.threads[0];
+    let room = json!({"group_id": group.id, "thread_id": thread.id});
+    let item = create_room_item(&mut client, &thread.members[1]).await;
+    client.drain_notices();
+    comment_item(&mut client, &item, "等待审批").await;
+    let read: Value = client.call_ok("bots/groups/read", room.clone()).await;
+    assert_eq!(read["messages"].as_array().unwrap().len(), 1);
+    let event = client
+        .wait_matching("queued item wake", |msg| {
+            let ev = &msg["params"]["event"];
+            (msg["method"] == "bots/group_event" && ev["message"]["turns"][0]["status"] == "queued")
+                .then(|| ev.clone())
+        })
+        .await;
+    assert_eq!(
+        event["group"]["member_live"],
+        json!([
+            {"thread_id": thread.id, "bot_id": bot.id, "status": "running"}
+        ])
+    );
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let groups: Value = client.call_ok("bots/groups/list", json!({})).await;
+            if groups[0]["live_status"] == "waiting" {
+                assert_eq!(
+                    groups[0]["member_live"],
+                    json!([
+                        {"thread_id": thread.id, "bot_id": bot.id, "status": "waiting"}
+                    ])
+                );
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    comment_item(&mut client, &item, "排队等待").await;
+    let _: Value = client.call_ok("bots/groups/stop", room.clone()).await;
+    wait_group_settled(&mut client, &group.id, Some(&thread.id)).await;
+    let read: BotGroupReadResult = client.call_ok("bots/groups/read", room).await;
+    assert_eq!(read.messages.len(), 2);
+    for message in read.messages {
+        assert_eq!(message.turns[0].status, BotGroupTurnStatus::Interrupted);
+    }
+    assert_eq!(mock.received_requests().await.unwrap().len(), 1);
+    let disk: Value =
+        serde_json::from_slice(&std::fs::read(group.path.join("group.json")).unwrap()).unwrap();
+    assert!(disk.get("member_live").is_none());
+    client.close().await;
+}
+
 #[tokio::test]
 async fn bot_groups_handoff_chain_silent_incremental_history_threads_revocation_and_doctor() {
     let Some(home) = isolated_home_child(
@@ -583,6 +967,13 @@ async fn bot_groups_concurrent_approvals_and_atomic_stop() {
         tokio::time::sleep(Duration::from_millis(25)).await;
     };
     assert_eq!(waiting_group.live_status, Some(LiveState::Waiting));
+    let live = &json!(waiting_group)["member_live"];
+    assert_eq!(live.as_array().unwrap().len(), 2);
+    for bot in [&bot_a, &bot_b] {
+        assert!(live.as_array().unwrap().contains(&json!({
+            "bot_id": bot.id, "status": "waiting"
+        })));
+    }
 
     let wm_a = waiting_group
         .waiting_members
