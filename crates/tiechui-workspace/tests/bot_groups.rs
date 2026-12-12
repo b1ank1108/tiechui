@@ -115,6 +115,7 @@ fn registry_enforces_private_modes_bounds_moderator_degradation_and_freeze() {
         root_message_id: None,
         root_seq: None,
         handoff_from: None,
+        item_event: None,
         turns: vec![BotGroupTurn {
             operation_id: "op-1".into(),
             bot_id: "b-arch".into(),
@@ -242,6 +243,7 @@ fn incremental_history_respects_cursor_and_24k_budget_preserving_trigger() {
         root_message_id: None,
         root_seq: None,
         handoff_from: None,
+        item_event: None,
         turns: vec![BotGroupTurn {
             operation_id: "op1".into(),
             bot_id: "b-arch".into(),
@@ -278,6 +280,7 @@ fn incremental_history_respects_cursor_and_24k_budget_preserving_trigger() {
         root_message_id: None,
         root_seq: None,
         handoff_from: None,
+        item_event: None,
         turns: vec![],
         mention_spans: vec![],
     };
@@ -394,6 +397,7 @@ fn mention_spans_utf16_handles_cjk_punctuation_emojis_masks_and_member_relay() {
         root_message_id: None,
         root_seq: None,
         handoff_from: None,
+        item_event: None,
         turns: vec![BotGroupTurn {
             operation_id: "op-1".into(),
             bot_id: "b-arch".into(),

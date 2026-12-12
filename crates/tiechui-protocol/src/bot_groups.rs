@@ -51,6 +51,15 @@ pub struct BotGroupLatest {
 
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BotGroupMemberLive {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    pub bot_id: String,
+    pub status: LiveState,
+}
+
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct BotGroupWaitingMember {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<String>,
@@ -104,6 +113,8 @@ pub struct BotGroupRecord {
     pub live_status: Option<LiveState>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub waiting_members: Vec<BotGroupWaitingMember>,
+    #[serde(default)]
+    pub member_live: Vec<BotGroupMemberLive>,
     pub created_at: u64,
     pub updated_at: u64,
 }
@@ -217,6 +228,7 @@ impl BotGroupDiskRecord {
             latest: self.latest,
             live_status: None,
             waiting_members: Vec::new(),
+            member_live: Vec::new(),
             created_at: self.created_at,
             updated_at: self.updated_at,
         }
@@ -386,6 +398,24 @@ pub struct BotGroupHandoffSource {
 }
 
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BotGroupItemEventKind {
+    Answer,
+    Comment,
+    Status,
+}
+
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BotGroupItemEvent {
+    pub bot_id: String,
+    pub item_id: String,
+    pub number: u64,
+    pub kind: BotGroupItemEventKind,
+}
+
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct BotGroupMessage {
     pub id: String,
@@ -409,6 +439,8 @@ pub struct BotGroupMessage {
     /// Computed on read/event for `text` (never persisted to disk).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mention_spans: Vec<BotGroupMentionSpan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_event: Option<BotGroupItemEvent>,
 }
 
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
@@ -626,6 +658,11 @@ mod tests {
                 session_id: ThreadId("s-1".into()),
                 session_path: "/tmp/sessions/s-1.jsonl".into(),
             }],
+            member_live: vec![BotGroupMemberLive {
+                thread_id: None,
+                bot_id: "b-1".into(),
+                status: LiveState::Waiting,
+            }],
             created_at: 100,
             updated_at: 130,
         }
@@ -660,6 +697,7 @@ mod tests {
         assert_eq!(restored.id, rec.id);
         assert_eq!(restored.live_status, None);
         assert!(restored.waiting_members.is_empty());
+        assert!(restored.member_live.is_empty());
 
         assert!(disk.validate("wrong-slug").is_err());
 
@@ -705,6 +743,7 @@ mod tests {
             created_at: 200,
             root_message_id: Some("gm-0".into()),
             root_seq: Some(1),
+            item_event: None,
             handoff_from: Some(BotGroupHandoffSource {
                 bot_id: "b-2".into(),
                 bot_name: "审计员".into(),

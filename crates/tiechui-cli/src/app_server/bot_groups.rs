@@ -14,11 +14,11 @@ use tiechui_protocol::app::{
     BOT_GROUP_MAX_MEMBERS, BOT_GROUP_MIN_MEMBERS, BotGroupAuthor, BotGroupCreateParams,
     BotGroupCreateThreadParams, BotGroupCreateThreadResult, BotGroupDeleteParams,
     BotGroupDeleteThreadParams, BotGroupEvent, BotGroupEventKind, BotGroupHandoffSource,
-    BotGroupLatest, BotGroupListParams, BotGroupMember, BotGroupMentionSpan, BotGroupMessage,
-    BotGroupReadParams, BotGroupReadResult, BotGroupRecord, BotGroupRenameThreadParams,
-    BotGroupSendParams, BotGroupSendResult, BotGroupStopParams, BotGroupThread, BotGroupTurn,
-    BotGroupTurnStatus, BotGroupUpdateParams, BotGroupWaitingMember, BotGroupsChanged, BotRecord,
-    LiveState, validate_bot_group_name_str,
+    BotGroupItemEvent, BotGroupLatest, BotGroupListParams, BotGroupMember, BotGroupMemberLive,
+    BotGroupMentionSpan, BotGroupMessage, BotGroupReadParams, BotGroupReadResult, BotGroupRecord,
+    BotGroupRenameThreadParams, BotGroupSendParams, BotGroupSendResult, BotGroupStopParams,
+    BotGroupThread, BotGroupTurn, BotGroupTurnStatus, BotGroupUpdateParams, BotGroupWaitingMember,
+    BotGroupsChanged, BotRecord, LiveState, validate_bot_group_name_str,
 };
 use tiechui_protocol::rpc;
 #[cfg(feature = "workspace")]
@@ -251,6 +251,7 @@ fn enrich_group_live_state(server: &Server, group: &mut BotGroupRecord, bots: &[
     let bot_by_id: HashMap<&str, &BotRecord> = bots.iter().map(|b| (b.id.as_str(), b)).collect();
     let sessions = lock(&server.sessions);
     let mut waiting = Vec::new();
+    let mut member_live = Vec::new();
     let main_status = compute_room_live_state(
         server,
         &sessions,
@@ -258,6 +259,7 @@ fn enrich_group_live_state(server: &Server, group: &mut BotGroupRecord, bots: &[
         None,
         &group.members,
         &mut waiting,
+        &mut member_live,
     );
     let mut overall = main_status;
     for thread in &mut group.threads {
@@ -268,12 +270,14 @@ fn enrich_group_live_state(server: &Server, group: &mut BotGroupRecord, bots: &[
             Some(thread.id.as_str()),
             &thread.members,
             &mut waiting,
+            &mut member_live,
         );
         thread.live_status = t_status;
         overall = merge_live_priority(overall, t_status);
     }
     group.live_status = overall;
     group.waiting_members = waiting;
+    group.member_live = member_live;
 }
 
 #[cfg(feature = "workspace")]
@@ -284,6 +288,7 @@ fn compute_room_live_state(
     thread_id: Option<&str>,
     members: &[BotGroupMember],
     waiting_out: &mut Vec<BotGroupWaitingMember>,
+    member_live: &mut Vec<BotGroupMemberLive>,
 ) -> Option<LiveState> {
     let mut agg: Option<LiveState> = None;
     for member in members {
@@ -308,6 +313,13 @@ fn compute_room_live_state(
             _ if server.bot_groups.has_inflight(&member.session_id) => Some(LiveState::Running),
             other => other,
         };
+        if let Some(status) = effective {
+            member_live.push(BotGroupMemberLive {
+                thread_id: thread_id.map(str::to_owned),
+                bot_id: member.bot_id.clone(),
+                status,
+            });
+        }
         agg = merge_live_priority(agg, effective);
     }
     agg
@@ -1123,29 +1135,34 @@ fn prepare_send_in_group(
     params: &BotGroupSendParams,
     text: String,
     has_image: bool,
+    item_event: Option<BotGroupItemEvent>,
 ) -> BotResult<(BotGroupMessage, Vec<QueuedTurnJob>)> {
     let thread_id = params.thread_id.as_deref();
+    let members = room_members_slice(group, thread_id)?.to_vec();
     let existing = read_group_room_messages(&group.path, thread_id)?;
     if let Some(msg_id) = params.message_id.as_deref()
         && let Some(found) = existing.iter().find(|m| m.id == msg_id)
     {
         return Ok((found.clone(), Vec::new()));
     }
-    let members = room_members_slice(group, thread_id)?.to_vec();
     let bot_by_id: HashMap<&str, &BotRecord> =
         all_bots.iter().map(|b| (b.id.as_str(), b)).collect();
-    let named: Vec<BotGroupNamedMember> = members
-        .iter()
-        .filter_map(|m| {
-            bot_by_id
-                .get(m.bot_id.as_str())
-                .map(|b| BotGroupNamedMember {
-                    bot_id: b.id.clone(),
-                    name: b.name.clone(),
-                })
-        })
-        .collect();
-    let audience = resolve_user_audience(&text, &group.reply_mode, &named)?;
+    let audience = if let Some(event) = &item_event {
+        vec![event.bot_id.clone()]
+    } else {
+        let named: Vec<BotGroupNamedMember> = members
+            .iter()
+            .filter_map(|m| {
+                bot_by_id
+                    .get(m.bot_id.as_str())
+                    .map(|b| BotGroupNamedMember {
+                        bot_id: b.id.clone(),
+                        name: b.name.clone(),
+                    })
+            })
+            .collect();
+        resolve_user_audience(&text, &group.reply_mode, &named)?
+    };
     let next_seq = existing.last().map_or(1, |last| last.seq.saturating_add(1));
     group.event_seq = group.event_seq.saturating_add(1);
     let msg_event_seq = group.event_seq;
@@ -1179,6 +1196,9 @@ fn prepare_send_in_group(
         });
         turns.push(turn);
     }
+    if item_event.is_some() && turns.is_empty() {
+        return Err(BotError::invalid("群聊成员已移出或已暂停"));
+    }
 
     let now = tiechui_session::now_ms();
     let message = BotGroupMessage {
@@ -1194,6 +1214,7 @@ fn prepare_send_in_group(
         root_message_id: None,
         root_seq: None,
         handoff_from: None,
+        item_event,
         turns,
         mention_spans: Vec::new(),
     };
@@ -1253,6 +1274,51 @@ async fn send(server: &Arc<Server>, params: Value) -> Reply {
     super::bots::require_bots_enabled(server)?;
     let (params, text, has_image) =
         parse_send_params(params, server.shutdown.child_token()).await?;
+    let result = enqueue_root_message(server, params, text, has_image, None).await?;
+    value(result)
+}
+
+#[cfg(feature = "workspace")]
+pub(super) async fn enqueue_member_wake(
+    server: &Arc<Server>,
+    group_id: String,
+    thread_id: Option<String>,
+    event: BotGroupItemEvent,
+    text: &str,
+) -> Result<Option<BotGroupSendResult>, rpc::Error> {
+    let params = BotGroupSendParams {
+        group_id,
+        thread_id,
+        message_id: None,
+        content: vec![InputContent::Text {
+            text: text.to_owned(),
+        }],
+    };
+    enqueue_root_message(server, params, text.to_owned(), false, Some(event)).await
+}
+
+#[cfg(feature = "workspace")]
+fn has_wake_member(
+    groups: &BotGroupRegistry,
+    params: &BotGroupSendParams,
+    bot_id: &str,
+) -> BotResult<bool> {
+    let groups = groups.list()?;
+    Ok(groups
+        .iter()
+        .find(|group| group.id == params.group_id)
+        .and_then(|group| room_members_slice(group, params.thread_id.as_deref()).ok())
+        .is_some_and(|members| members.iter().any(|member| member.bot_id == bot_id)))
+}
+
+#[cfg(feature = "workspace")]
+async fn enqueue_root_message(
+    server: &Arc<Server>,
+    params: BotGroupSendParams,
+    text: String,
+    has_image: bool,
+    item_event: Option<BotGroupItemEvent>,
+) -> Result<Option<BotGroupSendResult>, rpc::Error> {
     if server.shutdown.is_cancelled() {
         return Err(internal("session ended"));
     }
@@ -1261,14 +1327,30 @@ async fn send(server: &Arc<Server>, params: Value) -> Reply {
     let engine = server.bot_groups.clone();
     let group_id = params.group_id.clone();
     let thread_id = params.thread_id.clone();
-    let ((mut updated, message, jobs), all_bots) = run_group_op(server, move |groups, bots| {
+    let prepared = run_group_op(server, move |groups, bots| {
         let all_bots = bots.list()?;
-        let (updated, (message, jobs)) = groups.mutate(&group_id, None, false, |group, _| {
-            prepare_send_in_group(&engine, group, &all_bots, &params, text, has_image)
-        })?;
-        Ok(((updated, message, jobs), all_bots))
+        let wake_bot = item_event.as_ref().map(|event| event.bot_id.clone());
+        let result = groups.mutate(&group_id, None, false, |group, _| {
+            prepare_send_in_group(
+                &engine, group, &all_bots, &params, text, has_image, item_event,
+            )
+        });
+        match result {
+            Ok((group, (message, jobs))) => Ok(Some((group, message, jobs, all_bots))),
+            Err(err)
+                if err.kind == BotErrorKind::InvalidInput
+                    && let Some(bot_id) = wake_bot
+                    && !has_wake_member(groups, &params, &bot_id)? =>
+            {
+                Ok(None)
+            }
+            Err(err) => Err(err),
+        }
     })
     .await?;
+    let Some((mut updated, message, jobs, all_bots)) = prepared else {
+        return Ok(None);
+    };
 
     for job in jobs {
         server.bot_groups.enqueue_job(job);
@@ -1282,10 +1364,10 @@ async fn send(server: &Arc<Server>, params: Value) -> Reply {
         &all_bots,
     );
     let _ = broadcast_groups_changed(server).await?;
-    value(BotGroupSendResult {
+    Ok(Some(BotGroupSendResult {
         group: updated,
         message,
-    })
+    }))
 }
 
 #[cfg(feature = "workspace")]
@@ -2320,6 +2402,7 @@ fn append_handoff_messages(
             created_at: tiechui_session::now_ms(),
             root_message_id: Some(ctx.root_message_id.to_owned()),
             root_seq: Some(ctx.eff_root_seq),
+            item_event: None,
             handoff_from: Some(BotGroupHandoffSource {
                 bot_id: ctx.job.bot_id.clone(),
                 bot_name: ctx.speaker_name.to_owned(),

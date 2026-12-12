@@ -134,6 +134,7 @@ impl BotGroupRegistry {
                 latest: None,
                 live_status: None,
                 waiting_members: Vec::new(),
+                member_live: Vec::new(),
                 created_at: now,
                 updated_at: now,
             };
@@ -454,6 +455,9 @@ pub fn compute_message_mention_spans(
     message: &BotGroupMessage,
     members: &[BotGroupNamedMember],
 ) -> Vec<BotGroupMentionSpan> {
+    if message.item_event.is_some() {
+        return Vec::new();
+    }
     match &message.author {
         BotGroupAuthor::User => scan_mention_spans(&message.text, members, true, None),
         BotGroupAuthor::Bot { bot_id, .. } => {
@@ -598,6 +602,9 @@ pub fn build_member_turn_prompt(input: &MemberTurnPromptInput<'_>) -> String {
 }
 
 fn render_trigger_instruction(input: &MemberTurnPromptInput<'_>) -> String {
+    if input.trigger_message.item_event.is_some() {
+        return input.trigger_message.text.clone();
+    }
     let body = if input.root_user_message.text.trim().is_empty() {
         "（仅包含图片附件）"
     } else {

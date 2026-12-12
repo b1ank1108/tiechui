@@ -209,6 +209,14 @@ pub struct BotItemEvent {
 
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BotItemGroupOrigin {
+    pub group_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+}
+
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct BotItem {
     pub id: String,
     pub bot_id: String,
@@ -245,6 +253,8 @@ pub struct BotItem {
     pub created_at: u64,
     pub updated_at: u64,
     pub last_activity_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_origin: Option<BotItemGroupOrigin>,
 }
 
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
@@ -740,6 +750,7 @@ mod tests {
             status,
             wait_note: None,
             chat_session_id: None,
+            group_origin: None,
             chat_title: None,
             source: BotItemSource::Manual,
             links: Vec::new(),

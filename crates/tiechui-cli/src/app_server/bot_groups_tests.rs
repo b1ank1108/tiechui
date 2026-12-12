@@ -6,8 +6,8 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tiechui_protocol::app::{
     BotGroupCreateThreadResult, BotGroupDeleteResult, BotGroupEvent, BotGroupEventKind,
-    BotGroupReadResult, BotGroupRecord, BotGroupReplyMode, BotGroupSendResult, BotGroupTurnStatus,
-    BotRecord, LiveState, SessionSummary, Snapshot,
+    BotGroupItemEventKind, BotGroupMember, BotGroupReadResult, BotGroupRecord, BotGroupReplyMode,
+    BotGroupSendResult, BotGroupTurnStatus, BotRecord, LiveState, SessionSummary, Snapshot,
 };
 use tiechui_protocol::{ApprovalDecision, Op};
 use wiremock::Request;
@@ -159,10 +159,7 @@ async fn item_group(client: &mut TestClient) -> (BotRecord, Snapshot, BotGroupRe
     (bot, main, sub.group)
 }
 
-async fn create_room_item(
-    client: &mut TestClient,
-    member: &tiechui_protocol::app::BotGroupMember,
-) -> Value {
+async fn create_room_item(client: &mut TestClient, member: &BotGroupMember) -> Value {
     let detail: Value = client.call_ok("bots/items/create", json!({
         "bot_id": member.bot_id, "chat_session_id": member.session_id,
         "title": "灰度发布", "status": "needs_you",
@@ -298,7 +295,8 @@ async fn bot_items_group_answer_after_restart_and_live_comment() {
     assert_eq!(msg["turns"][0]["reply"], "按 5% 发布");
     let prompt = last_user_message_text(&mock.received_requests().await.unwrap()[0]);
     assert!(prompt.contains("发布群 / 发布检查"), "{prompt}");
-    assert!(prompt.ends_with(msg["text"].as_str().unwrap()), "{prompt}");
+    let (_, instruction) = prompt.rsplit_once("</quoted_room_history>\n\n").unwrap();
+    assert_eq!(instruction, msg["text"]);
     assert_eq!(prompt.matches("首轮流量：5%").count(), 1);
     assert!(!extract_quoted_history_block(&prompt).contains("首轮流量"));
 
@@ -316,13 +314,19 @@ async fn bot_items_group_answer_after_restart_and_live_comment() {
     let read: BotGroupReadResult = client.call_ok("bots/groups/read", room).await;
     assert_eq!(read.messages.len(), 4);
     let comment = &read.messages[1];
-    assert_eq!(json!(comment)["item_event"]["kind"], "comment");
+    assert_eq!(
+        comment.item_event.as_ref().unwrap().kind,
+        BotGroupItemEventKind::Comment
+    );
     assert!(comment.mention_spans.is_empty());
     assert_eq!(comment.turns.len(), 1);
     assert_eq!(comment.turns[0].session_id, member.session_id);
     assert_eq!(comment.turns[0].status, BotGroupTurnStatus::Silent);
     let status = &read.messages[2];
-    assert_eq!(json!(status)["item_event"]["kind"], "status");
+    assert_eq!(
+        status.item_event.as_ref().unwrap().kind,
+        BotGroupItemEventKind::Status
+    );
     assert_eq!(
         status.turns[0].handed_off,
         [group.members[0].bot_id.clone()]
@@ -345,8 +349,16 @@ async fn bot_items_group_removed_destinations_fall_back_with_notice() {
     ) else {
         return;
     };
-    let (mock, mut client) =
-        setup_mock_server_and_client(&home, vec![sse_chat("收到"), sse_chat("收到")]).await;
+    let (mock, mut client) = setup_mock_server_and_client(
+        &home,
+        vec![
+            sse_chat("收到"),
+            sse_chat("收到"),
+            sse_chat("回到群聊"),
+            sse_chat("收到"),
+        ],
+    )
+    .await;
     let (_, main, group) = item_group(&mut client).await;
     let thread = &group.threads[0];
     let sub_item = create_room_item(&mut client, &thread.members[1]).await;
@@ -359,16 +371,43 @@ async fn bot_items_group_removed_destinations_fall_back_with_notice() {
             }),
         )
         .await;
-    comment_item(&mut client, &sub_item, "话题删除后").await;
+    let _: Value = client
+        .call_ok(
+            "bots/items/comment",
+            json!({
+                "bot_id": sub_item["bot_id"], "item_id": sub_item["id"],
+                "question_event_id": sub_item["question"]["event_id"], "text": "话题删除后"
+            }),
+        )
+        .await;
     client.wait_turn_completed(&main.thread_id).await;
     let _: Value = client.call_ok("bots/groups/update", json!({
         "group_id": group.id, "member_bot_ids": [group.members[0].bot_id, group.members[2].bot_id]
     })).await;
     comment_item(&mut client, &root_item, "成员移出后").await;
     client.wait_turn_completed(&main.thread_id).await;
+    let restored: BotGroupRecord = client.call_ok("bots/groups/update", json!({
+        "group_id": group.id, "member_bot_ids": group.members.iter().map(|m| &m.bot_id).collect::<Vec<_>>()
+    })).await;
+    assert_ne!(restored.members[1].session_id, group.members[1].session_id);
+    comment_item(&mut client, &root_item, "重新加入后").await;
+    wait_group_settled(&mut client, &group.id, None).await;
+    let read: BotGroupReadResult = client
+        .call_ok("bots/groups/read", json!({"group_id": group.id}))
+        .await;
+    assert_eq!(read.messages.len(), 1);
+    let turn = &read.messages[0].turns[0];
+    assert_eq!(turn.session_id, restored.members[1].session_id);
+    assert_eq!(turn.reply.as_deref(), Some("回到群聊"));
+    let _: Value = client
+        .call_ok("bots/groups/delete", json!({"group_id": group.id}))
+        .await;
+    comment_item(&mut client, &root_item, "群聊删除后").await;
+    client.wait_turn_completed(&main.thread_id).await;
     let requests = mock.received_requests().await.unwrap();
-    assert_eq!(requests.len(), 2);
-    for (request, text) in requests.iter().zip(["话题删除后", "成员移出后"]) {
+    assert_eq!(requests.len(), 4);
+    for (index, text) in [(0, "话题删除后"), (1, "成员移出后"), (3, "群聊删除后")] {
+        let request = &requests[index];
         let prompt = last_user_message_text(request);
         assert!(
             prompt.starts_with("[原群聊话题已删除或成员已移出，通知已回退至主对话]\n[事项"),
@@ -376,10 +415,50 @@ async fn bot_items_group_removed_destinations_fall_back_with_notice() {
         );
         assert!(prompt.contains(text));
     }
-    let read: BotGroupReadResult = client
-        .call_ok("bots/groups/read", json!({"group_id": group.id}))
+    client.close().await;
+}
+
+#[tokio::test]
+async fn bot_items_group_foreign_session_never_receives_direct_input_but_live_chat_does() {
+    let Some(home) = isolated_home_child(
+        "TC_GROUP_NON_MEMBER_HOME",
+        "app_server::bot_groups_tests::bot_items_group_foreign_session_never_receives_direct_input_but_live_chat_does",
+    ) else {
+        return;
+    };
+    let (mock, mut client) =
+        setup_mock_server_and_client(&home, vec![sse_chat("收到"), sse_chat("收到")]).await;
+    let (bot, main, group) = item_group(&mut client).await;
+    let extra: Snapshot = client
+        .call_ok("session/open", json!({"cwd": bot.path}))
         .await;
-    assert!(read.messages.is_empty());
+    let peer: Snapshot = client
+        .call_ok(
+            "session/open",
+            json!({"path": group.members[0].session_path}),
+        )
+        .await;
+    for (origin, target) in [
+        (&extra.thread_id, &extra.thread_id),
+        (&peer.thread_id, &main.thread_id),
+    ] {
+        let detail: Value = client
+            .call_ok(
+                "bots/items/create",
+                json!({
+                    "bot_id": bot.id, "chat_session_id": origin, "title": "私聊跟进"
+                }),
+            )
+            .await;
+        assert!(detail["item"].get("group_origin").is_none());
+        comment_item(&mut client, &detail["item"], "普通评论").await;
+        client.wait_turn_completed(target).await;
+    }
+    let requests = mock.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 2);
+    for request in requests {
+        assert!(last_user_message_text(&request).starts_with("[事项 #"));
+    }
     client.close().await;
 }
 
@@ -413,6 +492,25 @@ async fn bot_items_group_legacy_live_session_uses_room_and_paused_skips_wake() {
         .call_ok("bots/update", json!({"bot_id": bot.id, "paused": true}))
         .await;
     comment_item(&mut client, &item, "暂停时不唤醒").await;
+    let _: Value = client
+        .call_ok("bots/update", json!({"bot_id": bot.id, "paused": false}))
+        .await;
+    let _: Value = client
+        .call_ok(
+            "config/update",
+            json!({"key": "bots.enabled", "value": false}),
+        )
+        .await;
+    let error = client
+        .call(
+            "bots/items/comment",
+            json!({
+                "bot_id": bot.id, "item_id": item["id"], "text": "主机已停用", "plain": true
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error["code"], tiechui_protocol::app::BOTS_DISABLED_CODE);
     let read: BotGroupReadResult = client
         .call_ok("bots/groups/read", json!({"group_id": group.id}))
         .await;
@@ -967,12 +1065,16 @@ async fn bot_groups_concurrent_approvals_and_atomic_stop() {
         tokio::time::sleep(Duration::from_millis(25)).await;
     };
     assert_eq!(waiting_group.live_status, Some(LiveState::Waiting));
-    let live = &json!(waiting_group)["member_live"];
-    assert_eq!(live.as_array().unwrap().len(), 2);
+    assert_eq!(waiting_group.member_live.len(), 2);
     for bot in [&bot_a, &bot_b] {
-        assert!(live.as_array().unwrap().contains(&json!({
-            "bot_id": bot.id, "status": "waiting"
-        })));
+        assert!(
+            waiting_group
+                .member_live
+                .iter()
+                .any(|member| member.thread_id.is_none()
+                    && member.bot_id == bot.id
+                    && member.status == LiveState::Waiting)
+        );
     }
 
     let wm_a = waiting_group
