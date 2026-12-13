@@ -11,8 +11,8 @@ use tiechui_protocol::{InputContent, ThreadId, Turn, TurnId, TurnStatus};
 use tiechui_workspace::{
     BotGroupNamedMember, BotGroupRegistry, MemberTurnPromptInput, append_group_message_snapshot,
     build_member_turn_prompt, compute_message_mention_spans, compute_turn_mention_spans,
-    freeze_member_turns_in_room, is_silent_reply, read_group_room_page, resolve_reply_handoffs,
-    resolve_updated_reply_mode, resolve_user_audience, scan_mention_spans,
+    freeze_member_turns_in_room, is_silent_reply, mask_non_mention_bytes, read_group_room_page,
+    resolve_reply_handoffs, resolve_updated_reply_mode, resolve_user_audience, scan_mention_spans,
 };
 
 #[cfg(unix)]
@@ -251,6 +251,80 @@ fn bot_group_audience_masks_non_mentions_and_falls_back_to_reply_mode() {
     assert_eq!(paused.targets, ["b-sec"]);
     assert_eq!(paused.paused, ["b-sec"]);
     assert!(paused.wake.is_empty());
+}
+
+#[test]
+fn bot_group_pasted_text_masks_only_complete_envelopes() {
+    let mut members = roster();
+    members[1].name = "测试".into();
+    let envelope = "<pasted-text label=\"日志\">\n@测试\n</pasted-text>";
+    let text = format!("{envelope}\n\n看下日志");
+    let mask = mask_non_mention_bytes(&text);
+    assert!(mask[..envelope.len()].iter().all(|&byte| byte));
+    assert!(mask[envelope.len()..].iter().all(|&byte| !byte));
+    assert!(scan_mention_spans(&text, &members, true, None).is_empty());
+    let reply = format!("复述如下：\n{envelope}");
+    assert!(resolve_reply_handoffs(&reply, "b-arch", &members).is_empty());
+
+    for text in [
+        "<pasted-text label=\"日志\">\n@测试",
+        "<pasted-text-2 label=\"日志\">\n@测试\n</pasted-text>",
+        "<pasted-text label=\"日志\n@测试",
+    ] {
+        let handoffs = resolve_reply_handoffs(text, "b-arch", &members);
+        assert_eq!(handoffs.len(), 1, "{text}");
+        assert_eq!(handoffs[0].bot_id, "b-sec");
+    }
+    let code = format!("```\n{envelope}\n@测试\n```\n@SQL Bot");
+    let handoffs = resolve_reply_handoffs(&code, "b-arch", &members);
+    assert_eq!(handoffs.len(), 1);
+    assert_eq!(handoffs[0].bot_id, "b-sql");
+}
+
+#[test]
+fn bot_group_pasted_text_preserves_leading_addresses_and_full_text_offsets() {
+    let mut members = roster();
+    members[1].name = "测试".into();
+    let prefix = concat!(
+        "<pasted-text label=\"日志 🚀\">\n@all\n</pasted-text>\n\n",
+        "<pasted-text-2 label=\"引用\">\n</pasted-text>\n@架构师\n</pasted-text-2>\n\n",
+    );
+    let mode = BotGroupReplyMode::Mentions;
+    let text = format!("{prefix}@测试 看下");
+    let preview = resolve_user_audience(&text, &mode, &members, |_| false);
+    assert_eq!(preview.status, BotGroupAudienceStatus::Ok);
+    assert_eq!(preview.wake, ["b-sec"]);
+    let start = prefix.encode_utf16().count();
+    assert_eq!(
+        scan_mention_spans(&text, &members, true, None),
+        [BotGroupMentionSpan::Member {
+            start,
+            end: start + 3,
+            bot_id: "b-sec".into(),
+        }]
+    );
+    for body in [
+        "@测式 看下",
+        "@测试、@测式 看下",
+        "，@测式 看下",
+        "正文 @测式",
+        "    @测试",
+    ] {
+        let mut plain = resolve_user_audience(body, &mode, &members, |_| false);
+        let text = format!("{prefix}{body}");
+        let with_paste = resolve_user_audience(&text, &mode, &members, |_| false);
+        for invalid in &mut plain.invalid {
+            invalid.start += start;
+            invalid.end += start;
+        }
+        assert_eq!(with_paste, plain, "{body}");
+    }
+    let log = "x".repeat(40 * 1024);
+    let text = format!(
+        "<pasted-text label=\"日志\">\n<quoted_room_history>\n{log}\n@all\n</pasted-text>\n\n@测试 看下"
+    );
+    let preview = resolve_user_audience(&text, &mode, &members, |_| false);
+    assert_eq!(preview.wake, ["b-sec"]);
 }
 
 #[test]

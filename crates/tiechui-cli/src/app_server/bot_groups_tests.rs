@@ -10,11 +10,14 @@ use tiechui_protocol::app::{
     BotGroupReplyMode, BotGroupSendResult, BotGroupTurnStatus, BotRecord, LiveState,
     SessionSummary, Snapshot,
 };
-use tiechui_protocol::{ApprovalDecision, Op};
-use wiremock::Request;
+use tiechui_protocol::{ApprovalDecision, Item, KnownItem, Op};
+use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::body_partial_json};
 
 use super::tests::{TestClient, isolated_home_child, sse_chat};
 use super::worktree_tests::{assert_doctor_ok, setup_mock_server_and_client, sse_tool_calls};
+
+const RED_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+const BLUE_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYPj/HwADAgH/5ncLrgAAAABJRU5ErkJggg==";
 
 #[cfg(unix)]
 fn set_mode_0600(path: &Path) {
@@ -659,6 +662,266 @@ async fn bot_items_group_wake_ignores_invalid_mentions_and_broadcasts() {
     );
     wait_group_settled(&mut client, &group.id, None).await;
     assert_eq!(mock.received_requests().await.unwrap().len(), 1);
+    client.close().await;
+}
+
+#[tokio::test]
+async fn bot_groups_pasted_text_preview_send_and_reply_handoffs() {
+    let Some(home) = isolated_home_child(
+        "TC_GROUP_PASTE_HOME",
+        "app_server::bot_groups_tests::bot_groups_pasted_text_preview_send_and_reply_handoffs",
+    ) else {
+        return;
+    };
+    let envelope = "<pasted-text label=\"日志\">\n@测试\n</pasted-text>";
+    let reply = format!("日志摘录：\n{envelope}");
+    let (mock, mut client) =
+        setup_mock_server_and_client(&home, vec![sse_chat(&reply), sse_chat("NO_REPLY")]).await;
+    let (group, dev, qa) = audience_group(&mut client).await;
+    let text = format!("{envelope}\n\n看下日志");
+    let preview: Value = client
+        .call_ok(
+            "bots/groups/preview_audience",
+            json!({ "group_id": group.id, "text": text }),
+        )
+        .await;
+    assert_eq!(preview["source"], "reply_mode");
+    assert_eq!(preview["wake"], json!([dev.id]));
+    let sent: BotGroupSendResult = client
+        .call_ok(
+            "bots/groups/send",
+            json!({
+                "group_id": group.id, "expected_wake": preview["wake"],
+                "content": [{ "kind": "text", "text": text }]
+            }),
+        )
+        .await;
+    assert_eq!(sent.message.text, text);
+    assert_eq!(sent.message.turns.len(), 1);
+    assert_eq!(sent.message.turns[0].bot_id, dev.id);
+    assert!(sent.message.mention_spans.is_empty());
+    assert_eq!(sent.group.latest.unwrap().text, "看下日志");
+    wait_group_settled(&mut client, &group.id, None).await;
+    let read: BotGroupReadResult = client
+        .call_ok("bots/groups/read", json!({ "group_id": group.id }))
+        .await;
+    assert_eq!(read.messages.len(), 1);
+    let turn = &read.messages[0].turns[0];
+    assert_eq!(turn.reply.as_ref(), Some(&reply));
+    assert!(turn.handed_off.is_empty());
+    assert!(turn.mention_spans.is_empty());
+    assert_eq!(mock.received_requests().await.unwrap().len(), 1);
+
+    let invalid = client
+        .call(
+            "bots/groups/send",
+            json!({
+                "group_id": group.id,
+                "content": [{ "kind": "text", "text": format!("{envelope}\n\n@测式 看下") }]
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(invalid["code"], -32051);
+    assert_eq!(invalid["data"]["invalid"][0]["text"], "@测式");
+    let sent: BotGroupSendResult = client
+        .call_ok(
+            "bots/groups/send",
+            json!({
+                "group_id": group.id,
+                "content": [{ "kind": "text", "text": format!("{envelope}\n\n@测试 看下") }]
+            }),
+        )
+        .await;
+    assert_eq!(sent.message.turns.len(), 1);
+    assert_eq!(sent.message.turns[0].bot_id, qa.id);
+    assert_eq!(sent.message.mention_spans.len(), 1);
+    wait_group_settled(&mut client, &group.id, None).await;
+    client.close().await;
+}
+
+#[tokio::test]
+async fn bot_groups_pasted_text_latest_and_auto_thread_title() {
+    let Some(home) = isolated_home_child(
+        "TC_GROUP_PASTE_TITLE_HOME",
+        "app_server::bot_groups_tests::bot_groups_pasted_text_latest_and_auto_thread_title",
+    ) else {
+        return;
+    };
+    let (_mock, mut client) = setup_mock_server_and_client(&home, vec![]).await;
+    let (group, _, _) = audience_group(&mut client).await;
+    let _: BotGroupRecord = client
+        .call_ok(
+            "bots/groups/update",
+            json!({ "group_id": group.id, "reply_mode": { "kind": "mentions" } }),
+        )
+        .await;
+    let pasted = concat!(
+        "<pasted-text label=\"一\">\n日志\n</pasted-text>\n\n",
+        "<pasted-text-2 label=\"二\">\n</pasted-text>\n引用\n</pasted-text-2>",
+    );
+    for (part, latest, title) in [
+        (
+            json!({ "kind": "text", "text": format!("{pasted}\n\n 看下日志 \n第二行") }),
+            "看下日志",
+            Some("看下日志"),
+        ),
+        (
+            json!({ "kind": "text", "text": pasted }),
+            "[粘贴文本]",
+            Some("[粘贴文本]"),
+        ),
+        (
+            json!({ "kind": "image", "mime_type": "image/png", "data": RED_PNG }),
+            "[图片]",
+            None,
+        ),
+    ] {
+        let created: BotGroupCreateThreadResult = client
+            .call_ok("bots/groups/create_thread", json!({ "group_id": group.id }))
+            .await;
+        let sent: BotGroupSendResult = client
+            .call_ok(
+                "bots/groups/send",
+                json!({ "group_id": group.id, "thread_id": created.thread.id, "content": [part] }),
+            )
+            .await;
+        let thread = sent
+            .group
+            .threads
+            .iter()
+            .find(|t| t.id == created.thread.id)
+            .unwrap();
+        assert_eq!(sent.group.latest.unwrap().text, latest);
+        assert_eq!(thread.latest.as_ref().unwrap().text, latest);
+        assert_eq!(thread.title.as_deref(), title);
+    }
+    client.close().await;
+}
+
+#[tokio::test]
+async fn bot_groups_root_images_reach_direct_and_relay_members_and_use_model_capabilities() {
+    let Some(home) = isolated_home_child(
+        "TC_GROUP_IMAGES_HOME",
+        "app_server::bot_groups_tests::bot_groups_root_images_reach_direct_and_relay_members_and_use_model_capabilities",
+    ) else {
+        return;
+    };
+    let mock = MockServer::start().await;
+    for (model, reply) in [
+        ("dev", "@测试 请复核"),
+        ("qa", "NO_REPLY"),
+        ("product", "NO_REPLY"),
+    ] {
+        Mock::given(body_partial_json(json!({ "model": model })))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(sse_chat(reply)),
+            )
+            .expect(1)
+            .mount(&mock)
+            .await;
+    }
+    std::fs::write(
+        home.join("providers.toml"),
+        format!(
+            r#"[fixture]
+wire = "openai-completions"
+base_url = "{}"
+api_key = "sk-test"
+models = [
+    {{ id = "dev", context_window = 128000, max_output = 4096, images = true }},
+    {{ id = "qa", context_window = 128000, max_output = 4096, images = true }},
+    {{ id = "product", context_window = 128000, max_output = 4096, images = false }},
+]
+"#,
+            mock.uri()
+        ),
+    )
+    .unwrap();
+    let mut client = TestClient::new(super::Server::new(home));
+    let mut ids = Vec::new();
+    for (name, model) in [("开发", "dev"), ("测试", "qa"), ("产品", "product")] {
+        let bot: BotRecord = client
+            .call_ok(
+                "bots/create",
+                json!({ "name": name, "model": format!("fixture/{model}") }),
+            )
+            .await;
+        ids.push(bot.id);
+    }
+    let group: BotGroupRecord = client
+        .call_ok(
+            "bots/groups/create",
+            json!({ "name": "评审", "member_bot_ids": ids }),
+        )
+        .await;
+    let sent: BotGroupSendResult = client
+        .call_ok(
+            "bots/groups/send",
+            json!({
+                "group_id": group.id,
+                "content": [
+                    { "kind": "text", "text": "@开发 @产品 看下这两张图" },
+                    { "kind": "image", "mime_type": "image/png", "data": RED_PNG },
+                    { "kind": "image", "mime_type": "image/png", "data": BLUE_PNG }
+                ]
+            }),
+        )
+        .await;
+    wait_group_settled(&mut client, &group.id, None).await;
+    let read: BotGroupReadResult = client
+        .call_ok("bots/groups/read", json!({ "group_id": group.id }))
+        .await;
+    assert_eq!(read.messages.len(), 2);
+    let root = &read.messages[0];
+    let relay = &read.messages[1];
+    assert_eq!(root.turns.len(), 2);
+    assert_eq!(root.turns[0].bot_name, "开发");
+    assert_eq!(root.turns[1].bot_name, "产品");
+    assert_eq!(relay.root_message_id.as_ref(), Some(&sent.message.id));
+    assert_eq!(relay.turns.len(), 1);
+    assert_eq!(relay.turns[0].bot_name, "测试");
+    for turn in root.turns.iter().chain(&relay.turns) {
+        let items = &turn.frozen_turn.as_ref().unwrap().items;
+        let content = items
+            .iter()
+            .find_map(|item| match item {
+                Item::Known(KnownItem::UserMessage { content, .. }) => Some(content),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(&content[1..], &root.content[1..]);
+    }
+    let requests = mock.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 3);
+    for req in requests {
+        let payload: Value = serde_json::from_slice(&req.body).unwrap();
+        if payload["model"] == "product" {
+            assert!(
+                last_user_message_text(&req)
+                    .contains("(image omitted: model does not support images)")
+            );
+            let body = payload.to_string();
+            assert!(!body.contains("image_url"));
+            assert!(!body.contains(RED_PNG) && !body.contains(BLUE_PNG));
+        } else {
+            let urls: Vec<_> = payload["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|m| m["role"] == "user")
+                .filter_map(|m| m["content"].as_array())
+                .flatten()
+                .filter_map(|part| part["image_url"]["url"].as_str())
+                .collect();
+            assert_eq!(
+                urls,
+                [RED_PNG, BLUE_PNG].map(|data| format!("data:image/png;base64,{data}"))
+            );
+        }
+    }
     client.close().await;
 }
 
