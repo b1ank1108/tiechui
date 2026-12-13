@@ -1,13 +1,14 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::TryLockError;
 
 use tiechui_protocol::workspace::{
     Branches, CommitFile, Comparison, GitChange, GitCommit, GitFileStatus, GitOp, GitOperation,
     GitStatus, PullRequest, PullRequestState,
 };
 
-use crate::{Error, Result, fail, fs};
+use crate::{Error, Result, fail, fs, lock, win_path, worktree};
 
 pub(crate) fn command(
     program: &str,
@@ -193,43 +194,73 @@ fn lines(root: &Path, path: &str) -> u32 {
 struct Repo {
     /// The root's path inside the repository, ending in `/` unless empty.
     prefix: String,
-    operation: Option<GitOperation>,
+    git_dir: PathBuf,
+}
+
+impl Repo {
+    fn operation(&self) -> Option<GitOperation> {
+        if self.git_dir.join("MERGE_HEAD").exists() {
+            Some(GitOperation::Merge)
+        } else if self.git_dir.join("rebase-merge").exists()
+            || self.git_dir.join("rebase-apply").exists()
+        {
+            Some(GitOperation::Rebase)
+        } else {
+            None
+        }
+    }
+
+    fn check_no_operation(&self) -> Result<()> {
+        match self.operation() {
+            Some(GitOperation::Merge) => fail("合并正在进行，无法切换分支"),
+            Some(GitOperation::Rebase) => fail("变基正在进行，无法切换分支"),
+            None if self.git_dir.join("CHERRY_PICK_HEAD").exists() => {
+                fail("cherry-pick 正在进行，无法切换分支")
+            }
+            None if self.git_dir.join("REVERT_HEAD").exists() => {
+                fail("revert 正在进行，无法切换分支")
+            }
+            None => Ok(()),
+        }
+    }
 }
 
 /// None outside a Git work tree.
 fn repo(root: &Path, env: &BTreeMap<String, String>) -> Result<Option<Repo>> {
     let Ok(text) = git(
         root,
-        &[
-            "rev-parse",
-            "--show-prefix",
-            "--git-path",
-            "MERGE_HEAD",
-            "--git-path",
-            "rebase-merge",
-            "--git-path",
-            "rebase-apply",
-        ],
+        &["rev-parse", "--show-prefix", "--absolute-git-dir"],
         env,
     ) else {
         return Ok(None);
     };
     let lines: Vec<_> = text.lines().collect();
-    let [prefix, merge, rebase, apply] = lines[..] else {
+    let [prefix, git_dir] = lines[..] else {
         return fail("Unexpected git rev-parse output");
-    };
-    let exists = |path: &str| root.join(path).exists();
-    let operation = if exists(merge) {
-        Some(GitOperation::Merge)
-    } else if exists(rebase) || exists(apply) {
-        Some(GitOperation::Rebase)
-    } else {
-        None
     };
     Ok(Some(Repo {
         prefix: prefix.to_owned(),
-        operation,
+        git_dir: git_dir.into(),
     }))
+}
+
+/// Porcelain v2 with `-z`: keep each path in one field and skip a rename's original path.
+fn status_records(text: &str) -> impl Iterator<Item = Vec<&str>> {
+    let mut records = text.split_terminator('\0');
+    std::iter::from_fn(move || {
+        let record = records.next()?;
+        let fields = match record.as_bytes().first() {
+            Some(b'1') => 9,
+            Some(b'2') => {
+                records.next();
+                10
+            }
+            Some(b'u') => 11,
+            Some(b'?') => 2,
+            _ => usize::MAX,
+        };
+        Some(record.splitn(fields, ' ').collect())
+    })
 }
 
 /// None outside a Git work tree.
@@ -262,14 +293,12 @@ pub fn status_with_env(root: &Path, env: &BTreeMap<String, String>) -> Result<Op
         upstream: None,
         ahead: 0,
         behind: 0,
-        operation: repo.operation,
+        operation: repo.operation(),
         changes: vec![],
         conflicts: vec![],
     };
     let local = |path: &str| path.strip_prefix(&repo.prefix).unwrap_or(path).to_owned();
-    let mut records = text.split('\0');
-    while let Some(record) = records.next() {
-        let fields: Vec<_> = record.split(' ').collect();
+    for fields in status_records(&text) {
         match fields[..] {
             ["#", "branch.oid", oid] => status.head = (oid != "(initial)").then(|| oid.into()),
             ["#", "branch.head", head] => {
@@ -280,8 +309,8 @@ pub fn status_with_env(root: &Path, env: &BTreeMap<String, String>) -> Result<Op
                 status.ahead = count(ahead.trim_start_matches('+'));
                 status.behind = count(behind.trim_start_matches('-'));
             }
-            ["?", ..] => {
-                let path = local(&record[2..]);
+            ["?", path] => {
+                let path = local(path);
                 status.changes.push(GitChange {
                     added: lines(root, &path),
                     path,
@@ -290,13 +319,9 @@ pub fn status_with_env(root: &Path, env: &BTreeMap<String, String>) -> Result<Op
                     removed: 0,
                 });
             }
-            ["u", ..] => status.conflicts.push(local(&fields[10..].join(" "))),
-            [kind @ ("1" | "2"), xy, ..] => {
-                let skip = if kind == "1" { 8 } else { 9 };
-                let path = local(&fields[skip..].join(" "));
-                if kind == "2" {
-                    records.next();
-                }
+            ["u", .., path] => status.conflicts.push(local(path)),
+            ["1" | "2", xy, .., path] => {
+                let path = local(path);
                 let mut codes = xy.chars();
                 for (code, staged, stats) in [
                     (codes.next(), true, &index),
@@ -514,7 +539,82 @@ pub fn pull_request_with_env(
     }))
 }
 
+fn check_checkout_status(root: &Path, create: bool, env: &BTreeMap<String, String>) -> Result<()> {
+    repo(root, env)?
+        .ok_or_else(|| Error("无法读取 Git 仓库状态，无法切换分支".into()))?
+        .check_no_operation()?;
+    let text = git(
+        root,
+        &[
+            "status",
+            "--porcelain=v2",
+            "--branch",
+            "-z",
+            "--untracked-files=no",
+        ],
+        env,
+    )?;
+    let mut first = None;
+    let mut count = 0;
+    for fields in status_records(&text) {
+        match fields[..] {
+            ["#", "branch.head", "(detached)"] if !create => {
+                return fail("当前处于分离 HEAD 状态，无法切换分支");
+            }
+            ["#", "branch.oid", "(initial)"] if !create => {
+                return fail("仓库还没有提交，无法切换分支");
+            }
+            ["1" | "2" | "u", .., path] => {
+                first.get_or_insert(path);
+                count += 1;
+            }
+            _ => {}
+        }
+    }
+    if let Some(path) = first {
+        return fail(format!(
+            "{count} 个文件有未提交改动，第一个是 {path}，无法切换分支"
+        ));
+    }
+    Ok(())
+}
+
 pub fn run_with_env(root: &Path, op: &GitOp, env: &BTreeMap<String, String>) -> Result<String> {
+    run_with_checkout_check(root, op, env, |_| Ok(()))
+}
+
+/// Checks live sessions at the checkout root under the same lock as the switch.
+pub fn run_with_checkout_check(
+    root: &Path,
+    op: &GitOp,
+    env: &BTreeMap<String, String>,
+    check_sessions: impl FnOnce(&Path) -> Result<()>,
+) -> Result<String> {
+    if matches!(
+        op,
+        GitOp::Fetch | GitOp::Push { .. } | GitOp::Publish | GitOp::CreatePr
+    ) {
+        return run(root, op, env);
+    }
+    let top = git(root, &["rev-parse", "--show-toplevel"], env)?;
+    let checkout = Path::new(top.trim_end_matches(['\r', '\n'])).canonicalize()?;
+    let mutex = worktree::process_mutex(&win_path::path_key(&checkout));
+    let _guard = if let GitOp::Checkout { create, .. } = op {
+        let guard = match mutex.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(TryLockError::WouldBlock) => return fail("另一个 Git 操作正在进行，无法切换分支"),
+        };
+        check_checkout_status(&checkout, *create, env)?;
+        check_sessions(&checkout)?;
+        guard
+    } else {
+        lock(&mutex)
+    };
+    run(root, op, env)
+}
+
+fn run(root: &Path, op: &GitOp, env: &BTreeMap<String, String>) -> Result<String> {
     let mut out = String::new();
     let mut step = |command: Command| -> Result<()> {
         let (stdout, stderr) = output(command)?;
@@ -526,7 +626,7 @@ pub fn run_with_env(root: &Path, op: &GitOp, env: &BTreeMap<String, String>) -> 
     let git = |args: &[&str]| command("git", root, args, env);
     let operation = || -> Result<GitOperation> {
         repo(root, env)?
-            .and_then(|repo| repo.operation)
+            .and_then(|repo| repo.operation())
             .ok_or_else(|| Error("No merge or rebase is in progress".into()))
     };
     match op {

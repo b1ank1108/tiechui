@@ -304,6 +304,193 @@ fn status_splits_staged_and_unstaged_changes() {
     );
 }
 
+fn checkout(root: &Path, create: bool) -> ws::Result<String> {
+    ws::run_with_env(
+        root,
+        &GitOp::Checkout {
+            branch: if create { "new" } else { "feature" }.into(),
+            create,
+        },
+        &BTreeMap::new(),
+    )
+}
+
+fn assert_checkout_refused(root: &Path, create: bool, reason: &str) {
+    let branch = || git(root, &["branch", "--show-current"]);
+    let before = branch();
+    let error = checkout(root, create).unwrap_err().0;
+    assert!(error.contains(reason), "{error}");
+    assert_eq!(branch(), before);
+}
+
+#[test]
+fn git_checkout_refuses_unstaged_changes_outside_request_subdirectory() {
+    let dir = repo();
+    let root = dir.path();
+    git(root, &["branch", "feature"]);
+    write(root, "a.txt", "changed\n");
+    assert_checkout_refused(
+        &root.join("src"),
+        false,
+        "1 个文件有未提交改动，第一个是 a.txt",
+    );
+}
+
+#[test]
+fn git_checkout_refuses_staged_changes_and_counts_each_path_once() {
+    let dir = repo();
+    let root = dir.path();
+    git(root, &["branch", "feature"]);
+    git(root, &["mv", "a.txt", "a 新文件.txt"]);
+    assert_checkout_refused(root, false, "1 个文件有未提交改动，第一个是 a 新文件.txt");
+    write(root, "a 新文件.txt", "edited\n");
+    write(root, "src/lib.rs", "changed\n");
+    write(root, "untracked", "keep\n");
+    assert_checkout_refused(root, true, "2 个文件有未提交改动，第一个是 a 新文件.txt");
+}
+
+#[test]
+fn git_checkout_allows_untracked_files() {
+    let dir = repo();
+    let root = dir.path();
+    git(root, &["branch", "feature"]);
+    write(root, "notes", "keep\n");
+    checkout(root, false).unwrap();
+    assert_eq!(git(root, &["branch", "--show-current"]).trim(), "feature");
+    assert_eq!(
+        std::fs::read_to_string(root.join("notes")).unwrap(),
+        "keep\n"
+    );
+}
+
+#[test]
+fn git_checkout_detached_head_only_allows_creating_a_clean_branch() {
+    let dir = repo();
+    let root = dir.path();
+    git(root, &["branch", "feature"]);
+    git(root, &["switch", "--detach"]);
+    assert_checkout_refused(root, false, "分离 HEAD");
+    write(root, "a.txt", "changed\n");
+    assert_checkout_refused(root, true, "未提交改动");
+    write(root, "a.txt", "one\ntwo\n");
+    checkout(root, true).unwrap();
+    assert_eq!(git(root, &["branch", "--show-current"]).trim(), "new");
+}
+
+#[test]
+fn git_checkout_unborn_head_only_allows_creating_a_branch() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q", "-b", "main"]);
+    assert_checkout_refused(root, false, "还没有提交");
+    checkout(root, true).unwrap();
+    assert_eq!(git(root, &["branch", "--show-current"]).trim(), "new");
+}
+
+fn git_checkout_during_conflict(op: &str, reason: &str) {
+    let dir = repo();
+    let root = dir.path();
+    git(root, &["switch", "-c", "feature"]);
+    write(root, "a.txt", "feature\n");
+    git(root, &["commit", "-am", "feature"]);
+    git(root, &["switch", "main"]);
+    write(root, "a.txt", "main\n");
+    git(root, &["commit", "-am", "main"]);
+    let output = Command::new("git")
+        .current_dir(root)
+        .args([op, "feature"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    assert!(git(root, &["status", "--porcelain"]).contains("UU a.txt"));
+    let head = git(root, &["rev-parse", "HEAD"]);
+    assert_checkout_refused(root, false, reason);
+    assert_checkout_refused(root, true, reason);
+    assert_eq!(git(root, &["rev-parse", "HEAD"]), head);
+}
+
+#[test]
+fn git_checkout_refuses_merge() {
+    git_checkout_during_conflict("merge", "合并正在进行");
+}
+
+#[test]
+fn git_checkout_refuses_rebase() {
+    git_checkout_during_conflict("rebase", "变基正在进行");
+}
+
+#[test]
+fn git_checkout_refuses_cherry_pick() {
+    git_checkout_during_conflict("cherry-pick", "cherry-pick 正在进行");
+}
+
+#[test]
+fn git_checkout_refuses_revert() {
+    git_checkout_during_conflict("revert", "revert 正在进行");
+}
+
+#[cfg(unix)]
+fn during_git_transfer(op: GitOp, check: impl FnOnce(&Path)) {
+    let dir = repo();
+    let root = dir.path();
+    git(root, &["branch", "feature"]);
+    git(root, &["remote", "add", "origin", "."]);
+    git(root, &["config", "branch.main.remote", "origin"]);
+    git(root, &["config", "branch.main.merge", "refs/heads/main"]);
+    git(
+        root,
+        &["config", "remote.origin.uploadpack", "sh .git/slow-upload"],
+    );
+    write(
+        root,
+        ".git/slow-upload",
+        r#"
+        echo started > .git/started
+        i=0
+        while [ ! -f .git/release ]; do
+            i=$((i+1))
+            [ "$i" -lt 200 ] || exit 1
+            sleep 0.05
+        done
+        exec git upload-pack "$@"
+    "#,
+    );
+    std::thread::scope(|scope| {
+        let transfer = scope.spawn(|| ws::run_with_env(root, &op, &BTreeMap::new()));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !root.join(".git/started").exists() {
+            assert!(!transfer.is_finished() && Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        check(root);
+        assert!(!transfer.is_finished());
+        write(root, ".git/release", "ready");
+        transfer.join().unwrap().unwrap();
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn git_checkout_refuses_while_pull_holds_the_same_checkout_lock() {
+    during_git_transfer(GitOp::Pull { ff_only: true }, |root| {
+        for create in [false, true] {
+            assert_checkout_refused(&root.join("src"), create, "另一个 Git 操作正在进行");
+        }
+        let other = root.join("other");
+        git(root, &["worktree", "add", "-b", "other", "other"]);
+        checkout(&other, false).unwrap();
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn git_checkout_succeeds_during_fetch() {
+    during_git_transfer(GitOp::Fetch, |root| {
+        checkout(root, false).unwrap();
+        assert_eq!(git(root, &["branch", "--show-current"]).trim(), "feature");
+    });
+}
+
 #[test]
 fn history_compare_and_show() {
     let dir = repo();

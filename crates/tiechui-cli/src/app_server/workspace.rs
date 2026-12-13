@@ -11,7 +11,7 @@ use tiechui_protocol::workspace::*;
 use tiechui_workspace::{self as ws, Sink, Workspace};
 use tokio_util::sync::CancellationToken;
 
-use super::{Reply, Server, internal, parse, value};
+use super::{Reply, Server, SwitchTarget, check_switch_safety, internal, lock, parse, value};
 
 #[derive(Default)]
 pub(super) struct TrashPlan {
@@ -57,7 +57,7 @@ pub(super) fn handles(method: &str) -> bool {
 }
 
 pub(super) async fn dispatch(
-    server: &Server,
+    server: &Arc<Server>,
     client_id: u64,
     rpc_id: &Id,
     method: &str,
@@ -72,17 +72,15 @@ pub(super) async fn dispatch(
     if method == "worktree/cleanup_status" {
         return server.worktree_cleanup_status().await.and_then(value);
     }
-    let home = server.home.clone();
-    let workspace = server.workspace.clone();
+    let worker = server.clone();
     let method_owned = method.to_owned();
     let write_target = (method == "fs/write")
         .then(|| serde_json::from_value::<WriteParams>(params.clone()).ok())
         .flatten();
-    let reply = tokio::task::spawn_blocking(move || {
-        handle(&home, &workspace, client_id, &method_owned, params)
-    })
-    .await
-    .map_err(internal)??;
+    let reply =
+        tokio::task::spawn_blocking(move || handle(&worker, client_id, &method_owned, params))
+            .await
+            .map_err(internal)??;
     if method == "worktree/remove" {
         server.prune_worktree_cleanup_cache();
     }
@@ -203,13 +201,26 @@ pub(super) fn git_env(home: &Path) -> BTreeMap<String, String> {
         .unwrap_or_default()
 }
 
-fn handle(
-    home: &Path,
-    workspace: &Workspace,
-    client_id: u64,
-    method: &str,
-    params: Value,
-) -> Reply {
+fn check_checkout_sessions(server: &Server, root: &Path) -> ws::Result<()> {
+    let sessions: Vec<_> = lock(&server.sessions).values().cloned().collect();
+    for live in sessions {
+        if !ws::is_path_within(&live.cwd, root) {
+            continue;
+        }
+        if let Some(wt) = ws::session_worktree(&server.home, &live.cwd)
+            && !ws::is_path_within(root, Path::new(&wt.path))
+        {
+            continue;
+        }
+        check_switch_safety(&live, SwitchTarget::Branch)
+            .map_err(|reason| ws::Error(format!("{reason}，无法切换分支")))?;
+    }
+    Ok(())
+}
+
+fn handle(server: &Server, client_id: u64, method: &str, params: Value) -> Reply {
+    let home = &server.home;
+    let workspace = &server.workspace;
     match method {
         "fs/tree" => call(params, |p: RootParams| {
             ws::tree_with_home(Some(home), &ws::root(&p.root)?)
@@ -262,8 +273,10 @@ fn handle(
             ws::pull_request_with_env(&ws::root(&p.root)?, &git_env(home))
         }),
         "git/run" => call(params, |p: GitRunParams| {
-            ws::run_with_env(&ws::root(&p.root)?, &p.op, &git_env(home))
-                .map(|output| GitRunResult { output })
+            ws::run_with_checkout_check(&ws::root(&p.root)?, &p.op, &git_env(home), |root| {
+                check_checkout_sessions(server, root)
+            })
+            .map(|output| GitRunResult { output })
         }),
         _ if method.starts_with("worktree/") => handle_worktree(home, method, params),
         "terminal/shells" => value(workspace.terminal_shells()),

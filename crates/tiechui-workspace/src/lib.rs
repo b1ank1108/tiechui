@@ -56,7 +56,7 @@ pub use bots::{
 pub use fs::{create, delete, list, mkdir, read, rename, tree, tree_with_home, write};
 pub use git::{
     branches_with_env, commit_diff_with_env, compare_with_env, log_with_env, pull_request_with_env,
-    run_with_env, show_with_env, status_with_env,
+    run_with_checkout_check, run_with_env, show_with_env, status_with_env,
 };
 pub use project_tasks::{
     ProjectTaskError, ProjectTaskErrorKind, ProjectTaskLookup, ProjectTaskMutation,
