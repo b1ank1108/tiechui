@@ -398,6 +398,7 @@ fn relocate_rewrites_all_four_categories_and_passes_doctor() {
             revoked: false,
             snapshot_event_seq: 1,
             completed_event_seq: Some(2),
+            completed_at: None,
             frozen_turn: None,
             mention_spans: Vec::new(),
         }],
