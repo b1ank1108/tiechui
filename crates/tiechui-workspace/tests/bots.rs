@@ -698,9 +698,13 @@ fn bot_paused_first_run_and_memory_guard_behave_as_specified() {
         agents_before.contains("bot memory forget --fact"),
         "{agents_before}"
     );
-    assert!(agents_before.contains("--wait-note"), "{agents_before}");
+    assert!(agents_before.contains("task_add"), "{agents_before}");
     assert!(
-        agents_before.contains("--expected-version"),
+        agents_before.contains("\"$TIECHUI_TASK_CHUI\" task add"),
+        "{agents_before}"
+    );
+    assert!(
+        !agents_before.contains("bot item") && !agents_before.contains("bot_item_"),
         "{agents_before}"
     );
 

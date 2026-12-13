@@ -11,16 +11,6 @@ use tiechui_plugin_api::{
 
 use crate::{MAX_CONCURRENT_TASKS, MAX_PARALLEL_TASKS, definitions, state::DispatchMode};
 
-fn item_number_schema() -> Value {
-    json!({
-        "anyOf": [
-            { "type": "integer", "minimum": 1 },
-            { "type": "string" }
-        ],
-        "description": "Optional Bot item number (e.g. 1 or '#1') to link when launching a background subagent inside a Bot session."
-    })
-}
-
 fn runtime_schema(available_runtimes: &[String]) -> Value {
     let description = if available_runtimes.is_empty() {
         "Optional execution runtime (`chui` by default; no external runtimes are currently available on this host).".to_owned()
@@ -46,7 +36,6 @@ fn task_item_schema(thinking: &Value, runtime: &Value, allow_fork: bool) -> Valu
         ("cwd".into(), json!({"type": "string"})),
         ("model".into(), json!({"type": "string"})),
         ("thinking".into(), thinking.clone()),
-        ("item_number".into(), item_number_schema()),
     ]);
     if allow_fork {
         props.insert("fork".into(), json!({"type": "boolean"}));
@@ -93,7 +82,6 @@ pub(crate) fn dispatch_spec(available_runtimes: &[String]) -> ToolSpec {
                 "thinking": thinking,
                 "tasks": {"type": "array", "items": parallel_task},
                 "chain": {"type": "array", "items": chain_task},
-                "item_number": item_number_schema(),
                 "agentScope": {"type": "string", "enum": ["user", "project", "both"], "default": "user"}
             }
         }),

@@ -2,7 +2,6 @@
 //! of the agent: each call names its root, and notifications go to a [`Sink`].
 
 mod bot_groups;
-mod bot_items;
 mod bot_projects;
 mod bots;
 mod fs;
@@ -31,16 +30,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 pub use bot_groups::{
-    BotGroupNamedMember, BotGroupRegistry, MemberTurnPromptInput, ReplyHandoffTarget,
-    append_group_message_snapshot, bot_group_message_body, build_member_turn_prompt,
-    compute_message_mention_spans, compute_turn_mention_spans, ensure_unique_group_name,
-    freeze_member_turns_in_room, is_silent_reply, list_bot_groups, mask_non_mention_bytes,
+    BotGroupNamedMember, BotGroupRegistry, BotSessionOrigin, MemberTurnPromptInput,
+    ReplyHandoffTarget, append_group_message_snapshot, bot_group_message_body, bot_session_origin,
+    build_member_turn_prompt, compute_message_mention_spans, compute_turn_mention_spans,
+    ensure_unique_group_name, freeze_member_turns_in_room, is_silent_reply,
+    is_silent_reply as is_silent_bot_reply, list_bot_groups, mask_non_mention_bytes,
     read_group_room_messages, read_group_room_page, resolve_reply_handoffs,
     resolve_updated_reply_mode, resolve_user_audience, room_log_filename, scan_mention_spans,
-};
-pub use bot_items::{
-    BotItemCancelStaleOutcome, BotItemLookup, BotItemSessionOrigin, BotItemsStore,
-    is_silent_bot_reply,
 };
 pub use bot_projects::{
     BOT_PROJECTS_FILENAME, bot_projects_file_path, load_bot_open_projects, load_bot_projects,
@@ -50,7 +46,7 @@ pub use bots::{
     BotError, BotErrorKind, BotMemoryForgetResult, BotPromptContext, BotRegistry, BotResult,
     MEMORY_PROMPT_MAX_LINES, bot_for_cwd, extract_memory_fact_lines, forget_bot_memory_fact,
     is_path_within, is_under_bots_root, list_bots, load_bot_prompt_context,
-    render_bot_items_guidelines, render_first_run_fragment, render_hot_sync_fragment,
+    render_bot_memory_guidelines, render_first_run_fragment, render_hot_sync_fragment,
     restore_missing_memory_facts, slice_memory_lines, snapshot_bot_memory_facts,
 };
 pub use fs::{create, delete, list, mkdir, read, rename, tree, tree_with_home, write};
@@ -147,7 +143,6 @@ pub struct Workspace {
     next_terminal_instance: AtomicU64,
     bots: Option<bots::BotRegistry>,
     bot_groups: Option<bot_groups::BotGroupRegistry>,
-    bot_items: Option<bot_items::BotItemsStore>,
     project_tasks: Option<project_tasks::ProjectTaskStore>,
     sink: Sink,
     watches: Mutex<HashMap<PathBuf, watch::Watch>>,
@@ -168,7 +163,6 @@ impl Workspace {
     fn new_inner(home: Option<PathBuf>, sink: Sink) -> Self {
         let bots = home.clone().map(bots::BotRegistry::new);
         let bot_groups = home.clone().map(bot_groups::BotGroupRegistry::new);
-        let bot_items = home.clone().map(bot_items::BotItemsStore::new);
         let project_tasks = home.clone().map(project_tasks::ProjectTaskStore::new);
         let ports = ports::PortMonitor::new(home.clone(), sink.clone());
         let transfers = Arc::new(transfer::TransferManager::new(home.clone()));
@@ -178,7 +172,6 @@ impl Workspace {
             next_terminal_instance: AtomicU64::new(1),
             bots,
             bot_groups,
-            bot_items,
             project_tasks,
             sink,
             watches: Mutex::default(),
@@ -200,16 +193,13 @@ impl Workspace {
             .ok_or_else(|| BotError::internal("workspace has no home directory"))
     }
 
-    pub fn bot_items(&self) -> BotResult<&bot_items::BotItemsStore> {
-        self.bot_items
-            .as_ref()
-            .ok_or_else(|| BotError::internal("workspace has no home directory"))
-    }
-
     pub fn project_tasks(&self) -> ProjectTaskResult<&project_tasks::ProjectTaskStore> {
-        self.project_tasks
+        let store = self
+            .project_tasks
             .as_ref()
-            .ok_or_else(|| ProjectTaskError::internal("workspace has no home directory"))
+            .ok_or_else(|| ProjectTaskError::internal("workspace has no home directory"))?;
+        let _ = store.migrate_legacy_bot_items();
+        Ok(store)
     }
 
     fn configured_terminal_shell(&self) -> Option<String> {

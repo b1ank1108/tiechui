@@ -406,24 +406,6 @@ pub struct BotGroupHandoffSource {
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-pub enum BotGroupItemEventKind {
-    Answer,
-    Comment,
-    Status,
-}
-
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct BotGroupItemEvent {
-    pub bot_id: String,
-    pub item_id: String,
-    pub number: u64,
-    pub kind: BotGroupItemEventKind,
-}
-
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
 pub enum BotGroupPeerRequestKind {
     Ask,
     Handoff,
@@ -528,8 +510,6 @@ pub struct BotGroupMessage {
     /// Computed on read/event for `text` (never persisted to disk).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mention_spans: Vec<BotGroupMentionSpan>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub item_event: Option<BotGroupItemEvent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer_request: Option<BotGroupPeerRequest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -927,7 +907,6 @@ mod tests {
             created_at: 200,
             root_message_id: Some("gm-0".into()),
             root_seq: Some(1),
-            item_event: None,
             peer_request: None,
             notice: None,
             handoff_from: Some(BotGroupHandoffSource {
@@ -1023,5 +1002,14 @@ mod tests {
         );
         let parsed_spans: Vec<BotGroupMentionSpan> = serde_json::from_value(span_val).unwrap();
         assert_eq!(parsed_spans, with_spans.mention_spans);
+
+        let mut legacy_with_item_event = serde_json::to_value(&with_spans).unwrap();
+        legacy_with_item_event.as_object_mut().unwrap().insert(
+            "item_event".into(),
+            json!({ "bot_id": "b-1", "item_id": "i-1", "number": 1, "kind": "comment" }),
+        );
+        let parsed_legacy_msg: BotGroupMessage =
+            serde_json::from_value(legacy_with_item_event).unwrap();
+        assert_eq!(parsed_legacy_msg.id, with_spans.id);
     }
 }

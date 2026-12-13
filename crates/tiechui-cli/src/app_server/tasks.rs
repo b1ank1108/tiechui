@@ -6,7 +6,7 @@ use tiechui_protocol::project_tasks::{
     ProjectTask, ProjectTaskCreateParams, ProjectTaskDeleteParams, ProjectTaskGetParams,
     ProjectTaskLinkSessionParams, ProjectTaskListParams, ProjectTaskReorderParams,
     ProjectTaskResolvePathsParams, ProjectTaskUnlinkSessionParams, ProjectTaskUpdateParams,
-    ProjectTasksChanged,
+    ProjectTasksChanged, TaskScope,
 };
 
 #[cfg(not(feature = "workspace"))]
@@ -60,6 +60,17 @@ fn map_task_err(error: tiechui_workspace::ProjectTaskError) -> tiechui_protocol:
 }
 
 #[cfg(feature = "workspace")]
+fn require_scope_writable(
+    server: &Server,
+    scope: Option<&TaskScope>,
+) -> Result<(), tiechui_protocol::rpc::Error> {
+    if scope.is_some_and(TaskScope::is_bot_related) {
+        super::bots::require_bots_enabled(server)?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "workspace")]
 async fn run_tasks_op<T: Send + 'static>(
     server: &Server,
     work: impl FnOnce(&tiechui_workspace::ProjectTaskStore) -> tiechui_workspace::ProjectTaskResult<T>
@@ -76,12 +87,14 @@ async fn run_tasks_op<T: Send + 'static>(
 #[cfg(feature = "workspace")]
 pub(super) fn notify_tasks_changed(
     server: &Arc<Server>,
-    project_path: String,
+    scope: TaskScope,
     tasks: Vec<ProjectTask>,
 ) {
+    let project_path = scope.project_path().map(str::to_owned);
     server.notify(
         "tasks/changed",
         ProjectTasksChanged {
+            scope,
             project_path,
             tasks,
         },
@@ -120,47 +133,53 @@ async fn get(server: &Arc<Server>, params: Value) -> Reply {
 #[cfg(feature = "workspace")]
 async fn create(server: &Arc<Server>, params: Value) -> Reply {
     let params: ProjectTaskCreateParams = parse(params)?;
+    require_scope_writable(server, params.scope.as_ref())?;
     let mutation = run_tasks_op(server, move |store| store.create(&params)).await?;
-    notify_tasks_changed(server, mutation.project_path, mutation.tasks);
+    notify_tasks_changed(server, mutation.scope, mutation.tasks);
     value(mutation.task)
 }
 
 #[cfg(feature = "workspace")]
 async fn update(server: &Arc<Server>, params: Value) -> Reply {
     let params: ProjectTaskUpdateParams = parse(params)?;
+    require_scope_writable(server, params.scope.as_ref())?;
     let mutation = run_tasks_op(server, move |store| store.update(&params)).await?;
-    notify_tasks_changed(server, mutation.project_path, mutation.tasks);
+    notify_tasks_changed(server, mutation.scope, mutation.tasks);
     value(mutation.task)
 }
 
 #[cfg(feature = "workspace")]
 async fn reorder(server: &Arc<Server>, params: Value) -> Reply {
     let params: ProjectTaskReorderParams = parse(params)?;
-    let (project_path, tasks) = run_tasks_op(server, move |store| store.reorder(&params)).await?;
-    notify_tasks_changed(server, project_path, tasks.clone());
+    require_scope_writable(server, params.scope.as_ref())?;
+    let (scope, tasks) = run_tasks_op(server, move |store| store.reorder(&params)).await?;
+    notify_tasks_changed(server, scope, tasks.clone());
     value(tasks)
 }
 
 #[cfg(feature = "workspace")]
 async fn delete(server: &Arc<Server>, params: Value) -> Reply {
     let params: ProjectTaskDeleteParams = parse(params)?;
+    require_scope_writable(server, params.scope.as_ref())?;
     let (result, tasks) = run_tasks_op(server, move |store| store.delete(&params)).await?;
-    notify_tasks_changed(server, result.project_path.clone(), tasks);
+    notify_tasks_changed(server, result.scope.clone(), tasks);
     value(result)
 }
 
 #[cfg(feature = "workspace")]
 async fn link_session(server: &Arc<Server>, params: Value) -> Reply {
     let params: ProjectTaskLinkSessionParams = parse(params)?;
+    require_scope_writable(server, params.scope.as_ref())?;
     let mutation = run_tasks_op(server, move |store| store.link_session(&params)).await?;
-    notify_tasks_changed(server, mutation.project_path, mutation.tasks);
+    notify_tasks_changed(server, mutation.scope, mutation.tasks);
     value(mutation.task)
 }
 
 #[cfg(feature = "workspace")]
 async fn unlink_session(server: &Arc<Server>, params: Value) -> Reply {
     let params: ProjectTaskUnlinkSessionParams = parse(params)?;
+    require_scope_writable(server, params.scope.as_ref())?;
     let mutation = run_tasks_op(server, move |store| store.unlink_session(&params)).await?;
-    notify_tasks_changed(server, mutation.project_path, mutation.tasks);
+    notify_tasks_changed(server, mutation.scope, mutation.tasks);
     value(mutation.task)
 }

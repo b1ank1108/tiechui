@@ -454,11 +454,6 @@ fn action_requires_bots_enabled(action: &BotSessionAction) -> bool {
             | BotSessionAction::Read { .. }
             | BotSessionAction::WorktreeList(_)
             | BotSessionAction::TakeContextUpdate
-            | BotSessionAction::Item(
-                crate::bot_items_cli::BotItemAction::List { .. }
-                    | crate::bot_items_cli::BotItemAction::Show { .. }
-                    | crate::bot_items_cli::BotItemAction::ResolveCompletedSubagents { .. },
-            )
     )
 }
 
@@ -494,9 +489,6 @@ async fn dispatch_action(
         #[cfg(feature = "workspace")]
         BotSessionAction::Group(action) => {
             super::bot_groups::peer_action(server, caller_id, caller_bot, action).await
-        }
-        BotSessionAction::Item(item_action) => {
-            super::bot_items::exec_bot_item_action(server, caller_id, caller_bot, item_action).await
         }
         other => super::bot_worktrees::dispatch_action(server, caller_id, caller_bot, other).await,
     }

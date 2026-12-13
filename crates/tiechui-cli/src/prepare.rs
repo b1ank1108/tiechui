@@ -973,7 +973,7 @@ impl tiechui_plugin_api::ContextProvider for BotContextProvider {
             Some(list) => self.ctx.render_fragments_with_projects(&list),
             None => self.ctx.render_fragments(),
         };
-        out.push(tiechui_workspace::render_bot_items_guidelines(
+        out.push(tiechui_workspace::render_bot_memory_guidelines(
             &self.ctx.bot_name,
         ));
         if live_bot.as_ref().is_some_and(|bot| bot.first_run) {
@@ -1001,9 +1001,9 @@ fn describe_bot_fragment(
             references: Vec::new(),
         };
     }
-    if text.starts_with("<bot_items_guidelines") {
+    if text.starts_with("<bot_memory_guidelines") {
         return tiechui_plugin_api::PromptFragment {
-            label: "bot_items_guidelines".into(),
+            label: "bot_memory_guidelines".into(),
             category: "Instructions".into(),
             source: "bot-context".into(),
             text: text.to_owned(),

@@ -11,7 +11,7 @@ use tiechui_protocol::ThreadId;
 #[cfg(feature = "workspace")]
 use tiechui_protocol::project_tasks::{
     ProjectTask, ProjectTaskCreateParams, ProjectTaskCreator, ProjectTaskLinkedSession,
-    ProjectTaskListParams, ProjectTaskUpdateParams,
+    ProjectTaskListParams, ProjectTaskUpdateParams, TaskGroupOrigin, TaskScope,
 };
 use tiechui_protocol::project_tasks::{
     ProjectTaskPriority, ProjectTaskStatus, ProjectTaskStepInput,
@@ -26,9 +26,9 @@ use super::bot_sessions::{
 };
 use super::{Server, lock};
 use crate::task_cli::{
-    TASK_CREDENTIAL_VERSION, TaskAgentAction, TaskCaller, TaskCredentialHandle,
+    TASK_CREDENTIAL_VERSION, TaskAgentAction, TaskAgentScopeHint, TaskCaller, TaskCredentialHandle,
     TaskLoopbackRequest, TaskLoopbackResponse, TaskSessionBinding, TaskSessionCredential,
-    TaskSessionHost, parse_priority_str, parse_status_str,
+    TaskSessionHost, parse_priority_str, parse_scope_hint_str, parse_status_str,
 };
 
 const LOOPBACK_IO_TIMEOUT: Duration = Duration::from_secs(15);
@@ -318,6 +318,13 @@ fn req_param_task_ref(params: &Value) -> Result<String, String> {
     Err("missing required task reference ('task', 'task_id', or 'number')".into())
 }
 
+fn parse_opt_scope(params: &Value) -> Result<Option<TaskAgentScopeHint>, String> {
+    opt_param_str(params, "scope")?
+        .as_deref()
+        .map(parse_scope_hint_str)
+        .transpose()
+}
+
 fn parse_opt_status(params: &Value) -> Result<Option<ProjectTaskStatus>, String> {
     opt_param_str(params, "status")?
         .as_deref()
@@ -356,10 +363,12 @@ fn parse_loopback_action(method: &str, params: &Value) -> Result<TaskAgentAction
     }
     match method {
         "tasks/list" => Ok(TaskAgentAction::List {
+            scope: parse_opt_scope(params)?,
             project_path: opt_param_str(params, "project_path")?,
             status: parse_opt_status(params)?,
         }),
         "tasks/get" => Ok(TaskAgentAction::Show {
+            scope: parse_opt_scope(params)?,
             project_path: opt_param_str(params, "project_path")?,
             task: req_param_task_ref(params)?,
         }),
@@ -367,6 +376,7 @@ fn parse_loopback_action(method: &str, params: &Value) -> Result<TaskAgentAction
             let title = opt_param_str(params, "title")?
                 .ok_or_else(|| "missing required field 'title'".to_owned())?;
             Ok(TaskAgentAction::Add {
+                scope: parse_opt_scope(params)?,
                 project_path: opt_param_str(params, "project_path")?,
                 title,
                 description: opt_param_str(params, "description")?,
@@ -377,6 +387,7 @@ fn parse_loopback_action(method: &str, params: &Value) -> Result<TaskAgentAction
             })
         }
         "tasks/update" => Ok(TaskAgentAction::Update {
+            scope: parse_opt_scope(params)?,
             project_path: opt_param_str(params, "project_path")?,
             task: req_param_task_ref(params)?,
             title: opt_param_str(params, "title")?,
@@ -419,16 +430,71 @@ async fn execute_action(
     })
     .await
     .map_err(|e| e.to_string())??;
-    if let Some((project_path, tasks)) = changed {
-        super::tasks::notify_tasks_changed(server, project_path, tasks);
+    if let Some((scope, tasks)) = changed {
+        super::tasks::notify_tasks_changed(server, scope, tasks);
     }
     Ok(value)
 }
 
 #[cfg(feature = "workspace")]
 enum CallerScope {
-    Project { root: String },
-    Bot { open_roots: Vec<String> },
+    Project {
+        root: String,
+    },
+    Bot {
+        bot_id: String,
+        open_roots: Vec<String>,
+    },
+    BotGroupMember {
+        bot_id: String,
+        origin: TaskGroupOrigin,
+        open_roots: Vec<String>,
+    },
+}
+
+#[cfg(feature = "workspace")]
+struct ResolvedTarget {
+    scope: TaskScope,
+    auto_link: bool,
+    group_origin: Option<TaskGroupOrigin>,
+    creator_bot_id: Option<String>,
+}
+
+#[cfg(feature = "workspace")]
+fn load_normalized_open_roots(
+    home: &Path,
+    store: &tiechui_workspace::ProjectTaskStore,
+) -> Result<Vec<String>, String> {
+    let entries = tiechui_workspace::load_bot_open_projects(home).map_err(|e| e.message)?;
+    let mut open_roots = Vec::with_capacity(entries.len());
+    for entry in entries {
+        if let Ok(normalized) = store.normalize_project_path(&entry.path)
+            && !open_roots.iter().any(|existing: &String| {
+                tiechui_workspace::paths_equal(Path::new(existing), Path::new(&normalized))
+            })
+        {
+            open_roots.push(normalized);
+        }
+    }
+    Ok(open_roots)
+}
+
+#[cfg(feature = "workspace")]
+fn validate_open_project_path(
+    store: &tiechui_workspace::ProjectTaskStore,
+    open_roots: &[String],
+    raw: &str,
+) -> Result<String, String> {
+    let normalized = store.normalize_project_path(raw).map_err(|e| e.message)?;
+    if !open_roots
+        .iter()
+        .any(|allowed| tiechui_workspace::paths_equal(Path::new(allowed), Path::new(&normalized)))
+    {
+        return Err(format!(
+            "project scope violation: '{normalized}' is not in this host's opened projects list"
+        ));
+    }
+    Ok(normalized)
 }
 
 #[cfg(feature = "workspace")]
@@ -438,19 +504,23 @@ impl CallerScope {
         store: &tiechui_workspace::ProjectTaskStore,
         caller: &TaskCaller,
     ) -> Result<Self, String> {
-        if super::bot_sessions::resolve_bot(home, &caller.cwd).is_some() {
-            let entries = tiechui_workspace::load_bot_open_projects(home).map_err(|e| e.message)?;
-            let mut open_roots = Vec::with_capacity(entries.len());
-            for entry in entries {
-                if let Ok(normalized) = store.normalize_project_path(&entry.path)
-                    && !open_roots.iter().any(|existing: &String| {
-                        tiechui_workspace::paths_equal(Path::new(existing), Path::new(&normalized))
-                    })
-                {
-                    open_roots.push(normalized);
-                }
-            }
-            return Ok(Self::Bot { open_roots });
+        if let Some(bot) = super::bot_sessions::resolve_bot(home, &caller.cwd) {
+            let open_roots = load_normalized_open_roots(home, store)?;
+            let sid = ThreadId(caller.session_id.clone());
+            let origin = tiechui_workspace::bot_session_origin(home, &bot.id, Some(&sid))
+                .map_err(|e| e.message)?;
+            return match origin {
+                tiechui_workspace::BotSessionOrigin::Group(origin) => Ok(Self::BotGroupMember {
+                    bot_id: bot.id,
+                    origin,
+                    open_roots,
+                }),
+                tiechui_workspace::BotSessionOrigin::Chat(_)
+                | tiechui_workspace::BotSessionOrigin::Unavailable => Ok(Self::Bot {
+                    bot_id: bot.id,
+                    open_roots,
+                }),
+            };
         }
         let cwd_str = caller
             .cwd
@@ -462,55 +532,147 @@ impl CallerScope {
         Ok(Self::Project { root })
     }
 
-    fn is_bot(&self) -> bool {
-        matches!(self, Self::Bot { .. })
-    }
-
-    fn resolve_single_project(
+    fn resolve_single_target(
         &self,
         store: &tiechui_workspace::ProjectTaskStore,
-        requested: Option<&str>,
-    ) -> Result<String, String> {
+        scope_hint: Option<TaskAgentScopeHint>,
+        requested_project: Option<&str>,
+    ) -> Result<ResolvedTarget, String> {
         match self {
-            Self::Project { root } => match requested {
-                None => Ok(root.clone()),
-                Some(raw) => {
+            Self::Project { root } => {
+                if matches!(
+                    scope_hint,
+                    Some(TaskAgentScopeHint::Bot | TaskAgentScopeHint::Group)
+                ) {
+                    return Err(
+                        "scope violation: project session cannot access bot or group tasks".into(),
+                    );
+                }
+                if let Some(raw) = requested_project {
                     let normalized = store.normalize_project_path(raw).map_err(|e| e.message)?;
                     if !tiechui_workspace::paths_equal(Path::new(&normalized), Path::new(root)) {
                         return Err(format!(
                             "project scope violation: session is locked to '{root}', refusing access to '{normalized}'"
                         ));
                     }
-                    Ok(root.clone())
                 }
-            },
-            Self::Bot { open_roots } => {
-                let raw = requested.ok_or_else(|| {
-                    "Bot session must specify project_path (an opened project root on this host)"
-                        .to_owned()
-                })?;
-                let normalized = store.normalize_project_path(raw).map_err(|e| e.message)?;
-                if !open_roots.iter().any(|allowed| {
-                    tiechui_workspace::paths_equal(Path::new(allowed), Path::new(&normalized))
-                }) {
-                    return Err(format!(
-                        "project scope violation: '{normalized}' is not in this host's opened projects list"
-                    ));
+                Ok(ResolvedTarget {
+                    scope: TaskScope::Project {
+                        project_path: root.clone(),
+                    },
+                    auto_link: true,
+                    group_origin: None,
+                    creator_bot_id: None,
+                })
+            }
+            Self::Bot { bot_id, open_roots } => {
+                if scope_hint == Some(TaskAgentScopeHint::Group) {
+                    return Err(
+                        "scope violation: single Bot session is not a Bot Group member session"
+                            .into(),
+                    );
                 }
-                Ok(normalized)
+                if scope_hint == Some(TaskAgentScopeHint::Bot) && requested_project.is_some() {
+                    return Err("cannot combine scope 'bot' with project_path".into());
+                }
+                if let Some(raw) = requested_project {
+                    let normalized = validate_open_project_path(store, open_roots, raw)?;
+                    return Ok(ResolvedTarget {
+                        scope: TaskScope::Project {
+                            project_path: normalized,
+                        },
+                        auto_link: false,
+                        group_origin: None,
+                        creator_bot_id: Some(bot_id.clone()),
+                    });
+                }
+                if scope_hint == Some(TaskAgentScopeHint::Project) {
+                    return Err(
+                        "Bot session must specify project_path when scope is 'project'".into(),
+                    );
+                }
+                Ok(ResolvedTarget {
+                    scope: TaskScope::Bot {
+                        bot_id: bot_id.clone(),
+                    },
+                    auto_link: true,
+                    group_origin: None,
+                    creator_bot_id: Some(bot_id.clone()),
+                })
+            }
+            Self::BotGroupMember {
+                bot_id,
+                origin,
+                open_roots,
+            } => {
+                if matches!(
+                    scope_hint,
+                    Some(TaskAgentScopeHint::Bot | TaskAgentScopeHint::Group)
+                ) && requested_project.is_some()
+                {
+                    return Err("cannot combine scope 'bot' or 'group' with project_path".into());
+                }
+                if let Some(raw) = requested_project {
+                    let normalized = validate_open_project_path(store, open_roots, raw)?;
+                    return Ok(ResolvedTarget {
+                        scope: TaskScope::Project {
+                            project_path: normalized,
+                        },
+                        auto_link: false,
+                        group_origin: Some(origin.clone()),
+                        creator_bot_id: Some(bot_id.clone()),
+                    });
+                }
+                if scope_hint == Some(TaskAgentScopeHint::Project) {
+                    return Err(
+                        "Bot Group session must specify project_path when scope is 'project'"
+                            .into(),
+                    );
+                }
+                if scope_hint == Some(TaskAgentScopeHint::Bot) {
+                    return Ok(ResolvedTarget {
+                        scope: TaskScope::Bot {
+                            bot_id: bot_id.clone(),
+                        },
+                        auto_link: false,
+                        group_origin: None,
+                        creator_bot_id: Some(bot_id.clone()),
+                    });
+                }
+                Ok(ResolvedTarget {
+                    scope: TaskScope::BotGroup {
+                        group_id: origin.group_id.clone(),
+                    },
+                    auto_link: false,
+                    group_origin: Some(origin.clone()),
+                    creator_bot_id: Some(bot_id.clone()),
+                })
             }
         }
     }
 
-    fn resolve_list_projects(
+    fn resolve_list_scopes(
         &self,
         store: &tiechui_workspace::ProjectTaskStore,
-        requested: Option<&str>,
-    ) -> Result<Vec<String>, String> {
-        match (self, requested) {
-            (Self::Bot { open_roots }, None) => Ok(open_roots.clone()),
-            _ => Ok(vec![self.resolve_single_project(store, requested)?]),
+        scope_hint: Option<TaskAgentScopeHint>,
+        requested_project: Option<&str>,
+    ) -> Result<Vec<TaskScope>, String> {
+        if scope_hint == Some(TaskAgentScopeHint::Project) && requested_project.is_none() {
+            match self {
+                Self::Bot { open_roots, .. } | Self::BotGroupMember { open_roots, .. } => {
+                    return Ok(open_roots
+                        .iter()
+                        .cloned()
+                        .map(|project_path| TaskScope::Project { project_path })
+                        .collect());
+                }
+                Self::Project { .. } => {}
+            }
         }
+        Ok(vec![
+            self.resolve_single_target(store, scope_hint, requested_project)?
+                .scope,
+        ])
     }
 }
 
@@ -525,7 +687,7 @@ fn build_linked_session(home: &Path, caller: &TaskCaller) -> ProjectTaskLinkedSe
 }
 
 #[cfg(feature = "workspace")]
-type ActionSyncResult = (Value, Option<(String, Vec<ProjectTask>)>);
+type ActionSyncResult = (Value, Option<(TaskScope, Vec<ProjectTask>)>);
 
 #[cfg(feature = "workspace")]
 fn execute_action_sync(
@@ -534,20 +696,21 @@ fn execute_action_sync(
     caller: &TaskCaller,
     action: TaskAgentAction,
 ) -> Result<ActionSyncResult, String> {
-    let scope = CallerScope::resolve(home, store, caller)?;
+    let caller_scope = CallerScope::resolve(home, store, caller)?;
     match action {
         TaskAgentAction::List {
+            scope,
             project_path,
             status,
         } => {
-            let roots = scope.resolve_list_projects(store, project_path.as_deref())?;
-            let mut tasks = if roots.is_empty() {
+            let scopes = caller_scope.resolve_list_scopes(store, scope, project_path.as_deref())?;
+            let mut tasks = if scopes.is_empty() {
                 Vec::new()
             } else {
                 store
                     .list(&ProjectTaskListParams {
-                        project_path: None,
-                        project_paths: Some(roots),
+                        scopes: Some(scopes),
+                        ..Default::default()
                     })
                     .map_err(|e| e.message)?
             };
@@ -557,13 +720,21 @@ fn execute_action_sync(
             let val = serde_json::to_value(tasks).map_err(|e| e.to_string())?;
             Ok((val, None))
         }
-        TaskAgentAction::Show { project_path, task } => {
-            let root = scope.resolve_single_project(store, project_path.as_deref())?;
-            let found = store.get_by_ref(&root, &task).map_err(|e| e.message)?;
+        TaskAgentAction::Show {
+            scope,
+            project_path,
+            task,
+        } => {
+            let target =
+                caller_scope.resolve_single_target(store, scope, project_path.as_deref())?;
+            let found = store
+                .get_by_ref_in_scope(&target.scope, &task)
+                .map_err(|e| e.message)?;
             let val = serde_json::to_value(found).map_err(|e| e.to_string())?;
             Ok((val, None))
         }
         TaskAgentAction::Add {
+            scope,
             project_path,
             title,
             description,
@@ -572,12 +743,18 @@ fn execute_action_sync(
             labels,
             steps,
         } => {
-            let root = scope.resolve_single_project(store, project_path.as_deref())?;
-            let linked_sessions =
-                (!scope.is_bot()).then(|| vec![build_linked_session(home, caller)]);
+            let target =
+                caller_scope.resolve_single_target(store, scope, project_path.as_deref())?;
+            if target.scope.is_bot_related() && !super::bots::bots_enabled_for_home(home) {
+                return Err("当前主机已停用 Bot，请在「设置 → Bots」重新开启。".into());
+            }
+            let linked_sessions = target
+                .auto_link
+                .then(|| vec![build_linked_session(home, caller)]);
             let mutation = store
                 .create(&ProjectTaskCreateParams {
-                    project_path: root,
+                    scope: Some(target.scope),
+                    project_path: None,
                     title,
                     description,
                     status,
@@ -587,14 +764,17 @@ fn execute_action_sync(
                     created_by: Some(ProjectTaskCreator::Agent {
                         session_id: ThreadId(caller.session_id.clone()),
                         runtime: caller.runtime.clone(),
+                        bot_id: target.creator_bot_id,
                     }),
                     linked_sessions,
+                    group_origin: target.group_origin,
                 })
                 .map_err(|e| e.message)?;
             let val = serde_json::to_value(mutation.task).map_err(|e| e.to_string())?;
-            Ok((val, Some((mutation.project_path, mutation.tasks))))
+            Ok((val, Some((mutation.scope, mutation.tasks))))
         }
         TaskAgentAction::Update {
+            scope,
             project_path,
             task,
             title,
@@ -604,10 +784,15 @@ fn execute_action_sync(
             labels,
             steps,
         } => {
-            let root = scope.resolve_single_project(store, project_path.as_deref())?;
+            let target =
+                caller_scope.resolve_single_target(store, scope, project_path.as_deref())?;
+            if target.scope.is_bot_related() && !super::bots::bots_enabled_for_home(home) {
+                return Err("当前主机已停用 Bot，请在「设置 → Bots」重新开启。".into());
+            }
             let mutation = store
                 .update(&ProjectTaskUpdateParams {
-                    project_path: root,
+                    scope: Some(target.scope),
+                    project_path: None,
                     task_id: task,
                     title,
                     description,
@@ -618,7 +803,7 @@ fn execute_action_sync(
                 })
                 .map_err(|e| e.message)?;
             let val = serde_json::to_value(mutation.task).map_err(|e| e.to_string())?;
-            Ok((val, Some((mutation.project_path, mutation.tasks))))
+            Ok((val, Some((mutation.scope, mutation.tasks))))
         }
     }
 }

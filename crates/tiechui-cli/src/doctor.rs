@@ -382,10 +382,8 @@ fn check_project_tasks_file(path: &Path, findings: &mut Vec<String>) -> Result<(
         #[cfg(not(feature = "workspace"))]
         {
             let value = json(path)?;
-            if value["format_version"] != 1
-                || !value["project_path"].is_string()
-                || !value["tasks"].is_array()
-            {
+            let has_scope = value["scope"].is_object() || value["project_path"].is_string();
+            if value["format_version"] != 1 || !has_scope || !value["tasks"].is_array() {
                 return Err("invalid project tasks schema".into());
             }
         }

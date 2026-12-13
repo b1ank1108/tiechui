@@ -90,17 +90,6 @@ pub fn run(root: &Path, check: bool) -> Result<()> {
         d.visit::<app::BotGroupsChanged>();
         d.visit::<app::BotGroupEventKind>();
         d.visit::<app::BotGroupEvent>();
-        d.visit::<tiechui_protocol::BotItemsListParams>();
-        d.visit::<tiechui_protocol::BotItemGetParams>();
-        d.visit::<tiechui_protocol::BotItemDetail>();
-        d.visit::<tiechui_protocol::BotItemCreateParams>();
-        d.visit::<tiechui_protocol::BotItemUpdateParams>();
-        d.visit::<tiechui_protocol::BotItemCancelStaleParams>();
-        d.visit::<tiechui_protocol::BotItemCancelStaleResult>();
-        d.visit::<tiechui_protocol::BotItemCommentParams>();
-        d.visit::<tiechui_protocol::BotItemSnoozeParams>();
-        d.visit::<tiechui_protocol::BotItemLinkParams>();
-        d.visit::<tiechui_protocol::BotsItemsChanged>();
         d.visit::<tiechui_protocol::BotProjectEntry>();
         d.visit::<tiechui_protocol::BotSyncProjectsParams>();
         d.visit::<tiechui_protocol::BotSyncProjectsResult>();
@@ -119,6 +108,8 @@ pub fn run(root: &Path, check: bool) -> Result<()> {
         d.visit::<tiechui_protocol::BotWorktreeReleaseResult>();
         d.visit::<tiechui_protocol::BotWorktreeAdoptParams>();
         d.visit::<tiechui_protocol::BotWorktreeAdoptResult>();
+        d.visit::<tiechui_protocol::TaskScope>();
+        d.visit::<tiechui_protocol::TaskGroupOrigin>();
         d.visit::<tiechui_protocol::ProjectTaskStatus>();
         d.visit::<tiechui_protocol::ProjectTaskPriority>();
         d.visit::<tiechui_protocol::ProjectTaskSource>();

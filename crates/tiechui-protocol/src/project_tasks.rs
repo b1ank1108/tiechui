@@ -12,6 +12,46 @@ pub const PROJECT_TASK_LABEL_MAX_CHARS: usize = 40;
 pub const PROJECT_TASK_STEPS_MAX_COUNT: usize = 50;
 pub const PROJECT_TASK_STEP_TITLE_MAX_CHARS: usize = 200;
 pub const PROJECT_TASK_STEP_ID_MAX_CHARS: usize = 100;
+pub const TASK_SCOPE_ID_MAX_CHARS: usize = 200;
+
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TaskScope {
+    Project { project_path: String },
+    Bot { bot_id: String },
+    BotGroup { group_id: String },
+}
+
+impl TaskScope {
+    pub fn project_path(&self) -> Option<&str> {
+        match self {
+            Self::Project { project_path } => Some(project_path.as_str()),
+            Self::Bot { .. } | Self::BotGroup { .. } => None,
+        }
+    }
+
+    pub fn is_bot_related(&self) -> bool {
+        matches!(self, Self::Bot { .. } | Self::BotGroup { .. })
+    }
+
+    pub fn sort_key(&self) -> (u8, &str) {
+        match self {
+            Self::Project { project_path } => (0, project_path.as_str()),
+            Self::Bot { bot_id } => (1, bot_id.as_str()),
+            Self::BotGroup { group_id } => (2, group_id.as_str()),
+        }
+    }
+}
+
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+pub struct TaskGroupOrigin {
+    pub group_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub thread_id: Option<String>,
+}
 
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -110,6 +150,9 @@ pub enum ProjectTaskCreator {
     Agent {
         session_id: ThreadId,
         runtime: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "typescript", ts(optional))]
+        bot_id: Option<String>,
     },
 }
 
@@ -151,7 +194,10 @@ pub struct ProjectTaskLinkedSession {
 pub struct ProjectTask {
     pub id: String,
     pub number: u64,
-    pub project_path: String,
+    pub scope: TaskScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub project_path: Option<String>,
     pub order: u64,
     pub title: String,
     #[serde(default)]
@@ -164,6 +210,9 @@ pub struct ProjectTask {
     pub steps: Vec<ProjectTaskStep>,
     #[serde(default)]
     pub linked_sessions: Vec<ProjectTaskLinkedSession>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub group_origin: Option<TaskGroupOrigin>,
     #[serde(default)]
     pub created_by: ProjectTaskCreator,
     #[serde(default)]
@@ -180,6 +229,12 @@ pub struct ProjectTask {
 pub struct ProjectTaskListParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "typescript", ts(optional))]
+    pub scope: Option<TaskScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub scopes: Option<Vec<TaskScope>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
     pub project_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "typescript", ts(optional))]
@@ -187,9 +242,14 @@ pub struct ProjectTaskListParams {
 }
 
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ProjectTaskGetParams {
-    pub project_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub scope: Option<TaskScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub project_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "typescript", ts(optional))]
     pub task_id: Option<String>,
@@ -201,7 +261,12 @@ pub struct ProjectTaskGetParams {
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ProjectTaskCreateParams {
-    pub project_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub scope: Option<TaskScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub project_path: Option<String>,
     pub title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "typescript", ts(optional))]
@@ -224,12 +289,20 @@ pub struct ProjectTaskCreateParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "typescript", ts(optional))]
     pub linked_sessions: Option<Vec<ProjectTaskLinkedSession>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub group_origin: Option<TaskGroupOrigin>,
 }
 
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ProjectTaskUpdateParams {
-    pub project_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub scope: Option<TaskScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub project_path: Option<String>,
     pub task_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "typescript", ts(optional))]
@@ -254,7 +327,12 @@ pub struct ProjectTaskUpdateParams {
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ProjectTaskReorderParams {
-    pub project_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub scope: Option<TaskScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub project_path: Option<String>,
     pub status: ProjectTaskStatus,
     pub task_ids: Vec<String>,
 }
@@ -262,14 +340,22 @@ pub struct ProjectTaskReorderParams {
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ProjectTaskDeleteParams {
-    pub project_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub scope: Option<TaskScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub project_path: Option<String>,
     pub task_id: String,
 }
 
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ProjectTaskDeleteResult {
-    pub project_path: String,
+    pub scope: TaskScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub project_path: Option<String>,
     pub task_id: String,
     pub number: u64,
 }
@@ -277,7 +363,12 @@ pub struct ProjectTaskDeleteResult {
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ProjectTaskLinkSessionParams {
-    pub project_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub scope: Option<TaskScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub project_path: Option<String>,
     pub task_id: String,
     pub session_id: ThreadId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -294,7 +385,12 @@ pub struct ProjectTaskLinkSessionParams {
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ProjectTaskUnlinkSessionParams {
-    pub project_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub scope: Option<TaskScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub project_path: Option<String>,
     pub task_id: String,
     pub session_id: ThreadId,
 }
@@ -317,7 +413,10 @@ pub struct ProjectTaskResolvePathsResult {
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ProjectTasksChanged {
-    pub project_path: String,
+    pub scope: TaskScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub project_path: Option<String>,
     pub tasks: Vec<ProjectTask>,
 }
 
@@ -418,6 +517,52 @@ pub fn validate_project_task_step_inputs(
     Ok(out)
 }
 
+fn validate_scope_id(raw: &str, label: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{label} 不能为空"));
+    }
+    let count = trimmed.chars().count();
+    if count > TASK_SCOPE_ID_MAX_CHARS {
+        return Err(format!(
+            "{label} 长度为 {count} 字符，超出上限 {TASK_SCOPE_ID_MAX_CHARS} 字符"
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+pub fn validate_task_scope(raw: &TaskScope) -> Result<TaskScope, String> {
+    match raw {
+        TaskScope::Project { project_path } => {
+            let trimmed = project_path.trim();
+            if trimmed.is_empty() {
+                return Err("project_path 不能为空".into());
+            }
+            Ok(TaskScope::Project {
+                project_path: trimmed.to_owned(),
+            })
+        }
+        TaskScope::Bot { bot_id } => Ok(TaskScope::Bot {
+            bot_id: validate_scope_id(bot_id, "bot_id")?,
+        }),
+        TaskScope::BotGroup { group_id } => Ok(TaskScope::BotGroup {
+            group_id: validate_scope_id(group_id, "group_id")?,
+        }),
+    }
+}
+
+pub fn validate_task_group_origin(raw: &TaskGroupOrigin) -> Result<TaskGroupOrigin, String> {
+    let group_id = validate_scope_id(&raw.group_id, "群来源 group_id")?;
+    let thread_id = match &raw.thread_id {
+        Some(tid) => Some(validate_scope_id(tid, "群来源 thread_id")?),
+        None => None,
+    };
+    Ok(TaskGroupOrigin {
+        group_id,
+        thread_id,
+    })
+}
+
 pub fn validate_project_task_creator(
     raw: &ProjectTaskCreator,
 ) -> Result<ProjectTaskCreator, String> {
@@ -426,6 +571,7 @@ pub fn validate_project_task_creator(
         ProjectTaskCreator::Agent {
             session_id,
             runtime,
+            bot_id,
         } => {
             let sid = session_id.0.trim();
             if sid.is_empty() {
@@ -435,9 +581,14 @@ pub fn validate_project_task_creator(
             if rt.is_empty() {
                 return Err("Agent 创建来源缺少有效的 runtime".into());
             }
+            let bot_id = match bot_id {
+                Some(raw_bot_id) => Some(validate_scope_id(raw_bot_id, "Agent 创建来源 bot_id")?),
+                None => None,
+            };
             Ok(ProjectTaskCreator::Agent {
                 session_id: ThreadId(sid.to_owned()),
                 runtime: rt.to_owned(),
+                bot_id,
             })
         }
     }
@@ -535,9 +686,56 @@ mod tests {
             serde_json::to_value(ProjectTaskCreator::Agent {
                 session_id: ThreadId("sess-1".into()),
                 runtime: "chui".into(),
+                bot_id: None,
             })
             .unwrap(),
             json!({ "kind": "agent", "session_id": "sess-1", "runtime": "chui" })
+        );
+        assert_eq!(
+            serde_json::to_value(ProjectTaskCreator::Agent {
+                session_id: ThreadId("sess-2".into()),
+                runtime: "chui".into(),
+                bot_id: Some("bot-1".into()),
+            })
+            .unwrap(),
+            json!({ "kind": "agent", "session_id": "sess-2", "runtime": "chui", "bot_id": "bot-1" })
+        );
+        assert_eq!(
+            serde_json::to_value(TaskScope::Project {
+                project_path: "/repo/a".into(),
+            })
+            .unwrap(),
+            json!({ "kind": "project", "project_path": "/repo/a" })
+        );
+        assert_eq!(
+            serde_json::to_value(TaskScope::Bot {
+                bot_id: "bot-1".into(),
+            })
+            .unwrap(),
+            json!({ "kind": "bot", "bot_id": "bot-1" })
+        );
+        assert_eq!(
+            serde_json::to_value(TaskScope::BotGroup {
+                group_id: "bg-1".into(),
+            })
+            .unwrap(),
+            json!({ "kind": "bot_group", "group_id": "bg-1" })
+        );
+        assert_eq!(
+            serde_json::to_value(TaskGroupOrigin {
+                group_id: "bg-1".into(),
+                thread_id: None,
+            })
+            .unwrap(),
+            json!({ "group_id": "bg-1" })
+        );
+        assert_eq!(
+            serde_json::to_value(TaskGroupOrigin {
+                group_id: "bg-1".into(),
+                thread_id: Some("gt-1".into()),
+            })
+            .unwrap(),
+            json!({ "group_id": "bg-1", "thread_id": "gt-1" })
         );
     }
 
@@ -616,6 +814,7 @@ mod tests {
             validate_project_task_creator(&ProjectTaskCreator::Agent {
                 session_id: ThreadId("  ".into()),
                 runtime: "chui".into(),
+                bot_id: None,
             })
             .is_err()
         );
@@ -623,8 +822,61 @@ mod tests {
             validate_project_task_creator(&ProjectTaskCreator::Agent {
                 session_id: ThreadId("s1".into()),
                 runtime: " ".into(),
+                bot_id: None,
             })
             .is_err()
+        );
+        assert!(
+            validate_project_task_creator(&ProjectTaskCreator::Agent {
+                session_id: ThreadId("s1".into()),
+                runtime: "chui".into(),
+                bot_id: Some("   ".into()),
+            })
+            .is_err()
+        );
+        assert!(
+            validate_task_scope(&TaskScope::Project {
+                project_path: "  ".into(),
+            })
+            .is_err()
+        );
+        assert!(validate_task_scope(&TaskScope::Bot { bot_id: " ".into() }).is_err());
+        assert!(
+            validate_task_scope(&TaskScope::BotGroup {
+                group_id: "".into(),
+            })
+            .is_err()
+        );
+        assert!(
+            validate_task_scope(&TaskScope::Bot {
+                bot_id: "b".repeat(TASK_SCOPE_ID_MAX_CHARS + 1),
+            })
+            .is_err()
+        );
+        assert!(
+            validate_task_group_origin(&TaskGroupOrigin {
+                group_id: " ".into(),
+                thread_id: None,
+            })
+            .is_err()
+        );
+        assert!(
+            validate_task_group_origin(&TaskGroupOrigin {
+                group_id: "bg-1".into(),
+                thread_id: Some(" ".into()),
+            })
+            .is_err()
+        );
+        assert_eq!(
+            validate_task_group_origin(&TaskGroupOrigin {
+                group_id: " bg-1 ".into(),
+                thread_id: Some(" gt-1 ".into()),
+            })
+            .unwrap(),
+            TaskGroupOrigin {
+                group_id: "bg-1".into(),
+                thread_id: Some("gt-1".into()),
+            }
         );
 
         let sessions = validate_project_task_linked_sessions(&[

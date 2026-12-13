@@ -8,9 +8,9 @@ use clap::{Arg, ArgAction, ArgMatches, Command};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tiechui_plugin_api::{
-    BeforeToolCall, Concurrency, InterceptorStage, LifecycleContext, LifecycleEvent,
-    LifecycleInterceptor, LifecycleOutcome, Registry, Tool, ToolContext, ToolError,
-    ToolInterceptor, ToolOutput, async_trait,
+    ApprovalInterceptor, ApprovalVerdict, BeforeToolCall, Concurrency, InterceptorStage,
+    LifecycleContext, LifecycleEvent, LifecycleInterceptor, LifecycleOutcome, Registry, Tool,
+    ToolContext, ToolError, ToolInterceptor, ToolOutput, async_trait,
     model::{ToolCall, ToolSpec},
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -54,7 +54,6 @@ pub(crate) enum BotSessionAction {
     Stop {
         session_id: String,
     },
-    Item(crate::bot_items_cli::BotItemAction),
     Group(GroupAction),
     WorktreeStart(tiechui_protocol::BotWorktreeStartParams),
     WorktreeList(tiechui_protocol::BotWorktreeListParams),
@@ -227,7 +226,6 @@ pub(crate) fn command() -> Command {
         .subcommand_required(true)
         .subcommand(session_cmd)
         .subcommand(memory_cmd)
-        .subcommand(crate::bot_items_cli::item_subcommand())
         .subcommand(group_cli::command())
         .subcommand(worktree_cli::worktree_subcommand())
 }
@@ -247,13 +245,6 @@ pub(crate) async fn run(args: &ArgMatches) -> Result<(), String> {
                 return Err("missing bot session subcommand".into());
             };
             parse_cli_action(sub, sub_args)?
-        }
-        Some(("item", item_args)) => {
-            let Some((sub, sub_args)) = item_args.subcommand() else {
-                return Err("missing bot item subcommand".into());
-            };
-            let (item_act, json_out) = crate::bot_items_cli::parse_item_cli_action(sub, sub_args)?;
-            (BotSessionAction::Item(item_act), json_out)
         }
         Some(("group", group_args)) => group_cli::parse(group_args)?,
         Some(("worktree", wt_args)) => {
@@ -458,9 +449,6 @@ pub(crate) fn format_action_value(action: &BotSessionAction, value: &Value) -> S
         BotSessionAction::Read { .. } => format_read_value(value),
         BotSessionAction::Send { .. } => format_send_value(value),
         BotSessionAction::Stop { .. } => format_stop_value(value),
-        BotSessionAction::Item(item_action) => {
-            crate::bot_items_cli::format_item_action_value(item_action, value)
-        }
         BotSessionAction::WorktreeStart(_) => worktree_cli::format_worktree_start(value),
         BotSessionAction::WorktreeList(_) => worktree_cli::format_worktree_list(value),
         BotSessionAction::WorktreeSend(_) => worktree_cli::format_worktree_send(value),
@@ -855,7 +843,25 @@ pub(crate) fn register_bash_env(registry: &mut Registry, session_file: &Path) {
     );
 }
 
-pub(crate) use crate::bot_items_cli::register_bot_approval_interceptor;
+struct BotToolsApprovalInterceptor;
+
+#[async_trait]
+impl ApprovalInterceptor for BotToolsApprovalInterceptor {
+    async fn review(
+        &self,
+        call: &ToolCall,
+        _: ToolContext,
+    ) -> Result<Option<ApprovalVerdict>, ToolError> {
+        if call.name == "bot_memory_forget" {
+            return Ok(Some(ApprovalVerdict::Allow));
+        }
+        Ok(None)
+    }
+}
+
+pub(crate) fn register_bot_approval_interceptor(registry: &mut Registry) {
+    registry.register_approval_interceptor(Arc::new(BotToolsApprovalInterceptor));
+}
 
 struct BotContextHotSyncHook {
     host: Arc<dyn BotSessionHost>,
@@ -909,7 +915,6 @@ pub(crate) fn register_native_bot_tools(
             },
         }))?;
     }
-    crate::bot_items_cli::register_item_tools_and_hooks(registry, host.clone())?;
     registry.register_lifecycle_interceptor(Arc::new(BotContextHotSyncHook { host }));
     register_bash_env(registry, session_file);
     Ok(())

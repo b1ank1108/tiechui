@@ -136,10 +136,6 @@ export type BotGroupInvalidMention = { start: number, end: number, text: string,
 
 export type BotGroupInvalidMentionReason = "unknown" | "ambiguous";
 
-export type BotGroupItemEvent = { bot_id: string, item_id: string, number: number, kind: BotGroupItemEventKind, };
-
-export type BotGroupItemEventKind = "answer" | "comment" | "status";
-
 export type BotGroupLatest = { author_name?: string | null, text: string, at: number, };
 
 export type BotGroupListParams = Record<string, never>;
@@ -154,7 +150,7 @@ export type BotGroupMessage = { id: string, group_id: string, thread_id?: string
 /**
  * Computed on read/event for `text` (never persisted to disk).
  */
-mention_spans?: Array<BotGroupMentionSpan>, item_event?: BotGroupItemEvent | null, peer_request?: BotGroupPeerRequest | null, notice?: BotGroupNotice | null, };
+mention_spans?: Array<BotGroupMentionSpan>, peer_request?: BotGroupPeerRequest | null, notice?: BotGroupNotice | null, };
 
 export type BotGroupNotice = { "kind": "peer_results", bot_id: string, bot_name: string, request_ids: Array<string>, } | { "kind": "worktree", bot_id: string, bot_name: string, worker_session_id: ThreadId, branch: string, event: BotGroupWorktreeEvent, status: string, request_id?: string | null, } | { "kind": "budget_paused", limit: number, state: BotGroupBudgetState, };
 
@@ -207,62 +203,6 @@ export type BotGroupWaitingMember = { thread_id?: string | null, bot_id: string,
 export type BotGroupWorktreeEvent = "completed" | "waiting";
 
 export type BotGroupsChanged = { groups: Array<BotGroupRecord>, };
-
-export type BotItem = { id: string, bot_id: string, number: number, title: string, description?: string | null, done_means?: string | null, status: BotItemStatus, wait_note?: string | null, chat_session_id?: ThreadId | null, chat_title?: string | null, source: BotItemSource, links: Array<BotItemLink>, question?: BotItemQuestion | null, close_note?: string | null, canceled_by_owner?: boolean, snoozed_until?: number | null, 
-/**
- * Stale threshold in days (`5` or `15`) when stale; computed on read and never persisted.
- */
-stale_days?: number, version: number, last_event_id: string, created_at: number, updated_at: number, last_activity_at: number, group_origin?: BotItemGroupOrigin | null, };
-
-export type BotItemActor = { "kind": "owner" } | { "kind": "bot", session_id?: ThreadId | null, } | { "kind": "system", reason: string, };
-
-export type BotItemAnswerEntry = { prompt: string, selected?: Array<string>, custom_text?: string | null, skipped?: boolean, };
-
-export type BotItemCancelStaleParams = { bot_id: string, };
-
-export type BotItemCancelStaleResult = { canceled_ids: Array<string>, items: Array<BotItem>, };
-
-export type BotItemCommentParams = { bot_id: string, item_id: string, text: string, plain?: boolean, question_event_id?: string, answers?: Array<BotItemAnswerEntry>, files?: Array<string>, };
-
-export type BotItemCreateParams = { bot_id: string, title: string, description?: string, done_means?: string, status?: BotItemStatus, wait_note?: string, chat_session_id?: ThreadId, source?: BotItemSource, question?: BotItemQuestionInput, close_note?: string, };
-
-export type BotItemDetail = { item: BotItem, events: Array<BotItemEvent>, };
-
-export type BotItemEvent = { id: string, item_id: string, item_number: number, actor: BotItemActor, event: BotItemEventKind, at: number, };
-
-export type BotItemEventKind = { "kind": "created", status: BotItemStatus, source: BotItemSource, } | { "kind": "updated", fields: Array<string>, } | { "kind": "status_changed", from: BotItemStatus, to: BotItemStatus, note?: string | null, } | { "kind": "question_asked", question: BotItemQuestion, } | { "kind": "commented", text: string, plain?: boolean, answered_event_id?: string | null, answers?: Array<BotItemAnswerEntry>, files?: Array<string>, } | { "kind": "linked", link: BotItemLink, } | { "kind": "snoozed", snoozed_until: number, } | { "kind": "unsnoozed", reason: string, };
-
-export type BotItemGetParams = { bot_id: string, item_id?: string, number?: number, };
-
-export type BotItemGroupOrigin = { group_id: string, thread_id?: string | null, };
-
-export type BotItemLink = { kind: BotItemLinkKind, target: string, label?: string | null, 
-/**
- * Populated on read for `session` links when a linked background subagent or session is still running.
- */
-active?: boolean | null, };
-
-export type BotItemLinkKind = "file" | "url" | "session";
-
-export type BotItemLinkParams = { bot_id: string, item_id: string, kind: BotItemLinkKind, target: string, label?: string, };
-
-export type BotItemQuestion = { event_id: string, context?: string | null, questions: Array<BotItemQuestionItem>, };
-
-export type BotItemQuestionInput = { context?: string | null, questions: Array<BotItemQuestionItem>, };
-
-export type BotItemQuestionItem = { prompt: string, options: Array<BotItemQuestionOption>, recommended?: number | null, multi?: boolean, };
-
-export type BotItemQuestionOption = { label: string, detail?: string | null, };
-
-export type BotItemSnoozeParams = { bot_id: string, item_id: string, snoozed_until: number | null, };
-
-export type BotItemSource = "manual" | "subagent" | "schedule";
-
-export type BotItemStatus = "planned" | "working" | "waiting" | "needs_you" | "done" | "canceled";
-
-export type BotItemUpdateParams = { bot_id: string, item_id: string, expected_version?: number, title?: string, description?: string | null, done_means?: string | null, status?: BotItemStatus, wait_note?: string | null, close_note?: string | null, question?: BotItemQuestionInput | null, };
-
-export type BotItemsListParams = { bot_id: string, };
 
 export type BotListParams = Record<string, never>;
 
@@ -339,8 +279,6 @@ target: string, };
 export type BotWorktreeStopResult = { session_id: ThreadId, turn_id: TurnId, submission_id: SubmissionId, };
 
 export type BotsChanged = { bots: Array<BotRecord>, bots_enabled?: boolean, };
-
-export type BotsItemsChanged = { bot_id: string, items: Array<BotItem>, };
 
 export type Branches = { local: Array<string>, remote: Array<string>, };
 
@@ -814,29 +752,29 @@ export type PostCreateResult = { status: PostCreateStatus, command?: string | nu
 
 export type PostCreateStatus = "none" | "succeeded" | "failed" | "skipped_untrusted";
 
-export type ProjectTask = { id: string, number: number, project_path: string, order: number, title: string, description: string, status: ProjectTaskStatus, priority: ProjectTaskPriority, labels: Array<string>, steps: Array<ProjectTaskStep>, linked_sessions: Array<ProjectTaskLinkedSession>, created_by: ProjectTaskCreator, source: ProjectTaskSource, external_ref: ProjectTaskExternalRef | null, created_at: number, updated_at: number, };
+export type ProjectTask = { id: string, number: number, scope: TaskScope, project_path?: string, order: number, title: string, description: string, status: ProjectTaskStatus, priority: ProjectTaskPriority, labels: Array<string>, steps: Array<ProjectTaskStep>, linked_sessions: Array<ProjectTaskLinkedSession>, group_origin?: TaskGroupOrigin, created_by: ProjectTaskCreator, source: ProjectTaskSource, external_ref: ProjectTaskExternalRef | null, created_at: number, updated_at: number, };
 
-export type ProjectTaskCreateParams = { project_path: string, title: string, description?: string, status?: ProjectTaskStatus, priority?: ProjectTaskPriority, labels?: Array<string>, steps?: Array<ProjectTaskStepInput>, created_by?: ProjectTaskCreator, linked_sessions?: Array<ProjectTaskLinkedSession>, };
+export type ProjectTaskCreateParams = { scope?: TaskScope, project_path?: string, title: string, description?: string, status?: ProjectTaskStatus, priority?: ProjectTaskPriority, labels?: Array<string>, steps?: Array<ProjectTaskStepInput>, created_by?: ProjectTaskCreator, linked_sessions?: Array<ProjectTaskLinkedSession>, group_origin?: TaskGroupOrigin, };
 
-export type ProjectTaskCreator = { "kind": "user" } | { "kind": "agent", session_id: ThreadId, runtime: string, };
+export type ProjectTaskCreator = { "kind": "user" } | { "kind": "agent", session_id: ThreadId, runtime: string, bot_id?: string, };
 
-export type ProjectTaskDeleteParams = { project_path: string, task_id: string, };
+export type ProjectTaskDeleteParams = { scope?: TaskScope, project_path?: string, task_id: string, };
 
-export type ProjectTaskDeleteResult = { project_path: string, task_id: string, number: number, };
+export type ProjectTaskDeleteResult = { scope: TaskScope, project_path?: string, task_id: string, number: number, };
 
 export type ProjectTaskExternalRef = { provider: string, external_id: string, url?: string, };
 
-export type ProjectTaskGetParams = { project_path: string, task_id?: string, number?: number, };
+export type ProjectTaskGetParams = { scope?: TaskScope, project_path?: string, task_id?: string, number?: number, };
 
-export type ProjectTaskLinkSessionParams = { project_path: string, task_id: string, session_id: ThreadId, worktree_path?: string, branch?: string, advance_to_in_progress?: boolean, };
+export type ProjectTaskLinkSessionParams = { scope?: TaskScope, project_path?: string, task_id: string, session_id: ThreadId, worktree_path?: string, branch?: string, advance_to_in_progress?: boolean, };
 
 export type ProjectTaskLinkedSession = { session_id: ThreadId, worktree_path?: string, branch?: string, };
 
-export type ProjectTaskListParams = { project_path?: string, project_paths?: Array<string>, };
+export type ProjectTaskListParams = { scope?: TaskScope, scopes?: Array<TaskScope>, project_path?: string, project_paths?: Array<string>, };
 
 export type ProjectTaskPriority = "none" | "low" | "medium" | "high" | "urgent";
 
-export type ProjectTaskReorderParams = { project_path: string, status: ProjectTaskStatus, task_ids: Array<string>, };
+export type ProjectTaskReorderParams = { scope?: TaskScope, project_path?: string, status: ProjectTaskStatus, task_ids: Array<string>, };
 
 export type ProjectTaskResolvePathsParams = { project_paths: Array<string>, };
 
@@ -850,11 +788,11 @@ export type ProjectTaskStep = { id: string, title: string, done: boolean, };
 
 export type ProjectTaskStepInput = { id?: string, title: string, done?: boolean, };
 
-export type ProjectTaskUnlinkSessionParams = { project_path: string, task_id: string, session_id: ThreadId, };
+export type ProjectTaskUnlinkSessionParams = { scope?: TaskScope, project_path?: string, task_id: string, session_id: ThreadId, };
 
-export type ProjectTaskUpdateParams = { project_path: string, task_id: string, title?: string, description?: string, status?: ProjectTaskStatus, priority?: ProjectTaskPriority, labels?: Array<string>, steps?: Array<ProjectTaskStepInput>, };
+export type ProjectTaskUpdateParams = { scope?: TaskScope, project_path?: string, task_id: string, title?: string, description?: string, status?: ProjectTaskStatus, priority?: ProjectTaskPriority, labels?: Array<string>, steps?: Array<ProjectTaskStepInput>, };
 
-export type ProjectTasksChanged = { project_path: string, tasks: Array<ProjectTask>, };
+export type ProjectTasksChanged = { scope: TaskScope, project_path?: string, tasks: Array<ProjectTask>, };
 
 export type PromptDeleteParams = { cwd: string | null, path: string, };
 
@@ -1289,6 +1227,10 @@ export type SubmitParams = { thread_id: ThreadId, op: Op, };
 export type SubmitResult = { submission_id: SubmissionId, };
 
 export type Success = { jsonrpc: Version, id: Id, result: JsonValue, };
+
+export type TaskGroupOrigin = { group_id: string, thread_id?: string, };
+
+export type TaskScope = { "kind": "project", project_path: string, } | { "kind": "bot", bot_id: string, } | { "kind": "bot_group", group_id: string, };
 
 export type TerminalAttached = { 
 /**

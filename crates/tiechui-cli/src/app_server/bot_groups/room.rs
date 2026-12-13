@@ -1,14 +1,14 @@
 use super::*;
 use crate::bot::{GroupAction, ReportStatus};
 use serde_json::json;
+use tiechui_protocol::TaskGroupOrigin;
 use tiechui_protocol::app::{
     BotGroupBudgetState as BudgetState, BotGroupContinueParams, BotGroupContinueResult,
     BotGroupNotice as Notice, BotGroupPeerRequest as Request, BotGroupPeerRequestKind as Kind,
     BotGroupPeerRequestStatus as Status, BotGroupRetryTurnParams, BotGroupRetryTurnResult,
     BotGroupWorktreeEvent,
 };
-use tiechui_protocol::bot_items::BotItemGroupOrigin;
-use tiechui_workspace::BotItemSessionOrigin;
+use tiechui_workspace::{BotSessionOrigin, bot_session_origin};
 
 const WAKE_LIMIT: u32 = 16;
 const NOT_IN_TURN: &str = "只能在群聊成员的回合中使用";
@@ -154,7 +154,6 @@ async fn edit_room<T: Send + 'static>(
 }
 
 enum Wake {
-    Item(BotGroupItemEvent),
     Relay {
         source: BotGroupHandoffSource,
         operation_id: String,
@@ -197,7 +196,6 @@ impl RoomEdit<'_> {
                 .map(|r| r.id.clone()),
             event_seq: 0,
             turns: vec![],
-            item_event: None,
             notice: None,
             peer_request: None,
             handoff_from: None,
@@ -248,10 +246,6 @@ impl RoomEdit<'_> {
             avatar: self.bots.get(id).and_then(|b| b.avatar.clone()),
         };
         match wake {
-            Wake::Item(event) => {
-                row.author = BotGroupAuthor::User;
-                row.item_event = Some(event);
-            }
             Wake::Relay {
                 source,
                 operation_id,
@@ -282,16 +276,6 @@ impl RoomEdit<'_> {
                 .push(QueuedTurnJob::from_turn(&row, &turn));
         }
         row.turns.push(turn);
-        if row.item_event.is_some() {
-            update_room_latest_and_title(
-                self.group,
-                self.thread,
-                None,
-                &row.text,
-                false,
-                row.created_at,
-            );
-        }
         let index = self.rows.len();
         self.rows.push(row);
         self.save(index);
@@ -464,44 +448,6 @@ pub(super) async fn retry_turn(server: &Arc<Server>, params: Value) -> Reply {
     })
 }
 
-pub(in crate::app_server) async fn enqueue_member_wake(
-    server: &Arc<Server>,
-    group_id: String,
-    thread_id: Option<String>,
-    event: BotGroupItemEvent,
-    text: &str,
-) -> Result<Option<BotGroupSendResult>, rpc::Error> {
-    super::super::bots::require_bots_enabled(server)?;
-    let target = event.bot_id.clone();
-    let bot_id = target.clone();
-    let text = text.to_owned();
-    let result = edit_room(
-        server,
-        group_id.clone(),
-        thread_id.clone(),
-        false,
-        move |room| {
-            let i = room.wake(&target, None, text, Wake::Item(event))?;
-            Ok(room.rows[i].clone())
-        },
-    )
-    .await;
-    match result {
-        Ok((group, message)) => Ok(Some(BotGroupSendResult { group, message })),
-        Err(err) => {
-            if run_group_op(server, move |groups, _| {
-                has_wake_member(groups, &group_id, thread_id.as_deref(), &bot_id)
-            })
-            .await?
-            {
-                Err(err)
-            } else {
-                Ok(None)
-            }
-        }
-    }
-}
-
 enum RequestUpdate {
     Report(ReportStatus, String),
     Finish(BotGroupTurnStatus, Option<String>),
@@ -552,7 +498,7 @@ pub(in crate::app_server) struct WorktreeWake {
 
 pub(in crate::app_server) async fn worktree_wake(
     server: &Arc<Server>,
-    origin: BotItemGroupOrigin,
+    origin: TaskGroupOrigin,
     bot_id: String,
     wake: WorktreeWake,
 ) -> Result<bool, String> {
@@ -937,16 +883,14 @@ pub(in crate::app_server) async fn peer_action(
         .get(&sid)
         .cloned()
         .ok_or(NOT_IN_TURN)?;
-    let ws = server.workspace.clone();
+    let home = server.home.clone();
     let bot_id = bot.id.clone();
-    let origin = tokio::task::spawn_blocking(move || {
-        ws.bot_items()?
-            .group_origin_for_session(&bot_id, Some(&sid))
-    })
-    .await
-    .map_err(|e| e.to_string())?
-    .map_err(|e| e.message)?;
-    let BotItemSessionOrigin::Group(origin) = origin else {
+    let origin =
+        tokio::task::spawn_blocking(move || bot_session_origin(&home, &bot_id, Some(&sid)))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.message)?;
+    let BotSessionOrigin::Group(origin) = origin else {
         return Err(NOT_IN_TURN.into());
     };
     if job.group_id != origin.group_id || job.thread_id != origin.thread_id {
