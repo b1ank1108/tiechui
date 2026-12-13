@@ -201,10 +201,14 @@ impl Repo {
     fn operation(&self) -> Option<GitOperation> {
         if self.git_dir.join("MERGE_HEAD").exists() {
             Some(GitOperation::Merge)
-        } else if self.git_dir.join("rebase-merge").exists()
-            || self.git_dir.join("rebase-apply").exists()
+        } else if self.git_dir.join("rebase-merge").is_dir()
+            || self.git_dir.join("rebase-apply").is_dir()
         {
             Some(GitOperation::Rebase)
+        } else if self.git_dir.join("CHERRY_PICK_HEAD").exists() {
+            Some(GitOperation::CherryPick)
+        } else if self.git_dir.join("REVERT_HEAD").exists() {
+            Some(GitOperation::Revert)
         } else {
             None
         }
@@ -214,12 +218,8 @@ impl Repo {
         match self.operation() {
             Some(GitOperation::Merge) => fail("合并正在进行，无法切换分支"),
             Some(GitOperation::Rebase) => fail("变基正在进行，无法切换分支"),
-            None if self.git_dir.join("CHERRY_PICK_HEAD").exists() => {
-                fail("cherry-pick 正在进行，无法切换分支")
-            }
-            None if self.git_dir.join("REVERT_HEAD").exists() => {
-                fail("revert 正在进行，无法切换分支")
-            }
+            Some(GitOperation::CherryPick) => fail("cherry-pick 正在进行，无法切换分支"),
+            Some(GitOperation::Revert) => fail("revert 正在进行，无法切换分支"),
             None => Ok(()),
         }
     }
@@ -627,7 +627,7 @@ fn run(root: &Path, op: &GitOp, env: &BTreeMap<String, String>) -> Result<String
     let operation = || -> Result<GitOperation> {
         repo(root, env)?
             .and_then(|repo| repo.operation())
-            .ok_or_else(|| Error("No merge or rebase is in progress".into()))
+            .ok_or_else(|| Error("No merge, rebase, cherry-pick, or revert is in progress".into()))
     };
     match op {
         GitOp::Stage { paths } => {
@@ -680,10 +680,14 @@ fn run(root: &Path, op: &GitOp, env: &BTreeMap<String, String>) -> Result<String
         GitOp::Abort => match operation()? {
             GitOperation::Merge => step(git(&["merge", "--abort"]))?,
             GitOperation::Rebase => step(git(&["rebase", "--abort"]))?,
+            GitOperation::CherryPick => step(git(&["cherry-pick", "--abort"]))?,
+            GitOperation::Revert => step(git(&["revert", "--abort"]))?,
         },
         GitOp::Continue => match operation()? {
             GitOperation::Merge => step(git(&["commit", "--no-edit"]))?,
             GitOperation::Rebase => step(git(&["rebase", "--continue"]))?,
+            GitOperation::CherryPick => step(git(&["cherry-pick", "--continue"]))?,
+            GitOperation::Revert => step(git(&["revert", "--continue"]))?,
         },
         GitOp::Checkout {
             branch,
