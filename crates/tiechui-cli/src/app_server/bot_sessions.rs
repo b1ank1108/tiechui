@@ -491,6 +491,10 @@ async fn dispatch_action(
         BotSessionAction::TakeContextUpdate => {
             exec_take_context_update(server, caller_id, caller_bot).await
         }
+        #[cfg(feature = "workspace")]
+        BotSessionAction::Group(action) => {
+            super::bot_groups::peer_action(server, caller_id, caller_bot, action).await
+        }
         BotSessionAction::Item(item_action) => {
             super::bot_items::exec_bot_item_action(server, caller_id, caller_bot, item_action).await
         }

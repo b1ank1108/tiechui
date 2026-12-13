@@ -17,8 +17,11 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio_util::sync::CancellationToken;
 
+#[path = "bot_group_cli.rs"]
+mod group_cli;
 #[path = "bot_worktree_cli.rs"]
 mod worktree_cli;
+pub(crate) use group_cli::{GroupAction, ReportStatus};
 
 pub(crate) const BOT_CREDENTIAL_VERSION: u32 = 1;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -52,6 +55,7 @@ pub(crate) enum BotSessionAction {
         session_id: String,
     },
     Item(crate::bot_items_cli::BotItemAction),
+    Group(GroupAction),
     WorktreeStart(tiechui_protocol::BotWorktreeStartParams),
     WorktreeList(tiechui_protocol::BotWorktreeListParams),
     WorktreeSend(tiechui_protocol::BotWorktreeSendParams),
@@ -224,6 +228,7 @@ pub(crate) fn command() -> Command {
         .subcommand(session_cmd)
         .subcommand(memory_cmd)
         .subcommand(crate::bot_items_cli::item_subcommand())
+        .subcommand(group_cli::command())
         .subcommand(worktree_cli::worktree_subcommand())
 }
 
@@ -250,6 +255,7 @@ pub(crate) async fn run(args: &ArgMatches) -> Result<(), String> {
             let (item_act, json_out) = crate::bot_items_cli::parse_item_cli_action(sub, sub_args)?;
             (BotSessionAction::Item(item_act), json_out)
         }
+        Some(("group", group_args)) => group_cli::parse(group_args)?,
         Some(("worktree", wt_args)) => {
             let Some((sub, sub_args)) = wt_args.subcommand() else {
                 return Err("missing bot worktree subcommand".into());
@@ -461,7 +467,7 @@ pub(crate) fn format_action_value(action: &BotSessionAction, value: &Value) -> S
         BotSessionAction::WorktreeStop(_) => worktree_cli::format_worktree_stop(value),
         BotSessionAction::WorktreeApprove(_) => worktree_cli::format_worktree_approve(value),
         BotSessionAction::MemoryForget { .. } => format_memory_forget_value(value),
-        BotSessionAction::TakeContextUpdate => value.to_string(),
+        BotSessionAction::Group(_) | BotSessionAction::TakeContextUpdate => value.to_string(),
     }
 }
 
@@ -605,6 +611,9 @@ fn format_stop_value(value: &Value) -> String {
 
 #[derive(Clone, Copy)]
 enum ToolKind {
+    GroupAsk,
+    GroupHandoff,
+    GroupReport,
     List,
     Read,
     Send,
@@ -672,6 +681,9 @@ fn parse_tool_action(kind: ToolKind, args: &Value) -> Result<BotSessionAction, T
         return worktree_action;
     }
     match kind {
+        ToolKind::GroupAsk | ToolKind::GroupHandoff | ToolKind::GroupReport => {
+            group_cli::tool_action(kind, args)
+        }
         ToolKind::List => Ok(BotSessionAction::List),
         ToolKind::Read => {
             let limit = args
@@ -885,6 +897,7 @@ pub(crate) fn register_native_bot_tools(
     for (kind, name, description, input_schema) in tool_specs()
         .into_iter()
         .chain(worktree_cli::worktree_tool_specs())
+        .chain(group_cli::specs())
     {
         registry.register_tool(Arc::new(BotSessionTool {
             host: host.clone(),
