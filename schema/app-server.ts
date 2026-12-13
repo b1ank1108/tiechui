@@ -180,6 +180,10 @@ export type BotGroupRenameThreadParams = { group_id: string, thread_id: string, 
 
 export type BotGroupReplyMode = { "kind": "bot", bot_id: string, } | { "kind": "all" } | { "kind": "mentions" };
 
+export type BotGroupRetryTurnParams = { group_id: string, thread_id?: string | null, operation_id: string, };
+
+export type BotGroupRetryTurnResult = { group: BotGroupRecord, message: BotGroupMessage, turn: BotGroupTurn, };
+
 export type BotGroupSendParams = { group_id: string, thread_id?: string | null, message_id?: string | null, expected_wake?: Array<string> | null, content: Array<InputContent>, };
 
 export type BotGroupSendResult = { group: BotGroupRecord, message: BotGroupMessage, };
@@ -188,7 +192,7 @@ export type BotGroupStopParams = { group_id: string, thread_id?: string | null, 
 
 export type BotGroupThread = { id: string, title?: string | null, members: Array<BotGroupMember>, former_session_ids?: Array<ThreadId>, latest?: BotGroupLatest | null, live_status?: LiveState | null, created_at: number, updated_at: number, };
 
-export type BotGroupTurn = { operation_id: string, bot_id: string, bot_name: string, avatar?: string | null, runtime: string, model?: string | null, session_id: ThreadId, session_path: string, session_turn_id?: TurnId | null, submission_id?: SubmissionId | null, status: BotGroupTurnStatus, reply?: string | null, error?: string | null, handed_off?: Array<string>, revoked?: boolean, snapshot_event_seq: number, completed_event_seq?: number | null, frozen_turn?: Turn | null, 
+export type BotGroupTurn = { operation_id: string, bot_id: string, bot_name: string, avatar?: string | null, runtime: string, model?: string | null, session_id: ThreadId, session_path: string, session_turn_id?: TurnId | null, submission_id?: SubmissionId | null, status: BotGroupTurnStatus, reply?: string | null, error?: string | null, handed_off?: Array<string>, revoked?: boolean, snapshot_event_seq: number, completed_event_seq?: number | null, completed_at?: number | null, frozen_turn?: Turn | null, 
 /**
  * Computed on read/event for `reply` (never persisted to disk).
  */

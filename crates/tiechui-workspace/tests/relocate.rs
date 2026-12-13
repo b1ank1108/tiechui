@@ -235,6 +235,7 @@ fn relocate_bot_groups_rewrites_group_json_and_turn_logs_preserving_modes() {
             revoked: false,
             snapshot_event_seq: 1,
             completed_event_seq: Some(2),
+            completed_at: None,
             frozen_turn: None,
             mention_spans: Vec::new(),
         }],

@@ -384,6 +384,8 @@ pub struct BotGroupTurn {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completed_event_seq: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frozen_turn: Option<Turn>,
     /// Computed on read/event for `reply` (never persisted to disk).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -722,6 +724,23 @@ pub struct BotGroupContinueResult {
 
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BotGroupRetryTurnParams {
+    pub group_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    pub operation_id: String,
+}
+
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BotGroupRetryTurnResult {
+    pub group: BotGroupRecord,
+    pub message: BotGroupMessage,
+    pub turn: BotGroupTurn,
+}
+
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct BotGroupDeleteParams {
     pub group_id: String,
 }
@@ -936,6 +955,7 @@ mod tests {
                 revoked: false,
                 snapshot_event_seq: 3,
                 completed_event_seq: Some(5),
+                completed_at: Some(250),
                 frozen_turn: None,
                 mention_spans: vec![],
             }],
@@ -946,14 +966,43 @@ mod tests {
             group_id: rec.id.clone(),
             thread_id: None,
             event: BotGroupEventKind::MessageUpserted {
-                group: Box::new(rec),
+                group: Box::new(rec.clone()),
                 message: Box::new(msg.clone()),
             },
         };
         let encoded = serde_json::to_string(&evt).unwrap();
         assert!(!encoded.contains("mention_spans"));
+        assert!(encoded.contains("\"completed_at\":250"));
         let decoded: BotGroupEvent = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, evt);
+
+        let mut without_completed_at = serde_json::to_value(&msg.turns[0]).unwrap();
+        without_completed_at
+            .as_object_mut()
+            .unwrap()
+            .remove("completed_at");
+        let parsed_legacy: BotGroupTurn = serde_json::from_value(without_completed_at).unwrap();
+        assert_eq!(parsed_legacy.completed_at, None);
+
+        let retry_params = BotGroupRetryTurnParams {
+            group_id: rec.id.clone(),
+            thread_id: Some("gt-1".into()),
+            operation_id: "op-1".into(),
+        };
+        let encoded_params = serde_json::to_string(&retry_params).unwrap();
+        let decoded_params: BotGroupRetryTurnParams =
+            serde_json::from_str(&encoded_params).unwrap();
+        assert_eq!(decoded_params, retry_params);
+
+        let retry_result = BotGroupRetryTurnResult {
+            group: rec,
+            message: msg.clone(),
+            turn: msg.turns[0].clone(),
+        };
+        let encoded_result = serde_json::to_string(&retry_result).unwrap();
+        let decoded_result: BotGroupRetryTurnResult =
+            serde_json::from_str(&encoded_result).unwrap();
+        assert_eq!(decoded_result, retry_result);
 
         let mut with_spans = msg;
         with_spans.mention_spans = vec![

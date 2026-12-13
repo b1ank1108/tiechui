@@ -1,17 +1,23 @@
 #![allow(clippy::unwrap_used)]
 
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use serde_json::{Value, json};
 use tiechui_protocol::app::{
-    BotGroupCreateThreadResult, BotGroupDeleteResult, BotGroupEvent, BotGroupEventKind,
-    BotGroupItemEvent, BotGroupItemEventKind, BotGroupMember, BotGroupReadResult, BotGroupRecord,
-    BotGroupReplyMode, BotGroupSendResult, BotGroupTurnStatus, BotRecord, LiveState,
+    BOTS_DISABLED_CODE, BotGroupCreateThreadResult, BotGroupDeleteResult, BotGroupEvent,
+    BotGroupEventKind, BotGroupItemEvent, BotGroupItemEventKind, BotGroupMember, BotGroupNotice,
+    BotGroupPeerRequestStatus, BotGroupReadResult, BotGroupRecord, BotGroupReplyMode,
+    BotGroupRetryTurnResult, BotGroupSendResult, BotGroupTurnStatus, BotRecord, LiveState,
     SessionSummary, Snapshot,
 };
 use tiechui_protocol::{ApprovalDecision, Item, KnownItem, Op};
-use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::body_partial_json};
+use wiremock::{
+    Mock, MockServer, Request, ResponseTemplate,
+    matchers::{body_partial_json, method},
+};
 
 use super::tests::{TestClient, isolated_home_child, sse_chat};
 use super::worktree_tests::{assert_doctor_ok, setup_mock_server_and_client, sse_tool_calls};
@@ -2053,6 +2059,1040 @@ async fn bot_groups_mention_spans_align_with_paused_stopped_and_renamed_members(
     let bots_now: Vec<BotRecord> = client.call_ok("bots/list", json!({})).await;
     super::bot_groups::enrich_message_mentions(&reread.group, None, &bots_now, &mut capped_msg);
     assert!(capped_msg.turns[0].mention_spans.is_empty());
+
+    client.close().await;
+}
+
+struct ModelAndBotResponder {
+    by_bot: Mutex<HashMap<String, VecDeque<String>>>,
+}
+
+impl ModelAndBotResponder {
+    fn new(entries: Vec<(&str, Vec<String>)>) -> Self {
+        let map = entries
+            .into_iter()
+            .map(|(name, replies)| (name.to_owned(), VecDeque::from(replies)))
+            .collect();
+        Self {
+            by_bot: Mutex::new(map),
+        }
+    }
+}
+
+impl wiremock::Respond for ModelAndBotResponder {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let payload: Value = serde_json::from_slice(&request.body).unwrap();
+        let model = payload["model"].as_str().unwrap_or("");
+        if model == "bad" {
+            return ResponseTemplate::new(400).set_body_json(json!({
+                "error": {
+                    "message": "当前请求可用的分组中未配置模型 bad",
+                    "type": "invalid_request_error"
+                }
+            }));
+        }
+        let all_text = request_messages_text(request);
+        let mut guard = self.by_bot.lock().unwrap();
+        let matched_key = payload["messages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .rev()
+            .find_map(|msg| {
+                let text = extract_message_content_text(msg);
+                guard
+                    .keys()
+                    .find(|name| text.contains(&format!("以成员「{name}」的身份")))
+                    .cloned()
+            })
+            .unwrap_or_else(|| {
+                panic!("no responder queue matched prompt for model {model}: {all_text}")
+            });
+        let body = guard
+            .get_mut(&matched_key)
+            .and_then(VecDeque::pop_front)
+            .unwrap_or_else(|| panic!("exhausted responder queue for bot {matched_key}"));
+        ResponseTemplate::new(200)
+            .insert_header("content-type", "text/event-stream")
+            .set_body_string(body)
+    }
+}
+
+async fn setup_retry_mock_client(
+    home: &Path,
+    responder: ModelAndBotResponder,
+) -> (MockServer, TestClient) {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(responder)
+        .mount(&mock)
+        .await;
+    std::fs::write(
+        home.join("providers.toml"),
+        format!(
+            "[fixture]\nwire = \"openai-completions\"\nbase_url = \"{}\"\napi_key = \"sk-test\"\n\
+             models = [\n  {{ id = \"m1\", context_window = 128000, max_output = 4096 }},\n  {{ id = \"bad\", context_window = 128000, max_output = 4096 }}\n]\n",
+            mock.uri()
+        ),
+    )
+    .unwrap();
+    std::fs::write(home.join("config.toml"), "model = \"fixture/m1\"\n").unwrap();
+    let client = TestClient::new(super::Server::new(home.to_path_buf()));
+    (mock, client)
+}
+
+async fn wait_waiting_member(
+    client: &mut TestClient,
+    group_id: &str,
+    bot_id: &str,
+) -> tiechui_protocol::app::BotGroupWaitingMember {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let listed: Vec<BotGroupRecord> = client.call_ok("bots/groups/list", json!({})).await;
+        if let Some(wm) = listed
+            .into_iter()
+            .find(|g| g.id == group_id)
+            .and_then(|g| g.waiting_members.into_iter().find(|w| w.bot_id == bot_id))
+        {
+            return wm;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for bot {bot_id} to enter waiting state in group {group_id}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[tokio::test]
+async fn bot_groups_retry_failed_turn_in_place_after_model_fix_and_clear_to_default() {
+    let Some(home) = isolated_home_child(
+        "TC_BOT_GROUPS_RETRY_FAILED_HOME",
+        "app_server::bot_groups_tests::bot_groups_retry_failed_turn_in_place_after_model_fix_and_clear_to_default",
+    ) else {
+        return;
+    };
+    tiechui_config::private::create_dir_all(&home).unwrap();
+
+    let (mock, mut client) = setup_retry_mock_client(
+        &home,
+        ModelAndBotResponder::new(vec![
+            (
+                "修复后甲",
+                vec![sse_chat("甲已用新模型完成核对"), sse_chat("子话题重试完成")],
+            ),
+            ("乙", vec![sse_chat("乙已完成核对")]),
+            ("丙", vec![sse_chat("丙继承默认模型完成")]),
+        ]),
+    )
+    .await;
+
+    let bot_a: BotRecord = client
+        .call_ok(
+            "bots/create",
+            json!({ "name": "甲", "model": "fixture/bad", "permission_mode": "yolo" }),
+        )
+        .await;
+    let bot_b: BotRecord = client
+        .call_ok(
+            "bots/create",
+            json!({ "name": "乙", "model": "fixture/m1", "permission_mode": "yolo" }),
+        )
+        .await;
+    let bot_c: BotRecord = client
+        .call_ok(
+            "bots/create",
+            json!({ "name": "丙", "model": "fixture/missing-model", "permission_mode": "yolo" }),
+        )
+        .await;
+
+    let group: BotGroupRecord = client
+        .call_ok(
+            "bots/groups/create",
+            json!({
+                "name": "失败重试验证群",
+                "member_bot_ids": [bot_a.id, bot_b.id, bot_c.id],
+                "reply_mode": { "kind": "all" }
+            }),
+        )
+        .await;
+
+    let sent: BotGroupSendResult = client
+        .call_ok(
+            "bots/groups/send",
+            json!({
+                "group_id": group.id,
+                "content": [{ "kind": "text", "text": "请核对接口兼容性" }]
+            }),
+        )
+        .await;
+    assert_eq!(sent.message.turns.len(), 3);
+    wait_group_settled(&mut client, &group.id, None).await;
+
+    let after_fail: BotGroupReadResult = client
+        .call_ok("bots/groups/read", json!({ "group_id": group.id }))
+        .await;
+    assert_eq!(after_fail.messages.len(), 1);
+    let msg0 = &after_fail.messages[0];
+    let fail_a = msg0.turns.iter().find(|t| t.bot_id == bot_a.id).unwrap();
+    let ok_b = msg0.turns.iter().find(|t| t.bot_id == bot_b.id).unwrap();
+    let fail_c = msg0.turns.iter().find(|t| t.bot_id == bot_c.id).unwrap();
+
+    assert_eq!(ok_b.status, BotGroupTurnStatus::Completed);
+    assert_eq!(ok_b.reply.as_deref(), Some("乙已完成核对"));
+    let ok_b_completed_at = ok_b.completed_at.expect("completed turn sets completed_at");
+
+    assert_eq!(fail_a.status, BotGroupTurnStatus::Failed);
+    assert!(fail_a.reply.is_none());
+    assert!(
+        fail_a
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("未配置模型 bad")),
+        "unexpected error for bot A: {:?}",
+        fail_a.error
+    );
+    let fail_a_completed_at = fail_a.completed_at.expect("failed turn sets completed_at");
+
+    assert_eq!(fail_c.status, BotGroupTurnStatus::Failed);
+    assert!(
+        fail_c
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("unknown model"))
+    );
+    assert!(fail_c.completed_at.is_some());
+
+    let _: BotRecord = client
+        .call_ok(
+            "bots/update",
+            json!({
+                "bot_id": bot_a.id,
+                "name": "修复后甲",
+                "model": "fixture/m1"
+            }),
+        )
+        .await;
+
+    let retry_a: BotGroupRetryTurnResult = client
+        .call_ok(
+            "bots/groups/retry_turn",
+            json!({
+                "group_id": group.id,
+                "operation_id": fail_a.operation_id
+            }),
+        )
+        .await;
+    assert_eq!(retry_a.turn.operation_id, fail_a.operation_id);
+    assert_eq!(retry_a.turn.status, BotGroupTurnStatus::Queued);
+    assert_eq!(retry_a.turn.bot_name, "修复后甲");
+    assert_eq!(retry_a.turn.model.as_deref(), Some("fixture/m1"));
+    assert!(retry_a.turn.error.is_none());
+    assert!(retry_a.turn.reply.is_none());
+    assert!(retry_a.turn.completed_at.is_none());
+    assert!(retry_a.turn.completed_event_seq.is_none());
+    assert!(retry_a.turn.frozen_turn.is_none());
+    assert!(retry_a.turn.session_turn_id.is_none());
+    assert!(retry_a.turn.submission_id.is_none());
+    assert!(retry_a.turn.snapshot_event_seq > fail_a.snapshot_event_seq);
+    assert_eq!(retry_a.message.id, msg0.id);
+    assert_eq!(retry_a.message.turns.len(), 3);
+
+    wait_group_settled(&mut client, &group.id, None).await;
+
+    let after_retry_a: BotGroupReadResult = client
+        .call_ok("bots/groups/read", json!({ "group_id": group.id }))
+        .await;
+    assert_eq!(after_retry_a.messages.len(), 1);
+    let done_a = after_retry_a.messages[0]
+        .turns
+        .iter()
+        .find(|t| t.operation_id == fail_a.operation_id)
+        .unwrap();
+    let kept_b = after_retry_a.messages[0]
+        .turns
+        .iter()
+        .find(|t| t.operation_id == ok_b.operation_id)
+        .unwrap();
+    assert_eq!(done_a.status, BotGroupTurnStatus::Completed);
+    assert!(done_a.error.is_none());
+    assert_eq!(done_a.reply.as_deref(), Some("甲已用新模型完成核对"));
+    assert!(done_a.completed_at.unwrap() >= fail_a_completed_at);
+    assert_eq!(kept_b.status, BotGroupTurnStatus::Completed);
+    assert_eq!(kept_b.reply, ok_b.reply);
+    assert_eq!(kept_b.completed_at, Some(ok_b_completed_at));
+
+    let received = mock.received_requests().await.unwrap();
+    assert!(
+        received.iter().any(|req| {
+            let payload: Value = serde_json::from_slice(&req.body).unwrap();
+            let text = request_messages_text(req);
+            payload["model"] == "m1"
+                && text.contains("以成员「修复后甲」的身份")
+                && text.contains("请核对接口兼容性")
+        }),
+        "expected retried request for 修复后甲 with model m1 and triggering message"
+    );
+
+    let _: BotRecord = client
+        .call_ok(
+            "bots/update",
+            json!({
+                "bot_id": bot_c.id,
+                "model": Value::Null
+            }),
+        )
+        .await;
+    let retry_c: BotGroupRetryTurnResult = client
+        .call_ok(
+            "bots/groups/retry_turn",
+            json!({
+                "group_id": group.id,
+                "operation_id": fail_c.operation_id
+            }),
+        )
+        .await;
+    assert_eq!(retry_c.turn.status, BotGroupTurnStatus::Queued);
+    assert_eq!(retry_c.turn.model, None);
+    assert!(retry_c.turn.completed_at.is_none());
+
+    wait_group_settled(&mut client, &group.id, None).await;
+
+    let final_read: BotGroupReadResult = client
+        .call_ok("bots/groups/read", json!({ "group_id": group.id }))
+        .await;
+    assert_eq!(final_read.messages.len(), 1);
+    let done_c = final_read.messages[0]
+        .turns
+        .iter()
+        .find(|t| t.operation_id == fail_c.operation_id)
+        .unwrap();
+    assert_eq!(done_c.status, BotGroupTurnStatus::Completed);
+    assert!(done_c.error.is_none());
+    assert_eq!(done_c.reply.as_deref(), Some("丙继承默认模型完成"));
+    assert!(done_c.completed_at.is_some());
+
+    let thread_created: BotGroupCreateThreadResult = client
+        .call_ok(
+            "bots/groups/create_thread",
+            json!({ "group_id": group.id, "title": "子话题重试" }),
+        )
+        .await;
+    let thread_id = thread_created.thread.id;
+    let _: BotRecord = client
+        .call_ok(
+            "bots/update",
+            json!({ "bot_id": bot_a.id, "model": "fixture/bad" }),
+        )
+        .await;
+    let _: BotGroupSendResult = client
+        .call_ok(
+            "bots/groups/send",
+            json!({
+                "group_id": group.id,
+                "thread_id": thread_id,
+                "content": [{ "kind": "text", "text": "@修复后甲 子话题排查" }]
+            }),
+        )
+        .await;
+    wait_group_settled(&mut client, &group.id, Some(&thread_id)).await;
+    let thread_fail: BotGroupReadResult = client
+        .call_ok(
+            "bots/groups/read",
+            json!({ "group_id": group.id, "thread_id": thread_id }),
+        )
+        .await;
+    let thread_op = thread_fail.messages[0].turns[0].operation_id.clone();
+    assert_eq!(
+        thread_fail.messages[0].turns[0].status,
+        BotGroupTurnStatus::Failed
+    );
+    let _: BotRecord = client
+        .call_ok(
+            "bots/update",
+            json!({ "bot_id": bot_a.id, "model": "fixture/m1" }),
+        )
+        .await;
+    let thread_retry: BotGroupRetryTurnResult = client
+        .call_ok(
+            "bots/groups/retry_turn",
+            json!({
+                "group_id": group.id,
+                "thread_id": thread_id,
+                "operation_id": thread_op
+            }),
+        )
+        .await;
+    assert_eq!(
+        thread_retry.message.thread_id.as_deref(),
+        Some(thread_id.as_str())
+    );
+    assert_eq!(thread_retry.turn.status, BotGroupTurnStatus::Queued);
+    wait_group_settled(&mut client, &group.id, Some(&thread_id)).await;
+    let thread_done: BotGroupReadResult = client
+        .call_ok(
+            "bots/groups/read",
+            json!({ "group_id": group.id, "thread_id": thread_id }),
+        )
+        .await;
+    assert_eq!(thread_done.messages.len(), 1);
+    assert_eq!(
+        thread_done.messages[0].turns[0].status,
+        BotGroupTurnStatus::Completed
+    );
+    assert_eq!(
+        thread_done.messages[0].turns[0].reply.as_deref(),
+        Some("子话题重试完成")
+    );
+    assert!(thread_done.messages[0].turns[0].completed_at.is_some());
+
+    set_mode_0600(&home.join("providers.toml"));
+    set_mode_0600(&home.join("config.toml"));
+    assert_doctor_ok(&home).await;
+    client.close().await;
+}
+
+#[tokio::test]
+async fn bot_groups_retry_interrupted_turn_and_stop_again_after_retry() {
+    let Some(home) = isolated_home_child(
+        "TC_BOT_GROUPS_RETRY_INTERRUPTED_HOME",
+        "app_server::bot_groups_tests::bot_groups_retry_interrupted_turn_and_stop_again_after_retry",
+    ) else {
+        return;
+    };
+    tiechui_config::private::create_dir_all(&home).unwrap();
+
+    let (_mock, mut client) = setup_retry_mock_client(
+        &home,
+        ModelAndBotResponder::new(vec![
+            (
+                "甲",
+                vec![
+                    sse_tool_calls(&[(
+                        "call-a-1",
+                        "bash",
+                        json!({ "command": "printf 'step1\\n' > step1.txt" }),
+                    )]),
+                    sse_tool_calls(&[(
+                        "call-a-2",
+                        "bash",
+                        json!({ "command": "printf 'step2\\n' > step2.txt" }),
+                    )]),
+                    sse_chat("甲在第二次重试后完成"),
+                    sse_tool_calls(&[(
+                        "call-a-3",
+                        "bash",
+                        json!({ "command": "printf 'step3\\n' > step3.txt" }),
+                    )]),
+                    sse_tool_calls(&[(
+                        "call-a-4",
+                        "bash",
+                        json!({ "command": "printf 'isolated-ok\\n' > isolated.txt" }),
+                    )]),
+                    sse_chat("甲未受停止乙影响"),
+                ],
+            ),
+            (
+                "乙",
+                vec![
+                    sse_chat("乙已完成初审"),
+                    sse_tool_calls(&[(
+                        "call-b-2",
+                        "bash",
+                        json!({ "command": "printf 'b2\\n' > b2.txt" }),
+                    )]),
+                ],
+            ),
+        ]),
+    )
+    .await;
+
+    let bot_a: BotRecord = client
+        .call_ok(
+            "bots/create",
+            json!({ "name": "甲", "model": "fixture/m1", "permission_mode": "rules" }),
+        )
+        .await;
+    let bot_b: BotRecord = client
+        .call_ok(
+            "bots/create",
+            json!({ "name": "乙", "model": "fixture/m1", "permission_mode": "rules" }),
+        )
+        .await;
+
+    let group: BotGroupRecord = client
+        .call_ok(
+            "bots/groups/create",
+            json!({
+                "name": "中断重试验证群",
+                "member_bot_ids": [bot_a.id, bot_b.id],
+                "reply_mode": { "kind": "all" }
+            }),
+        )
+        .await;
+
+    let _: BotGroupSendResult = client
+        .call_ok(
+            "bots/groups/send",
+            json!({
+                "group_id": group.id,
+                "content": [{ "kind": "text", "text": "请检查日志" }]
+            }),
+        )
+        .await;
+
+    let _ = wait_waiting_member(&mut client, &group.id, &bot_a.id).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let r: BotGroupReadResult = client
+            .call_ok("bots/groups/read", json!({ "group_id": group.id }))
+            .await;
+        if r.messages[0]
+            .turns
+            .iter()
+            .any(|t| t.bot_id == bot_b.id && t.status == BotGroupTurnStatus::Completed)
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let stopped_group: BotGroupRecord = client
+        .call_ok("bots/groups/stop", json!({ "group_id": group.id }))
+        .await;
+    wait_group_settled(&mut client, &group.id, None).await;
+
+    let member_a = stopped_group
+        .members
+        .iter()
+        .find(|m| m.bot_id == bot_a.id)
+        .unwrap();
+    assert!(member_a.stopped_through_seq >= 1);
+
+    let after_stop: BotGroupReadResult = client
+        .call_ok("bots/groups/read", json!({ "group_id": group.id }))
+        .await;
+    let turn_a = after_stop.messages[0]
+        .turns
+        .iter()
+        .find(|t| t.bot_id == bot_a.id)
+        .unwrap();
+    assert_eq!(turn_a.status, BotGroupTurnStatus::Interrupted);
+    assert!(turn_a.completed_at.is_some());
+    let op_a = turn_a.operation_id.clone();
+
+    let _: BotGroupRetryTurnResult = client
+        .call_ok(
+            "bots/groups/retry_turn",
+            json!({ "group_id": group.id, "operation_id": op_a }),
+        )
+        .await;
+    let _ = wait_waiting_member(&mut client, &group.id, &bot_a.id).await;
+
+    let _: BotGroupRecord = client
+        .call_ok(
+            "bots/groups/stop",
+            json!({ "group_id": group.id, "bot_id": bot_a.id }),
+        )
+        .await;
+    wait_group_settled(&mut client, &group.id, None).await;
+
+    let after_second_stop: BotGroupReadResult = client
+        .call_ok("bots/groups/read", json!({ "group_id": group.id }))
+        .await;
+    let turn_a_stopped_again = after_second_stop.messages[0]
+        .turns
+        .iter()
+        .find(|t| t.operation_id == op_a)
+        .unwrap();
+    assert_eq!(turn_a_stopped_again.status, BotGroupTurnStatus::Interrupted);
+    assert!(turn_a_stopped_again.completed_at.is_some());
+
+    let _: BotGroupRetryTurnResult = client
+        .call_ok(
+            "bots/groups/retry_turn",
+            json!({ "group_id": group.id, "operation_id": op_a }),
+        )
+        .await;
+    wait_group_settled(&mut client, &group.id, None).await;
+
+    let after_final_retry: BotGroupReadResult = client
+        .call_ok("bots/groups/read", json!({ "group_id": group.id }))
+        .await;
+    assert_eq!(after_final_retry.messages.len(), 1);
+    let turn_a_done = after_final_retry.messages[0]
+        .turns
+        .iter()
+        .find(|t| t.operation_id == op_a)
+        .unwrap();
+    assert_eq!(turn_a_done.status, BotGroupTurnStatus::Completed);
+    assert_eq!(turn_a_done.reply.as_deref(), Some("甲在第二次重试后完成"));
+    assert!(turn_a_done.completed_at.is_some());
+
+    let _: BotGroupSendResult = client
+        .call_ok(
+            "bots/groups/send",
+            json!({
+                "group_id": group.id,
+                "content": [{ "kind": "text", "text": "第二轮检查" }]
+            }),
+        )
+        .await;
+    let _ = wait_waiting_member(&mut client, &group.id, &bot_a.id).await;
+    let _ = wait_waiting_member(&mut client, &group.id, &bot_b.id).await;
+    let _: BotGroupRecord = client
+        .call_ok("bots/groups/stop", json!({ "group_id": group.id }))
+        .await;
+    wait_group_settled(&mut client, &group.id, None).await;
+
+    let read_m2: BotGroupReadResult = client
+        .call_ok("bots/groups/read", json!({ "group_id": group.id }))
+        .await;
+    let op_a_m2 = read_m2.messages[1]
+        .turns
+        .iter()
+        .find(|t| t.bot_id == bot_a.id)
+        .unwrap()
+        .operation_id
+        .clone();
+
+    let _: BotGroupRetryTurnResult = client
+        .call_ok(
+            "bots/groups/retry_turn",
+            json!({ "group_id": group.id, "operation_id": op_a_m2 }),
+        )
+        .await;
+    let wm_a = wait_waiting_member(&mut client, &group.id, &bot_a.id).await;
+
+    let _: BotGroupRecord = client
+        .call_ok(
+            "bots/groups/stop",
+            json!({ "group_id": group.id, "bot_id": bot_b.id }),
+        )
+        .await;
+
+    let snap_a: Snapshot = client
+        .call_ok("session/open", json!({ "path": wm_a.session_path }))
+        .await;
+    let approval_id = snap_a
+        .events
+        .iter()
+        .rev()
+        .find_map(|ev| match &ev.event {
+            tiechui_protocol::EventKind::ApprovalRequested { approval_id, .. } => {
+                Some(approval_id.clone())
+            }
+            _ => None,
+        })
+        .expect("expected pending approval for bot A after stopping only bot B");
+    let _: Value = client
+        .call_ok(
+            "session/submit",
+            json!({
+                "thread_id": snap_a.thread_id,
+                "op": Op::ApprovalResponse {
+                    approval_id,
+                    turn_id: None,
+                    decision: ApprovalDecision::AllowOnce,
+                }
+            }),
+        )
+        .await;
+    wait_group_settled(&mut client, &group.id, None).await;
+
+    let read_isolated: BotGroupReadResult = client
+        .call_ok("bots/groups/read", json!({ "group_id": group.id }))
+        .await;
+    let turn_a_m2 = read_isolated.messages[1]
+        .turns
+        .iter()
+        .find(|t| t.operation_id == op_a_m2)
+        .unwrap();
+    assert_eq!(turn_a_m2.status, BotGroupTurnStatus::Completed);
+    assert_eq!(turn_a_m2.reply.as_deref(), Some("甲未受停止乙影响"));
+
+    client.close().await;
+}
+
+#[tokio::test]
+async fn bot_groups_retry_turn_rejects_invalid_states_and_disabled_bots() {
+    let Some(home) = isolated_home_child(
+        "TC_BOT_GROUPS_RETRY_REJECTS_HOME",
+        "app_server::bot_groups_tests::bot_groups_retry_turn_rejects_invalid_states_and_disabled_bots",
+    ) else {
+        return;
+    };
+    tiechui_config::private::create_dir_all(&home).unwrap();
+
+    let (_mock, mut client) = setup_retry_mock_client(
+        &home,
+        ModelAndBotResponder::new(vec![
+            ("乙", vec![sse_chat("乙完成")]),
+            (
+                "丙",
+                vec![sse_tool_calls(&[(
+                    "call-c-wait",
+                    "bash",
+                    json!({ "command": "printf 'wait\\n' > wait.txt" }),
+                )])],
+            ),
+        ]),
+    )
+    .await;
+
+    let bot_a: BotRecord = client
+        .call_ok(
+            "bots/create",
+            json!({ "name": "甲", "model": "fixture/bad", "permission_mode": "yolo" }),
+        )
+        .await;
+    let bot_b: BotRecord = client
+        .call_ok(
+            "bots/create",
+            json!({ "name": "乙", "model": "fixture/m1", "permission_mode": "yolo" }),
+        )
+        .await;
+    let bot_c: BotRecord = client
+        .call_ok(
+            "bots/create",
+            json!({ "name": "丙", "model": "fixture/m1", "permission_mode": "rules" }),
+        )
+        .await;
+
+    let group: BotGroupRecord = client
+        .call_ok(
+            "bots/groups/create",
+            json!({
+                "name": "重试校验群",
+                "member_bot_ids": [bot_a.id, bot_b.id, bot_c.id],
+                "reply_mode": { "kind": "all" }
+            }),
+        )
+        .await;
+
+    let _: BotGroupSendResult = client
+        .call_ok(
+            "bots/groups/send",
+            json!({
+                "group_id": group.id,
+                "content": [{ "kind": "text", "text": "校验各状态" }]
+            }),
+        )
+        .await;
+
+    let _ = wait_waiting_member(&mut client, &group.id, &bot_c.id).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mid_read = loop {
+        let r: BotGroupReadResult = client
+            .call_ok("bots/groups/read", json!({ "group_id": group.id }))
+            .await;
+        let a_failed = r.messages[0]
+            .turns
+            .iter()
+            .any(|t| t.bot_id == bot_a.id && t.status == BotGroupTurnStatus::Failed);
+        let b_done = r.messages[0]
+            .turns
+            .iter()
+            .any(|t| t.bot_id == bot_b.id && t.status == BotGroupTurnStatus::Completed);
+        if a_failed && b_done {
+            break r;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+
+    let op_a = mid_read.messages[0]
+        .turns
+        .iter()
+        .find(|t| t.bot_id == bot_a.id)
+        .unwrap()
+        .operation_id
+        .clone();
+    let op_b = mid_read.messages[0]
+        .turns
+        .iter()
+        .find(|t| t.bot_id == bot_b.id)
+        .unwrap()
+        .operation_id
+        .clone();
+    let op_c = mid_read.messages[0]
+        .turns
+        .iter()
+        .find(|t| t.bot_id == bot_c.id)
+        .unwrap()
+        .operation_id
+        .clone();
+
+    let missing_err = client
+        .call(
+            "bots/groups/retry_turn",
+            json!({ "group_id": group.id, "operation_id": "op-nonexistent" }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        missing_err["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("未找到")),
+        "{missing_err:?}"
+    );
+
+    let bad_thread_err = client
+        .call(
+            "bots/groups/retry_turn",
+            json!({
+                "group_id": group.id,
+                "thread_id": "gt-missing",
+                "operation_id": op_a
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        bad_thread_err["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("群子话题")),
+        "{bad_thread_err:?}"
+    );
+
+    let completed_err = client
+        .call(
+            "bots/groups/retry_turn",
+            json!({ "group_id": group.id, "operation_id": op_b }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        completed_err["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("只能重试失败或已中断的回复")),
+        "{completed_err:?}"
+    );
+
+    let waiting_err = client
+        .call(
+            "bots/groups/retry_turn",
+            json!({ "group_id": group.id, "operation_id": op_c }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        waiting_err["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("只能重试失败或已中断的回复")),
+        "{waiting_err:?}"
+    );
+
+    let _: BotGroupRecord = client
+        .call_ok(
+            "bots/groups/stop",
+            json!({ "group_id": group.id, "bot_id": bot_c.id }),
+        )
+        .await;
+    wait_group_settled(&mut client, &group.id, None).await;
+
+    let _: BotRecord = client
+        .call_ok("bots/update", json!({ "bot_id": bot_a.id, "paused": true }))
+        .await;
+    let paused_err = client
+        .call(
+            "bots/groups/retry_turn",
+            json!({ "group_id": group.id, "operation_id": op_a }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        paused_err["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("已暂停")),
+        "{paused_err:?}"
+    );
+
+    let _: BotRecord = client
+        .call_ok(
+            "bots/update",
+            json!({ "bot_id": bot_a.id, "paused": false }),
+        )
+        .await;
+
+    let _: BotGroupRecord = client
+        .call_ok(
+            "bots/groups/update",
+            json!({
+                "group_id": group.id,
+                "member_bot_ids": [bot_a.id, bot_b.id]
+            }),
+        )
+        .await;
+    let revoked_err = client
+        .call(
+            "bots/groups/retry_turn",
+            json!({ "group_id": group.id, "operation_id": op_c }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        revoked_err["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("移出群聊")),
+        "{revoked_err:?}"
+    );
+
+    std::fs::write(
+        home.join("config.toml"),
+        "model = \"fixture/m1\"\n\n[bots]\nenabled = false\n",
+    )
+    .unwrap();
+    let disabled_err = client
+        .call(
+            "bots/groups/retry_turn",
+            json!({ "group_id": group.id, "operation_id": op_a }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(disabled_err["code"].as_i64(), Some(BOTS_DISABLED_CODE));
+
+    client.close().await;
+}
+
+#[tokio::test]
+async fn bot_groups_retry_failed_peer_request_reopens_and_delivers_result() {
+    let Some(home) = isolated_home_child(
+        "TC_BOT_GROUPS_RETRY_PEER_REQUEST_HOME",
+        "app_server::bot_groups_tests::bot_groups_retry_failed_peer_request_reopens_and_delivers_result",
+    ) else {
+        return;
+    };
+    tiechui_config::private::create_dir_all(&home).unwrap();
+
+    let (_mock, mut client) = setup_retry_mock_client(
+        &home,
+        ModelAndBotResponder::new(vec![
+            (
+                "甲",
+                vec![
+                    sse_tool_calls(&[(
+                        "ask-port",
+                        "bot_group_ask",
+                        json!({ "to": "乙", "question": "请确认服务端口" }),
+                    )]),
+                    sse_chat("已向乙提问，等待答复。"),
+                    sse_chat("收到乙受阻通知。"),
+                    sse_chat("汇总：乙确认端口为 8443。"),
+                ],
+            ),
+            ("乙", vec![sse_chat("端口确认为 8443")]),
+        ]),
+    )
+    .await;
+
+    let bot_a: BotRecord = client
+        .call_ok(
+            "bots/create",
+            json!({ "name": "甲", "model": "fixture/m1", "permission_mode": "yolo" }),
+        )
+        .await;
+    let bot_b: BotRecord = client
+        .call_ok(
+            "bots/create",
+            json!({ "name": "乙", "model": "fixture/bad", "permission_mode": "yolo" }),
+        )
+        .await;
+
+    let group: BotGroupRecord = client
+        .call_ok(
+            "bots/groups/create",
+            json!({
+                "name": "请求重试验证群",
+                "member_bot_ids": [bot_a.id, bot_b.id],
+                "reply_mode": { "kind": "bot", "bot_id": bot_a.id }
+            }),
+        )
+        .await;
+
+    let _: BotGroupSendResult = client
+        .call_ok(
+            "bots/groups/send",
+            json!({
+                "group_id": group.id,
+                "content": [{ "kind": "text", "text": "核对线上端口" }]
+            }),
+        )
+        .await;
+    wait_group_settled(&mut client, &group.id, None).await;
+
+    let after_fail: BotGroupReadResult = client
+        .call_ok("bots/groups/read", json!({ "group_id": group.id }))
+        .await;
+    let req_msg = after_fail
+        .messages
+        .iter()
+        .find(|m| m.peer_request.is_some())
+        .expect("expected peer_request message");
+    assert_eq!(
+        req_msg.peer_request.as_ref().unwrap().status,
+        BotGroupPeerRequestStatus::Blocked
+    );
+    let fail_turn = &req_msg.turns[0];
+    assert_eq!(fail_turn.bot_id, bot_b.id);
+    assert_eq!(fail_turn.status, BotGroupTurnStatus::Failed);
+    assert!(fail_turn.completed_at.is_some());
+
+    let _: BotRecord = client
+        .call_ok(
+            "bots/update",
+            json!({ "bot_id": bot_b.id, "model": "fixture/m1" }),
+        )
+        .await;
+
+    let retried: BotGroupRetryTurnResult = client
+        .call_ok(
+            "bots/groups/retry_turn",
+            json!({
+                "group_id": group.id,
+                "operation_id": fail_turn.operation_id
+            }),
+        )
+        .await;
+    let reopened = retried.message.peer_request.as_ref().unwrap();
+    assert_eq!(reopened.status, BotGroupPeerRequestStatus::Open);
+    assert!(reopened.result.is_none());
+    assert!(reopened.delivered_in.is_none());
+
+    wait_group_settled(&mut client, &group.id, None).await;
+
+    let after_retry: BotGroupReadResult = client
+        .call_ok("bots/groups/read", json!({ "group_id": group.id }))
+        .await;
+    let updated_req_msg = after_retry
+        .messages
+        .iter()
+        .find(|m| m.id == req_msg.id)
+        .unwrap();
+    let updated_req = updated_req_msg.peer_request.as_ref().unwrap();
+    assert_eq!(updated_req.status, BotGroupPeerRequestStatus::Answered);
+    assert_eq!(updated_req.result.as_deref(), Some("端口确认为 8443"));
+    assert!(updated_req.delivered_in.is_some());
+    assert_eq!(
+        updated_req_msg.turns[0].status,
+        BotGroupTurnStatus::Completed
+    );
+    assert!(updated_req_msg.turns[0].completed_at.is_some());
+
+    assert!(
+        after_retry.messages.iter().any(|m| {
+            matches!(m.notice, Some(BotGroupNotice::PeerResults { .. }))
+                && m.text.contains("端口确认为 8443")
+                && m.turns.iter().any(|t| {
+                    t.bot_id == bot_a.id
+                        && t.status == BotGroupTurnStatus::Completed
+                        && t.reply.as_deref() == Some("汇总：乙确认端口为 8443。")
+                })
+        }),
+        "expected PeerResults delivery with retried answer: {:?}",
+        after_retry.messages
+    );
 
     client.close().await;
 }

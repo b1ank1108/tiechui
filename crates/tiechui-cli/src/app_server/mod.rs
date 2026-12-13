@@ -2097,7 +2097,14 @@ impl Server {
         self: &Arc<Self>,
         path: PathBuf,
         bot: &BotRecord,
+        shutdown: &CancellationToken,
     ) -> Result<(ThreadId, Arc<Live>), rpc::Error> {
+        if let Some((_, existing)) = self.by_path(&path) {
+            wait_live_not_busy(&existing, shutdown).await;
+            if shutdown.is_cancelled() {
+                return Err(internal("server shutting down"));
+            }
+        }
         let stored_mode = stored_permission_mode_opt(&path).await;
         let reload_mode = resolve_group_session_mode_override(
             &self.home,
@@ -2106,6 +2113,18 @@ impl Server {
             stored_mode.as_deref(),
         )
         .await;
+        let (default_model, default_thinking) = if bot.runtime == tiechui_protocol::DEFAULT_RUNTIME
+        {
+            resolve_host_default_model_and_thinking(&self.home, &bot.path).await
+        } else {
+            (None, None)
+        };
+        let desired_model = bot
+            .model
+            .as_deref()
+            .map(|m| normalize_bot_model_for_session(&bot.runtime, m))
+            .or(default_model);
+        let desired_thinking = bot.thinking.or(default_thinking);
         let (thread, live) = match self.by_path(&path) {
             Some((thread, live)) => {
                 if !lock(&live.projection).busy()
@@ -2118,6 +2137,9 @@ impl Server {
                 }
             }
             None => {
+                if bot.runtime == tiechui_protocol::DEFAULT_RUNTIME {
+                    sync_unopened_bot_session_model(&path, desired_model.as_deref()).await?;
+                }
                 let options = Options {
                     mode: reload_mode.or_else(|| bot.permission_mode.clone()),
                     ..Default::default()
@@ -2133,13 +2155,17 @@ impl Server {
             }
         };
         if !lock(&live.projection).busy() {
-            let (cur_model, cur_thinking) = current_session_model_thinking(&live);
-            let model_override = bot
-                .model
-                .as_deref()
-                .map(|m| normalize_bot_model_for_session(&bot.runtime, m))
-                .filter(|m| cur_model.as_deref() != Some(m.as_str()));
-            let thinking_override = bot.thinking.filter(|t| cur_thinking != Some(*t));
+            let (cur_model, cur_thinking, cur_thinking_levels) =
+                current_session_model_thinking(&live);
+            let model_override = desired_model.filter(|m| cur_model.as_deref() != Some(m.as_str()));
+            let thinking_override = desired_thinking.filter(|&target| {
+                model_override.is_some()
+                    || cur_thinking
+                        != Some(tiechui_protocol::ThinkingLevel::clamp(
+                            target,
+                            &cur_thinking_levels,
+                        ))
+            });
             self.apply_reopen_overrides(&thread, &live, model_override, thinking_override)
                 .await?;
         }
@@ -3964,6 +3990,100 @@ async fn resolve_group_session_mode_override(
 }
 
 #[cfg(feature = "workspace")]
+async fn wait_live_not_busy(live: &Live, shutdown: &CancellationToken) {
+    loop {
+        let notified = live.applied.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if !lock(&live.projection).busy() || live.shutdown.is_cancelled() {
+            break;
+        }
+        tokio::select! {
+            () = &mut notified => {}
+            () = shutdown.cancelled() => break,
+        }
+    }
+}
+
+#[cfg(feature = "workspace")]
+fn config_thinking_to_protocol(
+    level: tiechui_config::ThinkingLevel,
+) -> tiechui_protocol::ThinkingLevel {
+    match level {
+        tiechui_config::ThinkingLevel::Off => tiechui_protocol::ThinkingLevel::Off,
+        tiechui_config::ThinkingLevel::Minimal => tiechui_protocol::ThinkingLevel::Minimal,
+        tiechui_config::ThinkingLevel::Low => tiechui_protocol::ThinkingLevel::Low,
+        tiechui_config::ThinkingLevel::Medium => tiechui_protocol::ThinkingLevel::Medium,
+        tiechui_config::ThinkingLevel::High => tiechui_protocol::ThinkingLevel::High,
+        tiechui_config::ThinkingLevel::Xhigh => tiechui_protocol::ThinkingLevel::Xhigh,
+        tiechui_config::ThinkingLevel::Max => tiechui_protocol::ThinkingLevel::Max,
+    }
+}
+
+#[cfg(feature = "workspace")]
+async fn resolve_host_default_model_and_thinking(
+    home: &Path,
+    cwd: &Path,
+) -> (Option<String>, Option<tiechui_protocol::ThinkingLevel>) {
+    let user_cfg_path = home.join("config.toml");
+    let project_cfg_path = cwd.join(".tiechui/config.toml");
+    blocking(move |_| {
+        let project = crate::setup::user_config(&project_cfg_path).ok();
+        let user = crate::setup::user_config(&user_cfg_path).ok();
+        let model = project
+            .as_ref()
+            .and_then(|c| c.model.clone())
+            .or_else(|| user.as_ref().and_then(|c| c.model.clone()));
+        let thinking = project
+            .as_ref()
+            .and_then(|c| c.thinking)
+            .or_else(|| user.as_ref().and_then(|c| c.thinking))
+            .map(config_thinking_to_protocol)
+            .unwrap_or(tiechui_protocol::ThinkingLevel::Off);
+        Ok((model, Some(thinking)))
+    })
+    .await
+    .unwrap_or((None, Some(tiechui_protocol::ThinkingLevel::Off)))
+}
+
+#[cfg(feature = "workspace")]
+async fn sync_unopened_bot_session_model(
+    path: &Path,
+    desired_model: Option<&str>,
+) -> Result<(), rpc::Error> {
+    let Some(raw_model) = desired_model else {
+        return Ok(());
+    };
+    let target = crate::exec::parse_model(raw_model).map_err(|(_, msg)| invalid(msg))?;
+    let path = path.to_owned();
+    blocking(move |cancel| {
+        let ro = SessionStore::open_read_only(&path, cancel).map_err(|e| e.to_string())?;
+        let stored = ro
+            .path_to_root(ro.current_leaf().unwrap_or(&ro.header().id))
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .rev()
+            .find_map(|entry| match &entry.kind {
+                tiechui_session::EntryKind::ModelChange { model } => Some(model.clone()),
+                _ => None,
+            });
+        if stored.as_ref() == Some(&target) {
+            return Ok(());
+        }
+        drop(ro);
+        let mut store = SessionStore::open(&path, cancel).map_err(|e| e.to_string())?;
+        store
+            .append(
+                tiechui_session::EntryKind::ModelChange { model: target },
+                cancel,
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    })
+    .await
+}
+
+#[cfg(feature = "workspace")]
 pub(super) fn normalize_bot_model_for_session(runtime: &str, raw_model: &str) -> String {
     if runtime != tiechui_protocol::DEFAULT_RUNTIME && !raw_model.contains('/') {
         format!("{runtime}/{raw_model}")
@@ -3975,7 +4095,11 @@ pub(super) fn normalize_bot_model_for_session(runtime: &str, raw_model: &str) ->
 #[cfg(feature = "workspace")]
 fn current_session_model_thinking(
     live: &Live,
-) -> (Option<String>, Option<tiechui_protocol::ThinkingLevel>) {
+) -> (
+    Option<String>,
+    Option<tiechui_protocol::ThinkingLevel>,
+    Vec<tiechui_protocol::ThinkingLevel>,
+) {
     let events = lock(&live.projection).snapshot();
     for ev in events.iter().rev() {
         if let EventKind::SessionUpdated {
@@ -3985,10 +4109,11 @@ fn current_session_model_thinking(
             return (
                 Some(format!("{}/{}", model.provider, model.id)),
                 Some(*thinking),
+                model.thinking_levels.clone(),
             );
         }
     }
-    (None, None)
+    (None, None, Vec::new())
 }
 
 fn is_settled_event(kind: &EventKind) -> bool {

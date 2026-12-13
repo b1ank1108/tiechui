@@ -397,6 +397,7 @@ fn freeze_single_member_turn(
             | BotGroupTurnStatus::Waiting
     ) {
         turn.status = BotGroupTurnStatus::Interrupted;
+        turn.completed_at = Some(now_ms());
         touched = true;
     }
     if !turn.revoked {
@@ -737,9 +738,10 @@ fn render_trigger_instruction(input: &MemberTurnPromptInput<'_>) -> String {
 
 fn message_created_event_seq(msg: &BotGroupMessage) -> u64 {
     msg.turns
-        .first()
+        .iter()
         .map(|t| t.snapshot_event_seq)
         .filter(|&seq| seq > 0)
+        .min()
         .unwrap_or(msg.event_seq)
 }
 
