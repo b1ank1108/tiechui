@@ -508,7 +508,7 @@ refs: Array<string>, files: Array<CommitFile>, };
 
 export type GitFileStatus = "M" | "A" | "D" | "U" | "R" | "C";
 
-export type GitOp = { "kind": "stage", paths: Array<string>, } | { "kind": "unstage", paths: Array<string>, } | { "kind": "discard", paths: Array<string>, } | { "kind": "commit", message: string, } | { "kind": "fetch" } | { "kind": "pull", ff_only: boolean, } | { "kind": "push", force: boolean, } | { "kind": "publish" } | { "kind": "sync" } | { "kind": "rebase", onto: string, } | { "kind": "abort" } | { "kind": "continue" } | { "kind": "checkout", branch: string, create: boolean, } | { "kind": "create_pr" };
+export type GitOp = { "kind": "stage", paths: Array<string>, } | { "kind": "unstage", paths: Array<string>, } | { "kind": "discard", paths: Array<string>, } | { "kind": "commit", message: string, } | { "kind": "fetch" } | { "kind": "pull", ff_only: boolean, } | { "kind": "push", force: boolean, } | { "kind": "publish" } | { "kind": "sync" } | { "kind": "rebase", onto: string, } | { "kind": "abort" } | { "kind": "continue" } | { "kind": "checkout", branch: string, create: boolean, } | { "kind": "checkout_commit", hash: string, } | { "kind": "create_branch", name: string, hash: string, } | { "kind": "cherry_pick", hash: string, } | { "kind": "revert", hash: string, } | { "kind": "create_pr" };
 
 export type GitOperation = "merge" | "rebase" | "cherry_pick" | "revert";
 

@@ -330,6 +330,65 @@ pub struct GitCommit {
 
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GraphParams {
+    pub root: String,
+    pub limit: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub cursor: Option<String>,
+}
+
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum GraphRefKind {
+    Head,
+    Branch,
+    Remote,
+    Tag,
+}
+
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GraphRef {
+    pub kind: GraphRefKind,
+    pub name: String,
+}
+
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GraphCommit {
+    pub hash: String,
+    pub parents: Vec<String>,
+    pub subject: String,
+    /// Full commit message, including the subject.
+    pub body: String,
+    pub author: String,
+    pub email: String,
+    /// Unix milliseconds.
+    pub at: u64,
+    pub refs: Vec<GraphRef>,
+}
+
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GraphResult {
+    pub commits: Vec<GraphCommit>,
+    pub has_more: bool,
+    pub cursor: Option<String>,
+    /// The refs changed since the previous page. Restart without a cursor.
+    pub stale: bool,
+}
+
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CommitFilesParams {
+    pub root: String,
+    pub hash: String,
+}
+
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ShowParams {
     pub root: String,
     pub rev: String,
@@ -399,6 +458,20 @@ pub enum GitOp {
     Checkout {
         branch: String,
         create: bool,
+    },
+    CheckoutCommit {
+        hash: String,
+    },
+    /// Creates a local branch without switching to it.
+    CreateBranch {
+        name: String,
+        hash: String,
+    },
+    CherryPick {
+        hash: String,
+    },
+    Revert {
+        hash: String,
     },
     /// Opens a pull request for the current branch with `gh`.
     CreatePr,
