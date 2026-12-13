@@ -304,6 +304,686 @@ fn status_splits_staged_and_unstaged_changes() {
     );
 }
 
+fn checkout(root: &Path, create: bool) -> ws::Result<String> {
+    ws::run_with_env(
+        root,
+        &GitOp::Checkout {
+            branch: if create { "new" } else { "feature" }.into(),
+            create,
+        },
+        &BTreeMap::new(),
+    )
+}
+
+fn assert_checkout_refused(root: &Path, create: bool, reason: &str) {
+    let branch = || git(root, &["branch", "--show-current"]);
+    let before = branch();
+    let error = checkout(root, create).unwrap_err().0;
+    assert!(error.contains(reason), "{error}");
+    assert_eq!(branch(), before);
+}
+
+#[test]
+fn git_checkout_refuses_unstaged_changes_outside_request_subdirectory() {
+    let dir = repo();
+    let root = dir.path();
+    git(root, &["branch", "feature"]);
+    write(root, "a.txt", "changed\n");
+    assert_checkout_refused(
+        &root.join("src"),
+        false,
+        "1 个文件有未提交改动，第一个是 a.txt",
+    );
+}
+
+#[test]
+fn git_checkout_refuses_staged_changes_and_counts_each_path_once() {
+    let dir = repo();
+    let root = dir.path();
+    git(root, &["branch", "feature"]);
+    git(root, &["mv", "a.txt", "a 新文件.txt"]);
+    assert_checkout_refused(root, false, "1 个文件有未提交改动，第一个是 a 新文件.txt");
+    write(root, "a 新文件.txt", "edited\n");
+    write(root, "src/lib.rs", "changed\n");
+    write(root, "untracked", "keep\n");
+    assert_checkout_refused(root, true, "2 个文件有未提交改动，第一个是 a 新文件.txt");
+}
+
+#[test]
+fn git_checkout_allows_untracked_files() {
+    let dir = repo();
+    let root = dir.path();
+    git(root, &["branch", "feature"]);
+    write(root, "notes", "keep\n");
+    checkout(root, false).unwrap();
+    assert_eq!(git(root, &["branch", "--show-current"]).trim(), "feature");
+    assert_eq!(
+        std::fs::read_to_string(root.join("notes")).unwrap(),
+        "keep\n"
+    );
+}
+
+#[test]
+fn git_checkout_allows_detached_head_reachable_from_a_branch() {
+    let dir = repo();
+    let root = dir.path();
+    git(root, &["commit", "--allow-empty", "-m", "later"]);
+    git(root, &["branch", "feature"]);
+    git(root, &["switch", "--detach", "HEAD^"]);
+    checkout(root, false).unwrap();
+    assert_eq!(git(root, &["branch", "--show-current"]).trim(), "feature");
+}
+
+#[test]
+fn git_checkout_detached_head_protects_unreferenced_commits() {
+    let dir = repo();
+    let root = dir.path();
+    git(root, &["branch", "feature"]);
+    git(root, &["switch", "--detach"]);
+    git(root, &["commit", "--allow-empty", "-m", "detached"]);
+    let before = git(root, &["rev-parse", "HEAD"]);
+    git(root, &["update-ref", "refs/tiechui/checkpoints/x", "HEAD"]);
+    assert_checkout_refused(
+        root,
+        false,
+        "分离 HEAD 上有不属于任何分支或标签的提交，无法切换分支",
+    );
+    assert_eq!(git(root, &["rev-parse", "HEAD"]), before);
+    let op = GitOp::CheckoutCommit {
+        hash: oid(root, "main"),
+    };
+    let error = ws::run_with_env(root, &op, &BTreeMap::new()).unwrap_err();
+    assert!(error.0.contains("不属于任何分支或标签"));
+    write(root, "a.txt", "changed\n");
+    assert_checkout_refused(root, true, "未提交改动");
+    write(root, "a.txt", "one\ntwo\n");
+    checkout(root, true).unwrap();
+    assert_eq!(git(root, &["branch", "--show-current"]).trim(), "new");
+}
+
+#[test]
+fn git_checkout_unborn_head_only_allows_creating_a_branch() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q", "-b", "main"]);
+    assert_checkout_refused(root, false, "还没有提交");
+    checkout(root, true).unwrap();
+    assert_eq!(git(root, &["branch", "--show-current"]).trim(), "new");
+}
+
+fn diverged_repo() -> tempfile::TempDir {
+    let dir = repo();
+    let root = dir.path();
+    git(root, &["switch", "-c", "feature"]);
+    write(root, "a.txt", "feature\n");
+    git(root, &["commit", "-am", "feature"]);
+    git(root, &["switch", "main"]);
+    write(root, "a.txt", "main\n");
+    git(root, &["commit", "-am", "main"]);
+    dir
+}
+
+fn conflicted_repo(op: &str) -> (tempfile::TempDir, String) {
+    let dir = diverged_repo();
+    let root = dir.path();
+    let before = git(root, &["rev-parse", "HEAD"]);
+    let output = Command::new("git")
+        .current_dir(root)
+        .args([op, "feature"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    assert!(git(root, &["status", "--porcelain"]).contains("UU a.txt"));
+    (dir, before)
+}
+
+fn git_checkout_during_conflict(op: &str, reason: &str) {
+    let (dir, _) = conflicted_repo(op);
+    let root = dir.path();
+    let head = git(root, &["rev-parse", "HEAD"]);
+    assert_checkout_refused(root, false, reason);
+    assert_checkout_refused(root, true, reason);
+    assert_eq!(git(root, &["rev-parse", "HEAD"]), head);
+}
+
+#[test]
+fn git_checkout_refuses_merge() {
+    git_checkout_during_conflict("merge", "合并正在进行，无法切换分支");
+}
+
+#[test]
+fn git_checkout_refuses_rebase() {
+    git_checkout_during_conflict("rebase", "变基正在进行，无法切换分支");
+}
+
+#[test]
+fn git_checkout_refuses_cherry_pick() {
+    git_checkout_during_conflict("cherry-pick", "cherry-pick 正在进行，无法切换分支");
+}
+
+#[test]
+fn git_checkout_refuses_revert() {
+    git_checkout_during_conflict("revert", "revert 正在进行，无法切换分支");
+}
+
+fn git_status(root: &Path) -> GitStatus {
+    ws::status_with_env(root, &BTreeMap::new())
+        .unwrap()
+        .unwrap()
+}
+
+fn continue_conflict(op: &str, expected: GitOperation, markers: &[&str]) {
+    let (dir, _) = conflicted_repo(op);
+    let root = dir.path();
+    let marker_exists = || {
+        markers
+            .iter()
+            .any(|name| root.join(".git").join(name).exists())
+    };
+    assert!(marker_exists());
+    let status = git_status(root);
+    assert_eq!(status.conflicts, ["a.txt"]);
+    assert_eq!(status.operation, Some(expected));
+    assert_eq!(
+        serde_json::to_value(status.operation).unwrap(),
+        op.replace('-', "_")
+    );
+
+    let head = git(root, &["rev-parse", "HEAD"]);
+    write(root, "a.txt", "resolved\n");
+    let env = BTreeMap::new();
+    ws::run_with_env(
+        root,
+        &GitOp::Stage {
+            paths: vec!["a.txt".into()],
+        },
+        &env,
+    )
+    .unwrap();
+    let staged = git_status(root);
+    assert!(staged.conflicts.is_empty());
+    assert_eq!(staged.operation, status.operation);
+    ws::run_with_env(root, &GitOp::Continue, &env).unwrap();
+    assert_eq!(git(root, &["rev-parse", "HEAD^"]), head);
+    assert_eq!(git(root, &["show", "HEAD:a.txt"]), "resolved\n");
+    assert!(!marker_exists());
+    assert_eq!(git_status(root).operation, None);
+}
+
+#[test]
+fn git_continue_cherry_pick() {
+    continue_conflict(
+        "cherry-pick",
+        GitOperation::CherryPick,
+        &["CHERRY_PICK_HEAD"],
+    );
+}
+
+#[test]
+fn git_continue_revert() {
+    continue_conflict("revert", GitOperation::Revert, &["REVERT_HEAD"]);
+}
+
+#[test]
+fn git_continue_merge() {
+    continue_conflict("merge", GitOperation::Merge, &["MERGE_HEAD"]);
+}
+
+#[test]
+fn git_continue_rebase() {
+    continue_conflict(
+        "rebase",
+        GitOperation::Rebase,
+        &["rebase-merge", "rebase-apply"],
+    );
+}
+
+#[test]
+fn git_rebase_takes_precedence_over_cherry_pick() {
+    let (dir, before) = conflicted_repo("rebase");
+    let root = dir.path();
+    write(root, ".git/CHERRY_PICK_HEAD", &before);
+    assert_eq!(git_status(root).operation, Some(GitOperation::Rebase));
+}
+
+fn abort_conflict(op: &str) {
+    let (dir, before) = conflicted_repo(op);
+    let root = dir.path();
+    ws::run_with_env(root, &GitOp::Abort, &BTreeMap::new()).unwrap();
+    assert_eq!(git(root, &["rev-parse", "HEAD"]), before);
+    assert!(git(root, &["status", "--porcelain"]).is_empty());
+    assert_eq!(git_status(root).operation, None);
+}
+
+#[test]
+fn git_abort_cherry_pick() {
+    abort_conflict("cherry-pick");
+}
+
+#[test]
+fn git_abort_revert() {
+    abort_conflict("revert");
+}
+
+#[test]
+fn git_abort_merge() {
+    abort_conflict("merge");
+}
+
+#[test]
+fn git_abort_rebase() {
+    abort_conflict("rebase");
+}
+
+#[test]
+fn git_continue_and_abort_require_an_operation() {
+    let dir = repo();
+    for op in [GitOp::Continue, GitOp::Abort] {
+        let error = ws::run_with_env(dir.path(), &op, &BTreeMap::new()).unwrap_err();
+        assert_eq!(
+            error.0,
+            "No merge, rebase, cherry-pick, or revert is in progress"
+        );
+    }
+}
+
+#[cfg(unix)]
+fn during_git_transfer(op: GitOp, check: impl FnOnce(&Path)) {
+    let dir = repo();
+    let root = dir.path();
+    git(root, &["branch", "feature"]);
+    git(root, &["remote", "add", "origin", "."]);
+    git(root, &["config", "branch.main.remote", "origin"]);
+    git(root, &["config", "branch.main.merge", "refs/heads/main"]);
+    git(
+        root,
+        &["config", "remote.origin.uploadpack", "sh .git/slow-upload"],
+    );
+    write(
+        root,
+        ".git/slow-upload",
+        r#"
+        echo started > .git/started
+        i=0
+        while [ ! -f .git/release ]; do
+            i=$((i+1))
+            [ "$i" -lt 200 ] || exit 1
+            sleep 0.05
+        done
+        exec git upload-pack "$@"
+    "#,
+    );
+    std::thread::scope(|scope| {
+        let transfer = scope.spawn(|| ws::run_with_env(root, &op, &BTreeMap::new()));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !root.join(".git/started").exists() {
+            assert!(!transfer.is_finished() && Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        check(root);
+        assert!(!transfer.is_finished());
+        write(root, ".git/release", "ready");
+        transfer.join().unwrap().unwrap();
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn git_checkout_refuses_while_pull_holds_the_same_checkout_lock() {
+    during_git_transfer(GitOp::Pull { ff_only: true }, |root| {
+        for create in [false, true] {
+            assert_checkout_refused(&root.join("src"), create, "另一个 Git 操作正在进行");
+        }
+        let op = GitOp::CheckoutCommit {
+            hash: oid(root, "HEAD"),
+        };
+        let error = ws::run_with_env(&root.join("src"), &op, &BTreeMap::new()).unwrap_err();
+        assert!(error.0.contains("另一个 Git 操作正在进行"));
+        let other = root.join("other");
+        git(root, &["worktree", "add", "-b", "other", "other"]);
+        checkout(&other, false).unwrap();
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn git_checkout_succeeds_during_fetch() {
+    during_git_transfer(GitOp::Fetch, |root| {
+        checkout(root, false).unwrap();
+        assert_eq!(git(root, &["branch", "--show-current"]).trim(), "feature");
+    });
+}
+
+#[test]
+fn git_checkout_commit_checks_worktree_and_sessions_before_detaching() {
+    let dir = repo();
+    let root = dir.path();
+    let hash = oid(root, "HEAD");
+    git(root, &["commit", "--allow-empty", "-m", "second"]);
+    let before = oid(root, "HEAD");
+    let op = GitOp::CheckoutCommit { hash: hash.clone() };
+    let env = BTreeMap::new();
+    write(root, "a.txt", "changed\n");
+    let error = ws::run_with_env(root, &op, &env).unwrap_err();
+    assert!(error.0.contains("未提交改动，第一个是 a.txt"));
+    git(root, &["restore", "a.txt"]);
+    let error = ws::run_with_checkout_check(&root.join("src"), &op, &env, |checkout| {
+        assert_eq!(checkout, root.canonicalize().unwrap());
+        Err(ws::Error("有会话正在运行".into()))
+    })
+    .unwrap_err();
+    assert_eq!(error.0, "有会话正在运行");
+    assert_eq!(oid(root, "HEAD"), before);
+    ws::run_with_env(root, &op, &env).unwrap();
+    assert_eq!(oid(root, "HEAD"), hash);
+    assert!(git(root, &["branch", "--show-current"]).is_empty());
+}
+
+#[test]
+fn git_create_branch_at_commit_does_not_switch_or_overwrite() {
+    let dir = repo();
+    let root = dir.path();
+    let hash = oid(root, "HEAD");
+    git(root, &["commit", "--allow-empty", "-m", "second"]);
+    let before = oid(root, "HEAD");
+    let create = |name: &str| {
+        ws::run_with_env(
+            root,
+            &GitOp::CreateBranch {
+                name: name.into(),
+                hash: hash.clone(),
+            },
+            &BTreeMap::new(),
+        )
+    };
+    create("topic-x").unwrap();
+    assert_eq!(oid(root, "topic-x"), hash);
+    assert_eq!(create("topic-x").unwrap_err().0, "分支 topic-x 已存在");
+    for name in ["bad name", "-bad", "topic..x"] {
+        assert_eq!(create(name).unwrap_err().0, "分支名不合法");
+    }
+    assert_eq!(git(root, &["branch", "--show-current"]).trim(), "main");
+    assert_eq!(oid(root, "HEAD"), before);
+}
+
+fn oid(root: &Path, rev: &str) -> String {
+    git(root, &["rev-parse", rev]).trim().into()
+}
+
+fn commit_actions(hash: &str) -> [GitOp; 2] {
+    [
+        GitOp::CherryPick { hash: hash.into() },
+        GitOp::Revert { hash: hash.into() },
+    ]
+}
+
+#[test]
+fn git_cherry_pick_and_revert_commit_and_leave_no_state_on_empty_retries() {
+    let dir = repo();
+    let root = dir.path();
+    git(root, &["switch", "-c", "feature"]);
+    write(root, "a.txt", "feature\n");
+    git(root, &["commit", "-am", "feature change"]);
+    let hash = oid(root, "HEAD");
+    git(root, &["switch", "main"]);
+    git(root, &["commit", "--allow-empty", "-m", "main"]);
+    let env = BTreeMap::new();
+    let [pick, revert] = commit_actions(&hash);
+    for (op, text, subject) in [
+        (pick, "feature\n", "feature change"),
+        (revert, "one\ntwo\n", "Revert \"feature change\""),
+    ] {
+        let before = oid(root, "HEAD");
+        ws::run_with_env(root, &op, &env).unwrap();
+        assert_eq!(oid(root, "HEAD^"), before);
+        assert_ne!(oid(root, "HEAD"), hash);
+        assert_eq!(git(root, &["log", "-1", "--format=%s"]).trim(), subject);
+        assert_eq!(git(root, &["show", "HEAD:a.txt"]), text);
+        let applied = oid(root, "HEAD");
+        write(root, "src/lib.rs", "unrelated\n");
+        let error = ws::run_with_env(root, &op, &env).unwrap_err();
+        assert_eq!(error.0, "该提交的改动已在当前分支上");
+        assert_eq!(oid(root, "HEAD"), applied);
+        assert_eq!(git_status(root).operation, None);
+        assert!(!root.join(".git/CHERRY_PICK_HEAD").exists());
+        assert!(!root.join(".git/REVERT_HEAD").exists());
+        assert_eq!(
+            std::fs::read_to_string(root.join("src/lib.rs")).unwrap(),
+            "unrelated\n"
+        );
+        git(root, &["restore", "src/lib.rs"]);
+    }
+}
+
+#[test]
+fn git_cherry_pick_and_revert_preserve_conflicts_for_abort() {
+    let dir = diverged_repo();
+    let root = dir.path();
+    let before = oid(root, "HEAD");
+    let [pick, revert] = commit_actions(&oid(root, "feature"));
+    let env = BTreeMap::new();
+    for (op, expected) in [
+        (pick, GitOperation::CherryPick),
+        (revert, GitOperation::Revert),
+    ] {
+        let error = ws::run_with_env(root, &op, &env).unwrap_err();
+        assert!(error.0.contains("冲突"), "{error:?}");
+        let status = git_status(root);
+        assert_eq!(status.operation, Some(expected));
+        assert_eq!(status.conflicts, ["a.txt"]);
+        ws::run_with_env(root, &GitOp::Abort, &env).unwrap();
+        assert_eq!(oid(root, "HEAD"), before);
+        assert_eq!(git_status(root).operation, None);
+    }
+}
+
+#[test]
+fn git_commit_actions_refuse_operations_in_progress_and_merge_commits() {
+    let (dir, before) = conflicted_repo("merge");
+    let root = dir.path();
+    let env = BTreeMap::new();
+    let hash = oid(root, "feature");
+    let [pick, revert] = commit_actions(&hash);
+    for op in [pick, revert, GitOp::CheckoutCommit { hash }] {
+        let error = ws::run_with_env(root, &op, &env).unwrap_err();
+        assert!(error.0.contains("合并正在进行"));
+    }
+    assert_eq!(git(root, &["rev-parse", "HEAD"]), before);
+    write(root, "a.txt", "resolved\n");
+    git(root, &["commit", "-am", "merge"]);
+    let merge = oid(root, "HEAD");
+    for op in commit_actions(&merge) {
+        let error = ws::run_with_env(root, &op, &env).unwrap_err();
+        assert_eq!(error.0, "不支持合并提交");
+        assert_eq!(oid(root, "HEAD"), merge);
+    }
+}
+
+fn merged_repo() -> tempfile::TempDir {
+    let dir = repo();
+    let root = dir.path();
+    git(root, &["switch", "-c", "merged"]);
+    write(root, "a.txt", "one\nthree\nfour\n");
+    git(root, &["commit", "-am", "edit"]);
+    git(root, &["switch", "main"]);
+    write(root, "main.txt", "main\n");
+    git(root, &["add", "."]);
+    git(root, &["commit", "-m", "main"]);
+    git(root, &["merge", "--no-ff", "merged", "-m", "merge"]);
+    dir
+}
+
+#[test]
+fn git_commit_files_use_first_parent_including_merges_and_empty_tree_for_root() {
+    let dir = merged_repo();
+    let root = dir.path();
+    let files = |rev| ws::commit_files_with_env(root, &oid(root, rev), &BTreeMap::new()).unwrap();
+    let edit = CommitFile {
+        path: "a.txt".into(),
+        status: GitFileStatus::Modified,
+        added: 2,
+        removed: 1,
+    };
+    for rev in ["merged", "main"] {
+        assert_eq!(files(rev), std::slice::from_ref(&edit));
+    }
+    let initial = files("main~2");
+    assert_eq!(
+        initial
+            .iter()
+            .map(|f| (f.path.as_str(), f.added))
+            .collect::<Vec<_>>(),
+        [(".gitignore", 1), ("a.txt", 2), ("src/lib.rs", 1)]
+    );
+    assert!(
+        initial
+            .iter()
+            .all(|f| f.status == GitFileStatus::Added && f.removed == 0)
+    );
+}
+
+#[test]
+fn git_graph_matches_topological_log_and_decorates_only_visible_refs() {
+    let dir = merged_repo();
+    let root = dir.path();
+    git(root, &["switch", "-c", "feature", "main^"]);
+    let message = "feature, 新功能\n\nbody\nline\u{1e}break\u{1f}here";
+    git(root, &["commit", "--allow-empty", "-m", message]);
+    git(root, &["switch", "--detach", "main"]);
+    git(root, &["commit", "--allow-empty", "-m", "remote"]);
+    git(root, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    git(root, &["commit", "--allow-empty", "-m", "tag only"]);
+    git(root, &["tag", "-a", "v1", "-m", "annotated"]);
+    git(root, &["tag", "light,tag", "merged"]);
+    git(root, &["commit", "--allow-empty", "-m", "checkpoint only"]);
+    git(root, &["update-ref", "refs/tiechui/checkpoints/x", "HEAD"]);
+    git(root, &["switch", "main"]);
+    write(root, "a.txt", "stash only\n");
+    git(root, &["stash", "push"]);
+
+    let graph = ws::graph_with_env(root, 200, None, &BTreeMap::new()).unwrap();
+    let rows: Vec<_> = graph
+        .commits
+        .iter()
+        .map(|c| format!("{} {}", c.hash, c.parents.join(" ")))
+        .collect();
+    let log = git(
+        root,
+        &[
+            "log",
+            "--branches",
+            "--remotes",
+            "--tags",
+            "HEAD",
+            "--topo-order",
+            "--format=%H %P",
+        ],
+    );
+    assert_eq!(rows, log.lines().collect::<Vec<_>>());
+    let commit = |rev| {
+        let hash = oid(root, rev);
+        graph.commits.iter().find(|c| c.hash == hash).unwrap()
+    };
+    let mut refs = Vec::new();
+    for c in &graph.commits {
+        for r in &c.refs {
+            refs.push((c.hash.clone(), r.kind, r.name.as_str()));
+        }
+    }
+    use GraphRefKind::*;
+    assert_eq!(refs.len(), 7);
+    for (rev, kind, name) in [
+        ("HEAD", Head, "HEAD"),
+        ("main", Branch, "main"),
+        ("feature", Branch, "feature"),
+        ("merged", Branch, "merged"),
+        ("origin/main", Remote, "origin/main"),
+        ("v1^{}", Tag, "v1"),
+        ("merged", Tag, "light,tag"),
+    ] {
+        assert!(refs.contains(&(oid(root, rev), kind, name)), "{refs:?}");
+    }
+    let feature = commit("feature");
+    assert_eq!(feature.body, format!("{message}\n"));
+    assert_eq!(feature.subject, "feature, 新功能");
+    assert_eq!(feature.author, "Test");
+    assert_eq!(feature.email, "test@example.com");
+    let at = git(root, &["show", "-s", "--format=%ct", "feature"]);
+    assert_eq!(feature.at, at.trim().parse::<u64>().unwrap() * 1000);
+    assert_eq!(commit("main").parents.len(), 2);
+}
+
+#[test]
+fn git_graph_pages_match_one_read_and_expire_when_a_branch_moves() {
+    let dir = merged_repo();
+    let root = dir.path();
+    for i in 0..6 {
+        git(
+            root,
+            &["commit", "--allow-empty", "-m", &format!("commit {i}")],
+        );
+    }
+    let env = BTreeMap::new();
+    let all = ws::graph_with_env(root, 200, None, &env).unwrap();
+    assert_eq!(all.commits.len(), 10);
+    let mut commits = Vec::new();
+    let mut cursor = None;
+    for n in [3, 3, 3, 1] {
+        let page = ws::graph_with_env(root, 3, cursor.as_deref(), &env).unwrap();
+        assert!(!page.stale);
+        assert_eq!(page.commits.len(), n);
+        assert_eq!(page.has_more, n == 3);
+        assert_eq!(page.cursor.is_some(), page.has_more);
+        commits.extend(page.commits);
+        cursor = page.cursor;
+    }
+    assert_eq!(commits, all.commits);
+    let first = ws::graph_with_env(root, 3, None, &env).unwrap();
+    git(root, &["branch", "-f", "merged", "HEAD^"]);
+    let stale = ws::graph_with_env(root, 3, first.cursor.as_deref(), &env).unwrap();
+    assert!(stale.stale && stale.commits.is_empty());
+    assert!(!stale.has_more && stale.cursor.is_none());
+}
+
+#[test]
+fn git_graph_empty_repository_has_no_next_page() {
+    let dir = tempfile::tempdir().unwrap();
+    git(dir.path(), &["init", "-q", "-b", "main"]);
+    let page = ws::graph_with_env(dir.path(), 200, None, &BTreeMap::new()).unwrap();
+    assert!(page.commits.is_empty() && !page.has_more && !page.stale);
+    assert!(page.cursor.is_none());
+}
+
+#[test]
+fn git_graph_tracks_detached_head_but_ignores_hidden_ref_updates() {
+    let dir = repo();
+    let root = dir.path();
+    git(root, &["branch", "feature"]);
+    git(root, &["switch", "--detach"]);
+    git(root, &["commit", "--allow-empty", "-m", "detached"]);
+    let env = BTreeMap::new();
+    let page = ws::graph_with_env(root, 1, None, &env).unwrap();
+    assert_eq!(page.commits[0].hash, oid(root, "HEAD"));
+    assert_eq!(
+        page.commits[0].refs,
+        [GraphRef {
+            kind: GraphRefKind::Head,
+            name: "HEAD".into()
+        }]
+    );
+    let cursor = page.cursor.as_deref().unwrap();
+    git(root, &["update-ref", "refs/tiechui/checkpoints/x", "HEAD"]);
+    let last = ws::graph_with_env(root, 1, Some(cursor), &env).unwrap();
+    assert!(!last.stale && !last.has_more);
+    assert_eq!(last.commits[0].hash, oid(root, "main"));
+    git(root, &["tag", "saved"]);
+    let tagged = ws::graph_with_env(root, 1, None, &env).unwrap();
+    assert_ne!(tagged.cursor, page.cursor);
+    checkout(root, false).unwrap();
+    let stale = ws::graph_with_env(root, 1, tagged.cursor.as_deref(), &env).unwrap();
+    assert!(stale.stale && stale.commits.is_empty());
+}
+
 #[test]
 fn history_compare_and_show() {
     let dir = repo();
@@ -377,7 +1057,6 @@ fn history_compare_and_show() {
     );
     let branches = ws::branches_with_env(root, &env).unwrap();
     assert_eq!(branches.local, ["feature", "main"]);
-    assert!(ws::run_with_env(root, &GitOp::Abort, &env).is_err());
 }
 
 #[test]
