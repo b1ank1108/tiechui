@@ -364,6 +364,8 @@ export type CommandKind = "command" | "skill";
 
 export type CommitFile = { path: string, status: GitFileStatus, added: number, removed: number, };
 
+export type CommitFilesParams = { root: string, hash: string, };
+
 export type CommitMessageParams = { root: string, 
 /**
  * Client-chosen token for `git/cancel_commit_message`.
@@ -533,6 +535,28 @@ head: string | null, upstream: string | null, ahead: number, behind: number, ope
  * Unmerged paths.
  */
 conflicts: Array<string>, };
+
+export type GraphCommit = { hash: string, parents: Array<string>, subject: string, 
+/**
+ * Full commit message, including the subject.
+ */
+body: string, author: string, email: string, 
+/**
+ * Unix milliseconds.
+ */
+at: number, refs: Array<GraphRef>, };
+
+export type GraphParams = { root: string, limit: number, cursor?: string, };
+
+export type GraphRef = { kind: GraphRefKind, name: string, };
+
+export type GraphRefKind = "head" | "branch" | "remote" | "tag";
+
+export type GraphResult = { commits: Array<GraphCommit>, has_more: boolean, cursor: string | null, 
+/**
+ * The refs changed since the previous page. Restart without a cursor.
+ */
+stale: boolean, };
 
 export type HandoffStrategy = "full_thread_summary" | "delta_since_target_last_seen";
 

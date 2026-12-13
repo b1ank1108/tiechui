@@ -246,6 +246,9 @@ pub fn run(root: &Path, check: bool) -> Result<()> {
         d.visit::<workspace::Comparison>();
         d.visit::<workspace::LogParams>();
         d.visit::<workspace::GitCommit>();
+        d.visit::<workspace::GraphParams>();
+        d.visit::<workspace::GraphResult>();
+        d.visit::<workspace::CommitFilesParams>();
         d.visit::<workspace::ShowParams>();
         d.visit::<workspace::Branches>();
         d.visit::<workspace::PullRequest>();
