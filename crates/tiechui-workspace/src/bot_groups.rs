@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
@@ -439,16 +440,52 @@ pub fn is_silent_reply(text: &str) -> bool {
     trimmed == "NO_REPLY" || trimmed == "[[SILENT]]"
 }
 
-pub fn mask_non_mention_bytes(text: &str) -> Vec<bool> {
-    let mut masked = vec![false; text.len()];
-    if !text.contains('@') {
-        return masked;
+fn scan_pasted_text(text: &str, mut on_envelope: impl FnMut(Range<usize>)) -> usize {
+    static OPEN: OnceLock<Regex> = OnceLock::new();
+    let open = OPEN.get_or_init(|| {
+        Regex::new(r#"<(pasted-text(?:-[0-9]+)?) label="[^"]*">\n"#)
+            .unwrap_or_else(|_| unreachable!())
+    });
+    let mut cursor = 0;
+    let mut body_start = 0;
+    while let Some(captures) = open.captures_at(text, cursor) {
+        let opening = captures.get(0).unwrap_or_else(|| unreachable!());
+        cursor = opening.end();
+        let close = format!("\n</{}>", &captures[1]);
+        let Some(offset) = text[cursor..].find(&close) else {
+            continue;
+        };
+        cursor += offset + close.len();
+        on_envelope(opening.start()..cursor);
+        if opening.start() == 0
+            || (body_start > 0 && text[body_start..opening.start()].trim().is_empty())
+        {
+            body_start = cursor;
+        }
     }
-    mark_markdown_code_and_quotes(text, &mut masked);
-    mark_regex_matches(quoted_history_regex(), text, &mut masked);
-    mark_regex_matches(quoted_string_regex(), text, &mut masked);
-    mark_regex_matches(file_path_mention_regex(), text, &mut masked);
-    masked
+    body_start
+}
+
+pub fn bot_group_message_body(text: &str) -> &str {
+    &text[scan_pasted_text(text, |_| {})..]
+}
+
+fn mention_mask(text: &str) -> (Vec<bool>, usize) {
+    let mut masked = vec![false; text.len()];
+    let start = scan_pasted_text(text, |range| masked[range].fill(true));
+    let body = &text[start..];
+    if body.contains('@') {
+        let mask = &mut masked[start..];
+        mark_markdown_code_and_quotes(body, mask);
+        mark_regex_matches(quoted_history_regex(), body, mask);
+        mark_regex_matches(quoted_string_regex(), body, mask);
+        mark_regex_matches(file_path_mention_regex(), body, mask);
+    }
+    (masked, start)
+}
+
+pub fn mask_non_mention_bytes(text: &str) -> Vec<bool> {
+    mention_mask(text).0
 }
 
 pub fn scan_mention_spans(
@@ -457,11 +494,7 @@ pub fn scan_mention_spans(
     allow_all: bool,
     exclude_bot_id: Option<&str>,
 ) -> Vec<BotGroupMentionSpan> {
-    if !text.contains('@') {
-        return Vec::new();
-    }
-    let masked = mask_non_mention_bytes(text);
-    let mentions = scan_mentions(text, &masked, members, allow_all);
+    let mentions = scan_mentions(text, members, allow_all);
     scanned_mentions_to_utf16_spans(text, mentions, exclude_bot_id)
 }
 
@@ -544,8 +577,7 @@ pub fn resolve_user_audience(
     members: &[BotGroupNamedMember],
     is_paused: impl Fn(&str) -> bool,
 ) -> BotGroupAudiencePreview {
-    let masked = mask_non_mention_bytes(text);
-    let mentions = scan_mentions(text, &masked, members, true);
+    let mentions = scan_mentions(text, members, true);
     let mut targets = Vec::new();
     let mut invalid = Vec::new();
     let mut everyone = false;
@@ -596,8 +628,7 @@ pub fn resolve_reply_handoffs(
     speaker_bot_id: &str,
     members: &[BotGroupNamedMember],
 ) -> Vec<ReplyHandoffTarget> {
-    let masked = mask_non_mention_bytes(reply_text);
-    let mentions = scan_mentions(reply_text, &masked, members, false);
+    let mentions = scan_mentions(reply_text, members, false);
     let mut out: Vec<ReplyHandoffTarget> = Vec::new();
     for mention in mentions {
         if let ScannedMentionKind::Member(bot_id) = mention.kind
@@ -880,16 +911,20 @@ struct ScannedMention {
 
 fn scan_mentions(
     text: &str,
-    masked: &[bool],
     members: &[BotGroupNamedMember],
     allow_all: bool,
 ) -> Vec<ScannedMention> {
+    if !text.contains('@') {
+        return Vec::new();
+    }
+    let (masked, body_start) = mention_mask(text);
     let mut out: Vec<ScannedMention> = Vec::new();
     let mut prev_ch: Option<char> = None;
-    let mut leading_end = allow_all.then_some(0);
-    for (byte_idx, ch) in text.char_indices() {
+    let mut leading_end = allow_all.then_some(body_start);
+    for (offset, ch) in text[body_start..].char_indices() {
+        let byte_idx = body_start + offset;
         let is_start = ch == '@'
-            && !masked.get(byte_idx).copied().unwrap_or(false)
+            && !masked[byte_idx]
             && out.last().is_none_or(|last| byte_idx >= last.end_byte)
             && is_valid_mention_prefix(prev_ch);
         prev_ch = Some(ch);
@@ -898,10 +933,11 @@ fn scan_mentions(
         }
         let leading = leading_end.is_some_and(|end| {
             text[end..byte_idx].chars().all(|ch| {
-                ch.is_whitespace() || (end != 0 && matches!(ch, ',' | '，' | '、' | ':' | '：'))
+                ch.is_whitespace()
+                    || (end != body_start && matches!(ch, ',' | '，' | '、' | ':' | '：'))
             })
         });
-        let matched = match_mention_at(text, masked, byte_idx, members, allow_all)
+        let matched = match_mention_at(text, &masked, byte_idx, members, allow_all)
             .or_else(|| leading.then(|| unknown_mention_at(text, byte_idx)));
         if let Some(matched) = matched {
             leading_end = leading.then_some(matched.end_byte);

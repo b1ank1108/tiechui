@@ -33,10 +33,11 @@ use tiechui_session::SessionStore;
 #[cfg(feature = "workspace")]
 use tiechui_workspace::{
     BotError, BotErrorKind, BotGroupNamedMember, BotGroupRegistry, BotResult,
-    MemberTurnPromptInput, append_group_message_snapshot, build_member_turn_prompt,
-    compute_message_mention_spans, compute_turn_mention_spans, ensure_unique_group_name,
-    freeze_member_turns_in_room, is_silent_reply, read_group_room_messages, read_group_room_page,
-    resolve_reply_handoffs, resolve_updated_reply_mode, resolve_user_audience,
+    MemberTurnPromptInput, append_group_message_snapshot, bot_group_message_body,
+    build_member_turn_prompt, compute_message_mention_spans, compute_turn_mention_spans,
+    ensure_unique_group_name, freeze_member_turns_in_room, is_silent_reply,
+    read_group_room_messages, read_group_room_page, resolve_reply_handoffs,
+    resolve_updated_reply_mode, resolve_user_audience,
 };
 #[cfg(feature = "workspace")]
 use tokio::sync::mpsc;
@@ -1064,13 +1065,16 @@ fn extract_input_text(content: &[InputContent]) -> (String, bool) {
 
 #[cfg(feature = "workspace")]
 fn summarize_latest_text(text: &str, has_image: bool) -> String {
-    let one_line = text
+    let body = bot_group_message_body(text);
+    let one_line = body
         .lines()
         .map(str::trim)
         .find(|l| !l.is_empty())
         .unwrap_or("");
     if one_line.is_empty() {
-        return if has_image {
+        return if body.len() != text.len() {
+            "[粘贴文本]".into()
+        } else if has_image {
             "[图片]".into()
         } else {
             String::new()
