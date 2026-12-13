@@ -387,7 +387,7 @@ fn git_checkout_unborn_head_only_allows_creating_a_branch() {
     assert_eq!(git(root, &["branch", "--show-current"]).trim(), "new");
 }
 
-fn git_checkout_during_conflict(op: &str, reason: &str) {
+fn conflicted_repo(op: &str) -> (tempfile::TempDir, String) {
     let dir = repo();
     let root = dir.path();
     git(root, &["switch", "-c", "feature"]);
@@ -396,6 +396,7 @@ fn git_checkout_during_conflict(op: &str, reason: &str) {
     git(root, &["switch", "main"]);
     write(root, "a.txt", "main\n");
     git(root, &["commit", "-am", "main"]);
+    let before = git(root, &["rev-parse", "HEAD"]);
     let output = Command::new("git")
         .current_dir(root)
         .args([op, "feature"])
@@ -403,6 +404,12 @@ fn git_checkout_during_conflict(op: &str, reason: &str) {
         .unwrap();
     assert!(!output.status.success(), "{output:?}");
     assert!(git(root, &["status", "--porcelain"]).contains("UU a.txt"));
+    (dir, before)
+}
+
+fn git_checkout_during_conflict(op: &str, reason: &str) {
+    let (dir, _) = conflicted_repo(op);
+    let root = dir.path();
     let head = git(root, &["rev-parse", "HEAD"]);
     assert_checkout_refused(root, false, reason);
     assert_checkout_refused(root, true, reason);
@@ -411,22 +418,143 @@ fn git_checkout_during_conflict(op: &str, reason: &str) {
 
 #[test]
 fn git_checkout_refuses_merge() {
-    git_checkout_during_conflict("merge", "合并正在进行");
+    git_checkout_during_conflict("merge", "合并正在进行，无法切换分支");
 }
 
 #[test]
 fn git_checkout_refuses_rebase() {
-    git_checkout_during_conflict("rebase", "变基正在进行");
+    git_checkout_during_conflict("rebase", "变基正在进行，无法切换分支");
 }
 
 #[test]
 fn git_checkout_refuses_cherry_pick() {
-    git_checkout_during_conflict("cherry-pick", "cherry-pick 正在进行");
+    git_checkout_during_conflict("cherry-pick", "cherry-pick 正在进行，无法切换分支");
 }
 
 #[test]
 fn git_checkout_refuses_revert() {
-    git_checkout_during_conflict("revert", "revert 正在进行");
+    git_checkout_during_conflict("revert", "revert 正在进行，无法切换分支");
+}
+
+fn git_status(root: &Path) -> GitStatus {
+    ws::status_with_env(root, &BTreeMap::new())
+        .unwrap()
+        .unwrap()
+}
+
+fn continue_conflict(op: &str, expected: GitOperation, markers: &[&str]) {
+    let (dir, _) = conflicted_repo(op);
+    let root = dir.path();
+    let marker_exists = || {
+        markers
+            .iter()
+            .any(|name| root.join(".git").join(name).exists())
+    };
+    assert!(marker_exists());
+    let status = git_status(root);
+    assert_eq!(status.conflicts, ["a.txt"]);
+    assert_eq!(status.operation, Some(expected));
+    assert_eq!(
+        serde_json::to_value(status.operation).unwrap(),
+        op.replace('-', "_")
+    );
+
+    let head = git(root, &["rev-parse", "HEAD"]);
+    write(root, "a.txt", "resolved\n");
+    let env = BTreeMap::new();
+    ws::run_with_env(
+        root,
+        &GitOp::Stage {
+            paths: vec!["a.txt".into()],
+        },
+        &env,
+    )
+    .unwrap();
+    let staged = git_status(root);
+    assert!(staged.conflicts.is_empty());
+    assert_eq!(staged.operation, status.operation);
+    ws::run_with_env(root, &GitOp::Continue, &env).unwrap();
+    assert_eq!(git(root, &["rev-parse", "HEAD^"]), head);
+    assert_eq!(git(root, &["show", "HEAD:a.txt"]), "resolved\n");
+    assert!(!marker_exists());
+    assert_eq!(git_status(root).operation, None);
+}
+
+#[test]
+fn git_continue_cherry_pick() {
+    continue_conflict(
+        "cherry-pick",
+        GitOperation::CherryPick,
+        &["CHERRY_PICK_HEAD"],
+    );
+}
+
+#[test]
+fn git_continue_revert() {
+    continue_conflict("revert", GitOperation::Revert, &["REVERT_HEAD"]);
+}
+
+#[test]
+fn git_continue_merge() {
+    continue_conflict("merge", GitOperation::Merge, &["MERGE_HEAD"]);
+}
+
+#[test]
+fn git_continue_rebase() {
+    continue_conflict(
+        "rebase",
+        GitOperation::Rebase,
+        &["rebase-merge", "rebase-apply"],
+    );
+}
+
+#[test]
+fn git_rebase_takes_precedence_over_cherry_pick() {
+    let (dir, before) = conflicted_repo("rebase");
+    let root = dir.path();
+    write(root, ".git/CHERRY_PICK_HEAD", &before);
+    assert_eq!(git_status(root).operation, Some(GitOperation::Rebase));
+}
+
+fn abort_conflict(op: &str) {
+    let (dir, before) = conflicted_repo(op);
+    let root = dir.path();
+    ws::run_with_env(root, &GitOp::Abort, &BTreeMap::new()).unwrap();
+    assert_eq!(git(root, &["rev-parse", "HEAD"]), before);
+    assert!(git(root, &["status", "--porcelain"]).is_empty());
+    assert_eq!(git_status(root).operation, None);
+}
+
+#[test]
+fn git_abort_cherry_pick() {
+    abort_conflict("cherry-pick");
+}
+
+#[test]
+fn git_abort_revert() {
+    abort_conflict("revert");
+}
+
+#[test]
+fn git_abort_merge() {
+    abort_conflict("merge");
+}
+
+#[test]
+fn git_abort_rebase() {
+    abort_conflict("rebase");
+}
+
+#[test]
+fn git_continue_and_abort_require_an_operation() {
+    let dir = repo();
+    for op in [GitOp::Continue, GitOp::Abort] {
+        let error = ws::run_with_env(dir.path(), &op, &BTreeMap::new()).unwrap_err();
+        assert_eq!(
+            error.0,
+            "No merge, rebase, cherry-pick, or revert is in progress"
+        );
+    }
 }
 
 #[cfg(unix)]
@@ -564,7 +692,6 @@ fn history_compare_and_show() {
     );
     let branches = ws::branches_with_env(root, &env).unwrap();
     assert_eq!(branches.local, ["feature", "main"]);
-    assert!(ws::run_with_env(root, &GitOp::Abort, &env).is_err());
 }
 
 #[test]

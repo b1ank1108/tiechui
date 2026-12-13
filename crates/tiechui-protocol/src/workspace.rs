@@ -259,6 +259,8 @@ pub struct GitChange {
 pub enum GitOperation {
     Merge,
     Rebase,
+    CherryPick,
+    Revert,
 }
 
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
@@ -390,9 +392,9 @@ pub enum GitOp {
     Rebase {
         onto: String,
     },
-    /// Aborts the merge or rebase in progress.
+    /// Aborts the merge, rebase, cherry-pick, or revert in progress.
     Abort,
-    /// Continues the merge or rebase in progress.
+    /// Continues the merge, rebase, cherry-pick, or revert in progress.
     Continue,
     Checkout {
         branch: String,
