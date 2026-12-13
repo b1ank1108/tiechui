@@ -81,6 +81,8 @@ pub fn run(root: &Path, check: bool) -> Result<()> {
         d.visit::<app::BotGroupSendParams>();
         d.visit::<app::BotGroupSendResult>();
         d.visit::<app::BotGroupStopParams>();
+        d.visit::<app::BotGroupContinueParams>();
+        d.visit::<app::BotGroupContinueResult>();
         d.visit::<app::BotGroupDeleteParams>();
         d.visit::<app::BotGroupDeleteResult>();
         d.visit::<app::BotGroupsChanged>();

@@ -79,7 +79,8 @@ pub use worktree::{
     create_worktree_with_env, create_worktree_with_options, ensure_worktree_checkout,
     list_worktrees_with_env, managed_worktree_with_env, project_worktree_paths,
     prune_orphan_worktree_records, release_all_bot_worktrees, release_worktree_bot_owner,
-    remove_worktree_with_env, session_worktree, update_worktree_coordinator, worktree_project_root,
+    remove_worktree_with_env, session_worktree, session_worktree_with_origin,
+    update_worktree_coordinator, worktree_project_root,
 };
 pub use worktree_cleanup::{
     LiveWorktreeSession, WorktreeCleanupPolicy, cleanup_worktrees, cleanup_worktrees_with_env,

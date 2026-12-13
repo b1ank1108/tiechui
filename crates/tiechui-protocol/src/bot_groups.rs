@@ -313,6 +313,7 @@ fn validate_group_threads(threads: &[BotGroupDiskThread]) -> Result<(), String> 
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum BotGroupAuthor {
     User,
+    System,
     Bot {
         bot_id: String,
         bot_name: String,
@@ -326,6 +327,7 @@ pub enum BotGroupAuthor {
 #[serde(rename_all = "snake_case")]
 pub enum BotGroupTurnStatus {
     Queued,
+    Held,
     Running,
     Waiting,
     Completed,
@@ -391,6 +393,8 @@ pub struct BotGroupTurn {
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct BotGroupHandoffSource {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mention_offset: Option<usize>,
     pub bot_id: String,
     pub bot_name: String,
     pub target_bot_id: String,
@@ -413,6 +417,89 @@ pub struct BotGroupItemEvent {
     pub item_id: String,
     pub number: u64,
     pub kind: BotGroupItemEventKind,
+}
+
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BotGroupPeerRequestKind {
+    Ask,
+    Handoff,
+}
+
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BotGroupPeerRequestStatus {
+    Open,
+    Answered,
+    Done,
+    Blocked,
+    Unanswered,
+    Canceled,
+}
+
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BotGroupPeerRequest {
+    pub id: String,
+    pub kind: BotGroupPeerRequestKind,
+    pub from_bot_id: String,
+    pub from_bot_name: String,
+    pub to_bot_id: String,
+    pub to_bot_name: String,
+    pub status: BotGroupPeerRequestStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub late: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub worktree_session_ids: Vec<ThreadId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivered_in: Option<String>,
+    pub updated_at: u64,
+}
+
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BotGroupWorktreeEvent {
+    Completed,
+    Waiting,
+}
+
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BotGroupBudgetState {
+    Paused,
+    Continued,
+    Stopped,
+}
+
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum BotGroupNotice {
+    PeerResults {
+        bot_id: String,
+        bot_name: String,
+        request_ids: Vec<String>,
+    },
+    Worktree {
+        bot_id: String,
+        bot_name: String,
+        worker_session_id: ThreadId,
+        branch: String,
+        event: BotGroupWorktreeEvent,
+        status: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+    },
+    BudgetPaused {
+        limit: u32,
+        state: BotGroupBudgetState,
+    },
 }
 
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
@@ -441,6 +528,10 @@ pub struct BotGroupMessage {
     pub mention_spans: Vec<BotGroupMentionSpan>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item_event: Option<BotGroupItemEvent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_request: Option<BotGroupPeerRequest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<BotGroupNotice>,
 }
 
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
@@ -611,6 +702,22 @@ pub struct BotGroupStopParams {
     pub thread_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bot_id: Option<String>,
+}
+
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BotGroupContinueParams {
+    pub group_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    pub root_message_id: String,
+}
+
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BotGroupContinueResult {
+    pub group: BotGroupRecord,
+    pub resumed: u32,
 }
 
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
@@ -802,7 +909,10 @@ mod tests {
             root_message_id: Some("gm-0".into()),
             root_seq: Some(1),
             item_event: None,
+            peer_request: None,
+            notice: None,
             handoff_from: Some(BotGroupHandoffSource {
+                mention_offset: None,
                 bot_id: "b-2".into(),
                 bot_name: "审计员".into(),
                 target_bot_id: "b-1".into(),

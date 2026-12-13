@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tiechui_protocol::ThreadId;
 use tiechui_protocol::app::SessionWorktree;
+use tiechui_protocol::bot_items::BotItemGroupOrigin;
 use tiechui_protocol::workspace::{PostCreateResult, WorktreeEntry, WorktreeRemoveResult};
 
 use crate::ports::{clean_path, resolve_existing_prefix};
@@ -38,6 +39,7 @@ pub(crate) struct Record {
     pub(crate) post_create: PostCreateResult,
     pub(crate) owner_bot_id: Option<String>,
     pub(crate) coordinator_session_id: Option<ThreadId>,
+    group_origin: Option<BotItemGroupOrigin>,
 }
 
 impl Record {
@@ -52,6 +54,9 @@ impl Record {
             "post_create": self.post_create,
         });
         if let Some(map) = obj.as_object_mut() {
+            if let Some(origin) = &self.group_origin {
+                map.insert("group_origin".into(), json!(origin));
+            }
             if let Some(owner_bot_id) = &self.owner_bot_id {
                 map.insert("owner_bot_id".into(), Value::String(owner_bot_id.clone()));
             }
@@ -84,6 +89,9 @@ impl Record {
             post_create,
             owner_bot_id,
             coordinator_session_id,
+            group_origin: value
+                .get("group_origin")
+                .and_then(|o| serde_json::from_value(o.clone()).ok()),
         })
     }
 
@@ -117,6 +125,7 @@ pub fn create_worktree_with_env(
 struct BotOwner {
     bot_id: String,
     coordinator_session_id: ThreadId,
+    group_origin: Option<BotItemGroupOrigin>,
 }
 
 pub fn create_worktree_with_options(
@@ -136,7 +145,14 @@ pub fn create_bot_worktree_with_options(
     coordinator_session_id: &ThreadId,
     env: &BTreeMap<String, String>,
 ) -> Result<WorktreeEntry> {
+    let origin = crate::BotItemsStore::new(home.to_owned())
+        .group_origin_for_session(owner_bot_id, Some(coordinator_session_id))
+        .map_err(|e| crate::Error(e.message))?;
     let owner = BotOwner {
+        group_origin: match origin {
+            crate::BotItemSessionOrigin::Group(origin) => Some(origin),
+            _ => None,
+        },
         bot_id: owner_bot_id.to_owned(),
         coordinator_session_id: coordinator_session_id.clone(),
     };
@@ -209,9 +225,13 @@ fn create_locked(
     let created_at = now_ms();
     let (name, branch, wt_path) =
         pick_worktree_slot(clean_project, wt_parent_dir, created_at, env)?;
-    let (owner_bot_id, coordinator_session_id) = match owner {
-        Some(o) => (Some(o.bot_id), Some(o.coordinator_session_id)),
-        None => (None, None),
+    let (owner_bot_id, coordinator_session_id, group_origin) = match owner {
+        Some(o) => (
+            Some(o.bot_id),
+            Some(o.coordinator_session_id),
+            o.group_origin,
+        ),
+        None => (None, None, None),
     };
     let record = Record {
         name,
@@ -223,6 +243,7 @@ fn create_locked(
         post_create: PostCreateResult::default(),
         owner_bot_id,
         coordinator_session_id,
+        group_origin,
     };
     checkout_and_register(home, &start_point, carried.as_ref(), &record, env)?;
     Ok(record)
@@ -557,6 +578,13 @@ pub fn project_worktree_paths(home: &Path, project_root: &Path) -> Vec<PathBuf> 
 }
 
 pub fn session_worktree(home: &Path, cwd: &Path) -> Option<SessionWorktree> {
+    session_worktree_with_origin(home, cwd).map(|(wt, _)| wt)
+}
+
+pub fn session_worktree_with_origin(
+    home: &Path,
+    cwd: &Path,
+) -> Option<(SessionWorktree, Option<BotItemGroupOrigin>)> {
     let expected = resolve_existing_prefix(&clean_path(cwd));
     let record = read_registry_unlocked(home).into_iter().find(|item| {
         crate::win_path::path_starts_with(
@@ -565,14 +593,17 @@ pub fn session_worktree(home: &Path, cwd: &Path) -> Option<SessionWorktree> {
         )
     })?;
     let branch = record.live_branch();
-    Some(SessionWorktree {
-        path: record.path,
-        name: record.name,
-        branch,
-        base_branch: record.base_branch,
-        owner_bot_id: record.owner_bot_id,
-        coordinator_session_id: record.coordinator_session_id,
-    })
+    Some((
+        SessionWorktree {
+            path: record.path,
+            name: record.name,
+            branch,
+            base_branch: record.base_branch,
+            owner_bot_id: record.owner_bot_id,
+            coordinator_session_id: record.coordinator_session_id,
+        },
+        record.group_origin,
+    ))
 }
 
 pub fn managed_worktree_with_env(
@@ -634,6 +665,7 @@ pub fn release_worktree_bot_owner(home: &Path, path: &Path) -> Result<bool> {
         if changed {
             record.owner_bot_id = None;
             record.coordinator_session_id = None;
+            record.group_origin = None;
             save_registry_file(&wt_dir, &records)?;
         }
         Ok(changed)
@@ -671,6 +703,7 @@ pub fn adopt_worktree_bot_owner(
         if changed {
             record.owner_bot_id = next_owner;
             record.coordinator_session_id = coordinator_session_id;
+            record.group_origin = None;
             save_registry_file(&wt_dir, &records)?;
         }
         Ok(changed)
@@ -689,6 +722,7 @@ pub fn release_all_bot_worktrees(home: &Path, bot_id: &str) -> Result<usize> {
             if record.owner_bot_id.as_deref() == Some(bot_id) {
                 record.owner_bot_id = None;
                 record.coordinator_session_id = None;
+                record.group_origin = None;
                 released += 1;
             }
         }
@@ -729,6 +763,7 @@ pub fn update_worktree_coordinator(
             return Ok(false);
         }
         record.coordinator_session_id = Some(coordinator_session_id);
+        record.group_origin = None;
         save_registry_file(&wt_dir, &records)?;
         Ok(true)
     })
