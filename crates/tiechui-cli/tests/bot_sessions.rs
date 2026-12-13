@@ -115,6 +115,72 @@ fn user_input(text: &str) -> Value {
     })
 }
 
+#[tokio::test]
+async fn bot_item_cli_uses_group_member_credentials_for_room_origin() {
+    let temp = TempDir::new().unwrap();
+    let home = temp.path().join("home");
+    let mock = MockServer::start().await;
+    write_providers_and_config(&home, &mock.uri(), &mock.uri());
+    let mut client = spawn_app_server(temp.path(), &home, temp.path());
+    let bot = client.ok("bots/create", json!({"name": "测试"})).await;
+    let peer = client.ok("bots/create", json!({"name": "开发"})).await;
+    let group = client
+        .ok(
+            "bots/groups/create",
+            json!({
+                "name": "发布群", "member_bot_ids": [bot["id"], peer["id"]]
+            }),
+        )
+        .await;
+    let sub = client
+        .ok(
+            "bots/groups/create_thread",
+            json!({"group_id": group["id"]}),
+        )
+        .await;
+    for room in [&group, &sub["thread"]] {
+        let member = &room["members"][0];
+        let snap = client
+            .ok("session/open", json!({"path": member["session_path"]}))
+            .await;
+        assert_eq!(snap["thread_id"], member["session_id"]);
+        let credential = home.join("run").join(format!(
+            "bot-session-{}.json",
+            snap["thread_id"].as_str().unwrap()
+        ));
+        let out = tokio::time::timeout(
+            Duration::from_secs(10),
+            Command::new(env!("CARGO_BIN_EXE_chui"))
+                .kill_on_drop(true)
+                .env("HOME", temp.path())
+                .env("TIECHUI_HOME", &home)
+                .env("CHUI_BOT_SESSION_FILE", credential)
+                .current_dir(bot["path"].as_str().unwrap())
+                .args(["bot", "item", "add", "发布检查", "--json"])
+                .output(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let detail: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let item = &detail["item"];
+        assert_eq!(item["chat_session_id"], member["session_id"]);
+        assert_eq!(item["group_origin"]["group_id"], group["id"]);
+        let thread_id = if room["id"] == group["id"] {
+            &Value::Null
+        } else {
+            &room["id"]
+        };
+        assert_eq!(&item["group_origin"]["thread_id"], thread_id);
+    }
+    assert!(client.finish().await.success());
+}
+
 #[track_caller]
 fn wait_thread_event<'a, F>(
     client: &'a mut Client,

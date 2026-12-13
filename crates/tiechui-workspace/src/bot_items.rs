@@ -3,17 +3,19 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use tiechui_protocol::ThreadId;
 use tiechui_protocol::app::BotRecord;
 use tiechui_protocol::bot_items::{
     BOT_ITEM_COMMENT_FILES_MAX_COUNT, BOT_ITEM_DESCRIPTION_MAX_CHARS,
     BOT_ITEM_DONE_MEANS_MAX_CHARS, BOT_ITEM_LINK_LABEL_MAX_CHARS, BOT_ITEM_LINK_TARGET_MAX_CHARS,
     BOT_ITEM_LINKS_MAX_COUNT, BOT_ITEM_TEXT_MAX_CHARS, BOT_ITEM_WAIT_NOTE_MAX_CHARS, BotItem,
     BotItemActor, BotItemAnswerEntry, BotItemCommentParams, BotItemCreateParams, BotItemDetail,
-    BotItemEvent, BotItemEventKind, BotItemGetParams, BotItemLink, BotItemLinkKind,
-    BotItemLinkParams, BotItemQuestion, BotItemQuestionInput, BotItemSnoozeParams, BotItemSource,
-    BotItemStatus, BotItemUpdateParams, bot_item_stale_days, bot_item_stale_days_with_activity,
-    format_stale_cancel_reason, validate_bot_item_question_input, validate_bot_item_title,
-    validate_optional_bounded_text, validate_required_bounded_text,
+    BotItemEvent, BotItemEventKind, BotItemGetParams, BotItemGroupOrigin, BotItemLink,
+    BotItemLinkKind, BotItemLinkParams, BotItemQuestion, BotItemQuestionInput, BotItemSnoozeParams,
+    BotItemSource, BotItemStatus, BotItemUpdateParams, bot_item_stale_days,
+    bot_item_stale_days_with_activity, format_stale_cancel_reason,
+    validate_bot_item_question_input, validate_bot_item_title, validate_optional_bounded_text,
+    validate_required_bounded_text,
 };
 
 use crate::bots::{
@@ -98,6 +100,12 @@ pub struct BotItemsStore {
     home: PathBuf,
 }
 
+pub enum BotItemSessionOrigin {
+    Group(BotItemGroupOrigin),
+    Chat(ThreadId),
+    Unavailable,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BotItemCancelStaleOutcome {
     pub canceled_ids: Vec<String>,
@@ -172,6 +180,41 @@ impl BotItemsStore {
         })
     }
 
+    pub fn group_origin_for_session(
+        &self,
+        bot_id: &str,
+        session_id: Option<&ThreadId>,
+    ) -> BotResult<BotItemSessionOrigin> {
+        let Some(session_id) = session_id else {
+            return Ok(BotItemSessionOrigin::Unavailable);
+        };
+        for group in crate::list_bot_groups(&self.home)? {
+            let main = (None, &group.members, &group.former_session_ids);
+            let threads = group.threads.iter().map(|thread| {
+                (
+                    Some(&thread.id),
+                    &thread.members,
+                    &thread.former_session_ids,
+                )
+            });
+            for (thread_id, members, former) in std::iter::once(main).chain(threads) {
+                if let Some(member) = members.iter().find(|m| &m.session_id == session_id) {
+                    if member.bot_id != bot_id {
+                        return Ok(BotItemSessionOrigin::Unavailable);
+                    }
+                    return Ok(BotItemSessionOrigin::Group(BotItemGroupOrigin {
+                        group_id: group.id,
+                        thread_id: thread_id.cloned(),
+                    }));
+                }
+                if former.contains(session_id) {
+                    return Ok(BotItemSessionOrigin::Unavailable);
+                }
+            }
+        }
+        Ok(BotItemSessionOrigin::Chat(session_id.clone()))
+    }
+
     pub fn create(
         &self,
         params: &BotItemCreateParams,
@@ -188,9 +231,14 @@ impl BotItemsStore {
     ) -> BotResult<BotItemDetail> {
         let bot = self.resolve_bot(&params.bot_id)?;
         let validated = validate_create_fields(params)?;
+        let group_origin =
+            match self.group_origin_for_session(&bot.id, validated.chat_session_id.as_ref())? {
+                BotItemSessionOrigin::Group(origin) => Some(origin),
+                BotItemSessionOrigin::Chat(_) | BotItemSessionOrigin::Unavailable => None,
+            };
         self.mutate_bot(&bot, |disk| {
             expire_due_snoozes(disk, now);
-            let idx = append_created_item(disk, &bot.id, validated, actor, now)?;
+            let idx = append_created_item(disk, &bot.id, validated, group_origin, actor, now)?;
             if matches!(
                 disk.items[idx].status,
                 BotItemStatus::Done | BotItemStatus::Canceled
@@ -410,7 +458,7 @@ struct ValidatedCreate {
     status: BotItemStatus,
     wait_note: Option<String>,
     source: BotItemSource,
-    chat_session_id: Option<tiechui_protocol::ThreadId>,
+    chat_session_id: Option<ThreadId>,
     question: Option<BotItemQuestionInput>,
     close_note: Option<String>,
 }
@@ -508,6 +556,7 @@ fn append_created_item(
     disk: &mut BotItemsDiskFile,
     bot_id: &str,
     input: ValidatedCreate,
+    group_origin: Option<BotItemGroupOrigin>,
     actor: BotItemActor,
     now: u64,
 ) -> BotResult<usize> {
@@ -559,6 +608,7 @@ fn append_created_item(
         status: input.status,
         wait_note: input.wait_note,
         chat_session_id: input.chat_session_id,
+        group_origin,
         chat_title: None,
         source: input.source,
         links: Vec::new(),

@@ -214,6 +214,7 @@ fn relocate_bot_groups_rewrites_group_json_and_turn_logs_preserving_modes() {
         root_message_id: None,
         root_seq: None,
         handoff_from: None,
+        item_event: None,
         turns: vec![BotGroupTurn {
             operation_id: "op-1".into(),
             bot_id: "b1".into(),

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use tiechui_protocol::app::BotRecord;
 #[cfg(feature = "workspace")]
-use tiechui_protocol::app::LiveState;
+use tiechui_protocol::app::{BotGroupItemEvent, BotGroupItemEventKind, LiveState};
 #[cfg(feature = "workspace")]
 use tiechui_protocol::bot_items::{
     BOT_ITEM_QUESTION_CONFLICT_CODE, BOT_ITEM_VERSION_CONFLICT_CODE, BotItem, BotItemActor,
@@ -19,6 +19,8 @@ use tiechui_protocol::{
     Event, EventKind, InputContent, InputDelivery, Op, SUBAGENTS_EVENT, SteeringMode,
     SubagentsView, ThreadId,
 };
+#[cfg(feature = "workspace")]
+use tiechui_workspace::BotItemSessionOrigin;
 #[cfg(feature = "workspace")]
 use tokio_util::sync::CancellationToken;
 
@@ -183,7 +185,14 @@ async fn update(server: &Arc<Server>, params: Value) -> Reply {
     let _ = broadcast_items_changed(server, &bot_id).await?;
     if prev.item.status != detail.item.status {
         let prompt = format_status_wakeup_prompt(&detail.item, prev.item.status);
-        wake_bot_session_best_effort(server, &bot, &detail.item, prompt).await;
+        wake_bot_session_best_effort(
+            server,
+            &bot,
+            &detail.item,
+            BotGroupItemEventKind::Status,
+            prompt,
+        )
+        .await;
     }
     value(detail)
 }
@@ -243,7 +252,12 @@ async fn comment(server: &Arc<Server>, params: Value) -> Reply {
         .unwrap_or_default();
     let prompt =
         format_comment_wakeup_prompt(&detail.item, &latest_text, plain, &answers, &latest_files);
-    wake_bot_session_best_effort(server, &bot, &detail.item, prompt).await;
+    let kind = if plain {
+        BotGroupItemEventKind::Comment
+    } else {
+        BotGroupItemEventKind::Answer
+    };
+    wake_bot_session_best_effort(server, &bot, &detail.item, kind, prompt).await;
     value(detail)
 }
 
@@ -716,12 +730,54 @@ async fn wake_bot_session_best_effort(
     server: &Arc<Server>,
     bot: &BotRecord,
     item: &BotItem,
-    prompt: String,
+    kind: BotGroupItemEventKind,
+    mut prompt: String,
 ) {
     if bot.paused || !super::bots::bots_enabled_for_home(&server.home) {
         return;
     }
-    let Ok((target_thread, live, woke)) = resolve_wakeup_target(server, bot, item).await else {
+    let origin = if let Some(origin) = &item.group_origin {
+        BotItemSessionOrigin::Group(origin.clone())
+    } else {
+        let bot_id = item.bot_id.clone();
+        let session_id = item.chat_session_id.clone();
+        let Ok(origin) = run_items_op(server, move |store| {
+            store.group_origin_for_session(&bot_id, session_id.as_ref())
+        })
+        .await
+        else {
+            return;
+        };
+        origin
+    };
+    let original_chat = match origin {
+        BotItemSessionOrigin::Group(origin) => {
+            let event = BotGroupItemEvent {
+                bot_id: item.bot_id.clone(),
+                item_id: item.id.clone(),
+                number: item.number,
+                kind,
+            };
+            let Ok(None) = super::bot_groups::enqueue_member_wake(
+                server,
+                origin.group_id,
+                origin.thread_id,
+                event,
+                &prompt,
+            )
+            .await
+            else {
+                return;
+            };
+            prompt.insert_str(0, "[原群聊话题已删除或成员已移出，通知已回退至主对话]\n");
+            None
+        }
+        BotItemSessionOrigin::Chat(session) => Some(session),
+        BotItemSessionOrigin::Unavailable => None,
+    };
+    let Ok((target_thread, live, woke)) =
+        resolve_wakeup_target(server, bot, original_chat.as_ref()).await
+    else {
         return;
     };
     let delivery = choose_wakeup_delivery(&live, woke);
@@ -737,9 +793,9 @@ async fn wake_bot_session_best_effort(
 async fn resolve_wakeup_target(
     server: &Arc<Server>,
     bot: &BotRecord,
-    item: &BotItem,
+    original_chat: Option<&ThreadId>,
 ) -> Result<(ThreadId, Arc<Live>, bool), String> {
-    if let Some(orig_id) = &item.chat_session_id
+    if let Some(orig_id) = original_chat
         && bot.chat_session_id.as_ref() != Some(orig_id)
         && let Ok(live) = server.live(orig_id)
     {

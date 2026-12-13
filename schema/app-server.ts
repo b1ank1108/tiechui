@@ -130,11 +130,17 @@ export type BotGroupInvalidMention = { start: number, end: number, text: string,
 
 export type BotGroupInvalidMentionReason = "unknown" | "ambiguous";
 
+export type BotGroupItemEvent = { bot_id: string, item_id: string, number: number, kind: BotGroupItemEventKind, };
+
+export type BotGroupItemEventKind = "answer" | "comment" | "status";
+
 export type BotGroupLatest = { author_name?: string | null, text: string, at: number, };
 
 export type BotGroupListParams = Record<string, never>;
 
 export type BotGroupMember = { bot_id: string, session_id: ThreadId, session_path: string, stopped_through_seq: number, cursor_event_seq: number, };
+
+export type BotGroupMemberLive = { thread_id?: string | null, bot_id: string, status: LiveState, };
 
 export type BotGroupMentionSpan = { "kind": "member", start: number, end: number, bot_id: string, } | { "kind": "all", start: number, end: number, };
 
@@ -142,7 +148,7 @@ export type BotGroupMessage = { id: string, group_id: string, thread_id?: string
 /**
  * Computed on read/event for `text` (never persisted to disk).
  */
-mention_spans?: Array<BotGroupMentionSpan>, };
+mention_spans?: Array<BotGroupMentionSpan>, item_event?: BotGroupItemEvent | null, };
 
 export type BotGroupPreviewAudienceParams = { group_id: string, thread_id?: string | null, text: string, };
 
@@ -154,7 +160,7 @@ export type BotGroupRecord = { id: string, name: string, slug: string,
 /**
  * Computed dynamically from `$TIECHUI_HOME/bot-groups/<slug>`.
  */
-path: string, members: Array<BotGroupMember>, former_session_ids?: Array<ThreadId>, threads: Array<BotGroupThread>, reply_mode: BotGroupReplyMode, sidebar_order: number, revision: number, event_seq: number, latest?: BotGroupLatest | null, live_status?: LiveState | null, waiting_members?: Array<BotGroupWaitingMember>, created_at: number, updated_at: number, };
+path: string, members: Array<BotGroupMember>, former_session_ids?: Array<ThreadId>, threads: Array<BotGroupThread>, reply_mode: BotGroupReplyMode, sidebar_order: number, revision: number, event_seq: number, latest?: BotGroupLatest | null, live_status?: LiveState | null, waiting_members?: Array<BotGroupWaitingMember>, member_live: Array<BotGroupMemberLive>, created_at: number, updated_at: number, };
 
 export type BotGroupRenameThreadParams = { group_id: string, thread_id: string, title?: string | null, };
 
@@ -186,7 +192,7 @@ export type BotItem = { id: string, bot_id: string, number: number, title: strin
 /**
  * Stale threshold in days (`5` or `15`) when stale; computed on read and never persisted.
  */
-stale_days?: number, version: number, last_event_id: string, created_at: number, updated_at: number, last_activity_at: number, };
+stale_days?: number, version: number, last_event_id: string, created_at: number, updated_at: number, last_activity_at: number, group_origin?: BotItemGroupOrigin | null, };
 
 export type BotItemActor = { "kind": "owner" } | { "kind": "bot", session_id?: ThreadId | null, } | { "kind": "system", reason: string, };
 
@@ -207,6 +213,8 @@ export type BotItemEvent = { id: string, item_id: string, item_number: number, a
 export type BotItemEventKind = { "kind": "created", status: BotItemStatus, source: BotItemSource, } | { "kind": "updated", fields: Array<string>, } | { "kind": "status_changed", from: BotItemStatus, to: BotItemStatus, note?: string | null, } | { "kind": "question_asked", question: BotItemQuestion, } | { "kind": "commented", text: string, plain?: boolean, answered_event_id?: string | null, answers?: Array<BotItemAnswerEntry>, files?: Array<string>, } | { "kind": "linked", link: BotItemLink, } | { "kind": "snoozed", snoozed_until: number, } | { "kind": "unsnoozed", reason: string, };
 
 export type BotItemGetParams = { bot_id: string, item_id?: string, number?: number, };
+
+export type BotItemGroupOrigin = { group_id: string, thread_id?: string | null, };
 
 export type BotItemLink = { kind: BotItemLinkKind, target: string, label?: string | null, 
 /**

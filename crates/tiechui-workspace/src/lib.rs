@@ -38,7 +38,10 @@ pub use bot_groups::{
     read_group_room_page, resolve_reply_handoffs, resolve_updated_reply_mode,
     resolve_user_audience, room_log_filename, scan_mention_spans,
 };
-pub use bot_items::{BotItemCancelStaleOutcome, BotItemLookup, BotItemsStore, is_silent_bot_reply};
+pub use bot_items::{
+    BotItemCancelStaleOutcome, BotItemLookup, BotItemSessionOrigin, BotItemsStore,
+    is_silent_bot_reply,
+};
 pub use bot_projects::{
     BOT_PROJECTS_FILENAME, bot_projects_file_path, load_bot_open_projects, load_bot_projects,
     resolve_registered_bot_project, sync_bot_projects,
