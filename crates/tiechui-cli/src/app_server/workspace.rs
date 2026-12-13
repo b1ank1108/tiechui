@@ -263,6 +263,17 @@ fn handle(server: &Server, client_id: u64, method: &str, params: Value) -> Reply
         "git/log" => call(params, |p: LogParams| {
             ws::log_with_env(&ws::root(&p.root)?, p.limit, &git_env(home))
         }),
+        "git/graph" => call(params, |p: GraphParams| {
+            ws::graph_with_env(
+                &ws::root(&p.root)?,
+                p.limit,
+                p.cursor.as_deref(),
+                &git_env(home),
+            )
+        }),
+        "git/commit_files" => call(params, |p: CommitFilesParams| {
+            ws::commit_files_with_env(&ws::root(&p.root)?, &p.hash, &git_env(home))
+        }),
         "git/show" => call(params, |p: ShowParams| {
             ws::show_with_env(&ws::root(&p.root)?, &p.rev, &p.path, &git_env(home))
         }),

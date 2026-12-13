@@ -10,6 +10,9 @@ use tiechui_protocol::workspace::{
 
 use crate::{Error, Result, fail, fs, lock, win_path, worktree};
 
+mod graph;
+pub use graph::graph_with_env;
+
 pub(crate) fn command(
     program: &str,
     root: &Path,
@@ -437,20 +440,6 @@ pub fn log_with_env(
         let [hash, parents, subject, author, at, refs, body] = fields[..] else {
             continue;
         };
-        // `--raw` records are `:<modes> <hashes> <status>\0<path>\0`, then numstat ones.
-        let mut statuses = String::new();
-        let mut stats = String::new();
-        let mut parts = body.trim_start_matches('\n').split('\0');
-        while let Some(part) = parts.next() {
-            let part = part.trim_start_matches('\n');
-            if let Some(raw) = part.strip_prefix(':') {
-                let code = raw.rsplit(' ').next().unwrap_or("M");
-                statuses.push_str(&format!("{code}\0{}\0", parts.next().unwrap_or_default()));
-            } else if !part.is_empty() {
-                stats.push_str(part);
-                stats.push('\0');
-            }
-        }
         commits.push(GitCommit {
             hash: hash.into(),
             parents: parents.split_whitespace().map(str::to_owned).collect(),
@@ -462,10 +451,60 @@ pub fn log_with_env(
                 .filter(|r| !r.is_empty())
                 .map(str::to_owned)
                 .collect(),
-            files: files(&statuses, &numstat(&stats)),
+            files: raw_files(body),
         });
     }
     Ok(commits)
+}
+
+fn raw_files(body: &str) -> Vec<CommitFile> {
+    let mut statuses = String::new();
+    let mut stats = String::new();
+    let mut parts = body.split('\0');
+    while let Some(part) = parts.next() {
+        let part = part.trim_start_matches('\n');
+        if let Some(raw) = part.strip_prefix(':') {
+            let code = raw.rsplit(' ').next().unwrap_or("M");
+            statuses.push_str(&format!("{code}\0{}\0", parts.next().unwrap_or_default()));
+        } else if !part.is_empty() {
+            stats.push_str(part);
+            stats.push('\0');
+        }
+    }
+    files(&statuses, &numstat(&stats))
+}
+
+fn commit_hash(hash: &str) -> Result<&str> {
+    if !matches!(hash.len(), 40 | 64) || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return fail("提交哈希不合法");
+    }
+    Ok(hash)
+}
+
+pub fn commit_files_with_env(
+    root: &Path,
+    hash: &str,
+    env: &BTreeMap<String, String>,
+) -> Result<Vec<CommitFile>> {
+    let diff = git(
+        root,
+        &[
+            "show",
+            "--format=",
+            "--no-show-signature",
+            "--diff-merges=first-parent",
+            "--root",
+            "--relative",
+            "--no-renames",
+            "--raw",
+            "--numstat",
+            "-z",
+            commit_hash(hash)?,
+            "--",
+        ],
+        env,
+    )?;
+    Ok(raw_files(&diff))
 }
 
 /// The file's text at `rev`; None when it is absent there or binary.
@@ -559,7 +598,22 @@ fn check_checkout_status(root: &Path, create: bool, env: &BTreeMap<String, Strin
     for fields in status_records(&text) {
         match fields[..] {
             ["#", "branch.head", "(detached)"] if !create => {
-                return fail("当前处于分离 HEAD 状态，无法切换分支");
+                let unreferenced = git(
+                    root,
+                    &[
+                        "rev-list",
+                        "-n1",
+                        "HEAD",
+                        "--not",
+                        "--branches",
+                        "--remotes",
+                        "--tags",
+                    ],
+                    env,
+                )?;
+                if !unreferenced.is_empty() {
+                    return fail("分离 HEAD 上有不属于任何分支或标签的提交，无法切换分支");
+                }
             }
             ["#", "branch.oid", "(initial)"] if !create => {
                 return fail("仓库还没有提交，无法切换分支");
@@ -599,13 +653,14 @@ pub fn run_with_checkout_check(
     let top = git(root, &["rev-parse", "--show-toplevel"], env)?;
     let checkout = Path::new(top.trim_end_matches(['\r', '\n'])).canonicalize()?;
     let mutex = worktree::process_mutex(&win_path::path_key(&checkout));
-    let _guard = if let GitOp::Checkout { create, .. } = op {
+    let _guard = if matches!(op, GitOp::Checkout { .. } | GitOp::CheckoutCommit { .. }) {
         let guard = match mutex.try_lock() {
             Ok(guard) => guard,
             Err(TryLockError::Poisoned(error)) => error.into_inner(),
             Err(TryLockError::WouldBlock) => return fail("另一个 Git 操作正在进行，无法切换分支"),
         };
-        check_checkout_status(&checkout, *create, env)?;
+        let create = matches!(op, GitOp::Checkout { create: true, .. });
+        check_checkout_status(&checkout, create, env)?;
         check_sessions(&checkout)?;
         guard
     } else {
@@ -697,9 +752,96 @@ fn run(root: &Path, op: &GitOp, env: &BTreeMap<String, String>) -> Result<String
             branch,
             create: false,
         } => step(git(&["switch", branch]))?,
+        GitOp::CheckoutCommit { hash } => step(git(&["switch", "--detach", commit_hash(hash)?]))?,
+        GitOp::CreateBranch { name, hash } => {
+            check_new_branch(root, name, env)?;
+            step(git(&[
+                "branch",
+                "--no-track",
+                "--",
+                name,
+                commit_hash(hash)?,
+            ]))?;
+        }
+        GitOp::CherryPick { hash } => return apply_commit(root, "cherry-pick", hash, env),
+        GitOp::Revert { hash } => return apply_commit(root, "revert", hash, env),
         GitOp::CreatePr => step(command("gh", root, &["pr", "create", "--fill"], env))?,
     }
     Ok(out.trim().to_owned())
+}
+
+fn check_new_branch(root: &Path, name: &str, env: &BTreeMap<String, String>) -> Result<()> {
+    let checked = command("git", root, &["check-ref-format", "--branch", name], env).output()?;
+    if !checked.status.success() || String::from_utf8_lossy(&checked.stdout).trim_end() != name {
+        return fail("分支名不合法");
+    }
+    let branch = format!("refs/heads/{name}");
+    if git(root, &["show-ref", "--verify", "--quiet", &branch], env).is_ok() {
+        return fail(format!("分支 {name} 已存在"));
+    }
+    Ok(())
+}
+
+fn check_non_merge(root: &Path, hash: &str, env: &BTreeMap<String, String>) -> Result<()> {
+    let row = git(
+        root,
+        &["rev-list", "-1", "--parents", commit_hash(hash)?, "--"],
+        env,
+    )?;
+    if row.split_whitespace().count() > 2 {
+        return fail("不支持合并提交");
+    }
+    Ok(())
+}
+
+fn apply_commit(
+    root: &Path,
+    action: &str,
+    hash: &str,
+    env: &BTreeMap<String, String>,
+) -> Result<String> {
+    let repo = repo(root, env)?.ok_or_else(|| Error("无法读取 Git 仓库状态".into()))?;
+    repo.check_no_operation()?;
+    check_non_merge(root, hash, env)?;
+    let result = command("git", root, &[action, "--no-edit", hash], env)
+        .env("LC_ALL", "C")
+        .output()?;
+    if !result.status.success() {
+        check_commit_failure(root, action, &result, repo.operation(), env)?;
+    }
+    let (stdout, stderr) = decode_output(result)?;
+    Ok(format!("{stdout}{stderr}").trim().to_owned())
+}
+
+fn check_commit_failure(
+    root: &Path,
+    action: &str,
+    result: &std::process::Output,
+    operation: Option<GitOperation>,
+    env: &BTreeMap<String, String>,
+) -> Result<()> {
+    if operation.is_some() && !git(root, &["ls-files", "-u", "--", ":/"], env)?.is_empty() {
+        return fail(format!("{action} 有冲突，请到变更面板解决"));
+    }
+    if !reports_empty_commit(result) {
+        return Ok(());
+    }
+    // A single empty revert can exit without writing REVERT_HEAD.
+    if operation.is_some() {
+        git(root, &[action, "--skip"], env)?;
+    }
+    fail("该提交的改动已在当前分支上")
+}
+
+fn reports_empty_commit(result: &std::process::Output) -> bool {
+    [&result.stdout, &result.stderr].into_iter().any(|bytes| {
+        String::from_utf8_lossy(bytes).lines().any(|line| {
+            line.starts_with("nothing to commit")
+                || line.starts_with("nothing added to commit")
+                || line.starts_with("no changes added to commit")
+                || line.starts_with("The previous cherry-pick is now empty")
+        })
+    })
 }
 
 const UNTRACKED_FILE_CAP: usize = 64 << 10;

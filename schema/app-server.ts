@@ -364,6 +364,8 @@ export type CommandKind = "command" | "skill";
 
 export type CommitFile = { path: string, status: GitFileStatus, added: number, removed: number, };
 
+export type CommitFilesParams = { root: string, hash: string, };
+
 export type CommitMessageParams = { root: string, 
 /**
  * Client-chosen token for `git/cancel_commit_message`.
@@ -508,7 +510,7 @@ refs: Array<string>, files: Array<CommitFile>, };
 
 export type GitFileStatus = "M" | "A" | "D" | "U" | "R" | "C";
 
-export type GitOp = { "kind": "stage", paths: Array<string>, } | { "kind": "unstage", paths: Array<string>, } | { "kind": "discard", paths: Array<string>, } | { "kind": "commit", message: string, } | { "kind": "fetch" } | { "kind": "pull", ff_only: boolean, } | { "kind": "push", force: boolean, } | { "kind": "publish" } | { "kind": "sync" } | { "kind": "rebase", onto: string, } | { "kind": "abort" } | { "kind": "continue" } | { "kind": "checkout", branch: string, create: boolean, } | { "kind": "create_pr" };
+export type GitOp = { "kind": "stage", paths: Array<string>, } | { "kind": "unstage", paths: Array<string>, } | { "kind": "discard", paths: Array<string>, } | { "kind": "commit", message: string, } | { "kind": "fetch" } | { "kind": "pull", ff_only: boolean, } | { "kind": "push", force: boolean, } | { "kind": "publish" } | { "kind": "sync" } | { "kind": "rebase", onto: string, } | { "kind": "abort" } | { "kind": "continue" } | { "kind": "checkout", branch: string, create: boolean, } | { "kind": "checkout_commit", hash: string, } | { "kind": "create_branch", name: string, hash: string, } | { "kind": "cherry_pick", hash: string, } | { "kind": "revert", hash: string, } | { "kind": "create_pr" };
 
 export type GitOperation = "merge" | "rebase" | "cherry_pick" | "revert";
 
@@ -533,6 +535,28 @@ head: string | null, upstream: string | null, ahead: number, behind: number, ope
  * Unmerged paths.
  */
 conflicts: Array<string>, };
+
+export type GraphCommit = { hash: string, parents: Array<string>, subject: string, 
+/**
+ * Full commit message, including the subject.
+ */
+body: string, author: string, email: string, 
+/**
+ * Unix milliseconds.
+ */
+at: number, refs: Array<GraphRef>, };
+
+export type GraphParams = { root: string, limit: number, cursor?: string, };
+
+export type GraphRef = { kind: GraphRefKind, name: string, };
+
+export type GraphRefKind = "head" | "branch" | "remote" | "tag";
+
+export type GraphResult = { commits: Array<GraphCommit>, has_more: boolean, cursor: string | null, 
+/**
+ * The refs changed since the previous page. Restart without a cursor.
+ */
+stale: boolean, };
 
 export type HandoffStrategy = "full_thread_summary" | "delta_since_target_last_seen";
 
