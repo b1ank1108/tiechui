@@ -8,9 +8,6 @@ use tiechui_protocol::app::{
     BotResetHomeResult, BotsChanged, ConfigValues, DaemonStatus, LiveState, SessionSummary,
     Snapshot, TrashResult,
 };
-use tiechui_protocol::bot_items::{
-    BOT_ITEM_VERSION_CONFLICT_CODE, BotItemDetail, BotItemEventKind, BotItemStatus,
-};
 use tiechui_protocol::workspace::WorktreeEntry;
 use tiechui_protocol::{BotWorktreeAdoptResult, InputContent, InputDelivery, Op};
 use wiremock::matchers::method;
@@ -642,13 +639,24 @@ async fn bots_p0_host_enabled_switch_and_paused_guard() {
     let toml_text = std::fs::read_to_string(home.join("config.toml")).unwrap();
     assert!(toml_text.contains("enabled = false"), "{toml_text}");
 
+    // Legacy bots/items/* methods are removed (-32601 unknown method)
+    let legacy_err = client
+        .call("bots/items/list", json!({ "bot_id": alpha.id }))
+        .await
+        .unwrap_err();
+    assert_eq!(legacy_err["code"], json!(-32601));
+
     // Mutations and sends return BOTS_DISABLED_CODE (-32048)
     for (method, params) in [
         ("bots/create", json!({ "name": "Blocked" })),
         ("bots/reset_home", json!({ "bot_id": alpha.id })),
         (
-            "bots/items/create",
-            json!({ "bot_id": alpha.id, "title": "不应创建" }),
+            "tasks/create",
+            json!({ "scope": { "kind": "bot", "bot_id": alpha.id }, "title": "不应创建" }),
+        ),
+        (
+            "tasks/create",
+            json!({ "scope": { "kind": "bot_group", "group_id": group.id }, "title": "不应创建" }),
         ),
         (
             "bots/groups/create",
@@ -714,35 +722,6 @@ async fn bots_p0_host_enabled_switch_and_paused_guard() {
         .await;
     assert_eq!(sent.message.turns.len(), 1);
     assert_eq!(sent.message.turns[0].bot_id, alpha.id);
-
-    let beta_item: BotItemDetail = client
-        .call_ok(
-            "bots/items/create",
-            json!({
-                "bot_id": beta.id,
-                "title": "暂停态不唤醒",
-                "status": "needs_you",
-                "question": { "questions": [{ "prompt": "确认吗？" }] }
-            }),
-        )
-        .await;
-    let _: BotItemDetail = client
-        .call_ok(
-            "bots/items/comment",
-            json!({
-                "bot_id": beta.id,
-                "item_id": beta_item.item.id,
-                "text": "确认"
-            }),
-        )
-        .await;
-    let beta_sessions: Vec<SessionSummary> = client
-        .call_ok("session/list", json!({ "cwd": beta.path }))
-        .await;
-    assert!(
-        beta_sessions.is_empty(),
-        "paused bot should not auto-create/wake main chat on item answer"
-    );
 
     client.close().await;
 }
@@ -855,10 +834,10 @@ async fn bots_p0_memory_guard_forget_first_run_and_hot_sync() {
 }
 
 #[tokio::test]
-async fn bots_p0_items_waiting_version_files_journal_and_worktree_adopt() {
+async fn bots_p0_worktree_adopt() {
     let Some(home) = isolated_home_child(
-        "TC_BOTS_P0_ITEMS_ADOPT_HOME",
-        "app_server::bots_tests::bots_p0_items_waiting_version_files_journal_and_worktree_adopt",
+        "TC_BOTS_P0_WORKTREE_ADOPT_HOME",
+        "app_server::bots_tests::bots_p0_worktree_adopt",
     ) else {
         return;
     };
@@ -866,8 +845,6 @@ async fn bots_p0_items_waiting_version_files_journal_and_worktree_adopt() {
     let (mock, mut client) = setup_mock_server_and_client(
         &home,
         vec![
-            sse_chat("[[SILENT]]"),
-            sse_chat("[[SILENT]]"),
             sse_chat("已收到带目标交接"),
             sse_chat("已接管，请问接下来怎么处理？"),
         ],
@@ -886,100 +863,6 @@ async fn bots_p0_items_waiting_version_files_journal_and_worktree_adopt() {
             json!({ "bot_id": paused_bot.id, "paused": true }),
         )
         .await;
-
-    // Bot Item: waiting + wait_note, optimistic lock conflict (-32050), comment files, closed journal
-    let item: BotItemDetail = client
-        .call_ok(
-            "bots/items/create",
-            json!({
-                "bot_id": bot.id,
-                "title": "等待外部发布窗口",
-                "status": "waiting",
-                "wait_note": "等待运维放行 20:00 窗口"
-            }),
-        )
-        .await;
-    assert_eq!(item.item.status, BotItemStatus::Waiting);
-    assert_eq!(
-        item.item.wait_note.as_deref(),
-        Some("等待运维放行 20:00 窗口")
-    );
-
-    let conflict = client
-        .call(
-            "bots/items/update",
-            json!({
-                "bot_id": bot.id,
-                "item_id": item.item.id,
-                "expected_version": 999,
-                "status": "working"
-            }),
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(conflict["code"], json!(BOT_ITEM_VERSION_CONFLICT_CODE));
-
-    let commented: BotItemDetail = client
-        .call_ok(
-            "bots/items/comment",
-            json!({
-                "bot_id": bot.id,
-                "item_id": item.item.id,
-                "text": "附上变更清单",
-                "plain": true,
-                "files": ["docs/release.md", "scripts/check.sh"]
-            }),
-        )
-        .await;
-    assert!(commented.events.iter().any(|ev| matches!(
-        &ev.event,
-        BotItemEventKind::Commented { files, .. }
-            if files == &vec!["docs/release.md".to_owned(), "scripts/check.sh".to_owned()]
-    )));
-    let bot_after_comment: Vec<BotRecord> = client.call_ok("bots/list", json!({})).await;
-    let main_chat_id = bot_after_comment
-        .iter()
-        .find(|b| b.id == bot.id)
-        .and_then(|b| b.chat_session_id.clone())
-        .expect("comment wakeup should create main chat");
-    loop {
-        let ev = client.next_event(&main_chat_id).await;
-        if matches!(ev, tiechui_protocol::EventKind::TurnCompleted { .. }) {
-            break;
-        }
-    }
-
-    let done: BotItemDetail = client
-        .call_ok(
-            "bots/items/update",
-            json!({
-                "bot_id": bot.id,
-                "item_id": item.item.id,
-                "expected_version": commented.item.version,
-                "status": "done",
-                "close_note": "已发布"
-            }),
-        )
-        .await;
-    assert_eq!(done.item.status, BotItemStatus::Done);
-    assert_eq!(done.item.wait_note, None);
-    loop {
-        let ev = client.next_event(&main_chat_id).await;
-        if matches!(ev, tiechui_protocol::EventKind::TurnCompleted { .. }) {
-            break;
-        }
-    }
-    let journal_dir = bot.path.join("memory/journal");
-    let entries: Vec<_> = std::fs::read_dir(&journal_dir)
-        .unwrap()
-        .filter_map(Result::ok)
-        .collect();
-    assert_eq!(entries.len(), 1);
-    let journal_text = std::fs::read_to_string(entries[0].path()).unwrap();
-    assert!(
-        journal_text.contains("| #1 | done | 等待外部发布窗口"),
-        "{journal_text}"
-    );
 
     // Worktree adopt: create project repo & managed worktree
     let repo = home.join("sample-repo");

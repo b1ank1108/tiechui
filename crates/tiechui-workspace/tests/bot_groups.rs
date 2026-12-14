@@ -116,7 +116,6 @@ fn registry_enforces_private_modes_bounds_moderator_degradation_and_freeze() {
         root_message_id: None,
         root_seq: None,
         handoff_from: None,
-        item_event: None,
         peer_request: None,
         notice: None,
         turns: vec![BotGroupTurn {
@@ -452,7 +451,6 @@ fn incremental_history_respects_cursor_and_24k_budget_preserving_trigger() {
         root_message_id: None,
         root_seq: None,
         handoff_from: None,
-        item_event: None,
         peer_request: None,
         notice: None,
         turns: vec![BotGroupTurn {
@@ -492,7 +490,6 @@ fn incremental_history_respects_cursor_and_24k_budget_preserving_trigger() {
         root_message_id: None,
         root_seq: None,
         handoff_from: None,
-        item_event: None,
         peer_request: None,
         notice: None,
         turns: vec![],
@@ -611,7 +608,6 @@ fn mention_spans_utf16_handles_cjk_punctuation_emojis_masks_and_member_relay() {
         root_message_id: None,
         root_seq: None,
         handoff_from: None,
-        item_event: None,
         peer_request: None,
         notice: None,
         turns: vec![BotGroupTurn {
@@ -660,4 +656,30 @@ fn mention_spans_utf16_handles_cjk_punctuation_emojis_masks_and_member_relay() {
 
     assert!(scan_mention_spans("```bash\n@安全审计 @all", &members, true, None).is_empty());
     assert!(scan_mention_spans("~~~bash\n@安全审计 @all", &members, true, None).is_empty());
+}
+
+#[test]
+fn read_group_room_messages_tolerates_legacy_item_event_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let legacy_line = serde_json::json!({
+        "id": "gm-legacy-1",
+        "group_id": "bg-1",
+        "seq": 1,
+        "event_seq": 1,
+        "author": { "kind": "user" },
+        "content": [{ "kind": "text", "text": "[事项 #1] 历史评论" }],
+        "text": "[事项 #1] 历史评论",
+        "created_at": 1000,
+        "turns": [],
+        "item_event": { "bot_id": "b-1", "item_id": "i-1", "number": 1, "kind": "comment" }
+    });
+    std::fs::write(
+        dir.path().join("messages.jsonl"),
+        format!("{legacy_line}\n"),
+    )
+    .unwrap();
+    let messages = tiechui_workspace::read_group_room_messages(dir.path(), None).unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].id, "gm-legacy-1");
+    assert_eq!(messages[0].text, "[事项 #1] 历史评论");
 }

@@ -14,8 +14,6 @@ pub use btw::*;
 pub use rewind::*;
 pub mod app;
 mod bot_groups;
-pub mod bot_items;
-pub use bot_items::*;
 pub mod bot_worktree;
 pub mod project_tasks;
 pub use project_tasks::*;

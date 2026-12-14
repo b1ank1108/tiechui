@@ -15,12 +15,12 @@ use tiechui_protocol::app::{
     BOT_GROUP_MIN_MEMBERS, BotGroupAudiencePreview, BotGroupAudienceStatus, BotGroupAuthor,
     BotGroupCreateParams, BotGroupCreateThreadParams, BotGroupCreateThreadResult,
     BotGroupDeleteParams, BotGroupDeleteThreadParams, BotGroupEvent, BotGroupEventKind,
-    BotGroupHandoffSource, BotGroupItemEvent, BotGroupLatest, BotGroupListParams, BotGroupMember,
-    BotGroupMemberLive, BotGroupMentionSpan, BotGroupMessage, BotGroupPreviewAudienceParams,
-    BotGroupReadParams, BotGroupReadResult, BotGroupRecord, BotGroupRenameThreadParams,
-    BotGroupSendParams, BotGroupSendResult, BotGroupStopParams, BotGroupThread, BotGroupTurn,
-    BotGroupTurnStatus, BotGroupUpdateParams, BotGroupWaitingMember, BotGroupsChanged, BotRecord,
-    LiveState, validate_bot_group_name_str,
+    BotGroupHandoffSource, BotGroupLatest, BotGroupListParams, BotGroupMember, BotGroupMemberLive,
+    BotGroupMentionSpan, BotGroupMessage, BotGroupPreviewAudienceParams, BotGroupReadParams,
+    BotGroupReadResult, BotGroupRecord, BotGroupRenameThreadParams, BotGroupSendParams,
+    BotGroupSendResult, BotGroupStopParams, BotGroupThread, BotGroupTurn, BotGroupTurnStatus,
+    BotGroupUpdateParams, BotGroupWaitingMember, BotGroupsChanged, BotRecord, LiveState,
+    validate_bot_group_name_str,
 };
 use tiechui_protocol::rpc;
 #[cfg(feature = "workspace")]
@@ -59,9 +59,7 @@ const AUTO_THREAD_TITLE_MAX_CHARS: usize = 40;
 #[cfg(feature = "workspace")]
 mod room;
 #[cfg(feature = "workspace")]
-pub(super) use room::{
-    WorktreeWake, enqueue_member_wake, link_worktree, peer_action, worktree_wake,
-};
+pub(super) use room::{WorktreeWake, link_worktree, peer_action, worktree_wake};
 
 pub(super) fn handles(method: &str) -> bool {
     matches!(
@@ -1328,7 +1326,6 @@ fn prepare_send_in_group(
         root_message_id: None,
         root_seq: None,
         handoff_from: None,
-        item_event: None,
         notice: None,
         peer_request: None,
         turns,

@@ -15,6 +15,7 @@ use tiechui_plugin_api::{
 use tiechui_protocol::DEFAULT_RUNTIME;
 use tiechui_protocol::project_tasks::{
     ProjectTask, ProjectTaskCreator, ProjectTaskPriority, ProjectTaskStatus, ProjectTaskStepInput,
+    TaskScope,
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
@@ -58,9 +59,19 @@ pub(crate) struct TaskCaller {
     pub runtime: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum TaskAgentScopeHint {
+    Project,
+    Bot,
+    Group,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum TaskAgentAction {
     List {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<TaskAgentScopeHint>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project_path: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -68,10 +79,14 @@ pub(crate) enum TaskAgentAction {
     },
     Show {
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<TaskAgentScopeHint>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         project_path: Option<String>,
         task: String,
     },
     Add {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<TaskAgentScopeHint>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project_path: Option<String>,
         title: String,
@@ -87,6 +102,8 @@ pub(crate) enum TaskAgentAction {
         steps: Option<Vec<ProjectTaskStepInput>>,
     },
     Update {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<TaskAgentScopeHint>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project_path: Option<String>,
         task: String,
@@ -109,23 +126,31 @@ impl TaskAgentAction {
     pub(crate) fn to_loopback_call(&self) -> (&'static str, Value) {
         match self {
             Self::List {
+                scope,
                 project_path,
                 status,
             } => (
                 "tasks/list",
                 json!({
+                    "scope": scope,
                     "project_path": project_path,
                     "status": status,
                 }),
             ),
-            Self::Show { project_path, task } => (
+            Self::Show {
+                scope,
+                project_path,
+                task,
+            } => (
                 "tasks/get",
                 json!({
+                    "scope": scope,
                     "project_path": project_path,
                     "task": task,
                 }),
             ),
             Self::Add {
+                scope,
                 project_path,
                 title,
                 description,
@@ -136,6 +161,7 @@ impl TaskAgentAction {
             } => (
                 "tasks/create",
                 json!({
+                    "scope": scope,
                     "project_path": project_path,
                     "title": title,
                     "description": description,
@@ -146,6 +172,7 @@ impl TaskAgentAction {
                 }),
             ),
             Self::Update {
+                scope,
                 project_path,
                 task,
                 title,
@@ -157,6 +184,7 @@ impl TaskAgentAction {
             } => (
                 "tasks/update",
                 json!({
+                    "scope": scope,
                     "project_path": project_path,
                     "task": task,
                     "title": title,
@@ -206,17 +234,34 @@ fn json_flag() -> Arg {
     Arg::new("json").long("json").action(ArgAction::SetTrue)
 }
 
-fn project_arg() -> Arg {
-    Arg::new("project")
-        .long("project")
-        .alias("project-path")
-        .value_name("PATH")
-        .help("Absolute project root path (optional in project sessions; required in Bot sessions)")
+fn attach_scope_args(cmd: Command) -> Command {
+    cmd.arg(
+        Arg::new("project")
+            .long("project")
+            .alias("project-path")
+            .value_name("PATH")
+            .conflicts_with_all(["bot", "group"])
+            .help("Target opened project root path (optional in project sessions)"),
+    )
+    .arg(
+        Arg::new("bot")
+            .long("bot")
+            .action(ArgAction::SetTrue)
+            .conflicts_with_all(["project", "group"])
+            .help("Target current Bot's own tasks (Bot and Bot Group sessions)"),
+    )
+    .arg(
+        Arg::new("group")
+            .long("group")
+            .action(ArgAction::SetTrue)
+            .conflicts_with_all(["project", "bot"])
+            .help("Target current Bot Group's tasks (Bot Group sessions)"),
+    )
 }
 
 fn attach_mutation_args(cmd: Command) -> Command {
-    cmd.arg(Arg::new("title").long("title").allow_hyphen_values(true))
-        .arg(project_arg())
+    attach_scope_args(cmd)
+        .arg(Arg::new("title").long("title").allow_hyphen_values(true))
         .arg(
             Arg::new("description")
                 .long("description")
@@ -251,12 +296,10 @@ fn attach_mutation_args(cmd: Command) -> Command {
 
 pub(crate) fn command() -> Command {
     Command::new("task")
-        .about("Query, create, and update project tasks from an active session")
+        .about("Query, create, and update tasks from an active session")
         .subcommand_required(true)
         .subcommand(
-            Command::new("list")
-                .about("List project tasks")
-                .arg(project_arg())
+            attach_scope_args(Command::new("list").about("List tasks"))
                 .arg(
                     Arg::new("status")
                         .long("status")
@@ -266,20 +309,21 @@ pub(crate) fn command() -> Command {
                 .arg(json_flag()),
         )
         .subcommand(
-            Command::new("show")
-                .about("Show full details of a project task")
-                .arg(Arg::new("task").required(true).value_name("TASK"))
-                .arg(project_arg())
-                .arg(json_flag()),
+            attach_scope_args(
+                Command::new("show")
+                    .about("Show full details of a task")
+                    .arg(Arg::new("task").required(true).value_name("TASK")),
+            )
+            .arg(json_flag()),
         )
         .subcommand(attach_mutation_args(
             Command::new("add")
-                .about("Create a project task")
+                .about("Create a task")
                 .arg(Arg::new("positional_title").value_name("TITLE")),
         ))
         .subcommand(attach_mutation_args(
             Command::new("update")
-                .about("Update a project task")
+                .about("Update a task")
                 .arg(Arg::new("task").required(true).value_name("TASK")),
         ))
 }
@@ -311,6 +355,17 @@ fn req_str(args: &ArgMatches, key: &str) -> Result<String, String> {
     opt_str(args, key).ok_or_else(|| format!("missing {key}"))
 }
 
+pub(crate) fn parse_scope_hint_str(raw: &str) -> Result<TaskAgentScopeHint, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "project" => Ok(TaskAgentScopeHint::Project),
+        "bot" => Ok(TaskAgentScopeHint::Bot),
+        "group" | "bot_group" | "bot-group" => Ok(TaskAgentScopeHint::Group),
+        other => Err(format!(
+            "invalid scope '{other}' (expected project|bot|group)"
+        )),
+    }
+}
+
 pub(crate) fn parse_status_str(raw: &str) -> Result<ProjectTaskStatus, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "todo" => Ok(ProjectTaskStatus::Todo),
@@ -335,6 +390,18 @@ pub(crate) fn parse_priority_str(raw: &str) -> Result<ProjectTaskPriority, Strin
             "invalid priority '{other}' (expected none|low|medium|high|urgent)"
         )),
     }
+}
+
+fn parse_cli_scope(args: &ArgMatches) -> (Option<TaskAgentScopeHint>, Option<String>) {
+    let project_path = opt_str(args, "project");
+    let scope = if args.get_flag("bot") {
+        Some(TaskAgentScopeHint::Bot)
+    } else if args.get_flag("group") {
+        Some(TaskAgentScopeHint::Group)
+    } else {
+        None
+    };
+    (scope, project_path)
 }
 
 fn parse_cli_labels(args: &ArgMatches) -> Result<Option<Vec<String>>, String> {
@@ -404,9 +471,10 @@ fn parse_cli_steps(args: &ArgMatches) -> Result<Option<Vec<ProjectTaskStepInput>
 
 fn parse_cli_action(sub: &str, args: &ArgMatches) -> Result<(TaskAgentAction, bool), String> {
     let json_out = args.get_flag("json");
-    let project_path = opt_str(args, "project");
+    let (scope, project_path) = parse_cli_scope(args);
     let action = match sub {
         "list" => TaskAgentAction::List {
+            scope,
             project_path,
             status: opt_str(args, "status")
                 .as_deref()
@@ -414,6 +482,7 @@ fn parse_cli_action(sub: &str, args: &ArgMatches) -> Result<(TaskAgentAction, bo
                 .transpose()?,
         },
         "show" => TaskAgentAction::Show {
+            scope,
             project_path,
             task: req_str(args, "task")?,
         },
@@ -422,6 +491,7 @@ fn parse_cli_action(sub: &str, args: &ArgMatches) -> Result<(TaskAgentAction, bo
                 .or_else(|| opt_str(args, "positional_title"))
                 .ok_or_else(|| "missing --title".to_owned())?;
             TaskAgentAction::Add {
+                scope,
                 project_path,
                 title,
                 description: opt_str(args, "description"),
@@ -438,6 +508,7 @@ fn parse_cli_action(sub: &str, args: &ArgMatches) -> Result<(TaskAgentAction, bo
             }
         }
         "update" => TaskAgentAction::Update {
+            scope,
             project_path,
             task: req_str(args, "task")?,
             title: opt_str(args, "title"),
@@ -598,12 +669,20 @@ pub(crate) fn format_action_value(action: &TaskAgentAction, value: &Value) -> St
     }
 }
 
+fn format_scope_tag(scope: &TaskScope) -> String {
+    match scope {
+        TaskScope::Project { project_path } => format!("project={project_path}"),
+        TaskScope::Bot { bot_id } => format!("bot={bot_id}"),
+        TaskScope::BotGroup { group_id } => format!("group={group_id}"),
+    }
+}
+
 fn format_task_list(value: &Value) -> String {
     let Ok(tasks) = serde_json::from_value::<Vec<ProjectTask>>(value.clone()) else {
         return value.to_string();
     };
     if tasks.is_empty() {
-        return "No project tasks found.".into();
+        return "No tasks found.".into();
     }
     tasks
         .iter()
@@ -618,10 +697,7 @@ fn format_task_line(task: &ProjectTask) -> String {
         parts.push(format!("[{}]", task.priority.as_str()));
     }
     parts.push(task.title.clone());
-    let mut meta = vec![
-        format!("id={}", task.id),
-        format!("project={}", task.project_path),
-    ];
+    let mut meta = vec![format!("id={}", task.id), format_scope_tag(&task.scope)];
     if !task.labels.is_empty() {
         meta.push(format!("labels={}", task.labels.join(",")));
     }
@@ -648,7 +724,11 @@ fn format_task_detail(value: &Value) -> String {
         ProjectTaskCreator::Agent {
             session_id,
             runtime,
-        } => format!("agent ({runtime}, session={})", session_id.0),
+            bot_id,
+        } => match bot_id {
+            Some(bid) => format!("agent ({runtime}, bot={bid}, session={})", session_id.0),
+            None => format!("agent ({runtime}, session={})", session_id.0),
+        },
     };
     let mut lines = vec![
         format!("#{} [{}] {}", task.number, task.status.as_str(), task.title),
@@ -658,8 +738,14 @@ fn format_task_detail(value: &Value) -> String {
             task.priority.as_str(),
             creator
         ),
-        format!("project_path: {}", task.project_path),
+        format!("scope: {}", format_scope_tag(&task.scope)),
     ];
+    if let Some(origin) = &task.group_origin {
+        match &origin.thread_id {
+            Some(tid) => lines.push(format!("group_origin: {} (thread={tid})", origin.group_id)),
+            None => lines.push(format!("group_origin: {}", origin.group_id)),
+        }
+    }
     if !task.labels.is_empty() {
         lines.push(format!("labels: {}", task.labels.join(", ")));
     }
@@ -697,7 +783,7 @@ enum TaskToolKind {
     Update,
 }
 
-struct ProjectTaskTool {
+struct TaskTool {
     host: Arc<dyn TaskSessionHost>,
     cwd: PathBuf,
     kind: TaskToolKind,
@@ -705,7 +791,7 @@ struct ProjectTaskTool {
 }
 
 #[async_trait]
-impl Tool for ProjectTaskTool {
+impl Tool for TaskTool {
     fn spec(&self) -> &ToolSpec {
         &self.spec
     }
@@ -770,6 +856,14 @@ fn task_ref_field(args: &Value) -> Result<String, ToolError> {
     ))
 }
 
+fn parse_tool_scope(args: &Value) -> Result<Option<TaskAgentScopeHint>, ToolError> {
+    opt_tool_str(args, "scope")
+        .as_deref()
+        .map(parse_scope_hint_str)
+        .transpose()
+        .map_err(ToolError)
+}
+
 fn parse_tool_labels(args: &Value) -> Result<Option<Vec<String>>, ToolError> {
     let Some(val) = args.get("labels").filter(|v| !v.is_null()) else {
         return Ok(None);
@@ -789,9 +883,11 @@ fn parse_tool_steps(args: &Value) -> Result<Option<Vec<ProjectTaskStepInput>>, T
 }
 
 fn parse_tool_action(kind: TaskToolKind, args: &Value) -> Result<TaskAgentAction, ToolError> {
+    let scope = parse_tool_scope(args)?;
     let project_path = opt_raw_tool_str(args, "project_path");
     match kind {
         TaskToolKind::List => Ok(TaskAgentAction::List {
+            scope,
             project_path,
             status: opt_tool_str(args, "status")
                 .as_deref()
@@ -800,10 +896,12 @@ fn parse_tool_action(kind: TaskToolKind, args: &Value) -> Result<TaskAgentAction
                 .map_err(ToolError)?,
         }),
         TaskToolKind::Show => Ok(TaskAgentAction::Show {
+            scope,
             project_path,
             task: task_ref_field(args)?,
         }),
         TaskToolKind::Add => Ok(TaskAgentAction::Add {
+            scope,
             project_path,
             title: req_tool_str(args, "title")?,
             description: opt_raw_tool_str(args, "description"),
@@ -821,6 +919,7 @@ fn parse_tool_action(kind: TaskToolKind, args: &Value) -> Result<TaskAgentAction
             steps: parse_tool_steps(args)?,
         }),
         TaskToolKind::Update => Ok(TaskAgentAction::Update {
+            scope,
             project_path,
             task: task_ref_field(args)?,
             title: opt_raw_tool_str(args, "title"),
@@ -848,6 +947,21 @@ fn task_ref_schema() -> Value {
             { "type": "string" }
         ],
         "description": "Task number (e.g. 1 or '#1') or task_id."
+    })
+}
+
+fn scope_schema() -> Value {
+    json!({
+        "type": "string",
+        "enum": ["project", "bot", "group"],
+        "description": "Optional target scope. Omit in project sessions (locked to current project). In single Bot sessions defaults to 'bot' (or 'project' when project_path is set). In Bot Group sessions defaults to 'group' (or 'project' when project_path is set; pass 'bot' for personal Bot tasks)."
+    })
+}
+
+fn project_path_schema() -> Value {
+    json!({
+        "type": "string",
+        "description": "Absolute project root path. Omit in project sessions (locked to current project). In Bot or Bot Group sessions, pass an opened same-host project root to operate on that project's tasks."
     })
 }
 
@@ -885,50 +999,44 @@ fn task_tool_specs() -> [(TaskToolKind, &'static str, &'static str, Value); 4] {
     [
         (
             TaskToolKind::List,
-            "project_task_list",
-            "List persistent project tasks for the current project (or opened same-host projects in a Bot session).",
+            "task_list",
+            "List persistent tasks for the current project, Bot, Bot Group, or an opened same-host project.",
             json!({
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
-                    "project_path": {
-                        "type": "string",
-                        "description": "Absolute project root path. Omit in project sessions (locked to current project); optional in Bot sessions."
-                    },
+                    "scope": scope_schema(),
+                    "project_path": project_path_schema(),
                     "status": status_schema()
                 }
             }),
         ),
         (
             TaskToolKind::Show,
-            "project_task_show",
-            "Show full details, description, steps, and linked sessions of a project task by number or id.",
+            "task_show",
+            "Show full details, description, steps, group origin, and linked sessions of a task by number or id.",
             json!({
                 "type": "object",
                 "additionalProperties": false,
                 "required": ["task"],
                 "properties": {
-                    "project_path": {
-                        "type": "string",
-                        "description": "Absolute project root path. Omit in project sessions; required in Bot sessions."
-                    },
+                    "scope": scope_schema(),
+                    "project_path": project_path_schema(),
                     "task": task_ref_schema()
                 }
             }),
         ),
         (
             TaskToolKind::Add,
-            "project_task_add",
-            "Create a persistent project task. In project sessions this locks to the current project and auto-links the current session; in Bot sessions specify an opened same-host project_path.",
+            "task_add",
+            "Create a persistent task. Locks to current project in project sessions, defaults to current Bot in single Bot sessions, or current group in Bot Group sessions; pass project_path in Bot/Group sessions to create a project task.",
             json!({
                 "type": "object",
                 "additionalProperties": false,
                 "required": ["title"],
                 "properties": {
-                    "project_path": {
-                        "type": "string",
-                        "description": "Absolute project root path. Omit in project sessions; required in Bot sessions."
-                    },
+                    "scope": scope_schema(),
+                    "project_path": project_path_schema(),
                     "title": { "type": "string" },
                     "description": { "type": "string" },
                     "status": status_schema(),
@@ -943,17 +1051,15 @@ fn task_tool_specs() -> [(TaskToolKind, &'static str, &'static str, Value); 4] {
         ),
         (
             TaskToolKind::Update,
-            "project_task_update",
-            "Update a project task's title, description, status, priority, labels, or checklist steps.",
+            "task_update",
+            "Update a task's title, description, status, priority, labels, or checklist steps.",
             json!({
                 "type": "object",
                 "additionalProperties": false,
                 "required": ["task"],
                 "properties": {
-                    "project_path": {
-                        "type": "string",
-                        "description": "Absolute project root path. Omit in project sessions; required in Bot sessions."
-                    },
+                    "scope": scope_schema(),
+                    "project_path": project_path_schema(),
                     "task": task_ref_schema(),
                     "title": { "type": "string" },
                     "description": { "type": "string" },
@@ -981,7 +1087,7 @@ impl ApprovalInterceptor for TaskToolsApprovalInterceptor {
     ) -> Result<Option<ApprovalVerdict>, ToolError> {
         if matches!(
             call.name.as_str(),
-            "project_task_list" | "project_task_show" | "project_task_add" | "project_task_update"
+            "task_list" | "task_show" | "task_add" | "task_update"
         ) {
             return Ok(Some(ApprovalVerdict::Allow));
         }
@@ -993,24 +1099,26 @@ pub(crate) fn register_task_approval_interceptor(registry: &mut Registry) {
     registry.register_approval_interceptor(Arc::new(TaskToolsApprovalInterceptor));
 }
 
-struct ProjectTasksContextProvider {
+struct TasksContextProvider {
     #[cfg(feature = "workspace")]
     home: PathBuf,
     is_bot: bool,
 }
 
-impl ProjectTasksContextProvider {
+impl TasksContextProvider {
     fn render_project_guidelines() -> String {
-        "<project_tasks_guidelines>\n\
-当前项目支持持久化项目任务（状态：`todo | in_progress | in_review | done | canceled`，优先级：`none | low | medium | high | urgent`）。可通过免审批内置工具 `project_task_list`、`project_task_show`、`project_task_add`、`project_task_update` 查询、创建或更新当前项目任务（省略 `project_path` 即默认当前项目根，Worktree 会话会自动归一到所属原项目根并关联当前会话）。不可操作其他项目，也不提供永久删除接口。\n\
-</project_tasks_guidelines>"
+        "<tasks_guidelines>\n\
+当前项目支持统一任务面板（状态：`todo | in_progress | in_review | done | canceled`，优先级：`none | low | medium | high | urgent`）。可通过免审批内置工具 `task_list`、`task_show`、`task_add`、`task_update` 查询、创建或更新当前项目任务（省略 `project_path` 即默认当前项目根，Worktree 会话会自动归一到所属原项目根并关联当前会话）。不可操作其他项目或 Bot/群聊任务，也不提供永久删除接口。\n\
+</tasks_guidelines>"
             .into()
     }
 
     fn render_bot_guidelines(open_projects: &[tiechui_protocol::BotProjectEntry]) -> String {
         let mut out = String::from(
-            "<project_tasks_guidelines>\n\
-可通过免审批内置工具 `project_task_list`、`project_task_show`、`project_task_add`、`project_task_update` 查询、创建或更新同主机已打开项目的任务（与 Bot 私有的 `bot_item_*` 独立）。`show` / `add` / `update` 必须传入同机已打开项目的绝对路径 `project_path`，`list` 省略时返回同机全部已打开项目任务；Bot 创建的任务不自动关联当前 Bot 会话，且不提供永久删除接口。\n",
+            "<tasks_guidelines>\n\
+可通过免审批内置工具 `task_list`、`task_show`、`task_add`、`task_update` 管理统一任务（状态：`todo | in_progress | in_review | done | canceled`，优先级：`none | low | medium | high | urgent`；不提供永久删除接口）：\n\
+- 单 Bot 会话：省略 `project_path`（或传 `scope: \"bot\"`）默认操作当前 Bot 归属任务（新建自动关联当前会话）；传入同机已打开项目的绝对路径 `project_path` 时操作对应项目任务（不自动关联当前会话）；传 `scope: \"project\"` 调用 `task_list` 可列举同机全部已打开项目任务。\n\
+- Bot 群聊成员会话：省略 `project_path`（或传 `scope: \"group\"`）默认操作当前群聊归属任务并自动记录群来源；传入 `project_path` 操作对应同机已打开项目任务并自动记录群来源；显式传 `scope: \"bot\"` 操作当前 Bot 个人任务。\n",
         );
         if !open_projects.is_empty() {
             out.push_str("当前同机已打开项目：\n");
@@ -1018,20 +1126,20 @@ impl ProjectTasksContextProvider {
                 out.push_str(&format!("- {} ({})\n", entry.name, entry.path));
             }
         }
-        out.push_str("</project_tasks_guidelines>");
+        out.push_str("</tasks_guidelines>");
         out
     }
 }
 
 #[async_trait]
-impl ContextProvider for ProjectTasksContextProvider {
+impl ContextProvider for TasksContextProvider {
     fn describe(&self, fragments: &[String]) -> Vec<PromptFragment> {
         fragments
             .iter()
             .map(|text| PromptFragment {
-                label: "project_tasks_guidelines".into(),
+                label: "tasks_guidelines".into(),
                 category: "Instructions".into(),
-                source: "project-tasks".into(),
+                source: "tasks".into(),
                 text: text.to_owned(),
                 references: Vec::new(),
             })
@@ -1072,7 +1180,7 @@ pub(crate) fn register_native_task_tools(
     is_bot: bool,
 ) -> Result<(), ToolError> {
     for (kind, name, description, input_schema) in task_tool_specs() {
-        registry.register_tool(Arc::new(ProjectTaskTool {
+        registry.register_tool(Arc::new(TaskTool {
             host: host.clone(),
             cwd: cwd.clone(),
             kind,
@@ -1083,7 +1191,7 @@ pub(crate) fn register_native_task_tools(
             },
         }))?;
     }
-    registry.register_context_provider(Arc::new(ProjectTasksContextProvider {
+    registry.register_context_provider(Arc::new(TasksContextProvider {
         #[cfg(feature = "workspace")]
         home,
         is_bot,
@@ -1103,7 +1211,7 @@ mod tests {
     }
 
     #[test]
-    fn project_task_cli_help_omits_delete_and_parses_all_agent_subcommands() {
+    fn task_cli_help_omits_delete_and_parses_all_agent_subcommands_and_scope_flags() {
         let mut cmd = command();
         let mut help = Vec::new();
         cmd.write_long_help(&mut help).unwrap();
@@ -1123,6 +1231,16 @@ mod tests {
                 .try_get_matches_from(["task", "delete", "1"])
                 .is_err()
         );
+        assert!(
+            command()
+                .try_get_matches_from(["task", "list", "--bot", "--group"])
+                .is_err()
+        );
+        assert!(
+            command()
+                .try_get_matches_from(["task", "list", "--bot", "--project", "/repo/a"])
+                .is_err()
+        );
 
         let (list, list_json) = parse_cmd(&[
             "task",
@@ -1137,8 +1255,29 @@ mod tests {
         assert_eq!(
             list,
             TaskAgentAction::List {
+                scope: None,
                 project_path: Some("/repo/a".into()),
                 status: Some(ProjectTaskStatus::InProgress),
+            }
+        );
+
+        let (list_bot, _) = parse_cmd(&["task", "list", "--bot"]);
+        assert_eq!(
+            list_bot,
+            TaskAgentAction::List {
+                scope: Some(TaskAgentScopeHint::Bot),
+                project_path: None,
+                status: None,
+            }
+        );
+
+        let (list_group, _) = parse_cmd(&["task", "list", "--group"]);
+        assert_eq!(
+            list_group,
+            TaskAgentAction::List {
+                scope: Some(TaskAgentScopeHint::Group),
+                project_path: None,
+                status: None,
             }
         );
 
@@ -1146,6 +1285,7 @@ mod tests {
         assert_eq!(
             show,
             TaskAgentAction::Show {
+                scope: None,
                 project_path: Some("/repo/a".into()),
                 task: "#2".into(),
             }
@@ -1154,6 +1294,7 @@ mod tests {
         let (add, add_json) = parse_cmd(&[
             "task",
             "add",
+            "--bot",
             "--title",
             "补齐测试",
             "--description",
@@ -1173,6 +1314,7 @@ mod tests {
         assert!(add_json);
         match add {
             TaskAgentAction::Add {
+                scope,
                 title,
                 description,
                 priority,
@@ -1180,6 +1322,7 @@ mod tests {
                 steps,
                 ..
             } => {
+                assert_eq!(scope, Some(TaskAgentScopeHint::Bot));
                 assert_eq!(title, "补齐测试");
                 assert_eq!(description.as_deref(), Some("覆盖双通道"));
                 assert_eq!(priority, Some(ProjectTaskPriority::High));
@@ -1198,6 +1341,7 @@ mod tests {
             "task",
             "update",
             "1",
+            "--group",
             "--status",
             "done",
             "--steps-json",
@@ -1205,11 +1349,13 @@ mod tests {
         ]);
         match update {
             TaskAgentAction::Update {
+                scope,
                 task,
                 status,
                 steps,
                 ..
             } => {
+                assert_eq!(scope, Some(TaskAgentScopeHint::Group));
                 assert_eq!(task, "1");
                 assert_eq!(status, Some(ProjectTaskStatus::Done));
                 assert_eq!(steps.unwrap()[0].id.as_deref(), Some("step-1"));
@@ -1219,16 +1365,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn project_task_native_tool_specs_and_auto_approval_interceptor_exclude_delete() {
+    async fn task_native_tool_specs_and_auto_approval_interceptor_exclude_delete() {
         let names: Vec<&str> = task_tool_specs().iter().map(|(_, n, _, _)| *n).collect();
         assert_eq!(
             names,
-            vec![
-                "project_task_list",
-                "project_task_show",
-                "project_task_add",
-                "project_task_update",
-            ]
+            vec!["task_list", "task_show", "task_add", "task_update"]
         );
         assert!(!names.iter().any(|n| n.contains("delete")));
 
@@ -1263,7 +1404,13 @@ mod tests {
                 .unwrap();
             assert_eq!(verdict, Some(ApprovalVerdict::Allow), "{name}");
         }
-        for other in ["project_task_delete", "bash", "write"] {
+        for other in [
+            "task_delete",
+            "project_task_add",
+            "bot_item_add",
+            "bash",
+            "write",
+        ] {
             let verdict = interceptor
                 .review(
                     &ToolCall {

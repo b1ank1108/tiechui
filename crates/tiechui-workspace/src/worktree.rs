@@ -8,10 +8,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tiechui_protocol::ThreadId;
 use tiechui_protocol::app::SessionWorktree;
-use tiechui_protocol::bot_items::BotItemGroupOrigin;
 use tiechui_protocol::workspace::{PostCreateResult, WorktreeEntry, WorktreeRemoveResult};
+use tiechui_protocol::{TaskGroupOrigin, ThreadId};
 
 use crate::ports::{clean_path, resolve_existing_prefix};
 use crate::{Result, fail, git, lock, worktree_carry, worktree_script};
@@ -39,7 +38,7 @@ pub(crate) struct Record {
     pub(crate) post_create: PostCreateResult,
     pub(crate) owner_bot_id: Option<String>,
     pub(crate) coordinator_session_id: Option<ThreadId>,
-    group_origin: Option<BotItemGroupOrigin>,
+    group_origin: Option<TaskGroupOrigin>,
 }
 
 impl Record {
@@ -125,7 +124,7 @@ pub fn create_worktree_with_env(
 struct BotOwner {
     bot_id: String,
     coordinator_session_id: ThreadId,
-    group_origin: Option<BotItemGroupOrigin>,
+    group_origin: Option<TaskGroupOrigin>,
 }
 
 pub fn create_worktree_with_options(
@@ -145,12 +144,11 @@ pub fn create_bot_worktree_with_options(
     coordinator_session_id: &ThreadId,
     env: &BTreeMap<String, String>,
 ) -> Result<WorktreeEntry> {
-    let origin = crate::BotItemsStore::new(home.to_owned())
-        .group_origin_for_session(owner_bot_id, Some(coordinator_session_id))
+    let origin = crate::bot_session_origin(home, owner_bot_id, Some(coordinator_session_id))
         .map_err(|e| crate::Error(e.message))?;
     let owner = BotOwner {
         group_origin: match origin {
-            crate::BotItemSessionOrigin::Group(origin) => Some(origin),
+            crate::BotSessionOrigin::Group(origin) => Some(origin),
             _ => None,
         },
         bot_id: owner_bot_id.to_owned(),
@@ -584,7 +582,7 @@ pub fn session_worktree(home: &Path, cwd: &Path) -> Option<SessionWorktree> {
 pub fn session_worktree_with_origin(
     home: &Path,
     cwd: &Path,
-) -> Option<(SessionWorktree, Option<BotItemGroupOrigin>)> {
+) -> Option<(SessionWorktree, Option<TaskGroupOrigin>)> {
     let expected = resolve_existing_prefix(&clean_path(cwd));
     let record = read_registry_unlocked(home).into_iter().find(|item| {
         crate::win_path::path_starts_with(

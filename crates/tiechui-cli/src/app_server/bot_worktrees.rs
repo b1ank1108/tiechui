@@ -8,9 +8,9 @@ use std::sync::Arc;
 use super::bot_groups::WorktreeWake;
 use serde_json::Value;
 #[cfg(feature = "workspace")]
-use tiechui_protocol::app::{BotRecord, SessionWorktree};
+use tiechui_protocol::TaskGroupOrigin;
 #[cfg(feature = "workspace")]
-use tiechui_protocol::bot_items::BotItemGroupOrigin;
+use tiechui_protocol::app::{BotRecord, SessionWorktree};
 #[cfg(feature = "workspace")]
 use tiechui_protocol::workspace::WorktreeEntry;
 #[cfg(feature = "workspace")]
@@ -1054,17 +1054,16 @@ async fn deliver_wakeup_to_bot(
     server: &Arc<Server>,
     wt: &SessionWorktree,
     owner_bot_id: &str,
-    origin: Option<BotItemGroupOrigin>,
+    origin: Option<TaskGroupOrigin>,
     wake: WorktreeWake,
 ) -> Result<(), String> {
     let ws = server.workspace.clone();
+    let home = server.home.clone();
     let bot_id = owner_bot_id.to_owned();
     let coord = wt.coordinator_session_id.clone();
     let (bot, current) = tokio::task::spawn_blocking(move || {
         let bot = ws.bots()?.get(&bot_id)?;
-        let current = ws
-            .bot_items()?
-            .group_origin_for_session(&bot_id, coord.as_ref())?;
+        let current = tiechui_workspace::bot_session_origin(&home, &bot_id, coord.as_ref())?;
         Ok::<_, tiechui_workspace::BotError>((bot, current))
     })
     .await
@@ -1072,14 +1071,14 @@ async fn deliver_wakeup_to_bot(
     .map_err(|e| e.message)?;
     let message = wake.text.clone();
     let group_fallback = match current {
-        tiechui_workspace::BotItemSessionOrigin::Group(room) => {
+        tiechui_workspace::BotSessionOrigin::Group(room) => {
             if super::bot_groups::worktree_wake(server, room, bot.id.clone(), wake).await? {
                 return Ok(());
             }
             true
         }
-        tiechui_workspace::BotItemSessionOrigin::Unavailable => wt.coordinator_session_id.is_some(),
-        tiechui_workspace::BotItemSessionOrigin::Chat(_) => origin.is_some(),
+        tiechui_workspace::BotSessionOrigin::Unavailable => wt.coordinator_session_id.is_some(),
+        tiechui_workspace::BotSessionOrigin::Chat(_) => origin.is_some(),
     };
     if bot.paused || !super::bots::bots_enabled_for_home(&server.home) {
         return Ok(());

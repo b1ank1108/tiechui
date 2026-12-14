@@ -15,7 +15,7 @@ use tiechui_protocol::app::{
     BotGroupMember, BotGroupMentionSpan, BotGroupMessage, BotGroupRecord, BotGroupReplyMode,
     BotGroupTurn, BotGroupTurnStatus, is_valid_bot_group_slug, validate_bot_group_name_str,
 };
-use tiechui_protocol::{ThreadId, Turn};
+use tiechui_protocol::{TaskGroupOrigin, ThreadId, Turn};
 
 use crate::bots::{BotError, BotResult, list_bots};
 use crate::ports::{clean_path, resolve_existing_prefix};
@@ -439,6 +439,48 @@ pub fn freeze_member_turns_in_room(
     Ok(updated)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BotSessionOrigin {
+    Group(TaskGroupOrigin),
+    Chat(ThreadId),
+    Unavailable,
+}
+
+pub fn bot_session_origin(
+    home: &Path,
+    bot_id: &str,
+    session_id: Option<&ThreadId>,
+) -> BotResult<BotSessionOrigin> {
+    let Some(session_id) = session_id else {
+        return Ok(BotSessionOrigin::Unavailable);
+    };
+    for group in list_bot_groups(home)? {
+        let main = (None, &group.members, &group.former_session_ids);
+        let threads = group.threads.iter().map(|thread| {
+            (
+                Some(&thread.id),
+                &thread.members,
+                &thread.former_session_ids,
+            )
+        });
+        for (thread_id, members, former) in std::iter::once(main).chain(threads) {
+            if let Some(member) = members.iter().find(|m| &m.session_id == session_id) {
+                if member.bot_id != bot_id {
+                    return Ok(BotSessionOrigin::Unavailable);
+                }
+                return Ok(BotSessionOrigin::Group(TaskGroupOrigin {
+                    group_id: group.id,
+                    thread_id: thread_id.cloned(),
+                }));
+            }
+            if former.contains(session_id) {
+                return Ok(BotSessionOrigin::Unavailable);
+            }
+        }
+    }
+    Ok(BotSessionOrigin::Chat(session_id.clone()))
+}
+
 pub fn is_silent_reply(text: &str) -> bool {
     let trimmed = text.trim();
     trimmed == "NO_REPLY" || trimmed == "[[SILENT]]"
@@ -506,7 +548,7 @@ pub fn compute_message_mention_spans(
     message: &BotGroupMessage,
     members: &[BotGroupNamedMember],
 ) -> Vec<BotGroupMentionSpan> {
-    if message.item_event.is_some() || message.peer_request.is_some() {
+    if message.peer_request.is_some() {
         return Vec::new();
     }
     match &message.author {
@@ -690,7 +732,7 @@ pub fn build_member_turn_prompt(input: &MemberTurnPromptInput<'_>) -> String {
 }
 
 fn render_trigger_instruction(input: &MemberTurnPromptInput<'_>) -> String {
-    if input.trigger_message.item_event.is_some() || input.trigger_message.notice.is_some() {
+    if input.trigger_message.notice.is_some() {
         return input.trigger_message.text.clone();
     }
     let body = if input.root_user_message.text.trim().is_empty() {

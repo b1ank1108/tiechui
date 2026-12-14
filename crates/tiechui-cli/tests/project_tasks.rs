@@ -9,9 +9,10 @@ use std::time::Duration;
 
 use agy_support::AgyFixture;
 use serde_json::{Value, json};
-use tiechui_protocol::app::{BotRecord, Snapshot};
+use tiechui_protocol::app::{BotGroupRecord, BotRecord, Snapshot};
 use tiechui_protocol::project_tasks::{
     ProjectTask, ProjectTaskCreator, ProjectTaskPriority, ProjectTaskStatus, ProjectTasksChanged,
+    TaskGroupOrigin, TaskScope,
 };
 use tiechui_protocol::workspace::WorktreeEntry;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -312,13 +313,23 @@ async fn task_credential_external_project_and_bot_sessions_loopback_cli_scope_gu
     let created: ProjectTask = serde_json::from_slice(&add_out.stdout).unwrap();
     let canonical_repo = canonical_display(&fixture.cwd);
     assert_eq!(created.number, 1);
-    assert_eq!(created.project_path, canonical_repo);
+    assert_eq!(
+        created.project_path.as_deref(),
+        Some(canonical_repo.as_str())
+    );
+    assert_eq!(
+        created.scope,
+        TaskScope::Project {
+            project_path: canonical_repo.clone()
+        }
+    );
     assert_eq!(created.priority, ProjectTaskPriority::High);
     assert_eq!(
         created.created_by,
         ProjectTaskCreator::Agent {
             session_id: proj_snap.thread_id.clone(),
             runtime: "agy".into(),
+            bot_id: None,
         }
     );
     assert_eq!(created.linked_sessions.len(), 1);
@@ -335,7 +346,16 @@ async fn task_credential_external_project_and_bot_sessions_loopback_cli_scope_gu
     let changed_msg = client.until_notification("tasks/changed").await;
     let changed: ProjectTasksChanged =
         serde_json::from_value(changed_msg["params"].clone()).unwrap();
-    assert_eq!(changed.project_path, canonical_repo);
+    assert_eq!(
+        changed.project_path.as_deref(),
+        Some(canonical_repo.as_str())
+    );
+    assert_eq!(
+        changed.scope,
+        TaskScope::Project {
+            project_path: canonical_repo.clone()
+        }
+    );
     assert_eq!(changed.tasks.len(), 1);
     assert_eq!(changed.tasks[0].id, created.id);
 
@@ -394,6 +414,23 @@ async fn task_credential_external_project_and_bot_sessions_loopback_cli_scope_gu
         cross_stderr.contains("project scope violation"),
         "unexpected cross-project error: {cross_stderr}"
     );
+
+    let proj_bot_out = run_task_cli(
+        fixture.root.path(),
+        &fixture.home,
+        &proj_cred_path,
+        &["add", "--bot", "--title", "项目会话越权 Bot"],
+    )
+    .await;
+    assert_eq!(proj_bot_out.status.code(), Some(2));
+    let proj_grp_out = run_task_cli(
+        fixture.root.path(),
+        &fixture.home,
+        &proj_cred_path,
+        &["add", "--group", "--title", "项目会话越权群聊"],
+    )
+    .await;
+    assert_eq!(proj_grp_out.status.code(), Some(2));
 
     let delete_resp = send_raw_task_loopback(
         &proj_endpoint,
@@ -541,15 +578,44 @@ async fn task_credential_external_project_and_bot_sessions_loopback_cli_scope_gu
     );
     let bot_created: ProjectTask = serde_json::from_slice(&bot_add_out.stdout).unwrap();
     assert_eq!(bot_created.number, 2);
-    assert_eq!(bot_created.project_path, canonical_repo);
+    assert_eq!(
+        bot_created.project_path.as_deref(),
+        Some(canonical_repo.as_str())
+    );
     assert!(bot_created.linked_sessions.is_empty());
     assert_eq!(
         bot_created.created_by,
         ProjectTaskCreator::Agent {
             session_id: bot_snap.thread_id.clone(),
             runtime: "agy".into(),
+            bot_id: Some(bot.id.clone()),
         }
     );
+    let _ = client.until_notification("tasks/changed").await;
+
+    // Single Bot omitting --project creates a Bot-scoped task and auto-links the session
+    let bot_own_out = run_task_cli(
+        fixture.root.path(),
+        &fixture.home,
+        &bot_task_cred_path,
+        &["add", "--title", "外部 Bot 个人任务", "--json"],
+    )
+    .await;
+    assert!(
+        bot_own_out.status.success(),
+        "Bot default chui task add failed: {}",
+        String::from_utf8_lossy(&bot_own_out.stderr)
+    );
+    let bot_own: ProjectTask = serde_json::from_slice(&bot_own_out.stdout).unwrap();
+    assert_eq!(
+        bot_own.scope,
+        TaskScope::Bot {
+            bot_id: bot.id.clone()
+        }
+    );
+    assert_eq!(bot_own.project_path, None);
+    assert_eq!(bot_own.linked_sessions.len(), 1);
+    assert_eq!(bot_own.linked_sessions[0].session_id, bot_snap.thread_id);
     let _ = client.until_notification("tasks/changed").await;
 
     let plain_str = plain_proj.display().to_string();
@@ -588,6 +654,140 @@ async fn task_credential_external_project_and_bot_sessions_loopback_cli_scope_gu
         .await;
     assert!(!bot_cred_path.exists());
     assert!(!bot_task_cred_path.exists());
+
+    // External Bot Group member CLI task creation (group default, --project with group_origin, --bot)
+    let peer_bot: BotRecord = serde_json::from_value(
+        client
+            .ok(
+                "bots/create",
+                json!({ "name": "Peer Bot", "runtime": "agy" }),
+            )
+            .await,
+    )
+    .unwrap();
+    let group: BotGroupRecord = serde_json::from_value(
+        client
+            .ok(
+                "bots/groups/create",
+                json!({ "name": "外部群聊", "member_bot_ids": [bot.id, peer_bot.id] }),
+            )
+            .await,
+    )
+    .unwrap();
+    let member = &group.members[0];
+    let member_snap: Snapshot = serde_json::from_value(
+        client
+            .ok(
+                "session/open",
+                json!({ "path": member.session_path, "runtime": "agy" }),
+            )
+            .await,
+    )
+    .unwrap();
+    let member_task_cred = fixture
+        .home
+        .join("run")
+        .join(format!("task-session-{}.json", member_snap.thread_id.0));
+    assert!(member_task_cred.is_file());
+
+    let grp_default_out = run_task_cli(
+        fixture.root.path(),
+        &fixture.home,
+        &member_task_cred,
+        &["add", "--title", "外部群成员默认群任务", "--json"],
+    )
+    .await;
+    assert!(
+        grp_default_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&grp_default_out.stderr)
+    );
+    let grp_task: ProjectTask = serde_json::from_slice(&grp_default_out.stdout).unwrap();
+    assert_eq!(
+        grp_task.scope,
+        TaskScope::BotGroup {
+            group_id: group.id.clone()
+        }
+    );
+    assert_eq!(
+        grp_task.group_origin,
+        Some(TaskGroupOrigin {
+            group_id: group.id.clone(),
+            thread_id: None,
+        })
+    );
+    assert_eq!(
+        grp_task.created_by,
+        ProjectTaskCreator::Agent {
+            session_id: member_snap.thread_id.clone(),
+            runtime: "agy".into(),
+            bot_id: Some(bot.id.clone()),
+        }
+    );
+    let _ = client.until_notification("tasks/changed").await;
+
+    let grp_proj_out = run_task_cli(
+        fixture.root.path(),
+        &fixture.home,
+        &member_task_cred,
+        &[
+            "add",
+            "--project",
+            &canonical_repo,
+            "--title",
+            "外部群成员建项目任务",
+            "--json",
+        ],
+    )
+    .await;
+    assert!(
+        grp_proj_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&grp_proj_out.stderr)
+    );
+    let grp_proj_task: ProjectTask = serde_json::from_slice(&grp_proj_out.stdout).unwrap();
+    assert_eq!(
+        grp_proj_task.project_path.as_deref(),
+        Some(canonical_repo.as_str())
+    );
+    assert_eq!(
+        grp_proj_task.group_origin,
+        Some(TaskGroupOrigin {
+            group_id: group.id.clone(),
+            thread_id: None,
+        })
+    );
+    let _ = client.until_notification("tasks/changed").await;
+
+    let grp_bot_out = run_task_cli(
+        fixture.root.path(),
+        &fixture.home,
+        &member_task_cred,
+        &["add", "--bot", "--title", "外部群成员建个人任务", "--json"],
+    )
+    .await;
+    assert!(
+        grp_bot_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&grp_bot_out.stderr)
+    );
+    let grp_bot_task: ProjectTask = serde_json::from_slice(&grp_bot_out.stdout).unwrap();
+    assert_eq!(
+        grp_bot_task.scope,
+        TaskScope::Bot {
+            bot_id: bot.id.clone()
+        }
+    );
+    assert_eq!(grp_bot_task.group_origin, None);
+    let _ = client.until_notification("tasks/changed").await;
+
+    client
+        .ok(
+            "session/close",
+            json!({ "thread_id": member_snap.thread_id }),
+        )
+        .await;
+    assert!(!member_task_cred.exists());
 
     assert!(!fixture.cwd.join("AGENTS.md").exists());
     assert!(!fixture.cwd.join("CLAUDE.md").exists());

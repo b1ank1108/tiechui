@@ -377,7 +377,6 @@ fn relocate_rewrites_all_four_categories_and_passes_doctor() {
         root_message_id: None,
         root_seq: None,
         handoff_from: None,
-        item_event: None,
         peer_request: None,
         notice: None,
         turns: vec![BotGroupTurn {

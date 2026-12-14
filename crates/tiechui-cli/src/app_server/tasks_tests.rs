@@ -11,6 +11,7 @@ use tiechui_protocol::project_tasks::{
     PROJECT_TASK_LABELS_MAX_COUNT, PROJECT_TASK_STEP_TITLE_MAX_CHARS, PROJECT_TASK_STEPS_MAX_COUNT,
     PROJECT_TASK_TITLE_MAX_CHARS, ProjectTask, ProjectTaskCreator, ProjectTaskDeleteResult,
     ProjectTaskPriority, ProjectTaskSource, ProjectTaskStatus, ProjectTasksChanged,
+    TaskGroupOrigin, TaskScope,
 };
 use tiechui_protocol::workspace::WorktreeEntry;
 
@@ -260,6 +261,7 @@ async fn project_task_rpc_crud_validation_reorder_links_and_permissions() {
         ProjectTaskCreator::Agent {
             session_id: ThreadId("sess-agent".into()),
             runtime: "codex".into(),
+            bot_id: None,
         }
     );
 
@@ -378,13 +380,34 @@ async fn project_task_rpc_normalizes_managed_worktree_and_broadcasts_to_multiple
             }),
         )
         .await;
-    assert_eq!(created.project_path, canonical_repo);
+    assert_eq!(
+        created.project_path.as_deref(),
+        Some(canonical_repo.as_str())
+    );
+    assert_eq!(
+        created.scope,
+        TaskScope::Project {
+            project_path: canonical_repo.clone()
+        }
+    );
     assert_eq!(created.number, 1);
 
     let note_a = wait_tasks_changed(&mut client_a).await;
     let note_b = wait_tasks_changed(&mut client_b).await;
-    assert_eq!(note_a.project_path, canonical_repo);
-    assert_eq!(note_b.project_path, canonical_repo);
+    assert_eq!(
+        note_a.project_path.as_deref(),
+        Some(canonical_repo.as_str())
+    );
+    assert_eq!(
+        note_b.project_path.as_deref(),
+        Some(canonical_repo.as_str())
+    );
+    assert_eq!(
+        note_a.scope,
+        TaskScope::Project {
+            project_path: canonical_repo.clone()
+        }
+    );
     assert_eq!(note_a.tasks.len(), 1);
     assert_eq!(note_b.tasks, note_a.tasks);
 
@@ -400,7 +423,10 @@ async fn project_task_rpc_normalizes_managed_worktree_and_broadcasts_to_multiple
         )
         .await;
     assert_eq!(updated.id, created.id);
-    assert_eq!(updated.project_path, canonical_repo);
+    assert_eq!(
+        updated.project_path.as_deref(),
+        Some(canonical_repo.as_str())
+    );
 
     let note_a2 = wait_tasks_changed(&mut client_a).await;
     let note_b2 = wait_tasks_changed(&mut client_b).await;
@@ -507,7 +533,7 @@ async fn project_task_native_tools_auto_approve_normalize_worktree_auto_link_and
             sse_tool_calls(&[
                 (
                     "call-add",
-                    "project_task_add",
+                    "task_add",
                     json!({
                         "title": "在 Worktree 内由 Agent 建任务",
                         "description": "自动归一到主项目并关联当前会话",
@@ -521,25 +547,41 @@ async fn project_task_native_tools_auto_approve_normalize_worktree_auto_link_and
                 ),
                 (
                     "call-cross",
-                    "project_task_add",
+                    "task_add",
                     json!({
                         "project_path": canonical_b,
                         "title": "跨项目越权任务"
+                    }),
+                ),
+                (
+                    "call-bot-scope",
+                    "task_add",
+                    json!({
+                        "scope": "bot",
+                        "title": "项目会话访问 Bot 任务应被拒"
+                    }),
+                ),
+                (
+                    "call-group-scope",
+                    "task_add",
+                    json!({
+                        "scope": "group",
+                        "title": "项目会话访问群任务应被拒"
                     }),
                 ),
             ]),
             sse_tool_calls(&[
                 (
                     "call-update",
-                    "project_task_update",
+                    "task_update",
                     json!({
                         "task": 1,
                         "status": "in_progress",
                         "priority": "urgent"
                     }),
                 ),
-                ("call-list", "project_task_list", json!({})),
-                ("call-show", "project_task_show", json!({ "task": "#1" })),
+                ("call-list", "task_list", json!({})),
+                ("call-show", "task_show", json!({ "task": "#1" })),
             ]),
             sse_chat("全部完成"),
         ],
@@ -578,16 +620,23 @@ async fn project_task_native_tools_auto_approve_normalize_worktree_auto_link_and
     );
 
     let (add_out, add_err) = find_tool_result(&events, "call-add");
-    assert!(!add_err, "project_task_add failed: {add_out}");
+    assert!(!add_err, "task_add failed: {add_out}");
     let created: ProjectTask =
         serde_json::from_value(add_out["structured_content"].clone()).unwrap();
     assert_eq!(created.number, 1);
-    assert_eq!(created.project_path, canonical_a);
+    assert_eq!(created.project_path.as_deref(), Some(canonical_a.as_str()));
+    assert_eq!(
+        created.scope,
+        TaskScope::Project {
+            project_path: canonical_a.clone()
+        }
+    );
     assert_eq!(
         created.created_by,
         ProjectTaskCreator::Agent {
             session_id: snap.thread_id.clone(),
             runtime: tiechui_protocol::DEFAULT_RUNTIME.into(),
+            bot_id: None,
         }
     );
     assert_eq!(created.linked_sessions.len(), 1);
@@ -603,9 +652,19 @@ async fn project_task_native_tools_auto_approve_normalize_worktree_auto_link_and
 
     let (cross_out, cross_err) = find_tool_result(&events, "call-cross");
     assert!(cross_err, "cross-project task add must fail: {cross_out}");
+    let (bot_scope_out, bot_scope_err) = find_tool_result(&events, "call-bot-scope");
+    assert!(
+        bot_scope_err,
+        "project session must reject bot scope: {bot_scope_out}"
+    );
+    let (group_scope_out, group_scope_err) = find_tool_result(&events, "call-group-scope");
+    assert!(
+        group_scope_err,
+        "project session must reject group scope: {group_scope_out}"
+    );
 
     let (upd_out, upd_err) = find_tool_result(&events, "call-update");
-    assert!(!upd_err, "project_task_update failed: {upd_out}");
+    assert!(!upd_err, "task_update failed: {upd_out}");
     let updated: ProjectTask =
         serde_json::from_value(upd_out["structured_content"].clone()).unwrap();
     assert_eq!(updated.status, ProjectTaskStatus::InProgress);
@@ -624,10 +683,10 @@ async fn project_task_native_tools_auto_approve_normalize_worktree_auto_link_and
     assert_eq!(shown.id, created.id);
 
     let note_add = wait_tasks_changed(&mut observer).await;
-    assert_eq!(note_add.project_path, canonical_a);
+    assert_eq!(note_add.project_path.as_deref(), Some(canonical_a.as_str()));
     assert_eq!(note_add.tasks.len(), 1);
     let note_upd = wait_tasks_changed(&mut observer).await;
-    assert_eq!(note_upd.project_path, canonical_a);
+    assert_eq!(note_upd.project_path.as_deref(), Some(canonical_a.as_str()));
     assert_eq!(note_upd.tasks[0].status, ProjectTaskStatus::InProgress);
 
     let tasks_b: Vec<ProjectTask> = client_a
@@ -643,26 +702,22 @@ async fn project_task_native_tools_auto_approve_normalize_worktree_auto_link_and
         .iter()
         .filter_map(|t| t["function"]["name"].as_str())
         .collect();
-    for required in [
-        "project_task_list",
-        "project_task_show",
-        "project_task_add",
-        "project_task_update",
-    ] {
+    for required in ["task_list", "task_show", "task_add", "task_update"] {
         assert!(
             tool_names.contains(&required),
             "missing {required} in {tool_names:?}"
         );
     }
     assert!(
-        !tool_names.iter().any(|name| name.contains("task_delete")),
-        "delete tool must not be registered: {tool_names:?}"
+        !tool_names
+            .iter()
+            .any(|name| name.contains("task_delete") || name.contains("bot_item_")),
+        "delete and legacy bot_item tools must not be registered: {tool_names:?}"
     );
     let system_prompt = first_body["messages"][0]["content"].as_str().unwrap_or("");
     assert!(
-        system_prompt.contains("<project_tasks_guidelines>")
-            && system_prompt.contains("project_task_add"),
-        "missing project task instructions in system prompt:\n{system_prompt}"
+        system_prompt.contains("<tasks_guidelines>") && system_prompt.contains("task_add"),
+        "missing task instructions in system prompt:\n{system_prompt}"
     );
 
     assert!(!repo_a.join("AGENTS.md").exists());
@@ -700,7 +755,7 @@ async fn project_task_native_bot_session_scopes_to_opened_projects_without_auto_
             sse_tool_calls(&[
                 (
                     "bot-add-git",
-                    "project_task_add",
+                    "task_add",
                     json!({
                         "project_path": canonical_git,
                         "title": "Bot 为 Git 项目建任务",
@@ -709,7 +764,7 @@ async fn project_task_native_bot_session_scopes_to_opened_projects_without_auto_
                 ),
                 (
                     "bot-add-plain",
-                    "project_task_add",
+                    "task_add",
                     json!({
                         "project_path": canonical_plain,
                         "title": "Bot 为非 Git 打开项目建任务"
@@ -717,31 +772,44 @@ async fn project_task_native_bot_session_scopes_to_opened_projects_without_auto_
                 ),
                 (
                     "bot-add-closed",
-                    "project_task_add",
+                    "task_add",
                     json!({
                         "project_path": canonical_closed,
                         "title": "未打开项目应被拒"
                     }),
                 ),
                 (
-                    "bot-add-missing",
-                    "project_task_add",
+                    "bot-add-own",
+                    "task_add",
                     json!({
-                        "title": "缺少 project_path 应被拒"
+                        "title": "Bot 自身归属任务"
+                    }),
+                ),
+                (
+                    "bot-add-group-denied",
+                    "task_add",
+                    json!({
+                        "scope": "group",
+                        "title": "单 Bot 不可操作群任务"
                     }),
                 ),
             ]),
             sse_tool_calls(&[
                 (
                     "bot-update",
-                    "project_task_update",
+                    "task_update",
                     json!({
                         "project_path": canonical_git,
                         "task": 1,
                         "status": "in_review"
                     }),
                 ),
-                ("bot-list-all", "project_task_list", json!({})),
+                ("bot-list-own", "task_list", json!({})),
+                (
+                    "bot-list-open-projects",
+                    "task_list",
+                    json!({ "scope": "project" }),
+                ),
             ]),
             sse_chat("Bot 任务操作完成"),
         ],
@@ -819,24 +887,31 @@ async fn project_task_native_bot_session_scopes_to_opened_projects_without_auto_
     assert!(!git_err, "{git_out}");
     let git_task: ProjectTask =
         serde_json::from_value(git_out["structured_content"].clone()).unwrap();
-    assert_eq!(git_task.project_path, canonical_git);
+    assert_eq!(
+        git_task.project_path.as_deref(),
+        Some(canonical_git.as_str())
+    );
     assert_eq!(
         git_task.created_by,
         ProjectTaskCreator::Agent {
             session_id: snap.thread_id.clone(),
             runtime: tiechui_protocol::DEFAULT_RUNTIME.into(),
+            bot_id: Some(bot.id.clone()),
         }
     );
     assert!(
         git_task.linked_sessions.is_empty(),
-        "Bot-created tasks must not auto-link Bot session"
+        "Bot-created project tasks must not auto-link Bot session"
     );
 
     let (plain_out, plain_err) = find_tool_result(&events, "bot-add-plain");
     assert!(!plain_err, "{plain_out}");
     let plain_task: ProjectTask =
         serde_json::from_value(plain_out["structured_content"].clone()).unwrap();
-    assert_eq!(plain_task.project_path, canonical_plain);
+    assert_eq!(
+        plain_task.project_path.as_deref(),
+        Some(canonical_plain.as_str())
+    );
     assert!(plain_task.linked_sessions.is_empty());
 
     let (closed_out, closed_err) = find_tool_result(&events, "bot-add-closed");
@@ -844,10 +919,35 @@ async fn project_task_native_bot_session_scopes_to_opened_projects_without_auto_
         closed_err,
         "unopened project must be rejected: {closed_out}"
     );
-    let (missing_out, missing_err) = find_tool_result(&events, "bot-add-missing");
+    let (own_out, own_err) = find_tool_result(&events, "bot-add-own");
     assert!(
-        missing_err,
-        "Bot add without project_path must be rejected: {missing_out}"
+        !own_err,
+        "Bot default add should create Bot-scoped task: {own_out}"
+    );
+    let own_task: ProjectTask =
+        serde_json::from_value(own_out["structured_content"].clone()).unwrap();
+    assert_eq!(
+        own_task.scope,
+        TaskScope::Bot {
+            bot_id: bot.id.clone()
+        }
+    );
+    assert_eq!(own_task.project_path, None);
+    assert_eq!(own_task.linked_sessions.len(), 1);
+    assert_eq!(own_task.linked_sessions[0].session_id, snap.thread_id);
+    assert_eq!(
+        own_task.created_by,
+        ProjectTaskCreator::Agent {
+            session_id: snap.thread_id.clone(),
+            runtime: tiechui_protocol::DEFAULT_RUNTIME.into(),
+            bot_id: Some(bot.id.clone()),
+        }
+    );
+
+    let (group_denied_out, group_denied_err) = find_tool_result(&events, "bot-add-group-denied");
+    assert!(
+        group_denied_err,
+        "single Bot must reject group scope: {group_denied_out}"
     );
 
     let (upd_out, upd_err) = find_tool_result(&events, "bot-update");
@@ -856,30 +956,45 @@ async fn project_task_native_bot_session_scopes_to_opened_projects_without_auto_
         serde_json::from_value(upd_out["structured_content"].clone()).unwrap();
     assert_eq!(updated.status, ProjectTaskStatus::InReview);
 
-    let (list_out, list_err) = find_tool_result(&events, "bot-list-all");
-    assert!(!list_err, "{list_out}");
-    let listed: Vec<ProjectTask> =
-        serde_json::from_value(list_out["structured_content"].clone()).unwrap();
-    assert_eq!(listed.len(), 2);
+    let (list_own_out, list_own_err) = find_tool_result(&events, "bot-list-own");
+    assert!(!list_own_err, "{list_own_out}");
+    let listed_own: Vec<ProjectTask> =
+        serde_json::from_value(list_own_out["structured_content"].clone()).unwrap();
+    assert_eq!(listed_own.len(), 1);
+    assert_eq!(listed_own[0].id, own_task.id);
+
+    let (list_proj_out, list_proj_err) = find_tool_result(&events, "bot-list-open-projects");
+    assert!(!list_proj_err, "{list_proj_out}");
+    let listed_proj: Vec<ProjectTask> =
+        serde_json::from_value(list_proj_out["structured_content"].clone()).unwrap();
+    assert_eq!(listed_proj.len(), 2);
     assert!(
-        !listed.iter().any(|t| t.project_path == canonical_closed),
-        "Bot list must not leak unopened project tasks: {listed:?}"
+        !listed_proj
+            .iter()
+            .any(|t| t.project_path.as_deref() == Some(canonical_closed.as_str())),
+        "Bot list must not leak unopened project tasks: {listed_proj:?}"
     );
 
     let _ = wait_tasks_changed(&mut observer).await;
     let _ = wait_tasks_changed(&mut observer).await;
+    let _ = wait_tasks_changed(&mut observer).await;
     let last_note = wait_tasks_changed(&mut observer).await;
-    assert_eq!(last_note.project_path, canonical_git);
+    assert_eq!(
+        last_note.project_path.as_deref(),
+        Some(canonical_git.as_str())
+    );
     assert_eq!(last_note.tasks[0].status, ProjectTaskStatus::InReview);
 
     let requests = mock.received_requests().await.unwrap();
     let first_body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
     let system_prompt = first_body["messages"][0]["content"].as_str().unwrap_or("");
     assert!(
-        system_prompt.contains("<project_tasks_guidelines>")
+        system_prompt.contains("<tasks_guidelines>")
             && system_prompt.contains("OpenGit")
-            && system_prompt.contains("OpenPlain"),
-        "Bot system prompt must include project task guidelines and opened projects:\n{system_prompt}"
+            && system_prompt.contains("OpenPlain")
+            && !system_prompt.contains("bot_item_")
+            && !system_prompt.contains("chui bot item"),
+        "Bot system prompt must include unified task guidelines without bot_item refs:\n{system_prompt}"
     );
 
     observer.close().await;
@@ -971,6 +1086,152 @@ async fn tasks_resolve_paths_normalizes_symlinks_tmp_and_managed_worktrees() {
         .await
         .unwrap_err();
     assert_eq!(err["code"], -32602);
+
+    client.close().await;
+}
+
+#[tokio::test]
+async fn tasks_rpc_unified_scopes_migration_and_bots_items_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let bot_dir = home.join("bots/migrator");
+    let group_dir = home.join("bot-groups/ops");
+    fs::create_dir_all(&bot_dir).unwrap();
+    fs::create_dir_all(&group_dir).unwrap();
+    fs::write(
+        bot_dir.join("bot.json"),
+        json!({ "id": "bot-mig", "name": "Migrator", "slug": "migrator" }).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        group_dir.join("group.json"),
+        json!({ "id": "bg-ops", "name": "Ops", "slug": "ops" }).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        bot_dir.join("items.json"),
+        json!({
+            "format_version": 1,
+            "next_number": 3,
+            "next_event_seq": 3,
+            "items": [
+                {
+                    "id": "old-1",
+                    "bot_id": "bot-mig",
+                    "number": 1,
+                    "title": "旧 Bot 事项",
+                    "status": "working",
+                    "created_at": 100,
+                    "updated_at": 200
+                },
+                {
+                    "id": "old-2",
+                    "bot_id": "bot-mig",
+                    "number": 2,
+                    "title": "旧群事项",
+                    "status": "needs_you",
+                    "group_origin": { "group_id": "bg-ops", "thread_id": "gt-1" },
+                    "created_at": 300,
+                    "updated_at": 400
+                }
+            ],
+            "events": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let server = Server::new(home.clone());
+    let mut client = TestClient::new(server);
+
+    // bots/items/* is completely removed -> -32601
+    let removed_err = client
+        .call("bots/items/list", json!({ "bot_id": "bot-mig" }))
+        .await
+        .unwrap_err();
+    assert_eq!(removed_err["code"], -32601);
+
+    // tasks/list triggers one-time migration and returns both Bot & BotGroup tasks
+    let migrated: Vec<ProjectTask> = client.call_ok("tasks/list", json!({})).await;
+    assert_eq!(migrated.len(), 2);
+    assert!(!bot_dir.join("items.json").exists());
+    assert!(bot_dir.join("items.json.migrated.bak").is_file());
+
+    let bot_task = migrated
+        .iter()
+        .find(|t| matches!(&t.scope, TaskScope::Bot { bot_id } if bot_id == "bot-mig"))
+        .unwrap();
+    assert_eq!(bot_task.title, "旧 Bot 事项");
+    assert_eq!(bot_task.status, ProjectTaskStatus::InProgress);
+    assert_eq!(bot_task.project_path, None);
+
+    let grp_task = migrated
+        .iter()
+        .find(|t| matches!(&t.scope, TaskScope::BotGroup { group_id } if group_id == "bg-ops"))
+        .unwrap();
+    assert_eq!(grp_task.title, "旧群事项");
+    assert_eq!(grp_task.status, ProjectTaskStatus::InReview);
+    assert_eq!(
+        grp_task.group_origin,
+        Some(TaskGroupOrigin {
+            group_id: "bg-ops".into(),
+            thread_id: Some("gt-1".into()),
+        })
+    );
+
+    // Create, update, reorder, link_session, and delete on BotGroup scope via RPC
+    let created: ProjectTask = client
+        .call_ok(
+            "tasks/create",
+            json!({
+                "scope": { "kind": "bot_group", "group_id": "bg-ops" },
+                "title": "新群协作任务",
+                "group_origin": { "group_id": "bg-ops" }
+            }),
+        )
+        .await;
+    assert_eq!(created.number, 2);
+    let note = wait_tasks_changed(&mut client).await;
+    assert_eq!(
+        note.scope,
+        TaskScope::BotGroup {
+            group_id: "bg-ops".into()
+        }
+    );
+    assert_eq!(note.project_path, None);
+    assert_eq!(note.tasks.len(), 2);
+
+    let reordered: Vec<ProjectTask> = client
+        .call_ok(
+            "tasks/reorder",
+            json!({
+                "scope": { "kind": "bot_group", "group_id": "bg-ops" },
+                "status": "in_review",
+                "task_ids": [created.id, grp_task.id]
+            }),
+        )
+        .await;
+    let _ = wait_tasks_changed(&mut client).await;
+    assert_eq!(reordered[0].id, created.id);
+    assert_eq!(reordered[0].order, 0);
+
+    let deleted: ProjectTaskDeleteResult = client
+        .call_ok(
+            "tasks/delete",
+            json!({
+                "scope": { "kind": "bot_group", "group_id": "bg-ops" },
+                "task_id": created.id
+            }),
+        )
+        .await;
+    let _ = wait_tasks_changed(&mut client).await;
+    assert_eq!(
+        deleted.scope,
+        TaskScope::BotGroup {
+            group_id: "bg-ops".into()
+        }
+    );
+    assert_eq!(deleted.project_path, None);
 
     client.close().await;
 }
