@@ -14,7 +14,7 @@ use tiechui_plugin_api::{
 use tokio::sync::{mpsc, watch};
 
 use crate::{
-    ExternalChildRequest, MAX_PARALLEL_TASKS, Service,
+    ExternalChildRequest, MAX_CONCURRENT_TASKS, MAX_PARALLEL_TASKS, Service,
     collector::{Collector, read_completed_output, resolve_task_state},
     definitions, output,
     params::{
@@ -73,6 +73,7 @@ struct StartedDispatch {
     all_background: bool,
     record: AgentDispatch,
     done: watch::Receiver<bool>,
+    concurrency_hint: Option<String>,
 }
 
 enum WaitStep {
@@ -203,6 +204,7 @@ fn fork_resumed_task(prev: ResumeSeed, cwd: PathBuf, params: SendParams) -> Prep
         resolved_cwd: Some(cwd),
         model: (!prev.model.is_empty()).then_some(prev.model),
         thinking: None,
+        silent_notify: false,
     }
 }
 
@@ -466,7 +468,12 @@ fn describe_async_agent(task: &AgentTask) -> String {
     }
 }
 
-fn async_output(record: &AgentDispatch, output_dir: &Path, promoted: bool) -> ToolOutput {
+fn async_output(
+    record: &AgentDispatch,
+    output_dir: &Path,
+    promoted: bool,
+    concurrency_hint: Option<&str>,
+) -> ToolOutput {
     let agents_list = record
         .tasks
         .iter()
@@ -478,10 +485,16 @@ fn async_output(record: &AgentDispatch, output_dir: &Path, promoted: bool) -> To
     } else {
         format!("Subagent launched in the background: {agents_list}.")
     };
-    let text = format!(
+    let mut text = format!(
         "{lead}\nOutput archive directory: {}\nYou will receive an automatic completion notification when finished. Call `subagent_result` once notified to read the output; do not poll or sleep waiting for it.",
         output_dir.display()
     );
+    if let Some(hint) = concurrency_hint {
+        text.push_str("\n\n");
+        text.push_str(&format!(
+            "Concurrency limit ({MAX_CONCURRENT_TASKS}) reached; new subagents are queued behind active slots.\n{hint}"
+        ));
+    }
     ToolOutput {
         details: Some(json!(record)),
         structured_content: Some(json!({
@@ -694,6 +707,9 @@ impl Service {
             return Err(ToolError("Session changed before dispatch".into()));
         }
         state.ensure_available_names(&tasks)?;
+        let concurrency_hint = (state.tasks.len() + tasks.len() > MAX_CONCURRENT_TASKS)
+            .then(|| state.format_children_summary())
+            .flatten();
         for task in &mut tasks {
             if task.id.is_empty() {
                 task.id = self.fresh_agent_id(&mut state, &ctx.scope.thread_id.0)?;
@@ -769,6 +785,7 @@ impl Service {
             all_background,
             record,
             done: disp_done_rx,
+            concurrency_hint,
         })
     }
 
@@ -817,7 +834,19 @@ impl Service {
         if !ctx.scope.thread_id.0.is_empty() {
             validate_safe_segment(&ctx.scope.thread_id.0, "session identifier")?;
         }
-        let (mode, top_bg, raw_tasks) = parameters(arguments)?;
+        let (mode, top_bg, raw_tasks) = match parameters(arguments) {
+            Ok(parsed) => parsed,
+            Err(mut err) => {
+                if err.0.contains("parallel tasks are allowed")
+                    && let Ok(state) = self.lock_state()
+                    && let Some(summary) = state.format_children_summary()
+                {
+                    err.0.push_str("\n\n");
+                    err.0.push_str(&summary);
+                }
+                return Err(err);
+            }
+        };
         let scope = arguments["agentScope"].as_str().unwrap_or("user");
         let catalog = definitions::discover_catalog(&self.home, &ctx.cwd, scope, &ctx.cancel)?;
         let runner = self.bound_runner()?;
@@ -843,7 +872,12 @@ impl Service {
         let started = self.start_dispatch(call_id, mode, tasks, runner, ctx)?;
         self.flush_entries(ctx)?;
         if started.all_background {
-            return Ok(async_output(&started.record, &output_dir, false));
+            return Ok(async_output(
+                &started.record,
+                &output_dir,
+                false,
+                started.concurrency_hint.as_deref(),
+            ));
         }
         self.publish_foreground(&started.dispatch_id, call_id, started.session_gen, ctx);
         self.wait_foreground(
@@ -954,6 +988,7 @@ impl Service {
             resolved_cwd: Some(persisted.cwd),
             model,
             thinking,
+            silent_notify: false,
         })
     }
 
@@ -976,6 +1011,82 @@ impl Service {
         self.confirm_project_agents(std::slice::from_ref(&prepared), &ctx.cancel)
             .await?;
         Ok((prepared, runner))
+    }
+
+    pub(crate) async fn send_direct(
+        self: &Arc<Self>,
+        thread_id: &str,
+        cwd: PathBuf,
+        to: &str,
+        message: &str,
+        wake_parent: bool,
+    ) -> Result<(String, &'static str), ToolError> {
+        let to = to.trim();
+        if to.is_empty() {
+            return Err(ToolError("`agent_id` must not be empty".into()));
+        }
+        if message.trim().is_empty() {
+            return Err(ToolError("`message` must not be empty".into()));
+        }
+        let ctx = ToolContext {
+            cwd,
+            branch: Arc::new(vec![]),
+            parent_session: None,
+            cancel: CancellationToken::new(),
+            epoch: SessionEpoch(0),
+            scope: tools::ExecutionScope {
+                thread_id: ThreadId(thread_id.to_owned()),
+                turn_id: TurnId("user-subagent-send".into()),
+            },
+            updates: Arc::new(|_| {}),
+            append_entry: Arc::new(|_| Ok(())),
+            invoker: None,
+            origin: Default::default(),
+        };
+        let params = SendParams {
+            to: to.to_owned(),
+            message: message.to_owned(),
+            background: true,
+        };
+        let prev = match self.try_steer_active(&params, &ctx)? {
+            SteerAttempt::Queued(out) => {
+                let id = out
+                    .structured_content
+                    .as_ref()
+                    .and_then(|v| v["agent_id"].as_str())
+                    .unwrap_or(to)
+                    .to_owned();
+                return Ok((id, "queued"));
+            }
+            SteerAttempt::Resume(prev) => prev,
+            SteerAttempt::WaitThenResume(done) => {
+                wait_done(vec![done], Duration::from_secs(5)).await;
+                match self.try_steer_active(&params, &ctx)? {
+                    SteerAttempt::Queued(out) => {
+                        let id = out
+                            .structured_content
+                            .as_ref()
+                            .and_then(|v| v["agent_id"].as_str())
+                            .unwrap_or(to)
+                            .to_owned();
+                        return Ok((id, "queued"));
+                    }
+                    SteerAttempt::Resume(prev) => prev,
+                    SteerAttempt::WaitThenResume(_) => {
+                        return Err(ToolError(
+                            "Subagent is still settling; retry subagents/send".into(),
+                        ));
+                    }
+                }
+            }
+        };
+        let agent_id = prev.id.clone();
+        let (mut prepared, runner) = self.prepare_resume(prev, params, &ctx).await?;
+        prepared.silent_notify = !wake_parent;
+        let call_id = format!("direct-send-{}-{}", agent_id, now_ms());
+        let _started =
+            self.start_dispatch(&call_id, DispatchMode::Single, vec![prepared], runner, &ctx)?;
+        Ok((agent_id, "resumed"))
     }
 
     pub(crate) async fn send(
@@ -1030,7 +1141,7 @@ impl Service {
                 WaitStep::Promoted(record) => {
                     guard.armed = false;
                     self.flush_entries(ctx)?;
-                    return Ok(async_output(&record, &output_dir, true));
+                    return Ok(async_output(&record, &output_dir, true, None));
                 }
                 WaitStep::Done(record) => {
                     guard.armed = false;
@@ -1409,6 +1520,11 @@ fn register_task_runs(
             };
             let (done_tx, done_rx) = watch::channel(false);
             let (steer_tx, steer_rx) = mpsc::unbounded_channel();
+            let settlement = if task.silent_notify {
+                TaskSettlement::Notified
+            } else {
+                TaskSettlement::Pending
+            };
             state.tasks.insert(
                 task.id.clone(),
                 ActiveTask {
@@ -1416,7 +1532,7 @@ fn register_task_runs(
                     cancel: cancel.clone(),
                     steer: steer_tx,
                     done: done_rx,
-                    settlement: TaskSettlement::Pending,
+                    settlement,
                 },
             );
             TaskRun {

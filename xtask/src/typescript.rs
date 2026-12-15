@@ -145,6 +145,10 @@ pub fn run(root: &Path, check: bool) -> Result<()> {
         d.visit::<app::TurnParams>();
         d.visit::<app::TurnsChangesParams>();
         d.visit::<app::SubagentReadParams>();
+        d.visit::<app::SubagentSendParams>();
+        d.visit::<app::SubagentSendResult>();
+        d.visit::<app::SessionCheckHolderParams>();
+        d.visit::<app::SessionCheckHolderResult>();
         d.visit::<app::RenameParams>();
         d.visit::<app::ArchiveParams>();
         d.visit::<app::PathParams>();
@@ -283,6 +287,9 @@ pub fn run(root: &Path, check: bool) -> Result<()> {
         d.visit::<tiechui_protocol::ContextSnapshot>();
         d.visit::<tiechui_protocol::ShellsView>();
         d.visit::<tiechui_protocol::SubagentsView>();
+        d.visit::<tiechui_protocol::PlanStepStatus>();
+        d.visit::<tiechui_protocol::PlanStep>();
+        d.visit::<tiechui_protocol::SessionPlanView>();
         d.visit::<tiechui_protocol::BtwView>();
         d.visit::<tiechui_protocol::BtwMessage>();
         d.visit::<tiechui_protocol::BtwEvent>();

@@ -201,7 +201,13 @@ impl AcpBackend {
         self.config.dialect.check_initialize(&init)?;
         let cwd = params.cwd.display().to_string();
         let (session_id, setup, resumed) = self
-            .open_acp_session(&init, &cwd, params.resume.as_deref(), allow_new)
+            .open_acp_session(
+                &init,
+                &cwd,
+                params.resume.as_deref(),
+                params.builtin_mcp.as_ref(),
+                allow_new,
+            )
             .await?;
         let provider = self.config.dialect.provider_id();
         let (model, models) = self
@@ -279,10 +285,11 @@ impl AcpBackend {
         init: &InitializeInfo,
         cwd: &str,
         resume: Option<&str>,
+        builtin_mcp: Option<&crate::backend::BuiltinMcpConfig>,
         allow_new: bool,
     ) -> Result<(String, SessionSetupWire, bool), String> {
         if let Some(target_id) = resume {
-            match self.try_reopen(init, cwd, target_id).await {
+            match self.try_reopen(init, cwd, target_id, builtin_mcp).await {
                 Ok(Some(setup)) => return Ok((target_id.to_owned(), setup, true)),
                 Ok(None) if !allow_new => {
                     return Err(format!(
@@ -294,7 +301,7 @@ impl AcpBackend {
                 Err(fatal) => return Err(fatal),
             }
         }
-        let (id, setup) = self.call_session_new(cwd).await?;
+        let (id, setup) = self.call_session_new(cwd, builtin_mcp).await?;
         Ok((id, setup, false))
     }
 
@@ -303,6 +310,7 @@ impl AcpBackend {
         init: &InitializeInfo,
         cwd: &str,
         session_id: &str,
+        builtin_mcp: Option<&crate::backend::BuiltinMcpConfig>,
     ) -> Result<Option<SessionSetupWire>, String> {
         let methods = reopen_methods(init);
         if methods.is_empty() {
@@ -311,7 +319,10 @@ impl AcpBackend {
         let run = self.running()?;
         run.shared.set_session(session_id.to_owned());
         for (idx, method) in methods.iter().enumerate() {
-            match self.call_reopen_method(run, method, cwd, session_id).await {
+            match self
+                .call_reopen_method(run, method, cwd, session_id, builtin_mcp)
+                .await
+            {
                 Ok(raw) => {
                     return parse_setup(self.config.dialect.provider_id(), method, raw).map(Some);
                 }
@@ -328,8 +339,9 @@ impl AcpBackend {
         method: &str,
         cwd: &str,
         session_id: &str,
+        builtin_mcp: Option<&crate::backend::BuiltinMcpConfig>,
     ) -> Result<Value, CallError> {
-        let params = wire::session_params(cwd, Some(session_id));
+        let params = wire::session_params(cwd, Some(session_id), builtin_mcp);
         let rpc_id = run.rpc.next_id();
         if method == "session/load" {
             run.shared.begin_load(rpc_id);
@@ -363,14 +375,18 @@ impl AcpBackend {
         }
     }
 
-    async fn call_session_new(&self, cwd: &str) -> Result<(String, SessionSetupWire), String> {
+    async fn call_session_new(
+        &self,
+        cwd: &str,
+        builtin_mcp: Option<&crate::backend::BuiltinMcpConfig>,
+    ) -> Result<(String, SessionSetupWire), String> {
         let run = self.running()?;
         let peer = self.config.dialect.provider_id();
         let raw = run
             .rpc
             .call(
                 "session/new",
-                wire::session_params(cwd, None),
+                wire::session_params(cwd, None, builtin_mcp),
                 self.config.timeouts.session,
             )
             .await

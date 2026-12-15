@@ -891,6 +891,25 @@ impl Permissions {
             {
                 return Ok(BeforeToolCall::Deny(reason));
             }
+            let raw_cmd = if matches!(call.name.as_str(), "bash" | "exec_command") {
+                let key = if call.name == "bash" {
+                    "command"
+                } else {
+                    "cmd"
+                };
+                call.arguments[key].as_str()
+            } else {
+                None
+            };
+            let session_patterns = if gate.surface == "bash"
+                && !raw_cmd
+                    .or_else(|| gate.values.first().map(String::as_str))
+                    .is_some_and(bash::is_safe_for_session_allow)
+            {
+                Vec::new()
+            } else {
+                gate.patterns.clone()
+            };
             let request = ApprovalRequest {
                 actor: self.actor.clone(),
                 turn_id: ctx.scope.turn_id.clone(),
@@ -899,7 +918,7 @@ impl Permissions {
                 values: gate.values.clone(),
                 matched_pattern: matched_pattern(&gate.rule),
                 origin: gate.rule.origin.into(),
-                session_patterns: gate.patterns.clone(),
+                session_patterns,
                 cwd: ctx.cwd.clone(),
             };
             let verdict = self.review_approvals(call, ctx).await?;

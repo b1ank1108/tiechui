@@ -241,7 +241,7 @@ async fn run_staged(
     after_runtime: impl std::future::Future<Output = Result<(), Failure>>,
 ) -> Result<Prepared, Failure> {
     let stage_cancel = guard.token();
-    let (env, session, prompts, mcp_hot) =
+    let (env, session, prompts, mcp_hot, subagents) =
         prepare_stages(&input, &stage_cancel, warnings, guard, registry_slot).await?;
     check_stage_cancel(&stage_cancel)?;
     after_runtime.await?;
@@ -256,6 +256,7 @@ async fn run_staged(
         session,
         prompts,
         mcp_hot,
+        subagents,
         input.epoch,
         input.interactive,
         input.cancel,
@@ -276,6 +277,7 @@ async fn prepare_stages(
         SessionStage,
         Option<PromptsModule>,
         Option<McpHotReload>,
+        Option<tiechui_module_subagents::SubagentsHandle>,
     ),
     Failure,
 > {
@@ -302,7 +304,7 @@ async fn prepare_stages(
     let mut session =
         open_and_resolve_session(&env, input.options, &input.open, stage_cancel, warnings).await?;
     check_stage_cancel(stage_cancel)?;
-    let (prompts, mcp_hot) = attach_runtime_modules(
+    let (prompts, mcp_hot, subagents) = attach_runtime_modules(
         &env,
         &mut session.store,
         input.interactive,
@@ -311,7 +313,7 @@ async fn prepare_stages(
         warnings,
     )
     .await?;
-    Ok((env, session, prompts, mcp_hot))
+    Ok((env, session, prompts, mcp_hot, subagents))
 }
 
 async fn resolve_environment(
@@ -745,7 +747,14 @@ async fn attach_runtime_modules(
     guard: &mut StartupGuard,
     registry_slot: &mut Option<Registry>,
     warnings: &mut Vec<String>,
-) -> Result<(Option<PromptsModule>, Option<McpHotReload>), Failure> {
+) -> Result<
+    (
+        Option<PromptsModule>,
+        Option<McpHotReload>,
+        Option<tiechui_module_subagents::SubagentsHandle>,
+    ),
+    Failure,
+> {
     let cancel = guard.token();
     let mcp_hot = start_mcp_module(env, interactive, guard, registry_slot).await?;
     let available_runtimes = if env.loaded.config.modules.get("subagents") == Some(&false) {
@@ -754,11 +763,11 @@ async fn attach_runtime_modules(
         crate::subagents::probe_available_runtimes(&env.runtimes).await
     };
     check_stage_cancel(&cancel)?;
-    {
+    let subagents = {
         let registry = registry_slot
             .as_mut()
             .ok_or_else(|| runtime_error("missing prepared registry"))?;
-        register_subagents(
+        let subagents = register_subagents(
             env,
             store.header().id.as_str(),
             interactive,
@@ -767,9 +776,13 @@ async fn attach_runtime_modules(
             guard,
             registry,
         )?;
+        crate::plan::PlanModule
+            .register(registry, &env.loaded.config)
+            .map_err(runtime_error)?;
         registry
             .register_context_provider(Arc::new(StaticContext(vec![BASE_SYSTEM_PROMPT.into()])));
-    }
+        subagents
+    };
     load_and_register_skills(env, &cancel, registry_slot, warnings).await?;
     let prompts = load_prompts_module(env, warnings).await?;
     let registry = registry_slot
@@ -777,7 +790,7 @@ async fn attach_runtime_modules(
         .ok_or_else(|| runtime_error("missing prepared registry"))?;
     register_bot_context_provider(env, registry, warnings).await?;
     load_and_register_context_files(env, store, registry, &cancel, warnings).await?;
-    Ok((prompts, mcp_hot))
+    Ok((prompts, mcp_hot, subagents))
 }
 
 async fn start_mcp_module(
@@ -850,7 +863,7 @@ fn register_subagents(
     available_runtimes: Vec<String>,
     guard: &mut StartupGuard,
     registry: &mut Registry,
-) -> Result<(), Failure> {
+) -> Result<Option<tiechui_module_subagents::SubagentsHandle>, Failure> {
     let bot_session_file = bind_bot_session(env, session_id, guard)?;
     *env.bot_session_file
         .lock()
@@ -1210,6 +1223,7 @@ fn finalize_session(
     session: SessionStage,
     prompts: Option<PromptsModule>,
     mcp_hot: Option<McpHotReload>,
+    subagents: Option<tiechui_module_subagents::SubagentsHandle>,
     epoch: SessionEpoch,
     interactive: bool,
     cancel: CancellationToken,
@@ -1260,6 +1274,7 @@ fn finalize_session(
         cwd: session.given,
         path,
         bot_lease,
+        subagents,
     })
 }
 

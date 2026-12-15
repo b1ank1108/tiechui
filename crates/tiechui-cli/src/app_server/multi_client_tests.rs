@@ -82,7 +82,9 @@ fn make_live(
         background_work: None,
         bot_lease: Mutex::new(None),
         task_lease: Mutex::new(None),
+        mcp_lease: Mutex::new(None),
         mcp_hot: None,
+        subagents: None,
     })
 }
 

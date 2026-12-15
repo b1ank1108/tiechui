@@ -442,6 +442,7 @@ mod tests {
                     mode: None,
                     resume: None,
                     env: Vec::new(),
+                    builtin_mcp: None,
                 },
             )
             .unwrap();

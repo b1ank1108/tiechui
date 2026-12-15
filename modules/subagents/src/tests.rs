@@ -3092,3 +3092,84 @@ fn collector_accepts_completed_assistant_and_thinking_without_item_started() {
     assert_eq!(collector.thinking.text, "plan");
     assert_eq!(collector.output.text, "final answer");
 }
+
+#[tokio::test]
+async fn conflict_and_concurrency_limit_return_active_and_reusable_child_summaries() {
+    let h = Harness::new();
+    let done = h
+        .run(json!({"name": "reviewer", "task": "Review auth diff"}))
+        .await
+        .unwrap();
+    let done_id = done.tasks[0].id.clone();
+
+    let (gate_tx, _gate_rx) = watch::channel(false);
+    let mut state = h.service.state.lock().unwrap();
+    let active_id = state.allocate_id();
+    let dispatch_id = "active-d1".to_owned();
+    let started_at = crate::state::now_ms();
+    state.order.push(dispatch_id.clone());
+    state.records.insert(
+        dispatch_id.clone(),
+        AgentDispatch {
+            id: dispatch_id,
+            session_id: "parent".into(),
+            mode: "single".into(),
+            background: true,
+            started_at,
+            tasks: vec![AgentTask {
+                id: active_id.clone(),
+                name: Some("worker".into()),
+                runtime: Some("codex".into()),
+                background: true,
+                fork: false,
+                started_at,
+                agent: "default".into(),
+                task: "Audit billing flow".into(),
+                state: AgentState::Running,
+                output: String::new(),
+                thinking: String::new(),
+                diagnostic: None,
+                output_path: None,
+                thinking_path: None,
+                usage: TokenUsage::default(),
+                turns: 1,
+                model: "gpt-5".into(),
+            }],
+        },
+    );
+    let (steer_tx, _steer_rx) = tokio::sync::mpsc::unbounded_channel();
+    state.tasks.insert(
+        active_id.clone(),
+        crate::state::ActiveTask {
+            dispatch_id: "active-d1".into(),
+            cancel: CancellationToken::new(),
+            steer: steer_tx,
+            done: gate_tx.subscribe(),
+            settlement: crate::state::TaskSettlement::Pending,
+        },
+    );
+    drop(state);
+
+    let err = h
+        .run(json!({"name": "worker", "task": "Duplicate name"}))
+        .await
+        .unwrap_err();
+    assert!(err.0.contains("already in use"), "{}", err.0);
+    assert!(err.0.contains(&active_id), "{}", err.0);
+    assert!(err.0.contains("runtime: codex"), "{}", err.0);
+    assert!(err.0.contains(&done_id), "{}", err.0);
+    assert!(err.0.contains("Reusable settled"), "{}", err.0);
+    assert!(err.0.contains("subagent_send"), "{}", err.0);
+
+    let too_many: Vec<Value> = (0..=MAX_PARALLEL_TASKS)
+        .map(|i| json!({"task": format!("task {i}")}))
+        .collect();
+    let limit_err = h.run(json!({"tasks": too_many})).await.unwrap_err();
+    assert!(
+        limit_err.0.contains("parallel tasks are allowed"),
+        "{}",
+        limit_err.0
+    );
+    assert!(limit_err.0.contains(&done_id), "{}", limit_err.0);
+    assert!(limit_err.0.contains("subagent_send"), "{}", limit_err.0);
+}

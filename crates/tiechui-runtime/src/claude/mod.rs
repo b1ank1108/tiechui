@@ -256,6 +256,21 @@ impl ClaudeBackend {
         {
             args.extend(["--effort".to_owned(), effort.to_owned()]);
         }
+        if let Some(cfg) = &params.builtin_mcp {
+            let mcp_json = json!({
+                "mcpServers": {
+                    &cfg.name: {
+                        "type": "http",
+                        "url": &cfg.url,
+                        "headers": {
+                            "Authorization": format!("Bearer {}", cfg.bearer_token),
+                        }
+                    }
+                }
+            })
+            .to_string();
+            args.extend(["--mcp-config".to_owned(), mcp_json]);
+        }
         args
     }
 
@@ -771,5 +786,60 @@ fn model_refused(model: &str, refusal: Refusal) -> String {
             format!("模型 {model} 受限：{}", refusal.message)
         }
         _ => refusal.message,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::BuiltinMcpConfig;
+    use std::path::PathBuf;
+
+    #[test]
+    fn builtin_mcp_adds_non_strict_mcp_config_arg_to_claude() {
+        let backend = ClaudeBackend {
+            launch: Launch::default(),
+            timeouts: Timeouts::current(),
+            params: None,
+            session_id: String::new(),
+            events: None,
+            counted: CountedMessageIds::default(),
+            catalogue: SharedCatalogue::default(),
+            thinking: Thinking::default(),
+            run: None,
+            requests: 0,
+        };
+        let params = StartParams {
+            cwd: PathBuf::from("/tmp"),
+            model: None,
+            thinking: None,
+            mode: Some("auto".into()),
+            resume: None,
+            env: Vec::new(),
+            builtin_mcp: Some(BuiltinMcpConfig {
+                name: "tiechui".into(),
+                url: "http://127.0.0.1:45678/mcp".into(),
+                bearer_token: "claude-tok".into(),
+            }),
+        };
+        let args = backend.args(&params, "sess-1", false);
+        assert!(
+            !args.iter().any(|a| a == "--strict-mcp-config"),
+            "must preserve user MCP configs"
+        );
+        let idx = args
+            .iter()
+            .position(|a| a == "--mcp-config")
+            .expect("missing --mcp-config");
+        let parsed: Value = serde_json::from_str(&args[idx + 1]).expect("valid JSON");
+        assert_eq!(parsed["mcpServers"]["tiechui"]["type"], "http");
+        assert_eq!(
+            parsed["mcpServers"]["tiechui"]["url"],
+            "http://127.0.0.1:45678/mcp"
+        );
+        assert_eq!(
+            parsed["mcpServers"]["tiechui"]["headers"]["Authorization"],
+            "Bearer claude-tok"
+        );
     }
 }

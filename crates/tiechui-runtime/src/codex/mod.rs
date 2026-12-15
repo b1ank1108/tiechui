@@ -24,7 +24,8 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::backend::{
-    Backend, BackendEvent, CommandAction, StartParams, Started, SteerOutcome, Steered, TurnStart,
+    BUILTIN_MCP_TOKEN_ENV, Backend, BackendEvent, BuiltinMcpConfig, CommandAction, StartParams,
+    Started, SteerOutcome, Steered, TurnStart,
 };
 use crate::process::{self, Process, StderrTail, overridable, seconds};
 use crate::registry::{
@@ -117,6 +118,7 @@ impl Driver for CodexDriver {
             policy: Policy::of(None),
             cwd: String::new(),
             env: Vec::new(),
+            builtin_mcp: None,
             model: None,
             thread_model: String::new(),
             requested_thinking: ThinkingLevel::Off,
@@ -351,6 +353,7 @@ struct CodexBackend {
     policy: Policy,
     cwd: String,
     env: Vec<(String, String)>,
+    builtin_mcp: Option<BuiltinMcpConfig>,
     model: Option<String>,
     thread_model: String,
     requested_thinking: ThinkingLevel,
@@ -626,13 +629,15 @@ impl CodexBackend {
     fn spawn_run(&mut self, events: mpsc::Sender<BackendEvent>) -> Result<(), String> {
         let binary =
             resolve_in_path("codex", self.launch.path.as_deref()).ok_or("codex is not on PATH")?;
+        let (owned_args, env) = spawn_args_and_env(&self.env, self.builtin_mcp.as_ref());
+        let args: Vec<&str> = owned_args.iter().map(String::as_str).collect();
         let mut process = Process::spawn_env(
             &binary,
-            &["app-server", "--listen", "stdio://"],
+            &args,
             std::path::Path::new(&self.cwd),
             self.launch.path.as_ref(),
             |_| false,
-            &self.env,
+            &env,
         )
         .map_err(|error| format!("cannot start {}: {error}", binary.display()))?;
         let (stdin, stdout, stderr) = process.take_stdio("codex")?;
@@ -711,6 +716,7 @@ impl Backend for CodexBackend {
         self.policy = Policy::of(params.mode.as_deref());
         self.cwd = params.cwd.display().to_string();
         self.env = params.env.clone();
+        self.builtin_mcp = params.builtin_mcp.clone();
         self.model = params.model.clone();
         let (events, received) = mpsc::channel(1024);
         self.events_tx = Some(events.clone());
@@ -948,6 +954,33 @@ fn is_rollout_not_found(error: &RpcError) -> bool {
             .contains("no rollout found")
 }
 
+fn spawn_args_and_env(
+    base_env: &[(String, String)],
+    builtin_mcp: Option<&BuiltinMcpConfig>,
+) -> (Vec<String>, Vec<(String, String)>) {
+    let mut args = vec![
+        "app-server".to_owned(),
+        "--listen".to_owned(),
+        "stdio://".to_owned(),
+    ];
+    let mut env = base_env.to_vec();
+    if let Some(cfg) = builtin_mcp {
+        let url = serde_json::to_string(&cfg.url).unwrap_or_else(|_| format!("\"{}\"", cfg.url));
+        let token_env = serde_json::to_string(BUILTIN_MCP_TOKEN_ENV)
+            .unwrap_or_else(|_| format!("\"{BUILTIN_MCP_TOKEN_ENV}\""));
+        args.push("-c".to_owned());
+        args.push(format!("mcp_servers.{}.url={url}", cfg.name));
+        args.push("-c".to_owned());
+        args.push(format!(
+            "mcp_servers.{}.bearer_token_env_var={token_env}",
+            cfg.name
+        ));
+        env.retain(|(k, _)| k != BUILTIN_MCP_TOKEN_ENV);
+        env.push((BUILTIN_MCP_TOKEN_ENV.to_owned(), cfg.bearer_token.clone()));
+    }
+    (args, env)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -986,5 +1019,25 @@ mod tests {
             -32603,
             "no rollout found for thread id 01999999-9999-7999-8999-999999999999",
         )));
+    }
+
+    #[test]
+    fn builtin_mcp_injects_codex_config_args_and_keeps_token_in_env() {
+        let cfg = BuiltinMcpConfig {
+            name: "tiechui".into(),
+            url: "http://127.0.0.1:41234/mcp".into(),
+            bearer_token: "secret-tok-xyz".into(),
+        };
+        let (args, env) = spawn_args_and_env(&[("FOO".into(), "bar".into())], Some(&cfg));
+        assert!(args.contains(&"mcp_servers.tiechui.url=\"http://127.0.0.1:41234/mcp\"".into()));
+        assert!(args.contains(
+            &format!("mcp_servers.tiechui.bearer_token_env_var=\"{BUILTIN_MCP_TOKEN_ENV}\"")
+        ));
+        assert!(
+            args.iter().all(|arg| !arg.contains("secret-tok-xyz")),
+            "bearer token must never appear in CLI args: {args:?}"
+        );
+        assert!(env.contains(&("FOO".into(), "bar".into())));
+        assert!(env.contains(&(BUILTIN_MCP_TOKEN_ENV.into(), "secret-tok-xyz".into())));
     }
 }

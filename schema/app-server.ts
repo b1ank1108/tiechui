@@ -751,6 +751,10 @@ export type Params = Array<JsonValue> | { [key in string]: JsonValue };
 
 export type PathParams = { path: string, };
 
+export type PlanStep = { id: string, title: string, status: PlanStepStatus, owner?: string, };
+
+export type PlanStepStatus = "pending" | "in_progress" | "completed";
+
 export type PortEntry = { root: string, port: number, pid: number, process: string, address: string, 
 /**
  * Managed session worktree path when the listener runs in one under `root`.
@@ -1057,6 +1061,10 @@ export type SearchResult = { groups: Array<SearchGroup>, total: number,
  */
 truncated: boolean, };
 
+export type SessionCheckHolderParams = { thread_id: ThreadId, };
+
+export type SessionCheckHolderResult = { held_outside: boolean, process?: string, pid?: number, tty?: string, };
+
 export type SessionClosed = { thread_id: ThreadId, error: string | null, };
 
 export type SessionEpoch = number;
@@ -1099,6 +1107,8 @@ defer_outputs?: boolean,
  * Replace inline base64 images with `image_ref` placeholders in the returned snapshot.
  */
 defer_images?: boolean, };
+
+export type SessionPlanView = { steps: Array<PlanStep>, updated_at: number, };
 
 export type SessionResync = { thread_id: ThreadId, 
 /**
@@ -1262,6 +1272,14 @@ export type SubagentItem = { id: ItemId,
 parent_call_id: ItemId, agent_id: string, item: KnownItem, };
 
 export type SubagentReadParams = { thread_id: ThreadId, agent_id: string, };
+
+export type SubagentSendParams = { thread_id: ThreadId, agent_id: string, message: string, 
+/**
+ * When false (default), user-initiated turns inside a subagent tab do not auto-wake the parent.
+ */
+wake_parent?: boolean, };
+
+export type SubagentSendResult = { agent_id: string, status: string, };
 
 export type SubagentState = "running" | "waiting" | "completed" | "failed" | "interrupted";
 

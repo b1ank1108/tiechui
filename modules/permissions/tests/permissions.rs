@@ -4760,3 +4760,37 @@ async fn linked_worktree_git_config_local_and_dynamic_bash_read_operands_enforce
         );
     }
 }
+
+#[tokio::test]
+async fn command_safety_analyzer_clears_session_patterns_for_risky_bash_commands() {
+    for risky in [
+        "rm a.txt && rm b.txt",
+        "echo hi | bash",
+        "rm $(echo target)",
+        "echo hi > out.txt",
+        "sh -c 'rm target'",
+        "python3 -c 'import os'",
+        "node -e 'process.exit(0)'",
+        "$CMD arg",
+        "{ rm a.txt; }",
+    ] {
+        let f = Fixture::new(None);
+        denied(f.bash(risky).await);
+        let requests = f.prompter.requests.lock().unwrap();
+        let bash_req = requests
+            .iter()
+            .find(|r| r.surface == "bash")
+            .unwrap_or_else(|| panic!("expected bash approval for {risky}"));
+        assert!(
+            bash_req.session_patterns.is_empty(),
+            "expected empty session_patterns for {risky}, got {:?}",
+            bash_req.session_patterns
+        );
+    }
+
+    let f_safe = Fixture::new(None);
+    denied(f_safe.bash("rm temporary.txt").await);
+    let requests = f_safe.prompter.requests.lock().unwrap();
+    let bash_req = requests.iter().find(|r| r.surface == "bash").unwrap();
+    assert_eq!(bash_req.session_patterns, vec!["rm *"]);
+}

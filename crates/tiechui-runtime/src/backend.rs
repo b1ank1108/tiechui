@@ -10,6 +10,173 @@ use tokio::sync::mpsc;
 pub const BOT_SESSION_FILE_ENV: &str = "CHUI_BOT_SESSION_FILE";
 pub const TASK_CREDENTIAL_ENV: &str = "TIECHUI_TASK_CREDENTIAL";
 pub const TASK_CHUI_ENV: &str = "TIECHUI_TASK_CHUI";
+pub const BUILTIN_MCP_TOKEN_ENV: &str = "TIECHUI_MCP_TOKEN";
+
+/// Built-in local Streamable HTTP MCP server injected by `chui app-server` into external runtimes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuiltinMcpConfig {
+    pub name: String,
+    pub url: String,
+    pub bearer_token: String,
+}
+
+/// Monotonic permission rank across runtimes: `rules` < `auto` < `yolo`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PermissionRank {
+    Rules = 0,
+    Auto = 1,
+    Yolo = 2,
+}
+
+impl PermissionRank {
+    pub fn parse(mode: Option<&str>) -> Self {
+        match mode.map(|m| m.trim().to_ascii_lowercase()).as_deref() {
+            Some("yolo" | "full" | "bypasspermissions" | "danger-full-access") => Self::Yolo,
+            Some("auto" | "acceptedits" | "accept-edits" | "workspace-write") => Self::Auto,
+            _ => Self::Rules,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Rules => "rules",
+            Self::Auto => "auto",
+            Self::Yolo => "yolo",
+        }
+    }
+}
+
+/// Enforces monotonic permission inheritance: a child runtime can inherit or downgrade relative
+/// to its parent's effective mode, never escalate above it.
+pub fn clamp_child_permission_mode(parent_mode: Option<&str>, requested: Option<&str>) -> String {
+    let parent_rank = PermissionRank::parse(parent_mode);
+    let effective = match requested {
+        Some(req) => parent_rank.min(PermissionRank::parse(Some(req))),
+        None => parent_rank,
+    };
+    effective.as_str().to_owned()
+}
+
+/// Returns true only when a shell command is safe to remember under "allow for this session".
+/// Rejects compound commands, pipes, substitutions, output redirections, variable command heads,
+/// subshells, and inline interpreter/eval payloads so broad or chained commands cannot silently
+/// grant session-wide approvals.
+pub fn is_safe_for_session_allow(command: &str) -> bool {
+    let trimmed = command.trim();
+    if trimmed.is_empty() || trimmed.contains('\n') || trimmed.contains('\r') {
+        return false;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if !in_single && b == b'\\' {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if !in_double && b == b'\'' {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if !in_single && b == b'"' {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if !in_single {
+            if b == b'`' {
+                return false;
+            }
+            if b == b'$'
+                && bytes.get(i + 1).is_some_and(|&n| {
+                    matches!(n, b'(' | b'{' | b'_' | b'?' | b'*' | b'@' | b'#' | b'!')
+                        || n.is_ascii_alphanumeric()
+                })
+            {
+                return false;
+            }
+        }
+        if !in_single && !in_double {
+            match b {
+                b'|' | b';' | b'&' | b'>' | b'(' | b')' | b'{' | b'}' => return false,
+                b'<' if bytes.get(i + 1) == Some(&b'(') => return false,
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    if in_single || in_double {
+        return false;
+    }
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    let mut idx = 0;
+    while idx < tokens.len() {
+        let tok = tokens[idx];
+        if is_env_assignment(tok) {
+            idx += 1;
+            continue;
+        }
+        let base = command_basename(tok);
+        if matches!(base, "env" | "sudo" | "command" | "nohup" | "time" | "builtin") {
+            idx += 1;
+            while idx < tokens.len() && tokens[idx].starts_with('-') {
+                idx += 1;
+            }
+            continue;
+        }
+        break;
+    }
+    let Some(&head) = tokens.get(idx) else {
+        return false;
+    };
+    let rest = &tokens[idx + 1..];
+    let base = command_basename(head);
+    if matches!(base, "eval" | "exec" | "source" | "." | "xargs") {
+        return false;
+    }
+    if matches!(base, "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish")
+        && rest.iter().any(|t| *t == "-c" || *t == "-lc")
+    {
+        return false;
+    }
+    if matches!(base, "python" | "python3" | "py") && rest.iter().any(|t| *t == "-c") {
+        return false;
+    }
+    if matches!(base, "node" | "deno" | "bun" | "ruby" | "perl")
+        && rest
+            .iter()
+            .any(|t| *t == "-e" || *t == "--eval" || *t == "-E")
+    {
+        return false;
+    }
+    true
+}
+
+fn command_basename(token: &str) -> &str {
+    std::path::Path::new(token)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(token)
+}
+
+fn is_env_assignment(token: &str) -> bool {
+    let Some((name, _)) = token.split_once('=') else {
+        return false;
+    };
+    let mut chars = name.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
 
 /// What `Backend::start` is given.
 #[derive(Debug, Clone)]
@@ -24,6 +191,8 @@ pub struct StartParams {
     pub resume: Option<String>,
     /// Session-scoped environment variables injected into the runtime process.
     pub env: Vec<(String, String)>,
+    /// Optional built-in local Streamable HTTP MCP server injected by `chui app-server`.
+    pub builtin_mcp: Option<BuiltinMcpConfig>,
 }
 
 /// What `Backend::start` reports.
@@ -321,4 +490,76 @@ pub trait Backend: Send {
 
     /// Stops the runtime and everything it started, and returns once they are gone.
     async fn shutdown(&mut self);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn permission_rank_is_monotonic_and_never_escalates() {
+        assert!(PermissionRank::Rules < PermissionRank::Auto);
+        assert!(PermissionRank::Auto < PermissionRank::Yolo);
+        assert_eq!(clamp_child_permission_mode(Some("rules"), Some("yolo")), "rules");
+        assert_eq!(clamp_child_permission_mode(Some("rules"), Some("auto")), "rules");
+        assert_eq!(clamp_child_permission_mode(Some("auto"), Some("yolo")), "auto");
+        assert_eq!(clamp_child_permission_mode(Some("auto"), Some("rules")), "rules");
+        assert_eq!(clamp_child_permission_mode(Some("yolo"), Some("auto")), "auto");
+        assert_eq!(clamp_child_permission_mode(Some("yolo"), Some("yolo")), "yolo");
+        assert_eq!(clamp_child_permission_mode(Some("auto"), None), "auto");
+        assert_eq!(
+            clamp_child_permission_mode(Some("workspace-write"), Some("bypassPermissions")),
+            "auto"
+        );
+        assert_eq!(
+            clamp_child_permission_mode(Some("danger-full-access"), Some("acceptEdits")),
+            "auto"
+        );
+        assert_eq!(clamp_child_permission_mode(None, Some("yolo")), "rules");
+    }
+
+    #[test]
+    fn command_safety_analyzer_strips_dangerous_constructs_and_keeps_simple_commands() {
+        for safe in [
+            "cargo test --lib",
+            "git status",
+            "git commit -m 'hello world'",
+            "rm temporary.txt",
+            "npm run build",
+            "pytest tests/test_auth.py",
+        ] {
+            assert!(is_safe_for_session_allow(safe), "expected safe: {safe}");
+        }
+        for unsafe_cmd in [
+            "",
+            "git status && rm -rf /tmp/x",
+            "ls || echo fail",
+            "echo a; rm b",
+            "cat foo | bash",
+            "echo hi > out.txt",
+            "echo hi >> out.txt",
+            "echo $(whoami)",
+            "echo `id`",
+            "diff <(ls a) <(ls b)",
+            "(cd /tmp && ls)",
+            "{ ls; pwd; }",
+            "$CMD --version",
+            "echo ${SECRET}",
+            "eval 'rm -rf /tmp'",
+            "exec /bin/sh",
+            "xargs rm",
+            "sh -c 'echo hi'",
+            "bash -lc 'whoami'",
+            "FOO=1 bash -c 'whoami'",
+            "env python3 -c 'import os'",
+            "sudo node -e 'process.exit(0)'",
+            "echo a\necho b",
+            "echo 'unterminated",
+        ] {
+            assert!(
+                !is_safe_for_session_allow(unsafe_cmd),
+                "expected unsafe: {unsafe_cmd}"
+            );
+        }
+    }
 }

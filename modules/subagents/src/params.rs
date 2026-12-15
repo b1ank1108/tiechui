@@ -231,6 +231,7 @@ pub(crate) struct PreparedTask {
     pub resolved_cwd: Option<PathBuf>,
     pub model: Option<String>,
     pub thinking: Option<ThinkingLevel>,
+    pub silent_notify: bool,
 }
 
 pub(crate) fn resolve_background(
@@ -514,6 +515,7 @@ fn prepare_task(
             resolved_cwd: None,
             model: None,
             thinking: None,
+            silent_notify: false,
         });
     }
     let (label, custom_agent) = match task.agent {
@@ -550,6 +552,7 @@ fn prepare_task(
         resolved_cwd: None,
         model,
         thinking,
+        silent_notify: false,
     })
 }
 

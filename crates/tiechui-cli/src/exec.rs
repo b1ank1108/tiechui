@@ -190,6 +190,7 @@ pub(crate) struct Prepared {
     pub cwd: PathBuf,
     pub path: PathBuf,
     pub bot_lease: Option<std::sync::Arc<dyn crate::bot::BotCredentialHandle>>,
+    pub subagents: Option<tiechui_module_subagents::SubagentsHandle>,
 }
 
 /// The running session and the loaded `[tui]` settings. Problems that do not stop the

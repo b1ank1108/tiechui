@@ -47,7 +47,12 @@ pub fn build_permission_approval(
     let (tool, arguments) = normalized_call(&state);
     let has_session_grant = parsed.options.iter().any(|opt| opt.kind == "allow_always");
     let (surface, values, preview) = permission_subject(&tool, &arguments, &state);
-    let session_patterns = if has_session_grant {
+    let session_patterns = if has_session_grant
+        && (surface != "command"
+            || values
+                .iter()
+                .all(|cmd| crate::is_safe_for_session_allow(cmd)))
+    {
         values.clone()
     } else {
         Vec::new()
@@ -605,5 +610,45 @@ mod tests {
             permission_response(&both, &ApprovalDecision::AllowOnce),
             json!({ "outcome": { "outcome": "selected", "optionId": "once" } })
         );
+    }
+
+    #[test]
+    fn unsafe_bash_command_clears_acp_session_patterns() {
+        let dialect = crate::agy::AgyDialect::default();
+        let risky = json!({
+            "toolCall": {
+                "toolCallId": "tc1",
+                "title": "Run command",
+                "kind": "execute",
+                "rawInput": { "command": "git status && rm -rf /tmp/x" }
+            },
+            "options": [
+                { "optionId": "once", "name": "Allow once", "kind": "allow_once" },
+                { "optionId": "always", "name": "Always", "kind": "allow_always" }
+            ]
+        });
+        let (_, approval, _) = build_permission_approval(&risky, None, &dialect).unwrap();
+        let ApprovalRequest::Permission { session_patterns, .. } = approval else {
+            panic!("expected permission");
+        };
+        assert!(session_patterns.is_empty());
+
+        let safe = json!({
+            "toolCall": {
+                "toolCallId": "tc2",
+                "title": "Run command",
+                "kind": "execute",
+                "rawInput": { "command": "git status" }
+            },
+            "options": [
+                { "optionId": "once", "name": "Allow once", "kind": "allow_once" },
+                { "optionId": "always", "name": "Always", "kind": "allow_always" }
+            ]
+        });
+        let (_, approval, _) = build_permission_approval(&safe, None, &dialect).unwrap();
+        let ApprovalRequest::Permission { session_patterns, .. } = approval else {
+            panic!("expected permission");
+        };
+        assert_eq!(session_patterns, vec!["git status"]);
     }
 }

@@ -81,6 +81,24 @@ pub trait ExternalRuntimes: Send + Sync {
     ) -> Result<(), ToolError>;
 }
 
+#[derive(Clone)]
+pub struct SubagentsHandle(Arc<Service>);
+
+impl SubagentsHandle {
+    pub async fn send_direct(
+        &self,
+        thread_id: &str,
+        cwd: PathBuf,
+        to: &str,
+        message: &str,
+        wake_parent: bool,
+    ) -> Result<(String, &'static str), ToolError> {
+        self.0
+            .send_direct(thread_id, cwd, to, message, wake_parent)
+            .await
+    }
+}
+
 pub struct SubagentsModule {
     pub home: PathBuf,
     pub trusted: bool,
@@ -89,11 +107,11 @@ pub struct SubagentsModule {
     pub external_runtimes: Option<Arc<dyn ExternalRuntimes>>,
 }
 
-impl Module for SubagentsModule {
-    fn id(&self) -> &str {
-        "subagents"
-    }
-    fn register(&self, registry: &mut Registry, _: &ModuleConfig) -> Result<(), ToolError> {
+impl SubagentsModule {
+    pub fn register_with_handle(
+        &self,
+        registry: &mut Registry,
+    ) -> Result<SubagentsHandle, ToolError> {
         let available_runtimes = self
             .external_runtimes
             .as_ref()
@@ -110,6 +128,7 @@ impl Module for SubagentsModule {
             state: Mutex::new(State::default()),
             changes: watch::Sender::default(),
         });
+        let handle = SubagentsHandle(service.clone());
         registry.register_resources(service.clone());
         registry.register_actor_client(service.clone());
         registry.register_context_provider(service.clone());
@@ -123,7 +142,18 @@ impl Module for SubagentsModule {
         registry.register_tool(Arc::new(manage::ManageTool::send(service.clone())))?;
         registry.register_tool(Arc::new(manage::ManageTool::result(service.clone())))?;
         registry.register_tool(Arc::new(manage::ManageTool::stop(service.clone())))?;
-        registry.register_tool(Arc::new(manage::ManageTool::list(service)))
+        registry.register_tool(Arc::new(manage::ManageTool::list(service)))?;
+        Ok(handle)
+    }
+}
+
+impl Module for SubagentsModule {
+    fn id(&self) -> &str {
+        "subagents"
+    }
+    fn register(&self, registry: &mut Registry, _: &ModuleConfig) -> Result<(), ToolError> {
+        let _ = self.register_with_handle(registry)?;
+        Ok(())
     }
 }
 

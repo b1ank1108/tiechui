@@ -3,6 +3,7 @@ use serde_json::{Map, Value, json};
 use tiechui_protocol::InputContent;
 
 use super::dialect::InitializeInfo;
+use crate::backend::BuiltinMcpConfig;
 
 pub const ACP_PROTOCOL_VERSION: u64 = 1;
 
@@ -25,10 +26,26 @@ pub fn initialize_params() -> Value {
     })
 }
 
-pub fn session_params(cwd: &str, session_id: Option<&str>) -> Value {
+pub fn session_params(
+    cwd: &str,
+    session_id: Option<&str>,
+    builtin_mcp: Option<&BuiltinMcpConfig>,
+) -> Value {
     let mut body = Map::new();
     body.insert("cwd".into(), json!(cwd));
-    body.insert("mcpServers".into(), json!([]));
+    let mcp_servers = match builtin_mcp {
+        Some(cfg) => json!([{
+            "type": "http",
+            "name": cfg.name,
+            "url": cfg.url,
+            "headers": [{
+                "name": "Authorization",
+                "value": format!("Bearer {}", cfg.bearer_token),
+            }],
+        }]),
+        None => json!([]),
+    };
+    body.insert("mcpServers".into(), mcp_servers);
     if let Some(id) = session_id {
         body.insert("sessionId".into(), json!(id));
     }
@@ -203,4 +220,38 @@ pub struct PermissionOptionWire {
 pub struct PermissionRequestWire {
     pub tool_call: Value,
     pub options: Vec<PermissionOptionWire>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builtin_mcp_serializes_into_acp_session_params() {
+        let cfg = BuiltinMcpConfig {
+            name: "tiechui".into(),
+            url: "http://127.0.0.1:49999/mcp".into(),
+            bearer_token: "agy-tok".into(),
+        };
+        let params = session_params("/work", Some("s1"), Some(&cfg));
+        assert_eq!(params["cwd"], "/work");
+        assert_eq!(params["sessionId"], "s1");
+        assert_eq!(params["mcpServers"][0]["type"], "http");
+        assert_eq!(params["mcpServers"][0]["name"], "tiechui");
+        assert_eq!(
+            params["mcpServers"][0]["url"],
+            "http://127.0.0.1:49999/mcp"
+        );
+        assert_eq!(
+            params["mcpServers"][0]["headers"][0]["name"],
+            "Authorization"
+        );
+        assert_eq!(
+            params["mcpServers"][0]["headers"][0]["value"],
+            "Bearer agy-tok"
+        );
+
+        let empty = session_params("/work", None, None);
+        assert_eq!(empty["mcpServers"], json!([]));
+    }
 }

@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     time::{SystemTime, UNIX_EPOCH},
 };
 use tiechui_plugin_api::{
@@ -257,6 +257,50 @@ impl State {
         restore_records(self, session_id, entries);
     }
 
+    pub fn format_children_summary(&self) -> Option<String> {
+        let mut latest_by_id: Vec<&AgentTask> = Vec::new();
+        let mut seen = HashSet::new();
+        for record in self.ordered_records().rev() {
+            for task in record.tasks.iter().rev() {
+                if !task.id.is_empty() && seen.insert(task.id.as_str()) {
+                    latest_by_id.push(task);
+                }
+            }
+        }
+        if latest_by_id.is_empty() {
+            return None;
+        }
+        latest_by_id.reverse();
+        let active: Vec<&AgentTask> = latest_by_id
+            .iter()
+            .copied()
+            .filter(|t| t.state.active())
+            .collect();
+        let settled: Vec<&AgentTask> = latest_by_id
+            .iter()
+            .copied()
+            .filter(|t| !t.state.active())
+            .collect();
+        let mut lines = vec!["Existing subagents in this session:".to_owned()];
+        if !active.is_empty() {
+            lines.push(format!("Active ({}):", active.len()));
+            for task in active.iter().take(12) {
+                lines.push(format_child_summary_line(task));
+            }
+        }
+        if !settled.is_empty() {
+            lines.push(format!("Reusable settled ({}):", settled.len()));
+            for task in settled.iter().take(12) {
+                lines.push(format_child_summary_line(task));
+            }
+        }
+        lines.push(
+            "Use `subagent_send` to reuse a settled subagent or `subagent_stop` to stop an active one."
+                .into(),
+        );
+        Some(lines.join("\n"))
+    }
+
     pub fn ensure_available_names(&self, incoming: &[PreparedTask]) -> Result<(), ToolError> {
         for candidate in incoming.iter().filter_map(|t| t.name.as_deref()) {
             for record in self.records.values() {
@@ -265,10 +309,15 @@ impl State {
                     .iter()
                     .find(|t| t.state.active() && t.name.as_deref() == Some(candidate))
                 {
-                    return Err(ToolError(format!(
+                    let mut message = format!(
                         "Subagent name '{candidate}' is already in use by active subagent {}",
                         existing.id
-                    )));
+                    );
+                    if let Some(summary) = self.format_children_summary() {
+                        message.push_str("\n\n");
+                        message.push_str(&summary);
+                    }
+                    return Err(ToolError(message));
                 }
             }
         }
@@ -863,4 +912,34 @@ fn build_chain_notification(record: &AgentDispatch) -> Option<(String, Notificat
         timestamp,
     };
     Some((pointer, item))
+}
+
+fn format_child_summary_line(task: &AgentTask) -> String {
+    let runtime = task.runtime.as_deref().unwrap_or(DEFAULT_RUNTIME);
+    let state = match task.state {
+        AgentState::Waiting => "waiting",
+        AgentState::Running => "running",
+        AgentState::Completed => "completed",
+        AgentState::Failed => "failed",
+        AgentState::Cancelled => "cancelled",
+        AgentState::Skipped => "skipped",
+    };
+    let name_part = task
+        .name
+        .as_deref()
+        .map(|n| format!("name: {n}, "))
+        .unwrap_or_default();
+    let snippet: String = task
+        .task
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .take(80)
+        .collect();
+    format!(
+        "- {} ({name_part}runtime: {runtime}, state: {state}): \"{snippet}\"",
+        task.id
+    )
 }

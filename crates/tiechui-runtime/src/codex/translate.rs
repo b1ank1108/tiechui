@@ -1225,14 +1225,19 @@ impl Translator {
             &request.command_actions,
         );
         let thread = request.thread_id.clone();
+        let session_patterns = if crate::is_safe_for_session_allow(&command) {
+            vec![command.clone()]
+        } else {
+            Vec::new()
+        };
         let permission = self.permission(
             &thread,
             &request.item_id,
             "bash",
             json!({"command": command}),
             "command",
-            vec![command.clone()],
             vec![command],
+            session_patterns,
             request.reason,
         );
         self.ask(id, &thread, Kind::Review, permission).await
