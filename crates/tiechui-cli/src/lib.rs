@@ -140,7 +140,10 @@ pub fn run(name: &'static str) {
         .subcommand(
             Command::new("exec")
                 .about("Run a prompt in a persisted session")
-                .arg(Arg::new("prompt").required(true))
+                .arg(
+                    Arg::new("prompt")
+                        .help("Prompt text, '-' to read from stdin, or omit when piping stdin"),
+                )
                 .arg(Arg::new("model").long("model").value_name("PROVIDER/MODEL"))
                 .arg(thinking())
                 .arg(mode())

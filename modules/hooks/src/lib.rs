@@ -360,6 +360,7 @@ impl Runtime {
             stop: pending.stop,
             block: None,
             diagnostics: pending.diagnostics,
+            system_messages: pending.system_messages,
         })
     }
 
@@ -382,6 +383,7 @@ impl Runtime {
             stop: pending.stop,
             block: None,
             diagnostics: pending.diagnostics,
+            system_messages: pending.system_messages,
         })
     }
 
@@ -430,6 +432,7 @@ async fn execute(hook: &Hook, input: &str, cwd: &Path, cancel: CancellationToken
 fn merge(result: &mut Outcome, outcome: Outcome) {
     result.context.extend(outcome.context);
     result.diagnostics.extend(outcome.diagnostics);
+    result.system_messages.extend(outcome.system_messages);
     if result.block.is_none() {
         result.block = outcome.block;
     }
@@ -662,6 +665,7 @@ impl LifecycleInterceptor for Runtime {
             stop: outcome.stop,
             block: outcome.block,
             diagnostics: outcome.diagnostics,
+            system_messages: outcome.system_messages,
         })
     }
 

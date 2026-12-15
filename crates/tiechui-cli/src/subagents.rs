@@ -166,6 +166,7 @@ fn rewrite_child_approval(request: ApprovalRequest, agent_id: &str) -> ApprovalR
             origin,
             session_patterns,
             preview,
+            reason,
             ..
         } => ApprovalRequest::Permission {
             actor: Some(agent_id.into()),
@@ -178,6 +179,7 @@ fn rewrite_child_approval(request: ApprovalRequest, agent_id: &str) -> ApprovalR
             origin,
             session_patterns,
             preview,
+            reason,
         },
         other => other,
     }

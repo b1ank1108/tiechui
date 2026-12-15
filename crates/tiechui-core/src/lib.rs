@@ -951,6 +951,7 @@ impl SessionActor {
                     };
                     outcome.context.extend(next.context);
                     outcome.diagnostics.extend(next.diagnostics);
+                    outcome.system_messages.extend(next.system_messages);
                     if outcome.stop.is_none() {
                         outcome.stop = next.stop;
                     }
@@ -1656,6 +1657,12 @@ impl SessionActor {
             if let Some(message) = outcome.stop.or(outcome.block) {
                 self.emit(EventKind::Error { message });
                 return Ok(false);
+            }
+            if !outcome.system_messages.is_empty() {
+                self.emit(EventKind::Extension {
+                    name: "module.notice".into(),
+                    data: serde_json::Value::String(outcome.system_messages.join("\n")),
+                });
             }
             self.turn_context.extend(outcome.context);
             self.preserved_retry_selected_skills.clear();

@@ -84,7 +84,11 @@ session_patterns: Array<string>,
 /**
  * For `write` and `edit`, the file before and after the call.
  */
-preview?: FilePreview | null, } | { "kind": "elicitation", server: string, request: JsonValue, } | { "kind": "questions", questions: Array<Question>, };
+preview?: FilePreview | null, 
+/**
+ * Optional human-readable explanation of why approval is requested (for example sandbox escalation).
+ */
+reason?: string, } | { "kind": "elicitation", server: string, request: JsonValue, } | { "kind": "questions", questions: Array<Question>, };
 
 export type ArchiveParams = { path: string, archived: boolean, };
 
@@ -313,6 +317,8 @@ forced?: number, responses: Array<CacheResponse>, omitted: number, unavailable: 
 export type CacheResponse = { compression?: number, input: number, cached: number, fresh: number, unattributed: number, };
 
 export type CancelCommitMessageParams = { request_id: string, };
+
+export type CancelSearchParams = { request_id: string, };
 
 export type CheckpointStats = { files: { [key in string]: LineStats | null }, error: string | null, };
 
@@ -1010,7 +1016,11 @@ export type SearchParams = { root: string, query: string, regex: boolean, case_s
 /**
  * Globs as in `.gitignore`; a pattern without `/` matches at any depth.
  */
-include: Array<string>, exclude: Array<string>, };
+include: Array<string>, exclude: Array<string>, 
+/**
+ * Optional client-assigned id used by `fs/cancel_search` to cancel an in-flight search.
+ */
+request_id?: string, };
 
 export type SearchResult = { groups: Array<SearchGroup>, total: number, 
 /**

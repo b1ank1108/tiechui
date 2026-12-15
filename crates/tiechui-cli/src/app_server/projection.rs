@@ -731,6 +731,7 @@ mod tests {
                 origin: "direct".into(),
                 session_patterns: vec![],
                 preview: None,
+                reason: None,
             },
         });
         p.apply(&side_perm);

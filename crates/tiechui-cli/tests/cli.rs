@@ -251,6 +251,196 @@ fn version_uses_the_invoked_name() {
     }
 }
 
+#[tokio::test]
+async fn exec_combines_piped_stdin_with_explicit_prompt_and_supports_stdin_only() {
+    use std::process::Stdio;
+    use std::time::Duration;
+    use tokio::io::AsyncWriteExt;
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("profile");
+    let cwd = temp.path().join("work");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&cwd).unwrap();
+
+    let server = MockServer::start().await;
+    let reply = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(reply, "text/event-stream"))
+        .mount(&server)
+        .await;
+
+    std::fs::write(
+        home.join("providers.toml"),
+        format!(
+            "[fixture]\nwire = \"openai-completions\"\nbase_url = \"{}\"\napi_key_env = \"TC_CLI_STDIN_KEY\"\nmodels = [{{ id = \"model\", context_window = 200000, max_output = 4096 }}]\n",
+            server.uri()
+        ),
+    )
+    .unwrap();
+    std::fs::write(home.join("config.toml"), "model = \"fixture/model\"\n").unwrap();
+
+    let mut combined = tokio::process::Command::new(env!("CARGO_BIN_EXE_chui"))
+        .env_clear()
+        .envs(env_support::windows_env())
+        .env("HOME", temp.path())
+        .env("TIECHUI_HOME", &home)
+        .env("TC_CLI_STDIN_KEY", "fake-key")
+        .args(["exec", "summarize this", "--json", "--cwd"])
+        .arg(&cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    combined
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"line one\nline two\n")
+        .await
+        .unwrap();
+    let output = tokio::time::timeout(Duration::from_secs(15), combined.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+
+    let mut stdin_only = tokio::process::Command::new(env!("CARGO_BIN_EXE_chui"))
+        .env_clear()
+        .envs(env_support::windows_env())
+        .env("HOME", temp.path())
+        .env("TIECHUI_HOME", &home)
+        .env("TC_CLI_STDIN_KEY", "fake-key")
+        .args(["exec", "--json", "--cwd"])
+        .arg(&cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    stdin_only
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"only from pipe\n")
+        .await
+        .unwrap();
+    let output2 = tokio::time::timeout(Duration::from_secs(15), stdin_only.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(output2.status.code(), Some(0), "{output2:?}");
+
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 2);
+    let user_text = |req: &wiremock::Request| -> String {
+        let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+        let content = &body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["role"] == "user")
+            .unwrap()["content"];
+        if let Some(s) = content.as_str() {
+            return s.to_owned();
+        }
+        content
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|part| part["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("")
+    };
+    assert_eq!(
+        user_text(&requests[0]),
+        "summarize this\n\n<stdin>\nline one\nline two\n</stdin>"
+    );
+    assert_eq!(user_text(&requests[1]), "only from pipe");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn exec_exits_cleanly_on_stdout_broken_pipe() {
+    use std::process::Stdio;
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("profile");
+    let cwd = temp.path().join("work");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&cwd).unwrap();
+
+    let server = MockServer::start().await;
+    let mut sse = String::new();
+    for i in 0..32 {
+        sse.push_str(&format!(
+            "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"chunk-{i} \"}}}}]}}\n\n"
+        ));
+    }
+    sse.push_str(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+    );
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(sse, "text/event-stream"))
+        .mount(&server)
+        .await;
+
+    std::fs::write(
+        home.join("providers.toml"),
+        format!(
+            "[fixture]\nwire = \"openai-completions\"\nbase_url = \"{}\"\napi_key_env = \"TC_CLI_PIPE_KEY\"\nmodels = [{{ id = \"model\", context_window = 200000, max_output = 4096 }}]\n",
+            server.uri()
+        ),
+    )
+    .unwrap();
+    std::fs::write(home.join("config.toml"), "model = \"fixture/model\"\n").unwrap();
+
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_chui"))
+        .env_clear()
+        .envs(env_support::windows_env())
+        .env("HOME", temp.path())
+        .env("TIECHUI_HOME", &home)
+        .env("TC_CLI_PIPE_KEY", "fake-key")
+        .args(["exec", "stream please", "--json", "--cwd"])
+        .arg(&cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+    let mut first_line = String::new();
+    let read = tokio::time::timeout(Duration::from_secs(10), reader.read_line(&mut first_line))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(read > 0, "expected at least one JSON event line");
+    drop(reader);
+
+    let mut stderr_pipe = child.stderr.take().unwrap();
+    let status = tokio::time::timeout(Duration::from_secs(15), child.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut stderr = String::new();
+    stderr_pipe.read_to_string(&mut stderr).await.unwrap();
+    assert_eq!(status.code(), Some(0), "stderr: {stderr}");
+    assert!(
+        !stderr.to_ascii_lowercase().contains("broken pipe"),
+        "unexpected broken pipe error on stderr: {stderr}"
+    );
+}
+
 #[cfg(all(windows, target_env = "msvc"))]
 #[test]
 fn windows_msvc_binaries_reserve_eight_mib_for_the_main_stack() {

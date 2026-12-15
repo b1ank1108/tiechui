@@ -1,6 +1,6 @@
 use std::path::Path;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use ignore::WalkState;
 use ignore::overrides::OverrideBuilder;
@@ -23,6 +23,19 @@ pub fn search_with_home(
     root: &Path,
     params: &SearchParams,
 ) -> Result<SearchResult> {
+    search_with_home_cancellable(home, root, params, None)
+}
+
+pub fn search_with_home_cancellable(
+    home: Option<&Path>,
+    root: &Path,
+    params: &SearchParams,
+    cancel: Option<&AtomicBool>,
+) -> Result<SearchResult> {
+    let cancelled = || cancel.is_some_and(|flag| flag.load(Ordering::Relaxed));
+    if cancelled() {
+        return fail("request cancelled");
+    }
     if params.query.is_empty() {
         return Ok(SearchResult {
             groups: vec![],
@@ -73,7 +86,7 @@ pub fn search_with_home(
         .build_parallel()
         .run(|| {
             Box::new(|entry| {
-                if total.load(Ordering::Relaxed) >= MAX_HITS {
+                if cancelled() || total.load(Ordering::Relaxed) >= MAX_HITS {
                     return WalkState::Quit;
                 }
                 let Ok(entry) = entry else {
@@ -84,11 +97,17 @@ pub fn search_with_home(
                 {
                     return WalkState::Continue;
                 }
+                if cancelled() {
+                    return WalkState::Quit;
+                }
                 let hits = std::fs::read(entry.path())
                     .ok()
                     .and_then(fs::text)
-                    .map(|text| hits(&matcher, &text, &total))
+                    .map(|text| hits(&matcher, &text, &total, cancel))
                     .unwrap_or_default();
+                if cancelled() {
+                    return WalkState::Quit;
+                }
                 if hits.is_empty() {
                     return WalkState::Continue;
                 }
@@ -103,6 +122,9 @@ pub fn search_with_home(
                 WalkState::Continue
             })
         });
+    if cancelled() {
+        return fail("request cancelled");
+    }
     let mut groups = groups.into_inner().unwrap_or_else(|e| e.into_inner());
     groups.sort_by(|a, b| a.path.cmp(&b.path));
     let total = total.into_inner();
@@ -114,10 +136,18 @@ pub fn search_with_home(
 }
 
 /// Each hit takes one slot of the shared `MAX_HITS` budget; the file stops when none is left.
-fn hits(matcher: &Regex, text: &str, budget: &AtomicU32) -> Vec<SearchHit> {
+fn hits(
+    matcher: &Regex,
+    text: &str,
+    budget: &AtomicU32,
+    cancel: Option<&AtomicBool>,
+) -> Vec<SearchHit> {
     let utf16 = |s: &str| s.encode_utf16().count() as u32;
     let mut hits = Vec::new();
     for (index, line) in text.lines().enumerate() {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            break;
+        }
         let mut end = line.len().min(MAX_LINE);
         while !line.is_char_boundary(end) {
             end -= 1;
@@ -145,4 +175,33 @@ fn hits(matcher: &Regex, text: &str, budget: &AtomicU32) -> Vec<SearchHit> {
         }
     }
     hits
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancellable_search_aborts_immediately_when_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "needle\n").unwrap();
+        let params = SearchParams {
+            root: dir.path().to_string_lossy().into_owned(),
+            query: "needle".into(),
+            regex: false,
+            case_sensitive: false,
+            whole_word: false,
+            include: vec![],
+            exclude: vec![],
+            request_id: Some("req-1".into()),
+        };
+        let flag = AtomicBool::new(true);
+        let err = search_with_home_cancellable(None, dir.path(), &params, Some(&flag)).unwrap_err();
+        assert!(err.0.contains("cancelled"), "unexpected error: {}", err.0);
+
+        flag.store(false, Ordering::Relaxed);
+        let ok = search_with_home_cancellable(None, dir.path(), &params, Some(&flag)).unwrap();
+        assert_eq!(ok.total, 1);
+    }
 }

@@ -1523,6 +1523,7 @@ fn bash(command: &str) -> ApprovalRequest {
         origin: "user".into(),
         session_patterns: vec!["rm *".into()],
         preview: None,
+        reason: None,
     }
 }
 
@@ -1750,6 +1751,7 @@ fn prompt_layouts() {
                 origin: "builtin".into(),
                 session_patterns: vec!["/repo/src/*".into()],
                 preview: None,
+                reason: None,
             },
         ));
         shots.push(format!("{width}x{height}\n{}", screen(&mut app)));

@@ -278,6 +278,7 @@ impl CommandHost for Host {
                 .await?;
             merged.context.extend(out.context);
             merged.diagnostics.extend(out.diagnostics);
+            merged.system_messages.extend(out.system_messages);
             merged.stop = merged.stop.or(out.stop);
             merged.block = merged.block.or(out.block);
         }

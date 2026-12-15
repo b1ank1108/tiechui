@@ -645,6 +645,7 @@ impl Player {
             origin: "fake".into(),
             session_patterns: vec![],
             preview: None,
+            reason: None,
         };
         if !self
             .send(BackendEvent::Approval {

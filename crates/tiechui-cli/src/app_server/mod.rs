@@ -1324,19 +1324,25 @@ impl Server {
             self.respond(client_id, out, id, Err(error));
             return;
         }
+        if method == "session/open" {
+            let parsed: SessionOpenParams = match parse(params) {
+                Ok(p) => p,
+                Err(error) => {
+                    self.respond(client_id, out, id, Err(error));
+                    return;
+                }
+            };
+            let resume = parsed.resume_token.clone().zip(parsed.since_seq);
+            let opened = self.open_session_snapshot(client_id, parsed).await;
+            self.respond_opened_snapshot(client_id, out, id, opened, resume);
+            return;
+        }
         if matches!(
             method,
-            "session/open" | "session/fork" | "session/reload" | "session/snapshot"
+            "session/fork" | "session/reload" | "session/snapshot"
         ) {
-            let resume = (method == "session/open")
-                .then(|| {
-                    serde_json::from_value::<SessionOpenParams>(params.clone())
-                        .ok()
-                        .and_then(|p| p.resume_token.zip(p.since_seq))
-                })
-                .flatten();
             let opened = self.open_snapshot(client_id, method, params).await;
-            self.respond_opened_snapshot(client_id, out, id, opened, resume);
+            self.respond_opened_snapshot(client_id, out, id, opened, None);
             return;
         }
         let reply = self
@@ -1395,6 +1401,16 @@ impl Server {
         clients.close_pending = false;
     }
 
+    async fn open_session_snapshot(
+        self: &Arc<Self>,
+        client_id: u64,
+        params: SessionOpenParams,
+    ) -> Result<(Arc<Live>, bool), rpc::Error> {
+        let (lease, changed) = self.open(client_id, params).await?;
+        let live = self.finalize_holder_lease(client_id, lease).await?;
+        Ok((live, changed))
+    }
+
     async fn open_snapshot(
         self: &Arc<Self>,
         client_id: u64,
@@ -1412,22 +1428,12 @@ impl Server {
                     .await
                     .map(|live| (live, false))
             }
-            _ => self.open_leased_snapshot(client_id, method, params).await,
+            _ => {
+                let lease = self.fork(client_id, params).await?;
+                let live = self.finalize_holder_lease(client_id, lease).await?;
+                Ok((live, false))
+            }
         }
-    }
-
-    async fn open_leased_snapshot(
-        self: &Arc<Self>,
-        client_id: u64,
-        method: &str,
-        params: Value,
-    ) -> Result<(Arc<Live>, bool), rpc::Error> {
-        let (lease, changed) = match method {
-            "session/open" => self.open(client_id, params).await?,
-            _ => (self.fork(client_id, params).await?, false),
-        };
-        let live = self.finalize_holder_lease(client_id, lease).await?;
-        Ok((live, changed))
     }
 
     async fn dispatch_session(
@@ -1444,6 +1450,7 @@ impl Server {
             "session/list" => self.list(params).await,
             "session/submit" => {
                 let p: SubmitParams = parse(params)?;
+                self.gate_submit(&p)?;
                 self.submit_from_client(client_id, inbound_seq, &p.thread_id, p.op)
                     .await
                     .and_then(value)
@@ -1625,11 +1632,19 @@ impl Server {
         reply
     }
 
+    fn gate_submit(&self, params: &SubmitParams) -> Result<(), rpc::Error> {
+        let Ok(live) = self.live(&params.thread_id) else {
+            return Ok(());
+        };
+        match live.capabilities.unsupported_op(&params.op) {
+            Some(feature) => Err(unsupported(&live.runtime, feature)),
+            None => Ok(()),
+        }
+    }
+
     fn gate(&self, method: &str, params: &Value) -> Result<(), rpc::Error> {
-        let gated = matches!(
-            method,
-            "session/branch" | "session/fork" | "session/rewind" | "session/submit"
-        ) || method.starts_with("btw/");
+        let gated = matches!(method, "session/branch" | "session/fork" | "session/rewind")
+            || method.starts_with("btw/");
         if !gated {
             return Ok(());
         }
@@ -1639,14 +1654,7 @@ impl Server {
         let Ok(live) = self.live(&ThreadId(thread.to_owned())) else {
             return Ok(());
         };
-        let refused = if method == "session/submit" {
-            serde_json::from_value::<Op>(params["op"].clone())
-                .ok()
-                .and_then(|op| live.capabilities.unsupported_op(&op))
-        } else {
-            live.capabilities.unsupported_method(method)
-        };
-        match refused {
+        match live.capabilities.unsupported_method(method) {
             Some(feature) => Err(unsupported(&live.runtime, feature)),
             None => Ok(()),
         }
@@ -1949,9 +1957,8 @@ impl Server {
     async fn open(
         self: &Arc<Self>,
         client_id: u64,
-        params: Value,
+        params: SessionOpenParams,
     ) -> Result<(HolderLease, bool), rpc::Error> {
-        let params: SessionOpenParams = parse(params)?;
         match (params.path, params.cwd) {
             (Some(path), None) => {
                 let lease = self
@@ -4754,11 +4761,14 @@ pub(super) mod tests {
         lock(&server.sessions).insert(ThreadId("commands".into()), live_with(commands_only));
         lock(&server.sessions).insert(ThreadId("permissions".into()), live_with(permissions_only));
         let run = |thread: &str, name: &str| {
-            let params = json!({
-                "thread_id": thread,
-                "op": {"kind": "run_command", "name": name, "arguments": "auto"},
-            });
-            server.gate("session/submit", &params)
+            let params = SubmitParams {
+                thread_id: ThreadId(thread.into()),
+                op: Op::RunCommand {
+                    name: name.into(),
+                    arguments: "auto".into(),
+                },
+            };
+            server.gate_submit(&params)
         };
 
         let error = run("commands", "permissions").unwrap_err();

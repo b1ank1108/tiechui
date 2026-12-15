@@ -1450,6 +1450,7 @@ fn follow_pill_hides_without_jumping_during_selection_menus_and_bottom_popups() 
             origin: "default".into(),
             session_patterns: vec![],
             preview: None,
+            reason: None,
         },
     }));
     assert!(!text(&app.main_frame().0).contains("Back to bottom"));

@@ -920,11 +920,23 @@ impl Translator {
         let kind = item["type"].as_str().unwrap_or_default();
         match kind {
             "agentMessage" => match Self::parse::<AgentMessageItem>(item.clone(), kind) {
-                Some(item) => self.start_text(&item.id, false).await,
+                Some(item) => {
+                    self.start_text_with_initial(&item.id, false, item.text)
+                        .await
+                }
                 None => true,
             },
             "reasoning" => {
                 if let Some(item) = Self::parse::<ReasoningItem>(item.clone(), kind) {
+                    let parts = if item.summary.is_empty() {
+                        item.content
+                    } else {
+                        item.summary
+                    };
+                    let initial = parts.join("\n\n");
+                    if !initial.is_empty() {
+                        return self.start_text_with_initial(&item.id, true, initial).await;
+                    }
                     self.track(
                         &item.id,
                         Live::Text {
@@ -1004,22 +1016,30 @@ impl Translator {
         }
     }
 
-    async fn start_text(&mut self, id: &str, thinking: bool) -> bool {
+    async fn start_text_with_initial(&mut self, id: &str, thinking: bool, initial: String) -> bool {
         self.track(
             id,
             Live::Text {
                 thinking,
                 started: true,
-                text: String::new(),
+                text: initial.clone(),
             },
         );
-        self.out
+        if !self
+            .out
             .emit_after_flush(BackendEvent::ItemStarted(BackendItem::root(text_known(
                 id,
                 thinking,
                 String::new(),
             ))))
             .await
+        {
+            return false;
+        }
+        if !initial.is_empty() {
+            return self.out.push_delta(&ItemId(id.to_owned()), &initial).await;
+        }
+        true
     }
 
     async fn text_delta(&mut self, id: &str, thinking: bool, delta: &str) -> bool {
@@ -1213,6 +1233,7 @@ impl Translator {
             "command",
             vec![command.clone()],
             vec![command],
+            request.reason,
         );
         self.ask(id, &thread, Kind::Review, permission).await
     }
@@ -1232,6 +1253,7 @@ impl Translator {
             "path",
             paths.clone(),
             paths,
+            request.reason,
         );
         self.ask(id, &thread, Kind::Review, permission).await
     }
@@ -1253,6 +1275,7 @@ impl Translator {
             "permissions",
             paths,
             vec![],
+            request.reason,
         );
         self.ask(
             id,
@@ -1303,6 +1326,7 @@ impl Translator {
         surface: &str,
         values: Vec<String>,
         session_patterns: Vec<String>,
+        reason: Option<String>,
     ) -> ApprovalRequest {
         self.note_derived();
         let child = !self.is_root(thread);
@@ -1321,6 +1345,7 @@ impl Translator {
             origin: "codex".into(),
             session_patterns,
             preview: None,
+            reason: reason.filter(|text| !text.trim().is_empty()),
         }
     }
 

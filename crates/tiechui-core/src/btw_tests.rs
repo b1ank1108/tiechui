@@ -362,6 +362,7 @@ impl tiechui_module_permissions::ApprovalRequester for InteractiveRequester {
             origin,
             session_patterns,
             preview: None,
+            reason: None,
         };
         Ok(
             match self

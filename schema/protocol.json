@@ -230,6 +230,13 @@
                 }
               ]
             },
+            "reason": {
+              "description": "Optional human-readable explanation of why approval is requested (for example sandbox escalation).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "session_patterns": {
               "description": "What allowing for the session grants; empty when it cannot be offered.",
               "type": "array",

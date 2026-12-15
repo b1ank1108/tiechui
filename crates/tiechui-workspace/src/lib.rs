@@ -63,7 +63,7 @@ pub use relocate::{
     FileRewriteStats, PathRelocator, RewindRelocateReport, relocate_bot_groups,
     relocate_rewind_manifests, relocate_worktree_registry,
 };
-pub use search::{search, search_with_home};
+pub use search::{search, search_with_home, search_with_home_cancellable};
 use tiechui_protocol::workspace::{
     DownloadReadParams, DownloadReadResult, DownloadStartResult, PortEntry, PortStopParams,
     TerminalAttached, TerminalCreateParams, TerminalResizeParams, TerminalShellsResult,

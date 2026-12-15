@@ -760,6 +760,7 @@ fn panel_and_modal_keys_flush_pending_paste_burst_without_leaving_it_active() {
             origin: "fixture".into(),
             session_patterns: vec![],
             preview: None,
+            reason: None,
         },
     }));
     app.key_at(key(KeyCode::Esc), after_abc);

@@ -1385,6 +1385,7 @@ async fn ask_and_approvals_serialize_and_block_retry_until_interrupt() {
             origin: "test".into(),
             session_patterns: vec![],
             preview: None,
+            reason: None,
         },
         CancellationToken::new(),
     ));

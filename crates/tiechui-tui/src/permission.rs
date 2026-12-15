@@ -38,6 +38,8 @@ pub struct Permission {
     direction: Option<&'static str>,
     /// The matched value, paths relative to the working directory.
     shown: String,
+    /// Optional server-supplied reason for requesting approval (e.g. sandbox escalation).
+    approval_reason: Option<String>,
     choices: Vec<Choice>,
     selected: usize,
     expanded: bool,
@@ -61,6 +63,7 @@ impl Permission {
         values: Vec<String>,
         pattern: Option<String>,
         scope: Vec<String>,
+        approval_reason: Option<String>,
         cwd: &Path,
         home: Option<&Path>,
     ) -> Self {
@@ -104,6 +107,9 @@ impl Permission {
             scope,
             direction,
             shown,
+            approval_reason: approval_reason
+                .map(|text| text.trim().to_owned())
+                .filter(|text| !text.is_empty()),
             choices,
             selected: 0,
             expanded: false,
@@ -218,57 +224,65 @@ impl Permission {
     fn evidence(&self, width: usize, theme: &Theme) -> Vec<Line<'static>> {
         let indent = [Span::raw("  ")];
         let wrapped = |spans: Vec<Span<'static>>| wrap::wrap(&spans, width, &indent, &indent);
-        if self.surface == "bash" {
-            return sheet::command(&self.shown, width, theme);
+        let mut prefix = Vec::new();
+        if let Some(reason) = &self.approval_reason {
+            prefix.extend(wrapped(vec![Span::styled(reason.clone(), theme.warning)]));
         }
-        if self.shown == "*" {
-            return wrapped(vec![Span::raw(format!("{} {}", self.tool, self.arguments))]);
-        }
-        let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
-        let mut proposed: Vec<(bool, String)> = Vec::new();
-        match self.tool.as_str() {
-            "write" if self.arguments["content"].is_string() => {
-                let content = text(&self.arguments["content"]);
-                proposed.extend(content.split('\n').map(|l| (true, l.to_owned())));
-            }
-            "edit" => {
-                let edits = match &self.arguments["edits"] {
-                    Value::Array(edits) => edits.clone(),
-                    Value::Object(_) => vec![self.arguments["edits"].clone()],
-                    _ => vec![self.arguments.clone()],
-                };
-                for edit in edits {
-                    for (added, key) in [(false, "oldText"), (true, "newText")] {
-                        let lines = text(&edit[key]);
-                        proposed.extend(lines.split('\n').map(|l| (added, l.to_owned())));
+        let body = if self.surface == "bash" {
+            sheet::command(&self.shown, width, theme)
+        } else if self.shown == "*" {
+            wrapped(vec![Span::raw(format!("{} {}", self.tool, self.arguments))])
+        } else {
+            let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+            let mut proposed: Vec<(bool, String)> = Vec::new();
+            match self.tool.as_str() {
+                "write" if self.arguments["content"].is_string() => {
+                    let content = text(&self.arguments["content"]);
+                    proposed.extend(content.split('\n').map(|l| (true, l.to_owned())));
+                }
+                "edit" => {
+                    let edits = match &self.arguments["edits"] {
+                        Value::Array(edits) => edits.clone(),
+                        Value::Object(_) => vec![self.arguments["edits"].clone()],
+                        _ => vec![self.arguments.clone()],
+                    };
+                    for edit in edits {
+                        for (added, key) in [(false, "oldText"), (true, "newText")] {
+                            let lines = text(&edit[key]);
+                            proposed.extend(lines.split('\n').map(|l| (added, l.to_owned())));
+                        }
                     }
                 }
+                _ => {}
             }
-            _ => {}
-        }
-        let mut header = vec![Span::raw(self.shown.clone())];
-        if proposed.is_empty() {
-            return wrapped(header);
-        }
-        let added = proposed.iter().filter(|(added, _)| *added).count();
-        header.extend([
-            Span::raw("  "),
-            Span::styled(format!("+{added}"), theme.success),
-            Span::raw(" "),
-            Span::styled(format!("−{}", proposed.len() - added), theme.error),
-        ]);
-        let rows: Vec<(bool, &str)> = proposed.iter().map(|(a, l)| (*a, l.as_str())).collect();
-        let mut lines = wrapped(header);
-        lines.extend(
-            diff::signed(&rows, Some(&self.shown), width.saturating_sub(1), theme)
-                .into_iter()
-                .map(|line| {
-                    let mut spans = vec![Span::raw(" ")];
-                    spans.extend(line.spans);
-                    Line::from(spans)
-                }),
-        );
-        lines
+            let mut header = vec![Span::raw(self.shown.clone())];
+            if proposed.is_empty() {
+                wrapped(header)
+            } else {
+                let added = proposed.iter().filter(|(added, _)| *added).count();
+                header.extend([
+                    Span::raw("  "),
+                    Span::styled(format!("+{added}"), theme.success),
+                    Span::raw(" "),
+                    Span::styled(format!("−{}", proposed.len() - added), theme.error),
+                ]);
+                let rows: Vec<(bool, &str)> =
+                    proposed.iter().map(|(a, l)| (*a, l.as_str())).collect();
+                let mut lines = wrapped(header);
+                lines.extend(
+                    diff::signed(&rows, Some(&self.shown), width.saturating_sub(1), theme)
+                        .into_iter()
+                        .map(|line| {
+                            let mut spans = vec![Span::raw(" ")];
+                            spans.extend(line.spans);
+                            Line::from(spans)
+                        }),
+                );
+                lines
+            }
+        };
+        prefix.extend(body);
+        prefix
     }
 
     pub fn render(
@@ -394,5 +408,46 @@ impl Permission {
             width,
         );
         (rows, cursor.map(|(row, column)| (top + row, column)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn renders_server_supplied_approval_reason_above_evidence() {
+        let mut sheet = Permission::new(
+            None,
+            "bash".into(),
+            json!({"command": "curl https://example.com"}),
+            "bash".into(),
+            vec!["curl https://example.com".into()],
+            None,
+            vec![],
+            Some("Retry outside sandbox for network access".into()),
+            Path::new("/tmp"),
+            None,
+        );
+        let theme = Theme::fixture(crate::palette::ColorLevel::TrueColor, false);
+        let (rows, _) = sheet.render(80, 20, &theme);
+        let rendered = rows
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let reason_pos = rendered
+            .find("Retry outside sandbox for network access")
+            .expect("approval reason must render");
+        let cmd_pos = rendered
+            .find("curl https://example.com")
+            .expect("command must render");
+        assert!(reason_pos < cmd_pos, "{rendered}");
     }
 }

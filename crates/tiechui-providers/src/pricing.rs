@@ -223,7 +223,7 @@ const PRICING_TABLE: &[PricingEntry] = &[
         pricing: ModelPricing::simple(TokenRates::tiered_cache_write(0.25, 1.25, 0.03, 0.3, 0.5)),
     },
     PricingEntry {
-        ids: &["gpt-6-astra"],
+        ids: &["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6-astra"],
         pricing: ModelPricing::with_long_context(
             TokenRates::flat_cache_write(10.0, 50.0, 1.0),
             272_000,
@@ -1059,5 +1059,16 @@ mod tests {
             None
         );
         assert_eq!(resolve_cost_usd("", tokens, None), None);
+    }
+
+    #[test]
+    fn resolves_gpt_6_astra_and_sol_variants() {
+        let astra = model_pricing("gpt-6-astra").unwrap();
+        assert_eq!(model_pricing("gpt-6.3-astra").unwrap(), astra);
+        assert_eq!(model_pricing("gpt-6.2-astra").unwrap(), astra);
+        assert_eq!(
+            model_pricing("gpt-6.2-sol").unwrap(),
+            model_pricing("gpt-6.1-sol").unwrap()
+        );
     }
 }

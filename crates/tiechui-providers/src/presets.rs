@@ -243,7 +243,16 @@ const SPECS: &[Spec] = &[
         levels: OFF_ONLY,
     },
     Spec {
-        ids: &["gpt-6-astra", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-luna"],
+        ids: &[
+            "gpt-6.3-astra",
+            "gpt-6.2-sol",
+            "gpt-6.2-astra",
+            "gpt-6.1-sol",
+            "gpt-6.1-terra",
+            "gpt-6-astra",
+            "gpt-6-sol",
+            "gpt-6-luna",
+        ],
         context_window: 1_050_000,
         max_output: 128_000,
         images: true,

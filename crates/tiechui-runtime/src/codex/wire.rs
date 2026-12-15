@@ -468,6 +468,8 @@ pub struct CommandApproval {
     pub command: Option<String>,
     #[serde(default)]
     pub command_actions: Vec<CommandAction>,
+    #[serde(default)]
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -477,6 +479,8 @@ pub struct FileApproval {
     pub item_id: String,
     #[serde(default)]
     pub grant_root: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

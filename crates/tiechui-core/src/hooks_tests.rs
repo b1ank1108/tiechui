@@ -915,3 +915,35 @@ async fn post_tool_use_stop_skips_threshold_auto_compaction_and_summary_request(
     );
     h.stop().await;
 }
+
+#[tokio::test]
+async fn user_prompt_submit_allowing_system_message_emits_module_notice_without_model_context() {
+    let (_root, _cwd, module) = load_hooks(json!({
+        "UserPromptSubmit": [{"hooks": [{
+            "type": "command",
+            "command": "python3",
+            "args": ["-c", "import json; print(json.dumps({'systemMessage': 'Policy reminder for user only'}))"]
+        }]}]
+    }));
+    let mut h = hooks_harness(vec![answer("done")], json!({"type":"object"}), &module).await;
+    h.input("hello", InputDelivery::FollowUp).await;
+    let req = h.request().await;
+    h.end(TurnStatus::Completed).await;
+
+    let rendered_req = format!("{req:?}");
+    assert!(
+        !rendered_req.contains("Policy reminder for user only"),
+        "allowing hook systemMessage must not be injected into model prompt: {rendered_req}"
+    );
+    assert!(
+        h.seen.iter().any(|ev| matches!(
+            &ev.event,
+            EventKind::Extension { name, data }
+                if name == "module.notice"
+                    && data.as_str() == Some("Policy reminder for user only")
+        )),
+        "expected module.notice event, saw: {:?}",
+        h.seen
+    );
+    h.stop().await;
+}

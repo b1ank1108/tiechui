@@ -1753,3 +1753,34 @@ async fn unmatched_tool_events_short_circuit_without_audit_while_matched_and_asy
     }
     assert_eq!(drained, vec!["from-async"]);
 }
+
+#[tokio::test]
+async fn user_prompt_submit_system_message_populates_system_messages_without_model_context() {
+    let f = Fixture::new();
+    let hooks = f.hook(
+        Event::UserPromptSubmit,
+        r#"{"systemMessage":"  Reminder from user hook  "}"#,
+        "",
+        0,
+    );
+    let mut registry = Registry::default();
+    hooks
+        .register(&mut registry, &ModuleConfig::default())
+        .unwrap();
+    let outcome = registry.lifecycle_interceptors()[0]
+        .on_event(
+            &LifecycleEvent::UserInput {
+                content: vec![InputContent::Text {
+                    text: "hello".into(),
+                }],
+            },
+            &f.lifecycle(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(outcome.block.is_none());
+    assert!(outcome.stop.is_none());
+    assert!(outcome.context.is_empty());
+    assert_eq!(outcome.system_messages, vec!["Reminder from user hook"]);
+}

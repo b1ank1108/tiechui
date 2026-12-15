@@ -94,6 +94,7 @@ pub fn ask(
             origin: "claude".into(),
             session_patterns,
             preview: None,
+            reason: None,
         };
         (
             Asked::Tool {

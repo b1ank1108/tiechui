@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::PathBuf;
 
 use clap::ArgMatches;
@@ -278,10 +278,72 @@ async fn abort_prepare_on_signal(
     Ok(130)
 }
 
+fn resolve_exec_prompt<R>(
+    arg: Option<&str>,
+    stdin_is_terminal: bool,
+    read_stdin: R,
+) -> Result<String, Failure>
+where
+    R: FnOnce() -> io::Result<String>,
+{
+    let force_stdin = arg == Some("-");
+    let explicit = arg.filter(|s| *s != "-");
+    if force_stdin || !stdin_is_terminal {
+        let stdin = read_stdin().map_err(runtime_error)?;
+        let piped = stdin.trim();
+        if !piped.is_empty() {
+            return Ok(match explicit {
+                Some(prompt) if !prompt.trim().is_empty() => {
+                    format!("{prompt}\n\n<stdin>\n{piped}\n</stdin>")
+                }
+                _ => piped.to_owned(),
+            });
+        }
+        if force_stdin {
+            return Err(config_error("no prompt provided on stdin"));
+        }
+    }
+    explicit.map(str::to_owned).ok_or_else(|| {
+        config_error("missing prompt: pass a prompt argument or pipe input via stdin")
+    })
+}
+
+async fn load_exec_prompt(
+    args: &ArgMatches,
+    signals: &mut mpsc::UnboundedReceiver<io::Result<()>>,
+) -> Result<Option<String>, Failure> {
+    let arg = args.get_one::<String>("prompt").cloned();
+    let mut task = tokio::task::spawn_blocking(move || {
+        let is_terminal = io::stdin().is_terminal();
+        resolve_exec_prompt(arg.as_deref(), is_terminal, || {
+            let mut buf = String::new();
+            io::stdin().read_to_string(&mut buf)?;
+            Ok(buf)
+        })
+    });
+    tokio::select! {
+        biased;
+        signal = signals.recv() => {
+            task.abort();
+            signal
+                .ok_or_else(|| runtime_error("signal listener stopped"))?
+                .map_err(runtime_error)?;
+            Ok(None)
+        }
+        res = &mut task => {
+            let prompt = res.map_err(runtime_error)??;
+            Ok(Some(prompt))
+        }
+    }
+}
+
 async fn execute(
     args: &ArgMatches,
     signals: &mut mpsc::UnboundedReceiver<io::Result<()>>,
 ) -> Result<i32, Failure> {
+    let Some(prompt) = load_exec_prompt(args, signals).await? else {
+        return Ok(130);
+    };
     let shutdown = CancellationToken::new();
     let mut warnings = Vec::new();
     let schedules = Default::default();
@@ -306,7 +368,7 @@ async fn execute(
         }
     };
     for warning in &warnings {
-        eprintln!("{warning}");
+        let _ = writeln!(io::stderr(), "{warning}");
     }
     let prepared = prepared?;
     let mut handle = prepared.handle;
@@ -315,7 +377,7 @@ async fn execute(
         subprocesses: prepared.subprocesses,
         armed: true,
     };
-    let result = drive(args, signals, &mut handle).await;
+    let result = drive(args, &prompt, signals, &mut handle).await;
     cleanup.armed = false;
     shutdown.cancel();
     drop(handle.submissions);
@@ -396,6 +458,7 @@ impl DriveState {
     async fn start_thread(
         &mut self,
         args: &ArgMatches,
+        prompt: &str,
         handle: &SessionHandle,
         thread_id: ThreadId,
         epoch: SessionEpoch,
@@ -404,16 +467,14 @@ impl DriveState {
         for op in startup(args)? {
             submit(handle, &thread_id, epoch, op).await?;
         }
-        let text = args
-            .get_one::<String>("prompt")
-            .cloned()
-            .unwrap_or_default();
         submit(
             handle,
             &thread_id,
             epoch,
             Op::UserInput {
-                content: vec![InputContent::Text { text }],
+                content: vec![InputContent::Text {
+                    text: prompt.to_owned(),
+                }],
                 delivery: InputDelivery::FollowUp,
                 client_id: None,
             },
@@ -424,12 +485,13 @@ impl DriveState {
     async fn on_event(
         &mut self,
         args: &ArgMatches,
+        prompt: &str,
         handle: &SessionHandle,
         event: Event,
     ) -> Result<bool, Failure> {
         match event.event {
             EventKind::ThreadStarted { .. } => {
-                self.start_thread(args, handle, event.thread_id, event.epoch)
+                self.start_thread(args, prompt, handle, event.thread_id, event.epoch)
                     .await?;
             }
             EventKind::TurnStarted { turn } => {
@@ -463,6 +525,7 @@ impl DriveState {
 
 async fn drive(
     args: &ArgMatches,
+    prompt: &str,
     signals: &mut mpsc::UnboundedReceiver<io::Result<()>>,
     handle: &mut SessionHandle,
 ) -> Result<i32, Failure> {
@@ -482,8 +545,13 @@ async fn drive(
             }
             received = handle.events.recv() => {
                 let event = received.map_err(runtime_error)?;
-                output.event(&event).map_err(runtime_error)?;
-                if state.on_event(args, handle, event).await? {
+                if let Err(error) = output.event(&event) {
+                    if error.kind() == io::ErrorKind::BrokenPipe {
+                        return Ok(0);
+                    }
+                    return Err(runtime_error(error));
+                }
+                if state.on_event(args, prompt, handle, event).await? {
                     break;
                 }
             }
@@ -520,8 +588,8 @@ impl Output {
     fn event(&mut self, event: &Event) -> io::Result<()> {
         let mut stdout = io::stdout().lock();
         if self.json {
-            serde_json::to_writer(&mut stdout, event)?;
-            writeln!(stdout)?;
+            let line = serde_json::to_string(event)?;
+            writeln!(stdout, "{line}")?;
         } else {
             match &event.event {
                 EventKind::ItemStarted {
@@ -578,28 +646,36 @@ impl Output {
             self.end_line(&mut stdout)?;
         }
         stdout.flush()?;
-        match &event.event {
-            EventKind::ThreadStarted { .. } => eprintln!("session: {}", event.thread_id.0),
+        let mut stderr = io::stderr().lock();
+        let _ = match &event.event {
+            EventKind::ThreadStarted { .. } => writeln!(stderr, "session: {}", event.thread_id.0),
             EventKind::ItemCompleted {
                 item: Item::Known(KnownItem::ToolCall { name, .. }),
                 ..
-            } => eprintln!("tool: {name}"),
-            EventKind::TokenUsageUpdated { last, .. } => eprintln!(
+            } => writeln!(stderr, "tool: {name}"),
+            EventKind::TokenUsageUpdated { last, .. } => writeln!(
+                stderr,
                 "usage: input={} output={} cache_read={} cache_write={}",
                 last.input, last.output, last.cache_read, last.cache_write
             ),
-            EventKind::Error { message } => eprintln!("error: {message}"),
-            EventKind::CompactionStarted { reason } => eprintln!("compaction: {reason:?}"),
+            EventKind::Error { message } => writeln!(stderr, "error: {message}"),
+            EventKind::CompactionStarted { reason } => writeln!(stderr, "compaction: {reason:?}"),
             EventKind::CompactionProgress {
                 phase,
                 retries,
                 shrinks,
                 ..
-            } => eprintln!("compaction: {phase:?} (retries={retries} input_reductions={shrinks})"),
+            } => writeln!(
+                stderr,
+                "compaction: {phase:?} (retries={retries} input_reductions={shrinks})"
+            ),
             EventKind::ItemCompleted {
                 item: Item::Known(KnownItem::Compaction { degraded: true, .. }),
                 ..
-            } => eprintln!("compaction: degraded; earlier messages were omitted from the summary"),
+            } => writeln!(
+                stderr,
+                "compaction: degraded; earlier messages were omitted from the summary"
+            ),
             EventKind::CompactionEnded {
                 aborted,
                 error,
@@ -607,12 +683,14 @@ impl Output {
                 ..
             } => {
                 if *aborted {
-                    eprintln!("Compaction cancelled");
+                    let _ = writeln!(stderr, "Compaction cancelled");
                 } else if let Some(error) = error {
-                    eprintln!("{error}");
+                    let _ = writeln!(stderr, "{error}");
                 }
                 if let Some(paused) = paused {
-                    eprintln!("{paused}");
+                    writeln!(stderr, "{paused}")
+                } else {
+                    Ok(())
                 }
             }
             EventKind::RequestRetry {
@@ -626,14 +704,15 @@ impl Output {
                 let state = delay_ms
                     .map(|ms| format!("in {ms}ms"))
                     .unwrap_or_else(|| "starting".into());
-                eprintln!(
+                writeln!(
+                    stderr,
                     "retry: {attempt}{limit} {state}: {}",
                     message.replace(['\n', '\r'], " ")
-                );
+                )
             }
-            EventKind::TurnCompleted { turn } => eprintln!("turn: {:?}", turn.status),
-            _ => {}
-        }
+            EventKind::TurnCompleted { turn } => writeln!(stderr, "turn: {:?}", turn.status),
+            _ => Ok(()),
+        };
         Ok(())
     }
 
@@ -643,5 +722,49 @@ impl Output {
             self.line_open = false;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_exec_prompt_combines_explicit_and_piped_stdin() {
+        let prompt = resolve_exec_prompt(Some("explain this"), false, || {
+            Ok("fn main() {}\n".to_string())
+        })
+        .unwrap();
+        assert_eq!(prompt, "explain this\n\n<stdin>\nfn main() {}\n</stdin>");
+    }
+
+    #[test]
+    fn resolve_exec_prompt_uses_piped_stdin_without_explicit_arg() {
+        let prompt =
+            resolve_exec_prompt(None, false, || Ok("  hello from pipe \n".to_string())).unwrap();
+        assert_eq!(prompt, "hello from pipe");
+    }
+
+    #[test]
+    fn resolve_exec_prompt_keeps_explicit_when_piped_stdin_is_empty() {
+        let prompt =
+            resolve_exec_prompt(Some("explicit"), false, || Ok("   \n".to_string())).unwrap();
+        assert_eq!(prompt, "explicit");
+    }
+
+    #[test]
+    fn resolve_exec_prompt_requires_non_empty_stdin_for_dash() {
+        let err = resolve_exec_prompt(Some("-"), true, || Ok("  ".to_string())).unwrap_err();
+        assert_eq!(err.0, 2);
+    }
+
+    #[test]
+    fn resolve_exec_prompt_errors_without_prompt_on_tty() {
+        let err = resolve_exec_prompt(None, true, || {
+            panic!("should not read stdin when terminal and no dash")
+        })
+        .unwrap_err();
+        assert_eq!(err.0, 2);
     }
 }

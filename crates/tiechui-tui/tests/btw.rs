@@ -303,6 +303,7 @@ fn main_approval_waits_behind_panel_and_switch_preserves_draft() {
             origin: "fixture".into(),
             session_patterns: vec![],
             preview: None,
+            reason: None,
         },
     }));
     let screen = plain(&app.pager_frame(24).unwrap());

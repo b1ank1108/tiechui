@@ -233,6 +233,7 @@ pub fn run(root: &Path, check: bool) -> Result<()> {
         d.visit::<workspace::DownloadReadParams>();
         d.visit::<workspace::DownloadReadResult>();
         d.visit::<workspace::SearchParams>();
+        d.visit::<workspace::CancelSearchParams>();
         d.visit::<workspace::SearchResult>();
         d.visit::<workspace::FsChanged>();
         d.visit::<workspace::GitChanged>();

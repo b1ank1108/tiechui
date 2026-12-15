@@ -14,6 +14,7 @@ pub struct Outcome {
     pub updated_input: Option<Value>,
     pub approval: Option<ApprovalVerdict>,
     pub diagnostics: Vec<String>,
+    pub system_messages: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -133,6 +134,9 @@ pub(crate) fn parse(event: Event, on_failure: OnFailure, output: std::process::O
     };
     if let Some(message) = &wire.system_message {
         result.diagnostics.push(message.clone());
+        if let Some(trimmed) = nonempty(Some(message.as_str())) {
+            result.system_messages.push(trimmed);
+        }
     }
     if let Err(error) = apply(event, wire, &mut result) {
         result.block = None;
@@ -140,6 +144,7 @@ pub(crate) fn parse(event: Event, on_failure: OnFailure, output: std::process::O
         result.updated_input = None;
         result.approval = None;
         result.context.clear();
+        result.system_messages.clear();
         let msg = error.to_owned();
         result.diagnostics.push(msg.clone());
         fail_closed(event, on_failure, &mut result, msg);

@@ -49,6 +49,7 @@ impl Prompt {
                 values,
                 matched_pattern,
                 session_patterns,
+                reason,
                 ..
             } => Self::Permission(Permission::new(
                 actor.map(String::from),
@@ -58,6 +59,7 @@ impl Prompt {
                 values,
                 matched_pattern,
                 session_patterns,
+                reason,
                 cwd,
                 home,
             )),

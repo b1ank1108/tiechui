@@ -181,6 +181,16 @@ pub struct SearchParams {
     /// Globs as in `.gitignore`; a pattern without `/` matches at any depth.
     pub include: Vec<String>,
     pub exclude: Vec<String>,
+    /// Optional client-assigned id used by `fs/cancel_search` to cancel an in-flight search.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub request_id: Option<String>,
+}
+
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CancelSearchParams {
+    pub request_id: String,
 }
 
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]

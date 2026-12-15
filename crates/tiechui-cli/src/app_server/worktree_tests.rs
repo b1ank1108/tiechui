@@ -2461,3 +2461,69 @@ async fn autocrlf_true_app_server_carry_snapshot_rewind_and_turn_undo_keep_exact
 
     client.close().await;
 }
+
+#[tokio::test]
+async fn fs_search_supports_cancel_search_and_rpc_cancel_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let repo = dir.path().join("search-repo");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(repo.join("sample.txt"), "needle_here\n").unwrap();
+
+    let server = Server::new(home);
+    let mut client = TestClient::new(server);
+    let _: Value = client
+        .call_ok("initialize", json!({ "protocol_version": 1 }))
+        .await;
+
+    let ok: tiechui_protocol::workspace::SearchResult = client
+        .call_ok(
+            "fs/search",
+            json!({
+                "root": repo,
+                "query": "needle_here",
+                "request_id": "search-ok-1"
+            }),
+        )
+        .await;
+    assert_eq!(ok.total, 1);
+
+    let cancel_reply: Value = client
+        .call_ok(
+            "fs/cancel_search",
+            json!({ "request_id": "search-cancel-1" }),
+        )
+        .await;
+    assert_eq!(cancel_reply, Value::Null);
+    let err = client
+        .call(
+            "fs/search",
+            json!({
+                "root": repo,
+                "query": "needle_here",
+                "request_id": "search-cancel-1"
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err["code"], -32800, "{err}");
+
+    let rpc_id = client.send_async(
+        "fs/search",
+        json!({
+            "root": repo,
+            "query": "needle_here"
+        }),
+    );
+    client.send_notification("$/cancelRequest", json!({ "id": rpc_id }));
+    match client.wait_reply(rpc_id).await {
+        Err(err) => assert_eq!(err["code"], -32800, "{err}"),
+        Ok(_) => {
+            // Single-file search may legitimately complete before the notification arrives;
+            // pre-cancelled request_id above deterministically validates -32800 cancellation.
+        }
+    }
+
+    client.close().await;
+}

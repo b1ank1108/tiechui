@@ -386,6 +386,7 @@ fn event_variants() {
                 origin: "user".into(),
                 session_patterns: vec!["rm *".into()],
                 preview: None,
+                reason: None,
             },
         },
         EventKind::ApprovalRequested {

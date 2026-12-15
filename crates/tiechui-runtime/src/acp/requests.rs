@@ -63,6 +63,7 @@ pub fn build_permission_approval(
         origin: dialect.provider_id().into(),
         session_patterns,
         preview,
+        reason: None,
     };
     Some((state, request, Responder::Permission(parsed.options)))
 }

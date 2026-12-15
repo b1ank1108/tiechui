@@ -1,17 +1,20 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tiechui_protocol::app::TrashWorktreePolicy;
-use tiechui_protocol::rpc::Id;
+use tiechui_protocol::rpc::{self, Id};
 use tiechui_protocol::workspace::*;
 use tiechui_workspace::{self as ws, Sink, Workspace};
 use tokio_util::sync::CancellationToken;
 
 use super::{Reply, Server, SwitchTarget, check_switch_safety, internal, lock, parse, value};
+
+const REQUEST_CANCELLED_CODE: i64 = -32800;
 
 #[derive(Default)]
 pub(super) struct TrashPlan {
@@ -72,11 +75,36 @@ pub(super) async fn dispatch(
     if method == "worktree/cleanup_status" {
         return server.worktree_cleanup_status().await.and_then(value);
     }
+    if method == "fs/cancel_search" {
+        let params: CancelSearchParams = parse(params)?;
+        lock(&server.cancels).cancel_request_id(&params.request_id);
+        return Ok(Value::Null);
+    }
+    if method == "fs/search" {
+        return dispatch_search(server, client_id, rpc_id, params).await;
+    }
+    if method == "fs/write" {
+        let params: WriteParams = parse(params)?;
+        let bot_root = params.root.clone();
+        let bot_path = params.path.clone();
+        let reply = tokio::task::spawn_blocking(move || {
+            let root = ws::root(&params.root).map_err(|error| internal(error.0))?;
+            ws::write(
+                &root,
+                &params.path,
+                &params.text,
+                params.expected.as_deref(),
+            )
+            .map_err(|error| internal(error.0))
+            .and_then(value)
+        })
+        .await
+        .map_err(internal)??;
+        notify_bot_file_written(server, &bot_root, &bot_path);
+        return Ok(reply);
+    }
     let worker = server.clone();
     let method_owned = method.to_owned();
-    let write_target = (method == "fs/write")
-        .then(|| serde_json::from_value::<WriteParams>(params.clone()).ok())
-        .flatten();
     let reply =
         tokio::task::spawn_blocking(move || handle(&worker, client_id, &method_owned, params))
             .await
@@ -84,10 +112,58 @@ pub(super) async fn dispatch(
     if method == "worktree/remove" {
         server.prune_worktree_cleanup_cache();
     }
-    if let Some(written) = write_target {
-        notify_bot_file_written(server, &written.root, &written.path);
-    }
     Ok(reply)
+}
+
+async fn dispatch_search(
+    server: &Arc<Server>,
+    client_id: u64,
+    rpc_id: &Id,
+    params: Value,
+) -> Reply {
+    let params: SearchParams = parse(params)?;
+    let request_id = params.request_id.clone();
+    let cancel =
+        lock(&server.cancels).register(client_id, rpc_id, request_id.as_deref(), &server.shutdown);
+    if cancel.is_cancelled() {
+        lock(&server.cancels).finish(client_id, rpc_id, request_id.as_deref());
+        return Err(rpc::Error {
+            code: REQUEST_CANCELLED_CODE,
+            message: "request cancelled".into(),
+            data: None,
+        });
+    }
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let flag_for_watch = Arc::clone(&cancel_flag);
+    let cancel_for_watch = cancel.clone();
+    let watch_task = tokio::spawn(async move {
+        cancel_for_watch.cancelled().await;
+        flag_for_watch.store(true, Ordering::Relaxed);
+    });
+    let home = server.home.clone();
+    let flag_for_worker = Arc::clone(&cancel_flag);
+    let joined = tokio::task::spawn_blocking(move || {
+        ws::search_with_home_cancellable(
+            Some(&home),
+            &ws::root(&params.root)?,
+            &params,
+            Some(&flag_for_worker),
+        )
+    })
+    .await;
+    watch_task.abort();
+    lock(&server.cancels).finish(client_id, rpc_id, request_id.as_deref());
+    if cancel.is_cancelled() {
+        return Err(rpc::Error {
+            code: REQUEST_CANCELLED_CODE,
+            message: "request cancelled".into(),
+            data: None,
+        });
+    }
+    joined
+        .map_err(internal)?
+        .map_err(|error| internal(error.0))
+        .and_then(value)
 }
 
 fn notify_bot_file_written(server: &Server, root: &str, rel_path: &str) {
@@ -231,9 +307,6 @@ fn handle(server: &Server, client_id: u64, method: &str, params: Value) -> Reply
         "fs/read" => call(params, |p: FileParams| {
             ws::read(&ws::root(&p.root)?, &p.path)
         }),
-        "fs/write" => call(params, |p: WriteParams| {
-            ws::write(&ws::root(&p.root)?, &p.path, &p.text, p.expected.as_deref())
-        }),
         "fs/create" => call(params, |p: FileParams| {
             ws::create(&ws::root(&p.root)?, &p.path)
         }),
@@ -245,9 +318,6 @@ fn handle(server: &Server, client_id: u64, method: &str, params: Value) -> Reply
         }),
         "fs/rename" => call(params, |p: MoveParams| {
             ws::rename(&ws::root(&p.root)?, &p.from, &p.to)
-        }),
-        "fs/search" => call(params, |p: SearchParams| {
-            ws::search_with_home(Some(home), &ws::root(&p.root)?, &p)
         }),
         "fs/watch" => call(params, |p: RootParams| workspace.watch(&ws::root(&p.root)?)),
         "fs/unwatch" => call(params, |p: RootParams| {

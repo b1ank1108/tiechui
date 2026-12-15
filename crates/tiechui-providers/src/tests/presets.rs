@@ -63,19 +63,26 @@ fn exact_hits_cover_all_seven_model_families() {
     );
     check("claude-3-5-sonnet", 200_000, 8_192, true, &[None]);
 
-    check(
+    for id in [
+        "gpt-6.3-astra",
+        "gpt-6.2-sol",
+        "gpt-6.2-astra",
         "gpt-6-astra",
-        1_050_000,
-        128_000,
-        true,
-        &[
-            Some(R::Low),
-            Some(R::Medium),
-            Some(R::High),
-            Some(R::Xhigh),
-            Some(R::Max),
-        ],
-    );
+    ] {
+        check(
+            id,
+            1_050_000,
+            128_000,
+            true,
+            &[
+                Some(R::Low),
+                Some(R::Medium),
+                Some(R::High),
+                Some(R::Xhigh),
+                Some(R::Max),
+            ],
+        );
+    }
     check(
         "gpt-5.4",
         1_050_000,

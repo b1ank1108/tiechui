@@ -1121,6 +1121,7 @@ pub(super) mod tests {
                     origin: "fixture".into(),
                     session_patterns: vec![],
                     preview: None,
+                    reason: None,
                 },
             },
         });

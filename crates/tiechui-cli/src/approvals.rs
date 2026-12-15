@@ -66,6 +66,7 @@ impl ApprovalRequester for Requester {
             origin: request.origin,
             session_patterns: request.session_patterns,
             preview,
+            reason: None,
         };
         Ok(
             match self.0.ask_for_turn(Some(turn_id), request, cancel).await {

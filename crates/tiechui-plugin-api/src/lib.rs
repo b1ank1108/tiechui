@@ -182,6 +182,7 @@ pub struct LifecycleOutcome {
     pub stop: Option<String>,
     pub block: Option<String>,
     pub diagnostics: Vec<String>,
+    pub system_messages: Vec<String>,
 }
 
 #[async_trait]

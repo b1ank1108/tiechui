@@ -193,6 +193,10 @@ pub enum ApprovalRequest {
         /// For `write` and `edit`, the file before and after the call.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         preview: Option<Box<FilePreview>>,
+        /// Optional human-readable explanation of why approval is requested (for example sandbox escalation).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "typescript", ts(optional))]
+        reason: Option<String>,
     },
     /// An MCP server's elicitation parameters, as sent.
     Elicitation {

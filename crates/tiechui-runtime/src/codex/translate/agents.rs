@@ -1764,4 +1764,169 @@ mod tests {
         .await;
         assert!(h.drain().is_empty());
     }
+
+    #[tokio::test]
+    async fn resumed_item_started_preserves_initial_text_and_reasoning_before_deltas() {
+        let mut h = Harness::new();
+        h.notify(
+            "item/started",
+            json!({
+                "threadId": ROOT,
+                "turnId": "turn-resume",
+                "item": {
+                    "type": "agentMessage",
+                    "id": "msg-1",
+                    "text": "Recovered prefix "
+                }
+            }),
+        )
+        .await;
+        h.notify(
+            "item/agentMessage/delta",
+            json!({
+                "threadId": ROOT,
+                "turnId": "turn-resume",
+                "itemId": "msg-1",
+                "delta": "and tail"
+            }),
+        )
+        .await;
+        h.notify(
+            "item/completed",
+            json!({
+                "threadId": ROOT,
+                "turnId": "turn-resume",
+                "item": {
+                    "type": "agentMessage",
+                    "id": "msg-1",
+                    "text": "Recovered prefix and tail"
+                }
+            }),
+        )
+        .await;
+        h.notify(
+            "item/started",
+            json!({
+                "threadId": ROOT,
+                "turnId": "turn-resume",
+                "item": {
+                    "type": "reasoning",
+                    "id": "rsn-1",
+                    "summary": ["Step 1"],
+                    "content": []
+                }
+            }),
+        )
+        .await;
+        h.notify(
+            "item/reasoning/summaryTextDelta",
+            json!({
+                "threadId": ROOT,
+                "turnId": "turn-resume",
+                "itemId": "rsn-1",
+                "delta": " -> Step 2"
+            }),
+        )
+        .await;
+        h.notify(
+            "item/completed",
+            json!({
+                "threadId": ROOT,
+                "turnId": "turn-resume",
+                "item": {
+                    "type": "reasoning",
+                    "id": "rsn-1",
+                    "summary": ["Step 1 -> Step 2"],
+                    "content": []
+                }
+            }),
+        )
+        .await;
+        let events = h.drain();
+        let msg_deltas: String = events
+            .iter()
+            .filter_map(|event| match event {
+                BackendEvent::ItemDelta { item_id, delta, .. } if item_id.0 == "msg-1" => {
+                    Some(delta.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(msg_deltas, "Recovered prefix and tail");
+        let rsn_deltas: String = events
+            .iter()
+            .filter_map(|event| match event {
+                BackendEvent::ItemDelta { item_id, delta, .. } if item_id.0 == "rsn-1" => {
+                    Some(delta.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rsn_deltas, "Step 1 -> Step 2");
+    }
+
+    #[tokio::test]
+    async fn approval_requests_forward_reason_and_handle_second_escalation_on_same_item_id() {
+        let mut h = Harness::new();
+        let first_req = json!({
+            "id": 10,
+            "method": "item/commandExecution/requestApproval",
+            "params": {
+                "threadId": ROOT,
+                "turnId": "turn-1",
+                "itemId": "cmd-retry",
+                "command": "curl https://example.com"
+            }
+        });
+        assert!(h.translator.frame(first_req.to_string().as_bytes()).await);
+
+        let second_req = json!({
+            "id": 11,
+            "method": "item/commandExecution/requestApproval",
+            "params": {
+                "threadId": ROOT,
+                "turnId": "turn-1",
+                "itemId": "cmd-retry",
+                "command": "curl https://example.com",
+                "reason": "Sandbox blocked network; approve unsandboxed retry?"
+            }
+        });
+        assert!(h.translator.frame(second_req.to_string().as_bytes()).await);
+
+        let perm_req = json!({
+            "id": 12,
+            "method": "item/permissions/requestApproval",
+            "params": {
+                "threadId": ROOT,
+                "turnId": "turn-1",
+                "itemId": "perm-1",
+                "reason": "Needs network access to fetch package index",
+                "permissions": { "network": { "enabled": true } }
+            }
+        });
+        assert!(h.translator.frame(perm_req.to_string().as_bytes()).await);
+
+        let approvals: Vec<(String, Option<String>)> = h
+            .drain()
+            .into_iter()
+            .filter_map(|event| match event {
+                BackendEvent::Approval {
+                    id,
+                    request: tiechui_protocol::ApprovalRequest::Permission { reason, .. },
+                } => Some((id, reason)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(approvals.len(), 3);
+        assert_ne!(approvals[0].0, approvals[1].0);
+        assert_eq!(approvals[0].1, None);
+        assert_eq!(
+            approvals[1].1.as_deref(),
+            Some("Sandbox blocked network; approve unsandboxed retry?")
+        );
+        assert_eq!(
+            approvals[2].1.as_deref(),
+            Some("Needs network access to fetch package index")
+        );
+    }
 }
