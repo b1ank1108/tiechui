@@ -55,13 +55,14 @@ pub struct TurnStartParams<'a> {
 pub fn user_input(content: &[InputContent]) -> Vec<Value> {
     content
         .iter()
-        .map(|part| match part {
+        .filter_map(|part| match part {
             InputContent::Text { text } => {
-                json!({"type": "text", "text": text, "text_elements": []})
+                Some(json!({"type": "text", "text": text, "text_elements": []}))
             }
             InputContent::Image { mime_type, data } => {
-                json!({"type": "image", "url": format!("data:{mime_type};base64,{data}")})
+                Some(json!({"type": "image", "url": format!("data:{mime_type};base64,{data}")}))
             }
+            InputContent::ImageRef { .. } => None,
         })
         .collect()
 }

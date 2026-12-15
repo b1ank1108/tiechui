@@ -1168,6 +1168,8 @@ fn settled_background_dispatch_updates_closed_cell_and_schedules_reflow() {
         call_id: ItemId("call-bg".into()),
         output: json!({"details": waiting}),
         is_error: false,
+        deferred: false,
+        total_bytes: None,
     };
 
     let plain = |lines: &[ratatui_core::text::Line<'_>]| {

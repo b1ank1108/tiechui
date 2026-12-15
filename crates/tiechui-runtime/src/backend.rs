@@ -142,6 +142,8 @@ impl ScopedKnownItem {
                 call_id: call_id.into_item_id(),
                 output,
                 is_error,
+                deferred: false,
+                total_bytes: None,
             },
         }
     }

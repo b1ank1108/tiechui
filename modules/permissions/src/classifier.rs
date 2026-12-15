@@ -206,7 +206,7 @@ fn transcript(ctx: &ToolContext) -> String {
                 .iter()
                 .filter_map(|part| match part {
                     InputContent::Text { text } => Some(text.as_str()),
-                    InputContent::Image { .. } => None,
+                    InputContent::Image { .. } | InputContent::ImageRef { .. } => None,
                 })
                 .collect::<Vec<_>>()
                 .join("\n")

@@ -114,6 +114,7 @@ fn has_input(content: &[InputContent]) -> bool {
     content.iter().any(|part| match part {
         InputContent::Text { text } => !text.trim().is_empty(),
         InputContent::Image { data, .. } => !data.trim().is_empty(),
+        InputContent::ImageRef { byte_len, .. } => *byte_len > 0,
     })
 }
 

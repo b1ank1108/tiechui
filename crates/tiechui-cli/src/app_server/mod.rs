@@ -839,6 +839,7 @@ struct SnapshotEnvelope<'a> {
     resume_token: String,
     runtime: &'a str,
     capabilities: RuntimeCapabilities,
+    items_revision: u64,
 }
 
 fn build_delta_reply_line(
@@ -859,6 +860,7 @@ fn build_delta_reply_line(
         resume_token: projection.resume_token(),
         runtime: &live.runtime,
         capabilities: live.capabilities,
+        items_revision: projection.items_revision,
     };
     let id_json = serde_json::to_string(id).map_err(internal)?;
     let header_json = serde_json::to_string(&header).map_err(internal)?;
@@ -886,8 +888,9 @@ fn build_snapshot_reply(
     live: &Live,
     projection: &Projection,
     worktree: Option<SessionWorktree>,
+    options: projection::SnapshotOptions,
 ) -> Reply {
-    let events = projection.snapshot();
+    let events = projection.snapshot_with_options(options);
     let Some(first) = events.first() else {
         return Err(internal("session has not started"));
     };
@@ -902,6 +905,7 @@ fn build_snapshot_reply(
         resume_token: Some(projection.resume_token()),
         runtime: Some(live.runtime.clone()),
         capabilities: Some(live.capabilities),
+        items_revision: Some(projection.items_revision),
     })
 }
 
@@ -1333,16 +1337,20 @@ impl Server {
                 }
             };
             let resume = parsed.resume_token.clone().zip(parsed.since_seq);
+            let options = projection::SnapshotOptions {
+                defer_outputs: parsed.defer_outputs,
+                defer_images: parsed.defer_images,
+            };
             let opened = self.open_session_snapshot(client_id, parsed).await;
-            self.respond_opened_snapshot(client_id, out, id, opened, resume);
+            self.respond_opened_snapshot(client_id, out, id, opened, resume, options);
             return;
         }
         if matches!(
             method,
             "session/fork" | "session/reload" | "session/snapshot"
         ) {
-            let opened = self.open_snapshot(client_id, method, params).await;
-            self.respond_opened_snapshot(client_id, out, id, opened, None);
+            let (opened, options) = self.open_snapshot(client_id, method, params).await;
+            self.respond_opened_snapshot(client_id, out, id, opened, None, options);
             return;
         }
         let reply = self
@@ -1379,10 +1387,11 @@ impl Server {
         id: Id,
         opened: Result<(Arc<Live>, bool), rpc::Error>,
         resume: Option<(String, u64)>,
+        options: projection::SnapshotOptions,
     ) {
         match opened {
             Ok((live, changed)) => {
-                if self.snapshot(client_id, out, id, &live, resume) && changed {
+                if self.snapshot(client_id, out, id, &live, resume, options) && changed {
                     self.notify("sessions/changed", Value::Null);
                 }
             }
@@ -1416,22 +1425,47 @@ impl Server {
         client_id: u64,
         method: &str,
         params: Value,
-    ) -> Result<(Arc<Live>, bool), rpc::Error> {
+    ) -> (
+        Result<(Arc<Live>, bool), rpc::Error>,
+        projection::SnapshotOptions,
+    ) {
         match method {
             "session/snapshot" => {
-                let p: ThreadParams = parse(params)?;
-                Ok((self.live(&p.thread_id)?, false))
+                let p: ThreadParams = match parse(params) {
+                    Ok(p) => p,
+                    Err(err) => return (Err(err), Default::default()),
+                };
+                let opts = projection::SnapshotOptions {
+                    defer_outputs: p.defer_outputs,
+                    defer_images: p.defer_images,
+                };
+                (self.live(&p.thread_id).map(|live| (live, false)), opts)
             }
             "session/reload" => {
-                let p: ThreadParams = parse(params)?;
-                self.reload_for(&p.thread_id, Some(client_id))
-                    .await
-                    .map(|live| (live, false))
+                let p: ThreadParams = match parse(params) {
+                    Ok(p) => p,
+                    Err(err) => return (Err(err), Default::default()),
+                };
+                let opts = projection::SnapshotOptions {
+                    defer_outputs: p.defer_outputs,
+                    defer_images: p.defer_images,
+                };
+                (
+                    self.reload_for(&p.thread_id, Some(client_id))
+                        .await
+                        .map(|live| (live, false)),
+                    opts,
+                )
             }
             _ => {
-                let lease = self.fork(client_id, params).await?;
-                let live = self.finalize_holder_lease(client_id, lease).await?;
-                Ok((live, false))
+                let opened = match self.fork(client_id, params).await {
+                    Ok(lease) => self
+                        .finalize_holder_lease(client_id, lease)
+                        .await
+                        .map(|live| (live, false)),
+                    Err(err) => Err(err),
+                };
+                (opened, Default::default())
             }
         }
     }
@@ -1457,6 +1491,24 @@ impl Server {
             }
             "session/branch" => self.branch(params).await,
             "session/rewind" => self.session_rewind(params).await,
+            "session/read_tool_output" => {
+                let p: ReadToolOutputParams = parse(params)?;
+                let live = self.live(&p.thread_id)?;
+                let projection = lock(&live.projection);
+                let result = projection
+                    .read_tool_output(&p.call_id)
+                    .ok_or_else(|| invalid(format!("tool output {} not found", p.call_id.0)))?;
+                value(result)
+            }
+            "session/read_image" => {
+                let p: ReadImageParams = parse(params)?;
+                let live = self.live(&p.thread_id)?;
+                let projection = lock(&live.projection);
+                let result = projection.read_image(&p.item_id, p.index).ok_or_else(|| {
+                    invalid(format!("image {}[{}] not found", p.item_id.0, p.index))
+                })?;
+                value(result)
+            }
             "session/close" => {
                 let p: ThreadParams = parse(params)?;
                 self.close_for_client(client_id, inbound_seq, &p.thread_id)
@@ -1852,6 +1904,7 @@ impl Server {
         id: Id,
         live: &Arc<Live>,
         resume: Option<(String, u64)>,
+        options: projection::SnapshotOptions,
     ) -> bool {
         let worktree = self.session_worktree_info(&live.cwd);
         let (active, sent) = {
@@ -1879,7 +1932,7 @@ impl Server {
                         }
                     }
                     None => {
-                        let reply = build_snapshot_reply(live, &projection, worktree);
+                        let reply = build_snapshot_reply(live, &projection, worktree, options);
                         enqueue_reply(out, id, reply)
                     }
                 };

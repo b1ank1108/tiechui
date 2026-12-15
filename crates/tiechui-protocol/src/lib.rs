@@ -77,6 +77,19 @@ pub enum InputContent {
         /// Base64-encoded image bytes.
         data: String,
     },
+    /// Deferred image placeholder emitted in snapshots when `defer_images` is enabled.
+    /// Fetch full base64 bytes via `session/read_image { thread_id, item_id, index }`.
+    ImageRef {
+        mime_type: String,
+        /// Decoded image payload size in bytes.
+        byte_len: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "typescript", ts(optional))]
+        width: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "typescript", ts(optional))]
+        height: Option<u32>,
+    },
 }
 
 /// Both modes start a turn when the thread is idle.
@@ -479,6 +492,15 @@ pub enum KnownItem {
         call_id: ItemId,
         output: Value,
         is_error: bool,
+        /// When true, `output` is a bounded preview; fetch the full output via
+        /// `session/read_tool_output`.
+        #[serde(default, skip_serializing_if = "is_false")]
+        #[cfg_attr(feature = "typescript", ts(optional, as = "Option<bool>"))]
+        deferred: bool,
+        /// Original serialized output byte length when `deferred` is true.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "typescript", ts(optional))]
+        total_bytes: Option<u64>,
     },
 }
 

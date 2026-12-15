@@ -7,11 +7,12 @@ use std::path::PathBuf;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 pub use crate::bot_groups::*;
 use crate::{
-    ApprovalDecision, ApprovalId, Event, InputContent, Op, RuntimeCapabilities, SubmissionId,
-    ThinkingLevel, ThreadId, TurnId, is_false,
+    ApprovalDecision, ApprovalId, Event, InputContent, ItemId, Op, RuntimeCapabilities,
+    SubmissionId, ThinkingLevel, ThreadId, TurnId, is_false,
 };
 
 pub use crate::bot_worktree::*;
@@ -217,6 +218,14 @@ pub struct SessionOpenParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "typescript", ts(optional))]
     pub since_seq: Option<u64>,
+    /// Defer oversized tool outputs (>16 KiB) in the returned snapshot.
+    #[serde(default, skip_serializing_if = "is_false")]
+    #[cfg_attr(feature = "typescript", ts(optional, as = "Option<bool>"))]
+    pub defer_outputs: bool,
+    /// Replace inline base64 images with `image_ref` placeholders in the returned snapshot.
+    #[serde(default, skip_serializing_if = "is_false")]
+    #[cfg_attr(feature = "typescript", ts(optional, as = "Option<bool>"))]
+    pub defer_images: bool,
 }
 
 fn deserialize_patch<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
@@ -545,12 +554,66 @@ pub struct Snapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "typescript", ts(optional))]
     pub capabilities: Option<RuntimeCapabilities>,
+    /// Monotonic item revision for this live session; increments on item mutations and rebuilds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub items_revision: Option<u64>,
 }
 
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ThreadParams {
     pub thread_id: ThreadId,
+    /// Defer oversized tool outputs (>16 KiB) in the returned snapshot.
+    #[serde(default, skip_serializing_if = "is_false")]
+    #[cfg_attr(feature = "typescript", ts(optional, as = "Option<bool>"))]
+    pub defer_outputs: bool,
+    /// Replace inline base64 images with `image_ref` placeholders in the returned snapshot.
+    #[serde(default, skip_serializing_if = "is_false")]
+    #[cfg_attr(feature = "typescript", ts(optional, as = "Option<bool>"))]
+    pub defer_images: bool,
+}
+
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ReadToolOutputParams {
+    pub thread_id: ThreadId,
+    pub call_id: ItemId,
+}
+
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ReadToolOutputResult {
+    pub call_id: ItemId,
+    pub output: Value,
+    pub is_error: bool,
+    pub total_bytes: u64,
+}
+
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ReadImageParams {
+    pub thread_id: ThreadId,
+    pub item_id: ItemId,
+    /// 0-based index among image attachments within `item_id`.
+    pub index: u32,
+}
+
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ReadImageResult {
+    pub item_id: ItemId,
+    pub index: u32,
+    pub mime_type: String,
+    /// Base64-encoded image bytes.
+    pub data: String,
+    pub byte_len: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub height: Option<u32>,
 }
 
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]

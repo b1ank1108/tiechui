@@ -735,6 +735,22 @@ pub fn inspect_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     (width > 0 && height > 0).then_some((width, height))
 }
 
+/// Decodes a base64 image payload to report its decoded byte length and optional header dimensions.
+pub fn inspect_base64_image(data: &str) -> (u64, Option<u32>, Option<u32>) {
+    let trimmed = data.trim();
+    match base64::engine::general_purpose::STANDARD.decode(trimmed) {
+        Ok(bytes) => {
+            let dims = inspect_dimensions(&bytes);
+            (
+                bytes.len() as u64,
+                dims.map(|(w, _)| w),
+                dims.map(|(_, h)| h),
+            )
+        }
+        Err(_) => ((trimmed.len() as u64).saturating_mul(3) / 4, None, None),
+    }
+}
+
 struct ImageHeader {
     width: u32,
     height: u32,

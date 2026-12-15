@@ -130,15 +130,16 @@ pub fn user_entry(
             role: Role::User,
             content: content
                 .iter()
-                .map(|part| match part {
-                    InputContent::Text { text } => Content::Text {
+                .filter_map(|part| match part {
+                    InputContent::Text { text } => Some(Content::Text {
                         text: text.clone(),
                         opaque: None,
-                    },
-                    InputContent::Image { mime_type, data } => Content::Image {
+                    }),
+                    InputContent::Image { mime_type, data } => Some(Content::Image {
                         mime_type: mime_type.clone(),
                         data: data.clone(),
-                    },
+                    }),
+                    InputContent::ImageRef { .. } => None,
                 })
                 .collect(),
             opaque: None,
@@ -815,6 +816,8 @@ fn content_item(
                 || json!({ "content": result.content, "is_error": result.is_error }),
             ),
             is_error: result.is_error,
+            deferred: false,
+            total_bytes: None,
         },
         _ => return None,
     };

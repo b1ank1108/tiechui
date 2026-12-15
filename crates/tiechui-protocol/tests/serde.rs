@@ -261,6 +261,8 @@ fn known_item_variants() {
             call_id: ItemId("call-1".into()),
             output: json!({"text":"file content"}),
             is_error: false,
+            deferred: false,
+            total_bytes: None,
         },
     ];
     let values: Vec<_> = values
@@ -1046,4 +1048,81 @@ fn approval_turn_id_typescript_declaration_is_optional_and_nullable() {
         params_decl.contains("turn_id?: TurnId | null"),
         "{params_decl}"
     );
+}
+
+#[test]
+fn deferred_tool_result_image_ref_and_read_rpcs_round_trip() {
+    use tiechui_protocol::app::{
+        ReadImageParams, ReadImageResult, ReadToolOutputParams, ReadToolOutputResult,
+        SessionOpenParams, ThreadParams,
+    };
+
+    let inline_result = KnownItem::ToolResult {
+        id: ItemId("r-small".into()),
+        call_id: ItemId("c-small".into()),
+        output: json!({"content":[{"kind":"text","text":"ok"}]}),
+        is_error: false,
+        deferred: false,
+        total_bytes: None,
+    };
+    let inline_val = round_trip(&inline_result);
+    assert!(inline_val.get("deferred").is_none());
+    assert!(inline_val.get("total_bytes").is_none());
+
+    let deferred_result = KnownItem::ToolResult {
+        id: ItemId("r-big".into()),
+        call_id: ItemId("c-big".into()),
+        output: json!({"content":[{"kind":"text","text":"head...tail"}]}),
+        is_error: false,
+        deferred: true,
+        total_bytes: Some(65_536),
+    };
+    let deferred_val = round_trip(&deferred_result);
+    assert_eq!(deferred_val["deferred"], true);
+    assert_eq!(deferred_val["total_bytes"], 65_536);
+
+    let img_ref = InputContent::ImageRef {
+        mime_type: "image/png".into(),
+        byte_len: 12_345,
+        width: Some(800),
+        height: Some(600),
+    };
+    let img_val = round_trip(&img_ref);
+    assert_eq!(img_val["kind"], "image_ref");
+    assert_eq!(img_val["byte_len"], 12_345);
+    assert_eq!(img_val["width"], 800);
+    assert_eq!(img_val["height"], 600);
+
+    let legacy_open: SessionOpenParams = serde_json::from_value(json!({"cwd": "/tmp"})).unwrap();
+    assert!(!legacy_open.defer_outputs);
+    assert!(!legacy_open.defer_images);
+
+    let legacy_thread: ThreadParams = serde_json::from_value(json!({"thread_id": "t1"})).unwrap();
+    assert!(!legacy_thread.defer_outputs);
+    assert!(!legacy_thread.defer_images);
+
+    round_trip(&ReadToolOutputParams {
+        thread_id: ThreadId("t1".into()),
+        call_id: ItemId("c-big".into()),
+    });
+    round_trip(&ReadToolOutputResult {
+        call_id: ItemId("c-big".into()),
+        output: json!({"content":[{"kind":"text","text":"full"}]}),
+        is_error: false,
+        total_bytes: 65_536,
+    });
+    round_trip(&ReadImageParams {
+        thread_id: ThreadId("t1".into()),
+        item_id: ItemId("u1".into()),
+        index: 0,
+    });
+    round_trip(&ReadImageResult {
+        item_id: ItemId("u1".into()),
+        index: 0,
+        mime_type: "image/png".into(),
+        data: "AAAA".into(),
+        byte_len: 3,
+        width: Some(1),
+        height: Some(1),
+    });
 }

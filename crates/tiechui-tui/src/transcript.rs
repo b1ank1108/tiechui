@@ -409,7 +409,9 @@ impl Transcript {
                     .into_iter()
                     .map(|part| match part {
                         InputContent::Text { text } => text,
-                        InputContent::Image { .. } => "[image]".into(),
+                        InputContent::Image { .. } | InputContent::ImageRef { .. } => {
+                            "[image]".into()
+                        }
                     })
                     .collect();
                 self.push(Cell::User(text.join("\n")));
@@ -457,6 +459,7 @@ impl Transcript {
                 call_id,
                 output,
                 is_error,
+                ..
             } => {
                 self.results.remove(&id);
                 if self.tool(&call_id.0).is_none() {

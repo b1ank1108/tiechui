@@ -4,12 +4,28 @@
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
+use serde_json::{Map, Value, json};
 use tiechui_core::SessionProjection;
 pub(super) use tiechui_core::is_btw_settled;
-use tiechui_protocol::app::LiveState;
-use tiechui_protocol::{ApprovalId, BtwView, Event, EventKind, SessionEpoch, SubmissionId, TurnId};
+use tiechui_protocol::app::{LiveState, ReadImageResult, ReadToolOutputResult};
+use tiechui_protocol::{
+    ApprovalId, BtwView, Event, EventKind, InputContent, Item, ItemId, KnownItem,
+    SUBAGENT_ITEM_KIND, SessionEpoch, SubmissionId, TurnId,
+};
 
 use super::textgen::InitialTitleTrigger;
+
+/// Serialized `ToolResult.output` byte threshold above which snapshots emit a bounded preview
+/// when the client opts into `defer_outputs`.
+pub(super) const DEFER_OUTPUT_THRESHOLD_BYTES: usize = 16 * 1024;
+const PREVIEW_HEAD_BYTES: usize = 1024;
+const PREVIEW_TAIL_BYTES: usize = 512;
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct SnapshotOptions {
+    pub defer_outputs: bool,
+    pub defer_images: bool,
+}
 
 /// Maximum serialized event bytes retained per live session for incremental resume.
 pub(super) const REPLAY_MAX_BYTES: usize = 256 * 1024;
@@ -132,6 +148,7 @@ struct TrackedSubmission {
 
 pub(super) struct Projection {
     pub seq: u64,
+    pub items_revision: u64,
     core: SessionProjection,
     pending_ready: Option<SessionEpoch>,
     tracked_submissions: HashMap<SubmissionId, TrackedSubmission>,
@@ -152,6 +169,7 @@ impl Projection {
     pub fn with_resume_identity(boot_id: String, instance_seq: u64) -> Self {
         Self {
             seq: 0,
+            items_revision: 0,
             core: SessionProjection::default(),
             pending_ready: None,
             tracked_submissions: HashMap::new(),
@@ -320,6 +338,17 @@ impl Projection {
     /// Numbers the event, folds it in, and records its serialized JSON for incremental replay.
     pub fn apply_with_replay(&mut self, event: &Event, now: Instant) -> (u64, String) {
         self.seq += 1;
+        if matches!(
+            &event.event,
+            EventKind::ThreadStarted { .. }
+                | EventKind::TurnStarted { .. }
+                | EventKind::TurnCompleted { .. }
+                | EventKind::ItemStarted { .. }
+                | EventKind::ItemDelta { .. }
+                | EventKind::ItemCompleted { .. }
+        ) {
+            self.items_revision = self.items_revision.saturating_add(1);
+        }
         self.bump_tracked(event);
         if matches!(&event.event, EventKind::ThreadStarted { .. }) {
             self.pending_ready = Some(event.epoch);
@@ -339,6 +368,7 @@ impl Projection {
     /// Replaces the folded state with an authoritative snapshot after broadcast lag.
     pub fn rebuild_from(&mut self, core: SessionProjection) -> (u64, Option<SessionEpoch>) {
         self.seq += 1;
+        self.items_revision = self.items_revision.saturating_add(1);
         self.core = core;
         self.invalidate_resume();
         for tracked in self.tracked_submissions.values_mut() {
@@ -362,9 +392,288 @@ impl Projection {
         self.core.snapshot()
     }
 
+    pub fn snapshot_with_options(&self, opts: SnapshotOptions) -> Vec<Event> {
+        let mut events = self.core.snapshot();
+        if !opts.defer_outputs && !opts.defer_images {
+            return events;
+        }
+        for event in &mut events {
+            defer_event_payloads(event, opts);
+        }
+        events
+    }
+
+    pub fn read_tool_output(&self, target_call_id: &ItemId) -> Option<ReadToolOutputResult> {
+        let events = self.core.snapshot();
+        let mut found: Option<(Value, bool)> = None;
+        for event in &events {
+            visit_event_items(event, &mut |item| {
+                if let KnownItem::ToolResult {
+                    call_id,
+                    output,
+                    is_error,
+                    ..
+                } = item
+                    && call_id == target_call_id
+                {
+                    found = Some((output.clone(), *is_error));
+                }
+            });
+        }
+        let (output, is_error) = found?;
+        let total_bytes = serde_json::to_vec(&output).map_or(0, |bytes| bytes.len() as u64);
+        Some(ReadToolOutputResult {
+            call_id: target_call_id.clone(),
+            output,
+            is_error,
+            total_bytes,
+        })
+    }
+
+    pub fn read_image(&self, target_item_id: &ItemId, index: u32) -> Option<ReadImageResult> {
+        let events = self.core.snapshot();
+        let mut found: Option<(String, String)> = None;
+        for event in &events {
+            visit_event_items(event, &mut |item| {
+                if let KnownItem::UserMessage { id, content, .. } = item
+                    && id == target_item_id
+                    && let Some((mime_type, data)) = content
+                        .iter()
+                        .filter_map(|part| match part {
+                            InputContent::Image { mime_type, data } => {
+                                Some((mime_type.clone(), data.clone()))
+                            }
+                            _ => None,
+                        })
+                        .nth(index as usize)
+                {
+                    found = Some((mime_type, data));
+                }
+            });
+        }
+        let (mime_type, data) = found?;
+        let (byte_len, width, height) = tiechui_tools::image::inspect_base64_image(&data);
+        Some(ReadImageResult {
+            item_id: target_item_id.clone(),
+            index,
+            mime_type,
+            data,
+            byte_len,
+            width,
+            height,
+        })
+    }
+
     pub(super) fn take_initial_title_trigger(&mut self, event: &Event) -> Option<(String, String)> {
         self.initial_title.take(event)
     }
+}
+
+fn defer_event_payloads(event: &mut Event, opts: SnapshotOptions) {
+    match &mut event.event {
+        EventKind::ThreadStarted { thread, .. } => {
+            for turn in &mut thread.turns {
+                for item in &mut turn.items {
+                    defer_item_payload(item, opts);
+                }
+            }
+        }
+        EventKind::TurnStarted { turn } | EventKind::TurnCompleted { turn } => {
+            for item in &mut turn.items {
+                defer_item_payload(item, opts);
+            }
+        }
+        EventKind::ItemStarted { item, .. } | EventKind::ItemCompleted { item, .. } => {
+            defer_item_payload(item, opts);
+        }
+        _ => {}
+    }
+}
+
+fn defer_item_payload(item: &mut Item, opts: SnapshotOptions) {
+    match item {
+        Item::Known(known) => defer_known_item(known, opts),
+        Item::Custom { kind, payload } if kind == SUBAGENT_ITEM_KIND => {
+            if let Some(raw_nested) = payload.get("item").cloned()
+                && let Ok(mut nested) = serde_json::from_value::<KnownItem>(raw_nested)
+            {
+                let before = nested.clone();
+                defer_known_item(&mut nested, opts);
+                if nested != before
+                    && let Ok(updated) = serde_json::to_value(nested)
+                {
+                    payload.insert("item".into(), updated);
+                }
+            }
+        }
+        Item::Custom { .. } => {}
+    }
+}
+
+fn defer_known_item(item: &mut KnownItem, opts: SnapshotOptions) {
+    match item {
+        KnownItem::ToolResult {
+            output,
+            is_error,
+            deferred,
+            total_bytes,
+            ..
+        } if opts.defer_outputs && !*deferred => {
+            let serialized_len = serde_json::to_vec(&*output).map_or(0, |bytes| bytes.len());
+            if serialized_len > DEFER_OUTPUT_THRESHOLD_BYTES {
+                *output = build_deferred_tool_output_preview(output, *is_error, serialized_len);
+                *deferred = true;
+                *total_bytes = Some(serialized_len as u64);
+            }
+        }
+        KnownItem::UserMessage { content, .. } if opts.defer_images => {
+            for part in content.iter_mut() {
+                if let InputContent::Image { mime_type, data } = part {
+                    let (byte_len, width, height) =
+                        tiechui_tools::image::inspect_base64_image(data);
+                    *part = InputContent::ImageRef {
+                        mime_type: mime_type.clone(),
+                        byte_len,
+                        width,
+                        height,
+                    };
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn visit_event_items(event: &Event, visit: &mut impl FnMut(&KnownItem)) {
+    match &event.event {
+        EventKind::ThreadStarted { thread, .. } => {
+            for turn in &thread.turns {
+                for item in &turn.items {
+                    visit_item(item, visit);
+                }
+            }
+        }
+        EventKind::TurnStarted { turn } | EventKind::TurnCompleted { turn } => {
+            for item in &turn.items {
+                visit_item(item, visit);
+            }
+        }
+        EventKind::ItemStarted { item, .. } | EventKind::ItemCompleted { item, .. } => {
+            visit_item(item, visit);
+        }
+        _ => {}
+    }
+}
+
+fn visit_item(item: &Item, visit: &mut impl FnMut(&KnownItem)) {
+    match item {
+        Item::Known(known) => visit(known),
+        Item::Custom { kind, payload } if kind == SUBAGENT_ITEM_KIND => {
+            if let Some(raw_nested) = payload.get("item")
+                && let Ok(nested) = serde_json::from_value::<KnownItem>(raw_nested.clone())
+            {
+                visit(&nested);
+            }
+        }
+        Item::Custom { .. } => {}
+    }
+}
+
+fn truncate_utf8_prefix(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+fn truncate_utf8_suffix(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut start = text.len() - max_bytes;
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    &text[start..]
+}
+
+fn extract_tool_output_text(output: &Value) -> String {
+    if let Some(text) = output.as_str() {
+        return text.to_owned();
+    }
+    if let Some(parts) = output.get("content").and_then(Value::as_array) {
+        let mut texts = Vec::new();
+        for part in parts {
+            if let Some(text) = part.get("text").and_then(Value::as_str) {
+                texts.push(text);
+            }
+        }
+        if !texts.is_empty() {
+            return texts.join("\n");
+        }
+    }
+    serde_json::to_string(output).unwrap_or_default()
+}
+
+fn keep_compact_metadata(source: &Map<String, Value>) -> Option<Value> {
+    let mut kept = Map::new();
+    for key in [
+        "exit_code",
+        "exitCode",
+        "wall_time_seconds",
+        "truncated",
+        "total_lines",
+        "status",
+        "path",
+    ] {
+        if let Some(val) = source.get(key) {
+            let compact = match val {
+                Value::Null | Value::Bool(_) | Value::Number(_) => true,
+                Value::String(s) => s.len() <= 256,
+                _ => false,
+            };
+            if compact {
+                kept.insert(key.to_owned(), val.clone());
+            }
+        }
+    }
+    (!kept.is_empty()).then_some(Value::Object(kept))
+}
+
+fn build_deferred_tool_output_preview(output: &Value, is_error: bool, total_bytes: usize) -> Value {
+    let raw_text = extract_tool_output_text(output);
+    let preview = if raw_text.len() <= PREVIEW_HEAD_BYTES + PREVIEW_TAIL_BYTES {
+        raw_text
+    } else {
+        let head = truncate_utf8_prefix(&raw_text, PREVIEW_HEAD_BYTES);
+        let tail = truncate_utf8_suffix(&raw_text, PREVIEW_TAIL_BYTES);
+        format!("{head}\n… (deferred output, {total_bytes} bytes total) …\n{tail}")
+    };
+    let mut map = Map::new();
+    map.insert(
+        "content".into(),
+        json!([{ "kind": "text", "text": preview }]),
+    );
+    map.insert("is_error".into(), Value::Bool(is_error));
+    if let Some(details) = output
+        .get("details")
+        .and_then(Value::as_object)
+        .and_then(keep_compact_metadata)
+    {
+        map.insert("details".into(), details);
+    }
+    if let Some(structured) = output
+        .get("structured_content")
+        .and_then(Value::as_object)
+        .and_then(keep_compact_metadata)
+    {
+        map.insert("structured_content".into(), structured);
+    }
+    Value::Object(map)
 }
 
 #[cfg(test)]
@@ -1155,5 +1464,154 @@ mod tests {
             p.delta_since(&token, s_fresh, expired_at),
             Some((s_fresh, vec![]))
         );
+    }
+
+    #[test]
+    fn deferred_snapshot_prunes_large_tool_outputs_and_images_and_reads_them_back() {
+        // Minimal valid 2x3 PNG header (IHDR width=2, height=3)
+        let png_bytes: Vec<u8> = vec![
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H',
+            b'D', b'R', 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x03, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        use base64::Engine;
+        let png_b64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
+        let big_text = format!(
+            "HEAD_MARKER_{}_TAIL_MARKER",
+            "中".repeat(DEFER_OUTPUT_THRESHOLD_BYTES)
+        );
+        let big_output = json!({
+            "content": [{ "kind": "text", "text": big_text }],
+            "is_error": false,
+            "details": { "exit_code": 0, "wall_time_seconds": 1.25 }
+        });
+        let small_output = json!({
+            "content": [{ "kind": "text", "text": "small ok" }],
+            "is_error": false
+        });
+
+        let mut p = Projection::default();
+        assert_eq!(p.items_revision, 0);
+        p.apply(&event(EventKind::ThreadStarted {
+            thread: Thread {
+                id: ThreadId("t".into()),
+                epoch: SessionEpoch(1),
+                turns: vec![turn(
+                    TurnStatus::Completed,
+                    vec![
+                        Item::Known(KnownItem::UserMessage {
+                            id: ItemId("u-img".into()),
+                            content: vec![
+                                InputContent::Text {
+                                    text: "look".into(),
+                                },
+                                InputContent::Image {
+                                    mime_type: "image/png".into(),
+                                    data: png_b64.clone(),
+                                },
+                            ],
+                            client_id: None,
+                        }),
+                        Item::Known(KnownItem::ToolResult {
+                            id: ItemId("r-small".into()),
+                            call_id: ItemId("c-small".into()),
+                            output: small_output.clone(),
+                            is_error: false,
+                            deferred: false,
+                            total_bytes: None,
+                        }),
+                        Item::Known(KnownItem::ToolResult {
+                            id: ItemId("r-big".into()),
+                            call_id: ItemId("c-big".into()),
+                            output: big_output.clone(),
+                            is_error: false,
+                            deferred: false,
+                            total_bytes: None,
+                        }),
+                    ],
+                )],
+            },
+            replay: false,
+        }));
+        assert!(p.items_revision >= 1);
+
+        // Default options preserve full inline payload.
+        let full_events = p.snapshot_with_options(SnapshotOptions::default());
+        let full_json = serde_json::to_vec(&full_events).unwrap();
+
+        // Deferred options prune >16 KiB tool output and replace image with ImageRef.
+        let deferred_events = p.snapshot_with_options(SnapshotOptions {
+            defer_outputs: true,
+            defer_images: true,
+        });
+        let deferred_json = serde_json::to_vec(&deferred_events).unwrap();
+        assert!(
+            deferred_json.len() * 4 < full_json.len(),
+            "expected large reduction: full={} deferred={}",
+            full_json.len(),
+            deferred_json.len()
+        );
+
+        let EventKind::ThreadStarted { thread, .. } = &deferred_events[0].event else {
+            panic!("expected ThreadStarted");
+        };
+        let items = &thread.turns[0].items;
+        let Item::Known(KnownItem::UserMessage { content, .. }) = &items[0] else {
+            panic!("expected UserMessage");
+        };
+        assert_eq!(
+            content[1],
+            InputContent::ImageRef {
+                mime_type: "image/png".into(),
+                byte_len: png_bytes.len() as u64,
+                width: Some(2),
+                height: Some(3),
+            }
+        );
+
+        let Item::Known(KnownItem::ToolResult {
+            deferred: small_def,
+            total_bytes: small_bytes,
+            output: small_out,
+            ..
+        }) = &items[1]
+        else {
+            panic!("expected small ToolResult");
+        };
+        assert!(!small_def);
+        assert_eq!(*small_bytes, None);
+        assert_eq!(small_out, &small_output);
+
+        let Item::Known(KnownItem::ToolResult {
+            deferred: big_def,
+            total_bytes: big_bytes,
+            output: big_preview,
+            ..
+        }) = &items[2]
+        else {
+            panic!("expected big ToolResult");
+        };
+        assert!(*big_def);
+        assert!(big_bytes.unwrap() as usize > DEFER_OUTPUT_THRESHOLD_BYTES);
+        let preview_text = big_preview["content"][0]["text"].as_str().unwrap();
+        assert!(preview_text.starts_with("HEAD_MARKER_"), "{preview_text}");
+        assert!(preview_text.ends_with("_TAIL_MARKER"), "{preview_text}");
+        assert_eq!(big_preview["details"]["exit_code"], 0);
+        assert_eq!(big_preview["details"]["wall_time_seconds"], 1.25);
+
+        // On-demand reads restore exact full payloads.
+        let read_out = p.read_tool_output(&ItemId("c-big".into())).unwrap();
+        assert_eq!(read_out.output, big_output);
+        assert_eq!(read_out.total_bytes, big_bytes.unwrap());
+        assert!(!read_out.is_error);
+
+        let read_img = p.read_image(&ItemId("u-img".into()), 0).unwrap();
+        assert_eq!(read_img.mime_type, "image/png");
+        assert_eq!(read_img.data, png_b64);
+        assert_eq!(read_img.byte_len, png_bytes.len() as u64);
+        assert_eq!(read_img.width, Some(2));
+        assert_eq!(read_img.height, Some(3));
+        assert!(p.read_image(&ItemId("u-img".into()), 1).is_none());
+        assert!(p.read_tool_output(&ItemId("missing".into())).is_none());
     }
 }

@@ -38,16 +38,17 @@ pub fn session_params(cwd: &str, session_id: Option<&str>) -> Value {
 pub fn user_prompt_blocks(content: &[InputContent]) -> Vec<Value> {
     content
         .iter()
-        .map(|part| match part {
-            InputContent::Text { text } => json!({ "type": "text", "text": text }),
+        .filter_map(|part| match part {
+            InputContent::Text { text } => Some(json!({ "type": "text", "text": text })),
             InputContent::Image { mime_type, data } => {
                 let raw = strip_data_url_prefix(data).unwrap_or(data.as_str());
-                json!({
+                Some(json!({
                     "type": "image",
                     "mimeType": mime_type,
                     "data": raw,
-                })
+                }))
             }
+            InputContent::ImageRef { .. } => None,
         })
         .collect()
 }

@@ -733,6 +733,8 @@ mod tests {
                     call_id: ItemId("c1".into()),
                     output: json!({ "content": [{ "type": "text", "text": "failed\nCommand exited with code 2" }] }),
                     is_error: true,
+                    deferred: false,
+                    total_bytes: None,
                 },
                 &model,
             )

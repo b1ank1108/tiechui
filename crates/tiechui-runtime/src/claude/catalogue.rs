@@ -118,7 +118,7 @@ impl Catalogue {
                 .rev()
                 .find_map(|(index, part)| match part {
                     InputContent::Text { text } => Some((index, text)),
-                    InputContent::Image { .. } => None,
+                    InputContent::Image { .. } | InputContent::ImageRef { .. } => None,
                 })
         else {
             return content.to_vec();

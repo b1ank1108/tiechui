@@ -2101,7 +2101,9 @@ async fn model_and_thinking_changes_survive_reload_and_resume_without_changing_o
                 .map(|item| match item {
                     Item::Known(KnownItem::UserMessage { content, .. }) => match &content[0] {
                         InputContent::Text { text } => format!("user:{text}"),
-                        InputContent::Image { .. } => "user:image".into(),
+                        InputContent::Image { .. } | InputContent::ImageRef { .. } => {
+                            "user:image".into()
+                        }
                     },
                     Item::Known(KnownItem::AssistantMessage { text, .. }) => {
                         format!("assistant:{text}")

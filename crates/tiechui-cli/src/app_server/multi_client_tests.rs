@@ -724,6 +724,7 @@ fn spawn_os_overflow_worker(
                 tiechui_protocol::rpc::Id::Number(1),
                 &live,
                 None,
+                Default::default(),
             );
         }
     })
@@ -1187,7 +1188,7 @@ async fn verify_failed_reopen_after_peer_close(
         .call_ok("session/close", json!({ "thread_id": thread }))
         .await;
     drop(sub_rx);
-    assert!(open_fail.await.unwrap().is_err());
+    assert!(open_fail.await.unwrap().0.is_err());
     assert!(live.shutdown.is_cancelled());
     assert!(!lock(&server.sessions).contains_key(&thread));
 
@@ -1198,6 +1199,7 @@ async fn verify_failed_reopen_after_peer_close(
         tiechui_protocol::rpc::Id::Number(7),
         &live,
         None,
+        Default::default(),
     ));
     let dead_reply: Value = serde_json::from_str(&dead_rx.recv().await.unwrap()).unwrap();
     assert_eq!(dead_reply["error"]["code"], -32602);

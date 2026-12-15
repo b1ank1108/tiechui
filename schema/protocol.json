@@ -1437,6 +1437,48 @@
               "type": "string"
             }
           }
+        },
+        {
+          "description": "Deferred image placeholder emitted in snapshots when `defer_images` is enabled. Fetch full base64 bytes via `session/read_image { thread_id, item_id, index }`.",
+          "type": "object",
+          "required": [
+            "byte_len",
+            "kind",
+            "mime_type"
+          ],
+          "properties": {
+            "byte_len": {
+              "description": "Decoded image payload size in bytes.",
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "height": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "image_ref"
+              ]
+            },
+            "mime_type": {
+              "type": "string"
+            },
+            "width": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint32",
+              "minimum": 0.0
+            }
+          }
         }
       ]
     },
@@ -1646,6 +1688,10 @@
             "call_id": {
               "type": "string"
             },
+            "deferred": {
+              "description": "When true, `output` is a bounded preview; fetch the full output via `session/read_tool_output`.",
+              "type": "boolean"
+            },
             "id": {
               "type": "string"
             },
@@ -1658,7 +1704,16 @@
                 "tool_result"
               ]
             },
-            "output": true
+            "output": true,
+            "total_bytes": {
+              "description": "Original serialized output byte length when `deferred` is true.",
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0.0
+            }
           },
           "additionalProperties": false
         }

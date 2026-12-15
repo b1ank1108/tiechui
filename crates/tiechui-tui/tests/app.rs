@@ -422,6 +422,8 @@ fn streaming_commits_complete_lines_and_holds_open_fences() {
         call_id: ItemId("c".into()),
         output: json!({"content": [{"kind": "text", "text": "a\nb"}], "is_error": false}),
         is_error: false,
+        deferred: false,
+        total_bytes: None,
     })));
     app.event(event(EventKind::TurnCompleted {
         turn: turn(TurnStatus::Interrupted),
@@ -1055,6 +1057,8 @@ fn result(id: &str, text: &str, is_error: bool) -> KnownItem {
         call_id: ItemId(id.into()),
         output: json!({"content": [{"kind": "text", "text": text}], "is_error": is_error}),
         is_error,
+        deferred: false,
+        total_bytes: None,
     }
 }
 
@@ -2574,6 +2578,8 @@ fn resumed_edit_renders_its_persisted_diff() {
             call_id: ItemId("edit".into()),
             is_error: false,
             output: json!({"content":[{"kind":"text","text":"Successfully replaced 1 block(s)."}], "details":{"diff":"- 1 let old = 1;\n+ 1 let new = 2;"}}),
+            deferred: false,
+            total_bytes: None,
         }),
     ];
     app.event(event(started(vec![history])));
@@ -3505,6 +3511,8 @@ fn ctrl_b_backgrounds_foreground_work_only_when_composer_is_empty() {
                 call_id: ItemId(id.into()),
                 output: json!(null),
                 is_error: false,
+                deferred: false,
+                total_bytes: None,
             }),
             at,
         );

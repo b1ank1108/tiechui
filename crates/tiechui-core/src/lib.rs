@@ -756,6 +756,8 @@ impl SessionActor {
                             call_id: ItemId(result.call_id),
                             output: serde_json::json!({ "content": result.content, "is_error": is_error, "details": details }),
                             is_error,
+                            deferred: false,
+                            total_bytes: None,
                         })
                     }
                     (Role::Assistant, content) => items.extend(content_item(content, id)),
@@ -1684,12 +1686,13 @@ impl SessionActor {
                 role: Role::User,
                 content: content
                     .iter()
-                    .map(|part| match part {
-                        InputContent::Text { text } => text_content(text.clone()),
-                        InputContent::Image { mime_type, data } => Content::Image {
+                    .filter_map(|part| match part {
+                        InputContent::Text { text } => Some(text_content(text.clone())),
+                        InputContent::Image { mime_type, data } => Some(Content::Image {
                             mime_type: mime_type.clone(),
                             data: data.clone(),
-                        },
+                        }),
+                        InputContent::ImageRef { .. } => None,
                     })
                     .collect(),
                 opaque: None,
@@ -2937,6 +2940,8 @@ impl SessionActor {
                     output: serde_json::to_value(ToolOutput::default())
                         .map_err(|error| error.to_string())?,
                     is_error: false,
+                    deferred: false,
+                    total_bytes: None,
                 }),
             });
         }
@@ -3441,6 +3446,8 @@ impl SessionActor {
                 output: serde_json::to_value(ToolOutput::default())
                     .map_err(|error| error.to_string())?,
                 is_error: false,
+                deferred: false,
+                total_bytes: None,
             }),
         });
         let running = call.clone();
@@ -3491,6 +3498,8 @@ impl SessionActor {
             call_id: ItemId(call.id),
             is_error: output.is_error,
             output: serde_json::to_value(output).map_err(|error| error.to_string())?,
+            deferred: false,
+            total_bytes: None,
         });
         self.complete(if cancelled {
             TurnStatus::Interrupted
@@ -3584,6 +3593,8 @@ impl SessionActor {
             call_id: ItemId(call.id.clone()),
             output: serde_json::to_value(output).map_err(|error| error.to_string())?,
             is_error,
+            deferred: false,
+            total_bytes: None,
         };
         if started.is_some() {
             self.completed_item(item);

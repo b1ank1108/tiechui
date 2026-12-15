@@ -2527,3 +2527,171 @@ async fn fs_search_supports_cancel_search_and_rpc_cancel_request() {
 
     client.close().await;
 }
+
+#[tokio::test]
+async fn session_deferred_snapshot_and_on_demand_read_rpcs() {
+    use tiechui_protocol::InputContent;
+    use tiechui_protocol::app::{ReadImageResult, ReadToolOutputResult, SubmitResult};
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let repo = dir.path().join("defer-repo");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&repo).unwrap();
+
+    let big_body = format!(
+        "BEGIN_BIG\n{}\nEND_BIG\n",
+        "payload-line-0123456789\n".repeat(1200)
+    );
+    std::fs::write(repo.join("big.txt"), &big_body).unwrap();
+
+    let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+    let (_mock, mut client) = setup_mock_server_and_client(
+        &home,
+        vec![
+            sse_tool_calls(&[("call-big-out", "read", json!({ "path": "big.txt" }))]),
+            sse_chat("all read"),
+        ],
+    )
+    .await;
+
+    let opened: Snapshot = client
+        .call_ok("session/open", json!({ "cwd": repo, "mode": "yolo" }))
+        .await;
+    assert!(opened.items_revision.is_some());
+
+    let _: SubmitResult = client
+        .call_ok(
+            "session/submit",
+            json!({
+                "thread_id": opened.thread_id,
+                "op": {
+                    "kind": "user_input",
+                    "content": [
+                        { "kind": "text", "text": "inspect this image and big.txt" },
+                        { "kind": "image", "mime_type": "image/png", "data": png_b64 }
+                    ],
+                    "delivery": "follow_up"
+                }
+            }),
+        )
+        .await;
+    client.wait_turn_completed(&opened.thread_id).await;
+
+    let full_snap: Snapshot = client
+        .call_ok("session/snapshot", json!({ "thread_id": opened.thread_id }))
+        .await;
+    let deferred_snap: Snapshot = client
+        .call_ok(
+            "session/snapshot",
+            json!({
+                "thread_id": opened.thread_id,
+                "defer_outputs": true,
+                "defer_images": true
+            }),
+        )
+        .await;
+
+    let full_bytes = serde_json::to_vec(&full_snap).unwrap().len();
+    let deferred_bytes = serde_json::to_vec(&deferred_snap).unwrap().len();
+    assert!(
+        deferred_bytes * 2 < full_bytes,
+        "expected significant reduction: full={full_bytes}, deferred={deferred_bytes}"
+    );
+    assert_eq!(deferred_snap.items_revision, full_snap.items_revision);
+
+    let EventKind::ThreadStarted { thread, .. } = &deferred_snap.events[0].event else {
+        panic!("expected ThreadStarted");
+    };
+    let mut user_item_id = None;
+    let mut saw_image_ref = false;
+    let mut saw_deferred_tool = false;
+    for item in &thread.turns[0].items {
+        match item {
+            Item::Known(KnownItem::UserMessage { id, content, .. }) => {
+                user_item_id = Some(id.clone());
+                if content.iter().any(|c| {
+                    matches!(
+                        c,
+                        InputContent::ImageRef {
+                            mime_type,
+                            width: Some(1),
+                            height: Some(1),
+                            ..
+                        } if mime_type == "image/png"
+                    )
+                }) {
+                    saw_image_ref = true;
+                }
+            }
+            Item::Known(KnownItem::ToolResult {
+                call_id,
+                deferred,
+                total_bytes,
+                ..
+            }) if call_id.0 == "call-big-out" => {
+                assert!(*deferred);
+                assert!(total_bytes.unwrap_or(0) > 16_384);
+                saw_deferred_tool = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_image_ref, "expected ImageRef in deferred snapshot");
+    assert!(
+        saw_deferred_tool,
+        "expected deferred ToolResult in deferred snapshot"
+    );
+
+    let full_tool: ReadToolOutputResult = client
+        .call_ok(
+            "session/read_tool_output",
+            json!({ "thread_id": opened.thread_id, "call_id": "call-big-out" }),
+        )
+        .await;
+    assert_eq!(full_tool.call_id.0, "call-big-out");
+    assert!(!full_tool.is_error);
+    assert!(full_tool.total_bytes > 16_384);
+    assert!(
+        full_tool.output["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("END_BIG")
+    );
+
+    let read_img: ReadImageResult = client
+        .call_ok(
+            "session/read_image",
+            json!({
+                "thread_id": opened.thread_id,
+                "item_id": user_item_id.unwrap(),
+                "index": 0
+            }),
+        )
+        .await;
+    assert_eq!(read_img.mime_type, "image/png");
+    assert_eq!(read_img.data, png_b64);
+    assert_eq!(read_img.width, Some(1));
+    assert_eq!(read_img.height, Some(1));
+
+    let missing_tool = client
+        .call(
+            "session/read_tool_output",
+            json!({ "thread_id": opened.thread_id, "call_id": "no-such-call" }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(missing_tool["code"], -32602);
+
+    let missing_img = client
+        .call(
+            "session/read_image",
+            json!({ "thread_id": opened.thread_id, "item_id": "no-such-item", "index": 0 }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(missing_img["code"], -32602);
+
+    client.close().await;
+}

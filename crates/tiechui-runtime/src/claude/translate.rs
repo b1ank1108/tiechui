@@ -705,6 +705,8 @@ fn result_item(call: String, output: Value, is_error: bool) -> KnownItem {
         call_id: ItemId(call),
         output,
         is_error,
+        deferred: false,
+        total_bytes: None,
     }
 }
 

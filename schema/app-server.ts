@@ -629,7 +629,11 @@ export type InputContent = { "kind": "text", text: string, } | { "kind": "image"
 /**
  * Base64-encoded image bytes.
  */
-data: string, };
+data: string, } | { "kind": "image_ref", mime_type: string, 
+/**
+ * Decoded image payload size in bytes.
+ */
+byte_len: number, width?: number, height?: number, };
 
 export type InputDelivery = "steer" | "follow_up";
 
@@ -645,7 +649,16 @@ export type KnownItem = { "kind": "compaction", id: ItemId, summary: string, tok
 /**
  * The summary omits earlier history that did not fit its request.
  */
-degraded?: boolean, } | { "kind": "user_message", id: ItemId, content: Array<InputContent>, client_id?: string, } | { "kind": "assistant_message", id: ItemId, text: string, } | { "kind": "thinking", id: ItemId, text: string, } | { "kind": "tool_call", id: ItemId, name: string, arguments: JsonValue, } | { "kind": "tool_result", id: ItemId, call_id: ItemId, output: JsonValue, is_error: boolean, };
+degraded?: boolean, } | { "kind": "user_message", id: ItemId, content: Array<InputContent>, client_id?: string, } | { "kind": "assistant_message", id: ItemId, text: string, } | { "kind": "thinking", id: ItemId, text: string, } | { "kind": "tool_call", id: ItemId, name: string, arguments: JsonValue, } | { "kind": "tool_result", id: ItemId, call_id: ItemId, output: JsonValue, is_error: boolean, 
+/**
+ * When true, `output` is a bounded preview; fetch the full output via
+ * `session/read_tool_output`.
+ */
+deferred?: boolean, 
+/**
+ * Original serialized output byte length when `deferred` is true.
+ */
+total_bytes?: number, };
 
 export type LineStats = { added: number, removed: number, };
 
@@ -890,6 +903,22 @@ export type QuestionOption = { label: string, description: string, };
 
 export type QueuedInput = { submission_id: SubmissionId, content: Array<InputContent>, client_id?: string, };
 
+export type ReadImageParams = { thread_id: ThreadId, item_id: ItemId, 
+/**
+ * 0-based index among image attachments within `item_id`.
+ */
+index: number, };
+
+export type ReadImageResult = { item_id: ItemId, index: number, mime_type: string, 
+/**
+ * Base64-encoded image bytes.
+ */
+data: string, byte_len: number, width?: number, height?: number, };
+
+export type ReadToolOutputParams = { thread_id: ThreadId, call_id: ItemId, };
+
+export type ReadToolOutputResult = { call_id: ItemId, output: JsonValue, is_error: boolean, total_bytes: number, };
+
 export type RenameParams = { path: string, 
 /**
  * None restores the first message as the title.
@@ -1061,7 +1090,15 @@ resume_token?: string,
 /**
  * Last `seq` already applied by the client for `resume_token`.
  */
-since_seq?: number, };
+since_seq?: number, 
+/**
+ * Defer oversized tool outputs (>16 KiB) in the returned snapshot.
+ */
+defer_outputs?: boolean, 
+/**
+ * Replace inline base64 images with `image_ref` placeholders in the returned snapshot.
+ */
+defer_images?: boolean, };
 
 export type SessionResync = { thread_id: ThreadId, 
 /**
@@ -1208,7 +1245,11 @@ runtime?: string,
 /**
  * What the runtime implements. Servers that predate runtimes omit it: the native set.
  */
-capabilities?: RuntimeCapabilities, };
+capabilities?: RuntimeCapabilities, 
+/**
+ * Monotonic item revision for this live session; increments on item mutations and rebuilds.
+ */
+items_revision?: number, };
 
 export type StatManyParams = { root: string, paths: Array<string>, };
 
@@ -1303,7 +1344,15 @@ export type Thread = { id: ThreadId, epoch: SessionEpoch, turns: Array<Turn>, };
 
 export type ThreadId = string;
 
-export type ThreadParams = { thread_id: ThreadId, };
+export type ThreadParams = { thread_id: ThreadId, 
+/**
+ * Defer oversized tool outputs (>16 KiB) in the returned snapshot.
+ */
+defer_outputs?: boolean, 
+/**
+ * Replace inline base64 images with `image_ref` placeholders in the returned snapshot.
+ */
+defer_images?: boolean, };
 
 export type TokenUsage = { 
 /**

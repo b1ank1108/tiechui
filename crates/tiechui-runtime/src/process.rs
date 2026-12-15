@@ -423,6 +423,8 @@ impl Outbox {
                         call_id: call,
                         output,
                         is_error,
+                        deferred: false,
+                        total_bytes: None,
                     },
                 )))
                 .await

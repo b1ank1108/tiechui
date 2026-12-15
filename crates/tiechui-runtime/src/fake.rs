@@ -616,6 +616,8 @@ impl Player {
                         call_id: call,
                         output,
                         is_error,
+                        deferred: false,
+                        total_bytes: None,
                     },
                 )))
                 .await
@@ -725,6 +727,8 @@ impl Player {
                         call_id: call.clone(),
                         output: tool_output("spawned", false, Value::Null),
                         is_error: false,
+                        deferred: false,
+                        total_bytes: None,
                     },
                 )))
                 .await

@@ -257,6 +257,7 @@ fn parts(content: &[InputContent]) -> (String, Vec<(String, String)>) {
             InputContent::Image { mime_type, data } => {
                 images.push((mime_type.clone(), data.clone()))
             }
+            InputContent::ImageRef { .. } => {}
         }
     }
     (texts.join("\n"), images)

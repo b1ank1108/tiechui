@@ -218,10 +218,11 @@ pub fn interrupt_request(id: &str) -> Value {
 pub fn user_message(content: &[InputContent]) -> Value {
     let blocks: Vec<Value> = content
         .iter()
-        .map(|part| match part {
-            InputContent::Text { text } => json!({"type": "text", "text": text}),
-            InputContent::Image { mime_type, data } => json!({"type": "image",
-                "source": {"type": "base64", "media_type": mime_type, "data": data}}),
+        .filter_map(|part| match part {
+            InputContent::Text { text } => Some(json!({"type": "text", "text": text})),
+            InputContent::Image { mime_type, data } => Some(json!({"type": "image",
+                "source": {"type": "base64", "media_type": mime_type, "data": data}})),
+            InputContent::ImageRef { .. } => None,
         })
         .collect();
     json!({"type": "user", "message": {"role": "user", "content": blocks}})

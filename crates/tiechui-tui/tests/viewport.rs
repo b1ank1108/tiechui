@@ -778,6 +778,8 @@ fn fullscreen_control_rows_light_up_and_expand_cells_in_place() {
             call_id: ItemId("c".into()),
             output: serde_json::json!({"content": [{"kind": "text", "text": "OUT_1\nOUT_2\nOUT_3\nOUT_4\nOUT_5\nOUT_6"}]}),
             is_error: false,
+            deferred: false,
+            total_bytes: None,
         },
         KnownItem::Compaction {
             id: ItemId("checkpoint".into()),
@@ -1115,6 +1117,8 @@ fn follow_pill_tracks_unseen_activity_and_clears_on_return_paths() {
             call_id: ItemId("call-1".into()),
             output: serde_json::Value::Null,
             is_error: false,
+            deferred: false,
+            total_bytes: None,
         }),
     }));
     app.event(event(EventKind::ItemDelta {
@@ -1134,6 +1138,8 @@ fn follow_pill_tracks_unseen_activity_and_clears_on_return_paths() {
             call_id: ItemId("call-1".into()),
             output: serde_json::json!({"content": [{"kind": "text", "text": "done"}]}),
             is_error: false,
+            deferred: false,
+            total_bytes: None,
         }),
     }));
     assert!(text(&app.main_frame().0).contains("New activity"));
