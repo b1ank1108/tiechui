@@ -3,6 +3,35 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 pub const SUBAGENTS_EVENT: &str = "tiechui.subagents";
+pub const PLAN_EVENT: &str = "tiechui.plan";
+
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanStepStatus {
+    Pending,
+    InProgress,
+    Completed,
+}
+
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PlanStep {
+    pub id: String,
+    pub title: String,
+    pub status: PlanStepStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub owner: Option<String>,
+}
+
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SessionPlanView {
+    pub steps: Vec<PlanStep>,
+    #[serde(default)]
+    pub updated_at: i64,
+}
 
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(

@@ -10,6 +10,146 @@ use tokio::sync::mpsc;
 pub const BOT_SESSION_FILE_ENV: &str = "CHUI_BOT_SESSION_FILE";
 pub const TASK_CREDENTIAL_ENV: &str = "TIECHUI_TASK_CREDENTIAL";
 pub const TASK_CHUI_ENV: &str = "TIECHUI_TASK_CHUI";
+pub const BUILTIN_MCP_TOKEN_ENV: &str = "TIECHUI_MCP_TOKEN";
+
+/// Built-in local Streamable HTTP MCP server injected by `chui app-server` into external runtimes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuiltinMcpConfig {
+    pub name: String,
+    pub url: String,
+    pub bearer_token: String,
+}
+
+/// Monotonic permission rank across runtimes: `rules` < `auto` < `yolo`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PermissionRank {
+    Rules = 0,
+    Auto = 1,
+    Yolo = 2,
+}
+
+impl PermissionRank {
+    pub fn parse(mode: Option<&str>) -> Self {
+        match mode.map(|m| m.trim().to_ascii_lowercase()).as_deref() {
+            Some("yolo" | "full" | "bypasspermissions" | "danger-full-access") => Self::Yolo,
+            Some("auto" | "acceptedits" | "accept-edits" | "workspace-write") => Self::Auto,
+            _ => Self::Rules,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Rules => "rules",
+            Self::Auto => "auto",
+            Self::Yolo => "yolo",
+        }
+    }
+}
+
+/// Enforces monotonic permission inheritance: a child runtime can inherit or downgrade relative
+/// to its parent's effective mode, never escalate above it.
+pub fn clamp_child_permission_mode(parent_mode: Option<&str>, requested: Option<&str>) -> String {
+    let parent_rank = PermissionRank::parse(parent_mode);
+    let effective = match requested {
+        Some(req) => parent_rank.min(PermissionRank::parse(Some(req))),
+        None => parent_rank,
+    };
+    effective.as_str().to_owned()
+}
+
+/// Returns true only when a shell command is safe to remember under "allow for this session".
+/// Rejects compound commands, pipes, substitutions, output redirections, variable command heads,
+/// subshells, and inline interpreter/eval payloads so broad or chained commands cannot silently
+/// grant session-wide approvals.
+pub fn is_safe_for_session_allow(command: &str) -> bool {
+    let trimmed = command.trim();
+    if trimmed.is_empty() || trimmed.contains('\n') || trimmed.contains('\r') {
+        return false;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if !in_single && b == b'\\' {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if !in_double && b == b'\'' {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if !in_single && b == b'"' {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if !in_single {
+            if b == b'`' {
+                return false;
+            }
+            if b == b'$' {
+                if bytes.get(i + 1).is_some_and(|&n| n == b'(' || n == b'{')
+                    || bytes
+                        .get(i + 1)
+                        .is_some_and(|&n| n.is_ascii_alphabetic() || n == b'_' || n == b'?')
+                {
+                    return false;
+                }
+            }
+        }
+        if !in_single && !in_double {
+            match b {
+                b'|' | b';' | b'&' | b'>' | b'(' | b')' => return false,
+                b'<' if bytes.get(i + 1) == Some(&b'(') => return false,
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    if in_single || in_double {
+        return false;
+    }
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    let Some(&head) = tokens.first() else {
+        return false;
+    };
+    let base = std::path::Path::new(head)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(head);
+    if matches!(base, "eval" | "exec" | "source" | "." | "xargs") {
+        return false;
+    }
+    if matches!(base, "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish")
+        && tokens.iter().skip(1).any(|t| *t == "-c" || *t == "-lc")
+    {
+        return false;
+    }
+    if matches!(base, "python" | "python3" | "py")
+        && tokens.iter().skip(1).any(|t| *t == "-c")
+    {
+        return false;
+    }
+    if matches!(base, "node" | "deno" | "bun" | "ruby" | "perl")
+        && tokens
+            .iter()
+            .skip(1)
+            .any(|t| *t == "-e" || *t == "--eval" || *t == "-E")
+    {
+        return false;
+    }
+    true
+}
 
 /// What `Backend::start` is given.
 #[derive(Debug, Clone)]
@@ -24,6 +164,8 @@ pub struct StartParams {
     pub resume: Option<String>,
     /// Session-scoped environment variables injected into the runtime process.
     pub env: Vec<(String, String)>,
+    /// Optional built-in local Streamable HTTP MCP server injected by `chui app-server`.
+    pub builtin_mcp: Option<BuiltinMcpConfig>,
 }
 
 /// What `Backend::start` reports.

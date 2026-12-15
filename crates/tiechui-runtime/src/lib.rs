@@ -22,9 +22,10 @@ mod session;
 pub use agents::ScopedItemId;
 pub use agy::AgyDriver;
 pub use backend::{
-    BOT_SESSION_FILE_ENV, Backend, BackendEvent, BackendItem, ChildOf, CommandAction,
-    ScopedKnownItem, StartParams, Started, Steered, SubagentUpdate, TASK_CHUI_ENV,
-    TASK_CREDENTIAL_ENV,
+    BOT_SESSION_FILE_ENV, BUILTIN_MCP_TOKEN_ENV, Backend, BackendEvent, BackendItem,
+    BuiltinMcpConfig, ChildOf, CommandAction, PermissionRank, ScopedKnownItem, StartParams,
+    Started, Steered, SubagentUpdate, TASK_CHUI_ENV, TASK_CREDENTIAL_ENV,
+    clamp_child_permission_mode, is_safe_for_session_allow,
 };
 pub use claude::ClaudeDriver;
 pub use codex::CodexDriver;
@@ -38,7 +39,7 @@ pub use registry::{
     probe_binary, resolve_in_path,
 };
 pub use session::{
-    EnvHook, INTERRUPT_WINDOW, Open, Opened, SessionConfig, SnapshotWaiter, SwitchOrigin,
+    EnvHook, INTERRUPT_WINDOW, McpHook, Open, Opened, SessionConfig, SnapshotWaiter, SwitchOrigin,
     open_session,
 };
 

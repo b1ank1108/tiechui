@@ -25,8 +25,8 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::backend::{
-    Backend, BackendEvent, BackendItem, CommandAction, StartParams, Started, SteerOutcome, Steered,
-    TurnStart,
+    Backend, BackendEvent, BackendItem, BuiltinMcpConfig, CommandAction, StartParams, Started,
+    SteerOutcome, Steered, TurnStart,
 };
 use crate::history;
 
@@ -99,6 +99,37 @@ impl std::fmt::Debug for EnvHook {
     }
 }
 
+type McpHookFn =
+    dyn Fn(&str, &std::path::Path) -> Result<Option<BuiltinMcpConfig>, String> + Send + Sync;
+
+#[derive(Clone)]
+pub struct McpHook(Arc<McpHookFn>);
+
+impl McpHook {
+    pub fn new(
+        f: impl Fn(&str, &std::path::Path) -> Result<Option<BuiltinMcpConfig>, String>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        Self(Arc::new(f))
+    }
+
+    pub fn resolve(
+        &self,
+        id: &str,
+        cwd: &std::path::Path,
+    ) -> Result<Option<BuiltinMcpConfig>, String> {
+        (self.0)(id, cwd)
+    }
+}
+
+impl std::fmt::Debug for McpHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("McpHook(..)")
+    }
+}
+
 /// Origin metadata when opening an existing session while switching runtimes.
 #[derive(Debug, Clone)]
 pub struct SwitchOrigin {
@@ -117,6 +148,7 @@ pub struct SessionConfig {
     pub mode: Option<String>,
     pub interrupt_window: Duration,
     pub env_hook: Option<EnvHook>,
+    pub mcp_hook: Option<McpHook>,
     pub record_snapshots: bool,
     pub switch_from: Option<SwitchOrigin>,
     #[cfg(test)]
@@ -134,6 +166,7 @@ impl SessionConfig {
             mode: None,
             interrupt_window: crate::process::overridable(INTERRUPT_WINDOW, INTERRUPT_WINDOW_ENV),
             env_hook: None,
+            mcp_hook: None,
             record_snapshots: true,
             switch_from: None,
             #[cfg(test)]
@@ -282,6 +315,10 @@ pub async fn open_session(
     let effective_mode = requested_mode.unwrap_or("rules").to_owned();
     let persist_initial_mode = explicit_mode.is_some() && explicit_mode != stored_mode;
     let env = resolve_start_env(config.env_hook.as_ref(), &id, &cwd)?;
+    let builtin_mcp = match config.mcp_hook.as_ref() {
+        Some(hook) => hook.resolve(&id, &cwd)?,
+        None => None,
+    };
     let (started, backend_events) = match backend
         .start(StartParams {
             cwd: cwd.clone(),
@@ -290,6 +327,7 @@ pub async fn open_session(
             mode: requested_mode.map(str::to_owned),
             resume: resume.clone(),
             env,
+            builtin_mcp,
         })
         .await
     {
