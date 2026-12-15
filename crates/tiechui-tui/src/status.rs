@@ -609,19 +609,30 @@ where
     R: Future<Output = Option<String>>,
 {
     let run = |args: &[&str]| run(args.iter().map(|arg| (*arg).to_owned()).collect());
-    let (root, head, base) = tokio::join!(
+    let ((root, head), base) = tokio::join!(
         async {
-            if fields.project {
-                run(&["rev-parse", "--show-toplevel"]).await
+            if fields.project && fields.branch {
+                if let Some(combined) =
+                    run(&["rev-parse", "--show-toplevel", "--abbrev-ref", "HEAD"]).await
+                {
+                    let mut lines = combined.lines();
+                    let top = lines.next().map(str::to_owned);
+                    let branch = lines.next().map(str::to_owned);
+                    return (top, branch);
+                }
+                let top = run(&["rev-parse", "--show-toplevel"]).await;
+                let branch = if top.is_some() {
+                    run(&["symbolic-ref", "--quiet", "--short", "HEAD"]).await
+                } else {
+                    None
+                };
+                (top, branch)
+            } else if fields.project {
+                (run(&["rev-parse", "--show-toplevel"]).await, None)
+            } else if fields.branch {
+                (None, run(&["rev-parse", "--abbrev-ref", "HEAD"]).await)
             } else {
-                None
-            }
-        },
-        async {
-            if fields.branch {
-                run(&["rev-parse", "--abbrev-ref", "HEAD"]).await
-            } else {
-                None
+                (None, None)
             }
         },
         async {
@@ -698,6 +709,11 @@ pub async fn git(cwd: PathBuf, fields: GitFields) -> Git {
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .kill_on_drop(true);
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
         for name in tiechui_config::scrubbed_secret_env_vars() {
             command.env_remove(name);
         }

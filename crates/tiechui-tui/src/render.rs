@@ -169,6 +169,18 @@ impl Canvas {
         self.rows = None;
     }
 
+    /// Parks the hidden cursor on the last blank row above the footer (or row 0 if the last row
+    /// was just written with no blank row) so terminals like Terminal.app don't scroll on CJK IME.
+    fn hidden_cursor_park_row(lines: &[Line<'_>], wrote_last_row: bool) -> Option<usize> {
+        if lines.len() <= 1 {
+            return None;
+        }
+        let blank = (0..lines.len() - 1)
+            .rev()
+            .find(|&row| lines[row].spans.iter().all(|s| s.content.trim().is_empty()));
+        blank.or_else(|| wrote_last_row.then_some(0))
+    }
+
     pub fn draw(
         &mut self,
         out: &mut impl Write,
@@ -189,9 +201,14 @@ impl Canvas {
                 Vec::new()
             }
         };
+        let last_index = rows.len().checked_sub(1);
+        let mut wrote_last_row = false;
         for (index, row) in rows.iter().enumerate() {
             if previous.get(index) != Some(row) {
                 write!(out, "\x1b[{};1H{row}\x1b[K", index + 1)?;
+                if Some(index) == last_index {
+                    wrote_last_row = true;
+                }
             }
         }
         if rows.len() < previous.len() {
@@ -199,6 +216,8 @@ impl Canvas {
         }
         if let Some((row, column)) = cursor {
             write!(out, "\x1b[{};{}H\x1b[?25h", row + 1, column + 1)?;
+        } else if let Some(park) = Self::hidden_cursor_park_row(lines, wrote_last_row) {
+            write!(out, "\x1b[{};1H", park + 1)?;
         }
         write!(out, "\x1b[?2026l")?;
         out.flush()?;
@@ -236,5 +255,24 @@ mod tests {
         assert!(draw(&mut canvas, &["a"], Some((0, 2))).contains("\x1b[1;3H"));
         canvas.invalidate();
         assert!(draw(&mut canvas, &["a"], Some((0, 2))).contains("\x1b[H\x1b[J"));
+    }
+
+    #[test]
+    fn canvas_parks_hidden_cursor_on_blank_row_above_footer_for_ime() {
+        let mut canvas = Canvas::default();
+        let initial = draw(&mut canvas, &["header", "body", "", "footer"], None);
+        assert!(
+            initial.ends_with("\x1b[3;1H\x1b[?2026l"),
+            "expected hidden cursor parked on blank row 3: {initial:?}"
+        );
+        assert!(!initial.contains("\x1b[?25h"));
+
+        // Status-only footer redraw still re-parks hidden cursor on row 3 above the footer.
+        let status_update = draw(&mut canvas, &["header", "body", "", "footer 2"], None);
+        assert!(
+            status_update.ends_with("\x1b[3;1H\x1b[?2026l"),
+            "expected status redraw to park hidden cursor on row 3: {status_update:?}"
+        );
+        assert!(!status_update.contains("\x1b[?25h"));
     }
 }

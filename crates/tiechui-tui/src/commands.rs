@@ -445,11 +445,13 @@ pub fn argument_popup(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn popup(
     commands: &[Command],
     matches: &[usize],
     selected: usize,
     query: &str,
+    current_model: Option<&ModelInfo>,
     width: usize,
     height: usize,
     theme: &Theme,
@@ -458,6 +460,13 @@ pub fn popup(
         .iter()
         .map(|index| {
             let command = &commands[*index];
+            let description = match (
+                command.action == Action::Builtin(Builtin::Model),
+                current_model,
+            ) {
+                (true, Some(model)) => format!("{} · {}", model.id, command.info.description),
+                _ => command.info.description.clone(),
+            };
             Row {
                 label: format!(
                     "/{}{}",
@@ -468,7 +477,7 @@ pub fn popup(
                         .as_ref()
                         .map_or(String::new(), |hint| format!(" [{hint}]"))
                 ),
-                description: command.info.description.clone(),
+                description,
                 source: match (command.info.kind, &command.action) {
                     (CommandKind::Skill, _) => "skill",
                     (CommandKind::Command, Action::Builtin(_)) => "built-in",
@@ -749,9 +758,9 @@ mod tests {
             module("status"),
         ]);
         let theme = Theme::fixture(ColorLevel::TrueColor, false);
-        let render_query = |query: &str| -> String {
+        let render_query = |query: &str, current: Option<&ModelInfo>| -> String {
             let matches = search(&commands, query);
-            popup(&commands, &matches, 0, query, 80, 20, &theme)
+            popup(&commands, &matches, 0, query, current, 80, 20, &theme)
                 .into_iter()
                 .map(|line| {
                     line.spans
@@ -762,24 +771,42 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("\n")
         };
-        let review_line = render_query("review")
+        let review_line = render_query("review", None)
             .lines()
             .find(|line| line.contains("/review"))
             .expect("review line")
             .to_owned();
         assert!(review_line.contains("skill"), "{review_line}");
         assert!(!review_line.contains("module"), "{review_line}");
-        let status_line = render_query("status")
+        let status_line = render_query("status", None)
             .lines()
             .find(|line| line.contains("/status "))
             .expect("status line")
             .to_owned();
         assert!(status_line.contains("module"), "{status_line}");
-        let model_line = render_query("model")
+        let model_line = render_query("model", None)
             .lines()
             .find(|line| line.contains("/model"))
             .expect("model line")
             .to_owned();
         assert!(model_line.contains("built-in"), "{model_line}");
+        assert!(model_line.contains("Switch the model"), "{model_line}");
+
+        let active = ModelInfo {
+            provider: "openai".into(),
+            id: "gpt-6.3-astra".into(),
+            context_window: 200_000,
+            reasoning: true,
+            thinking_levels: vec![ThinkingLevel::Off, ThinkingLevel::High],
+        };
+        let model_with_active = render_query("model", Some(&active))
+            .lines()
+            .find(|line| line.contains("/model"))
+            .expect("model line with active model")
+            .to_owned();
+        assert!(
+            model_with_active.contains("gpt-6.3-astra · Switch the model"),
+            "{model_with_active}"
+        );
     }
 }

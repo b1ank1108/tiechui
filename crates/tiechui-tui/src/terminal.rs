@@ -2,6 +2,7 @@
 
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::time::{Duration, Instant};
 
 use crossterm::cursor::SetCursorStyle;
 use crossterm::event::{DisableMouseCapture, EnableMouseCapture};
@@ -21,6 +22,10 @@ impl MouseCapture {
         Self {
             active: AtomicBool::new(false),
         }
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        self.active.load(Ordering::Relaxed)
     }
 
     pub(crate) fn enable(&self, out: &mut impl Write) -> io::Result<()> {
@@ -68,29 +73,97 @@ impl MouseCapture {
     }
 }
 
-/// Crossterm exposes OSC as Alt+] followed by keys. Keep those replies out of editors,
-/// including replies fragmented across event-loop iterations or arriving after startup.
+const REPLY_QUERY_WINDOW: Duration = Duration::from_secs(2);
+const REPLY_ESC_TIMEOUT: Duration = Duration::from_millis(30);
+const REPLY_BODY_TIMEOUT: Duration = Duration::from_millis(120);
+
+/// Crossterm exposes OSC as Alt+] (or a split Esc then ]) followed by keys. Keep those replies
+/// out of editors, including replies fragmented across event-loop iterations or arriving late.
 #[derive(Default)]
 pub struct ReplyFilter {
     pending: Vec<crossterm::event::KeyEvent>,
+    pending_esc: Option<(crossterm::event::KeyEvent, Instant)>,
+    pending_deadline: Option<Instant>,
+    query_until: Option<Instant>,
     text: String,
     escape: bool,
 }
 
 impl ReplyFilter {
+    /// Marks that an OSC 10/11 color query was just sent, enabling split `Esc`+`]` detection.
+    pub fn expect_reply(&mut self, now: Instant) {
+        self.query_until = Some(now + REPLY_QUERY_WINDOW);
+    }
+
+    pub fn has_pending(&self) -> bool {
+        self.pending_esc.is_some() || !self.pending.is_empty()
+    }
+
+    /// Flushes any buffered ambiguous `Esc` or incomplete OSC prefix whose timeout has elapsed.
+    pub fn flush_expired(&mut self, now: Instant) -> Vec<crossterm::event::KeyEvent> {
+        if let Some((esc, deadline)) = self.pending_esc
+            && now >= deadline
+        {
+            self.pending_esc = None;
+            return vec![esc];
+        }
+        if !self.pending.is_empty()
+            && self
+                .pending_deadline
+                .is_some_and(|deadline| now >= deadline)
+        {
+            self.text.clear();
+            self.escape = false;
+            self.pending_deadline = None;
+            return std::mem::take(&mut self.pending);
+        }
+        Vec::new()
+    }
+
     pub fn key(
         &mut self,
         key: crossterm::event::KeyEvent,
     ) -> (Vec<crossterm::event::KeyEvent>, Option<Colors>) {
+        self.key_at(key, Instant::now())
+    }
+
+    pub fn key_at(
+        &mut self,
+        key: crossterm::event::KeyEvent,
+        now: Instant,
+    ) -> (Vec<crossterm::event::KeyEvent>, Option<Colors>) {
         use crossterm::event::{KeyCode, KeyModifiers};
         if self.pending.is_empty() {
+            if let Some((esc, _)) = self.pending_esc.take() {
+                if key.code == KeyCode::Char(']') && key.modifiers.is_empty() {
+                    self.pending.push(esc);
+                    self.pending.push(key);
+                    self.text = "\x1b]".into();
+                    self.pending_deadline = Some(now + REPLY_BODY_TIMEOUT);
+                    return (vec![], None);
+                }
+                let (mut rest, colors) = self.key_at(key, now);
+                let mut out = Vec::with_capacity(1 + rest.len());
+                out.push(esc);
+                out.append(&mut rest);
+                return (out, colors);
+            }
             if key.code == KeyCode::Char(']') && key.modifiers == KeyModifiers::ALT {
                 self.pending.push(key);
                 self.text = "\x1b]".into();
+                self.pending_deadline = Some(now + REPLY_BODY_TIMEOUT);
+                return (vec![], None);
+            }
+            if key.code == KeyCode::Esc
+                && key.modifiers.is_empty()
+                && self.query_until.is_some_and(|until| now <= until)
+            {
+                self.pending_esc = Some((key, now + REPLY_ESC_TIMEOUT));
                 return (vec![], None);
             }
             return (vec![key], None);
         }
+        self.pending_deadline = Some(now + REPLY_BODY_TIMEOUT);
         if self.pending.len() < 128 {
             self.pending.push(key);
         }
@@ -107,6 +180,7 @@ impl ReplyFilter {
             let colors = parse_replies(self.text.as_bytes());
             self.pending.clear();
             self.text.clear();
+            self.pending_deadline = None;
             return (vec![], Some(colors));
         }
         if let KeyCode::Char(ch) = key.code
@@ -126,6 +200,7 @@ impl ReplyFilter {
             }
         }
         self.text.clear();
+        self.pending_deadline = None;
         (std::mem::take(&mut self.pending), None)
     }
 }
@@ -261,6 +336,11 @@ pub fn has_primary_device_attributes(bytes: &[u8]) -> bool {
     has_csi_private_reply(bytes, b'c', true)
 }
 
+/// Returns whether `bytes` contains a complete Device Status Report (`CSI 0 n` / `CSI 3 n`) reply.
+pub fn has_device_status_report(bytes: &[u8]) -> bool {
+    bytes.windows(4).any(|w| w == b"\x1b[0n" || w == b"\x1b[3n")
+}
+
 #[cfg(unix)]
 mod probe_unix {
     use std::io::{self, Write};
@@ -268,12 +348,13 @@ mod probe_unix {
     use std::time::{Duration, Instant};
 
     use super::{
-        StartupProbe, has_primary_device_attributes, parse_alternate_scroll_report,
-        parse_keyboard_enhancement_report,
+        StartupProbe, has_device_status_report, has_primary_device_attributes,
+        parse_alternate_scroll_report, parse_keyboard_enhancement_report,
     };
 
     const MAX_PROBE_BYTES: usize = 1024;
     const PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
+    const EXIT_DRAIN_TIMEOUT: Duration = Duration::from_millis(50);
 
     struct NonBlockingFd<'a> {
         fd: BorrowedFd<'a>,
@@ -390,10 +471,57 @@ mod probe_unix {
             Err(_) => StartupProbe::default(),
         }
     }
+
+    /// Sends DSR (`CSI 5 n`) and drains in-flight mouse reports until `CSI 0 n` or `timeout`,
+    /// so late SGR mouse sequences do not leak to the parent shell after leaving raw mode.
+    pub fn drain_exit_reports_fd(
+        fd: BorrowedFd<'_>,
+        out: &mut impl Write,
+        timeout: Duration,
+    ) -> bool {
+        if out.write_all(b"\x1b[5n").is_err() || out.flush().is_err() {
+            return false;
+        }
+        let Ok(guard) = NonBlockingFd::new(fd) else {
+            return false;
+        };
+        let deadline = Instant::now() + timeout;
+        let mut buf = Vec::new();
+        loop {
+            let Ok(keep_reading) = read_available(&guard, &mut buf) else {
+                return false;
+            };
+            if has_device_status_report(&buf) {
+                return true;
+            }
+            // Keep only a small suffix so a burst of mouse reports cannot cap MAX_PROBE_BYTES.
+            let keep = 8;
+            if buf.len() > keep {
+                let drain = buf.len() - keep;
+                buf.drain(..drain);
+            }
+            if !keep_reading {
+                return false;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() || !poll_readable(fd, remaining).unwrap_or(false) {
+                return false;
+            }
+        }
+    }
+
+    pub fn drain_exit_reports(out: &mut impl Write) {
+        if let Ok(owned) = io::stdin().as_fd().try_clone_to_owned() {
+            let _ = drain_exit_reports_fd(owned.as_fd(), out, EXIT_DRAIN_TIMEOUT);
+        }
+    }
 }
 
 #[cfg(unix)]
-pub use probe_unix::{probe_startup, probe_startup_fd};
+pub use probe_unix::{drain_exit_reports, drain_exit_reports_fd, probe_startup, probe_startup_fd};
+
+#[cfg(not(unix))]
+pub fn drain_exit_reports(_out: &mut impl Write) {}
 
 #[cfg(not(unix))]
 pub fn probe_startup(_out: &mut impl Write) -> StartupProbe {
@@ -501,5 +629,99 @@ mod tests {
     fn missing_or_malformed_replies_stay_unknown() {
         assert_eq!(parse_replies(b"\x1b[?62c"), (None, None));
         assert_eq!(parse_replies(b"\x1b]11;rgb:zz/00/00\x07"), (None, None));
+    }
+
+    #[test]
+    fn dsr_detection_ignores_da1_and_partial_sequences() {
+        assert!(!has_device_status_report(b"\x1b[?62;22c"));
+        assert!(!has_device_status_report(b"\x1b[0"));
+        assert!(has_device_status_report(b"\x1b[<35;10;12M\x1b[0n"));
+        assert!(has_device_status_report(b"\x1b[3n"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exit_dsr_drain_consumes_pending_mouse_reports_until_reply() -> io::Result<()> {
+        use std::os::fd::{AsFd, FromRawFd, OwnedFd};
+        let mut fds = [0 as libc::c_int; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let reader = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let mut writer = unsafe { std::fs::File::from_raw_fd(fds[1]) };
+        writer.write_all(b"\x1b[<35;4;8M\x1b[<0;4;8m\x1b[?62c\x1b[0n")?;
+        writer.flush()?;
+        drop(writer);
+        let mut out = Vec::new();
+        assert!(drain_exit_reports_fd(
+            reader.as_fd(),
+            &mut out,
+            Duration::from_millis(200)
+        ));
+        assert_eq!(out, b"\x1b[5n");
+        Ok(())
+    }
+
+    #[test]
+    fn reply_filter_handles_split_esc_bracket_without_swallowing_lone_esc() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let now = Instant::now();
+        let mut filter = ReplyFilter::default();
+
+        // Outside a query window, Esc passes through immediately.
+        let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        let (keys, colors) = filter.key_at(esc, now);
+        assert_eq!(keys, vec![esc]);
+        assert_eq!(colors, None);
+
+        // During a query window, split Esc + ']' + "10;rgb:ffff/0000/8080" + BEL is parsed.
+        filter.expect_reply(now);
+        assert_eq!(filter.key_at(esc, now).0, vec![]);
+        assert!(filter.has_pending());
+        assert_eq!(
+            filter
+                .key_at(
+                    KeyEvent::new(KeyCode::Char(']'), KeyModifiers::NONE),
+                    now + Duration::from_millis(5)
+                )
+                .0,
+            vec![]
+        );
+        for ch in "10;rgb:ffff/0000/8080".chars() {
+            let (out, colors) = filter.key_at(
+                KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+                now + Duration::from_millis(10),
+            );
+            assert!(out.is_empty());
+            assert_eq!(colors, None);
+        }
+        let (out, colors) = filter.key_at(
+            KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
+            now + Duration::from_millis(12),
+        );
+        assert!(out.is_empty());
+        assert_eq!(colors, Some((Some(Rgb(255, 0, 128)), None)));
+
+        // During a query window, a lone Esc flushes after REPLY_ESC_TIMEOUT.
+        assert_eq!(
+            filter.key_at(esc, now + Duration::from_millis(20)).0,
+            vec![]
+        );
+        assert!(
+            filter
+                .flush_expired(now + Duration::from_millis(30))
+                .is_empty()
+        );
+        assert_eq!(
+            filter.flush_expired(now + Duration::from_millis(60)),
+            vec![esc]
+        );
+
+        // During a query window, Esc followed by a normal key flushes both immediately.
+        assert_eq!(
+            filter.key_at(esc, now + Duration::from_millis(70)).0,
+            vec![]
+        );
+        let k = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE);
+        let (out, _) = filter.key_at(k, now + Duration::from_millis(75));
+        assert_eq!(out, vec![esc, k]);
     }
 }

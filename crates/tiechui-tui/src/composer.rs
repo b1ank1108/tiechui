@@ -1,8 +1,9 @@
 //! Multi-line composer: grapheme editing with atomic paste and image elements.
 
 use std::ops::Range;
+use std::time::{Duration, Instant};
 
-use ratatui_core::style::Style;
+use ratatui_core::style::{Modifier, Style};
 use ratatui_core::text::{Line, Span};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -145,6 +146,22 @@ fn class(grapheme: &str) -> Class {
 const PASTE_CHARS: usize = 1000;
 const PASTE_NEWLINES: usize = 2;
 const UNDO_LIMIT: usize = 200;
+const MULTI_CLICK_WINDOW: Duration = Duration::from_millis(400);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SelectionUnit {
+    Character,
+    Word,
+    Line,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MouseSelection {
+    origin: Range<usize>,
+    unit: SelectionUnit,
+    dragging: bool,
+    moved: bool,
+}
 
 pub fn should_collapse(text: &str) -> bool {
     text.chars().count() > PASTE_CHARS || text.matches('\n').count() > PASTE_NEWLINES
@@ -152,7 +169,7 @@ pub fn should_collapse(text: &str) -> bool {
 
 #[derive(Debug, Default)]
 pub struct Composer {
-    escape: Option<std::time::Instant>,
+    escape: Option<Instant>,
     draft: Draft,
     undo: Vec<Draft>,
     redo: Vec<Draft>,
@@ -163,6 +180,8 @@ pub struct Composer {
     column: Option<usize>,
     scroll: usize,
     revision: u64,
+    selection: Option<MouseSelection>,
+    last_click: Option<((usize, usize), Instant, u8)>,
 }
 
 pub struct Rendered {
@@ -277,6 +296,45 @@ impl Composer {
     fn changed(&mut self) {
         self.revision += 1;
         self.column = None;
+        self.selection = None;
+        self.last_click = None;
+    }
+
+    pub fn selection(&self) -> Option<Range<usize>> {
+        let origin = &self.selection.as_ref()?.origin;
+        let range = origin.start.min(self.draft.cursor)..origin.end.max(self.draft.cursor);
+        let range = self.expand(range);
+        (!range.is_empty()).then_some(range)
+    }
+
+    pub fn selected_text(&self) -> Option<&str> {
+        let range = self.selection()?;
+        Some(&self.text()[range])
+    }
+
+    pub fn is_dragging_selection(&self) -> bool {
+        self.selection.as_ref().is_some_and(|s| s.dragging)
+    }
+
+    pub fn clear_selection(&mut self) -> bool {
+        let had = self.selection().is_some();
+        self.selection = None;
+        had
+    }
+
+    pub fn end_selection_drag(&mut self) {
+        if let Some(selection) = &mut self.selection {
+            selection.dragging = false;
+        }
+        if self.selection().is_none() {
+            self.selection = None;
+        }
+    }
+
+    fn take_selection(&mut self) -> Option<Range<usize>> {
+        let range = self.selection();
+        self.selection = None;
+        range
     }
 
     fn push_history(stack: &mut Vec<Draft>, draft: Draft) {
@@ -439,8 +497,10 @@ impl Composer {
     }
 
     fn insert_fragment(&mut self, fragment: Fragment, edit: Edit) {
+        let target = self.take_selection();
+        let edit = if target.is_some() { Edit::Other } else { edit };
         self.checkpoint(edit);
-        let at = self.expand(self.draft.cursor..self.draft.cursor);
+        let at = target.unwrap_or_else(|| self.expand(self.draft.cursor..self.draft.cursor));
         self.replace(at, fragment);
     }
 
@@ -774,6 +834,7 @@ impl Composer {
         self.last_edit = None;
         self.yanked = None;
         self.column = None;
+        self.selection = None;
     }
 
     pub fn buffer_start(&mut self) {
@@ -837,27 +898,47 @@ impl Composer {
     }
 
     pub fn backspace(&mut self) {
+        if let Some(range) = self.take_selection() {
+            self.delete(range, false);
+            return;
+        }
         let at = self.draft.cursor;
         self.delete(self.previous(at)..at, false);
     }
 
     pub fn delete_forward(&mut self) {
+        if let Some(range) = self.take_selection() {
+            self.delete(range, false);
+            return;
+        }
         let at = self.draft.cursor;
         self.delete(at..self.next(at), false);
     }
 
     pub fn delete_word_backward(&mut self) {
+        if let Some(range) = self.take_selection() {
+            self.delete(range, true);
+            return;
+        }
         let at = self.draft.cursor;
         self.delete(self.word_left(at)..at, true);
     }
 
     pub fn delete_word_forward(&mut self) {
+        if let Some(range) = self.take_selection() {
+            self.delete(range, true);
+            return;
+        }
         let at = self.draft.cursor;
         self.delete(at..self.word_right(at), true);
     }
 
     /// At a line boundary these join lines.
     pub fn delete_to_line_start(&mut self) {
+        if let Some(range) = self.take_selection() {
+            self.delete(range, true);
+            return;
+        }
         let at = self.draft.cursor;
         let start = self.line_start(at);
         self.delete(
@@ -871,6 +952,10 @@ impl Composer {
     }
 
     pub fn delete_to_line_end(&mut self) {
+        if let Some(range) = self.take_selection() {
+            self.delete(range, true);
+            return;
+        }
         let at = self.draft.cursor;
         let end = self.line_end(at);
         self.delete(
@@ -887,7 +972,7 @@ impl Composer {
         let Some(index) = self.kills.len().checked_sub(1) else {
             return;
         };
-        let start = self.draft.cursor;
+        let start = self.selection().map_or(self.draft.cursor, |r| r.start);
         self.insert_fragment(self.kills[index].clone(), Edit::Other);
         self.yanked = Some((start..self.draft.cursor, index));
     }
@@ -967,6 +1052,7 @@ impl Composer {
 
     /// Moves between visual rows keeping the column; returns false at the first or last row.
     pub fn vertical(&mut self, width: usize, up: bool) -> bool {
+        self.selection = None;
         let rows = self.layout(width);
         let (row, column) = self.position(&rows, self.draft.cursor);
         let target = self.column.unwrap_or(column);
@@ -993,6 +1079,88 @@ impl Composer {
         true
     }
 
+    fn clamp_boundary(&self, at: usize) -> usize {
+        for element in self.elements() {
+            if element.range.start < at && at < element.range.end {
+                return if at - element.range.start < element.range.end - at {
+                    element.range.start
+                } else {
+                    element.range.end
+                };
+            }
+        }
+        at
+    }
+
+    fn hit_position(
+        &self,
+        width: usize,
+        row_offset: isize,
+        column: usize,
+    ) -> (usize, Range<usize>, usize) {
+        let rows = self.layout(width.max(1));
+        if rows.is_empty() {
+            return (0, 0..0, 0);
+        }
+        let max_row = rows.len().saturating_sub(1) as isize;
+        let visual_row = (self.scroll as isize + row_offset).clamp(0, max_row) as usize;
+        let range = rows[visual_row].clone();
+        let mut at = range.start;
+        for (index, grapheme) in self.text()[range.clone()].grapheme_indices(true) {
+            let end = range.start + index + grapheme.len();
+            if wrap::width(&self.text()[range.start..end]) > column {
+                break;
+            }
+            at = end;
+        }
+        (visual_row, range, at)
+    }
+
+    fn unit_range(&self, unit: SelectionUnit, pos: usize) -> Range<usize> {
+        match unit {
+            SelectionUnit::Character => {
+                let at = self.clamp_boundary(pos);
+                at..at
+            }
+            SelectionUnit::Word => {
+                if let Some(element) = self
+                    .elements()
+                    .iter()
+                    .find(|e| e.range.start <= pos && pos < e.range.end)
+                {
+                    return element.range.clone();
+                }
+                let Some(grapheme) = self.grapheme_after(pos) else {
+                    return pos..pos;
+                };
+                if grapheme == "\n" {
+                    return pos..pos;
+                }
+                let kind = class(grapheme);
+                let line_start = self.line_start(pos);
+                let line_end = self.line_end(pos);
+                let mut start = pos;
+                while start > line_start
+                    && self.element_ending_at(start).is_none()
+                    && self
+                        .grapheme_before(start)
+                        .is_some_and(|g| class(g) == kind)
+                {
+                    start = self.previous(start);
+                }
+                let mut end = pos + grapheme.len();
+                while end < line_end
+                    && self.element_starting_at(end).is_none()
+                    && self.grapheme_after(end).is_some_and(|g| class(g) == kind)
+                {
+                    end = self.next(end);
+                }
+                self.expand(start..end)
+            }
+            SelectionUnit::Line => self.expand(self.line_start(pos)..self.line_end(pos)),
+        }
+    }
+
     /// Places the cursor within the visible content rows, respecting atomic pastes/images.
     pub fn click(&mut self, width: usize, row: usize, column: usize) {
         let rows = self.layout(width.max(1));
@@ -1011,6 +1179,158 @@ impl Composer {
         self.column = None;
         self.last_edit = None;
         self.yanked = None;
+        self.selection = None;
+    }
+
+    /// Starts a mouse press/selection inside the composer (single click moves cursor; double/triple
+    /// click selects a word/logical line; dragging extends the selection).
+    pub fn mouse_down(&mut self, width: usize, row_offset: isize, column: usize, now: Instant) {
+        let (visual_row, row_range, raw_pos) = self.hit_position(width, row_offset, column);
+        let point = (visual_row, column);
+        let clicks = match self.last_click {
+            Some((prev, at, count))
+                if prev == point && now.saturating_duration_since(at) <= MULTI_CLICK_WINDOW =>
+            {
+                (count % 3) + 1
+            }
+            _ => 1,
+        };
+        self.last_click = Some((point, now, clicks));
+        let unit = if raw_pos == row_range.end {
+            SelectionUnit::Character
+        } else {
+            match clicks {
+                2 => SelectionUnit::Word,
+                3 => SelectionUnit::Line,
+                _ => SelectionUnit::Character,
+            }
+        };
+        let range = self.unit_range(unit, raw_pos);
+        self.draft.cursor = range.end;
+        self.column = None;
+        self.last_edit = None;
+        self.yanked = None;
+        self.escape = None;
+        self.selection = Some(MouseSelection {
+            origin: range,
+            unit,
+            dragging: true,
+            moved: false,
+        });
+    }
+
+    fn drag_character_pos(&self, raw_pos: usize, origin: &Range<usize>) -> usize {
+        for element in self.elements() {
+            if element.range.start < raw_pos && raw_pos < element.range.end {
+                return if raw_pos >= origin.start {
+                    element.range.end
+                } else {
+                    element.range.start
+                };
+            }
+        }
+        raw_pos
+    }
+
+    /// Extends an active mouse drag selection inside the composer.
+    pub fn mouse_drag(&mut self, width: usize, row_offset: isize, column: usize) -> bool {
+        let Some((unit, origin)) = self
+            .selection
+            .as_ref()
+            .filter(|s| s.dragging)
+            .map(|s| (s.unit, s.origin.clone()))
+        else {
+            return false;
+        };
+        let (_, _, raw_pos) = self.hit_position(width, row_offset, column);
+        let range = if unit == SelectionUnit::Character {
+            let at = self.drag_character_pos(raw_pos, &origin);
+            at..at
+        } else {
+            self.unit_range(unit, raw_pos)
+        };
+        let Some(selection) = &mut self.selection else {
+            return false;
+        };
+        self.draft.cursor = if range.start < selection.origin.start {
+            range.start
+        } else {
+            range.end
+        };
+        selection.moved = true;
+        self.column = None;
+        self.last_edit = None;
+        self.yanked = None;
+        true
+    }
+
+    /// Finishes a mouse drag; preserves any non-empty selection highlighted and returns non-blank
+    /// selected text for optional auto-copy.
+    pub fn mouse_up(&mut self, width: usize, row_offset: isize, column: usize) -> Option<String> {
+        let (unit, moved, origin) = {
+            let selection = self.selection.as_ref().filter(|s| s.dragging)?;
+            (selection.unit, selection.moved, selection.origin.clone())
+        };
+        let (_, _, raw_pos) = self.hit_position(width, row_offset, column);
+        if moved || unit == SelectionUnit::Character {
+            let range = if unit == SelectionUnit::Character {
+                let at = if moved {
+                    self.drag_character_pos(raw_pos, &origin)
+                } else {
+                    self.clamp_boundary(raw_pos)
+                };
+                at..at
+            } else {
+                self.unit_range(unit, raw_pos)
+            };
+            if let Some(selection) = &mut self.selection
+                && (moved || range != selection.origin)
+            {
+                self.draft.cursor = if range.start < selection.origin.start {
+                    range.start
+                } else {
+                    range.end
+                };
+                selection.moved = true;
+            }
+        }
+        if let Some(selection) = &mut self.selection {
+            selection.dragging = false;
+        }
+        let text = self.selected_text().map(str::to_owned);
+        if text.is_none() {
+            self.selection = None;
+            return None;
+        }
+        text.filter(|s| !s.trim().is_empty())
+    }
+
+    fn push_styled_slice(
+        spans: &mut Vec<Span<'static>>,
+        text: &str,
+        range: Range<usize>,
+        style: Style,
+        selection: Option<&Range<usize>>,
+    ) {
+        if range.is_empty() {
+            return;
+        }
+        let Some(sel) = selection.filter(|s| s.start < range.end && s.end > range.start) else {
+            spans.push(Span::styled(text[range].to_owned(), style));
+            return;
+        };
+        if range.start < sel.start {
+            spans.push(Span::styled(text[range.start..sel.start].to_owned(), style));
+        }
+        let hi_start = range.start.max(sel.start);
+        let hi_end = range.end.min(sel.end);
+        spans.push(Span::styled(
+            text[hi_start..hi_end].to_owned(),
+            style.add_modifier(Modifier::REVERSED),
+        ));
+        if sel.end < range.end {
+            spans.push(Span::styled(text[sel.end..range.end].to_owned(), style));
+        }
     }
 
     /// Content rows after the marker, scrolled to keep the cursor visible.
@@ -1039,6 +1359,8 @@ impl Composer {
         }
         self.scroll = self.scroll.min(rows.len().saturating_sub(max_rows));
         let visible = self.scroll..(self.scroll + max_rows).min(rows.len());
+        let selected = self.selection();
+        let text = self.text();
         let lines = rows[visible.clone()]
             .iter()
             .enumerate()
@@ -1057,14 +1379,32 @@ impl Composer {
                 {
                     let start = e.range.start.max(range.start);
                     if start > at {
-                        spans.push(Span::raw(self.text()[at..start].to_owned()));
+                        Self::push_styled_slice(
+                            &mut spans,
+                            text,
+                            at..start,
+                            Style::default(),
+                            selected.as_ref(),
+                        );
                     }
                     let end = e.range.end.min(range.end);
-                    spans.push(Span::styled(self.text()[start..end].to_owned(), element));
+                    Self::push_styled_slice(
+                        &mut spans,
+                        text,
+                        start..end,
+                        element,
+                        selected.as_ref(),
+                    );
                     at = end;
                 }
                 if at < range.end {
-                    spans.push(Span::raw(self.text()[at..range.end].to_owned()));
+                    Self::push_styled_slice(
+                        &mut spans,
+                        text,
+                        at..range.end,
+                        Style::default(),
+                        selected.as_ref(),
+                    );
                 }
                 Line::from(spans)
             })
@@ -1298,5 +1638,101 @@ mod tests {
             (rendered.above, rendered.below, rendered.cursor),
             (3, 0, (1, 3))
         );
+    }
+
+    #[test]
+    fn mouse_drag_selection_deletes_replaces_and_undoes_in_one_shot() {
+        let now = Instant::now();
+        let mut c = composer("hello world!");
+        // Drag from 'w' (col 6) to after 'd' (col 11) -> selects "world"
+        c.mouse_down(40, 0, 6, now);
+        assert!(c.is_dragging_selection());
+        assert_eq!(c.selected_text(), None);
+        assert!(c.mouse_drag(40, 0, 11));
+        assert_eq!(c.selected_text(), Some("world"));
+        let copied = c.mouse_up(40, 0, 11);
+        assert_eq!(copied.as_deref(), Some("world"));
+        assert!(!c.is_dragging_selection());
+        assert_eq!(c.selected_text(), Some("world"));
+
+        // Render highlights the selected span with Modifier::REVERSED
+        let rendered = c.render(40, 5, Span::raw("› "), Style::default());
+        let reversed: String = rendered.lines[0]
+            .spans
+            .iter()
+            .filter(|s| s.style.add_modifier.contains(Modifier::REVERSED))
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert_eq!(reversed, "world");
+
+        // Backspace deletes the entire selection in one shot
+        c.backspace();
+        assert_eq!(c.text(), "hello !");
+        assert_eq!(c.cursor(), 6);
+        assert_eq!(c.selection(), None);
+
+        // Single undo restores the deleted selection
+        c.undo();
+        assert_eq!(c.text(), "hello world!");
+
+        // Reverse drag + Delete key deletes entire selection in one shot
+        c.mouse_down(40, 0, 5, now + Duration::from_secs(1));
+        c.mouse_drag(40, 0, 0);
+        assert_eq!(c.mouse_up(40, 0, 0).as_deref(), Some("hello"));
+        c.delete_forward();
+        assert_eq!(c.text(), " world!");
+        assert_eq!(c.cursor(), 0);
+
+        // Typing replaces selection in one shot
+        c.undo();
+        c.mouse_down(40, 0, 6, now + Duration::from_secs(2));
+        c.mouse_drag(40, 0, 11);
+        c.mouse_up(40, 0, 11);
+        c.insert("tiechui");
+        assert_eq!(c.text(), "hello tiechui!");
+        assert_eq!(c.selection(), None);
+    }
+
+    #[test]
+    fn mouse_double_triple_click_elements_and_cjk_selection_delete() {
+        let now = Instant::now();
+        let mut c = composer("one two three\nsecond line");
+
+        // Double click on "two" selects the full word
+        c.mouse_down(40, 0, 5, now);
+        assert_eq!(c.mouse_up(40, 0, 5), None);
+        c.mouse_down(40, 0, 5, now + Duration::from_millis(100));
+        assert_eq!(c.mouse_up(40, 0, 5).as_deref(), Some("two"));
+        assert_eq!(c.selected_text(), Some("two"));
+
+        // Triple click selects the full logical line
+        c.mouse_down(40, 0, 5, now + Duration::from_millis(200));
+        assert_eq!(c.mouse_up(40, 0, 5).as_deref(), Some("one two three"));
+        c.delete_word_backward();
+        assert_eq!(c.text(), "\nsecond line");
+        c.yank();
+        assert_eq!(c.text(), "one two three\nsecond line");
+
+        // Selection touching an atomic element expands to the whole element
+        let mut e = Composer::default();
+        e.insert("see ");
+        e.insert_image("image/png".into(), "AA==".into());
+        e.insert(" now");
+        assert_eq!(e.text(), "see [Image #1] now");
+        e.mouse_down(40, 0, 2, now + Duration::from_secs(1));
+        e.mouse_drag(40, 0, 8);
+        e.mouse_up(40, 0, 8);
+        assert_eq!(e.selected_text(), Some("e [Image #1]"));
+        e.backspace();
+        assert_eq!(e.text(), "se now");
+        assert_eq!(e.image_count(), 0);
+
+        // CJK wide characters drag & delete cleanly on grapheme boundaries
+        let mut cjk = composer("你好世界abc");
+        cjk.mouse_down(40, 0, 2, now + Duration::from_secs(2));
+        cjk.mouse_drag(40, 0, 8);
+        assert_eq!(cjk.mouse_up(40, 0, 8).as_deref(), Some("好世界"));
+        cjk.backspace();
+        assert_eq!(cjk.text(), "你abc");
     }
 }

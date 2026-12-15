@@ -54,6 +54,7 @@ pub struct Panel {
     help: bool,
     width: usize,
     editor_rows: std::ops::Range<usize>,
+    composer_copy: Option<String>,
     /// Visible control rows: screen row, reply and the row itself.
     controls: Vec<(usize, usize, Line<'static>)>,
     pointer: Option<(usize, usize)>,
@@ -78,6 +79,7 @@ impl Panel {
             help: false,
             width: 80,
             editor_rows: 0..0,
+            composer_copy: None,
             controls: Vec::new(),
             pointer: None,
             started: std::time::Instant::now(),
@@ -99,17 +101,25 @@ impl Panel {
         }
         self.view = view;
     }
+    pub fn take_copy(&mut self) -> Option<String> {
+        self.composer_copy.take()
+    }
+
     pub fn paste_with_path(&mut self, text: &str, cwd: &std::path::Path) {
         if self.full.is_some() || self.picker.is_some() {
             return;
         }
-        if !self.composer.text().trim_start().starts_with('!')
-            && let Some((mime, data)) = paste::image(text, cwd)
-        {
-            self.composer.insert_image(mime, data);
-        } else {
-            self.paste(text);
+        let normalized = paste::normalize(text);
+        if !self.composer.text().trim_start().starts_with('!') {
+            let images = paste::images(&normalized, cwd);
+            if !images.is_empty() {
+                for (mime, data) in images {
+                    self.composer.insert_image(mime, data);
+                }
+                return;
+            }
         }
+        self.paste(text);
     }
 
     pub fn paste(&mut self, text: &str) {
@@ -123,6 +133,52 @@ impl Panel {
             self.composer.insert(&text);
         }
     }
+    pub fn handle_composer_mouse(
+        &mut self,
+        event: MouseEvent,
+        now: std::time::Instant,
+        copy_on_select: bool,
+    ) -> bool {
+        if self.picker.is_some() || self.full.is_some() || self.editor_rows.is_empty() {
+            self.composer.end_selection_drag();
+            return false;
+        }
+        let row = usize::from(event.row);
+        let column = usize::from(event.column);
+        let width = self.width.saturating_sub(2).max(1);
+        let row_offset = row as isize - self.editor_rows.start as isize;
+        let content_col = column.saturating_sub(2);
+        match event.kind {
+            MouseEventKind::Down(MouseButton::Left)
+                if event.modifiers.is_empty() && self.editor_rows.contains(&row) =>
+            {
+                self.pointer = Some((row, column));
+                self.composer
+                    .mouse_down(width, row_offset, content_col, now);
+                true
+            }
+            MouseEventKind::Drag(MouseButton::Left) if self.composer.is_dragging_selection() => {
+                self.pointer = Some((row, column));
+                self.composer.mouse_drag(width, row_offset, content_col);
+                true
+            }
+            MouseEventKind::Up(MouseButton::Left) if self.composer.is_dragging_selection() => {
+                self.pointer = Some((row, column));
+                if let Some(text) = self.composer.mouse_up(width, row_offset, content_col)
+                    && copy_on_select
+                {
+                    self.composer_copy = Some(text);
+                }
+                true
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.composer.clear_selection();
+                false
+            }
+            _ => false,
+        }
+    }
+
     pub fn mouse(&mut self, event: MouseEvent) {
         if self.picker.is_some() {
             return;
@@ -163,6 +219,7 @@ impl Panel {
     }
 
     pub fn key(&mut self, key: KeyEvent, config: &StatusLineConfig) -> Outcome {
+        let key = crate::app::normalize_ctrl_key(key);
         if key.kind == KeyEventKind::Release {
             return Outcome::Open;
         }
@@ -196,6 +253,29 @@ impl Panel {
         if self.help && matches!(key.code, KeyCode::Esc | KeyCode::Char('?')) {
             self.help = false;
             return Outcome::Open;
+        }
+        if self.composer.selection().is_some() {
+            if key.code == KeyCode::Esc {
+                self.composer.clear_selection();
+                return Outcome::Open;
+            }
+            let copy = matches!(key.code, KeyCode::Char('c' | 'C'))
+                && key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER)
+                && !alt;
+            if copy {
+                if let Some(text) = self
+                    .composer
+                    .selected_text()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned)
+                {
+                    self.composer_copy = Some(text);
+                }
+                self.composer.clear_selection();
+                return Outcome::Open;
+            }
         }
         if switch_key(key, self.composer.is_empty()) {
             return Outcome::Switch;

@@ -210,6 +210,7 @@ fn alternate(out: &mut impl Write, enter: bool) -> io::Result<()> {
 
 fn restore() {
     let mut out = io::stdout();
+    let mouse_was_active = MOUSE.is_active();
     let _ = MOUSE.disable(&mut out);
     let _ = ALTERNATE_SCROLL.restore(&mut out);
     let _ = alternate(&mut out, false);
@@ -224,6 +225,13 @@ fn restore() {
     let _ = CURSOR_SHAPE.restore(&mut out);
     let _ = write!(out, "\x1b[?2026l\x1b[0m\x1b[?25h");
     let _ = out.flush();
+    #[cfg(unix)]
+    if mouse_was_active && io::stdin().is_terminal() {
+        terminal::drain_exit_reports(&mut out);
+        discard_os_stdin_typeahead();
+    }
+    #[cfg(not(unix))]
+    let _ = mouse_was_active;
     let _ = disable_raw_mode();
 }
 
@@ -325,12 +333,19 @@ async fn session(
     capabilities: TerminalCapabilities,
     out: &mut io::Stdout,
 ) -> io::Result<()> {
+    let mut replies = terminal::ReplyFilter::default();
+    let can_query_colors = cfg!(not(windows)) && capabilities.terminal() != TerminalName::Dumb;
     // On Windows the replies arrive as plain keys that `ReplyFilter` does not recognize.
     #[cfg(not(windows))]
-    {
+    let mut last_color_query: Option<Instant> = {
         write!(out, "\x1b]10;?\x1b\\\x1b]11;?\x1b\\\x1b[c")?;
         out.flush()?;
-    }
+        let now = Instant::now();
+        replies.expect_reply(now);
+        Some(now)
+    };
+    #[cfg(windows)]
+    let mut last_color_query: Option<Instant> = None;
     let theme = Theme::new(Palette {
         level: capabilities.color_level(),
         foreground: None,
@@ -347,7 +362,6 @@ async fn session(
     let reflow_cap = capabilities.reflow_cap();
     let osc52_target = capabilities.osc52_target();
     let mut keys = EventBatcher::new(EventStream::new());
-    let mut replies = terminal::ReplyFilter::default();
     let mut switching: Option<LocalBoxFuture<'static, Result<Opened, String>>> = None;
     // Fast enough for the working shimmer's two-second sweep.
     let mut tick = tokio::time::interval(Duration::from_millis(100));
@@ -461,8 +475,30 @@ async fn session(
             }
         }
         tokio::select! {
-            _ = paste_burst_tick.tick(), if app.has_pending_paste_burst() => {
-                app.flush_paste_burst(Instant::now());
+            _ = paste_burst_tick.tick(), if app.has_pending_paste_burst() || replies.has_pending() => {
+                let now = Instant::now();
+                if app.has_pending_paste_burst() {
+                    app.flush_paste_burst(now);
+                }
+                let flushed = replies.flush_expired(now);
+                if !flushed.is_empty() {
+                    let mut ui = TermUi {
+                        out,
+                        screen: &mut screen,
+                        canvas: &mut canvas,
+                        height: &mut height,
+                        mouse: &mut mouse,
+                    };
+                    if !dispatch_filtered_keys(
+                        flushed,
+                        &mut app,
+                        &pasted,
+                        &clipboard_cancel,
+                        &mut ui,
+                    )? {
+                        break 'session;
+                    }
+                }
             }
             _ = search_tick.tick(), if app.searching() => app.search_step(),
             _ = autoscroll_tick.tick(), if app.autoscrolling() => { app.autoscroll_tick(); },
@@ -479,6 +515,8 @@ async fn session(
                         input,
                         &mut app,
                         &mut replies,
+                        can_query_colors,
+                        &mut last_color_query,
                         &pasted,
                         &clipboard_cancel,
                         &mut ui,
@@ -674,18 +712,15 @@ fn suspend_session(app: &App, ui: &mut TermUi<'_>) -> io::Result<()> {
     Ok(())
 }
 
-fn handle_key_event(
-    key: crossterm::event::KeyEvent,
+const FOCUS_COLOR_REFRESH_INTERVAL: Duration = Duration::from_millis(500);
+
+fn dispatch_filtered_keys(
+    keys: Vec<crossterm::event::KeyEvent>,
     app: &mut App,
-    replies: &mut terminal::ReplyFilter,
     pasted: &mpsc::Sender<(app::PasteTicket, Option<paste::Clipboard>)>,
     clipboard_cancel: &tokio_util::sync::CancellationToken,
     ui: &mut TermUi<'_>,
 ) -> io::Result<bool> {
-    let (keys, colors) = replies.key(key);
-    if let Some((foreground, background)) = colors {
-        app.colors(foreground, background);
-    }
     for key in keys {
         if is_ctrl_v(key) {
             if let Some(ticket) = app.clipboard_ticket() {
@@ -710,10 +745,28 @@ fn handle_key_event(
     Ok(true)
 }
 
+fn handle_key_event(
+    key: crossterm::event::KeyEvent,
+    app: &mut App,
+    replies: &mut terminal::ReplyFilter,
+    pasted: &mpsc::Sender<(app::PasteTicket, Option<paste::Clipboard>)>,
+    clipboard_cancel: &tokio_util::sync::CancellationToken,
+    ui: &mut TermUi<'_>,
+) -> io::Result<bool> {
+    let (keys, colors) = replies.key(key);
+    if let Some((foreground, background)) = colors {
+        app.colors(foreground, background);
+    }
+    dispatch_filtered_keys(keys, app, pasted, clipboard_cancel, ui)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn handle_terminal_input(
     input: TerminalInput,
     app: &mut App,
     replies: &mut terminal::ReplyFilter,
+    can_query_colors: bool,
+    last_color_query: &mut Option<Instant>,
     pasted: &mpsc::Sender<(app::PasteTicket, Option<paste::Clipboard>)>,
     clipboard_cancel: &tokio_util::sync::CancellationToken,
     ui: &mut TermUi<'_>,
@@ -724,7 +777,19 @@ fn handle_terminal_input(
             return handle_key_event(key, app, replies, pasted, clipboard_cancel, ui);
         }
         TerminalInput::Event(TermEvent::FocusLost) => app.focus(false),
-        TerminalInput::Event(TermEvent::FocusGained) => app.focus(true),
+        TerminalInput::Event(TermEvent::FocusGained) => {
+            app.focus(true);
+            let now = Instant::now();
+            let due = last_color_query.is_none_or(|prev| {
+                now.saturating_duration_since(prev) >= FOCUS_COLOR_REFRESH_INTERVAL
+            });
+            if can_query_colors && due {
+                let _ = write!(ui.out, "\x1b]10;?\x1b\\\x1b]11;?\x1b\\");
+                let _ = ui.out.flush();
+                replies.expect_reply(now);
+                *last_color_query = Some(now);
+            }
+        }
         TerminalInput::Event(TermEvent::Paste(text)) => app.paste(&text),
         TerminalInput::Event(TermEvent::Mouse(event)) => app.mouse(event),
         TerminalInput::Event(TermEvent::Resize(columns, rows)) => {

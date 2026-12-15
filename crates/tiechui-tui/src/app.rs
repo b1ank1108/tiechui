@@ -3,6 +3,8 @@
 mod follow_control;
 mod key_dispatch;
 
+pub(crate) use key_dispatch::normalize_ctrl_key;
+
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -78,6 +80,24 @@ enum IndexState {
     Loading,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ComposerLayout {
+    top: usize,
+    len: usize,
+    indent: usize,
+    content_width: usize,
+    shell_stripped_first_row: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ComposerRect {
+    rows: std::ops::Range<usize>,
+    first_visible: usize,
+    indent: usize,
+    content_width: usize,
+    shell_stripped_first_row: bool,
+}
+
 pub struct PasteTicket {
     draft: Draft,
     revision: u64,
@@ -143,6 +163,8 @@ pub struct App {
     cwd: PathBuf,
     queue_hint: &'static str,
     composer: Composer,
+    composer_rect: Option<ComposerRect>,
+    composer_copy: Option<String>,
     focused: bool,
     refilled: bool,
     saved_refill: bool,
@@ -369,6 +391,8 @@ impl App {
             cwd: options.cwd.clone(),
             queue_hint: options.queue_hint.unwrap_or("alt+up"),
             composer: Composer::default(),
+            composer_rect: None,
+            composer_copy: None,
             focused: true,
             refilled: false,
             saved_refill: false,
@@ -745,6 +769,11 @@ impl App {
 
     pub fn resize(&mut self, width: usize, height: usize) {
         self.selection.clear();
+        self.composer.clear_selection();
+        self.composer_rect = None;
+        if let Some(side) = &mut self.side {
+            side.composer.clear_selection();
+        }
         self.follow.hide();
         if self.width != width.max(1) || self.height != height.max(1) {
             self.transcript.schedule_reflow(Instant::now());
@@ -2313,7 +2342,10 @@ impl App {
 
     pub fn take_copy(&mut self) -> Option<String> {
         self.sync_selection_surface();
-        self.selection.take_copy()
+        self.selection
+            .take_copy()
+            .or_else(|| self.composer_copy.take())
+            .or_else(|| self.side.as_mut().and_then(crate::btw::Panel::take_copy))
     }
 
     fn panel_surface(&self) -> Option<u64> {
@@ -2702,6 +2734,60 @@ impl App {
         }
     }
 
+    fn handle_composer_mouse(&mut self, event: crossterm::event::MouseEvent, now: Instant) -> bool {
+        use crossterm::event::{MouseButton, MouseEventKind};
+        if !self.fullscreen || self.has_bottom_modal() {
+            self.composer.end_selection_drag();
+            return false;
+        }
+        let Some(rect) = self.composer_rect.clone() else {
+            self.composer.end_selection_drag();
+            return false;
+        };
+        let row = usize::from(event.row);
+        let col = usize::from(event.column);
+        let row_offset = (row as isize - rect.rows.start as isize) + rect.first_visible as isize;
+        let mut content_col = col.saturating_sub(rect.indent);
+        if rect.shell_stripped_first_row && row_offset == 0 {
+            content_col = content_col.saturating_add(1);
+        }
+        match event.kind {
+            MouseEventKind::Down(MouseButton::Left)
+                if event.modifiers.is_empty() && rect.rows.contains(&row) =>
+            {
+                self.flush_paste_burst_immediately();
+                self.paste_burst.clear_window_after_non_char();
+                self.selection.clear();
+                self.follow.hide();
+                self.composer
+                    .mouse_down(rect.content_width, row_offset, content_col, now);
+                self.refresh_popups();
+                true
+            }
+            MouseEventKind::Drag(MouseButton::Left) if self.composer.is_dragging_selection() => {
+                self.composer
+                    .mouse_drag(rect.content_width, row_offset, content_col);
+                true
+            }
+            MouseEventKind::Up(MouseButton::Left) if self.composer.is_dragging_selection() => {
+                if let Some(text) =
+                    self.composer
+                        .mouse_up(rect.content_width, row_offset, content_col)
+                    && self.copy_on_select
+                {
+                    self.composer_copy = Some(text);
+                }
+                self.refresh_popups();
+                true
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.composer.clear_selection();
+                false
+            }
+            _ => false,
+        }
+    }
+
     fn mouse_doc(
         &mut self,
         event: crossterm::event::MouseEvent,
@@ -2710,6 +2796,9 @@ impl App {
     ) {
         use crate::selection::{DocSource, MouseAction};
         use crossterm::event::{MouseButton, MouseEventKind};
+        if source == DocSource::Main && self.handle_composer_mouse(event, now) {
+            return;
+        }
         if self.handle_follow_mouse(event, source) {
             return;
         }
@@ -2774,6 +2863,14 @@ impl App {
         event: crossterm::event::MouseEvent,
         now: Instant,
     ) -> bool {
+        if self.side_visible
+            && let Some(side) = &mut self.side
+            && side.handle_composer_mouse(event, now, self.copy_on_select)
+        {
+            self.selection.clear();
+            self.composer.reset_escape();
+            return true;
+        }
         if let Some(panel) = &mut self.context_panel
             && !panel.text_view()
         {
@@ -2831,6 +2928,10 @@ impl App {
         self.paste_generation += 1;
         if !focused {
             self.selection.clear();
+            self.composer.clear_selection();
+            if let Some(side) = &mut self.side {
+                side.composer.clear_selection();
+            }
             self.follow.hide();
         }
         self.focused = focused;
@@ -2859,6 +2960,7 @@ impl App {
         }
     }
     pub fn key_at(&mut self, key: KeyEvent, now: Instant) -> Exit {
+        let key = key_dispatch::normalize_ctrl_key(key);
         self.copy_hint = None;
         self.paste_generation += 1;
         if key.kind == KeyEventKind::Release
@@ -2870,7 +2972,7 @@ impl App {
         let escape_pending = self.composer.escape_pending();
         let modal = self.has_modal_overlay();
         self.sync_selection_surface();
-        let selecting = self.selection.active();
+        let selecting = self.selection.active() || self.composer.selection().is_some();
         let ready = self.escape_ready(modal, selecting);
         if key.code != KeyCode::Esc || !ready {
             self.composer.reset_escape();
@@ -3074,11 +3176,17 @@ impl App {
         self.help = false;
         self.notice = None;
         let text = paste::normalize(text);
-        if !self.composer.text().trim_start().starts_with('!')
-            && let Some((mime_type, data)) = paste::image(&text, &self.cwd)
-        {
-            self.composer.insert_image(mime_type, data);
-        } else if composer::should_collapse(&text) {
+        if !self.composer.text().trim_start().starts_with('!') {
+            let pasted_images = paste::images(&text, &self.cwd);
+            if !pasted_images.is_empty() {
+                for (mime_type, data) in pasted_images {
+                    self.composer.insert_image(mime_type, data);
+                }
+                self.refresh_popups();
+                return;
+            }
+        }
+        if composer::should_collapse(&text) {
             self.composer.insert_paste(&text);
         } else if !text.is_empty() {
             self.composer.insert(&text);
@@ -3388,8 +3496,10 @@ impl App {
     }
 
     pub fn live_at(&mut self, now: Instant) -> (Vec<Line<'static>>, Option<(usize, usize)>) {
+        self.composer_rect = None;
         let lines = self.transcript.live(now - self.epoch, now);
-        self.bottom(lines, now)
+        let (lines, cursor, _) = self.bottom(lines, now);
+        (lines, cursor)
     }
 
     pub fn fullscreen(&self) -> bool {
@@ -3447,7 +3557,7 @@ impl App {
         self.sync_selection_surface();
         self.transcript.discard_history();
         let now = Instant::now();
-        let (bottom, cursor) = self.bottom(Vec::new(), now);
+        let (bottom, cursor, composer_layout) = self.bottom(Vec::new(), now);
         let modal_bottom = self.has_bottom_modal();
         let limit = if modal_bottom {
             self.height
@@ -3458,6 +3568,18 @@ impl App {
         let bottom = &bottom[skip..];
         let available = self.height.saturating_sub(bottom.len());
         self.main_body_height = available;
+        self.composer_rect = composer_layout.and_then(|layout| {
+            let vis_start = layout.top.max(skip);
+            let vis_end = (layout.top + layout.len).max(skip);
+            (vis_start < vis_end).then(|| ComposerRect {
+                rows: (available + vis_start - skip)..(available + vis_end - skip),
+                first_visible: vis_start - layout.top,
+                indent: layout.indent,
+                content_width: layout.content_width,
+                shell_stripped_first_row: layout.shell_stripped_first_row
+                    && vis_start == layout.top,
+            })
+        });
         let mut frame = self.main_body(available, now);
         frame.truncate(available);
         frame.resize(available, Line::default());
@@ -3526,7 +3648,11 @@ impl App {
         &mut self,
         mut lines: Vec<Line<'static>>,
         now: Instant,
-    ) -> (Vec<Line<'static>>, Option<(usize, usize)>) {
+    ) -> (
+        Vec<Line<'static>>,
+        Option<(usize, usize)>,
+        Option<ComposerLayout>,
+    ) {
         if let Some(side) = &self.side {
             lines.push(Line::from(Span::styled(
                 if side.view.busy {
@@ -3585,19 +3711,19 @@ impl App {
                 self.width,
                 &self.theme,
             ));
-            return (lines, None);
+            return (lines, None, None);
         }
         if let Some((_, _, prompt)) = &mut self.prompt {
             let top = lines.len();
             let (rows, cursor) = prompt.render(self.width, self.height, &self.theme);
             lines.extend(rows);
-            return (lines, cursor.map(|(row, column)| (top + row, column)));
+            return (lines, cursor.map(|(row, column)| (top + row, column)), None);
         }
         if let Some(select) = &self.select {
             let top = lines.len();
             let (rows, cursor) = select.render(self.width, self.height, &self.theme);
             lines.extend(rows);
-            return (lines, cursor.map(|(row, column)| (top + row, column)));
+            return (lines, cursor.map(|(row, column)| (top + row, column)), None);
         }
         if let Some(mut picker) = self.picker.take() {
             let top = lines.len();
@@ -3606,7 +3732,7 @@ impl App {
                 picker.render(&self.snapshot(), self.width, self.height, &self.theme);
             lines.extend(rows);
             self.picker = Some(picker);
-            return (lines, Some((top + row, column)));
+            return (lines, Some((top + row, column)), None);
         }
         let shell = self.composer.text().trim_start().starts_with('!');
         let marker = if shell {
@@ -3614,9 +3740,12 @@ impl App {
         } else {
             Span::styled(MARKER, Style::default().add_modifier(Modifier::BOLD))
         };
+        let indent = wrap::width(MARKER);
+        let content_width = self.width.saturating_sub(indent).max(1);
         let element = self.theme.accent;
         let rows = self.composer_rows();
         let mut rendered = self.composer.render(self.width, rows, marker, element);
+        let mut shell_stripped_first_row = false;
         // A leading `!` becomes the marker itself.
         if shell
             && rendered.above == 0
@@ -3624,7 +3753,7 @@ impl App {
             && let Some(rest) = text.content.strip_prefix('!')
         {
             text.content = rest.to_owned().into();
-            let indent = wrap::width(MARKER);
+            shell_stripped_first_row = true;
             if rendered.cursor.0 == 0 {
                 rendered.cursor.1 = rendered.cursor.1.saturating_sub(1);
                 if rendered.cursor.1 < indent {
@@ -3632,6 +3761,7 @@ impl App {
                 }
             }
         }
+        let rendered_len = rendered.lines.len();
         let budget = (self.height * 2 / 3).max(8).min(self.height);
         let footer = 3
             + usize::from(self.has_activity_row())
@@ -3698,7 +3828,17 @@ impl App {
             ));
         }
         let (row, column) = rendered.cursor;
-        (lines, Some((top + row, column)))
+        (
+            lines,
+            Some((top + row, column)),
+            Some(ComposerLayout {
+                top,
+                len: rendered_len,
+                indent,
+                content_width,
+                shell_stripped_first_row,
+            }),
+        )
     }
 
     fn popup_hints(&self) -> Option<&'static [(&'static str, &'static str)]> {
@@ -3731,6 +3871,7 @@ impl App {
                     .trim_start()
                     .strip_prefix('/')
                     .unwrap_or_default(),
+                self.session.model.as_ref(),
                 self.width,
                 menu_height,
                 &self.theme,

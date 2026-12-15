@@ -521,3 +521,57 @@ fn side_panel_model_command_rejected_while_busy() {
     assert!(screen.contains("Stop the side reply before changing its model."));
     assert!(screen.contains("/model fixture/beta"));
 }
+
+#[test]
+fn side_panel_composer_mouse_selection_deletes_in_one_shot() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    use std::time::Instant;
+
+    let mut panel = Panel::new(view());
+    panel.paste("alpha beta gamma");
+    let lines = render(&mut panel, 80, 24, false);
+    let rows = plain(&lines);
+    let row = rows
+        .lines()
+        .position(|l| l.contains("alpha beta gamma"))
+        .unwrap() as u16;
+    let line = rows.lines().nth(usize::from(row)).unwrap();
+    let start_col = tiechui_tui::wrap::width(&line[..line.find("beta").unwrap()]) as u16;
+    let end_col = start_col + 4;
+    let now = Instant::now();
+
+    assert!(panel.handle_composer_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: start_col,
+            row,
+            modifiers: KeyModifiers::NONE,
+        },
+        now,
+        true,
+    ));
+    assert!(panel.handle_composer_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: end_col,
+            row,
+            modifiers: KeyModifiers::NONE,
+        },
+        now,
+        true,
+    ));
+    assert!(panel.handle_composer_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: end_col,
+            row,
+            modifiers: KeyModifiers::NONE,
+        },
+        now,
+        true,
+    ));
+    assert_eq!(panel.take_copy().as_deref(), Some("beta"));
+    key(&mut panel, KeyCode::Backspace, KeyModifiers::NONE);
+    let after = plain(&render(&mut panel, 80, 24, false));
+    assert!(after.contains("alpha  gamma"), "{after}");
+}

@@ -221,6 +221,53 @@ fn is_ctrl_b(key: KeyEvent) -> bool {
         && !key.modifiers.contains(KeyModifiers::ALT)
 }
 
+/// Maps Ctrl+C / Ctrl+D sent as raw control chars or under common non-ASCII keyboard layouts
+/// (e.g. Cyrillic `с`/`в`, Greek `ψ`/`δ`, Hebrew `ב`/`ג`, Arabic `ؤ`/`ي`, Hangul `ㅊ`/`ㅇ`)
+/// back to ASCII `'c'` / `'d'` with `CONTROL`.
+pub(crate) fn normalize_ctrl_key(mut key: KeyEvent) -> KeyEvent {
+    match key.code {
+        KeyCode::Char('\x03')
+            if !key
+                .modifiers
+                .intersects(KeyModifiers::ALT | KeyModifiers::SUPER) =>
+        {
+            key.code = KeyCode::Char('c');
+            key.modifiers |= KeyModifiers::CONTROL;
+        }
+        KeyCode::Char('\x04')
+            if !key
+                .modifiers
+                .intersects(KeyModifiers::ALT | KeyModifiers::SUPER) =>
+        {
+            key.code = KeyCode::Char('d');
+            key.modifiers |= KeyModifiers::CONTROL;
+        }
+        KeyCode::Char(ch)
+            if key.modifiers.contains(KeyModifiers::CONTROL)
+                && !key
+                    .modifiers
+                    .intersects(KeyModifiers::ALT | KeyModifiers::SUPER) =>
+        {
+            let mapped = match ch {
+                // Russian / Ukrainian / Belarusian / Bulgarian / Macedonian (QWERTY physical C)
+                'с' | 'С' | 'ψ' | 'Ψ' | 'ב' | 'ؤ' | 'ز' | 'ც' | 'ց' | 'ㅊ' | 'แ' => {
+                    Some('c')
+                }
+                // QWERTY physical D
+                'в' | 'В' | 'δ' | 'Δ' | 'ג' | 'ي' | 'ی' | 'დ' | 'դ' | 'ㅇ' | 'ก' => {
+                    Some('d')
+                }
+                _ => None,
+            };
+            if let Some(ascii) = mapped {
+                key.code = KeyCode::Char(ascii);
+            }
+        }
+        _ => {}
+    }
+    key
+}
+
 fn is_plain_text_modifiers(modifiers: KeyModifiers) -> bool {
     !modifiers.intersects(
         KeyModifiers::CONTROL
@@ -379,6 +426,9 @@ impl App {
         if let Some(rule) = self.active_panel_rule() {
             self.flush_and_clear_paste_burst();
             return (rule.dispatch)(self, key, now);
+        }
+        if self.handle_composer_selection_key(key) {
+            return Exit::Running;
         }
         if let KeyRoute::Handled(exit) =
             self.try_viewport_or_panel_shortcut(key, escape_pending, now)
@@ -589,6 +639,34 @@ impl App {
             }
         }
         Exit::Running
+    }
+
+    fn handle_composer_selection_key(&mut self, key: KeyEvent) -> bool {
+        if self.composer.selection().is_none() {
+            return false;
+        }
+        if key.code == KeyCode::Esc {
+            self.composer.clear_selection();
+            return true;
+        }
+        let copy = matches!(key.code, KeyCode::Char('c' | 'C'))
+            && key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER)
+            && !key.modifiers.contains(KeyModifiers::ALT);
+        if copy {
+            if let Some(text) = self
+                .composer
+                .selected_text()
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned)
+            {
+                self.composer_copy = Some(text);
+            }
+            self.composer.clear_selection();
+            return true;
+        }
+        false
     }
 
     fn flush_and_clear_paste_burst(&mut self) {

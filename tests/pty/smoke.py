@@ -2503,7 +2503,66 @@ def project_agent_confirm(f):
     s.exit()
 
 
+def composer_mouse_selection(f):
+    s = f.start()
+    s.wait("›")
+    s.draft("hello world!")
+    s.wait("› hello world!")
+    s.pump(0.1)
+
+    def find_composer_token(token):
+        row, line = next(
+            (r, "".join(cells))
+            for r, cells in enumerate(s.screen.cells)
+            if "›" in "".join(cells) and token in "".join(cells)
+        )
+        return row, line.index(token)
+
+    def drag_select(token):
+        row, col = find_composer_token(token)
+        start = len(s.raw)
+        s.send(f"\x1b[<0;{col + 1};{row + 1}M")
+        s.pump(0.08)
+        s.send(f"\x1b[<32;{col + 1 + len(token)};{row + 1}M")
+        s.pump(0.08)
+        s.send(f"\x1b[<0;{col + 1 + len(token)};{row + 1}m")
+        s.pump(0.12)
+        return start
+
+    # 1. Mouse-drag "world" and press Backspace once -> deletes all 5 chars in one shot.
+    start = drag_select("world")
+    s.check(copied_texts(s, start) == ["world"], "Composer drag did not copy selected text")
+    s.send("\x7f")
+    s.wait("› hello !", absent="› hello world!")
+
+    # 2. Single Ctrl+- restores "world".
+    s.send("\x1f")
+    s.wait("› hello world!")
+
+    # 3. Mouse-drag "hello" and press Delete once -> deletes all 5 chars in one shot.
+    start = drag_select("hello")
+    s.check(copied_texts(s, start) == ["hello"], "Composer drag did not copy 'hello'")
+    s.send("\x1b[3~")
+    s.wait("›  world!", absent="› hello world!")
+
+    # 4. Undo, drag "world", and type replacement text.
+    s.send("\x1f")
+    s.wait("› hello world!")
+    drag_select("world")
+    s.send("tiechui")
+    s.wait("› hello tiechui!")
+
+    # 5. Clear draft and verify /model slash menu shows the active model name.
+    s.send("\x03")
+    s.wait("›", absent="tiechui")
+    s.draft("/mod")
+    s.wait("alpha · Switch the model")
+    s.send("\x03")
+    s.exit()
+
+
 CASES = {
+    "composer-mouse-selection": (composer_mouse_selection, lambda: []),
     "fullscreen": (fullscreen, lambda: [Reply("\n".join("FULL_ROW_%02d" % n for n in range(70)) + "\nFULL_HOLD", hold=True, tail=" FULL_DONE")]),
     "inline": (inline, lambda: [Reply("INLINE_DONE")]),
     "composer-resources": (composer_resources, lambda: [Reply("RESOURCES_DONE")]),

@@ -70,17 +70,41 @@ ObjC.import("ImageIO");
       }
     }
   }
-  var fileUrl = pb.stringForType("public.file-url");
-  if (fileUrl && !fileUrl.isNil()) {
+  var resolveFileUrl = function(fileUrl) {
+    if (!fileUrl || fileUrl.isNil()) return null;
     var url = $.NSURL.URLWithString(fileUrl);
     if (url && !url.isNil() && Boolean(url.isFileURL)) {
       var resolved = url.filePathURL;
       var path = (resolved && !resolved.isNil()) ? resolved.path : url.path;
       if (path && !path.isNil()) {
-        writeStr("TEXT\n" + ObjC.unwrap(path));
-        return;
+        return ObjC.unwrap(path);
       }
     }
+    return null;
+  };
+  var filePaths = [];
+  var pbItems = pb.pasteboardItems;
+  if (pbItems && !pbItems.isNil()) {
+    var count = Number(pbItems.count);
+    for (var j = 0; j < count; j++) {
+      var item = pbItems.objectAtIndex(j);
+      if (item && !item.isNil()) {
+        var resolvedPath = resolveFileUrl(item.stringForType("public.file-url"));
+        if (resolvedPath) {
+          filePaths.push(resolvedPath);
+        }
+      }
+    }
+  }
+  if (filePaths.length === 0) {
+    var singlePath = resolveFileUrl(pb.stringForType("public.file-url"));
+    if (singlePath) {
+      filePaths.push(singlePath);
+    }
+  }
+  if (filePaths.length > 0) {
+    writeStr("TEXT\n" + filePaths.join("\n"));
+    return;
   }
   var tiff = pb.dataForType("public.tiff");
   if (tiff && !tiff.isNil()) {
@@ -167,12 +191,132 @@ fn path(text: &str, cwd: &Path) -> Option<PathBuf> {
 }
 
 /// Reads a pasted image path into `(mime type, base64)`; anything else stays text.
-pub fn image(text: &str, cwd: &Path) -> Option<(String, String)> {
+#[cfg(test)]
+fn image(text: &str, cwd: &Path) -> Option<(String, String)> {
     let options = ProcessOptions {
         wait_timeout: Some(SYNC_PASTE_GATE_TIMEOUT),
         ..ProcessOptions::default()
     };
     image_with_options(text, cwd, options)
+}
+
+/// Splits a single pasted line into path tokens, honoring quotes and backslash escapes while
+/// keeping mid-token apostrophes (such as `Alice's shot.png`) literal.
+fn split_path_tokens(line: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) if c == q => {
+                quote = None;
+            }
+            Some('"') if c == '\\' => {
+                if let Some(next) = chars.next() {
+                    current.push(next);
+                }
+            }
+            Some(_) => current.push(c),
+            None => match c {
+                c if c.is_whitespace() => {
+                    if in_token {
+                        tokens.push(std::mem::take(&mut current));
+                        in_token = false;
+                    }
+                }
+                '"' | '\'' if !in_token => {
+                    quote = Some(c);
+                    in_token = true;
+                }
+                '\\' => {
+                    in_token = true;
+                    if let Some(next) = chars.next() {
+                        current.push(next);
+                    }
+                }
+                _ => {
+                    in_token = true;
+                    current.push(c);
+                }
+            },
+        }
+    }
+    if in_token && quote.is_none() {
+        tokens.push(current);
+    } else if quote.is_some() {
+        return Vec::new();
+    }
+    tokens
+}
+
+fn resolve_raw_path(raw: &str, cwd: &Path) -> Option<PathBuf> {
+    if raw.is_empty() {
+        return None;
+    }
+    if raw.starts_with("file://") {
+        return url::Url::parse(raw).ok()?.to_file_path().ok();
+    }
+    Some(match raw.strip_prefix("~/") {
+        Some(rest) => tiechui_config::user_home()?.join(rest),
+        None => cwd.join(raw),
+    })
+}
+
+/// Reads one or more pasted image paths (newline-separated from Finder/file managers or
+/// whitespace-separated terminal drops) in order; returns empty unless every entry is a valid image.
+pub fn images(text: &str, cwd: &Path) -> Vec<(String, String)> {
+    let options = ProcessOptions {
+        wait_timeout: Some(SYNC_PASTE_GATE_TIMEOUT),
+        ..ProcessOptions::default()
+    };
+    images_with_options(text, cwd, options)
+}
+
+fn images_with_options(
+    text: &str,
+    cwd: &Path,
+    options: ProcessOptions<'_>,
+) -> Vec<(String, String)> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if let Some(single) = image_with_options(trimmed, cwd, options) {
+        return vec![single];
+    }
+    let paths: Vec<PathBuf> = if trimmed.contains('\n') {
+        let mut out = Vec::new();
+        for line in trimmed.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            let Some(p) = path(line, cwd) else {
+                return Vec::new();
+            };
+            out.push(p);
+        }
+        out
+    } else {
+        let tokens = split_path_tokens(trimmed);
+        if tokens.len() < 2 {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for token in tokens {
+            let Some(p) = resolve_raw_path(&token, cwd) else {
+                return Vec::new();
+            };
+            out.push(p);
+        }
+        out
+    };
+    let mut decoded = Vec::with_capacity(paths.len());
+    for p in &paths {
+        let Some(img) = image_file_with_options(p, options) else {
+            return Vec::new();
+        };
+        decoded.push(img);
+    }
+    decoded
 }
 
 fn image_with_options(
@@ -181,12 +325,16 @@ fn image_with_options(
     options: ProcessOptions<'_>,
 ) -> Option<(String, String)> {
     let path = path(text, cwd)?;
-    let metadata = std::fs::metadata(&path).ok()?;
+    image_file_with_options(&path, options)
+}
+
+fn image_file_with_options(path: &Path, options: ProcessOptions<'_>) -> Option<(String, String)> {
+    let metadata = std::fs::metadata(path).ok()?;
     if !metadata.is_file() || metadata.len() > RAW_IMAGE_LIMIT {
         return None;
     }
     use std::io::Read;
-    let mut file = std::fs::File::open(&path).ok()?;
+    let mut file = std::fs::File::open(path).ok()?;
     let mut prefix = [0u8; MAGIC_SNIFF_BYTES];
     let mut prefix_len = 0usize;
     while prefix_len < prefix.len() {
@@ -892,5 +1040,65 @@ var stubPb = {{
         tokio::time::sleep(Duration::from_millis(20)).await;
         cancel_trigger.cancel();
         assert_eq!(t3.await.unwrap(), None);
+    }
+
+    #[test]
+    fn multi_image_paths_split_preserving_apostrophes_and_newlines() {
+        let dir = tempfile::tempdir().unwrap();
+        let png = png_1x1_bytes();
+        let first = dir.path().join("Alice's_shot.png");
+        let second = dir.path().join("shot 2.png");
+        std::fs::write(&first, &png).unwrap();
+        std::fs::write(&second, &png).unwrap();
+
+        // Space-separated terminal drop with unquoted mid-word apostrophe and quoted space path.
+        let line = format!("{} '{}'", first.display(), second.display());
+        let found = images(&line, dir.path());
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0], ("image/png".into(), PNG_1X1_B64.into()));
+        assert_eq!(found[1], ("image/png".into(), PNG_1X1_B64.into()));
+
+        // Newline-separated list (as emitted by macOS multi-file NSPasteboard).
+        let multi = format!("{}\n{}", first.display(), second.display());
+        assert_eq!(images(&multi, dir.path()).len(), 2);
+
+        // Mixed prose + path must stay text rather than silently dropping words.
+        let prose = format!("look at {} please", first.display());
+        assert!(images(&prose, dir.path()).is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_jxa_probe_collects_multiple_pasteboard_file_urls() {
+        let probe_body = MACOS_CLIPBOARD_SCRIPT
+            .replacen("$.NSPasteboard.generalPasteboard", "testPb", 1)
+            .replace("ObjC.import(\"AppKit\");", "")
+            .replace("ObjC.import(\"Foundation\");", "")
+            .replace("ObjC.import(\"ImageIO\");", "");
+        let harness = format!(
+            r#"ObjC.import("AppKit");
+ObjC.import("Foundation");
+ObjC.import("ImageIO");
+var testPb = $.NSPasteboard.pasteboardWithUniqueName;
+try {{
+  testPb.clearContents;
+  var u1 = $.NSURL.fileURLWithPath("/tmp/first shot.png");
+  var u2 = $.NSURL.fileURLWithPath("/tmp/Alice's second.png");
+  testPb.writeObjects($([u1, u2]));
+  {probe_body}
+}} finally {{
+  testPb.releaseGlobally;
+}}"#
+        );
+        let cancel = CancellationToken::new();
+        let raw = output("osascript", &["-l", "JavaScript", "-e", &harness], &cancel)
+            .await
+            .unwrap();
+        assert_eq!(
+            parse_macos_clipboard(raw, cancel).await,
+            Some(Clipboard::Text(
+                "/tmp/first shot.png\n/tmp/Alice's second.png".into()
+            ))
+        );
     }
 }

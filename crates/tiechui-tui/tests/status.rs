@@ -577,6 +577,67 @@ async fn git_runs_only_what_the_selection_needs() {
     .await;
     assert_eq!(clean.changes.as_deref(), Some("No changes"));
     assert_eq!(clean.branch, None);
+
+    // Requesting both project and branch combines them into a single `rev-parse` call.
+    calls.borrow_mut().clear();
+    let both = GitFields {
+        project: true,
+        branch: true,
+        changes: false,
+    };
+    let git = status::collect(both, |args: Vec<String>| {
+        calls.borrow_mut().push(args.join(" "));
+        async move {
+            match args.as_slice() {
+                [a, b, c, d]
+                    if a == "rev-parse"
+                        && b == "--show-toplevel"
+                        && c == "--abbrev-ref"
+                        && d == "HEAD" =>
+                {
+                    Some("/parent/project\nfeature/combined".into())
+                }
+                _ => None,
+            }
+        }
+    })
+    .await;
+    assert_eq!(git.project.as_deref(), Some("project"));
+    assert_eq!(git.branch.as_deref(), Some("feature/combined"));
+    assert_eq!(
+        *calls.borrow(),
+        ["rev-parse --show-toplevel --abbrev-ref HEAD"]
+    );
+
+    // Unborn HEAD fallback: combined rev-parse fails, so it falls back to toplevel + symbolic-ref.
+    calls.borrow_mut().clear();
+    let unborn = status::collect(both, |args: Vec<String>| {
+        calls.borrow_mut().push(args.join(" "));
+        async move {
+            match args.as_slice() {
+                [a, b] if a == "rev-parse" && b == "--show-toplevel" => {
+                    Some("/parent/new-repo".into())
+                }
+                [a, b, c, d]
+                    if a == "symbolic-ref" && b == "--quiet" && c == "--short" && d == "HEAD" =>
+                {
+                    Some("main".into())
+                }
+                _ => None,
+            }
+        }
+    })
+    .await;
+    assert_eq!(unborn.project.as_deref(), Some("new-repo"));
+    assert_eq!(unborn.branch.as_deref(), Some("main"));
+    assert_eq!(
+        *calls.borrow(),
+        [
+            "rev-parse --show-toplevel --abbrev-ref HEAD",
+            "rev-parse --show-toplevel",
+            "symbolic-ref --quiet --short HEAD",
+        ]
+    );
 }
 
 fn event(kind: EventKind) -> Event {

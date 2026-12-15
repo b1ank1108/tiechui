@@ -4073,3 +4073,222 @@ fn resume_picker_narrow_stacked_header_clicks_scope_sort_and_rows() {
         Some((Target::Resume("/sessions/b2.jsonl".into()), SessionEpoch(1)))
     );
 }
+
+#[test]
+fn composer_mouse_selection_deletes_copies_and_clears_cleanly_in_app() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    use ratatui_core::style::Modifier;
+
+    let mut app = ready(80);
+    app.resize(80, 20);
+    typed(&mut app, "hello world!");
+    let (frame, _) = app.main_frame();
+    let composer_row = frame
+        .iter()
+        .position(|l| text(std::slice::from_ref(l))[0].contains("› hello world!"))
+        .unwrap() as u16;
+    let line = text(std::slice::from_ref(&frame[usize::from(composer_row)]))[0].clone();
+    let byte_offset = line.find("world").unwrap();
+    let start_col = tiechui_tui::wrap::width(&line[..byte_offset]) as u16;
+    let end_col = start_col + 5;
+
+    let t0 = Instant::now();
+    app.mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: start_col,
+            row: composer_row,
+            modifiers: KeyModifiers::NONE,
+        },
+        t0,
+    );
+    app.mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: end_col,
+            row: composer_row,
+            modifiers: KeyModifiers::NONE,
+        },
+        t0,
+    );
+    app.mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: end_col,
+            row: composer_row,
+            modifiers: KeyModifiers::NONE,
+        },
+        t0,
+    );
+
+    // Auto-copied on release while keeping the selection highlighted in the composer.
+    assert_eq!(app.take_copy().as_deref(), Some("world"));
+    let (selected_frame, _) = app.main_frame();
+    let reversed: String = selected_frame[usize::from(composer_row)]
+        .spans
+        .iter()
+        .filter(|s| s.style.add_modifier.contains(Modifier::REVERSED))
+        .map(|s| s.content.as_ref())
+        .collect();
+    assert_eq!(reversed, "world");
+
+    // Ctrl+C copies the selection and clears highlight without clearing the draft.
+    assert_eq!(
+        app.key(with(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+        Exit::Running
+    );
+    assert_eq!(app.take_copy().as_deref(), Some("world"));
+    assert!(
+        text(&app.main_frame().0)
+            .join("\n")
+            .contains("› hello world!")
+    );
+
+    // Re-select via double-click and press Backspace to delete the entire word in one shot.
+    app.mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: start_col + 1,
+            row: composer_row,
+            modifiers: KeyModifiers::NONE,
+        },
+        t0 + Duration::from_secs(1),
+    );
+    app.mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: start_col + 1,
+            row: composer_row,
+            modifiers: KeyModifiers::NONE,
+        },
+        t0 + Duration::from_secs(1),
+    );
+    app.mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: start_col + 1,
+            row: composer_row,
+            modifiers: KeyModifiers::NONE,
+        },
+        t0 + Duration::from_millis(1100),
+    );
+    app.mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: start_col + 1,
+            row: composer_row,
+            modifiers: KeyModifiers::NONE,
+        },
+        t0 + Duration::from_millis(1100),
+    );
+    assert_eq!(app.take_copy().as_deref(), Some("world"));
+    app.key(key(KeyCode::Backspace));
+    assert!(text(&app.main_frame().0).join("\n").contains("› hello !"));
+
+    // Undo restores "world", then Esc clears selection without discarding draft.
+    app.key(with(KeyCode::Char('-'), KeyModifiers::CONTROL));
+    assert!(
+        text(&app.main_frame().0)
+            .join("\n")
+            .contains("› hello world!")
+    );
+    app.mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: start_col,
+            row: composer_row,
+            modifiers: KeyModifiers::NONE,
+        },
+        t0 + Duration::from_secs(2),
+    );
+    app.mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: end_col,
+            row: composer_row,
+            modifiers: KeyModifiers::NONE,
+        },
+        t0 + Duration::from_secs(2),
+    );
+    app.mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: end_col,
+            row: composer_row,
+            modifiers: KeyModifiers::NONE,
+        },
+        t0 + Duration::from_secs(2),
+    );
+    let _ = app.take_copy();
+    app.key(key(KeyCode::Esc));
+    let (after_esc, _) = app.main_frame();
+    assert!(
+        after_esc[usize::from(composer_row)]
+            .spans
+            .iter()
+            .all(|s| !s.style.add_modifier.contains(Modifier::REVERSED))
+    );
+    assert!(text(&after_esc).join("\n").contains("› hello world!"));
+}
+
+#[test]
+fn non_ascii_ctrl_c_and_ctrl_d_clear_draft_and_quit() {
+    let mut app = ready(80);
+    typed(&mut app, "draft");
+    // Russian layout Ctrl+C ('с') clears non-empty draft.
+    assert_eq!(
+        app.key(with(KeyCode::Char('с'), KeyModifiers::CONTROL)),
+        Exit::Running
+    );
+    assert!(!text(&app.live().0).join("\n").contains("draft"));
+    // Russian layout Ctrl+D ('в') quits on empty draft.
+    assert_eq!(
+        app.key(with(KeyCode::Char('в'), KeyModifiers::CONTROL)),
+        Exit::Quit
+    );
+}
+
+#[test]
+fn slash_model_menu_displays_active_model_and_multi_image_paste_attaches_all() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let mut app = ready(80);
+    app.event(event(EventKind::SessionUpdated {
+        model: ModelInfo {
+            provider: "openai".into(),
+            id: "gpt-6.3-astra".into(),
+            context_window: 200_000,
+            reasoning: true,
+            thinking_levels: vec![ThinkingLevel::Off, ThinkingLevel::High],
+        },
+        thinking: ThinkingLevel::High,
+        context: None,
+        total: TokenUsage::default(),
+    }));
+    typed(&mut app, "/mod");
+    let frame = text(&app.live().0).join("\n");
+    assert!(
+        frame.contains("gpt-6.3-astra · Switch the model"),
+        "{frame}"
+    );
+    app.key(with(KeyCode::Char('c'), KeyModifiers::CONTROL));
+
+    let dir = tempfile::tempdir().unwrap();
+    let png = STANDARD
+        .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==")
+        .unwrap();
+    let p1 = dir.path().join("Alice's first.png");
+    let p2 = dir.path().join("second.png");
+    std::fs::write(&p1, &png).unwrap();
+    std::fs::write(&p2, &png).unwrap();
+    app.paste(&format!("{}\n{}", p1.display(), p2.display()));
+    app.key(key(KeyCode::Enter));
+    let submitted = ops(&mut app);
+    let Some(Op::UserInput { content, .. }) = submitted.last() else {
+        panic!("expected UserInput, got {submitted:?}");
+    };
+    let images = content
+        .iter()
+        .filter(|part| matches!(part, InputContent::Image { .. }))
+        .count();
+    assert_eq!(images, 2, "{content:?}");
+}
