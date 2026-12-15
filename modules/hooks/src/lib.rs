@@ -197,7 +197,52 @@ impl Command for ListCommand {
     }
 }
 
+fn canonical_tool_name(name: &str) -> &str {
+    if matches!(name, "bash" | "exec_command") {
+        "Bash"
+    } else {
+        name
+    }
+}
+
 impl Runtime {
+    fn matches_hook(
+        hook: &Hook,
+        event: Event,
+        matcher: Option<&str>,
+        canonical: Option<&str>,
+    ) -> bool {
+        hook.enabled
+            && hook.event == event
+            && (hook.matches(matcher)
+                || canonical.is_some_and(|name| hook.matches(Some(name)))
+                || matcher.is_some_and(|name| {
+                    aliases(name).iter().any(|alias| hook.matches(Some(alias)))
+                }))
+    }
+
+    fn has_matching_hook(
+        &self,
+        event: Event,
+        matcher: Option<&str>,
+        canonical: Option<&str>,
+    ) -> bool {
+        self.hooks
+            .iter()
+            .any(|hook| Self::matches_hook(hook, event, matcher, canonical))
+    }
+
+    fn drain_finished_tasks(&self, result: &mut Outcome) -> Result<(), ToolError> {
+        let mut tasks = self
+            .tasks
+            .lock()
+            .map_err(|_| ToolError("Hook task state unavailable".into()))?;
+        while let Some(Ok(outcome)) = tasks.try_join_next() {
+            merge(result, outcome);
+        }
+        Ok(())
+    }
+
     async fn dispatch(
         &self,
         event: Event,
@@ -207,22 +252,22 @@ impl Runtime {
         cancel: CancellationToken,
     ) -> Result<Outcome, ToolError> {
         check(&cancel)?;
-        input["hook_event_name"] = json!(event.wire());
         let canonical = input["tool_name"].as_str().map(str::to_owned);
+        if !self.has_matching_hook(event, matcher, canonical.as_deref()) {
+            let mut result = Outcome::default();
+            self.drain_finished_tasks(&mut result)?;
+            return Ok(result);
+        }
+        input["hook_event_name"] = json!(event.wire());
         let input = serde_json::to_string(&input).map_err(|e| ToolError(e.to_string()))?;
         let mut pending = FuturesUnordered::new();
         let mut result = Outcome::default();
-        for (index, hook) in self.hooks.iter().enumerate().filter(|(_, hook)| {
-            hook.enabled
-                && hook.event == event
-                && (hook.matches(matcher)
-                    || canonical
-                        .as_deref()
-                        .is_some_and(|name| hook.matches(Some(name)))
-                    || matcher.is_some_and(|name| {
-                        aliases(name).iter().any(|alias| hook.matches(Some(alias)))
-                    }))
-        }) {
+        for (index, hook) in self
+            .hooks
+            .iter()
+            .enumerate()
+            .filter(|(_, hook)| Self::matches_hook(hook, event, matcher, canonical.as_deref()))
+        {
             if hook.asynchronous {
                 let hook = hook.clone();
                 let input = input.clone();
@@ -268,13 +313,7 @@ impl Runtime {
         }
         result.updated_input = updated;
         check(&cancel)?;
-        let mut tasks = self
-            .tasks
-            .lock()
-            .map_err(|_| ToolError("Hook task state unavailable".into()))?;
-        while let Some(Ok(outcome)) = tasks.try_join_next() {
-            merge(&mut result, outcome);
-        }
+        self.drain_finished_tasks(&mut result)?;
         if result.block.is_some() {
             result.updated_input = None;
         }
@@ -305,11 +344,7 @@ impl Runtime {
         input["session_id"] = json!(ctx.scope.thread_id.0);
         input["turn_id"] = json!(ctx.scope.turn_id.0);
         input["cwd"] = json!(ctx.cwd);
-        input["tool_name"] = json!(if matches!(call.name.as_str(), "bash" | "exec_command") {
-            "Bash"
-        } else {
-            &call.name
-        });
+        input["tool_name"] = json!(canonical_tool_name(&call.name));
         input["tool_input"] = call.arguments.clone();
         Ok(input)
     }
@@ -419,6 +454,11 @@ fn audit(ctx: &ToolContext, event: Event, outcome: &Outcome) -> Result<(), ToolE
 #[async_trait]
 impl ToolInterceptor for Runtime {
     async fn before(&self, call: &ToolCall, ctx: ToolContext) -> Result<BeforeToolCall, ToolError> {
+        let canonical = canonical_tool_name(&call.name);
+        if !self.has_matching_hook(Event::PreToolUse, Some(&call.name), Some(canonical)) {
+            check(&ctx.cancel)?;
+            return Ok(BeforeToolCall::Allow);
+        }
         let mut input = self.tool_input(call, &ctx)?;
         input["tool_use_id"] = json!(call.id);
         let outcome = self
@@ -455,6 +495,11 @@ impl ToolInterceptor for Runtime {
         ctx: ToolContext,
     ) -> Result<Option<ToolOutput>, ToolError> {
         if output.is_error {
+            return Ok(None);
+        }
+        let canonical = canonical_tool_name(&call.name);
+        if !self.has_matching_hook(Event::PostToolUse, Some(&call.name), Some(canonical)) {
+            check(&ctx.cancel)?;
             return Ok(None);
         }
         let mut input = self.tool_input(call, &ctx)?;
@@ -501,6 +546,11 @@ impl ApprovalInterceptor for Runtime {
         call: &ToolCall,
         ctx: ToolContext,
     ) -> Result<Option<ApprovalVerdict>, ToolError> {
+        let canonical = canonical_tool_name(&call.name);
+        if !self.has_matching_hook(Event::PermissionRequest, Some(&call.name), Some(canonical)) {
+            check(&ctx.cancel)?;
+            return Ok(None);
+        }
         let input = self.tool_input(call, &ctx)?;
         let outcome = self
             .dispatch(
@@ -546,46 +596,61 @@ impl LifecycleInterceptor for Runtime {
             return self.drain_before_request(&ctx.turn_id);
         }
         self.update_pending_for_event(event, &ctx.turn_id)?;
-        let mut input = self.input(ctx);
-        let (event, matcher) = match event {
+        let (hook_event, matcher) = match event {
             LifecycleEvent::BeforeRequest | LifecycleEvent::BeforeSideRequest => {
                 unreachable!("handled above")
             }
-            LifecycleEvent::SessionStart { resumed } => {
-                input.as_object_mut().map(|map| map.remove("turn_id"));
-                let source = if *resumed { "resume" } else { "startup" };
-                input["source"] = json!(source);
-                (Event::SessionStart, Some(source))
-            }
-            LifecycleEvent::UserInput { content } => {
-                input["prompt"] = json!(prompt_text(content));
-                (Event::UserPromptSubmit, None)
-            }
-            LifecycleEvent::BeforeCompaction { automatic } => {
-                input
-                    .as_object_mut()
-                    .map(|map| map.remove("permission_mode"));
-                let trigger = if *automatic { "auto" } else { "manual" };
-                input["trigger"] = json!(trigger);
-                (Event::PreCompact, Some(trigger))
-            }
-            LifecycleEvent::BeforeStop {
-                active,
-                last_message,
-            } => {
-                input["stop_hook_active"] = json!(active);
-                input["last_assistant_message"] = json!(last_message);
-                (Event::Stop, None)
-            }
-            LifecycleEvent::SessionEnd => {
-                input = json!({"session_id": ctx.session_id, "transcript_path": ctx.transcript_path, "cwd": ctx.cwd, "reason": "other"});
-                (Event::SessionEnd, Some("other"))
-            }
+            LifecycleEvent::SessionStart { resumed } => (
+                Event::SessionStart,
+                Some(if *resumed { "resume" } else { "startup" }),
+            ),
+            LifecycleEvent::UserInput { .. } => (Event::UserPromptSubmit, None),
+            LifecycleEvent::BeforeCompaction { automatic } => (
+                Event::PreCompact,
+                Some(if *automatic { "auto" } else { "manual" }),
+            ),
+            LifecycleEvent::BeforeStop { .. } => (Event::Stop, None),
+            LifecycleEvent::SessionEnd => (Event::SessionEnd, Some("other")),
         };
-        let outcome = self
-            .dispatch(event, input, matcher, &ctx.cwd, cancel)
-            .await?;
-        if event == Event::SessionEnd {
+        let outcome = if self.has_matching_hook(hook_event, matcher, None) {
+            let mut input = self.input(ctx);
+            match event {
+                LifecycleEvent::BeforeRequest | LifecycleEvent::BeforeSideRequest => {
+                    unreachable!("handled above")
+                }
+                LifecycleEvent::SessionStart { .. } => {
+                    input.as_object_mut().map(|map| map.remove("turn_id"));
+                    input["source"] = json!(matcher.unwrap_or("startup"));
+                }
+                LifecycleEvent::UserInput { content } => {
+                    input["prompt"] = json!(prompt_text(content));
+                }
+                LifecycleEvent::BeforeCompaction { .. } => {
+                    input
+                        .as_object_mut()
+                        .map(|map| map.remove("permission_mode"));
+                    input["trigger"] = json!(matcher.unwrap_or("manual"));
+                }
+                LifecycleEvent::BeforeStop {
+                    active,
+                    last_message,
+                } => {
+                    input["stop_hook_active"] = json!(active);
+                    input["last_assistant_message"] = json!(last_message);
+                }
+                LifecycleEvent::SessionEnd => {
+                    input = json!({"session_id": ctx.session_id, "transcript_path": ctx.transcript_path, "cwd": ctx.cwd, "reason": "other"});
+                }
+            }
+            self.dispatch(hook_event, input, matcher, &ctx.cwd, cancel)
+                .await?
+        } else {
+            check(&cancel)?;
+            let mut outcome = Outcome::default();
+            self.drain_finished_tasks(&mut outcome)?;
+            outcome
+        };
+        if hook_event == Event::SessionEnd {
             self.shutdown.cancel();
             self.tasks
                 .lock()

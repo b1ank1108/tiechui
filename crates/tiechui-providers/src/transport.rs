@@ -268,40 +268,91 @@ pub(crate) trait Decoder: Send + 'static {
     fn finished(&self) -> bool;
 }
 
+const FINAL_CHUNK_TIMEOUT: Duration = Duration::from_millis(100);
+const FINAL_CHUNK_MAX_BYTES: usize = b"data: [DONE]\r\n\r\n".len();
+
+fn is_chunked_response(response: &Response) -> bool {
+    response
+        .headers()
+        .get_all(reqwest::header::TRANSFER_ENCODING)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|token| token.trim().eq_ignore_ascii_case("chunked"))
+}
+
+async fn drain_chunked_tail<S, B, E>(mut body: S)
+where
+    S: futures::Stream<Item = Result<B, E>> + Unpin,
+    B: AsRef<[u8]>,
+{
+    let _ = tokio::time::timeout(FINAL_CHUNK_TIMEOUT, async {
+        let mut remaining = FINAL_CHUNK_MAX_BYTES;
+        while let Some(Ok(chunk)) = body.next().await {
+            let len = chunk.as_ref().len();
+            if len == 0 || len > remaining {
+                break;
+            }
+            remaining -= len;
+        }
+    })
+    .await;
+}
+
 pub(crate) fn stream(
     response: Response,
     mut state: impl Decoder,
     delay: Option<Duration>,
     cancel: CancellationToken,
 ) -> BoxStream<'static, Result<StreamEvent, ProviderError>> {
+    let chunked = is_chunked_response(&response);
     async_stream::stream! {
-        let mut input = Box::pin(response.bytes_stream().eventsource());
-        loop {
-            let next = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => { yield Err(ProviderError::cancelled()); return; },
-                next = input.next() => next,
-            };
-            let eof = next.is_none();
-            let events = match next {
-                Some(Ok(event)) => state.accept(&event.event, &event.data, delay),
-                Some(Err(_)) => Err(ProviderError::stream("failed to read SSE stream")),
-                None => state.eof(),
-            };
-            // Usage can accompany a refusal or malformed completed content. Preserve it
-            // even when decoding the rest of that event fails.
-            if let Some(usage) = state.take_usage() {
-                yield Ok(StreamEvent::Usage { usage });
+        let mut body = Box::pin(response.bytes_stream());
+        let mut final_events = None;
+        {
+            let mut input = Box::pin((&mut body).eventsource());
+            loop {
+                let next = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => { yield Err(ProviderError::cancelled()); return; },
+                    next = input.next() => next,
+                };
+                let eof = next.is_none();
+                let events = match next {
+                    Some(Ok(event)) => state.accept(&event.event, &event.data, delay),
+                    Some(Err(_)) => Err(ProviderError::stream("failed to read SSE stream")),
+                    None => state.eof(),
+                };
+                // Usage can accompany a refusal or malformed completed content. Preserve it
+                // even when decoding the rest of that event fails.
+                if let Some(usage) = state.take_usage() {
+                    yield Ok(StreamEvent::Usage { usage });
+                }
+                let events = match events {
+                    Ok(events) => events,
+                    Err(error) => { yield Err(error); return; },
+                };
+                if !eof && state.finished() {
+                    final_events = Some(events);
+                    break;
+                }
+                for event in events {
+                    if cancel.is_cancelled() { yield Err(ProviderError::cancelled()); return; }
+                    yield Ok(event);
+                }
+                if eof {
+                    break;
+                }
             }
-            let events = match events {
-                Ok(events) => events,
-                Err(error) => { yield Err(error); return; },
-            };
+        }
+        if let Some(events) = final_events {
+            if chunked && !cancel.is_cancelled() {
+                tokio::spawn(drain_chunked_tail(body));
+            }
             for event in events {
                 if cancel.is_cancelled() { yield Err(ProviderError::cancelled()); return; }
                 yield Ok(event);
             }
-            if eof || state.finished() { return; }
         }
     }
     .boxed()

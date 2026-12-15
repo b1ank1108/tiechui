@@ -2714,3 +2714,183 @@ async fn warm_summary_applies_cached_media_verdicts_and_stops_on_terminal_reject
         "terminal rejection in warm summary must not issue a cold-summary request"
     );
 }
+
+fn gated_answer(text: &str, gate: oneshot::Receiver<()>) -> Script {
+    let mut script = answer(text);
+    script.steps.push_front(Step::Wait(gate));
+    script
+}
+
+#[tokio::test]
+async fn steer_during_turn_start_auto_compaction_reaches_first_request() {
+    let (release, gate) = oneshot::channel();
+    let mut h = Harness::with_compaction(
+        vec![
+            answer("first"),
+            gated_answer("TURN_START_SUMMARY", gate),
+            answer("done-with-steer"),
+        ],
+        Arc::new(BoundedRetry::default()),
+        json!({"type":"object"}),
+        |_| {},
+        CompactionConfig {
+            enabled: true,
+            reserve_tokens: 9700,
+            keep_recent_tokens: 10,
+            ..Default::default()
+        },
+    )
+    .await;
+    h.input(&"old ".repeat(150), InputDelivery::FollowUp).await;
+    h.request().await;
+    h.end(TurnStatus::Completed).await;
+
+    h.input(&"recent ".repeat(150), InputDelivery::FollowUp)
+        .await;
+    h.until(|e| matches!(e, EventKind::CompactionStarted { .. }))
+        .await;
+    let _compact_req = h.request().await;
+    h.input("turn-start steer", InputDelivery::Steer).await;
+    h.until(|e| matches!(e, EventKind::QueueUpdated { steering, .. } if steering.len() == 1))
+        .await;
+    release.send(()).unwrap();
+
+    let next_req = h.request().await;
+    assert!(
+        users(&next_req).contains(&"turn-start steer".to_string()),
+        "steer queued during turn-start compaction must arrive in the first post-compaction request: {:?}",
+        users(&next_req)
+    );
+    h.end(TurnStatus::Completed).await;
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn steer_during_overflow_compaction_reaches_retry_request() {
+    let (release, gate) = oneshot::channel();
+    let mut h = Harness::with_compaction(
+        vec![
+            answer("first"),
+            answer("second"),
+            Script::error(ErrorKind::ContextOverflow),
+            gated_answer("OVERFLOW_SUMMARY", gate),
+            answer("done-after-overflow"),
+        ],
+        Arc::new(BoundedRetry::default()),
+        json!({"type":"object"}),
+        |_| {},
+        CompactionConfig {
+            enabled: true,
+            reserve_tokens: 100,
+            keep_recent_tokens: 10,
+            ..Default::default()
+        },
+    )
+    .await;
+    conversation(&mut h).await;
+
+    h.input("trigger overflow", InputDelivery::FollowUp).await;
+    h.request().await;
+    let compact_req = h.request().await;
+    assert!(compact_req.tools.is_empty());
+    h.until(|e| {
+        matches!(
+            e,
+            EventKind::CompactionStarted {
+                reason: CompactionReason::Overflow
+            }
+        )
+    })
+    .await;
+    h.input("overflow steer", InputDelivery::Steer).await;
+    h.until(|e| matches!(e, EventKind::QueueUpdated { steering, .. } if steering.len() == 1))
+        .await;
+    release.send(()).unwrap();
+
+    let retry_req = h.request().await;
+    assert!(
+        users(&retry_req).contains(&"overflow steer".to_string()),
+        "steer queued during overflow compaction must arrive in the retry request: {:?}",
+        users(&retry_req)
+    );
+    h.end(TurnStatus::Completed).await;
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn steer_during_post_tools_auto_compaction_reaches_next_request() {
+    struct BigOutputTool;
+    #[async_trait]
+    impl Tool for BigOutputTool {
+        fn spec(&self) -> &ToolSpec {
+            static SPEC: std::sync::OnceLock<ToolSpec> = std::sync::OnceLock::new();
+            SPEC.get_or_init(|| ToolSpec {
+                name: "big_tool".into(),
+                description: "returns a large payload".into(),
+                input_schema: json!({"type":"object"}),
+            })
+        }
+        fn concurrency(&self, _: &serde_json::Value) -> tiechui_plugin_api::Concurrency {
+            tiechui_plugin_api::Concurrency::Exclusive
+        }
+        async fn run(
+            &self,
+            _: tiechui_model::ToolCall,
+            _: tiechui_plugin_api::ToolContext,
+        ) -> Result<tiechui_plugin_api::ToolOutput, tiechui_plugin_api::ToolError> {
+            Ok(tiechui_plugin_api::ToolOutput::text("payload ".repeat(250)))
+        }
+    }
+
+    let big_call = Content::ToolCall(tiechui_model::ToolCall {
+        id: "big-1".into(),
+        name: "big_tool".into(),
+        arguments: json!({}),
+        opaque: None,
+    });
+    let (release, gate) = oneshot::channel();
+    let mut h = Harness::with_compaction(
+        vec![
+            answer("first"),
+            reply(vec![big_call]),
+            gated_answer("POST_TOOLS_SUMMARY", gate),
+            answer("TURN_PREFIX_SUMMARY"),
+            answer("done-after-post-tools"),
+        ],
+        Arc::new(BoundedRetry::default()),
+        json!({"type":"object"}),
+        |registry| {
+            registry.register_tool(Arc::new(BigOutputTool)).unwrap();
+        },
+        CompactionConfig {
+            enabled: true,
+            reserve_tokens: 9700,
+            keep_recent_tokens: 10,
+            ..Default::default()
+        },
+    )
+    .await;
+    h.input(&"old ".repeat(100), InputDelivery::FollowUp).await;
+    h.request().await;
+    h.end(TurnStatus::Completed).await;
+
+    h.input("run big tool", InputDelivery::FollowUp).await;
+    h.request().await;
+    h.until(|e| matches!(e, EventKind::CompactionStarted { .. }))
+        .await;
+    let _compact_req = h.request().await;
+    h.input("post-tools steer", InputDelivery::Steer).await;
+    h.until(|e| matches!(e, EventKind::QueueUpdated { steering, .. } if steering.len() == 1))
+        .await;
+    release.send(()).unwrap();
+    let _turn_prefix_req = h.request().await;
+
+    let next_req = h.request().await;
+    assert!(
+        users(&next_req).contains(&"post-tools steer".to_string()),
+        "steer queued during post-tools compaction must arrive in the next request: {:?}",
+        users(&next_req)
+    );
+    h.end(TurnStatus::Completed).await;
+    h.stop().await;
+}

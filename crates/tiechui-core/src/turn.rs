@@ -8,7 +8,7 @@ use tiechui_providers::{ErrorKind, ProviderError};
 use tiechui_session::{EntryKind, ModelRef};
 use tokio_util::sync::CancellationToken;
 
-use super::compaction::{AutoCompactStop, CompactOutcome};
+use super::compaction::CompactOutcome;
 use super::loop_guard::LoopTrip;
 use super::media_retry::{MAX_MEDIA_FALLBACK_STAGES, MediaFallbackState};
 use super::stream::{AttemptOutput, RequestOutcome};
@@ -261,30 +261,35 @@ impl SessionActor {
         if let Some(reason) = self.duration_budget_exceeded(turn_started) {
             return Ok(ControlFlow::Break(TurnSettlement::BudgetExceeded(reason)));
         }
-        if let Some(stop) = self.auto_compact(true).await? {
-            return match stop {
-                AutoCompactStop::Stopped(message) => {
-                    self.emit(EventKind::Error { message });
-                    Ok(ControlFlow::Break(TurnSettlement::Completed))
+        let mut state = TurnLoopState {
+            manual_retry,
+            continuation_active: false,
+            overflow_retried: false,
+            turn_started,
+            tool_steps: 0,
+        };
+        match self.auto_compact(true).await? {
+            CompactOutcome::Stopped(message) => {
+                self.emit(EventKind::Error { message });
+                return Ok(ControlFlow::Break(TurnSettlement::Completed));
+            }
+            CompactOutcome::Terminal(message) => {
+                self.runtime(RuntimeEvent::Failure(message.clone())).await?;
+                return Ok(ControlFlow::Break(TurnSettlement::Failed(message)));
+            }
+            CompactOutcome::Compacted => {
+                if let Some(settlement) = self.apply_post_compaction_steering(&mut state).await? {
+                    return Ok(ControlFlow::Break(settlement));
                 }
-                AutoCompactStop::Terminal(message) => {
-                    self.runtime(RuntimeEvent::Failure(message.clone())).await?;
-                    Ok(ControlFlow::Break(TurnSettlement::Failed(message)))
-                }
-            };
+            }
+            CompactOutcome::NotCompacted => {}
         }
         if !self.cancel.is_cancelled()
             && let Some(reason) = self.duration_budget_exceeded(turn_started)
         {
             return Ok(ControlFlow::Break(TurnSettlement::BudgetExceeded(reason)));
         }
-        Ok(ControlFlow::Continue(TurnLoopState {
-            manual_retry,
-            continuation_active: false,
-            overflow_retried: false,
-            turn_started,
-            tool_steps: 0,
-        }))
+        Ok(ControlFlow::Continue(state))
     }
 
     async fn record_manual_retry_anchor(
@@ -823,6 +828,11 @@ impl SessionActor {
             )));
         }
         let flow = self.settle_overflow_compaction(outcome, attempt);
+        if matches!(flow, Some(RequestErrorFlow::RetryNow))
+            && let Some(settlement) = self.apply_post_compaction_steering(state).await?
+        {
+            return Ok(Some(RequestErrorFlow::Settle(settlement)));
+        }
         if let Some(RequestErrorFlow::Settle(TurnSettlement::Failed(ref message))) = flow {
             if let Some(settlement) = self.budget_failure_settlement(state, message) {
                 return Ok(Some(RequestErrorFlow::Settle(settlement)));
@@ -908,11 +918,9 @@ impl SessionActor {
     ) -> Result<TurnSettlement, String> {
         if error.kind != ErrorKind::ContextOverflow
             && !error.is_terminal_rejection()
-            && let Some(stop) = self.auto_compact(false).await?
+            && let CompactOutcome::Stopped(message) | CompactOutcome::Terminal(message) =
+                self.auto_compact(false).await?
         {
-            let message = match stop {
-                AutoCompactStop::Stopped(msg) | AutoCompactStop::Terminal(msg) => msg,
-            };
             self.emit(EventKind::Error { message });
         }
         let message = error.to_string();
@@ -1027,20 +1035,22 @@ impl SessionActor {
             }
             return Ok(None);
         }
-        if let Some(stop) = self
+        match self
             .auto_compact(has_tools && self.steering.is_empty())
             .await?
         {
-            return match stop {
-                AutoCompactStop::Stopped(message) => {
-                    self.emit(EventKind::Error { message });
-                    Ok(Some(TurnSettlement::Completed))
-                }
-                AutoCompactStop::Terminal(message) => {
-                    self.runtime(RuntimeEvent::Failure(message.clone())).await?;
-                    Ok(Some(TurnSettlement::Failed(message)))
-                }
-            };
+            CompactOutcome::Stopped(message) => {
+                self.emit(EventKind::Error { message });
+                return Ok(Some(TurnSettlement::Completed));
+            }
+            CompactOutcome::Terminal(message) => {
+                self.runtime(RuntimeEvent::Failure(message.clone())).await?;
+                return Ok(Some(TurnSettlement::Failed(message)));
+            }
+            CompactOutcome::Compacted => {
+                self.drain_submissions().await?;
+            }
+            CompactOutcome::NotCompacted => {}
         }
         if self.cancel.is_cancelled() {
             return Ok(Some(TurnSettlement::Interrupted));
@@ -1103,6 +1113,23 @@ impl SessionActor {
             }
         }
         Ok(has_tools)
+    }
+
+    async fn apply_post_compaction_steering(
+        &mut self,
+        state: &mut TurnLoopState,
+    ) -> Result<Option<TurnSettlement>, String> {
+        self.drain_submissions().await?;
+        if self.cancel.is_cancelled() {
+            return Ok(Some(TurnSettlement::Interrupted));
+        }
+        if let Some(reason) = self.duration_budget_exceeded(state.turn_started) {
+            return Ok(Some(TurnSettlement::BudgetExceeded(reason)));
+        }
+        match self.apply_steering_submission(state).await? {
+            ControlFlow::Break(settlement) => Ok(Some(settlement)),
+            ControlFlow::Continue(_) => Ok(None),
+        }
     }
 
     async fn apply_steering_submission(

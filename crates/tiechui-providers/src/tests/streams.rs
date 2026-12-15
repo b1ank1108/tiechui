@@ -1,3 +1,4 @@
+use std::time::Duration;
 use tiechui_model::{OpaqueData, StopReason, Usage};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -401,4 +402,165 @@ impl Drop for StalledServer {
     fn drop(&mut self) {
         self.task.abort();
     }
+}
+
+async fn read_http_request(socket: &mut tokio::net::TcpStream) -> bool {
+    let mut buf = Vec::new();
+    let header_end = loop {
+        let mut tmp = [0u8; 1024];
+        let Ok(n) = socket.read(&mut tmp).await else {
+            return false;
+        };
+        if n == 0 {
+            return false;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+    };
+    let headers = String::from_utf8_lossy(&buf[..header_end]);
+    let content_length = headers
+        .lines()
+        .find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.eq_ignore_ascii_case("content-length")
+                .then(|| v.trim().parse::<usize>().ok())
+                .flatten()
+        })
+        .unwrap_or(0);
+    while buf.len() < header_end + content_length {
+        let mut tmp = [0u8; 1024];
+        let Ok(n) = socket.read(&mut tmp).await else {
+            return false;
+        };
+        if n == 0 {
+            return false;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    }
+    true
+}
+
+fn encode_chunk(bytes: &[u8]) -> Vec<u8> {
+    let mut out = format!("{:x}\r\n", bytes.len()).into_bytes();
+    out.extend_from_slice(bytes);
+    out.extend_from_slice(b"\r\n");
+    out
+}
+
+#[tokio::test]
+async fn chunked_sse_drains_late_terminator_and_reuses_keepalive_connection() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let connections = Arc::new(AtomicUsize::new(0));
+    let conn_counter = Arc::clone(&connections);
+    let server_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            conn_counter.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                while read_http_request(&mut socket).await {
+                    let head = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+                    if socket.write_all(head).await.is_err() {
+                        break;
+                    }
+                    if socket
+                        .write_all(&encode_chunk(PLAIN.as_bytes()))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    if socket.flush().await.is_err() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    let mut tail = encode_chunk(b"data: [DONE]\r\n\r\n");
+                    tail.extend_from_slice(b"0\r\n\r\n");
+                    if socket.write_all(&tail).await.is_err() || socket.flush().await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let provider = provider(&base);
+    // Drop the stream immediately upon receiving Finish (without polling for None),
+    // matching how callers like textgen/core break out of stream loops.
+    let mut first_stream = provider
+        .stream(request(), CancellationToken::new())
+        .await
+        .unwrap();
+    let mut first_finish = None;
+    while let Some(item) = first_stream.next().await {
+        let event = item.unwrap();
+        if matches!(event, StreamEvent::Finish { .. }) {
+            first_finish = Some(event);
+            break;
+        }
+    }
+    drop(first_stream);
+    assert_eq!(first_finish, Some(finish(StopReason::EndTurn, 7, 2, 11, 5)));
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let second: Vec<_> = provider
+        .stream(request(), CancellationToken::new())
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    assert_eq!(
+        second.last(),
+        Some(&Ok(finish(StopReason::EndTurn, 7, 2, 11, 5)))
+    );
+    assert_eq!(connections.load(Ordering::SeqCst), 1);
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn chunked_sse_stalled_tail_does_not_delay_stream_completion() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server_task = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        assert!(read_http_request(&mut socket).await);
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n")
+            .await
+            .unwrap();
+        socket
+            .write_all(&encode_chunk(PLAIN.as_bytes()))
+            .await
+            .unwrap();
+        socket.flush().await.unwrap();
+        std::future::pending::<()>().await;
+    });
+
+    let provider = provider(&base);
+    let start = std::time::Instant::now();
+    let events: Vec<_> = provider
+        .stream(request(), CancellationToken::new())
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    let elapsed = start.elapsed();
+    assert_eq!(
+        events.last(),
+        Some(&Ok(finish(StopReason::EndTurn, 7, 2, 11, 5)))
+    );
+    assert!(
+        elapsed < Duration::from_millis(80),
+        "stalled tail delayed completion by {elapsed:?}"
+    );
+    server_task.abort();
 }

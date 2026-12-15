@@ -313,6 +313,11 @@ fn contracts_no_budgets_model_pause_or_implicit_creation_and_blocker_audit_instr
         .unwrap();
     let tools = registry.tools().specs();
     assert_eq!(tools.len(), 3);
+    for name in ["create_goal", "get_goal", "update_goal"] {
+        let tool = registry.tools().get(name).unwrap();
+        assert!(tool.deferrable(), "{name} should be deferrable");
+        assert_eq!(tool.source().as_deref(), Some("Goal"), "{name} source");
+    }
     let update = tools.iter().find(|s| s.name == "update_goal").unwrap();
     assert_eq!(
         update.input_schema["properties"]["status"]["enum"],

@@ -662,6 +662,8 @@ impl Default for RetentionConfig {
 pub struct SkillsConfig {
     /// Names of discovered skills that sessions leave out.
     pub disabled: Vec<String>,
+    /// Omit skill descriptions from the system prompt catalog to save tokens while keeping names and file locations.
+    pub omit_descriptions: bool,
 }
 
 /// User configuration only.

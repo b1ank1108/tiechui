@@ -1,6 +1,7 @@
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rmcp::model::{
     ClientConfig, ClientRequest, ElicitRequestParams, ElicitResult, ElicitationAction,
@@ -329,6 +330,7 @@ async fn connect(
     handler: Handler,
     cancel: CancellationToken,
     oauth: Option<crate::oauth::OAuthStore>,
+    retryable_probe: Option<Arc<AtomicBool>>,
 ) -> Result<(RunningService<RoleClient, Handler>, Option<ProcessGroup>), ToolError> {
     let config = &definition.config;
     let network = &inner.network;
@@ -406,7 +408,12 @@ async fn connect(
                 .build()
                 .map_err(error)?;
             let transport = StreamableHttpClientTransport::with_client(
-                crate::http::HttpClient(http, oauth, cancel.clone()),
+                crate::http::HttpClient {
+                    client: http,
+                    oauth,
+                    cancel: cancel.clone(),
+                    retryable: retryable_probe,
+                },
                 transport,
             );
             let service = serve_client_with_ct(handler, transport, cancel)
@@ -435,6 +442,19 @@ type ConnectedServer = (
     Arc<ToolRefresher>,
 );
 
+struct StartupError {
+    error: ToolError,
+    retryable_http: bool,
+}
+
+fn http_retry_backoff(attempts: u32) -> Duration {
+    if attempts == 0 {
+        Duration::ZERO
+    } else {
+        Duration::from_secs(2u64.saturating_pow((attempts - 1).min(4)).min(30))
+    }
+}
+
 async fn connect_and_discover(
     inner: &Arc<Inner>,
     lease: &ServerLease,
@@ -442,11 +462,22 @@ async fn connect_and_discover(
     cwd: PathBuf,
     elicitation: Arc<dyn ElicitationHandler>,
     oauth: Option<crate::oauth::OAuthStore>,
-) -> Result<ConnectedServer, ToolError> {
+) -> Result<ConnectedServer, StartupError> {
     let name = definition.name.clone();
-    let startup_timeout = seconds(definition.config.startup_timeout_sec, 10.0)?;
-    let tool_timeout = seconds(definition.config.tool_timeout_sec, 60.0)?;
+    let is_http = definition.config.url.is_some();
+    let retryable_probe = is_http.then(|| Arc::new(AtomicBool::new(false)));
+    let startup_timeout =
+        seconds(definition.config.startup_timeout_sec, 10.0).map_err(|error| StartupError {
+            error,
+            retryable_http: false,
+        })?;
+    let tool_timeout =
+        seconds(definition.config.tool_timeout_sec, 60.0).map_err(|error| StartupError {
+            error,
+            retryable_http: false,
+        })?;
     let active_turns = inner.active_turns(&name);
+    let probe_for_connect = retryable_probe.clone();
     let startup = async {
         let refresher = Arc::new(ToolRefresher {
             server: name.clone(),
@@ -471,6 +502,7 @@ async fn connect_and_discover(
             handler,
             lease.cancel.child_token(),
             oauth,
+            probe_for_connect,
         )
         .await?;
         let info = service.peer_info();
@@ -488,7 +520,19 @@ async fn connect_and_discover(
         filter_tools(&mut tools, &definition.config);
         Ok::<_, ToolError>((service, group, tools, resources, tool_timeout, refresher))
     };
-    deadline(startup_timeout, lease.cancel.clone(), startup).await
+    deadline(startup_timeout, lease.cancel.clone(), startup)
+        .await
+        .map_err(|error| {
+            let timed_out =
+                is_http && !lease.cancel.is_cancelled() && error.0.contains("timed out");
+            let http_transient = retryable_probe
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Relaxed));
+            StartupError {
+                error,
+                retryable_http: timed_out || http_transient,
+            }
+        })
 }
 
 fn cache_snapshot_is_current(
@@ -566,7 +610,13 @@ fn spawn_save_stdio_cache(
     });
 }
 
-fn finish_server(inner: &Inner, name: &str, lease: &ServerLease, result: Result<(), ToolError>) {
+fn finish_server(
+    inner: &Inner,
+    name: &str,
+    lease: &ServerLease,
+    result: Result<(), ToolError>,
+    retryable_http: bool,
+) {
     let mut servers = inner.servers.write().unwrap_or_else(|e| e.into_inner());
     if let Some(server) = servers
         .get_mut(name)
@@ -576,12 +626,20 @@ fn finish_server(inner: &Inner, name: &str, lease: &ServerLease, result: Result<
         server.lazy = None;
         server.tools.clear();
         server.resources = false;
-        server.status.state = if lease.cancel.is_cancelled() {
+        let stopped = lease.cancel.is_cancelled();
+        server.status.state = if stopped {
             ServerState::Stopped
         } else {
             ServerState::Failed
         };
         server.status.error = result.err().map(|e| inner.network.redact(e.0));
+        if !stopped && retryable_http && server.definition.config.url.is_some() {
+            server.retryable_http_startup = true;
+            server.next_retry_at = Some(Instant::now() + http_retry_backoff(server.retry_attempts));
+        } else {
+            server.retryable_http_startup = false;
+            server.next_retry_at = None;
+        }
     }
 }
 
@@ -600,7 +658,7 @@ async fn monitor_server(
     if let Some(mut group) = group {
         group.kill_and_wait().await;
     }
-    finish_server(&inner, &name, &lease, result);
+    finish_server(&inner, &name, &lease, result, false);
 }
 
 struct ConnectedPayload {
@@ -631,6 +689,9 @@ fn install_connected_server(
         .filter(|server| server.generation == lease.generation)?;
     server.status.state = ServerState::Ready;
     server.status.error = None;
+    server.retryable_http_startup = false;
+    server.retry_attempts = 0;
+    server.next_retry_at = None;
     server.peer = Some(payload.peer);
     server.lazy = None;
     server.tools = payload.tools;
@@ -652,11 +713,15 @@ pub(super) async fn run_server(
     cwd: PathBuf,
     elicitation: Arc<dyn ElicitationHandler>,
     oauth: Option<crate::oauth::OAuthStore>,
+    startup_done: Option<tokio::sync::oneshot::Sender<()>>,
 ) {
     let name = definition.name.clone();
     let outcome = tokio::select! {
         biased;
-        _ = lease.cancel.cancelled() => Err(ToolError("MCP session stopped".into())),
+        _ = lease.cancel.cancelled() => Err(StartupError {
+            error: ToolError("MCP session stopped".into()),
+            retryable_http: false,
+        }),
         result = connect_and_discover(
             &inner,
             &lease,
@@ -698,14 +763,28 @@ pub(super) async fn run_server(
                 if let Some(group) = group.as_mut() {
                     group.kill_and_wait().await;
                 }
+                if let Some(done) = startup_done {
+                    let _ = done.send(());
+                }
                 return;
             };
             if installed.needs_refresh {
                 refresher.trigger(service.peer().clone());
             }
+            if let Some(done) = startup_done {
+                let _ = done.send(());
+            }
             monitor_server(inner, name, lease, service, group).await;
         }
-        Err(error) => finish_server(&inner, &name, &lease, Err(error)),
+        Err(StartupError {
+            error,
+            retryable_http,
+        }) => {
+            finish_server(&inner, &name, &lease, Err(error), retryable_http);
+            if let Some(done) = startup_done {
+                let _ = done.send(());
+            }
+        }
     }
 }
 
@@ -904,13 +983,19 @@ pub(super) async fn ensure_connected(
             lazy.cwd.clone(),
             lazy.elicitation.clone(),
             None,
-        ) => result,
+        ) => result.map_err(|err| err.error),
     };
     let connected = match outcome {
         Ok(connected) => connected,
         Err(error) => {
             if !call_cancel.is_cancelled() || lease.cancel.is_cancelled() {
-                finish_server(inner, server_name, &lease, Err(ToolError(error.0.clone())));
+                finish_server(
+                    inner,
+                    server_name,
+                    &lease,
+                    Err(ToolError(error.0.clone())),
+                    false,
+                );
             }
             return Err(error);
         }

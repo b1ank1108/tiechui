@@ -125,13 +125,17 @@ pub fn parse_timeout(seconds: Option<f64>) -> Result<Option<Duration>, ToolError
 }
 
 pub fn check_cwd(cwd: &Path) -> Result<(), ToolError> {
-    if cwd.try_exists()? {
-        Ok(())
-    } else {
-        Err(ToolError(format!(
+    match std::fs::metadata(cwd) {
+        Ok(meta) if meta.is_dir() => Ok(()),
+        Ok(_) => Err(ToolError(format!(
+            "Working directory is not a directory: {}\nCannot execute bash commands.",
+            cwd.display()
+        ))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(ToolError(format!(
             "Working directory does not exist: {}\nCannot execute bash commands.",
             cwd.display()
-        )))
+        ))),
+        Err(error) => Err(ToolError::from(error)),
     }
 }
 
@@ -361,4 +365,32 @@ pub async fn run_bash_with_env(
         result.structured_content = Some(value);
     }
     settled(Ok(result))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_cwd_rejects_missing_and_non_directory_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(check_cwd(dir.path()).is_ok());
+
+        let file = dir.path().join("regular.txt");
+        std::fs::write(&file, "hi").unwrap();
+        let err = check_cwd(&file).unwrap_err();
+        assert!(
+            err.0.contains("not a directory"),
+            "expected non-directory error, got: {}",
+            err.0
+        );
+
+        let missing = dir.path().join("missing-dir");
+        let err = check_cwd(&missing).unwrap_err();
+        assert!(
+            err.0.contains("does not exist"),
+            "expected missing-dir error, got: {}",
+            err.0
+        );
+    }
 }

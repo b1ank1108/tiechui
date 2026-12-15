@@ -2,12 +2,62 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use tiechui_plugin_api::{CancellationToken, ToolError};
 
 use crate::frontmatter::LoadOutcome;
 use crate::{Diagnostic, Root, Skill, SkillsModule, check, frontmatter};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FileStat {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+}
+
+impl FileStat {
+    fn from_metadata(meta: &fs::Metadata) -> Option<Self> {
+        let modified = meta.modified().ok()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Some(Self {
+                len: meta.len(),
+                modified: Some(modified),
+                dev: meta.dev(),
+                ino: meta.ino(),
+                ctime: meta.ctime(),
+                ctime_nsec: meta.ctime_nsec(),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Some(Self {
+                len: meta.len(),
+                modified: Some(modified),
+            })
+        }
+    }
+}
+
+pub(crate) type SkillCacheKey = (PathBuf, PathBuf, Root);
+
+#[derive(Debug, Clone)]
+pub(crate) struct CachedSkill {
+    pub(crate) stat: FileStat,
+    pub(crate) skill: Skill,
+}
+
+pub(crate) type SkillFileCache = HashMap<SkillCacheKey, CachedSkill>;
 
 #[derive(Debug, Clone)]
 pub(crate) struct RootBoundary {
@@ -28,6 +78,11 @@ pub(crate) struct RescanReport {
     pub incomplete_dirs: Vec<PathBuf>,
     pub incomplete_files: Vec<PathBuf>,
     pub rejected_symlink_paths: Vec<PathBuf>,
+    pub cache: SkillFileCache,
+    #[cfg(test)]
+    pub cache_hits: usize,
+    #[cfg(test)]
+    pub cache_misses: usize,
 }
 
 fn canonicalize_or_nearest(path: &Path) -> PathBuf {
@@ -216,10 +271,12 @@ pub(crate) fn verify_skill_path_allowed(
 pub(crate) fn rescan(
     roots: &[Root],
     policy: &SymlinkPolicy,
+    cache: &SkillFileCache,
     cancel: &CancellationToken,
 ) -> Result<RescanReport, ToolError> {
     let mut loaded = SkillsModule::default();
     let mut files = HashSet::new();
+    let mut next_cache = SkillFileCache::new();
     let rescan_policy = RescanPolicy::from_roots(roots, policy);
     let mut report = RescanReport::default();
     for root in roots {
@@ -241,10 +298,13 @@ pub(crate) fn rescan(
             record_symlinks: None,
             rescan_policy: Some(&rescan_policy),
             report: Some(&mut report),
+            read_cache: Some(cache),
+            write_cache: &mut next_cache,
         };
         scan.directory(&root.path, true, true)?;
     }
     report.skills = loaded.skills;
+    report.cache = next_cache;
     Ok(report)
 }
 
@@ -252,9 +312,10 @@ pub(crate) fn load(
     roots: &[(Root, PathBuf)],
     result: &mut SkillsModule,
     cancel: &CancellationToken,
-) -> Result<SymlinkPolicy, ToolError> {
+) -> Result<(SymlinkPolicy, SkillFileCache), ToolError> {
     let mut files = HashSet::new();
     let mut policy = SymlinkPolicy::default();
+    let mut file_cache = SkillFileCache::new();
     for (root, base) in roots {
         check(cancel)?;
         let canonical_base = canonicalize_or_nearest(base);
@@ -285,10 +346,12 @@ pub(crate) fn load(
             record_symlinks: Some(&mut policy.approved_symlinks),
             rescan_policy: None,
             report: None,
+            read_cache: None,
+            write_cache: &mut file_cache,
         };
         scan.directory(&root.path, true, true)?;
     }
-    Ok(policy)
+    Ok((policy, file_cache))
 }
 
 struct Scan<'a> {
@@ -301,6 +364,8 @@ struct Scan<'a> {
     record_symlinks: Option<&'a mut HashMap<PathBuf, PathBuf>>,
     rescan_policy: Option<&'a RescanPolicy<'a>>,
     report: Option<&'a mut RescanReport>,
+    read_cache: Option<&'a SkillFileCache>,
+    write_cache: &'a mut SkillFileCache,
 }
 
 impl Scan<'_> {
@@ -467,11 +532,42 @@ impl Scan<'_> {
                 return Ok(());
             }
         }
-        if !self.files.insert(real) {
+        if !self.files.insert(real.clone()) {
             return Ok(());
         }
+        let file_stat = fs::metadata(&real)
+            .ok()
+            .and_then(|target_meta| FileStat::from_metadata(&target_meta));
+        let cache_key = (path.to_owned(), real, self.root.clone());
+        if let (Some(stat), Some(cache)) = (&file_stat, self.read_cache)
+            && let Some(cached) = cache.get(&cache_key)
+            && cached.stat == *stat
+        {
+            #[cfg(test)]
+            if let Some(report) = self.report.as_deref_mut() {
+                report.cache_hits += 1;
+            }
+            self.write_cache.insert(cache_key, cached.clone());
+            self.result.skills.push(cached.skill.clone());
+            return Ok(());
+        }
+        #[cfg(test)]
+        if let Some(report) = self.report.as_deref_mut() {
+            report.cache_misses += 1;
+        }
         match frontmatter::load(path, self.root, &mut self.result.diagnostics, self.cancel)? {
-            LoadOutcome::Loaded(skill) => self.result.skills.push(skill),
+            LoadOutcome::Loaded(skill) => {
+                if let Some(stat) = file_stat {
+                    self.write_cache.insert(
+                        cache_key,
+                        CachedSkill {
+                            stat,
+                            skill: skill.clone(),
+                        },
+                    );
+                }
+                self.result.skills.push(skill);
+            }
             LoadOutcome::Skipped => {}
             LoadOutcome::Incomplete => self.mark_incomplete_file(path),
         }

@@ -6,8 +6,8 @@ use unicode_normalization::UnicodeNormalization;
 use crate::path::Access;
 use crate::policy::Rule;
 
-const DIRECTORIES: [&str; 7] = [
-    ".git", ".agents", ".claude", ".tiechui", ".husky", ".vscode", ".idea",
+const DIRECTORIES: [&str; 8] = [
+    ".git", ".agents", ".claude", ".codex", ".tiechui", ".husky", ".vscode", ".idea",
 ];
 const FILES: [&str; 13] = [
     ".gitconfig",
@@ -306,6 +306,8 @@ mod tests {
             "/w/.GIT/config",
             "/w/.husky/pre-commit",
             "/w/.claude/settings.json",
+            "/w/.codex/hooks.json",
+            "/w/.codex/config.toml",
             "/home/u/.bashrc",
             "/home/u/.bash_login",
             "/home/u/.zshenv",

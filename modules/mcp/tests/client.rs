@@ -962,3 +962,165 @@ async fn elicitation_propagates_unique_in_flight_turn_id_and_omits_ambiguous_tur
     cancel.cancel();
     http.abort();
 }
+
+#[tokio::test]
+async fn transient_http_startup_failure_retries_on_later_turn_with_backoff_and_leaves_peers_alone()
+{
+    use axum::http::StatusCode;
+    use axum::middleware::{self, Next};
+    use axum::response::IntoResponse;
+    use rmcp::transport::streamable_http_server::{
+        StreamableHttpService, session::local::LocalSessionManager,
+    };
+    use std::sync::atomic::AtomicUsize;
+
+    async fn spawn_gated_http(
+        fail_status: Arc<std::sync::atomic::AtomicU16>,
+        hits: Arc<AtomicUsize>,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        let handler = support::TestServer::default();
+        let clone = handler.clone();
+        let service = StreamableHttpService::new(
+            move || Ok(clone.clone()),
+            Arc::new(LocalSessionManager::default()),
+            Default::default(),
+        );
+        let gate = move |req: axum::extract::Request, next: Next| {
+            let fail_status = Arc::clone(&fail_status);
+            let hits = Arc::clone(&hits);
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                let code = fail_status.load(Ordering::SeqCst);
+                if code != 0 {
+                    return StatusCode::from_u16(code)
+                        .unwrap_or(StatusCode::SERVICE_UNAVAILABLE)
+                        .into_response();
+                }
+                next.run(req).await
+            }
+        };
+        let router = axum::Router::new()
+            .nest_service("/mcp", service)
+            .layer(middleware::from_fn(gate));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        (addr, handle)
+    }
+
+    let flaky_status = Arc::new(std::sync::atomic::AtomicU16::new(503));
+    let flaky_hits = Arc::new(AtomicUsize::new(0));
+    let (flaky_addr, flaky_http) = spawn_gated_http(flaky_status.clone(), flaky_hits.clone()).await;
+
+    let healthy_status = Arc::new(std::sync::atomic::AtomicU16::new(0));
+    let healthy_hits = Arc::new(AtomicUsize::new(0));
+    let (healthy_addr, healthy_http) = spawn_gated_http(healthy_status, healthy_hits.clone()).await;
+
+    let forbidden_status = Arc::new(std::sync::atomic::AtomicU16::new(403));
+    let forbidden_hits = Arc::new(AtomicUsize::new(0));
+    let (forbidden_addr, forbidden_http) =
+        spawn_gated_http(forbidden_status, forbidden_hits.clone()).await;
+
+    let down_status = Arc::new(std::sync::atomic::AtomicU16::new(503));
+    let down_hits = Arc::new(AtomicUsize::new(0));
+    let (down_addr, down_http) = spawn_gated_http(down_status, down_hits.clone()).await;
+
+    let http_def = |name: &str, addr: std::net::SocketAddr| {
+        let mut def = definition(name, 0);
+        def.config.command = None;
+        def.config.url = Some(format!("http://{addr}/mcp"));
+        def.config.startup_timeout_sec = Some(5.0);
+        def
+    };
+
+    let (module, registry, cancel) = start(vec![
+        http_def("flaky", flaky_addr),
+        http_def("healthy", healthy_addr),
+        http_def("forbidden", forbidden_addr),
+        http_def("stilldown", down_addr),
+    ]);
+    ready(&module).await;
+
+    let state_of = |name: &str| {
+        module
+            .statuses()
+            .into_iter()
+            .find(|s| s.name == name)
+            .unwrap()
+            .state
+    };
+    assert_eq!(state_of("healthy"), ServerState::Ready);
+    assert_eq!(state_of("flaky"), ServerState::Failed);
+    assert_eq!(state_of("forbidden"), ServerState::Failed);
+    assert_eq!(state_of("stilldown"), ServerState::Failed);
+    assert!(registry.tools().get("mcp__flaky__echo").is_none());
+    let healthy_hits_after_startup = healthy_hits.load(Ordering::SeqCst);
+    let forbidden_hits_after_startup = forbidden_hits.load(Ordering::SeqCst);
+    let down_hits_after_startup = down_hits.load(Ordering::SeqCst);
+
+    flaky_status.store(0, Ordering::SeqCst);
+    let lifecycle_ctx = tiechui_plugin_api::LifecycleContext {
+        session_id: "sess-1".into(),
+        turn_id: "turn-2".into(),
+        cwd: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+        transcript_path: None,
+        model: "test".into(),
+    };
+    let user_input = tiechui_plugin_api::LifecycleEvent::UserInput {
+        content: vec![tiechui_plugin_api::protocol::InputContent::Text {
+            text: "next turn".into(),
+        }],
+    };
+    registry.lifecycle_interceptors()[0]
+        .on_event(&user_input, &lifecycle_ctx, cancel.clone())
+        .await
+        .unwrap();
+
+    assert_eq!(state_of("flaky"), ServerState::Ready);
+    assert_eq!(state_of("healthy"), ServerState::Ready);
+    assert_eq!(state_of("forbidden"), ServerState::Failed);
+    assert_eq!(state_of("stilldown"), ServerState::Failed);
+    assert_eq!(
+        healthy_hits.load(Ordering::SeqCst),
+        healthy_hits_after_startup,
+        "healthy server must not reinitialize"
+    );
+    assert_eq!(
+        forbidden_hits.load(Ordering::SeqCst),
+        forbidden_hits_after_startup,
+        "non-transient 403 server must not be retried"
+    );
+    let down_hits_after_first_retry = down_hits.load(Ordering::SeqCst);
+    assert!(
+        down_hits_after_first_retry > down_hits_after_startup,
+        "first retry after initial 503 should run immediately on next turn"
+    );
+
+    let out = call(
+        &registry,
+        "mcp__flaky__echo",
+        json!({"value": "recovered"}),
+        cancel.clone(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(&out.content[0], Content::Text { text, .. } if text == "recovered"));
+
+    registry.lifecycle_interceptors()[0]
+        .on_event(&user_input, &lifecycle_ctx, cancel.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        down_hits.load(Ordering::SeqCst),
+        down_hits_after_first_retry,
+        "second immediate retry must be suppressed by backoff"
+    );
+
+    cancel.cancel();
+    flaky_http.abort();
+    healthy_http.abort();
+    forbidden_http.abort();
+    down_http.abort();
+}

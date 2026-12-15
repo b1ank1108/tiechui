@@ -20,7 +20,7 @@ use tiechui_plugin_api::{
     RuntimeOutput, SessionEffect, ToolError, TurnInput, async_trait, resolve_tool_path, serde_json,
 };
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Root {
     pub path: PathBuf,
     pub source: &'static str,
@@ -59,6 +59,7 @@ pub struct SkillsModule {
     pub diagnostics: Vec<Diagnostic>,
     roots: Option<Vec<Root>>,
     symlink_policy: discovery::SymlinkPolicy,
+    file_cache: discovery::SkillFileCache,
 }
 
 impl SkillsModule {
@@ -108,14 +109,15 @@ impl SkillsModule {
                 ));
             }
         }
-        let symlink_policy = discovery::load(&root_specs, &mut result, cancel)?;
+        let (symlink_policy, file_cache) = discovery::load(&root_specs, &mut result, cancel)?;
         result.roots = Some(root_specs.into_iter().map(|(root, _)| root).collect());
         result.symlink_policy = symlink_policy;
+        result.file_cache = file_cache;
         Ok(result)
     }
 
     pub fn catalog(&self) -> String {
-        render_catalog(&self.skills)
+        render_catalog(&self.skills, false)
     }
 
     pub fn to_json(&self) -> serde_json::Value {
@@ -147,7 +149,9 @@ impl Module for SkillsModule {
             module.skills.clone(),
             self.roots.clone(),
             self.symlink_policy.clone(),
+            self.file_cache.clone(),
             disabled,
+            config.skills.omit_descriptions,
         ));
         registry.register_resources(Arc::new(SkillResources(controller.clone())));
         registry.register_context_provider(Arc::new(SkillWindowContext(controller.clone())));
@@ -411,21 +415,33 @@ impl ContextProvider for SkillsModule {
     }
 }
 
-fn render_catalog(skills: &[Skill]) -> String {
+fn render_catalog(skills: &[Skill], omit_descriptions: bool) -> String {
     let mut catalog = String::new();
     for skill in skills
         .iter()
         .filter(|skill| !skill.disable_model_invocation)
     {
         if catalog.is_empty() {
-            catalog.push_str("\n\nThe following skills provide specialized instructions for specific tasks.\nUse the read tool to load a skill's file when the task matches its description.\nWhen a skill file references a relative path, resolve it against the skill directory (parent of SKILL.md / dirname of the path) and use that absolute path in tool commands.\n\n<available_skills>");
+            if omit_descriptions {
+                catalog.push_str("\n\nThe following skills provide specialized instructions for specific tasks.\nUse the read tool to load a skill's file when the task matches its name.\nWhen a skill file references a relative path, resolve it against the skill directory (parent of SKILL.md / dirname of the path) and use that absolute path in tool commands.\n\n<available_skills>");
+            } else {
+                catalog.push_str("\n\nThe following skills provide specialized instructions for specific tasks.\nUse the read tool to load a skill's file when the task matches its description.\nWhen a skill file references a relative path, resolve it against the skill directory (parent of SKILL.md / dirname of the path) and use that absolute path in tool commands.\n\n<available_skills>");
+            }
         }
-        catalog.push_str(&format!(
-            "\n  <skill>\n    <name>{}</name>\n    <description>{}</description>\n    <location>{}</location>\n  </skill>",
-            escape_xml(&skill.name),
-            escape_xml(&skill.description),
-            escape_xml(&skill.path.to_string_lossy()),
-        ));
+        if omit_descriptions {
+            catalog.push_str(&format!(
+                "\n  <skill>\n    <name>{}</name>\n    <location>{}</location>\n  </skill>",
+                escape_xml(&skill.name),
+                escape_xml(&skill.path.to_string_lossy()),
+            ));
+        } else {
+            catalog.push_str(&format!(
+                "\n  <skill>\n    <name>{}</name>\n    <description>{}</description>\n    <location>{}</location>\n  </skill>",
+                escape_xml(&skill.name),
+                escape_xml(&skill.description),
+                escape_xml(&skill.path.to_string_lossy()),
+            ));
+        }
     }
     if !catalog.is_empty() {
         catalog.push_str("\n</available_skills>");
@@ -515,6 +531,7 @@ struct StagedScan {
 struct ControllerState {
     window: window::SkillWindow,
     latest_skills: Vec<Skill>,
+    file_cache: discovery::SkillFileCache,
     staged: Option<StagedScan>,
 }
 
@@ -522,6 +539,7 @@ struct SkillWindowController {
     roots: Option<Vec<Root>>,
     symlink_policy: discovery::SymlinkPolicy,
     disabled: HashSet<String>,
+    omit_descriptions: bool,
     state: Mutex<ControllerState>,
 }
 
@@ -530,15 +548,19 @@ impl SkillWindowController {
         initial_skills: Vec<Skill>,
         roots: Option<Vec<Root>>,
         symlink_policy: discovery::SymlinkPolicy,
+        initial_cache: discovery::SkillFileCache,
         disabled: HashSet<String>,
+        omit_descriptions: bool,
     ) -> Self {
         Self {
             roots,
             symlink_policy,
             disabled,
+            omit_descriptions,
             state: Mutex::new(ControllerState {
                 window: window::SkillWindow::default(),
                 latest_skills: initial_skills,
+                file_cache: initial_cache,
                 staged: None,
             }),
         }
@@ -551,13 +573,27 @@ impl SkillWindowController {
         let policy = self.symlink_policy.clone();
         let scan_cancel = cancel.clone();
         let scan_roots = roots.clone();
+        let prev_cache = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .file_cache
+            .clone();
         let mut report = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(ToolError("Operation aborted".into())),
-            result = tokio::task::spawn_blocking(move || discovery::rescan(&scan_roots, &policy, &scan_cancel)) => {
+            result = tokio::task::spawn_blocking(move || discovery::rescan(&scan_roots, &policy, &prev_cache, &scan_cancel)) => {
                 result.map_err(|e| ToolError(format!("Skill scan failed: {e}")))??
             }
         };
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if report.incomplete_dirs.is_empty() && report.incomplete_files.is_empty() {
+                state.file_cache = report.cache;
+            } else {
+                state.file_cache.extend(report.cache);
+            }
+        }
         report
             .skills
             .retain(|skill| !self.disabled.contains(&skill.name));
@@ -617,7 +653,7 @@ impl SkillWindowController {
                 content_hash: skill.content_hash.clone(),
             })
             .collect();
-        let live_catalog = render_catalog(&live);
+        let live_catalog = render_catalog(&live, self.omit_descriptions);
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.latest_skills = live;
         let returned = state
@@ -1448,6 +1484,130 @@ mod tests {
         assert!(
             restored.is_empty(),
             "compaction restore must not read external skill through symlinked .agents parent: {restored:?}"
+        );
+    }
+
+    #[test]
+    fn skill_rescan_cache_hits_on_unchanged_files_and_invalidates_on_edit_or_remove() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().join("project");
+        let user = temp.path().join("user");
+        let home = user.join(".tiechui");
+        for dir in [&cwd, &user, &home] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let skill_path = cwd.join(".agents/skills/alpha/SKILL.md");
+        write_skill(&skill_path, "alpha", "Original description", "BODY ONE");
+
+        let module =
+            SkillsModule::load(&cwd, &user, &home, true, &CancellationToken::new()).unwrap();
+        assert_eq!(module.skills.len(), 1);
+        let roots = module.roots.as_deref().unwrap();
+
+        let first = discovery::rescan(
+            roots,
+            &module.symlink_policy,
+            &module.file_cache,
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        assert_eq!(first.cache_hits, 1);
+        assert_eq!(first.cache_misses, 0);
+        assert_eq!(first.skills[0].description, "Original description");
+
+        write_skill(
+            &skill_path,
+            "alpha",
+            "Updated description with longer content",
+            "BODY TWO CHANGED",
+        );
+        let second = discovery::rescan(
+            roots,
+            &module.symlink_policy,
+            &first.cache,
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        assert_eq!(second.cache_hits, 0);
+        assert_eq!(second.cache_misses, 1);
+        assert_eq!(
+            second.skills[0].description,
+            "Updated description with longer content"
+        );
+        assert_ne!(second.skills[0].content_hash, first.skills[0].content_hash);
+
+        let third = discovery::rescan(
+            roots,
+            &module.symlink_policy,
+            &second.cache,
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        assert_eq!(third.cache_hits, 1);
+        assert_eq!(third.cache_misses, 0);
+
+        std::fs::remove_file(&skill_path).unwrap();
+        let fourth = discovery::rescan(
+            roots,
+            &module.symlink_policy,
+            &third.cache,
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        assert!(fourth.skills.is_empty());
+        assert!(fourth.cache.is_empty());
+    }
+
+    #[tokio::test]
+    async fn omit_descriptions_config_controls_catalog_rendering() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().join("project");
+        let user = temp.path().join("user");
+        let home = user.join(".tiechui");
+        for dir in [&cwd, &user, &home] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        write_skill(
+            &cwd.join(".agents/skills/alpha/SKILL.md"),
+            "alpha",
+            "Detailed helper description",
+            "BODY",
+        );
+
+        let module =
+            SkillsModule::load(&cwd, &user, &home, true, &CancellationToken::new()).unwrap();
+        let input = TurnInput {
+            cwd: cwd.clone(),
+            content: vec![],
+        };
+
+        let mut default_reg = Registry::default();
+        module
+            .register(&mut default_reg, &ModuleConfig::default())
+            .unwrap();
+        let default_frags = default_reg.context_providers()[0]
+            .fragments(&input, CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(
+            default_frags[0].contains("<description>Detailed helper description</description>")
+        );
+
+        let mut omitted_cfg = ModuleConfig::default();
+        omitted_cfg.skills.omit_descriptions = true;
+        let mut omitted_reg = Registry::default();
+        module.register(&mut omitted_reg, &omitted_cfg).unwrap();
+        let omitted_frags = omitted_reg.context_providers()[0]
+            .fragments(&input, CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(omitted_frags[0].contains("<name>alpha</name>"));
+        assert!(omitted_frags[0].contains("<location>"));
+        assert!(!omitted_frags[0].contains("<description>"));
+        assert!(!omitted_frags[0].contains("Detailed helper description"));
+        assert_eq!(
+            omitted_reg.resources()[0].description,
+            "Detailed helper description"
         );
     }
 }

@@ -24,6 +24,7 @@ use crate::exec::{
 
 const MCP_STARTUP_GRACE: Duration = Duration::from_secs(2);
 const TEARDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+const CONTEXT_FILES_LOAD_TIMEOUT: Duration = Duration::from_secs(10);
 
 const BUILTIN_STATUS_MODULES: [&str; 16] = [
     "compaction",
@@ -1115,6 +1116,31 @@ async fn register_bot_context_provider(
     }
 }
 
+async fn run_blocking_with_timeout<T, F>(
+    cancel: &CancellationToken,
+    timeout: Duration,
+    task: F,
+) -> Result<Option<T>, Failure>
+where
+    T: Send + 'static,
+    F: FnOnce(CancellationToken) -> Result<T, Failure> + Send + 'static,
+{
+    let child_cancel = cancel.child_token();
+    let worker_cancel = child_cancel.clone();
+    let handle = tokio::task::spawn_blocking(move || task(worker_cancel));
+    match tokio::time::timeout(timeout, handle).await {
+        Ok(joined) => joined.map_err(runtime_error)?.map(Some),
+        Err(_) => {
+            if cancel.is_cancelled() {
+                Err(runtime_error("Operation aborted"))
+            } else {
+                child_cancel.cancel();
+                Ok(None)
+            }
+        }
+    }
+}
+
 async fn load_and_register_context_files(
     env: &EnvironmentStage,
     store: &mut SessionStore,
@@ -1126,16 +1152,20 @@ async fn load_and_register_context_files(
         return Ok(());
     }
     let last_recorded = last_recorded_context_files(store)?;
-    let (cwd, home, context_cancel) = (
-        env.context_files_cwd.clone(),
-        env.home.clone(),
-        cancel.clone(),
-    );
-    let (context, diagnostics) = tokio::task::spawn_blocking(move || {
-        ContextFilesModule::load(&cwd, &home, &context_cancel).map_err(runtime_error)
-    })
-    .await
-    .map_err(runtime_error)??;
+    let (cwd, home) = (env.context_files_cwd.clone(), env.home.clone());
+    let Some((context, diagnostics)) =
+        run_blocking_with_timeout(cancel, CONTEXT_FILES_LOAD_TIMEOUT, move |context_cancel| {
+            ContextFilesModule::load(&cwd, &home, &context_cancel).map_err(runtime_error)
+        })
+        .await?
+    else {
+        warnings.push(format!(
+            "context: timed out loading project context files after {}s in {}",
+            CONTEXT_FILES_LOAD_TIMEOUT.as_secs(),
+            env.context_files_cwd.display()
+        ));
+        return Ok(());
+    };
     let audit = context.entry_data();
     if last_recorded.as_ref() != Some(&audit) {
         let entry = EntryKind::Custom {
@@ -1957,5 +1987,32 @@ pub(crate) mod resume_tests {
         )
         .unwrap();
         assert_eq!(opened_native.header().id, native_explicit_id);
+    }
+
+    #[tokio::test]
+    async fn context_files_timeout_cancels_worker_without_hanging() {
+        let cancel = CancellationToken::new();
+        let saw_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&saw_cancel);
+        let started = std::time::Instant::now();
+        let result =
+            run_blocking_with_timeout(&cancel, Duration::from_millis(50), move |worker_cancel| {
+                while !worker_cancel.is_cancelled() {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok::<_, Failure>(())
+            })
+            .await
+            .unwrap();
+        assert!(result.is_none());
+        assert!(started.elapsed() < Duration::from_secs(1));
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !saw_cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
     }
 }

@@ -937,6 +937,11 @@
           "items": {
             "type": "string"
           }
+        },
+        "omit_descriptions": {
+          "description": "Omit skill descriptions from the system prompt catalog to save tokens while keeping names and file locations.",
+          "default": false,
+          "type": "boolean"
         }
       },
       "additionalProperties": false

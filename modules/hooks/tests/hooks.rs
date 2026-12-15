@@ -1613,3 +1613,143 @@ fn rejects_conflicting_async_and_on_failure_block_at_load_time() {
         err.0
     );
 }
+
+#[tokio::test]
+async fn unmatched_tool_events_short_circuit_without_audit_while_matched_and_async_still_run() {
+    let f = Fixture::new();
+    std::fs::write(
+        f.home.join("hooks.json"),
+        json!({"hooks": {
+            "PreToolUse": [
+                {"matcher": "Bash", "hooks": [{"type": "command", "command": f.command("bash.json", "{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"additionalContext\":\"matched-bash\"}}", "", 0)}]},
+                {"matcher": "Read", "hooks": [{"type": "command", "command": f.command("read.json", "{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"additionalContext\":\"matched-read\"}}", "", 0)}]}
+            ],
+            "PostToolUse": [
+                {"matcher": "Bash", "hooks": [{"type": "command", "command": f.command("post-bash.json", "{\"hookSpecificOutput\":{\"hookEventName\":\"PostToolUse\",\"additionalContext\":\"post-bash\"}}", "", 0)}]}
+            ],
+            "PermissionRequest": [
+                {"matcher": "Bash", "hooks": [{"type": "command", "command": f.command("perm-bash.json", "{\"hookSpecificOutput\":{\"hookEventName\":\"PermissionRequest\",\"decision\":{\"behavior\":\"allow\"}}}", "", 0)}]}
+            ],
+            "SessionStart": [
+                {"hooks": [{"type": "command", "command": f.command("async.json", "{\"hookSpecificOutput\":{\"hookEventName\":\"SessionStart\",\"additionalContext\":\"from-async\"}}", "", 0), "async": true}]}
+            ]
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    let hooks = f.load(false);
+    let mut registry = Registry::default();
+    hooks
+        .register(&mut registry, &ModuleConfig::default())
+        .unwrap();
+    let tool = &registry.interceptors()[0].interceptor;
+    let approval = &registry.approval_interceptors()[0];
+    let lifecycle = &registry.lifecycle_interceptors()[0];
+
+    let audits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let make_ctx = || {
+        let mut ctx = f.ctx();
+        let counter = audits.clone();
+        ctx.append_entry = Arc::new(move |_| {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        });
+        ctx
+    };
+
+    let unmatched_call = ToolCall {
+        id: "c-unmatched".into(),
+        name: "glob".into(),
+        arguments: json!({"pattern": "*.rs"}),
+        opaque: None,
+    };
+    let output = tiechui_plugin_api::ToolOutput::text("large output".repeat(100));
+    assert!(matches!(
+        tool.before(&unmatched_call, make_ctx()).await.unwrap(),
+        BeforeToolCall::Allow
+    ));
+    assert!(
+        tool.after(&unmatched_call, &output, make_ctx())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        approval
+            .review(&unmatched_call, make_ctx())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(audits.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    let cancelled_ctx = {
+        let ctx = make_ctx();
+        ctx.cancel.cancel();
+        ctx
+    };
+    assert!(tool.before(&unmatched_call, cancelled_ctx).await.is_err());
+
+    let bash_call = ToolCall {
+        id: "c-bash".into(),
+        name: "exec_command".into(),
+        arguments: json!({"command": "echo hi"}),
+        opaque: None,
+    };
+    assert!(matches!(
+        tool.before(&bash_call, make_ctx()).await.unwrap(),
+        BeforeToolCall::Allow
+    ));
+    assert!(
+        tool.after(&bash_call, &output, make_ctx())
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        approval.review(&bash_call, make_ctx()).await.unwrap(),
+        Some(ApprovalVerdict::Allow)
+    );
+    let read_call = ToolCall {
+        id: "c-read".into(),
+        name: "read".into(),
+        arguments: json!({"path": "a.rs"}),
+        opaque: None,
+    };
+    assert!(matches!(
+        tool.before(&read_call, make_ctx()).await.unwrap(),
+        BeforeToolCall::Allow
+    ));
+    assert_eq!(audits.load(std::sync::atomic::Ordering::SeqCst), 4);
+    assert!(f.cwd.join("bash.json").exists());
+    assert!(f.cwd.join("read.json").exists());
+    assert!(f.cwd.join("post-bash.json").exists());
+    assert!(f.cwd.join("perm-bash.json").exists());
+
+    lifecycle
+        .on_event(
+            &LifecycleEvent::SessionStart { resumed: false },
+            &f.lifecycle(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut drained = Vec::new();
+    while Instant::now() < deadline && drained.is_empty() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let stop_out = lifecycle
+            .on_event(
+                &LifecycleEvent::BeforeStop {
+                    active: false,
+                    last_message: Some("done".into()),
+                },
+                &f.lifecycle(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        drained.extend(stop_out.context);
+    }
+    assert_eq!(drained, vec!["from-async"]);
+}

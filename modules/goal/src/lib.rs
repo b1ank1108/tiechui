@@ -271,11 +271,14 @@ struct GoalTool {
 }
 #[async_trait]
 impl Tool for GoalTool {
+    fn deferrable(&self) -> bool {
+        true
+    }
     fn spec(&self) -> &ToolSpec {
         &self.spec
     }
     fn source(&self) -> Option<String> {
-        Some("Built-in tools".into())
+        Some("Goal".into())
     }
     fn concurrency(&self, _: &Value) -> Concurrency {
         if self.spec.name == "get_goal" {

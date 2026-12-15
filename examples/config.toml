@@ -181,6 +181,8 @@ subagent_output_max_mb = 256
 [skills]
 # Names of discovered skills that sessions leave out. User config only.
 # disabled = ["release-notes"]
+# Omit skill descriptions from the system prompt catalog (keeps skill name and location). User config only.
+# omit_descriptions = false
 
 [terminal]
 # Shell id or executable path for built-in chui app-server terminals; omission auto-detects. User config only.

@@ -1076,7 +1076,11 @@ fn spawn_git_process(
     piped_stdin: bool,
     env: &BTreeMap<String, String>,
 ) -> Result<Child> {
-    let mut cmd = git::command("git", root, args, env);
+    let mut git_args = Vec::with_capacity(args.len() + 2);
+    git_args.push("-c");
+    git_args.push("core.useReplaceRefs=false");
+    git_args.extend_from_slice(args);
+    let mut cmd = git::command("git", root, &git_args, env);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;

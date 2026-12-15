@@ -2245,3 +2245,30 @@ fn bot_worktree_ownership_persists_releases_and_cleans_up_independently() {
     assert_eq!(released_b.coordinator_session_id, None);
     assert!(Path::new(&wt_b.path).is_dir());
 }
+
+#[test]
+fn worktree_snapshot_ignores_git_replace_refs() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo-replace");
+    init_repo(&repo);
+    std::fs::write(repo.join("tracked.txt"), "real content\n").unwrap();
+    git(&repo, &["add", "tracked.txt"]);
+    git(&repo, &["commit", "-m", "add tracked"]);
+
+    let head_tree = git(&repo, &["rev-parse", "HEAD^{tree}"]).trim().to_owned();
+    let fake_file = repo.join("poison.txt");
+    std::fs::write(&fake_file, "poison\n").unwrap();
+    let fake_blob = git(&repo, &["hash-object", "-w", "poison.txt"])
+        .trim()
+        .to_owned();
+    std::fs::remove_file(&fake_file).unwrap();
+    git(&repo, &["replace", "-f", &head_tree, &fake_blob]);
+
+    let snap = ws::capture_worktree_snapshot(&repo, "sess-replace", "turn-1").unwrap();
+    std::fs::write(repo.join("tracked.txt"), "mutated\n").unwrap();
+    ws::restore_worktree_snapshot(&repo, &snap.tree).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(repo.join("tracked.txt")).unwrap(),
+        "real content\n"
+    );
+}

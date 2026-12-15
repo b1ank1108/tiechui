@@ -374,12 +374,21 @@ fn skills_section_takes_only_disabled_names() {
     let paths = paths(temp.path(), "[skills]\npaths = []\n", "");
     let loaded = load(&paths, false, &toml::Table::new()).unwrap();
     assert_eq!(loaded.config.skills, SkillsConfig::default());
+    assert!(!loaded.config.skills.omit_descriptions);
     assert!(
         loaded
             .diagnostics
             .iter()
             .any(|d| { d.key.starts_with("skills") && d.reason == IgnoredReason::SectionFallback })
     );
+    let omit_paths = self::paths(
+        temp.path(),
+        "[skills]\ndisabled = ['draft']\nomit_descriptions = true\n",
+        "[skills]\nomit_descriptions = false\n",
+    );
+    let omit_loaded = load(&omit_paths, true, &toml::Table::new()).unwrap();
+    assert_eq!(omit_loaded.config.skills.disabled, ["draft"]);
+    assert!(omit_loaded.config.skills.omit_descriptions);
     let cli = toml::from_str("[skills]\npaths = []\n").unwrap();
     assert!(
         load(&paths, false, &cli)

@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rmcp::{Peer, RoleClient};
 use serde::Serialize;
@@ -24,9 +24,10 @@ use tiechui_plugin_api::process::{KillHandle, ProcessGroup};
 use tiechui_plugin_api::protocol::{CommandInfo, TurnId};
 use tiechui_plugin_api::tools::ToolSource;
 use tiechui_plugin_api::{
-    BranchView, CancellationToken, Command, McpOrigin, McpServerDefinition, Module, ModuleConfig,
-    NetworkConfig, Registry, RuntimeEvent, RuntimeExtension, RuntimeOutput, Tool, ToolError,
-    async_trait, serde_json,
+    BranchView, CancellationToken, Command, LifecycleContext, LifecycleEvent, LifecycleInterceptor,
+    LifecycleOutcome, McpOrigin, McpServerDefinition, Module, ModuleConfig, NetworkConfig,
+    Registry, RuntimeEvent, RuntimeExtension, RuntimeOutput, Tool, ToolError, async_trait,
+    serde_json,
 };
 
 pub use client::{DeclineElicitation, ElicitationHandler};
@@ -64,6 +65,8 @@ pub(crate) struct LazyServer {
 struct Server {
     generation: u64,
     definition: McpServerDefinition,
+    cwd: PathBuf,
+    elicitation: Arc<dyn ElicitationHandler>,
     cancel: CancellationToken,
     oauth: Option<oauth::OAuthStore>,
     status: ServerStatus,
@@ -75,6 +78,9 @@ struct Server {
     resources: bool,
     timeout: Duration,
     active_turns: Arc<Mutex<Vec<TurnId>>>,
+    retryable_http_startup: bool,
+    retry_attempts: u32,
+    next_retry_at: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -528,6 +534,8 @@ impl McpModule {
             server.resources = false;
             server.status.state = ServerState::Stopped;
             server.status.error = None;
+            server.retryable_http_startup = false;
+            server.next_retry_at = None;
             server.cancel.clone()
         };
         cancel.cancel();
@@ -610,6 +618,89 @@ impl McpModule {
         }
         changed
     }
+
+    pub async fn retry_failed_http_servers(&self, cancel: CancellationToken) {
+        let mut to_spawn = Vec::new();
+        let mut receivers = Vec::new();
+        {
+            let now = Instant::now();
+            let mut servers = self
+                .inner
+                .servers
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            for server in servers.values_mut() {
+                if server.status.state != ServerState::Failed
+                    || !server.retryable_http_startup
+                    || server.definition.config.url.is_none()
+                    || server.next_retry_at.is_some_and(|at| now < at)
+                {
+                    continue;
+                }
+                let generation = self
+                    .inner
+                    .next_server_generation
+                    .fetch_add(1, Ordering::Relaxed);
+                let server_cancel = self.inner.cancel.child_token();
+                server.generation = generation;
+                server.cancel = server_cancel.clone();
+                server.status.state = ServerState::Starting;
+                server.status.error = None;
+                server.retryable_http_startup = false;
+                server.next_retry_at = None;
+                server.retry_attempts = server.retry_attempts.saturating_add(1);
+                let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+                receivers.push(done_rx);
+                to_spawn.push((
+                    client::ServerLease {
+                        generation,
+                        cancel: server_cancel,
+                    },
+                    server.definition.clone(),
+                    server.cwd.clone(),
+                    server.elicitation.clone(),
+                    server.oauth.clone(),
+                    done_tx,
+                ));
+            }
+        }
+        if to_spawn.is_empty() {
+            return;
+        }
+        for (lease, definition, cwd, elicitation, oauth, done_tx) in to_spawn {
+            tokio::spawn(client::run_server(
+                self.inner.clone(),
+                lease,
+                definition,
+                cwd,
+                elicitation,
+                oauth,
+                Some(done_tx),
+            ));
+        }
+        let wait_all = futures::future::join_all(receivers);
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {}
+            _ = self.inner.cancel.cancelled() => {}
+            _ = wait_all => {}
+        }
+    }
+}
+
+#[async_trait]
+impl LifecycleInterceptor for McpModule {
+    async fn on_event(
+        &self,
+        event: &LifecycleEvent,
+        _: &LifecycleContext,
+        cancel: CancellationToken,
+    ) -> Result<LifecycleOutcome, ToolError> {
+        if matches!(event, LifecycleEvent::UserInput { .. }) {
+            self.retry_failed_http_servers(cancel).await;
+        }
+        Ok(LifecycleOutcome::default())
+    }
 }
 
 impl RuntimeExtension for McpModule {
@@ -637,6 +728,7 @@ impl Module for McpModule {
         registry.register_tool_source(Arc::new(self.clone()));
         registry.register_resources(Arc::new(self.clone()));
         registry.register_runtime(Arc::new(self.clone()));
+        registry.register_lifecycle_interceptor(Arc::new(self.clone()));
         registry.register_command(Arc::new(StatusCommand(self.clone())));
         Ok(())
     }
@@ -902,6 +994,8 @@ fn register_server(
         Server {
             generation,
             definition: definition.clone(),
+            cwd: cwd.to_owned(),
+            elicitation: elicitation.clone(),
             cancel: server_cancel.clone(),
             oauth: oauth.clone(),
             status: ServerStatus {
@@ -921,6 +1015,9 @@ fn register_server(
             resources,
             timeout,
             active_turns: Arc::new(Mutex::new(Vec::new())),
+            retryable_http_startup: false,
+            retry_attempts: 0,
+            next_retry_at: None,
         },
     );
     drop(servers);
@@ -938,6 +1035,7 @@ fn register_server(
             cwd.to_owned(),
             elicitation.clone(),
             oauth,
+            None,
         ));
     }
     true

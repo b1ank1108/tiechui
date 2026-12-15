@@ -76,11 +76,6 @@ pub(super) enum CompactOutcome {
     Terminal(String),
 }
 
-pub(super) enum AutoCompactStop {
-    Stopped(String),
-    Terminal(String),
-}
-
 #[cfg(test)]
 impl CompactOutcome {
     pub(super) fn is_compacted(&self) -> bool {
@@ -178,9 +173,9 @@ impl SessionActor {
     pub(super) async fn auto_compact(
         &mut self,
         allow_project: bool,
-    ) -> Result<Option<AutoCompactStop>, String> {
+    ) -> Result<CompactOutcome, String> {
         if self.cancel.is_cancelled() || !self.config.compaction.enabled {
-            return Ok(None);
+            return Ok(CompactOutcome::NotCompacted);
         }
         let window = self.model_info(&self.model).context_window;
         let settings = self.compaction_settings();
@@ -196,20 +191,9 @@ impl SessionActor {
             &settings,
             cache_cold,
         ) {
-            match self
-                .compact(CompactionReason::Threshold, None, false)
-                .await?
-            {
-                CompactOutcome::Stopped(reason) => {
-                    return Ok(Some(AutoCompactStop::Stopped(reason)));
-                }
-                CompactOutcome::Terminal(message) => {
-                    return Ok(Some(AutoCompactStop::Terminal(message)));
-                }
-                CompactOutcome::Compacted | CompactOutcome::NotCompacted => {}
-            }
+            return self.compact(CompactionReason::Threshold, None, false).await;
         }
-        Ok(None)
+        Ok(CompactOutcome::NotCompacted)
     }
 
     pub(super) async fn compact(
