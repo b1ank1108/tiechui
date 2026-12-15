@@ -1350,3 +1350,129 @@ async fn cross_runtime_subagent_chui_exec_dispatches_and_exits_cleanly() {
         assert!(gone_within(pid, Duration::from_secs(5)).await);
     }
 }
+
+#[tokio::test]
+async fn subagents_send_direct_does_not_wake_parent_and_set_plan_and_check_holder_work() {
+    let harness = Harness::new(
+        vec![
+            sse_tool(
+                "call-plan",
+                "set_plan",
+                json!({
+                    "steps": [
+                        { "title": "Spawn codex worker", "status": "completed" },
+                        { "title": "Review result", "status": "in_progress", "owner": "ag1" }
+                    ]
+                }),
+            ),
+            sse_tool(
+                "call-sub",
+                "subagent",
+                json!({
+                    "runtime": "codex",
+                    "name": "direct-worker",
+                    "task": "first pass"
+                }),
+            ),
+            sse_text("dispatched worker"),
+            sse_text("parent wakeup after first pass"),
+        ],
+        true,
+        false,
+    )
+    .await;
+
+    let mut s0 = codex_start_handshake(("untrusted", "read-only"), CODEX_THREAD);
+    s0.extend(codex_turn_start("first pass", "turn-d1"));
+    s0.push(codex_notify(
+        "item/completed",
+        json!({"threadId": CODEX_THREAD, "turnId": "turn-d1",
+            "item": {"type": "agentMessage", "id": "m-d1", "text": "FIRST_PASS_OK"}}),
+    ));
+    s0.push(codex_usage(CODEX_THREAD, "turn-d1", 10, 4));
+    s0.push(codex_turn_completed(CODEX_THREAD, "turn-d1"));
+    harness.write_script("codex.ndjson.0", &s0);
+
+    let mut s1 = codex_resume_handshake(CODEX_THREAD);
+    s1.extend(codex_turn_start("user direct follow-up", "turn-d2"));
+    s1.push(codex_notify(
+        "item/completed",
+        json!({"threadId": CODEX_THREAD, "turnId": "turn-d2",
+            "item": {"type": "agentMessage", "id": "m-d2", "text": "DIRECT_FOLLOWUP_OK"}}),
+    ));
+    s1.push(codex_usage(CODEX_THREAD, "turn-d2", 12, 5));
+    s1.push(codex_turn_completed(CODEX_THREAD, "turn-d2"));
+    harness.write_script("codex.ndjson.1", &s1);
+
+    let mut client = harness.client(&[]);
+    let snap = open(&mut client, json!({ "cwd": harness.cwd })).await;
+    let thread = snap.thread_id.0.clone();
+
+    submit(&mut client, &thread, "plan and run worker").await;
+    let turn1_evs = client
+        .until(|e| matches!(e, EventKind::TurnCompleted { .. }))
+        .await;
+    assert!(
+        turn1_evs.iter().any(|ev| matches!(
+            &ev.event.event,
+            EventKind::Extension { name, data }
+                if name == tiechui_protocol::PLAN_EVENT
+                    && data["steps"].as_array().is_some_and(|s| s.len() == 2)
+        )),
+        "expected tiechui.plan extension event from native set_plan"
+    );
+
+    // Wait for first wakeup after background subagent completes.
+    let _ = client
+        .until(|e| matches!(e, EventKind::TurnCompleted { .. }))
+        .await;
+    let before_direct = read_subagent(&mut client, &thread, "ag1").await;
+    assert_eq!(before_direct.len(), 1);
+
+    // session/check_holder returns held_outside = false cleanly.
+    let holder = client
+        .ok("session/check_holder", json!({ "thread_id": thread }))
+        .await;
+    assert_eq!(holder["held_outside"], false);
+
+    // subagents/send with wake_parent: false resumes child WITHOUT triggering a parent turn.
+    let sent = client
+        .ok(
+            "subagents/send",
+            json!({
+                "thread_id": thread,
+                "agent_id": "ag1",
+                "message": "user direct follow-up",
+                "wake_parent": false
+            }),
+        )
+        .await;
+    assert_eq!(sent["agent_id"], "ag1");
+    assert_eq!(sent["status"], "resumed");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut turns_after = Vec::new();
+    while Instant::now() < deadline {
+        turns_after = read_subagent(&mut client, &thread, "ag1").await;
+        if turns_after.len() >= 2
+            && turns_after[1].items.iter().any(|i| matches!(
+                i,
+                Item::Known(KnownItem::AssistantMessage { text, .. }) if text.contains("DIRECT_FOLLOWUP_OK")
+            ))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    assert_eq!(turns_after.len(), 2, "expected 2 turns in child session after subagents/send");
+
+    // Verify parent was NOT woken up after direct subagent follow-up (model request count stayed at 4).
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        harness.requests.lock().unwrap().len(),
+        4,
+        "direct user subagents/send with wake_parent=false must not auto-wake parent"
+    );
+
+    client.finish().await;
+}

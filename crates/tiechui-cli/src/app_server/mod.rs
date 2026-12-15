@@ -13,7 +13,9 @@ mod bots_tests;
 mod btw;
 #[cfg(all(test, feature = "workspace"))]
 mod btw_tests;
+mod builtin_mcp;
 mod client;
+mod holder;
 mod hooks;
 mod mcp;
 mod media;
@@ -257,7 +259,9 @@ struct Live {
     background_work: Option<Arc<AtomicBool>>,
     bot_lease: Mutex<Option<Arc<dyn crate::bot::BotCredentialHandle>>>,
     task_lease: Mutex<Option<Arc<dyn crate::task_cli::TaskCredentialHandle>>>,
+    mcp_lease: Mutex<Option<Arc<builtin_mcp::BuiltinMcpLease>>>,
     mcp_hot: Option<crate::prepare::McpHotReload>,
+    subagents: Option<tiechui_module_subagents::SubagentsHandle>,
 }
 
 impl Live {
@@ -272,6 +276,9 @@ impl Live {
             lease.revoke();
         }
         if let Some(lease) = lock(&self.task_lease).take() {
+            lease.revoke();
+        }
+        if let Some(lease) = lock(&self.mcp_lease).take() {
             lease.revoke();
         }
     }
@@ -329,7 +336,9 @@ impl Live {
             background_work: None,
             bot_lease: Mutex::new(None),
             task_lease: Mutex::new(None),
+            mcp_lease: Mutex::new(None),
             mcp_hot: None,
+            subagents: None,
         })
     }
 }
@@ -345,7 +354,9 @@ struct Attached {
     background_work: Option<Arc<AtomicBool>>,
     bot_lease: Option<Arc<dyn crate::bot::BotCredentialHandle>>,
     task_lease: Option<Arc<dyn crate::task_cli::TaskCredentialHandle>>,
+    mcp_lease: Option<Arc<builtin_mcp::BuiltinMcpLease>>,
     mcp_hot: Option<crate::prepare::McpHotReload>,
+    subagents: Option<tiechui_module_subagents::SubagentsHandle>,
 }
 
 struct SessionConfigParams {
@@ -383,6 +394,7 @@ struct Server {
     retention_task: Mutex<Option<JoinHandle<()>>>,
     bot_sessions: Arc<bot_sessions::BotSessionHub>,
     task_sessions: Arc<task_sessions::TaskSessionHub>,
+    builtin_mcp: Arc<builtin_mcp::BuiltinMcpHub>,
     #[cfg(feature = "workspace")]
     bot_groups: Arc<bot_groups::BotGroupEngine>,
     #[cfg(feature = "workspace")]
@@ -953,6 +965,7 @@ impl Server {
         let server = Arc::new_cyclic(|weak: &std::sync::Weak<Self>| {
             let bot_sessions = bot_sessions::BotSessionHub::new(home.clone(), weak.clone());
             let task_sessions = task_sessions::TaskSessionHub::new(home.clone(), weak.clone());
+            let builtin_mcp = builtin_mcp::BuiltinMcpHub::new(home.clone(), weak.clone());
             #[cfg(feature = "workspace")]
             let bot_groups = bot_groups::BotGroupEngine::new(weak.clone());
             #[cfg(feature = "workspace")]
@@ -1004,6 +1017,7 @@ impl Server {
                 retention_task: Mutex::default(),
                 bot_sessions,
                 task_sessions,
+                builtin_mcp,
                 #[cfg(feature = "workspace")]
                 bot_groups,
                 #[cfg(feature = "workspace")]
@@ -1228,6 +1242,7 @@ impl Server {
         }
         self.bot_sessions.shutdown();
         self.task_sessions.shutdown();
+        self.builtin_mcp.shutdown();
         self.drain_title_tasks().await;
         #[cfg(feature = "workspace")]
         self.workspace.close();
@@ -1465,6 +1480,7 @@ impl Server {
             "session/rename" => self.rename(params).await,
             "session/archive" => self.archive(params).await,
             "session/trash" => self.trash(params).await,
+            "session/check_holder" => holder::check(self, params).await,
             _ => Err(failure(-32601, format!("unknown method {method}"))),
         }
     }
@@ -1498,7 +1514,7 @@ impl Server {
             return tasks::handle(self, method, params).await;
         }
         if subagents::handles(method) {
-            return subagents::handle(self, params).await;
+            return subagents::handle(self, method, params).await;
         }
         if mcp::handles(method) {
             return self.dispatch_mcp(method, params).await;
@@ -2296,6 +2312,7 @@ impl Server {
             path,
             bot_lease,
             mcp_hot,
+            subagents,
             ..
         } = prepared.map_err(|(_, message)| internal(message))?;
         let session = Attached {
@@ -2309,7 +2326,9 @@ impl Server {
             background_work: None,
             bot_lease,
             task_lease: None,
+            mcp_lease: None,
             mcp_hot,
+            subagents,
         };
         self.attach(session, shutdown, epoch, projection, holder)
             .await
@@ -2357,6 +2376,23 @@ impl Server {
         slot
     }
 
+    fn configure_external_mcp(
+        &self,
+        config: &mut SessionConfig,
+        runtime: &str,
+    ) -> Arc<Mutex<Option<Arc<builtin_mcp::BuiltinMcpLease>>>> {
+        let slot = Arc::new(Mutex::new(None));
+        let hub = self.builtin_mcp.clone();
+        let slot_ref = slot.clone();
+        let runtime_id = runtime.to_owned();
+        config.mcp_hook = Some(tiechui_runtime::McpHook::new(move |id, cwd| {
+            let (cfg, lease) = hub.issue_lease(id, cwd, &runtime_id)?;
+            *lock(&slot_ref) = Some(lease);
+            Ok(Some(cfg))
+        }));
+        slot
+    }
+
     async fn start_external(
         self: &Arc<Self>,
         runtime: &str,
@@ -2400,6 +2436,7 @@ impl Server {
         config.switch_from = switch_from;
         let bot_lease_slot = self.configure_external_bot_env(&mut config);
         let task_lease_slot = self.configure_external_task_env(&mut config, runtime);
+        let mcp_lease_slot = self.configure_external_mcp(&mut config, runtime);
         let capabilities = driver.capabilities();
         let opened =
             tiechui_runtime::open_session(runtime, capabilities, backend, config, shutdown.clone())
@@ -2416,7 +2453,9 @@ impl Server {
             background_work: Some(opened.background_work),
             bot_lease: lock(&bot_lease_slot).take(),
             task_lease: lock(&task_lease_slot).take(),
+            mcp_lease: lock(&mcp_lease_slot).take(),
             mcp_hot: None,
+            subagents: None,
         };
         self.attach(session, shutdown, epoch, projection, holder)
             .await
@@ -2467,7 +2506,9 @@ impl Server {
             background_work,
             bot_lease,
             task_lease,
+            mcp_lease,
             mcp_hot,
+            subagents,
         } = session;
         let thread = ThreadId(id);
         let projection = match projection {
@@ -2502,7 +2543,9 @@ impl Server {
             background_work,
             bot_lease: Mutex::new(bot_lease),
             task_lease: Mutex::new(task_lease),
+            mcp_lease: Mutex::new(mcp_lease),
             mcp_hot,
+            subagents,
         });
         if !self.register_attached_session(&thread, &live, holder) {
             live.revoke_bot_credential();
@@ -2525,6 +2568,7 @@ impl Server {
             live.revoke_bot_credential();
             return Err(internal("the session ended before it started"));
         }
+        self.builtin_mcp.hydrate_session(&thread);
         Ok((thread, live))
     }
 
@@ -2632,6 +2676,27 @@ impl Server {
         live.applied.notify_waiters();
         self.touch();
         self.settle(thread, live);
+    }
+
+    pub(super) fn emit_synthetic_event(self: &Arc<Self>, thread: &ThreadId, event_kind: EventKind) {
+        let Some(live) = self.live(thread).ok() else {
+            return;
+        };
+        let dropped_clients = {
+            let mut proj = lock(&live.projection);
+            let event = Event {
+                submission_id: None,
+                thread_id: thread.clone(),
+                epoch: proj.epoch(),
+                event: event_kind,
+            };
+            let (seq, event_json) = proj.apply_with_replay(&event, Instant::now());
+            let line = session_event_notification_line(seq, &event_json);
+            self.enqueue_broadcast(&line)
+        };
+        self.remove_clients(dropped_clients);
+        live.applied.notify_waiters();
+        self.touch();
     }
 
     fn forward_event(
@@ -3010,6 +3075,25 @@ impl Server {
     }
 
     async fn submit(&self, thread: &ThreadId, op: Op) -> Result<SubmitResult, rpc::Error> {
+        if let Op::ApprovalResponse {
+            ref approval_id,
+            ref decision,
+            ..
+        } = op
+            && self
+                .builtin_mcp
+                .try_answer_approval(thread, approval_id, decision.clone())
+        {
+            let id = SubmissionId(format!("app-{}", self.next.fetch_add(1, Ordering::Relaxed)));
+            return Ok(SubmitResult { submission_id: id });
+        }
+        if let Op::CommandInput { ref name, ref data } = op
+            && name == "subagents"
+            && self.builtin_mcp.try_stop_from_command(thread, data)
+        {
+            let id = SubmissionId(format!("app-{}", self.next.fetch_add(1, Ordering::Relaxed)));
+            return Ok(SubmitResult { submission_id: id });
+        }
         let (live, expected_epoch) = self.live_with_epoch(thread)?;
         #[cfg(feature = "workspace")]
         let op = self.prepare_bot_submission(thread, &live, op).await?;
@@ -4735,7 +4819,9 @@ pub(super) mod tests {
             background_work: None,
             bot_lease: Mutex::new(None),
             task_lease: Mutex::new(None),
+            mcp_lease: Mutex::new(None),
             mcp_hot: None,
+            subagents: None,
         })
     }
 

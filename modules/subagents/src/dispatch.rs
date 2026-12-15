@@ -204,6 +204,7 @@ fn fork_resumed_task(prev: ResumeSeed, cwd: PathBuf, params: SendParams) -> Prep
         resolved_cwd: Some(cwd),
         model: (!prev.model.is_empty()).then_some(prev.model),
         thinking: None,
+        silent_notify: false,
     }
 }
 
@@ -987,6 +988,7 @@ impl Service {
             resolved_cwd: Some(persisted.cwd),
             model,
             thinking,
+            silent_notify: false,
         })
     }
 
@@ -1009,6 +1011,82 @@ impl Service {
         self.confirm_project_agents(std::slice::from_ref(&prepared), &ctx.cancel)
             .await?;
         Ok((prepared, runner))
+    }
+
+    pub(crate) async fn send_direct(
+        self: &Arc<Self>,
+        thread_id: &str,
+        cwd: PathBuf,
+        to: &str,
+        message: &str,
+        wake_parent: bool,
+    ) -> Result<(String, &'static str), ToolError> {
+        let to = to.trim();
+        if to.is_empty() {
+            return Err(ToolError("`agent_id` must not be empty".into()));
+        }
+        if message.trim().is_empty() {
+            return Err(ToolError("`message` must not be empty".into()));
+        }
+        let ctx = ToolContext {
+            cwd,
+            branch: Arc::new(vec![]),
+            parent_session: None,
+            cancel: CancellationToken::new(),
+            epoch: SessionEpoch(0),
+            scope: tools::ExecutionScope {
+                thread_id: ThreadId(thread_id.to_owned()),
+                turn_id: TurnId("user-subagent-send".into()),
+            },
+            updates: Arc::new(|_| {}),
+            append_entry: Arc::new(|_| Ok(())),
+            invoker: None,
+            origin: Default::default(),
+        };
+        let params = SendParams {
+            to: to.to_owned(),
+            message: message.to_owned(),
+            background: true,
+        };
+        let prev = match self.try_steer_active(&params, &ctx)? {
+            SteerAttempt::Queued(out) => {
+                let id = out
+                    .structured_content
+                    .as_ref()
+                    .and_then(|v| v["agent_id"].as_str())
+                    .unwrap_or(to)
+                    .to_owned();
+                return Ok((id, "queued"));
+            }
+            SteerAttempt::Resume(prev) => prev,
+            SteerAttempt::WaitThenResume(done) => {
+                wait_done(vec![done], Duration::from_secs(5)).await;
+                match self.try_steer_active(&params, &ctx)? {
+                    SteerAttempt::Queued(out) => {
+                        let id = out
+                            .structured_content
+                            .as_ref()
+                            .and_then(|v| v["agent_id"].as_str())
+                            .unwrap_or(to)
+                            .to_owned();
+                        return Ok((id, "queued"));
+                    }
+                    SteerAttempt::Resume(prev) => prev,
+                    SteerAttempt::WaitThenResume(_) => {
+                        return Err(ToolError(
+                            "Subagent is still settling; retry subagents/send".into(),
+                        ));
+                    }
+                }
+            }
+        };
+        let agent_id = prev.id.clone();
+        let (mut prepared, runner) = self.prepare_resume(prev, params, &ctx).await?;
+        prepared.silent_notify = !wake_parent;
+        let call_id = format!("direct-send-{}-{}", agent_id, now_ms());
+        let _started =
+            self.start_dispatch(&call_id, DispatchMode::Single, vec![prepared], runner, &ctx)?;
+        Ok((agent_id, "resumed"))
     }
 
     pub(crate) async fn send(
@@ -1442,6 +1520,11 @@ fn register_task_runs(
             };
             let (done_tx, done_rx) = watch::channel(false);
             let (steer_tx, steer_rx) = mpsc::unbounded_channel();
+            let settlement = if task.silent_notify {
+                TaskSettlement::Notified
+            } else {
+                TaskSettlement::Pending
+            };
             state.tasks.insert(
                 task.id.clone(),
                 ActiveTask {
@@ -1449,7 +1532,7 @@ fn register_task_runs(
                     cancel: cancel.clone(),
                     steer: steer_tx,
                     done: done_rx,
-                    settlement: TaskSettlement::Pending,
+                    settlement,
                 },
             );
             TaskRun {

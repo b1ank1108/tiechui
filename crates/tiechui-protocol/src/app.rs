@@ -591,7 +591,7 @@ pub struct SubagentSendParams {
     pub message: String,
     /// When false (default), user-initiated turns inside a subagent tab do not auto-wake the parent.
     #[serde(default)]
-    #[cfg_attr(feature = "typescript", ts(optional))]
+    #[cfg_attr(feature = "typescript", ts(optional, as = "Option<bool>"))]
     pub wake_parent: bool,
 }
 

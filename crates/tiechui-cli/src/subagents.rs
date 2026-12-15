@@ -630,11 +630,10 @@ pub(crate) fn register(
     trusted: bool,
     prompts: Option<Arc<dyn tiechui_module_subagents::ProjectConfirmation>>,
     external_runtimes: Option<Arc<dyn ExternalRuntimes>>,
-) -> Result<(), ToolError> {
+) -> Result<Option<tiechui_module_subagents::SubagentsHandle>, ToolError> {
     if children.config.modules.get("subagents") == Some(&false) {
-        return Ok(());
+        return Ok(None);
     }
-    let config = children.config.clone();
     tiechui_module_subagents::SubagentsModule {
         home,
         trusted,
@@ -642,7 +641,8 @@ pub(crate) fn register(
         children: Arc::new(children),
         external_runtimes,
     }
-    .register(registry, &config)
+    .register_with_handle(registry)
+    .map(Some)
 }
 
 #[cfg(test)]

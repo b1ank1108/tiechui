@@ -10,6 +10,7 @@ mod home;
 mod hooks;
 mod interactive;
 mod mcp;
+mod plan;
 mod prepare;
 mod setup;
 mod skills;
