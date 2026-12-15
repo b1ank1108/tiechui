@@ -431,7 +431,11 @@ impl ExternalRuntimes for ExternalChildren {
             cwd: request.cwd.clone(),
         };
         let mut config = tiechui_runtime::SessionConfig::new(self.home.clone(), open);
-        config.mode = Some(permission_mode_name(self.permission_mode.get()).into());
+        let effective_mode = tiechui_runtime::clamp_child_permission_mode(
+            Some(permission_mode_name(self.permission_mode.get())),
+            None,
+        );
+        config.mode = Some(effective_mode);
         config.record_snapshots = false;
         if !request.resumed {
             config.model = request.model.clone();

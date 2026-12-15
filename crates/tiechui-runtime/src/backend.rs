@@ -97,19 +97,18 @@ pub fn is_safe_for_session_allow(command: &str) -> bool {
             if b == b'`' {
                 return false;
             }
-            if b == b'$' {
-                if bytes.get(i + 1).is_some_and(|&n| n == b'(' || n == b'{')
-                    || bytes
-                        .get(i + 1)
-                        .is_some_and(|&n| n.is_ascii_alphabetic() || n == b'_' || n == b'?')
-                {
-                    return false;
-                }
+            if b == b'$'
+                && bytes.get(i + 1).is_some_and(|&n| {
+                    matches!(n, b'(' | b'{' | b'_' | b'?' | b'*' | b'@' | b'#' | b'!')
+                        || n.is_ascii_alphanumeric()
+                })
+            {
+                return false;
             }
         }
         if !in_single && !in_double {
             match b {
-                b'|' | b';' | b'&' | b'>' | b'(' | b')' => return false,
+                b'|' | b';' | b'&' | b'>' | b'(' | b')' | b'{' | b'}' => return false,
                 b'<' if bytes.get(i + 1) == Some(&b'(') => return false,
                 _ => {}
             }
@@ -120,35 +119,63 @@ pub fn is_safe_for_session_allow(command: &str) -> bool {
         return false;
     }
     let tokens: Vec<&str> = trimmed.split_whitespace().collect();
-    let Some(&head) = tokens.first() else {
+    let mut idx = 0;
+    while idx < tokens.len() {
+        let tok = tokens[idx];
+        if is_env_assignment(tok) {
+            idx += 1;
+            continue;
+        }
+        let base = command_basename(tok);
+        if matches!(base, "env" | "sudo" | "command" | "nohup" | "time" | "builtin") {
+            idx += 1;
+            while idx < tokens.len() && tokens[idx].starts_with('-') {
+                idx += 1;
+            }
+            continue;
+        }
+        break;
+    }
+    let Some(&head) = tokens.get(idx) else {
         return false;
     };
-    let base = std::path::Path::new(head)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(head);
+    let rest = &tokens[idx + 1..];
+    let base = command_basename(head);
     if matches!(base, "eval" | "exec" | "source" | "." | "xargs") {
         return false;
     }
     if matches!(base, "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish")
-        && tokens.iter().skip(1).any(|t| *t == "-c" || *t == "-lc")
+        && rest.iter().any(|t| *t == "-c" || *t == "-lc")
     {
         return false;
     }
-    if matches!(base, "python" | "python3" | "py")
-        && tokens.iter().skip(1).any(|t| *t == "-c")
-    {
+    if matches!(base, "python" | "python3" | "py") && rest.iter().any(|t| *t == "-c") {
         return false;
     }
     if matches!(base, "node" | "deno" | "bun" | "ruby" | "perl")
-        && tokens
+        && rest
             .iter()
-            .skip(1)
             .any(|t| *t == "-e" || *t == "--eval" || *t == "-E")
     {
         return false;
     }
     true
+}
+
+fn command_basename(token: &str) -> &str {
+    std::path::Path::new(token)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(token)
+}
+
+fn is_env_assignment(token: &str) -> bool {
+    let Some((name, _)) = token.split_once('=') else {
+        return false;
+    };
+    let mut chars = name.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 /// What `Backend::start` is given.
@@ -461,4 +488,76 @@ pub trait Backend: Send {
 
     /// Stops the runtime and everything it started, and returns once they are gone.
     async fn shutdown(&mut self);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn permission_rank_is_monotonic_and_never_escalates() {
+        assert!(PermissionRank::Rules < PermissionRank::Auto);
+        assert!(PermissionRank::Auto < PermissionRank::Yolo);
+        assert_eq!(clamp_child_permission_mode(Some("rules"), Some("yolo")), "rules");
+        assert_eq!(clamp_child_permission_mode(Some("rules"), Some("auto")), "rules");
+        assert_eq!(clamp_child_permission_mode(Some("auto"), Some("yolo")), "auto");
+        assert_eq!(clamp_child_permission_mode(Some("auto"), Some("rules")), "rules");
+        assert_eq!(clamp_child_permission_mode(Some("yolo"), Some("auto")), "auto");
+        assert_eq!(clamp_child_permission_mode(Some("yolo"), Some("yolo")), "yolo");
+        assert_eq!(clamp_child_permission_mode(Some("auto"), None), "auto");
+        assert_eq!(
+            clamp_child_permission_mode(Some("workspace-write"), Some("bypassPermissions")),
+            "auto"
+        );
+        assert_eq!(
+            clamp_child_permission_mode(Some("danger-full-access"), Some("acceptEdits")),
+            "auto"
+        );
+        assert_eq!(clamp_child_permission_mode(None, Some("yolo")), "rules");
+    }
+
+    #[test]
+    fn command_safety_analyzer_strips_dangerous_constructs_and_keeps_simple_commands() {
+        for safe in [
+            "cargo test --lib",
+            "git status",
+            "git commit -m 'hello world'",
+            "rm temporary.txt",
+            "npm run build",
+            "pytest tests/test_auth.py",
+        ] {
+            assert!(is_safe_for_session_allow(safe), "expected safe: {safe}");
+        }
+        for unsafe_cmd in [
+            "",
+            "git status && rm -rf /tmp/x",
+            "ls || echo fail",
+            "echo a; rm b",
+            "cat foo | bash",
+            "echo hi > out.txt",
+            "echo hi >> out.txt",
+            "echo $(whoami)",
+            "echo `id`",
+            "diff <(ls a) <(ls b)",
+            "(cd /tmp && ls)",
+            "{ ls; pwd; }",
+            "$CMD --version",
+            "echo ${SECRET}",
+            "eval 'rm -rf /tmp'",
+            "exec /bin/sh",
+            "xargs rm",
+            "sh -c 'echo hi'",
+            "bash -lc 'whoami'",
+            "FOO=1 bash -c 'whoami'",
+            "env python3 -c 'import os'",
+            "sudo node -e 'process.exit(0)'",
+            "echo a\necho b",
+            "echo 'unterminated",
+        ] {
+            assert!(
+                !is_safe_for_session_allow(unsafe_cmd),
+                "expected unsafe: {unsafe_cmd}"
+            );
+        }
+    }
 }

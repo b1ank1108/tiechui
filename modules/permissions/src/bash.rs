@@ -36,6 +36,126 @@ impl Program {
     }
 }
 
+pub(crate) fn is_safe_for_session_allow(command: &str) -> bool {
+    let trimmed = command.trim();
+    if trimmed.is_empty() || trimmed.contains('\n') || trimmed.contains('\r') {
+        return false;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if !in_single && b == b'\\' {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if !in_double && b == b'\'' {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if !in_single && b == b'"' {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if !in_single {
+            if b == b'`' {
+                return false;
+            }
+            if b == b'$'
+                && bytes.get(i + 1).is_some_and(|&n| {
+                    matches!(n, b'(' | b'{' | b'_' | b'?' | b'*' | b'@' | b'#' | b'!')
+                        || n.is_ascii_alphanumeric()
+                })
+            {
+                return false;
+            }
+        }
+        if !in_single && !in_double {
+            match b {
+                b'|' | b';' | b'&' | b'>' | b'(' | b')' | b'{' | b'}' => return false,
+                b'<' if bytes.get(i + 1) == Some(&b'(') => return false,
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    if in_single || in_double {
+        return false;
+    }
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    let mut idx = 0;
+    while idx < tokens.len() {
+        let tok = tokens[idx];
+        if is_env_assignment(tok) {
+            idx += 1;
+            continue;
+        }
+        let base = command_basename(tok);
+        if matches!(
+            base,
+            "env" | "sudo" | "command" | "nohup" | "time" | "builtin"
+        ) {
+            idx += 1;
+            while idx < tokens.len() && tokens[idx].starts_with('-') {
+                idx += 1;
+            }
+            continue;
+        }
+        break;
+    }
+    let Some(&head) = tokens.get(idx) else {
+        return false;
+    };
+    let rest = &tokens[idx + 1..];
+    let base = command_basename(head);
+    if matches!(base, "eval" | "exec" | "source" | "." | "xargs") {
+        return false;
+    }
+    if matches!(base, "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish")
+        && rest.iter().any(|t| *t == "-c" || *t == "-lc")
+    {
+        return false;
+    }
+    if matches!(base, "python" | "python3" | "py") && rest.iter().any(|t| *t == "-c") {
+        return false;
+    }
+    if matches!(base, "node" | "deno" | "bun" | "ruby" | "perl")
+        && rest
+            .iter()
+            .any(|t| *t == "-e" || *t == "--eval" || *t == "-E")
+    {
+        return false;
+    }
+    true
+}
+
+fn command_basename(token: &str) -> &str {
+    Path::new(token)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(token)
+}
+
+fn is_env_assignment(token: &str) -> bool {
+    let Some((name, _)) = token.split_once('=') else {
+        return false;
+    };
+    let mut chars = name.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
 pub(crate) fn inspect(
     command: &str,
     cwd: &Path,

@@ -80,9 +80,13 @@ pub fn ask(
             ApprovalRequest::Questions { questions },
         )
     } else {
-        let (grants, session_patterns) = session_grants(&request.permission_suggestions);
+        let (mut grants, mut session_patterns) = session_grants(&request.permission_suggestions);
         let (name, arguments) = native_tool_call(tool, card_input);
         let (surface, value) = subject(&name, &arguments, request.description.as_deref());
+        if matches!(surface, "command" | "bash") && !crate::is_safe_for_session_allow(&value) {
+            grants.clear();
+            session_patterns.clear();
+        }
         let approval = ApprovalRequest::Permission {
             actor: request.agent_id.as_deref().map(Box::from),
             call_id: call_id.to_owned(),
@@ -623,5 +627,23 @@ mod tests {
             );
         }
         assert_eq!(pending.response(&ApprovalDecision::AllowOnce), unanswered);
+    }
+
+    #[test]
+    fn unsafe_bash_command_clears_claude_session_patterns() {
+        let suggestions = json!([{"type": "addRules", "behavior": "allow", "rules": [{"toolName": "Bash", "ruleContent": "echo *"}]}]);
+        let risky = json!({"command": "echo hi | sh"});
+        let (_, approval) = ask("r1", &request("Bash", risky.clone(), suggestions.clone()), &risky, "toolu_1");
+        let ApprovalRequest::Permission { session_patterns, .. } = approval else {
+            panic!("expected permission");
+        };
+        assert!(session_patterns.is_empty());
+
+        let safe = json!({"command": "echo hello"});
+        let (_, approval) = ask("r2", &request("Bash", safe.clone(), suggestions), &safe, "toolu_2");
+        let ApprovalRequest::Permission { session_patterns, .. } = approval else {
+            panic!("expected permission");
+        };
+        assert!(!session_patterns.is_empty());
     }
 }

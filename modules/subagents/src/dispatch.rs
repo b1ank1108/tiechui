@@ -14,7 +14,7 @@ use tiechui_plugin_api::{
 use tokio::sync::{mpsc, watch};
 
 use crate::{
-    ExternalChildRequest, MAX_PARALLEL_TASKS, Service,
+    ExternalChildRequest, MAX_CONCURRENT_TASKS, MAX_PARALLEL_TASKS, Service,
     collector::{Collector, read_completed_output, resolve_task_state},
     definitions, output,
     params::{
@@ -73,6 +73,7 @@ struct StartedDispatch {
     all_background: bool,
     record: AgentDispatch,
     done: watch::Receiver<bool>,
+    concurrency_hint: Option<String>,
 }
 
 enum WaitStep {
@@ -466,7 +467,12 @@ fn describe_async_agent(task: &AgentTask) -> String {
     }
 }
 
-fn async_output(record: &AgentDispatch, output_dir: &Path, promoted: bool) -> ToolOutput {
+fn async_output(
+    record: &AgentDispatch,
+    output_dir: &Path,
+    promoted: bool,
+    concurrency_hint: Option<&str>,
+) -> ToolOutput {
     let agents_list = record
         .tasks
         .iter()
@@ -478,10 +484,16 @@ fn async_output(record: &AgentDispatch, output_dir: &Path, promoted: bool) -> To
     } else {
         format!("Subagent launched in the background: {agents_list}.")
     };
-    let text = format!(
+    let mut text = format!(
         "{lead}\nOutput archive directory: {}\nYou will receive an automatic completion notification when finished. Call `subagent_result` once notified to read the output; do not poll or sleep waiting for it.",
         output_dir.display()
     );
+    if let Some(hint) = concurrency_hint {
+        text.push_str("\n\n");
+        text.push_str(&format!(
+            "Concurrency limit ({MAX_CONCURRENT_TASKS}) reached; new subagents are queued behind active slots.\n{hint}"
+        ));
+    }
     ToolOutput {
         details: Some(json!(record)),
         structured_content: Some(json!({
@@ -694,6 +706,9 @@ impl Service {
             return Err(ToolError("Session changed before dispatch".into()));
         }
         state.ensure_available_names(&tasks)?;
+        let concurrency_hint = (state.tasks.len() + tasks.len() > MAX_CONCURRENT_TASKS)
+            .then(|| state.format_children_summary())
+            .flatten();
         for task in &mut tasks {
             if task.id.is_empty() {
                 task.id = self.fresh_agent_id(&mut state, &ctx.scope.thread_id.0)?;
@@ -769,6 +784,7 @@ impl Service {
             all_background,
             record,
             done: disp_done_rx,
+            concurrency_hint,
         })
     }
 
@@ -817,7 +833,19 @@ impl Service {
         if !ctx.scope.thread_id.0.is_empty() {
             validate_safe_segment(&ctx.scope.thread_id.0, "session identifier")?;
         }
-        let (mode, top_bg, raw_tasks) = parameters(arguments)?;
+        let (mode, top_bg, raw_tasks) = match parameters(arguments) {
+            Ok(parsed) => parsed,
+            Err(mut err) => {
+                if err.0.contains("parallel tasks are allowed")
+                    && let Ok(state) = self.lock_state()
+                    && let Some(summary) = state.format_children_summary()
+                {
+                    err.0.push_str("\n\n");
+                    err.0.push_str(&summary);
+                }
+                return Err(err);
+            }
+        };
         let scope = arguments["agentScope"].as_str().unwrap_or("user");
         let catalog = definitions::discover_catalog(&self.home, &ctx.cwd, scope, &ctx.cancel)?;
         let runner = self.bound_runner()?;
@@ -843,7 +871,12 @@ impl Service {
         let started = self.start_dispatch(call_id, mode, tasks, runner, ctx)?;
         self.flush_entries(ctx)?;
         if started.all_background {
-            return Ok(async_output(&started.record, &output_dir, false));
+            return Ok(async_output(
+                &started.record,
+                &output_dir,
+                false,
+                started.concurrency_hint.as_deref(),
+            ));
         }
         self.publish_foreground(&started.dispatch_id, call_id, started.session_gen, ctx);
         self.wait_foreground(
@@ -1030,7 +1063,7 @@ impl Service {
                 WaitStep::Promoted(record) => {
                     guard.armed = false;
                     self.flush_entries(ctx)?;
-                    return Ok(async_output(&record, &output_dir, true));
+                    return Ok(async_output(&record, &output_dir, true, None));
                 }
                 WaitStep::Done(record) => {
                     guard.armed = false;
