@@ -1590,9 +1590,13 @@ impl Server {
         let notify = |authorize| self.notify("mcp/authorize", authorize);
         if matches!(method, "mcp/save" | "mcp/delete") {
             let guard = self.mcp_lock.lock().await;
+            let saved = params["server"]["name"]
+                .as_str()
+                .filter(|_| method == "mcp/save")
+                .map(str::to_owned);
             let reply = mcp::handle(&self.home, method, params, notify).await;
             if reply.is_ok() {
-                let wait_targets = self.hot_apply_mcp_locked().await;
+                let wait_targets = self.hot_apply_mcp_locked(saved.as_deref()).await;
                 drop(guard);
                 for (mcp, shutdown) in wait_targets {
                     if mcp.has_starting() {
@@ -1615,6 +1619,7 @@ impl Server {
 
     async fn hot_apply_mcp_locked(
         self: &Arc<Self>,
+        saved: Option<&str>,
     ) -> Vec<(tiechui_module_mcp::McpModule, CancellationToken)> {
         let open: Vec<_> = lock(&self.sessions)
             .iter()
@@ -1659,6 +1664,7 @@ impl Server {
                 project.as_deref(),
                 project_trusted,
                 hot.elicitation.clone(),
+                saved,
             );
             wait_targets.push((hot.mcp, live.shutdown.clone()));
         }

@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use rmcp::{Peer, RoleClient};
 use serde::Serialize;
@@ -29,6 +29,7 @@ use tiechui_plugin_api::{
     Registry, RuntimeEvent, RuntimeExtension, RuntimeOutput, Tool, ToolError, async_trait,
     serde_json,
 };
+use tokio::time::Instant;
 
 pub use client::{DeclineElicitation, ElicitationHandler};
 
@@ -78,8 +79,7 @@ struct Server {
     resources: bool,
     timeout: Duration,
     active_turns: Arc<Mutex<Vec<TurnId>>>,
-    retryable_http_startup: bool,
-    retry_attempts: u32,
+    retry_attempts: usize,
     next_retry_at: Option<Instant>,
 }
 
@@ -534,7 +534,6 @@ impl McpModule {
             server.resources = false;
             server.status.state = ServerState::Stopped;
             server.status.error = None;
-            server.retryable_http_startup = false;
             server.next_retry_at = None;
             server.cancel.clone()
         };
@@ -565,9 +564,8 @@ impl McpModule {
             .clear();
     }
 
-    /// Reconciles live servers against a reloaded configuration in place, preserving unchanged
-    /// servers and the session's frozen prefix windows. Returns whether any server was added,
-    /// replaced, or removed.
+    /// Preserve unchanged servers and frozen prefix windows. Explicitly saving a failed
+    /// HTTP server restarts it even when its settings are unchanged.
     pub fn reconcile_config(
         &self,
         config: &ModuleConfig,
@@ -575,16 +573,18 @@ impl McpModule {
         project: Option<&Path>,
         project_trusted: bool,
         elicitation: Arc<dyn ElicitationHandler>,
+        saved: Option<&str>,
     ) -> bool {
         let _reconcile_guard = self
             .inner
             .reconcile_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let desired: BTreeMap<String, McpServerDefinition> = collect_definitions(config, project)
-            .into_iter()
-            .map(|def| (def.name.clone(), def))
-            .collect();
+        let mut desired: BTreeMap<String, McpServerDefinition> =
+            collect_definitions(config, project)
+                .into_iter()
+                .map(|def| (def.name.clone(), def))
+                .collect();
         let existing: Vec<(String, McpServerDefinition, ServerState)> = {
             let servers = self.inner.servers.read().unwrap_or_else(|e| e.into_inner());
             servers
@@ -599,91 +599,56 @@ impl McpModule {
                 .collect()
         };
         let mut changed = false;
-        let mut keep = BTreeMap::new();
         for (name, current_def, state) in existing {
-            match desired.get(&name) {
-                Some(next_def) if next_def == &current_def && state != ServerState::Stopped => {
-                    keep.insert(name, ());
-                }
-                _ => {
-                    changed |= self.remove_server(&name);
-                }
+            let restart = state == ServerState::Stopped
+                || (state == ServerState::Failed
+                    && current_def.config.url.is_some()
+                    && saved == Some(name.as_str()));
+            if !restart && desired.get(&name) == Some(&current_def) {
+                desired.remove(&name);
+            } else {
+                changed |= self.remove_server(&name);
             }
         }
-        for (name, def) in desired {
-            if keep.contains_key(&name) {
-                continue;
-            }
+        for def in desired.into_values() {
             changed |= self.add_server(def, cwd, project_trusted, elicitation.clone());
         }
         changed
     }
 
-    pub async fn retry_failed_http_servers(&self, cancel: CancellationToken) {
-        let mut to_spawn = Vec::new();
-        let mut receivers = Vec::new();
-        {
-            let now = Instant::now();
-            let mut servers = self
-                .inner
-                .servers
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
-            for server in servers.values_mut() {
-                if server.status.state != ServerState::Failed
-                    || !server.retryable_http_startup
-                    || server.definition.config.url.is_none()
-                    || server.next_retry_at.is_some_and(|at| now < at)
-                {
-                    continue;
-                }
-                let generation = self
-                    .inner
-                    .next_server_generation
-                    .fetch_add(1, Ordering::Relaxed);
-                let server_cancel = self.inner.cancel.child_token();
-                server.generation = generation;
-                server.cancel = server_cancel.clone();
-                server.status.state = ServerState::Starting;
-                server.status.error = None;
-                server.retryable_http_startup = false;
-                server.next_retry_at = None;
-                server.retry_attempts = server.retry_attempts.saturating_add(1);
-                let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-                receivers.push(done_rx);
-                to_spawn.push((
-                    client::ServerLease {
-                        generation,
-                        cancel: server_cancel,
-                    },
-                    server.definition.clone(),
-                    server.cwd.clone(),
-                    server.elicitation.clone(),
-                    server.oauth.clone(),
-                    done_tx,
-                ));
+    fn retry_failed_http_servers(&self) {
+        let now = Instant::now();
+        let mut servers = self
+            .inner
+            .servers
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        for server in servers.values_mut() {
+            if server.status.state != ServerState::Failed
+                || server.next_retry_at.is_none_or(|at| now < at)
+            {
+                continue;
             }
-        }
-        if to_spawn.is_empty() {
-            return;
-        }
-        for (lease, definition, cwd, elicitation, oauth, done_tx) in to_spawn {
+            server.generation = self
+                .inner
+                .next_server_generation
+                .fetch_add(1, Ordering::Relaxed);
+            server.cancel = self.inner.cancel.child_token();
+            server.status.state = ServerState::Starting;
+            server.status.error = None;
+            server.next_retry_at = None;
+            server.retry_attempts += 1;
             tokio::spawn(client::run_server(
                 self.inner.clone(),
-                lease,
-                definition,
-                cwd,
-                elicitation,
-                oauth,
-                Some(done_tx),
+                client::ServerLease {
+                    generation: server.generation,
+                    cancel: server.cancel.clone(),
+                },
+                server.definition.clone(),
+                server.cwd.clone(),
+                server.elicitation.clone(),
+                server.oauth.clone(),
             ));
-        }
-        let wait_all = futures::future::join_all(receivers);
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => {}
-            _ = self.inner.cancel.cancelled() => {}
-            _ = wait_all => {}
         }
     }
 }
@@ -694,10 +659,10 @@ impl LifecycleInterceptor for McpModule {
         &self,
         event: &LifecycleEvent,
         _: &LifecycleContext,
-        cancel: CancellationToken,
+        _: CancellationToken,
     ) -> Result<LifecycleOutcome, ToolError> {
         if matches!(event, LifecycleEvent::UserInput { .. }) {
-            self.retry_failed_http_servers(cancel).await;
+            self.retry_failed_http_servers();
         }
         Ok(LifecycleOutcome::default())
     }
@@ -1015,7 +980,6 @@ fn register_server(
             resources,
             timeout,
             active_turns: Arc::new(Mutex::new(Vec::new())),
-            retryable_http_startup: false,
             retry_attempts: 0,
             next_retry_at: None,
         },
@@ -1035,7 +999,6 @@ fn register_server(
             cwd.to_owned(),
             elicitation.clone(),
             oauth,
-            None,
         ));
     }
     true
