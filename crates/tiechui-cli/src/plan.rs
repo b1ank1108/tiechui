@@ -202,7 +202,10 @@ impl Tool for SetPlanTool {
 impl RuntimeExtension for PlanService {
     fn event(&self, event: &RuntimeEvent, branch: &BranchView) -> Result<RuntimeOutput, ToolError> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if matches!(event, RuntimeEvent::Restore { .. } | RuntimeEvent::Fork { .. }) {
+        if matches!(
+            event,
+            RuntimeEvent::Restore { .. } | RuntimeEvent::Fork { .. }
+        ) {
             state.latest = branch
                 .entries
                 .iter()

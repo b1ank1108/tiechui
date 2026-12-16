@@ -31,7 +31,7 @@ pub use claude::ClaudeDriver;
 pub use codex::CodexDriver;
 pub use history::{
     DERIVED_ENTRY, ITEM_ENTRY, THREAD_ENTRY, external_id, external_id_for, handoff_entry, item_id,
-    turns,
+    read_external_id_for, turns,
 };
 pub use process::{DeltaCoalescer, Frame, FrameReader, MAX_FRAME, Process};
 pub use registry::{

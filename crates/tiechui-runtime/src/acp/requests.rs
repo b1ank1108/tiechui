@@ -628,7 +628,10 @@ mod tests {
             ]
         });
         let (_, approval, _) = build_permission_approval(&risky, None, &dialect).unwrap();
-        let ApprovalRequest::Permission { session_patterns, .. } = approval else {
+        let ApprovalRequest::Permission {
+            session_patterns, ..
+        } = approval
+        else {
             panic!("expected permission");
         };
         assert!(session_patterns.is_empty());
@@ -646,7 +649,10 @@ mod tests {
             ]
         });
         let (_, approval, _) = build_permission_approval(&safe, None, &dialect).unwrap();
-        let ApprovalRequest::Permission { session_patterns, .. } = approval else {
+        let ApprovalRequest::Permission {
+            session_patterns, ..
+        } = approval
+        else {
             panic!("expected permission");
         };
         assert_eq!(session_patterns, vec!["git status"]);

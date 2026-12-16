@@ -3,7 +3,7 @@
 
 mod support;
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -963,77 +963,92 @@ async fn elicitation_propagates_unique_in_flight_turn_id_and_omits_ambiguous_tur
     http.abort();
 }
 
-#[tokio::test]
-async fn transient_http_startup_failure_retries_on_later_turn_with_backoff_and_leaves_peers_alone()
-{
+fn http_def(name: &str, addr: std::net::SocketAddr) -> McpServerDefinition {
+    let mut def = definition(name, 0);
+    def.config.command = None;
+    def.config.url = Some(format!("http://{addr}/mcp"));
+    def
+}
+
+async fn user_input(registry: &Registry) {
+    let context = tiechui_plugin_api::LifecycleContext {
+        session_id: "sess-1".into(),
+        turn_id: "turn-2".into(),
+        cwd: env!("CARGO_MANIFEST_DIR").into(),
+        transcript_path: None,
+        model: "test".into(),
+    };
+    let event = tiechui_plugin_api::LifecycleEvent::UserInput {
+        content: vec![tiechui_plugin_api::protocol::InputContent::Text {
+            text: "next turn".into(),
+        }],
+    };
+    registry.lifecycle_interceptors()[0]
+        .on_event(&event, &context, CancellationToken::new())
+        .await
+        .unwrap();
+}
+
+async fn spawn_gated_http(
+    fail_status: Arc<AtomicU16>,
+    hits: Arc<AtomicUsize>,
+) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
     use axum::http::StatusCode;
     use axum::middleware::{self, Next};
     use axum::response::IntoResponse;
     use rmcp::transport::streamable_http_server::{
         StreamableHttpService, session::local::LocalSessionManager,
     };
-    use std::sync::atomic::AtomicUsize;
-
-    async fn spawn_gated_http(
-        fail_status: Arc<std::sync::atomic::AtomicU16>,
-        hits: Arc<AtomicUsize>,
-    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
-        let handler = support::TestServer::default();
-        let clone = handler.clone();
-        let service = StreamableHttpService::new(
-            move || Ok(clone.clone()),
-            Arc::new(LocalSessionManager::default()),
-            Default::default(),
-        );
-        let gate = move |req: axum::extract::Request, next: Next| {
-            let fail_status = Arc::clone(&fail_status);
-            let hits = Arc::clone(&hits);
-            async move {
-                hits.fetch_add(1, Ordering::SeqCst);
-                let code = fail_status.load(Ordering::SeqCst);
-                if code != 0 {
-                    return StatusCode::from_u16(code)
-                        .unwrap_or(StatusCode::SERVICE_UNAVAILABLE)
-                        .into_response();
-                }
-                next.run(req).await
+    let handler = support::TestServer::default();
+    let clone = handler.clone();
+    let service = StreamableHttpService::new(
+        move || Ok(clone.clone()),
+        Arc::new(LocalSessionManager::default()),
+        Default::default(),
+    );
+    let gate = move |req: axum::extract::Request, next: Next| {
+        let fail_status = Arc::clone(&fail_status);
+        let hits = Arc::clone(&hits);
+        async move {
+            hits.fetch_add(1, Ordering::SeqCst);
+            let code = fail_status.load(Ordering::SeqCst);
+            if code != 0 {
+                return StatusCode::from_u16(code)
+                    .unwrap_or(StatusCode::SERVICE_UNAVAILABLE)
+                    .into_response();
             }
-        };
-        let router = axum::Router::new()
-            .nest_service("/mcp", service)
-            .layer(middleware::from_fn(gate));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let handle = tokio::spawn(async move {
-            axum::serve(listener, router).await.unwrap();
-        });
-        (addr, handle)
-    }
+            next.run(req).await
+        }
+    };
+    let router = axum::Router::new()
+        .nest_service("/mcp", service)
+        .layer(middleware::from_fn(gate));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    (addr, handle)
+}
 
-    let flaky_status = Arc::new(std::sync::atomic::AtomicU16::new(503));
-    let flaky_hits = Arc::new(AtomicUsize::new(0));
-    let (flaky_addr, flaky_http) = spawn_gated_http(flaky_status.clone(), flaky_hits.clone()).await;
+#[tokio::test]
+async fn transient_http_startup_failure_retries_on_later_turn_with_backoff_and_leaves_peers_alone()
+{
+    let flaky_status = Arc::new(AtomicU16::new(503));
+    let (flaky_addr, flaky_http) = spawn_gated_http(flaky_status.clone(), Arc::default()).await;
 
-    let healthy_status = Arc::new(std::sync::atomic::AtomicU16::new(0));
+    let healthy_status = Arc::new(AtomicU16::new(0));
     let healthy_hits = Arc::new(AtomicUsize::new(0));
     let (healthy_addr, healthy_http) = spawn_gated_http(healthy_status, healthy_hits.clone()).await;
 
-    let forbidden_status = Arc::new(std::sync::atomic::AtomicU16::new(403));
+    let forbidden_status = Arc::new(AtomicU16::new(403));
     let forbidden_hits = Arc::new(AtomicUsize::new(0));
     let (forbidden_addr, forbidden_http) =
         spawn_gated_http(forbidden_status, forbidden_hits.clone()).await;
 
-    let down_status = Arc::new(std::sync::atomic::AtomicU16::new(503));
+    let down_status = Arc::new(AtomicU16::new(503));
     let down_hits = Arc::new(AtomicUsize::new(0));
     let (down_addr, down_http) = spawn_gated_http(down_status, down_hits.clone()).await;
-
-    let http_def = |name: &str, addr: std::net::SocketAddr| {
-        let mut def = definition(name, 0);
-        def.config.command = None;
-        def.config.url = Some(format!("http://{addr}/mcp"));
-        def.config.startup_timeout_sec = Some(5.0);
-        def
-    };
 
     let (module, registry, cancel) = start(vec![
         http_def("flaky", flaky_addr),
@@ -1061,22 +1076,8 @@ async fn transient_http_startup_failure_retries_on_later_turn_with_backoff_and_l
     let down_hits_after_startup = down_hits.load(Ordering::SeqCst);
 
     flaky_status.store(0, Ordering::SeqCst);
-    let lifecycle_ctx = tiechui_plugin_api::LifecycleContext {
-        session_id: "sess-1".into(),
-        turn_id: "turn-2".into(),
-        cwd: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
-        transcript_path: None,
-        model: "test".into(),
-    };
-    let user_input = tiechui_plugin_api::LifecycleEvent::UserInput {
-        content: vec![tiechui_plugin_api::protocol::InputContent::Text {
-            text: "next turn".into(),
-        }],
-    };
-    registry.lifecycle_interceptors()[0]
-        .on_event(&user_input, &lifecycle_ctx, cancel.clone())
-        .await
-        .unwrap();
+    user_input(&registry).await;
+    ready(&module).await;
 
     assert_eq!(state_of("flaky"), ServerState::Ready);
     assert_eq!(state_of("healthy"), ServerState::Ready);
@@ -1108,10 +1109,8 @@ async fn transient_http_startup_failure_retries_on_later_turn_with_backoff_and_l
     .unwrap();
     assert!(matches!(&out.content[0], Content::Text { text, .. } if text == "recovered"));
 
-    registry.lifecycle_interceptors()[0]
-        .on_event(&user_input, &lifecycle_ctx, cancel.clone())
-        .await
-        .unwrap();
+    user_input(&registry).await;
+    assert!(!module.has_starting());
     assert_eq!(
         down_hits.load(Ordering::SeqCst),
         down_hits_after_first_retry,
@@ -1123,4 +1122,113 @@ async fn transient_http_startup_failure_retries_on_later_turn_with_backoff_and_l
     healthy_http.abort();
     forbidden_http.abort();
     down_http.abort();
+}
+
+#[tokio::test]
+async fn user_input_does_not_wait_for_or_duplicate_a_pending_http_retry() {
+    use tokio::time::timeout;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut def = http_def("silent", listener.local_addr().unwrap());
+    def.config.startup_timeout_sec = Some(2.0);
+    let (module, registry, cancel) = start(vec![def]);
+    let accept = || timeout(Duration::from_secs(1), listener.accept());
+    let _initial = accept().await.unwrap().unwrap();
+    ready(&module).await;
+    assert_eq!(module.statuses()[0].state, ServerState::Failed);
+
+    let submit = || timeout(Duration::from_millis(250), user_input(&registry));
+    submit().await.expect("user input waited for the retry");
+    let _pending = accept().await.unwrap().unwrap();
+    submit()
+        .await
+        .expect("user input waited on the pending retry");
+    assert!(module.has_starting());
+    assert!(
+        timeout(Duration::from_millis(100), listener.accept())
+            .await
+            .is_err()
+    );
+    cancel.cancel();
+}
+
+#[tokio::test(start_paused = true)]
+async fn http_retries_stop_after_five_attempts_until_explicit_restart() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut def = http_def("silent", listener.local_addr().unwrap());
+    def.config.startup_timeout_sec = Some(1.0);
+    def.origin = McpOrigin::User(Default::default());
+    let mut config = ModuleConfig::default();
+    config
+        .mcp_servers
+        .insert(def.name.clone(), def.config.clone());
+    let (module, registry, cancel) = start(vec![def]);
+    ready(&module).await;
+    for delay in [0, 1, 2, 4, 8] {
+        if delay > 0 {
+            user_input(&registry).await;
+            assert!(!module.has_starting(), "retried before backoff elapsed");
+            tokio::time::advance(Duration::from_secs(delay)).await;
+        }
+        user_input(&registry).await;
+        assert!(module.has_starting(), "retry due after {delay}s");
+        ready(&module).await;
+    }
+    let error = module.statuses()[0].error.clone().unwrap();
+    for _ in 0..2 {
+        tokio::time::advance(Duration::from_secs(60)).await;
+        user_input(&registry).await;
+        let status = &module.statuses()[0];
+        assert_eq!(status.state, ServerState::Failed);
+        assert_eq!(status.error.as_ref(), Some(&error));
+    }
+
+    let save = |name| {
+        module.reconcile_config(
+            &config,
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")),
+            None,
+            false,
+            Arc::new(DeclineElicitation),
+            Some(name),
+        )
+    };
+    assert!(!save("other"));
+    assert!(save("silent"));
+    assert!(module.has_starting());
+    ready(&module).await;
+    user_input(&registry).await;
+    assert!(module.has_starting(), "a fresh registration resets the cap");
+    cancel.cancel();
+}
+
+#[tokio::test]
+async fn later_background_http_retry_publishes_recovered_tools() {
+    let status = Arc::new(AtomicU16::new(503));
+    let (addr, http) = spawn_gated_http(status.clone(), Arc::default()).await;
+    let (module, registry, cancel) = start(vec![http_def("later", addr)]);
+    ready(&module).await;
+    user_input(&registry).await;
+    assert!(module.has_starting());
+    ready(&module).await;
+    assert_eq!(module.statuses()[0].state, ServerState::Failed);
+    assert!(registry.tools().get("mcp__later__echo").is_none());
+
+    status.store(0, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    user_input(&registry).await;
+    assert!(module.has_starting());
+    ready(&module).await;
+    assert_eq!(module.statuses()[0].state, ServerState::Ready);
+    let out = call(
+        &registry,
+        "mcp__later__echo",
+        json!({"value": "back"}),
+        cancel.clone(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(&out.content[0], Content::Text { text, .. } if text == "back"));
+    cancel.cancel();
+    http.abort();
 }

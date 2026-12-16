@@ -242,6 +242,7 @@ struct Live {
     path: PathBuf,
     cwd: PathBuf,
     runtime: String,
+    external_id: Option<String>,
     capabilities: RuntimeCapabilities,
     submissions: mpsc::Sender<Box<Submission>>,
     shutdown: CancellationToken,
@@ -321,6 +322,7 @@ impl Live {
             path,
             cwd,
             runtime: tiechui_protocol::DEFAULT_RUNTIME.into(),
+            external_id: None,
             capabilities: RuntimeCapabilities::native(),
             submissions,
             shutdown: CancellationToken::new(),
@@ -349,6 +351,7 @@ struct Attached {
     cwd: PathBuf,
     path: PathBuf,
     runtime: String,
+    external_id: Option<String>,
     capabilities: RuntimeCapabilities,
     end_snapshots: Option<tiechui_runtime::SnapshotWaiter>,
     background_work: Option<Arc<AtomicBool>>,
@@ -1590,9 +1593,13 @@ impl Server {
         let notify = |authorize| self.notify("mcp/authorize", authorize);
         if matches!(method, "mcp/save" | "mcp/delete") {
             let guard = self.mcp_lock.lock().await;
+            let saved = params["server"]["name"]
+                .as_str()
+                .filter(|_| method == "mcp/save")
+                .map(str::to_owned);
             let reply = mcp::handle(&self.home, method, params, notify).await;
             if reply.is_ok() {
-                let wait_targets = self.hot_apply_mcp_locked().await;
+                let wait_targets = self.hot_apply_mcp_locked(saved.as_deref()).await;
                 drop(guard);
                 for (mcp, shutdown) in wait_targets {
                     if mcp.has_starting() {
@@ -1615,6 +1622,7 @@ impl Server {
 
     async fn hot_apply_mcp_locked(
         self: &Arc<Self>,
+        saved: Option<&str>,
     ) -> Vec<(tiechui_module_mcp::McpModule, CancellationToken)> {
         let open: Vec<_> = lock(&self.sessions)
             .iter()
@@ -1659,6 +1667,7 @@ impl Server {
                 project.as_deref(),
                 project_trusted,
                 hot.elicitation.clone(),
+                saved,
             );
             wait_targets.push((hot.mcp, live.shutdown.clone()));
         }
@@ -2381,6 +2390,7 @@ impl Server {
             cwd,
             path,
             runtime: tiechui_protocol::DEFAULT_RUNTIME.into(),
+            external_id: None,
             capabilities: RuntimeCapabilities::native(),
             end_snapshots: None,
             background_work: None,
@@ -2508,6 +2518,7 @@ impl Server {
             cwd: opened.cwd,
             path: opened.path,
             runtime: runtime.to_owned(),
+            external_id: Some(opened.external_id),
             capabilities,
             end_snapshots: Some(opened.end_snapshots),
             background_work: Some(opened.background_work),
@@ -2561,6 +2572,7 @@ impl Server {
             cwd,
             path,
             runtime,
+            external_id,
             capabilities,
             end_snapshots,
             background_work,
@@ -2588,6 +2600,7 @@ impl Server {
             path,
             cwd,
             runtime,
+            external_id,
             capabilities,
             submissions: handle.submissions,
             shutdown,
@@ -4864,6 +4877,7 @@ pub(super) mod tests {
             path: PathBuf::new(),
             cwd: PathBuf::new(),
             runtime: "stub".into(),
+            external_id: None,
             capabilities,
             submissions,
             shutdown: CancellationToken::new(),

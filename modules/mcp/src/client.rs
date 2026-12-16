@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use rmcp::model::{
     ClientConfig, ClientRequest, ElicitRequestParams, ElicitResult, ElicitationAction,
@@ -21,6 +21,7 @@ use tiechui_plugin_api::{
     CancellationToken, Concurrency, McpServerDefinition, Tool, ToolContext, ToolError, ToolOutput,
     async_trait,
 };
+use tokio::time::Instant;
 
 use crate::{Inner, ServerState};
 
@@ -402,11 +403,16 @@ async fn connect(
                     })?;
                 transport.auth_header = Some(token);
             }
-            let http = network
-                .apply(reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()))
-                .map_err(ToolError)?
-                .build()
-                .map_err(error)?;
+            let network = network.clone();
+            let http = tokio::task::spawn_blocking(move || {
+                network
+                    .apply(reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()))
+                    .map_err(ToolError)?
+                    .build()
+                    .map_err(error)
+            })
+            .await
+            .map_err(error)??;
             let transport = StreamableHttpClientTransport::with_client(
                 crate::http::HttpClient {
                     client: http,
@@ -447,13 +453,7 @@ struct StartupError {
     retryable_http: bool,
 }
 
-fn http_retry_backoff(attempts: u32) -> Duration {
-    if attempts == 0 {
-        Duration::ZERO
-    } else {
-        Duration::from_secs(2u64.saturating_pow((attempts - 1).min(4)).min(30))
-    }
-}
+const HTTP_RETRY_DELAYS_SECS: &[u64] = &[0, 1, 2, 4, 8];
 
 async fn connect_and_discover(
     inner: &Arc<Inner>,
@@ -633,13 +633,13 @@ fn finish_server(
             ServerState::Failed
         };
         server.status.error = result.err().map(|e| inner.network.redact(e.0));
-        if !stopped && retryable_http && server.definition.config.url.is_some() {
-            server.retryable_http_startup = true;
-            server.next_retry_at = Some(Instant::now() + http_retry_backoff(server.retry_attempts));
+        server.next_retry_at = if !stopped && retryable_http {
+            HTTP_RETRY_DELAYS_SECS
+                .get(server.retry_attempts)
+                .map(|&delay| Instant::now() + Duration::from_secs(delay))
         } else {
-            server.retryable_http_startup = false;
-            server.next_retry_at = None;
-        }
+            None
+        };
     }
 }
 
@@ -689,7 +689,6 @@ fn install_connected_server(
         .filter(|server| server.generation == lease.generation)?;
     server.status.state = ServerState::Ready;
     server.status.error = None;
-    server.retryable_http_startup = false;
     server.retry_attempts = 0;
     server.next_retry_at = None;
     server.peer = Some(payload.peer);
@@ -713,7 +712,6 @@ pub(super) async fn run_server(
     cwd: PathBuf,
     elicitation: Arc<dyn ElicitationHandler>,
     oauth: Option<crate::oauth::OAuthStore>,
-    startup_done: Option<tokio::sync::oneshot::Sender<()>>,
 ) {
     let name = definition.name.clone();
     let outcome = tokio::select! {
@@ -763,16 +761,10 @@ pub(super) async fn run_server(
                 if let Some(group) = group.as_mut() {
                     group.kill_and_wait().await;
                 }
-                if let Some(done) = startup_done {
-                    let _ = done.send(());
-                }
                 return;
             };
             if installed.needs_refresh {
                 refresher.trigger(service.peer().clone());
-            }
-            if let Some(done) = startup_done {
-                let _ = done.send(());
             }
             monitor_server(inner, name, lease, service, group).await;
         }
@@ -781,9 +773,6 @@ pub(super) async fn run_server(
             retryable_http,
         }) => {
             finish_server(&inner, &name, &lease, Err(error), retryable_http);
-            if let Some(done) = startup_done {
-                let _ = done.send(());
-            }
         }
     }
 }

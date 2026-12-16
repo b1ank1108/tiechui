@@ -9,7 +9,11 @@
 //! - `runtime.item` entry: an item messages cannot express (a sub-agent's item or status);
 //! - `runtime.derived_turn` entry: opens a derived turn.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Read};
+use std::path::Path;
+use std::rc::Rc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -19,7 +23,8 @@ use tiechui_protocol::{
     InputContent, InputDelivery, Item, ItemId, KnownItem, NotificationItem, RuntimeHandoff,
     ThinkingLevel, TokenUsage, Turn, TurnId, TurnStatus,
 };
-use tiechui_session::{Entry, EntryKind, SessionStore};
+use tiechui_session::{Entry, EntryKind, Header, SessionStore};
+use tokio_util::sync::CancellationToken;
 
 pub const THREAD_ENTRY: &str = "runtime.thread";
 pub const ITEM_ENTRY: &str = "runtime.item";
@@ -272,18 +277,135 @@ pub fn external_id(store: &SessionStore) -> Option<String> {
 }
 
 pub fn external_id_for(store: &SessionStore, runtime: &str) -> Option<String> {
-    let header_runtime = store.header().runtime.as_deref();
     on_branch(store)
         .iter()
         .rev()
-        .find_map(|entry| match &entry.kind {
-            EntryKind::Custom { kind, data } if kind == THREAD_ENTRY => {
-                let parsed = serde_json::from_value::<ThreadData>(data.clone()).ok()?;
-                let owner = parsed.runtime.as_deref().or(header_runtime);
-                (owner == Some(runtime)).then_some(parsed.id)
+        .find_map(|entry| thread_id_for(entry, store.header(), runtime))
+}
+
+fn thread_id_for(entry: &Entry, header: &Header, runtime: &str) -> Option<String> {
+    let EntryKind::Custom { kind, data } = &entry.kind else {
+        return None;
+    };
+    if kind != THREAD_ENTRY {
+        return None;
+    }
+    let parsed = ThreadData::deserialize(data).ok()?;
+    let owner = parsed.runtime.as_deref().or(header.runtime.as_deref());
+    (owner == Some(runtime)).then_some(parsed.id)
+}
+
+#[derive(Deserialize)]
+struct ThreadLink {
+    id: String,
+    parent_id: Option<String>,
+    #[serde(rename = "timestamp")]
+    _timestamp: u64,
+    kind: String,
+    custom_kind: Option<String>,
+}
+
+impl ThreadLink {
+    fn message_prefix(prefix: &[u8]) -> Option<Self> {
+        // SessionStore writes the branch link before the message. A missing parent
+        // might follow the body in a reordered record, so read that record normally.
+        const BODY: &[u8] = br#","message":{"#;
+        let end = prefix.windows(BODY.len()).position(|s| s == BODY)?;
+        let link: Self = serde_json::from_slice(&[&prefix[..end], b"}"].concat()).ok()?;
+        (link.kind == "message" && link.parent_id.is_some()).then_some(link)
+    }
+
+    fn read(reader: &mut BufReader<File>, line: &mut Vec<u8>) -> io::Result<Option<Self>> {
+        line.clear();
+        if reader.by_ref().take(512).read_until(b'\n', line)? == 0 {
+            return Ok(None);
+        }
+        if !line.ends_with(b"\n") {
+            if let Some(link) = Self::message_prefix(line)
+                && skip_nonfinal_line(reader)?
+            {
+                return Ok(Some(link));
             }
-            _ => None,
-        })
+            reader.read_until(b'\n', line)?;
+        }
+        Self::parse_line(line)
+    }
+
+    fn parse_line(line: &[u8]) -> io::Result<Option<Self>> {
+        match serde_json::from_slice(line) {
+            Ok(link) => Ok(Some(link)),
+            Err(err) if !line.ends_with(b"\n") && !err.is_data() => Ok(None),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    fn thread_id(&self, line: &[u8], header: &Header, runtime: &str) -> Option<String> {
+        if self.kind != "custom" || self.custom_kind.as_deref() != Some(THREAD_ENTRY) {
+            return None;
+        }
+        thread_id_for(&serde_json::from_slice(line).ok()?, header, runtime)
+    }
+}
+
+fn skip_nonfinal_line(reader: &mut BufReader<File>) -> io::Result<bool> {
+    let skipped = reader.skip_until(b'\n')?;
+    if !reader.fill_buf()?.is_empty() {
+        return Ok(true);
+    }
+    reader.seek_relative(-(skipped as i64))?;
+    Ok(false)
+}
+
+#[derive(Default)]
+struct BranchThreads {
+    by_entry: HashMap<String, Option<Rc<str>>>,
+    active: Option<Rc<str>>,
+}
+
+impl BranchThreads {
+    fn record(
+        &mut self,
+        link: ThreadLink,
+        line: &[u8],
+        header: &Header,
+        runtime: &str,
+    ) -> Option<()> {
+        let inherited = match &link.parent_id {
+            Some(parent) => self.by_entry.get(parent)?.clone(),
+            None => None,
+        };
+        self.active = link
+            .thread_id(line, header, runtime)
+            .map(Rc::from)
+            .or(inherited);
+        if link.id.is_empty()
+            || link.id == header.id
+            || self.by_entry.insert(link.id, self.active.clone()).is_some()
+        {
+            return None;
+        }
+        Some(())
+    }
+}
+
+/// Each entry inherits its parent's thread, so the final entry selects the active branch.
+pub fn read_external_id_for(
+    path: &Path,
+    header: &Header,
+    runtime: &str,
+    cancel: &CancellationToken,
+) -> Option<String> {
+    let mut reader = BufReader::with_capacity(64 * 1024, File::open(path).ok()?);
+    reader.skip_until(b'\n').ok()?;
+    let mut threads = BranchThreads::default();
+    let mut line = Vec::new();
+    while let Some(link) = ThreadLink::read(&mut reader, &mut line).ok()? {
+        if cancel.is_cancelled() {
+            return None;
+        }
+        threads.record(link, &line, header, runtime)?;
+    }
+    threads.active.map(|id| id.to_string())
 }
 
 pub fn stored_model(store: &SessionStore, runtime: &str) -> Option<String> {
@@ -876,6 +998,100 @@ mod tests {
             kind: THREAD_ENTRY.into(),
             data: json!({ "id": id }),
         }
+    }
+
+    fn assert_scanned_threads(path: &Path) {
+        let cancel = CancellationToken::new();
+        let store = SessionStore::open_read_only(path, &cancel).unwrap();
+        for runtime in ["mock", "other", "missing"] {
+            assert_eq!(
+                read_external_id_for(path, store.header(), runtime, &cancel),
+                external_id_for(&store, runtime),
+                "{runtime} at leaf {:?}",
+                store.current_leaf()
+            );
+        }
+    }
+
+    #[test]
+    fn thread_scan_skips_large_message_bodies_without_buffering_them() {
+        let (_dir, mut store) = new_store();
+        append(&mut store, legacy_thread_entry("original"));
+        let body = "x".repeat(1024 * 1024);
+        let (message, _) = append(&mut store, text_user(&body));
+        append(&mut store, thread_entry("mock", "next"));
+
+        let mut reader = BufReader::new(File::open(store.path()).unwrap());
+        reader.skip_until(b'\n').unwrap();
+        let mut line = Vec::new();
+        let first = ThreadLink::read(&mut reader, &mut line).unwrap().unwrap();
+        let large = ThreadLink::read(&mut reader, &mut line).unwrap().unwrap();
+        assert_eq!(large.id, message);
+        assert_eq!(large.parent_id, Some(first.id));
+        assert!(line.len() < body.len());
+        let next = ThreadLink::read(&mut reader, &mut line).unwrap().unwrap();
+        assert_eq!(next.parent_id, Some(message));
+    }
+
+    #[test]
+    fn scanned_thread_ids_match_history_across_branches_and_root_rewind() {
+        let (_dir, mut store) = new_store();
+        let (base, _) = append(&mut store, legacy_thread_entry("first"));
+        let (fork, _) = append(&mut store, text_user("before branching"));
+        append(&mut store, thread_entry("mock", "replacement"));
+        append(&mut store, thread_entry("other", "second-runtime"));
+        assert_scanned_threads(store.path());
+        store.branch_to(&fork).unwrap();
+        append(&mut store, thread_entry("other", "new-branch"));
+        append(
+            &mut store,
+            EntryKind::Custom {
+                kind: THREAD_ENTRY.into(),
+                data: json!({"runtime": "mock", "id": 7}),
+            },
+        );
+        assert_scanned_threads(store.path());
+        store.branch_to(&base).unwrap();
+        append(&mut store, text_user("back to the original thread"));
+        assert_scanned_threads(store.path());
+        let root = store.header().id.clone();
+        store.branch_to(&root).unwrap();
+        append(&mut store, text_user("no external thread here"));
+        assert_scanned_threads(store.path());
+    }
+
+    #[test]
+    fn scanned_thread_ids_follow_reordered_links_and_ignore_a_torn_tail() {
+        use std::io::Write;
+
+        let (_dir, mut store) = new_store();
+        let (base, _) = append(&mut store, legacy_thread_entry("original"));
+        let (discarded, _) = append(&mut store, thread_entry("mock", "discarded"));
+        let path = store.path().to_owned();
+        drop(store);
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        let text = "x".repeat(4096);
+        let body = json!({"role": "user", "content": [{"kind": "text", "text": text}]});
+        write!(
+            file,
+            r#"{{"id":"reordered","timestamp":1,"kind":"message","message":{body},"parent_id":"{base}"}}"#
+        )
+        .unwrap();
+        assert_scanned_threads(&path);
+        writeln!(file).unwrap();
+        assert_scanned_threads(&path);
+        let torn = serde_json::to_vec(&Entry {
+            id: "torn".into(),
+            parent_id: Some(discarded),
+            timestamp: 2,
+            kind: text_user(&text),
+        })
+        .unwrap();
+        file.write_all(&torn[..torn.len() / 2]).unwrap();
+        assert_scanned_threads(&path);
     }
 
     fn raw_turn_end(turn: &str, status: &str, error: Option<&str>) -> EntryKind {

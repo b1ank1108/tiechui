@@ -1030,9 +1030,9 @@ mod tests {
         };
         let (args, env) = spawn_args_and_env(&[("FOO".into(), "bar".into())], Some(&cfg));
         assert!(args.contains(&"mcp_servers.tiechui.url=\"http://127.0.0.1:41234/mcp\"".into()));
-        assert!(args.contains(
-            &format!("mcp_servers.tiechui.bearer_token_env_var=\"{BUILTIN_MCP_TOKEN_ENV}\"")
-        ));
+        assert!(args.contains(&format!(
+            "mcp_servers.tiechui.bearer_token_env_var=\"{BUILTIN_MCP_TOKEN_ENV}\""
+        )));
         assert!(
             args.iter().all(|arg| !arg.contains("secret-tok-xyz")),
             "bearer token must never appear in CLI args: {args:?}"

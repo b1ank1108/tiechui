@@ -3103,52 +3103,54 @@ async fn conflict_and_concurrency_limit_return_active_and_reusable_child_summari
     let done_id = done.tasks[0].id.clone();
 
     let (gate_tx, _gate_rx) = watch::channel(false);
-    let mut state = h.service.state.lock().unwrap();
-    let active_id = state.allocate_id();
-    let dispatch_id = "active-d1".to_owned();
-    let started_at = crate::state::now_ms();
-    state.order.push(dispatch_id.clone());
-    state.records.insert(
-        dispatch_id.clone(),
-        AgentDispatch {
-            id: dispatch_id,
-            session_id: "parent".into(),
-            mode: "single".into(),
-            background: true,
-            started_at,
-            tasks: vec![AgentTask {
-                id: active_id.clone(),
-                name: Some("worker".into()),
-                runtime: Some("codex".into()),
-                background: true,
-                fork: false,
-                started_at,
-                agent: "default".into(),
-                task: "Audit billing flow".into(),
-                state: AgentState::Running,
-                output: String::new(),
-                thinking: String::new(),
-                diagnostic: None,
-                output_path: None,
-                thinking_path: None,
-                usage: TokenUsage::default(),
-                turns: 1,
-                model: "gpt-5".into(),
-            }],
-        },
-    );
     let (steer_tx, _steer_rx) = tokio::sync::mpsc::unbounded_channel();
-    state.tasks.insert(
-        active_id.clone(),
-        crate::state::ActiveTask {
-            dispatch_id: "active-d1".into(),
-            cancel: CancellationToken::new(),
-            steer: steer_tx,
-            done: gate_tx.subscribe(),
-            settlement: crate::state::TaskSettlement::Pending,
-        },
-    );
-    drop(state);
+    let active_id = {
+        let mut state = h.service.state.lock().unwrap();
+        let active_id = state.allocate_id();
+        let dispatch_id = "active-d1".to_owned();
+        let started_at = crate::state::now_ms();
+        state.order.push(dispatch_id.clone());
+        state.records.insert(
+            dispatch_id.clone(),
+            AgentDispatch {
+                id: dispatch_id,
+                session_id: "parent".into(),
+                mode: "single".into(),
+                background: true,
+                started_at,
+                tasks: vec![AgentTask {
+                    id: active_id.clone(),
+                    name: Some("worker".into()),
+                    runtime: Some("codex".into()),
+                    background: true,
+                    fork: false,
+                    started_at,
+                    agent: "default".into(),
+                    task: "Audit billing flow".into(),
+                    state: AgentState::Running,
+                    output: String::new(),
+                    thinking: String::new(),
+                    diagnostic: None,
+                    output_path: None,
+                    thinking_path: None,
+                    usage: TokenUsage::default(),
+                    turns: 1,
+                    model: "gpt-5".into(),
+                }],
+            },
+        );
+        state.tasks.insert(
+            active_id.clone(),
+            crate::state::ActiveTask {
+                dispatch_id: "active-d1".into(),
+                cancel: CancellationToken::new(),
+                steer: steer_tx,
+                done: gate_tx.subscribe(),
+                settlement: crate::state::TaskSettlement::Pending,
+            },
+        );
+        active_id
+    };
 
     let err = h
         .run(json!({"name": "worker", "task": "Duplicate name"}))

@@ -238,10 +238,7 @@ mod tests {
         assert_eq!(params["sessionId"], "s1");
         assert_eq!(params["mcpServers"][0]["type"], "http");
         assert_eq!(params["mcpServers"][0]["name"], "tiechui");
-        assert_eq!(
-            params["mcpServers"][0]["url"],
-            "http://127.0.0.1:49999/mcp"
-        );
+        assert_eq!(params["mcpServers"][0]["url"], "http://127.0.0.1:49999/mcp");
         assert_eq!(
             params["mcpServers"][0]["headers"][0]["name"],
             "Authorization"

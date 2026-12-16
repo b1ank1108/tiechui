@@ -180,7 +180,11 @@ impl ParentSubagents {
             return None;
         }
         latest.reverse();
-        let active: Vec<_> = latest.iter().copied().filter(|t| t.state.active()).collect();
+        let active: Vec<_> = latest
+            .iter()
+            .copied()
+            .filter(|t| t.state.active())
+            .collect();
         let settled: Vec<_> = latest
             .iter()
             .copied()
@@ -595,14 +599,17 @@ impl BuiltinMcpHub {
             "task_get" => self.tool_task_get(lease, &arguments).await,
             "task_add" => self.tool_task_add(lease, &arguments).await,
             "task_update" => self.tool_task_update(lease, &arguments).await,
-            "task_delete" => self.tool_task_delete(lease, &arguments).await,
             "tool_search" => self.tool_search(lease, &arguments),
             other if other.starts_with("bot_") => self.tool_bot(lease, other, &arguments).await,
             other => Err(format!("Unknown MCP tool '{other}'")),
         }
     }
 
-    fn tool_set_plan(&self, lease: &ActiveMcpLease, arguments: &Value) -> Result<ToolReply, String> {
+    fn tool_set_plan(
+        &self,
+        lease: &ActiveMcpLease,
+        arguments: &Value,
+    ) -> Result<ToolReply, String> {
         let view = crate::plan::parse_plan_args(arguments)?;
         let _ = crate::plan::save_persisted_plan(&self.home, &lease.thread_id.0, &view);
         if let Some(server) = self.server.upgrade() {
@@ -620,7 +627,10 @@ impl BuiltinMcpHub {
             .filter(|s| s.status == tiechui_protocol::PlanStepStatus::Completed)
             .count();
         Ok(ToolReply::ok(
-            format!("Plan updated: {completed}/{} steps completed.", view.steps.len()),
+            format!(
+                "Plan updated: {completed}/{} steps completed.",
+                view.steps.len()
+            ),
             Some(json!(view)),
         ))
     }
@@ -778,35 +788,6 @@ impl BuiltinMcpHub {
             .task_sessions
             .execute(task_caller(lease), action)
             .await?;
-        Ok(ToolReply::json(result))
-    }
-
-    async fn tool_task_delete(
-        &self,
-        lease: &ActiveMcpLease,
-        arguments: &Value,
-    ) -> Result<ToolReply, String> {
-        let server = self
-            .server
-            .upgrade()
-            .ok_or_else(|| "app-server is shutting down".to_owned())?;
-        let id = arguments["id"]
-            .as_str()
-            .or_else(|| arguments["task"].as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| "`id` is required".to_owned())?;
-        let project_path = arguments["project_path"]
-            .as_str()
-            .map(str::to_owned)
-            .unwrap_or_else(|| lease.cwd.display().to_string());
-        let params = json!({
-            "task_id": id,
-            "project_path": project_path,
-        });
-        let result = super::tasks::handle(&server, "tasks/delete", params)
-            .await
-            .map_err(|e| e.message)?;
         Ok(ToolReply::json(result))
     }
 
@@ -1049,7 +1030,8 @@ impl BuiltinMcpHub {
                     return Err(msg);
                 }
             }
-            let concurrency_hint = (parent.active.len() + parsed.tasks.len() > MAX_CONCURRENT_TASKS)
+            let concurrency_hint = (parent.active.len() + parsed.tasks.len()
+                > MAX_CONCURRENT_TASKS)
                 .then(|| parent.format_children_summary())
                 .flatten();
             let mut agent_tasks = Vec::with_capacity(parsed.tasks.len());
@@ -1058,10 +1040,7 @@ impl BuiltinMcpHub {
                 let child_cwd = resolve_child_cwd(&lease.cwd, item.cwd.as_deref())?;
                 let effective_mode =
                     clamp_child_permission_mode(Some(&parent_mode), item.mode.as_deref());
-                let runtime_label = item
-                    .runtime
-                    .clone()
-                    .filter(|r| r != DEFAULT_RUNTIME);
+                let runtime_label = item.runtime.clone().filter(|r| r != DEFAULT_RUNTIME);
                 let cancel = CancellationToken::new();
                 let (steer_tx, steer_rx) = mpsc::unbounded_channel();
                 let (done_tx, done_rx) = watch::channel(false);
@@ -1209,7 +1188,14 @@ impl BuiltinMcpHub {
         let message = req_str(arguments, "message")?;
         let background = arguments["background"].as_bool().unwrap_or(true);
         let (agent_id, status, output) = self
-            .send_subagent(&lease.thread_id, &lease.cwd, &to, &message, background, true)
+            .send_subagent(
+                &lease.thread_id,
+                &lease.cwd,
+                &to,
+                &message,
+                background,
+                true,
+            )
             .await?;
         let text = match output {
             Some(body) if !body.is_empty() => format!("{body}\n\n[agent_id: {agent_id}]"),
@@ -1349,7 +1335,13 @@ impl BuiltinMcpHub {
         drop(permit);
         match outcome {
             Ok(state) => {
-                self.finish_child_task(&spec.thread_id, &spec.dispatch_id, &spec.agent_id, state, None);
+                self.finish_child_task(
+                    &spec.thread_id,
+                    &spec.dispatch_id,
+                    &spec.agent_id,
+                    state,
+                    None,
+                );
             }
             Err(err) => {
                 let state = if spec.cancel.is_cancelled() {
@@ -1369,7 +1361,10 @@ impl BuiltinMcpHub {
         let _ = spec.done_tx.send(true);
     }
 
-    async fn execute_child_session(&self, spec: &mut ChildLaunchSpec) -> Result<AgentState, String> {
+    async fn execute_child_session(
+        &self,
+        spec: &mut ChildLaunchSpec,
+    ) -> Result<AgentState, String> {
         let Some(server) = self.server.upgrade() else {
             return Err("app-server shutting down".into());
         };
@@ -1767,8 +1762,7 @@ fn parse_mcp_dispatch_args(args: &Value) -> Result<ParsedDispatch, String> {
             serde_json::from_value(arr.clone()).map_err(|e| e.to_string())?;
         ("chain", parsed)
     } else {
-        let parsed: RawMcpTask =
-            serde_json::from_value(args.clone()).map_err(|e| e.to_string())?;
+        let parsed: RawMcpTask = serde_json::from_value(args.clone()).map_err(|e| e.to_string())?;
         ("single", vec![parsed])
     };
     if raw_list.is_empty() {
@@ -1781,8 +1775,14 @@ fn parse_mcp_dispatch_args(args: &Value) -> Result<ParsedDispatch, String> {
         }
         let background = raw.background.or(top_bg).unwrap_or(true);
         tasks.push(ParsedDispatchItem {
-            agent: raw.agent.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()),
-            name: raw.name.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()),
+            agent: raw
+                .agent
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty()),
+            name: raw
+                .name
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty()),
             runtime: raw
                 .runtime
                 .map(|s| s.trim().to_owned())
@@ -1790,7 +1790,10 @@ fn parse_mcp_dispatch_args(args: &Value) -> Result<ParsedDispatch, String> {
             background,
             task: raw.task,
             cwd: raw.cwd,
-            model: raw.model.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()),
+            model: raw
+                .model
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty()),
             thinking: parse_thinking(raw.thinking.as_deref())?,
             mode: raw.mode,
         });
@@ -1841,7 +1844,9 @@ fn req_str(args: &Value, key: &str) -> Result<String, String> {
         .ok_or_else(|| format!("`{key}` is required"))
 }
 
-fn parse_opt_json<T: serde::de::DeserializeOwned>(raw: Option<&Value>) -> Result<Option<T>, String> {
+fn parse_opt_json<T: serde::de::DeserializeOwned>(
+    raw: Option<&Value>,
+) -> Result<Option<T>, String> {
     match raw {
         None | Some(Value::Null) => Ok(None),
         Some(v) => serde_json::from_value(v.clone())
@@ -1864,7 +1869,11 @@ fn external_records_path(home: &Path, thread_id: &str) -> Option<PathBuf> {
     )
 }
 
-fn save_external_records(home: &Path, thread_id: &str, records: &[AgentDispatch]) -> Result<(), String> {
+fn save_external_records(
+    home: &Path,
+    thread_id: &str,
+    records: &[AgentDispatch],
+) -> Result<(), String> {
     let Some(target) = external_records_path(home, thread_id) else {
         return Err("invalid thread_id".into());
     };
@@ -2019,18 +2028,6 @@ fn core_tool_defs() -> Vec<Value> {
             }
         }),
         json!({
-            "name": "task_delete",
-            "description": "Delete a task by id.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["id"],
-                "properties": {
-                    "id": { "type": "string" },
-                    "project_path": { "type": "string" }
-                }
-            }
-        }),
-        json!({
             "name": "tool_search",
             "description": "Search and unlock deferred Tiechui tools (such as bot session and worktree tools) by keyword.",
             "inputSchema": {
@@ -2177,13 +2174,11 @@ async fn handle_rpc_item(
     item: &Value,
 ) -> Option<Value> {
     let method = item.get("method").and_then(Value::as_str).unwrap_or("");
-    let id = item.get("id").cloned();
-    let params = item.get("params").cloned().unwrap_or_else(|| json!({}));
-
-    if id.is_none() || method.starts_with("notifications/") {
+    let id = item.get("id")?;
+    if method.starts_with("notifications/") {
         return None;
     }
-    let id = id.unwrap();
+    let params = item.get("params").cloned().unwrap_or_else(|| json!({}));
     let reply = match method {
         "initialize" => {
             let version = params["protocolVersion"]
@@ -2241,7 +2236,10 @@ async fn handle_rpc_item(
 fn unauthorized_response() -> Response {
     (
         StatusCode::UNAUTHORIZED,
-        [(header::CONTENT_TYPE, HeaderValue::from_static("application/json"))],
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        )],
         r#"{"error":"unauthorized"}"#,
     )
         .into_response()
@@ -2259,7 +2257,10 @@ fn json_response(status: StatusCode, session_id: &str, body: Value) -> Response 
     let text = body.to_string();
     let mut resp = (
         status,
-        [(header::CONTENT_TYPE, HeaderValue::from_static("application/json"))],
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        )],
         text,
     )
         .into_response();
@@ -2346,6 +2347,7 @@ mod tests {
         assert!(names_before.contains(&"subagent"));
         assert!(names_before.contains(&"set_plan"));
         assert!(names_before.contains(&"task_list"));
+        assert!(!names_before.contains(&"task_delete"));
         assert!(names_before.contains(&"tool_search"));
         assert!(!names_before.contains(&"bot_session_list"));
 
@@ -2398,8 +2400,8 @@ mod tests {
         )
         .await;
         assert_eq!(plan_resp["result"]["isError"], false);
-        let saved = crate::plan::load_persisted_plan(dir.path(), "thr-mcp-1")
-            .expect("persisted plan");
+        let saved =
+            crate::plan::load_persisted_plan(dir.path(), "thr-mcp-1").expect("persisted plan");
         assert_eq!(saved.steps.len(), 2);
         assert_eq!(saved.steps[1].owner.as_deref(), Some("ag1"));
 
@@ -2504,7 +2506,7 @@ mod tests {
 
     #[cfg(feature = "workspace")]
     #[tokio::test]
-    async fn builtin_mcp_task_tools_crud_via_streamable_http() {
+    async fn builtin_mcp_task_tools_allow_updates_but_reject_deletion() {
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().join("project");
         fs::create_dir_all(&cwd).unwrap();
@@ -2514,75 +2516,48 @@ mod tests {
             .issue_lease("thr-mcp-tasks", &cwd, "codex")
             .expect("issue lease");
 
-        let (_, added) = mcp_post(
-            &cfg.url,
-            Some(&cfg.bearer_token),
-            json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "tools/call",
-                "params": {
-                    "name": "task_add",
-                    "arguments": { "title": "Verify builtin MCP task", "priority": "high" }
-                }
-            }),
-        )
-        .await;
-        assert_eq!(added["result"]["isError"], false, "{added}");
-        let task_id = added["result"]["structuredContent"]["id"]
-            .as_str()
-            .expect("created task id")
-            .to_owned();
+        let call = async |name: &str, arguments: Value| {
+            let (status, reply) = mcp_post(
+                &cfg.url,
+                Some(&cfg.bearer_token),
+                json!({
+                    "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": { "name": name, "arguments": arguments }
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            reply["result"].clone()
+        };
+        let search = call("tool_search", json!({"query": "task_delete"})).await;
+        assert_eq!(search["isError"], false);
+        assert_eq!(search["structuredContent"]["tools"], json!([]));
+        assert_eq!(search["structuredContent"]["unlocked"], json!([]));
 
-        let (_, listed) = mcp_post(
-            &cfg.url,
-            Some(&cfg.bearer_token),
-            json!({
-                "jsonrpc": "2.0",
-                "id": 2,
-                "method": "tools/call",
-                "params": { "name": "task_list", "arguments": {} }
-            }),
+        let added = call(
+            "task_add",
+            json!({"title": "Verify builtin MCP task", "priority": "high"}),
         )
         .await;
-        assert_eq!(listed["result"]["isError"], false, "{listed}");
-        assert!(listed["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("Verify builtin MCP task"));
+        assert_eq!(added["isError"], false, "{added}");
+        let id = added["structuredContent"]["id"].as_str().unwrap();
+        let listed = call("task_list", json!({})).await;
+        assert_eq!(listed["isError"], false, "{listed}");
+        assert!(listed["content"][0]["text"].as_str().unwrap().contains(id));
 
-        let (_, updated) = mcp_post(
-            &cfg.url,
-            Some(&cfg.bearer_token),
-            json!({
-                "jsonrpc": "2.0",
-                "id": 3,
-                "method": "tools/call",
-                "params": {
-                    "name": "task_update",
-                    "arguments": { "task": task_id, "status": "done" }
-                }
-            }),
-        )
-        .await;
-        assert_eq!(updated["result"]["isError"], false, "{updated}");
-        assert_eq!(updated["result"]["structuredContent"]["status"], "done");
+        let updated = call("task_update", json!({"task": id, "status": "done"})).await;
+        assert_eq!(updated["isError"], false, "{updated}");
+        assert_eq!(updated["structuredContent"]["status"], "done");
 
-        let (_, deleted) = mcp_post(
-            &cfg.url,
-            Some(&cfg.bearer_token),
-            json!({
-                "jsonrpc": "2.0",
-                "id": 4,
-                "method": "tools/call",
-                "params": {
-                    "name": "task_delete",
-                    "arguments": { "id": task_id }
-                }
-            }),
-        )
-        .await;
-        assert_eq!(deleted["result"]["isError"], false, "{deleted}");
+        let denied = call("task_delete", json!({"id": id, "project_path": cwd})).await;
+        assert_eq!(denied["isError"], true, "{denied}");
+        assert_eq!(
+            denied["content"][0]["text"],
+            "Unknown MCP tool 'task_delete'"
+        );
+        let task = call("task_get", json!({"task": id})).await;
+        assert_eq!(task["isError"], false, "{task}");
+        assert_eq!(task["structuredContent"], updated["structuredContent"]);
 
         server.shutdown_all().await;
     }
@@ -2690,10 +2665,12 @@ mod tests {
         )
         .await;
         assert_eq!(listed["result"]["isError"], false);
-        assert!(listed["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("ag1"));
+        assert!(
+            listed["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("ag1")
+        );
 
         let (_, res) = mcp_post(
             &cfg.url,
