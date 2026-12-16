@@ -599,7 +599,6 @@ impl BuiltinMcpHub {
             "task_get" => self.tool_task_get(lease, &arguments).await,
             "task_add" => self.tool_task_add(lease, &arguments).await,
             "task_update" => self.tool_task_update(lease, &arguments).await,
-            "task_delete" => self.tool_task_delete(lease, &arguments).await,
             "tool_search" => self.tool_search(lease, &arguments),
             other if other.starts_with("bot_") => self.tool_bot(lease, other, &arguments).await,
             other => Err(format!("Unknown MCP tool '{other}'")),
@@ -789,35 +788,6 @@ impl BuiltinMcpHub {
             .task_sessions
             .execute(task_caller(lease), action)
             .await?;
-        Ok(ToolReply::json(result))
-    }
-
-    async fn tool_task_delete(
-        &self,
-        lease: &ActiveMcpLease,
-        arguments: &Value,
-    ) -> Result<ToolReply, String> {
-        let server = self
-            .server
-            .upgrade()
-            .ok_or_else(|| "app-server is shutting down".to_owned())?;
-        let id = arguments["id"]
-            .as_str()
-            .or_else(|| arguments["task"].as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| "`id` is required".to_owned())?;
-        let project_path = arguments["project_path"]
-            .as_str()
-            .map(str::to_owned)
-            .unwrap_or_else(|| lease.cwd.display().to_string());
-        let params = json!({
-            "task_id": id,
-            "project_path": project_path,
-        });
-        let result = super::tasks::handle(&server, "tasks/delete", params)
-            .await
-            .map_err(|e| e.message)?;
         Ok(ToolReply::json(result))
     }
 
@@ -2058,18 +2028,6 @@ fn core_tool_defs() -> Vec<Value> {
             }
         }),
         json!({
-            "name": "task_delete",
-            "description": "Delete a task by id.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["id"],
-                "properties": {
-                    "id": { "type": "string" },
-                    "project_path": { "type": "string" }
-                }
-            }
-        }),
-        json!({
             "name": "tool_search",
             "description": "Search and unlock deferred Tiechui tools (such as bot session and worktree tools) by keyword.",
             "inputSchema": {
@@ -2389,6 +2347,7 @@ mod tests {
         assert!(names_before.contains(&"subagent"));
         assert!(names_before.contains(&"set_plan"));
         assert!(names_before.contains(&"task_list"));
+        assert!(!names_before.contains(&"task_delete"));
         assert!(names_before.contains(&"tool_search"));
         assert!(!names_before.contains(&"bot_session_list"));
 
@@ -2547,7 +2506,7 @@ mod tests {
 
     #[cfg(feature = "workspace")]
     #[tokio::test]
-    async fn builtin_mcp_task_tools_crud_via_streamable_http() {
+    async fn builtin_mcp_task_tools_allow_updates_but_reject_deletion() {
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().join("project");
         fs::create_dir_all(&cwd).unwrap();
@@ -2557,77 +2516,48 @@ mod tests {
             .issue_lease("thr-mcp-tasks", &cwd, "codex")
             .expect("issue lease");
 
-        let (_, added) = mcp_post(
-            &cfg.url,
-            Some(&cfg.bearer_token),
-            json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "tools/call",
-                "params": {
-                    "name": "task_add",
-                    "arguments": { "title": "Verify builtin MCP task", "priority": "high" }
-                }
-            }),
-        )
-        .await;
-        assert_eq!(added["result"]["isError"], false, "{added}");
-        let task_id = added["result"]["structuredContent"]["id"]
-            .as_str()
-            .expect("created task id")
-            .to_owned();
+        let call = async |name: &str, arguments: Value| {
+            let (status, reply) = mcp_post(
+                &cfg.url,
+                Some(&cfg.bearer_token),
+                json!({
+                    "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": { "name": name, "arguments": arguments }
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            reply["result"].clone()
+        };
+        let search = call("tool_search", json!({"query": "task_delete"})).await;
+        assert_eq!(search["isError"], false);
+        assert_eq!(search["structuredContent"]["tools"], json!([]));
+        assert_eq!(search["structuredContent"]["unlocked"], json!([]));
 
-        let (_, listed) = mcp_post(
-            &cfg.url,
-            Some(&cfg.bearer_token),
-            json!({
-                "jsonrpc": "2.0",
-                "id": 2,
-                "method": "tools/call",
-                "params": { "name": "task_list", "arguments": {} }
-            }),
+        let added = call(
+            "task_add",
+            json!({"title": "Verify builtin MCP task", "priority": "high"}),
         )
         .await;
-        assert_eq!(listed["result"]["isError"], false, "{listed}");
-        assert!(
-            listed["result"]["content"][0]["text"]
-                .as_str()
-                .unwrap()
-                .contains("Verify builtin MCP task")
+        assert_eq!(added["isError"], false, "{added}");
+        let id = added["structuredContent"]["id"].as_str().unwrap();
+        let listed = call("task_list", json!({})).await;
+        assert_eq!(listed["isError"], false, "{listed}");
+        assert!(listed["content"][0]["text"].as_str().unwrap().contains(id));
+
+        let updated = call("task_update", json!({"task": id, "status": "done"})).await;
+        assert_eq!(updated["isError"], false, "{updated}");
+        assert_eq!(updated["structuredContent"]["status"], "done");
+
+        let denied = call("task_delete", json!({"id": id, "project_path": cwd})).await;
+        assert_eq!(denied["isError"], true, "{denied}");
+        assert_eq!(
+            denied["content"][0]["text"],
+            "Unknown MCP tool 'task_delete'"
         );
-
-        let (_, updated) = mcp_post(
-            &cfg.url,
-            Some(&cfg.bearer_token),
-            json!({
-                "jsonrpc": "2.0",
-                "id": 3,
-                "method": "tools/call",
-                "params": {
-                    "name": "task_update",
-                    "arguments": { "task": task_id, "status": "done" }
-                }
-            }),
-        )
-        .await;
-        assert_eq!(updated["result"]["isError"], false, "{updated}");
-        assert_eq!(updated["result"]["structuredContent"]["status"], "done");
-
-        let (_, deleted) = mcp_post(
-            &cfg.url,
-            Some(&cfg.bearer_token),
-            json!({
-                "jsonrpc": "2.0",
-                "id": 4,
-                "method": "tools/call",
-                "params": {
-                    "name": "task_delete",
-                    "arguments": { "id": task_id }
-                }
-            }),
-        )
-        .await;
-        assert_eq!(deleted["result"]["isError"], false, "{deleted}");
+        let task = call("task_get", json!({"task": id})).await;
+        assert_eq!(task["isError"], false, "{task}");
+        assert_eq!(task["structuredContent"], updated["structuredContent"]);
 
         server.shutdown_all().await;
     }
