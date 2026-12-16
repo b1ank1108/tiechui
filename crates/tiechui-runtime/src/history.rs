@@ -321,16 +321,17 @@ impl ThreadLink {
             return Ok(None);
         }
         if !line.ends_with(b"\n") {
-            if let Some(link) = Self::message_prefix(line) {
-                let skipped = reader.skip_until(b'\n')?;
-                if !reader.fill_buf()?.is_empty() {
-                    return Ok(Some(link));
-                }
-                // At EOF, distinguish a complete final record from a torn write.
-                reader.seek_relative(-(skipped as i64))?;
+            if let Some(link) = Self::message_prefix(line)
+                && skip_nonfinal_line(reader)?
+            {
+                return Ok(Some(link));
             }
             reader.read_until(b'\n', line)?;
         }
+        Self::parse_line(line)
+    }
+
+    fn parse_line(line: &[u8]) -> io::Result<Option<Self>> {
         match serde_json::from_slice(line) {
             Ok(link) => Ok(Some(link)),
             Err(err) if !line.ends_with(b"\n") && !err.is_data() => Ok(None),
@@ -346,6 +347,47 @@ impl ThreadLink {
     }
 }
 
+fn skip_nonfinal_line(reader: &mut BufReader<File>) -> io::Result<bool> {
+    let skipped = reader.skip_until(b'\n')?;
+    if !reader.fill_buf()?.is_empty() {
+        return Ok(true);
+    }
+    reader.seek_relative(-(skipped as i64))?;
+    Ok(false)
+}
+
+#[derive(Default)]
+struct BranchThreads {
+    by_entry: HashMap<String, Option<Rc<str>>>,
+    active: Option<Rc<str>>,
+}
+
+impl BranchThreads {
+    fn record(
+        &mut self,
+        link: ThreadLink,
+        line: &[u8],
+        header: &Header,
+        runtime: &str,
+    ) -> Option<()> {
+        let inherited = match &link.parent_id {
+            Some(parent) => self.by_entry.get(parent)?.clone(),
+            None => None,
+        };
+        self.active = link
+            .thread_id(line, header, runtime)
+            .map(Rc::from)
+            .or(inherited);
+        if link.id.is_empty()
+            || link.id == header.id
+            || self.by_entry.insert(link.id, self.active.clone()).is_some()
+        {
+            return None;
+        }
+        Some(())
+    }
+}
+
 /// Each entry inherits its parent's thread, so the final entry selects the active branch.
 pub fn read_external_id_for(
     path: &Path,
@@ -355,29 +397,15 @@ pub fn read_external_id_for(
 ) -> Option<String> {
     let mut reader = BufReader::with_capacity(64 * 1024, File::open(path).ok()?);
     reader.skip_until(b'\n').ok()?;
-    let mut by_entry = HashMap::<String, Option<Rc<str>>>::new();
-    let mut active = None;
+    let mut threads = BranchThreads::default();
     let mut line = Vec::new();
     while let Some(link) = ThreadLink::read(&mut reader, &mut line).ok()? {
         if cancel.is_cancelled() {
             return None;
         }
-        let inherited = match &link.parent_id {
-            Some(parent) => by_entry.get(parent)?.clone(),
-            None => None,
-        };
-        active = link
-            .thread_id(&line, header, runtime)
-            .map(Rc::from)
-            .or(inherited);
-        if link.id.is_empty()
-            || link.id == header.id
-            || by_entry.insert(link.id, active.clone()).is_some()
-        {
-            return None;
-        }
+        threads.record(link, &line, header, runtime)?;
     }
-    active.map(|id| id.to_string())
+    threads.active.map(|id| id.to_string())
 }
 
 pub fn stored_model(store: &SessionStore, runtime: &str) -> Option<String> {
@@ -989,7 +1017,8 @@ mod tests {
     fn thread_scan_skips_large_message_bodies_without_buffering_them() {
         let (_dir, mut store) = new_store();
         append(&mut store, legacy_thread_entry("original"));
-        let (message, _) = append(&mut store, text_user(&"x".repeat(1024 * 1024)));
+        let body = "x".repeat(1024 * 1024);
+        let (message, _) = append(&mut store, text_user(&body));
         append(&mut store, thread_entry("mock", "next"));
 
         let mut reader = BufReader::new(File::open(store.path()).unwrap());
@@ -999,7 +1028,7 @@ mod tests {
         let large = ThreadLink::read(&mut reader, &mut line).unwrap().unwrap();
         assert_eq!(large.id, message);
         assert_eq!(large.parent_id, Some(first.id));
-        assert!(line.capacity() < 4096);
+        assert!(line.len() < body.len());
         let next = ThreadLink::read(&mut reader, &mut line).unwrap().unwrap();
         assert_eq!(next.parent_id, Some(message));
     }

@@ -2,7 +2,7 @@
 //! by a CLI process outside `chui`'s own process tree.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -57,16 +57,20 @@ fn find_session(home: &Path, thread_id: &str, cancel: &CancellationToken) -> Opt
             if cancel.is_cancelled() {
                 return None;
             }
-            let path = file.path();
-            if path.extension().is_some_and(|ext| ext == "jsonl")
-                && let Ok(header) = read_header(&path)
-                && header.id == thread_id
-            {
-                return Some(SessionInfo { path, header });
+            if let Some(session) = matching_session(file.path(), thread_id) {
+                return Some(session);
             }
         }
     }
     None
+}
+
+fn matching_session(path: PathBuf, thread_id: &str) -> Option<SessionInfo> {
+    if path.extension()? != "jsonl" {
+        return None;
+    }
+    let header = read_header(&path).ok()?;
+    (header.id == thread_id).then_some(SessionInfo { path, header })
 }
 
 #[cfg(unix)]
