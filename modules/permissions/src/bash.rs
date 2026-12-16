@@ -127,7 +127,7 @@ pub(crate) fn is_safe_for_session_allow(command: &str) -> bool {
     {
         return false;
     }
-    if matches!(base, "python" | "python3" | "py") && rest.iter().any(|t| *t == "-c") {
+    if matches!(base, "python" | "python3" | "py") && rest.contains(&"-c") {
         return false;
     }
     if matches!(base, "node" | "deno" | "bun" | "ruby" | "perl")

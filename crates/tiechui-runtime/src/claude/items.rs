@@ -634,15 +634,31 @@ mod tests {
     fn unsafe_bash_command_clears_claude_session_patterns() {
         let suggestions = json!([{"type": "addRules", "behavior": "allow", "rules": [{"toolName": "Bash", "ruleContent": "echo *"}]}]);
         let risky = json!({"command": "echo hi | sh"});
-        let (_, approval) = ask("r1", &request("Bash", risky.clone(), suggestions.clone()), &risky, "toolu_1");
-        let ApprovalRequest::Permission { session_patterns, .. } = approval else {
+        let (_, approval) = ask(
+            "r1",
+            &request("Bash", risky.clone(), suggestions.clone()),
+            &risky,
+            "toolu_1",
+        );
+        let ApprovalRequest::Permission {
+            session_patterns, ..
+        } = approval
+        else {
             panic!("expected permission");
         };
         assert!(session_patterns.is_empty());
 
         let safe = json!({"command": "echo hello"});
-        let (_, approval) = ask("r2", &request("Bash", safe.clone(), suggestions), &safe, "toolu_2");
-        let ApprovalRequest::Permission { session_patterns, .. } = approval else {
+        let (_, approval) = ask(
+            "r2",
+            &request("Bash", safe.clone(), suggestions),
+            &safe,
+            "toolu_2",
+        );
+        let ApprovalRequest::Permission {
+            session_patterns, ..
+        } = approval
+        else {
             panic!("expected permission");
         };
         assert!(!session_patterns.is_empty());

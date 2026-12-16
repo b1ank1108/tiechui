@@ -211,11 +211,7 @@ impl TaskSessionHost for TaskSessionHub {
         })
     }
 
-    async fn execute(
-        &self,
-        caller: TaskCaller,
-        action: TaskAgentAction,
-    ) -> Result<Value, String> {
+    async fn execute(&self, caller: TaskCaller, action: TaskAgentAction) -> Result<Value, String> {
         let server = self
             .server
             .upgrade()

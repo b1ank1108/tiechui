@@ -17,7 +17,9 @@ pub(super) async fn check(server: &Arc<Server>, params: Value) -> Reply {
     let params: SessionCheckHolderParams = parse(params)?;
     let path: Option<PathBuf> = {
         let sessions = lock(&server.sessions);
-        sessions.get(&params.thread_id).map(|live| live.path.clone())
+        sessions
+            .get(&params.thread_id)
+            .map(|live| live.path.clone())
     };
     let home = server.home.clone();
     let thread_id = params.thread_id.0;
@@ -42,11 +44,7 @@ fn check_blocking(
         Ok(store) => store,
         Err(_) => return Ok(SessionCheckHolderResult::not_held()),
     };
-    let runtime = store
-        .header()
-        .runtime
-        .as_deref()
-        .unwrap_or(DEFAULT_RUNTIME);
+    let runtime = store.header().runtime.as_deref().unwrap_or(DEFAULT_RUNTIME);
     if runtime == DEFAULT_RUNTIME {
         return Ok(SessionCheckHolderResult::not_held());
     }
@@ -185,13 +183,11 @@ fn runtime_matches_args(runtime: &str, args: &str) -> Option<String> {
         "codex" => base.contains("codex") || lower_args.contains("/codex "),
         "claude" => base.contains("claude") || lower_args.contains("/claude "),
         "agy" => {
-            base.contains("agy")
-                || base.contains("antigravity")
-                || lower_args.contains("/agy ")
+            base.contains("agy") || base.contains("antigravity") || lower_args.contains("/agy ")
         }
         other => base == other.to_ascii_lowercase(),
     };
-    matched.then(|| base)
+    matched.then_some(base)
 }
 
 pub(crate) fn find_external_holder(

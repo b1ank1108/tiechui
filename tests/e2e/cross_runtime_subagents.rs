@@ -1464,7 +1464,11 @@ async fn subagents_send_direct_does_not_wake_parent_and_set_plan_and_check_holde
         }
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
-    assert_eq!(turns_after.len(), 2, "expected 2 turns in child session after subagents/send");
+    assert_eq!(
+        turns_after.len(),
+        2,
+        "expected 2 turns in child session after subagents/send"
+    );
 
     // Verify parent was NOT woken up after direct subagent follow-up (model request count stayed at 4).
     tokio::time::sleep(Duration::from_millis(300)).await;

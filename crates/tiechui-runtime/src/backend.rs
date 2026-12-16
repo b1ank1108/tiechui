@@ -127,7 +127,10 @@ pub fn is_safe_for_session_allow(command: &str) -> bool {
             continue;
         }
         let base = command_basename(tok);
-        if matches!(base, "env" | "sudo" | "command" | "nohup" | "time" | "builtin") {
+        if matches!(
+            base,
+            "env" | "sudo" | "command" | "nohup" | "time" | "builtin"
+        ) {
             idx += 1;
             while idx < tokens.len() && tokens[idx].starts_with('-') {
                 idx += 1;
@@ -149,7 +152,7 @@ pub fn is_safe_for_session_allow(command: &str) -> bool {
     {
         return false;
     }
-    if matches!(base, "python" | "python3" | "py") && rest.iter().any(|t| *t == "-c") {
+    if matches!(base, "python" | "python3" | "py") && rest.contains(&"-c") {
         return false;
     }
     if matches!(base, "node" | "deno" | "bun" | "ruby" | "perl")
@@ -500,12 +503,30 @@ mod tests {
     fn permission_rank_is_monotonic_and_never_escalates() {
         assert!(PermissionRank::Rules < PermissionRank::Auto);
         assert!(PermissionRank::Auto < PermissionRank::Yolo);
-        assert_eq!(clamp_child_permission_mode(Some("rules"), Some("yolo")), "rules");
-        assert_eq!(clamp_child_permission_mode(Some("rules"), Some("auto")), "rules");
-        assert_eq!(clamp_child_permission_mode(Some("auto"), Some("yolo")), "auto");
-        assert_eq!(clamp_child_permission_mode(Some("auto"), Some("rules")), "rules");
-        assert_eq!(clamp_child_permission_mode(Some("yolo"), Some("auto")), "auto");
-        assert_eq!(clamp_child_permission_mode(Some("yolo"), Some("yolo")), "yolo");
+        assert_eq!(
+            clamp_child_permission_mode(Some("rules"), Some("yolo")),
+            "rules"
+        );
+        assert_eq!(
+            clamp_child_permission_mode(Some("rules"), Some("auto")),
+            "rules"
+        );
+        assert_eq!(
+            clamp_child_permission_mode(Some("auto"), Some("yolo")),
+            "auto"
+        );
+        assert_eq!(
+            clamp_child_permission_mode(Some("auto"), Some("rules")),
+            "rules"
+        );
+        assert_eq!(
+            clamp_child_permission_mode(Some("yolo"), Some("auto")),
+            "auto"
+        );
+        assert_eq!(
+            clamp_child_permission_mode(Some("yolo"), Some("yolo")),
+            "yolo"
+        );
         assert_eq!(clamp_child_permission_mode(Some("auto"), None), "auto");
         assert_eq!(
             clamp_child_permission_mode(Some("workspace-write"), Some("bypassPermissions")),

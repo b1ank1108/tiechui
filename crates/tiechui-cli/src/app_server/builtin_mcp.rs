@@ -180,7 +180,11 @@ impl ParentSubagents {
             return None;
         }
         latest.reverse();
-        let active: Vec<_> = latest.iter().copied().filter(|t| t.state.active()).collect();
+        let active: Vec<_> = latest
+            .iter()
+            .copied()
+            .filter(|t| t.state.active())
+            .collect();
         let settled: Vec<_> = latest
             .iter()
             .copied()
@@ -602,7 +606,11 @@ impl BuiltinMcpHub {
         }
     }
 
-    fn tool_set_plan(&self, lease: &ActiveMcpLease, arguments: &Value) -> Result<ToolReply, String> {
+    fn tool_set_plan(
+        &self,
+        lease: &ActiveMcpLease,
+        arguments: &Value,
+    ) -> Result<ToolReply, String> {
         let view = crate::plan::parse_plan_args(arguments)?;
         let _ = crate::plan::save_persisted_plan(&self.home, &lease.thread_id.0, &view);
         if let Some(server) = self.server.upgrade() {
@@ -620,7 +628,10 @@ impl BuiltinMcpHub {
             .filter(|s| s.status == tiechui_protocol::PlanStepStatus::Completed)
             .count();
         Ok(ToolReply::ok(
-            format!("Plan updated: {completed}/{} steps completed.", view.steps.len()),
+            format!(
+                "Plan updated: {completed}/{} steps completed.",
+                view.steps.len()
+            ),
             Some(json!(view)),
         ))
     }
@@ -1049,7 +1060,8 @@ impl BuiltinMcpHub {
                     return Err(msg);
                 }
             }
-            let concurrency_hint = (parent.active.len() + parsed.tasks.len() > MAX_CONCURRENT_TASKS)
+            let concurrency_hint = (parent.active.len() + parsed.tasks.len()
+                > MAX_CONCURRENT_TASKS)
                 .then(|| parent.format_children_summary())
                 .flatten();
             let mut agent_tasks = Vec::with_capacity(parsed.tasks.len());
@@ -1058,10 +1070,7 @@ impl BuiltinMcpHub {
                 let child_cwd = resolve_child_cwd(&lease.cwd, item.cwd.as_deref())?;
                 let effective_mode =
                     clamp_child_permission_mode(Some(&parent_mode), item.mode.as_deref());
-                let runtime_label = item
-                    .runtime
-                    .clone()
-                    .filter(|r| r != DEFAULT_RUNTIME);
+                let runtime_label = item.runtime.clone().filter(|r| r != DEFAULT_RUNTIME);
                 let cancel = CancellationToken::new();
                 let (steer_tx, steer_rx) = mpsc::unbounded_channel();
                 let (done_tx, done_rx) = watch::channel(false);
@@ -1209,7 +1218,14 @@ impl BuiltinMcpHub {
         let message = req_str(arguments, "message")?;
         let background = arguments["background"].as_bool().unwrap_or(true);
         let (agent_id, status, output) = self
-            .send_subagent(&lease.thread_id, &lease.cwd, &to, &message, background, true)
+            .send_subagent(
+                &lease.thread_id,
+                &lease.cwd,
+                &to,
+                &message,
+                background,
+                true,
+            )
             .await?;
         let text = match output {
             Some(body) if !body.is_empty() => format!("{body}\n\n[agent_id: {agent_id}]"),
@@ -1349,7 +1365,13 @@ impl BuiltinMcpHub {
         drop(permit);
         match outcome {
             Ok(state) => {
-                self.finish_child_task(&spec.thread_id, &spec.dispatch_id, &spec.agent_id, state, None);
+                self.finish_child_task(
+                    &spec.thread_id,
+                    &spec.dispatch_id,
+                    &spec.agent_id,
+                    state,
+                    None,
+                );
             }
             Err(err) => {
                 let state = if spec.cancel.is_cancelled() {
@@ -1369,7 +1391,10 @@ impl BuiltinMcpHub {
         let _ = spec.done_tx.send(true);
     }
 
-    async fn execute_child_session(&self, spec: &mut ChildLaunchSpec) -> Result<AgentState, String> {
+    async fn execute_child_session(
+        &self,
+        spec: &mut ChildLaunchSpec,
+    ) -> Result<AgentState, String> {
         let Some(server) = self.server.upgrade() else {
             return Err("app-server shutting down".into());
         };
@@ -1767,8 +1792,7 @@ fn parse_mcp_dispatch_args(args: &Value) -> Result<ParsedDispatch, String> {
             serde_json::from_value(arr.clone()).map_err(|e| e.to_string())?;
         ("chain", parsed)
     } else {
-        let parsed: RawMcpTask =
-            serde_json::from_value(args.clone()).map_err(|e| e.to_string())?;
+        let parsed: RawMcpTask = serde_json::from_value(args.clone()).map_err(|e| e.to_string())?;
         ("single", vec![parsed])
     };
     if raw_list.is_empty() {
@@ -1781,8 +1805,14 @@ fn parse_mcp_dispatch_args(args: &Value) -> Result<ParsedDispatch, String> {
         }
         let background = raw.background.or(top_bg).unwrap_or(true);
         tasks.push(ParsedDispatchItem {
-            agent: raw.agent.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()),
-            name: raw.name.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()),
+            agent: raw
+                .agent
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty()),
+            name: raw
+                .name
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty()),
             runtime: raw
                 .runtime
                 .map(|s| s.trim().to_owned())
@@ -1790,7 +1820,10 @@ fn parse_mcp_dispatch_args(args: &Value) -> Result<ParsedDispatch, String> {
             background,
             task: raw.task,
             cwd: raw.cwd,
-            model: raw.model.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()),
+            model: raw
+                .model
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty()),
             thinking: parse_thinking(raw.thinking.as_deref())?,
             mode: raw.mode,
         });
@@ -1841,7 +1874,9 @@ fn req_str(args: &Value, key: &str) -> Result<String, String> {
         .ok_or_else(|| format!("`{key}` is required"))
 }
 
-fn parse_opt_json<T: serde::de::DeserializeOwned>(raw: Option<&Value>) -> Result<Option<T>, String> {
+fn parse_opt_json<T: serde::de::DeserializeOwned>(
+    raw: Option<&Value>,
+) -> Result<Option<T>, String> {
     match raw {
         None | Some(Value::Null) => Ok(None),
         Some(v) => serde_json::from_value(v.clone())
@@ -1864,7 +1899,11 @@ fn external_records_path(home: &Path, thread_id: &str) -> Option<PathBuf> {
     )
 }
 
-fn save_external_records(home: &Path, thread_id: &str, records: &[AgentDispatch]) -> Result<(), String> {
+fn save_external_records(
+    home: &Path,
+    thread_id: &str,
+    records: &[AgentDispatch],
+) -> Result<(), String> {
     let Some(target) = external_records_path(home, thread_id) else {
         return Err("invalid thread_id".into());
     };
@@ -2177,13 +2216,11 @@ async fn handle_rpc_item(
     item: &Value,
 ) -> Option<Value> {
     let method = item.get("method").and_then(Value::as_str).unwrap_or("");
-    let id = item.get("id").cloned();
-    let params = item.get("params").cloned().unwrap_or_else(|| json!({}));
-
-    if id.is_none() || method.starts_with("notifications/") {
+    let id = item.get("id")?;
+    if method.starts_with("notifications/") {
         return None;
     }
-    let id = id.unwrap();
+    let params = item.get("params").cloned().unwrap_or_else(|| json!({}));
     let reply = match method {
         "initialize" => {
             let version = params["protocolVersion"]
@@ -2241,7 +2278,10 @@ async fn handle_rpc_item(
 fn unauthorized_response() -> Response {
     (
         StatusCode::UNAUTHORIZED,
-        [(header::CONTENT_TYPE, HeaderValue::from_static("application/json"))],
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        )],
         r#"{"error":"unauthorized"}"#,
     )
         .into_response()
@@ -2259,7 +2299,10 @@ fn json_response(status: StatusCode, session_id: &str, body: Value) -> Response 
     let text = body.to_string();
     let mut resp = (
         status,
-        [(header::CONTENT_TYPE, HeaderValue::from_static("application/json"))],
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        )],
         text,
     )
         .into_response();
@@ -2398,8 +2441,8 @@ mod tests {
         )
         .await;
         assert_eq!(plan_resp["result"]["isError"], false);
-        let saved = crate::plan::load_persisted_plan(dir.path(), "thr-mcp-1")
-            .expect("persisted plan");
+        let saved =
+            crate::plan::load_persisted_plan(dir.path(), "thr-mcp-1").expect("persisted plan");
         assert_eq!(saved.steps.len(), 2);
         assert_eq!(saved.steps[1].owner.as_deref(), Some("ag1"));
 
@@ -2546,10 +2589,12 @@ mod tests {
         )
         .await;
         assert_eq!(listed["result"]["isError"], false, "{listed}");
-        assert!(listed["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("Verify builtin MCP task"));
+        assert!(
+            listed["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Verify builtin MCP task")
+        );
 
         let (_, updated) = mcp_post(
             &cfg.url,
@@ -2690,10 +2735,12 @@ mod tests {
         )
         .await;
         assert_eq!(listed["result"]["isError"], false);
-        assert!(listed["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("ag1"));
+        assert!(
+            listed["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("ag1")
+        );
 
         let (_, res) = mcp_post(
             &cfg.url,
