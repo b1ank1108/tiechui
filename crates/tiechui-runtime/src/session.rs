@@ -229,8 +229,10 @@ impl SnapshotWaiter {
 /// A started session.
 pub struct Opened {
     pub handle: SessionHandle,
-    /// The thread id.
+    /// The local session id.
     pub id: String,
+    /// The backend's actual thread id after starting or resuming.
+    pub external_id: String,
     pub path: PathBuf,
     pub cwd: PathBuf,
     pub end_snapshots: SnapshotWaiter,
@@ -376,6 +378,7 @@ pub async fn open_session(
         (None, None, pending)
     };
     let replay_on_start = config.switch_from.is_some();
+    let external_id = started.external_id.clone();
     let session = Session {
         runtime: runtime.to_owned(),
         capabilities,
@@ -430,6 +433,7 @@ pub async fn open_session(
             task,
         },
         id,
+        external_id,
         path,
         cwd,
         end_snapshots,
