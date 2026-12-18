@@ -109,15 +109,15 @@ fn native_compaction_status_summary_and_resume() {
     for (reason, label) in [
         (
             CompactionReason::Manual,
-            "◇ Compacting context (0s • esc to cancel)",
+            "• Compacting context (0s • esc to cancel)",
         ),
         (
             CompactionReason::Threshold,
-            "◇ Auto-compacting (0s • esc to cancel)",
+            "• Auto-compacting (0s • esc to cancel)",
         ),
         (
             CompactionReason::Overflow,
-            "◇ Context overflow, compacting (0s • esc to cancel)",
+            "• Context overflow, compacting (0s • esc to cancel)",
         ),
     ] {
         app.event(event(EventKind::CompactionStarted { reason }));

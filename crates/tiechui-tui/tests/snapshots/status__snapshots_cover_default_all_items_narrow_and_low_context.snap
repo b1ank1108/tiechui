@@ -6,13 +6,13 @@ expression: "out.join(\"\\n\\n\")"
 [-]  [fg#9aa0aa]a model high[fg#666c77] (high) · [fg#9aa0aa]~/project[fg#666c77] · [fg#8fa8c9]main[-]                                           [fg#9aa0aa]75% left[fg#666c77] / 200k
 
 == default icons
-[-]  [fg#9aa0aa] a model high[fg#666c77] (high) · [fg#9aa0aa] ~/project[fg#666c77] · [fg#8fa8c9] main[-]                                        [fg#9aa0aa] 75%[fg#666c77] / 200k
+[-]  [fg#9aa0aa] a model high[fg#666c77] (high) · [fg#9aa0aa] ~/project[fg#666c77] · [fg#8fa8c9] main[-]                                        [fg#9aa0aa] 75%[fg#666c77] / 200k
 
 == all items
 [-]model               [fg#9aa0aa]a model high
-[-]model               [fg#9aa0aa] a model high
+[-]model               [fg#9aa0aa] a model high
 [-]model-with-reasoning[fg#9aa0aa]a model high[fg#666c77] (high)
-[-]model-with-reasoning[fg#9aa0aa] a model high[fg#666c77] (high)
+[-]model-with-reasoning[fg#9aa0aa] a model high[fg#666c77] (high)
 [-]reasoning           [fg#666c77]high
 [-]reasoning           [fg#666c77] high
 [-]current-dir         [fg#9aa0aa]~/project
@@ -36,7 +36,7 @@ expression: "out.join(\"\\n\\n\")"
 [-]version             [fg#666c77]0.7.0
 [-]version             [fg#666c77] 0.7.0
 [-]context-window-size [fg#666c77]200k
-[-]context-window-size [fg#666c77] 200k
+[-]context-window-size [fg#666c77] 200k
 [-]used-tokens         [fg#666c77]120 used
 [-]used-tokens         [fg#666c77] 120
 [-]total-input-tokens  [fg#666c77]100 in

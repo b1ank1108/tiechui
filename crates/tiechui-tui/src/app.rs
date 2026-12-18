@@ -3445,8 +3445,8 @@ impl App {
         }
     }
 
-    /// `Working (5s • esc to interrupt)`, the current thinking heading, or a compaction under
-    /// `◇` timed from its start; the label gives way first on narrow terminals so the hint stays.
+    /// `Working (5s • esc to interrupt)`, the current thinking heading, or an active compaction
+    /// timed from its start; the label gives way first on narrow terminals so the hint stays.
     fn working(&self, active: Duration, phase: Duration, now: Instant) -> Line<'static> {
         let compaction = self.compaction.as_ref().filter(|_| !self.retry_waiting);
         let label = if self.retry_waiting {
@@ -3467,19 +3467,12 @@ impl App {
         } else {
             self.transcript.status().unwrap_or("Working").to_owned()
         };
-        let (bullet, suffix) = match compaction {
-            Some((_, started, _)) => {
-                let active = now.saturating_duration_since(*started);
-                (
-                    activity::diamond(&self.theme, phase, active),
-                    format!(" ({} • esc to cancel)", elapsed(active)),
-                )
-            }
-            None => (
-                activity::bullet(&self.theme, phase, active),
-                format!(" ({} • esc to interrupt)", elapsed(active)),
-            ),
+        let (active, cancel) = match compaction {
+            Some((_, started, _)) => (now.saturating_duration_since(*started), "cancel"),
+            None => (active, "interrupt"),
         };
+        let bullet = activity::bullet(&self.theme, phase, active);
+        let suffix = format!(" ({} • esc to {cancel})", elapsed(active));
         let room = self.width.saturating_sub(2 + wrap::width(&suffix));
         let label = wrap::fit(vec![Span::raw(label)], room.max(1), true);
         let label: String = label.spans.iter().map(|s| s.content.as_ref()).collect();

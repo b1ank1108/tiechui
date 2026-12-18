@@ -20,7 +20,7 @@ use crate::wrap;
 const SEPARATOR: &str = " · ";
 const BATTERIES: [&str; 5] = ["\u{f244}", "\u{f243}", "\u{f242}", "\u{f241}", "\u{f240}"];
 const REASONING_GLYPH: &str = "\u{ea61}";
-const COMPACTED_GLYPH: &str = "\u{eac5}";
+const COMPACTED_GLYPH: &str = "\u{ea98}";
 const GIT_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,9 +50,9 @@ impl Phase {
     fn glyph(self) -> &'static str {
         match self {
             Self::Ready => "\u{eabc}",
-            Self::Thinking => "\u{eb19}",
+            Self::Thinking => "\u{eb31}",
             Self::Working => "\u{eb2c}",
-            Self::Waiting => "\u{ead1}",
+            Self::Waiting => "\u{eb32}",
             Self::Compacting => COMPACTED_GLYPH,
             Self::Error => "\u{ea87}",
             Self::Cancelled => "\u{eba5}",
@@ -233,7 +233,7 @@ pub fn description(item: Item) -> &'static str {
 /// Nerd Fonts v3 Codicons, with Font Awesome's five-stage battery.
 pub fn glyph(item: Item) -> &'static str {
     match item {
-        Item::Model | Item::ModelWithReasoning => "\u{ec19}",
+        Item::Model | Item::ModelWithReasoning => "\u{eabe}",
         Item::Reasoning => REASONING_GLYPH,
         Item::CurrentDir => "\u{eaf7}",
         Item::ProjectName => "\u{ea62}",
@@ -244,7 +244,7 @@ pub fn glyph(item: Item) -> &'static str {
         Item::PermissionMode => "⏵⏵",
         Item::ContextRemaining => BATTERIES[0],
         Item::ContextUsed => "\u{ebe4}",
-        Item::ContextWindowSize => "\u{eaae}",
+        Item::ContextWindowSize => "\u{ea96}",
         Item::UsedTokens => "\u{ebd2}",
         Item::TotalInputTokens => "\u{ea9a}",
         Item::TotalOutputTokens => "\u{eaa1}",
@@ -279,7 +279,7 @@ pub fn text(item: Item, s: &Snapshot<'_>) -> Option<String> {
             PermissionMode::Auto => "⏵⏵ auto".into(),
             PermissionMode::Yolo => "⏵⏵ yolo".into(),
         },
-        Item::ContextRemaining | Item::ContextUsed if s.compacted => "◇ compacted".into(),
+        Item::ContextRemaining | Item::ContextUsed if s.compacted => "compacted".into(),
         Item::ContextRemaining => format!("{}% left", 100 - s.used()?),
         Item::ContextUsed => format!("{}% used", s.used()?),
         Item::Version => env!("CARGO_PKG_VERSION").into(),

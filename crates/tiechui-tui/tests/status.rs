@@ -328,12 +328,70 @@ fn context_is_full_before_any_request_and_compacted_until_measured() {
     };
     assert_eq!(
         plain(&status::spans(&texts, &compacted.snapshot(), &theme)),
-        "◇ compacted"
+        "compacted"
     );
     assert_eq!(
         plain(&status::spans(&icons, &compacted.snapshot(), &theme)),
-        "\u{eac5} compacted"
+        "\u{ea98} compacted"
     );
+}
+
+#[test]
+fn codicon_glyphs_and_compacted_forms_match_visual_language() {
+    let theme = dark();
+    let fixture = Fixture::default();
+    assert_eq!(status::glyph(Item::Model), "\u{eabe}");
+    assert_eq!(status::glyph(Item::ModelWithReasoning), "\u{eabe}");
+    assert_eq!(status::glyph(Item::ContextWindowSize), "\u{ea96}");
+    assert_eq!(
+        plain(&status::spans(
+            &config(&[Item::ContextWindowSize], &[Item::ContextWindowSize]),
+            &fixture.snapshot(),
+            &theme,
+        )),
+        "\u{ea96} 200k"
+    );
+    for (phase, expected) in [
+        (Phase::Thinking, "\u{eb31} Thinking"),
+        (Phase::Waiting, "\u{eb32} Waiting"),
+        (Phase::Compacting, "\u{ea98} Compacting"),
+    ] {
+        let state = Fixture {
+            phase,
+            ..Fixture::default()
+        };
+        assert_eq!(
+            plain(&status::spans(
+                &config(&[Item::RunState], &[Item::RunState]),
+                &state.snapshot(),
+                &theme,
+            )),
+            expected
+        );
+    }
+    let compacted = Fixture {
+        context: None,
+        compacted: true,
+        ..Fixture::default()
+    };
+    for item in [Item::ContextRemaining, Item::ContextUsed] {
+        assert_eq!(
+            plain(&status::spans(
+                &config(&[item], &[]),
+                &compacted.snapshot(),
+                &theme,
+            )),
+            "compacted"
+        );
+        assert_eq!(
+            plain(&status::spans(
+                &config(&[item], &[item]),
+                &compacted.snapshot(),
+                &theme,
+            )),
+            "\u{ea98} compacted"
+        );
+    }
 }
 
 #[test]
@@ -793,7 +851,16 @@ fn compaction_shows_in_the_run_state_and_the_context_until_the_next_usage() {
     app.event(event(EventKind::CompactionStarted {
         reason: CompactionReason::Manual,
     }));
-    assert_eq!(state(&mut app), split("", "Compacting · 75% left"));
+    let rows = live(&mut app);
+    assert!(
+        rows.iter()
+            .any(|row| row == "• Compacting context (0s • esc to cancel)"),
+        "{rows:#?}"
+    );
+    assert_eq!(
+        rows.last().cloned().unwrap_or_default(),
+        split("", "Compacting · 75% left")
+    );
     app.event(event(EventKind::ItemCompleted {
         turn_id: TurnId("turn".into()),
         item: tiechui_protocol::Item::Known(KnownItem::Compaction {
@@ -816,7 +883,7 @@ fn compaction_shows_in_the_run_state_and_the_context_until_the_next_usage() {
         context: None,
         total: usage(20, 20, 80, 0),
     }));
-    assert_eq!(state(&mut app), split("", "Thinking · ◇ compacted"));
+    assert_eq!(state(&mut app), split("", "Thinking · compacted"));
     app.event(event(EventKind::TokenUsageUpdated {
         turn_id: TurnId("turn".into()),
         last: used(10),

@@ -17,7 +17,7 @@ expression: dump(&app.live().0)
 [bg#292929]  [ ] git-branch              [b,fg#8fa8c9,bg#292929][Text][bg#292929] [fg#666c77,bg#292929] Icon [bg#292929]   [fg#666c77,bg#292929]unavailable[bg#292929]                                           
 [bg#292929]  [fg#666c77,bg#292929]1–8 / 22 · ↑/↓ select[bg#292929]                                                                             
 [-]  [fg#666c77]Current model name
-[-]  [b,fg#8fa8c9][Text][-] [fg#9aa0aa]STEP_MODEL[-]                                [fg#666c77] Icon [-] [fg#9aa0aa] STEP_MODEL
+[-]  [b,fg#8fa8c9][Text][-] [fg#9aa0aa]STEP_MODEL[-]                                [fg#666c77] Icon [-] [fg#9aa0aa] STEP_MODEL
 
 [-]  [fg#666c77]Preview
 [bg#292929]                                                                                                    
