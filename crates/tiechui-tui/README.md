@@ -57,6 +57,13 @@ click target, clipped to the terminal width; hovering anywhere in that target
 highlights the label. The collapse controls and BTW thinking controls use the
 same target. Inline mode uses Ctrl+O for details.
 
+Code blocks render without fence lines: a `▎` bar leads each line, under a dim
+language label when the fence names one. Copying drops the bar; a selection
+that reaches the label or text outside the block gets the fences back. Compaction, rewind completion and BTW sharing show as
+centered `┄` rules; finished background shells and subagents show `✓`, `×` or
+`−` with `completed`, `failed` or `stopped`. Glyphs and status-line Codicons
+render in both SF Mono with Symbols Nerd Font Mono and Cascadia Mono NF.
+
 `/theme` previews bundled syntax themes and custom `.tmTheme` files in `themes/`
 beside the user config. Typing filters; arrows preview; Enter saves `tui.theme`;
 Esc or Ctrl+C restores the original theme. Automatic retains the existing

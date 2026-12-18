@@ -495,3 +495,17 @@ fn idle_bash_escape_clears_the_editor_without_arming_rewind() {
     assert!(!app.escape_pending());
     assert!(app.take_submissions().is_empty());
 }
+
+#[test]
+fn rewind_completion_renders_as_centered_dashed_checkpoint() {
+    let mut app = ready();
+    app.event(event(EventKind::CommandOutput {
+        name: "rewind".into(),
+        text: "Files: restored. Conversation: restored; prompt returned unsent.".into(),
+    }));
+    let history: Vec<String> = app.take_history().iter().map(ToString::to_string).collect();
+    assert_eq!(
+        history,
+        ["┄┄┄┄┄┄┄ Files: restored. Conversation: restored; prompt returned unsent. ┄┄┄┄┄┄┄"]
+    );
+}

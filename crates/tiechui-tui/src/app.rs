@@ -262,7 +262,7 @@ pub fn queue_hint(env: &dyn Fn(&str) -> Option<String>) -> &'static str {
     crate::capabilities::TerminalCapabilities::from_env_with(env).queue_hint()
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| {
@@ -3324,7 +3324,7 @@ impl App {
         if self.agents_visible
             && let Some(mut panel) = self.agents.take()
         {
-            let width = self.width.saturating_sub(29);
+            let width = crate::subagents::Panel::main_width(self.width);
             self.cache_expanded(width);
             let committed = self.expanded.2.len();
             self.expanded.2.extend(self.transcript.expanded_live(width));
@@ -3446,8 +3446,8 @@ impl App {
         }
     }
 
-    /// `Working (5s • esc to interrupt)`, the current thinking heading, or a compaction under
-    /// `◇` timed from its start; the label gives way first on narrow terminals so the hint stays.
+    /// `Working (5s • esc to interrupt)`, the current thinking heading, or an active compaction
+    /// timed from its start; the label gives way first on narrow terminals so the hint stays.
     fn working(&self, active: Duration, phase: Duration, now: Instant) -> Line<'static> {
         let compaction = self.compaction.as_ref().filter(|_| !self.retry_waiting);
         let label = if self.retry_waiting {
@@ -3468,19 +3468,12 @@ impl App {
         } else {
             self.transcript.status().unwrap_or("Working").to_owned()
         };
-        let (bullet, suffix) = match compaction {
-            Some((_, started, _)) => {
-                let active = now.saturating_duration_since(*started);
-                (
-                    activity::diamond(&self.theme, phase, active),
-                    format!(" ({} • esc to cancel)", elapsed(active)),
-                )
-            }
-            None => (
-                activity::bullet(&self.theme, phase, active),
-                format!(" ({} • esc to interrupt)", elapsed(active)),
-            ),
+        let (active, cancel) = match compaction {
+            Some((_, started, _)) => (now.saturating_duration_since(*started), "cancel"),
+            None => (active, "interrupt"),
         };
+        let bullet = activity::bullet(&self.theme, phase, active);
+        let suffix = format!(" ({} • esc to {cancel})", elapsed(active));
         let room = self.width.saturating_sub(2 + wrap::width(&suffix));
         let label = wrap::fit(vec![Span::raw(label)], room.max(1), true);
         let label: String = label.spans.iter().map(|s| s.content.as_ref()).collect();
@@ -3631,7 +3624,7 @@ impl App {
             items.push(vec![Span::styled(format!("◈ {text}"), self.theme.accent2)]);
         }
         if let Some(text) = &self.loop_status {
-            items.push(vec![Span::styled(format!("◇ {text}"), self.theme.dim)]);
+            items.push(vec![Span::styled(text.clone(), self.theme.dim)]);
         }
         let width = self.width.saturating_sub(2);
         let mut spans = Self::join_activity(&items);

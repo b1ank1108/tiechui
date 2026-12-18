@@ -33,7 +33,7 @@ pub fn indicator(view: &ShellsView) -> Option<String> {
     }
 }
 
-fn now() -> i64 {
+pub(crate) fn now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as i64)
@@ -66,6 +66,44 @@ fn blocking(task: &ShellTask) -> bool {
 fn ordered(mut tasks: Vec<ShellTask>) -> Vec<ShellTask> {
     tasks.sort_by_key(|task| !task.state.active());
     tasks
+}
+
+fn spans_width(spans: &[Span<'_>]) -> usize {
+    spans.iter().map(|span| wrap::width(&span.content)).sum()
+}
+
+fn row_right(
+    task: &ShellTask,
+    now: i64,
+    status_width: usize,
+    meta_width: usize,
+    status_style: Style,
+    width: usize,
+    theme: &Theme,
+) -> Vec<Span<'static>> {
+    let state = status(task);
+    let meta = format!("{} · {}", task.id, task.elapsed(now));
+    let mut full = Vec::new();
+    if blocking(task) {
+        full.push(Span::styled("foreground", theme.warning));
+        full.push(Span::raw("  "));
+    }
+    full.push(Span::styled(
+        format!("{state:>status_width$}"),
+        status_style,
+    ));
+    full.push(Span::styled(format!("  {meta:>meta_width$}"), theme.dim));
+    if spans_width(&full) + 10 <= width {
+        return full;
+    }
+    let compact = vec![
+        Span::styled(state, status_style),
+        Span::styled(format!("  {meta}"), theme.dim),
+    ];
+    if spans_width(&compact) + 10 <= width {
+        return compact;
+    }
+    vec![Span::styled(meta, theme.dim)]
 }
 
 impl Panel {
@@ -161,6 +199,73 @@ impl Panel {
         }
     }
 
+    fn log_path(&self, id: &str) -> Option<&str> {
+        self.detail
+            .as_ref()
+            .filter(|detail| detail.id == id)
+            .and_then(|detail| detail.log_path.as_deref())
+            .filter(|path| !path.is_empty())
+    }
+
+    fn output_box(
+        &self,
+        task: &ShellTask,
+        rows: usize,
+        width: usize,
+        theme: &Theme,
+    ) -> Vec<Line<'static>> {
+        let mut box_lines = vec![
+            Line::default(),
+            wrap::fit(
+                vec![
+                    Span::raw("  "),
+                    Span::styled("┌ ", theme.separator),
+                    Span::styled(
+                        format!("output · {} · {}", task.mode.label(), plain(&task.cwd)),
+                        theme.dim,
+                    ),
+                ],
+                width,
+                true,
+            ),
+        ];
+        let log_path = self.log_path(&task.id);
+        let avail = rows.saturating_sub(box_lines.len());
+        let output_rows = if log_path.is_some() {
+            avail.saturating_sub(1)
+        } else {
+            avail
+        };
+        let quote = |spans: Vec<Span<'static>>| {
+            let mut line = vec![Span::raw("  "), Span::styled("│ ", theme.separator)];
+            line.extend(spans);
+            wrap::fit(line, width, true)
+        };
+        match self.output(&task.id) {
+            Ok(lines) => box_lines.extend(
+                lines[lines.len().saturating_sub(output_rows)..]
+                    .iter()
+                    .map(|line| quote(vec![Span::styled(line.clone(), theme.secondary)])),
+            ),
+            Err(note) if output_rows > 0 => {
+                box_lines.push(quote(vec![Span::styled(note, theme.dim)]))
+            }
+            Err(_) => {}
+        }
+        if let Some(path) = log_path {
+            box_lines.push(wrap::fit(
+                vec![
+                    Span::raw("  "),
+                    Span::styled("└ ", theme.separator),
+                    Span::styled(format!("log {}", plain(path)), theme.dim),
+                ],
+                width,
+                true,
+            ));
+        }
+        box_lines
+    }
+
     /// Exactly `rows` lines, or fewer on the smallest terminals.
     pub fn render(&mut self, width: usize, rows: usize, theme: &Theme) -> Vec<Line<'static>> {
         let width = width.max(1);
@@ -233,9 +338,8 @@ impl Panel {
                 .max()
                 .unwrap_or(0)
         };
-        let id_width = widest(&|task| task.id.clone());
         let status_width = widest(&status);
-        let elapsed_width = widest(&|task| task.elapsed(now));
+        let meta_width = widest(&|task| format!("{} · {}", task.id, task.elapsed(now)));
         let accent = theme.accent.add_modifier(Modifier::BOLD);
         let mut body = Vec::new();
         for (index, task) in self.tasks.iter().enumerate().skip(start).take(shown) {
@@ -248,56 +352,27 @@ impl Panel {
                 } else {
                     Span::raw("  ")
                 },
-                Span::styled(
-                    format!("{:<id_width$}  ", task.id),
-                    if selected { theme.accent } else { theme.dim },
-                ),
                 Span::styled(format!("{mark} "), mark_style),
-                Span::styled(format!("{:<status_width$}", status(task)), status_style),
-                Span::styled(
-                    format!("  {:>elapsed_width$}  ", task.elapsed(now)),
-                    theme.dim,
-                ),
                 Span::styled(
                     plain(task.command.lines().next().unwrap_or_default()),
                     if selected { accent } else { Style::default() },
                 ),
             ];
-            let right = if blocking(task) {
-                vec![Span::styled("foreground", theme.warning)]
-            } else {
-                Vec::new()
-            };
+            let right = row_right(
+                task,
+                now,
+                status_width,
+                meta_width,
+                status_style,
+                width,
+                theme,
+            );
             body.push(sheet::split(left, right, width));
         }
         if pane {
             let task = &self.tasks[self.selected];
-            body.push(Line::default());
-            body.push(wrap::fit(
-                vec![
-                    Span::raw("  "),
-                    Span::styled(
-                        format!("{} · {} · {}", task.id, task.mode.label(), plain(&task.cwd)),
-                        theme.dim,
-                    ),
-                ],
-                width,
-                true,
-            ));
-            let rows = room.saturating_sub(body.len());
-            let quote = |spans: Vec<Span<'static>>| {
-                let mut line = vec![Span::raw("  "), Span::styled("│ ", theme.separator)];
-                line.extend(spans);
-                wrap::fit(line, width, true)
-            };
-            match self.output(&task.id) {
-                Ok(lines) => body.extend(
-                    lines[lines.len().saturating_sub(rows)..]
-                        .iter()
-                        .map(|line| quote(vec![Span::styled(line.clone(), theme.secondary)])),
-                ),
-                Err(note) => body.push(quote(vec![Span::styled(note, theme.dim)])),
-            }
+            let remaining = room.saturating_sub(body.len());
+            body.extend(self.output_box(task, remaining, width, theme));
         }
         (title, body, hints)
     }
@@ -346,12 +421,7 @@ impl Panel {
                 Span::styled(note, theme.dim),
             ])),
         }
-        if let Some(path) = self
-            .detail
-            .as_ref()
-            .filter(|detail| detail.id == task.id)
-            .and_then(|detail| detail.log_path.as_ref())
-        {
+        if let Some(path) = self.log_path(&task.id) {
             body.push(Line::default());
             body.extend(wrap::wrap(
                 &[Span::styled(format!("Log {}", plain(path)), theme.dim)],
