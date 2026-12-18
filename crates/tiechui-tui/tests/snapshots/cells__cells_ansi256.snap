@@ -56,9 +56,8 @@ expression: "render(&Theme::fixture(ColorLevel::Ansi256, false), 80)"
 
 [-]  [fg@237]│ [fg@247]quoted text
 
-[-]  [fg@242]```rust
-[-]  [-]  fn main() {}
-[-]  [fg@242]```
+[-]  [fg@237]▎ [fg@242]rust
+[-]  [fg@237]▎ [-]fn main() {}
 
 [-]  [fg@238]┌──────┬───────┐
 [-]  [fg@238]│ [b]Name[-][fg@238] │ [b]Value[-][fg@238] │
@@ -72,6 +71,6 @@ expression: "render(&Theme::fixture(ColorLevel::Ansi256, false), 80)"
 
 [fg@242]────────────────────────────── Worked for 2m 05s ───────────────────────────────
 
-[fg@174]■ [fg@174]provider returned 500
+[b,fg@174]× [fg@174]provider returned 500
 
-[fg@174]■ [fg@174]Conversation interrupted - tell the model what to do differently.
+[b,fg@174]× [fg@174]Conversation interrupted[fg@242] - tell the model what to do differently.

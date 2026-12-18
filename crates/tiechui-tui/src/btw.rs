@@ -59,10 +59,72 @@ pub struct Panel {
     controls: Vec<(usize, usize, Line<'static>)>,
     pointer: Option<(usize, usize)>,
     started: std::time::Instant,
+    pub snapshot_time: String,
     pub cursor: Option<(usize, usize)>,
     /// Whether the terminal has focus, for the composer rules.
     pub focused: bool,
 }
+
+fn main_state(main_status: &str, phase: Phase, theme: &Theme) -> Option<Span<'static>> {
+    if !main_status.is_empty() {
+        let style = if main_status.starts_with("needs") {
+            theme.warning
+        } else if main_status == "failed" {
+            theme.error
+        } else {
+            theme.dim
+        };
+        return Some(Span::styled(format!("main {main_status}"), style));
+    }
+    let (label, style) = match phase {
+        Phase::Thinking | Phase::Working => ("main working", theme.accent2),
+        Phase::Compacting => ("main compacting", theme.accent2),
+        Phase::Waiting => ("main waiting", theme.warning),
+        Phase::Ready | Phase::Error | Phase::Cancelled => return None,
+    };
+    Some(Span::styled(label, style))
+}
+
+fn render_notice(notice: &str, has_body: bool, width: usize, theme: &Theme) -> Vec<Line<'static>> {
+    let cleaned = crate::tools::plain(notice);
+    let trimmed = cleaned.trim();
+    if trimmed.starts_with("Shared with main conversation") {
+        let mut lines = Vec::new();
+        if has_body {
+            lines.push(Line::default());
+        }
+        lines.extend(crate::cells::checkpoint_line(
+            vec![Span::styled(trimmed.to_owned(), theme.dim)],
+            width,
+            theme,
+        ));
+        lines
+    } else {
+        wrap::wrap(
+            &[Span::styled(notice.to_owned(), theme.dim)],
+            width,
+            &[Span::raw("  ")],
+            &[Span::raw("  ")],
+        )
+    }
+}
+
+fn footer_hints(width: usize, theme: &Theme) -> Line<'static> {
+    wrap::fit(
+        vec![
+            Span::raw("  "),
+            Span::styled("ctrl+/", theme.secondary),
+            Span::styled(" switch · ", theme.dim),
+            Span::styled("ctrl+s", theme.secondary),
+            Span::styled(" share · ", theme.dim),
+            Span::styled("ctrl+c", theme.secondary),
+            Span::styled(" close", theme.dim),
+        ],
+        width,
+        true,
+    )
+}
+
 impl Panel {
     pub fn new(view: BtwView) -> Self {
         Self {
@@ -83,6 +145,7 @@ impl Panel {
             controls: Vec::new(),
             pointer: None,
             started: std::time::Instant::now(),
+            snapshot_time: crate::rewind::time(crate::app::now_ms()),
             cursor: None,
             focused: true,
         }
@@ -94,6 +157,17 @@ impl Panel {
         } else {
             theme.separator
         }
+    }
+    fn title_rule(&self, width: usize, theme: &Theme) -> Line<'static> {
+        let mut metas = Vec::new();
+        if !self.snapshot_time.is_empty() {
+            metas.push(vec![Span::styled(
+                format!("snapshot {}", self.snapshot_time),
+                theme.dim,
+            )]);
+            metas.push(vec![Span::styled(self.snapshot_time.clone(), theme.dim)]);
+        }
+        sheet::rule(self.tone(theme), &[sheet::title("Side")], &metas, width)
     }
     pub fn update(&mut self, view: BtwView) {
         if view.busy && !self.view.busy {
@@ -469,7 +543,7 @@ impl Panel {
                     .map(|(i, _)| format!("[Image #{}]", i + 1))
                     .collect::<Vec<_>>();
                 text.push(row.text.clone());
-                cells.push((reply, Cell::InlineUser(text.join("\n"))));
+                cells.push((reply, Cell::User(crate::tools::plain(&text.join("\n")))));
             } else {
                 if !row.thinking.is_empty() {
                     cells.push((reply, Cell::ThinkingSummary(row.thinking.clone())));
@@ -518,12 +592,7 @@ impl Panel {
             body.extend(Cell::Error(error.clone()).lines(width, theme));
         }
         if let Some(notice) = &self.view.notice {
-            body.extend(wrap::wrap(
-                &[Span::styled(notice.clone(), theme.dim)],
-                width,
-                &[Span::raw("  ")],
-                &[Span::raw("  ")],
-            ));
+            body.extend(render_notice(notice, !body.is_empty(), width, theme));
         }
         if self.view.messages.last().is_some_and(|m| m.interrupted) {
             body.push(Line::from(Span::styled(
@@ -546,44 +615,26 @@ impl Panel {
                 ));
             }
         }
-        footer.push(status::line(config, &side, width, theme));
-        let keys = [
-            Span::styled("ctrl+/", theme.secondary),
-            Span::styled(" switch · ", theme.dim),
-            Span::styled("ctrl+s", theme.secondary),
-            Span::styled(" share · ", theme.dim),
-            Span::styled("ctrl+c", theme.secondary),
-            Span::styled(" close", theme.dim),
-        ];
-        let mut line = vec![Span::raw("  ")];
-        if !main_status.is_empty() {
-            let main = format!("main {main_status}");
-            let keys_width: usize = keys.iter().map(|span| wrap::width(&span.content)).sum();
-            let style = if main_status.starts_with("needs") {
-                theme.warning
-            } else {
-                theme.dim
-            };
-            if 2 + wrap::width(&main) + 3 + keys_width <= width {
-                line.extend([Span::styled(main, style), Span::styled(" · ", theme.dim)]);
-            } else {
-                footer.push(wrap::fit(
-                    vec![Span::raw("  "), Span::styled(main, style)],
-                    width,
-                    true,
-                ));
-            }
+        let (status_row, overflow) = status::line_with_right(
+            config,
+            &side,
+            width,
+            theme,
+            main_state(main_status, main.phase, theme),
+        );
+        footer.push(status_row);
+        if let Some(state) = overflow {
+            footer.push(wrap::fit(vec![Span::raw("  "), state], width, true));
         }
-        line.extend(keys);
-        footer.push(wrap::fit(line, width, true));
-        footer.truncate(rows.saturating_sub(3));
+        footer.push(footer_hints(width, theme));
+        footer.truncate(rows.saturating_sub(4));
         let working = self.view.busy
             && self
                 .view
                 .messages
                 .last()
                 .is_none_or(|m| m.user || m.text.trim().is_empty());
-        let reserve = footer.len() + 2 + usize::from(working);
+        let reserve = footer.len() + 3 + usize::from(working);
         let mut editor = self.composer.render(
             width,
             rows.saturating_sub(reserve).clamp(1, (rows / 2).max(1)),
@@ -601,24 +652,27 @@ impl Panel {
             );
         }
         let room = rows.saturating_sub(reserve + editor.lines.len());
-        let mut lines = if room > 0 {
+        let mut lines = vec![self.title_rule(width, theme)];
+        let body_top = lines.len();
+        let viewport = if room > 0 {
             self.scroll.viewport(&body, room)
         } else {
             vec![]
         };
-        self.controls = (0..lines.len())
-            .filter_map(|row| {
-                let line = self.scroll.line(row)?;
+        self.controls = (0..viewport.len())
+            .filter_map(|offset| {
+                let line = self.scroll.line(offset)?;
                 let (_, reply) = controls.iter().find(|(at, _)| *at == line)?;
-                Some((row, *reply, lines[row].clone()))
+                Some((body_top + offset, *reply, viewport[offset].clone()))
             })
             .collect();
+        lines.extend(viewport);
         if let Some((row, column)) = self.pointer
             && self.control(row, column).is_some()
         {
             lines[row] = crate::cells::hovered(&lines[row], theme);
         }
-        lines.resize(room, Line::default());
+        lines.resize(body_top + room, Line::default());
         if working {
             let label = self
                 .view
@@ -640,7 +694,7 @@ impl Panel {
             ));
         }
         let tone = self.tone(theme);
-        lines.push(sheet::rule(tone, &[sheet::title("Side")], &[], width));
+        lines.push(sheet::rule(tone, &[], &[], width));
         self.editor_rows = lines.len()..lines.len() + editor.lines.len();
         self.cursor = Some((lines.len() + editor.cursor.0, editor.cursor.1));
         lines.extend(editor.lines);

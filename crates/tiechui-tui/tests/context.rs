@@ -256,7 +256,7 @@ fn mouse_selects_entries_and_matrix_cells_without_opening_on_a_single_click() {
     let screen = panel.render(80, 24, &Theme::fixture(ColorLevel::TrueColor, false));
     let row = screen
         .iter()
-        .position(|line| text(std::slice::from_ref(line)).starts_with("  ■"))
+        .position(|line| text(std::slice::from_ref(line)).starts_with("  █"))
         .unwrap() as u16;
     panel.mouse(click(2, row));
     panel.mouse(click(2, row));
@@ -298,4 +298,67 @@ fn compaction_cache_rows_at_both_widths_and_palettes() {
         }
     }
     insta::assert_snapshot!("context_compaction_cache", snapshots.join("\n\n"));
+}
+
+#[test]
+fn overview_renders_single_proportional_bar_and_dotless_legend() {
+    let theme = Theme::fixture(ColorLevel::TrueColor, false);
+    let mut panel = ContextPanel::new(fixture(), ContextView::Overview);
+    let lines = panel.render(80, 24, &theme);
+    let screen = text(&lines);
+    let bar_lines: Vec<_> = lines
+        .iter()
+        .filter(|line| {
+            let row = text(std::slice::from_ref(line));
+            row.contains('█') || row.contains('░')
+        })
+        .collect();
+    assert_eq!(
+        bar_lines.len(),
+        1,
+        "expected a single proportional bar:\n{screen}"
+    );
+    let bar_text = text(std::slice::from_ref(bar_lines[0]));
+    assert!(bar_text.contains('█') && bar_text.contains('░'));
+    assert!(bar_text.trim_end().ends_with("5.3%"), "bar: {bar_text}");
+    let legend_colors: Vec<_> = lines
+        .iter()
+        .flat_map(|line| &line.spans)
+        .filter(|span| span.content.as_ref() == "■ ")
+        .filter_map(|span| span.style.fg)
+        .collect();
+    let bar_colors: Vec<_> = bar_lines[0]
+        .spans
+        .iter()
+        .filter(|span| span.content.contains('█'))
+        .filter_map(|span| span.style.fg)
+        .collect();
+    assert!(
+        bar_colors.len() >= 2 && bar_colors.iter().all(|fg| legend_colors.contains(fg)),
+        "bar colors {bar_colors:?} should use category colors {legend_colors:?}"
+    );
+    assert!(
+        !screen.contains('◧'),
+        "unexpected half-filled cell:\n{screen}"
+    );
+    assert!(
+        !screen.contains("··"),
+        "unexpected dotted leaders:\n{screen}"
+    );
+    assert_eq!(
+        screen.matches('□').count(),
+        1,
+        "only Free (estimate) should use □:\n{screen}"
+    );
+    assert!(screen.contains("□ Free (estimate)"));
+    assert!(screen.contains("tokens/cell") && screen.contains("z zoom"));
+
+    let filled_full = bar_text.matches('█').count();
+    key(&mut panel, KeyCode::Char('z'));
+    let zoomed = render(&mut panel, 80, 24);
+    let filled_zoomed = zoomed.matches('█').count();
+    assert!(
+        filled_zoomed > filled_full,
+        "zoom should expand bar fill ({filled_full} -> {filled_zoomed})"
+    );
 }

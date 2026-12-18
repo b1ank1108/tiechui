@@ -3,6 +3,7 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui_core::text::{Line, Span};
 
+use crate::sheet;
 use crate::theme::Theme;
 use crate::wrap;
 
@@ -199,7 +200,7 @@ impl Pager {
         true
     }
 
-    /// Exactly `rows` lines: header, body, a position rule and the key hints.
+    /// Exactly `rows` lines: titled rule, body, plain rule and key hints.
     pub fn render(
         &mut self,
         lines: &[Line<'static>],
@@ -232,9 +233,18 @@ impl Pager {
         if vp.top == 0 {
             return body;
         }
+        let percent = if self.max() == 0 {
+            100
+        } else {
+            self.offset * 100 / self.max()
+        };
+        let header = sheet::rule(
+            theme.accent,
+            &[sheet::title("Transcript")],
+            &[vec![Span::styled(format!("{percent}%"), theme.dim)]],
+            width,
+        );
         let dim = |text: String| wrap::fit(vec![Span::styled(text, theme.dim)], width, false);
-        let title = "/ T R A N S C R I P T ";
-        let header = dim(format!("{title}{}", "/ ".repeat(width.div_ceil(2))));
         let close = dim("q / ctrl+c to quit · esc back".into());
         let mut screen = vec![header];
         screen.extend(body);
@@ -242,14 +252,7 @@ impl Pager {
             screen.push(close);
             return screen;
         }
-        let percent = if self.max() == 0 {
-            100
-        } else {
-            self.offset * 100 / self.max()
-        };
-        let label = format!(" {percent}% ");
-        let rule = width.saturating_sub(wrap::width(&label) + 1);
-        screen.push(dim(format!("{}{label}─", "─".repeat(rule))));
+        screen.push(sheet::rule(theme.accent, &[], &[], width));
         screen.push(dim(
             "↑/↓ to scroll · pgup/pgdn to page · home/end to jump".into()
         ));
@@ -280,7 +283,7 @@ mod tests {
         assert_eq!(screen.len(), 10);
         assert_eq!(screen[1], "16");
         assert_eq!(screen[5], "20");
-        assert!(screen[6].contains(" 100% "));
+        assert!(screen[0].contains(" 100% "));
         pager.key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE));
         pager.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
         let screen = text(&pager.render(&content, 30, 10, &theme));
@@ -290,5 +293,21 @@ mod tests {
         pager.key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
         assert_eq!(text(&pager.render(&content, 30, 10, &theme))[1], "6");
         assert!(!pager.key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE)));
+    }
+
+    #[test]
+    fn renders_transcript_title_rule_with_scroll_percent_and_plain_footer_rule() {
+        let theme = Theme::fixture(ColorLevel::TrueColor, false);
+        let content: Vec<Line<'static>> = (1..=20).map(|n| Line::from(format!("{n}"))).collect();
+        let mut pager = Pager::default();
+
+        let bottom = pager.render(&content, 36, 10, &theme);
+        let bottom_text = text(&bottom);
+        assert_eq!(bottom_text[0], "── Transcript ────────────── 100% ──");
+        assert_eq!(bottom_text[6], "─".repeat(36));
+
+        pager.key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
+        let top_text = text(&pager.render(&content, 36, 10, &theme));
+        assert_eq!(top_text[0], "── Transcript ──────────────── 0% ──");
     }
 }

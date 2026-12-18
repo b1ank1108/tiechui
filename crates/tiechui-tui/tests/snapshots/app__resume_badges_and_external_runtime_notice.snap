@@ -10,13 +10,13 @@ list
     [worktree] fix login in worktree      2m ago  │  codex · desktop only · 1 turn · updated 1m ago · created 5m ago
     [claude] [worktree] draft release p…  3m ago  │  ─────────────────────────────────────────────────────────────────
     update docs                           5m ago  │
-                                                  │  1. refactor parser
+                                                  │  PROMPTS
+                                                  │  │ 1. refactor parser
                                                   │
+                                                  │  LAST REPLY
                                                   │  • Updated the parser module.
                                                   │
                                                   │  ctrl+t to view full conversation
-                                                  │
-                                                  │
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
   enter resume · tab scope/sort · ←→ toggle · ctrl+t transcript · esc back                                       1 / 4
 
@@ -29,11 +29,11 @@ after_enter_on_codex
     [worktree] fix login in worktree      2m ago  │  codex · desktop only · 1 turn · updated 1m ago · created 5m ago
     [claude] [worktree] draft release p…  3m ago  │  ─────────────────────────────────────────────────────────────────
     update docs                           5m ago  │
-                                                  │  1. refactor parser
+                                                  │  PROMPTS
+                                                  │  │ 1. refactor parser
                                                   │
+                                                  │  LAST REPLY
                                                   │  • Updated the parser module.
-                                                  │
                                                   │  ctrl+t to view full conversation
-                                                  │
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
   enter resume · tab scope/sort · ←→ toggle · ctrl+t transcript · esc back                                       1 / 4
