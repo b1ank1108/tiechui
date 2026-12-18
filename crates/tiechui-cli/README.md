@@ -3,6 +3,22 @@
 The `chui` and `tiechui` command-line entry points share a current-thread Tokio
 runtime. See the [root README](../../README.md) for configuration and usage.
 
+## GitHub
+
+`chui app-server` 在执行主机上调用 `PATH` 中的 `gh`。`git/pr` 返回当前分支
+的 PR 状态。`git/pr_details` 接受 `root`、`repo`（`owner/repo`）和 `number`，
+按编号读取详情。缺失的统计和查询错误以不同的状态返回，客户端不接收
+`gh` 的错误原文。协议类型见 [app-server.ts](../../schema/app-server.ts)。
+
+在会话中，成功的 `gh pr create` 输出和 `git push` 的分支更新记录分别产生
+`tiechui.github.pull_request` 的 `created` 和 `pushed` 活动。推送只关联已核对
+分支和提交的既有 PR。服务将活动随 `session/event` 发给客户端，重开时按原
+工具调用恢复，不把它们发给模型。
+
+服务只查询这些 PR 对应提交的 GitHub Actions 运行。已完成的运行通过
+`tiechui.github.ci_result` 报告通过、失败或取消。每个运行的每次尝试只
+记录一次。重开会话时恢复原提交和结果，补查断开期间的重跑。
+
 ## 外部会话选项
 
 `chui app-server` 在 `runtimes/list` 中用 `capabilities.runtime_options` 标明驱动

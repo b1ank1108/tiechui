@@ -1269,6 +1269,7 @@ impl Session {
     }
 
     fn open_persisted_root_turn(&mut self, starting: &StartingTurn) -> TurnId {
+        self.persisted.clear();
         self.turns.set_submission(Some(starting.submission.clone()));
         let turn_id = TurnId(starting.entry.clone());
         self.turns

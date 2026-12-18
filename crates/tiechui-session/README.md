@@ -61,6 +61,9 @@ checkpoint and one summary user message, then pre-compaction entries starting at
 compaction. Missing, null, or self anchors keep no earlier messages. Older
 compactions in a retained range contribute no summaries. Metadata and custom
 module data do not enter model context.
+
+桌面端把回合里的 GitHub 活动保存在同一会话的 `.meta.json` 中，随会话
+迁移或进入回收站。分叉只复制选中的日志路径，另有自己的活动记录。
 `project` exposes these same messages with their source entries and invisible
 metadata for the core's cut-point selection. Compactions optionally retain summary
 usage, the pre-compaction token count, file-operation details and contributor origin;

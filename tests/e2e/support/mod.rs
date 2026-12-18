@@ -9,6 +9,22 @@ mod env;
 
 pub mod fake_runtime;
 
+#[cfg(unix)]
+pub fn github_path(root: &Path, body: &str) -> String {
+    use std::os::unix::fs::PermissionsExt;
+
+    let bin = root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let gh = bin.join("gh");
+    std::fs::write(
+        &gh,
+        format!("#!/bin/sh\nset -eu\nprintf '%s\\n' \"$*\" >> \"$HOME/gh-queries\"\n{body}\n"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
+    minimal_search_path(&[&bin]).into_string().unwrap()
+}
+
 pub fn minimal_search_path(extra: &[&Path]) -> OsString {
     let mut dirs: Vec<PathBuf> = extra.iter().map(|dir| dir.to_path_buf()).collect();
     #[cfg(unix)]

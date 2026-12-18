@@ -1,6 +1,8 @@
 #![allow(clippy::unwrap_used)]
 
 mod client;
+#[cfg(all(unix, feature = "workspace"))]
+mod github;
 mod support;
 
 use std::path::PathBuf;

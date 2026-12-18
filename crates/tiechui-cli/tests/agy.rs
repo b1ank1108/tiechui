@@ -1,6 +1,9 @@
 #![allow(clippy::unwrap_used)]
 
 mod agy_support;
+#[cfg(all(unix, feature = "workspace"))]
+#[path = "../../../tests/e2e/support/mod.rs"]
+mod support;
 
 use agy_support::{AgyFixture, Client, runtime_entry, snapshot};
 use serde_json::json;
@@ -33,6 +36,59 @@ fn turns_from_snapshot(snap: &tiechui_protocol::app::Snapshot) -> Vec<Turn> {
             _ => None,
         })
         .unwrap_or_default()
+}
+
+#[cfg(all(unix, feature = "workspace"))]
+#[tokio::test]
+async fn github_agy_matches_a_porcelain_push_by_destination_branch_and_commit() {
+    let fixture = AgyFixture::new();
+    support::github_path(
+        fixture.root.path(),
+        r#"
+case "$*" in
+  'pr list --repo remote/project --head review --state open --json '*)
+    echo '[{"number":17,"title":"On the host","url":"https://github.com/remote/project/pull/17","headRefOid":"abcdef0123456789abcdef0123456789abcdef01","headRefName":"review","isCrossRepository":false}]' ;;
+  *) exit 1 ;;
+esac
+"#,
+    );
+    let step = |id: &str, code: u8| {
+        let output = format!(
+            "Created At: 2026-12-17\nCompleted At: 2026-12-17\nCommand exited with code {code}.\n\nCommand output:\nTo https://github.com/remote/project.git\n \trefs/heads/topic:refs/heads/review\t1234567..abcdef0\nDone\n"
+        );
+        json!({"notify":{"params":{"update":{
+            "sessionUpdate":"tool_call","toolCallId":id,"name":"run_command","kind":"execute",
+            "status":"completed","rawInput":{"CommandLine":"git -C project push --porcelain origin topic:review"},
+            "rawOutput":output
+        }}}})
+    };
+    fixture.write_scenario(&json!({"turns":[{"steps":[step("bad",1),step("ok",0)]}]}));
+    let mut client = fixture.client();
+    let opened = snapshot(
+        client
+            .ok("session/open", json!({"cwd":fixture.cwd,"runtime":"agy"}))
+            .await,
+    );
+    submit_text(&mut client, &opened.thread_id.0, "go").await;
+    let events = tokio::time::timeout(std::time::Duration::from_secs(8), client.until(|event|
+        matches!(event, EventKind::Extension { name, .. } if name == "tiechui.github.pull_request")
+    )).await.expect("missing agy push");
+    let EventKind::Extension { data, .. } = &events.last().unwrap().event.event else {
+        unreachable!()
+    };
+    assert_eq!(data["action"], "pushed");
+    assert_eq!(data["pr"]["repo"], "remote/project");
+    assert_eq!(data["pr"]["info"]["status"], "stats_missing");
+    assert_eq!(data["pr"]["info"]["head_branch"], "review");
+    let queries = std::fs::read_to_string(fixture.root.path().join("gh-queries")).unwrap();
+    assert_eq!(
+        queries
+            .lines()
+            .filter(|q| q.starts_with("pr list "))
+            .count(),
+        1
+    );
+    assert!(client.finish().await.success());
 }
 
 #[tokio::test]

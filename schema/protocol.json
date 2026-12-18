@@ -427,6 +427,53 @@
         }
       }
     },
+    "CiConclusion": {
+      "type": "string",
+      "enum": [
+        "passed",
+        "failed",
+        "cancelled"
+      ]
+    },
+    "CiResult": {
+      "type": "object",
+      "required": [
+        "conclusion",
+        "head_sha",
+        "number",
+        "repo",
+        "run_attempt",
+        "run_id",
+        "turn_id"
+      ],
+      "properties": {
+        "conclusion": {
+          "$ref": "#/definitions/CiConclusion"
+        },
+        "head_sha": {
+          "type": "string"
+        },
+        "number": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "repo": {
+          "type": "string"
+        },
+        "run_attempt": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "run_id": {
+          "type": "string"
+        },
+        "turn_id": {
+          "type": "string"
+        }
+      }
+    },
     "CommandInfo": {
       "type": "object",
       "required": [
@@ -1388,6 +1435,18 @@
           "type": "string"
         }
       }
+    },
+    "GitHubUnavailable": {
+      "type": "string",
+      "enum": [
+        "gh_missing",
+        "not_logged_in",
+        "rate_limited",
+        "network",
+        "not_found",
+        "invalid_response",
+        "unknown"
+      ]
     },
     "HandoffStrategy": {
       "description": "How a cross-runtime handoff selects prior conversation turns.",
@@ -2387,6 +2446,128 @@
         }
       }
     },
+    "PullRequestAction": {
+      "type": "string",
+      "enum": [
+        "created",
+        "pushed"
+      ]
+    },
+    "PullRequestDetails": {
+      "type": "object",
+      "required": [
+        "info",
+        "number",
+        "repo",
+        "url"
+      ],
+      "properties": {
+        "info": {
+          "$ref": "#/definitions/PullRequestInfo"
+        },
+        "number": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "repo": {
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        }
+      }
+    },
+    "PullRequestInfo": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "additions",
+            "deletions",
+            "head_sha",
+            "status",
+            "title"
+          ],
+          "properties": {
+            "additions": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "deletions": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "head_branch": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "head_sha": {
+              "type": "string"
+            },
+            "status": {
+              "type": "string",
+              "enum": [
+                "available"
+              ]
+            },
+            "title": {
+              "type": "string"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "head_sha",
+            "status",
+            "title"
+          ],
+          "properties": {
+            "head_branch": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "head_sha": {
+              "type": "string"
+            },
+            "status": {
+              "type": "string",
+              "enum": [
+                "stats_missing"
+              ]
+            },
+            "title": {
+              "type": "string"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "reason",
+            "status"
+          ],
+          "properties": {
+            "reason": {
+              "$ref": "#/definitions/GitHubUnavailable"
+            },
+            "status": {
+              "type": "string",
+              "enum": [
+                "unavailable"
+              ]
+            }
+          }
+        }
+      ]
+    },
     "Question": {
       "type": "object",
       "required": [
@@ -2945,6 +3126,25 @@
         },
         "status": {
           "$ref": "#/definitions/TurnStatus"
+        }
+      }
+    },
+    "TurnPullRequest": {
+      "type": "object",
+      "required": [
+        "action",
+        "pr",
+        "turn_id"
+      ],
+      "properties": {
+        "action": {
+          "$ref": "#/definitions/PullRequestAction"
+        },
+        "pr": {
+          "$ref": "#/definitions/PullRequestDetails"
+        },
+        "turn_id": {
+          "type": "string"
         }
       }
     },
