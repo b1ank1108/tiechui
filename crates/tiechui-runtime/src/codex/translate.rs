@@ -1464,14 +1464,18 @@ impl Translator {
         request: ApprovalRequest,
     ) -> bool {
         let id = approval_id(&rpc_id);
-        self.shared.approvals().insert(
-            id.clone(),
-            Pending {
+        {
+            let mut approvals = self.shared.approvals();
+            let std::collections::hash_map::Entry::Vacant(slot) = approvals.entry(id.clone())
+            else {
+                return true;
+            };
+            slot.insert(Pending {
                 rpc_id,
                 kind,
                 thread: thread.to_owned(),
-            },
-        );
+            });
+        }
         self.out
             .emit_after_flush(BackendEvent::Approval { id, request })
             .await

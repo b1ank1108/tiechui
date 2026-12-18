@@ -5,7 +5,6 @@ use tiechui_protocol::{CommandInfo, ModelInfo, TokenUsage};
 
 use super::dialect::{AcpDialect, ToolLocation, ToolState};
 use super::wire::{AcpUsageWire, AvailableCommandWire, SessionSetupWire};
-use crate::tool_output;
 
 pub struct DiffHunk<'a> {
     pub path: &'a str,
@@ -51,6 +50,15 @@ impl ToolState {
 
     pub fn is_terminal(&self) -> bool {
         matches!(self.status.as_deref(), Some("completed" | "failed"))
+    }
+
+    pub(crate) fn raw_output_text(&self) -> String {
+        match self.raw_output.as_ref() {
+            None | Some(Value::Null) => String::new(),
+            Some(Value::String(text)) => text.clone(),
+            Some(Value::Object(map)) => extract_object_output(map),
+            Some(other) => other.to_string(),
+        }
     }
 }
 
@@ -228,7 +236,7 @@ fn object_of(value: Option<&Value>) -> Map<String, Value> {
     }
 }
 
-pub fn normalized_result(tool_name: &str, state: &ToolState) -> (Value, bool) {
+pub fn normalized_result(tool_name: &str, state: &ToolState) -> (String, bool) {
     let exit_code = extract_exit_code(state.raw_output.as_ref());
     let failed = state.status.as_deref() == Some("failed") || exit_code.is_some_and(|c| c != 0);
     let raw_text = extract_output_text(state);
@@ -237,7 +245,7 @@ pub fn normalized_result(tool_name: &str, state: &ToolState) -> (Value, bool) {
     } else {
         raw_text
     };
-    (tool_output(&text, failed, Value::Null), failed)
+    (text, failed)
 }
 
 fn extract_exit_code(raw_output: Option<&Value>) -> Option<i64> {
@@ -257,12 +265,7 @@ fn extract_output_text(state: &ToolState) -> String {
     if !blocks.is_empty() {
         return blocks.join("\n");
     }
-    match state.raw_output.as_ref() {
-        None | Some(Value::Null) => String::new(),
-        Some(Value::String(text)) => text.clone(),
-        Some(Value::Object(map)) => extract_object_output(map),
-        Some(other) => other.to_string(),
-    }
+    state.raw_output_text()
 }
 
 fn extract_object_output(map: &Map<String, Value>) -> String {

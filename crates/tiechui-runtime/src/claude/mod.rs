@@ -117,6 +117,7 @@ impl Driver for ClaudeDriver {
             counted: CountedMessageIds::default(),
             catalogue: SharedCatalogue::default(),
             effort: None,
+            ultracode: UltracodeFlag::Off,
             run: None,
             requests: 0,
         }))
@@ -190,6 +191,23 @@ impl From<String> for Refusal {
     }
 }
 
+#[derive(PartialEq, Eq)]
+enum UltracodeFlag {
+    Off,
+    Requested,
+    Unconfirmed,
+}
+
+impl From<&wire::AppliedSettings> for UltracodeFlag {
+    fn from(applied: &wire::AppliedSettings) -> Self {
+        if applied.ultracode_requested == Some(true) || applied.ultracode == Some(true) {
+            Self::Requested
+        } else {
+            Self::Off
+        }
+    }
+}
+
 struct ClaudeBackend {
     launch: Launch,
     timeouts: Timeouts,
@@ -199,6 +217,7 @@ struct ClaudeBackend {
     counted: CountedMessageIds,
     catalogue: SharedCatalogue,
     effort: Option<String>,
+    ultracode: UltracodeFlag,
     run: Option<Run>,
     requests: u64,
 }
@@ -248,25 +267,51 @@ impl ClaudeBackend {
     async fn spawn_run(&mut self, id: &str, resume: bool) -> Result<Run, SpawnFailure> {
         let run = self.spawn_process(id, resume).await?;
         let run = self.handshake(run, resume).await?;
-        if self.effort.is_some() {
-            let restored = crate::options::resolve(
-                &self.current_model(),
-                &RuntimeOptions {
-                    effort: self.effort.clone(),
-                    service_tier: None,
-                },
-                None,
-            );
-            if let Some(effort) = &restored.effort {
-                let id = self.next_request_id();
-                if let Err(refusal) = self.ask(&run, id, effort_request(effort)).await {
-                    run.close().await;
-                    return Err(SpawnFailure::Other(refusal.message));
-                }
-            }
-            self.effort = restored.effort;
+        let applied = if self.catalogue.lock().has_ultracode_candidate() {
+            let id = self.next_request_id();
+            self.probe_settings(&run, id).await
+        } else {
+            wire::AppliedSettings::default()
+        };
+        self.catalogue.lock().ultracode_available = applied.available();
+        if let Some(events) = &self.events {
+            let models = self.catalogue.lock().models();
+            let _ = events.send(BackendEvent::Models(models)).await;
         }
+        self.effort = applied.selection();
+        self.ultracode = UltracodeFlag::from(&applied);
         Ok(run)
+    }
+
+    async fn probe_settings(&self, run: &Run, id: String) -> wire::AppliedSettings {
+        self.read_settings(run, id).await.unwrap_or_else(|error| {
+            debug(&error);
+            wire::AppliedSettings::default()
+        })
+    }
+
+    async fn read_settings(&self, run: &Run, id: String) -> Result<wire::AppliedSettings, String> {
+        let reply = self
+            .ask(run, id, json!({"subtype":"get_settings"}))
+            .await
+            .map_err(|refusal| refusal.message)?;
+        serde_json::from_value::<wire::Settings>(reply)
+            .map(|settings| settings.applied)
+            .map_err(|error| format!("claude get_settings: {error}"))
+    }
+
+    async fn update_availability(&self, available: bool) {
+        let models = {
+            let mut catalogue = self.catalogue.lock();
+            if catalogue.ultracode_available == available {
+                return;
+            }
+            catalogue.ultracode_available = available;
+            catalogue.models()
+        };
+        if let Some(events) = &self.events {
+            let _ = events.send(BackendEvent::Models(models)).await;
+        }
     }
 
     async fn spawn_process(&self, id: &str, resume: bool) -> Result<Run, SpawnFailure> {
@@ -380,6 +425,7 @@ impl ClaudeBackend {
         if let Some(old) = self.run.take() {
             old.close().await;
         }
+        let desired = self.effort.clone();
         let id = self.session_id.clone();
         let run = match self.spawn_run(&id, true).await {
             Ok(run) => run,
@@ -387,7 +433,98 @@ impl ClaudeBackend {
             Err(SpawnFailure::Other(error)) => return Err(error),
         };
         self.run = Some(run);
+        let Some(desired) = desired else {
+            return Ok(());
+        };
+        let model = self.current_model();
+        let selected = crate::options::resolve(
+            &model,
+            &RuntimeOptions {
+                effort: Some(desired),
+                service_tier: None,
+            },
+            None,
+        );
+        match self.apply_options(&selected).await {
+            Ok(applied) if applied != selected => {
+                if let Some(events) = &self.events {
+                    let _ = events
+                        .send(BackendEvent::OptionsNotRestored {
+                            model: model.id,
+                            requested: selected,
+                            applied,
+                        })
+                        .await;
+                }
+            }
+            Ok(_) => {}
+            Err(error) => {
+                if let Some(run) = self.run.take() {
+                    run.close().await;
+                }
+                return Err(error);
+            }
+        }
         Ok(())
+    }
+
+    async fn apply_options(&mut self, options: &RuntimeOptions) -> Result<RuntimeOptions, String> {
+        if self.effort == options.effort && self.ultracode != UltracodeFlag::Unconfirmed {
+            return Ok(options.clone());
+        }
+        if options.effort.is_some() {
+            crate::options::validate(&self.current_model(), options)?;
+        }
+        let lift_cap = self.effort.as_deref() == Some("off");
+        if lift_cap {
+            self.control(thinking_cap(None))
+                .await
+                .map_err(|refusal| refusal.message)?;
+        }
+        let applied = self.change_effort(options.effort.as_deref()).await;
+        if let Err(message) = &applied
+            && lift_cap
+        {
+            self.control(thinking_cap(Some(0)))
+                .await
+                .map_err(|restore| {
+                    format!(
+                        "{message}; could not restore thinking cap: {}",
+                        restore.message
+                    )
+                })?;
+        }
+        self.effort = applied?;
+        Ok(RuntimeOptions {
+            effort: self.effort.clone(),
+            service_tier: None,
+        })
+    }
+
+    async fn change_effort(&mut self, target: Option<&str>) -> Result<Option<String>, String> {
+        let leaving = self.ultracode != UltracodeFlag::Off && target != Some("ultracode");
+        let effort = target.filter(|value| *value != "off");
+        if effort.is_some() || leaving {
+            self.control(effort_request(effort, leaving))
+                .await
+                .map_err(|error| error.message)?;
+        }
+        if leaving || target == Some("ultracode") {
+            self.ultracode = UltracodeFlag::Unconfirmed;
+            let id = self.next_request_id();
+            let applied = self.read_settings(self.running()?, id).await?;
+            self.ultracode = UltracodeFlag::from(&applied);
+            self.update_availability(applied.available()).await;
+            if effort.is_some() || applied.ultracode == Some(true) {
+                return Ok(applied.selection());
+            }
+        }
+        if target == Some("off") {
+            self.control(thinking_cap(Some(0)))
+                .await
+                .map_err(|error| error.message)?;
+        }
+        Ok(target.map(str::to_owned))
     }
 
     /// Without `--model` Claude runs the model its catalogue calls `default`. A model the
@@ -510,13 +647,19 @@ impl Backend for ClaudeBackend {
         self.catalogue
             .lock()
             .set_skill_roots(catalogue::skill_roots(&params.cwd));
-        self.effort = None;
         let resume = params.resume.clone();
         self.params = Some(params);
         let opened = self.open(resume.as_deref()).await?;
         self.run = Some(opened.run);
         let model = self.current_model();
-        let runtime_options = crate::options::resolve(&model, &RuntimeOptions::default(), None);
+        let runtime_options = crate::options::resolve(
+            &model,
+            &RuntimeOptions {
+                effort: self.effort.clone(),
+                service_tier: None,
+            },
+            None,
+        );
         let started = Started {
             external_id: self.session_id.clone(),
             resumed: opened.resumed,
@@ -650,43 +793,31 @@ impl Backend for ClaudeBackend {
         if let Some(params) = &mut self.params {
             params.model = Some(model.to_owned());
         }
+        if self
+            .catalogue
+            .lock()
+            .find_model(model)
+            .is_some_and(wire::Model::supports_ultracode)
+        {
+            let id = self.next_request_id();
+            let applied = self.probe_settings(self.running()?, id).await;
+            self.update_availability(applied.available()).await;
+            if self.effort.as_deref() != Some("off") {
+                self.effort = applied.selection();
+            }
+            self.ultracode = UltracodeFlag::from(&applied);
+        }
         Ok(self.model(Some(model)))
     }
 
-    async fn set_runtime_options(&mut self, options: &RuntimeOptions) -> Result<(), String> {
+    async fn set_runtime_options(
+        &mut self,
+        options: &RuntimeOptions,
+    ) -> Result<RuntimeOptions, String> {
         if self.running().is_err() {
             self.respawn_resuming().await?;
         }
-        if self.effort == options.effort {
-            return Ok(());
-        }
-        if options.effort.is_some() {
-            crate::options::validate(&self.current_model(), options)?;
-        }
-        let lift_cap =
-            self.effort.as_deref() == Some("off") && options.effort.as_deref() != Some("off");
-        if lift_cap {
-            self.control(thinking_cap(None))
-                .await
-                .map_err(|refusal| refusal.message)?;
-        }
-        if let Some(effort) = &options.effort
-            && let Err(refusal) = self.control(effort_request(effort)).await
-        {
-            if lift_cap {
-                self.control(thinking_cap(Some(0)))
-                    .await
-                    .map_err(|restore| {
-                        format!(
-                            "{}; could not restore thinking cap: {}",
-                            refusal.message, restore.message
-                        )
-                    })?;
-            }
-            return Err(refusal.message);
-        }
-        self.effort = options.effort.clone();
-        Ok(())
+        self.apply_options(options).await
     }
 
     async fn shutdown(&mut self) {
@@ -697,12 +828,16 @@ impl Backend for ClaudeBackend {
     }
 }
 
-fn effort_request(effort: &str) -> Value {
-    if effort == "off" {
-        thinking_cap(Some(0))
-    } else {
-        json!({"subtype": "apply_flag_settings", "settings": {"effortLevel": effort}})
+fn effort_request(effort: Option<&str>, leaving_ultracode: bool) -> Value {
+    let mut settings = match effort {
+        Some("ultracode") => json!({"effortLevel":"xhigh", "ultracode":true}),
+        Some(level) => json!({"effortLevel":level}),
+        None => json!({}),
+    };
+    if leaving_ultracode {
+        settings["ultracode"] = false.into();
     }
+    json!({"subtype":"apply_flag_settings","settings":settings})
 }
 
 /// `None` lifts the cap: Claude goes back to the thinking it was started with.
@@ -738,6 +873,7 @@ mod tests {
             counted: CountedMessageIds::default(),
             catalogue: SharedCatalogue::default(),
             effort: None,
+            ultracode: UltracodeFlag::Off,
             run: None,
             requests: 0,
         };

@@ -392,6 +392,11 @@ pub enum BackendEvent {
     ContextWindow(u64),
     Commands(Vec<CommandInfo>),
     Models(Vec<ModelInfo>),
+    OptionsNotRestored {
+        model: String,
+        requested: RuntimeOptions,
+        applied: RuntimeOptions,
+    },
     Extension {
         name: &'static str,
         data: serde_json::Value,
@@ -509,8 +514,11 @@ pub trait Backend: Send {
         Err("switching models is not supported".into())
     }
 
-    /// Applies the complete validated selection for the current model.
-    async fn set_runtime_options(&mut self, _options: &RuntimeOptions) -> Result<(), String> {
+    /// Applies a validated selection and returns the runtime's effective options.
+    async fn set_runtime_options(
+        &mut self,
+        _options: &RuntimeOptions,
+    ) -> Result<RuntimeOptions, String> {
         Err("runtime options are not supported".into())
     }
 

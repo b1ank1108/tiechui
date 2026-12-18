@@ -890,9 +890,12 @@ impl Backend for CodexBackend {
         Ok(info)
     }
 
-    async fn set_runtime_options(&mut self, options: &RuntimeOptions) -> Result<(), String> {
+    async fn set_runtime_options(
+        &mut self,
+        options: &RuntimeOptions,
+    ) -> Result<RuntimeOptions, String> {
         self.runtime_options = options.clone();
-        Ok(())
+        Ok(options.clone())
     }
 
     async fn shutdown(&mut self) {

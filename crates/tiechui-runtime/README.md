@@ -17,4 +17,10 @@ Codex 线程能响应 `thread/goal/get` 时，`goal` 命令可查询、设置、
 根回合的 `tiechui.runtime.activity` 区分运行、等待与空闲。等待 `sleep`、审批或回答时，
 仍可向该回合发送引导和中断，Codex 自行开始的根回合也遵循这条规则。
 
-Claude 在握手结束后通过控制请求应用选项，agy 的执行档位由模型 ID 表达。
+Claude 在握手结束后通过控制请求应用选项。模型声明 `supportsEffort` 和 `xhigh`，
+会话的 `get_settings` 也确认可用时，目录才提供 `ultracode`。驱动用 `xhigh` 和
+`ultracode` 开关设置模式，离开时显式关闭。会话按 `applied` 的回执更新选中值，
+包括重启后还原的结果。agy 的执行档位由模型 ID 表达。
+
+Codex、Claude 和 ACP 对同一待答请求只登记一次。agy 的子代理结果可以在根回合
+结束后到达，结果与状态跟随原始调用 ID，客户端按 `agent_id` 取最新状态。

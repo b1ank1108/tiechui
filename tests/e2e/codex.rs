@@ -793,7 +793,13 @@ async fn user_input_request_maps_questions_writes_answers_and_ignores_duplicate_
     let mut steps = handshake(("untrusted", "read-only"));
     steps.extend(turn_start("go", TURN));
     steps.extend([
+        user_input_request(21, questions.clone()),
         user_input_request(21, questions),
+        notify(
+            "thread/status/changed",
+            json!({"threadId":THREAD,
+            "status":{"type":"active","activeFlags":["waitingOnUserInput"]}}),
+        ),
         expect(json!({"id": 21, "result": {"answers": expected_answers}})),
         notify(
             "serverRequest/resolved",
@@ -809,6 +815,18 @@ async fn user_input_request_maps_questions_writes_answers_and_ignores_duplicate_
     submit(&mut client, &thread, "go", "follow_up").await;
     let (approval, request) = wait_for_approval(&mut client).await;
     assert_eq!(approval, "codex-21");
+    let waiting = client
+        .until(|kind| {
+            extension(kind, "tiechui.runtime.activity")
+                .is_some_and(|data| data["reason"] == "user_input")
+        })
+        .await;
+    assert!(
+        !waiting
+            .iter()
+            .any(|e| matches!(e.event.event, EventKind::ApprovalRequested { .. })),
+        "repeated requestUserInput opened a duplicate card"
+    );
     let ApprovalRequest::Questions { questions } = request else {
         panic!("{request:?}");
     };
@@ -879,6 +897,23 @@ async fn user_input_request_maps_questions_writes_answers_and_ignores_duplicate_
     let sent = responses(&fixture, 21);
     assert_eq!(sent.len(), 1, "{sent:?}");
     assert_eq!(sent[0]["result"], json!({"answers": expected_answers}));
+    client
+        .ok("session/close", json!({"thread_id":thread}))
+        .await;
+    fixture.script(resumed());
+    let reopened = snapshot(client.ok("session/open", json!({"path":opened.path})).await);
+    assert!(
+        !reopened
+            .events
+            .iter()
+            .any(|e| matches!(&e.event, EventKind::ApprovalRequested { .. }))
+    );
+    assert!(
+        matches!(&reopened.events[0].event,EventKind::ThreadStarted {thread,..}
+        if thread.turns.len()==1 && thread.turns[0].status==TurnStatus::Completed)
+    );
+    assert!(!json!(reopened.events).to_string().contains("tok_123"));
+    assert_eq!(responses(&fixture, 21).len(), 1);
     assert!(
         fixture.mismatches().is_empty(),
         "{:?}",

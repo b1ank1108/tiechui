@@ -287,17 +287,22 @@ async fn configure_options(
     stored: &RuntimeOptions,
     patch: Option<&RuntimeOptions>,
 ) -> Result<RuntimeOptions, String> {
-    let requested = if let Some(patch) = patch {
+    let mut requested = if let Some(patch) = patch {
         options::validate(&started.model, patch)?;
         stored.with_patch(patch)
     } else {
         stored.clone()
     };
     let effective = options::resolve(&started.model, &requested, Some(&started.runtime_options));
-    if !requested.is_empty() && !effective.is_empty() {
-        backend.set_runtime_options(&effective).await?;
-    }
-    started.runtime_options = effective;
+    started.runtime_options = if !requested.is_empty() && !effective.is_empty() {
+        let applied = backend.set_runtime_options(&effective).await?;
+        if applied != effective {
+            requested = applied.clone();
+        }
+        applied
+    } else {
+        effective
+    };
     Ok(requested)
 }
 
@@ -371,6 +376,12 @@ pub async fn open_session(
             return Err(error);
         }
     };
+    if let Some(patch) = &config.runtime_options
+        && let Some(error) = options::rejection(runtime, patch, &started.runtime_options)
+    {
+        backend.shutdown().await;
+        return Err(error);
+    }
     let (events, receiver, state) = EventBus::new(EVENT_CAPACITY);
     let (submissions, ops) = mpsc::channel(64);
     let model_ref = ModelRef {
@@ -1523,7 +1534,8 @@ impl Session {
     ) -> Result<(), String> {
         let action = self.backend.run_command(&name, &arguments).await;
         if matches!(action, Ok(CommandAction::Output(_))) {
-            self.publish_pending_events(self.backend_events.len()).await?;
+            self.publish_pending_events(self.backend_events.len())
+                .await?;
         }
         let previous = self.turns.set_submission(Some(submission.id.clone()));
         let result = match action {
@@ -1571,7 +1583,14 @@ impl Session {
         )
         .await
         {
-            Ok(requested) => self.record_options(requested).await,
+            Ok(requested) => {
+                if let Some(message) =
+                    options::rejection(&self.runtime, patch, &self.started.runtime_options)
+                {
+                    self.turns.emit_error(message);
+                }
+                self.record_options(requested).await
+            }
             Err(message) => {
                 self.turns.emit_error(message);
                 Ok(())
@@ -1592,9 +1611,14 @@ impl Session {
     async fn follow_model(&mut self, info: &ModelInfo) {
         self.thread_options = RuntimeOptions::default();
         let effective = options::resolve(info, &self.requested_options, None);
-        if effective != self.started.runtime_options {
+        if !effective.is_empty() || !self.started.runtime_options.is_empty() {
             match self.backend.set_runtime_options(&effective).await {
-                Ok(()) => self.started.runtime_options = effective,
+                Ok(applied) => {
+                    if let Some(message) = options::rejection(&self.runtime, &effective, &applied) {
+                        self.turns.emit_error(message);
+                    }
+                    self.started.runtime_options = applied;
+                }
                 Err(message) => {
                     self.started.runtime_options = RuntimeOptions::default();
                     self.turns.emit_error(message);
@@ -2035,8 +2059,7 @@ impl Session {
         }
         let effective =
             options::resolve(&self.started.model, &requested, Some(&self.thread_options));
-        self.backend.set_runtime_options(&effective).await?;
-        self.started.runtime_options = effective;
+        self.started.runtime_options = self.backend.set_runtime_options(&effective).await?;
         self.record_options(requested).await
     }
 
@@ -2053,6 +2076,20 @@ impl Session {
 
     async fn handle_meta(&mut self, event: BackendEvent) -> Result<(), String> {
         match event {
+            BackendEvent::OptionsNotRestored {
+                model,
+                requested,
+                applied,
+            } => {
+                if self.started.model.id != model || self.started.runtime_options != requested {
+                    return Ok(());
+                }
+                if let Some(error) = options::rejection(&self.runtime, &requested, &applied) {
+                    self.turns.emit_error(error);
+                }
+                self.started.runtime_options = applied.clone();
+                self.record_options(applied).await
+            }
             BackendEvent::Extension { name, data } => {
                 self.turns.emit_extension(name.into(), data);
                 Ok(())

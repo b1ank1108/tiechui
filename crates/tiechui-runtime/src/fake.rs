@@ -371,9 +371,12 @@ impl Backend for FakeBackend {
         Ok(self.model.clone())
     }
 
-    async fn set_runtime_options(&mut self, options: &RuntimeOptions) -> Result<(), String> {
+    async fn set_runtime_options(
+        &mut self,
+        options: &RuntimeOptions,
+    ) -> Result<RuntimeOptions, String> {
         self.log(&format!("set_runtime_options {}", json!(options)));
-        Ok(())
+        Ok(options.clone())
     }
 
     async fn shutdown(&mut self) {

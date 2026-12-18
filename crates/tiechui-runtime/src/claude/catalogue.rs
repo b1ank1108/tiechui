@@ -24,6 +24,7 @@ impl SharedCatalogue {
 #[derive(Default)]
 pub struct Catalogue {
     models: Vec<wire::Model>,
+    pub ultracode_available: bool,
     commands: Vec<wire::Command>,
     loaded_skills: BTreeSet<String>,
     skill_roots: Vec<PathBuf>,
@@ -35,10 +36,21 @@ impl Catalogue {
         self.skill_roots = roots;
     }
 
-    pub fn initialized(&mut self, listed: wire::Initialized) -> (Vec<ModelInfo>, Vec<CommandInfo>) {
+    pub fn initialized(&mut self, listed: wire::Initialized) -> Vec<CommandInfo> {
         self.models = listed.models;
-        let models = self.models.iter().map(model_info).collect();
-        (models, self.set_commands(listed.commands))
+        self.ultracode_available = false;
+        self.set_commands(listed.commands)
+    }
+
+    pub fn has_ultracode_candidate(&self) -> bool {
+        self.models.iter().any(wire::Model::supports_ultracode)
+    }
+
+    pub fn models(&self) -> Vec<ModelInfo> {
+        self.models
+            .iter()
+            .map(|model| model_info(model, self.ultracode_available))
+            .collect()
     }
 
     pub fn set_commands(&mut self, commands: Vec<wire::Command>) -> Vec<CommandInfo> {
@@ -91,7 +103,7 @@ impl Catalogue {
     }
 
     /// Claude accepts a model by its alias or by the model the alias resolves to.
-    pub fn model(&self, name: &str) -> Option<ModelInfo> {
+    pub fn find_model(&self, name: &str) -> Option<&wire::Model> {
         self.models
             .iter()
             .find(|model| model.value == name)
@@ -100,7 +112,11 @@ impl Catalogue {
                     .iter()
                     .find(|model| model.resolved_model == name)
             })
-            .map(model_info)
+    }
+
+    pub fn model(&self, name: &str) -> Option<ModelInfo> {
+        self.find_model(name)
+            .map(|model| model_info(model, self.ultracode_available))
     }
 
     pub fn offers(&self, name: &str) -> bool {
@@ -205,11 +221,11 @@ fn mentioned<'a>(text: &str, names: impl Iterator<Item = &'a str>) -> Option<&'a
         .max_by_key(|name| name.len())
 }
 
-fn model_info(model: &wire::Model) -> ModelInfo {
+fn model_info(model: &wire::Model, ultracode_available: bool) -> ModelInfo {
     let mut efforts: Vec<_> = model
         .supported_effort_levels
         .iter()
-        .filter(|id| model.supports_effort && !id.trim().is_empty())
+        .filter(|id| model.supports_effort && !id.trim().is_empty() && *id != "ultracode")
         .map(|id| RuntimeOption::new(id))
         .collect();
     // Claude 2.1.322 defaults to high. A zero token cap is reversible even on models
@@ -220,6 +236,13 @@ fn model_info(model: &wire::Model) -> ModelInfo {
         .map(str::to_owned);
     if !efforts.is_empty() && !crate::options::listed(&efforts, "off") {
         efforts.insert(0, RuntimeOption::new("off"));
+    }
+    if ultracode_available && model.supports_ultracode() {
+        efforts.push(RuntimeOption {
+            value: "ultracode".into(),
+            label: "Ultracode".into(),
+            description: None,
+        });
     }
     ModelInfo {
         provider: "claude".into(),
@@ -368,7 +391,7 @@ mod tests {
             supported_effort_levels: vec!["low".into(), "turbo".into(), "max".into()],
             ..wire::Model::default()
         };
-        let options = model_info(&model).runtime_options.unwrap();
+        let options = model_info(&model, false).runtime_options.unwrap();
         let values: Vec<_> = options.efforts.iter().map(|e| e.value.as_str()).collect();
         assert_eq!(values, ["off", "low", "turbo", "max"]);
     }
