@@ -379,7 +379,7 @@ fn fullscreen_bounds_and_overlay_return_preserve_the_main_view() {
         assert!(cursor.is_none_or(|(row, col)| row < height && col < width));
     }
     app.key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
-    assert!(text(&app.pager_frame(24).unwrap()).contains("T R A N S C R I P T"));
+    assert!(text(&app.pager_frame(24).unwrap()).contains("── Transcript "));
     app.key(key(KeyCode::Esc));
     assert!(app.pager_frame(24).is_none());
     assert!(text(&app.main_frame().0).contains("MAIN_HISTORY"));
@@ -809,7 +809,9 @@ fn fullscreen_control_rows_light_up_and_expand_cells_in_place() {
         "{rendered}"
     );
     assert!(
-        rendered.contains("◇ Compacted context · 9.5k tokens summarized\n"),
+        rendered.contains(
+            "┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄ Compacted context · 9.5k tokens summarized ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄\n"
+        ),
         "{rendered}"
     );
     let mouse = |app: &mut App, kind, column: u16, row: usize| {

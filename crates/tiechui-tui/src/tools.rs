@@ -713,7 +713,7 @@ fn maintenance_step(tool: &Tool, result: Option<&Value>) -> String {
     single_line(&plain(&parts.join(" · ")))
 }
 
-/// Maintained context: consecutive history tools under one `◇` header, a row per call;
+/// Maintained context: consecutive history tools under one `•` header, a row per call;
 /// arguments and summaries only in the transcript.
 fn maintained(tools: &[Tool], width: usize, theme: &Theme, view: View) -> Vec<Line<'static>> {
     let results: Vec<Option<Value>> = tools.iter().map(receipt).collect();
@@ -733,20 +733,16 @@ fn maintained(tools: &[Tool], width: usize, theme: &Theme, view: View) -> Vec<Li
     };
     let mut header = match running {
         Some((tool, phase, now)) => vec![
-            activity::diamond(
-                theme,
-                phase,
-                tool.started.map_or(Duration::ZERO, |started| now - started),
-            ),
+            running_bullet(tool, theme, phase, now),
             Span::raw(" "),
             Span::styled("Maintaining context", bold),
         ],
         None if failed => vec![
-            Span::styled("◇ ", theme.error.add_modifier(Modifier::BOLD)),
+            Span::styled("• ", theme.error.add_modifier(Modifier::BOLD)),
             Span::styled("Maintained context", bold),
         ],
         None => vec![
-            Span::styled("◇ ", theme.dim),
+            Span::styled("• ", theme.dim),
             Span::styled("Maintained context", bold),
         ],
     };
@@ -1157,6 +1153,100 @@ fn delegated(tool: &Tool) -> Option<Tool> {
     })
 }
 
+const BACKGROUND_PROMOTED_PREFIX: &str = "The user moved this command to the background as ";
+const BACKGROUND_PROMOTED_SUFFIX: &str = "; it is still running. You will be told when it finishes; read output with shell_output and stop it with shell_stop.";
+
+fn backgrounded_bash(tool: &Tool) -> Option<(String, String)> {
+    if tool.error {
+        return None;
+    }
+    let output = tool.output.as_ref()?;
+    let text = output_text(output);
+    let id = text
+        .strip_prefix(BACKGROUND_PROMOTED_PREFIX)?
+        .strip_suffix(BACKGROUND_PROMOTED_SUFFIX)?
+        .trim();
+    if id.is_empty() {
+        return None;
+    }
+    let cmd = output["structured_content"]["command"]
+        .as_str()
+        .map(plain)
+        .unwrap_or_else(|| command(tool));
+    Some((cmd, id.to_owned()))
+}
+
+fn render_backgrounded_bash(
+    cmd: &str,
+    id: &str,
+    width: usize,
+    theme: &Theme,
+    view: View,
+) -> Vec<Line<'static>> {
+    let expanded = matches!(view, View::Transcript);
+    let mut first = cmd.lines().next().unwrap_or_default().to_owned();
+    let continued: Vec<&str> = if expanded {
+        cmd.lines().skip(1).collect()
+    } else {
+        Vec::new()
+    };
+    if !expanded && cmd.trim_end().contains('\n') {
+        first.push_str(" …");
+    }
+    let prefix = Span::styled("• ", theme.success.add_modifier(Modifier::BOLD));
+    let action = Span::styled(
+        "Running in background",
+        Style::default().add_modifier(Modifier::BOLD),
+    );
+    let suffix = format!(" · {id}");
+    let mut lines = if expanded {
+        wrap(
+            &[
+                action,
+                Span::raw(" "),
+                Span::raw(first),
+                Span::styled(suffix, theme.dim),
+            ],
+            width,
+            &[prefix],
+            &[Span::raw("  ")],
+        )
+    } else {
+        let fixed = 2 + wrap::width("Running in background ") + wrap::width(&suffix);
+        let shown = if width > fixed {
+            wrap::fit(vec![Span::raw(first)], width - fixed, true).to_string()
+        } else {
+            first
+        };
+        vec![wrap::fit(
+            vec![
+                prefix,
+                action,
+                Span::raw(" "),
+                Span::raw(shown),
+                Span::styled(suffix, theme.dim),
+            ],
+            width,
+            true,
+        )]
+    };
+    for line in continued {
+        lines.extend(wrap(
+            &[Span::raw(line.to_owned())],
+            width,
+            &[Span::raw("  ")],
+            &[Span::raw("  ")],
+        ));
+    }
+    lines.extend(wrap(
+        &[Span::styled("output and stop in /shells", theme.dim)],
+        width,
+        &[tree(0, theme)],
+        &[Span::raw("    ")],
+    ));
+    lines
+}
+
 /// Tools with a presentation of their own.
 fn custom(tool: &Tool, width: usize, theme: &Theme, view: View) -> Option<Vec<Line<'static>>> {
     match tool.name.as_str() {
@@ -1164,6 +1254,8 @@ fn custom(tool: &Tool, width: usize, theme: &Theme, view: View) -> Option<Vec<Li
             let inner = delegated(tool)?;
             Some(render(&[inner], width, theme, view))
         }
+        "bash" => backgrounded_bash(tool)
+            .map(|(cmd, id)| render_backgrounded_bash(&cmd, &id, width, theme, view)),
         "subagent" => Some(crate::subagents::render(tool, width, theme, view)),
         "subagent_send" if crate::subagents::has_dispatch(tool) => {
             Some(crate::subagents::render(tool, width, theme, view))

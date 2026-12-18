@@ -24,7 +24,7 @@ expression: "snapshots.join(\"\\n\\n\")"
 [b]› 
 [fg#8fa8c9]────────────────────────────────────────
 [-]  [fg#666c77]? for shortcuts
-[-]  [fg#666c77]◇ 2 scheduled tasks · next 15:06
+[-]  [fg#666c77]2 scheduled tasks · next 15:06
 
 80 columns / dark
 [fg#666c77]• [b]/loop
@@ -42,7 +42,7 @@ expression: "snapshots.join(\"\\n\\n\")"
 [b]› 
 [fg#8fa8c9]────────────────────────────────────────────────────────────────────────────────
 [-]  [fg#666c77]? for shortcuts
-[-]  [fg#666c77]◇ 2 scheduled tasks · next 15:06
+[-]  [fg#666c77]2 scheduled tasks · next 15:06
 
 40 columns / light
 [fg#9aa1ac]• [b]/loop
@@ -66,7 +66,7 @@ expression: "snapshots.join(\"\\n\\n\")"
 [b]› 
 [fg#4f6f9a]────────────────────────────────────────
 [-]  [fg#9aa1ac]? for shortcuts
-[-]  [fg#9aa1ac]◇ 2 scheduled tasks · next 15:06
+[-]  [fg#9aa1ac]2 scheduled tasks · next 15:06
 
 80 columns / light
 [fg#9aa1ac]• [b]/loop
@@ -84,4 +84,4 @@ expression: "snapshots.join(\"\\n\\n\")"
 [b]› 
 [fg#4f6f9a]────────────────────────────────────────────────────────────────────────────────
 [-]  [fg#9aa1ac]? for shortcuts
-[-]  [fg#9aa1ac]◇ 2 scheduled tasks · next 15:06
+[-]  [fg#9aa1ac]2 scheduled tasks · next 15:06

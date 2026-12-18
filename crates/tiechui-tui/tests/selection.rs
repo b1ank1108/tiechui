@@ -1,7 +1,9 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui_core::text::Line;
 use std::time::{Duration, Instant};
+use tiechui_tui::palette::ColorLevel;
 use tiechui_tui::selection::{DocSource, DocView, MouseAction, Selection, Viewport};
+use tiechui_tui::theme::Theme;
 
 const DOWN: MouseEventKind = MouseEventKind::Down(MouseButton::Left);
 const DRAG: MouseEventKind = MouseEventKind::Drag(MouseButton::Left);
@@ -671,4 +673,39 @@ fn zero_length_drags_leave_selection_inactive_without_breaking_multi_click() {
         |_| (vp, 0),
     );
     assert_eq!(doc_sel.take_copy().as_deref(), Some("FIRST"));
+}
+
+#[test]
+fn copying_code_rows_drops_the_gutter_and_restores_fences_around_mixed_selections() {
+    let theme = Theme::fixture(ColorLevel::TrueColor, false);
+    let lines = tiechui_tui::cells::assistant(
+        "Intro\n\n```rust\nfn main() {\n\n    let x = 1;\n}\n```\n\nOutro\n\n```\nplain\n```",
+        80,
+        &theme,
+    );
+    let copy = |from: (u16, u16), to: (u16, u16)| {
+        let mut selection = Selection::default();
+        selection.frame(lines.clone());
+        let now = Instant::now();
+        selection.mouse(mouse(DOWN, from.0, from.1), now, true);
+        selection.mouse(mouse(UP, to.0, to.1), now, true);
+        selection.take_copy()
+    };
+    assert_eq!(
+        copy((0, 0), (80, 8)).as_deref(),
+        Some("• Intro\n\n```rust\nfn main() {\n\n    let x = 1;\n}\n```\n\n  Outro")
+    );
+    assert_eq!(
+        copy((0, 3), (80, 6)).as_deref(),
+        Some("fn main() {\n\n    let x = 1;\n}")
+    );
+    assert_eq!(copy((8, 5), (13, 5)).as_deref(), Some("let x"));
+    assert_eq!(
+        copy((0, 5), (80, 8)).as_deref(),
+        Some("```rust\n    let x = 1;\n}\n```\n\n  Outro")
+    );
+    assert_eq!(
+        copy((0, 8), (80, 10)).as_deref(),
+        Some("  Outro\n\n```\nplain\n```")
+    );
 }

@@ -109,15 +109,15 @@ fn native_compaction_status_summary_and_resume() {
     for (reason, label) in [
         (
             CompactionReason::Manual,
-            "◇ Compacting context (0s • esc to cancel)",
+            "• Compacting context (0s • esc to cancel)",
         ),
         (
             CompactionReason::Threshold,
-            "◇ Auto-compacting (0s • esc to cancel)",
+            "• Auto-compacting (0s • esc to cancel)",
         ),
         (
             CompactionReason::Overflow,
-            "◇ Context overflow, compacting (0s • esc to cancel)",
+            "• Context overflow, compacting (0s • esc to cancel)",
         ),
     ] {
         app.event(event(EventKind::CompactionStarted { reason }));
@@ -208,9 +208,9 @@ fn compaction_progress_degraded_checkpoint_and_pause_are_visible() {
     }));
     let history = text(&app.take_history()).join("\n");
     assert!(
-        history.contains(
-            "◆ Compacted context · 9.5k tokens summarized · partial · ctrl+o to view\n  └ Earlier messages did not fit the summary request."
-        ),
+        history.contains("Compacted context · 9.5k tokens summarized · partial · ctrl+o to view")
+            && history.contains("┄┄")
+            && history.contains("\n  └ Earlier messages did not fit the summary request."),
         "{history}"
     );
     assert!(
@@ -405,7 +405,7 @@ fn streaming_commits_complete_lines_and_holds_open_fences() {
     app.event(event(delta("a", "```\n")));
     assert_eq!(
         text(&app.take_history()),
-        ["", "  ```rust", "    fn main() {}", "  ```"]
+        ["", "  ▎ rust", "  ▎ fn main() {}"]
     );
     app.event(event(completed(KnownItem::AssistantMessage {
         id: ItemId("a".into()),
@@ -436,7 +436,7 @@ fn streaming_commits_complete_lines_and_holds_open_fences() {
             "  └ a",
             "    b",
             "",
-            "■ Conversation interrupted - tell the",
+            "× Conversation interrupted - tell the",
             "  model what to do differently.",
         ]
     );
@@ -1229,7 +1229,7 @@ fn transcript_pager_shows_everything_expanded_and_closes() {
     app.key(with(KeyCode::Char('o'), KeyModifiers::CONTROL));
     let page = text(&app.pager_frame(20).unwrap());
     assert_eq!(page.len(), 20);
-    assert!(page[0].starts_with("/ T R A N S C R I P T /"));
+    assert!(page[0].starts_with("── Transcript ──"));
     for row in ["  └ 1", "    5"] {
         assert!(page.contains(&row.to_owned()), "{row}");
     }
@@ -2253,7 +2253,7 @@ fn startup_picker_previews_read_only_and_leaving_starts_a_new_session() {
     );
     let rows = page(&mut app, 30);
     for expected in [
-        "  1. fix the login form",
+        "  │ 1. fix the login form",
         "  • Done: validated the email.",
         "  ctrl+t to view full conversation",
     ] {
@@ -2993,7 +2993,7 @@ fn post_release_scroll_shift_click_and_ctrl_o_chrome_isolation() {
             .unwrap_or_else(|| panic!("missing {marker} in pager_copy:\n{pager_copy}"));
         prev += pos + marker.len();
     }
-    assert!(!pager_copy.contains("T R A N S C R I P T"));
+    assert!(!pager_copy.contains("── Transcript "));
     assert!(!pager_copy.contains('%'));
     assert!(!pager_copy.contains("to scroll"));
     assert!(!pager_copy.contains("to quit"));

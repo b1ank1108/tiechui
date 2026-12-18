@@ -22,36 +22,36 @@ expression: "snapshots.join(\"\\n\\n\")"
 [-]      [fg#666c77]beta/judge
 
 40 / light=false / viewer
-[b]Subagents[fg#d6b07a] · Main needs input
-
-[b,fg#8fa8c9]  [-]Main session
-[b,fg#8fa8c9]› [fg#8fb996]✓ [b,fg#8fa8c9]default[fg#666c77] · alpha/fast
-[b,fg#8fa8c9]  [fg#666c77]− [-]reviewer[fg#666c77] · beta/judge
-
-
-
-
+[fg#8fa8c9]── [b]Subagents[-] [fg#8fa8c9]───[-] [fg#666c77]2 agents · 0 running[fg#8fa8c9] ──
+[-]  [fg#d6b07a]Main needs input
+[-]  Main session
+[b,fg#8fa8c9]› [fg#8fb996]✓ [b,fg#8fa8c9]default
+[-]    [fg#9aa0aa]Update the parser 👩‍💻 中文
+[-]  [fg#666c77]− [-]reviewer
+[-]    [fg#666c77]Review parser changes
 
 
 
 
-[-]↑/↓[d] select · [-]enter[d] open · [-]esc[d] back
+
+[fg#8fa8c9]────────────────────────────────────────
+[-]  [fg#9aa0aa]↑/↓[fg#666c77] select · [fg#9aa0aa]enter[fg#666c77] open · [fg#9aa0aa]esc[fg#666c77] back
 
 40 / light=false / output
-[b]Subagents
+[fg#8fa8c9]── [b]Subagents[-] [fg#8fa8c9]───[-] [fg#666c77]2 agents · 0 running[fg#8fa8c9] ──
+[-]  [b]default[-]                    [fg#8fb996]✓ completed
+[-]  [fg#33363d]│ [fg#666c77]Update the parser 👩‍💻 中文
 
-[fg#8fb996]✓ [b]default[fg#666c77] · alpha/fast[fg#8fb996] · Completed
-[fg#666c77]Update the parser 👩‍💻 中文
+[-]  [b,fg#666c77]OUTPUT
+[-]  [-]Updated parser.rs.
+[-]  [-]Tests pass.
 
-[-]Updated parser.rs.
-[-]Tests pass.
+[-]  [b,fg#666c77]THINKING
+[-]  [fg#666c77]Check boundaries before editing.
 
-[b,fg#666c77]Thinking
-[fg#666c77]Check boundaries before editing.
-
-[fg#666c77]2 turns · 120 in · 30 out · alpha/fast
-
-[-]↑/↓[d] scroll · [-]esc[d] back
+[-]  [fg#666c77]2 turns · 120 in · 30 out · alpha/fast
+[fg#8fa8c9]────────────────────────────────────────
+[-]  [fg#9aa0aa]↑/↓[fg#666c77] scroll · [fg#9aa0aa]esc[fg#666c77] back
 
 80 / light=false / waiting
 [fg#666c77]•[-] [b]Delegating[fg#666c77] · 2 tasks
@@ -71,36 +71,36 @@ expression: "snapshots.join(\"\\n\\n\")"
 [-]      [fg#666c77]0 turns · 0 in · 0 out · beta/judge
 
 80 / light=false / viewer
-[b]Subagents[fg#d6b07a] · Main needs input
-
-[b,fg#8fa8c9]  [-]Main session[-]              [fg#666c77] │ [fg#8fb996]✓ [b]default[fg#666c77] · alpha/fast[fg#8fb996] · Completed
-[b,fg#8fa8c9]› [fg#8fb996]✓ [b,fg#8fa8c9]default[fg#666c77] · alpha/fast[-]    [fg#666c77] │ [fg#666c77]Update the parser 👩‍💻 中文
-[b,fg#8fa8c9]  [fg#666c77]− [-]reviewer[fg#666c77] · beta/judge[-]   [fg#666c77] │ 
-[-]                            [fg#666c77] │ [-]Updated parser.rs.
-[-]                            [fg#666c77] │ [-]Tests pass.
-[-]                            [fg#666c77] │ 
-[-]                            [fg#666c77] │ [fg#666c77]2 turns · 120 in · 30 out · alpha/fast
-[-]                            [fg#666c77] │ 
-[-]                            [fg#666c77] │ 
-[-]                            [fg#666c77] │ 
-
-[-]↑/↓[d] select · [-]enter[d] open · [-]ctrl+f[d] search · [-]ctrl+s[d] group · [-]esc[d] back
+[fg#8fa8c9]── [b]Subagents[-] [fg#8fa8c9]───────────────────────────────────────────[-] [fg#666c77]2 agents · 0 running[fg#8fa8c9] ──
+[-]  [fg#d6b07a]Main needs input
+[-]  Main session[-]              [fg#33363d] │[-]  [b]default[-]                              [fg#8fb996]✓ completed
+[b,fg#8fa8c9]› [fg#8fb996]✓ [b,fg#8fa8c9]default[-]                 [fg#33363d] │[-]  [fg#33363d]│ [fg#666c77]Update the parser 👩‍💻 中文
+[-]    [fg#9aa0aa]Update the parser 👩‍💻 中…[-][fg#33363d] │
+[-]  [fg#666c77]− [-]reviewer[-]                [fg#33363d] │[-]  [b,fg#666c77]OUTPUT
+[-]    [fg#666c77]Review parser changes[-]   [fg#33363d] │[-]  [-]Updated parser.rs.
+[-]                            [fg#33363d] │[-]  [-]Tests pass.
+[-]                            [fg#33363d] │
+[-]                            [fg#33363d] │[-]  [fg#666c77]2 turns · 120 in · 30 out · alpha/fast
+[-]                            [fg#33363d] │
+[-]                            [fg#33363d] │
+[fg#8fa8c9]────────────────────────────────────────────────────────────────────────────────
+[-]  [fg#9aa0aa]↑/↓[fg#666c77] select · [fg#9aa0aa]enter[fg#666c77] open · [fg#9aa0aa]ctrl+f[fg#666c77] search · [fg#9aa0aa]ctrl+s[fg#666c77] group · [fg#9aa0aa]esc[fg#666c77] back
 
 80 / light=false / output
-[b]Subagents
+[fg#8fa8c9]── [b]Subagents[-] [fg#8fa8c9]───────────────────────────────────────────[-] [fg#666c77]2 agents · 0 running[fg#8fa8c9] ──
+[-]  [b]default[-]                                                            [fg#8fb996]✓ completed
+[-]  [fg#33363d]│ [fg#666c77]Update the parser 👩‍💻 中文
 
-[fg#8fb996]✓ [b]default[fg#666c77] · alpha/fast[fg#8fb996] · Completed
-[fg#666c77]Update the parser 👩‍💻 中文
+[-]  [b,fg#666c77]OUTPUT
+[-]  [-]Updated parser.rs.
+[-]  [-]Tests pass.
 
-[-]Updated parser.rs.
-[-]Tests pass.
+[-]  [b,fg#666c77]THINKING
+[-]  [fg#666c77]Check boundaries before editing.
 
-[b,fg#666c77]Thinking
-[fg#666c77]Check boundaries before editing.
-
-[fg#666c77]2 turns · 120 in · 30 out · alpha/fast
-
-[-]↑/↓[d] scroll · [-]ctrl+t[d] hide thinking · [-]esc[d] back
+[-]  [fg#666c77]2 turns · 120 in · 30 out · alpha/fast
+[fg#8fa8c9]────────────────────────────────────────────────────────────────────────────────
+[-]  [fg#9aa0aa]↑/↓[fg#666c77] scroll · [fg#9aa0aa]ctrl+t[fg#666c77] hide thinking · [fg#9aa0aa]esc[fg#666c77] back
 
 40 / light=true / waiting
 [fg#9aa1ac]•[-] [b]Delegating[fg#9aa1ac] · 2 tasks
@@ -122,36 +122,36 @@ expression: "snapshots.join(\"\\n\\n\")"
 [-]      [fg#9aa1ac]beta/judge
 
 40 / light=true / viewer
-[b]Subagents[fg#a87a2f] · Main needs input
-
-[b,fg#4f6f9a]  [-]Main session
-[b,fg#4f6f9a]› [fg#4f8a5b]✓ [b,fg#4f6f9a]default[fg#9aa1ac] · alpha/fast
-[b,fg#4f6f9a]  [fg#9aa1ac]− [-]reviewer[fg#9aa1ac] · beta/judge
-
-
-
-
+[fg#4f6f9a]── [b]Subagents[-] [fg#4f6f9a]───[-] [fg#9aa1ac]2 agents · 0 running[fg#4f6f9a] ──
+[-]  [fg#a87a2f]Main needs input
+[-]  Main session
+[b,fg#4f6f9a]› [fg#4f8a5b]✓ [b,fg#4f6f9a]default
+[-]    [fg#5f6672]Update the parser 👩‍💻 中文
+[-]  [fg#9aa1ac]− [-]reviewer
+[-]    [fg#9aa1ac]Review parser changes
 
 
 
 
-[fg@0]↑/↓[fg@8] select · [fg@0]enter[fg@8] open · [fg@0]esc[fg@8] back
+
+[fg#4f6f9a]────────────────────────────────────────
+[-]  [fg#5f6672]↑/↓[fg#9aa1ac] select · [fg#5f6672]enter[fg#9aa1ac] open · [fg#5f6672]esc[fg#9aa1ac] back
 
 40 / light=true / output
-[b]Subagents
+[fg#4f6f9a]── [b]Subagents[-] [fg#4f6f9a]───[-] [fg#9aa1ac]2 agents · 0 running[fg#4f6f9a] ──
+[-]  [b]default[-]                    [fg#4f8a5b]✓ completed
+[-]  [fg#dde0e5]│ [fg#9aa1ac]Update the parser 👩‍💻 中文
 
-[fg#4f8a5b]✓ [b]default[fg#9aa1ac] · alpha/fast[fg#4f8a5b] · Completed
-[fg#9aa1ac]Update the parser 👩‍💻 中文
+[-]  [b,fg#9aa1ac]OUTPUT
+[-]  [-]Updated parser.rs.
+[-]  [-]Tests pass.
 
-[-]Updated parser.rs.
-[-]Tests pass.
+[-]  [b,fg#9aa1ac]THINKING
+[-]  [fg#9aa1ac]Check boundaries before editing.
 
-[b,fg#9aa1ac]Thinking
-[fg#9aa1ac]Check boundaries before editing.
-
-[fg#9aa1ac]2 turns · 120 in · 30 out · alpha/fast
-
-[fg@0]↑/↓[fg@8] scroll · [fg@0]esc[fg@8] back
+[-]  [fg#9aa1ac]2 turns · 120 in · 30 out · alpha/fast
+[fg#4f6f9a]────────────────────────────────────────
+[-]  [fg#5f6672]↑/↓[fg#9aa1ac] scroll · [fg#5f6672]esc[fg#9aa1ac] back
 
 80 / light=true / waiting
 [fg#9aa1ac]•[-] [b]Delegating[fg#9aa1ac] · 2 tasks
@@ -171,33 +171,33 @@ expression: "snapshots.join(\"\\n\\n\")"
 [-]      [fg#9aa1ac]0 turns · 0 in · 0 out · beta/judge
 
 80 / light=true / viewer
-[b]Subagents[fg#a87a2f] · Main needs input
-
-[b,fg#4f6f9a]  [-]Main session[-]              [fg#9aa1ac] │ [fg#4f8a5b]✓ [b]default[fg#9aa1ac] · alpha/fast[fg#4f8a5b] · Completed
-[b,fg#4f6f9a]› [fg#4f8a5b]✓ [b,fg#4f6f9a]default[fg#9aa1ac] · alpha/fast[-]    [fg#9aa1ac] │ [fg#9aa1ac]Update the parser 👩‍💻 中文
-[b,fg#4f6f9a]  [fg#9aa1ac]− [-]reviewer[fg#9aa1ac] · beta/judge[-]   [fg#9aa1ac] │ 
-[-]                            [fg#9aa1ac] │ [-]Updated parser.rs.
-[-]                            [fg#9aa1ac] │ [-]Tests pass.
-[-]                            [fg#9aa1ac] │ 
-[-]                            [fg#9aa1ac] │ [fg#9aa1ac]2 turns · 120 in · 30 out · alpha/fast
-[-]                            [fg#9aa1ac] │ 
-[-]                            [fg#9aa1ac] │ 
-[-]                            [fg#9aa1ac] │ 
-
-[fg@0]↑/↓[fg@8] select · [fg@0]enter[fg@8] open · [fg@0]ctrl+f[fg@8] search · [fg@0]ctrl+s[fg@8] group · [fg@0]esc[fg@8] back
+[fg#4f6f9a]── [b]Subagents[-] [fg#4f6f9a]───────────────────────────────────────────[-] [fg#9aa1ac]2 agents · 0 running[fg#4f6f9a] ──
+[-]  [fg#a87a2f]Main needs input
+[-]  Main session[-]              [fg#dde0e5] │[-]  [b]default[-]                              [fg#4f8a5b]✓ completed
+[b,fg#4f6f9a]› [fg#4f8a5b]✓ [b,fg#4f6f9a]default[-]                 [fg#dde0e5] │[-]  [fg#dde0e5]│ [fg#9aa1ac]Update the parser 👩‍💻 中文
+[-]    [fg#5f6672]Update the parser 👩‍💻 中…[-][fg#dde0e5] │
+[-]  [fg#9aa1ac]− [-]reviewer[-]                [fg#dde0e5] │[-]  [b,fg#9aa1ac]OUTPUT
+[-]    [fg#9aa1ac]Review parser changes[-]   [fg#dde0e5] │[-]  [-]Updated parser.rs.
+[-]                            [fg#dde0e5] │[-]  [-]Tests pass.
+[-]                            [fg#dde0e5] │
+[-]                            [fg#dde0e5] │[-]  [fg#9aa1ac]2 turns · 120 in · 30 out · alpha/fast
+[-]                            [fg#dde0e5] │
+[-]                            [fg#dde0e5] │
+[fg#4f6f9a]────────────────────────────────────────────────────────────────────────────────
+[-]  [fg#5f6672]↑/↓[fg#9aa1ac] select · [fg#5f6672]enter[fg#9aa1ac] open · [fg#5f6672]ctrl+f[fg#9aa1ac] search · [fg#5f6672]ctrl+s[fg#9aa1ac] group · [fg#5f6672]esc[fg#9aa1ac] back
 
 80 / light=true / output
-[b]Subagents
+[fg#4f6f9a]── [b]Subagents[-] [fg#4f6f9a]───────────────────────────────────────────[-] [fg#9aa1ac]2 agents · 0 running[fg#4f6f9a] ──
+[-]  [b]default[-]                                                            [fg#4f8a5b]✓ completed
+[-]  [fg#dde0e5]│ [fg#9aa1ac]Update the parser 👩‍💻 中文
 
-[fg#4f8a5b]✓ [b]default[fg#9aa1ac] · alpha/fast[fg#4f8a5b] · Completed
-[fg#9aa1ac]Update the parser 👩‍💻 中文
+[-]  [b,fg#9aa1ac]OUTPUT
+[-]  [-]Updated parser.rs.
+[-]  [-]Tests pass.
 
-[-]Updated parser.rs.
-[-]Tests pass.
+[-]  [b,fg#9aa1ac]THINKING
+[-]  [fg#9aa1ac]Check boundaries before editing.
 
-[b,fg#9aa1ac]Thinking
-[fg#9aa1ac]Check boundaries before editing.
-
-[fg#9aa1ac]2 turns · 120 in · 30 out · alpha/fast
-
-[fg@0]↑/↓[fg@8] scroll · [fg@0]ctrl+t[fg@8] hide thinking · [fg@0]esc[fg@8] back
+[-]  [fg#9aa1ac]2 turns · 120 in · 30 out · alpha/fast
+[fg#4f6f9a]────────────────────────────────────────────────────────────────────────────────
+[-]  [fg#5f6672]↑/↓[fg#9aa1ac] scroll · [fg#5f6672]ctrl+t[fg#9aa1ac] hide thinking · [fg#5f6672]esc[fg#9aa1ac] back

@@ -624,9 +624,9 @@ def fullscreen(f):
         s.wait("preserved draft")
         s.check(s.screen.saved is not None, "Resize left fullscreen mode")
     s.send("\x0f")
-    s.wait("T R A N S C R I P T")
+    s.wait("── Transcript ")
     s.send("q")
-    s.wait("preserved draft", absent="T R A N S C R I P T")
+    s.wait("preserved draft", absent="── Transcript ")
     s.check(s.screen.saved is not None, "Closing a viewer returned to the shell")
     previous = len(s.raw)
     s.send("\x1a")
@@ -661,9 +661,9 @@ def inline(f):
     s.check(s.screen.saved is None, "Inline launch entered alternate screen")
     s.command("inline", "INLINE_DONE")
     s.send("\x0f")
-    s.wait("T R A N S C R I P T")
+    s.wait("── Transcript ")
     s.send("q")
-    s.wait("INLINE_DONE", absent="T R A N S C R I P T")
+    s.wait("INLINE_DONE", absent="── Transcript ")
     s.check(s.screen.saved is None, "Inline viewer did not restore the main buffer")
     s.exit()
     s.check("INLINE_DONE" in s.screen.text(), "Inline exit lost the native transcript")
@@ -902,12 +902,12 @@ def viewport_reflow(f):
     s.check("rgb:" not in s.screen.text(), "Late color reply leaked into composer")
     s.send("\x03")
     s.send("\x0f")
-    s.wait("T R A N S C R I P T")
+    s.wait("── Transcript ")
     s.check(b"\x1b[?1000h" in s.raw, "Pager did not enable mouse capture")
     mouse_copy(s, "STREAM_HEAD")
     s.send("\x1b")
     s.send("q")
-    s.wait("alpha", absent="T R A N S C R I P T")
+    s.wait("alpha", absent="── Transcript ")
     s.exit()
 
 
@@ -950,16 +950,44 @@ def selection_copy(f):
         s.command("copy mouse gesture", "COPY_ON_RELEASE")
         if args:
             s.send("\x0f")
-            s.wait("T R A N S C R I P T")
+            s.wait("── Transcript ")
         start = mouse_copy(s, "COPY_ON_RELEASE")
-        s.wait("T R A N S C R I P T" if args else "alpha", absent="chars to clipboard")
+        s.wait("── Transcript " if args else "alpha", absent="chars to clipboard")
         s.check(copied_texts(s, start) == ["COPY_ON_RELEASE"], "Hint expiry copied again")
         s.send(ESC)
         s.pump(0.1)
         if args:
             s.send("q")
-            s.wait("alpha", absent="T R A N S C R I P T")
+            s.wait("alpha", absent="── Transcript ")
         s.exit()
+
+
+def selection_code(f):
+    s = f.start()
+    s.command("copy code block", "CODE_OUTRO")
+    s.pump(0.15)
+
+    def drag(top, bottom, start_col=0):
+        start = len(s.raw)
+        s.send(f"\x1b[<0;{start_col + 1};{top + 1}M")
+        s.pump(0.08)
+        s.send(f"\x1b[<0;100;{bottom + 1}m")
+        s.pump(0.15)
+        copies = copied_texts(s, start)
+        s.check(len(copies) == 1, "Expected 1 OSC 52 copy, got %d" % len(copies))
+        s.send(ESC)
+        s.pump(0.1)
+        return copies[0]
+
+    intro, _ = find_cell(s, "CODE_INTRO")
+    first, column = find_cell(s, "let first = 1;")
+    outro, _ = find_cell(s, "CODE_OUTRO")
+    mixed = drag(intro, outro)
+    s.check(mixed == "• CODE_INTRO\n\n```rust\nlet first = 1;\nlet second = 2;\n```\n\n  CODE_OUTRO",
+            "Mixed selection copied %r" % mixed)
+    code = drag(first, first + 1, column - 2)
+    s.check(code == "let first = 1;\nlet second = 2;", "Code-only selection copied %r" % code)
+    s.exit()
 
 
 def selection_copy_config(f):
@@ -1137,7 +1165,7 @@ def selection_scroll(f):
     s.send(ESC)
     s.wait("SCROLL_ROW_59_END", absent="Back to bottom")
     s.send("\x0f")
-    s.wait("T R A N S C R I P T")
+    s.wait("── Transcript ")
     s.wait("SCROLL_ROW_59_END")
 
     p_row58, p_col58 = find_cell(s, "SCROLL_ROW_58_END")
@@ -1152,12 +1180,12 @@ def selection_scroll(f):
     copies = copied_texts(s, start)
     s.check(len(copies) == 1, "Expected 1 OSC 52 copy after Ctrl+O top drag, got %d" % len(copies))
     assert_scroll_rows(s, copies[0], 0, 58)
-    for forbidden in ("T R A N S C R I P T", "%", "to scroll", "to quit"):
+    for forbidden in ("── Transcript ", "%", "to scroll", "to quit"):
         s.check(forbidden not in copies[0], "Ctrl+O chrome %r leaked into copy" % forbidden)
 
     s.send(ESC)
     s.pump(0.1)
-    s.check("T R A N S C R I P T" in s.screen.text(), "First Esc closed Ctrl+O before clearing selection")
+    s.check("── Transcript " in s.screen.text(), "First Esc closed Ctrl+O before clearing selection")
     p_row01, p_col01 = find_cell(s, "SCROLL_ROW_01_END")
     start = len(s.raw)
     s.send(f"\x1b[<0;{p_col01 + 1};{p_row01 + 1}M")
@@ -1170,14 +1198,14 @@ def selection_scroll(f):
     copies = copied_texts(s, start)
     s.check(len(copies) == 1, "Expected 1 OSC 52 copy after Ctrl+O bottom drag, got %d" % len(copies))
     assert_scroll_rows(s, copies[0], 1, 59)
-    for forbidden in ("T R A N S C R I P T", "%", "to scroll", "to quit"):
+    for forbidden in ("── Transcript ", "%", "to scroll", "to quit"):
         s.check(forbidden not in copies[0], "Ctrl+O chrome %r leaked into bottom drag copy" % forbidden)
 
     s.send(ESC)
     s.pump(0.1)
-    s.check("T R A N S C R I P T" in s.screen.text(), "First Esc closed Ctrl+O instead of clearing selection")
+    s.check("── Transcript " in s.screen.text(), "First Esc closed Ctrl+O instead of clearing selection")
     s.send(ESC)
-    s.wait("alpha", absent="T R A N S C R I P T")
+    s.wait("alpha", absent="── Transcript ")
     s.exit()
 
 
@@ -2020,15 +2048,15 @@ def subagents(f):
     s.check(len(f.mock.requests) == 4, "Child did not continue after forwarded approval")
     s.check((f.cwd / "child.txt").read_text() == "child edit", "Approved child edit did not execute")
     s.send(ESC + "[1;3C")
-    s.wait("Subagents")
+    s.wait("── Subagents ")
     s.send(ESC + "[C")
-    s.wait("ag1 · default · fixture/alpha")
-    if "· Running" not in s.screen.text():
+    s.wait("ag1 · default · foreground")
+    if "● running" not in s.screen.text():
         s.send(ESC + "[C")
-        s.wait("ag2 · default · fixture/alpha")
+        s.wait("ag2 · default · foreground")
     s.wait("x/ctrl+x stop")
     s.send("\x18")
-    s.wait("· Cancelled")
+    s.wait("− cancelled")
     s.send(ESC)
     s.wait("PARENT_DONE", absent="esc to interrupt")
     s.wait("· cancelled")
@@ -2037,12 +2065,15 @@ def subagents(f):
     s.wait("· fixture/alpha")
     s.send(ESC)
     s.wait("›", absent="esc back")
-    s.command("/subagents", "Subagents")
+    s.command("/subagents", "── Subagents ")
     s.wait("ag1 · default")
     s.wait("ag2 · default")
-    if "default · fixture/alpha · foreground" not in s.screen.text():
+    if "default · foreground" not in s.screen.text():
         s.send(ESC + "[C")
-    s.wait("default · fixture/alpha · foreground")
+    s.wait("default · foreground")
+    s.check("agents ·" in s.screen.text(), "Subagents title rule missing agent count meta")
+    s.check("fixture…" not in s.screen.text(), "Subagents left column truncated model name")
+    s.check("OUTPUT" in s.screen.text(), "Subagents detail pane missing OUTPUT section")
     s.send(ESC)
     s.wait("›", absent="esc back")
     s.check(len(f.mock.requests) == 5, "Cancellation started an unexpected child or request")
@@ -2073,14 +2104,14 @@ def subagents(f):
     s.check("Background subagent finished." not in screen, "Hidden continuation pointer text leaked to transcript")
     s.check("subagent_result" in wakeup and "ag3" in wakeup, "Continuation request missed pointer for ag3")
     s.check("BG_PROMOTED_CHILD_OUT" not in wakeup, "Continuation request leaked raw child output")
-    s.check("• ag3 · 已完成 ·" in screen, "Compact notification line missing from transcript")
+    s.check("✓ ag3 · completed ·" in screen, "Compact notification line missing from transcript")
     s.check(len(f.mock.requests) == 9, "Unexpected provider request count after continuation")
     s.exit()
     resumed = f.start("--resume")
     resumed.send("\r")
     resumed.wait("BG_CONTINUATION_SUMMARY", absent="── Resume ──")
     resumed_screen = resumed.screen.text()
-    resumed.check("• ag3 · 已完成 ·" in resumed_screen, "Compact notification line missing after --resume")
+    resumed.check("✓ ag3 · completed ·" in resumed_screen, "Compact notification line missing after --resume")
     resumed.check("Background subagent finished." not in resumed_screen, "Pointer text leaked after --resume")
     resumed.check("<task-notification>" not in resumed_screen, "Legacy tag leaked after --resume")
     resumed.exit()
@@ -2117,7 +2148,11 @@ def shells(f):
     wakeup = json.dumps(f.mock.requests[2])
     s.check("<task-notification>" not in screen, "Legacy <task-notification> leaked to transcript")
     s.check("A background shell task finished:" not in screen, "Shell pointer text leaked to transcript")
-    s.check("• sh run.sh · 已完成 ·" in screen, "Compact shell notification line missing from transcript")
+    s.check("✓ sh run.sh · completed ·" in screen, "Compact shell notification line missing from transcript")
+    s.check("Running in background sh run.sh · sh1" in screen, "Background shell dedicated line missing from transcript")
+    s.check("output and stop in /shells" in screen, "Background shell hint missing from transcript")
+    s.check("The user moved this command to the background" not in screen, "Model-facing background prose leaked to transcript")
+    s.check("The user moved this command to the background" in json.dumps(f.mock.requests[1]), "Model-facing background tool result changed")
     s.check("A background shell task finished:" in wakeup,
             "Shell completion notification missing from continuation request")
     s.check("SHELL_FINISHED" not in wakeup, "Continuation request leaked raw shell stdout")
@@ -2242,7 +2277,7 @@ def wheel_progress(f):
     s.check("Progress 10%" not in screen, "Stale 10% progress residue remained")
 
     s.send("\x0f")
-    s.wait("T R A N S C R I P T")
+    s.wait("── Transcript ")
     transcript = s.screen.text()
     s.check("  └ Progress 100%" in transcript, "Transcript missing final progress line")
     s.check("Progress 10%" not in transcript, "Transcript kept stale 10% progress residue")
@@ -2250,7 +2285,7 @@ def wheel_progress(f):
     s.check("  └  Loaded 100%" not in transcript, "Transcript CHA rewrite left leading spaces")
     s.check("Loading 10%" not in transcript, "Transcript kept stale Loading 10% residue")
     s.send("q")
-    s.wait("PROGRESS_DONE", absent="T R A N S C R I P T")
+    s.wait("PROGRESS_DONE", absent="── Transcript ")
     s.exit()
 
 
@@ -2624,6 +2659,7 @@ CASES = {
     "resize": (resize, lambda: []),
     "viewport-reflow": (viewport_reflow, lambda: [Reply("STREAM_HEAD " + "中文 word " * 12 + "\n", hold=True, tail="STREAM_END")]),
     "selection-copy": (selection_copy, lambda: [Reply("COPY_ON_RELEASE"), Reply("COPY_ON_RELEASE")]),
+    "selection-code": (selection_code, lambda: [Reply("CODE_INTRO\n\n```rust\nlet first = 1;\nlet second = 2;\n```\n\nCODE_OUTRO")]),
     "selection-copy-config": (selection_copy_config, lambda: [Reply("COPY_CONFIG_TEXT"), Reply("COPY_NEW_TEXT")]),
     "selection-scroll": (selection_scroll, lambda: [Reply("\n".join("SCROLL_ROW_%02d_END" % n for n in range(60)))]),
     "wheel-progress": (wheel_progress, lambda: [

@@ -20,7 +20,7 @@ use crate::wrap;
 const SEPARATOR: &str = " · ";
 const BATTERIES: [&str; 5] = ["\u{f244}", "\u{f243}", "\u{f242}", "\u{f241}", "\u{f240}"];
 const REASONING_GLYPH: &str = "\u{ea61}";
-const COMPACTED_GLYPH: &str = "\u{eac5}";
+const COMPACTED_GLYPH: &str = "\u{ea98}";
 const GIT_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,9 +50,9 @@ impl Phase {
     fn glyph(self) -> &'static str {
         match self {
             Self::Ready => "\u{eabc}",
-            Self::Thinking => "\u{eb19}",
+            Self::Thinking => "\u{eb31}",
             Self::Working => "\u{eb2c}",
-            Self::Waiting => "\u{ead1}",
+            Self::Waiting => "\u{eb32}",
             Self::Compacting => COMPACTED_GLYPH,
             Self::Error => "\u{ea87}",
             Self::Cancelled => "\u{eba5}",
@@ -233,7 +233,7 @@ pub fn description(item: Item) -> &'static str {
 /// Nerd Fonts v3 Codicons, with Font Awesome's five-stage battery.
 pub fn glyph(item: Item) -> &'static str {
     match item {
-        Item::Model | Item::ModelWithReasoning => "\u{ec19}",
+        Item::Model | Item::ModelWithReasoning => "\u{eabe}",
         Item::Reasoning => REASONING_GLYPH,
         Item::CurrentDir => "\u{eaf7}",
         Item::ProjectName => "\u{ea62}",
@@ -244,7 +244,7 @@ pub fn glyph(item: Item) -> &'static str {
         Item::PermissionMode => "⏵⏵",
         Item::ContextRemaining => BATTERIES[0],
         Item::ContextUsed => "\u{ebe4}",
-        Item::ContextWindowSize => "\u{eaae}",
+        Item::ContextWindowSize => "\u{ea96}",
         Item::UsedTokens => "\u{ebd2}",
         Item::TotalInputTokens => "\u{ea9a}",
         Item::TotalOutputTokens => "\u{eaa1}",
@@ -279,7 +279,7 @@ pub fn text(item: Item, s: &Snapshot<'_>) -> Option<String> {
             PermissionMode::Auto => "⏵⏵ auto".into(),
             PermissionMode::Yolo => "⏵⏵ yolo".into(),
         },
-        Item::ContextRemaining | Item::ContextUsed if s.compacted => "◇ compacted".into(),
+        Item::ContextRemaining | Item::ContextUsed if s.compacted => "compacted".into(),
         Item::ContextRemaining => format!("{}% left", 100 - s.used()?),
         Item::ContextUsed => format!("{}% used", s.used()?),
         Item::Version => env!("CARGO_PKG_VERSION").into(),
@@ -552,6 +552,31 @@ pub fn spans(config: &StatusLineConfig, s: &Snapshot<'_>, theme: &Theme) -> Vec<
     joined(&left, theme)
 }
 
+fn append_extra(
+    right: &mut Vec<Span<'static>>,
+    extra: Option<Span<'static>>,
+    has_left: bool,
+    usable: usize,
+    theme: &Theme,
+) -> Option<Span<'static>> {
+    let span = extra?;
+    let sep = if right.is_empty() {
+        0
+    } else {
+        wrap::width(SEPARATOR)
+    };
+    let candidate = spans_width(right) + sep + wrap::width(&span.content);
+    let min_left = if has_left { 10 } else { 0 };
+    if candidate + min_left > usable {
+        return Some(span);
+    }
+    if !right.is_empty() {
+        right.push(Span::styled(SEPARATOR, theme.dim));
+    }
+    right.push(span);
+    None
+}
+
 /// The row under the composer, indented by two: identity on the left, state on the right.
 /// Narrow screens drop trailing left fields, then shorten the left column. Without values,
 /// the shortcut hint and the context remaining.
@@ -561,25 +586,39 @@ pub fn line(
     width: usize,
     theme: &Theme,
 ) -> Line<'static> {
+    line_with_right(config, s, width, theme, None).0
+}
+
+/// Like [`line`], appending an extra right-column span when it fits alongside the left column.
+/// Returns the rendered line and `extra` back when it did not fit.
+pub(crate) fn line_with_right(
+    config: &StatusLineConfig,
+    s: &Snapshot<'_>,
+    width: usize,
+    theme: &Theme,
+    extra: Option<Span<'static>>,
+) -> (Line<'static>, Option<Span<'static>>) {
     let usable = width.saturating_sub(4).max(1);
     let (mut left, right) = columns(config, s, theme);
-    let (left, right) = if left.is_empty() && right.is_empty() {
+    let (left, right, overflow) = if left.is_empty() && right.is_empty() {
         let hint = "? for shortcuts";
-        let context = s
+        let mut right: Vec<Span<'static>> = s
             .used()
             .map(|used| format!("{}% context left", 100 - used))
             .filter(|text| wrap::width(hint) + 2 + wrap::width(text) <= usable)
             .into_iter()
             .map(|text| Span::styled(text, theme.dim))
             .collect();
-        (vec![Span::styled(hint, theme.dim)], context)
+        let overflow = append_extra(&mut right, extra, true, usable, theme);
+        (vec![Span::styled(hint, theme.dim)], right, overflow)
     } else {
-        let right = joined(&right, theme);
+        let mut right = joined(&right, theme);
+        let overflow = append_extra(&mut right, extra, !left.is_empty(), usable, theme);
         let room = usable.saturating_sub(spans_width(&right) + 2);
         while left.len() > 1 && spans_width(&joined(&left, theme)) > room {
             left.pop();
         }
-        (joined(&left, theme), right)
+        (joined(&left, theme), right, overflow)
     };
     let (left_width, right_width) = (spans_width(&left), spans_width(&right));
     let content = if right.is_empty() {
@@ -599,7 +638,7 @@ pub fn line(
     };
     let mut spans = vec![Span::raw("  ")];
     spans.extend(wrap::fit(content, usable, true).spans);
-    wrap::fit(spans, width, true)
+    (wrap::fit(spans, width, true), overflow)
 }
 
 /// Runs only the git commands `fields` needs, through `run` (the arguments after `git -C`).
