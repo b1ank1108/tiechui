@@ -544,16 +544,39 @@ impl Selection {
         self.copy = self.selected_text().filter(|text| !text.trim().is_empty());
     }
 
+    /// Code rows copy without the `▎` gutter; selections reaching outside a block get fences back.
     pub fn selected_text(&self) -> Option<String> {
         self.held.as_ref()?;
         if self.anchor == self.end {
             return None;
         }
         let (start, end) = (self.anchor.min(self.end), self.anchor.max(self.end));
+        let fenced = start.0 != end.0
+            && (start.0..=end.0)
+                .any(|row| self.code_row(row).is_none_or(|code| code.label.is_some()));
         let mut rows = Vec::new();
+        let mut open = false;
         for row in start.0..=end.0 {
+            let code = self.code_row(row);
+            if fenced && code.is_some() != open {
+                rows.push(if open {
+                    "```".to_owned()
+                } else {
+                    let label = (0..=row)
+                        .rev()
+                        .map_while(|row| self.code_row(row))
+                        .last()
+                        .and_then(|top| top.label);
+                    format!("```{}", label.unwrap_or_default())
+                });
+                open = !open;
+                if code.as_ref().is_some_and(|code| code.label.is_some()) {
+                    continue;
+                }
+            }
             let text = self.text(row);
             let from = if row == start.0 { start.1 } else { 0 };
+            let from = code.map_or(from, |code| from.max(code.body));
             let to = if row == end.0 { end.1 } else { usize::MAX };
             let selected: String = text
                 .graphemes(true)
@@ -568,7 +591,14 @@ impl Selection {
                     .collect::<String>(),
             );
         }
+        if open {
+            rows.push("```".to_owned());
+        }
         Some(rows.join("\n"))
+    }
+
+    fn code_row(&self, row: usize) -> Option<crate::markdown::CodeRow> {
+        self.lines().get(row).and_then(crate::markdown::code_row)
     }
 
     fn step_end(&mut self, code: KeyCode) -> bool {

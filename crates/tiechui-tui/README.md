@@ -58,8 +58,8 @@ highlights the label. The collapse controls and BTW thinking controls use the
 same target. Inline mode uses Ctrl+O for details.
 
 Code blocks render without fence lines: a `▎` bar leads each line, under a dim
-language label when the fence names one, and selection copies the screen text
-including the bar. Compaction, rewind completion and BTW sharing show as
+language label when the fence names one. Copying drops the bar; a selection
+that reaches the label or text outside the block gets the fences back. Compaction, rewind completion and BTW sharing show as
 centered `┄` rules; finished background shells and subagents show `✓`, `×` or
 `−` with `completed`, `failed` or `stopped`. Glyphs and status-line Codicons
 render in both SF Mono with Symbols Nerd Font Mono and Cascadia Mono NF.

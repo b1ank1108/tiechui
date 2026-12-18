@@ -962,6 +962,34 @@ def selection_copy(f):
         s.exit()
 
 
+def selection_code(f):
+    s = f.start()
+    s.command("copy code block", "CODE_OUTRO")
+    s.pump(0.15)
+
+    def drag(top, bottom, start_col=0):
+        start = len(s.raw)
+        s.send(f"\x1b[<0;{start_col + 1};{top + 1}M")
+        s.pump(0.08)
+        s.send(f"\x1b[<0;100;{bottom + 1}m")
+        s.pump(0.15)
+        copies = copied_texts(s, start)
+        s.check(len(copies) == 1, "Expected 1 OSC 52 copy, got %d" % len(copies))
+        s.send(ESC)
+        s.pump(0.1)
+        return copies[0]
+
+    intro, _ = find_cell(s, "CODE_INTRO")
+    first, column = find_cell(s, "let first = 1;")
+    outro, _ = find_cell(s, "CODE_OUTRO")
+    mixed = drag(intro, outro)
+    s.check(mixed == "• CODE_INTRO\n\n```rust\nlet first = 1;\nlet second = 2;\n```\n\n  CODE_OUTRO",
+            "Mixed selection copied %r" % mixed)
+    code = drag(first, first + 1, column - 2)
+    s.check(code == "let first = 1;\nlet second = 2;", "Code-only selection copied %r" % code)
+    s.exit()
+
+
 def selection_copy_config(f):
     f.config.write_text(f.config.read_text() + "\n[tui]\ncopy_on_select = false\n")
     s = f.start()
@@ -2631,6 +2659,7 @@ CASES = {
     "resize": (resize, lambda: []),
     "viewport-reflow": (viewport_reflow, lambda: [Reply("STREAM_HEAD " + "中文 word " * 12 + "\n", hold=True, tail="STREAM_END")]),
     "selection-copy": (selection_copy, lambda: [Reply("COPY_ON_RELEASE"), Reply("COPY_ON_RELEASE")]),
+    "selection-code": (selection_code, lambda: [Reply("CODE_INTRO\n\n```rust\nlet first = 1;\nlet second = 2;\n```\n\nCODE_OUTRO")]),
     "selection-copy-config": (selection_copy_config, lambda: [Reply("COPY_CONFIG_TEXT"), Reply("COPY_NEW_TEXT")]),
     "selection-scroll": (selection_scroll, lambda: [Reply("\n".join("SCROLL_ROW_%02d_END" % n for n in range(60)))]),
     "wheel-progress": (wheel_progress, lambda: [

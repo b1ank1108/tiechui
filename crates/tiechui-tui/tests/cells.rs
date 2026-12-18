@@ -424,25 +424,25 @@ fn code_blocks_use_left_bar_and_optional_language_label_without_fences() {
     let text = |lines: &[ratatui_core::text::Line<'_>]| -> Vec<String> {
         lines.iter().map(ToString::to_string).collect()
     };
+    let shown = |line: &ratatui_core::text::Line<'_>, index: usize| ratatui_core::style::Style {
+        sub_modifier: ratatui_core::style::Modifier::empty(),
+        ..line.spans[index].style
+    };
     assert_eq!(
         text(&with_lang),
         ["▎ rust", "▎ fn main() {", "▎", "▎     let x = 1;", "▎ }"]
     );
-    assert_eq!(with_lang[0].spans[0].style, theme.separator);
-    assert_eq!(with_lang[0].spans[1].style, theme.dim);
-    assert_eq!(with_lang[1].spans[0].style, theme.separator);
+    assert_eq!(shown(&with_lang[0], 0), theme.separator);
+    assert_eq!(shown(&with_lang[0], 1), theme.dim);
+    assert_eq!(shown(&with_lang[1], 0), theme.separator);
 
     let plain = tiechui_tui::markdown::render("```\nplain line\n```", 80, &theme);
     assert_eq!(text(&plain), ["▎ plain line"]);
-    assert_eq!(plain[0].spans[0].style, theme.separator);
+    assert_eq!(shown(&plain[0], 0), theme.separator);
 
     let wrapped = tiechui_tui::markdown::render("```txt\nabcdefghijklmnop\n```", 10, &theme);
     assert_eq!(text(&wrapped), ["▎ txt", "▎ abcdefgh", "▎ ijklmnop"]);
-    assert!(
-        wrapped
-            .iter()
-            .all(|line| line.spans[0].style == theme.separator)
-    );
+    assert!(wrapped.iter().all(|line| shown(line, 0) == theme.separator));
 }
 
 #[test]
