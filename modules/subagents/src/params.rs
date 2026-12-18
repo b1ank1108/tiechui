@@ -4,7 +4,7 @@ use std::{
 };
 use tiechui_plugin_api::{
     model::ToolSpec,
-    protocol::{DEFAULT_RUNTIME, ThinkingLevel},
+    protocol::{DEFAULT_RUNTIME, RuntimeOptions, ThinkingLevel},
     serde_json::{self, Value, json},
     *,
 };
@@ -26,7 +26,12 @@ fn runtime_schema(available_runtimes: &[String]) -> Value {
     })
 }
 
-fn task_item_schema(thinking: &Value, runtime: &Value, allow_fork: bool) -> Value {
+fn task_item_schema(
+    thinking: &Value,
+    runtime: &Value,
+    runtime_options: &Value,
+    allow_fork: bool,
+) -> Value {
     let mut props = serde_json::Map::from_iter([
         ("agent".into(), json!({"type": "string"})),
         ("name".into(), json!({"type": "string"})),
@@ -36,6 +41,7 @@ fn task_item_schema(thinking: &Value, runtime: &Value, allow_fork: bool) -> Valu
         ("cwd".into(), json!({"type": "string"})),
         ("model".into(), json!({"type": "string"})),
         ("thinking".into(), thinking.clone()),
+        ("runtime_options".into(), runtime_options.clone()),
     ]);
     if allow_fork {
         props.insert("fork".into(), json!({"type": "boolean"}));
@@ -53,8 +59,9 @@ pub(crate) fn dispatch_spec(available_runtimes: &[String]) -> ToolSpec {
         "enum": ["off", "minimal", "low", "medium", "high", "xhigh", "max", "inherit"]
     });
     let runtime = runtime_schema(available_runtimes);
-    let parallel_task = task_item_schema(&thinking, &runtime, true);
-    let chain_task = task_item_schema(&thinking, &runtime, false);
+    let runtime_options = RuntimeOptions::tool_schema();
+    let parallel_task = task_item_schema(&thinking, &runtime, &runtime_options, true);
+    let chain_task = task_item_schema(&thinking, &runtime, &runtime_options, false);
     let runtime_note = if available_runtimes.is_empty() {
         String::new()
     } else {
@@ -80,6 +87,7 @@ pub(crate) fn dispatch_spec(available_runtimes: &[String]) -> ToolSpec {
                 "cwd": {"type": "string"},
                 "model": {"type": "string"},
                 "thinking": thinking,
+                "runtime_options": runtime_options,
                 "tasks": {"type": "array", "items": parallel_task},
                 "chain": {"type": "array", "items": chain_task},
                 "agentScope": {"type": "string", "enum": ["user", "project", "both"], "default": "user"}
@@ -202,6 +210,7 @@ pub(crate) struct RawTask {
     pub cwd: Option<String>,
     pub model: Option<String>,
     pub thinking: Option<String>,
+    pub runtime_options: Option<RuntimeOptions>,
 }
 
 pub(crate) struct ValidatedTask {
@@ -214,6 +223,7 @@ pub(crate) struct ValidatedTask {
     pub cwd: Option<String>,
     pub model: Option<String>,
     pub thinking: Option<ChildThinking>,
+    pub runtime_options: Option<RuntimeOptions>,
 }
 
 #[derive(Clone)]
@@ -231,6 +241,7 @@ pub(crate) struct PreparedTask {
     pub resolved_cwd: Option<PathBuf>,
     pub model: Option<String>,
     pub thinking: Option<ThinkingLevel>,
+    pub runtime_options: Option<RuntimeOptions>,
     pub silent_notify: bool,
 }
 
@@ -277,7 +288,15 @@ fn parse_mode(value: &Value) -> Result<(DispatchMode, Option<bool>, Vec<RawTask>
     let top_bg = parse_top_background(value)?;
     reject_chain_fork_flag(value)?;
     let single = [
-        "task", "agent", "name", "runtime", "fork", "cwd", "model", "thinking",
+        "task",
+        "agent",
+        "name",
+        "runtime",
+        "fork",
+        "cwd",
+        "model",
+        "thinking",
+        "runtime_options",
     ]
     .into_iter()
     .any(|key| has_value(value, key));
@@ -350,6 +369,11 @@ fn validate_fork_exclusions(raw: &RawTask) -> Result<bool, ToolError> {
             "`fork: true` cannot be combined with `thinking`".into(),
         ));
     }
+    if raw.runtime_options.is_some() {
+        return Err(ToolError(
+            "`fork: true` cannot be combined with `runtime_options`".into(),
+        ));
+    }
     Ok(true)
 }
 
@@ -392,6 +416,7 @@ fn validate_raw_task(raw: RawTask) -> Result<ValidatedTask, ToolError> {
         cwd: raw.cwd,
         model: raw.model,
         thinking,
+        runtime_options: raw.runtime_options,
     })
 }
 
@@ -515,6 +540,7 @@ fn prepare_task(
             resolved_cwd: None,
             model: None,
             thinking: None,
+            runtime_options: None,
             silent_notify: false,
         });
     }
@@ -531,7 +557,17 @@ fn prepare_task(
     let agent_runtime = custom_agent.as_ref().and_then(|def| def.runtime.as_deref());
     let runtime = resolve_runtime(task.runtime.as_deref(), agent_runtime);
     let model = resolve_model(task.model.as_deref(), agent_model);
-    let thinking = resolve_thinking(task.thinking, agent_thinking);
+    let thinking = if runtime.is_some() {
+        if task.thinking.is_some() {
+            return Err(ToolError("external agents use runtime_options".into()));
+        }
+        None
+    } else {
+        if task.runtime_options.is_some() {
+            return Err(ToolError("native agents use thinking".into()));
+        }
+        resolve_thinking(task.thinking, agent_thinking)
+    };
     let background = resolve_background(task.background, top_bg, agent_bg);
     if runtime.is_none()
         && let Some(m) = model.as_deref()
@@ -552,6 +588,7 @@ fn prepare_task(
         resolved_cwd: None,
         model,
         thinking,
+        runtime_options: task.runtime_options,
         silent_notify: false,
     })
 }

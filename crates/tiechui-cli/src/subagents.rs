@@ -441,7 +441,7 @@ impl ExternalRuntimes for ExternalChildren {
         config.record_snapshots = false;
         if !request.resumed {
             config.model = request.model.clone();
-            config.thinking = request.thinking;
+            config.runtime_options = request.runtime_options;
         }
         let session_shutdown = CancellationToken::new();
         let opened = tokio::select! {

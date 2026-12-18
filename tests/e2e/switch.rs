@@ -72,6 +72,8 @@ fn codex_listings() -> Vec<Value> {
         })),
         expect(json!({"method": "skills/list"})),
         codex_answer(json!({"data": []})),
+        expect(json!({"method":"thread/goal/get","params":{"threadId":CODEX_THREAD}})),
+        codex_answer(json!({"goal":null})),
     ]
 }
 

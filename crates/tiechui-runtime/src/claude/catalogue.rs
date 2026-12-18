@@ -5,9 +5,10 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use tiechui_protocol::{CommandInfo, CommandKind, InputContent, ModelInfo, ThinkingLevel};
+use tiechui_protocol::{
+    CommandInfo, CommandKind, InputContent, ModelInfo, RuntimeModelOptions, RuntimeOption,
+};
 
-use super::items;
 use super::wire;
 
 /// Kept across the processes of one session: each answers `initialize` with it again.
@@ -23,6 +24,7 @@ impl SharedCatalogue {
 #[derive(Default)]
 pub struct Catalogue {
     models: Vec<wire::Model>,
+    pub ultracode_available: bool,
     commands: Vec<wire::Command>,
     loaded_skills: BTreeSet<String>,
     skill_roots: Vec<PathBuf>,
@@ -34,10 +36,21 @@ impl Catalogue {
         self.skill_roots = roots;
     }
 
-    pub fn initialized(&mut self, listed: wire::Initialized) -> (Vec<ModelInfo>, Vec<CommandInfo>) {
+    pub fn initialized(&mut self, listed: wire::Initialized) -> Vec<CommandInfo> {
         self.models = listed.models;
-        let models = self.models.iter().map(model_info).collect();
-        (models, self.set_commands(listed.commands))
+        self.ultracode_available = false;
+        self.set_commands(listed.commands)
+    }
+
+    pub fn has_ultracode_candidate(&self) -> bool {
+        self.models.iter().any(wire::Model::supports_ultracode)
+    }
+
+    pub fn models(&self) -> Vec<ModelInfo> {
+        self.models
+            .iter()
+            .map(|model| model_info(model, self.ultracode_available))
+            .collect()
     }
 
     pub fn set_commands(&mut self, commands: Vec<wire::Command>) -> Vec<CommandInfo> {
@@ -90,7 +103,7 @@ impl Catalogue {
     }
 
     /// Claude accepts a model by its alias or by the model the alias resolves to.
-    pub fn model(&self, name: &str) -> Option<ModelInfo> {
+    pub fn find_model(&self, name: &str) -> Option<&wire::Model> {
         self.models
             .iter()
             .find(|model| model.value == name)
@@ -99,7 +112,11 @@ impl Catalogue {
                     .iter()
                     .find(|model| model.resolved_model == name)
             })
-            .map(model_info)
+    }
+
+    pub fn model(&self, name: &str) -> Option<ModelInfo> {
+        self.find_model(name)
+            .map(|model| model_info(model, self.ultracode_available))
     }
 
     pub fn offers(&self, name: &str) -> bool {
@@ -204,23 +221,40 @@ fn mentioned<'a>(text: &str, names: impl Iterator<Item = &'a str>) -> Option<&'a
         .max_by_key(|name| name.len())
 }
 
-/// `off` comes first although Claude reports `supportsThinkingOff: false` for every model: a zero
-/// thinking-token cap turns thinking off for any of them. Effort levels tiechui has no name for
-/// are left out.
-fn model_info(model: &wire::Model) -> ModelInfo {
-    let mut levels = vec![ThinkingLevel::Off];
-    levels.extend(
-        model
-            .supported_effort_levels
-            .iter()
-            .filter_map(|effort| items::effort_level(effort)),
-    );
+fn model_info(model: &wire::Model, ultracode_available: bool) -> ModelInfo {
+    let mut efforts: Vec<_> = model
+        .supported_effort_levels
+        .iter()
+        .filter(|id| model.supports_effort && !id.trim().is_empty() && *id != "ultracode")
+        .map(|id| RuntimeOption::new(id))
+        .collect();
+    // Claude 2.1.322 defaults to high. A zero token cap is reversible even on models
+    // that report supportsThinkingOff: false.
+    let default_effort = ["high", "medium", "low"]
+        .into_iter()
+        .find(|id| crate::options::listed(&efforts, id))
+        .map(str::to_owned);
+    if !efforts.is_empty() && !crate::options::listed(&efforts, "off") {
+        efforts.insert(0, RuntimeOption::new("off"));
+    }
+    if ultracode_available && model.supports_ultracode() {
+        efforts.push(RuntimeOption {
+            value: "ultracode".into(),
+            label: "Ultracode".into(),
+            description: None,
+        });
+    }
     ModelInfo {
         provider: "claude".into(),
         id: model.value.clone(),
         context_window: 0,
         reasoning: model.supports_effort,
-        thinking_levels: levels,
+        thinking_levels: Vec::new(),
+        runtime_options: Some(Box::new(RuntimeModelOptions {
+            efforts,
+            default_effort,
+            ..RuntimeModelOptions::default()
+        })),
     }
 }
 
@@ -350,16 +384,15 @@ mod tests {
     }
 
     #[test]
-    fn effort_levels_map_by_name_after_off() {
+    fn listed_efforts_keep_unknown_values_after_the_off_control() {
         let model = wire::Model {
             value: "m".into(),
             supports_effort: true,
             supported_effort_levels: vec!["low".into(), "turbo".into(), "max".into()],
             ..wire::Model::default()
         };
-        assert_eq!(
-            model_info(&model).thinking_levels,
-            [ThinkingLevel::Off, ThinkingLevel::Low, ThinkingLevel::Max]
-        );
+        let options = model_info(&model, false).runtime_options.unwrap();
+        let values: Vec<_> = options.efforts.iter().map(|e| e.value.as_str()).collect();
+        assert_eq!(values, ["off", "low", "turbo", "max"]);
     }
 }

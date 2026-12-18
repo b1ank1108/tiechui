@@ -19,6 +19,15 @@ runtime. See the [root README](../../README.md) for configuration and usage.
 `tiechui.github.ci_result` 报告通过、失败或取消。每个运行的每次尝试只
 记录一次。重开会话时恢复原提交和结果，补查断开期间的重跑。
 
+## 外部会话选项
+
+`chui app-server` 在 `runtimes/list` 中用 `capabilities.runtime_options` 标明驱动
+是否支持调整执行选项。打开会话后从当前模型的 `runtime_options` 读取可选值。
+例如用 `session/submit` 提交 `{"kind":"set_runtime_options","options":{"effort":"high"}}`
+只更新执行模式。等 `session_updated` 确认当前值，拒绝原因由 `error` 返回。
+Bot 的外部默认值同样使用 `runtime_options`，工作树派发接受 `--effort` 和
+`--service-tier`。原生会话使用 `thinking` 与 `set_thinking`。
+
 ## Windows MSVC stack
 
 `build.rs` reserves 8 MiB for each CLI binary's main-thread stack with

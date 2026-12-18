@@ -14,6 +14,7 @@ fn model(id: &str) -> ModelInfo {
         id: id.into(),
         context_window: 10000,
         reasoning: true,
+        runtime_options: None,
         thinking_levels: vec![ThinkingLevel::Off, ThinkingLevel::High],
     }
 }

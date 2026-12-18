@@ -1,12 +1,12 @@
 //! Codex items and decisions in the shapes the session protocol and its clients know: the
 //! native bash output text, the `write` and `edit` tool arguments the desktop renders, usage per
-//! model request, the permission modes as Codex policy, reasoning efforts as thinking levels, and
+//! model request, the permission modes as Codex policy, per-model runtime options, and
 //! skills as `/` menu entries.
 
 use serde_json::{Value, json};
 use tiechui_protocol::{
-    ApprovalDecision, CommandInfo, CommandKind, ModelInfo, Question, QuestionOption, ThinkingLevel,
-    TokenUsage,
+    ApprovalDecision, CommandInfo, CommandKind, ModelInfo, Question, QuestionOption,
+    RuntimeModelOptions, RuntimeOption, TokenUsage,
 };
 
 use super::wire::{
@@ -297,51 +297,47 @@ impl Policy {
     }
 }
 
-/// A Codex reasoning effort as a thinking level. `none` and `ultra` have no level, and no
-/// effort is `off`: Codex cannot turn reasoning off.
-pub fn effort_level(effort: &str) -> Option<ThinkingLevel> {
-    Some(match effort {
-        "minimal" => ThinkingLevel::Minimal,
-        "low" => ThinkingLevel::Low,
-        "medium" => ThinkingLevel::Medium,
-        "high" => ThinkingLevel::High,
-        "xhigh" => ThinkingLevel::Xhigh,
-        "max" => ThinkingLevel::Max,
-        _ => return None,
-    })
-}
-
-pub fn level_effort(level: ThinkingLevel) -> Option<&'static str> {
-    Some(match level {
-        ThinkingLevel::Off => return None,
-        ThinkingLevel::Minimal => "minimal",
-        ThinkingLevel::Low => "low",
-        ThinkingLevel::Medium => "medium",
-        ThinkingLevel::High => "high",
-        ThinkingLevel::Xhigh => "xhigh",
-        ThinkingLevel::Max => "max",
-    })
-}
-
 pub fn model_info(model: &Model) -> ModelInfo {
+    let choice = |value: &str, label: &Option<String>, description: &Option<String>| {
+        (!value.trim().is_empty()).then(|| RuntimeOption {
+            value: value.into(),
+            label: label
+                .as_deref()
+                .filter(|name| !name.is_empty())
+                .unwrap_or(value)
+                .into(),
+            description: description.clone(),
+        })
+    };
+    let efforts: Vec<_> = model
+        .supported_reasoning_efforts
+        .iter()
+        .filter_map(|item| choice(&item.reasoning_effort, &item.label, &item.description))
+        .collect();
+    let service_tiers: Vec<_> = model
+        .service_tiers
+        .iter()
+        .filter_map(|tier| choice(&tier.id, &tier.name, &tier.description))
+        .collect();
+    let default = |value: &Option<String>, options: &[RuntimeOption]| {
+        value
+            .as_ref()
+            .filter(|id| crate::options::listed(options, id))
+            .cloned()
+    };
     ModelInfo {
         provider: "codex".into(),
         id: model.id.clone(),
         context_window: 0,
         reasoning: true,
-        thinking_levels: model
-            .supported_reasoning_efforts
-            .iter()
-            .filter_map(|option| effort_level(&option.reasoning_effort))
-            .collect(),
+        thinking_levels: Vec::new(),
+        runtime_options: Some(Box::new(RuntimeModelOptions {
+            default_effort: default(&model.default_reasoning_effort, &efforts),
+            default_service_tier: default(&model.default_service_tier, &service_tiers),
+            efforts,
+            service_tiers,
+        })),
     }
-}
-
-pub fn supports(model: &Model, effort: &str) -> bool {
-    model
-        .supported_reasoning_efforts
-        .iter()
-        .any(|option| option.reasoning_effort == effort)
 }
 
 /// The enabled skills as `/` menu entries, each name once. The description falls back to the
@@ -689,7 +685,7 @@ mod tests {
     }
 
     #[test]
-    fn efforts_map_onto_thinking_levels_by_name_and_ultra_has_none() {
+    fn codex_efforts_are_separate_from_native_thinking_levels() {
         let model: Model = serde_json::from_value(json!({
             "id": "m", "model": "m", "defaultReasoningEffort": "low",
             "supportedReasoningEfforts": [{"reasoningEffort": "none"},
@@ -697,20 +693,12 @@ mod tests {
                 {"reasoningEffort": "max"}, {"reasoningEffort": "ultra"}]}))
         .unwrap();
         let info = model_info(&model);
-        assert_eq!(
-            info.thinking_levels,
-            [
-                ThinkingLevel::Minimal,
-                ThinkingLevel::Xhigh,
-                ThinkingLevel::Max
-            ]
-        );
+        assert!(info.thinking_levels.is_empty());
         assert!(info.reasoning);
-        assert!(supports(&model, "ultra") && !supports(&model, "low"));
-        for level in info.thinking_levels {
-            assert_eq!(effort_level(level_effort(level).unwrap()), Some(level));
-        }
-        assert_eq!(level_effort(ThinkingLevel::Off), None);
+        let options = info.runtime_options.unwrap();
+        let efforts: Vec<_> = options.efforts.iter().map(|e| e.value.as_str()).collect();
+        assert_eq!(efforts, ["none", "minimal", "xhigh", "max", "ultra"]);
+        assert_eq!(options.default_effort, None);
     }
 
     #[test]

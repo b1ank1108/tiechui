@@ -145,9 +145,11 @@ impl ChildRunner for Runner {
                 id: model_id.into(),
                 context_window: 32000,
                 reasoning: false,
+                runtime_options: None,
                 thinking_levels: vec![ThinkingLevel::Off],
             },
-            thinking: ThinkingLevel::Off,
+            thinking: Some(ThinkingLevel::Off),
+            runtime_options: None,
             context: None,
             total: TokenUsage::default(),
         }));

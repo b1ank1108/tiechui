@@ -205,13 +205,23 @@ pub fn render_hot_sync_fragment(
     if changed_settings {
         changes.push("settings");
         let model = bot.model.as_deref().unwrap_or("跟随主机默认");
-        let thinking = bot
-            .thinking
-            .map(|t| format!("{t:?}").to_lowercase())
-            .unwrap_or_else(|| "跟随主机默认".into());
+        let options = match &bot.runtime_options {
+            Some(options) => format!(
+                "执行模式 `{}`、速度 `{}`",
+                options.effort.as_deref().unwrap_or("跟随模型默认"),
+                options.service_tier.as_deref().unwrap_or("跟随模型默认"),
+            ),
+            None => {
+                let level = bot
+                    .thinking
+                    .map(|t| format!("{t:?}").to_lowercase())
+                    .unwrap_or_else(|| "跟随主机默认".into());
+                format!("思考档 `{level}`")
+            }
+        };
         let mode = bot.permission_mode.as_deref().unwrap_or("跟随主机默认");
         sections.push(format!(
-            "- 最新 Bot 设置：名称「{}」、Runtime `{}`、默认模型 `{model}`、思考档 `{thinking}`、权限档 `{mode}`。",
+            "- 最新 Bot 设置：名称「{}」、Runtime `{}`、默认模型 `{model}`、{options}、权限档 `{mode}`。",
             bot.name, bot.runtime
         ));
     }
@@ -317,6 +327,7 @@ impl BotRegistry {
                 runtime,
                 model,
                 thinking: params.thinking,
+                runtime_options: params.runtime_options.clone(),
                 permission_mode,
                 paused: false,
                 first_run: true,
@@ -590,16 +601,22 @@ fn apply_bot_runtime_and_model(bot: &mut BotRecord, defaults: &BotSessionDefault
     if let Some(rt) = &defaults.runtime {
         bot.runtime = normalize_runtime(Some(rt));
     }
-    match &defaults.model {
-        Some(model) => bot.model = clean_opt_str(model.as_deref()),
-        None if bot.runtime != prev_runtime => bot.model = None,
-        None => {}
+    if bot.runtime != prev_runtime {
+        bot.model = None;
+        bot.thinking = None;
+        bot.runtime_options = None;
+    }
+    if let Some(model) = &defaults.model {
+        bot.model = clean_opt_str(model.as_deref());
     }
 }
 
 fn apply_bot_session_fields(bot: &mut BotRecord, params: &BotUpdateParams) -> BotResult<()> {
     if let Some(thinking) = &params.defaults.thinking {
         bot.thinking = *thinking;
+    }
+    if let Some(options) = &params.defaults.runtime_options {
+        bot.runtime_options = options.clone();
     }
     if let Some(mode) = &params.defaults.permission_mode {
         bot.permission_mode = validate_opt_mode(mode.as_deref())?;

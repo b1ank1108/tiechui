@@ -1,0 +1,26 @@
+# 外部 Agent Runtime
+
+驱动通过 `Started` 返回当前模型和线程选项，通过 `BackendEvent::Models` 发布模型
+目录。执行模式和速度沿用运行时原始值。会话在调用 `Backend::set_runtime_options`
+前校验整次提交，在活动分支用 `runtime.options` 记录显式偏好。
+
+重开时只恢复当前 runtime 的选择。某个值不再可用时优先采用线程报告的可用值，
+其次用模型默认值。切换模型时保留显式偏好，以便切回原模型后恢复。
+
+Codex 每次 `turn/start` 用 `effort` 和 `serviceTier` 发送当前模型支持的选择。
+请求被拒或根线程的 `thread/settings/updated` 回报不同的值时，会话按本轮输入的
+`submission_id` 发出 `Error` 和更正后的 `SessionUpdated`，回合记为失败。
+恢复上次接受的选项时，保留发送后用户另选的值。
+
+Codex 线程能响应 `thread/goal/get` 时，`goal` 命令可查询、设置、暂停、恢复和清除目标。
+命令回执和根线程通知按收帧顺序更新 `tiechui.goal.view`。原生目标由 chui 独立恢复。
+根回合的 `tiechui.runtime.activity` 区分运行、等待与空闲。等待 `sleep`、审批或回答时，
+仍可向该回合发送引导和中断，Codex 自行开始的根回合也遵循这条规则。
+
+Claude 在握手结束后通过控制请求应用选项。模型声明 `supportsEffort` 和 `xhigh`，
+会话的 `get_settings` 也确认可用时，目录才提供 `ultracode`。驱动用 `xhigh` 和
+`ultracode` 开关设置模式，离开时显式关闭。会话按 `applied` 的回执更新选中值，
+包括重启后还原的结果。agy 的执行档位由模型 ID 表达。
+
+Codex、Claude 和 ACP 对同一待答请求只登记一次。agy 的子代理结果可以在根回合
+结束后到达，结果与状态跟随原始调用 ID，客户端按 `agent_id` 取最新状态。

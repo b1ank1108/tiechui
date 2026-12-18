@@ -444,6 +444,132 @@ async fn permission_modes_map_to_acp_and_yolo_restarts_process_and_resumes_witho
 }
 
 #[tokio::test]
+async fn agy_ask_question_keeps_each_answer_with_its_request_and_reopens_without_cards() {
+    let fixture = AgyFixture::new();
+    let form = |key: &str, title: &str| {
+        json!({
+            "mode":"form","message":"Choose one","toolCallId":"ask-1",
+            "requestedSchema":{"type":"object","properties":{key:{
+                "title":title,"type":"string","oneOf":[
+                    {"const":"one","title":"Alpha"},{"const":"two","title":"Beta"}
+                ]
+            }}}
+        })
+    };
+    let first = json!({"rawFrame":{"jsonrpc":"2.0","id":"first","method":"elicitation/create",
+        "params":form("source","Source")}});
+    fixture.write_scenario(&json!({"turns":[{"steps":[
+        {"notify":{"params":{"update":{"sessionUpdate":"tool_call","toolCallId":"ask-1",
+            "name":"ask_question","kind":"other","status":"in_progress"}}}},
+        first, first, {"elicitation":form("target","Target")},
+        {"notify":{"params":{"update":{"sessionUpdate":"tool_call_update","toolCallId":"ask-1",
+            "status":"completed","rawOutput":"answered"}}}}
+    ]}]}));
+    let mut client = fixture.client();
+    let opened = snapshot(
+        client
+            .ok("session/open", json!({"runtime":"agy","cwd":fixture.cwd}))
+            .await,
+    );
+    let thread = &opened.thread_id.0;
+    submit_text(&mut client, thread, "ask").await;
+    let events = client
+        .until(|e| {
+            matches!(e, EventKind::ApprovalRequested {
+                request: ApprovalRequest::Questions { questions }, ..
+            } if questions[0].header == "Target")
+        })
+        .await;
+    let cards: Vec<_> = events
+        .iter()
+        .filter_map(|event| match &event.event.event {
+            EventKind::ApprovalRequested {
+                approval_id,
+                request: ApprovalRequest::Questions { questions },
+                ..
+            } => Some((approval_id.0.clone(), questions[0].header.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        cards,
+        [
+            ("acp-first".to_owned(), "Source".to_owned()),
+            ("acp-srv-1".to_owned(), "Target".to_owned())
+        ]
+    );
+    for ((id, _), answer) in cards.into_iter().zip(["Alpha", "Beta"]) {
+        for decision in [
+            json!({"kind":"accept","content":{"answers":{"q1":{"answers":[answer]}}}}),
+            json!({"kind":"cancel"}),
+        ] {
+            client
+                .ok(
+                    "session/submit",
+                    json!({"thread_id":thread, "op":{
+                        "kind":"approval_response","approval_id":id,"decision":decision
+                    }}),
+                )
+                .await;
+        }
+    }
+    let done = client
+        .until(|e| matches!(e, EventKind::TurnCompleted { .. }))
+        .await;
+    assert_eq!(
+        done.iter()
+            .filter(|e| matches!(e.event.event, EventKind::ApprovalResolved { .. }))
+            .count(),
+        2
+    );
+    client
+        .ok("session/close", json!({"thread_id":thread}))
+        .await;
+    let reopened = snapshot(client.ok("session/open", json!({"path":opened.path})).await);
+    assert!(
+        !reopened
+            .events
+            .iter()
+            .any(|e| matches!(e.event, EventKind::ApprovalRequested { .. }))
+    );
+    let turns = turns_from_snapshot(&reopened);
+    assert_eq!(turns.len(), 1);
+    assert_eq!(
+        turns[0]
+            .items
+            .iter()
+            .filter(
+                |item| matches!(item, Item::Known(KnownItem::ToolCall { id, name, .. })
+                if id.0 == "ask-1" && name == "ask_question")
+            )
+            .count(),
+        1
+    );
+    let answers: Vec<_> = fixture
+        .logs()
+        .into_iter()
+        .filter_map(|entry| {
+            let msg = &entry["msg"];
+            msg.get("result")
+                .map(|result| (msg["id"].clone(), result.clone()))
+        })
+        .collect();
+    assert_eq!(
+        answers,
+        [
+            (
+                json!("first"),
+                json!({"action":"accept","content":{"source":"one"}})
+            ),
+            (
+                json!("srv-1"),
+                json!({"action":"accept","content":{"target":"two"}})
+            ),
+        ]
+    );
+}
+
+#[tokio::test]
 async fn interaction_permissions_and_form_elicitations_become_question_cards_and_return_answers() {
     let fixture = AgyFixture::new();
     fixture.write_scenario(&json!({
@@ -973,6 +1099,163 @@ async fn models_fallback_set_model_and_config_update_preserve_native_config() {
         "a declared native provider wins over a runtime id"
     );
     let _ = client.finish().await;
+}
+
+#[tokio::test]
+async fn an_agy_subagent_completion_without_output_still_accepts_its_late_body() {
+    let fixture = AgyFixture::new();
+    let update = |fields: serde_json::Value| {
+        let mut frame = json!({"sessionUpdate":"tool_call_update","toolCallId":"reader"});
+        frame
+            .as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        json!({"notify":{"params":{"update":frame}}})
+    };
+    let result =
+        update(json!({"content":[{"type":"content","content":{"type":"text","text":"found it"}}]}));
+    fixture.write_scenario(&json!({"turns":[{
+        "steps":[
+            update(json!({"sessionUpdate":"tool_call","name":"invoke_subagent","kind":"other",
+                "rawInput":{"Role":"Reader","Prompt":"Inspect"},"status":"in_progress"})),
+            update(json!({"status":"completed"}))
+        ],
+        "afterEndTurn":[update(json!({"status":"completed"})),result,result,{"notify":{"params":{"update":{
+            "sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Finished."}
+        }}}}]
+    }]}));
+    let mut client = fixture.client();
+    let opened = snapshot(
+        client
+            .ok("session/open", json!({"cwd":fixture.cwd,"runtime":"agy"}))
+            .await,
+    );
+    let thread = &opened.thread_id.0;
+    submit_text(&mut client, thread, "inspect").await;
+    let mut completions = Vec::new();
+    for _ in 0..2 {
+        let events = client
+            .until(|e| matches!(e, EventKind::TurnCompleted { .. }))
+            .await;
+        completions.extend(events.iter().filter_map(|event| {
+            let EventKind::ItemCompleted { item, .. } = &event.event.event else {
+                return None;
+            };
+            let status = SubagentStatus::from_item(item)?;
+            (status.state == SubagentState::Completed).then_some(status.message)
+        }));
+    }
+    assert_eq!(completions, [None, Some("found it".to_owned())]);
+    client
+        .ok("session/close", json!({"thread_id":thread}))
+        .await;
+    let reopened = snapshot(client.ok("session/open", json!({"path":opened.path})).await);
+    let turns = turns_from_snapshot(&reopened);
+    let statuses: Vec<_> = turns
+        .iter()
+        .flat_map(|turn| &turn.items)
+        .filter_map(SubagentStatus::from_item)
+        .filter_map(|status| status.message)
+        .collect();
+    assert_eq!(statuses, ["found it"]);
+    let results: Vec<_> = turns
+        .iter()
+        .flat_map(|turn| &turn.items)
+        .filter_map(|item| match item {
+            Item::Known(KnownItem::ToolResult {
+                call_id, output, ..
+            }) if call_id.0 == "reader" => Some(&output["content"][0]["text"]),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results, [&json!("found it")]);
+}
+
+#[tokio::test]
+async fn agy_late_subagent_result_completes_the_original_call_once_live_and_on_reopen() {
+    let fixture = AgyFixture::new();
+    let late = json!({"notify":{"params":{"update":{
+        "sessionUpdate":"tool_call_update","toolCallId":"sub-late",
+        "status":"completed","rawOutput":{"output":"42"}
+    }}}});
+    fixture.write_scenario(&json!({"turns":[{
+        "steps":[{"notify":{"params":{"update":{
+            "sessionUpdate":"tool_call","name":"invoke_subagent","toolCallId":"sub-late",
+            "kind":"other","status":"in_progress","rawInput":{"Prompt":"Read the version","Role":"Reader"}
+        }}}}],
+        "afterEndTurn":[late,late]
+    }]}));
+    let mut client = fixture.client();
+    let opened = snapshot(
+        client
+            .ok("session/open", json!({"cwd":fixture.cwd,"runtime":"agy"}))
+            .await,
+    );
+    let thread = &opened.thread_id.0;
+    submit_text(&mut client, thread, "read").await;
+    let mut events = client
+        .until(|e| matches!(e, EventKind::TurnCompleted { .. }))
+        .await;
+    events.extend(
+        client
+            .until(|e| matches!(e, EventKind::TurnCompleted { .. }))
+            .await,
+    );
+    let live = snapshot(
+        client
+            .ok("session/snapshot", json!({"thread_id":thread}))
+            .await,
+    );
+    client
+        .ok("session/close", json!({"thread_id":thread}))
+        .await;
+    let reopened = snapshot(client.ok("session/open", json!({"path":opened.path})).await);
+    for snap in [live, reopened] {
+        let turns = turns_from_snapshot(&snap);
+        assert_eq!(turns.len(), 2, "{turns:?}");
+        let marker = DerivedTurnMarker::from_item(&turns[1].items[0]).unwrap();
+        assert_eq!(marker.derived_from, turns[0].id);
+        let items = || turns.iter().flat_map(|turn| &turn.items);
+        let calls: Vec<_> = items()
+            .filter_map(|item| match item {
+                Item::Known(KnownItem::ToolCall { id, name, .. }) => {
+                    Some((id.0.as_str(), name.as_str()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(calls, [("sub-late", "invoke_subagent")]);
+        let results: Vec<_> = items()
+            .filter_map(|item| match item {
+                Item::Known(KnownItem::ToolResult {
+                    call_id, output, ..
+                }) => Some((call_id.0.as_str(), &output["content"][0]["text"])),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(results, [("sub-late", &json!("42"))]);
+        let states: Vec<_> = items().filter_map(SubagentStatus::from_item).collect();
+        assert_eq!(states.len(), 2);
+        assert_eq!(states[0].state, SubagentState::Running);
+        assert_eq!(states[1].state, SubagentState::Completed);
+        assert_eq!(states[1].message.as_deref(), Some("42"));
+        assert!(states.iter().all(|s| s.agent_id == "sub-late"
+            && s.parent_call_id.0 == "sub-late"
+            && s.name.as_deref() == Some("Reader")));
+    }
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(
+                &e.event.event,
+                EventKind::ItemCompleted {
+                    item: Item::Known(KnownItem::ToolResult { .. }),
+                    ..
+                }
+            ))
+            .count(),
+        1
+    );
 }
 
 #[tokio::test]

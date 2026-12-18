@@ -13,8 +13,8 @@ use tiechui_model::ModelId;
 use tiechui_protocol::{
     ApprovalDecision, ApprovalId, ApprovalRequest, CommandInfo, DerivedReason, InputContent,
     InputDelivery, Item, ItemId, KnownItem, ModelInfo, Op, PERMISSION_MODE_EVENT, QueuedInput,
-    RuntimeCapabilities, RuntimeHandoff, SessionEpoch, SteeringMode, SubagentItem, SubagentState,
-    SubagentStatus, Submission, SubmissionId, ThinkingLevel, ThreadId, TokenUsage, TurnId,
+    RuntimeCapabilities, RuntimeHandoff, RuntimeOptions, SessionEpoch, SteeringMode, SubagentItem,
+    SubagentState, SubagentStatus, Submission, SubmissionId, ThreadId, TokenUsage, TurnId,
     TurnStatus,
 };
 use tiechui_session::{EntryKind, ModelRef, SessionStore};
@@ -28,7 +28,7 @@ use crate::backend::{
     Backend, BackendEvent, BackendItem, BuiltinMcpConfig, CommandAction, StartParams, Started,
     SteerOutcome, Steered, TurnStart,
 };
-use crate::history;
+use crate::{history, options};
 
 /// How long an interrupt may take to end the turn before the session ends it itself.
 pub const INTERRUPT_WINDOW: Duration = Duration::from_secs(10);
@@ -143,7 +143,7 @@ pub struct SessionConfig {
     pub open: Open,
     pub epoch: SessionEpoch,
     pub model: Option<String>,
-    pub thinking: Option<ThinkingLevel>,
+    pub runtime_options: Option<RuntimeOptions>,
     /// `rules`, `auto` or `yolo`.
     pub mode: Option<String>,
     pub interrupt_window: Duration,
@@ -162,7 +162,7 @@ impl SessionConfig {
             open,
             epoch: SessionEpoch(0),
             model: None,
-            thinking: None,
+            runtime_options: None,
             mode: None,
             interrupt_window: crate::process::overridable(INTERRUPT_WINDOW, INTERRUPT_WINDOW_ENV),
             env_hook: None,
@@ -281,6 +281,31 @@ fn resolve_start_env(
     }
 }
 
+async fn configure_options(
+    backend: &mut dyn Backend,
+    started: &mut Started,
+    stored: &RuntimeOptions,
+    patch: Option<&RuntimeOptions>,
+) -> Result<RuntimeOptions, String> {
+    let mut requested = if let Some(patch) = patch {
+        options::validate(&started.model, patch)?;
+        stored.with_patch(patch)
+    } else {
+        stored.clone()
+    };
+    let effective = options::resolve(&started.model, &requested, Some(&started.runtime_options));
+    started.runtime_options = if !requested.is_empty() && !effective.is_empty() {
+        let applied = backend.set_runtime_options(&effective).await?;
+        if applied != effective {
+            requested = applied.clone();
+        }
+        applied
+    } else {
+        effective
+    };
+    Ok(requested)
+}
+
 /// Opens or creates the session file, starts the backend's thread (resuming the one the file
 /// names) and runs the session until `shutdown` is cancelled, its submissions close or the
 /// backend goes away.
@@ -305,9 +330,7 @@ pub async fn open_session(
         .filter(|m| !m.is_empty())
         .map(str::to_owned)
         .or_else(|| history::stored_model(&store, runtime));
-    let requested_thinking = config
-        .thinking
-        .or_else(|| history::stored_thinking(&store, runtime));
+    let stored_options = history::stored_options(&store, runtime).unwrap_or_default();
     let stored_mode = tiechui_session::stored_permission_mode(&store);
     let explicit_mode = config
         .mode
@@ -321,11 +344,10 @@ pub async fn open_session(
         Some(hook) => hook.resolve(&id, &cwd)?,
         None => None,
     };
-    let (started, backend_events) = match backend
+    let (mut started, backend_events) = match backend
         .start(StartParams {
             cwd: cwd.clone(),
             model: requested_model.clone(),
-            thinking: requested_thinking,
             mode: requested_mode.map(str::to_owned),
             resume: resume.clone(),
             env,
@@ -339,6 +361,27 @@ pub async fn open_session(
             return Err(error);
         }
     };
+    let thread_options = started.runtime_options.clone();
+    let requested_options = match configure_options(
+        &mut *backend,
+        &mut started,
+        &stored_options,
+        config.runtime_options.as_ref(),
+    )
+    .await
+    {
+        Ok(options) => options,
+        Err(error) => {
+            backend.shutdown().await;
+            return Err(error);
+        }
+    };
+    if let Some(patch) = &config.runtime_options
+        && let Some(error) = options::rejection(runtime, patch, &started.runtime_options)
+    {
+        backend.shutdown().await;
+        return Err(error);
+    }
     let (events, receiver, state) = EventBus::new(EVENT_CAPACITY);
     let (submissions, ops) = mpsc::channel(64);
     let model_ref = ModelRef {
@@ -383,12 +426,16 @@ pub async fn open_session(
         runtime: runtime.to_owned(),
         capabilities,
         backend,
+        startup_events: backend_events.len(),
         backend_events,
         store: Some(store),
         path: path.clone(),
         mode: effective_mode,
         persist_initial_mode,
-        requested_thinking: requested_thinking.unwrap_or(started.thinking),
+        persist_initial_options: requested_options != stored_options,
+        requested_options,
+        accepted_options: options::matching_preferences(&stored_options, &thread_options),
+        thread_options,
         started,
         models: initial_models,
         commands: Vec::new(),
@@ -445,17 +492,20 @@ mod turn_state {
     use tiechui_core::EventBus;
     use tiechui_protocol::{
         ApprovalId, ApprovalRequest, CommandInfo, Event, EventKind, Item, ItemId, ModelInfo,
-        QueuedInput, SessionEpoch, SubmissionId, ThinkingLevel, Thread, ThreadId, TokenUsage, Turn,
-        TurnId, TurnStatus,
+        QueuedInput, RuntimeOptions, SessionEpoch, SubmissionId, Thread, ThreadId, TokenUsage,
+        Turn, TurnId, TurnStatus,
     };
     use tiechui_session::ModelRef;
 
-    use crate::history;
+    use crate::{TurnActivity, history};
+
+    const ACTIVITY: &str = "tiechui.runtime.activity";
 
     struct OpenTurn {
         turn: Turn,
         derived: bool,
         model_ref: ModelRef,
+        activity: Option<TurnActivity>,
     }
 
     pub(super) struct ClosingTurn {
@@ -512,8 +562,11 @@ mod turn_state {
             &self.thread
         }
 
-        pub(super) fn set_submission(&mut self, submission: Option<SubmissionId>) {
-            self.submission = submission;
+        pub(super) fn set_submission(
+            &mut self,
+            submission: Option<SubmissionId>,
+        ) -> Option<SubmissionId> {
+            std::mem::replace(&mut self.submission, submission)
         }
 
         pub(super) fn turn_id(&self) -> Option<TurnId> {
@@ -534,6 +587,12 @@ mod turn_state {
 
         pub(super) fn open_derived(&self) -> bool {
             self.turn.as_ref().is_some_and(|open| open.derived)
+        }
+
+        pub(super) fn accepts_input(&self) -> bool {
+            self.turn
+                .as_ref()
+                .is_some_and(|open| !open.derived || open.activity.is_some())
         }
 
         fn emit(&self, event: EventKind) {
@@ -561,7 +620,16 @@ mod turn_state {
                 turn,
                 derived,
                 model_ref,
+                activity: None,
             });
+        }
+
+        pub(super) fn activity(&mut self, activity: TurnActivity) {
+            if let Some(open) = &mut self.turn
+                && open.activity.replace(activity) != Some(activity)
+            {
+                self.emit_extension(ACTIVITY.into(), serde_json::json!(activity));
+            }
         }
 
         pub(super) fn start_item(&self, item: Item) {
@@ -601,6 +669,9 @@ mod turn_state {
             error: Option<String>,
         ) -> Option<ClosingTurn> {
             let open = self.turn.take()?;
+            if open.activity.is_some() {
+                self.emit_extension(ACTIVITY.into(), serde_json::json!({"state":"idle"}));
+            }
             let mut turn = open.turn;
             turn.status = status;
             turn.ended_at = Some(tiechui_session::now_ms());
@@ -669,16 +740,21 @@ mod turn_state {
             self.emit(EventKind::Extension { name, data });
         }
 
+        pub(super) fn emit_command_output(&self, name: String, text: String) {
+            self.emit(EventKind::CommandOutput { name, text });
+        }
+
         pub(super) fn emit_session_updated(
             &self,
             model: ModelInfo,
-            thinking: ThinkingLevel,
+            runtime_options: RuntimeOptions,
             context: Option<TokenUsage>,
             total: TokenUsage,
         ) {
             self.emit(EventKind::SessionUpdated {
                 model,
-                thinking,
+                thinking: None,
+                runtime_options: Some(runtime_options),
                 context,
                 total,
             });
@@ -766,6 +842,20 @@ struct StartingTurn {
     client_id: Option<String>,
     snapshot: tokio::task::JoinHandle<()>,
     queued_busy: Option<QueuedInput>,
+}
+
+struct PendingTurnStart {
+    id: u64,
+    turn_id: TurnId,
+    options: TurnOptions,
+}
+
+enum TurnOptions {
+    Sent {
+        effective: RuntimeOptions,
+        preferences: RuntimeOptions,
+    },
+    Rejected(String),
 }
 
 enum DriveStep {
@@ -870,12 +960,16 @@ struct Session {
     runtime: String,
     capabilities: RuntimeCapabilities,
     backend: Box<dyn Backend>,
+    startup_events: usize,
     backend_events: mpsc::Receiver<BackendEvent>,
     store: Option<SessionStore>,
     path: PathBuf,
     mode: String,
     persist_initial_mode: bool,
-    requested_thinking: ThinkingLevel,
+    requested_options: RuntimeOptions,
+    thread_options: RuntimeOptions,
+    accepted_options: RuntimeOptions,
+    persist_initial_options: bool,
     started: Started,
     models: Vec<ModelInfo>,
     commands: Vec<CommandInfo>,
@@ -892,7 +986,7 @@ struct Session {
     next_input_order: u64,
     follow_up: VecDeque<QueuedEntry>,
     starting_turn: Option<StartingTurn>,
-    pending_turn_start: Option<(u64, TurnId)>,
+    pending_turn_start: Option<PendingTurnStart>,
     pending_steers: VecDeque<PendingSteer>,
     approvals: Vec<(String, Option<TurnId>)>,
     active_subagents: HashSet<String>,
@@ -1010,10 +1104,6 @@ impl Session {
             .ok_or_else(|| "session store unavailable".into())
     }
 
-    fn model_info(&self) -> ModelInfo {
-        self.started.model.clone()
-    }
-
     fn sync_background_work(&self) {
         let busy = !self.active_subagents.is_empty() || self.backend.has_background_work();
         self.background_work.store(busy, Ordering::SeqCst);
@@ -1048,6 +1138,13 @@ impl Session {
             })
             .await?;
         }
+        if std::mem::take(&mut self.persist_initial_options) {
+            self.append(history::runtime_options_entry(
+                &self.runtime,
+                &self.requested_options,
+            ))
+            .await?;
+        }
         if std::mem::take(&mut self.persist_initial_mode)
             && let Some(entry) = tiechui_session::permission_mode_entry(&self.mode)
         {
@@ -1076,6 +1173,7 @@ impl Session {
         self.turns.emit_models_updated(self.models.clone());
         self.turns.emit_commands_updated(self.commands.clone());
         self.publish_queue();
+        self.publish_pending_events(self.startup_events).await?;
         if self.resume.is_some() && !self.started.resumed {
             self.turns.emit_error(format!(
                 "{} could not resume its thread; this session continues on a new one",
@@ -1083,6 +1181,15 @@ impl Session {
             ));
         }
         self.turns.emit_retry_available(false);
+        Ok(())
+    }
+
+    async fn publish_pending_events(&mut self, count: usize) -> Result<(), String> {
+        for _ in 0..count {
+            if let Ok(event) = self.backend_events.try_recv() {
+                self.handle_backend(event).await?;
+            }
+        }
         Ok(())
     }
 
@@ -1236,7 +1343,17 @@ impl Session {
                 self.in_flight_handoff = None;
             }
             Ok(TurnStart::Pending(id)) => {
-                self.pending_turn_start = Some((id, turn_id));
+                self.pending_turn_start = Some(PendingTurnStart {
+                    id,
+                    turn_id,
+                    options: TurnOptions::Sent {
+                        effective: self.started.runtime_options.clone(),
+                        preferences: options::matching_preferences(
+                            &self.requested_options,
+                            &self.started.runtime_options,
+                        ),
+                    },
+                });
                 self.pending_handoff = None;
                 self.in_flight_handoff = handoff;
             }
@@ -1387,10 +1504,11 @@ impl Session {
     }
 
     async fn handle_gated_op(&mut self, submission: Submission) -> Result<(), String> {
-        match submission.op.clone() {
-            Op::RunCommand { name, arguments } => {
-                self.run_command(submission, name, arguments).await
-            }
+        if let Op::RunCommand { name, arguments } = submission.op.clone() {
+            return self.run_command(submission, name, arguments).await;
+        }
+        let previous = self.turns.set_submission(Some(submission.id));
+        let result = match submission.op {
             Op::CommandInput { name, data } => {
                 if let Err(message) = self.backend.command_input(&name, data).await {
                     self.turns.emit_error(message);
@@ -1398,13 +1516,15 @@ impl Session {
                 Ok(())
             }
             Op::SetModel { provider, model } => self.set_model(&provider, &model).await,
-            Op::SetThinking { level } => self.set_thinking(level).await,
+            Op::SetRuntimeOptions { options } => self.set_runtime_options(&options).await,
             op => {
                 self.turns
                     .emit_error(format!("runtime {} cannot run {op:?}", self.runtime));
                 Ok(())
             }
-        }
+        };
+        self.turns.set_submission(previous);
+        result
     }
 
     async fn run_command(
@@ -1413,18 +1533,30 @@ impl Session {
         name: String,
         arguments: String,
     ) -> Result<(), String> {
-        match self.backend.run_command(&name, &arguments).await {
+        let action = self.backend.run_command(&name, &arguments).await;
+        if matches!(action, Ok(CommandAction::Output(_))) {
+            self.publish_pending_events(self.backend_events.len())
+                .await?;
+        }
+        let previous = self.turns.set_submission(Some(submission.id.clone()));
+        let result = match action {
             Ok(CommandAction::Prompt(prompt)) => {
                 let content = vec![InputContent::Text { text: prompt }];
                 self.user_input(submission, content, InputDelivery::FollowUp)
                     .await
+            }
+            Ok(CommandAction::Output(text)) => {
+                self.turns.emit_command_output(name, text);
+                Ok(())
             }
             Ok(CommandAction::PermissionMode(mode)) => self.set_permission_mode(mode).await,
             Err(message) => {
                 self.turns.emit_error(message);
                 Ok(())
             }
-        }
+        };
+        self.turns.set_submission(previous);
+        result
     }
 
     async fn set_model(&mut self, provider: &str, model: &str) -> Result<(), String> {
@@ -1443,23 +1575,61 @@ impl Session {
         }
     }
 
-    async fn set_thinking(&mut self, level: ThinkingLevel) -> Result<(), String> {
-        match self.backend.set_thinking(level).await {
-            Ok(applied) => {
-                self.requested_thinking = level;
-                self.started.thinking = applied;
-                self.append(history::thinking_entry(applied)).await?;
-                self.emit_session_updated();
+    async fn set_runtime_options(&mut self, patch: &RuntimeOptions) -> Result<(), String> {
+        match configure_options(
+            &mut *self.backend,
+            &mut self.started,
+            &self.requested_options,
+            Some(patch),
+        )
+        .await
+        {
+            Ok(requested) => {
+                if let Some(message) =
+                    options::rejection(&self.runtime, patch, &self.started.runtime_options)
+                {
+                    self.turns.emit_error(message);
+                }
+                self.record_options(requested).await
             }
-            Err(message) => self.turns.emit_error(message),
+            Err(message) => {
+                self.turns.emit_error(message);
+                Ok(())
+            }
         }
+    }
+
+    async fn record_options(&mut self, requested: RuntimeOptions) -> Result<(), String> {
+        if requested != self.requested_options {
+            self.append(history::runtime_options_entry(&self.runtime, &requested))
+                .await?;
+            self.requested_options = requested;
+        }
+        self.emit_session_updated();
         Ok(())
     }
 
-    async fn apply_model_change(&mut self, info: ModelInfo) -> Result<(), String> {
-        if !info.thinking_levels.is_empty() {
-            self.started.thinking = self.requested_thinking.clamp(&info.thinking_levels);
+    async fn follow_model(&mut self, info: &ModelInfo) {
+        self.thread_options = RuntimeOptions::default();
+        let effective = options::resolve(info, &self.requested_options, None);
+        if !effective.is_empty() || !self.started.runtime_options.is_empty() {
+            match self.backend.set_runtime_options(&effective).await {
+                Ok(applied) => {
+                    if let Some(message) = options::rejection(&self.runtime, &effective, &applied) {
+                        self.turns.emit_error(message);
+                    }
+                    self.started.runtime_options = applied;
+                }
+                Err(message) => {
+                    self.started.runtime_options = RuntimeOptions::default();
+                    self.turns.emit_error(message);
+                }
+            }
         }
+    }
+
+    async fn apply_model_change(&mut self, info: ModelInfo) -> Result<(), String> {
+        self.follow_model(&info).await;
         self.started.model = info.clone();
         self.model_ref = ModelRef {
             provider: self.runtime.clone(),
@@ -1480,8 +1650,8 @@ impl Session {
 
     fn emit_session_updated(&self) {
         self.turns.emit_session_updated(
-            self.model_info(),
-            self.started.thinking,
+            self.started.model.clone(),
+            self.started.runtime_options.clone(),
             self.context,
             self.total,
         );
@@ -1528,9 +1698,9 @@ impl Session {
         let Some(pending) = self.pending_steers.remove(pos) else {
             return Ok(());
         };
-        let same_open_root =
-            self.turns.open_root() && self.turns.turn_id().as_ref() == Some(&pending.turn_id);
-        if matches!(outcome, SteerOutcome::Accepted) && same_open_root {
+        if matches!(outcome, SteerOutcome::Accepted)
+            && self.turns.turn_id().as_ref() == Some(&pending.turn_id)
+        {
             self.publish_queue();
             self.accept_steer(&pending.submission, pending.content)
                 .await?;
@@ -1573,7 +1743,7 @@ impl Session {
         content: Vec<InputContent>,
         delivery: InputDelivery,
     ) -> Result<(), String> {
-        if !self.turns.open_root() {
+        if !self.turns.accepts_input() {
             return self.user_input_without_root_turn(submission, content).await;
         }
         let order = self.next_input_order;
@@ -1771,12 +1941,22 @@ impl Session {
                 self.withdraw_approval(id);
                 Ok(())
             }
+            BackendEvent::TurnActivity(activity) => {
+                self.ensure_turn(DerivedReason::Runtime).await?;
+                self.turns.activity(activity);
+                Ok(())
+            }
             BackendEvent::TurnCompleted { status, error } => {
                 self.handle_turn_completed(status, error).await
             }
-            BackendEvent::TurnStartFailed { id, error } => {
-                self.handle_turn_start_failed(id, error).await
+            BackendEvent::TurnSettings { id, options } => {
+                self.handle_turn_settings(id, options).await
             }
+            BackendEvent::TurnStartFailed {
+                id,
+                error,
+                rejected,
+            } => self.handle_turn_start_failed(id, error, rejected).await,
             BackendEvent::SteerResolved { id, outcome } => self.resolve_steer(id, outcome).await,
             BackendEvent::Idle => self.handle_idle().await,
             BackendEvent::Exited(message) => Err(message),
@@ -1793,6 +1973,17 @@ impl Session {
         status: TurnStatus,
         error: Option<String>,
     ) -> Result<(), String> {
+        if let Some(pending) = self.pending_turn_start.take() {
+            match pending.options {
+                TurnOptions::Sent { preferences, .. } => {
+                    self.accepted_options = self.accepted_options.with_patch(&preferences);
+                }
+                TurnOptions::Rejected(message) => {
+                    self.complete(TurnStatus::Failed, Some(message)).await;
+                    return self.drain_queue().await;
+                }
+            }
+        }
         if let Some(message) = &error {
             self.turns.emit_error(message.clone());
         }
@@ -1800,26 +1991,77 @@ impl Session {
         self.drain_queue().await
     }
 
-    async fn handle_turn_start_failed(&mut self, id: u64, error: String) -> Result<(), String> {
-        let matches = self
-            .pending_turn_start
-            .as_ref()
-            .is_some_and(|(pending_id, pending_turn)| {
-                *pending_id == id
-                    && self.turns.open_root()
-                    && self.turns.turn_id().as_ref() == Some(pending_turn)
-            });
-        if matches {
-            self.pending_turn_start = None;
+    async fn handle_turn_start_failed(
+        &mut self,
+        id: u64,
+        error: String,
+        rejected: bool,
+    ) -> Result<(), String> {
+        if let Some(pending) = self.pending_turn_start.take_if(|pending| {
+            pending.id == id
+                && self.turns.open_root()
+                && self.turns.turn_id().as_ref() == Some(&pending.turn_id)
+        }) {
             if let Some(handoff) = self.in_flight_handoff.take() {
                 self.pending_handoff = Some(handoff);
             }
-            self.turns.emit_error(error.clone());
+            if let TurnOptions::Sent {
+                effective,
+                preferences,
+            } = pending.options
+            {
+                self.turns.emit_error(error.clone());
+                if rejected && !effective.is_empty() {
+                    self.restore_options(&preferences).await?;
+                }
+            }
             self.requeue_pending_steers();
             self.complete(TurnStatus::Failed, Some(error)).await;
             self.drain_queue().await?;
         }
         Ok(())
+    }
+
+    async fn handle_turn_settings(
+        &mut self,
+        id: u64,
+        reported: RuntimeOptions,
+    ) -> Result<(), String> {
+        let Some(pending) = self
+            .pending_turn_start
+            .as_mut()
+            .filter(|pending| pending.id == id)
+        else {
+            return Ok(());
+        };
+        if let TurnOptions::Sent {
+            effective,
+            preferences,
+        } = &pending.options
+            && let Some(message) = options::rejection(&self.runtime, effective, &reported)
+        {
+            let preferences = preferences.clone();
+            pending.options = TurnOptions::Rejected(message.clone());
+            self.turns.emit_error(message);
+            self.restore_options(&preferences).await?;
+        }
+        Ok(())
+    }
+
+    async fn restore_options(&mut self, sent: &RuntimeOptions) -> Result<(), String> {
+        let mut requested = self.requested_options.clone();
+        if sent.effort.is_some() && requested.effort == sent.effort {
+            requested.effort.clone_from(&self.accepted_options.effort);
+        }
+        if sent.service_tier.is_some() && requested.service_tier == sent.service_tier {
+            requested
+                .service_tier
+                .clone_from(&self.accepted_options.service_tier);
+        }
+        let effective =
+            options::resolve(&self.started.model, &requested, Some(&self.thread_options));
+        self.started.runtime_options = self.backend.set_runtime_options(&effective).await?;
+        self.record_options(requested).await
     }
 
     async fn handle_idle(&mut self) -> Result<(), String> {
@@ -1835,13 +2077,31 @@ impl Session {
 
     async fn handle_meta(&mut self, event: BackendEvent) -> Result<(), String> {
         match event {
+            BackendEvent::OptionsNotRestored {
+                model,
+                requested,
+                applied,
+            } => {
+                if self.started.model.id != model || self.started.runtime_options != requested {
+                    return Ok(());
+                }
+                if let Some(error) = options::rejection(&self.runtime, &requested, &applied) {
+                    self.turns.emit_error(error);
+                }
+                self.started.runtime_options = applied.clone();
+                self.record_options(applied).await
+            }
+            BackendEvent::Extension { name, data } => {
+                self.turns.emit_extension(name.into(), data);
+                Ok(())
+            }
             BackendEvent::Commands(commands) => {
                 self.commands = commands.clone();
                 self.turns.emit_commands_updated(commands);
                 Ok(())
             }
             BackendEvent::Models(models) => {
-                self.update_models(models);
+                self.update_models(models).await;
                 Ok(())
             }
             BackendEvent::ItemStarted(_)
@@ -1852,7 +2112,9 @@ impl Session {
             | BackendEvent::Approval { .. }
             | BackendEvent::ApprovalWithdrawn { .. }
             | BackendEvent::Subagent(_)
+            | BackendEvent::TurnActivity(_)
             | BackendEvent::TurnCompleted { .. }
+            | BackendEvent::TurnSettings { .. }
             | BackendEvent::TurnStartFailed { .. }
             | BackendEvent::SteerResolved { .. }
             | BackendEvent::Idle
@@ -1861,11 +2123,21 @@ impl Session {
         }
     }
 
-    fn update_models(&mut self, models: Vec<ModelInfo>) {
-        if let Some(found) = models.iter().find(|m| m.id == self.started.model.id) {
-            let mut next = found.clone();
-            if next.context_window == 0 {
-                next.context_window = self.started.model.context_window;
+    async fn update_models(&mut self, models: Vec<ModelInfo>) {
+        let current = &self.started.model;
+        let mut next = models
+            .iter()
+            .find(|m| m.id == current.id)
+            .cloned()
+            .unwrap_or_else(|| {
+                options::model_without_options(&self.runtime, &current.id, current.context_window)
+            });
+        if next.context_window == 0 {
+            next.context_window = current.context_window;
+        }
+        if next != *current {
+            if next.runtime_options != self.started.model.runtime_options {
+                self.follow_model(&next).await;
             }
             self.started.model = next;
             self.emit_session_updated();
@@ -2037,14 +2309,8 @@ mod tests {
                 Started {
                     external_id,
                     resumed: params.resume.is_some(),
-                    model: ModelInfo {
-                        provider: "mock".into(),
-                        id: "m".into(),
-                        context_window: 0,
-                        reasoning: false,
-                        thinking_levels: vec![ThinkingLevel::Off],
-                    },
-                    thinking: ThinkingLevel::Off,
+                    model: options::model_without_options("mock", "m", 0),
+                    runtime_options: RuntimeOptions::default(),
                 },
                 self.events.take().unwrap(),
             ))
@@ -2082,13 +2348,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(format!("set_model {model}"));
-            Ok(ModelInfo {
-                provider: "mock".into(),
-                id: model.to_owned(),
-                context_window: 0,
-                reasoning: false,
-                thinking_levels: vec![ThinkingLevel::Off],
-            })
+            Ok(options::model_without_options("mock", model, 0))
         }
     }
 
@@ -2906,14 +3166,8 @@ mod tests {
                     Started {
                         external_id,
                         resumed: params.resume.is_some(),
-                        model: ModelInfo {
-                            provider: "mock".into(),
-                            id: "m".into(),
-                            context_window: 0,
-                            reasoning: false,
-                            thinking_levels: vec![ThinkingLevel::Off],
-                        },
-                        thinking: ThinkingLevel::Off,
+                        model: options::model_without_options("mock", "m", 0),
+                        runtime_options: RuntimeOptions::default(),
                     },
                     self.events.take().unwrap(),
                 ))
@@ -3374,6 +3628,7 @@ mod tests {
             .send(BackendEvent::TurnStartFailed {
                 id: 1,
                 error: "start failed".into(),
+                rejected: false,
             })
             .await
             .unwrap();
@@ -3391,6 +3646,7 @@ mod tests {
             .send(BackendEvent::TurnStartFailed {
                 id: 1,
                 error: "stale".into(),
+                rejected: false,
             })
             .await
             .unwrap();

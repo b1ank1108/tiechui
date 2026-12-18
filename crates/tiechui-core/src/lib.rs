@@ -507,6 +507,7 @@ impl SessionActor {
             id: model_display_id(model).unwrap_or_default(),
             context_window: capabilities.as_ref().map_or(0, |c| c.context_window),
             reasoning: capabilities.as_ref().is_some_and(|c| c.reasoning),
+            runtime_options: None,
             thinking_levels: self
                 .levels(model)
                 .into_iter()
@@ -558,7 +559,8 @@ impl SessionActor {
         };
         self.emit(EventKind::SessionUpdated {
             model,
-            thinking: protocol_thinking(thinking),
+            thinking: Some(protocol_thinking(thinking)),
+            runtime_options: None,
             context: self.context.map(tokens),
             total: tokens(self.total),
         });
@@ -1225,6 +1227,9 @@ impl SessionActor {
             }),
             Op::SwitchRuntime { .. } => self.emit(EventKind::Error {
                 message: "runtime switching is handled by app-server".into(),
+            }),
+            Op::SetRuntimeOptions { .. } => self.emit(EventKind::Error {
+                message: "runtime chui does not support set_runtime_options".into(),
             }),
             Op::ApprovalResponse {
                 approval_id,

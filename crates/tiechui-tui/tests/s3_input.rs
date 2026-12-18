@@ -32,6 +32,7 @@ fn model(provider: &str, id: &str, levels: Vec<ThinkingLevel>) -> ModelInfo {
         id: id.into(),
         context_window: 100_000,
         reasoning: levels.len() > 1,
+        runtime_options: None,
         thinking_levels: levels,
     }
 }
@@ -68,7 +69,8 @@ fn ready_app(options: Options) -> App {
     }));
     app.event(event(EventKind::SessionUpdated {
         model: alpha.clone(),
-        thinking: ThinkingLevel::Off,
+        thinking: Some(ThinkingLevel::Off),
+        runtime_options: None,
         context: None,
         total: TokenUsage::default(),
     }));

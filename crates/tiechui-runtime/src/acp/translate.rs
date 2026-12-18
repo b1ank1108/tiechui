@@ -116,11 +116,13 @@ impl Shared {
             .is_some()
     }
 
-    pub fn insert_approval(&self, id: String, pending: PendingApproval) {
-        self.approvals
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(id, pending);
+    pub fn insert_approval(&self, id: String, pending: PendingApproval) -> bool {
+        let mut approvals = self.approvals.lock().unwrap_or_else(|e| e.into_inner());
+        let std::collections::hash_map::Entry::Vacant(slot) = approvals.entry(id) else {
+            return false;
+        };
+        slot.insert(pending);
+        true
     }
 
     pub fn take_approval(&self, id: &str) -> Option<PendingApproval> {
@@ -186,6 +188,7 @@ pub struct AcpTranslator {
     open_tools: HashSet<String>,
     backgrounded_tools: HashSet<String>,
     active_subagents: HashMap<String, ActiveSubagent>,
+    completed_subagent_calls: HashSet<String>,
     last_commands: Option<Vec<CommandInfo>>,
     context_window: Option<u64>,
     turn_failure: Option<String>,
@@ -233,6 +236,7 @@ impl AcpTranslator {
             open_tools: HashSet::new(),
             backgrounded_tools: HashSet::new(),
             active_subagents: HashMap::new(),
+            completed_subagent_calls: HashSet::new(),
             last_commands: None,
             context_window: None,
             turn_failure: None,
@@ -513,6 +517,12 @@ impl AcpTranslator {
                 continue;
             };
             let (name, args) = normalized_call(&state);
+            if background && self.dialect.tool_subagent(&state).is_some() {
+                if !self.out.complete_root_call(&id, &name, args).await {
+                    return false;
+                }
+                continue;
+            }
             let (msg, is_err) = if background {
                 ("Running in background", false)
             } else {
@@ -715,6 +725,9 @@ impl AcpTranslator {
         let Some(call_id) = update["toolCallId"].as_str().filter(|s| !s.is_empty()) else {
             return true;
         };
+        if self.completed_subagent_calls.contains(call_id) {
+            return true;
+        }
         if !self.close_segment().await {
             return false;
         }
@@ -725,17 +738,45 @@ impl AcpTranslator {
         if state.kind.as_deref() == Some("execute") {
             self.descendants.record_async();
         }
-        let subagent = self.dialect.tool_subagent(&state);
-        let ok = self.emit_tool_state(call_id, state).await;
-        if !ok {
-            return false;
-        }
-        let ok = match subagent {
-            Some(sub) => self.emit_subagent(call_id, sub).await,
-            None => true,
+        let ok = match self.dialect.tool_subagent(&state) {
+            Some(sub) => self.subagent_tool(call_id, state, sub).await,
+            None => self.emit_tool_state(call_id, state).await,
         };
         self.refresh_idle_deadline();
         ok
+    }
+
+    async fn subagent_tool(&mut self, call_id: &str, state: ToolState, sub: AcpSubagent) -> bool {
+        let published = self.backgrounded_tools.contains(call_id);
+        if !state.is_terminal() {
+            if published {
+                self.tools.insert(call_id.to_owned(), state);
+                return true;
+            }
+            return self.emit_tool_state(call_id, state).await
+                && self.emit_subagent(call_id, sub).await;
+        }
+        self.open_tools.remove(call_id);
+        let (name, args) = normalized_call(&state);
+        if !published && !self.out.complete_root_call(call_id, &name, args).await {
+            return false;
+        }
+        let (text, failed) = normalized_result(&name, &state);
+        if !failed && sub.message.is_none() && text.is_empty() {
+            self.backgrounded_tools.insert(call_id.to_owned());
+            self.tools.insert(call_id.to_owned(), state);
+            if published && !self.active_subagents.contains_key(&sub.agent_id) {
+                return true;
+            }
+        } else {
+            self.backgrounded_tools.remove(call_id);
+            self.completed_subagent_calls.insert(call_id.to_owned());
+            let output = tool_output(&text, failed, Value::Null);
+            if !self.out.complete_root_result(call_id, output, failed).await {
+                return false;
+            }
+        }
+        self.emit_subagent(call_id, sub).await
     }
 
     async fn emit_tool_state(&mut self, call_id: &str, state: ToolState) -> bool {
@@ -748,7 +789,8 @@ impl AcpTranslator {
             } else {
                 call_id.to_owned()
             };
-            let (out, is_err) = normalized_result(&name, &state);
+            let (text, is_err) = normalized_result(&name, &state);
+            let out = tool_output(&text, is_err, Value::Null);
             return self
                 .emit_completed_tool(&emit_id, &name, args, out, is_err)
                 .await;
@@ -959,10 +1001,14 @@ impl AcpTranslator {
         if !self.close_segment().await {
             return false;
         }
-        self.note_wakeup_activity();
         let approval_id = format_approval_id(&rpc_id);
-        self.shared
-            .insert_approval(approval_id.clone(), PendingApproval { rpc_id, responder });
+        if !self
+            .shared
+            .insert_approval(approval_id.clone(), PendingApproval { rpc_id, responder })
+        {
+            return true;
+        }
+        self.note_wakeup_activity();
         self.idle_at = None;
         self.out
             .emit_after_flush(BackendEvent::Approval {

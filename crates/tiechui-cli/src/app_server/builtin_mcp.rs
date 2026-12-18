@@ -24,8 +24,8 @@ use tiechui_module_subagents::child_session_path;
 use tiechui_protocol::{
     AgentDispatch, AgentState, AgentTask, ApprovalDecision, ApprovalId, ApprovalRequest,
     DEFAULT_RUNTIME, EventKind, InputContent, InputDelivery, Item, KnownItem, Op,
-    PERMISSION_MODE_EVENT, PLAN_EVENT, SUBAGENTS_EVENT, SessionEpoch, SubagentsView, Submission,
-    SubmissionId, ThinkingLevel, ThreadId, TokenUsage,
+    PERMISSION_MODE_EVENT, PLAN_EVENT, RuntimeOptions, SUBAGENTS_EVENT, SessionEpoch,
+    SubagentsView, Submission, SubmissionId, ThinkingLevel, ThreadId, TokenUsage,
 };
 use tiechui_runtime::{BuiltinMcpConfig, Open as ExternalOpen, clamp_child_permission_mode};
 use tokio::net::TcpListener;
@@ -1078,6 +1078,7 @@ impl BuiltinMcpHub {
                     runtime: runtime_label,
                     model: item.model,
                     thinking: item.thinking,
+                    runtime_options: item.runtime_options,
                     effective_mode,
                     task: item.task,
                     resumed: false,
@@ -1275,6 +1276,7 @@ impl BuiltinMcpHub {
                 runtime: prev.runtime,
                 model: (!prev.model.is_empty()).then_some(prev.model),
                 thinking: None,
+                runtime_options: None,
                 effective_mode,
                 task: message.to_owned(),
                 resumed: true,
@@ -1394,7 +1396,7 @@ impl BuiltinMcpHub {
                 config.record_snapshots = false;
                 if !spec.resumed {
                     config.model = spec.model.clone();
-                    config.thinking = spec.thinking;
+                    config.runtime_options = spec.runtime_options.clone();
                 }
                 let opened = tiechui_runtime::open_session(
                     rt,
@@ -1672,6 +1674,7 @@ struct ChildLaunchSpec {
     runtime: Option<String>,
     model: Option<String>,
     thinking: Option<ThinkingLevel>,
+    runtime_options: Option<RuntimeOptions>,
     effective_mode: String,
     task: String,
     resumed: bool,
@@ -1715,6 +1718,7 @@ struct ParsedDispatchItem {
     cwd: Option<String>,
     model: Option<String>,
     thinking: Option<ThinkingLevel>,
+    runtime_options: Option<RuntimeOptions>,
     mode: Option<String>,
 }
 
@@ -1734,6 +1738,7 @@ struct RawMcpTask {
     cwd: Option<String>,
     model: Option<String>,
     thinking: Option<String>,
+    runtime_options: Option<RuntimeOptions>,
     mode: Option<String>,
 }
 
@@ -1774,6 +1779,18 @@ fn parse_mcp_dispatch_args(args: &Value) -> Result<ParsedDispatch, String> {
             return Err("Task text must not be empty".into());
         }
         let background = raw.background.or(top_bg).unwrap_or(true);
+        let thinking = parse_thinking(raw.thinking.as_deref())?;
+        let runtime = raw
+            .runtime
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let external = runtime.as_deref().is_some_and(|rt| rt != DEFAULT_RUNTIME);
+        if external && thinking.is_some() {
+            return Err("external agents use runtime_options".into());
+        }
+        if !external && raw.runtime_options.is_some() {
+            return Err("native agents use thinking".into());
+        }
         tasks.push(ParsedDispatchItem {
             agent: raw
                 .agent
@@ -1783,10 +1800,7 @@ fn parse_mcp_dispatch_args(args: &Value) -> Result<ParsedDispatch, String> {
                 .name
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty()),
-            runtime: raw
-                .runtime
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty()),
+            runtime,
             background,
             task: raw.task,
             cwd: raw.cwd,
@@ -1794,7 +1808,8 @@ fn parse_mcp_dispatch_args(args: &Value) -> Result<ParsedDispatch, String> {
                 .model
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty()),
-            thinking: parse_thinking(raw.thinking.as_deref())?,
+            thinking,
+            runtime_options: raw.runtime_options,
             mode: raw.mode,
         });
     }
@@ -1905,6 +1920,7 @@ fn load_external_records(home: &Path, thread_id: &str) -> Vec<AgentDispatch> {
 }
 
 fn core_tool_defs() -> Vec<Value> {
+    let runtime_options = RuntimeOptions::tool_schema();
     vec![
         json!({
             "name": "subagent",
@@ -1913,11 +1929,12 @@ fn core_tool_defs() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "task": { "type": "string" },
-                    "tasks": { "type": "array", "items": { "type": "object", "required": ["task"], "properties": { "task": { "type": "string" }, "name": { "type": "string" }, "runtime": { "type": "string" }, "model": { "type": "string" }, "cwd": { "type": "string" }, "background": { "type": "boolean" }, "mode": { "type": "string" } } } },
+                    "tasks": { "type": "array", "items": { "type": "object", "required": ["task"], "properties": { "task": { "type": "string" }, "name": { "type": "string" }, "runtime": { "type": "string" }, "model": { "type": "string" }, "runtime_options": runtime_options, "cwd": { "type": "string" }, "background": { "type": "boolean" }, "mode": { "type": "string" } } } },
                     "name": { "type": "string" },
                     "runtime": { "type": "string" },
                     "model": { "type": "string" },
                     "thinking": { "type": "string" },
+                    "runtime_options": runtime_options,
                     "cwd": { "type": "string" },
                     "background": { "type": "boolean" },
                     "mode": { "type": "string" }

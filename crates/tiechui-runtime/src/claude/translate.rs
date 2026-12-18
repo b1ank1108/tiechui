@@ -238,12 +238,11 @@ impl Translator {
                 debug(&format!("cannot read what initialize listed: {error}"));
                 Initialized::default()
             });
-        let (models, menu) = self.catalogue.lock().initialized(listed);
+        let menu = self.catalogue.lock().initialized(listed);
         if !self.shared.try_finish_handshake(Handshake::Ready) {
             return true;
         }
-        self.out.send_now(BackendEvent::Models(models)).await
-            && self.out.send_now(BackendEvent::Commands(menu)).await
+        self.out.send_now(BackendEvent::Commands(menu)).await
     }
 
     /// Claude waits on every control request until it is answered, so a request nothing maps is
@@ -284,6 +283,10 @@ impl Translator {
     }
 
     async fn permission_request(&mut self, request_id: &str, request: &Request) -> bool {
+        let id = approval_id(request_id);
+        if self.shared.approvals().contains_key(&id) {
+            return true;
+        }
         let mut card_input = request.input.clone();
         let tool = request.tool_name.as_deref().unwrap_or_default();
         let call_id = match (&request.tool_use_id, &request.agent_id) {
@@ -316,7 +319,6 @@ impl Translator {
             (None, _) => request_id.to_owned(),
         };
         let (pending, approval) = items::ask(request_id, request, &card_input, &call_id);
-        let id = approval_id(request_id);
         self.shared.approvals().insert(id.clone(), pending);
         self.note_outside_turn_output();
         if !self

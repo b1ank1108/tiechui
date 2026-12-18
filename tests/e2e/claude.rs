@@ -11,10 +11,10 @@ use std::time::Duration;
 
 use client::Client;
 use runtime_e2e::{
-    RuntimeFixture, RuntimeSpec, assert_script_followed, completed_status, emit, entries, errors,
-    event_errors, expect, init_git_repo_with_file, is_completed, known, listed, next_approval,
-    open, permission_mode_of, session_state, snapshot, submit, submit_op, until_error, until_model,
-    until_thinking, until_turn_started, user_message_item_id,
+    RuntimeFixture, RuntimeSpec, assert_script_followed, completed_status, effort_op, emit,
+    entries, errors, event_errors, expect, init_git_repo_with_file, is_completed, known, listed,
+    next_approval, open, permission_mode_of, recorded_efforts, session_state, snapshot, submit,
+    submit_op, until_effort, until_error, until_model, until_turn_started, user_message_item_id,
 };
 #[cfg(unix)]
 use runtime_e2e::{alive, gone_within, pid_in};
@@ -25,8 +25,8 @@ use support::fake_runtime::{
 use tiechui_protocol::app::{SessionEvent, Snapshot};
 use tiechui_protocol::{
     ApprovalRequest, CommandInfo, CommandKind, DerivedReason, DerivedTurnMarker, EventKind, Item,
-    KnownItem, ModelInfo, PERMISSION_MODE_EVENT, SubagentItem, SubagentState, SubagentStatus,
-    ThinkingLevel, TokenUsage, TurnId, TurnStatus,
+    KnownItem, ModelInfo, PERMISSION_MODE_EVENT, RuntimeModelOptions, RuntimeOption, SubagentItem,
+    SubagentState, SubagentStatus, TokenUsage, TurnId, TurnStatus,
 };
 
 const SESSION: &str = "fake-session";
@@ -44,10 +44,14 @@ const SPEC: RuntimeSpec = RuntimeSpec {
 };
 
 fn handshake() -> Vec<Value> {
+    initialize_with(json!({"commands": []}))
+}
+
+fn initialize_with(catalogue: Value) -> Vec<Value> {
     vec![
         expect(json!({"type": "control_request", "request": {"subtype": "initialize"}})),
         emit(json!({"type": "control_response", "response": {
-            "subtype": "success", "request_id": "$id", "response": {"commands": []}}})),
+            "subtype": "success", "request_id": "$id", "response": catalogue}})),
     ]
 }
 
@@ -285,10 +289,11 @@ async fn the_probe_runs_only_version_and_reports_the_version_and_path() {
     assert_eq!(claude["version"], "2.1.322");
     assert!(claude["path"].as_str().unwrap().ends_with(SPEC.bin_name));
     assert_eq!(claude["capabilities"]["steering"], "inject");
-    for gated in ["commands", "thinking", "model", "permissions"] {
+    for gated in ["commands", "runtime_options", "model", "permissions"] {
         assert_eq!(claude["capabilities"][gated], true, "{gated}");
     }
     for gated in [
+        "thinking",
         "branch",
         "fork",
         "rewind",
@@ -1140,6 +1145,157 @@ fn desktop_card_text(arguments: &Value, values: &[String]) -> String {
     arguments["command"]
         .as_str()
         .map_or_else(|| values.join(" "), str::to_owned)
+}
+
+#[tokio::test]
+async fn claude_questions_and_plan_reviews_settle_once_and_reopen_without_pending_cards() {
+    let fixture = Fixture::new();
+    let question = json!({"questions":[{"header":"Build","question":"Which build?",
+        "multiSelect":false,"options":[{"label":"Debug","description":"Fast"},{"label":"Release","description":"Optimized"}]}]});
+    let mut answered = question.clone();
+    answered["answers"] = json!({"Which build?":"Release"});
+    let plan = json!({"plan":"Build locally"});
+    let cases = [
+        (
+            "ask",
+            "AskUserQuestion",
+            &question,
+            json!({"kind":"accept","content":{"answers":{"q1":{"answers":["Release"]}}}}),
+            json!({"behavior":"allow","updatedInput":answered}),
+        ),
+        (
+            "skip",
+            "AskUserQuestion",
+            &question,
+            json!({"kind":"deny","reason":"skip this one"}),
+            json!({"behavior":"deny","message":"skip this one"}),
+        ),
+        (
+            "revise",
+            "ExitPlanMode",
+            &plan,
+            json!({"kind":"deny","reason":"add tests"}),
+            json!({"behavior":"deny","message":"add tests"}),
+        ),
+        (
+            "proceed",
+            "ExitPlanMode",
+            &plan,
+            json!({"kind":"allow_once"}),
+            json!({"behavior":"allow","updatedInput":plan}),
+        ),
+    ];
+    let mut steps = ultracode_handshake(applied("xhigh", true));
+    steps.push(user_message("review"));
+    for (id, tool, input, _, expected) in &cases {
+        let call = format!("call-{id}");
+        steps.extend(tool_message(id, &call, tool, input));
+        let request = can_use_tool(id, tool, input, &call);
+        steps.extend([
+            request.clone(),
+            request,
+            system(
+                "commands_changed",
+                json!({"commands":[listed_command(id,"ready","")]}),
+            ),
+            expect_permission_answer(id, expected.clone()),
+            tool_result(&call, json!(id), expected["behavior"] == "deny"),
+        ]);
+    }
+    steps.extend(reply("done", "reviewed"));
+    fixture.script_for_launch(0, steps);
+    fixture.script_for_launch(1, ultracode_handshake(applied("xhigh", true)));
+    let mut client = fixture.client();
+    let opened = open(&mut client, &fixture, None).await;
+    let thread = &opened.thread_id.0;
+    submit(&mut client, thread, "review", "follow_up").await;
+    let mut requested = Vec::new();
+    let mut stream = Vec::new();
+    for (id, tool, _, decision, _) in &cases {
+        let events = client
+            .until(|kind| {
+                matches!(kind, EventKind::CommandsUpdated { commands }
+                    if commands.iter().any(|command| command.name == *id))
+            })
+            .await;
+        let cards: Vec<_> = events
+            .iter()
+            .filter_map(|event| match &event.event.event {
+                EventKind::ApprovalRequested {
+                    approval_id,
+                    request,
+                    ..
+                } => Some((approval_id, request)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(cards.len(), 1, "{id} must have one pending card");
+        let (approval, request) = cards[0];
+        match request {
+            ApprovalRequest::Questions { questions } => {
+                assert_eq!(*tool, "AskUserQuestion");
+                assert_eq!(questions[0].question, "Which build?");
+            }
+            ApprovalRequest::Permission {
+                call_id, surface, ..
+            } => {
+                assert_eq!(*tool, "ExitPlanMode");
+                assert_eq!(surface, "plan");
+                assert_eq!(call_id, &format!("call-{id}"));
+            }
+            _ => panic!("unexpected card: {request:?}"),
+        }
+        requested.push(approval.clone());
+        answer(&mut client, thread, &approval.0, decision.clone()).await;
+        answer(&mut client, thread, &approval.0, json!({"kind":"cancel"})).await;
+        stream.extend(events);
+    }
+    stream.extend(client.until(is_completed).await);
+    let resolved: Vec<_> = stream
+        .into_iter()
+        .filter_map(|event| match event.event.event {
+            EventKind::ApprovalResolved { approval_id } => Some(approval_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(resolved, requested);
+    client
+        .ok("session/close", json!({"thread_id":thread}))
+        .await;
+    let reopened = snapshot(client.ok("session/open", json!({"path":opened.path})).await);
+    assert!(
+        !reopened
+            .events
+            .iter()
+            .any(|e| matches!(e.event, EventKind::ApprovalRequested { .. }))
+    );
+    let EventKind::ThreadStarted { thread, .. } = &reopened.events[0].event else {
+        panic!("missing thread")
+    };
+    assert_eq!(thread.turns.len(), 1);
+    for (id, _, _, _, expected) in cases {
+        assert_eq!(responses_to(&fixture, id), std::slice::from_ref(&expected));
+        let call = format!("call-{id}");
+        let items = &thread.turns[0].items;
+        assert_eq!(
+            items
+                .iter()
+                .filter(|item| matches!(item, Item::Known(KnownItem::ToolCall { id, .. }) if id.0 == call))
+                .count(),
+            1
+        );
+        assert_eq!(
+            items
+                .iter()
+                .filter(|item| matches!(item,
+                    Item::Known(KnownItem::ToolResult { call_id, is_error, .. })
+                    if call_id.0 == call && *is_error == (expected["behavior"] == "deny")
+                ))
+                .count(),
+            1
+        );
+    }
+    assert_script_followed(&fixture);
 }
 
 #[tokio::test]
@@ -2102,7 +2258,8 @@ async fn closing_the_session_while_a_subagent_waits_withdraws_the_approval_and_l
 #[tokio::test]
 async fn a_new_session_launches_with_its_id_and_flags_and_saves_the_id_as_the_thread() {
     let fixture = Fixture::new();
-    let mut steps = handshake();
+    let mut steps = initialize_with(json!({"models": [listed_model("haiku", "haiku", &["high"])]}));
+    steps.extend(effort("high"));
     steps.push(user_message("go"));
     steps.extend(simple_turn("msg_1", "ok", usage_json(1, 1, 0, 0)));
     fixture.script(steps);
@@ -2112,7 +2269,7 @@ async fn a_new_session_launches_with_its_id_and_flags_and_saves_the_id_as_the_th
             .ok(
                 "session/open",
                 json!({"cwd": fixture.cwd, "runtime": "claude", "model": "haiku",
-                    "thinking": "high", "mode": "yolo"}),
+                    "runtime_options": {"effort": "high"}, "mode": "yolo"}),
             )
             .await,
     );
@@ -2133,7 +2290,9 @@ async fn a_new_session_launches_with_its_id_and_flags_and_saves_the_id_as_the_th
     );
     assert_eq!(arg_after(argv, "--thinking-display"), Some("summarized"));
     assert_eq!(arg_after(argv, "--model"), Some("haiku"));
-    assert_eq!(arg_after(argv, "--effort"), Some("high"));
+    assert_eq!(arg_after(argv, "--effort"), None);
+    assert_eq!(session_state(&opened.events).1, "high");
+    assert_script_followed(&fixture);
     assert!(!argv.iter().any(|arg| arg == "--resume"), "{argv:?}");
     let id = arg_after(argv, "--session-id").unwrap();
     assert_eq!(id.len(), 36, "{id}");
@@ -2141,7 +2300,7 @@ async fn a_new_session_launches_with_its_id_and_flags_and_saves_the_id_as_the_th
 }
 
 #[tokio::test]
-async fn permission_modes_and_thinking_levels_map_to_flags() {
+async fn permission_modes_use_flags_and_efforts_are_checked_after_initialize() {
     for (mode, expected) in [
         (None, "manual"),
         (Some("rules"), "manual"),
@@ -2161,25 +2320,37 @@ async fn permission_modes_and_thinking_levels_map_to_flags() {
         assert_eq!(arg_after(&launches[0], "--effort"), None);
         assert_eq!(arg_after(&launches[0], "--model"), None);
     }
-    for (level, effort) in [
-        ("minimal", "low"),
-        ("low", "low"),
-        ("medium", "medium"),
-        ("xhigh", "xhigh"),
-        ("max", "max"),
-    ] {
+    for level in ["low", "medium", "xhigh", "max"] {
         let fixture = Fixture::new();
-        fixture.script(handshake());
+        let mut steps = listing_handshake();
+        steps.extend(effort(level));
+        fixture.script(steps);
         let mut client = fixture.client();
-        client
-            .ok(
-                "session/open",
-                json!({"cwd": fixture.cwd, "runtime": "claude", "thinking": level}),
-            )
-            .await;
-        let launches = fixture.launches();
-        assert_eq!(arg_after(&launches[0], "--effort"), Some(effort), "{level}");
+        let opened = open_with(
+            &mut client,
+            &fixture,
+            json!({"runtime_options": {"effort": level}}),
+        )
+        .await;
+        assert_eq!(session_state(&opened.events).1, level);
+        assert_eq!(arg_after(&fixture.launches()[0], "--effort"), None);
+        assert_script_followed(&fixture);
     }
+    let fixture = Fixture::new();
+    fixture.script(handshake());
+    let mut client = fixture.client();
+    let error = client
+        .call(
+            "session/open",
+            json!({
+                "cwd": fixture.cwd, "runtime": "claude", "runtime_options": {"effort": "minimal"}
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(error["message"].as_str().unwrap().contains("minimal"));
+    assert_eq!(arg_after(&fixture.launches()[0], "--effort"), None);
+    assert_script_followed(&fixture);
 }
 
 /// `--thinking disabled` cannot be undone during the session, a zero thinking-token cap can:
@@ -2187,7 +2358,7 @@ async fn permission_modes_and_thinking_levels_map_to_flags() {
 #[tokio::test]
 async fn thinking_off_is_a_thinking_token_cap_sent_after_initialize_not_a_flag() {
     let fixture = Fixture::new();
-    let mut steps = handshake();
+    let mut steps = listing_handshake();
     steps.extend(answered(json!({"subtype": "set_max_thinking_tokens",
         "max_thinking_tokens": 0})));
     steps.push(user_message("go"));
@@ -2198,7 +2369,7 @@ async fn thinking_off_is_a_thinking_token_cap_sent_after_initialize_not_a_flag()
         client
             .ok(
                 "session/open",
-                json!({"cwd": fixture.cwd, "runtime": "claude", "thinking": "off"}),
+                json!({"cwd": fixture.cwd, "runtime": "claude", "runtime_options": {"effort": "off"}}),
             )
             .await,
     );
@@ -3059,11 +3230,437 @@ fn catalogue() -> Value {
 }
 
 fn listing_handshake() -> Vec<Value> {
-    vec![
-        expect(json!({"type": "control_request", "request": {"subtype": "initialize"}})),
-        emit(json!({"type": "control_response", "response": {
-            "subtype": "success", "request_id": "$id", "response": catalogue()}})),
+    let mut steps = initialize_with(catalogue());
+    steps.extend([
+        control(json!({"subtype":"get_settings"})),
+        control_failed("unsupported get_settings", "unknown"),
+    ]);
+    steps
+}
+
+fn settings(applied: Value) -> [Value; 2] {
+    [
+        control(json!({"subtype":"get_settings"})),
+        control_ok(json!({"applied":applied})),
     ]
+}
+
+fn ultracode_handshake(applied: Value) -> Vec<Value> {
+    let mut steps = initialize_with(catalogue());
+    steps.extend(settings(applied));
+    steps
+}
+
+fn applied(effort: &str, ultracode: bool) -> Value {
+    json!({"effort":effort,"ultracode":ultracode,"ultracodeAvailable":true})
+}
+
+fn apply_settings(flags: Value, observed: Value) -> Vec<Value> {
+    let mut steps = answered(json!({"subtype":"apply_flag_settings","settings":flags}));
+    steps.extend(settings(observed));
+    steps
+}
+
+fn settings_sent(fixture: &Fixture) -> Vec<Value> {
+    fixture
+        .received()
+        .into_iter()
+        .filter(|frame| frame["request"]["subtype"] == "apply_flag_settings")
+        .map(|frame| frame["request"]["settings"].clone())
+        .collect()
+}
+
+async fn select_effort(client: &mut Client, thread: &str, effort: &str) {
+    submit_op(client, thread, effort_op(effort)).await;
+    let events = client
+        .until(|kind| {
+            matches!(kind, EventKind::Error { .. })
+                || matches!(kind, EventKind::SessionUpdated {
+                    runtime_options: Some(options), thinking: None, ..
+                } if options.effort.as_deref() == Some(effort))
+        })
+        .await;
+    assert!(errors(&events).is_empty(), "{events:?}");
+}
+
+#[tokio::test]
+async fn unconfirmed_ultracode_can_be_cleared_by_reselecting_the_previous_effort() {
+    let fixture = Fixture::new();
+    let enable = json!({"effortLevel":"xhigh","ultracode":true});
+    let disable = json!({"effortLevel":"high","ultracode":false});
+    let mut steps = ultracode_handshake(applied("high", false));
+    steps.extend(answered(
+        json!({"subtype":"apply_flag_settings","settings":enable}),
+    ));
+    steps.extend([
+        control(json!({"subtype":"get_settings"})),
+        control_failed("cannot confirm", "unknown"),
+    ]);
+    steps.extend(apply_settings(disable.clone(), applied("high", false)));
+    fixture.script(steps);
+    let mut client = fixture.client();
+    let opened = open(&mut client, &fixture, None).await;
+    let thread = &opened.thread_id.0;
+    submit_op(&mut client, thread, effort_op("ultracode")).await;
+    until_error(&mut client, "cannot confirm").await;
+    assert!(recorded_efforts(&opened.path).is_empty());
+    select_effort(&mut client, thread, "high").await;
+    assert_eq!(settings_sent(&fixture), [enable, disable]);
+    assert_script_followed(&fixture);
+}
+
+#[tokio::test]
+async fn ultracode_that_claude_does_not_restore_after_restart_is_not_reported_as_active() {
+    let fixture = Fixture::new();
+    let enable = json!({"effortLevel":"xhigh","ultracode":true});
+    let mut steps = ultracode_handshake(applied("high", false));
+    steps.extend(apply_settings(enable.clone(), applied("xhigh", true)));
+    fixture.script_for_launch(0, steps);
+    let mut steps = ultracode_handshake(applied("high", false));
+    steps.extend(apply_settings(enable, applied("xhigh", false)));
+    steps.push(user_message("check"));
+    steps.extend(reply("post-restart", "ok"));
+    fixture.script_for_launch(1, steps);
+    let mut client = fixture.client();
+    let opened = open_with(
+        &mut client,
+        &fixture,
+        json!({"runtime_options":{"effort":"ultracode"}}),
+    )
+    .await;
+    let thread = &opened.thread_id.0;
+    submit_op(&mut client, thread, run_command_op("permissions", "auto")).await;
+    client.until(switched_to("auto")).await;
+    submit(&mut client, thread, "check", "follow_up").await;
+    client.until(is_completed).await;
+    let snap = snapshot(
+        client
+            .ok("session/snapshot", json!({"thread_id":thread}))
+            .await,
+    );
+    assert_eq!(json!(snap.runtime_options), json!({"effort":"xhigh"}));
+    assert_eq!(
+        recorded_efforts(&opened.path),
+        [json!("ultracode"), json!("xhigh")]
+    );
+    assert_script_followed(&fixture);
+}
+
+#[tokio::test]
+async fn a_model_switch_that_resets_ultracode_reapplies_the_same_confirmed_choice() {
+    let fixture = Fixture::new();
+    let mut models = catalogue();
+    models["models"][1] = listed_model("other", "claude-other", &["high", "xhigh"]);
+    let mut steps = initialize_with(models);
+    steps.extend(settings(applied("high", false)));
+    let enable = json!({"effortLevel":"xhigh","ultracode":true});
+    steps.extend(apply_settings(enable.clone(), applied("xhigh", true)));
+    steps.extend(set_model("other", "claude-other"));
+    steps.extend(settings(applied("high", false)));
+    steps.extend(apply_settings(enable.clone(), applied("xhigh", true)));
+    fixture.script(steps);
+    let mut client = fixture.client();
+    let opened = open_with(
+        &mut client,
+        &fixture,
+        json!({"runtime_options":{"effort":"ultracode"}}),
+    )
+    .await;
+    submit_op(&mut client, &opened.thread_id.0, set_model_op("other")).await;
+    assert_eq!(until_model(&mut client, "other").await, "ultracode");
+    assert_eq!(settings_sent(&fixture), [enable.clone(), enable]);
+    assert_script_followed(&fixture);
+}
+
+#[tokio::test]
+async fn selecting_a_normal_effort_clears_an_unapplied_ultracode_request() {
+    let fixture = Fixture::new();
+    let mut steps = ultracode_handshake(applied("high", false));
+    let enable = json!({"effortLevel":"xhigh","ultracode":true});
+    let disable = json!({"effortLevel":"medium","ultracode":false});
+    steps.extend(apply_settings(
+        enable.clone(),
+        json!({
+            "effort":"xhigh","ultracode":false,"ultracodeRequested":true,"ultracodeAvailable":false
+        }),
+    ));
+    steps.extend(apply_settings(
+        disable.clone(),
+        json!({
+            "effort":"medium","ultracode":false,"ultracodeRequested":false,"ultracodeAvailable":false
+        }),
+    ));
+    fixture.script(steps);
+    let mut client = fixture.client();
+    let opened = open(&mut client, &fixture, None).await;
+    let thread = &opened.thread_id.0;
+    submit_op(&mut client, thread, effort_op("ultracode")).await;
+    until_error(&mut client, "ultracode").await;
+    until_effort(&mut client, "xhigh").await;
+    select_effort(&mut client, thread, "medium").await;
+    assert_script_followed(&fixture);
+    assert_eq!(settings_sent(&fixture), [enable, disable]);
+}
+
+#[tokio::test]
+async fn ultracode_follows_the_selected_model_and_is_rechecked_after_a_permission_restart() {
+    let fixture = Fixture::new();
+    let enable = json!({"effortLevel":"xhigh","ultracode":true});
+    let disable = json!({"effortLevel":"medium","ultracode":false});
+    let mut steps = ultracode_handshake(applied("high", false));
+    steps.extend(apply_settings(enable.clone(), applied("xhigh", true)));
+    steps.extend(set_model("lite", "claude-lite-5"));
+    steps.extend(apply_settings(
+        disable.clone(),
+        json!({"effort":"medium","ultracode":false,"ultracodeAvailable":false}),
+    ));
+    steps.extend(set_model("default", "claude-fake-5"));
+    steps.extend(settings(applied("high", false)));
+    steps.extend(apply_settings(enable.clone(), applied("xhigh", true)));
+    fixture.script_for_launch(0, steps);
+    let mut restart = ultracode_handshake(applied("high", false));
+    restart.extend(apply_settings(enable.clone(), applied("xhigh", true)));
+    restart.push(user_message("continue"));
+    restart.extend(reply("after-restart", "done"));
+    fixture.script_for_launch(1, restart);
+    let mut client = fixture.client();
+    let opened = open_with(
+        &mut client,
+        &fixture,
+        json!({"runtime_options":{"effort":"ultracode"}}),
+    )
+    .await;
+    let thread = &opened.thread_id.0;
+    submit_op(&mut client, thread, set_model_op("lite")).await;
+    assert_eq!(until_model(&mut client, "lite").await, "medium");
+    submit_op(&mut client, thread, effort_op("ultracode")).await;
+    until_error(&mut client, "does not support").await;
+    submit_op(&mut client, thread, set_model_op("default")).await;
+    let events = client
+        .until(|kind| {
+            matches!(kind, EventKind::Error { .. })
+                || matches!(kind, EventKind::SessionUpdated { model, .. } if model.id == "default")
+        })
+        .await;
+    assert_script_followed(&fixture);
+    assert!(
+        matches!(&events.last().unwrap().event.event, EventKind::SessionUpdated {
+            runtime_options: Some(options), ..
+        } if options.effort.as_deref() == Some("ultracode")),
+        "{events:?}"
+    );
+    submit_op(&mut client, thread, run_command_op("permissions", "auto")).await;
+    client.until(switched_to("auto")).await;
+    submit(&mut client, thread, "continue", "follow_up").await;
+    client.until(is_completed).await;
+    assert_eq!(
+        settings_sent(&fixture),
+        [enable.clone(), disable, enable.clone(), enable]
+    );
+    assert_eq!(recorded_efforts(&opened.path), [json!("ultracode")]);
+    assert_script_followed(&fixture);
+}
+
+#[tokio::test]
+async fn ultracode_is_disabled_even_when_the_next_choice_is_the_off_cap() {
+    let fixture = Fixture::new();
+    let mut steps = ultracode_handshake(applied("xhigh", true));
+    steps.extend(apply_settings(
+        json!({"ultracode":false}),
+        applied("xhigh", false),
+    ));
+    steps.extend(thinking_cap(json!(0)));
+    steps.extend(thinking_cap(Value::Null));
+    steps.extend(apply_settings(
+        json!({"ultracode":true,"effortLevel":"xhigh"}),
+        applied("xhigh", true),
+    ));
+    fixture.script(steps);
+    let mut client = fixture.client();
+    let opened = open(&mut client, &fixture, None).await;
+    let thread = &opened.thread_id.0;
+    for next in ["off", "ultracode"] {
+        select_effort(&mut client, thread, next).await;
+    }
+    assert_script_followed(&fixture);
+    assert_eq!(
+        settings_sent(&fixture),
+        [
+            json!({"ultracode":false}),
+            json!({"ultracode":true,"effortLevel":"xhigh"})
+        ]
+    );
+    assert_eq!(
+        recorded_efforts(&opened.path),
+        [json!("off"), json!("ultracode")]
+    );
+}
+
+#[tokio::test]
+async fn ultracode_rejected_by_applied_settings_reports_xhigh_and_drops_the_unavailable_choice() {
+    let fixture = Fixture::new();
+    let requested = json!({"effortLevel":"xhigh","ultracode":true});
+    let observed = json!({"effort":"xhigh","ultracode":false,"ultracodeRequested":true,"ultracodeAvailable":false});
+    let mut steps = ultracode_handshake(applied("high", false));
+    steps.extend(apply_settings(requested.clone(), observed.clone()));
+    fixture.script_for_launch(0, steps);
+    fixture.script_for_launch(1, ultracode_handshake(observed));
+    let mut client = fixture.client();
+    let opened = open(&mut client, &fixture, None).await;
+    let thread = &opened.thread_id.0;
+    let receipt = client
+        .ok(
+            "session/submit",
+            json!({"thread_id":thread,"op":effort_op("ultracode")}),
+        )
+        .await;
+    let events = client
+        .until(|kind| matches!(kind, EventKind::Error { .. }))
+        .await;
+    let refusal = &events.last().unwrap().event;
+    assert_eq!(json!(refusal.submission_id), receipt["submission_id"]);
+    assert!(
+        matches!(&refusal.event, EventKind::Error { message }
+            if message.contains("ultracode") && message.contains("xhigh")),
+        "{refusal:?}"
+    );
+    let corrected = client
+        .until(|kind| matches!(kind, EventKind::SessionUpdated { .. }))
+        .await;
+    let update = &corrected.last().unwrap().event;
+    assert_eq!(json!(update.submission_id), receipt["submission_id"]);
+    assert!(matches!(&update.event, EventKind::SessionUpdated {
+            thinking: None, runtime_options: Some(options), ..
+        } if options.effort.as_deref() == Some("xhigh")));
+    let events = client
+        .until(|kind| matches!(kind, EventKind::ModelsUpdated { .. }))
+        .await;
+    let EventKind::ModelsUpdated { models } = &events.last().unwrap().event.event else {
+        unreachable!()
+    };
+    assert!(!models.is_empty());
+    for model in models {
+        let options = model.runtime_options.as_ref().unwrap();
+        assert!(options.efforts.iter().all(|item| item.value != "ultracode"));
+    }
+    submit_op(&mut client, thread, effort_op("ultracode")).await;
+    until_error(&mut client, "does not support").await;
+    client
+        .ok("session/close", json!({"thread_id":thread}))
+        .await;
+    let reopened = snapshot(client.ok("session/open", json!({"path":opened.path})).await);
+    assert_eq!(session_state(&reopened.events).1, "xhigh");
+    assert_eq!(recorded_efforts(&opened.path), [json!("xhigh")]);
+    assert_eq!(settings_sent(&fixture), [requested]);
+    assert_script_followed(&fixture);
+}
+
+#[tokio::test]
+async fn ultracode_applies_as_xhigh_and_a_flag_and_clears_on_the_same_conversation_after_reopen() {
+    let fixture = Fixture::new();
+    let enable = json!({"effortLevel":"xhigh","ultracode":true});
+    let disable = json!({"effortLevel":"high","ultracode":false});
+    let mut steps = ultracode_handshake(applied("high", false));
+    steps.extend(apply_settings(enable.clone(), applied("xhigh", true)));
+    steps.push(user_message("one"));
+    steps.extend(reply("msg_1", "ready"));
+    fixture.script_for_launch(0, steps);
+    let mut steps = ultracode_handshake(applied("high", false));
+    steps.extend(apply_settings(enable.clone(), applied("xhigh", true)));
+    steps.extend(apply_settings(disable.clone(), applied("high", false)));
+    steps.push(user_message("two"));
+    steps.extend(reply("msg_2", "done"));
+    fixture.script_for_launch(1, steps);
+    let mut client = fixture.client();
+    let opened = open(&mut client, &fixture, None).await;
+    let thread = &opened.thread_id.0;
+    select_effort(&mut client, thread, "ultracode").await;
+    assert_script_followed(&fixture);
+    submit(&mut client, thread, "one", "follow_up").await;
+    client.until(is_completed).await;
+    client
+        .ok("session/close", json!({"thread_id":thread}))
+        .await;
+    let reopened = snapshot(client.ok("session/open", json!({"path":opened.path})).await);
+    assert_eq!(
+        json!(reopened.runtime_options),
+        json!({"effort":"ultracode"})
+    );
+    assert_eq!(session_state(&reopened.events).1, "ultracode");
+    select_effort(&mut client, thread, "high").await;
+    submit(&mut client, thread, "two", "follow_up").await;
+    client.until(is_completed).await;
+    let current = snapshot(
+        client
+            .ok("session/snapshot", json!({"thread_id":thread}))
+            .await,
+    );
+    assert_eq!(json!(current.runtime_options), json!({"effort":"high"}));
+    assert_eq!(settings_sent(&fixture), [enable.clone(), enable, disable]);
+    assert_eq!(
+        recorded_efforts(&opened.path),
+        [json!("ultracode"), json!("high")]
+    );
+    let launches = fixture.launches();
+    assert_eq!(
+        arg_after(&launches[1], "--resume"),
+        arg_after(&launches[0], "--session-id")
+    );
+    assert_script_followed(&fixture);
+}
+
+#[tokio::test]
+async fn ultracode_needs_xhigh_and_session_availability_and_reflects_applied_settings() {
+    for available in [true, false] {
+        let fixture = Fixture::new();
+        let mut models = catalogue();
+        let mut fixed = listed_model("fixed", "claude-fixed", &["xhigh"]);
+        fixed["supportsEffort"] = json!(false);
+        models["models"].as_array_mut().unwrap().push(fixed);
+        let mut steps = initialize_with(models);
+        steps.extend([
+            control(json!({"subtype":"get_settings"})),
+            control_ok(json!({
+                "effective":{"effortLevel":"xhigh","ultracode":true},
+                "applied":{"effort":"xhigh","ultracode":available,
+                    "ultracodeRequested":true,"ultracodeAvailable":available}
+            })),
+        ]);
+        fixture.script(steps);
+        let mut client = fixture.client();
+        let opened = open(&mut client, &fixture, None).await;
+        let (models, _) = listed(&mut client, &opened).await;
+        let offered: Vec<_> = models
+            .iter()
+            .flat_map(|model| {
+                assert!(model.thinking_levels.is_empty());
+                model
+                    .runtime_options
+                    .as_ref()
+                    .unwrap()
+                    .efforts
+                    .iter()
+                    .filter(|item| item.value == "ultracode")
+                    .map(|item| (model.id.as_str(), item.label.as_str()))
+            })
+            .collect();
+        let expected = if available {
+            vec![("default", "Ultracode")]
+        } else {
+            vec![]
+        };
+        assert_eq!(offered, expected);
+        let current = if available { "ultracode" } else { "xhigh" };
+        assert_eq!(session_state(&opened.events).1, current);
+        assert_eq!(json!(opened.runtime_options), json!({"effort":current}));
+        if !available {
+            submit_op(&mut client, &opened.thread_id.0, effort_op("ultracode")).await;
+            until_error(&mut client, "ultracode").await;
+        }
+        assert!(recorded_efforts(&opened.path).is_empty());
+        assert!(settings_sent(&fixture).is_empty());
+        assert_script_followed(&fixture);
+    }
 }
 
 /// `fix` is a project skill, `review` a user skill (`HOME` is the fixture's root); `deploy` is a
@@ -3085,13 +3682,21 @@ fn write_skill_dirs(fixture: &Fixture) {
     std::fs::write(commands.join("deploy.md"), "Ship it.\n").unwrap();
 }
 
-fn claude_model(id: &str, levels: &[ThinkingLevel]) -> ModelInfo {
+fn claude_model(id: &str, efforts: &[&str], default: &str) -> ModelInfo {
     ModelInfo {
         provider: "claude".into(),
         id: id.into(),
         context_window: 0,
         reasoning: true,
-        thinking_levels: levels.to_vec(),
+        runtime_options: Some(Box::new(RuntimeModelOptions {
+            efforts: efforts
+                .iter()
+                .map(|value| RuntimeOption::new(value))
+                .collect(),
+            default_effort: Some(default.to_owned()),
+            ..RuntimeModelOptions::default()
+        })),
+        thinking_levels: Vec::new(),
     }
 }
 
@@ -3106,10 +3711,6 @@ fn menu_entry(name: &str, description: &str, hint: Option<&str>, kind: CommandKi
 
 fn set_model_op(model: &str) -> Value {
     json!({"kind": "set_model", "provider": "claude", "model": model})
-}
-
-fn set_thinking_op(level: &str) -> Value {
-    json!({"kind": "set_thinking", "level": level})
 }
 
 fn run_command_op(name: &str, arguments: &str) -> Value {
@@ -3138,7 +3739,6 @@ async fn open_with(client: &mut Client, fixture: &Fixture, extra: Value) -> Snap
 #[tokio::test]
 async fn the_catalogue_and_the_menu_are_listed_with_skills_told_apart_and_kept_current() {
     use CommandKind::{Command, Skill};
-    use ThinkingLevel::{High, Low, Max, Medium, Off, Xhigh};
     let fixture = Fixture::new();
     write_skill_dirs(&fixture);
     let mut steps = listing_handshake();
@@ -3161,10 +3761,17 @@ async fn the_catalogue_and_the_menu_are_listed_with_skills_told_apart_and_kept_c
     let mut client = fixture.client();
     let opened = open(&mut client, &fixture, None).await;
     let (models, commands) = listed(&mut client, &opened).await;
-    let default = claude_model("default", &[Off, Low, Medium, High, Xhigh, Max]);
+    let default = claude_model(
+        "default",
+        &["off", "low", "medium", "high", "xhigh", "max"],
+        "high",
+    );
     assert_eq!(
         models,
-        [default.clone(), claude_model("lite", &[Off, Low, Medium])]
+        [
+            default.clone(),
+            claude_model("lite", &["off", "low", "medium", "turbo"], "medium")
+        ]
     );
     let fix = menu_entry("fix", "fix things (project)", Some("<bug>"), Skill);
     assert_eq!(
@@ -3179,7 +3786,7 @@ async fn the_catalogue_and_the_menu_are_listed_with_skills_told_apart_and_kept_c
     );
     assert_eq!(
         session_state(&opened.events),
-        (default, High),
+        (default, "high"),
         "Claude's default model at the effort it runs without one"
     );
 
@@ -3230,7 +3837,6 @@ async fn a_model_switch_is_a_set_model_request_recorded_in_the_session_and_refus
         control_failed("API error: 503 · model not changed", "check_failed"),
     ]);
     steps.extend(set_model("lite", "claude-lite-5"));
-    // The session shows high clamped to lite's levels, so Claude is told to run medium.
     steps.extend(effort("medium"));
     steps.push(user_message("go"));
     steps.extend(simple_turn("msg_1", "ok", usage_json(1, 1, 0, 0)));
@@ -3253,10 +3859,7 @@ async fn a_model_switch_is_a_set_model_request_recorded_in_the_session_and_refus
     submit_op(&mut client, &thread, set_model_op("odd")).await;
     until_error(&mut client, "API error: 503 · model not changed").await;
     submit_op(&mut client, &thread, set_model_op("lite")).await;
-    assert_eq!(
-        until_model(&mut client, "lite").await,
-        ThinkingLevel::Medium
-    );
+    assert_eq!(until_model(&mut client, "lite").await, "medium");
     submit(&mut client, &thread, "go", "follow_up").await;
     client.until(is_completed).await;
 
@@ -3266,13 +3869,14 @@ async fn a_model_switch_is_a_set_model_request_recorded_in_the_session_and_refus
         .map(|entry| entry["model"].clone())
         .collect();
     assert_eq!(models, [json!({"provider": "claude", "model": "lite"})]);
-    assert!(entries(&opened.path, "thinking_change").is_empty());
+    assert!(recorded_efforts(&opened.path).is_empty());
 }
 
 #[tokio::test]
 async fn effort_and_thinking_switches_are_control_requests_that_apply_from_the_next_turn() {
     let fixture = Fixture::new();
     let mut steps = listing_handshake();
+    steps.extend(effort("low"));
     steps.extend([
         user_message("one"),
         system("init", json!({})),
@@ -3293,67 +3897,75 @@ async fn effort_and_thinking_switches_are_control_requests_that_apply_from_the_n
     steps.extend(simple_turn("msg_3", "three", usage_json(1, 1, 0, 0)));
     fixture.script(steps);
     let mut client = fixture.client();
-    let opened = open_with(&mut client, &fixture, json!({"thinking": "low"})).await;
-    assert_eq!(session_state(&opened.events).1, ThinkingLevel::Low);
-    assert_eq!(arg_after(&fixture.launches()[0], "--effort"), Some("low"));
+    let opened = open_with(
+        &mut client,
+        &fixture,
+        json!({"runtime_options": {"effort": "low"}}),
+    )
+    .await;
+    assert_eq!(session_state(&opened.events).1, "low");
+    assert_eq!(arg_after(&fixture.launches()[0], "--effort"), None);
     let thread = opened.thread_id.0.clone();
 
     submit(&mut client, &thread, "one", "follow_up").await;
     until_turn_started(&mut client).await;
-    submit_op(&mut client, &thread, set_thinking_op("high")).await;
-    until_thinking(&mut client, ThinkingLevel::High).await;
-    submit_op(&mut client, &thread, set_thinking_op("minimal")).await;
+    submit_op(&mut client, &thread, effort_op("high")).await;
+    until_effort(&mut client, "high").await;
+    submit_op(&mut client, &thread, effort_op("minimal")).await;
     let refused = until_error(&mut client, "minimal").await;
     assert!(
         refused.contains("low, medium, high, xhigh, max"),
         "{refused}"
     );
     client.until(is_completed).await;
-    submit_op(&mut client, &thread, set_thinking_op("off")).await;
-    until_thinking(&mut client, ThinkingLevel::Off).await;
+    submit_op(&mut client, &thread, effort_op("off")).await;
+    until_effort(&mut client, "off").await;
     submit(&mut client, &thread, "two", "follow_up").await;
     client.until(is_completed).await;
-    submit_op(&mut client, &thread, set_thinking_op("medium")).await;
-    until_thinking(&mut client, ThinkingLevel::Medium).await;
+    submit_op(&mut client, &thread, effort_op("medium")).await;
+    until_effort(&mut client, "medium").await;
     submit(&mut client, &thread, "three", "follow_up").await;
     client.until(is_completed).await;
 
     assert_script_followed(&fixture);
-    let levels: Vec<_> = entries(&opened.path, "thinking_change")
-        .iter()
-        .map(|entry| entry["level"].clone())
-        .collect();
-    assert_eq!(levels, [json!("high"), Value::Null, json!("medium")]);
+    let levels = recorded_efforts(&opened.path);
+    assert_eq!(
+        levels,
+        [json!("low"), json!("high"), json!("off"), json!("medium")]
+    );
 }
 
 #[tokio::test]
-async fn a_model_without_the_requested_effort_runs_the_nearest_one_and_the_request_comes_back() {
+async fn a_model_without_the_requested_effort_uses_its_default_and_the_request_comes_back() {
     let fixture = Fixture::new();
     let mut steps = listing_handshake();
+    steps.extend(effort("low"));
     steps.extend(effort("high"));
     steps.extend(set_model("lite", "claude-lite-5"));
     steps.extend(effort("medium"));
     steps.extend(set_model("default", "claude-fake-5"));
+    steps.extend(settings(
+        json!({"ultracode":false,"ultracodeAvailable":false}),
+    ));
     steps.extend(effort("high"));
     steps.push(user_message("go"));
     steps.extend(simple_turn("msg_1", "ok", usage_json(1, 1, 0, 0)));
     fixture.script(steps);
     let mut client = fixture.client();
-    let opened = open_with(&mut client, &fixture, json!({"thinking": "low"})).await;
+    let opened = open_with(
+        &mut client,
+        &fixture,
+        json!({"runtime_options": {"effort": "low"}}),
+    )
+    .await;
     let thread = opened.thread_id.0.clone();
 
-    submit_op(&mut client, &thread, set_thinking_op("high")).await;
-    until_thinking(&mut client, ThinkingLevel::High).await;
+    submit_op(&mut client, &thread, effort_op("high")).await;
+    until_effort(&mut client, "high").await;
     submit_op(&mut client, &thread, set_model_op("lite")).await;
-    assert_eq!(
-        until_model(&mut client, "lite").await,
-        ThinkingLevel::Medium
-    );
+    assert_eq!(until_model(&mut client, "lite").await, "medium");
     submit_op(&mut client, &thread, set_model_op("default")).await;
-    assert_eq!(
-        until_model(&mut client, "default").await,
-        ThinkingLevel::High
-    );
+    assert_eq!(until_model(&mut client, "default").await, "high");
     submit(&mut client, &thread, "go", "follow_up").await;
     client.until(is_completed).await;
     assert_script_followed(&fixture);
@@ -3367,21 +3979,66 @@ fn switched_to(mode: &'static str) -> impl Fn(&EventKind) -> bool {
 }
 
 #[tokio::test]
+async fn a_restart_without_a_catalogue_drops_the_old_choices_and_selection() {
+    let fixture = Fixture::new();
+    let mut steps = listing_handshake();
+    steps.extend(effort("low"));
+    fixture.script_for_launch(0, steps);
+    fixture.script_for_launch(1, handshake());
+    let mut client = fixture.client();
+    let opened = open_with(
+        &mut client,
+        &fixture,
+        json!({"runtime_options": {"effort": "low"}}),
+    )
+    .await;
+    let thread = opened.thread_id.0;
+    submit_op(&mut client, &thread, run_command_op("permissions", "auto")).await;
+    client.until(switched_to("auto")).await;
+    client
+        .until(|kind| matches!(kind, EventKind::ModelsUpdated { models } if models.is_empty()))
+        .await;
+    let current = snapshot(
+        client
+            .ok("session/snapshot", json!({"thread_id": thread}))
+            .await,
+    );
+    assert_eq!(json!(current.runtime_options), json!({}));
+    let model = current
+        .events
+        .iter()
+        .find_map(|ev| match &ev.event {
+            EventKind::SessionUpdated { model, .. } => Some(model),
+            _ => None,
+        })
+        .unwrap();
+    assert!(model.runtime_options.as_ref().unwrap().efforts.is_empty());
+    assert_script_followed(&fixture);
+}
+
+#[tokio::test]
 async fn an_idle_permission_switch_restarts_claude_on_the_same_session_with_its_model_and_effort() {
     let fixture = Fixture::new();
     let mut steps = listing_handshake();
+    steps.extend(effort("medium"));
     steps.extend(set_model("lite", "claude-lite-5"));
     steps.push(user_message("one"));
     steps.extend(simple_turn("msg_1", "one", usage_json(2, 7, 100, 50)));
     fixture.script_for_launch(0, steps);
     let mut steps = listing_handshake();
+    steps.extend(effort("medium"));
     steps.push(message_start("msg_1"));
     steps.extend(message_end("msg_1", usage_json(2, 7, 100, 50), "end_turn"));
     steps.push(user_message("two"));
     steps.extend(simple_turn("msg_2", "two", usage_json(1, 3, 200, 0)));
     fixture.script_for_launch(1, steps);
     let mut client = fixture.client();
-    let opened = open_with(&mut client, &fixture, json!({"thinking": "medium"})).await;
+    let opened = open_with(
+        &mut client,
+        &fixture,
+        json!({"runtime_options": {"effort": "medium"}}),
+    )
+    .await;
     let thread = opened.thread_id.0.clone();
 
     submit_op(&mut client, &thread, set_model_op("lite")).await;
@@ -3402,7 +4059,7 @@ async fn an_idle_permission_switch_restarts_claude_on_the_same_session_with_its_
     assert_eq!(arg_after(argv, "--resume"), Some(id));
     assert!(!argv.iter().any(|arg| arg == "--session-id"), "{argv:?}");
     assert_eq!(arg_after(argv, "--model"), Some("lite"));
-    assert_eq!(arg_after(argv, "--effort"), Some("medium"));
+    assert_eq!(arg_after(argv, "--effort"), None);
     assert_eq!(saved_claude_session_id(&opened.path), id);
     let used = usages(&events);
     assert_eq!(used.len(), 1, "msg_1 was already counted: {used:?}");
@@ -3587,6 +4244,7 @@ async fn the_last_skill_mentioned_opens_the_message_and_commands_run_as_prompts(
 async fn reopening_and_a_restart_after_an_error_keep_the_switched_model_and_thinking() {
     let fixture = Fixture::new();
     let mut steps = listing_handshake();
+    steps.extend(effort("low"));
     steps.extend(set_model("lite", "claude-lite-5"));
     steps.extend(thinking_cap(json!(0)));
     steps.push(user_message("one"));
@@ -3609,12 +4267,17 @@ async fn reopening_and_a_restart_after_an_error_keep_the_switched_model_and_thin
 
     let path = {
         let mut client = fixture.client();
-        let opened = open_with(&mut client, &fixture, json!({"thinking": "low"})).await;
+        let opened = open_with(
+            &mut client,
+            &fixture,
+            json!({"runtime_options": {"effort": "low"}}),
+        )
+        .await;
         let thread = opened.thread_id.0.clone();
         submit_op(&mut client, &thread, set_model_op("lite")).await;
         until_model(&mut client, "lite").await;
-        submit_op(&mut client, &thread, set_thinking_op("off")).await;
-        until_thinking(&mut client, ThinkingLevel::Off).await;
+        submit_op(&mut client, &thread, effort_op("off")).await;
+        until_effort(&mut client, "off").await;
         submit(&mut client, &thread, "one", "follow_up").await;
         client.until(is_completed).await;
         client
@@ -3624,8 +4287,8 @@ async fn reopening_and_a_restart_after_an_error_keep_the_switched_model_and_thin
     };
     let mut client = fixture.client();
     let reopened = snapshot(client.ok("session/open", json!({"path": path})).await);
-    let (model, thinking) = session_state(&reopened.events);
-    assert_eq!((model.id.as_str(), thinking), ("lite", ThinkingLevel::Off));
+    let (model, effort) = session_state(&reopened.events);
+    assert_eq!((model.id.as_str(), effort), ("lite", "off"));
     let thread = reopened.thread_id.0.clone();
     submit(&mut client, &thread, "two", "follow_up").await;
     let events = client.until(is_completed).await;

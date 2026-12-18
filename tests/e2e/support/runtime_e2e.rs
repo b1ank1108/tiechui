@@ -8,7 +8,7 @@ use tempfile::TempDir;
 use tiechui_protocol::app::{SessionEvent, Snapshot};
 use tiechui_protocol::{
     ApprovalRequest, CommandInfo, EventKind, Item, KnownItem, ModelInfo, PERMISSION_MODE_EVENT,
-    ThinkingLevel, TurnStatus,
+    TurnStatus,
 };
 
 use crate::client::Client;
@@ -253,22 +253,39 @@ pub async fn until_error(client: &mut Client, needle: &str) -> String {
     }
 }
 
-pub async fn until_model(client: &mut Client, id: &str) -> ThinkingLevel {
+pub async fn until_model(client: &mut Client, id: &str) -> String {
     let events = client
         .until(|kind| matches!(kind, EventKind::SessionUpdated { model, .. } if model.id == id))
         .await;
     match &events.last().unwrap().event.event {
-        EventKind::SessionUpdated { thinking, .. } => *thinking,
+        EventKind::SessionUpdated {
+            runtime_options: Some(options),
+            ..
+        } => options.effort.clone().unwrap(),
         other => panic!("{other:?}"),
     }
 }
 
-pub async fn until_thinking(client: &mut Client, level: ThinkingLevel) {
+pub fn effort_op(value: &str) -> Value {
+    json!({"kind": "set_runtime_options", "options": {"effort": value}})
+}
+
+pub async fn until_effort(client: &mut Client, effort: &str) {
     client
-        .until(
-            |kind| matches!(kind, EventKind::SessionUpdated { thinking, .. } if *thinking == level),
-        )
+        .until(|kind| {
+            matches!(kind, EventKind::SessionUpdated {
+        runtime_options: Some(options), thinking: None, ..
+    } if options.effort.as_deref() == Some(effort))
+        })
         .await;
+}
+
+pub fn recorded_efforts(path: &str) -> Vec<Value> {
+    entries(path, "custom")
+        .into_iter()
+        .filter(|entry| entry["custom_kind"] == "runtime.options")
+        .map(|entry| entry["data"]["options"]["effort"].clone())
+        .collect()
 }
 
 pub async fn until_turn_started(client: &mut Client) {
@@ -286,14 +303,17 @@ pub fn entries(path: &str, kind: &str) -> Vec<Value> {
         .collect()
 }
 
-pub fn session_state(events: &[tiechui_protocol::Event]) -> (ModelInfo, ThinkingLevel) {
+pub fn session_state(events: &[tiechui_protocol::Event]) -> (ModelInfo, &str) {
     events
         .iter()
         .rev()
         .find_map(|e| match &e.event {
             EventKind::SessionUpdated {
-                model, thinking, ..
-            } => Some((model.clone(), *thinking)),
+                model,
+                runtime_options: Some(options),
+                thinking: None,
+                ..
+            } => Some((model.clone(), options.effort.as_deref().unwrap())),
             _ => None,
         })
         .unwrap()

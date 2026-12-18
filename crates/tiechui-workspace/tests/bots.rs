@@ -58,6 +58,7 @@ fn create_validates_names_normalizes_slugs_and_writes_seed_and_managed_files() {
                 runtime: None,
                 model: Some("fixture/m1".into()),
                 thinking: Some(ThinkingLevel::Medium),
+                runtime_options: None,
                 permission_mode: Some("auto".into()),
                 sidebar_order: None,
             },
@@ -198,7 +199,10 @@ fn update_preserves_seed_files_keeps_slug_and_supports_clearing_optional_fields(
                 avatar: Some("🅰️".into()),
                 runtime: Some("codex".into()),
                 model: Some("codex/gpt-5".into()),
-                thinking: Some(ThinkingLevel::High),
+                runtime_options: Some(tiechui_protocol::RuntimeOptions {
+                    effort: Some("high".into()),
+                    service_tier: Some("fast".into()),
+                }),
                 permission_mode: Some("yolo".into()),
                 sidebar_order: Some(10),
                 ..Default::default()
@@ -250,6 +254,7 @@ fn update_preserves_seed_files_keeps_slug_and_supports_clearing_optional_fields(
                     runtime: Some("chui".into()),
                     model: Some(None),
                     thinking: Some(None),
+                    runtime_options: None,
                     permission_mode: Some(None),
                 },
                 chat_session_id: Some(Some(ThreadId("sess-main-1".into()))),
@@ -264,6 +269,7 @@ fn update_preserves_seed_files_keeps_slug_and_supports_clearing_optional_fields(
     assert_eq!(updated.runtime, "chui");
     assert_eq!(updated.model, None);
     assert_eq!(updated.thinking, None);
+    assert_eq!(updated.runtime_options, None);
     assert_eq!(updated.permission_mode, None);
     assert_eq!(
         updated.chat_session_id,

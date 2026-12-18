@@ -64,8 +64,8 @@ use tiechui_model::Role;
 use tiechui_protocol::app::*;
 use tiechui_protocol::rpc::{self, Id, JsonRpcMessage};
 use tiechui_protocol::{
-    Event, EventKind, Op, RUNTIME_UNSUPPORTED_CODE, RuntimeCapabilities, RuntimeUnsupported,
-    SessionEpoch, Submission, SubmissionId, ThreadId,
+    Event, EventKind, Op, RUNTIME_UNSUPPORTED_CODE, RuntimeCapabilities, RuntimeOptions,
+    RuntimeUnsupported, SessionEpoch, Submission, SubmissionId, ThreadId,
 };
 use tiechui_runtime::{Open as ExternalOpen, Registry, SessionConfig};
 use tiechui_session::{Entry, EntryKind, SessionStore};
@@ -364,9 +364,11 @@ struct Attached {
     subagents: Option<tiechui_module_subagents::SubagentsHandle>,
 }
 
+#[derive(Default)]
 struct SessionConfigParams {
     model: Option<String>,
     thinking: Option<tiechui_protocol::ThinkingLevel>,
+    runtime_options: Option<RuntimeOptions>,
     mode: Option<String>,
 }
 
@@ -856,6 +858,8 @@ struct SnapshotEnvelope<'a> {
     resume_token: String,
     runtime: &'a str,
     capabilities: RuntimeCapabilities,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    runtime_options: Option<&'a RuntimeOptions>,
     items_revision: u64,
 }
 
@@ -877,6 +881,7 @@ fn build_delta_reply_line(
         resume_token: projection.resume_token(),
         runtime: &live.runtime,
         capabilities: live.capabilities,
+        runtime_options: projection.runtime_options(),
         items_revision: projection.items_revision,
     };
     let id_json = serde_json::to_string(id).map_err(internal)?;
@@ -922,6 +927,7 @@ fn build_snapshot_reply(
         resume_token: Some(projection.resume_token()),
         runtime: Some(live.runtime.clone()),
         capabilities: Some(live.capabilities),
+        runtime_options: projection.runtime_options().cloned(),
         items_revision: Some(projection.items_revision),
     })
 }
@@ -933,6 +939,43 @@ async fn blocking<T: Send + 'static>(
         .await
         .map_err(internal)?
         .map_err(internal)
+}
+
+fn validate_option_capabilities(
+    runtime: &str,
+    caps: RuntimeCapabilities,
+    thinking: Option<tiechui_protocol::ThinkingLevel>,
+    options: Option<&RuntimeOptions>,
+) -> Result<(), rpc::Error> {
+    if thinking.is_some() && !caps.thinking {
+        return Err(unsupported(runtime, "set_thinking"));
+    }
+    if options.is_some() && !caps.runtime_options {
+        return Err(unsupported(runtime, "set_runtime_options"));
+    }
+    Ok(())
+}
+
+async fn wait_projection(
+    live: &Live,
+    mut ready: impl FnMut(&Projection) -> bool,
+) -> Result<(), rpc::Error> {
+    loop {
+        let notified = live.applied.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if ready(&lock(&live.projection)) {
+            return Ok(());
+        }
+        if live.shutdown.is_cancelled() {
+            return Err(internal("session ended"));
+        }
+        tokio::select! {
+            biased;
+            _ = live.shutdown.cancelled() => return Err(internal("session ended")),
+            () = &mut notified => {}
+        }
+    }
 }
 
 async fn shutdown_live(live: Arc<Live>) {
@@ -2039,95 +2082,59 @@ impl Server {
         client_id: u64,
         params: SessionOpenParams,
     ) -> Result<(HolderLease, bool), rpc::Error> {
-        match (params.path, params.cwd) {
-            (Some(path), None) => {
-                let lease = self
-                    .open_existing(
-                        client_id,
-                        PathBuf::from(path),
-                        params.mode,
-                        params.model,
-                        params.thinking,
-                    )
-                    .await?;
-                Ok((lease, false))
-            }
+        let config = SessionConfigParams {
+            model: params.model,
+            thinking: params.thinking,
+            runtime_options: params.runtime_options,
+            mode: params.mode,
+        };
+        let lease = match (params.path, params.cwd) {
+            (Some(path), None) => self.open_existing(client_id, path.into(), config).await?,
             (None, Some(cwd)) => {
                 let runtime = requested_runtime(params.runtime.as_deref());
-                let lease = self
-                    .open_new(
-                        client_id,
-                        runtime,
-                        cwd.into(),
-                        params.model,
-                        params.thinking,
-                        params.mode,
-                    )
+                let (thread, live) = self
+                    .start_new(runtime, cwd.into(), config, AttachHolder::Open(client_id))
                     .await?;
-                Ok((lease, false))
+                HolderLease {
+                    thread,
+                    live,
+                    inserted: true,
+                    prev_close_pending: false,
+                    started_here: true,
+                }
             }
-            _ => Err(invalid("give exactly one of path and cwd")),
-        }
-    }
-
-    pub(super) async fn open_new(
-        self: &Arc<Self>,
-        client_id: u64,
-        runtime: Option<&str>,
-        cwd: PathBuf,
-        model: Option<String>,
-        thinking: Option<tiechui_protocol::ThinkingLevel>,
-        mode: Option<String>,
-    ) -> Result<HolderLease, rpc::Error> {
-        let holder = AttachHolder::Open(client_id);
-        let (thread, live) = match runtime {
-            Some(runtime) => {
-                let config = SessionConfigParams {
-                    model,
-                    thinking,
-                    mode,
-                };
-                let open = ExternalOpen::New { cwd };
-                self.start_external(runtime, open, config, SessionEpoch(0), None, holder)
-                    .await?
-            }
-            None => {
-                let options = chui_options(model, thinking, mode);
-                self.start(options, Open::New(cwd), SessionEpoch(0), None, holder)
-                    .await?
-            }
+            _ => return Err(invalid("give exactly one of path and cwd")),
         };
-        Ok(HolderLease {
-            thread,
-            live,
-            inserted: true,
-            prev_close_pending: false,
-            started_here: true,
-        })
+        Ok((lease, false))
     }
 
-    pub(super) async fn open_new_headless(
+    async fn start_new(
         self: &Arc<Self>,
         runtime: Option<&str>,
         cwd: PathBuf,
-        model: Option<String>,
-        thinking: Option<tiechui_protocol::ThinkingLevel>,
-        mode: Option<String>,
+        config: SessionConfigParams,
+        holder: AttachHolder,
     ) -> Result<(ThreadId, Arc<Live>), rpc::Error> {
-        let holder = AttachHolder::Reload(None);
         match runtime {
             Some(runtime) => {
-                let config = SessionConfigParams {
-                    model,
-                    thinking,
-                    mode,
-                };
-                let open = ExternalOpen::New { cwd };
-                self.start_external(runtime, open, config, SessionEpoch(0), None, holder)
-                    .await
+                self.start_external(
+                    runtime,
+                    ExternalOpen::New { cwd },
+                    config,
+                    SessionEpoch(0),
+                    None,
+                    holder,
+                )
+                .await
             }
             None => {
-                let options = chui_options(model, thinking, mode);
+                validate_option_capabilities(
+                    tiechui_protocol::DEFAULT_RUNTIME,
+                    RuntimeCapabilities::native(),
+                    config.thinking,
+                    config.runtime_options.as_ref(),
+                )?;
+                let options = chui_options(config.model, config.thinking, config.mode);
                 self.start(options, Open::New(cwd), SessionEpoch(0), None, holder)
                     .await
             }
@@ -2247,8 +2254,20 @@ impl Server {
                             &cur_thinking_levels,
                         ))
             });
-            self.apply_reopen_overrides(&thread, &live, model_override, thinking_override)
-                .await?;
+            let runtime_options = bot.runtime_options.clone().filter(|options| {
+                model_override.is_some()
+                    || lock(&live.projection)
+                        .runtime_options()
+                        .is_none_or(|current| current.with_patch(options) != *current)
+            });
+            self.apply_reopen_overrides(
+                &thread,
+                &live,
+                model_override,
+                thinking_override,
+                runtime_options,
+            )
+            .await?;
         }
         Ok((thread, live))
     }
@@ -2257,15 +2276,13 @@ impl Server {
         self: &Arc<Self>,
         client_id: u64,
         path: PathBuf,
-        mode: Option<String>,
-        model: Option<String>,
-        thinking: Option<tiechui_protocol::ThinkingLevel>,
+        config: SessionConfigParams,
     ) -> Result<HolderLease, rpc::Error> {
         let lease = match self.acquire_existing_by_path(&path, client_id)? {
             Some(lease) => lease,
             None => {
                 let options = Options {
-                    mode,
+                    mode: config.mode,
                     ..Default::default()
                 };
                 let (thread, live) = self
@@ -2288,7 +2305,13 @@ impl Server {
         };
         // A resumed session keeps its own model unless the client asks otherwise.
         if let Err(error) = self
-            .apply_reopen_overrides(&lease.thread, &lease.live, model, thinking)
+            .apply_reopen_overrides(
+                &lease.thread,
+                &lease.live,
+                config.model,
+                config.thinking,
+                config.runtime_options,
+            )
             .await
         {
             self.rollback_holder_lease(client_id, lease).await;
@@ -2300,16 +2323,24 @@ impl Server {
     async fn apply_reopen_overrides(
         &self,
         thread: &ThreadId,
-        live: &Live,
+        live: &Arc<Live>,
         model: Option<String>,
         thinking: Option<tiechui_protocol::ThinkingLevel>,
+        runtime_options: Option<RuntimeOptions>,
     ) -> Result<(), rpc::Error> {
+        validate_option_capabilities(
+            &live.runtime,
+            live.capabilities,
+            thinking,
+            runtime_options.as_ref(),
+        )?;
         if let Some(model) = model
             && live.capabilities.model
         {
             let model = crate::exec::parse_model(&model).map_err(|(_, m)| invalid(m))?;
-            self.submit(
+            self.apply_reopen_setting(
                 thread,
+                live,
                 Op::SetModel {
                     provider: model.provider,
                     model: model.model.0,
@@ -2317,12 +2348,32 @@ impl Server {
             )
             .await?;
         }
-        if let Some(level) = thinking
-            && live.capabilities.thinking
-        {
+        if let Some(level) = thinking {
             self.submit(thread, Op::SetThinking { level }).await?;
         }
+        if let Some(options) = runtime_options {
+            self.apply_reopen_setting(thread, live, Op::SetRuntimeOptions { options })
+                .await?;
+        }
         Ok(())
+    }
+
+    async fn apply_reopen_setting(
+        &self,
+        thread: &ThreadId,
+        live: &Arc<Live>,
+        op: Op,
+    ) -> Result<(), rpc::Error> {
+        if live.runtime == tiechui_protocol::DEFAULT_RUNTIME {
+            return self.submit(thread, op).await.map(|_| ());
+        }
+        let epoch = lock(&live.projection).epoch();
+        let id = self.submit_tracked(thread, live, Some(epoch), op).await?;
+        let target = live.state.watermark();
+        let applied = wait_projection(live, |p| p.submission_ready(&id, 1, target)).await;
+        let error = lock(&live.projection).untrack_submission(&id);
+        applied?;
+        error.map_or(Ok(()), |message| Err(invalid(message)))
     }
 
     /// Opens a session and waits for its thread to start.
@@ -2342,9 +2393,8 @@ impl Server {
             && let Some(runtime) = stored_external_runtime(path).await?
         {
             let params = SessionConfigParams {
-                model: None,
-                thinking: None,
                 mode: options.mode,
+                ..Default::default()
             };
             return self
                 .start_external(
@@ -2498,18 +2548,24 @@ impl Server {
             .driver(runtime)
             .ok_or_else(|| invalid(format!("unknown runtime {runtime}")))?
             .clone();
+        let capabilities = driver.capabilities();
+        validate_option_capabilities(
+            runtime,
+            capabilities,
+            params.thinking,
+            params.runtime_options.as_ref(),
+        )?;
         let backend = driver.backend(self.runtimes.launch()).map_err(internal)?;
         let shutdown = CancellationToken::new();
         let mut config = SessionConfig::new(self.home.clone(), open);
         config.epoch = epoch;
         config.model = params.model;
-        config.thinking = params.thinking;
+        config.runtime_options = params.runtime_options;
         config.mode = params.mode;
         config.switch_from = switch_from;
         let bot_lease_slot = self.configure_external_bot_env(&mut config);
         let task_lease_slot = self.configure_external_task_env(&mut config, runtime);
         let mcp_lease_slot = self.configure_external_mcp(&mut config, runtime);
-        let capabilities = driver.capabilities();
         let opened =
             tiechui_runtime::open_session(runtime, capabilities, backend, config, shutdown.clone())
                 .await
@@ -3101,8 +3157,7 @@ impl Server {
             };
             let params = SessionConfigParams {
                 model,
-                thinking: None,
-                mode: None,
+                ..Default::default()
             };
             let (_, live) = self
                 .start_external_with_switch(
@@ -4275,7 +4330,7 @@ fn current_session_model_thinking(
         {
             return (
                 Some(format!("{}/{}", model.provider, model.id)),
-                Some(*thinking),
+                *thinking,
                 model.thinking_levels.clone(),
             );
         }

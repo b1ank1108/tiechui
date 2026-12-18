@@ -8,7 +8,7 @@ use serde_json::Value;
 use tiechui_protocol::app::LiveState;
 use tiechui_protocol::{
     ApprovalId, BTW_EVENT, BtwEvent, BtwView, Event, EventKind, Item, ItemId, KnownItem,
-    SessionEpoch, SubmissionId, TokenUsage, Turn, TurnId,
+    RuntimeOptions, SessionEpoch, SubmissionId, TokenUsage, Turn, TurnId,
 };
 use tokio::sync::{broadcast, oneshot};
 
@@ -32,6 +32,9 @@ impl SessionProjection {
         if self.epoch != epoch {
             self.epoch = epoch;
             self.epoch_events = 0;
+            self.latest
+                .retain(|_, event| !matches!(event.event, EventKind::Extension { .. }));
+            self.side_busy_id = None;
         }
     }
 
@@ -91,6 +94,15 @@ impl SessionProjection {
 
     pub fn has_retry_event(&self) -> bool {
         self.latest.contains_key("retry")
+    }
+
+    pub fn runtime_options(&self) -> Option<&RuntimeOptions> {
+        match &self.latest.get("session")?.event {
+            EventKind::SessionUpdated {
+                runtime_options, ..
+            } => runtime_options.as_ref(),
+            _ => None,
+        }
     }
 
     pub fn btw_view(&self) -> Option<BtwView> {
