@@ -565,7 +565,10 @@ impl SessionActor {
 
     fn publish_session(&mut self) {
         self.bind_actors();
-        if self.queue.release_mismatched(&self.queue_target()) {
+        if self
+            .queue
+            .release_reservations_except(Some(&self.queue_target()))
+        {
             self.publish_queue();
         }
         self.emit(EventKind::SessionUpdated {
@@ -602,7 +605,9 @@ impl SessionActor {
                 seen_entry_ids.insert(entry_id);
                 continue;
             }
-            if notification_history::replay(&mut turns, &mut turn_usage, entry) {
+            if queue::replay_late_steer(entry, turns.iter_mut())
+                || notification_history::replay(&mut turns, &mut turn_usage, entry)
+            {
                 seen_entry_ids.insert(entry_id);
                 continue;
             }
@@ -1146,7 +1151,8 @@ impl SessionActor {
                 .resolve_receipt(&submission.id, SubmissionReceipt::EpochMismatch);
             return false;
         }
-        if let Some(change) = self.queue.apply(&submission.op) {
+        let active_turn = self.turn.as_ref().map(|turn| &turn.id);
+        if let Some(change) = self.queue.apply(&submission.op, active_turn) {
             let previous = self.submission.replace(submission.id.clone());
             let result = change.and_then(|change| self.apply_queue_change(change));
             self.submission = previous;
@@ -1267,6 +1273,7 @@ impl SessionActor {
             | Op::EditQueued { .. }
             | Op::DeleteQueued { .. }
             | Op::SendQueuedNow { .. }
+            | Op::SteerQueuedHead { .. }
             | Op::SetQueuePaused { .. }
             | Op::Retract { .. } => {}
         }
@@ -1326,6 +1333,11 @@ impl SessionActor {
             QueueChange::SendNow(id) => {
                 if self.queue.pending(&id)?.target != self.queue_target() {
                     return Err(QueueError::TargetMismatch);
+                }
+                if let Some(turn) = &self.turn
+                    && (turn.model.is_none() || self.cancel.is_cancelled())
+                {
+                    return Err(QueueError::CannotSteer);
                 }
                 self.queue.reserve(&id);
             }
@@ -1669,7 +1681,11 @@ impl SessionActor {
             self.automatic_user(continuation, input.content).await?;
             return Ok(true);
         }
-        let entry = queue::user_entry(&input, delivery, self.notification_turn.as_deref());
+        let anchor = self
+            .notification_turn
+            .as_deref()
+            .map(queue::UserAnchor::Notification);
+        let entry = queue::user_entry(&input, delivery, anchor);
         let id = self.append(entry).await?;
         if delivery == InputDelivery::FollowUp {
             self.turn_anchor = Some(id.clone());
@@ -3569,6 +3585,9 @@ impl SessionActor {
 
     async fn complete(&mut self, status: TurnStatus) {
         if let Some(mut turn) = self.turn.take() {
+            if turn.model.is_some() && self.queue.release_reservations_except(None) {
+                self.publish_queue();
+            }
             self.settled = Some(status);
             turn.status = status;
             turn.ended_at = Some(tiechui_session::now_ms());

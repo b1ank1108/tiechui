@@ -18,7 +18,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use tiechui_protocol::{ApprovalDecision, CommandInfo, InputContent, ModelInfo};
+use tiechui_protocol::{
+    ApprovalDecision, CommandInfo, InputContent, ModelInfo, QueueError, SteeringMode,
+};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
@@ -95,6 +97,7 @@ pub struct AcpBackend {
     run: Option<AcpRun>,
     events_tx: Option<mpsc::WeakSender<BackendEvent>>,
     params: Option<StartParams>,
+    concurrent_prompts: bool,
     available_modes: Vec<String>,
     models: Vec<ModelInfo>,
     current_model: Option<ModelInfo>,
@@ -107,6 +110,7 @@ impl AcpBackend {
             run: None,
             events_tx: None,
             params: None,
+            concurrent_prompts: false,
             available_modes: Vec::new(),
             models: Vec::new(),
             current_model: None,
@@ -199,6 +203,7 @@ impl AcpBackend {
     ) -> Result<Started, String> {
         let init = self.initialize().await?;
         self.config.dialect.check_initialize(&init)?;
+        self.concurrent_prompts = init.concurrent_prompts;
         let cwd = params.cwd.display().to_string();
         let (session_id, setup, resumed) = self
             .open_acp_session(
@@ -646,6 +651,29 @@ impl AcpBackend {
         self.restart_and_resume(Some(mode.to_owned())).await
     }
 
+    fn prompt_params(
+        &self,
+        input: &[InputContent],
+        handoff: Option<&str>,
+    ) -> Result<Value, String> {
+        let session_id = self.session_id()?;
+        if let Some(InputContent::Text { text }) = input.first()
+            && let Some(name) = text.trim_start().strip_prefix('/')
+            && let Some(name) = name.split_whitespace().next()
+            && !self.command_allowed(name)
+        {
+            return Err(format!("command /{name} is not available"));
+        }
+        let mut blocks = wire::user_prompt_blocks(input);
+        if blocks.is_empty() {
+            return Err("a turn requires non-empty input".into());
+        }
+        if let Some(text) = handoff.filter(|text| !text.is_empty()) {
+            blocks.insert(0, json!({ "type": "text", "text": text }));
+        }
+        Ok(json!({ "sessionId": session_id, "prompt": blocks }))
+    }
+
     fn command_allowed(&self, name: &str) -> bool {
         self.config.dialect.filter_command(&CommandInfo {
             name: name.to_owned(),
@@ -746,33 +774,13 @@ impl Backend for AcpBackend {
         input: &[InputContent],
         handoff: Option<&str>,
     ) -> Result<TurnStart, String> {
-        let session_id = self.session_id()?;
-        if let Some(InputContent::Text { text }) = input.first()
-            && let Some(name) = text.trim_start().strip_prefix('/')
-            && let Some(name) = name.split_whitespace().next()
-            && !self.command_allowed(name)
-        {
-            return Err(format!("command /{name} is not available"));
-        }
-        let user_blocks = wire::user_prompt_blocks(input);
-        if user_blocks.is_empty() {
-            return Err("a turn requires non-empty input".into());
-        }
-        let mut blocks = Vec::with_capacity(user_blocks.len() + usize::from(handoff.is_some()));
-        if let Some(handoff) = handoff.filter(|text| !text.is_empty()) {
-            blocks.push(json!({ "type": "text", "text": handoff }));
-        }
-        blocks.extend(user_blocks);
+        let params = self.prompt_params(input, handoff)?;
         let run = self.running()?;
         let rpc_id = run.rpc.next_id();
         run.shared.begin_prompt(rpc_id);
         let result = run
             .rpc
-            .write_request(
-                rpc_id,
-                "session/prompt",
-                json!({ "sessionId": session_id, "prompt": blocks }),
-            )
+            .write_request(rpc_id, "session/prompt", params)
             .await;
         if let Err(error) = result {
             run.shared.clear_prompt_if(rpc_id);
@@ -781,10 +789,30 @@ impl Backend for AcpBackend {
         Ok(TurnStart::Started)
     }
 
-    async fn steer(&mut self, _input: &[InputContent]) -> Result<Steered, String> {
-        Ok(Steered::Rejected(
-            "ACP queues follow-up messages until the active turn completes".into(),
-        ))
+    fn check_steering(&self, _: SteeringMode) -> Result<(), QueueError> {
+        if self.concurrent_prompts {
+            Ok(())
+        } else {
+            Err(QueueError::InterruptRequired)
+        }
+    }
+
+    async fn steer(&mut self, input: &[InputContent]) -> Result<Steered, String> {
+        let params = self.prompt_params(input, None)?;
+        let run = self.running()?;
+        let rpc_id = run.rpc.next_id();
+        if !run.shared.begin_steer(rpc_id) {
+            return Ok(Steered::Rejected("no turn is running".into()));
+        }
+        if let Err(error) = run
+            .rpc
+            .write_request(rpc_id, "session/prompt", params)
+            .await
+        {
+            run.shared.take_steer(rpc_id);
+            return Err(error);
+        }
+        Ok(Steered::Pending(rpc_id as u64))
     }
 
     async fn interrupt(&mut self) -> Result<(), String> {

@@ -30,6 +30,7 @@ use tiechui_protocol::{
 };
 
 const SESSION: &str = "fake-session";
+const PNG_1X1: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
 
 const SPEC: RuntimeSpec = RuntimeSpec {
     runtime_id: "claude",
@@ -2472,6 +2473,74 @@ async fn a_resume_that_finds_nothing_after_the_process_died_starts_anew_under_th
 }
 
 #[tokio::test]
+async fn send_now_gives_only_the_selected_claude_message_same_turn_priority() {
+    let fixture = Fixture::new();
+    let mut steps = handshake();
+    steps.extend([
+        user_message("start"),
+        message_start("msg_1"),
+        expect(json!({"type":"user"})),
+    ]);
+    steps.extend(streamed_block("msg_1", 0, "text", &["done"]));
+    steps.extend(message_end("msg_1", usage_json(1, 1, 0, 0), "end_turn"));
+    steps.push(result_ok("done"));
+    fixture.script(steps);
+    let mut client = fixture.client();
+    let opened = open(&mut client, &fixture, None).await;
+    let thread = &opened.thread_id.0;
+    submit(&mut client, thread, "start", "follow_up").await;
+    until_turn_started(&mut client).await;
+    submit_op(
+        &mut client,
+        thread,
+        json!({"kind":"set_queue_paused","paused":true}),
+    )
+    .await;
+    submit(&mut client, thread, "A", "follow_up").await;
+    submit_content(
+        &mut client,
+        thread,
+        json!([
+            {"kind":"image","mime_type":"image/png","data":PNG_1X1},
+            {"kind":"text","text":"B"}
+        ]),
+        "follow_up",
+    )
+    .await;
+    let queued = runtime_e2e::follow_ups(&mut client, 2).await;
+    let selected = &queued[1].message_id;
+    submit_op(
+        &mut client,
+        thread,
+        json!({"kind":"send_queued_now","message_id":selected}),
+    )
+    .await;
+    let events = client.until(is_completed).await;
+    assert_eq!(completed_status(&events), TurnStatus::Completed);
+    assert!(known(&events).iter().any(|item| matches!(item,
+        KnownItem::UserMessage { message_id: Some(id), content, .. }
+            if id == selected && content == &queued[1].content)));
+    assert!(events.iter().any(|e| matches!(&e.event.event,
+        EventKind::QueueUpdated { follow_up, paused: true, .. } if follow_up == &queued[..1])));
+    let frames = fixture.received();
+    let users: Vec<_> = frames
+        .iter()
+        .filter(|frame| frame["type"] == "user")
+        .collect();
+    assert_eq!(users.len(), 2);
+    assert!(users[0].get("priority").is_none());
+    assert_eq!(users[1]["priority"], "next");
+    assert_eq!(
+        users[1]["message"],
+        json!({"role":"user","content":[
+            {"type":"image","source":{"type":"base64","media_type":"image/png","data":PNG_1X1}},
+            {"type":"text","text":"B"}
+        ]})
+    );
+    assert_script_followed(&fixture);
+}
+
+#[tokio::test]
 async fn a_message_written_during_a_turn_joins_it_and_does_not_start_another() {
     let fixture = Fixture::new();
     let mut steps = handshake();
@@ -4061,7 +4130,6 @@ async fn submit_content(client: &mut Client, thread: &str, content: Value, deliv
 
 #[tokio::test]
 async fn the_last_skill_mentioned_opens_the_message_and_commands_run_as_prompts() {
-    const PNG_1X1: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
     let image = json!({"type": "image",
         "source": {"type": "base64", "media_type": "image/png", "data": PNG_1X1}});
     let fixture = Fixture::new();

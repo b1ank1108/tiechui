@@ -8,15 +8,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use tiechui_core::queue::{InputQueue, QueueChange, queued_input, user_entry};
+use tiechui_core::queue::{InputQueue, QueueChange, UserAnchor, queued_input, user_entry};
 use tiechui_core::{EventBus, SessionHandle, SubmissionReceipt};
 use tiechui_model::ModelId;
 use tiechui_protocol::{
     ApprovalDecision, ApprovalId, ApprovalRequest, CommandInfo, DerivedReason, InputContent,
     InputDelivery, Item, ItemId, KnownItem, MessageId, ModelInfo, Op, PERMISSION_MODE_EVENT,
     QueueError, QueueTarget, QueuedInput, QueuedInputState, RuntimeCapabilities, RuntimeHandoff,
-    RuntimeOptions, SessionEpoch, SteeringMode, SubagentItem, SubagentState, SubagentStatus,
-    Submission, ThreadId, TokenUsage, TurnId, TurnStatus,
+    RuntimeOptions, SessionEpoch, SubagentItem, SubagentState, SubagentStatus, Submission,
+    ThreadId, TokenUsage, TurnId, TurnStatus,
 };
 use tiechui_session::{EntryKind, ModelRef, SessionStore};
 #[cfg(test)]
@@ -493,8 +493,8 @@ mod turn_state {
     use tiechui_core::EventBus;
     use tiechui_protocol::{
         ApprovalId, ApprovalRequest, CommandInfo, Event, EventKind, Item, ItemId, ModelInfo,
-        QueuedInput, RuntimeOptions, SessionEpoch, SubmissionId, Thread, ThreadId, TokenUsage,
-        Turn, TurnId, TurnStatus,
+        QueueTarget, QueuedInput, RuntimeOptions, SessionEpoch, SubmissionId, Thread, ThreadId,
+        TokenUsage, Turn, TurnId, TurnStatus,
     };
     use tiechui_session::ModelRef;
 
@@ -587,10 +587,12 @@ mod turn_state {
             self.turn.as_ref().map(|open| &open.model_ref)
         }
 
-        pub(super) fn matches_settings(&self, model: &ModelRef, options: &RuntimeOptions) -> bool {
-            self.turn
-                .as_ref()
-                .is_some_and(|turn| turn.model_ref == *model && turn.runtime_options == *options)
+        pub(super) fn matches_target(&self, target: &QueueTarget) -> bool {
+            self.turn.as_ref().is_some_and(|turn| {
+                turn.model_ref.provider == target.runtime
+                    && turn.model_ref.model.0 == target.model
+                    && turn.runtime_options == target.runtime_options
+            })
         }
 
         pub(super) fn is_open(&self) -> bool {
@@ -605,10 +607,11 @@ mod turn_state {
             self.turn.as_ref().is_some_and(|open| open.derived)
         }
 
-        pub(super) fn accepts_input(&self) -> bool {
+        pub(super) fn receiving_turn(&self) -> Option<&TurnId> {
             self.turn
                 .as_ref()
-                .is_some_and(|open| !open.derived || open.activity.is_some())
+                .filter(|open| !open.derived || open.activity.is_some())
+                .map(|open| &open.turn.id)
         }
 
         fn emit(&self, event: EventKind) {
@@ -684,6 +687,14 @@ mod turn_state {
         pub(super) fn show_item(&mut self, item: Item) {
             self.start_item(item.clone());
             self.complete_item(item);
+        }
+
+        pub(super) fn show_steer(&mut self, closed_turn: Option<TurnId>, item: Item) {
+            if let Some(turn_id) = closed_turn {
+                self.emit(EventKind::ItemCompleted { turn_id, item });
+            } else {
+                self.show_item(item);
+            }
         }
 
         pub(super) fn begin_close(
@@ -822,8 +833,14 @@ mod turn_state {
     }
 }
 
+enum QueuedDelivery {
+    StartTurn,
+    Steer(TurnId),
+}
+
 struct PendingSteer {
     id: u64,
+    turn_id: TurnId,
     message_id: MessageId,
 }
 
@@ -1424,13 +1441,16 @@ impl Session {
     }
 
     async fn drain_queue(&mut self) -> Result<(), String> {
-        if !self.pending_steers.is_empty() {
-            return Ok(());
-        }
-        if let Some((status, error)) = self.pending_completion.take() {
+        if let Some((status, error)) = self.pending_completion.take_if(|(status, _)| {
+            *status == TurnStatus::Interrupted || self.pending_steers.is_empty()
+        }) {
             self.complete(status, error).await;
         }
-        if self.turns.is_open() || self.starting_turn.is_some() || self.end_snapshots.is_busy() {
+        if !self.pending_steers.is_empty()
+            || self.turns.is_open()
+            || self.starting_turn.is_some()
+            || self.end_snapshots.is_busy()
+        {
             return Ok(());
         }
         if let Some(input) = self.queue.ready(&self.queue_target()).cloned() {
@@ -1443,13 +1463,19 @@ impl Session {
         Ok(())
     }
 
-    async fn handle_op(&mut self, submission: Submission) -> Result<(), String> {
+    async fn handle_op(&mut self, mut submission: Submission) -> Result<(), String> {
         if !self.turns.accepts(&submission) {
             self.turns
                 .receipt(&submission.id, SubmissionReceipt::EpochMismatch);
             return Ok(());
         }
-        if let Some(change) = self.queue.apply(&submission.op) {
+        if let Op::Retract { message_ids } = &mut submission.op {
+            self.cancel_retracted_steers(message_ids);
+        }
+        if let Some(change) = self
+            .queue
+            .apply(&submission.op, self.turns.receiving_turn())
+        {
             let previous = self.turns.set_submission(Some(submission.id.clone()));
             let receipt = self.apply_queue_change(change).await?;
             self.turns.set_submission(previous);
@@ -1650,7 +1676,9 @@ impl Session {
     fn emit_session_updated(&mut self) {
         if self.starting_turn.is_none()
             && self.pending_steers.is_empty()
-            && self.queue.release_mismatched(&self.queue_target())
+            && self
+                .queue
+                .release_reservations_except(Some(&self.queue_target()))
         {
             self.publish_queue();
         }
@@ -1675,6 +1703,19 @@ impl Session {
         Ok(())
     }
 
+    fn cancel_retracted_steers(&mut self, message_ids: &mut Vec<MessageId>) {
+        self.pending_steers.retain(|pending| {
+            if !message_ids.contains(&pending.message_id) {
+                return true;
+            }
+            if self.backend.cancel_steer(pending.id) {
+                return false;
+            }
+            message_ids.retain(|id| id != &pending.message_id);
+            true
+        });
+    }
+
     async fn apply_queue_change(
         &mut self,
         change: Result<QueueChange, QueueError>,
@@ -1683,24 +1724,12 @@ impl Session {
             Err(error) => return Ok(SubmissionReceipt::QueueRejected(error)),
             Ok(QueueChange::Unchanged) => return Ok(SubmissionReceipt::QueueApplied),
             Ok(QueueChange::Updated) => {}
-            Ok(QueueChange::Retracted(inputs)) => {
-                self.pending_steers.retain(|pending| {
-                    if inputs
-                        .iter()
-                        .any(|input| input.message_id == pending.message_id)
-                    {
-                        self.backend.cancel_steer(pending.id);
-                        return false;
-                    }
-                    true
-                });
-                self.turns.emit_input_retracted(inputs);
-            }
+            Ok(QueueChange::Retracted(inputs)) => self.turns.emit_input_retracted(inputs),
             Ok(QueueChange::SendNow(id)) => match self.send_delivery(&id) {
                 Err(error) => return Ok(SubmissionReceipt::QueueRejected(error)),
-                Ok(InputDelivery::FollowUp) => self.queue.reserve(&id),
-                Ok(InputDelivery::Steer) => {
-                    if !self.steer_queued(&id).await? {
+                Ok(QueuedDelivery::StartTurn) => self.queue.reserve(&id),
+                Ok(QueuedDelivery::Steer(turn_id)) => {
+                    if !self.steer_queued(turn_id, &id).await? {
                         return Ok(SubmissionReceipt::QueueRejected(QueueError::CannotSteer));
                     }
                 }
@@ -1710,40 +1739,47 @@ impl Session {
         Ok(SubmissionReceipt::QueueApplied)
     }
 
-    fn send_delivery(&self, id: &MessageId) -> Result<InputDelivery, QueueError> {
-        if self.queue.pending(id)?.target != self.queue_target() {
-            return Err(QueueError::TargetMismatch);
-        }
-        if self.turns.accepts_input() {
-            if self.pending_completion.is_some()
-                || self.capabilities.steering != SteeringMode::Inject
-            {
-                return Err(QueueError::CannotSteer);
-            }
-            if !self
-                .turns
-                .matches_settings(&self.model_ref, &self.started.runtime_options)
+    fn send_delivery(&self, id: &MessageId) -> Result<QueuedDelivery, QueueError> {
+        let target = &self.queue.pending(id)?.target;
+        if let Some(turn_id) = self.turns.receiving_turn() {
+            if !self.turns.matches_target(target)
+                || self
+                    .pending_turn_start
+                    .as_ref()
+                    .is_some_and(|start| matches!(start.options, TurnOptions::Rejected(_)))
             {
                 return Err(QueueError::TargetMismatch);
             }
-            return Ok(InputDelivery::Steer);
+            if self.pending_completion.is_some() || self.interrupt_at.is_some() {
+                return Err(QueueError::CannotSteer);
+            }
+            self.backend.check_steering(self.capabilities.steering)?;
+            return Ok(QueuedDelivery::Steer(turn_id.clone()));
         }
         if self.turns.is_open() || self.starting_turn.is_some() || !self.pending_steers.is_empty() {
             return Err(QueueError::CannotSteer);
         }
-        Ok(InputDelivery::FollowUp)
+        if *target != self.queue_target() {
+            return Err(QueueError::TargetMismatch);
+        }
+        Ok(QueuedDelivery::StartTurn)
     }
 
-    async fn accept_steer(&mut self, input: QueuedInput) -> Result<(), String> {
+    async fn accept_steer(&mut self, turn_id: TurnId, input: QueuedInput) -> Result<(), String> {
+        let closed_turn = (self.turns.receiving_turn() != Some(&turn_id)).then_some(turn_id);
+        let anchor = closed_turn.as_ref().map(UserAnchor::LateSteer);
         let entry = self
-            .append(user_entry(&input, InputDelivery::Steer, None))
+            .append(user_entry(&input, InputDelivery::Steer, anchor))
             .await?;
-        self.turns.show_item(Item::Known(KnownItem::UserMessage {
-            id: history::user_item_id(&entry),
-            message_id: Some(input.message_id),
-            content: input.content,
-            client_id: input.client_id,
-        }));
+        self.turns.show_steer(
+            closed_turn,
+            Item::Known(KnownItem::UserMessage {
+                id: history::user_item_id(&entry),
+                message_id: Some(input.message_id),
+                content: input.content,
+                client_id: input.client_id,
+            }),
+        );
         Ok(())
     }
 
@@ -1757,7 +1793,7 @@ impl Session {
                 .queue
                 .remove(&pending.message_id)
                 .expect("pending input");
-            self.accept_steer(input).await?;
+            self.accept_steer(pending.turn_id, input).await?;
         } else {
             self.queue.set_steering(&pending.message_id, false);
         }
@@ -1765,7 +1801,11 @@ impl Session {
         self.drain_queue().await
     }
 
-    async fn steer_queued(&mut self, message_id: &MessageId) -> Result<bool, String> {
+    async fn steer_queued(
+        &mut self,
+        turn_id: TurnId,
+        message_id: &MessageId,
+    ) -> Result<bool, String> {
         let input = self
             .queue
             .pending(message_id)
@@ -1773,12 +1813,13 @@ impl Session {
         match self.backend.steer(&input.content).await {
             Ok(Steered::Accepted) => {
                 let input = self.queue.remove(message_id).expect("accepted input");
-                self.accept_steer(input).await?;
+                self.accept_steer(turn_id, input).await?;
             }
             Ok(Steered::Pending(id)) => {
                 self.queue.set_steering(message_id, true);
                 self.pending_steers.push_back(PendingSteer {
                     id,
+                    turn_id,
                     message_id: message_id.clone(),
                 });
             }
@@ -1796,7 +1837,7 @@ impl Session {
         input: QueuedInput,
         delivery: InputDelivery,
     ) -> Result<(), String> {
-        if !self.turns.accepts_input() {
+        if self.turns.receiving_turn().is_none() {
             self.flush_and_close_derived().await?;
             if !self.end_snapshots.is_busy()
                 && self.starting_turn.is_none()
@@ -1809,8 +1850,10 @@ impl Session {
         }
         let id = input.message_id.clone();
         self.queue.push(input, InputDelivery::FollowUp);
-        if delivery == InputDelivery::Steer && self.send_delivery(&id) == Ok(InputDelivery::Steer) {
-            self.steer_queued(&id).await?;
+        if delivery == InputDelivery::Steer
+            && let Ok(QueuedDelivery::Steer(turn_id)) = self.send_delivery(&id)
+        {
+            self.steer_queued(turn_id, &id).await?;
         }
         self.publish_queue();
         self.drain_queue().await
@@ -2343,6 +2386,9 @@ mod tests {
                 .push(format!("steer {}", text(input)));
             Ok(self.steer.clone())
         }
+        fn cancel_steer(&mut self, steer_id: u64) -> bool {
+            self.steer == Steered::Pending(steer_id)
+        }
         async fn interrupt(&mut self) -> Result<(), String> {
             self.calls.lock().unwrap().push("interrupt".into());
             Ok(())
@@ -2534,7 +2580,7 @@ mod tests {
     #[tokio::test]
     async fn a_queue_runtime_never_steers_and_input_can_be_retracted() {
         let queue = RuntimeCapabilities {
-            steering: SteeringMode::Queue,
+            steering: tiechui_protocol::SteeringMode::Queue,
             ..RuntimeCapabilities::minimal()
         };
         let mut h = harness(Steered::Accepted, queue, WINDOW).await;

@@ -2333,6 +2333,29 @@
           }
         },
         {
+          "description": "Steer only if the observed turn and the head of the queue are still current.",
+          "type": "object",
+          "required": [
+            "kind",
+            "message_id",
+            "turn_id"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "steer_queued_head"
+              ]
+            },
+            "message_id": {
+              "type": "string"
+            },
+            "turn_id": {
+              "type": "string"
+            }
+          }
+        },
+        {
           "type": "object",
           "required": [
             "kind",
@@ -2583,6 +2606,20 @@
             "kind": {
               "type": "string",
               "enum": [
+                "not_queue_head"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
                 "anchor_not_found"
               ]
             }
@@ -2696,6 +2733,20 @@
               "type": "string",
               "enum": [
                 "cannot_steer"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "interrupt_required"
               ]
             }
           }

@@ -5,20 +5,29 @@ use std::collections::{HashMap, VecDeque};
 use serde_json::Value;
 use tiechui_model::{Content, Message, Role};
 use tiechui_protocol::{
-    EventKind, InputContent, InputDelivery, ItemId, KnownItem, MessageId, Op, QueueError,
-    QueuePosition, QueueTarget, QueuedInput, QueuedInputState, SubmissionId,
+    EventKind, InputContent, InputDelivery, Item, ItemId, KnownItem, MessageId, Op, QueueError,
+    QueuePosition, QueueTarget, QueuedInput, QueuedInputState, SubmissionId, Turn, TurnId,
 };
 use tiechui_session::EntryKind;
+
+pub enum UserAnchor<'a> {
+    Notification(&'a str),
+    LateSteer(&'a TurnId),
+}
 
 pub fn user_entry(
     input: &QueuedInput,
     delivery: InputDelivery,
-    notification_turn: Option<&str>,
+    anchor: Option<UserAnchor<'_>>,
 ) -> EntryKind {
     let mut details = serde_json::Map::new();
     details.insert("message_id".into(), input.message_id.0.clone().into());
-    if let Some(anchor) = notification_turn {
-        details.insert("notification_turn".into(), anchor.into());
+    if let Some(anchor) = anchor {
+        let (key, id) = match anchor {
+            UserAnchor::Notification(id) => ("notification_turn", id),
+            UserAnchor::LateSteer(id) => ("runtime.steer_turn", id.0.as_str()),
+        };
+        details.insert(key.into(), id.into());
     }
     if delivery == InputDelivery::Steer {
         details.insert("runtime.steer".into(), Value::Bool(true));
@@ -52,6 +61,36 @@ pub fn user_entry(
         reasoning: None,
         details: Some(Value::Object(details)),
     }
+}
+
+pub fn replay_late_steer<'a>(
+    entry: &tiechui_session::Entry,
+    turns: impl DoubleEndedIterator<Item = &'a mut Turn>,
+) -> bool {
+    let EntryKind::Message {
+        message:
+            Message {
+                role: Role::User,
+                content,
+                ..
+            },
+        details: Some(details),
+        ..
+    } = &entry.kind
+    else {
+        return false;
+    };
+    let Some(anchor) = details["runtime.steer_turn"].as_str() else {
+        return false;
+    };
+    if let Some(turn) = turns.rev().find(|turn| turn.id.0 == anchor) {
+        turn.items.push(Item::Known(replay_user(
+            ItemId(format!("{}-0", entry.id)),
+            content,
+            Some(details),
+        )));
+    }
+    true
 }
 
 pub fn replay_user(id: ItemId, content: &[Content], details: Option<&Value>) -> KnownItem {
@@ -171,7 +210,11 @@ impl InputQueue {
         Ok(&self.entries[index].input)
     }
 
-    pub fn apply(&mut self, op: &Op) -> Option<Result<QueueChange, QueueError>> {
+    pub fn apply(
+        &mut self,
+        op: &Op,
+        active_turn: Option<&TurnId>,
+    ) -> Option<Result<QueueChange, QueueError>> {
         Some(match op {
             Op::MoveQueued {
                 operation_id,
@@ -195,9 +238,27 @@ impl InputQueue {
                 })
             }
             Op::SendQueuedNow { message_id } => Ok(QueueChange::SendNow(message_id.clone())),
+            Op::SteerQueuedHead {
+                turn_id,
+                message_id,
+            } => {
+                if active_turn != Some(turn_id) {
+                    Err(QueueError::CannotSteer)
+                } else {
+                    self.steer_head(message_id)
+                }
+            }
             Op::Retract { message_ids } => Ok(QueueChange::Retracted(self.retract(message_ids))),
             _ => return None,
         })
+    }
+
+    fn steer_head(&self, id: &MessageId) -> Result<QueueChange, QueueError> {
+        let index = self.queued_index(id, QueueError::MessageNotFound)?;
+        if index != 0 || self.entries[index].delivery != InputDelivery::FollowUp {
+            return Err(QueueError::NotQueueHead);
+        }
+        Ok(QueueChange::SendNow(id.clone()))
     }
 
     fn move_input(
@@ -303,10 +364,11 @@ impl InputQueue {
         self.entries[index].input.state = QueuedInputState::Sending;
     }
 
-    pub fn release_mismatched(&mut self, target: &QueueTarget) -> bool {
+    pub fn release_reservations_except(&mut self, target: Option<&QueueTarget>) -> bool {
         let mut changed = false;
         for entry in &mut self.entries {
-            if entry.input.state == QueuedInputState::Sending && entry.input.target != *target {
+            if entry.input.state == QueuedInputState::Sending && Some(&entry.input.target) != target
+            {
                 entry.input.state = QueuedInputState::Queued;
                 changed = true;
             }

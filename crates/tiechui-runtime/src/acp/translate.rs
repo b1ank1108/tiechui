@@ -20,7 +20,7 @@ use super::requests::{
 use super::wire::{
     AcpUsageWire, AvailableCommandWire, PromptResponseWire, SessionNotificationWire,
 };
-use crate::backend::{BackendEvent, BackendItem, SubagentUpdate};
+use crate::backend::{BackendEvent, BackendItem, SteerOutcome, SubagentUpdate};
 use crate::process::{Outbox, StderrTail};
 use crate::rpc::{Incoming, Rpc, RpcError};
 use crate::tool_output;
@@ -35,6 +35,7 @@ pub struct PromptFlight {
 pub struct Shared {
     session: Mutex<Option<String>>,
     prompt: Mutex<Option<PromptFlight>>,
+    steers: Mutex<HashSet<i64>>,
     load_rpc_id: Mutex<Option<i64>>,
     saw_frame: AtomicBool,
     approvals: Mutex<HashMap<String, PendingApproval>>,
@@ -91,6 +92,24 @@ impl Shared {
             Some(flight) if flight.rpc_id == rpc_id => guard.take(),
             _ => None,
         }
+    }
+
+    pub fn begin_steer(&self, rpc_id: i64) -> bool {
+        let prompt = self.prompt.lock().unwrap_or_else(|e| e.into_inner());
+        if prompt.is_none_or(|flight| flight.cancel_requested) {
+            return false;
+        }
+        self.steers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(rpc_id)
+    }
+
+    pub fn take_steer(&self, rpc_id: i64) -> bool {
+        self.steers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&rpc_id)
     }
 
     pub fn mark_cancel(&self) -> bool {
@@ -402,6 +421,16 @@ impl AcpTranslator {
             if let Some(flight) = self.shared.clear_prompt_if(rpc_id) {
                 return self.on_prompt_finished(flight, result, error).await;
             }
+            if self.shared.take_steer(rpc_id) {
+                let outcome = self.steer_outcome(result, error);
+                return self
+                    .out
+                    .emit_after_flush(BackendEvent::SteerResolved {
+                        id: rpc_id as u64,
+                        outcome,
+                    })
+                    .await;
+            }
         }
         let outcome = match (result, error) {
             (_, Some(err)) => Err(err),
@@ -411,6 +440,24 @@ impl AcpTranslator {
         self.rpc.resolve(&id, outcome);
         self.refresh_idle_deadline();
         true
+    }
+
+    fn steer_outcome(&self, result: Option<Value>, error: Option<RpcError>) -> SteerOutcome {
+        if let Some(err) = error {
+            return SteerOutcome::Rejected(self.dialect.format_error(
+                err.code,
+                &err.message,
+                err.data.as_ref(),
+            ));
+        }
+        let response = match serde_json::from_value::<PromptResponseWire>(result.into()) {
+            Ok(response) => response,
+            Err(error) => return SteerOutcome::Rejected(error.to_string()),
+        };
+        match stop_reason_status(&response.stop_reason, false) {
+            (TurnStatus::Completed, _) => SteerOutcome::Accepted,
+            (_, reason) => SteerOutcome::Rejected(reason.unwrap_or(response.stop_reason)),
+        }
     }
 
     async fn on_prompt_finished(

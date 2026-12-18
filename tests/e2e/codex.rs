@@ -1824,6 +1824,13 @@ fn steered(turn: &str, text: &str) -> Vec<Value> {
     ]
 }
 
+async fn queue_head_shortcut(client: &mut Client, thread: &str, text: &str) -> Value {
+    let turn = until_turn_started(client).await;
+    submit(client, thread, text, "follow_up").await;
+    let head = runtime_e2e::follow_ups(client, 1).await;
+    json!({"kind":"steer_queued_head","message_id":head[0].message_id,"turn_id":turn})
+}
+
 fn turn_starts(fixture: &Fixture) -> Vec<Value> {
     fixture
         .received()
@@ -1964,6 +1971,73 @@ async fn complete_turn(client: &mut Client, thread: &str, text: &str) {
     let events = client.until(is_completed).await;
     assert_eq!(completed_status(&events), TurnStatus::Completed);
     assert!(runtime_e2e::errors(&events).is_empty());
+}
+
+#[tokio::test]
+async fn send_now_matches_the_selected_codex_message_to_the_active_turn() {
+    let fixture = Fixture::new();
+    let mut steps = with_native_options(handshake(("untrusted", "read-only")));
+    steps.extend(turn_start("start", TURN));
+    steps.extend(steered(TURN, "B"));
+    steps.push(turn_done(TURN, "completed"));
+    fixture.script(steps);
+    let mut client = fixture.client();
+    let opened = open(&mut client, &fixture, None).await;
+    let thread = &opened.thread_id.0;
+    submit(&mut client, thread, "start", "follow_up").await;
+    until_turn_started(&mut client).await;
+    submit_op(
+        &mut client,
+        thread,
+        json!({"kind":"set_queue_paused","paused":true}),
+    )
+    .await;
+    for text in ["A", "B"] {
+        submit(&mut client, thread, text, "follow_up").await;
+    }
+    let mut queued = runtime_e2e::follow_ups(&mut client, 2).await;
+    let send = |input: &tiechui_protocol::QueuedInput| {
+        json!({"thread_id":thread, "op":{
+            "kind":"send_queued_now", "message_id":input.message_id
+        }})
+    };
+    for (text, options) in [
+        ("C", json!({"effort":"ultra"})),
+        (
+            "D",
+            json!({"effort":"persistent","service_tier":"ultra_fast"}),
+        ),
+    ] {
+        select_options(&mut client, thread, options).await;
+        submit(&mut client, thread, text, "steer").await;
+        queued = runtime_e2e::follow_ups(&mut client, queued.len() + 1).await;
+        let error = client
+            .call("session/submit", send(queued.last().unwrap()))
+            .await
+            .unwrap_err();
+        assert_eq!(error["code"], -32012);
+        assert_eq!(error["data"]["kind"], "target_mismatch");
+    }
+    let selected = queued.remove(1);
+    client.ok("session/submit", send(&selected)).await;
+    let events = client.until(is_completed).await;
+    assert_eq!(completed_status(&events), TurnStatus::Completed);
+    assert!(known(&events).iter().any(|item| matches!(item,
+        KnownItem::UserMessage { message_id: Some(id), .. } if id == &selected.message_id)));
+    let switch = json!({"thread_id":thread,"op":{"kind":"switch_runtime","runtime":"chui"}});
+    let error = client.call("session/submit", switch).await.unwrap_err();
+    assert_eq!(error["code"], -32602);
+    assert_eq!(error["message"], "当前会话忙，无法切换运行时");
+    let view = current_snapshot(&mut client, thread).await;
+    assert_eq!(view.runtime.as_deref(), Some("codex"));
+    assert!(view.events.iter().any(|e| matches!(&e.event,
+        EventKind::QueueUpdated { follow_up, steering, paused: true }
+            if follow_up == &queued && steering.is_empty())));
+    let starts = turn_starts(&fixture);
+    assert_eq!(starts.len(), 1);
+    assert_eq!(starts[0]["effort"], "persistent");
+    assert_eq!(starts[0]["serviceTier"], "fast");
+    assert_script_followed(&fixture);
 }
 
 #[tokio::test]
@@ -2258,6 +2332,45 @@ async fn thread_settings_reject_a_speed_without_reporting_a_successful_turn() {
 }
 
 #[tokio::test]
+async fn a_codex_turn_that_rejected_its_tier_cannot_consume_a_queued_message_for_it() {
+    let fixture = Fixture::new();
+    let mut steps = with_native_options(handshake(("untrusted", "read-only")));
+    steps.extend(turn_start("start", TURN));
+    steps.extend([
+        settings(THREAD, "persistent"),
+        expect(json!({"method":"turn/interrupt","params":{"turnId":TURN}})),
+        turn_done(TURN, "interrupted"),
+    ]);
+    fixture.script(steps);
+    let mut client = fixture.client();
+    let opened = open(&mut client, &fixture, None).await;
+    let thread = &opened.thread_id.0;
+    select_options(&mut client, thread, json!({"service_tier":"ultra_fast"})).await;
+    submit_op(
+        &mut client,
+        thread,
+        json!({"kind":"set_queue_paused","paused":true}),
+    )
+    .await;
+    submit(&mut client, thread, "B", "follow_up").await;
+    let queued = runtime_e2e::follow_ups(&mut client, 1).await;
+    submit(&mut client, thread, "start", "steer").await;
+    let turn = until_turn_started(&mut client).await;
+    until_error(&mut client, "ultra_fast").await;
+    let send = json!({"thread_id":thread, "op":{
+        "kind":"send_queued_now", "message_id":queued[0].message_id
+    }});
+    let error = client.call("session/submit", send).await.unwrap_err();
+    assert_eq!(error["data"]["kind"], "target_mismatch");
+    client.ok("session/submit", interrupt(thread, &turn)).await;
+    client.until(is_completed).await;
+    let view = current_snapshot(&mut client, thread).await;
+    assert!(view.events.iter().any(|e| matches!(&e.event,
+        EventKind::QueueUpdated { follow_up, paused:true, .. } if follow_up == &queued)));
+    assert_script_followed(&fixture);
+}
+
+#[tokio::test]
 async fn a_late_settings_rejection_keeps_newer_choices_and_never_confirms_unsent_ones() {
     let fixture = Fixture::new();
     let mut steps = with_native_options(handshake(("untrusted", "read-only")));
@@ -2282,9 +2395,9 @@ async fn a_late_settings_rejection_keeps_newer_choices_and_never_confirms_unsent
     complete_turn(&mut client, thread, "restricted").await;
     select_model(&mut client, thread, "gpt-fake").await;
     submit(&mut client, thread, "attempt", "follow_up").await;
-    until_turn_started(&mut client).await;
+    let shortcut = queue_head_shortcut(&mut client, thread, "continue").await;
     select_options(&mut client, thread, json!({"effort": "max"})).await;
-    submit(&mut client, thread, "continue", "steer").await;
+    submit_op(&mut client, thread, shortcut).await;
     assert_eq!(
         completed_status(&client.until(is_completed).await),
         TurnStatus::Failed
@@ -2407,12 +2520,12 @@ async fn model_and_effort_switches_go_out_with_the_next_turn_and_are_recorded() 
     until_model(&mut client, "gpt-lite").await;
 
     submit(&mut client, &thread, "one", "follow_up").await;
-    until_turn_started(&mut client).await;
+    let shortcut = queue_head_shortcut(&mut client, &thread, "and then").await;
     submit_op(&mut client, &thread, model("gpt-fake")).await;
     until_model(&mut client, "gpt-fake").await;
     submit_op(&mut client, &thread, effort_op("medium")).await;
     until_effort(&mut client, "medium").await;
-    submit(&mut client, &thread, "and then", "steer").await;
+    submit_op(&mut client, &thread, shortcut).await;
     client.until(is_completed).await;
     submit(&mut client, &thread, "two", "follow_up").await;
     client.until(is_completed).await;
@@ -4314,6 +4427,100 @@ async fn hung_turn_steer_does_not_block_approval_and_rejected_steer_runs_as_foll
         "{:?}",
         fixture.mismatches()
     );
+}
+
+#[tokio::test]
+async fn a_steer_accepted_after_codex_confirms_interrupt_stays_in_the_original_turn() {
+    let fixture = Fixture::new();
+    let mut steps = handshake(("untrusted", "read-only"));
+    steps.extend(turn_start("start", TURN));
+    steps.extend([
+        json!({"expect":{"method":"turn/steer","params":{"expectedTurnId":TURN}},"save_id":"steer"}),
+        command_approval(7),
+        expect(json!({"method":"turn/interrupt","params":{"turnId":TURN}})),
+        turn_done(TURN, "interrupted"),
+        notify("turn/started", json!({"threadId":THREAD,
+            "turn":{"id":"autonomous","items":[],"status":"inProgress"}})),
+        emit(json!({"id":"$steer","result":{"turnId":TURN}})),
+        turn_done("autonomous", "completed"),
+    ]);
+    fixture.script(steps);
+    let mut client = fixture.client();
+    let opened = open(&mut client, &fixture, None).await;
+    let thread = &opened.thread_id.0;
+    submit(&mut client, thread, "start", "follow_up").await;
+    let turn = until_turn_started(&mut client).await;
+    submit(&mut client, thread, "B", "follow_up").await;
+    let queued = runtime_e2e::follow_ups(&mut client, 1).await;
+    let id = &queued[0].message_id;
+    submit_op(
+        &mut client,
+        thread,
+        json!({"kind":"send_queued_now","message_id":id}),
+    )
+    .await;
+    wait_for_approval(&mut client).await;
+    submit_op(
+        &mut client,
+        thread,
+        json!({"kind":"retract","message_ids":[id]}),
+    )
+    .await;
+    let retracted = client
+        .until(|e| matches!(e, EventKind::InputRetracted { .. }))
+        .await;
+    assert!(
+        matches!(&retracted.last().unwrap().event.event,
+        EventKind::InputRetracted { inputs } if inputs.is_empty()),
+        "a dispatched steer cannot be returned to the composer"
+    );
+    client.ok("session/submit", interrupt(thread, &turn)).await;
+    let ended = client.until(is_completed).await;
+    assert_eq!(completed_status(&ended), TurnStatus::Interrupted);
+    let late = client
+        .until(|e| {
+            matches!(e, EventKind::QueueUpdated { steering, follow_up, .. }
+        if steering.is_empty() && follow_up.is_empty())
+        })
+        .await;
+    assert!(late.iter().any(|e| matches!(&e.event.event,
+        EventKind::ItemCompleted { turn_id, item:Item::Known(KnownItem::UserMessage { message_id: Some(mid), .. }) }
+        if turn_id == &turn && mid == id)), "missing late receipt: {late:?}");
+    client.until(is_completed).await;
+    let live = current_snapshot(&mut client, thread).await;
+    client
+        .ok("session/close", json!({"thread_id":thread}))
+        .await;
+    fixture.script(resumed());
+    let replay = snapshot(client.ok("session/open", json!({"path":opened.path})).await);
+    for view in [&live, &replay] {
+        let EventKind::ThreadStarted { thread, .. } = &view.events[0].event else {
+            unreachable!()
+        };
+        let [original, autonomous] = thread.turns.as_slice() else {
+            panic!("unexpected turns: {:?}", thread.turns)
+        };
+        assert!(
+            !autonomous
+                .items
+                .iter()
+                .any(|item| matches!(item, Item::Known(KnownItem::UserMessage { .. }))),
+            "late input joined the new turn"
+        );
+        assert_eq!(original.id, turn);
+        assert_eq!(original.status, TurnStatus::Interrupted);
+        assert_eq!(
+            original
+                .items
+                .iter()
+                .filter(|item| matches!(item,
+            Item::Known(KnownItem::UserMessage {message_id:Some(mid), ..}) if mid == id))
+                .count(),
+            1
+        );
+    }
+    assert_eq!(turn_starts(&fixture).len(), 1);
+    assert_script_followed(&fixture);
 }
 
 #[tokio::test]

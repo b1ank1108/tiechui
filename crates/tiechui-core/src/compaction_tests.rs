@@ -2722,6 +2722,52 @@ fn gated_answer(text: &str, gate: oneshot::Receiver<()>) -> Script {
 }
 
 #[tokio::test]
+async fn manual_compaction_cannot_accept_a_queued_message_as_a_steer() {
+    let (release, gate) = oneshot::channel();
+    let mut h = harness(
+        vec![
+            answer("first"),
+            answer("second"),
+            gated_answer("summary", gate),
+        ],
+        false,
+        |_| {},
+    )
+    .await;
+    conversation(&mut h).await;
+    h.send(Op::Compact { instructions: None }).await;
+    h.request().await;
+    h.send(Op::SetQueuePaused { paused: true }).await;
+    h.input("A", InputDelivery::FollowUp).await;
+    let event = h
+        .until(|e| matches!(e, EventKind::QueueUpdated { follow_up, .. } if follow_up.len() == 1))
+        .await;
+    let EventKind::QueueUpdated { ref follow_up, .. } = event.event else {
+        unreachable!()
+    };
+    let receipt = h
+        .handle
+        .state
+        .register_receipt(SubmissionId((h.next + 1).to_string()))
+        .unwrap();
+    h.send(Op::SendQueuedNow {
+        message_id: follow_up[0].message_id.clone(),
+    })
+    .await;
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), receipt.recv())
+            .await
+            .unwrap(),
+        SubmissionReceipt::QueueRejected(QueueError::CannotSteer)
+    );
+    release.send(()).unwrap();
+    h.end(TurnStatus::Completed).await;
+    let (view, _) = h.handle.state.resync();
+    assert!(view.snapshot().iter().any(|e| e.event == event.event));
+    h.stop().await;
+}
+
+#[tokio::test]
 async fn steer_during_turn_start_auto_compaction_reaches_first_request() {
     let (release, gate) = oneshot::channel();
     let mut h = Harness::with_compaction(

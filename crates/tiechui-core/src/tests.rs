@@ -1082,6 +1082,44 @@ async fn explicit_steer_during_pause_claims_only_the_selected_message_until_resu
 }
 
 #[tokio::test]
+async fn interrupted_shortcut_leaves_the_unconsumed_head_paused() {
+    let mut h = Harness::new(vec![reply(vec![call("wait")]), answer("unexpected")]).await;
+    let _wait = h.gate_tool("wait");
+    h.input("start", InputDelivery::FollowUp).await;
+    let turn_id = h.started_turn().await;
+    recv(&mut h.started).await;
+    h.send(Op::SetQueuePaused { paused: true }).await;
+    h.input("A", InputDelivery::FollowUp).await;
+    let queued = h
+        .until(|e| {
+            matches!(e, EventKind::QueueUpdated { follow_up, paused: true, .. }
+                if follow_up.len() == 1)
+        })
+        .await;
+    let EventKind::QueueUpdated { ref follow_up, .. } = queued.event else {
+        unreachable!()
+    };
+    h.send(Op::SteerQueuedHead {
+        turn_id: turn_id.clone(),
+        message_id: follow_up[0].message_id.clone(),
+    })
+    .await;
+    h.until(|e| {
+        matches!(e, EventKind::QueueUpdated { follow_up, .. }
+            if matches!(follow_up.as_slice(), [input] if input.state == QueuedInputState::Sending))
+    })
+    .await;
+    h.send(Op::Interrupt { turn_id }).await;
+    h.end(TurnStatus::Interrupted).await;
+    let (view, _) = h.handle.state.resync();
+    assert!(
+        view.snapshot().iter().any(|e| e.event == queued.event),
+        "an unconsumed shortcut must not start a new turn"
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
 async fn model_change_before_the_steer_boundary_releases_the_selected_message_in_place() {
     let mut h = Harness::new(vec![reply(vec![call("wait")]), answer("done")]).await;
     let release = h.gate_tool("wait");

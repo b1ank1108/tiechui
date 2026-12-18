@@ -476,6 +476,149 @@ async fn client_id_is_echoed_on_user_messages_and_queue_and_survives_reopen() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn the_native_shortcut_steers_only_the_observed_head_of_the_active_turn() {
+    check_native_send(NativeSend::Shortcut).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn native_send_now_steers_the_selected_second_message_once_across_clients() {
+    check_native_send(NativeSend::Selected).await;
+}
+
+#[cfg(unix)]
+enum NativeSend {
+    Selected,
+    Shortcut,
+}
+
+#[cfg(unix)]
+async fn check_native_send(action: NativeSend) {
+    let fixture = Fixture::new().await;
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let socket = dir.path().join("shortcut.sock");
+    let mut daemon = fixture.spawn_daemon(&socket, None);
+    wait_for_socket(&socket).await;
+    let mut first = fixture.connect_client(&socket);
+    let mut second = fixture.connect_client(&socket);
+    let opened = snapshot(
+        first
+            .ok("session/open", json!({"cwd":fixture.cwd,"mode":"rules"}))
+            .await,
+    );
+    second.ok("session/open", json!({"path":opened.path})).await;
+    let submit = |op: Value| json!({"thread_id":opened.thread_id,"op":op});
+    let input = |text: &str| {
+        submit(json!({"kind":"user_input","delivery":"follow_up",
+        "content":[{"kind":"text","text":text}]}))
+    };
+    first
+        .ok("session/submit", input("Change hello.txt to after"))
+        .await;
+    let gate = first
+        .until(|e| matches!(e, EventKind::ApprovalRequested { .. }))
+        .await;
+    let EventKind::ApprovalRequested {
+        turn_id: Some(turn),
+        approval_id,
+        ..
+    } = &gate.last().unwrap().event.event
+    else {
+        unreachable!()
+    };
+    first
+        .ok(
+            "session/submit",
+            submit(json!({"kind":"set_queue_paused","paused":true})),
+        )
+        .await;
+    for text in ["A", "B"] {
+        first.ok("session/submit", input(text)).await;
+    }
+    let queued = second
+        .until(|e| {
+            matches!(e, EventKind::QueueUpdated { follow_up, paused:true, .. }
+                if follow_up.len() == 2)
+        })
+        .await;
+    let EventKind::QueueUpdated { follow_up, .. } = &queued.last().unwrap().event.event else {
+        unreachable!()
+    };
+    let [a, b] = follow_up.as_slice() else {
+        unreachable!()
+    };
+    let steer = |entry: &tiechui_protocol::QueuedInput| {
+        submit(json!({
+            "kind":"steer_queued_head","turn_id":turn,"message_id":entry.message_id
+        }))
+    };
+    let send = match action {
+        NativeSend::Selected => submit(json!({"kind":"send_queued_now","message_id":b.message_id})),
+        NativeSend::Shortcut => {
+            let shortcut = steer(a);
+            second
+                .ok(
+                    "session/submit",
+                    submit(json!({
+                        "kind":"move_queued","operation_id":"swap","message_id":b.message_id,
+                        "anchor_id":a.message_id,"position":"before"
+                    })),
+                )
+                .await;
+            let error = first.call("session/submit", shortcut).await.unwrap_err();
+            assert_eq!(error["code"], -32012);
+            assert_eq!(error["data"]["kind"], "not_queue_head");
+            steer(b)
+        }
+    };
+    first.ok("session/submit", send.clone()).await;
+    let duplicate = second.call("session/submit", send).await.unwrap_err();
+    assert_eq!(duplicate["data"]["kind"], "in_flight");
+    first
+        .ok(
+            "session/submit",
+            submit(json!({"kind":"approval_response","approval_id":approval_id,
+        "decision":{"kind":"allow_once"}})),
+        )
+        .await;
+    let done = second
+        .until(|e| matches!(e, EventKind::TurnCompleted { .. }))
+        .await;
+    let EventKind::TurnCompleted { turn: completed } = &done.last().unwrap().event.event else {
+        unreachable!()
+    };
+    assert_eq!(&completed.id, turn);
+    assert_eq!(completed.status, TurnStatus::Completed);
+    let users: Vec<_> = completed
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Known(KnownItem::UserMessage {
+                message_id,
+                content,
+                ..
+            }) => Some((message_id.as_ref(), content)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(users.len(), 2);
+    assert_eq!(users[1], (Some(&b.message_id), &b.content));
+    let late = first.call("session/submit", steer(a)).await.unwrap_err();
+    assert_eq!(late["data"]["kind"], "cannot_steer");
+    let view = snapshot(
+        first
+            .ok("session/snapshot", json!({"thread_id":opened.thread_id}))
+            .await,
+    );
+    assert!(view.events.iter().any(|event| matches!(&event.event,
+        EventKind::QueueUpdated { paused:true, follow_up, .. }
+        if follow_up.as_slice() == std::slice::from_ref(a))));
+    fixture.server.verify().unwrap();
+    daemon.kill().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn queued_move_keeps_ids_when_the_head_leaves_and_a_second_client_reorders() {
     use wiremock::matchers::method;
     use wiremock::{Mock, MockServer, ResponseTemplate};

@@ -714,7 +714,9 @@ impl Backend for ClaudeBackend {
             return Ok(Steered::Rejected("no turn is running".into()));
         }
         let input = self.catalogue.lock().dispatch(input);
-        Ok(match run.writer.send(&wire::user_message(&input)) {
+        let mut message = wire::user_message(&input);
+        message["priority"] = json!("next");
+        Ok(match run.writer.send(&message) {
             Ok(()) => Steered::Accepted,
             Err(error) => Steered::Rejected(error),
         })

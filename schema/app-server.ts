@@ -747,7 +747,7 @@ export type Op = { "kind": "compact", instructions: string | null, } | { "kind":
 /**
  * Client-generated id echoed into this input's user message and queue entry.
  */
-client_id?: string, } | { "kind": "interrupt", turn_id: TurnId, } | { "kind": "set_model", provider: string, model: string, } | { "kind": "set_thinking", level: ThinkingLevel, } | { "kind": "set_runtime_options", options: RuntimeOptions, } | { "kind": "branch", entry_id: string, } | { "kind": "reload" } | { "kind": "approval_response", approval_id: ApprovalId, turn_id?: TurnId | null, decision: ApprovalDecision, } | { "kind": "move_queued", operation_id: string, message_id: MessageId, anchor_id: MessageId, position: QueuePosition, } | { "kind": "edit_queued", message_id: MessageId, text: string, } | { "kind": "delete_queued", message_id: MessageId, } | { "kind": "send_queued_now", message_id: MessageId, } | { "kind": "set_queue_paused", paused: boolean, } | { "kind": "retract", message_ids: Array<MessageId>, } | { "kind": "run_command", name: string, arguments: string, } | { "kind": "run_shell", command: string, } | { "kind": "switch_runtime", runtime: string, model?: string, };
+client_id?: string, } | { "kind": "interrupt", turn_id: TurnId, } | { "kind": "set_model", provider: string, model: string, } | { "kind": "set_thinking", level: ThinkingLevel, } | { "kind": "set_runtime_options", options: RuntimeOptions, } | { "kind": "branch", entry_id: string, } | { "kind": "reload" } | { "kind": "approval_response", approval_id: ApprovalId, turn_id?: TurnId | null, decision: ApprovalDecision, } | { "kind": "move_queued", operation_id: string, message_id: MessageId, anchor_id: MessageId, position: QueuePosition, } | { "kind": "edit_queued", message_id: MessageId, text: string, } | { "kind": "delete_queued", message_id: MessageId, } | { "kind": "send_queued_now", message_id: MessageId, } | { "kind": "steer_queued_head", turn_id: TurnId, message_id: MessageId, } | { "kind": "set_queue_paused", paused: boolean, } | { "kind": "retract", message_ids: Array<MessageId>, } | { "kind": "run_command", name: string, arguments: string, } | { "kind": "run_shell", command: string, } | { "kind": "switch_runtime", runtime: string, model?: string, };
 
 export type Params = Array<JsonValue> | { [key in string]: JsonValue };
 
@@ -907,7 +907,7 @@ fixed_options?: boolean, };
 
 export type QuestionOption = { label: string, description: string, };
 
-export type QueueError = { "kind": "message_not_found" } | { "kind": "anchor_not_found" } | { "kind": "same_message" } | { "kind": "different_queue" } | { "kind": "in_flight" } | { "kind": "invalid_operation_id" } | { "kind": "operation_conflict" } | { "kind": "empty_message" } | { "kind": "target_mismatch" } | { "kind": "cannot_steer" };
+export type QueueError = { "kind": "message_not_found" } | { "kind": "not_queue_head" } | { "kind": "anchor_not_found" } | { "kind": "same_message" } | { "kind": "different_queue" } | { "kind": "in_flight" } | { "kind": "invalid_operation_id" } | { "kind": "operation_conflict" } | { "kind": "empty_message" } | { "kind": "target_mismatch" } | { "kind": "cannot_steer" } | { "kind": "interrupt_required" };
 
 export type QueuePosition = "before" | "after";
 

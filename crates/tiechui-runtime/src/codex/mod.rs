@@ -787,10 +787,10 @@ impl Backend for CodexBackend {
         Ok(Steered::Pending(steer_id))
     }
 
-    fn cancel_steer(&mut self, steer_id: u64) {
-        if let Some(run) = &self.run {
-            run.shared.cancel_steer(steer_id);
-        }
+    fn cancel_steer(&mut self, steer_id: u64) -> bool {
+        self.run
+            .as_ref()
+            .is_some_and(|run| run.shared.cancel_steer(steer_id))
     }
 
     async fn interrupt(&mut self) -> Result<(), String> {

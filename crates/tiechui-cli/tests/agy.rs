@@ -3,10 +3,11 @@
 mod agy_support;
 
 use agy_support::{AgyFixture, Client, runtime_entry, snapshot};
-use serde_json::json;
+use serde_json::{Value, json};
 use tiechui_protocol::{
     ApprovalRequest, CommandKind, DerivedReason, DerivedTurnMarker, EventKind, Item, KnownItem,
-    PERMISSION_MODE_EVENT, SteeringMode, SubagentState, SubagentStatus, Turn, TurnStatus,
+    PERMISSION_MODE_EVENT, QueuedInput, SteeringMode, SubagentState, SubagentStatus, Turn, TurnId,
+    TurnStatus,
 };
 
 async fn submit_text(client: &mut Client, thread_id: &str, text: &str) {
@@ -33,6 +34,233 @@ fn turns_from_snapshot(snap: &tiechui_protocol::app::Snapshot) -> Vec<Turn> {
             _ => None,
         })
         .unwrap_or_default()
+}
+
+async fn queued_agy_turn(
+    fixture: &AgyFixture,
+    client: &mut Client,
+) -> (String, TurnId, Vec<QueuedInput>) {
+    let opened = snapshot(
+        client
+            .ok("session/open", json!({"cwd":fixture.cwd,"runtime":"agy"}))
+            .await,
+    );
+    let thread = opened.thread_id.0;
+    submit_text(client, &thread, "start").await;
+    let started = client
+        .until(|e| matches!(e, EventKind::TurnStarted { .. }))
+        .await;
+    let EventKind::TurnStarted { turn } = &started.last().unwrap().event.event else {
+        unreachable!()
+    };
+    client
+        .ok(
+            "session/submit",
+            json!({"thread_id":thread,"op":{"kind":"set_queue_paused","paused":true}}),
+        )
+        .await;
+    for text in ["A", "B"] {
+        submit_text(client, &thread, text).await;
+    }
+    let mut events = client
+        .until(|e| {
+            matches!(e, EventKind::QueueUpdated { follow_up, paused: true, .. }
+                if follow_up.len() == 2)
+        })
+        .await;
+    let EventKind::QueueUpdated { follow_up, .. } = events.pop().unwrap().event.event else {
+        unreachable!()
+    };
+    (thread, turn.id.clone(), follow_up)
+}
+
+fn agy_prompts_and_cancels(fixture: &AgyFixture) -> Vec<Value> {
+    fixture
+        .logs()
+        .into_iter()
+        .map(|mut entry| entry["msg"].take())
+        .filter(|msg| {
+            matches!(
+                msg["method"].as_str(),
+                Some("session/prompt" | "session/cancel")
+            )
+        })
+        .collect()
+}
+
+fn send_now(thread: &str, input: &QueuedInput) -> Value {
+    json!({"thread_id":thread, "op":{"kind":"send_queued_now","message_id":input.message_id}})
+}
+
+async fn interrupt_queued_turn(client: &mut Client, thread: &str, turn_id: &TurnId) {
+    client
+        .ok(
+            "session/submit",
+            json!({"thread_id":thread,"op":{"kind":"interrupt","turn_id":turn_id}}),
+        )
+        .await;
+    let events = client
+        .until(|e| matches!(e, EventKind::TurnCompleted { .. }))
+        .await;
+    assert!(
+        matches!(&events.last().unwrap().event.event, EventKind::TurnCompleted { turn }
+        if turn.id == *turn_id && turn.status == TurnStatus::Interrupted)
+    );
+}
+
+#[tokio::test]
+async fn send_now_requires_explicit_interrupt_when_agy_does_not_declare_concurrency() {
+    let fixture = AgyFixture::new();
+    fixture.write_scenario(&json!({"turns":[{"steps":[{"waitCancel":true}]},{}]}));
+    let mut client = fixture.client();
+    let (thread, turn, queued) = queued_agy_turn(&fixture, &mut client).await;
+    let send = send_now(&thread, &queued[1]);
+    let error = client
+        .call("session/submit", send.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(error["code"], -32012);
+    assert_eq!(error["data"]["kind"], "interrupt_required");
+    let view = snapshot(
+        client
+            .ok("session/snapshot", json!({"thread_id":thread}))
+            .await,
+    );
+    assert!(view.events.iter().any(|e| matches!(&e.event,
+        EventKind::QueueUpdated { follow_up, steering, paused:true }
+        if follow_up == &queued && steering.is_empty())));
+    assert!(view.events.iter().any(|e| matches!(&e.event,
+        EventKind::TurnStarted { turn: current }
+        if current.id == turn && current.status == TurnStatus::InProgress)));
+
+    interrupt_queued_turn(&mut client, &thread, &turn).await;
+    client.ok("session/submit", send).await;
+    let sent = client
+        .until(|e| matches!(e, EventKind::TurnCompleted { .. }))
+        .await;
+    assert!(sent.iter().any(|e| matches!(&e.event.event,
+        EventKind::ItemCompleted { item: Item::Known(KnownItem::UserMessage { message_id:Some(id), .. }), .. }
+        if id == &queued[1].message_id)));
+    let frames = agy_prompts_and_cancels(&fixture);
+    assert_eq!(frames.len(), 3, "{frames:?}");
+    assert_eq!(frames[0]["params"]["prompt"][0]["text"], "start");
+    assert_eq!(frames[1]["method"], "session/cancel");
+    assert_eq!(frames[2]["params"]["prompt"][0]["text"], "B");
+    assert!(client.finish().await.success());
+}
+
+#[tokio::test]
+async fn send_now_uses_a_concurrent_agy_prompt_without_settling_the_root_or_approval() {
+    let fixture = AgyFixture::new();
+    fixture.write_scenario(&json!({
+        "agentCapabilities":{"promptCapabilities":{"concurrent":true}},
+        "sessionId":"active",
+        "turns":[{"steps":[
+            {"permission":{
+                "toolCall":{"toolCallId":"gate","kind":"execute","title":"echo SHOULD_NOT_ARRIVE"},
+                "options":[{"optionId":"allow_once","name":"Allow","kind":"allow_once"}]
+            }},
+            {"notify":{"params":{"update":{"sessionUpdate":"agent_message_chunk",
+                "content":{"type":"text","text":"root finished"}}}}}
+        ]},{}]
+    }));
+    let mut client = fixture.client();
+    let (thread, turn_id, queued) = queued_agy_turn(&fixture, &mut client).await;
+    let selected = &queued[1].message_id;
+    client
+        .ok("session/submit", send_now(&thread, &queued[1]))
+        .await;
+    let sent = client
+        .until(|e| {
+            matches!(e, EventKind::QueueUpdated { follow_up, steering, paused:true }
+                if follow_up == &queued[..1] && steering.is_empty())
+        })
+        .await;
+    assert!(sent.iter().any(|e| matches!(&e.event.event,
+        EventKind::ItemCompleted { turn_id: turn, item:Item::Known(KnownItem::UserMessage { message_id:Some(id), .. }) }
+        if turn == &turn_id && id == selected)));
+    assert!(
+        !sent
+            .iter()
+            .any(|e| matches!(e.event.event, EventKind::TurnCompleted { .. }))
+    );
+    let view = snapshot(
+        client
+            .ok("session/snapshot", json!({"thread_id":thread}))
+            .await,
+    );
+    let approval = view
+        .events
+        .iter()
+        .find_map(|e| match &e.event {
+            EventKind::ApprovalRequested { approval_id, .. } => Some(approval_id),
+            _ => None,
+        })
+        .expect("the original approval must remain open");
+    client
+        .ok(
+            "session/submit",
+            json!({"thread_id":thread,"op":{
+                "kind":"approval_response","approval_id":approval,"decision":{"kind":"allow_once"}
+            }}),
+        )
+        .await;
+    let completed = client
+        .until(|e| matches!(e, EventKind::TurnCompleted { .. }))
+        .await;
+    let EventKind::TurnCompleted { turn } = &completed.last().unwrap().event.event else {
+        unreachable!()
+    };
+    assert_eq!(turn.id, turn_id);
+    assert_eq!(turn.status, TurnStatus::Completed);
+    assert!(turn.items.iter().any(|item| matches!(item,
+        Item::Known(KnownItem::AssistantMessage { text, .. }) if text == "root finished")));
+    let frames = agy_prompts_and_cancels(&fixture);
+    assert_eq!(frames.len(), 2, "{frames:?}");
+    assert_ne!(frames[0]["id"], frames[1]["id"]);
+    assert_eq!(frames[1]["method"], "session/prompt");
+    assert_eq!(
+        frames[1]["params"],
+        json!({"sessionId":"active","prompt":[{"type":"text","text":"B"}]})
+    );
+    assert!(client.finish().await.success());
+}
+
+#[tokio::test]
+async fn a_rejected_concurrent_agy_prompt_keeps_the_message_in_place() {
+    let fixture = AgyFixture::new();
+    fixture.write_scenario(&json!({
+        "agentCapabilities":{"promptCapabilities":{"concurrent":true}},
+        "turns":[
+            {"steps":[{"waitCancel":true}]},
+            {"stopReason":"refusal"},
+            {"error":{"code":-32600,"message":"prompt rejected"}}
+        ]
+    }));
+    let mut client = fixture.client();
+    let (thread, turn, queued) = queued_agy_turn(&fixture, &mut client).await;
+    let send = send_now(&thread, &queued[1]);
+    for _ in 0..2 {
+        client.ok("session/submit", send.clone()).await;
+        let events = client
+            .until(|e| matches!(e, EventKind::QueueUpdated { steering, .. } if steering.is_empty()))
+            .await;
+        assert!(
+            matches!(&events.last().unwrap().event.event,
+            EventKind::QueueUpdated { follow_up, paused:true, .. } if follow_up == &queued),
+            "rejected input changed the queue: {events:?}"
+        );
+        assert!(!events.iter().any(|e| matches!(
+            e.event.event,
+            EventKind::TurnCompleted { .. }
+                | EventKind::ItemCompleted {
+                    item: Item::Known(KnownItem::UserMessage { .. }),
+                    ..
+                }
+        )));
+    }
+    interrupt_queued_turn(&mut client, &thread, &turn).await;
+    assert!(client.finish().await.success());
 }
 
 #[tokio::test]

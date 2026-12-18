@@ -780,6 +780,10 @@ fn push_message(
     details: Option<&Value>,
     active_model: Option<&str>,
 ) -> bool {
+    if tiechui_core::queue::replay_late_steer(entry, turns.iter_mut().map(|built| &mut built.turn))
+    {
+        return false;
+    }
     let steer = details.and_then(|d| d.get("runtime.steer")) == Some(&Value::Bool(true))
         || details
             .and_then(|d| d.get("notification_turn"))

@@ -177,6 +177,18 @@ pub async fn submit_op(client: &mut Client, thread: &str, op: Value) {
         .await;
 }
 
+pub async fn follow_ups(client: &mut Client, count: usize) -> Vec<tiechui_protocol::QueuedInput> {
+    let mut events = client
+        .until(|kind| {
+            matches!(kind, EventKind::QueueUpdated { follow_up, .. } if follow_up.len() == count)
+        })
+        .await;
+    let EventKind::QueueUpdated { follow_up, .. } = events.pop().unwrap().event.event else {
+        unreachable!()
+    };
+    follow_up
+}
+
 pub fn is_completed(kind: &EventKind) -> bool {
     matches!(kind, EventKind::TurnCompleted { .. })
 }
@@ -288,10 +300,14 @@ pub fn recorded_efforts(path: &str) -> Vec<Value> {
         .collect()
 }
 
-pub async fn until_turn_started(client: &mut Client) {
-    client
+pub async fn until_turn_started(client: &mut Client) -> tiechui_protocol::TurnId {
+    let mut events = client
         .until(|kind| matches!(kind, EventKind::TurnStarted { .. }))
         .await;
+    let EventKind::TurnStarted { turn } = events.pop().unwrap().event.event else {
+        unreachable!()
+    };
+    turn.id
 }
 
 pub fn entries(path: &str, kind: &str) -> Vec<Value> {

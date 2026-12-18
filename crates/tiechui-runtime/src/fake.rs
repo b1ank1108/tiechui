@@ -310,11 +310,13 @@ impl Backend for FakeBackend {
         })
     }
 
-    fn cancel_steer(&mut self, steer_id: u64) {
+    fn cancel_steer(&mut self, steer_id: u64) -> bool {
+        let Some(task) = self.pending_steers.remove(&steer_id) else {
+            return false;
+        };
         self.log(&format!("cancel_steer {steer_id}"));
-        if let Some(task) = self.pending_steers.remove(&steer_id) {
-            task.abort();
-        }
+        task.abort();
+        true
     }
 
     async fn interrupt(&mut self) -> Result<(), String> {

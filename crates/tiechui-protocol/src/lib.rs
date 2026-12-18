@@ -324,6 +324,11 @@ pub enum Op {
     SendQueuedNow {
         message_id: MessageId,
     },
+    /// Steer only if the observed turn and the head of the queue are still current.
+    SteerQueuedHead {
+        turn_id: TurnId,
+        message_id: MessageId,
+    },
     SetQueuePaused {
         paused: bool,
     },
@@ -428,6 +433,7 @@ pub struct QueueTarget {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum QueueError {
     MessageNotFound,
+    NotQueueHead,
     AnchorNotFound,
     SameMessage,
     DifferentQueue,
@@ -437,12 +443,14 @@ pub enum QueueError {
     EmptyMessage,
     TargetMismatch,
     CannotSteer,
+    InterruptRequired,
 }
 
 impl std::fmt::Display for QueueError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::MessageNotFound => "The message is no longer queued.",
+            Self::NotQueueHead => "The message is no longer at the head of the queue.",
             Self::AnchorNotFound => "The neighbouring message is no longer queued.",
             Self::SameMessage => "A message cannot be its own neighbour.",
             Self::DifferentQueue => "The messages have different delivery modes.",
@@ -452,6 +460,9 @@ impl std::fmt::Display for QueueError {
             Self::EmptyMessage => "A queued message needs text or an attachment.",
             Self::TargetMismatch => "The queued message requires different model settings.",
             Self::CannotSteer => "The active turn cannot accept this message.",
+            Self::InterruptRequired => {
+                "Sending this message now requires interrupting the active turn."
+            }
         })
     }
 }

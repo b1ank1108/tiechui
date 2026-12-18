@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use async_trait::async_trait;
 use tiechui_protocol::{
     ApprovalDecision, ApprovalRequest, CommandInfo, InputContent, ItemId, KnownItem, ModelInfo,
-    RuntimeOptions, SubagentState, TokenUsage, TurnStatus,
+    QueueError, RuntimeOptions, SteeringMode, SubagentState, TokenUsage, TurnStatus,
 };
 use tokio::sync::mpsc;
 
@@ -470,12 +470,20 @@ pub trait Backend: Send {
         self.start_turn(&combined).await
     }
 
+    /// Checks the current connection before offering input to an active turn.
+    fn check_steering(&self, mode: SteeringMode) -> Result<(), QueueError> {
+        match mode {
+            SteeringMode::Inject => Ok(()),
+            SteeringMode::Queue => Err(QueueError::CannotSteer),
+        }
+    }
+
     /// Adds input to the running turn.
     async fn steer(&mut self, input: &[InputContent]) -> Result<Steered, String>;
 
-    /// Cancels an asynchronous steer (`Steered::Pending(steer_id)`) before dispatch if still waiting.
-    fn cancel_steer(&mut self, steer_id: u64) {
-        let _ = steer_id;
+    /// Returns true only if the steer was cancelled before dispatch.
+    fn cancel_steer(&mut self, _steer_id: u64) -> bool {
+        false
     }
 
     /// Whether background sub-agents, autonomous turns or approvals remain active outside a root turn.

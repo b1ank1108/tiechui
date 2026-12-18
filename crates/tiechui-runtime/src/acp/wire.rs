@@ -89,6 +89,7 @@ impl InitializeWire {
         InitializeInfo {
             protocol_version: self.protocol_version.unwrap_or(ACP_PROTOCOL_VERSION),
             agent_version: self.agent_info.and_then(|i| i.version),
+            concurrent_prompts: self.agent_capabilities.prompt_capabilities.concurrent,
             load_session: self.agent_capabilities.load_session,
             resume_session: self
                 .agent_capabilities
@@ -103,7 +104,14 @@ impl InitializeWire {
 #[serde(rename_all = "camelCase", default)]
 pub struct AgentCapabilitiesWire {
     pub load_session: bool,
+    pub prompt_capabilities: PromptCapabilitiesWire,
     pub session_capabilities: SessionCapabilitiesWire,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct PromptCapabilitiesWire {
+    pub concurrent: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]

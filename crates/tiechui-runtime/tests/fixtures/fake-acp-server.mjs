@@ -59,7 +59,7 @@ function send(frame) {
 }
 
 let promptCount = 0;
-let activePromptId = null;
+const activePrompts = new Set();
 const pendingServerRequests = new Map();
 let nextServerReqId = 1;
 
@@ -73,12 +73,12 @@ function askClient(method, params, explicitId) {
 
 async function runSteps(steps, sessionId, promptId) {
   for (const step of steps ?? []) {
-    if (activePromptId !== promptId && promptId !== null) {
+    if (promptId !== null && !activePrompts.has(promptId)) {
       return "cancelled";
     }
     if (step.sleepMs) {
       await new Promise((r) => setTimeout(r, step.sleepMs));
-      if (activePromptId !== promptId && promptId !== null) {
+      if (promptId !== null && !activePrompts.has(promptId)) {
         return "cancelled";
       }
     }
@@ -165,7 +165,7 @@ async function runSteps(steps, sessionId, promptId) {
       }
     }
     if (step.waitCancel) {
-      while (activePromptId === promptId) {
+      while (activePrompts.has(promptId)) {
         await new Promise((r) => setTimeout(r, 15));
       }
       return "cancelled";
@@ -385,7 +385,7 @@ rl.on("line", async (line) => {
   }
 
   if (msg.method === "session/cancel") {
-    activePromptId = null;
+    activePrompts.clear();
     return;
   }
 
@@ -408,12 +408,10 @@ rl.on("line", async (line) => {
     }
     const sessionId = msg.params.sessionId;
     const promptId = msg.id;
-    activePromptId = promptId;
+    activePrompts.add(promptId);
     const interrupted = await runSteps(turnSpec.steps ?? [], sessionId, promptId);
     const stopReason = interrupted ?? turnSpec.stopReason ?? "end_turn";
-    if (activePromptId === promptId) {
-      activePromptId = null;
-    }
+    activePrompts.delete(promptId);
     send({
       jsonrpc: "2.0",
       id: msg.id,

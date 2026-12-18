@@ -301,19 +301,17 @@ impl Shared {
             .is_some_and(|token| !token.is_cancelled())
     }
 
-    pub fn cancel_steer(&self, steer_id: u64) {
-        if let Some(token) = self
+    pub fn cancel_steer(&self, steer_id: u64) -> bool {
+        let Some(token) = self
             .waiting_steers
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&steer_id)
-        {
-            token.cancel();
-        }
-        self.pending_steers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|_, id| *id != steer_id);
+        else {
+            return false;
+        };
+        token.cancel();
+        true
     }
 
     pub fn insert_pending_steer(&self, rpc_id: i64, steer_id: u64) {
