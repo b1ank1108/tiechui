@@ -22,6 +22,7 @@ use tokio::time;
 use super::{Live, Server, lock, projection, session_event_notification_line, workspace};
 
 #[cfg(all(test, unix))]
+#[allow(clippy::unwrap_used)]
 mod tests;
 
 const CI_IDLE_LIMIT: Duration = Duration::from_secs(60 * 60);
