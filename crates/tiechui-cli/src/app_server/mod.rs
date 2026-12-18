@@ -70,7 +70,7 @@ use tiechui_protocol::{
 use tiechui_runtime::{Open as ExternalOpen, Registry, SessionConfig};
 use tiechui_session::{Entry, EntryKind, SessionStore};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::sync::{Notify, broadcast, mpsc, watch};
+use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -228,6 +228,11 @@ pub(super) struct HolderLease {
     started_here: bool,
 }
 
+struct OpenWaiter {
+    client_id: u64,
+    ready: oneshot::Sender<Result<HolderLease, rpc::Error>>,
+}
+
 #[derive(Clone, Copy)]
 enum AttachHolder {
     Open(u64),
@@ -383,6 +388,7 @@ struct Server {
     clients: Arc<Mutex<HashMap<u64, ClientOut>>>,
     next_client: AtomicU64,
     sessions: Arc<Mutex<HashMap<ThreadId, Arc<Live>>>>,
+    opening: Mutex<HashMap<PathBuf, Vec<OpenWaiter>>>,
     reloading: tokio::sync::Mutex<()>,
     mcp_lock: tokio::sync::Mutex<()>,
     config_gen: AtomicU64,
@@ -1052,6 +1058,7 @@ impl Server {
                 clients,
                 next_client: AtomicU64::new(1),
                 sessions,
+                opening: Mutex::default(),
                 reloading: tokio::sync::Mutex::new(()),
                 mcp_lock: tokio::sync::Mutex::new(()),
                 config_gen: AtomicU64::new(0),
@@ -2272,37 +2279,70 @@ impl Server {
         Ok((thread, live))
     }
 
+    async fn acquire_open_lease(
+        self: &Arc<Self>,
+        client_id: u64,
+        path: PathBuf,
+        mode: Option<String>,
+    ) -> Result<HolderLease, rpc::Error> {
+        let waiting = {
+            let mut opening = lock(&self.opening);
+            if let Some(waiters) = opening.get_mut(&path) {
+                let (ready, receiver) = oneshot::channel();
+                waiters.push(OpenWaiter { client_id, ready });
+                Some(receiver)
+            } else if let Some(lease) = self.acquire_existing_by_path(&path, client_id)? {
+                return Ok(lease);
+            } else {
+                opening.insert(path.clone(), Vec::new());
+                None
+            }
+        };
+        if let Some(receiver) = waiting {
+            return receiver.await.map_err(internal)?;
+        }
+
+        let started = self
+            .start(
+                Options {
+                    mode,
+                    ..Default::default()
+                },
+                Open::Path(path.clone()),
+                SessionEpoch(0),
+                None,
+                AttachHolder::Reload(Some(client_id)),
+            )
+            .await;
+        let waiters = lock(&self.opening).remove(&path).unwrap_or_default();
+        for waiter in waiters {
+            let lease = match &started {
+                Ok((_, live)) => self
+                    .acquire_existing_by_path(&live.path, waiter.client_id)
+                    .and_then(|lease| lease.ok_or_else(|| internal("session ended"))),
+                Err(error) => Err(error.clone()),
+            };
+            let _ = waiter.ready.send(lease);
+        }
+        let (thread, live) = started?;
+        Ok(HolderLease {
+            thread,
+            live,
+            inserted: true,
+            prev_close_pending: false,
+            started_here: true,
+        })
+    }
+
     async fn open_existing(
         self: &Arc<Self>,
         client_id: u64,
         path: PathBuf,
         config: SessionConfigParams,
     ) -> Result<HolderLease, rpc::Error> {
-        let lease = match self.acquire_existing_by_path(&path, client_id)? {
-            Some(lease) => lease,
-            None => {
-                let options = Options {
-                    mode: config.mode,
-                    ..Default::default()
-                };
-                let (thread, live) = self
-                    .start(
-                        options,
-                        Open::Path(path),
-                        SessionEpoch(0),
-                        None,
-                        AttachHolder::Open(client_id),
-                    )
-                    .await?;
-                HolderLease {
-                    thread,
-                    live,
-                    inserted: true,
-                    prev_close_pending: false,
-                    started_here: true,
-                }
-            }
-        };
+        let lease = self
+            .acquire_open_lease(client_id, path, config.mode)
+            .await?;
         // A resumed session keeps its own model unless the client asks otherwise.
         if let Err(error) = self
             .apply_reopen_overrides(

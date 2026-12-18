@@ -286,17 +286,30 @@ async fn check_restart(fixture: &Fixture, open: Value) -> Vec<QueuedInput> {
     let mut daemon = fixture.daemon().await;
     let mut writer = fixture.connect();
     let mut peer = fixture.connect();
-    let restored = snapshot(writer.ok("session/open", json!({
+    tokio::join!(
+        writer.ok("initialize", json!({"protocol_version":1})),
+        peer.ok("initialize", json!({"protocol_version":1})),
+    );
+    let resume = json!({
         "path":opened.path,"resume_token":before.resume_token,"since_seq":before.seq,"defer_images":true
-    })).await);
+    });
+    let (restored, second) = tokio::join!(
+        writer.ok("session/open", resume),
+        peer.ok("session/open", reopen.clone()),
+    );
+    let restored = snapshot(restored);
+    let second = snapshot(second);
+    assert_eq!(restored.thread_id, opened.thread_id);
+    assert_eq!(second.thread_id, restored.thread_id);
     assert_eq!(restored.mode, Some(ResumeMode::Full));
+    assert_eq!(second.mode, Some(ResumeMode::Full));
     assert_ne!(restored.resume_token, before.resume_token);
+    assert_eq!(second.resume_token, restored.resume_token);
     assert_eq!(
         queue(&restored),
         queue(&before),
         "restart lost pending messages or pause"
     );
-    let second = snapshot(peer.ok("session/open", reopen.clone()).await);
     assert_eq!(queue(&second), queue(&before));
     let replay_input = |input: &QueuedInput| {
         submit(json!({"kind":"user_input","delivery":"follow_up",
@@ -327,8 +340,21 @@ async fn check_restart(fixture: &Fixture, open: Value) -> Vec<QueuedInput> {
         .await;
     writer.ok("session/submit", submit(pause(false))).await;
     for _ in &order {
-        peer.until(is_completed).await;
+        tokio::join!(writer.until(is_completed), peer.until(is_completed));
     }
+    writer.ok("session/close", view.clone()).await;
+    let remaining = snapshot(peer.ok("session/snapshot", view.clone()).await);
+    assert_eq!(remaining.thread_id, opened.thread_id);
+    assert_eq!(queue(&remaining), ([].as_slice(), [].as_slice(), false));
+    let cursor = json!({
+        "path":opened.path,"resume_token":remaining.resume_token,"since_seq":remaining.seq
+    });
+    let (full, delta) = tokio::join!(
+        writer.ok("session/open", reopen.clone()),
+        peer.ok("session/open", cursor),
+    );
+    assert_eq!(snapshot(full).mode, Some(ResumeMode::Full));
+    assert_eq!(snapshot(delta).mode, Some(ResumeMode::Delta));
     daemon.kill().await.unwrap();
     drop((writer, peer));
 
@@ -358,6 +384,32 @@ async fn check_restart(fixture: &Fixture, open: Value) -> Vec<QueuedInput> {
     );
     daemon.kill().await.unwrap();
     order.into()
+}
+
+#[tokio::test]
+async fn another_server_can_open_the_session_only_after_the_writer_exits() {
+    let fixture = Fixture::new();
+    fixture.script(json!({"turns":[]}));
+    let mut owner = fixture.client().await;
+    let opened = open_fake(&mut owner, &fixture).await;
+    let mut other = fixture.client().await;
+    let reopen = json!({"path":opened.path});
+    let error = other
+        .call("session/open", reopen.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(error["code"], -32000);
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("cannot acquire writer lock")
+    );
+
+    assert!(owner.finish().await.success());
+    let restored = snapshot(other.ok("session/open", reopen).await);
+    assert_eq!(restored.thread_id, opened.thread_id);
+    assert!(other.finish().await.success());
 }
 
 #[tokio::test]
