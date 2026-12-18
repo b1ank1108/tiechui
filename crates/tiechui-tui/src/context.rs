@@ -805,15 +805,7 @@ impl ContextPanel {
         lines
     }
 
-    fn dashboard_lines(
-        &mut self,
-        width: usize,
-        height: usize,
-        theme: &Theme,
-    ) -> Vec<Line<'static>> {
-        let window = self.snapshot.window;
-        let fitted = window
-            .min(10_000.max((self.snapshot.total as f64 * 1.15 / 1000.0).ceil() as u64 * 1000));
+    fn dashboard_header(&self, height: usize, theme: &Theme) -> Vec<Line<'static>> {
         let mut lines = vec![];
         if height >= 2 {
             let hit = cache_lines(&self.snapshot.cache).swap_remove(0);
@@ -828,6 +820,7 @@ impl ContextPanel {
                 Span::styled(hit, theme.secondary),
             ]));
         }
+        let window = self.snapshot.window;
         if window > 0 && self.snapshot.total > window && height >= 4 {
             lines.push(Line::styled(
                 format!(
@@ -837,134 +830,282 @@ impl ContextPanel {
                 theme.warning,
             ));
         }
-        if height >= 8 {
-            lines.push(Line::default());
+        lines
+    }
+
+    fn bar_line(
+        &mut self,
+        row: usize,
+        scale: u64,
+        cells: usize,
+        used_pct: &str,
+        theme: &Theme,
+    ) -> Line<'static> {
+        let mut spans = vec![Span::raw("  ")];
+        let mut cell = 0;
+        while cell < cells {
+            let group = bar_cell(&self.categories, scale, cells, cell);
+            let start = cell;
+            cell += 1;
+            while cell < cells && bar_cell(&self.categories, scale, cells, cell) == group {
+                cell += 1;
+            }
+            let len = cell - start;
+            if let Some(index) = group {
+                self.targets.push((2 + start, row, len, index));
+                let mut style = category_style(&self.categories[index].name, theme);
+                if index == self.overview_selected {
+                    style = style.add_modifier(Modifier::BOLD);
+                }
+                spans.push(Span::styled("█".repeat(len), style));
+            } else {
+                spans.push(Span::styled("░".repeat(len), theme.dim));
+            }
         }
-        let remaining = height.saturating_sub(lines.len());
-        let map = width >= 52 && remaining >= 8 && window > 0;
-        self.can_zoom = map && fitted < window;
-        let scale = if self.zoom { fitted } else { window };
-        let spacing = usize::from(width >= 72);
-        let map_width = if map { 2 + 16 + 15 * spacing + 3 } else { 2 };
-        let legend_width = width.saturating_sub(map_width);
-        let available = remaining.saturating_sub(if map { 3 } else { 1 }).max(1);
+        spans.push(Span::styled(format!("  {used_pct}"), theme.dim));
+        Line::from(spans)
+    }
+
+    fn legend_lines(
+        &mut self,
+        row_offset: usize,
+        available: usize,
+        width: usize,
+        theme: &Theme,
+    ) -> Vec<Line<'static>> {
+        let window = self.snapshot.window;
+        let free = window.saturating_sub(self.snapshot.total);
         let count = available.min(self.categories.len());
         let start = self
             .overview_selected
             .saturating_add(1)
             .saturating_sub(count)
             .min(self.categories.len().saturating_sub(count));
-        let map_rows = if map { available.clamp(4, 16) } else { 0 };
-        let cells = 16 * map_rows;
-        for row in 0..map_rows.max(count + usize::from(window > 0 && available > count)) {
-            if lines.len() >= height.saturating_sub(if map { 2 } else { 0 }) {
-                break;
-            }
-            let mut spans = vec![];
-            if map && row < map_rows {
-                spans.push(Span::raw("  "));
-                for column in 0..16 {
-                    let cell = row * 16 + column;
-                    let (group, mixed) = map_cell(&self.categories, scale, cells, cell);
-                    if let Some(index) = group {
-                        self.targets
-                            .push((2 + column * (1 + spacing), lines.len(), 1, index));
-                    }
-                    spans.push(if let Some(index) = group {
-                        let mut style = category_style(&self.categories[index].name, theme);
-                        if index == self.overview_selected {
-                            style = style.add_modifier(Modifier::BOLD);
-                        }
-                        Span::styled(if mixed { "◧" } else { "■" }, style)
-                    } else {
-                        Span::styled("□", theme.dim)
-                    });
-                    if column < 15 && spacing > 0 {
-                        spans.push(Span::raw(" "));
-                    }
-                }
-                spans.push(Span::raw("   "));
+        let layout = LegendLayout::new(&self.categories, window, free, width);
+        let mut lines = Vec::with_capacity(count + usize::from(window > 0 && available > count));
+        for index in start..start + count {
+            let group = &self.categories[index];
+            let selected = index == self.overview_selected;
+            let row_style = if selected {
+                theme.accent.add_modifier(Modifier::BOLD)
             } else {
-                spans.push(Span::raw(" ".repeat(map_width)));
-            }
-            if row < count {
-                let index = start + row;
-                let group = &self.categories[index];
-                self.targets
-                    .push((map_width, lines.len(), legend_width, index));
-                let label = match group.name.as_str() {
-                    "Appended prompt" => "Prompt additions",
-                    "User / injected messages" => "User / injected",
-                    "Assistant" => "Assistant messages",
-                    "Tool results" => "Tool output",
-                    name => name,
-                };
-                let value = if window > 0 && legend_width >= 30 {
-                    format!(
-                        "~{}  {:>5.1}%",
-                        n(group.tokens),
-                        group.tokens as f64 * 100.0 / window as f64
-                    )
-                } else {
-                    format!("~{}", n(group.tokens))
-                };
-                let style = if index == self.overview_selected {
-                    theme.accent.add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default()
-                };
-                let prefix = if index == self.overview_selected {
-                    "› "
-                } else {
-                    "  "
-                };
-                spans.push(Span::styled(prefix, style));
-                spans.push(Span::styled("■ ", category_style(&group.name, theme)));
-                spans.extend(
-                    value_row(
-                        "",
-                        label,
-                        &value,
-                        value.len(),
-                        legend_width.saturating_sub(4),
-                        style,
-                    )
-                    .spans,
-                );
-            } else if row == count && window > 0 {
-                spans.push(Span::styled(
-                    format!(
-                        "  □ Free (estimate) ~{}",
-                        n(window.saturating_sub(self.snapshot.total))
-                    ),
-                    theme.dim,
-                ));
-            }
-            lines.push(Line::from(spans));
-            if !map && row >= count {
-                break;
-            }
-        }
-        if map {
-            let label = if self.zoom && self.can_zoom {
-                format!("Fit {} → {}", n(window), n(scale))
-            } else {
-                "Full window".into()
+                Style::default()
             };
-            lines.push(Line::styled(
-                format!(
-                    "  {label} · ~{} tokens/cell",
-                    n(scale / cells.max(1) as u64)
-                ),
-                theme.dim,
+            let pct_style = if selected { row_style } else { theme.dim };
+            self.targets
+                .push((0, row_offset + lines.len(), width, index));
+            lines.push(layout.row(
+                LegendItem {
+                    prefix: if selected { "› " } else { "  " },
+                    swatch: Span::styled("■ ", category_style(&group.name, theme)),
+                    label: category_label(&group.name),
+                    tokens: group.tokens,
+                    row_style,
+                    pct_style,
+                },
+                window,
             ));
-            lines.push(Line::styled(
-                "  ■ category · ◧ mixed / partial · □ free (estimate)",
-                theme.dim,
+        }
+        if window > 0 && available > count {
+            lines.push(layout.row(
+                LegendItem {
+                    prefix: "  ",
+                    swatch: Span::styled("□ ", theme.dim),
+                    label: "Free (estimate)",
+                    tokens: free,
+                    row_style: theme.dim,
+                    pct_style: theme.dim,
+                },
+                window,
             ));
+        }
+        lines
+    }
+
+    fn scale_line(&self, scale: u64, cells: usize, width: usize, theme: &Theme) -> Line<'static> {
+        let window = self.snapshot.window;
+        let per_cell = n(scale.div_ceil(cells as u64));
+        let zoom_hint = if self.can_zoom { " · z zoom" } else { "" };
+        let zoomed = scale < window;
+        let full = if zoomed {
+            format!(
+                "  Fit {} → {} · ~{per_cell} tokens/cell{zoom_hint}",
+                n(window),
+                n(scale)
+            )
+        } else {
+            format!("  Full window · ~{per_cell} tokens/cell{zoom_hint}")
+        };
+        let text = if wrap::width(&full) <= width {
+            full
+        } else if zoomed {
+            format!("  Fit {} · ~{per_cell}/cell{zoom_hint}", n(scale))
+        } else {
+            format!("  ~{per_cell} tokens/cell{zoom_hint}")
+        };
+        Line::styled(text, theme.dim)
+    }
+
+    fn bar_scale(&mut self, has_bar: bool) -> u64 {
+        let window = self.snapshot.window;
+        let fitted = window
+            .min(10_000.max((self.snapshot.total as f64 * 1.15 / 1000.0).ceil() as u64 * 1000));
+        self.can_zoom = has_bar && fitted < window;
+        if self.zoom && self.can_zoom {
+            fitted
+        } else {
+            window
+        }
+    }
+
+    fn dashboard_lines(
+        &mut self,
+        width: usize,
+        height: usize,
+        theme: &Theme,
+    ) -> Vec<Line<'static>> {
+        let window = self.snapshot.window;
+        let mut lines = self.dashboard_header(height, theme);
+        let used_pct = used_percent(self.snapshot.total, window);
+        let remaining = height.saturating_sub(lines.len());
+        let bar = bar_cells(window, width, remaining, &used_pct);
+        let scale = self.bar_scale(bar.is_some());
+        let legend_total = self.categories.len() + usize::from(window > 0);
+        let spare = remaining.saturating_sub(usize::from(bar.is_some()) * 2 + legend_total);
+
+        if let Some(cells) = bar {
+            let blanks = spare.min(3);
+            if blanks >= 1 {
+                lines.push(Line::default());
+            }
+            let bar_row = lines.len();
+            lines.push(self.bar_line(bar_row, scale, cells, &used_pct, theme));
+            if blanks >= 2 {
+                lines.push(Line::default());
+            }
+            let available = height.saturating_sub(lines.len() + 1 + usize::from(blanks >= 3));
+            let legend = self.legend_lines(lines.len(), available, width, theme);
+            lines.extend(legend);
+            if blanks >= 3 {
+                lines.push(Line::default());
+            }
+            lines.push(self.scale_line(scale, cells, width, theme));
+        } else {
+            if !lines.is_empty() && spare >= 1 {
+                lines.push(Line::default());
+            }
+            let available = height.saturating_sub(lines.len());
+            let legend = self.legend_lines(lines.len(), available, width, theme);
+            lines.extend(legend);
         }
         lines.truncate(height);
         lines
+    }
+}
+
+struct LegendLayout {
+    width: usize,
+    token_width: usize,
+    pct_width: usize,
+}
+
+struct LegendItem<'a> {
+    prefix: &'static str,
+    swatch: Span<'static>,
+    label: &'a str,
+    tokens: u64,
+    row_style: Style,
+    pct_style: Style,
+}
+
+impl LegendLayout {
+    fn new(categories: &[Category], window: u64, free: u64, width: usize) -> Self {
+        let show_pct = window > 0 && width >= 30;
+        let entries = categories
+            .iter()
+            .map(|group| (category_label(&group.name), group.tokens))
+            .chain((window > 0).then_some(("Free (estimate)", free)));
+        let (mut max_label, mut token_width, mut pct_width) = (0, 0, 0);
+        for (label, tokens) in entries {
+            max_label = max_label.max(wrap::width(label));
+            token_width = token_width.max(format!("~{}", n(tokens)).len());
+            if show_pct {
+                pct_width = pct_width.max(share_text(tokens, window).len());
+            }
+        }
+        let desired = 4 + max_label + 8 + Self::right_width(token_width, pct_width);
+        Self {
+            width: width.min(desired.min(56)),
+            token_width,
+            pct_width,
+        }
+    }
+
+    fn right_width(token_width: usize, pct_width: usize) -> usize {
+        token_width + usize::from(pct_width > 0) * (2 + pct_width)
+    }
+
+    fn row(&self, item: LegendItem<'_>, window: u64) -> Line<'static> {
+        let right = Self::right_width(self.token_width, self.pct_width);
+        let room = self.width.saturating_sub(4 + right + 1);
+        let fitted = wrap::fit(
+            vec![Span::styled(item.label.to_owned(), item.row_style)],
+            room,
+            true,
+        );
+        let gap = self
+            .width
+            .saturating_sub(4 + wrap::line_width(&fitted) + right)
+            .max(1);
+        let mut spans = vec![Span::styled(item.prefix, item.row_style), item.swatch];
+        spans.extend(fitted.spans);
+        spans.push(Span::styled(
+            format!(
+                "{}{:>w$}",
+                " ".repeat(gap),
+                format!("~{}", n(item.tokens)),
+                w = self.token_width
+            ),
+            item.row_style,
+        ));
+        if self.pct_width > 0 {
+            let pct = share_text(item.tokens, window);
+            spans.push(Span::styled(
+                format!("  {:>w$}", pct, w = self.pct_width),
+                item.pct_style,
+            ));
+        }
+        Line::from(spans)
+    }
+}
+
+fn bar_cells(window: u64, width: usize, remaining: usize, used_pct: &str) -> Option<usize> {
+    (window > 0 && remaining >= 4)
+        .then(|| width.saturating_sub(4 + used_pct.len()).min(64))
+        .filter(|&cells| cells >= 10)
+}
+
+fn share_text(tokens: u64, window: u64) -> String {
+    format!("{:>5.1}%", tokens as f64 * 100.0 / window as f64)
+}
+
+fn category_label(name: &str) -> &str {
+    match name {
+        "Appended prompt" => "Prompt additions",
+        "User / injected messages" => "User / injected",
+        "Assistant" => "Assistant messages",
+        "Tool results" => "Tool output",
+        name => name,
+    }
+}
+
+fn used_percent(total: u64, window: u64) -> String {
+    if window == 0 {
+        String::new()
+    } else if total > window {
+        ">100%".to_owned()
+    } else {
+        format!("{:.1}%", total as f64 * 100.0 / window as f64)
     }
 }
 
@@ -1092,25 +1233,28 @@ fn detail_lines(
     }
     lines
 }
-fn map_cell(groups: &[Category], scale: u64, count: usize, cell: usize) -> (Option<usize>, bool) {
+fn bar_cell(groups: &[Category], scale: u64, count: usize, cell: usize) -> Option<usize> {
     if scale == 0 || count == 0 {
-        return (None, false);
+        return None;
     }
-    let start = cell as f64 * scale as f64 / count as f64;
-    let end = (cell + 1) as f64 * scale as f64 / count as f64;
+    let cell_tokens = scale as f64 / count as f64;
+    let start = cell as f64 * cell_tokens;
+    let end = (cell + 1) as f64 * cell_tokens;
     let mut used = 0.0;
+    let mut covered = 0.0;
     let mut best = (None, 0.0);
-    let mut hits = 0;
     for (index, group) in groups.iter().enumerate() {
         let next = used + group.tokens as f64;
         let overlap = (end.min(next) - start.max(used)).max(0.0);
         if overlap > 0.0 {
-            hits += 1;
+            covered += overlap;
             if overlap > best.1 {
                 best = (Some(index), overlap);
             }
         }
         used = next;
     }
-    (best.0, hits > 1 || best.1 < (end - start) * (1.0 - 1e-9))
+    (covered >= cell_tokens * 0.5 || (cell == 0 && covered > 0.0))
+        .then_some(best.0)
+        .flatten()
 }
