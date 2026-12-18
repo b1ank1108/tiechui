@@ -432,6 +432,97 @@ pub struct PullRequest {
 
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PullRequestDetailsParams {
+    pub root: String,
+    pub repo: String,
+    pub number: u32,
+}
+
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PullRequestDetails {
+    pub repo: String,
+    pub number: u32,
+    pub url: String,
+    pub info: PullRequestInfo,
+}
+
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum PullRequestInfo {
+    Available {
+        title: String,
+        head_sha: String,
+        head_branch: Option<String>,
+        additions: u64,
+        deletions: u64,
+    },
+    StatsMissing {
+        title: String,
+        head_sha: String,
+        head_branch: Option<String>,
+    },
+    Unavailable {
+        reason: GitHubUnavailable,
+    },
+}
+
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum GitHubUnavailable {
+    GhMissing,
+    NotLoggedIn,
+    RateLimited,
+    Network,
+    NotFound,
+    InvalidResponse,
+    Unknown,
+}
+
+pub const PULL_REQUEST_EVENT: &str = "tiechui.github.pull_request";
+pub const CI_RESULT_EVENT: &str = "tiechui.github.ci_result";
+
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PullRequestAction {
+    Created,
+    Pushed,
+}
+
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TurnPullRequest {
+    pub turn_id: crate::TurnId,
+    pub action: PullRequestAction,
+    pub pr: PullRequestDetails,
+}
+
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CiConclusion {
+    Passed,
+    Failed,
+    Cancelled,
+}
+
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CiResult {
+    pub turn_id: crate::TurnId,
+    pub repo: String,
+    pub number: u32,
+    pub head_sha: String,
+    pub run_id: String,
+    pub run_attempt: u32,
+    pub conclusion: CiConclusion,
+}
+
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum GitOp {
     Stage {

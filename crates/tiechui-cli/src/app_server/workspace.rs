@@ -69,6 +69,19 @@ pub(super) async fn dispatch(
     if super::textgen::handles_git(method) {
         return super::textgen::dispatch_git(server, client_id, rpc_id, method, params).await;
     }
+    if method == "git/pr_details" {
+        let p: PullRequestDetailsParams = parse(params)?;
+        let id = ws::github::PullRequestId::new(&p.repo, p.number)
+            .ok_or_else(|| super::invalid("invalid GitHub repository or pull request number"))?;
+        let home = server.home.clone();
+        let github = tokio::task::spawn_blocking(move || {
+            ws::root(&p.root).map(|root| ws::github::GitHub::new(root, git_env(&home)))
+        })
+        .await
+        .map_err(internal)?
+        .map_err(|error| internal(error.0))?;
+        return value(github.details(&id).await);
+    }
     if method == "worktree/cleanup" {
         return server.run_worktree_cleanup(true).await.and_then(value);
     }

@@ -192,6 +192,118 @@ fn snapshot(value: Value) -> Snapshot {
     serde_json::from_value(value).unwrap()
 }
 
+#[cfg(all(unix, feature = "workspace"))]
+#[tokio::test]
+async fn github_details_selects_the_requested_repo_and_pr_independently_of_the_git_panel() {
+    let fixture = Fixture::new().await;
+    let path = support::github_path(
+        fixture.root.path(),
+        r#"
+case "$*" in
+  'pr view --json number,state,isDraft,url')
+    echo '{"number":7,"state":"OPEN","isDraft":true,"url":"https://github.com/acme/toys/pull/7"}' ;;
+  'pr view 18 --repo acme/toys --json number,title,additions,deletions,url,headRefOid,headRefName')
+    echo '{"number":18,"title":"Keep history","additions":69,"deletions":3,"url":"https://github.com/Acme/toys/pull/18","headRefOid":"0123456789abcdef0123456789abcdef01234567","headRefName":"topic"}' ;;
+  *) exit 1 ;;
+esac
+"#,
+    );
+    let mut client = fixture.client_with_env(&[("PATH", &path)]).await;
+    client
+        .ok("initialize", json!({"protocol_version": 1}))
+        .await;
+    assert_eq!(
+        client.ok("git/pr", json!({"root":fixture.cwd})).await,
+        json!({"number":7,"state":"draft","url":"https://github.com/acme/toys/pull/7"})
+    );
+    let details = client
+        .ok(
+            "git/pr_details",
+            json!({
+                "root":fixture.cwd,"repo":"Acme/toys","number":18
+            }),
+        )
+        .await;
+    assert_eq!(
+        details,
+        json!({
+            "repo":"acme/toys","number":18,"url":"https://github.com/acme/toys/pull/18",
+            "info":{"status":"available","title":"Keep history","additions":69,"deletions":3,
+                "head_sha":"0123456789abcdef0123456789abcdef01234567","head_branch":"topic"}
+        })
+    );
+}
+
+#[cfg(all(unix, feature = "workspace"))]
+#[tokio::test]
+async fn github_details_distinguishes_unavailable_data_without_exposing_gh_errors() {
+    let fixture = Fixture::new().await;
+    let path = support::github_path(
+        fixture.root.path(),
+        r#"
+case "$3" in
+  1) echo 'To get started with GitHub CLI, please run: gh auth login' >&2; exit 4 ;;
+  2) echo 'HTTP 403: API rate limit exceeded for redacted-user' >&2; exit 1 ;;
+  3) echo 'error connecting to api.github.com: dial tcp: lookup: no such host' >&2; exit 1 ;;
+  4) echo 'GraphQL: Could not resolve to a PullRequest with the number of 4.' >&2; exit 1 ;;
+  5) echo '{"number":5,"url":"https://github.com/acme/toys/pull/5","title":"No counts","headRefOid":"0123456789abcdef0123456789abcdef01234567","deletions":null}' ;;
+  6) echo '{"number":6,"url":"https://github.com.untrusted.invalid/acme/toys/pull/6","title":"Bogus","headRefOid":"0123456789abcdef0123456789abcdef01234567","additions":0,"deletions":0}' ;;
+  7) echo 'redacted private data' >&2; exit 1 ;;
+  *) exit 2 ;;
+esac
+"#,
+    );
+    let input = |number| json!({"root":fixture.cwd,"repo":"acme/toys","number":number});
+    let mut client = fixture.client_with_env(&[("PATH", &path)]).await;
+    client.ok("initialize", json!({"protocol_version":1})).await;
+    for (number, reason) in [
+        (1, "not_logged_in"),
+        (2, "rate_limited"),
+        (3, "network"),
+        (4, "not_found"),
+        (6, "invalid_response"),
+        (7, "unknown"),
+    ] {
+        let result = client.ok("git/pr_details", input(number)).await;
+        assert_eq!(
+            result["info"],
+            json!({"status":"unavailable","reason":reason})
+        );
+        assert!(!result.to_string().contains("redacted"));
+    }
+    assert_eq!(
+        client.ok("git/pr_details", input(5)).await["info"],
+        json!({
+            "status":"stats_missing","title":"No counts","head_sha":"0123456789abcdef0123456789abcdef01234567","head_branch":null
+        })
+    );
+    for params in [
+        input(0),
+        json!({"root":fixture.cwd,"repo":"--help/../other","number":1}),
+    ] {
+        assert_eq!(
+            client.call("git/pr_details", params).await.unwrap_err()["code"],
+            -32602
+        );
+    }
+    let mut missing = fixture
+        .client_with_env(&[("PATH", fixture.cwd.to_str().unwrap())])
+        .await;
+    missing
+        .ok("initialize", json!({"protocol_version":1}))
+        .await;
+    assert_eq!(
+        missing.ok("git/pr_details", input(1)).await["info"],
+        json!({"status":"unavailable","reason":"gh_missing"})
+    );
+    assert!(
+        missing
+            .ok("git/pr", json!({"root":fixture.cwd}))
+            .await
+            .is_null()
+    );
+}
+
 fn turns(snapshot: &Snapshot) -> usize {
     match &snapshot.events[0].event {
         EventKind::ThreadStarted { thread, .. } => thread.turns.len(),

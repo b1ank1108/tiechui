@@ -8,6 +8,8 @@ pub fn run(root: &Path, check: bool) -> Result<()> {
     generator.subschema_for::<tiechui_protocol::ProgramRun>();
     generator.subschema_for::<tiechui_protocol::BackgroundNotification>();
     generator.subschema_for::<tiechui_protocol::RuntimeHandoff>();
+    generator.subschema_for::<tiechui_protocol::workspace::TurnPullRequest>();
+    generator.subschema_for::<tiechui_protocol::workspace::CiResult>();
     let protocol = generator.into_root_schema_for::<tiechui_protocol::ProtocolMessage>();
     for (relative, schema) in [
         ("schema/protocol.json", protocol),
