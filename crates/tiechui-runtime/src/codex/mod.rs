@@ -3,8 +3,7 @@
 //! One `codex app-server` process serves one thread. Threads of Codex's own sub-agents share the
 //! connection; their frames never touch the root thread's turn (see `translate`).
 //!
-//! The model, reasoning effort and permission mode the session switches to are only remembered;
-//! the next `turn/start` carries them, and Codex keeps them for the turns after it.
+//! Each `turn/start` carries the selected model, runtime options and permission mode.
 
 mod items;
 mod translate;
@@ -279,6 +278,7 @@ async fn watch_turn_start_timeout(
             .send(BackendEvent::TurnStartFailed {
                 id: generation,
                 error: CallError::Timeout.describe("codex", "turn/start"),
+                rejected: false,
             })
             .await;
     }
@@ -715,6 +715,7 @@ impl Backend for CodexBackend {
             approvals_reviewer: self.policy.reviewer,
             sandbox_policy: self.policy.sandbox_policy(),
             effort: self.runtime_options.effort.as_deref(),
+            service_tier: self.runtime_options.service_tier.as_deref(),
             summary: "auto",
         })
         .map_err(|error| error.to_string())?;

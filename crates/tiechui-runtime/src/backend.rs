@@ -389,10 +389,17 @@ pub enum BackendEvent {
         status: TurnStatus,
         error: Option<String>,
     },
+    /// Settings reported by the runtime for a pending or running root turn.
+    TurnSettings {
+        id: u64,
+        options: RuntimeOptions,
+    },
     /// An asynchronously started root turn failed before the runtime opened it.
     TurnStartFailed {
         id: u64,
         error: String,
+        /// The server rejected the request, as opposed to a transport or decoding failure.
+        rejected: bool,
     },
     /// Outcome of an asynchronous steer identified by `Steered::Pending(id)`.
     SteerResolved {

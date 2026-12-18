@@ -1345,23 +1345,21 @@ fn codex_model(id: &str, efforts: &[&str], default: &str) -> ModelInfo {
     }
 }
 
-fn primary_model(steps: &mut [Value]) -> &mut Value {
+fn catalogued_model<'a>(steps: &'a mut [Value], id: &str) -> &'a mut Value {
     steps
         .iter_mut()
-        .find_map(|step| {
-            step.pointer_mut("/emit/result/data/0")
-                .filter(|model| model["id"] == "gpt-fake")
-        })
+        .filter_map(|step| step.pointer_mut("/emit/result/data")?.as_array_mut())
+        .flatten()
+        .find(|model| model["id"] == id)
         .unwrap()
 }
 
-#[tokio::test]
-async fn model_catalogue_keeps_runtime_efforts_and_service_tiers_independent() {
-    let fixture = Fixture::new();
-    let mut steps = handshake(("untrusted", "read-only"));
-    let model = primary_model(&mut steps);
+fn with_native_options(mut steps: Vec<Value>) -> Vec<Value> {
+    let model = catalogued_model(&mut steps, "gpt-fake");
     model["supportedReasoningEfforts"] = json!([
         {"reasoningEffort":"none", "description":"Direct reply"},
+        {"reasoningEffort":"max", "description":"Maximum reasoning"},
+        {"reasoningEffort":"ultra", "description":"Deep reasoning"},
         {"reasoningEffort":"persistent", "description":"Keep working"}
     ]);
     model["defaultReasoningEffort"] = json!("persistent");
@@ -1370,7 +1368,13 @@ async fn model_catalogue_keeps_runtime_efforts_and_service_tiers_independent() {
         {"id":"fast", "name":"Fast", "description":"Shorter wait"},
         {"id":"ultra_fast", "name":"Ultra Fast", "description":"Shortest wait"}
     ]);
-    fixture.script(steps);
+    steps
+}
+
+#[tokio::test]
+async fn model_catalogue_keeps_runtime_efforts_and_service_tiers_independent() {
+    let fixture = Fixture::new();
+    fixture.script(with_native_options(handshake(("untrusted", "read-only"))));
     let mut client = fixture.client();
     let opened = open(&mut client, &fixture, None).await;
     let (models, _) = listed(&mut client, &opened).await;
@@ -1384,6 +1388,8 @@ async fn model_catalogue_keeps_runtime_efforts_and_service_tiers_independent() {
         json!({
             "efforts": [
                 {"value":"none", "label":"none", "description":"Direct reply"},
+                {"value":"max", "label":"max", "description":"Maximum reasoning"},
+                {"value":"ultra", "label":"ultra", "description":"Deep reasoning"},
                 {"value":"persistent", "label":"persistent", "description":"Keep working"}
             ],
             "default_effort":"persistent",
@@ -1396,6 +1402,391 @@ async fn model_catalogue_keeps_runtime_efforts_and_service_tiers_independent() {
     );
     assert_eq!(models[1]["runtime_options"]["service_tiers"], json!([]));
     assert_eq!(models[0]["thinking_levels"], json!([]));
+    assert_script_followed(&fixture);
+}
+
+async fn select_options(client: &mut Client, thread: &str, patch: Value) -> Value {
+    let receipt = client
+        .ok(
+            "session/submit",
+            json!({"thread_id": thread, "op": {"kind": "set_runtime_options", "options": patch}}),
+        )
+        .await;
+    loop {
+        let events = client
+            .until(|kind| {
+                matches!(
+                    kind,
+                    EventKind::SessionUpdated { .. } | EventKind::Error { .. }
+                )
+            })
+            .await;
+        let event = &events.last().unwrap().event;
+        if json!(event.submission_id) == receipt["submission_id"] {
+            let EventKind::SessionUpdated {
+                runtime_options, ..
+            } = &event.event
+            else {
+                panic!("option selection failed: {event:?}");
+            };
+            return json!(runtime_options);
+        }
+    }
+}
+
+async fn select_model(client: &mut Client, thread: &str, model: &str) -> String {
+    submit_op(
+        client,
+        thread,
+        json!({"kind": "set_model", "provider": "codex", "model": model}),
+    )
+    .await;
+    until_model(client, model).await
+}
+
+fn successful_turn(text: &str) -> impl Iterator<Item = Value> {
+    turn_start(text, text)
+        .into_iter()
+        .chain([turn_done(text, "completed")])
+}
+
+async fn complete_turn(client: &mut Client, thread: &str, text: &str) {
+    submit(client, thread, text, "follow_up").await;
+    let events = client.until(is_completed).await;
+    assert_eq!(completed_status(&events), TurnStatus::Completed);
+    assert!(runtime_e2e::errors(&events).is_empty());
+}
+
+#[tokio::test]
+async fn each_turn_sends_the_selected_effort_and_speed_across_reopen_and_model_switch() {
+    let fixture = Fixture::new();
+    let mut steps = with_native_options(handshake(("untrusted", "read-only")));
+    steps.extend(
+        ["one", "two", "three"]
+            .into_iter()
+            .flat_map(successful_turn),
+    );
+    fixture.script(steps);
+    let mut client = fixture.client();
+    let runtimes = client.ok("runtimes/list", json!({})).await;
+    assert_eq!(
+        runtime_entry(&runtimes, "codex")["capabilities"]["runtime_options"],
+        true
+    );
+    let opened = open(&mut client, &fixture, None).await;
+    let thread = &opened.thread_id.0;
+    for (text, effort, tier) in [
+        ("one", "ultra", "fast"),
+        ("two", "persistent", "ultra_fast"),
+        ("three", "max", "ultra_fast"),
+    ] {
+        if text == "two" {
+            assert_eq!(
+                select_options(&mut client, thread, json!({"service_tier": "ultra_fast"})).await,
+                json!({"effort": "ultra", "service_tier": "ultra_fast"})
+            );
+        }
+        assert_eq!(
+            select_options(&mut client, thread, json!({"effort": effort})).await,
+            json!({"effort": effort, "service_tier": tier})
+        );
+        complete_turn(&mut client, thread, text).await;
+    }
+    client
+        .ok("session/close", json!({"thread_id": thread}))
+        .await;
+
+    let mut steps = with_native_options(resumed());
+    *catalogued_model(&mut steps, "gpt-lite") =
+        model_entry("gpt-lite", false, &["low", "max"], "low");
+    steps.extend(successful_turn("again"));
+    steps.extend(successful_turn("restricted"));
+    fixture.script(steps);
+    let mut client = fixture.client();
+    let reopened = client
+        .ok("session/open", json!({"path": opened.path}))
+        .await;
+    assert_eq!(
+        reopened["runtime_options"],
+        json!({"effort": "max", "service_tier": "ultra_fast"})
+    );
+    complete_turn(&mut client, thread, "again").await;
+    assert_eq!(select_model(&mut client, thread, "gpt-lite").await, "max");
+    submit_op(&mut client, thread, effort_op("ultra")).await;
+    until_error(&mut client, "ultra").await;
+    submit_op(
+        &mut client,
+        thread,
+        json!({"kind": "set_runtime_options",
+        "options": {"effort": "low", "service_tier": "ultra_fast"}}),
+    )
+    .await;
+    until_error(&mut client, "ultra_fast").await;
+    let snap = client
+        .ok("session/snapshot", json!({"thread_id": thread}))
+        .await;
+    assert_eq!(snap["runtime_options"], json!({"effort": "max"}));
+    complete_turn(&mut client, thread, "restricted").await;
+    let sent = turn_starts(&fixture);
+    assert_eq!(sent.len(), 5);
+    for (frame, (effort, speed)) in sent.iter().zip([
+        ("ultra", Some("fast")),
+        ("persistent", Some("ultra_fast")),
+        ("max", Some("ultra_fast")),
+        ("max", Some("ultra_fast")),
+        ("max", None),
+    ]) {
+        assert_eq!(frame["effort"], effort);
+        assert_eq!(
+            frame.get("serviceTier"),
+            speed.map(|s| json!(s)).as_ref(),
+            "{frame}"
+        );
+    }
+    assert_script_followed(&fixture);
+}
+
+async fn assert_options_rejected(
+    client: &mut Client,
+    thread: &str,
+    reason: &str,
+    restored: &Value,
+) {
+    let receipt = client
+        .ok(
+            "session/submit",
+            json!({"thread_id": thread,
+                "op": {"kind": "user_input", "delivery": "follow_up",
+                    "content": [{"kind": "text", "text": "attempt"}]}
+            }),
+        )
+        .await;
+    until_turn_started(client).await;
+    let events = client.until(is_completed).await;
+    assert_eq!(completed_status(&events), TurnStatus::Failed);
+    let mut updates = Vec::new();
+    let mut errors = Vec::new();
+    for event in events {
+        match event.event.event {
+            EventKind::Error { message } => errors.push(message),
+            EventKind::SessionUpdated {
+                runtime_options, ..
+            } => updates.push(json!(runtime_options)),
+            _ => continue,
+        }
+        assert_eq!(json!(event.event.submission_id), receipt["submission_id"]);
+    }
+    assert_eq!(errors.len(), 1);
+    assert!(errors[0].contains(reason), "{errors:?}");
+    assert_eq!(updates.as_slice(), std::slice::from_ref(restored));
+    let snap = client
+        .ok("session/snapshot", json!({"thread_id": thread}))
+        .await;
+    assert_eq!(&snap["runtime_options"], restored);
+}
+
+fn saved_options(path: &str) -> Value {
+    entries(path, "custom")
+        .into_iter()
+        .rev()
+        .find(|entry| entry["custom_kind"] == "runtime.options")
+        .unwrap()["data"]["options"]
+        .clone()
+}
+
+#[tokio::test]
+async fn a_rejected_turn_start_restores_the_last_accepted_options_even_after_reopen() {
+    let fixture = Fixture::new();
+    let mut steps = with_native_options(handshake(("untrusted", "read-only")));
+    steps.extend(successful_turn("first"));
+    steps.extend(successful_turn("restricted"));
+    steps.push(expect(json!({"method": "turn/start", "params": {
+        "threadId": THREAD, "effort": "persistent", "serviceTier": "fast"
+    }})));
+    steps.push(emit(json!({"id": "$id", "error": {
+        "code": -32602, "message": "persistent effort is unavailable for this account"
+    }})));
+    fixture.script(steps);
+
+    let mut client = fixture.client();
+    let opened = open(&mut client, &fixture, None).await;
+    let thread = &opened.thread_id.0;
+    let accepted = json!({"effort": "ultra", "service_tier": "ultra_fast"});
+    select_options(&mut client, thread, accepted.clone()).await;
+    complete_turn(&mut client, thread, "first").await;
+    assert_eq!(select_model(&mut client, thread, "gpt-lite").await, "low");
+    complete_turn(&mut client, thread, "restricted").await;
+    assert_eq!(select_model(&mut client, thread, "gpt-fake").await, "ultra");
+    select_options(
+        &mut client,
+        thread,
+        json!({"effort": "persistent", "service_tier": "fast"}),
+    )
+    .await;
+    assert_options_rejected(
+        &mut client,
+        thread,
+        "persistent effort is unavailable",
+        &accepted,
+    )
+    .await;
+    client
+        .ok("session/close", json!({"thread_id": thread}))
+        .await;
+
+    let mut steps = with_native_options(resumed());
+    steps.extend(successful_turn("retry"));
+    fixture.script(steps);
+    let mut client = fixture.client();
+    let reopened = client
+        .ok("session/open", json!({"path": opened.path}))
+        .await;
+    assert_eq!(reopened["runtime_options"], accepted);
+    complete_turn(&mut client, thread, "retry").await;
+    let sent = turn_starts(&fixture);
+    assert_eq!(sent[3]["effort"], "ultra");
+    assert_eq!(sent[3]["serviceTier"], "ultra_fast");
+    assert_script_followed(&fixture);
+}
+
+#[tokio::test]
+async fn rejecting_a_reopen_override_preserves_the_preferences_confirmed_by_the_thread() {
+    let fixture = Fixture::new();
+    fixture.script(with_native_options(handshake(("untrusted", "read-only"))));
+    let mut client = fixture.client();
+    let opened = open(&mut client, &fixture, None).await;
+    let thread = &opened.thread_id.0;
+    let accepted = json!({"effort": "ultra", "service_tier": "ultra_fast"});
+    select_options(&mut client, thread, accepted.clone()).await;
+    client
+        .ok("session/close", json!({"thread_id": thread}))
+        .await;
+
+    let mut response = thread_response();
+    response["reasoningEffort"] = json!("ultra");
+    response["serviceTier"] = json!("ultra_fast");
+    let mut steps = with_native_options(resume_handshake(json!({"threadId": THREAD}), response));
+    steps.push(expect(
+        json!({"method": "turn/start", "params": {"effort": "max", "serviceTier": "ultra_fast"}}),
+    ));
+    steps.push(emit(
+        json!({"id": "$id", "error": {"code": -32600, "message": "effort max denied"}}),
+    ));
+    fixture.script(steps);
+    let mut client = fixture.client();
+    client
+        .ok(
+            "session/open",
+            json!({"path": opened.path, "runtime_options": {"effort": "max"}}),
+        )
+        .await;
+    assert_options_rejected(&mut client, thread, "effort max denied", &accepted).await;
+    assert_eq!(saved_options(&opened.path), accepted);
+    assert_script_followed(&fixture);
+}
+
+fn settings(thread: &str, effort: &str) -> Value {
+    notify(
+        "thread/settings/updated",
+        json!({
+            "threadId": thread, "threadSettings": {
+                "model": "gpt-fake", "effort": effort, "serviceTier": "fast"
+            }
+        }),
+    )
+}
+
+#[tokio::test]
+async fn thread_settings_reject_a_speed_without_reporting_a_successful_turn() {
+    let fixture = Fixture::new();
+    let mut steps = with_native_options(handshake(("untrusted", "read-only")));
+    let thread_response = steps
+        .iter_mut()
+        .find_map(|step| {
+            step.pointer_mut("/emit/result")
+                .filter(|r| r["thread"]["id"] == THREAD)
+        })
+        .unwrap();
+    thread_response["reasoningEffort"] = json!("max");
+    steps.extend(turn_start("attempt", TURN));
+    steps.push(settings(THREAD, "max"));
+    steps.push(turn_done(TURN, "completed"));
+    steps.extend(turn_start("retry", "turn-2"));
+    steps.push(settings("thr-child", "ultra"));
+    steps.push(settings(THREAD, "max"));
+    steps.push(turn_done("turn-2", "completed"));
+    fixture.script(steps);
+
+    let mut client = fixture.client();
+    let opened = open(&mut client, &fixture, None).await;
+    let thread = &opened.thread_id.0;
+    assert_eq!(
+        json!(opened.runtime_options),
+        json!({"effort": "max", "service_tier": "fast"})
+    );
+    assert_eq!(
+        select_options(&mut client, thread, json!({"service_tier": "ultra_fast"})).await,
+        json!({"effort": "max", "service_tier": "ultra_fast"})
+    );
+    assert_options_rejected(
+        &mut client,
+        thread,
+        "ultra_fast",
+        &json!(opened.runtime_options),
+    )
+    .await;
+    assert_eq!(
+        saved_options(&opened.path),
+        json!({}),
+        "the model default is not an explicit choice"
+    );
+    complete_turn(&mut client, thread, "retry").await;
+    let sent = turn_starts(&fixture);
+    assert_eq!(sent[0]["serviceTier"], "ultra_fast");
+    assert_eq!(sent[1]["effort"], "max");
+    assert_eq!(sent[1]["serviceTier"], "fast");
+    assert_script_followed(&fixture);
+}
+
+#[tokio::test]
+async fn a_late_settings_rejection_keeps_newer_choices_and_never_confirms_unsent_ones() {
+    let fixture = Fixture::new();
+    let mut steps = with_native_options(handshake(("untrusted", "read-only")));
+    steps.extend(successful_turn("restricted"));
+    steps.extend(turn_start("attempt", "turn-2"));
+    steps.extend(steered("turn-2", "continue"));
+    steps.push(settings(THREAD, "ultra"));
+    steps.push(turn_done("turn-2", "completed"));
+    steps.extend(successful_turn("retry"));
+    fixture.script(steps);
+
+    let mut client = fixture.client();
+    let opened = open(&mut client, &fixture, None).await;
+    let thread = &opened.thread_id.0;
+    select_options(
+        &mut client,
+        thread,
+        json!({"effort": "ultra", "service_tier": "ultra_fast"}),
+    )
+    .await;
+    select_model(&mut client, thread, "gpt-lite").await;
+    complete_turn(&mut client, thread, "restricted").await;
+    select_model(&mut client, thread, "gpt-fake").await;
+    submit(&mut client, thread, "attempt", "follow_up").await;
+    until_turn_started(&mut client).await;
+    select_options(&mut client, thread, json!({"effort": "max"})).await;
+    submit(&mut client, thread, "continue", "steer").await;
+    assert_eq!(
+        completed_status(&client.until(is_completed).await),
+        TurnStatus::Failed
+    );
+    complete_turn(&mut client, thread, "retry").await;
+    let sent = turn_starts(&fixture);
+    assert_eq!(sent[0].get("serviceTier"), None);
+    assert_eq!(sent[1]["effort"], "ultra");
+    assert_eq!(sent[1]["serviceTier"], "ultra_fast");
+    assert_eq!(sent[2]["effort"], "max");
+    assert_eq!(sent[2]["serviceTier"], "fast");
     assert_script_followed(&fixture);
 }
 
@@ -1413,7 +1804,8 @@ async fn a_removed_effort_on_reopen_yields_to_the_threads_current_listed_effort(
     let mut response = thread_response();
     response["reasoningEffort"] = json!("low");
     let mut steps = resume_handshake(json!({"threadId": THREAD}), response);
-    *primary_model(&mut steps) = model_entry("gpt-fake", false, &["low", "medium"], "medium");
+    *catalogued_model(&mut steps, "gpt-fake") =
+        model_entry("gpt-fake", false, &["low", "medium"], "medium");
     fixture.script(steps);
     let mut client = fixture.client();
     let reopened = snapshot(
@@ -1495,7 +1887,7 @@ async fn model_and_effort_switches_go_out_with_the_next_turn_and_are_recorded() 
 
     submit_op(&mut client, &thread, effort_op("off")).await;
     let refused = until_error(&mut client, "off").await;
-    assert!(refused.contains("low, medium, high"), "{refused}");
+    assert!(refused.contains("low, medium, high, ultra"), "{refused}");
     submit_op(&mut client, &thread, effort_op("xhigh")).await;
     until_error(&mut client, "xhigh").await;
     submit_op(&mut client, &thread, model("gpt-none")).await;

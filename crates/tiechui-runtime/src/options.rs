@@ -15,6 +15,44 @@ pub fn listed(choices: &[RuntimeOption], value: &str) -> bool {
     choices.iter().any(|choice| choice.value == value)
 }
 
+pub fn matching_preferences(
+    requested: &RuntimeOptions,
+    effective: &RuntimeOptions,
+) -> RuntimeOptions {
+    let matching = |preference: &Option<String>, value: &Option<String>| {
+        if preference == value {
+            preference.clone()
+        } else {
+            None
+        }
+    };
+    RuntimeOptions {
+        effort: matching(&requested.effort, &effective.effort),
+        service_tier: matching(&requested.service_tier, &effective.service_tier),
+    }
+}
+
+pub fn rejection(
+    runtime: &str,
+    sent: &RuntimeOptions,
+    reported: &RuntimeOptions,
+) -> Option<String> {
+    for (name, expected, actual) in [
+        ("effort", &sent.effort, &reported.effort),
+        ("service_tier", &sent.service_tier, &reported.service_tier),
+    ] {
+        if let Some(value) = expected
+            && expected != actual
+        {
+            return Some(format!(
+                "{runtime} rejected {name} {value} (reported {})",
+                actual.as_deref().unwrap_or("none")
+            ));
+        }
+    }
+    None
+}
+
 pub fn validate(model: &ModelInfo, patch: &RuntimeOptions) -> Result<(), String> {
     let Some(options) = &model.runtime_options else {
         return Err(format!("{} lists no runtime options", model.id));

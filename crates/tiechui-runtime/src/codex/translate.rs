@@ -8,7 +8,9 @@ use std::sync::{Arc, Mutex};
 
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use tiechui_protocol::{ApprovalDecision, ApprovalRequest, ItemId, KnownItem, TurnStatus};
+use tiechui_protocol::{
+    ApprovalDecision, ApprovalRequest, ItemId, KnownItem, RuntimeOptions, TurnStatus,
+};
 use tokio::sync::{Notify, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
@@ -21,8 +23,8 @@ use super::wire::{
     AgentMessageItem, Breakdown, CommandApproval, CommandItem, DeltaNotification, Elicitation,
     FileApproval, FileChangeItem, ItemNotification, ItemTiming, McpItem,
     McpStartupStatusNotification, OtherItem, PermissionsApproval, ReasoningItem,
-    ResolvedNotification, StatusNotification, ThreadClosedNotification, TurnBody, TurnError,
-    TurnNotification, TurnResponse, UsageNotification, UserInputRequest,
+    ResolvedNotification, StatusNotification, ThreadClosedNotification, ThreadSettingsUpdated,
+    TurnBody, TurnError, TurnNotification, TurnResponse, UsageNotification, UserInputRequest,
 };
 use crate::agents::ScopedItemId;
 use crate::backend::{BackendEvent, BackendItem, SteerOutcome};
@@ -560,6 +562,7 @@ impl Translator {
         generation: u64,
         outcome: Result<Value, RpcError>,
     ) -> bool {
+        let rejected = outcome.is_err();
         let parsed = outcome
             .map_err(|error| CallError::Rpc(error).describe("codex", "turn/start"))
             .and_then(|value| {
@@ -579,6 +582,7 @@ impl Translator {
                         .emit_after_flush(BackendEvent::TurnStartFailed {
                             id: generation,
                             error,
+                            rejected,
                         })
                         .await;
                 }
@@ -613,6 +617,7 @@ impl Translator {
         match method {
             "turn/started" => self.on_turn_started(params).await,
             "turn/completed" => self.on_turn_completed(params).await,
+            "thread/settings/updated" => self.on_thread_settings(params).await,
             "thread/tokenUsage/updated" => self.on_token_usage(params).await,
             "serverRequest/resolved" => self.on_request_resolved(params).await,
             "thread/status/changed" => self.on_status_changed(params).await,
@@ -620,6 +625,28 @@ impl Translator {
             "mcpServer/startupStatus/updated" => self.on_mcp_startup_status(params),
             _ => true,
         }
+    }
+
+    async fn on_thread_settings(&mut self, params: Value) -> bool {
+        let Some(note) = Self::parse::<ThreadSettingsUpdated>(params, "thread/settings/updated")
+        else {
+            return true;
+        };
+        let state = self.shared.turn.borrow().clone();
+        if !self.is_root(&note.thread_id)
+            || (!state.awaiting_turn_started && state.active.is_none())
+        {
+            return true;
+        }
+        self.out
+            .emit_after_flush(BackendEvent::TurnSettings {
+                id: state.generation,
+                options: RuntimeOptions {
+                    effort: note.thread_settings.effort,
+                    service_tier: note.thread_settings.service_tier,
+                },
+            })
+            .await
     }
 
     async fn item_notification(&mut self, method: &str, params: Value) -> bool {

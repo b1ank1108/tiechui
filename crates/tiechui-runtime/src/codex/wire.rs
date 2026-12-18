@@ -49,6 +49,8 @@ pub struct TurnStartParams<'a> {
     pub sandbox_policy: Value,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effort: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<&'a str>,
     pub summary: &'static str,
 }
 
@@ -81,6 +83,20 @@ pub struct ThreadResponse {
 #[derive(Debug, Deserialize)]
 pub struct ThreadId {
     pub id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadSettingsUpdated {
+    pub thread_id: String,
+    pub thread_settings: ThreadSettings,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadSettings {
+    pub effort: Option<String>,
+    pub service_tier: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
