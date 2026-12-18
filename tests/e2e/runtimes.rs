@@ -3,11 +3,17 @@
 mod client;
 #[cfg(all(unix, feature = "workspace"))]
 mod github;
+#[cfg(unix)]
+#[path = "runtimes/queue_recovery.rs"]
+mod queue_recovery;
+#[path = "support/runtime_e2e.rs"]
+mod runtime_e2e;
 mod support;
 
 use std::path::PathBuf;
 
 use client::Client;
+use runtime_e2e::{is_completed, snapshot};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tiechui_protocol::app::{SessionSummary, Snapshot};
@@ -71,9 +77,17 @@ impl Fixture {
         path: impl AsRef<std::ffi::OsStr>,
         extra_env: &[(&str, &str)],
     ) -> Client {
+        let mut command = self.app_server();
+        command.env("PATH", path);
+        for (key, value) in extra_env {
+            command.env(key, value);
+        }
+        Client::spawn(command)
+    }
+
+    fn app_server(&self) -> tokio::process::Command {
         let mut command = support::command();
         command
-            .env("PATH", path)
             .env("TIECHUI_HOME", &self.home)
             .env("HOME", self.root.path())
             .env("USERPROFILE", self.root.path())
@@ -85,15 +99,8 @@ impl Fixture {
             .env("CHUI_FAKE_RUNTIME_LOG", &self.log)
             .current_dir(&self.cwd)
             .arg("app-server");
-        for (key, value) in extra_env {
-            command.env(key, value);
-        }
-        Client::spawn(command)
+        command
     }
-}
-
-fn snapshot(value: Value) -> Snapshot {
-    serde_json::from_value(value).unwrap()
 }
 
 fn user_input(text: &str) -> Value {
@@ -109,10 +116,6 @@ async fn open_fake(client: &mut Client, fixture: &Fixture) -> Snapshot {
             )
             .await,
     )
-}
-
-fn is_completed(kind: &EventKind) -> bool {
-    matches!(kind, EventKind::TurnCompleted { .. })
 }
 
 #[cfg(unix)]

@@ -387,7 +387,7 @@ struct Server {
     mcp_lock: tokio::sync::Mutex<()>,
     config_gen: AtomicU64,
     schedules: tiechui_module_loop::Schedules,
-    next: AtomicU64,
+    next_submission: AtomicU64,
     /// Wakes the archiving of inactive sessions early.
     sweep: Notify,
     worktree_sweep: Notify,
@@ -1056,7 +1056,7 @@ impl Server {
                 mcp_lock: tokio::sync::Mutex::new(()),
                 config_gen: AtomicU64::new(0),
                 schedules: Default::default(),
-                next: AtomicU64::new(1),
+                next_submission: AtomicU64::new(1),
                 sweep: Notify::new(),
                 worktree_sweep: Notify::new(),
                 activity,
@@ -2898,6 +2898,11 @@ impl Server {
         }
     }
 
+    fn next_submission_id(&self) -> SubmissionId {
+        let seq = self.next_submission.fetch_add(1, Ordering::Relaxed);
+        SubmissionId(format!("app-{}-{seq}", self.boot_id))
+    }
+
     async fn submit_from_client(
         self: &Arc<Self>,
         client_id: u64,
@@ -2960,7 +2965,7 @@ impl Server {
                     )
                     .await;
             }
-            let id = SubmissionId(format!("app-{}", self.next.fetch_add(1, Ordering::Relaxed)));
+            let id = self.next_submission_id();
             return Ok(SubmitResult { submission_id: id });
         }
 
@@ -3046,7 +3051,7 @@ impl Server {
             },
         );
         self.notify("sessions/changed", Value::Null);
-        let id = SubmissionId(format!("app-{}", self.next.fetch_add(1, Ordering::Relaxed)));
+        let id = self.next_submission_id();
         Ok(SubmitResult { submission_id: id })
     }
 
@@ -3189,7 +3194,7 @@ impl Server {
         }
         let id = match self.sync_input_state(thread, &live).await? {
             Some(id) => id,
-            None => SubmissionId(format!("app-{}", self.next.fetch_add(1, Ordering::Relaxed))),
+            None => self.next_submission_id(),
         };
         Ok(SubmitResult { submission_id: id })
     }
@@ -3228,14 +3233,14 @@ impl Server {
                 .builtin_mcp
                 .try_answer_approval(thread, approval_id, decision.clone())
         {
-            let id = SubmissionId(format!("app-{}", self.next.fetch_add(1, Ordering::Relaxed)));
+            let id = self.next_submission_id();
             return Ok(SubmitResult { submission_id: id });
         }
         if let Op::CommandInput { ref name, ref data } = op
             && name == "subagents"
             && self.builtin_mcp.try_stop_from_command(thread, data)
         {
-            let id = SubmissionId(format!("app-{}", self.next.fetch_add(1, Ordering::Relaxed)));
+            let id = self.next_submission_id();
             return Ok(SubmitResult { submission_id: id });
         }
         let (live, expected_epoch) = self.live_with_epoch(thread)?;
@@ -3342,7 +3347,7 @@ impl Server {
         op: Op,
         track: bool,
     ) -> Result<SubmissionId, rpc::Error> {
-        let id = SubmissionId(format!("app-{}", self.next.fetch_add(1, Ordering::Relaxed)));
+        let id = self.next_submission_id();
         let (epoch, receipt) = if let Some(expected) = expected_epoch {
             let sessions = lock(&self.sessions);
             let same_live = sessions

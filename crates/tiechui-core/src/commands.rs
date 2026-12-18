@@ -439,8 +439,7 @@ impl SessionActor {
                     None,
                     self.queue_target(),
                 );
-                self.queue.push(input, InputDelivery::FollowUp);
-                self.publish_queue();
+                self.enqueue(input, InputDelivery::FollowUp).await?;
             }
             SessionEffect::Quiesce => self.quiesce().await,
             SessionEffect::DetachImages => {

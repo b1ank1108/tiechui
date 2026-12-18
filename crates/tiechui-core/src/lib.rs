@@ -332,7 +332,7 @@ impl SessionActor {
             stream_order: vec![],
             tool_items: BTreeMap::new(),
             queue: InputQueue::default(),
-            submitted: 0,
+            submitted: sequence,
             navigation: None,
             cancel: CancellationToken::new(),
             turn_deadline: None,
@@ -886,6 +886,7 @@ impl SessionActor {
             }
         }
         let cwd = PathBuf::from(&store.header().cwd);
+        self.queue = InputQueue::restore(store)?;
         self.thinking = clamp(thinking, &self.levels(&model));
         self.requested = thinking;
         self.model = model;
@@ -1023,6 +1024,9 @@ impl SessionActor {
                 .queue
                 .take_native(&self.queue_target(), InputDelivery::FollowUp)
             {
+                if let Some(entry) = self.queue.defer_steering_entry() {
+                    self.append(entry).await?;
+                }
                 self.publish_queue();
                 self.run_turn(TurnRequest::Input(input)).await?;
                 continue;
@@ -1042,9 +1046,9 @@ impl SessionActor {
             let Some(submission) = submission else {
                 break;
             };
-            if !self.accept_submission(&submission) {
+            let Some(submission) = self.accept_submission(submission, false).await? else {
                 continue;
-            }
+            };
             match submission.op {
                 Op::Compact { ref instructions } => {
                     self.run_manual_compact(&submission.id, instructions.clone())
@@ -1064,20 +1068,11 @@ impl SessionActor {
                     }
                 }
                 Op::UserInput {
-                    content,
-                    delivery,
-                    client_id,
+                    content, client_id, ..
                 } => {
                     let input =
                         queued_input(submission.id, content, client_id, self.queue_target());
-                    if delivery == InputDelivery::FollowUp
-                        && (self.queue.paused() || !self.queue.is_empty())
-                    {
-                        self.queue.push(input, delivery);
-                        self.publish_queue();
-                    } else {
-                        self.run_turn(TurnRequest::Input(input.into())).await?;
-                    }
+                    self.run_turn(TurnRequest::Input(input.into())).await?;
                 }
                 Op::RunShell { .. } => {
                     self.shell(submission).await?;
@@ -1148,24 +1143,54 @@ impl SessionActor {
         submission.thread_id == self.thread && submission.epoch == self.epoch
     }
 
-    fn accept_submission(&mut self, submission: &Submission) -> bool {
-        if !self.accepts(submission) {
+    async fn accept_submission(
+        &mut self,
+        submission: Submission,
+        busy: bool,
+    ) -> Result<Option<Submission>, String> {
+        if !self.accepts(&submission) {
             self.events
                 .resolve_receipt(&submission.id, SubmissionReceipt::EpochMismatch);
-            return false;
+            return Ok(None);
         }
         let active_turn = self.turn.as_ref().map(|turn| &turn.id);
         if let Some(change) = self.queue.apply(&submission.op, active_turn) {
+            if let Some(entry) = self.queue.change_entry(&submission.op, &change) {
+                self.append(entry).await?;
+            }
             let previous = self.submission.replace(submission.id.clone());
             let result = change.and_then(|change| self.apply_queue_change(change));
             self.submission = previous;
             self.events
                 .resolve_receipt(&submission.id, SubmissionReceipt::from(result));
-            return false;
+            return Ok(None);
         }
-        self.events
-            .resolve_receipt(&submission.id, SubmissionReceipt::Accepted);
-        true
+        match submission.op {
+            Op::UserInput {
+                content,
+                delivery,
+                client_id,
+            } if busy || !self.queue.can_start_directly(delivery) => {
+                if self.retry_wake.is_some() {
+                    self.cancel.cancel();
+                }
+                let input = queued_input(
+                    submission.id.clone(),
+                    content,
+                    client_id,
+                    self.queue_target(),
+                );
+                self.enqueue(input, delivery).await?;
+                self.events
+                    .resolve_receipt(&submission.id, SubmissionReceipt::QueueApplied);
+                Ok(None)
+            }
+            _ => {
+                self.events
+                    .resolve_receipt(&submission.id, SubmissionReceipt::Accepted);
+                Ok(Some(submission))
+            }
+        }
     }
 
     async fn control(&mut self, submission: Submission) -> Result<(), String> {
@@ -1329,6 +1354,13 @@ impl SessionActor {
         self.emit(self.queue.snapshot());
     }
 
+    async fn enqueue(&mut self, input: QueuedInput, delivery: InputDelivery) -> Result<(), String> {
+        let entry = self.queue.push(input, delivery);
+        self.append(entry).await?;
+        self.publish_queue();
+        Ok(())
+    }
+
     fn apply_queue_change(&mut self, change: QueueChange) -> Result<(), QueueError> {
         match change {
             QueueChange::Unchanged => return Ok(()),
@@ -1373,7 +1405,6 @@ impl SessionActor {
             .0
             .checked_add(1)
             .ok_or("session epoch exhausted")?;
-        self.queue = InputQueue::default();
         self.pending_shell = None;
         self.restore()?;
         self.ensure_settings().await?;
@@ -1411,12 +1442,9 @@ impl SessionActor {
                 .resolve_receipt(&submission.id, SubmissionReceipt::EpochMismatch);
             return Ok(());
         }
-        if !self.accept_submission(&submission) {
+        let Some(submission) = self.accept_submission(submission, true).await? else {
             return Ok(());
-        }
-        if matches!(submission.op, Op::UserInput { .. }) && self.retry_wake.is_some() {
-            self.cancel.cancel();
-        }
+        };
         match submission.op {
             Op::Compact { .. } => {
                 if self.compacting {
@@ -1429,15 +1457,6 @@ impl SessionActor {
                 }
             }
             Op::InterruptIdle if self.compacting => self.cancel.cancel(),
-            Op::UserInput {
-                content,
-                delivery,
-                client_id,
-            } => {
-                let input = queued_input(submission.id, content, client_id, self.queue_target());
-                self.queue.push(input, delivery);
-                self.publish_queue();
-            }
             Op::RunShell { .. } if self.accepts_interrupt_shell() => {
                 self.pending_shell = Some(submission);
             }
@@ -1661,11 +1680,11 @@ impl SessionActor {
             .await?
         };
         if let Some(message) = outcome.stop.or(outcome.block) {
-            let released = self.queue.release(&input, Some(&message));
-            self.emit(EventKind::Error { message });
-            if released {
+            if let Some(entry) = self.queue.release(&input, Some(&message)) {
+                self.append(entry).await?;
                 self.publish_queue();
             }
+            self.emit(EventKind::Error { message });
             return Ok(false);
         }
         if !outcome.system_messages.is_empty() {
@@ -1683,10 +1702,11 @@ impl SessionActor {
             };
             self.last_turn_input = Some(prompt.clone());
             if !self.rebuild_system_prompt(prompt).await? {
-                if self
+                if let Some(entry) = self
                     .queue
                     .release(&input, Some("Input interrupted before delivery."))
                 {
+                    self.append(entry).await?;
                     self.publish_queue();
                 }
                 return Ok(false);

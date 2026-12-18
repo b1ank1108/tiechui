@@ -258,7 +258,12 @@ impl Backend for FakeBackend {
                 serde_json::to_string(&joined.join("\n\n")).unwrap_or_default()
             ));
         }
-        let steps = self.script["turns"][self.next_turn]["steps"]
+        let turn = &self.script["turns"][self.next_turn];
+        if let Some(id) = turn["pending_start"].as_u64() {
+            self.next_turn += 1;
+            return Ok(TurnStart::Pending(id));
+        }
+        let steps = turn["steps"]
             .as_array()
             .cloned()
             .ok_or_else(|| format!("the script has no turn {}", self.next_turn))?;

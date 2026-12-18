@@ -323,6 +323,7 @@ pub async fn open_session(
     let path = store.path().to_owned();
     let cwd = store.header().cwd.clone();
     let id = store.header().id.clone();
+    let queue = InputQueue::restore(&store)?;
     let resume = history::external_id_for(&store, runtime);
     let is_new = matches!(config.open, Open::New { .. })
         || (matches!(config.open, Open::At { .. }) && store.entries().is_empty());
@@ -452,7 +453,7 @@ pub async fn open_session(
         tracks_turn_end,
         turns: turn_state::TurnLog::new(ThreadId(id.clone()), config.epoch, events),
         last_turn: None,
-        queue: InputQueue::default(),
+        queue,
         starting_turn: None,
         pending_turn_start: None,
         pending_completion: None,
@@ -1035,8 +1036,8 @@ impl Session {
         shutdown: CancellationToken,
     ) -> Result<(), String> {
         let result = self.drive(&mut ops, &shutdown).await;
-        self.close(result.as_ref().err().map(String::as_str)).await;
-        result
+        let closed = self.close(result.as_ref().err().map(String::as_str)).await;
+        result.and(closed)
     }
 
     async fn drive(
@@ -1088,16 +1089,15 @@ impl Session {
         result.map(|()| true)
     }
 
-    async fn close(&mut self, error: Option<&str>) {
+    async fn close(&mut self, error: Option<&str>) -> Result<(), String> {
         if let Some(starting) = self.starting_turn.take() {
             starting.snapshot.abort();
             if self.turns.open_derived() {
                 self.close_derived(TurnStatus::Completed).await;
             }
             self.open_root_turn(&starting);
-            self.queue.release(&starting.input, None);
         }
-        self.retract_all_unpersisted();
+        let cancelled = self.cancel_unsent_steers().await;
         self.cancel_approvals(ApprovalDecision::Cancel).await;
         if let Some(message) = error.filter(|_| self.interrupt_at.is_none()) {
             self.turns.emit_error(message.to_owned());
@@ -1108,6 +1108,7 @@ impl Session {
         }
         self.end_snapshots.wait().await;
         self.backend.shutdown().await;
+        cancelled
     }
 
     async fn append(&mut self, kind: EntryKind) -> Result<String, String> {
@@ -1237,8 +1238,8 @@ impl Session {
         self.turns.emit_queue_updated(&self.queue);
     }
 
-    fn cancel_unsent_steers(&mut self) {
-        let mut changed = false;
+    async fn cancel_unsent_steers(&mut self) -> Result<(), String> {
+        let mut releases = Vec::new();
         self.pending_steers.retain(|id, pending| {
             if !self.backend.cancel_steer(*id) {
                 pending.unconfirmed = true;
@@ -1246,21 +1247,29 @@ impl Session {
             }
             let reason =
                 (pending.source == TurnSource::Queue).then_some("Input cancelled before delivery.");
-            changed |= self.queue.release(&pending.batch, reason);
+            if let Some(entry) = self.queue.release(&pending.batch, reason) {
+                releases.push(entry);
+            }
             false
         });
-        if changed {
+        if !releases.is_empty() {
+            for entry in releases {
+                self.append(entry).await?;
+            }
             self.publish_queue();
         }
+        Ok(())
     }
 
-    fn retract_all_unpersisted(&mut self) {
-        self.cancel_unsent_steers();
-        let inputs = self.queue.drain();
-        if !inputs.is_empty() {
-            self.turns.emit_input_retracted(inputs);
-            self.publish_queue();
+    async fn release_inputs(
+        &mut self,
+        batch: &InputBatch,
+        failure: Option<&str>,
+    ) -> Result<(), String> {
+        if let Some(entry) = self.queue.release(batch, failure) {
+            self.append(entry).await?;
         }
+        Ok(())
     }
 
     async fn ensure_turn_end_tracking(&mut self) -> Result<(), String> {
@@ -1348,6 +1357,13 @@ impl Session {
             .filter(|h| !h.text.is_empty())
             .cloned();
         let handoff_text = handoff.as_ref().map(|h| h.text.as_str());
+        if starting.source == TurnSource::Queue {
+            self.append(
+                self.queue
+                    .dispatch_entry(&starting.input, InputDelivery::FollowUp),
+            )
+            .await?;
+        }
         let result = self
             .backend
             .start_turn_with_handoff(&starting.input.content(), handoff_text)
@@ -1379,10 +1395,11 @@ impl Session {
                 self.in_flight_handoff = handoff;
             }
             Ok(TurnStart::Unconfirmed(error)) | Err(error) => {
-                self.turns.emit_error(error.clone());
-                if rejected && self.queue.release(&starting.input, Some(&error)) {
+                if rejected && starting.source == TurnSource::Queue {
+                    self.release_inputs(&starting.input, Some(&error)).await?;
                     self.publish_queue();
                 }
+                self.turns.emit_error(error.clone());
                 self.complete(TurnStatus::Failed, Some(error)).await;
             }
         }
@@ -1535,6 +1552,9 @@ impl Session {
             .queue
             .apply(&submission.op, self.turns.receiving_turn())
         {
+            if let Some(entry) = self.queue.change_entry(&submission.op, &change) {
+                self.append(entry).await?;
+            }
             let previous = self.turns.set_submission(Some(submission.id.clone()));
             let receipt = self.apply_queue_change(change).await?;
             self.turns.set_submission(previous);
@@ -1561,17 +1581,25 @@ impl Session {
             starting.after_start.push(submission);
             return Ok(());
         }
+        if let Op::UserInput {
+            content,
+            delivery,
+            client_id,
+        } = submission.op
+        {
+            let input = queued_input(
+                submission.id.clone(),
+                content,
+                client_id,
+                self.queue_target(),
+            );
+            let receipt = self.user_input(input, delivery).await?;
+            self.turns.receipt(&submission.id, receipt);
+            return Ok(());
+        }
         self.turns
             .receipt(&submission.id, SubmissionReceipt::Accepted);
         match submission.op {
-            Op::UserInput {
-                content,
-                delivery,
-                client_id,
-            } => {
-                let input = queued_input(submission.id, content, client_id, self.queue_target());
-                self.user_input(input, delivery).await
-            }
             Op::Interrupt { turn_id } => self.interrupt_turn(&turn_id).await,
             Op::InterruptIdle => self.interrupt().await,
             Op::ApprovalResponse {
@@ -1627,7 +1655,9 @@ impl Session {
             Ok(CommandAction::Prompt(prompt)) => {
                 let content = vec![InputContent::Text { text: prompt }];
                 let input = queued_input(submission.id, content, None, self.queue_target());
-                self.user_input(input, InputDelivery::FollowUp).await
+                self.user_input(input, InputDelivery::FollowUp)
+                    .await
+                    .map(|_| ())
             }
             Ok(CommandAction::Output(text)) => {
                 self.turns.emit_command_output(name, text);
@@ -1852,8 +1882,8 @@ impl Session {
         let pending = entry.remove();
         if let SteerOutcome::Rejected(reason) = outcome {
             let explicit = pending.source == TurnSource::Queue;
-            self.queue
-                .release(&pending.batch, explicit.then_some(&reason));
+            self.release_inputs(&pending.batch, explicit.then_some(&reason))
+                .await?;
             if explicit {
                 self.turns.emit_error(reason);
             }
@@ -1872,6 +1902,8 @@ impl Session {
         source: TurnSource,
     ) -> Result<bool, String> {
         let input = self.queue.begin_steer(message_id, count);
+        self.append(self.queue.dispatch_entry(&input, InputDelivery::Steer))
+            .await?;
         let result = self.backend.steer(&input.content()).await;
         let explicit = source == TurnSource::Queue;
         let report_error = explicit || result.is_err();
@@ -1883,7 +1915,8 @@ impl Session {
             Ok(Steered::Pending(id)) => (id, None),
             Ok(Steered::Unconfirmed { id, reason }) => (id, Some(reason)),
             Ok(Steered::Rejected(reason)) | Err(reason) => {
-                self.queue.release(&input, explicit.then_some(&reason));
+                self.release_inputs(&input, explicit.then_some(&reason))
+                    .await?;
                 if report_error {
                     self.turns.emit_error(reason);
                 }
@@ -1912,20 +1945,22 @@ impl Session {
         &mut self,
         input: QueuedInput,
         delivery: InputDelivery,
-    ) -> Result<(), String> {
+    ) -> Result<SubmissionReceipt, String> {
         if self.turns.receiving_turn().is_none() {
             self.flush_and_close_derived().await?;
             if !self.end_snapshots.is_busy()
                 && self.starting_turn.is_none()
                 && !self.awaiting_steers()
-                && (delivery == InputDelivery::Steer
-                    || (!self.queue.paused() && self.queue.is_empty()))
+                && self.queue.can_start_directly(delivery)
             {
-                return self.begin_root_turn(input.into(), TurnSource::Direct).await;
+                self.begin_root_turn(input.into(), TurnSource::Direct)
+                    .await?;
+                return Ok(SubmissionReceipt::Accepted);
             }
         }
         let id = input.message_id.clone();
-        self.queue.push(input, InputDelivery::FollowUp);
+        let entry = self.queue.push(input, InputDelivery::FollowUp);
+        self.append(entry).await?;
         if delivery == InputDelivery::Steer
             && let Ok(QueuedDelivery::Steer(turn_id)) = self.send_delivery(&id)
         {
@@ -1933,7 +1968,8 @@ impl Session {
                 .await?;
         }
         self.publish_queue();
-        self.drain_queue().await
+        self.drain_queue().await?;
+        Ok(SubmissionReceipt::QueueApplied)
     }
 
     async fn interrupt_starting_turn(&mut self) -> Result<bool, String> {
@@ -1945,10 +1981,9 @@ impl Session {
             self.close_derived(TurnStatus::Completed).await;
         }
         self.open_root_turn(&starting);
-        if self
-            .queue
-            .release(&starting.input, Some("Input interrupted before delivery."))
-        {
+        if starting.source == TurnSource::Queue {
+            self.release_inputs(&starting.input, Some("Input interrupted before delivery."))
+                .await?;
             self.publish_queue();
         }
         self.complete(TurnStatus::Interrupted, None).await;
@@ -1998,7 +2033,7 @@ impl Session {
                 self.interrupt_window.as_secs()
             ));
             self.cancel_approvals(ApprovalDecision::Cancel).await;
-            self.cancel_unsent_steers();
+            self.cancel_unsent_steers().await?;
             self.backend.abandon_turn().await;
             self.complete(TurnStatus::Interrupted, None).await;
             self.drain_queue().await?;
@@ -2147,7 +2182,7 @@ impl Session {
                 && self.turns.turn_id().as_ref() == Some(&pending.turn_id)
         }) {
             if rejected && let Some(batch) = pending.queued {
-                self.queue.release(&batch, Some(&error));
+                self.release_inputs(&batch, Some(&error)).await?;
                 self.publish_queue();
             }
             if let Some(handoff) = self.in_flight_handoff.take() {
@@ -2163,7 +2198,7 @@ impl Session {
                     self.restore_options(&preferences).await?;
                 }
             }
-            self.cancel_unsent_steers();
+            self.cancel_unsent_steers().await?;
             self.complete(TurnStatus::Failed, Some(error)).await;
             self.drain_queue().await?;
         }

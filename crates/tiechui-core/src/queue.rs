@@ -1,5 +1,7 @@
 //! The session actor owns both pending inputs and their move receipts.
 
+mod history;
+
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -164,6 +166,13 @@ pub fn replay_late_steer<'a>(
     true
 }
 
+fn followers(details: Option<&Value>) -> impl Iterator<Item = &Value> {
+    details
+        .and_then(|d| d["queue.followers"].as_array())
+        .into_iter()
+        .flatten()
+}
+
 pub fn replay_users(
     ids: UserItemIds<'_>,
     content: &[Content],
@@ -172,11 +181,7 @@ pub fn replay_users(
     let mut items = Vec::new();
     let mut start = 0;
     let mut current = details;
-    for next in details
-        .and_then(|d| d["queue.followers"].as_array())
-        .into_iter()
-        .flatten()
-    {
+    for next in followers(details) {
         let Some(end) = next["start"].as_u64().and_then(|n| usize::try_from(n).ok()) else {
             continue;
         };
@@ -263,6 +268,8 @@ impl Entry {
 
 #[derive(Default)]
 pub struct InputQueue {
+    session_id: String,
+    queued_client_ids: HashSet<String>,
     entries: VecDeque<Entry>,
     paused: bool,
     moves: HashMap<String, (MessageId, MessageId, QueuePosition)>,
@@ -280,8 +287,8 @@ impl InputQueue {
         self.entries.is_empty()
     }
 
-    pub fn paused(&self) -> bool {
-        self.paused
+    pub fn can_start_directly(&self, delivery: InputDelivery) -> bool {
+        delivery == InputDelivery::Steer || (!self.paused && self.is_empty())
     }
 
     pub fn snapshot(&self) -> EventKind {
@@ -303,7 +310,12 @@ impl InputQueue {
         }
     }
 
-    pub fn push(&mut self, input: QueuedInput, delivery: InputDelivery) {
+    fn insert(&mut self, input: QueuedInput, delivery: InputDelivery) {
+        if let Some(id) = &input.client_id
+            && !id.is_empty()
+        {
+            self.queued_client_ids.insert(id.clone());
+        }
         let entry = Entry {
             input,
             delivery,
@@ -342,6 +354,10 @@ impl InputQueue {
         active_turn: Option<&TurnId>,
     ) -> Option<Result<QueueChange, QueueError>> {
         Some(match op {
+            Op::UserInput {
+                client_id: Some(id),
+                ..
+            } if self.queued_client_ids.contains(id) => Ok(QueueChange::Unchanged),
             Op::MoveQueued {
                 operation_id,
                 message_id,
@@ -425,14 +441,6 @@ impl InputQueue {
         if operation_id.trim().is_empty() {
             return Err(QueueError::InvalidOperationId);
         }
-        let from = self.queued_index(message_id, QueueError::MessageNotFound)?;
-        let anchor = self.queued_index(anchor_id, QueueError::AnchorNotFound)?;
-        if from == anchor {
-            return Err(QueueError::SameMessage);
-        }
-        if self.entries[from].delivery != self.entries[anchor].delivery {
-            return Err(QueueError::DifferentQueue);
-        }
         let movement = (message_id.clone(), anchor_id.clone(), position);
         if let Some(previous) = self.moves.get(operation_id) {
             return if previous == &movement {
@@ -441,14 +449,21 @@ impl InputQueue {
                 Err(QueueError::OperationConflict)
             };
         }
+        let from = self.queued_index(message_id, QueueError::MessageNotFound)?;
+        let anchor = self.queued_index(anchor_id, QueueError::AnchorNotFound)?;
+        if from == anchor {
+            return Err(QueueError::SameMessage);
+        }
+        if self.entries[from].delivery != self.entries[anchor].delivery {
+            return Err(QueueError::DifferentQueue);
+        }
         let to =
             anchor - usize::from(from < anchor) + usize::from(position == QueuePosition::After);
         self.moves.insert(operation_id.to_owned(), movement);
-        if from == to {
-            return Ok(QueueChange::Unchanged);
+        if from != to {
+            let entry = self.entries.remove(from).expect("validated queue position");
+            self.entries.insert(to, entry);
         }
-        let entry = self.entries.remove(from).expect("validated queue position");
-        self.entries.insert(to, entry);
         Ok(QueueChange::Updated)
     }
 
@@ -504,20 +519,8 @@ impl InputQueue {
         changed
     }
 
-    pub fn drain(&mut self) -> Vec<QueuedInput> {
-        let mut inputs = Vec::new();
-        self.entries.retain(|entry| {
-            if entry.dispatch == Dispatch::InFlight {
-                return true;
-            }
-            inputs.push(entry.input.clone());
-            false
-        });
-        inputs
-    }
-
-    pub fn release(&mut self, batch: &InputBatch, failure: Option<&str>) -> bool {
-        let ids = batch.ids();
+    fn release_ids(&mut self, ids: &[MessageId], failure: Option<&str>) -> bool {
+        let ids: HashSet<_> = ids.iter().collect();
         let mut changed = false;
         for entry in self
             .entries
@@ -587,11 +590,6 @@ impl InputQueue {
             InputDelivery::Steer => Dispatch::ConsumedSteer,
             InputDelivery::FollowUp => Dispatch::InFlight,
         };
-        if delivery == InputDelivery::FollowUp {
-            for entry in &mut self.entries {
-                entry.delivery = InputDelivery::FollowUp;
-            }
-        }
         Some(self.begin(index, dispatch))
     }
 
