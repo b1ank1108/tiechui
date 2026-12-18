@@ -5,16 +5,19 @@ use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use tiechui_protocol::workspace::{GitHubUnavailable, PullRequestDetails, PullRequestInfo};
 use tokio::process::Command;
 
 use crate::git;
 
+mod evidence;
+pub use evidence::{Change, changes};
+
 const PR_FIELDS: &str = "number,title,additions,deletions,url,headRefOid,headRefName";
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PullRequestId {
     repo: String,
     number: u32,
@@ -76,6 +79,7 @@ struct PullRequestResponse {
     head_ref_name: Option<String>,
     additions: Option<u64>,
     deletions: Option<u64>,
+    is_cross_repository: Option<bool>,
 }
 
 impl PullRequestResponse {
@@ -128,6 +132,45 @@ impl GitHub {
             .and_then(|pr| pr.info(id))
             .unwrap_or_else(|reason| PullRequestInfo::Unavailable { reason });
         id.details(info)
+    }
+
+    pub async fn resolve(
+        &self,
+        source: &Change,
+    ) -> Result<Option<PullRequestDetails>, GitHubUnavailable> {
+        match source {
+            Change::Created(id) => Ok(Some(self.details(id).await)),
+            Change::Pushed { repo, branch, sha } => {
+                let prs: Vec<PullRequestResponse> = self
+                    .query(&[
+                        "pr",
+                        "list",
+                        "--repo",
+                        repo,
+                        "--head",
+                        branch,
+                        "--state",
+                        "open",
+                        "--json",
+                        &format!("{PR_FIELDS},isCrossRepository"),
+                    ])
+                    .await?;
+                let mut matching = prs.into_iter().filter(|pr| {
+                    pr.head_ref_name.as_ref() == Some(branch)
+                        && pr.is_cross_repository == Some(false)
+                        && pr.head_ref_oid.starts_with(sha)
+                });
+                let Some(pr) = matching.next() else {
+                    return Ok(None);
+                };
+                if matching.next().is_some() {
+                    return Ok(None);
+                }
+                let id = PullRequestId::new(repo, pr.number)
+                    .ok_or(GitHubUnavailable::InvalidResponse)?;
+                Ok(Some(id.details(pr.info(&id)?)))
+            }
+        }
     }
 
     async fn query<T: DeserializeOwned>(&self, args: &[&str]) -> Result<T, GitHubUnavailable> {

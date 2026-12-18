@@ -662,6 +662,98 @@ fn tool_message(msg: &str, id: &str, name: &str, input: &Value) -> Vec<Value> {
     steps
 }
 
+#[cfg(all(unix, feature = "workspace"))]
+#[tokio::test]
+async fn github_only_a_successful_branch_update_links_claude_to_the_existing_pr() {
+    let fixture = Fixture::new();
+    support::github_path(
+        fixture.root.path(),
+        r#"
+case "$*" in
+  'pr list --repo acme/toys --head feature/a --state open --json '*)
+    echo '[{"number":9,"title":"Open","headRefName":"feature/a","headRefOid":"abc1234567890123456789012345678901234567","url":"https://github.com/acme/toys/pull/9","additions":1,"deletions":0,"isCrossRepository":false}]' ;;
+  *) exit 1 ;;
+esac
+"#,
+    );
+    let link = "https://github.com/acme/toys/pull/31";
+    let update = "To git@github.com:Acme/toys.git\n   1234567..abc1234  HEAD -> feature/a";
+    let mut steps = handshake();
+    steps.push(user_message(link));
+    for (index, (command, output, error)) in [
+        ("gh pr view 31", link, false),
+        ("gh pr create --fill", link, true),
+        ("echo 'gh pr create'", link, false),
+        ("git push --dry-run origin HEAD:feature/a", update, false),
+        ("git push origin HEAD:feature/a", update, true),
+        (
+            "git push origin HEAD:feature/a",
+            "Everything up-to-date",
+            false,
+        ),
+        ("git push origin HEAD:feature/a", update, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("toolu_{index}");
+        let msg = format!("msg_{index}");
+        steps.extend(tool_message(&msg, &id, "Bash", &json!({"command":command})));
+        steps.extend(message_end(&msg, usage_json(1, 1, 0, 0), "tool_use"));
+        steps.push(tool_result(&id, json!(output), error));
+    }
+    steps.extend(reply("done", link));
+    fixture.script(steps);
+    let mut client = fixture.client();
+    let opened = open(&mut client, &fixture, None).await;
+    submit(&mut client, &opened.thread_id.0, link, "follow_up").await;
+    let events = client.until(is_completed).await;
+    let EventKind::TurnCompleted { turn } = &events.last().unwrap().event.event else {
+        unreachable!()
+    };
+    let events = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.until(|e| {
+            matches!(e,
+                EventKind::Extension { name, .. } if name == "tiechui.github.pull_request"
+            )
+        }),
+    )
+    .await
+    .expect("missing push attribution");
+    let EventKind::Extension { data, .. } = &events.last().unwrap().event.event else {
+        unreachable!()
+    };
+    assert_eq!(data["action"], "pushed");
+    assert_eq!(data["turn_id"], turn.id.0);
+    assert_eq!(data["pr"]["number"], 9);
+    assert_eq!(
+        data["pr"]["info"]["head_sha"],
+        "abc1234567890123456789012345678901234567"
+    );
+    let snap = snapshot(
+        client
+            .ok("session/snapshot", json!({"thread_id":opened.thread_id}))
+            .await,
+    );
+    assert_eq!(
+        snap.events
+            .iter()
+            .filter(|e| matches!(&e.event,
+                EventKind::Extension { name, .. } if name == "tiechui.github.pull_request"
+            ))
+            .count(),
+        1
+    );
+    let queries = std::fs::read_to_string(fixture.path("gh-queries")).unwrap();
+    assert_eq!(
+        queries.lines().filter(|q| q.starts_with("pr ")).count(),
+        1,
+        "{queries}"
+    );
+    assert_script_followed(&fixture);
+}
+
 async fn answer(client: &mut Client, thread: &str, approval: &str, decision: Value) {
     client
         .ok(

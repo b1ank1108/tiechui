@@ -10,6 +10,11 @@ runtime. See the [root README](../../README.md) for configuration and usage.
 按编号读取详情。缺失的统计和查询错误以不同的状态返回，客户端不接收
 `gh` 的错误原文。协议类型见 [app-server.ts](../../schema/app-server.ts)。
 
+在会话中，成功的 `gh pr create` 输出和 `git push` 的分支更新记录分别产生
+`tiechui.github.pull_request` 的 `created` 和 `pushed` 活动。推送只关联已核对
+分支和提交的既有 PR。服务将活动随 `session/event` 发给客户端，重开时按原
+工具调用恢复，不把它们发给模型。
+
 ## Windows MSVC stack
 
 `build.rs` reserves 8 MiB for each CLI binary's main-thread stack with

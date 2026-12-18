@@ -15,6 +15,8 @@ mod btw;
 mod btw_tests;
 mod builtin_mcp;
 mod client;
+#[cfg(feature = "workspace")]
+mod github;
 mod holder;
 mod hooks;
 mod mcp;
@@ -2653,9 +2655,23 @@ impl Server {
         live: Arc<Live>,
         ready: watch::Sender<Option<SessionEpoch>>,
     ) {
+        #[cfg(feature = "workspace")]
+        let mut github = github::Tracker::new(&self, &live);
         loop {
-            match events.recv().await {
+            #[cfg(feature = "workspace")]
+            let next = tokio::select! {
+                event = events.recv() => event,
+                result = github.next() => {
+                    github.received(result).await;
+                    continue;
+                }
+            };
+            #[cfg(not(feature = "workspace"))]
+            let next = events.recv().await;
+            match next {
                 Ok(event) => {
+                    #[cfg(feature = "workspace")]
+                    github.observe(&event.event).await;
                     #[cfg(feature = "workspace")]
                     self.before_forward_bot_event(&thread, &live, &event.event)
                         .await;

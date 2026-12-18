@@ -3193,6 +3193,105 @@ mod parity {
         ResponseTemplate::new(200).set_body_raw(body, "text/event-stream")
     }
 
+    #[cfg(all(unix, feature = "workspace"))]
+    #[tokio::test]
+    async fn github_native_creation_uses_the_persisted_turn_and_does_not_follow_a_fork_or_manual_shell()
+     {
+        let fixture = Fixture::new().await;
+        let path = crate::support::github_path(
+            fixture.root.path(),
+            r#"
+case "$*" in
+  'pr create --title native') echo 'https://github.com/acme/native/pull/17' ;;
+  'pr create --title manual') echo 'https://github.com/acme/native/pull/55' ;;
+  'pr view 17 --repo acme/native '*)
+    echo '{"number":17,"title":"Native","headRefName":"work","headRefOid":"1111111111111111111111111111111111111111","url":"https://github.com/acme/native/pull/17","additions":40,"deletions":2}' ;;
+  *) exit 1 ;;
+esac
+"#,
+        );
+        let gh = fixture.root.path().join("bin/gh");
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ScriptedSse {
+                step: AtomicUsize::new(0),
+                responses: vec![
+                    sse_tool("native_call", "bash", json!({"command":format!("env GH_PAGER=cat '{}' pr create --title native", gh.display())}), 100, 5, 0),
+                    sse_text("done", 200, 6, 0),
+                ],
+            })
+            .expect(2)
+            .mount(&mock)
+            .await;
+        let providers = fixture.home.join("providers.toml");
+        let contents = std::fs::read_to_string(&providers).unwrap();
+        std::fs::write(
+            providers,
+            contents.replace(&fixture.server.uri(), &mock.uri()),
+        )
+        .unwrap();
+        let mut client = fixture.client_with_env(&[("PATH", &path)]).await;
+        let opened = snapshot(
+            client
+                .ok("session/open", json!({"cwd":fixture.cwd,"mode":"yolo"}))
+                .await,
+        );
+        let thread = opened.thread_id;
+        client
+            .ok(
+                "session/submit",
+                json!({"thread_id":thread,"op":{
+                    "kind":"run_shell","command":format!("{} pr create --title manual",gh.display())
+                }}),
+            )
+            .await;
+        client
+            .until(|e| matches!(e, EventKind::TurnCompleted { .. }))
+            .await;
+        client.ok("session/submit", json!({"thread_id":thread,"op":{
+            "kind":"user_input","delivery":"follow_up","content":[{"kind":"text","text":"open one"}]
+        }})).await;
+        let done = client
+            .until(|e| matches!(e, EventKind::TurnCompleted { .. }))
+            .await;
+        let EventKind::TurnCompleted { turn } = &done.last().unwrap().event.event else {
+            unreachable!()
+        };
+        assert_eq!(turn.status, TurnStatus::Completed);
+        let anchor = turn.items.first().unwrap().id().unwrap();
+        let is_pr = |event: &EventKind| matches!(event, EventKind::Extension { name, .. } if name == "tiechui.github.pull_request");
+        let seen = tokio::time::timeout(std::time::Duration::from_secs(5), client.until(is_pr))
+            .await
+            .expect("native bash activity not published");
+        let EventKind::Extension { data, .. } = &seen.last().unwrap().event.event else {
+            unreachable!()
+        };
+        assert_eq!(data["turn_id"], turn.id.0);
+        assert_eq!(data["pr"]["number"], 17);
+        let fork = snapshot(
+            client
+                .ok("session/fork", json!({"thread_id":thread,"item_id":anchor}))
+                .await,
+        );
+        assert!(!fork.events.iter().any(|event| is_pr(&event.event)));
+        client
+            .ok("session/close", json!({"thread_id":thread}))
+            .await;
+        let reopened = snapshot(client.ok("session/open", json!({"path":opened.path})).await);
+        let events: Vec<_> = reopened.events.iter().filter(|e| is_pr(&e.event)).collect();
+        assert_eq!(events.len(), 1);
+        let EventKind::Extension { data, .. } = &events[0].event else {
+            unreachable!()
+        };
+        let EventKind::ThreadStarted { thread, .. } = &reopened.events[0].event else {
+            unreachable!()
+        };
+        assert_eq!(data["turn_id"], thread.turns[1].id.0);
+        assert_eq!(data["pr"]["info"]["title"], "Native");
+        let calls = std::fs::read_to_string(fixture.root.path().join("gh-queries")).unwrap();
+        assert!(!calls.contains("pr view 55"), "{calls}");
+    }
+
     fn http_error(message: &str) -> ResponseTemplate {
         ResponseTemplate::new(500).set_body_json(json!({"error": {"message": message}}))
     }
