@@ -22,7 +22,6 @@ pub enum Cell {
         degraded: bool,
     },
     User(String),
-    InlineUser(String),
     Assistant(String),
     Thinking(String),
     ThinkingSummary(String),
@@ -157,8 +156,7 @@ impl Cell {
                     theme,
                 )
             }
-            Cell::User(text) => user(text, width, theme, false),
-            Cell::InlineUser(text) => user(&tools::plain(text), width, theme, true),
+            Cell::User(text) => user(text, width, theme),
             Cell::Assistant(source) => assistant(source, width, theme),
             Cell::ThinkingSummary(text) if matches!(view, View::Transcript) => {
                 thinking(text, width, theme)
@@ -286,23 +284,14 @@ fn pad(mut line: Line<'static>, width: usize, style: Style) -> Line<'static> {
     line
 }
 
-/// User text on the main soft surface or in the compact inline presentation.
-fn user(text: &str, width: usize, theme: &Theme, inline: bool) -> Vec<Line<'static>> {
+/// User text on the soft background surface.
+fn user(text: &str, width: usize, theme: &Theme) -> Vec<Line<'static>> {
     let surface = theme.user();
-    let text_style = if inline {
-        Style::default().add_modifier(Modifier::BOLD)
-    } else {
-        Style::default()
-    };
     let marker = Span::styled(
         "› ",
         Style::default().add_modifier(Modifier::BOLD | Modifier::DIM),
     );
-    let mut lines = if inline {
-        Vec::new()
-    } else {
-        vec![pad(Line::default(), width, surface)]
-    };
+    let mut lines = vec![pad(Line::default(), width, surface)];
     for (index, part) in text.split('\n').enumerate() {
         let first = if index == 0 {
             marker.clone()
@@ -310,21 +299,15 @@ fn user(text: &str, width: usize, theme: &Theme, inline: bool) -> Vec<Line<'stat
             Span::raw("  ")
         };
         for line in wrap(
-            &[Span::styled(part.to_owned(), text_style)],
+            &[Span::raw(part.to_owned())],
             width,
             &[first],
             &[Span::raw("  ")],
         ) {
-            lines.push(if inline {
-                line
-            } else {
-                pad(line, width, surface)
-            });
+            lines.push(pad(line, width, surface));
         }
     }
-    if !inline {
-        lines.push(pad(Line::default(), width, surface));
-    }
+    lines.push(pad(Line::default(), width, surface));
     lines
 }
 
