@@ -13,8 +13,8 @@ use tiechui_model::ModelId;
 use tiechui_protocol::{
     ApprovalDecision, ApprovalId, ApprovalRequest, CommandInfo, DerivedReason, InputContent,
     InputDelivery, Item, ItemId, KnownItem, ModelInfo, Op, PERMISSION_MODE_EVENT, QueuedInput,
-    RuntimeCapabilities, RuntimeHandoff, SessionEpoch, SteeringMode, SubagentItem, SubagentState,
-    SubagentStatus, Submission, SubmissionId, ThinkingLevel, ThreadId, TokenUsage, TurnId,
+    RuntimeCapabilities, RuntimeHandoff, RuntimeOptions, SessionEpoch, SteeringMode, SubagentItem,
+    SubagentState, SubagentStatus, Submission, SubmissionId, ThreadId, TokenUsage, TurnId,
     TurnStatus,
 };
 use tiechui_session::{EntryKind, ModelRef, SessionStore};
@@ -28,7 +28,7 @@ use crate::backend::{
     Backend, BackendEvent, BackendItem, BuiltinMcpConfig, CommandAction, StartParams, Started,
     SteerOutcome, Steered, TurnStart,
 };
-use crate::history;
+use crate::{history, options};
 
 /// How long an interrupt may take to end the turn before the session ends it itself.
 pub const INTERRUPT_WINDOW: Duration = Duration::from_secs(10);
@@ -143,7 +143,7 @@ pub struct SessionConfig {
     pub open: Open,
     pub epoch: SessionEpoch,
     pub model: Option<String>,
-    pub thinking: Option<ThinkingLevel>,
+    pub runtime_options: Option<RuntimeOptions>,
     /// `rules`, `auto` or `yolo`.
     pub mode: Option<String>,
     pub interrupt_window: Duration,
@@ -162,7 +162,7 @@ impl SessionConfig {
             open,
             epoch: SessionEpoch(0),
             model: None,
-            thinking: None,
+            runtime_options: None,
             mode: None,
             interrupt_window: crate::process::overridable(INTERRUPT_WINDOW, INTERRUPT_WINDOW_ENV),
             env_hook: None,
@@ -281,6 +281,26 @@ fn resolve_start_env(
     }
 }
 
+async fn configure_options(
+    backend: &mut dyn Backend,
+    started: &mut Started,
+    stored: &RuntimeOptions,
+    patch: Option<&RuntimeOptions>,
+) -> Result<RuntimeOptions, String> {
+    let requested = if let Some(patch) = patch {
+        options::validate(&started.model, patch)?;
+        stored.with_patch(patch)
+    } else {
+        stored.clone()
+    };
+    let effective = options::resolve(&started.model, &requested, Some(&started.runtime_options));
+    if !requested.is_empty() && !effective.is_empty() {
+        backend.set_runtime_options(&effective).await?;
+    }
+    started.runtime_options = effective;
+    Ok(requested)
+}
+
 /// Opens or creates the session file, starts the backend's thread (resuming the one the file
 /// names) and runs the session until `shutdown` is cancelled, its submissions close or the
 /// backend goes away.
@@ -305,9 +325,7 @@ pub async fn open_session(
         .filter(|m| !m.is_empty())
         .map(str::to_owned)
         .or_else(|| history::stored_model(&store, runtime));
-    let requested_thinking = config
-        .thinking
-        .or_else(|| history::stored_thinking(&store, runtime));
+    let stored_options = history::stored_options(&store, runtime).unwrap_or_default();
     let stored_mode = tiechui_session::stored_permission_mode(&store);
     let explicit_mode = config
         .mode
@@ -321,11 +339,10 @@ pub async fn open_session(
         Some(hook) => hook.resolve(&id, &cwd)?,
         None => None,
     };
-    let (started, backend_events) = match backend
+    let (mut started, backend_events) = match backend
         .start(StartParams {
             cwd: cwd.clone(),
             model: requested_model.clone(),
-            thinking: requested_thinking,
             mode: requested_mode.map(str::to_owned),
             resume: resume.clone(),
             env,
@@ -334,6 +351,20 @@ pub async fn open_session(
         .await
     {
         Ok(started) => started,
+        Err(error) => {
+            backend.shutdown().await;
+            return Err(error);
+        }
+    };
+    let requested_options = match configure_options(
+        &mut *backend,
+        &mut started,
+        &stored_options,
+        config.runtime_options.as_ref(),
+    )
+    .await
+    {
+        Ok(options) => options,
         Err(error) => {
             backend.shutdown().await;
             return Err(error);
@@ -388,7 +419,8 @@ pub async fn open_session(
         path: path.clone(),
         mode: effective_mode,
         persist_initial_mode,
-        requested_thinking: requested_thinking.unwrap_or(started.thinking),
+        persist_initial_options: requested_options != stored_options,
+        requested_options,
         started,
         models: initial_models,
         commands: Vec::new(),
@@ -445,8 +477,8 @@ mod turn_state {
     use tiechui_core::EventBus;
     use tiechui_protocol::{
         ApprovalId, ApprovalRequest, CommandInfo, Event, EventKind, Item, ItemId, ModelInfo,
-        QueuedInput, SessionEpoch, SubmissionId, ThinkingLevel, Thread, ThreadId, TokenUsage, Turn,
-        TurnId, TurnStatus,
+        QueuedInput, RuntimeOptions, SessionEpoch, SubmissionId, Thread, ThreadId, TokenUsage,
+        Turn, TurnId, TurnStatus,
     };
     use tiechui_session::ModelRef;
 
@@ -512,8 +544,11 @@ mod turn_state {
             &self.thread
         }
 
-        pub(super) fn set_submission(&mut self, submission: Option<SubmissionId>) {
-            self.submission = submission;
+        pub(super) fn set_submission(
+            &mut self,
+            submission: Option<SubmissionId>,
+        ) -> Option<SubmissionId> {
+            std::mem::replace(&mut self.submission, submission)
         }
 
         pub(super) fn turn_id(&self) -> Option<TurnId> {
@@ -672,13 +707,14 @@ mod turn_state {
         pub(super) fn emit_session_updated(
             &self,
             model: ModelInfo,
-            thinking: ThinkingLevel,
+            runtime_options: RuntimeOptions,
             context: Option<TokenUsage>,
             total: TokenUsage,
         ) {
             self.emit(EventKind::SessionUpdated {
                 model,
-                thinking,
+                thinking: None,
+                runtime_options: Some(runtime_options),
                 context,
                 total,
             });
@@ -875,7 +911,8 @@ struct Session {
     path: PathBuf,
     mode: String,
     persist_initial_mode: bool,
-    requested_thinking: ThinkingLevel,
+    requested_options: RuntimeOptions,
+    persist_initial_options: bool,
     started: Started,
     models: Vec<ModelInfo>,
     commands: Vec<CommandInfo>,
@@ -1010,10 +1047,6 @@ impl Session {
             .ok_or_else(|| "session store unavailable".into())
     }
 
-    fn model_info(&self) -> ModelInfo {
-        self.started.model.clone()
-    }
-
     fn sync_background_work(&self) {
         let busy = !self.active_subagents.is_empty() || self.backend.has_background_work();
         self.background_work.store(busy, Ordering::SeqCst);
@@ -1046,6 +1079,13 @@ impl Session {
             self.append(EntryKind::ModelChange {
                 model: self.model_ref.clone(),
             })
+            .await?;
+        }
+        if std::mem::take(&mut self.persist_initial_options) {
+            self.append(history::runtime_options_entry(
+                &self.runtime,
+                &self.requested_options,
+            ))
             .await?;
         }
         if std::mem::take(&mut self.persist_initial_mode)
@@ -1386,10 +1426,11 @@ impl Session {
     }
 
     async fn handle_gated_op(&mut self, submission: Submission) -> Result<(), String> {
-        match submission.op.clone() {
-            Op::RunCommand { name, arguments } => {
-                self.run_command(submission, name, arguments).await
-            }
+        if let Op::RunCommand { name, arguments } = submission.op.clone() {
+            return self.run_command(submission, name, arguments).await;
+        }
+        let previous = self.turns.set_submission(Some(submission.id));
+        let result = match submission.op {
             Op::CommandInput { name, data } => {
                 if let Err(message) = self.backend.command_input(&name, data).await {
                     self.turns.emit_error(message);
@@ -1397,13 +1438,15 @@ impl Session {
                 Ok(())
             }
             Op::SetModel { provider, model } => self.set_model(&provider, &model).await,
-            Op::SetThinking { level } => self.set_thinking(level).await,
+            Op::SetRuntimeOptions { options } => self.set_runtime_options(&options).await,
             op => {
                 self.turns
                     .emit_error(format!("runtime {} cannot run {op:?}", self.runtime));
                 Ok(())
             }
-        }
+        };
+        self.turns.set_submission(previous);
+        result
     }
 
     async fn run_command(
@@ -1442,12 +1485,21 @@ impl Session {
         }
     }
 
-    async fn set_thinking(&mut self, level: ThinkingLevel) -> Result<(), String> {
-        match self.backend.set_thinking(level).await {
-            Ok(applied) => {
-                self.requested_thinking = level;
-                self.started.thinking = applied;
-                self.append(history::thinking_entry(applied)).await?;
+    async fn set_runtime_options(&mut self, patch: &RuntimeOptions) -> Result<(), String> {
+        match configure_options(
+            &mut *self.backend,
+            &mut self.started,
+            &self.requested_options,
+            Some(patch),
+        )
+        .await
+        {
+            Ok(requested) => {
+                if requested != self.requested_options {
+                    self.append(history::runtime_options_entry(&self.runtime, &requested))
+                        .await?;
+                    self.requested_options = requested;
+                }
                 self.emit_session_updated();
             }
             Err(message) => self.turns.emit_error(message),
@@ -1455,10 +1507,21 @@ impl Session {
         Ok(())
     }
 
-    async fn apply_model_change(&mut self, info: ModelInfo) -> Result<(), String> {
-        if !info.thinking_levels.is_empty() {
-            self.started.thinking = self.requested_thinking.clamp(&info.thinking_levels);
+    async fn follow_model(&mut self, info: &ModelInfo) {
+        let effective = options::resolve(info, &self.requested_options, None);
+        if effective != self.started.runtime_options {
+            match self.backend.set_runtime_options(&effective).await {
+                Ok(()) => self.started.runtime_options = effective,
+                Err(message) => {
+                    self.started.runtime_options = RuntimeOptions::default();
+                    self.turns.emit_error(message);
+                }
+            }
         }
+    }
+
+    async fn apply_model_change(&mut self, info: ModelInfo) -> Result<(), String> {
+        self.follow_model(&info).await;
         self.started.model = info.clone();
         self.model_ref = ModelRef {
             provider: self.runtime.clone(),
@@ -1479,8 +1542,8 @@ impl Session {
 
     fn emit_session_updated(&self) {
         self.turns.emit_session_updated(
-            self.model_info(),
-            self.started.thinking,
+            self.started.model.clone(),
+            self.started.runtime_options.clone(),
             self.context,
             self.total,
         );
@@ -1840,7 +1903,7 @@ impl Session {
                 Ok(())
             }
             BackendEvent::Models(models) => {
-                self.update_models(models);
+                self.update_models(models).await;
                 Ok(())
             }
             BackendEvent::ItemStarted(_)
@@ -1860,11 +1923,21 @@ impl Session {
         }
     }
 
-    fn update_models(&mut self, models: Vec<ModelInfo>) {
-        if let Some(found) = models.iter().find(|m| m.id == self.started.model.id) {
-            let mut next = found.clone();
-            if next.context_window == 0 {
-                next.context_window = self.started.model.context_window;
+    async fn update_models(&mut self, models: Vec<ModelInfo>) {
+        let current = &self.started.model;
+        let mut next = models
+            .iter()
+            .find(|m| m.id == current.id)
+            .cloned()
+            .unwrap_or_else(|| {
+                options::model_without_options(&self.runtime, &current.id, current.context_window)
+            });
+        if next.context_window == 0 {
+            next.context_window = current.context_window;
+        }
+        if next != *current {
+            if next.runtime_options != self.started.model.runtime_options {
+                self.follow_model(&next).await;
             }
             self.started.model = next;
             self.emit_session_updated();
@@ -2036,14 +2109,8 @@ mod tests {
                 Started {
                     external_id,
                     resumed: params.resume.is_some(),
-                    model: ModelInfo {
-                        provider: "mock".into(),
-                        id: "m".into(),
-                        context_window: 0,
-                        reasoning: false,
-                        thinking_levels: vec![ThinkingLevel::Off],
-                    },
-                    thinking: ThinkingLevel::Off,
+                    model: options::model_without_options("mock", "m", 0),
+                    runtime_options: RuntimeOptions::default(),
                 },
                 self.events.take().unwrap(),
             ))
@@ -2081,13 +2148,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(format!("set_model {model}"));
-            Ok(ModelInfo {
-                provider: "mock".into(),
-                id: model.to_owned(),
-                context_window: 0,
-                reasoning: false,
-                thinking_levels: vec![ThinkingLevel::Off],
-            })
+            Ok(options::model_without_options("mock", model, 0))
         }
     }
 
@@ -2905,14 +2966,8 @@ mod tests {
                     Started {
                         external_id,
                         resumed: params.resume.is_some(),
-                        model: ModelInfo {
-                            provider: "mock".into(),
-                            id: "m".into(),
-                            context_window: 0,
-                            reasoning: false,
-                            thinking_levels: vec![ThinkingLevel::Off],
-                        },
-                        thinking: ThinkingLevel::Off,
+                        model: options::model_without_options("mock", "m", 0),
+                        runtime_options: RuntimeOptions::default(),
                     },
                     self.events.take().unwrap(),
                 ))

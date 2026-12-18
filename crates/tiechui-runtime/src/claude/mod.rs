@@ -15,7 +15,7 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use tiechui_protocol::{
     ApprovalDecision, InputContent, ModelInfo, PERMISSIONS_COMMAND, RuntimeCapabilities,
-    SteeringMode, ThinkingLevel,
+    RuntimeOptions, SteeringMode,
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -31,14 +31,11 @@ use translate::{CountedMessageIds, Translator};
 
 /// The oldest Claude Code the driver supports: 2.1.322, the only version its frames were
 /// recorded from. The driver relies on `--session-id` and `--resume` in stream-json mode,
-/// `--permission-prompt-tool stdio`, `--thinking-display`, `--effort`, the `initialize`,
+/// `--permission-prompt-tool stdio`, `--thinking-display`, the `initialize`,
 /// `interrupt`, `set_model`, `apply_flag_settings` and `set_max_thinking_tokens` control
 /// requests, `system/commands_changed` and the per-message `stream_event` usage; a lower bound
 /// needs recordings of an older version.
 pub const MIN_VERSION: &str = "2.1.322";
-
-/// The effort Claude runs when it is given none (`get_settings` on 2.1.322).
-const CLAUDE_DEFAULT_EFFORT: ThinkingLevel = ThinkingLevel::High;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
 const ERROR_RESULT_EXIT_GRACE: Duration = Duration::from_secs(9);
@@ -87,7 +84,7 @@ impl Driver for ClaudeDriver {
             // A message written while a turn runs joins that turn (recordings of 2.1.322).
             steering: SteeringMode::Inject,
             model: true,
-            thinking: true,
+            runtime_options: true,
             commands: true,
             permissions: true,
             handoff: true,
@@ -98,7 +95,7 @@ impl Driver for ClaudeDriver {
     fn gated_ops(&self) -> &'static [&'static str] {
         &[
             "set_model",
-            "set_thinking",
+            "set_runtime_options",
             "run_command",
             "command_input",
             "permissions",
@@ -119,7 +116,7 @@ impl Driver for ClaudeDriver {
             events: None,
             counted: CountedMessageIds::default(),
             catalogue: SharedCatalogue::default(),
-            thinking: Thinking::default(),
+            effort: None,
             run: None,
             requests: 0,
         }))
@@ -193,27 +190,6 @@ impl From<String> for Refusal {
     }
 }
 
-/// `--thinking disabled` cannot be undone while Claude runs, a thinking-token cap can: `off` is a
-/// zero cap, sent after `initialize`, and lifting the cap brings back the effort Claude runs.
-struct Thinking {
-    /// The level the session asked for; a model without it runs the nearest one.
-    requested: ThinkingLevel,
-    /// The level Claude runs.
-    running: ThinkingLevel,
-    /// Whether the driver set `running`, or it is Claude's default.
-    chosen: bool,
-}
-
-impl Default for Thinking {
-    fn default() -> Self {
-        Self {
-            requested: CLAUDE_DEFAULT_EFFORT,
-            running: CLAUDE_DEFAULT_EFFORT,
-            chosen: false,
-        }
-    }
-}
-
 struct ClaudeBackend {
     launch: Launch,
     timeouts: Timeouts,
@@ -222,7 +198,7 @@ struct ClaudeBackend {
     events: Option<mpsc::Sender<BackendEvent>>,
     counted: CountedMessageIds,
     catalogue: SharedCatalogue,
-    thinking: Thinking,
+    effort: Option<String>,
     run: Option<Run>,
     requests: u64,
 }
@@ -251,11 +227,6 @@ impl ClaudeBackend {
         if let Some(model) = &params.model {
             args.extend(["--model".to_owned(), model.clone()]);
         }
-        if self.thinking.chosen
-            && let Some(effort) = items::effort(self.thinking.running)
-        {
-            args.extend(["--effort".to_owned(), effort.to_owned()]);
-        }
         if let Some(cfg) = &params.builtin_mcp {
             let mcp_json = json!({
                 "mcpServers": {
@@ -277,20 +248,25 @@ impl ClaudeBackend {
     async fn spawn_run(&mut self, id: &str, resume: bool) -> Result<Run, SpawnFailure> {
         let run = self.spawn_process(id, resume).await?;
         let run = self.handshake(run, resume).await?;
-        if !self.thinking.chosen || self.thinking.running != ThinkingLevel::Off {
-            return Ok(run);
-        }
-        let id = self.next_request_id();
-        match self.ask(&run, id, thinking_cap(Some(0))).await {
-            Ok(_) => Ok(run),
-            Err(refusal) => {
-                run.close().await;
-                Err(SpawnFailure::Other(format!(
-                    "claude did not turn thinking off: {}",
-                    refusal.message
-                )))
+        if self.effort.is_some() {
+            let restored = crate::options::resolve(
+                &self.current_model(),
+                &RuntimeOptions {
+                    effort: self.effort.clone(),
+                    service_tier: None,
+                },
+                None,
+            );
+            if let Some(effort) = &restored.effort {
+                let id = self.next_request_id();
+                if let Err(refusal) = self.ask(&run, id, effort_request(effort)).await {
+                    run.close().await;
+                    return Err(SpawnFailure::Other(refusal.message));
+                }
             }
+            self.effort = restored.effort;
         }
+        Ok(run)
     }
 
     async fn spawn_process(&self, id: &str, resume: bool) -> Result<Run, SpawnFailure> {
@@ -421,13 +397,7 @@ impl ClaudeBackend {
         self.catalogue
             .lock()
             .model(name)
-            .unwrap_or_else(|| ModelInfo {
-                provider: "claude".into(),
-                id: name.into(),
-                context_window: 0,
-                reasoning: false,
-                thinking_levels: Vec::new(),
-            })
+            .unwrap_or_else(|| crate::options::model_without_options("claude", name, 0))
     }
 
     fn current_model(&self) -> ModelInfo {
@@ -436,36 +406,6 @@ impl ClaudeBackend {
                 .as_ref()
                 .and_then(|params| params.model.as_deref()),
         )
-    }
-
-    /// Claude runs the requested level, or the nearest one the model has.
-    async fn follow_model(&mut self, levels: &[ThinkingLevel]) -> Result<(), Refusal> {
-        let level = self.thinking.requested.clamp(levels);
-        if level == self.thinking.running {
-            return Ok(());
-        }
-        self.run_thinking(level).await
-    }
-
-    /// Lifting a zero cap restores the effort Claude was started with, so the effort is sent
-    /// after it.
-    async fn run_thinking(&mut self, level: ThinkingLevel) -> Result<(), Refusal> {
-        match items::effort(level) {
-            None => {
-                self.control(thinking_cap(Some(0))).await?;
-            }
-            Some(effort) => {
-                if self.thinking.running == ThinkingLevel::Off {
-                    self.control(thinking_cap(None)).await?;
-                }
-                self.control(json!({"subtype": "apply_flag_settings",
-                    "settings": {"effortLevel": effort}}))
-                    .await?;
-            }
-        }
-        self.thinking.running = level;
-        self.thinking.chosen = true;
-        Ok(())
     }
 
     async fn control(&mut self, request: Value) -> Result<Value, Refusal> {
@@ -570,32 +510,18 @@ impl Backend for ClaudeBackend {
         self.catalogue
             .lock()
             .set_skill_roots(catalogue::skill_roots(&params.cwd));
-        self.thinking = Thinking {
-            chosen: params.thinking.is_some(),
-            ..Thinking::default()
-        };
-        if let Some(level) = params.thinking {
-            self.thinking.requested = level;
-            self.thinking.running = level;
-        }
+        self.effort = None;
         let resume = params.resume.clone();
         self.params = Some(params);
         let opened = self.open(resume.as_deref()).await?;
         self.run = Some(opened.run);
         let model = self.current_model();
-        // A level the session did not ask for is Claude's own default and is left alone.
-        if self.thinking.chosen {
-            self.follow_model(&model.thinking_levels)
-                .await
-                .map_err(|refusal| refusal.message)?;
-        } else {
-            self.thinking.running = self.thinking.requested.clamp(&model.thinking_levels);
-        }
+        let runtime_options = crate::options::resolve(&model, &RuntimeOptions::default(), None);
         let started = Started {
             external_id: self.session_id.clone(),
             resumed: opened.resumed,
             model,
-            thinking: self.thinking.running,
+            runtime_options,
         };
         Ok((started, received))
     }
@@ -724,45 +650,43 @@ impl Backend for ClaudeBackend {
         if let Some(params) = &mut self.params {
             params.model = Some(model.to_owned());
         }
-        let info = self.model(Some(model));
-        // Like the session, a model without known levels keeps the level shown.
-        if !info.thinking_levels.is_empty()
-            && let Err(refusal) = self.follow_model(&info.thinking_levels).await
-            && let Some(events) = &self.events
-        {
-            let message = format!("claude 已切换模型，但未能调整思考档位：{}", refusal.message);
-            let _ = events.send(BackendEvent::Error(message)).await;
-        }
-        Ok(info)
+        Ok(self.model(Some(model)))
     }
 
-    /// Taken while a turn runs too; Claude applies it from its next request.
-    async fn set_thinking(&mut self, level: ThinkingLevel) -> Result<ThinkingLevel, String> {
-        let model = self.current_model();
-        if !model.thinking_levels.is_empty() && !model.thinking_levels.contains(&level) {
-            let levels: Vec<&str> = model
-                .thinking_levels
-                .iter()
-                .map(|level| items::level_name(*level))
-                .collect();
-            return Err(format!(
-                "claude 的模型 {} 没有思考档位 {}，可选：{}",
-                model.id,
-                items::level_name(level),
-                levels.join(", ")
-            ));
+    async fn set_runtime_options(&mut self, options: &RuntimeOptions) -> Result<(), String> {
+        if self.running().is_err() {
+            self.respawn_resuming().await?;
         }
-        if self.running().is_ok() {
-            self.run_thinking(level)
+        if self.effort == options.effort {
+            return Ok(());
+        }
+        if options.effort.is_some() {
+            crate::options::validate(&self.current_model(), options)?;
+        }
+        let lift_cap =
+            self.effort.as_deref() == Some("off") && options.effort.as_deref() != Some("off");
+        if lift_cap {
+            self.control(thinking_cap(None))
                 .await
                 .map_err(|refusal| refusal.message)?;
-        } else {
-            // The next process starts with it.
-            self.thinking.running = level;
-            self.thinking.chosen = true;
         }
-        self.thinking.requested = level;
-        Ok(level)
+        if let Some(effort) = &options.effort
+            && let Err(refusal) = self.control(effort_request(effort)).await
+        {
+            if lift_cap {
+                self.control(thinking_cap(Some(0)))
+                    .await
+                    .map_err(|restore| {
+                        format!(
+                            "{}; could not restore thinking cap: {}",
+                            refusal.message, restore.message
+                        )
+                    })?;
+            }
+            return Err(refusal.message);
+        }
+        self.effort = options.effort.clone();
+        Ok(())
     }
 
     async fn shutdown(&mut self) {
@@ -770,6 +694,14 @@ impl Backend for ClaudeBackend {
         if let Some(run) = self.run.take() {
             run.close().await;
         }
+    }
+}
+
+fn effort_request(effort: &str) -> Value {
+    if effort == "off" {
+        thinking_cap(Some(0))
+    } else {
+        json!({"subtype": "apply_flag_settings", "settings": {"effortLevel": effort}})
     }
 }
 
@@ -805,14 +737,13 @@ mod tests {
             events: None,
             counted: CountedMessageIds::default(),
             catalogue: SharedCatalogue::default(),
-            thinking: Thinking::default(),
+            effort: None,
             run: None,
             requests: 0,
         };
         let params = StartParams {
             cwd: PathBuf::from("/tmp"),
             model: None,
-            thinking: None,
             mode: Some("auto".into()),
             resume: None,
             env: Vec::new(),

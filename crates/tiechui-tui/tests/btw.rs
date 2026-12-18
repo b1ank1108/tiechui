@@ -11,7 +11,7 @@ use tiechui_tui::{
 };
 
 fn view() -> BtwView {
-    BtwView { id: "side-1".into(), model: ModelInfo { provider: "fixture".into(), id: "side-model".into(), context_window: 10000, reasoning: true, thinking_levels: vec![ThinkingLevel::Off, ThinkingLevel::High] }, thinking: ThinkingLevel::High,
+    BtwView { id: "side-1".into(), model: ModelInfo { provider: "fixture".into(), id: "side-model".into(), context_window: 10000, reasoning: true, runtime_options: None, thinking_levels: vec![ThinkingLevel::Off, ThinkingLevel::High] }, thinking: ThinkingLevel::High,
         messages: vec![BtwMessage { user: true, text: "How does this stay separate?".into(), ..Default::default() }, BtwMessage { text: "The **side conversation** keeps its own history.\n\n- No tools\n- Share explicitly".into(), thinking: "**Isolation**\n\nPrivate reasoning".into(), complete: true, ..Default::default() }], busy: false, context: Some(TokenUsage { input: 100, output: 20, ..Default::default() }), total: TokenUsage { input: 100, output: 20, ..Default::default() }, notice: None }
 }
 fn plain(lines: &[ratatui_core::text::Line<'_>]) -> String {

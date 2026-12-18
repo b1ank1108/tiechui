@@ -152,6 +152,11 @@ impl Registry {
 
 fn check_driver_capabilities(id: &str, driver: &dyn Driver) -> Result<(), String> {
     let capabilities = driver.capabilities();
+    if capabilities.thinking {
+        return Err(format!(
+            "runtime {id}: set_thinking is reserved for {DEFAULT_RUNTIME}"
+        ));
+    }
     for (op, feature) in GATED_OPS {
         let implemented = driver.gated_ops().contains(&op);
         if implemented != capabilities.allows(feature) {
@@ -493,8 +498,17 @@ mod tests {
             thinking: true,
             ..RuntimeCapabilities::minimal()
         };
-        assert_eq!(with(thinking, &["set_thinking"]), None);
-        assert!(with(thinking, &[]).unwrap().contains("allow set_thinking"));
+        assert!(with(thinking, &["set_thinking"]).is_some());
+        let options = RuntimeCapabilities {
+            runtime_options: true,
+            ..RuntimeCapabilities::minimal()
+        };
+        assert_eq!(with(options, &["set_runtime_options"]), None);
+        assert!(
+            with(options, &[])
+                .unwrap()
+                .contains("allow set_runtime_options")
+        );
         let model = RuntimeCapabilities {
             model: true,
             ..RuntimeCapabilities::minimal()
@@ -532,7 +546,7 @@ mod tests {
             Some(RuntimeCapabilities {
                 commands: true,
                 permissions: true,
-                thinking: true,
+                runtime_options: true,
                 model: true,
                 handoff: true,
                 ..RuntimeCapabilities::minimal()
@@ -543,7 +557,7 @@ mod tests {
             Some(RuntimeCapabilities {
                 steering: tiechui_protocol::SteeringMode::Inject,
                 model: true,
-                thinking: true,
+                runtime_options: true,
                 commands: true,
                 permissions: true,
                 handoff: true,

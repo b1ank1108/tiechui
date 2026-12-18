@@ -894,6 +894,7 @@ fn event_driven_viewer_close_and_panel_replacement_discard_selection_and_pending
                     id: "side".into(),
                     context_window: 10000,
                     reasoning: false,
+                    runtime_options: None,
                     thinking_levels: vec![ThinkingLevel::Off],
                 },
                 context: None,
@@ -1333,6 +1334,7 @@ fn follow_pill_hides_without_jumping_during_selection_menus_and_bottom_popups() 
                 id: "m1".into(),
                 context_window: 1000,
                 reasoning: false,
+                runtime_options: None,
                 thinking_levels: vec![ThinkingLevel::Off],
             },
             ModelInfo {
@@ -1340,6 +1342,7 @@ fn follow_pill_hides_without_jumping_during_selection_menus_and_bottom_popups() 
                 id: "m2".into(),
                 context_window: 1000,
                 reasoning: false,
+                runtime_options: None,
                 thinking_levels: vec![ThinkingLevel::Off],
             },
         ],

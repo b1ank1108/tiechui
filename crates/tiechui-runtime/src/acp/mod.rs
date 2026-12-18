@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use tiechui_protocol::{ApprovalDecision, CommandInfo, InputContent, ModelInfo, ThinkingLevel};
+use tiechui_protocol::{ApprovalDecision, CommandInfo, InputContent, ModelInfo};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
@@ -242,7 +242,7 @@ impl AcpBackend {
             external_id: session_id,
             resumed,
             model: final_model,
-            thinking: ThinkingLevel::Off,
+            runtime_options: Default::default(),
         })
     }
 
@@ -516,7 +516,7 @@ impl AcpBackend {
                 other => other.describe(peer, "session/set_model"),
             })?;
         let found = self.models.iter().find(|m| m.id == model_id).cloned();
-        Ok(found.unwrap_or_else(|| items::model_info_of(peer, model_id, 0)))
+        Ok(found.unwrap_or_else(|| crate::options::model_without_options(peer, model_id, 0)))
     }
 
     fn format_rpc_error(&self, what: &str, err: &RpcError) -> String {

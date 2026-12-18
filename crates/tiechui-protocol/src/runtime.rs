@@ -28,6 +28,82 @@ pub const HANDOFF_KIND: &str = "runtime.handoff";
 /// The `Op::RunCommand` name that switches the permission mode.
 pub const PERMISSIONS_COMMAND: &str = "permissions";
 
+/// One choice advertised for an external model. Only `value` goes back on the wire.
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RuntimeOption {
+    pub value: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub description: Option<String>,
+}
+
+impl RuntimeOption {
+    pub fn new(value: &str) -> Self {
+        Self {
+            value: value.into(),
+            label: value.into(),
+            description: None,
+        }
+    }
+}
+
+/// The two independent option lists for one model on the current runtime.
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RuntimeModelOptions {
+    pub efforts: Vec<RuntimeOption>,
+    pub service_tiers: Vec<RuntimeOption>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub default_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub default_service_tier: Option<String>,
+}
+
+/// Raw wire values. In a patch, omitted fields keep their previous selection.
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub service_tier: Option<String>,
+}
+
+impl RuntimeOptions {
+    pub fn is_empty(&self) -> bool {
+        self.effort.is_none() && self.service_tier.is_none()
+    }
+
+    pub fn with_patch(&self, patch: &Self) -> Self {
+        Self {
+            effort: patch.effort.clone().or_else(|| self.effort.clone()),
+            service_tier: patch
+                .service_tier
+                .clone()
+                .or_else(|| self.service_tier.clone()),
+        }
+    }
+
+    pub fn tool_schema() -> Value {
+        serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "minProperties": 1,
+            "properties": {
+                "effort": {"type": "string"},
+                "service_tier": {"type": "string"}
+            }
+        })
+    }
+}
+
 /// What a user input does while a turn runs.
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -63,7 +139,10 @@ pub struct RuntimeCapabilities {
     pub permissions: bool,
     /// `Op::SetThinking`.
     pub thinking: bool,
-    /// `Op::SetModel`, which switches among the native providers' models.
+    /// `Op::SetRuntimeOptions`. The current model lists the available choices.
+    #[serde(default)]
+    pub runtime_options: bool,
+    /// `Op::SetModel`.
     pub model: bool,
     /// `Op::RunShell`: the user's own shell command kept in the model context.
     pub shell: bool,
@@ -84,13 +163,14 @@ pub enum Feature {
     Commands,
     Permissions,
     Thinking,
+    RuntimeOptions,
     Model,
     Shell,
     Handoff,
 }
 
 /// The ops `RuntimeCapabilities` gates, by the name `RuntimeUnsupported::feature` reports.
-pub const GATED_OPS: [(&str, Feature); 10] = [
+pub const GATED_OPS: [(&str, Feature); 11] = [
     ("branch", Feature::Branch),
     ("retry", Feature::Retry),
     ("compact", Feature::Compact),
@@ -98,6 +178,7 @@ pub const GATED_OPS: [(&str, Feature); 10] = [
     ("command_input", Feature::Commands),
     ("permissions", Feature::Permissions),
     ("set_thinking", Feature::Thinking),
+    ("set_runtime_options", Feature::RuntimeOptions),
     ("set_model", Feature::Model),
     ("run_shell", Feature::Shell),
     ("switch_runtime", Feature::Handoff),
@@ -112,6 +193,7 @@ fn gated_op_name(op: &Op) -> Option<&'static str> {
         Op::RunCommand { .. } => "run_command",
         Op::CommandInput { .. } => "command_input",
         Op::SetThinking { .. } => "set_thinking",
+        Op::SetRuntimeOptions { .. } => "set_runtime_options",
         Op::SetModel { .. } => "set_model",
         Op::RunShell { .. } => "run_shell",
         Op::SwitchRuntime { .. } => "switch_runtime",
@@ -120,7 +202,7 @@ fn gated_op_name(op: &Op) -> Option<&'static str> {
 }
 
 impl RuntimeCapabilities {
-    /// The native runtime implements everything.
+    /// The native runtime uses provider thinking levels.
     pub const fn native() -> Self {
         Self {
             steering: SteeringMode::Inject,
@@ -133,6 +215,7 @@ impl RuntimeCapabilities {
             commands: true,
             permissions: true,
             thinking: true,
+            runtime_options: false,
             model: true,
             shell: true,
             handoff: true,
@@ -152,6 +235,7 @@ impl RuntimeCapabilities {
             commands: false,
             permissions: false,
             thinking: false,
+            runtime_options: false,
             model: false,
             shell: false,
             handoff: false,
@@ -169,6 +253,7 @@ impl RuntimeCapabilities {
             Feature::Commands => self.commands,
             Feature::Permissions => self.permissions,
             Feature::Thinking => self.thinking,
+            Feature::RuntimeOptions => self.runtime_options,
             Feature::Model => self.model,
             Feature::Shell => self.shell,
             Feature::Handoff => self.handoff,

@@ -17,16 +17,17 @@ use std::rc::Rc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tiechui_model::{Content, Message, ReasoningLevel, Role, Usage};
+use tiechui_model::{Content, Message, Role, Usage};
 use tiechui_protocol::{
     BackgroundNotification, DEFAULT_RUNTIME, DerivedReason, DerivedTurnMarker, HANDOFF_KIND,
     InputContent, InputDelivery, Item, ItemId, KnownItem, NotificationItem, RuntimeHandoff,
-    ThinkingLevel, TokenUsage, Turn, TurnId, TurnStatus,
+    RuntimeOptions, TokenUsage, Turn, TurnId, TurnStatus,
 };
 use tiechui_session::{Entry, EntryKind, Header, SessionStore};
 use tokio_util::sync::CancellationToken;
 
 pub const THREAD_ENTRY: &str = "runtime.thread";
+const OPTIONS_ENTRY: &str = "runtime.options";
 pub const ITEM_ENTRY: &str = "runtime.item";
 pub const DERIVED_ENTRY: &str = "runtime.derived_turn";
 pub const TURN_END_ENTRY: &str = "runtime.turn_end";
@@ -420,50 +421,25 @@ pub fn stored_model(store: &SessionStore, runtime: &str) -> Option<String> {
         })
 }
 
-pub fn thinking_entry(level: ThinkingLevel) -> EntryKind {
-    EntryKind::ThinkingChange {
-        level: match level {
-            ThinkingLevel::Off => None,
-            ThinkingLevel::Minimal => Some(ReasoningLevel::Minimal),
-            ThinkingLevel::Low => Some(ReasoningLevel::Low),
-            ThinkingLevel::Medium => Some(ReasoningLevel::Medium),
-            ThinkingLevel::High => Some(ReasoningLevel::High),
-            ThinkingLevel::Xhigh => Some(ReasoningLevel::Xhigh),
-            ThinkingLevel::Max => Some(ReasoningLevel::Max),
-        },
+pub fn runtime_options_entry(runtime: &str, options: &RuntimeOptions) -> EntryKind {
+    EntryKind::Custom {
+        kind: OPTIONS_ENTRY.into(),
+        data: json!({"runtime": runtime, "options": options}),
     }
 }
 
-pub fn stored_thinking(store: &SessionStore, runtime: &str) -> Option<ThinkingLevel> {
-    let mut current_runtime = store
-        .header()
-        .runtime
-        .as_deref()
-        .unwrap_or(tiechui_protocol::DEFAULT_RUNTIME)
-        .to_owned();
-    let mut found = None;
-    for entry in on_branch(store) {
-        match &entry.kind {
-            EntryKind::Custom { kind, data } if kind == tiechui_session::RUNTIME_SWITCH_ENTRY => {
-                if let Some(to) = data.get("to").and_then(Value::as_str) {
-                    current_runtime = to.to_owned();
-                }
+pub fn stored_options(store: &SessionStore, runtime: &str) -> Option<RuntimeOptions> {
+    on_branch(store)
+        .iter()
+        .rev()
+        .find_map(|entry| match &entry.kind {
+            EntryKind::Custom { kind, data }
+                if kind == OPTIONS_ENTRY && data["runtime"] == runtime =>
+            {
+                serde_json::from_value(data["options"].clone()).ok()
             }
-            EntryKind::ThinkingChange { level } if current_runtime == runtime => {
-                found = Some(match level {
-                    None => ThinkingLevel::Off,
-                    Some(ReasoningLevel::Minimal) => ThinkingLevel::Minimal,
-                    Some(ReasoningLevel::Low) => ThinkingLevel::Low,
-                    Some(ReasoningLevel::Medium) => ThinkingLevel::Medium,
-                    Some(ReasoningLevel::High) => ThinkingLevel::High,
-                    Some(ReasoningLevel::Xhigh) => ThinkingLevel::Xhigh,
-                    Some(ReasoningLevel::Max) => ThinkingLevel::Max,
-                });
-            }
-            _ => {}
-        }
-    }
-    found
+            _ => None,
+        })
 }
 
 pub fn usage(store: &SessionStore) -> (Option<TokenUsage>, TokenUsage) {

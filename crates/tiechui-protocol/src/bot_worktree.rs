@@ -4,7 +4,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::workspace::WorktreeEntry;
-use crate::{ApprovalDecision, ApprovalId, SubmissionId, ThinkingLevel, ThreadId, TurnId};
+use crate::{
+    ApprovalDecision, ApprovalId, RuntimeOptions, SubmissionId, ThinkingLevel, ThreadId, TurnId,
+};
 
 /// An open Git project on the same execution host synced from the desktop client.
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
@@ -46,6 +48,9 @@ pub struct BotWorktreeStartParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "typescript", ts(optional))]
     pub thinking: Option<ThinkingLevel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub runtime_options: Option<RuntimeOptions>,
 }
 
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]

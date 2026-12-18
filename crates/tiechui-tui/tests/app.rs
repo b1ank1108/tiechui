@@ -1374,6 +1374,7 @@ fn info(provider: &str, levels: Vec<ThinkingLevel>) -> ModelInfo {
         id: "flash".into(),
         context_window: 400_000,
         reasoning: true,
+        runtime_options: None,
         thinking_levels: levels,
     }
 }
@@ -1384,7 +1385,8 @@ fn model_and_thinking_pickers_switch_through_the_session() {
     let current = info("ds", vec![ThinkingLevel::Low, ThinkingLevel::High]);
     app.event(event(EventKind::SessionUpdated {
         model: current.clone(),
-        thinking: ThinkingLevel::Low,
+        thinking: Some(ThinkingLevel::Low),
+        runtime_options: None,
         context: None,
         total: TokenUsage::default(),
     }));
@@ -2311,7 +2313,8 @@ fn new_keeps_the_model_and_reload_reopens_the_session() {
     let mut app = ready(60);
     app.event(event(EventKind::SessionUpdated {
         model: info("ds", vec![ThinkingLevel::Off, ThinkingLevel::High]),
-        thinking: ThinkingLevel::High,
+        thinking: Some(ThinkingLevel::High),
+        runtime_options: None,
         context: None,
         total: TokenUsage::default(),
     }));
@@ -2343,7 +2346,8 @@ fn updated(thread: &str, epoch: u64) -> Event {
         epoch: SessionEpoch(epoch),
         ..event(EventKind::SessionUpdated {
             model: info("ds", vec![ThinkingLevel::Off, ThinkingLevel::High]),
-            thinking: ThinkingLevel::High,
+            thinking: Some(ThinkingLevel::High),
+            runtime_options: None,
             context: None,
             total: TokenUsage::default(),
         })
@@ -4258,9 +4262,11 @@ fn slash_model_menu_displays_active_model_and_multi_image_paste_attaches_all() {
             id: "gpt-6.3-astra".into(),
             context_window: 200_000,
             reasoning: true,
+            runtime_options: None,
             thinking_levels: vec![ThinkingLevel::Off, ThinkingLevel::High],
         },
-        thinking: ThinkingLevel::High,
+        thinking: Some(ThinkingLevel::High),
+        runtime_options: None,
         context: None,
         total: TokenUsage::default(),
     }));

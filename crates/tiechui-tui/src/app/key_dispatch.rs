@@ -1153,6 +1153,7 @@ pub(super) mod tests {
                 id: "m".into(),
                 context_window: 1000,
                 reasoning: false,
+                runtime_options: None,
                 thinking_levels: vec![ThinkingLevel::Off],
             },
             thinking: ThinkingLevel::Off,

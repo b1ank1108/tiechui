@@ -1,9 +1,7 @@
 use std::hash::{BuildHasher, Hasher};
 
 use serde_json::{Value, json};
-use tiechui_protocol::{
-    ApprovalDecision, ApprovalRequest, Question, QuestionOption, ThinkingLevel, TokenUsage,
-};
+use tiechui_protocol::{ApprovalDecision, ApprovalRequest, Question, QuestionOption, TokenUsage};
 
 use super::wire::{Request, Usage};
 use crate::tool_output;
@@ -380,42 +378,6 @@ pub fn permission_mode(mode: Option<&str>) -> &'static str {
         Some("auto") => "auto",
         Some("yolo") => "bypassPermissions",
         _ => "manual",
-    }
-}
-
-/// Claude's effort for a level (`--effort` and the `effortLevel` setting); it has no `minimal`,
-/// `low` is its lowest. `off` is no effort but a zero thinking-token cap.
-pub fn effort(level: ThinkingLevel) -> Option<&'static str> {
-    match level {
-        ThinkingLevel::Off => None,
-        ThinkingLevel::Minimal | ThinkingLevel::Low => Some("low"),
-        ThinkingLevel::Medium => Some("medium"),
-        ThinkingLevel::High => Some("high"),
-        ThinkingLevel::Xhigh => Some("xhigh"),
-        ThinkingLevel::Max => Some("max"),
-    }
-}
-
-pub fn effort_level(effort: &str) -> Option<ThinkingLevel> {
-    match effort {
-        "low" => Some(ThinkingLevel::Low),
-        "medium" => Some(ThinkingLevel::Medium),
-        "high" => Some(ThinkingLevel::High),
-        "xhigh" => Some(ThinkingLevel::Xhigh),
-        "max" => Some(ThinkingLevel::Max),
-        _ => None,
-    }
-}
-
-pub fn level_name(level: ThinkingLevel) -> &'static str {
-    match level {
-        ThinkingLevel::Off => "off",
-        ThinkingLevel::Minimal => "minimal",
-        ThinkingLevel::Low => "low",
-        ThinkingLevel::Medium => "medium",
-        ThinkingLevel::High => "high",
-        ThinkingLevel::Xhigh => "xhigh",
-        ThinkingLevel::Max => "max",
     }
 }
 

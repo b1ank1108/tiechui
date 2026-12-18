@@ -23,7 +23,7 @@ Submissions and tool updates from old epochs are ignored. `SessionConfig.epoch`
 is the first epoch: the TUI's host starts each replacement session (`/new`,
 `/resume`, `/reload`) above every epoch its client has seen.
 
-Model and thinking changes are session entries, restored along the selected
+Native model and thinking changes are session entries, restored along the selected
 branch. Every assistant message and usage entry records the request's model,
 or the returned model when the provider reports server-side fallback, including
 when settings change while it streams. Assistant stop reasons and

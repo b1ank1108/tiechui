@@ -98,7 +98,7 @@ export type BotCreateParams = { name: string, avatar?: string | null,
 /**
  * Optional one-line role description written into the initial `SOUL.md`.
  */
-description?: string | null, runtime?: string | null, model?: string | null, thinking?: ThinkingLevel | null, permission_mode?: string | null, sidebar_order?: number | null, };
+description?: string | null, runtime?: string | null, model?: string | null, thinking?: ThinkingLevel | null, runtime_options?: RuntimeOptions, permission_mode?: string | null, sidebar_order?: number | null, };
 
 export type BotDeleteParams = { bot_id: string, delete_folder: boolean, };
 
@@ -212,7 +212,7 @@ export type BotListParams = Record<string, never>;
 
 export type BotProjectEntry = { id: string, name: string, path: string, };
 
-export type BotRecord = { id: string, name: string, slug: string, avatar: string | null, runtime: string, model: string | null, thinking: ThinkingLevel | null, permission_mode: string | null, paused?: boolean, first_run?: boolean, chat_session_id: ThreadId | null, 
+export type BotRecord = { id: string, name: string, slug: string, avatar: string | null, runtime: string, model: string | null, thinking: ThinkingLevel | null, runtime_options?: RuntimeOptions, permission_mode: string | null, paused?: boolean, first_run?: boolean, chat_session_id: ThreadId | null, 
 /**
  * Computed dynamically from `$TIECHUI_HOME/bots/<slug>`.
  */
@@ -226,7 +226,7 @@ created_at: number,
  */
 updated_at: number, };
 
-export type BotResetHomeParams = { bot_id: string, runtime?: string | null, model?: string | null, thinking?: ThinkingLevel | null, permission_mode?: string | null, };
+export type BotResetHomeParams = { bot_id: string, runtime?: string | null, model?: string | null, thinking?: ThinkingLevel | null, runtime_options?: RuntimeOptions | null, permission_mode?: string | null, };
 
 export type BotResetHomeResult = { bot: BotRecord, session: SessionSummary, previous_session_id?: ThreadId | null, };
 
@@ -234,7 +234,7 @@ export type BotSyncProjectsParams = { projects: Array<BotProjectEntry>, };
 
 export type BotSyncProjectsResult = { projects: Array<BotProjectEntry>, };
 
-export type BotUpdateParams = { bot_id: string, name?: string | null, avatar?: string | null, sidebar_order?: number | null, paused?: boolean, chat_session_id?: ThreadId | null, runtime?: string | null, model?: string | null, thinking?: ThinkingLevel | null, permission_mode?: string | null, };
+export type BotUpdateParams = { bot_id: string, name?: string | null, avatar?: string | null, sidebar_order?: number | null, paused?: boolean, chat_session_id?: ThreadId | null, runtime?: string | null, model?: string | null, thinking?: ThinkingLevel | null, runtime_options?: RuntimeOptions | null, permission_mode?: string | null, };
 
 export type BotWorktreeAdoptParams = { path: string, bot_id: string, goal?: string, notify?: boolean, };
 
@@ -270,7 +270,7 @@ export type BotWorktreeStartParams = {
 /**
  * Same-host registered Git project name, id, or absolute path.
  */
-project: string, prompt: string, base_branch?: string, runtime?: string, model?: string, thinking?: ThinkingLevel, };
+project: string, prompt: string, base_branch?: string, runtime?: string, model?: string, thinking?: ThinkingLevel, runtime_options?: RuntimeOptions, };
 
 export type BotWorktreeStartResult = { session_id: ThreadId, project_name: string, worktree: WorktreeEntry, runtime: string, };
 
@@ -414,7 +414,7 @@ total: TokenUsage,
 /**
  * Cumulative token usage for this turn alone.
  */
-turn_total?: TokenUsage, } | { "kind": "turn_completed", turn: Turn, } | { "kind": "approval_requested", turn_id: TurnId | null, approval_id: ApprovalId, request: ApprovalRequest, } | { "kind": "approval_resolved", approval_id: ApprovalId, } | { "kind": "error", message: string, } | { "kind": "session_updated", model: ModelInfo, thinking: ThinkingLevel, 
+turn_total?: TokenUsage, } | { "kind": "turn_completed", turn: Turn, } | { "kind": "approval_requested", turn_id: TurnId | null, approval_id: ApprovalId, request: ApprovalRequest, } | { "kind": "approval_resolved", approval_id: ApprovalId, } | { "kind": "error", message: string, } | { "kind": "session_updated", model: ModelInfo, thinking?: ThinkingLevel, runtime_options?: RuntimeOptions, 
 /**
  * The latest request's usage on the current branch, if any.
  */
@@ -711,9 +711,9 @@ id: string,
  */
 context_window: number, reasoning: boolean, 
 /**
- * Levels the model accepts, `off` first.
+ * Native levels only, `off` first. Empty for external models.
  */
-thinking_levels: Array<ThinkingLevel>, };
+thinking_levels: Array<ThinkingLevel>, runtime_options?: RuntimeModelOptions, };
 
 export type ModelParams = { provider: string, id: string, };
 
@@ -745,7 +745,7 @@ export type Op = { "kind": "compact", instructions: string | null, } | { "kind":
 /**
  * Client-generated id echoed into this input's user message and queue entry.
  */
-client_id?: string, } | { "kind": "interrupt", turn_id: TurnId, } | { "kind": "set_model", provider: string, model: string, } | { "kind": "set_thinking", level: ThinkingLevel, } | { "kind": "branch", entry_id: string, } | { "kind": "reload" } | { "kind": "approval_response", approval_id: ApprovalId, turn_id?: TurnId | null, decision: ApprovalDecision, } | { "kind": "retract", submission_ids: Array<SubmissionId>, } | { "kind": "run_command", name: string, arguments: string, } | { "kind": "run_shell", command: string, } | { "kind": "switch_runtime", runtime: string, model?: string, };
+client_id?: string, } | { "kind": "interrupt", turn_id: TurnId, } | { "kind": "set_model", provider: string, model: string, } | { "kind": "set_thinking", level: ThinkingLevel, } | { "kind": "set_runtime_options", options: RuntimeOptions, } | { "kind": "branch", entry_id: string, } | { "kind": "reload" } | { "kind": "approval_response", approval_id: ApprovalId, turn_id?: TurnId | null, decision: ApprovalDecision, } | { "kind": "retract", submission_ids: Array<SubmissionId>, } | { "kind": "run_command", name: string, arguments: string, } | { "kind": "run_shell", command: string, } | { "kind": "switch_runtime", runtime: string, model?: string, };
 
 export type Params = Array<JsonValue> | { [key in string]: JsonValue };
 
@@ -1003,7 +1003,11 @@ permissions: boolean,
  */
 thinking: boolean, 
 /**
- * `Op::SetModel`, which switches among the native providers' models.
+ * `Op::SetRuntimeOptions`. The current model lists the available choices.
+ */
+runtime_options: boolean, 
+/**
+ * `Op::SetModel`.
  */
 model: boolean, 
 /**
@@ -1026,6 +1030,12 @@ path?: string,
  * Why the runtime is unavailable.
  */
 reason?: string, capabilities: RuntimeCapabilities, };
+
+export type RuntimeModelOptions = { efforts: Array<RuntimeOption>, service_tiers: Array<RuntimeOption>, default_effort?: string, default_service_tier?: string, };
+
+export type RuntimeOption = { value: string, label: string, description?: string, };
+
+export type RuntimeOptions = { effort?: string, service_tier?: string, };
 
 export type RuntimeUnsupported = { runtime: string, 
 /**
@@ -1081,7 +1091,7 @@ export type SessionOpenParams = { cwd: string | null, path: string | null,
 /**
  * `<provider>/<model id>`.
  */
-model: string | null, thinking: ThinkingLevel | null, 
+model: string | null, thinking: ThinkingLevel | null, runtime_options?: RuntimeOptions, 
 /**
  * `rules`, `auto` or `yolo`; otherwise the configured mode.
  */
@@ -1256,6 +1266,10 @@ runtime?: string,
  * What the runtime implements. Servers that predate runtimes omit it: the native set.
  */
 capabilities?: RuntimeCapabilities, 
+/**
+ * Effective external options at `seq`, including when a delta contains no session update.
+ */
+runtime_options?: RuntimeOptions, 
 /**
  * Monotonic item revision for this live session; increments on item mutations and rebuilds.
  */

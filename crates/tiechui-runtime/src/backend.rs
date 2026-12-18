@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use async_trait::async_trait;
 use tiechui_protocol::{
     ApprovalDecision, ApprovalRequest, CommandInfo, InputContent, ItemId, KnownItem, ModelInfo,
-    SubagentState, ThinkingLevel, TokenUsage, TurnStatus,
+    RuntimeOptions, SubagentState, TokenUsage, TurnStatus,
 };
 use tokio::sync::mpsc;
 
@@ -187,7 +187,6 @@ pub struct StartParams {
     pub cwd: PathBuf,
     /// The model the client asked for, in the runtime's own naming.
     pub model: Option<String>,
-    pub thinking: Option<ThinkingLevel>,
     /// The permission mode: `rules`, `auto` or `yolo`.
     pub mode: Option<String>,
     /// The external thread of an earlier run of this session; resume it instead of starting one.
@@ -206,7 +205,7 @@ pub struct Started {
     /// False when `resume` was given but the runtime started a new thread instead.
     pub resumed: bool,
     pub model: ModelInfo,
-    pub thinking: ThinkingLevel,
+    pub runtime_options: RuntimeOptions,
 }
 
 /// The immediate outcome of `Backend::start_turn`.
@@ -481,11 +480,9 @@ pub trait Backend: Send {
         Err("switching models is not supported".into())
     }
 
-    /// Switches the thinking level when `capabilities.thinking` is enabled and returns the level
-    /// now in effect.
-    async fn set_thinking(&mut self, level: ThinkingLevel) -> Result<ThinkingLevel, String> {
-        let _ = level;
-        Err("switching thinking levels is not supported".into())
+    /// Applies the complete validated selection for the current model.
+    async fn set_runtime_options(&mut self, _options: &RuntimeOptions) -> Result<(), String> {
+        Err("runtime options are not supported".into())
     }
 
     /// Flushes any buffered output of an open derived turn before a new root turn closes it.
@@ -545,7 +542,7 @@ mod tests {
             "cargo test --lib",
             "git status",
             "git commit -m 'hello world'",
-            "rm temporary.txt",
+            "echo SHOULD_NOT_ARRIVE",
             "npm run build",
             "pytest tests/test_auth.py",
         ] {
@@ -553,9 +550,9 @@ mod tests {
         }
         for unsafe_cmd in [
             "",
-            "git status && rm -rf /tmp/x",
+            "git status && echo SHOULD_NOT_ARRIVE",
             "ls || echo fail",
-            "echo a; rm b",
+            "echo a; echo SHOULD_NOT_ARRIVE",
             "cat foo | bash",
             "echo hi > out.txt",
             "echo hi >> out.txt",
@@ -566,9 +563,9 @@ mod tests {
             "{ ls; pwd; }",
             "$CMD --version",
             "echo ${SECRET}",
-            "eval 'rm -rf /tmp'",
+            "eval 'echo SHOULD_NOT_ARRIVE'",
             "exec /bin/sh",
-            "xargs rm",
+            "xargs echo SHOULD_NOT_ARRIVE",
             "sh -c 'echo hi'",
             "bash -lc 'whoami'",
             "FOO=1 bash -c 'whoami'",

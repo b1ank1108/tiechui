@@ -245,7 +245,7 @@ pub fn render_agents_worktree_section(exe: &str, projects: &[BotProjectEntry]) -
             .join("\n")
     };
     format!(
-        "\n## 跨项目受管 Worktree 派发\n\n你的工作目录始终锁定在当前 Bot 主目录，严禁直接把业务仓库加入当前会话可写目录。需要在同机已打开的 Git 项目上阅读或修改代码时，请派发独立的受管 Worktree 后台工作会话：\n\n- 创建受管 Worktree 并后台派发任务：`{exe} bot worktree start <project> \"<prompt>\" [--base <branch>] [--runtime <rt>] [--model <model>] [--thinking <level>]`\n- 查看当前 Bot 关联的受管 Worktree 与运行状态：`{exe} bot worktree list [--project <project>]`\n- 向已有 Worktree 工作会话追加指令：`{exe} bot worktree send <session_id|worktree> \"<message>\"`\n- 中止正在运行的 Worktree 工作会话回合：`{exe} bot worktree stop <session_id|worktree>`\n- 附理由拒绝等待中的工具审批（允许操作仅限桌面端真人确认，禁止代点 `--allow`）：`{exe} bot worktree approve <session_id|worktree> --deny \"<reason>\"`\n\n### 同机可派发 Git 项目\n\n{project_lines}\n"
+        "\n## 跨项目受管 Worktree 派发\n\n你的工作目录始终锁定在当前 Bot 主目录，严禁直接把业务仓库加入当前会话可写目录。需要在同机已打开的 Git 项目上阅读或修改代码时，请派发独立的受管 Worktree 后台工作会话：\n\n- 创建受管 Worktree 并后台派发任务：`{exe} bot worktree start <project> \"<prompt>\" [--base <branch>] [--runtime <rt>] [--model <model>] [--thinking <原生档位>] [--effort <外部执行模式>] [--service-tier <外部速度>]`\n- 查看当前 Bot 关联的受管 Worktree 与运行状态：`{exe} bot worktree list [--project <project>]`\n- 向已有 Worktree 工作会话追加指令：`{exe} bot worktree send <session_id|worktree> \"<message>\"`\n- 中止正在运行的 Worktree 工作会话回合：`{exe} bot worktree stop <session_id|worktree>`\n- 附理由拒绝等待中的工具审批（允许操作仅限桌面端真人确认，禁止代点 `--allow`）：`{exe} bot worktree approve <session_id|worktree> --deny \"<reason>\"`\n\n### 同机可派发 Git 项目\n\n{project_lines}\n"
     )
 }
 

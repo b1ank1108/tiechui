@@ -75,6 +75,7 @@ pub struct ThreadResponse {
     pub model: String,
     #[serde(default)]
     pub reasoning_effort: Option<String>,
+    pub service_tier: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -91,7 +92,7 @@ pub struct ModelPage {
     pub next_cursor: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Model {
     pub id: String,
@@ -103,12 +104,24 @@ pub struct Model {
     pub supported_reasoning_efforts: Vec<EffortOption>,
     #[serde(default)]
     pub default_reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub service_tiers: Vec<ServiceTier>,
+    pub default_service_tier: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EffortOption {
     pub reasoning_effort: String,
+    pub label: Option<String>,
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ServiceTier {
+    pub id: String,
+    pub name: Option<String>,
+    pub description: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

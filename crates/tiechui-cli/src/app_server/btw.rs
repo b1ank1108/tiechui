@@ -13,7 +13,7 @@ use tiechui_protocol::{
 use tokio_util::sync::CancellationToken;
 
 use super::projection::Projection;
-use super::{Live, Reply, Server, internal, invalid, lock, parse, value};
+use super::{Live, Reply, Server, internal, invalid, lock, parse, value, wait_projection};
 
 pub(super) fn handles(method: &str) -> bool {
     matches!(
@@ -264,28 +264,6 @@ async fn await_btw_settle(
     let _ = settle.wait_for(|done| *done).await;
     wait_projection(live, |p| !p.side_busy()).await?;
     Ok(true)
-}
-
-async fn wait_projection(
-    live: &Live,
-    mut ready: impl FnMut(&Projection) -> bool,
-) -> Result<(), rpc::Error> {
-    loop {
-        let notified = live.applied.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        if ready(&lock(&live.projection)) {
-            return Ok(());
-        }
-        if live.shutdown.is_cancelled() {
-            return Err(internal("session ended"));
-        }
-        tokio::select! {
-            biased;
-            _ = live.shutdown.cancelled() => return Err(internal("session ended")),
-            () = &mut notified => {}
-        }
-    }
 }
 
 #[cfg(test)]

@@ -12,9 +12,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::Value;
-use tiechui_protocol::{
-    CommandInfo, CommandKind, ModelInfo, RuntimeCapabilities, SteeringMode, ThinkingLevel,
-};
+use tiechui_protocol::{CommandInfo, CommandKind, ModelInfo, RuntimeCapabilities, SteeringMode};
 use tokio::process::Command;
 
 use crate::acp::{
@@ -162,13 +160,7 @@ pub fn parse_models_output(text: &str) -> Vec<ModelInfo> {
             continue;
         };
         if seen.insert(id.clone()) {
-            out.push(ModelInfo {
-                provider: "agy".into(),
-                id,
-                context_window: 0,
-                reasoning: false,
-                thinking_levels: vec![ThinkingLevel::Off],
-            });
+            out.push(crate::options::model_without_options("agy", &id, 0));
         }
     }
     out
@@ -438,7 +430,6 @@ mod tests {
                 &StartParams {
                     cwd: dir.path().to_path_buf(),
                     model: None,
-                    thinking: None,
                     mode: None,
                     resume: None,
                     env: Vec::new(),

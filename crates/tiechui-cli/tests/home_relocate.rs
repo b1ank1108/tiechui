@@ -148,6 +148,7 @@ fn write_bot_fixture(home: &Path, id: &str, slug: &str, name: &str) -> PathBuf {
         runtime: "tiechui".into(),
         model: None,
         thinking: None,
+        runtime_options: None,
         permission_mode: None,
         paused: false,
         first_run: false,

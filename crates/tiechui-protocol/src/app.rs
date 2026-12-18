@@ -12,7 +12,7 @@ use serde_json::Value;
 pub use crate::bot_groups::*;
 use crate::{
     ApprovalDecision, ApprovalId, Event, InputContent, ItemId, Op, RuntimeCapabilities,
-    SubmissionId, ThinkingLevel, ThreadId, TurnId, is_false,
+    RuntimeOptions, SubmissionId, ThinkingLevel, ThreadId, TurnId, is_false,
 };
 
 pub use crate::bot_worktree::*;
@@ -203,6 +203,9 @@ pub struct SessionOpenParams {
     /// `<provider>/<model id>`.
     pub model: Option<String>,
     pub thinking: Option<ThinkingLevel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub runtime_options: Option<RuntimeOptions>,
     /// `rules`, `auto` or `yolo`; otherwise the configured mode.
     pub mode: Option<String>,
     /// The agent runtime of a new session, one of `runtimes/list`; `chui` when absent. Opening
@@ -253,6 +256,9 @@ pub struct BotRecord {
     pub runtime: String,
     pub model: Option<String>,
     pub thinking: Option<ThinkingLevel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub runtime_options: Option<RuntimeOptions>,
     pub permission_mode: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub paused: bool,
@@ -286,6 +292,9 @@ pub struct BotCreateParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking: Option<ThinkingLevel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub runtime_options: Option<RuntimeOptions>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sidebar_order: Option<i64>,
@@ -316,6 +325,14 @@ pub struct BotSessionDefaults {
     )]
     #[schemars(with = "Option<ThinkingLevel>")]
     pub thinking: Option<Option<ThinkingLevel>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_patch"
+    )]
+    #[cfg_attr(feature = "typescript", ts(optional = nullable, as = "Option<RuntimeOptions>"))]
+    #[schemars(with = "Option<RuntimeOptions>")]
+    pub runtime_options: Option<Option<RuntimeOptions>>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -425,6 +442,8 @@ pub struct BotDiskRecord {
     pub runtime: String,
     pub model: Option<String>,
     pub thinking: Option<ThinkingLevel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_options: Option<RuntimeOptions>,
     pub permission_mode: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub paused: bool,
@@ -447,6 +466,7 @@ impl BotDiskRecord {
             runtime: record.runtime.clone(),
             model: record.model.clone(),
             thinking: record.thinking,
+            runtime_options: record.runtime_options.clone(),
             permission_mode: record.permission_mode.clone(),
             paused: record.paused,
             first_run: record.first_run,
@@ -467,6 +487,7 @@ impl BotDiskRecord {
             runtime: self.runtime,
             model: self.model,
             thinking: self.thinking,
+            runtime_options: self.runtime_options,
             permission_mode: self.permission_mode,
             paused: self.paused,
             first_run: self.first_run,
@@ -554,6 +575,10 @@ pub struct Snapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "typescript", ts(optional))]
     pub capabilities: Option<RuntimeCapabilities>,
+    /// Effective external options at `seq`, including when a delta contains no session update.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub runtime_options: Option<RuntimeOptions>,
     /// Monotonic item revision for this live session; increments on item mutations and rebuilds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "typescript", ts(optional))]

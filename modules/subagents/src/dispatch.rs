@@ -204,6 +204,7 @@ fn fork_resumed_task(prev: ResumeSeed, cwd: PathBuf, params: SendParams) -> Prep
         resolved_cwd: Some(cwd),
         model: (!prev.model.is_empty()).then_some(prev.model),
         thinking: None,
+        runtime_options: None,
         silent_notify: false,
     }
 }
@@ -988,6 +989,7 @@ impl Service {
             resolved_cwd: Some(persisted.cwd),
             model,
             thinking,
+            runtime_options: None,
             silent_notify: false,
         })
     }
@@ -1343,7 +1345,7 @@ impl Service {
                         task: run.task.task.clone(),
                         system,
                         model: run.task.model.clone(),
-                        thinking: run.task.thinking,
+                        runtime_options: run.task.runtime_options.clone(),
                         store_path,
                         steer,
                         resumed: run.task.resumed,

@@ -2400,7 +2400,7 @@ async fn turn_total_stays_exact_across_mid_turn_session_updated_branch_and_faile
         matches!(
             e,
             EventKind::SessionUpdated {
-                thinking: ThinkingLevel::Low,
+                thinking: Some(ThinkingLevel::Low),
                 ..
             }
         )

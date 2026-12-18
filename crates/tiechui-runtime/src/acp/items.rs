@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use serde_json::{Map, Value, json};
-use tiechui_protocol::{CommandInfo, ModelInfo, ThinkingLevel, TokenUsage};
+use tiechui_protocol::{CommandInfo, ModelInfo, TokenUsage};
 
 use super::dialect::{AcpDialect, ToolLocation, ToolState};
 use super::wire::{AcpUsageWire, AvailableCommandWire, SessionSetupWire};
@@ -395,16 +395,6 @@ pub fn map_commands(raw: &[AvailableCommandWire], dialect: &dyn AcpDialect) -> V
     out
 }
 
-pub fn model_info_of(provider: &str, id: &str, context_window: u64) -> ModelInfo {
-    ModelInfo {
-        provider: provider.to_owned(),
-        id: id.to_owned(),
-        context_window,
-        reasoning: false,
-        thinking_levels: vec![ThinkingLevel::Off],
-    }
-}
-
 pub fn extract_models(
     provider: &str,
     setup: &SessionSetupWire,
@@ -420,7 +410,7 @@ pub fn extract_models(
                     .as_ref()
                     .and_then(|meta| meta["totalContextTokens"].as_u64())
                     .unwrap_or(0);
-                model_info_of(provider, &m.model_id, win)
+                crate::options::model_without_options(provider, &m.model_id, win)
             })
             .collect();
         let current_id = if state.current_model_id.is_empty() {
@@ -432,7 +422,7 @@ pub fn extract_models(
             .iter()
             .find(|m| m.id == current_id)
             .cloned()
-            .unwrap_or_else(|| model_info_of(provider, current_id, 0));
+            .unwrap_or_else(|| crate::options::model_without_options(provider, current_id, 0));
         let all = if list.is_empty() {
             vec![current.clone()]
         } else {
@@ -440,7 +430,8 @@ pub fn extract_models(
         };
         return (current, all);
     }
-    let fallback = model_info_of(provider, requested.unwrap_or(provider), 0);
+    let fallback =
+        crate::options::model_without_options(provider, requested.unwrap_or(provider), 0);
     (fallback.clone(), vec![fallback])
 }
 

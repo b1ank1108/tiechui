@@ -11,10 +11,10 @@ use std::time::Duration;
 
 use client::Client;
 use runtime_e2e::{
-    RuntimeFixture, RuntimeSpec, assert_script_followed, completed_status, emit, entries, expect,
-    git, init_git_repo_with_file, is_completed, known, listed, next_approval, open,
-    permission_mode_of, runtime_entry, session_state, snapshot, submit, submit_op, until_error,
-    until_model, until_thinking, until_turn_started, user_message_item_id,
+    RuntimeFixture, RuntimeSpec, assert_script_followed, completed_status, effort_op, emit,
+    entries, expect, git, init_git_repo_with_file, is_completed, known, listed, next_approval,
+    open, permission_mode_of, recorded_efforts, runtime_entry, session_state, snapshot, submit,
+    submit_op, until_effort, until_error, until_model, until_turn_started, user_message_item_id,
 };
 #[cfg(unix)]
 use runtime_e2e::{alive, gone_within, pid_in};
@@ -23,8 +23,8 @@ use support::fake_runtime::{FAKE_CODEX_LOG, FAKE_CODEX_SCRIPT, FAKE_CODEX_VERSIO
 use tiechui_protocol::app::SessionEvent;
 use tiechui_protocol::{
     ApprovalRequest, CommandInfo, CommandKind, DerivedReason, DerivedTurnMarker, EventKind, Item,
-    KnownItem, ModelInfo, PERMISSION_MODE_EVENT, Question, QuestionOption, SubagentItem,
-    SubagentState, SubagentStatus, ThinkingLevel, TokenUsage, TurnId, TurnStatus,
+    KnownItem, ModelInfo, PERMISSION_MODE_EVENT, Question, QuestionOption, RuntimeModelOptions,
+    RuntimeOption, SubagentItem, SubagentState, SubagentStatus, TokenUsage, TurnId, TurnStatus,
 };
 
 const THREAD: &str = "thr-root";
@@ -101,7 +101,7 @@ fn skill(name: &str, description: &str, enabled: bool) -> Value {
 }
 
 /// What Codex lists once the thread is open: a model catalogue over two pages (with a hidden
-/// model and the unmapped `ultra` effort) and the skills of two roots (a disabled one, a
+/// model and the `ultra` effort) and the skills of two roots (a disabled one, a
 /// duplicate name, one described only by its interface).
 fn listings() -> Vec<Value> {
     let mut review = skill("review", "", true);
@@ -1324,19 +1324,111 @@ fn turn_starts(fixture: &Fixture) -> Vec<Value> {
         .collect()
 }
 
-fn codex_model(id: &str, levels: &[ThinkingLevel]) -> ModelInfo {
+fn codex_model(id: &str, efforts: &[&str], default: &str) -> ModelInfo {
     ModelInfo {
         provider: "codex".into(),
         id: id.into(),
         context_window: 0,
         reasoning: true,
-        thinking_levels: levels.to_vec(),
+        runtime_options: Some(Box::new(RuntimeModelOptions {
+            efforts: efforts
+                .iter()
+                .map(|value| RuntimeOption {
+                    description: Some((*value).to_owned()),
+                    ..RuntimeOption::new(value)
+                })
+                .collect(),
+            default_effort: Some(default.to_owned()),
+            ..RuntimeModelOptions::default()
+        })),
+        thinking_levels: Vec::new(),
     }
+}
+
+fn primary_model(steps: &mut [Value]) -> &mut Value {
+    steps
+        .iter_mut()
+        .find_map(|step| {
+            step.pointer_mut("/emit/result/data/0")
+                .filter(|model| model["id"] == "gpt-fake")
+        })
+        .unwrap()
+}
+
+#[tokio::test]
+async fn model_catalogue_keeps_runtime_efforts_and_service_tiers_independent() {
+    let fixture = Fixture::new();
+    let mut steps = handshake(("untrusted", "read-only"));
+    let model = primary_model(&mut steps);
+    model["supportedReasoningEfforts"] = json!([
+        {"reasoningEffort":"none", "description":"Direct reply"},
+        {"reasoningEffort":"persistent", "description":"Keep working"}
+    ]);
+    model["defaultReasoningEffort"] = json!("persistent");
+    model["defaultServiceTier"] = json!("fast");
+    model["serviceTiers"] = json!([
+        {"id":"fast", "name":"Fast", "description":"Shorter wait"},
+        {"id":"ultra_fast", "name":"Ultra Fast", "description":"Shortest wait"}
+    ]);
+    fixture.script(steps);
+    let mut client = fixture.client();
+    let opened = open(&mut client, &fixture, None).await;
+    let (models, _) = listed(&mut client, &opened).await;
+    assert_eq!(
+        json!(opened.runtime_options),
+        json!({"effort":"persistent", "service_tier":"fast"})
+    );
+    let models = serde_json::to_value(models).unwrap();
+    assert_eq!(
+        models[0]["runtime_options"],
+        json!({
+            "efforts": [
+                {"value":"none", "label":"none", "description":"Direct reply"},
+                {"value":"persistent", "label":"persistent", "description":"Keep working"}
+            ],
+            "default_effort":"persistent",
+            "default_service_tier":"fast",
+            "service_tiers": [
+                {"value":"fast", "label":"Fast", "description":"Shorter wait"},
+                {"value":"ultra_fast", "label":"Ultra Fast", "description":"Shortest wait"}
+            ]
+        })
+    );
+    assert_eq!(models[1]["runtime_options"]["service_tiers"], json!([]));
+    assert_eq!(models[0]["thinking_levels"], json!([]));
+    assert_script_followed(&fixture);
+}
+
+#[tokio::test]
+async fn a_removed_effort_on_reopen_yields_to_the_threads_current_listed_effort() {
+    let fixture = Fixture::new();
+    fixture.script(handshake(("untrusted", "read-only")));
+    let mut client = fixture.client();
+    let opened = open(&mut client, &fixture, None).await;
+    submit_op(&mut client, &opened.thread_id.0, effort_op("high")).await;
+    until_effort(&mut client, "high").await;
+    client
+        .ok("session/close", json!({"thread_id": opened.thread_id}))
+        .await;
+    let mut response = thread_response();
+    response["reasoningEffort"] = json!("low");
+    let mut steps = resume_handshake(json!({"threadId": THREAD}), response);
+    *primary_model(&mut steps) = model_entry("gpt-fake", false, &["low", "medium"], "medium");
+    fixture.script(steps);
+    let mut client = fixture.client();
+    let reopened = snapshot(
+        client
+            .ok("session/open", json!({"path": opened.path}))
+            .await,
+    );
+    assert_eq!(session_state(&reopened.events).1, "low");
+    assert_eq!(json!(reopened.runtime_options), json!({"effort": "low"}));
+    assert_eq!(recorded_efforts(&opened.path), [json!("high")]);
+    assert_script_followed(&fixture);
 }
 
 #[tokio::test]
 async fn the_model_catalogue_and_the_enabled_skills_are_listed_once_the_thread_opens() {
-    use ThinkingLevel::{High, Low, Medium};
     let fixture = Fixture::new();
     fixture.script(handshake(("untrusted", "read-only")));
     let mut client = fixture.client();
@@ -1345,8 +1437,8 @@ async fn the_model_catalogue_and_the_enabled_skills_are_listed_once_the_thread_o
     assert_eq!(
         models,
         [
-            codex_model("gpt-fake", &[Low, Medium, High]),
-            codex_model("gpt-lite", &[Low, Medium])
+            codex_model("gpt-fake", &["low", "medium", "high", "ultra"], "medium"),
+            codex_model("gpt-lite", &["low", "medium"], "low")
         ]
     );
     let skill = |name: &str, description: &str| CommandInfo {
@@ -1361,7 +1453,10 @@ async fn the_model_catalogue_and_the_enabled_skills_are_listed_once_the_thread_o
     );
     assert_eq!(
         session_state(&opened.events),
-        (codex_model("gpt-fake", &[Low, Medium, High]), Medium),
+        (
+            codex_model("gpt-fake", &["low", "medium", "high", "ultra"], "medium"),
+            "medium"
+        ),
         "the thread runs on the listed model at its default effort"
     );
     let frames = fixture.received();
@@ -1396,19 +1491,17 @@ async fn model_and_effort_switches_go_out_with_the_next_turn_and_are_recorded() 
     let mut client = fixture.client();
     let opened = open(&mut client, &fixture, None).await;
     let thread = opened.thread_id.0.clone();
-    let thinking = |level: &str| json!({"kind": "set_thinking", "level": level});
     let model = |id: &str| json!({"kind": "set_model", "provider": "codex", "model": id});
 
-    submit_op(&mut client, &thread, thinking("off")).await;
+    submit_op(&mut client, &thread, effort_op("off")).await;
     let refused = until_error(&mut client, "off").await;
     assert!(refused.contains("low, medium, high"), "{refused}");
-    submit_op(&mut client, &thread, thinking("xhigh")).await;
+    submit_op(&mut client, &thread, effort_op("xhigh")).await;
     until_error(&mut client, "xhigh").await;
     submit_op(&mut client, &thread, model("gpt-none")).await;
     until_error(&mut client, "gpt-none").await;
-    submit_op(&mut client, &thread, thinking("high")).await;
-    until_thinking(&mut client, ThinkingLevel::High).await;
-    // gpt-lite has no `high`, so the effort clamps to the nearest level it has, `medium`.
+    submit_op(&mut client, &thread, effort_op("high")).await;
+    until_effort(&mut client, "high").await;
     submit_op(&mut client, &thread, model("gpt-lite")).await;
     until_model(&mut client, "gpt-lite").await;
 
@@ -1416,8 +1509,8 @@ async fn model_and_effort_switches_go_out_with_the_next_turn_and_are_recorded() 
     until_turn_started(&mut client).await;
     submit_op(&mut client, &thread, model("gpt-fake")).await;
     until_model(&mut client, "gpt-fake").await;
-    submit_op(&mut client, &thread, thinking("medium")).await;
-    until_thinking(&mut client, ThinkingLevel::Medium).await;
+    submit_op(&mut client, &thread, effort_op("medium")).await;
+    until_effort(&mut client, "medium").await;
     submit(&mut client, &thread, "and then", "steer").await;
     client.until(is_completed).await;
     submit(&mut client, &thread, "two", "follow_up").await;
@@ -1435,7 +1528,7 @@ async fn model_and_effort_switches_go_out_with_the_next_turn_and_are_recorded() 
     assert_eq!(
         sent,
         [
-            (json!("gpt-lite"), json!("medium")),
+            (json!("gpt-lite"), json!("low")),
             (json!("gpt-fake"), json!("medium"))
         ]
     );
@@ -1450,15 +1543,12 @@ async fn model_and_effort_switches_go_out_with_the_next_turn_and_are_recorded() 
             json!({"provider": "codex", "model": "gpt-fake"})
         ]
     );
-    let levels: Vec<_> = entries(&opened.path, "thinking_change")
-        .iter()
-        .map(|entry| entry["level"].clone())
-        .collect();
+    let levels = recorded_efforts(&opened.path);
     assert_eq!(levels, [json!("high"), json!("medium")]);
 }
 
 #[tokio::test]
-async fn an_effort_the_new_model_lacks_is_clamped_for_the_next_turn_and_comes_back_later() {
+async fn an_unavailable_effort_uses_the_new_models_default_and_comes_back_later() {
     let fixture = Fixture::new();
     let mut steps = handshake(("untrusted", "read-only"));
     for (text, turn) in [("one", TURN), ("two", "turn-2")] {
@@ -1471,26 +1561,18 @@ async fn an_effort_the_new_model_lacks_is_clamped_for_the_next_turn_and_comes_ba
     let thread = opened.thread_id.0.clone();
     let model = |id: &str| json!({"kind": "set_model", "provider": "codex", "model": id});
 
-    submit_op(
-        &mut client,
-        &thread,
-        json!({"kind": "set_thinking", "level": "high"}),
-    )
-    .await;
-    until_thinking(&mut client, ThinkingLevel::High).await;
+    submit_op(&mut client, &thread, effort_op("high")).await;
+    until_effort(&mut client, "high").await;
     submit_op(&mut client, &thread, model("gpt-lite")).await;
     assert_eq!(
         until_model(&mut client, "gpt-lite").await,
-        ThinkingLevel::Medium,
-        "gpt-lite takes low and medium; medium is the nearest to high"
+        "low",
+        "gpt-lite declares low as its default"
     );
     submit(&mut client, &thread, "one", "follow_up").await;
     client.until(is_completed).await;
     submit_op(&mut client, &thread, model("gpt-fake")).await;
-    assert_eq!(
-        until_model(&mut client, "gpt-fake").await,
-        ThinkingLevel::High
-    );
+    assert_eq!(until_model(&mut client, "gpt-fake").await, "high");
     submit(&mut client, &thread, "two", "follow_up").await;
     client.until(is_completed).await;
 
@@ -1506,15 +1588,12 @@ async fn an_effort_the_new_model_lacks_is_clamped_for_the_next_turn_and_comes_ba
     assert_eq!(
         sent,
         [
-            (json!("gpt-lite"), json!("medium")),
+            (json!("gpt-lite"), json!("low")),
             (json!("gpt-fake"), json!("high"))
         ]
     );
-    let levels: Vec<_> = entries(&opened.path, "thinking_change")
-        .iter()
-        .map(|entry| entry["level"].clone())
-        .collect();
-    assert_eq!(levels, [json!("high")], "the clamp is not recorded");
+    let levels = recorded_efforts(&opened.path);
+    assert_eq!(levels, [json!("high")], "the model default is not recorded");
 }
 
 #[tokio::test]
@@ -1650,13 +1729,8 @@ async fn reopening_restores_the_recorded_model_on_resume_and_the_effort_on_the_n
         )
         .await;
         until_model(&mut client, "gpt-lite").await;
-        submit_op(
-            &mut client,
-            &thread,
-            json!({"kind": "set_thinking", "level": "medium"}),
-        )
-        .await;
-        until_thinking(&mut client, ThinkingLevel::Medium).await;
+        submit_op(&mut client, &thread, effort_op("medium")).await;
+        until_effort(&mut client, "medium").await;
         client
             .ok("session/close", json!({"thread_id": thread}))
             .await;
@@ -1671,10 +1745,10 @@ async fn reopening_restores_the_recorded_model_on_resume_and_the_effort_on_the_n
 
     let mut client = fixture.client();
     let reopened = snapshot(client.ok("session/open", json!({"path": path})).await);
-    let (model, thinking) = session_state(&reopened.events);
+    let (model, effort) = session_state(&reopened.events);
     assert_eq!(
-        (model.id.as_str(), thinking),
-        ("gpt-lite", ThinkingLevel::Medium),
+        (model.id.as_str(), effort),
+        ("gpt-lite", "medium"),
         "gpt-lite defaults to low; medium is the recorded effort"
     );
     submit(&mut client, &reopened.thread_id.0, "again", "follow_up").await;

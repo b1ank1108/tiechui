@@ -14,6 +14,7 @@ mod codex;
 pub mod fake;
 pub mod handoff;
 mod history;
+mod options;
 mod process;
 mod registry;
 mod rpc;
@@ -31,7 +32,7 @@ pub use claude::ClaudeDriver;
 pub use codex::CodexDriver;
 pub use history::{
     DERIVED_ENTRY, ITEM_ENTRY, THREAD_ENTRY, external_id, external_id_for, handoff_entry, item_id,
-    read_external_id_for, turns,
+    read_external_id_for, runtime_options_entry, turns,
 };
 pub use process::{DeltaCoalescer, Frame, FrameReader, MAX_FRAME, Process};
 pub use registry::{

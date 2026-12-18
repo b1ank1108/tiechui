@@ -5,9 +5,10 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use tiechui_protocol::{CommandInfo, CommandKind, InputContent, ModelInfo, ThinkingLevel};
+use tiechui_protocol::{
+    CommandInfo, CommandKind, InputContent, ModelInfo, RuntimeModelOptions, RuntimeOption,
+};
 
-use super::items;
 use super::wire;
 
 /// Kept across the processes of one session: each answers `initialize` with it again.
@@ -204,23 +205,33 @@ fn mentioned<'a>(text: &str, names: impl Iterator<Item = &'a str>) -> Option<&'a
         .max_by_key(|name| name.len())
 }
 
-/// `off` comes first although Claude reports `supportsThinkingOff: false` for every model: a zero
-/// thinking-token cap turns thinking off for any of them. Effort levels tiechui has no name for
-/// are left out.
 fn model_info(model: &wire::Model) -> ModelInfo {
-    let mut levels = vec![ThinkingLevel::Off];
-    levels.extend(
-        model
-            .supported_effort_levels
-            .iter()
-            .filter_map(|effort| items::effort_level(effort)),
-    );
+    let mut efforts: Vec<_> = model
+        .supported_effort_levels
+        .iter()
+        .filter(|id| model.supports_effort && !id.trim().is_empty())
+        .map(|id| RuntimeOption::new(id))
+        .collect();
+    // Claude 2.1.322 defaults to high. A zero token cap is reversible even on models
+    // that report supportsThinkingOff: false.
+    let default_effort = ["high", "medium", "low"]
+        .into_iter()
+        .find(|id| crate::options::listed(&efforts, id))
+        .map(str::to_owned);
+    if !efforts.is_empty() && !crate::options::listed(&efforts, "off") {
+        efforts.insert(0, RuntimeOption::new("off"));
+    }
     ModelInfo {
         provider: "claude".into(),
         id: model.value.clone(),
         context_window: 0,
         reasoning: model.supports_effort,
-        thinking_levels: levels,
+        thinking_levels: Vec::new(),
+        runtime_options: Some(Box::new(RuntimeModelOptions {
+            efforts,
+            default_effort,
+            ..RuntimeModelOptions::default()
+        })),
     }
 }
 
@@ -350,16 +361,15 @@ mod tests {
     }
 
     #[test]
-    fn effort_levels_map_by_name_after_off() {
+    fn listed_efforts_keep_unknown_values_after_the_off_control() {
         let model = wire::Model {
             value: "m".into(),
             supports_effort: true,
             supported_effort_levels: vec!["low".into(), "turbo".into(), "max".into()],
             ..wire::Model::default()
         };
-        assert_eq!(
-            model_info(&model).thinking_levels,
-            [ThinkingLevel::Off, ThinkingLevel::Low, ThinkingLevel::Max]
-        );
+        let options = model_info(&model).runtime_options.unwrap();
+        let values: Vec<_> = options.efforts.iter().map(|e| e.value.as_str()).collect();
+        assert_eq!(values, ["off", "low", "turbo", "max"]);
     }
 }

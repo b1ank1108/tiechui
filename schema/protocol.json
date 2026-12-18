@@ -1125,12 +1125,11 @@
           }
         },
         {
-          "description": "After the thread starts and whenever the model or thinking level changes.",
+          "description": "After the thread starts and whenever the model or its options change.",
           "type": "object",
           "required": [
             "kind",
             "model",
-            "thinking",
             "total"
           ],
           "properties": {
@@ -1154,8 +1153,25 @@
             "model": {
               "$ref": "#/definitions/ModelInfo"
             },
+            "runtime_options": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/RuntimeOptions"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "thinking": {
-              "$ref": "#/definitions/ThinkingLevel"
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/ThinkingLevel"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "total": {
               "description": "Cumulative usage for the thread, including inactive branches.",
@@ -1764,8 +1780,18 @@
         "reasoning": {
           "type": "boolean"
         },
+        "runtime_options": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuntimeModelOptions"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "thinking_levels": {
-          "description": "Levels the model accepts, `off` first.",
+          "description": "Native levels only, `off` first. Empty for external models.",
           "type": "array",
           "items": {
             "$ref": "#/definitions/ThinkingLevel"
@@ -2127,6 +2153,24 @@
             },
             "level": {
               "$ref": "#/definitions/ThinkingLevel"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "options"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "set_runtime_options"
+              ]
+            },
+            "options": {
+              "$ref": "#/definitions/RuntimeOptions"
             }
           }
         },
@@ -2645,6 +2689,81 @@
           ]
         }
       }
+    },
+    "RuntimeModelOptions": {
+      "description": "The two independent option lists for one model on the current runtime.",
+      "type": "object",
+      "required": [
+        "efforts",
+        "service_tiers"
+      ],
+      "properties": {
+        "default_effort": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "default_service_tier": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "efforts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/RuntimeOption"
+          }
+        },
+        "service_tiers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/RuntimeOption"
+          }
+        }
+      }
+    },
+    "RuntimeOption": {
+      "description": "One choice advertised for an external model. Only `value` goes back on the wire.",
+      "type": "object",
+      "required": [
+        "label",
+        "value"
+      ],
+      "properties": {
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "label": {
+          "type": "string"
+        },
+        "value": {
+          "type": "string"
+        }
+      }
+    },
+    "RuntimeOptions": {
+      "description": "Raw wire values. In a patch, omitted fields keep their previous selection.",
+      "type": "object",
+      "properties": {
+        "effort": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "service_tier": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
     },
     "Submission": {
       "type": "object",

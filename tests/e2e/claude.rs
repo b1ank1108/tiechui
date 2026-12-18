@@ -11,10 +11,10 @@ use std::time::Duration;
 
 use client::Client;
 use runtime_e2e::{
-    RuntimeFixture, RuntimeSpec, assert_script_followed, completed_status, emit, entries, errors,
-    event_errors, expect, init_git_repo_with_file, is_completed, known, listed, next_approval,
-    open, permission_mode_of, session_state, snapshot, submit, submit_op, until_error, until_model,
-    until_thinking, until_turn_started, user_message_item_id,
+    RuntimeFixture, RuntimeSpec, assert_script_followed, completed_status, effort_op, emit,
+    entries, errors, event_errors, expect, init_git_repo_with_file, is_completed, known, listed,
+    next_approval, open, permission_mode_of, recorded_efforts, session_state, snapshot, submit,
+    submit_op, until_effort, until_error, until_model, until_turn_started, user_message_item_id,
 };
 #[cfg(unix)]
 use runtime_e2e::{alive, gone_within, pid_in};
@@ -25,8 +25,8 @@ use support::fake_runtime::{
 use tiechui_protocol::app::{SessionEvent, Snapshot};
 use tiechui_protocol::{
     ApprovalRequest, CommandInfo, CommandKind, DerivedReason, DerivedTurnMarker, EventKind, Item,
-    KnownItem, ModelInfo, PERMISSION_MODE_EVENT, SubagentItem, SubagentState, SubagentStatus,
-    ThinkingLevel, TokenUsage, TurnId, TurnStatus,
+    KnownItem, ModelInfo, PERMISSION_MODE_EVENT, RuntimeModelOptions, RuntimeOption, SubagentItem,
+    SubagentState, SubagentStatus, TokenUsage, TurnId, TurnStatus,
 };
 
 const SESSION: &str = "fake-session";
@@ -44,10 +44,14 @@ const SPEC: RuntimeSpec = RuntimeSpec {
 };
 
 fn handshake() -> Vec<Value> {
+    initialize_with(json!({"commands": []}))
+}
+
+fn initialize_with(catalogue: Value) -> Vec<Value> {
     vec![
         expect(json!({"type": "control_request", "request": {"subtype": "initialize"}})),
         emit(json!({"type": "control_response", "response": {
-            "subtype": "success", "request_id": "$id", "response": {"commands": []}}})),
+            "subtype": "success", "request_id": "$id", "response": catalogue}})),
     ]
 }
 
@@ -285,10 +289,11 @@ async fn the_probe_runs_only_version_and_reports_the_version_and_path() {
     assert_eq!(claude["version"], "2.1.322");
     assert!(claude["path"].as_str().unwrap().ends_with(SPEC.bin_name));
     assert_eq!(claude["capabilities"]["steering"], "inject");
-    for gated in ["commands", "thinking", "model", "permissions"] {
+    for gated in ["commands", "runtime_options", "model", "permissions"] {
         assert_eq!(claude["capabilities"][gated], true, "{gated}");
     }
     for gated in [
+        "thinking",
         "branch",
         "fork",
         "rewind",
@@ -2010,7 +2015,8 @@ async fn closing_the_session_while_a_subagent_waits_withdraws_the_approval_and_l
 #[tokio::test]
 async fn a_new_session_launches_with_its_id_and_flags_and_saves_the_id_as_the_thread() {
     let fixture = Fixture::new();
-    let mut steps = handshake();
+    let mut steps = initialize_with(json!({"models": [listed_model("haiku", "haiku", &["high"])]}));
+    steps.extend(effort("high"));
     steps.push(user_message("go"));
     steps.extend(simple_turn("msg_1", "ok", usage_json(1, 1, 0, 0)));
     fixture.script(steps);
@@ -2020,7 +2026,7 @@ async fn a_new_session_launches_with_its_id_and_flags_and_saves_the_id_as_the_th
             .ok(
                 "session/open",
                 json!({"cwd": fixture.cwd, "runtime": "claude", "model": "haiku",
-                    "thinking": "high", "mode": "yolo"}),
+                    "runtime_options": {"effort": "high"}, "mode": "yolo"}),
             )
             .await,
     );
@@ -2041,7 +2047,9 @@ async fn a_new_session_launches_with_its_id_and_flags_and_saves_the_id_as_the_th
     );
     assert_eq!(arg_after(argv, "--thinking-display"), Some("summarized"));
     assert_eq!(arg_after(argv, "--model"), Some("haiku"));
-    assert_eq!(arg_after(argv, "--effort"), Some("high"));
+    assert_eq!(arg_after(argv, "--effort"), None);
+    assert_eq!(session_state(&opened.events).1, "high");
+    assert_script_followed(&fixture);
     assert!(!argv.iter().any(|arg| arg == "--resume"), "{argv:?}");
     let id = arg_after(argv, "--session-id").unwrap();
     assert_eq!(id.len(), 36, "{id}");
@@ -2049,7 +2057,7 @@ async fn a_new_session_launches_with_its_id_and_flags_and_saves_the_id_as_the_th
 }
 
 #[tokio::test]
-async fn permission_modes_and_thinking_levels_map_to_flags() {
+async fn permission_modes_use_flags_and_efforts_are_checked_after_initialize() {
     for (mode, expected) in [
         (None, "manual"),
         (Some("rules"), "manual"),
@@ -2069,25 +2077,37 @@ async fn permission_modes_and_thinking_levels_map_to_flags() {
         assert_eq!(arg_after(&launches[0], "--effort"), None);
         assert_eq!(arg_after(&launches[0], "--model"), None);
     }
-    for (level, effort) in [
-        ("minimal", "low"),
-        ("low", "low"),
-        ("medium", "medium"),
-        ("xhigh", "xhigh"),
-        ("max", "max"),
-    ] {
+    for level in ["low", "medium", "xhigh", "max"] {
         let fixture = Fixture::new();
-        fixture.script(handshake());
+        let mut steps = listing_handshake();
+        steps.extend(effort(level));
+        fixture.script(steps);
         let mut client = fixture.client();
-        client
-            .ok(
-                "session/open",
-                json!({"cwd": fixture.cwd, "runtime": "claude", "thinking": level}),
-            )
-            .await;
-        let launches = fixture.launches();
-        assert_eq!(arg_after(&launches[0], "--effort"), Some(effort), "{level}");
+        let opened = open_with(
+            &mut client,
+            &fixture,
+            json!({"runtime_options": {"effort": level}}),
+        )
+        .await;
+        assert_eq!(session_state(&opened.events).1, level);
+        assert_eq!(arg_after(&fixture.launches()[0], "--effort"), None);
+        assert_script_followed(&fixture);
     }
+    let fixture = Fixture::new();
+    fixture.script(handshake());
+    let mut client = fixture.client();
+    let error = client
+        .call(
+            "session/open",
+            json!({
+                "cwd": fixture.cwd, "runtime": "claude", "runtime_options": {"effort": "minimal"}
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(error["message"].as_str().unwrap().contains("minimal"));
+    assert_eq!(arg_after(&fixture.launches()[0], "--effort"), None);
+    assert_script_followed(&fixture);
 }
 
 /// `--thinking disabled` cannot be undone during the session, a zero thinking-token cap can:
@@ -2095,7 +2115,7 @@ async fn permission_modes_and_thinking_levels_map_to_flags() {
 #[tokio::test]
 async fn thinking_off_is_a_thinking_token_cap_sent_after_initialize_not_a_flag() {
     let fixture = Fixture::new();
-    let mut steps = handshake();
+    let mut steps = listing_handshake();
     steps.extend(answered(json!({"subtype": "set_max_thinking_tokens",
         "max_thinking_tokens": 0})));
     steps.push(user_message("go"));
@@ -2106,7 +2126,7 @@ async fn thinking_off_is_a_thinking_token_cap_sent_after_initialize_not_a_flag()
         client
             .ok(
                 "session/open",
-                json!({"cwd": fixture.cwd, "runtime": "claude", "thinking": "off"}),
+                json!({"cwd": fixture.cwd, "runtime": "claude", "runtime_options": {"effort": "off"}}),
             )
             .await,
     );
@@ -2967,11 +2987,7 @@ fn catalogue() -> Value {
 }
 
 fn listing_handshake() -> Vec<Value> {
-    vec![
-        expect(json!({"type": "control_request", "request": {"subtype": "initialize"}})),
-        emit(json!({"type": "control_response", "response": {
-            "subtype": "success", "request_id": "$id", "response": catalogue()}})),
-    ]
+    initialize_with(catalogue())
 }
 
 /// `fix` is a project skill, `review` a user skill (`HOME` is the fixture's root); `deploy` is a
@@ -2993,13 +3009,21 @@ fn write_skill_dirs(fixture: &Fixture) {
     std::fs::write(commands.join("deploy.md"), "Ship it.\n").unwrap();
 }
 
-fn claude_model(id: &str, levels: &[ThinkingLevel]) -> ModelInfo {
+fn claude_model(id: &str, efforts: &[&str], default: &str) -> ModelInfo {
     ModelInfo {
         provider: "claude".into(),
         id: id.into(),
         context_window: 0,
         reasoning: true,
-        thinking_levels: levels.to_vec(),
+        runtime_options: Some(Box::new(RuntimeModelOptions {
+            efforts: efforts
+                .iter()
+                .map(|value| RuntimeOption::new(value))
+                .collect(),
+            default_effort: Some(default.to_owned()),
+            ..RuntimeModelOptions::default()
+        })),
+        thinking_levels: Vec::new(),
     }
 }
 
@@ -3014,10 +3038,6 @@ fn menu_entry(name: &str, description: &str, hint: Option<&str>, kind: CommandKi
 
 fn set_model_op(model: &str) -> Value {
     json!({"kind": "set_model", "provider": "claude", "model": model})
-}
-
-fn set_thinking_op(level: &str) -> Value {
-    json!({"kind": "set_thinking", "level": level})
 }
 
 fn run_command_op(name: &str, arguments: &str) -> Value {
@@ -3046,7 +3066,6 @@ async fn open_with(client: &mut Client, fixture: &Fixture, extra: Value) -> Snap
 #[tokio::test]
 async fn the_catalogue_and_the_menu_are_listed_with_skills_told_apart_and_kept_current() {
     use CommandKind::{Command, Skill};
-    use ThinkingLevel::{High, Low, Max, Medium, Off, Xhigh};
     let fixture = Fixture::new();
     write_skill_dirs(&fixture);
     let mut steps = listing_handshake();
@@ -3069,10 +3088,17 @@ async fn the_catalogue_and_the_menu_are_listed_with_skills_told_apart_and_kept_c
     let mut client = fixture.client();
     let opened = open(&mut client, &fixture, None).await;
     let (models, commands) = listed(&mut client, &opened).await;
-    let default = claude_model("default", &[Off, Low, Medium, High, Xhigh, Max]);
+    let default = claude_model(
+        "default",
+        &["off", "low", "medium", "high", "xhigh", "max"],
+        "high",
+    );
     assert_eq!(
         models,
-        [default.clone(), claude_model("lite", &[Off, Low, Medium])]
+        [
+            default.clone(),
+            claude_model("lite", &["off", "low", "medium", "turbo"], "medium")
+        ]
     );
     let fix = menu_entry("fix", "fix things (project)", Some("<bug>"), Skill);
     assert_eq!(
@@ -3087,7 +3113,7 @@ async fn the_catalogue_and_the_menu_are_listed_with_skills_told_apart_and_kept_c
     );
     assert_eq!(
         session_state(&opened.events),
-        (default, High),
+        (default, "high"),
         "Claude's default model at the effort it runs without one"
     );
 
@@ -3138,7 +3164,6 @@ async fn a_model_switch_is_a_set_model_request_recorded_in_the_session_and_refus
         control_failed("API error: 503 · model not changed", "check_failed"),
     ]);
     steps.extend(set_model("lite", "claude-lite-5"));
-    // The session shows high clamped to lite's levels, so Claude is told to run medium.
     steps.extend(effort("medium"));
     steps.push(user_message("go"));
     steps.extend(simple_turn("msg_1", "ok", usage_json(1, 1, 0, 0)));
@@ -3161,10 +3186,7 @@ async fn a_model_switch_is_a_set_model_request_recorded_in_the_session_and_refus
     submit_op(&mut client, &thread, set_model_op("odd")).await;
     until_error(&mut client, "API error: 503 · model not changed").await;
     submit_op(&mut client, &thread, set_model_op("lite")).await;
-    assert_eq!(
-        until_model(&mut client, "lite").await,
-        ThinkingLevel::Medium
-    );
+    assert_eq!(until_model(&mut client, "lite").await, "medium");
     submit(&mut client, &thread, "go", "follow_up").await;
     client.until(is_completed).await;
 
@@ -3174,13 +3196,14 @@ async fn a_model_switch_is_a_set_model_request_recorded_in_the_session_and_refus
         .map(|entry| entry["model"].clone())
         .collect();
     assert_eq!(models, [json!({"provider": "claude", "model": "lite"})]);
-    assert!(entries(&opened.path, "thinking_change").is_empty());
+    assert!(recorded_efforts(&opened.path).is_empty());
 }
 
 #[tokio::test]
 async fn effort_and_thinking_switches_are_control_requests_that_apply_from_the_next_turn() {
     let fixture = Fixture::new();
     let mut steps = listing_handshake();
+    steps.extend(effort("low"));
     steps.extend([
         user_message("one"),
         system("init", json!({})),
@@ -3201,43 +3224,49 @@ async fn effort_and_thinking_switches_are_control_requests_that_apply_from_the_n
     steps.extend(simple_turn("msg_3", "three", usage_json(1, 1, 0, 0)));
     fixture.script(steps);
     let mut client = fixture.client();
-    let opened = open_with(&mut client, &fixture, json!({"thinking": "low"})).await;
-    assert_eq!(session_state(&opened.events).1, ThinkingLevel::Low);
-    assert_eq!(arg_after(&fixture.launches()[0], "--effort"), Some("low"));
+    let opened = open_with(
+        &mut client,
+        &fixture,
+        json!({"runtime_options": {"effort": "low"}}),
+    )
+    .await;
+    assert_eq!(session_state(&opened.events).1, "low");
+    assert_eq!(arg_after(&fixture.launches()[0], "--effort"), None);
     let thread = opened.thread_id.0.clone();
 
     submit(&mut client, &thread, "one", "follow_up").await;
     until_turn_started(&mut client).await;
-    submit_op(&mut client, &thread, set_thinking_op("high")).await;
-    until_thinking(&mut client, ThinkingLevel::High).await;
-    submit_op(&mut client, &thread, set_thinking_op("minimal")).await;
+    submit_op(&mut client, &thread, effort_op("high")).await;
+    until_effort(&mut client, "high").await;
+    submit_op(&mut client, &thread, effort_op("minimal")).await;
     let refused = until_error(&mut client, "minimal").await;
     assert!(
         refused.contains("low, medium, high, xhigh, max"),
         "{refused}"
     );
     client.until(is_completed).await;
-    submit_op(&mut client, &thread, set_thinking_op("off")).await;
-    until_thinking(&mut client, ThinkingLevel::Off).await;
+    submit_op(&mut client, &thread, effort_op("off")).await;
+    until_effort(&mut client, "off").await;
     submit(&mut client, &thread, "two", "follow_up").await;
     client.until(is_completed).await;
-    submit_op(&mut client, &thread, set_thinking_op("medium")).await;
-    until_thinking(&mut client, ThinkingLevel::Medium).await;
+    submit_op(&mut client, &thread, effort_op("medium")).await;
+    until_effort(&mut client, "medium").await;
     submit(&mut client, &thread, "three", "follow_up").await;
     client.until(is_completed).await;
 
     assert_script_followed(&fixture);
-    let levels: Vec<_> = entries(&opened.path, "thinking_change")
-        .iter()
-        .map(|entry| entry["level"].clone())
-        .collect();
-    assert_eq!(levels, [json!("high"), Value::Null, json!("medium")]);
+    let levels = recorded_efforts(&opened.path);
+    assert_eq!(
+        levels,
+        [json!("low"), json!("high"), json!("off"), json!("medium")]
+    );
 }
 
 #[tokio::test]
-async fn a_model_without_the_requested_effort_runs_the_nearest_one_and_the_request_comes_back() {
+async fn a_model_without_the_requested_effort_uses_its_default_and_the_request_comes_back() {
     let fixture = Fixture::new();
     let mut steps = listing_handshake();
+    steps.extend(effort("low"));
     steps.extend(effort("high"));
     steps.extend(set_model("lite", "claude-lite-5"));
     steps.extend(effort("medium"));
@@ -3247,21 +3276,20 @@ async fn a_model_without_the_requested_effort_runs_the_nearest_one_and_the_reque
     steps.extend(simple_turn("msg_1", "ok", usage_json(1, 1, 0, 0)));
     fixture.script(steps);
     let mut client = fixture.client();
-    let opened = open_with(&mut client, &fixture, json!({"thinking": "low"})).await;
+    let opened = open_with(
+        &mut client,
+        &fixture,
+        json!({"runtime_options": {"effort": "low"}}),
+    )
+    .await;
     let thread = opened.thread_id.0.clone();
 
-    submit_op(&mut client, &thread, set_thinking_op("high")).await;
-    until_thinking(&mut client, ThinkingLevel::High).await;
+    submit_op(&mut client, &thread, effort_op("high")).await;
+    until_effort(&mut client, "high").await;
     submit_op(&mut client, &thread, set_model_op("lite")).await;
-    assert_eq!(
-        until_model(&mut client, "lite").await,
-        ThinkingLevel::Medium
-    );
+    assert_eq!(until_model(&mut client, "lite").await, "medium");
     submit_op(&mut client, &thread, set_model_op("default")).await;
-    assert_eq!(
-        until_model(&mut client, "default").await,
-        ThinkingLevel::High
-    );
+    assert_eq!(until_model(&mut client, "default").await, "high");
     submit(&mut client, &thread, "go", "follow_up").await;
     client.until(is_completed).await;
     assert_script_followed(&fixture);
@@ -3275,21 +3303,66 @@ fn switched_to(mode: &'static str) -> impl Fn(&EventKind) -> bool {
 }
 
 #[tokio::test]
+async fn a_restart_without_a_catalogue_drops_the_old_choices_and_selection() {
+    let fixture = Fixture::new();
+    let mut steps = listing_handshake();
+    steps.extend(effort("low"));
+    fixture.script_for_launch(0, steps);
+    fixture.script_for_launch(1, handshake());
+    let mut client = fixture.client();
+    let opened = open_with(
+        &mut client,
+        &fixture,
+        json!({"runtime_options": {"effort": "low"}}),
+    )
+    .await;
+    let thread = opened.thread_id.0;
+    submit_op(&mut client, &thread, run_command_op("permissions", "auto")).await;
+    client.until(switched_to("auto")).await;
+    client
+        .until(|kind| matches!(kind, EventKind::ModelsUpdated { models } if models.is_empty()))
+        .await;
+    let current = snapshot(
+        client
+            .ok("session/snapshot", json!({"thread_id": thread}))
+            .await,
+    );
+    assert_eq!(json!(current.runtime_options), json!({}));
+    let model = current
+        .events
+        .iter()
+        .find_map(|ev| match &ev.event {
+            EventKind::SessionUpdated { model, .. } => Some(model),
+            _ => None,
+        })
+        .unwrap();
+    assert!(model.runtime_options.as_ref().unwrap().efforts.is_empty());
+    assert_script_followed(&fixture);
+}
+
+#[tokio::test]
 async fn an_idle_permission_switch_restarts_claude_on_the_same_session_with_its_model_and_effort() {
     let fixture = Fixture::new();
     let mut steps = listing_handshake();
+    steps.extend(effort("medium"));
     steps.extend(set_model("lite", "claude-lite-5"));
     steps.push(user_message("one"));
     steps.extend(simple_turn("msg_1", "one", usage_json(2, 7, 100, 50)));
     fixture.script_for_launch(0, steps);
     let mut steps = listing_handshake();
+    steps.extend(effort("medium"));
     steps.push(message_start("msg_1"));
     steps.extend(message_end("msg_1", usage_json(2, 7, 100, 50), "end_turn"));
     steps.push(user_message("two"));
     steps.extend(simple_turn("msg_2", "two", usage_json(1, 3, 200, 0)));
     fixture.script_for_launch(1, steps);
     let mut client = fixture.client();
-    let opened = open_with(&mut client, &fixture, json!({"thinking": "medium"})).await;
+    let opened = open_with(
+        &mut client,
+        &fixture,
+        json!({"runtime_options": {"effort": "medium"}}),
+    )
+    .await;
     let thread = opened.thread_id.0.clone();
 
     submit_op(&mut client, &thread, set_model_op("lite")).await;
@@ -3310,7 +3383,7 @@ async fn an_idle_permission_switch_restarts_claude_on_the_same_session_with_its_
     assert_eq!(arg_after(argv, "--resume"), Some(id));
     assert!(!argv.iter().any(|arg| arg == "--session-id"), "{argv:?}");
     assert_eq!(arg_after(argv, "--model"), Some("lite"));
-    assert_eq!(arg_after(argv, "--effort"), Some("medium"));
+    assert_eq!(arg_after(argv, "--effort"), None);
     assert_eq!(saved_claude_session_id(&opened.path), id);
     let used = usages(&events);
     assert_eq!(used.len(), 1, "msg_1 was already counted: {used:?}");
@@ -3495,6 +3568,7 @@ async fn the_last_skill_mentioned_opens_the_message_and_commands_run_as_prompts(
 async fn reopening_and_a_restart_after_an_error_keep_the_switched_model_and_thinking() {
     let fixture = Fixture::new();
     let mut steps = listing_handshake();
+    steps.extend(effort("low"));
     steps.extend(set_model("lite", "claude-lite-5"));
     steps.extend(thinking_cap(json!(0)));
     steps.push(user_message("one"));
@@ -3517,12 +3591,17 @@ async fn reopening_and_a_restart_after_an_error_keep_the_switched_model_and_thin
 
     let path = {
         let mut client = fixture.client();
-        let opened = open_with(&mut client, &fixture, json!({"thinking": "low"})).await;
+        let opened = open_with(
+            &mut client,
+            &fixture,
+            json!({"runtime_options": {"effort": "low"}}),
+        )
+        .await;
         let thread = opened.thread_id.0.clone();
         submit_op(&mut client, &thread, set_model_op("lite")).await;
         until_model(&mut client, "lite").await;
-        submit_op(&mut client, &thread, set_thinking_op("off")).await;
-        until_thinking(&mut client, ThinkingLevel::Off).await;
+        submit_op(&mut client, &thread, effort_op("off")).await;
+        until_effort(&mut client, "off").await;
         submit(&mut client, &thread, "one", "follow_up").await;
         client.until(is_completed).await;
         client
@@ -3532,8 +3611,8 @@ async fn reopening_and_a_restart_after_an_error_keep_the_switched_model_and_thin
     };
     let mut client = fixture.client();
     let reopened = snapshot(client.ok("session/open", json!({"path": path})).await);
-    let (model, thinking) = session_state(&reopened.events);
-    assert_eq!((model.id.as_str(), thinking), ("lite", ThinkingLevel::Off));
+    let (model, effort) = session_state(&reopened.events);
+    assert_eq!((model.id.as_str(), effort), ("lite", "off"));
     let thread = reopened.thread_id.0.clone();
     submit(&mut client, &thread, "two", "follow_up").await;
     let events = client.until(is_completed).await;

@@ -144,6 +144,7 @@ impl ReplayBuffer {
 struct TrackedSubmission {
     seen: u32,
     rebuilt: bool,
+    error: Option<String>,
 }
 
 pub(super) struct Projection {
@@ -316,8 +317,8 @@ impl Projection {
         tracked.seen >= emitted || (tracked.rebuilt && self.core.watermark() >= target)
     }
 
-    pub(super) fn untrack_submission(&mut self, id: &SubmissionId) {
-        self.tracked_submissions.remove(id);
+    pub(super) fn untrack_submission(&mut self, id: &SubmissionId) -> Option<String> {
+        self.tracked_submissions.remove(id)?.error
     }
 
     pub(super) fn pending_approval_turn(
@@ -332,6 +333,9 @@ impl Projection {
             && let Some(tracked) = self.tracked_submissions.get_mut(sub_id)
         {
             tracked.seen += 1;
+            if let EventKind::Error { message } = &event.event {
+                tracked.error = Some(message.clone());
+            }
         }
     }
 
@@ -390,6 +394,10 @@ impl Projection {
     /// Events that rebuild the current state, in an order a client can apply.
     pub fn snapshot(&self) -> Vec<Event> {
         self.core.snapshot()
+    }
+
+    pub fn runtime_options(&self) -> Option<&tiechui_protocol::RuntimeOptions> {
+        self.core.runtime_options()
     }
 
     pub fn snapshot_with_options(&self, opts: SnapshotOptions) -> Vec<Event> {
@@ -811,9 +819,11 @@ mod tests {
                 id: "model".into(),
                 context_window: 200000,
                 reasoning: false,
+                runtime_options: None,
                 thinking_levels: vec![ThinkingLevel::Off],
             },
-            thinking: ThinkingLevel::Off,
+            thinking: Some(ThinkingLevel::Off),
+            runtime_options: None,
             context: None,
             total: TokenUsage::default(),
         }));
@@ -983,6 +993,7 @@ mod tests {
                 id: "main".into(),
                 context_window: 128000,
                 reasoning: false,
+                runtime_options: None,
                 thinking_levels: vec![ThinkingLevel::Off],
             },
             thinking: ThinkingLevel::Off,
@@ -1156,6 +1167,7 @@ mod tests {
             id: "model".into(),
             context_window: 200000,
             reasoning: false,
+            runtime_options: None,
             thinking_levels: vec![ThinkingLevel::Off],
         };
 
@@ -1170,7 +1182,8 @@ mod tests {
         }));
         p.apply(&event(EventKind::SessionUpdated {
             model: model.clone(),
-            thinking: ThinkingLevel::Off,
+            thinking: Some(ThinkingLevel::Off),
+            runtime_options: None,
             context: None,
             total: TokenUsage::default(),
         }));
@@ -1315,6 +1328,7 @@ mod tests {
             id: "model".into(),
             context_window: 200000,
             reasoning: false,
+            runtime_options: None,
             thinking_levels: vec![ThinkingLevel::Off],
         };
 
@@ -1329,7 +1343,8 @@ mod tests {
         }));
         p.apply(&event(EventKind::SessionUpdated {
             model: model.clone(),
-            thinking: ThinkingLevel::Off,
+            thinking: Some(ThinkingLevel::Off),
+            runtime_options: None,
             context: None,
             total: TokenUsage::default(),
         }));
@@ -1356,7 +1371,8 @@ mod tests {
         }));
         p.apply(&event(EventKind::SessionUpdated {
             model,
-            thinking: ThinkingLevel::Off,
+            thinking: Some(ThinkingLevel::Off),
+            runtime_options: None,
             context: None,
             total: usage(150),
         }));
