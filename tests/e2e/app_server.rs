@@ -3194,9 +3194,45 @@ mod parity {
     }
 
     #[cfg(all(unix, feature = "workspace"))]
+    async fn github_chat(
+        fixture: &Fixture,
+        path: &str,
+        responses: Vec<ResponseTemplate>,
+    ) -> (MockServer, Client, Snapshot) {
+        let mock = MockServer::start().await;
+        let request_count = responses.len() as u64;
+        Mock::given(method("POST"))
+            .respond_with(ScriptedSse {
+                step: AtomicUsize::new(0),
+                responses,
+            })
+            .expect(request_count)
+            .mount(&mock)
+            .await;
+        let providers = fixture.home.join("providers.toml");
+        let content = std::fs::read_to_string(&providers).unwrap();
+        std::fs::write(
+            providers,
+            content.replace(&fixture.server.uri(), &mock.uri()),
+        )
+        .unwrap();
+        let mut client = fixture.client_with_env(&[("PATH", path)]).await;
+        let opened = snapshot(
+            client
+                .ok("session/open", json!({"cwd":fixture.cwd,"mode":"yolo"}))
+                .await,
+        );
+        (mock, client, opened)
+    }
+
+    #[cfg(all(unix, feature = "workspace"))]
+    fn is_pr(event: &EventKind) -> bool {
+        matches!(event, EventKind::Extension { name, .. } if name == "tiechui.github.pull_request")
+    }
+
+    #[cfg(all(unix, feature = "workspace"))]
     #[tokio::test]
-    async fn github_native_creation_uses_the_persisted_turn_and_does_not_follow_a_fork_or_manual_shell()
-     {
+    async fn github_native_creation_survives_reopen_and_excludes_forks_and_manual_shells() {
         let fixture = Fixture::new().await;
         let path = crate::support::github_path(
             fixture.root.path(),
@@ -3211,31 +3247,19 @@ esac
 "#,
         );
         let gh = fixture.root.path().join("bin/gh");
-        let mock = MockServer::start().await;
-        Mock::given(method("POST"))
-            .respond_with(ScriptedSse {
-                step: AtomicUsize::new(0),
-                responses: vec![
-                    sse_tool("native_call", "bash", json!({"command":format!("env GH_PAGER=cat '{}' pr create --title native", gh.display())}), 100, 5, 0),
-                    sse_text("done", 200, 6, 0),
-                ],
-            })
-            .expect(2)
-            .mount(&mock)
-            .await;
-        let providers = fixture.home.join("providers.toml");
-        let contents = std::fs::read_to_string(&providers).unwrap();
-        std::fs::write(
-            providers,
-            contents.replace(&fixture.server.uri(), &mock.uri()),
-        )
-        .unwrap();
-        let mut client = fixture.client_with_env(&[("PATH", &path)]).await;
-        let opened = snapshot(
-            client
-                .ok("session/open", json!({"cwd":fixture.cwd,"mode":"yolo"}))
-                .await,
+        let command = format!(
+            "env GH_PAGER=cat '{}' pr create --title native",
+            gh.display()
         );
+        let (_mock, mut client, opened) = github_chat(
+            &fixture,
+            &path,
+            vec![
+                sse_tool("native_call", "bash", json!({"command":command}), 100, 5, 0),
+                sse_text("done", 200, 6, 0),
+            ],
+        )
+        .await;
         let thread = opened.thread_id;
         client
             .ok(
@@ -3259,7 +3283,6 @@ esac
         };
         assert_eq!(turn.status, TurnStatus::Completed);
         let anchor = turn.items.first().unwrap().id().unwrap();
-        let is_pr = |event: &EventKind| matches!(event, EventKind::Extension { name, .. } if name == "tiechui.github.pull_request");
         let seen = tokio::time::timeout(std::time::Duration::from_secs(5), client.until(is_pr))
             .await
             .expect("native bash activity not published");
@@ -3290,6 +3313,68 @@ esac
         assert_eq!(data["pr"]["info"]["title"], "Native");
         let calls = std::fs::read_to_string(fixture.root.path().join("gh-queries")).unwrap();
         assert!(!calls.contains("pr view 55"), "{calls}");
+    }
+
+    #[cfg(all(unix, feature = "workspace"))]
+    #[tokio::test]
+    async fn github_retry_without_a_new_user_item_recovers_the_pr_on_its_own_turn() {
+        let fixture = Fixture::new().await;
+        let path = crate::support::github_path(
+            fixture.root.path(),
+            r#"
+case "$*" in
+  'pr create --fill') echo 'https://github.com/acme/native/pull/24' ;;
+  'pr view 24 --repo acme/native '*)
+    echo '{"number":24,"title":"On retry","url":"https://github.com/acme/native/pull/24","headRefOid":"2424242424242424242424242424242424242424","headRefName":"topic","additions":20,"deletions":3}' ;;
+  *) exit 1 ;;
+esac
+"#,
+        );
+        let script = format!(
+            "{} pr create --fill",
+            fixture.root.path().join("bin/gh").display()
+        );
+        std::fs::write(
+            fixture.home.join("config.toml"),
+            "model = \"fixture/model\"\n[retry]\nenabled = false\n",
+        )
+        .unwrap();
+        let (_mock, mut client, opened) = github_chat(
+            &fixture,
+            &path,
+            vec![
+                http_error("temporary outage"),
+                sse_tool("retry_pr", "bash", json!({"command":script}), 100, 5, 0),
+                sse_text("done", 200, 5, 0),
+            ],
+        )
+        .await;
+        let id = &opened.thread_id;
+        client.ok("session/submit",json!({"thread_id":id,"op":{"kind":"user_input","delivery":"follow_up","content":[{"kind":"text","text":"open"}]}})).await;
+        client.until(|e| matches!(e,EventKind::TurnCompleted { turn } if turn.status == TurnStatus::Failed)).await;
+        client
+            .ok(
+                "session/submit",
+                json!({"thread_id":id,"op":{"kind":"retry"}}),
+            )
+            .await;
+        client.until(is_pr).await;
+        client.ok("session/close", json!({"thread_id":id})).await;
+        let reopened = snapshot(client.ok("session/open", json!({"path":opened.path})).await);
+        let EventKind::ThreadStarted { thread, .. } = &reopened.events[0].event else {
+            unreachable!()
+        };
+        assert_eq!(thread.turns.len(), 2);
+        let pr = reopened
+            .events
+            .iter()
+            .find(|e| is_pr(&e.event))
+            .expect("retry lost its PR on reopen");
+        let EventKind::Extension { data, .. } = &pr.event else {
+            unreachable!()
+        };
+        assert_eq!(data["turn_id"], thread.turns[1].id.0);
+        assert_eq!(data["pr"]["number"], 24);
     }
 
     fn http_error(message: &str) -> ResponseTemplate {

@@ -98,7 +98,18 @@ impl Commands {
                 self.creates.push(create_repo(args)?);
                 Some(())
             }
-            ("git", args) if is_push(args) => {
+            ("git", args) => self.git(args),
+            _ => None,
+        }
+    }
+
+    fn git(&mut self, mut args: &[&str]) -> Option<()> {
+        while let ["-C" | "-c", _, tail @ ..] = args {
+            args = tail;
+        }
+        match args {
+            ["add" | "commit", ..] => Some(()),
+            ["push", flags @ ..] if !flags.iter().any(|flag| excludes_push(unquote(flag))) => {
                 self.push = true;
                 Some(())
             }
@@ -107,18 +118,9 @@ impl Commands {
     }
 }
 
-fn is_push(mut args: &[&str]) -> bool {
-    while let ["-C" | "-c", _, tail @ ..] = args {
-        args = tail;
-    }
-    let ["push", flags @ ..] = args else {
-        return false;
-    };
-    !flags.iter().any(|flag| {
-        let flag = unquote(flag);
-        matches!(flag, "--dry-run" | "--delete" | "--tags")
-            || (flag.starts_with('-') && !flag.starts_with("--") && flag.contains(['n', 'd']))
-    })
+fn excludes_push(flag: &str) -> bool {
+    matches!(flag, "--dry-run" | "--delete" | "--tags")
+        || (flag.starts_with('-') && !flag.starts_with("--") && flag.contains(['n', 'd']))
 }
 
 fn invocation<'a>(mut words: &'a [&'a str]) -> Option<(&'a str, &'a [&'a str])> {
@@ -171,6 +173,7 @@ fn pushed_refs(output: &str) -> Vec<Change> {
             repo = [
                 "https://github.com/",
                 "git@github.com:",
+                "github.com:",
                 "ssh://git@github.com/",
             ]
             .into_iter()

@@ -15,6 +15,10 @@ runtime. See the [root README](../../README.md) for configuration and usage.
 分支和提交的既有 PR。服务将活动随 `session/event` 发给客户端，重开时按原
 工具调用恢复，不把它们发给模型。
 
+服务只查询这些 PR 对应提交的 GitHub Actions 运行。已完成的运行通过
+`tiechui.github.ci_result` 报告通过、失败或取消。每个运行的每次尝试只
+记录一次。重开会话时恢复原提交和结果，补查断开期间的重跑。
+
 ## Windows MSVC stack
 
 `build.rs` reserves 8 MiB for each CLI binary's main-thread stack with

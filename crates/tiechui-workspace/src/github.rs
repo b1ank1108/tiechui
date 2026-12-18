@@ -13,7 +13,9 @@ use tokio::process::Command;
 use crate::git;
 
 mod evidence;
+mod runs;
 pub use evidence::{Change, changes};
+pub use runs::{CompletedRun, Head, RunBatch};
 
 const PR_FIELDS: &str = "number,title,additions,deletions,url,headRefOid,headRefName";
 
@@ -82,13 +84,21 @@ struct PullRequestResponse {
     is_cross_repository: Option<bool>,
 }
 
+#[derive(Deserialize)]
+struct Commit {
+    sha: String,
+}
+
+fn valid_sha(sha: &str) -> bool {
+    sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 impl PullRequestResponse {
     fn info(self, id: &PullRequestId) -> Result<PullRequestInfo, GitHubUnavailable> {
         if self.number != id.number
             || PullRequestId::from_url(&self.url).as_ref() != Some(id)
             || self.title.trim().is_empty()
-            || self.head_ref_oid.len() != 40
-            || !self.head_ref_oid.bytes().all(|b| b.is_ascii_hexdigit())
+            || !valid_sha(&self.head_ref_oid)
         {
             return Err(GitHubUnavailable::InvalidResponse);
         }
@@ -158,9 +168,8 @@ impl GitHub {
                 let mut matching = prs.into_iter().filter(|pr| {
                     pr.head_ref_name.as_ref() == Some(branch)
                         && pr.is_cross_repository == Some(false)
-                        && pr.head_ref_oid.starts_with(sha)
                 });
-                let Some(pr) = matching.next() else {
+                let Some(mut pr) = matching.next() else {
                     return Ok(None);
                 };
                 if matching.next().is_some() {
@@ -168,12 +177,56 @@ impl GitHub {
                 }
                 let id = PullRequestId::new(repo, pr.number)
                     .ok_or(GitHubUnavailable::InvalidResponse)?;
+                if !pr.head_ref_oid.starts_with(sha) {
+                    let Some(earlier) = self.earlier_commit(&id, branch, sha).await? else {
+                        return Ok(None);
+                    };
+                    pr.head_ref_oid = earlier;
+                    pr.additions = None;
+                    pr.deletions = None;
+                }
                 Ok(Some(id.details(pr.info(&id)?)))
             }
         }
     }
 
+    async fn earlier_commit(
+        &self,
+        id: &PullRequestId,
+        branch: &str,
+        prefix: &str,
+    ) -> Result<Option<String>, GitHubUnavailable> {
+        let sha = if valid_sha(prefix) {
+            prefix.to_owned()
+        } else {
+            let path = format!("repos/{}/commits/{prefix}", id.repo);
+            let commit: Commit = self
+                .query(&["api", "--method", "GET", &path, "--jq", "{sha: .sha}"])
+                .await?;
+            if !valid_sha(&commit.sha) || !commit.sha.starts_with(prefix) {
+                return Err(GitHubUnavailable::InvalidResponse);
+            }
+            commit.sha
+        };
+        let path = format!("repos/{}/commits/{sha}/pulls", id.repo);
+        let prs: Vec<serde_json::Value> = self.query(&["api", "--method", "GET", &path]).await?;
+        let linked = prs.iter().any(|pr| {
+            pr["number"] == id.number
+                && pr["state"] == "open"
+                && pr["head"]["ref"] == branch
+                && pr["base"]["repo"]["full_name"]
+                    .as_str()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(&id.repo))
+        });
+        Ok(linked.then_some(sha))
+    }
+
     async fn query<T: DeserializeOwned>(&self, args: &[&str]) -> Result<T, GitHubUnavailable> {
+        static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+        let _slot = SLOTS
+            .acquire()
+            .await
+            .map_err(|_| GitHubUnavailable::Unknown)?;
         let mut command = Command::from(git::command("gh", &self.root, args, &self.env));
         command
             .env("GH_HOST", "github.com")
