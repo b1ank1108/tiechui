@@ -193,6 +193,50 @@ pub fn is_completed(kind: &EventKind) -> bool {
     matches!(kind, EventKind::TurnCompleted { .. })
 }
 
+#[cfg(unix)]
+pub async fn assert_batch_unconfirmed_after_disconnect(fixture: &RuntimeFixture) {
+    let mut client = fixture.client();
+    let opened = open(&mut client, fixture, None).await;
+    let thread = &opened.thread_id.0;
+    submit(&mut client, thread, "start", "follow_up").await;
+    client.until(is_completed).await;
+    submit_op(
+        &mut client,
+        thread,
+        json!({"kind":"set_queue_paused","paused":true}),
+    )
+    .await;
+    for text in ["A", "B"] {
+        submit(&mut client, thread, text, "follow_up").await;
+    }
+    let mut queued = follow_ups(&mut client, 2).await;
+    let send = json!({"thread_id":thread,"op":{"kind":"send_all_queued","message_id":queued[0].message_id}});
+    client.ok("session/submit", send.clone()).await;
+    let lost = client.until(is_completed).await;
+    assert_eq!(completed_status(&lost), TurnStatus::Failed);
+    assert!(
+        !known(&lost)
+            .iter()
+            .any(|item| matches!(item, KnownItem::UserMessage { .. })),
+        "enqueueing a frame on the writer is not a delivery receipt"
+    );
+    let view = snapshot(client.ok("session/open", json!({"path":opened.path})).await);
+    for input in &mut queued {
+        input.state = tiechui_protocol::QueuedInputState::Sending;
+    }
+    assert!(
+        view.events.iter().any(|e| matches!(&e.event,
+            EventKind::QueueUpdated { follow_up, paused:true, .. } if follow_up == &queued)),
+        "a lost connection must not offer a retry before reconciliation"
+    );
+    assert_eq!(
+        client.call("session/submit", send).await.unwrap_err()["data"]["kind"],
+        "in_flight"
+    );
+    assert!(client.finish().await.success());
+    assert_script_followed(fixture);
+}
+
 pub fn completed_status(events: &[SessionEvent]) -> TurnStatus {
     match &events.last().unwrap().event.event {
         EventKind::TurnCompleted { turn } => turn.status,

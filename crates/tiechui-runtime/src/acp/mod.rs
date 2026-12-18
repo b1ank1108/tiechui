@@ -784,9 +784,9 @@ impl Backend for AcpBackend {
             .await;
         if let Err(error) = result {
             run.shared.clear_prompt_if(rpc_id);
-            return Err(error);
+            return Ok(TurnStart::Unconfirmed(error));
         }
-        Ok(TurnStart::Started)
+        Ok(TurnStart::Pending(rpc_id as u64))
     }
 
     fn check_steering(&self, _: SteeringMode) -> Result<(), QueueError> {
@@ -809,8 +809,10 @@ impl Backend for AcpBackend {
             .write_request(rpc_id, "session/prompt", params)
             .await
         {
-            run.shared.take_steer(rpc_id);
-            return Err(error);
+            return Ok(Steered::Unconfirmed {
+                id: rpc_id as u64,
+                reason: error,
+            });
         }
         Ok(Steered::Pending(rpc_id as u64))
     }

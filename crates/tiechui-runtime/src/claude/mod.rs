@@ -26,7 +26,7 @@ use crate::backend::{
 use crate::process::{self, Process, StderrTail, overridable, seconds};
 use crate::registry::{Driver, Launch, Probe, probe_at_least, resolve_in_path};
 use catalogue::SharedCatalogue;
-use run::{Handshake, Shared, SupervisorCommand, Writer};
+use run::{Handshake, Shared, SupervisorCommand, UserWrite, Writer};
 use translate::{CountedMessageIds, Translator};
 
 /// The oldest Claude Code the driver supports: 2.1.322, the only version its frames were
@@ -343,7 +343,7 @@ impl ClaudeBackend {
             ));
         };
         let (shared, commands, answered) = Shared::new("tiechui-init".into());
-        let (writer, write_task) = Writer::spawn(stdin, shared.clone());
+        let (writer, write_task) = Writer::spawn(stdin, shared.clone(), events.clone());
         let tail = StderrTail::default();
         let (frames, inbound) = mpsc::channel(256);
         let translator = Translator::new(
@@ -630,9 +630,13 @@ impl ClaudeBackend {
             .ok_or_else(|| "claude is not running".into())
     }
 
-    fn next_request_id(&mut self) -> String {
+    fn next_id(&mut self) -> u64 {
         self.requests += 1;
-        format!("tiechui-{}", self.requests)
+        self.requests
+    }
+
+    fn next_request_id(&mut self) -> String {
+        format!("tiechui-{}", self.next_id())
     }
 }
 
@@ -691,22 +695,29 @@ impl Backend for ClaudeBackend {
             );
         }
         let input = dispatched.as_slice();
+        let id = self.next_id();
         let run = self.running()?;
         let shared = &run.shared;
         shared.interrupt_sent.store(false, Ordering::SeqCst);
         shared.turn_active.store(true, Ordering::SeqCst);
         let first_message = !shared.user_message_sent.swap(true, Ordering::SeqCst);
-        let sent = run.writer.send(&wire::user_message(input));
+        let mut starting = shared.starting();
+        *starting = Some(id);
+        let sent = run
+            .writer
+            .enqueue(&wire::user_message(input), Some(UserWrite::Start(id)));
         if sent.is_err() {
+            *starting = None;
             shared.turn_active.store(false, Ordering::SeqCst);
             shared
                 .user_message_sent
                 .store(!first_message, Ordering::SeqCst);
         }
-        sent.map(|()| TurnStart::Started)
+        sent.map(|()| TurnStart::Pending(id))
     }
 
     async fn steer(&mut self, input: &[InputContent]) -> Result<Steered, String> {
+        let id = self.next_id();
         let Ok(run) = self.running() else {
             return Ok(Steered::Rejected("claude is not running".into()));
         };
@@ -716,10 +727,12 @@ impl Backend for ClaudeBackend {
         let input = self.catalogue.lock().dispatch(input);
         let mut message = wire::user_message(&input);
         message["priority"] = json!("next");
-        Ok(match run.writer.send(&message) {
-            Ok(()) => Steered::Accepted,
-            Err(error) => Steered::Rejected(error),
-        })
+        Ok(
+            match run.writer.enqueue(&message, Some(UserWrite::Steer(id))) {
+                Ok(()) => Steered::Pending(id),
+                Err(error) => Steered::Rejected(error),
+            },
+        )
     }
 
     fn has_background_work(&self) -> bool {

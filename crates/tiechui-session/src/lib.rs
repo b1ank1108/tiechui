@@ -385,6 +385,16 @@ impl SessionStore {
 
     pub fn append(
         &mut self,
+        kind: EntryKind,
+        cancel: &CancellationToken,
+    ) -> Result<&Entry, SessionError> {
+        self.append_with_id(storage::new_id(), kind, cancel)
+    }
+
+    /// Commit an entry whose ID was allocated with `new_id` before its turn snapshot.
+    pub fn append_with_id(
+        &mut self,
+        id: String,
         mut kind: EntryKind,
         cancel: &CancellationToken,
     ) -> Result<&Entry, SessionError> {
@@ -397,7 +407,7 @@ impl SessionStore {
                 .find(|message| message.role == Role::System);
         }
         let entry = Entry {
-            id: storage::new_id(),
+            id,
             parent_id: self.leaf.clone(),
             timestamp: storage::now_ms(),
             kind,

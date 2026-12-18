@@ -324,6 +324,10 @@ pub enum Op {
     SendQueuedNow {
         message_id: MessageId,
     },
+    /// Send the consecutive follow-ups matching the observed head's target as one input.
+    SendAllQueued {
+        message_id: MessageId,
+    },
     /// Steer only if the observed turn and the head of the queue are still current.
     SteerQueuedHead {
         turn_id: TurnId,
@@ -468,12 +472,16 @@ impl std::fmt::Display for QueueError {
 }
 
 /// A user input waiting in the steering or follow-up queue.
+/// A confirmed rejection sets `failure` until the user retries the message.
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct QueuedInput {
     pub message_id: MessageId,
     pub submission_id: SubmissionId,
     pub state: QueuedInputState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub failure: Option<String>,
     pub target: QueueTarget,
     pub content: Vec<InputContent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

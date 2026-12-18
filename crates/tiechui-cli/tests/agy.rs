@@ -227,6 +227,105 @@ async fn send_now_uses_a_concurrent_agy_prompt_without_settling_the_root_or_appr
 }
 
 #[tokio::test]
+async fn agy_only_requeues_a_batch_refused_before_execution() {
+    let fixture = AgyFixture::new();
+    fixture.write_scenario(&json!({"turns":[
+        {"stopReason":"refusal"},
+        {"steps":[{"notify":{"params":{"update":{"sessionUpdate":"agent_message_chunk",
+            "content":{"type":"text","text":"already executing"}}}}}],"stopReason":"refusal"}
+    ]}));
+    let mut client = fixture.client();
+    let opened = snapshot(
+        client
+            .ok("session/open", json!({"cwd":fixture.cwd,"runtime":"agy"}))
+            .await,
+    );
+    let thread = &opened.thread_id.0;
+    client
+        .ok(
+            "session/submit",
+            json!({"thread_id":thread,"op":{"kind":"set_queue_paused","paused":true}}),
+        )
+        .await;
+    for text in ["A", "B"] {
+        submit_text(&mut client, thread, text).await;
+    }
+    let events = client
+        .until(|e| matches!(e, EventKind::QueueUpdated {follow_up, ..} if follow_up.len() == 2))
+        .await;
+    let EventKind::QueueUpdated {
+        follow_up: queued, ..
+    } = &events.last().unwrap().event.event
+    else {
+        unreachable!()
+    };
+    let send = json!({"thread_id":thread,"op":{"kind":"send_all_queued","message_id":queued[0].message_id}});
+    for executed in [false, true] {
+        client.ok("session/submit", send.clone()).await;
+        let events = client
+            .until(|e| matches!(e, EventKind::TurnCompleted { .. }))
+            .await;
+        let EventKind::TurnCompleted { turn } = &events.last().unwrap().event.event else {
+            unreachable!()
+        };
+        assert_eq!(turn.status, TurnStatus::Failed);
+        let receipts: Vec<_> = turn
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Known(KnownItem::UserMessage {
+                    message_id: Some(id),
+                    ..
+                }) => Some(id),
+                _ => None,
+            })
+            .collect();
+        let view = snapshot(
+            client
+                .ok("session/snapshot", json!({"thread_id":thread}))
+                .await,
+        );
+        let remaining = view
+            .events
+            .iter()
+            .find_map(|e| match &e.event {
+                EventKind::QueueUpdated {
+                    follow_up,
+                    paused: true,
+                    ..
+                } => Some(follow_up),
+                _ => None,
+            })
+            .unwrap();
+        if executed {
+            assert_eq!(receipts, [&queued[0].message_id, &queued[1].message_id]);
+            assert!(
+                remaining.is_empty(),
+                "input that reached execution cannot be retried"
+            );
+        } else {
+            assert!(
+                receipts.is_empty(),
+                "writing session/prompt is not an execution receipt"
+            );
+            let mut expected = queued.clone();
+            for input in &mut expected {
+                input.failure = Some("The agent refused the request".into());
+            }
+            assert_eq!(remaining, &expected);
+        }
+    }
+    let requests = agy_prompts_and_cancels(&fixture);
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests[0]["params"]["prompt"],
+        json!([{"type":"text","text":"A"},{"type":"text","text":"B"}])
+    );
+    assert_eq!(requests[1]["params"], requests[0]["params"]);
+    assert!(client.finish().await.success());
+}
+
+#[tokio::test]
 async fn a_rejected_concurrent_agy_prompt_keeps_the_message_in_place() {
     let fixture = AgyFixture::new();
     fixture.write_scenario(&json!({
@@ -238,9 +337,10 @@ async fn a_rejected_concurrent_agy_prompt_keeps_the_message_in_place() {
         ]
     }));
     let mut client = fixture.client();
-    let (thread, turn, queued) = queued_agy_turn(&fixture, &mut client).await;
+    let (thread, turn, mut queued) = queued_agy_turn(&fixture, &mut client).await;
     let send = send_now(&thread, &queued[1]);
-    for _ in 0..2 {
+    for reason in ["The agent refused the request", "prompt rejected"] {
+        queued[1].failure = Some(reason.into());
         client.ok("session/submit", send.clone()).await;
         let events = client
             .until(|e| matches!(e, EventKind::QueueUpdated { steering, .. } if steering.is_empty()))

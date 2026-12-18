@@ -41,7 +41,17 @@ fn replay_custom(
 ) -> bool {
     match kind {
         RETRY | TURN_RETRY => turns.push(new_turn(entry, TurnStatus::Interrupted, Vec::new())),
-        END | TURN_END => settle(turns, usage, data, entry.timestamp),
+        END | TURN_END => {
+            if let (Some(id), Some(start)) =
+                (data["turn"].as_str(), data["empty_started_at"].as_u64())
+            {
+                let mut turn = new_turn(entry, TurnStatus::Interrupted, Vec::new());
+                turn.id = TurnId(id.to_owned());
+                turn.started_at = start;
+                turns.push(turn);
+            }
+            settle(turns, usage, data, entry.timestamp);
+        }
         _ => return false,
     }
     true
@@ -171,11 +181,15 @@ fn append_steer(
     let Some(turn) = turns.last_mut().filter(|turn| anchor == Some(&turn.id.0)) else {
         return false;
     };
-    turn.items.push(Item::Known(queue::replay_user(
-        ItemId(entry.id.clone()),
-        &message.content,
-        Some(details),
-    )));
+    turn.items.extend(
+        queue::replay_users(
+            queue::UserItemIds::Entry(&entry.id),
+            &message.content,
+            Some(details),
+        )
+        .into_iter()
+        .map(Item::Known),
+    );
     turn.ended_at = Some(entry.timestamp);
     true
 }

@@ -17,6 +17,7 @@ use std::rc::Rc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tiechui_core::queue::{UserItemIds, replay_users};
 use tiechui_model::{Content, Message, Role, Usage};
 use tiechui_protocol::{
     BackgroundNotification, DEFAULT_RUNTIME, DerivedReason, DerivedTurnMarker, HANDOFF_KIND, Item,
@@ -55,6 +56,8 @@ struct TurnEndData {
     turn: TurnId,
     status: TurnStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    empty_started_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     model: Option<String>,
@@ -92,12 +95,14 @@ pub fn turn_end_entry(
     status: TurnStatus,
     error: Option<&str>,
     model: Option<&str>,
+    empty_started_at: Option<u64>,
 ) -> EntryKind {
     EntryKind::Custom {
         kind: TURN_END_ENTRY.into(),
         data: serde_json::to_value(TurnEndData {
             turn: turn.clone(),
             status,
+            empty_started_at,
             error: turn_error(status, error),
             model: model.filter(|m| !m.is_empty()).map(str::to_owned),
         })
@@ -444,10 +449,6 @@ pub fn marker_id(turn_entry: &str) -> ItemId {
     ItemId(format!("{turn_entry}-derived"))
 }
 
-pub fn user_item_id(entry: &str) -> ItemId {
-    ItemId(format!("{entry}-0"))
-}
-
 fn thread_tracks_turn_end(data: &Value) -> bool {
     serde_json::from_value::<ThreadData>(data.clone()).is_ok_and(|thread| thread.tracks_turn_end)
 }
@@ -690,6 +691,12 @@ impl TurnBuilder {
             return;
         };
         self.tracks_turn_end = true;
+        if let Some(start) = end.empty_started_at {
+            self.turns.push(BuiltTurn {
+                turn: new_turn(&end.turn.0, start, Vec::new()),
+                fallback_model: self.active_model.clone(),
+            });
+        }
         let Some(pos) = self
             .turns
             .iter()
@@ -798,11 +805,11 @@ fn push_message(
     }
     let mut items = Vec::new();
     if message.role == Role::User {
-        items.push(Item::Known(tiechui_core::queue::replay_user(
-            user_item_id(&entry.id),
-            &message.content,
-            details,
-        )));
+        items.extend(
+            replay_users(UserItemIds::Indexed(&entry.id), &message.content, details)
+                .into_iter()
+                .map(Item::Known),
+        );
     } else {
         for (index, content) in message.content.iter().enumerate() {
             let id = ItemId(format!("{}-{index}", entry.id));
@@ -899,7 +906,7 @@ pub(crate) fn sample_user(text: &str, delivery: tiechui_protocol::InputDelivery)
             thinking: None,
         },
     );
-    tiechui_core::queue::user_entry(&input, delivery, None)
+    tiechui_core::queue::user_entry(&input.into(), delivery, None)
 }
 
 #[cfg(test)]
@@ -1079,6 +1086,7 @@ mod tests {
             TurnStatus::Failed,
             Some("boom"),
             Some("m1"),
+            None,
         ) else {
             panic!("expected custom turn_end entry");
         };
@@ -1088,9 +1096,13 @@ mod tests {
             json!({ "turn": "t1", "status": "failed", "error": "boom", "model": "m1" })
         );
 
-        let EntryKind::Custom { data, .. } =
-            turn_end_entry(&TurnId("t2".into()), TurnStatus::Failed, Some(""), Some(""))
-        else {
+        let EntryKind::Custom { data, .. } = turn_end_entry(
+            &TurnId("t2".into()),
+            TurnStatus::Failed,
+            Some(""),
+            Some(""),
+            None,
+        ) else {
             panic!("expected custom turn_end entry");
         };
         assert_eq!(data, json!({ "turn": "t2", "status": "failed" }));
@@ -1099,6 +1111,7 @@ mod tests {
             &TurnId("t3".into()),
             TurnStatus::Interrupted,
             Some("ignored"),
+            None,
             None,
         ) else {
             panic!("expected custom turn_end entry");

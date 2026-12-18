@@ -162,6 +162,7 @@ fn queued(id: &str, text: &str) -> QueuedInput {
     QueuedInput {
         message_id: MessageId(format!("q-{id}")),
         state: QueuedInputState::Queued,
+        failure: None,
         target: QueueTarget {
             runtime: DEFAULT_RUNTIME.into(),
             provider: "fixture".into(),

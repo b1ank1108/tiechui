@@ -1,6 +1,7 @@
 //! The session actor owns both pending inputs and their move receipts.
 
-use std::collections::{HashMap, VecDeque};
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use serde_json::Value;
 use tiechui_model::{Content, Message, Role};
@@ -15,11 +16,72 @@ pub enum UserAnchor<'a> {
     LateSteer(&'a TurnId),
 }
 
+pub enum UserItemIds<'a> {
+    Entry(&'a str),
+    Indexed(&'a str),
+}
+
+impl UserItemIds<'_> {
+    fn at(&self, index: usize) -> ItemId {
+        match self {
+            Self::Entry(entry) if index == 0 => ItemId((*entry).to_owned()),
+            Self::Entry(entry) | Self::Indexed(entry) => ItemId(format!("{entry}-{index}")),
+        }
+    }
+}
+
+pub struct InputBatch(Vec<QueuedInput>);
+
+impl From<QueuedInput> for InputBatch {
+    fn from(input: QueuedInput) -> Self {
+        Self(vec![input])
+    }
+}
+
+impl InputBatch {
+    pub fn first(&self) -> &QueuedInput {
+        &self.0[0]
+    }
+
+    pub fn inputs(&self) -> &[QueuedInput] {
+        &self.0
+    }
+
+    fn ids(&self) -> HashSet<&MessageId> {
+        self.0.iter().map(|input| &input.message_id).collect()
+    }
+
+    pub fn content(&self) -> Cow<'_, [InputContent]> {
+        if let [single] = self.0.as_slice() {
+            return Cow::Borrowed(&single.content);
+        }
+        Cow::Owned(
+            self.0
+                .iter()
+                .flat_map(|input| input.content.iter().cloned())
+                .collect(),
+        )
+    }
+
+    pub fn items(&self, ids: UserItemIds<'_>) -> impl Iterator<Item = KnownItem> {
+        self.0
+            .iter()
+            .enumerate()
+            .map(move |(index, input)| KnownItem::UserMessage {
+                id: ids.at(index),
+                message_id: Some(input.message_id.clone()),
+                client_id: input.client_id.clone(),
+                content: input.content.clone(),
+            })
+    }
+}
+
 pub fn user_entry(
-    input: &QueuedInput,
+    batch: &InputBatch,
     delivery: InputDelivery,
     anchor: Option<UserAnchor<'_>>,
 ) -> EntryKind {
+    let input = batch.first();
     let mut details = serde_json::Map::new();
     details.insert("message_id".into(), input.message_id.0.clone().into());
     if let Some(anchor) = anchor {
@@ -35,24 +97,33 @@ pub fn user_entry(
     if let Some(client_id) = &input.client_id {
         details.insert("client_id".into(), client_id.clone().into());
     }
+    let mut content = Vec::new();
+    let mut followers = Vec::new();
+    for (index, input) in batch.inputs().iter().enumerate() {
+        if index > 0 {
+            followers.push(serde_json::json!({
+                "start": content.len(), "message_id": input.message_id, "client_id": input.client_id
+            }));
+        }
+        content.extend(input.content.iter().filter_map(|part| match part {
+            InputContent::Text { text } => Some(Content::Text {
+                text: text.clone(),
+                opaque: None,
+            }),
+            InputContent::Image { mime_type, data } => Some(Content::Image {
+                mime_type: mime_type.clone(),
+                data: data.clone(),
+            }),
+            InputContent::ImageRef { .. } => None,
+        }));
+    }
+    if !followers.is_empty() {
+        details.insert("queue.followers".into(), Value::Array(followers));
+    }
     EntryKind::Message {
         message: Message {
             role: Role::User,
-            content: input
-                .content
-                .iter()
-                .filter_map(|part| match part {
-                    InputContent::Text { text } => Some(Content::Text {
-                        text: text.clone(),
-                        opaque: None,
-                    }),
-                    InputContent::Image { mime_type, data } => Some(Content::Image {
-                        mime_type: mime_type.clone(),
-                        data: data.clone(),
-                    }),
-                    InputContent::ImageRef { .. } => None,
-                })
-                .collect(),
+            content,
             opaque: None,
         },
         usage: None,
@@ -84,16 +155,43 @@ pub fn replay_late_steer<'a>(
         return false;
     };
     if let Some(turn) = turns.rev().find(|turn| turn.id.0 == anchor) {
-        turn.items.push(Item::Known(replay_user(
-            ItemId(format!("{}-0", entry.id)),
-            content,
-            Some(details),
-        )));
+        turn.items.extend(
+            replay_users(UserItemIds::Indexed(&entry.id), content, Some(details))
+                .into_iter()
+                .map(Item::Known),
+        );
     }
     true
 }
 
-pub fn replay_user(id: ItemId, content: &[Content], details: Option<&Value>) -> KnownItem {
+pub fn replay_users(
+    ids: UserItemIds<'_>,
+    content: &[Content],
+    details: Option<&Value>,
+) -> Vec<KnownItem> {
+    let mut items = Vec::new();
+    let mut start = 0;
+    let mut current = details;
+    for next in details
+        .and_then(|d| d["queue.followers"].as_array())
+        .into_iter()
+        .flatten()
+    {
+        let Some(end) = next["start"].as_u64().and_then(|n| usize::try_from(n).ok()) else {
+            continue;
+        };
+        let Some(parts) = content.get(start..end) else {
+            continue;
+        };
+        items.push(replay_user(ids.at(items.len()), parts, current));
+        current = Some(next);
+        start = end;
+    }
+    items.push(replay_user(ids.at(items.len()), &content[start..], current));
+    items
+}
+
+fn replay_user(id: ItemId, content: &[Content], details: Option<&Value>) -> KnownItem {
     KnownItem::UserMessage {
         id,
         message_id: details
@@ -119,6 +217,7 @@ pub fn queued_input(
         content,
         target,
         state: QueuedInputState::Queued,
+        failure: None,
     }
 }
 
@@ -140,6 +239,26 @@ fn edited_text(original: &str, body: &str) -> String {
 struct Entry {
     input: QueuedInput,
     delivery: InputDelivery,
+    dispatch: Dispatch,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Dispatch {
+    Waiting,
+    Reserved(usize),
+    ConsumedSteer,
+    InFlight,
+}
+
+impl Entry {
+    fn snapshot(&self) -> QueuedInput {
+        let mut input = self.input.clone();
+        if self.dispatch != Dispatch::Waiting {
+            input.state = QueuedInputState::Sending;
+            input.failure = None;
+        }
+        input
+    }
 }
 
 #[derive(Default)]
@@ -153,7 +272,7 @@ pub enum QueueChange {
     Updated,
     Unchanged,
     Retracted(Vec<QueuedInput>),
-    SendNow(MessageId),
+    SendNow { message_id: MessageId, count: usize },
 }
 
 impl InputQueue {
@@ -169,9 +288,12 @@ impl InputQueue {
         let mut steering = Vec::new();
         let mut follow_up = Vec::new();
         for entry in &self.entries {
+            if entry.dispatch == Dispatch::ConsumedSteer {
+                continue;
+            }
             match entry.delivery {
-                InputDelivery::Steer => steering.push(entry.input.clone()),
-                InputDelivery::FollowUp => follow_up.push(entry.input.clone()),
+                InputDelivery::Steer => steering.push(entry.snapshot()),
+                InputDelivery::FollowUp => follow_up.push(entry.snapshot()),
             }
         }
         EventKind::QueueUpdated {
@@ -182,7 +304,11 @@ impl InputQueue {
     }
 
     pub fn push(&mut self, input: QueuedInput, delivery: InputDelivery) {
-        let entry = Entry { input, delivery };
+        let entry = Entry {
+            input,
+            delivery,
+            dispatch: Dispatch::Waiting,
+        };
         if delivery == InputDelivery::Steer {
             let pos = self
                 .entries
@@ -199,7 +325,7 @@ impl InputQueue {
 
     fn queued_index(&self, id: &MessageId, missing: QueueError) -> Result<usize, QueueError> {
         let index = self.index(id).ok_or(missing)?;
-        if self.entries[index].input.state == QueuedInputState::Sending {
+        if self.entries[index].dispatch != Dispatch::Waiting {
             return Err(QueueError::InFlight);
         }
         Ok(index)
@@ -237,7 +363,11 @@ impl InputQueue {
                     QueueChange::Updated
                 })
             }
-            Op::SendQueuedNow { message_id } => Ok(QueueChange::SendNow(message_id.clone())),
+            Op::SendQueuedNow { message_id } => Ok(QueueChange::SendNow {
+                message_id: message_id.clone(),
+                count: 1,
+            }),
+            Op::SendAllQueued { message_id } => self.send_head(message_id, true),
             Op::SteerQueuedHead {
                 turn_id,
                 message_id,
@@ -245,7 +375,7 @@ impl InputQueue {
                 if active_turn != Some(turn_id) {
                     Err(QueueError::CannotSteer)
                 } else {
-                    self.steer_head(message_id)
+                    self.send_head(message_id, false)
                 }
             }
             Op::Retract { message_ids } => Ok(QueueChange::Retracted(self.retract(message_ids))),
@@ -253,12 +383,36 @@ impl InputQueue {
         })
     }
 
-    fn steer_head(&self, id: &MessageId) -> Result<QueueChange, QueueError> {
+    fn send_head(&self, id: &MessageId, all: bool) -> Result<QueueChange, QueueError> {
         let index = self.queued_index(id, QueueError::MessageNotFound)?;
-        if index != 0 || self.entries[index].delivery != InputDelivery::FollowUp {
+        let head = &self.entries[index];
+        if head.delivery != InputDelivery::FollowUp
+            || (!all && index != 0)
+            || self
+                .entries
+                .range(..index)
+                .any(|e| e.delivery == InputDelivery::FollowUp)
+        {
             return Err(QueueError::NotQueueHead);
         }
-        Ok(QueueChange::SendNow(id.clone()))
+        let mut count = 1;
+        if all {
+            for entry in self.entries.range(index + 1..) {
+                if entry.delivery != InputDelivery::FollowUp
+                    || entry.input.target != head.input.target
+                {
+                    break;
+                }
+                if entry.dispatch != Dispatch::Waiting {
+                    return Err(QueueError::InFlight);
+                }
+                count += 1;
+            }
+        }
+        Ok(QueueChange::SendNow {
+            message_id: id.clone(),
+            count,
+        })
     }
 
     fn move_input(
@@ -328,8 +482,7 @@ impl InputQueue {
             self.entries.retain(|entry| {
                 if entry.delivery != delivery
                     || !ids.contains(&entry.input.message_id)
-                    || (delivery == InputDelivery::FollowUp
-                        && entry.input.state == QueuedInputState::Sending)
+                    || entry.dispatch != Dispatch::Waiting
                 {
                     return true;
                 }
@@ -340,36 +493,59 @@ impl InputQueue {
         inputs
     }
 
-    pub fn remove(&mut self, id: &MessageId) -> Option<QueuedInput> {
-        let index = self.index(id)?;
-        self.entries.remove(index).map(|entry| entry.input)
+    pub fn accept(&mut self, batch: &InputBatch) -> bool {
+        let ids = batch.ids();
+        let mut changed = false;
+        self.entries.retain(|entry| {
+            let accepted = ids.contains(&entry.input.message_id);
+            changed |= accepted && entry.dispatch != Dispatch::ConsumedSteer;
+            !accepted
+        });
+        changed
     }
 
     pub fn drain(&mut self) -> Vec<QueuedInput> {
-        self.entries.drain(..).map(|entry| entry.input).collect()
+        let mut inputs = Vec::new();
+        self.entries.retain(|entry| {
+            if entry.dispatch == Dispatch::InFlight {
+                return true;
+            }
+            inputs.push(entry.input.clone());
+            false
+        });
+        inputs
     }
 
-    pub fn set_steering(&mut self, id: &MessageId, sending: bool) {
-        let index = self.index(id).expect("pending steering input");
-        let entry = &mut self.entries[index];
-        (entry.delivery, entry.input.state) = if sending {
-            (InputDelivery::Steer, QueuedInputState::Sending)
-        } else {
-            (InputDelivery::FollowUp, QueuedInputState::Queued)
-        };
+    pub fn release(&mut self, batch: &InputBatch, failure: Option<&str>) -> bool {
+        let ids = batch.ids();
+        let mut changed = false;
+        for entry in self
+            .entries
+            .iter_mut()
+            .filter(|e| ids.contains(&e.input.message_id))
+        {
+            entry.dispatch = Dispatch::Waiting;
+            entry.input.failure = failure.map(str::to_owned);
+            entry.delivery = InputDelivery::FollowUp;
+            changed = true;
+        }
+        changed
     }
 
-    pub fn reserve(&mut self, id: &MessageId) {
+    pub fn reserve(&mut self, id: &MessageId, count: usize) {
         let index = self.index(id).expect("validated queued input");
-        self.entries[index].input.state = QueuedInputState::Sending;
+        for (i, entry) in self.entries.range_mut(index..index + count).enumerate() {
+            entry.dispatch = Dispatch::Reserved(count - i);
+        }
     }
 
     pub fn release_reservations_except(&mut self, target: Option<&QueueTarget>) -> bool {
         let mut changed = false;
         for entry in &mut self.entries {
-            if entry.input.state == QueuedInputState::Sending && Some(&entry.input.target) != target
+            if matches!(entry.dispatch, Dispatch::Reserved(_))
+                && Some(&entry.input.target) != target
             {
-                entry.input.state = QueuedInputState::Queued;
+                entry.dispatch = Dispatch::Waiting;
                 changed = true;
             }
         }
@@ -380,37 +556,73 @@ impl InputQueue {
         if let Some(index) = self
             .entries
             .iter()
-            .position(|e| e.input.state == QueuedInputState::Sending)
+            .position(|e| matches!(e.dispatch, Dispatch::Reserved(_)))
         {
             return (self.entries[index].input.target == *target).then_some(index);
         }
-        let first = self.entries.front()?;
+        let (index, first) = self.entries.iter().enumerate().find(|(_, entry)| {
+            entry.dispatch == Dispatch::Waiting && entry.input.failure.is_none()
+        })?;
         (!self.paused
             && (!steering_only || first.delivery == InputDelivery::Steer)
             && first.input.target == *target)
-            .then_some(0)
+            .then_some(index)
     }
 
-    pub fn ready(&self, target: &QueueTarget) -> Option<&QueuedInput> {
-        let index = self.ready_index(target, false)?;
-        Some(&self.entries[index].input)
+    pub fn ready(&self, target: &QueueTarget) -> bool {
+        self.ready_index(target, false).is_some()
     }
 
     pub(crate) fn steering_ready(&self, target: &QueueTarget) -> bool {
         self.ready_index(target, true).is_some()
     }
 
-    pub(crate) fn take_steering(&mut self, target: &QueueTarget) -> Option<QueuedInput> {
-        let index = self.ready_index(target, true)?;
-        self.entries.remove(index).map(|entry| entry.input)
+    pub(crate) fn take_native(
+        &mut self,
+        target: &QueueTarget,
+        delivery: InputDelivery,
+    ) -> Option<InputBatch> {
+        let index = self.ready_index(target, delivery == InputDelivery::Steer)?;
+        let dispatch = match self.entries[index].delivery {
+            InputDelivery::Steer => Dispatch::ConsumedSteer,
+            InputDelivery::FollowUp => Dispatch::InFlight,
+        };
+        if delivery == InputDelivery::FollowUp {
+            for entry in &mut self.entries {
+                entry.delivery = InputDelivery::FollowUp;
+            }
+        }
+        Some(self.begin(index, dispatch))
     }
 
-    pub(crate) fn take_next(&mut self, target: &QueueTarget) -> Option<QueuedInput> {
+    pub fn start_next(&mut self, target: &QueueTarget) -> Option<InputBatch> {
         let index = self.ready_index(target, false)?;
-        let next = self.entries.remove(index)?;
-        for entry in &mut self.entries {
-            entry.delivery = InputDelivery::FollowUp;
+        Some(self.begin(index, Dispatch::InFlight))
+    }
+
+    fn begin(&mut self, index: usize, dispatch: Dispatch) -> InputBatch {
+        let count = match self.entries[index].dispatch {
+            Dispatch::Reserved(count) => count,
+            Dispatch::Waiting => 1,
+            _ => unreachable!("only ready inputs can start"),
+        };
+        let inputs = self
+            .entries
+            .range_mut(index..index + count)
+            .map(|entry| {
+                entry.dispatch = dispatch;
+                entry.input.clone()
+            })
+            .collect();
+        InputBatch(inputs)
+    }
+
+    pub fn begin_steer(&mut self, id: &MessageId, count: usize) -> InputBatch {
+        let index = self.index(id).expect("validated steering input");
+        self.reserve(id, count);
+        for entry in self.entries.range_mut(index..index + count) {
+            entry.delivery = InputDelivery::Steer;
         }
-        Some(next.input)
+        self.begin(index, Dispatch::InFlight)
     }
 }

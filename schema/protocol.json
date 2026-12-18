@@ -2333,6 +2333,25 @@
           }
         },
         {
+          "description": "Send the consecutive follow-ups matching the observed head's target as one input.",
+          "type": "object",
+          "required": [
+            "kind",
+            "message_id"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "send_all_queued"
+              ]
+            },
+            "message_id": {
+              "type": "string"
+            }
+          }
+        },
+        {
           "description": "Steer only if the observed turn and the head of the queue are still current.",
           "type": "object",
           "required": [
@@ -2795,7 +2814,7 @@
       }
     },
     "QueuedInput": {
-      "description": "A user input waiting in the steering or follow-up queue.",
+      "description": "A user input waiting in the steering or follow-up queue. A confirmed rejection sets `failure` until the user retries the message.",
       "type": "object",
       "required": [
         "content",
@@ -2816,6 +2835,12 @@
           "items": {
             "$ref": "#/definitions/InputContent"
           }
+        },
+        "failure": {
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "message_id": {
           "type": "string"

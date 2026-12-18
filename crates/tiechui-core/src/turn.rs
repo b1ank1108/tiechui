@@ -248,10 +248,10 @@ impl SessionActor {
                 true
             }
             TurnRequest::Input(input) => {
-                self.open_turn(&input.submission_id, model);
+                self.open_turn(&input.first().submission_id, model);
                 self.retry_available = false;
                 self.emit(EventKind::RetryAvailable { available: false });
-                if !self.user(*input, InputDelivery::FollowUp).await? {
+                if !self.user(input, InputDelivery::FollowUp).await? {
                     return Ok(ControlFlow::Break(self.cancelled_or_completed()));
                 }
                 false
@@ -1139,7 +1139,10 @@ impl SessionActor {
         &mut self,
         state: &mut TurnLoopState,
     ) -> Result<ControlFlow<TurnSettlement, bool>, String> {
-        let Some(steering) = self.queue.take_steering(&self.queue_target()) else {
+        let Some(steering) = self
+            .queue
+            .take_native(&self.queue_target(), InputDelivery::Steer)
+        else {
             return Ok(ControlFlow::Continue(false));
         };
         self.publish_queue();

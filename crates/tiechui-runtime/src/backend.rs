@@ -209,13 +209,14 @@ pub struct Started {
 }
 
 /// The immediate outcome of `Backend::start_turn`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TurnStart {
     /// The runtime accepted the turn synchronously.
     Started,
-    /// The runtime received the start request and will report an async failure, if any, via
-    /// `BackendEvent::TurnStartFailed { id, .. }`.
+    /// The driver will report whether this request opened a turn.
     Pending(u64),
+    /// The transport failed before acceptance could be established.
+    Unconfirmed(String),
 }
 
 /// The resolved outcome of an asynchronous `Backend::steer`.
@@ -223,8 +224,10 @@ pub enum TurnStart {
 pub enum SteerOutcome {
     /// The running turn took the input.
     Accepted,
-    /// The runtime could not take it into the running turn; the session queues it to run next.
+    /// The runtime explicitly declined the input.
     Rejected(String),
+    /// The request was dispatched but its receipt is still missing.
+    Unconfirmed(String),
 }
 
 /// The outcome of `Backend::steer`.
@@ -232,12 +235,13 @@ pub enum SteerOutcome {
 pub enum Steered {
     /// The running turn took the input.
     Accepted,
-    /// The runtime cannot take it now (no active turn, a turn the input must not join); the
-    /// session queues it to run after the turn.
+    /// The runtime cannot take this input into the current turn.
     Rejected(String),
     /// The runtime accepted the request for delivery and will report its outcome via
     /// `BackendEvent::SteerResolved`.
     Pending(u64),
+    /// A transport failure left the request's delivery in doubt.
+    Unconfirmed { id: u64, reason: String },
 }
 
 use crate::agents::ScopedItemId;
@@ -420,6 +424,10 @@ pub enum BackendEvent {
     TurnSettings {
         id: u64,
         options: RuntimeOptions,
+    },
+    /// The runtime opened the root turn requested by `TurnStart::Pending(id)`.
+    TurnStartAccepted {
+        id: u64,
     },
     /// An asynchronously started root turn failed before the runtime opened it.
     TurnStartFailed {

@@ -36,7 +36,7 @@ use std::sync::Arc;
 
 use futures::StreamExt;
 use futures::stream::BoxStream;
-use queue::{InputQueue, QueueChange, queued_input};
+use queue::{InputBatch, InputQueue, QueueChange, queued_input};
 use tiechui_model::{
     Content, Message, ModelRequest, ReasoningLevel, Role, StopReason, StreamEvent, ToolCall,
     ToolResult, Usage,
@@ -100,7 +100,7 @@ pub struct SessionHandle {
 }
 
 enum TurnRequest {
-    Input(Box<QueuedInput>),
+    Input(InputBatch),
     Retry(SubmissionId),
 }
 
@@ -747,8 +747,8 @@ impl SessionActor {
                 .unwrap_or(false);
             let mut items = Vec::new();
             if message.role == Role::User {
-                items.push(queue::replay_user(
-                    ItemId(format!("{}-0", entry.id)),
+                items.extend(queue::replay_users(
+                    queue::UserItemIds::Indexed(&entry.id),
                     &message.content,
                     details,
                 ));
@@ -1019,9 +1019,12 @@ impl SessionActor {
                 .or_else(|| self.pending_shell.take())
             {
                 Some(pending)
-            } else if let Some(input) = self.queue.take_next(&self.queue_target()) {
+            } else if let Some(input) = self
+                .queue
+                .take_native(&self.queue_target(), InputDelivery::FollowUp)
+            {
                 self.publish_queue();
-                self.run_turn(TurnRequest::Input(Box::new(input))).await?;
+                self.run_turn(TurnRequest::Input(input)).await?;
                 continue;
             } else {
                 // Prompts first: a withdrawal sent before an answer is applied before it.
@@ -1073,7 +1076,7 @@ impl SessionActor {
                         self.queue.push(input, delivery);
                         self.publish_queue();
                     } else {
-                        self.run_turn(TurnRequest::Input(Box::new(input))).await?;
+                        self.run_turn(TurnRequest::Input(input.into())).await?;
                     }
                 }
                 Op::RunShell { .. } => {
@@ -1273,6 +1276,7 @@ impl SessionActor {
             | Op::EditQueued { .. }
             | Op::DeleteQueued { .. }
             | Op::SendQueuedNow { .. }
+            | Op::SendAllQueued { .. }
             | Op::SteerQueuedHead { .. }
             | Op::SetQueuePaused { .. }
             | Op::Retract { .. } => {}
@@ -1330,8 +1334,8 @@ impl SessionActor {
             QueueChange::Unchanged => return Ok(()),
             QueueChange::Updated => {}
             QueueChange::Retracted(inputs) => self.emit(EventKind::InputRetracted { inputs }),
-            QueueChange::SendNow(id) => {
-                if self.queue.pending(&id)?.target != self.queue_target() {
+            QueueChange::SendNow { message_id, count } => {
+                if self.queue.pending(&message_id)?.target != self.queue_target() {
                     return Err(QueueError::TargetMismatch);
                 }
                 if let Some(turn) = &self.turn
@@ -1339,7 +1343,7 @@ impl SessionActor {
                 {
                     return Err(QueueError::CannotSteer);
                 }
-                self.queue.reserve(&id);
+                self.queue.reserve(&message_id, count);
             }
         }
         self.publish_queue();
@@ -1642,21 +1646,26 @@ impl SessionActor {
         Ok(())
     }
 
-    async fn user(&mut self, input: QueuedInput, delivery: InputDelivery) -> Result<bool, String> {
+    async fn user(&mut self, input: InputBatch, delivery: InputDelivery) -> Result<bool, String> {
+        let content = input.content();
         let automatic = self.automatic_input.take();
         let outcome = if automatic.is_some() {
             LifecycleOutcome::default()
         } else {
             self.lifecycle(
                 LifecycleEvent::UserInput {
-                    content: input.content.clone(),
+                    content: content.to_vec(),
                 },
                 self.cancel.clone(),
             )
             .await?
         };
         if let Some(message) = outcome.stop.or(outcome.block) {
+            let released = self.queue.release(&input, Some(&message));
             self.emit(EventKind::Error { message });
+            if released {
+                self.publish_queue();
+            }
             return Ok(false);
         }
         if !outcome.system_messages.is_empty() {
@@ -1668,17 +1677,24 @@ impl SessionActor {
         self.turn_context.extend(outcome.context);
         self.preserved_retry_selected_skills.clear();
         if self.overrides.system.is_none() {
-            let input = TurnInput {
+            let prompt = TurnInput {
                 cwd: PathBuf::from(&self.store()?.header().cwd),
-                content: input.content.clone(),
+                content: content.to_vec(),
             };
-            self.last_turn_input = Some(input.clone());
-            if !self.rebuild_system_prompt(input).await? {
+            self.last_turn_input = Some(prompt.clone());
+            if !self.rebuild_system_prompt(prompt).await? {
+                if self
+                    .queue
+                    .release(&input, Some("Input interrupted before delivery."))
+                {
+                    self.publish_queue();
+                }
                 return Ok(false);
             }
         }
         if let Some(continuation) = automatic {
-            self.automatic_user(continuation, input.content).await?;
+            self.automatic_user(continuation, content.into_owned())
+                .await?;
             return Ok(true);
         }
         let anchor = self
@@ -1693,12 +1709,12 @@ impl SessionActor {
         if self.saved_draft().is_some_and(|draft| !draft.is_empty()) {
             self.save_draft(vec![]).await?;
         }
-        self.item(KnownItem::UserMessage {
-            id: ItemId(id),
-            message_id: Some(input.message_id),
-            content: input.content,
-            client_id: input.client_id,
-        });
+        for item in input.items(queue::UserItemIds::Entry(&id)) {
+            self.item(item);
+        }
+        if self.queue.accept(&input) {
+            self.publish_queue();
+        }
         Ok(true)
     }
 

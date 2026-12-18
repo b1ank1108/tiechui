@@ -12,6 +12,7 @@ use tokio::time::Instant;
 use super::debug;
 use super::items::Pending;
 use super::wire::ControlResponse;
+use crate::backend::{BackendEvent, SteerOutcome};
 use crate::process::Process;
 
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -34,6 +35,7 @@ pub struct Shared {
     pub handshake: watch::Sender<Handshake>,
     pub initialize_request_id: String,
     pub user_message_sent: AtomicBool,
+    starting: Mutex<Option<u64>>,
     /// A turn was started (or joined) and its `result` has not arrived.
     pub turn_active: AtomicBool,
     pub claude_turn: AtomicBool,
@@ -62,6 +64,7 @@ impl Shared {
             handshake: watch::channel(Handshake::Pending).0,
             initialize_request_id,
             user_message_sent: AtomicBool::new(false),
+            starting: Mutex::default(),
             turn_active: AtomicBool::new(false),
             claude_turn: AtomicBool::new(false),
             interrupt_sent: AtomicBool::new(false),
@@ -91,6 +94,10 @@ impl Shared {
 
     pub fn turn_active(&self) -> bool {
         self.turn_active.load(Ordering::SeqCst)
+    }
+
+    pub fn starting(&self) -> MutexGuard<'_, Option<u64>> {
+        self.starting.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn claude_turn(&self) -> bool {
@@ -153,11 +160,55 @@ impl Shared {
     }
 }
 
+pub enum UserWrite {
+    Start(u64),
+    Steer(u64),
+}
+
+impl UserWrite {
+    async fn report(
+        self,
+        shared: &Shared,
+        events: &mpsc::Sender<BackendEvent>,
+        outcome: SteerOutcome,
+    ) {
+        let Ok(permit) = events.reserve().await else {
+            return;
+        };
+        match self {
+            Self::Steer(id) => permit.send(BackendEvent::SteerResolved { id, outcome }),
+            Self::Start(id) => {
+                let mut starting = shared.starting();
+                if starting.take_if(|pending| *pending == id).is_none() {
+                    return;
+                }
+                let rejected = matches!(outcome, SteerOutcome::Rejected(_));
+                permit.send(match outcome {
+                    SteerOutcome::Accepted => BackendEvent::TurnStartAccepted { id },
+                    SteerOutcome::Rejected(error) | SteerOutcome::Unconfirmed(error) => {
+                        shared.turn_active.store(false, Ordering::SeqCst);
+                        BackendEvent::TurnStartFailed {
+                            id,
+                            error,
+                            rejected,
+                        }
+                    }
+                });
+            }
+        }
+    }
+}
+
+struct Outbound {
+    line: Vec<u8>,
+    user: Option<UserWrite>,
+}
+
 /// Nothing that handles Claude's output may wait on its input: a full pipe in both directions
 /// would deadlock both sides.
 #[derive(Clone)]
 pub struct Writer {
-    queue: mpsc::UnboundedSender<Vec<u8>>,
+    queue: mpsc::UnboundedSender<Outbound>,
 }
 
 impl Writer {
@@ -166,21 +217,38 @@ impl Writer {
     pub fn spawn(
         mut stdin: impl AsyncWrite + Unpin + Send + 'static,
         shared: Arc<Shared>,
+        events: mpsc::Sender<BackendEvent>,
     ) -> (Self, JoinHandle<()>) {
-        let (queue, mut lines) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (queue, mut lines) = mpsc::unbounded_channel::<Outbound>();
         let task = tokio::spawn(async move {
-            while let Some(line) = lines.recv().await {
+            while let Some(Outbound { line, user }) = lines.recv().await {
                 let write = async {
                     stdin.write_all(&line).await?;
                     stdin.flush().await
                 };
                 let failure = match tokio::time::timeout(WRITE_TIMEOUT, write).await {
-                    Ok(Ok(())) => continue,
+                    Ok(Ok(())) => {
+                        if let Some(user) = user {
+                            user.report(&shared, &events, SteerOutcome::Accepted).await;
+                        }
+                        continue;
+                    }
                     Ok(Err(error)) => format!("cannot write to claude: {error}"),
                     Err(_) => "claude stopped reading its input".to_owned(),
                 };
                 debug(&failure);
                 shared.usable.store(false, Ordering::SeqCst);
+                lines.close();
+                if let Some(user) = user {
+                    user.report(&shared, &events, SteerOutcome::Unconfirmed(failure.clone()))
+                        .await;
+                }
+                while let Some(frame) = lines.recv().await {
+                    if let Some(user) = frame.user {
+                        user.report(&shared, &events, SteerOutcome::Rejected(failure.clone()))
+                            .await;
+                    }
+                }
                 return;
             }
         });
@@ -188,10 +256,14 @@ impl Writer {
     }
 
     pub fn send(&self, frame: &Value) -> Result<(), String> {
+        self.enqueue(frame, None)
+    }
+
+    pub fn enqueue(&self, frame: &Value, user: Option<UserWrite>) -> Result<(), String> {
         let mut line = serde_json::to_vec(frame).map_err(|error| error.to_string())?;
         line.push(b'\n');
         self.queue
-            .send(line)
+            .send(Outbound { line, user })
             .map_err(|_| "claude is not taking input".to_owned())
     }
 }

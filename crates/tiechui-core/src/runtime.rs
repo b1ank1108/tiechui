@@ -178,7 +178,7 @@ impl SessionActor {
                     None,
                     self.queue_target(),
                 );
-                self.run_turn(TurnRequest::Input(Box::new(input))).await?;
+                self.run_turn(TurnRequest::Input(input.into())).await?;
                 break;
             }
         }

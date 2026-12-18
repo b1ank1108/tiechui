@@ -16,6 +16,20 @@ pub const FAKE_CODEX_SCRIPT: &str = "FAKE_CODEX_SCRIPT";
 pub const FAKE_CODEX_LOG: &str = "FAKE_CODEX_LOG";
 pub const FAKE_CODEX_VERSION: &str = "FAKE_CODEX_VERSION";
 
+/// Closes the pipe while keeping descriptor 0 valid.
+#[cfg(unix)]
+pub fn close_stdin() {
+    use std::os::fd::AsRawFd;
+    let null = std::fs::File::open("/dev/null").unwrap();
+    // SAFETY: both descriptors are open; dup2 only swaps what descriptor 0 refers to.
+    assert_eq!(unsafe { libc::dup2(null.as_raw_fd(), 0) }, 0);
+}
+
+#[cfg(not(unix))]
+pub fn close_stdin() {
+    unimplemented!("close_stdin is unix-only");
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WriteFile {

@@ -1501,6 +1501,141 @@ async fn editing_a_paused_external_message_preserves_attachments_identity_and_ex
 }
 
 #[tokio::test]
+async fn send_all_keeps_the_paused_external_batch_and_stops_at_the_first_option_change() {
+    let fixture = Fixture::new();
+    fixture.script(json!({"turns":[
+        {"steps":[{"op":"approval","tool":"bash","values":["echo SHOULD_NOT_ARRIVE"]}]},
+        {"steps":[{"op":"text","text":"merged"}]},
+        {"steps":[{"op":"text","text":"separate"}]}
+    ]}));
+    let mut client = fixture.client().await;
+    let opened = open_fake(&mut client, &fixture).await;
+    let submit = |op: Value| json!({"thread_id":opened.thread_id, "op":op});
+    let pause = |paused| submit(json!({"kind":"set_queue_paused","paused":paused}));
+    let effort =
+        |value: &str| submit(json!({"kind":"set_runtime_options","options":{"effort":value}}));
+    client
+        .ok("session/submit", submit(user_input("start")))
+        .await;
+    let gate = client
+        .until(|e| matches!(e, EventKind::ApprovalRequested { .. }))
+        .await;
+    let EventKind::ApprovalRequested { approval_id, .. } = &gate.last().unwrap().event.event else {
+        unreachable!()
+    };
+    client.ok("session/submit", pause(true)).await;
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+    let pasted = "<pasted-text label=\"clip\">\nkeep\n</pasted-text>\n\nB";
+    for (id, text) in [("client-A", "A"), ("client-B", pasted)] {
+        client.ok("session/submit", submit(json!({
+            "kind":"user_input","delivery":"follow_up","client_id":id,
+            "content":[{"kind":"text","text":text},{"kind":"image","mime_type":"image/png","data":png}]
+        }))).await;
+    }
+    client.ok("session/submit", effort("high")).await;
+    until_options(&mut client, "fake-model", json!({"effort":"high"})).await;
+    client.ok("session/submit", submit(user_input("C"))).await;
+    let events = client
+        .until(|e| {
+            matches!(e, EventKind::QueueUpdated {
+        follow_up, paused:true, ..
+    } if follow_up.len() == 3)
+        })
+        .await;
+    let EventKind::QueueUpdated { follow_up, .. } = &events.last().unwrap().event.event else {
+        unreachable!()
+    };
+    let [a, b, c] = follow_up.as_slice() else {
+        unreachable!()
+    };
+    assert_eq!(a.target, b.target);
+    assert_ne!(b.target, c.target);
+    client
+        .ok(
+            "session/submit",
+            submit(json!({"kind":"approval_response","approval_id":approval_id,
+        "decision":{"kind":"allow_once"}})),
+        )
+        .await;
+    client.until(is_completed).await;
+    let send = submit(json!({"kind":"send_all_queued","message_id":a.message_id}));
+    let stale = submit(json!({"kind":"send_all_queued","message_id":b.message_id}));
+    for (request, reason) in [(stale, "not_queue_head"), (send.clone(), "target_mismatch")] {
+        let error = client.call("session/submit", request).await.unwrap_err();
+        assert_eq!(error["code"], -32012);
+        assert_eq!(error["data"]["kind"], reason);
+    }
+    let view = snapshot(client.ok("session/open", json!({"path":opened.path})).await);
+    assert!(view.events.iter().any(|e| matches!(&e.event,
+        EventKind::QueueUpdated { paused:true, follow_up: remaining, .. } if remaining == follow_up)));
+    client.ok("session/submit", effort("off")).await;
+    until_options(&mut client, "fake-model", json!({"effort":"off"})).await;
+    client.ok("session/submit", send.clone()).await;
+    let done = client.until(is_completed).await;
+    let EventKind::TurnCompleted { turn } = &done.last().unwrap().event.event else {
+        unreachable!()
+    };
+    let receipts = |turn: &tiechui_protocol::Turn| {
+        turn.items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Known(KnownItem::UserMessage {
+                    message_id,
+                    client_id,
+                    content,
+                    ..
+                }) => Some(json!([message_id, client_id, content])),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let merged = vec![
+        json!([a.message_id, "client-A", a.content]),
+        json!([b.message_id, "client-B", b.content]),
+    ];
+    assert_eq!(receipts(turn), merged);
+    let stale = client.call("session/submit", send).await.unwrap_err();
+    assert_eq!(stale["data"]["kind"], "message_not_found");
+    let view = snapshot(
+        client
+            .ok("session/snapshot", json!({"thread_id":opened.thread_id}))
+            .await,
+    );
+    assert!(view.events.iter().any(|e| matches!(&e.event,
+        EventKind::QueueUpdated { paused:true, follow_up, .. } if follow_up.as_slice() == std::slice::from_ref(c))));
+    client.ok("session/submit", effort("high")).await;
+    until_options(&mut client, "fake-model", json!({"effort":"high"})).await;
+    client.ok("session/submit", pause(false)).await;
+    client.until(is_completed).await;
+    client
+        .ok("session/close", json!({"thread_id":opened.thread_id}))
+        .await;
+    let replay = snapshot(client.ok("session/open", json!({"path":opened.path})).await);
+    let EventKind::ThreadStarted { thread, .. } = &replay.events[0].event else {
+        unreachable!()
+    };
+    assert_eq!(thread.turns.len(), 3);
+    assert_eq!(receipts(&thread.turns[1]), merged);
+    assert_eq!(
+        receipts(&thread.turns[2]),
+        [json!([c.message_id, null, c.content])]
+    );
+    let delivered: Vec<_> = fixture
+        .log_lines()
+        .into_iter()
+        .filter(|line| line.starts_with("start_turn ") || line.starts_with("steer "))
+        .collect();
+    assert_eq!(
+        delivered,
+        [
+            r#"start_turn "start""#.to_owned(),
+            format!("start_turn {}", json!(format!("A\n\n{pasted}"))),
+            r#"start_turn "C""#.to_owned()
+        ]
+    );
+}
+
+#[tokio::test]
 async fn send_now_injects_only_the_selected_message_and_resume_drains_the_rest() {
     let fixture = Fixture::new();
     fixture.script(json!({"turns":[

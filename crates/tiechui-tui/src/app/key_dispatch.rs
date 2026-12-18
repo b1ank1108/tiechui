@@ -1620,6 +1620,7 @@ pub(super) mod tests {
                     steering: vec![QueuedInput {
                         message_id: MessageId("q-s1".into()),
                         state: tiechui_protocol::QueuedInputState::Queued,
+                        failure: None,
                         target: tiechui_protocol::QueueTarget {
                             runtime: tiechui_protocol::DEFAULT_RUNTIME.into(),
                             provider: "fixture".into(),

@@ -2472,6 +2472,21 @@ async fn a_resume_that_finds_nothing_after_the_process_died_starts_anew_under_th
     assert_script_followed(&fixture);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_closed_claude_pipe_cannot_confirm_a_queued_batch() {
+    let fixture = Fixture::new();
+    let mut steps = handshake();
+    steps.extend([
+        user_message("start"),
+        json!({"close_stdin":true}),
+        result_ok("done"),
+        json!({"hang":true}),
+    ]);
+    fixture.script(steps);
+    runtime_e2e::assert_batch_unconfirmed_after_disconnect(&fixture).await;
+}
+
 #[tokio::test]
 async fn send_now_gives_only_the_selected_claude_message_same_turn_priority() {
     let fixture = Fixture::new();
