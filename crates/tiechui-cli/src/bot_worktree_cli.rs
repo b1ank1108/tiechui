@@ -5,7 +5,7 @@ use tiechui_protocol::{
     ApprovalDecision, ApprovalId, BotWorktreeApproveParams, BotWorktreeApproveResult,
     BotWorktreeItem, BotWorktreeListParams, BotWorktreeListResult, BotWorktreeSendParams,
     BotWorktreeSendResult, BotWorktreeStartParams, BotWorktreeStartResult, BotWorktreeStopParams,
-    BotWorktreeStopResult, ThinkingLevel,
+    BotWorktreeStopResult, RuntimeOptions, ThinkingLevel,
 };
 
 use super::{BotSessionAction, json_flag, required_arg, str_field};
@@ -28,7 +28,13 @@ fn build_start_cmd() -> Command {
         .arg(Arg::new("base").long("base"))
         .arg(Arg::new("runtime").long("runtime"))
         .arg(Arg::new("model").long("model"))
-        .arg(Arg::new("thinking").long("thinking"))
+        .arg(
+            Arg::new("thinking")
+                .long("thinking")
+                .conflicts_with_all(["effort", "service-tier"]),
+        )
+        .arg(Arg::new("effort").long("effort"))
+        .arg(Arg::new("service-tier").long("service-tier"))
         .arg(json_flag())
 }
 
@@ -125,7 +131,14 @@ fn parse_cli_start(args: &ArgMatches) -> Result<BotSessionAction, String> {
         .get_one::<String>("thinking")
         .map(|s| parse_thinking_level(s))
         .transpose()?;
+    let effort = args.get_one::<String>("effort").cloned();
+    let service_tier = args.get_one::<String>("service-tier").cloned();
+    let runtime_options = (effort.is_some() || service_tier.is_some()).then_some(RuntimeOptions {
+        effort,
+        service_tier,
+    });
     Ok(BotSessionAction::WorktreeStart(BotWorktreeStartParams {
+        runtime_options,
         project: required_arg(args, "project")?,
         prompt: required_arg(args, "prompt")?,
         base_branch: args.get_one::<String>("base").cloned(),
@@ -180,6 +193,8 @@ pub(super) fn parse_worktree_tool_start(args: &Value) -> Result<BotSessionAction
         None => None,
     };
     Ok(BotSessionAction::WorktreeStart(BotWorktreeStartParams {
+        runtime_options: serde_json::from_value(args["runtime_options"].clone())
+            .map_err(|e| ToolError(e.to_string()))?,
         project: str_field(args, "project")?,
         prompt: str_field(args, "prompt")?,
         base_branch: opt_str_field(args, "base_branch"),
@@ -333,7 +348,8 @@ pub(super) fn worktree_tool_specs() -> [(super::ToolKind, &'static str, &'static
                     "base_branch": { "type": "string" },
                     "runtime": { "type": "string" },
                     "model": { "type": "string" },
-                    "thinking": { "type": "string", "enum": ["off", "minimal", "low", "medium", "high", "xhigh", "max"] }
+                    "thinking": { "type": "string", "enum": ["off", "minimal", "low", "medium", "high", "xhigh", "max"] },
+                    "runtime_options": RuntimeOptions::tool_schema()
                 }
             }),
         ),

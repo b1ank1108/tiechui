@@ -1,7 +1,6 @@
 //! A scripted backend registered as runtime `fake`, for tests. `CHUI_FAKE_RUNTIME_SCRIPT` names
 //! a JSON file with the turns to play and `CHUI_FAKE_RUNTIME_LOG`, when set, a file that gets one
-//! line for each start, approval answer, steer, interrupt, model or thinking switch and command
-//! the backend receives. The `start` line shows the model and thinking level it was started with.
+//! line for each start, approval answer, steer, interrupt, model or option switch and command.
 //! The runtime reports a fixed model catalogue and command list (one of them a skill).
 //!
 //! ```json
@@ -38,8 +37,8 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use tiechui_protocol::{
     ApprovalDecision, ApprovalRequest, CommandInfo, CommandKind, InputContent, ItemId, KnownItem,
-    ModelInfo, PERMISSIONS_COMMAND, RuntimeCapabilities, SubagentState, ThinkingLevel, TokenUsage,
-    TurnStatus,
+    ModelInfo, PERMISSIONS_COMMAND, RuntimeCapabilities, RuntimeModelOptions, RuntimeOption,
+    RuntimeOptions, SubagentState, TokenUsage, TurnStatus,
 };
 use tokio::sync::{Notify, mpsc, oneshot};
 
@@ -69,7 +68,7 @@ impl Driver for FakeDriver {
     fn capabilities(&self) -> RuntimeCapabilities {
         RuntimeCapabilities {
             model: true,
-            thinking: true,
+            runtime_options: true,
             commands: true,
             permissions: true,
             handoff: true,
@@ -82,7 +81,7 @@ impl Driver for FakeDriver {
             "run_command",
             "command_input",
             "permissions",
-            "set_thinking",
+            "set_runtime_options",
             "set_model",
             "switch_runtime",
         ]
@@ -147,24 +146,33 @@ struct FakeBackend {
     env: Vec<(String, String)>,
 }
 
-const LEVELS: [ThinkingLevel; 4] = [
-    ThinkingLevel::Off,
-    ThinkingLevel::Low,
-    ThinkingLevel::Medium,
-    ThinkingLevel::High,
-];
-
 fn catalogue() -> Vec<ModelInfo> {
-    let model = |id: &str, reasoning: bool, levels: &[ThinkingLevel]| ModelInfo {
+    let model = |id: &str, efforts: &[&str], tiers: &[&str]| ModelInfo {
         provider: "fake".into(),
         id: id.into(),
         context_window: 1000,
-        reasoning,
-        thinking_levels: levels.to_vec(),
+        reasoning: efforts.len() > 1,
+        thinking_levels: Vec::new(),
+        runtime_options: Some(Box::new(RuntimeModelOptions {
+            efforts: efforts
+                .iter()
+                .map(|value| RuntimeOption::new(value))
+                .collect(),
+            service_tiers: tiers
+                .iter()
+                .map(|value| RuntimeOption::new(value))
+                .collect(),
+            default_effort: Some("off".into()),
+            default_service_tier: None,
+        })),
     };
     vec![
-        model("fake-model", true, &LEVELS),
-        model("fake-small", false, &[ThinkingLevel::Off]),
+        model(
+            "fake-model",
+            &["off", "low", "medium", "high"],
+            &["fast", "ultra_fast"],
+        ),
+        model("fake-small", &["off"], &[]),
     ]
 }
 
@@ -179,13 +187,6 @@ fn commands() -> Vec<CommandInfo> {
         info("review", CommandKind::Command),
         info("fake-skill", CommandKind::Skill),
     ]
-}
-
-fn level_name(level: ThinkingLevel) -> String {
-    serde_json::to_value(level)
-        .ok()
-        .and_then(|value| value.as_str().map(str::to_owned))
-        .unwrap_or_default()
 }
 
 impl FakeBackend {
@@ -212,12 +213,10 @@ impl Backend for FakeBackend {
             .resume
             .clone()
             .unwrap_or_else(|| format!("fake-thread-{}", std::process::id()));
-        let thinking = params.thinking.unwrap_or(ThinkingLevel::Off);
         self.log(&format!(
-            "start resume={} model={} thinking={} id={external_id}",
+            "start resume={} model={} id={external_id}",
             params.resume.as_deref().unwrap_or("none"),
             params.model.as_deref().unwrap_or("none"),
-            params.thinking.map_or_else(|| "none".into(), level_name),
         ));
         self.cwd = params.cwd.clone();
         self.env = params.env.clone();
@@ -235,7 +234,11 @@ impl Backend for FakeBackend {
                 resumed: params.resume.is_some(),
                 external_id,
                 model: self.model.clone(),
-                thinking,
+                runtime_options: crate::options::resolve(
+                    &self.model,
+                    &RuntimeOptions::default(),
+                    None,
+                ),
             },
             rx,
         ))
@@ -368,9 +371,12 @@ impl Backend for FakeBackend {
         Ok(self.model.clone())
     }
 
-    async fn set_thinking(&mut self, level: ThinkingLevel) -> Result<ThinkingLevel, String> {
-        self.log(&format!("set_thinking {}", level_name(level)));
-        Ok(level)
+    async fn set_runtime_options(
+        &mut self,
+        options: &RuntimeOptions,
+    ) -> Result<RuntimeOptions, String> {
+        self.log(&format!("set_runtime_options {}", json!(options)));
+        Ok(options.clone())
     }
 
     async fn shutdown(&mut self) {

@@ -245,6 +245,8 @@ fn codex_listings() -> Vec<Value> {
         ], "nextCursor": null})),
         expect(json!({"method": "skills/list"})),
         codex_answer(json!({"data": []})),
+        expect(json!({"method":"thread/goal/get"})),
+        codex_answer(json!({"goal":null})),
     ]
 }
 

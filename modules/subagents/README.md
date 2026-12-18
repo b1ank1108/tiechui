@@ -27,7 +27,10 @@ interaction queue, including when a model supplies an unknown confirmation-bypas
 parameter; headless execution refuses them. Confirmation authorizes the
 definitions, not new project policy sources.
 
-Model overrides resolve in order `task.model > agent.model > parent`, and thinking
+外部子会话在任务里通过 `runtime_options` 指定 `effort` 和 `service_tier`，
+启动时按目标模型目录校验。续聊从子会话自己的记录恢复这些选项。
+
+Native model overrides resolve in order `task.model > agent.model > parent`, and thinking
 overrides resolve in order `task.thinking > agent.thinking > parent requested
 thinking`, where `inherit` forces fallback to the parent session. `ChildRunner`
 validates that the target `<provider>/<id>` is loaded and ready

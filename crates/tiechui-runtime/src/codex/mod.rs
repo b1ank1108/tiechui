@@ -3,9 +3,9 @@
 //! One `codex app-server` process serves one thread. Threads of Codex's own sub-agents share the
 //! connection; their frames never touch the root thread's turn (see `translate`).
 //!
-//! The model, reasoning effort and permission mode the session switches to are only remembered;
-//! the next `turn/start` carries them, and Codex keeps them for the turns after it.
+//! Each `turn/start` carries the selected model, runtime options and permission mode.
 
+mod goal;
 mod items;
 mod translate;
 mod wire;
@@ -17,7 +17,7 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use tiechui_protocol::{
     ApprovalDecision, CommandInfo, InputContent, ModelInfo, PERMISSIONS_COMMAND,
-    RuntimeCapabilities, ThinkingLevel,
+    RuntimeCapabilities, RuntimeOptions,
 };
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 use tokio::task::JoinHandle;
@@ -85,7 +85,7 @@ impl Driver for CodexDriver {
     fn capabilities(&self) -> RuntimeCapabilities {
         RuntimeCapabilities {
             model: true,
-            thinking: true,
+            runtime_options: true,
             commands: true,
             permissions: true,
             handoff: true,
@@ -98,7 +98,7 @@ impl Driver for CodexDriver {
             "run_command",
             "command_input",
             "permissions",
-            "set_thinking",
+            "set_runtime_options",
             "set_model",
             "switch_runtime",
         ]
@@ -120,10 +120,10 @@ impl Driver for CodexDriver {
             env: Vec::new(),
             builtin_mcp: None,
             model: None,
-            thread_model: String::new(),
-            requested_thinking: ThinkingLevel::Off,
+            runtime_options: RuntimeOptions::default(),
             catalogue: Vec::new(),
             skills: Vec::new(),
+            goals_available: false,
         }))
     }
 }
@@ -280,6 +280,7 @@ async fn watch_turn_start_timeout(
             .send(BackendEvent::TurnStartFailed {
                 id: generation,
                 error: CallError::Timeout.describe("codex", "turn/start"),
+                rejected: false,
             })
             .await;
     }
@@ -355,10 +356,10 @@ struct CodexBackend {
     env: Vec<(String, String)>,
     builtin_mcp: Option<BuiltinMcpConfig>,
     model: Option<String>,
-    thread_model: String,
-    requested_thinking: ThinkingLevel,
+    runtime_options: RuntimeOptions,
     catalogue: Vec<wire::Model>,
     skills: Vec<CommandInfo>,
+    goals_available: bool,
 }
 
 impl CodexBackend {
@@ -395,24 +396,24 @@ impl CodexBackend {
             .map_err(|error| format!("codex thread response: {error}"))?;
         *shared.thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(thread.thread.id.clone());
         self.resume_thread = Some(thread.thread.id.clone());
-        self.thread_model = if thread.model.is_empty() {
-            self.model.clone().unwrap_or_else(|| "codex".into())
+        let thread_model = if thread.model.is_empty() {
+            self.model.as_deref().unwrap_or("codex")
         } else {
-            thread.model
+            &thread.model
         };
         self.catalogue = self.list_models(&rpc).await;
-        let default = self
-            .find_model(&self.thread_model)
-            .and_then(|model| model.default_reasoning_effort.as_deref());
-        let thread_level = [thread.reasoning_effort.as_deref(), default]
-            .into_iter()
-            .flatten()
-            .find_map(items::effort_level)
-            .unwrap_or(ThinkingLevel::Off);
-        // The session takes the level shown as the one asked for; start from the same.
-        self.requested_thinking = params
-            .thinking
-            .unwrap_or_else(|| thread_level.clamp(&self.model_info().thinking_levels));
+        let model = self
+            .find_model(thread_model)
+            .map(items::model_info)
+            .unwrap_or_else(|| crate::options::model_without_options("codex", thread_model, 0));
+        self.runtime_options = crate::options::resolve(
+            &model,
+            &RuntimeOptions {
+                effort: thread.reasoning_effort,
+                service_tier: thread.service_tier,
+            },
+            None,
+        );
         self.skills = self.list_skills(&rpc).await;
         let models: Vec<ModelInfo> = self
             .catalogue
@@ -424,17 +425,13 @@ impl CodexBackend {
             if !models.is_empty() {
                 let _ = events.send(BackendEvent::Models(models)).await;
             }
-            if !self.skills.is_empty() {
-                let _ = events
-                    .send(BackendEvent::Commands(self.skills.clone()))
-                    .await;
-            }
+            self.refresh_commands(&events).await;
         }
         Ok(Started {
             external_id: thread.thread.id,
             resumed,
-            model: self.model_info(),
-            thinking: self.shown_thinking(),
+            model,
+            runtime_options: self.runtime_options.clone(),
         })
     }
 
@@ -496,49 +493,6 @@ impl CodexBackend {
         self.catalogue
             .iter()
             .find(|model| model.id == name || model.model == name)
-    }
-
-    fn model_info(&self) -> ModelInfo {
-        match self.find_model(&self.thread_model) {
-            Some(model) => items::model_info(model),
-            None => ModelInfo {
-                provider: "codex".into(),
-                id: self.thread_model.clone(),
-                context_window: 0,
-                reasoning: false,
-                thinking_levels: vec![ThinkingLevel::Off],
-            },
-        }
-    }
-
-    fn shown_thinking(&self) -> ThinkingLevel {
-        self.requested_thinking
-            .clamp(&self.model_info().thinking_levels)
-    }
-
-    fn check_thinking(&self, level: ThinkingLevel) -> Result<(), String> {
-        let model = self
-            .find_model(&self.thread_model)
-            .ok_or_else(|| format!("codex lists no reasoning efforts for {}", self.thread_model))?;
-        let takes = items::model_info(model)
-            .thinking_levels
-            .into_iter()
-            .filter_map(items::level_effort)
-            .collect::<Vec<_>>()
-            .join(", ");
-        let Some(effort) = items::level_effort(level) else {
-            return Err(format!(
-                "codex cannot turn reasoning off; {} takes {takes}",
-                model.id
-            ));
-        };
-        if !items::supports(model, effort) {
-            return Err(format!(
-                "{} does not support reasoning effort {effort}; it takes {takes}",
-                model.id
-            ));
-        }
-        Ok(())
     }
 
     fn input(&self, content: &[InputContent]) -> Vec<Value> {
@@ -681,7 +635,7 @@ impl CodexBackend {
             .events_tx
             .clone()
             .ok_or_else(|| "codex is not running".to_owned())?;
-        self.spawn_run(events)?;
+        self.spawn_run(events.clone())?;
         let resume = self.resume_thread.clone();
         let run = self.running()?;
         let (rpc, shared) = (run.rpc.clone(), run.shared.clone());
@@ -693,6 +647,7 @@ impl CodexBackend {
             *shared.thread.lock().unwrap_or_else(|e| e.into_inner()) =
                 Some(thread.thread.id.clone());
             self.resume_thread = Some(thread.thread.id);
+            self.refresh_commands(&events).await;
             Ok::<(), String>(())
         }
         .await
@@ -759,7 +714,8 @@ impl Backend for CodexBackend {
             approval_policy: self.policy.approval,
             approvals_reviewer: self.policy.reviewer,
             sandbox_policy: self.policy.sandbox_policy(),
-            effort: items::level_effort(self.shown_thinking()),
+            effort: self.runtime_options.effort.as_deref(),
+            service_tier: self.runtime_options.service_tier.as_deref(),
             summary: "auto",
         })
         .map_err(|error| error.to_string())?;
@@ -907,6 +863,9 @@ impl Backend for CodexBackend {
             self.policy = Policy::of(Some(arguments.trim()));
             return Ok(CommandAction::PermissionMode(self.policy.mode.into()));
         }
+        if name == "goal" && self.goals_available {
+            return self.goal_command(arguments).await;
+        }
         if !self.skills.iter().any(|skill| skill.name == name) {
             return Err(format!("codex has no skill {name}"));
         }
@@ -925,17 +884,18 @@ impl Backend for CodexBackend {
     async fn set_model(&mut self, model: &str) -> Result<ModelInfo, String> {
         let chosen = self
             .find_model(model)
-            .cloned()
             .ok_or_else(|| format!("codex does not list model {model}"))?;
+        let info = items::model_info(chosen);
         self.model = Some(chosen.model.clone());
-        self.thread_model = chosen.model.clone();
-        Ok(items::model_info(&chosen))
+        Ok(info)
     }
 
-    async fn set_thinking(&mut self, level: ThinkingLevel) -> Result<ThinkingLevel, String> {
-        self.check_thinking(level)?;
-        self.requested_thinking = level;
-        Ok(level)
+    async fn set_runtime_options(
+        &mut self,
+        options: &RuntimeOptions,
+    ) -> Result<RuntimeOptions, String> {
+        self.runtime_options = options.clone();
+        Ok(options.clone())
     }
 
     async fn shutdown(&mut self) {

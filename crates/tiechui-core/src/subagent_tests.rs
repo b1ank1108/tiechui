@@ -1121,7 +1121,7 @@ async fn requested_thinking_on_non_reasoning_parent_survives_reload_model_switch
             e,
             EventKind::SessionUpdated {
                 model,
-                thinking: ThinkingLevel::High,
+                thinking: Some(ThinkingLevel::High),
                 ..
             } if model.provider == "beta" && model.id == "judge"
         )
@@ -1141,7 +1141,7 @@ async fn requested_thinking_on_non_reasoning_parent_survives_reload_model_switch
             e,
             EventKind::SessionUpdated {
                 model,
-                thinking: ThinkingLevel::Off,
+                thinking: Some(ThinkingLevel::Off),
                 ..
             } if model.provider == "alpha" && model.id == "fast"
         )

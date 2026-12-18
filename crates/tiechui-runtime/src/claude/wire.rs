@@ -88,6 +88,37 @@ pub struct Initialized {
     pub models: Vec<Model>,
 }
 
+#[derive(Deserialize)]
+pub struct Settings {
+    pub applied: AppliedSettings,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AppliedSettings {
+    pub effort: Option<String>,
+    pub ultracode: Option<bool>,
+    pub ultracode_requested: Option<bool>,
+    pub ultracode_available: Option<bool>,
+}
+
+impl AppliedSettings {
+    pub fn available(&self) -> bool {
+        self.ultracode_available.or(self.ultracode) == Some(true)
+    }
+
+    pub fn selection(&self) -> Option<String> {
+        if self.available()
+            && self.ultracode == Some(true)
+            && self.effort.as_deref() == Some("xhigh")
+        {
+            Some("ultracode".into())
+        } else {
+            self.effort.clone()
+        }
+    }
+}
+
 /// Nothing tells a skill from a custom command; `builtin` is only set on Claude's own commands.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -106,6 +137,16 @@ pub struct Model {
     pub resolved_model: String,
     pub supports_effort: bool,
     pub supported_effort_levels: Vec<String>,
+}
+
+impl Model {
+    pub fn supports_ultracode(&self) -> bool {
+        self.supports_effort
+            && self
+                .supported_effort_levels
+                .iter()
+                .any(|value| value == "xhigh")
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]

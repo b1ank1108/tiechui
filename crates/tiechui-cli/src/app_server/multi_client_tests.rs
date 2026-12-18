@@ -922,6 +922,7 @@ fn btw_update_event(
             id: "model".into(),
             context_window: 128000,
             reasoning: false,
+            runtime_options: None,
             thinking_levels: vec![ThinkingLevel::Off],
         },
         thinking: ThinkingLevel::Off,

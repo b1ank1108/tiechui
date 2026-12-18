@@ -288,6 +288,9 @@ pub enum Op {
     SetThinking {
         level: ThinkingLevel,
     },
+    SetRuntimeOptions {
+        options: RuntimeOptions,
+    },
     Branch {
         entry_id: String,
     },
@@ -330,8 +333,11 @@ pub struct ModelInfo {
     /// Zero when the provider does not report it.
     pub context_window: u64,
     pub reasoning: bool,
-    /// Levels the model accepts, `off` first.
+    /// Native levels only, `off` first. Empty for external models.
     pub thinking_levels: Vec<ThinkingLevel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub runtime_options: Option<Box<RuntimeModelOptions>>,
 }
 
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
@@ -650,10 +656,15 @@ pub enum EventKind {
     Error {
         message: String,
     },
-    /// After the thread starts and whenever the model or thinking level changes.
+    /// After the thread starts and whenever the model or its options change.
     SessionUpdated {
         model: ModelInfo,
-        thinking: ThinkingLevel,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "typescript", ts(optional))]
+        thinking: Option<ThinkingLevel>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "typescript", ts(optional))]
+        runtime_options: Option<RuntimeOptions>,
         /// The latest request's usage on the current branch, if any.
         context: Option<TokenUsage>,
         /// Cumulative usage for the thread, including inactive branches.

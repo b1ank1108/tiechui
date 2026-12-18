@@ -11,20 +11,20 @@ use std::time::Duration;
 
 use client::Client;
 use runtime_e2e::{
-    RuntimeFixture, RuntimeSpec, assert_script_followed, completed_status, emit, entries, expect,
-    git, init_git_repo_with_file, is_completed, known, listed, next_approval, open,
-    permission_mode_of, runtime_entry, session_state, snapshot, submit, submit_op, until_error,
-    until_model, until_thinking, until_turn_started, user_message_item_id,
+    RuntimeFixture, RuntimeSpec, assert_script_followed, completed_status, effort_op, emit,
+    entries, expect, git, init_git_repo_with_file, is_completed, known, listed, next_approval,
+    open, permission_mode_of, recorded_efforts, runtime_entry, session_state, snapshot, submit,
+    submit_op, until_effort, until_error, until_model, until_turn_started, user_message_item_id,
 };
 #[cfg(unix)]
 use runtime_e2e::{alive, gone_within, pid_in};
 use serde_json::{Value, json};
 use support::fake_runtime::{FAKE_CODEX_LOG, FAKE_CODEX_SCRIPT, FAKE_CODEX_VERSION};
-use tiechui_protocol::app::SessionEvent;
+use tiechui_protocol::app::{SessionEvent, Snapshot};
 use tiechui_protocol::{
     ApprovalRequest, CommandInfo, CommandKind, DerivedReason, DerivedTurnMarker, EventKind, Item,
-    KnownItem, ModelInfo, PERMISSION_MODE_EVENT, Question, QuestionOption, SubagentItem,
-    SubagentState, SubagentStatus, ThinkingLevel, TokenUsage, TurnId, TurnStatus,
+    KnownItem, ModelInfo, PERMISSION_MODE_EVENT, Question, QuestionOption, RuntimeModelOptions,
+    RuntimeOption, SubagentItem, SubagentState, SubagentStatus, TokenUsage, TurnId, TurnStatus,
 };
 
 const THREAD: &str = "thr-root";
@@ -85,6 +85,291 @@ fn thread_response() -> Value {
         "cwd": "/x"})
 }
 
+fn thread_goal(status: &str) -> Value {
+    json!({"threadId": THREAD, "objective": "Verify the build", "status": status,
+        "tokenBudget": 5000, "tokensUsed": 120, "timeUsedSeconds": 7,
+        "createdAt": 100, "updatedAt": 107})
+}
+
+fn goal_command(arguments: &str) -> Value {
+    json!({"kind":"run_command", "name":"goal", "arguments": arguments})
+}
+
+async fn current_snapshot(client: &mut Client, thread: &str) -> Snapshot {
+    snapshot(
+        client
+            .ok("session/snapshot", json!({"thread_id":thread}))
+            .await,
+    )
+}
+
+fn goal_view(snapshot: &Snapshot) -> &Value {
+    snapshot
+        .events
+        .iter()
+        .find_map(|e| extension(&e.event, "tiechui.goal.view"))
+        .expect("missing goal in snapshot")
+}
+
+fn goal_output(kind: &EventKind) -> bool {
+    matches!(kind, EventKind::CommandOutput { name, .. } if name == "goal")
+}
+
+#[tokio::test]
+async fn native_and_codex_goals_stay_independent_across_runtime_switches() {
+    let fixture = Fixture::new();
+    let provider = wiremock::MockServer::start().await;
+    std::fs::write(
+        fixture.path("home/config.toml"),
+        "model = \"fixture/model\"\n",
+    )
+    .unwrap();
+    std::fs::write(fixture.path("home/providers.toml"), format!(
+        "[fixture]\nwire = \"openai-completions\"\nbase_url = \"{}\"\napi_key_env = \"TC_E2E_FAKE_KEY\"\nmodels = [{{ id = \"model\", context_window = 200000, max_output = 4096 }}]\n",
+        provider.uri())).unwrap();
+    let mut steps = with_goal(handshake(("untrusted", "read-only")), thread_goal("paused"));
+    steps.extend(turn_start("go", TURN));
+    steps.push(turn_done(TURN, "completed"));
+    fixture.script(steps);
+    let mut client = fixture.client_with(&[("TC_E2E_FAKE_KEY", "fixture")]);
+    let opened = open(&mut client, &fixture, None).await;
+    let thread = &opened.thread_id.0;
+    submit(&mut client, thread, "go", "follow_up").await;
+    client.until(is_completed).await;
+    fixture.script(with_goal(resumed(), thread_goal("paused")));
+    for (runtime, expected) in [
+        ("chui", Value::Null),
+        ("codex", json!("Verify the build")),
+        ("chui", json!("Native only")),
+    ] {
+        submit_op(
+            &mut client,
+            thread,
+            json!({"kind":"switch_runtime","runtime":runtime}),
+        )
+        .await;
+        let snap = current_snapshot(&mut client, thread).await;
+        assert_eq!(snap.runtime.as_deref(), Some(runtime));
+        assert_eq!(goal_view(&snap)["objective"], expected);
+        let foreign = if runtime == "chui" {
+            "tiechui.runtime.activity"
+        } else {
+            "tiechui.goal.status"
+        };
+        assert!(
+            !snap
+                .events
+                .iter()
+                .any(|e| extension(&e.event, foreign).is_some()),
+            "{foreign} leaked into {runtime}"
+        );
+        if expected.is_null() {
+            submit_op(
+                &mut client,
+                thread,
+                json!({"kind":"input_state","blocked":true}),
+            )
+            .await;
+            for args in ["Native only", "pause"] {
+                submit_op(&mut client, thread, goal_command(args)).await;
+                client.until(goal_output).await;
+            }
+            submit_op(
+                &mut client,
+                thread,
+                json!({"kind":"input_state","blocked":false}),
+            )
+            .await;
+        }
+    }
+    assert!(provider.received_requests().await.unwrap().is_empty());
+    assert_eq!(turn_starts(&fixture).len(), 1);
+    assert_script_followed(&fixture);
+}
+
+fn with_goal(mut steps: Vec<Value>, goal: Value) -> Vec<Value> {
+    let query = steps
+        .iter()
+        .position(|step| step["expect"]["method"] == "thread/goal/get")
+        .unwrap();
+    steps[query] = expect(json!({"method":"thread/goal/get","params":{"threadId":THREAD}}));
+    steps[query + 1] = answer(json!({"goal":goal}));
+    steps
+}
+
+fn extension<'a>(kind: &'a EventKind, key: &str) -> Option<&'a Value> {
+    match kind {
+        EventKind::Extension { name, data } if name == key => Some(data),
+        _ => None,
+    }
+}
+
+#[tokio::test]
+async fn a_goal_notification_before_a_command_reply_cannot_replace_the_newer_receipt() {
+    let fixture = Fixture::new();
+    let mut steps = with_goal(handshake(("untrusted", "read-only")), thread_goal("active"));
+    steps.extend([
+        expect(json!({"method":"thread/goal/set","params":{"status":"paused"}})),
+        notify(
+            "thread/goal/updated",
+            json!({"threadId":THREAD,"turnId":null,"goal":thread_goal("active")}),
+        ),
+        answer(json!({"goal":thread_goal("paused")})),
+    ]);
+    steps.extend(turn_start("observe", TURN));
+    steps.push(turn_done(TURN, "completed"));
+    fixture.script(steps);
+    let mut client = fixture.client();
+    let opened = open(&mut client, &fixture, None).await;
+    let thread = &opened.thread_id.0;
+    submit_op(&mut client, thread, goal_command("pause")).await;
+    client.until(goal_output).await;
+    submit(&mut client, thread, "observe", "follow_up").await;
+    client.until(is_completed).await;
+    let snap = current_snapshot(&mut client, thread).await;
+    assert_eq!(goal_view(&snap)["status"], "paused");
+    assert_script_followed(&fixture);
+}
+
+#[tokio::test]
+async fn codex_goal_reopens_from_the_thread_and_follows_only_its_notifications() {
+    let fixture = Fixture::new();
+    let path = saved_session_path(&fixture).await;
+    let mut steps = with_goal(resumed(), thread_goal("paused"));
+    steps.extend(turn_start("check", "check-turn"));
+    let mut child = thread_goal("complete");
+    child["threadId"] = json!("child");
+    steps.extend([
+        notify(
+            "thread/goal/updated",
+            json!({"threadId":"child","turnId":null,"goal":child}),
+        ),
+        notify(
+            "thread/goal/updated",
+            json!({"threadId":THREAD,"turnId":"check-turn","goal":thread_goal("budgetLimited")}),
+        ),
+        notify("thread/goal/cleared", json!({"threadId":"child"})),
+        turn_done("check-turn", "completed"),
+    ]);
+    steps.extend(turn_start("finish", "last"));
+    steps.extend([
+        notify("thread/goal/cleared", json!({"threadId":THREAD})),
+        turn_done("last", "completed"),
+    ]);
+    fixture.script(steps);
+    let mut client = fixture.client();
+    let reopened = snapshot(client.ok("session/open", json!({"path":path})).await);
+    let key = "tiechui.goal.view";
+    assert_eq!(goal_view(&reopened)["status"], "paused");
+    let thread = &reopened.thread_id.0;
+    submit(&mut client, thread, "check", "follow_up").await;
+    let events = client.until(is_completed).await;
+    let views: Vec<_> = events
+        .iter()
+        .filter(|e| e.seq > reopened.seq)
+        .filter_map(|e| extension(&e.event.event, key))
+        .collect();
+    assert_eq!(views.len(), 1, "{views:?}");
+    assert_eq!(views[0]["status"], "budget_limited");
+    submit(&mut client, thread, "finish", "follow_up").await;
+    let events = client.until(is_completed).await;
+    let views: Vec<_> = events
+        .iter()
+        .filter_map(|e| extension(&e.event.event, key))
+        .collect();
+    assert_eq!(views, [&Value::Null]);
+    assert_script_followed(&fixture);
+}
+
+#[tokio::test]
+async fn codex_goal_commands_use_the_thread_receipt_without_starting_turns() {
+    let fixture = Fixture::new();
+    let mut steps = with_goal(handshake(("untrusted", "read-only")), Value::Null);
+    steps.extend([
+        expect(
+            json!({"method":"thread/goal/set","params":{"threadId":THREAD,
+            "origin":"user","objective":"Verify the build","status":"active"}}),
+        ),
+        answer(json!({"goal":thread_goal("active")})),
+        expect(
+            json!({"method":"thread/goal/set","params":{"threadId":THREAD,
+            "origin":"user","status":"paused"}}),
+        ),
+        answer(json!({"goal":thread_goal("paused")})),
+        expect(
+            json!({"method":"thread/goal/set","params":{"threadId":THREAD,
+            "origin":"user","status":"active"}}),
+        ),
+        answer(json!({"goal":thread_goal("usageLimited")})),
+        expect(json!({"method":"thread/goal/clear","params":{"threadId":THREAD,"origin":"user"}})),
+        emit(json!({"id":"$id","error":{"code":-32600,"message":"goal is locked"}})),
+        expect(json!({"method":"thread/goal/clear","params":{"threadId":THREAD,"origin":"user"}})),
+        answer(json!({"cleared":true})),
+    ]);
+    fixture.script(steps);
+    let mut client = fixture.client();
+    let opened = open(&mut client, &fixture, None).await;
+    let (_, commands) = listed(&mut client, &opened).await;
+    assert!(
+        commands
+            .iter()
+            .any(|c| c.name == "goal" && c.kind == CommandKind::Command),
+        "thread/goal/get succeeded but no goal command was listed: {commands:?}"
+    );
+    for (args, status, rejected) in [
+        ("Verify the build", "active", false),
+        ("pause", "paused", false),
+        ("resume", "usage_limited", false),
+        ("clear", "usage_limited", true),
+        ("clear", "", false),
+    ] {
+        let receipt = client
+            .ok(
+                "session/submit",
+                json!({"thread_id":opened.thread_id,"op":goal_command(args)}),
+            )
+            .await;
+        let events = client
+            .until(|kind| goal_output(kind) || matches!(kind, EventKind::Error { .. }))
+            .await;
+        let event = &events.last().unwrap().event;
+        assert_eq!(json!(event.submission_id), receipt["submission_id"]);
+        if rejected {
+            assert!(
+                matches!(&event.event, EventKind::Error {message} if message.contains("goal is locked"))
+            );
+        } else {
+            assert!(matches!(event.event, EventKind::CommandOutput { .. }));
+        }
+        let snap = current_snapshot(&mut client, &opened.thread_id.0).await;
+        let view = goal_view(&snap);
+        if status.is_empty() {
+            assert_eq!(view, &Value::Null);
+        } else {
+            assert_eq!(
+                view,
+                &json!({"objective":"Verify the build","status":status,
+                "deferred":false,"usage_complete":true,"tokens_used":120,"time_used_seconds":7,
+                "token_budget":5000})
+            );
+        }
+    }
+    let frames = fixture.received();
+    let updates: Vec<_> = frames
+        .iter()
+        .filter(|f| f["method"] == "thread/goal/set")
+        .collect();
+    assert_eq!(updates.len(), 3);
+    for frame in &updates[1..] {
+        assert!(
+            frame["params"].get("objective").is_none()
+                && frame["params"].get("tokenBudget").is_none()
+        );
+    }
+    assert!(turn_starts(&fixture).is_empty());
+    assert_script_followed(&fixture);
+}
+
 fn model_entry(id: &str, hidden: bool, efforts: &[&str], default: &str) -> Value {
     let efforts: Vec<Value> = efforts
         .iter()
@@ -101,7 +386,7 @@ fn skill(name: &str, description: &str, enabled: bool) -> Value {
 }
 
 /// What Codex lists once the thread is open: a model catalogue over two pages (with a hidden
-/// model and the unmapped `ultra` effort) and the skills of two roots (a disabled one, a
+/// model and the `ultra` effort) and the skills of two roots (a disabled one, a
 /// duplicate name, one described only by its interface).
 fn listings() -> Vec<Value> {
     let mut review = skill("review", "", true);
@@ -123,6 +408,8 @@ fn listings() -> Vec<Value> {
                 skill("fix", "fix things", true), skill("parked", "not now", false)]},
             {"cwd": "/y", "errors": [], "skills": [review, skill("fix", "again", true)]},
         ]})),
+        expect(json!({"method":"thread/goal/get"})),
+        emit(json!({"id":"$id","error":{"code":-32601,"message":"method not found"}})),
     ]
 }
 
@@ -506,7 +793,13 @@ async fn user_input_request_maps_questions_writes_answers_and_ignores_duplicate_
     let mut steps = handshake(("untrusted", "read-only"));
     steps.extend(turn_start("go", TURN));
     steps.extend([
+        user_input_request(21, questions.clone()),
         user_input_request(21, questions),
+        notify(
+            "thread/status/changed",
+            json!({"threadId":THREAD,
+            "status":{"type":"active","activeFlags":["waitingOnUserInput"]}}),
+        ),
         expect(json!({"id": 21, "result": {"answers": expected_answers}})),
         notify(
             "serverRequest/resolved",
@@ -522,6 +815,18 @@ async fn user_input_request_maps_questions_writes_answers_and_ignores_duplicate_
     submit(&mut client, &thread, "go", "follow_up").await;
     let (approval, request) = wait_for_approval(&mut client).await;
     assert_eq!(approval, "codex-21");
+    let waiting = client
+        .until(|kind| {
+            extension(kind, "tiechui.runtime.activity")
+                .is_some_and(|data| data["reason"] == "user_input")
+        })
+        .await;
+    assert!(
+        !waiting
+            .iter()
+            .any(|e| matches!(e.event.event, EventKind::ApprovalRequested { .. })),
+        "repeated requestUserInput opened a duplicate card"
+    );
     let ApprovalRequest::Questions { questions } = request else {
         panic!("{request:?}");
     };
@@ -592,6 +897,23 @@ async fn user_input_request_maps_questions_writes_answers_and_ignores_duplicate_
     let sent = responses(&fixture, 21);
     assert_eq!(sent.len(), 1, "{sent:?}");
     assert_eq!(sent[0]["result"], json!({"answers": expected_answers}));
+    client
+        .ok("session/close", json!({"thread_id":thread}))
+        .await;
+    fixture.script(resumed());
+    let reopened = snapshot(client.ok("session/open", json!({"path":opened.path})).await);
+    assert!(
+        !reopened
+            .events
+            .iter()
+            .any(|e| matches!(&e.event, EventKind::ApprovalRequested { .. }))
+    );
+    assert!(
+        matches!(&reopened.events[0].event,EventKind::ThreadStarted {thread,..}
+        if thread.turns.len()==1 && thread.turns[0].status==TurnStatus::Completed)
+    );
+    assert!(!json!(reopened.events).to_string().contains("tok_123"));
+    assert_eq!(responses(&fixture, 21).len(), 1);
     assert!(
         fixture.mismatches().is_empty(),
         "{:?}",
@@ -950,6 +1272,193 @@ async fn running_turn(fixture: &Fixture) -> (Client, String, TurnId) {
 
 fn interrupt(thread: &str, turn: &TurnId) -> Value {
     json!({"thread_id": thread, "op": {"kind": "interrupt", "turn_id": turn}})
+}
+
+fn sleep_item(method: &str, turn: &str, id: &str, duration: u64) -> Value {
+    notify(
+        method,
+        json!({"threadId":THREAD,"turnId":turn,
+        "item":{"type":"sleep","id":id,"durationMs":duration}}),
+    )
+}
+
+fn activity(events: &[SessionEvent]) -> Vec<&Value> {
+    events
+        .iter()
+        .filter_map(|e| extension(&e.event.event, "tiechui.runtime.activity"))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_codex_started_goal_turn_accepts_steering_and_idle_interrupt_while_asleep() {
+    let fixture = Fixture::new();
+    let mut steps = with_native_options(with_goal(
+        handshake(("untrusted", "read-only")),
+        thread_goal("active"),
+    ));
+    steps.extend(turn_start("first", TURN));
+    steps.extend([
+        turn_done(TURN, "completed"),
+        notify(
+            "turn/started",
+            json!({"threadId":THREAD,"turn":{"id":"autonomous","items":[],"status":"inProgress"}}),
+        ),
+        sleep_item("item/started", "autonomous", "wait", 45_000),
+        notify(
+            "thread/goal/updated",
+            json!({"threadId":THREAD,"turnId":"autonomous","goal":thread_goal("active")}),
+        ),
+    ]);
+    steps.extend(steered("autonomous", "look at the logs"));
+    steps.extend([
+        expect(
+            json!({"method":"turn/interrupt","params":{"threadId":THREAD,"turnId":"autonomous"}}),
+        ),
+        answer(json!({})),
+        turn_done("autonomous", "interrupted"),
+    ]);
+    fixture.script(steps);
+    let mut client = fixture.client();
+    let opened = open(&mut client, &fixture, None).await;
+    let thread = &opened.thread_id.0;
+    submit(&mut client, thread, "first", "follow_up").await;
+    client.until(is_completed).await;
+    let events = client
+        .until(|kind| extension(kind, "tiechui.goal.view").is_some())
+        .await;
+    assert_eq!(
+        activity(&events),
+        [
+            &json!({"state":"running"}),
+            &json!({"state":"waiting","reason":"sleep","duration_ms":45_000})
+        ]
+    );
+    submit(&mut client, thread, "look at the logs", "steer").await;
+    client
+        .until(|kind| {
+            matches!(
+                kind,
+                EventKind::ItemCompleted {
+                    item: Item::Known(KnownItem::UserMessage { .. }),
+                    ..
+                }
+            )
+        })
+        .await;
+    submit_op(&mut client, thread, json!({"kind":"interrupt_idle"})).await;
+    let events = client.until(is_completed).await;
+    assert_eq!(completed_status(&events), TurnStatus::Interrupted);
+    client
+        .ok("session/close", json!({"thread_id":thread}))
+        .await;
+    fixture.script(with_goal(resumed(), thread_goal("paused")));
+    let reopened = snapshot(client.ok("session/open", json!({"path":opened.path})).await);
+    let EventKind::ThreadStarted { thread, .. } = &reopened.events[0].event else {
+        panic!("missing thread")
+    };
+    assert_eq!(thread.turns.len(), 2);
+    assert_eq!(thread.turns[1].status, TurnStatus::Interrupted);
+    assert!(thread.turns[1].items.iter().any(|i| matches!(i,
+        Item::Known(KnownItem::UserMessage { content, .. }) if json!(content)[0]["text"] == "look at the logs")));
+    assert_eq!(turn_starts(&fixture).len(), 1);
+    assert_script_followed(&fixture);
+}
+
+#[tokio::test]
+async fn persistent_waits_follow_the_root_turn_and_accept_steer_and_stop() {
+    let fixture = Fixture::new();
+    let mut steps = with_native_options(with_goal(
+        handshake(("untrusted", "read-only")),
+        Value::Null,
+    ));
+    steps.extend(turn_start("go", TURN));
+    let status = |flags: Value| {
+        notify(
+            "thread/status/changed",
+            json!({"threadId":THREAD,
+        "status":{"type":"active","activeFlags":flags}}),
+        )
+    };
+    steps.extend([
+        status(json!(["waitingOnApproval"])),
+        status(json!([])),
+        status(json!(["waitingOnUserInput"])),
+        status(json!([])),
+        sleep_item("item/started", TURN, "wait-1", 20_000),
+        sleep_item("item/completed", TURN, "wrong-id", 4),
+        sleep_item("item/completed", "other-turn", "wait-1", 20_000),
+        notify(
+            "thread/status/changed",
+            json!({"threadId":"child",
+            "status":{"type":"active","activeFlags":["waitingOnApproval"]}}),
+        ),
+        notify(
+            "thread/goal/updated",
+            json!({"threadId":THREAD,"turnId":TURN,"goal":thread_goal("active")}),
+        ),
+    ]);
+    steps.extend(steered(TURN, "more"));
+    steps.extend([
+        sleep_item("item/completed", TURN, "wait-1", 20_000),
+        sleep_item("item/started", TURN, "wait-2", 10_000),
+        expect(json!({"method":"turn/interrupt","params":{"threadId":THREAD,"turnId":TURN}})),
+        answer(json!({})),
+        turn_done(TURN, "interrupted"),
+    ]);
+    fixture.script(steps);
+    let (mut client, thread, turn) = running_turn(&fixture).await;
+    let events = client
+        .until(|kind| extension(kind, "tiechui.goal.view").is_some())
+        .await;
+    let running = json!({"state":"running"});
+    let waiting = json!({"state":"waiting","reason":"sleep","duration_ms":20_000});
+    assert_eq!(
+        activity(&events),
+        [
+            &running,
+            &json!({"state":"waiting","reason":"approval"}),
+            &running,
+            &json!({"state":"waiting","reason":"user_input"}),
+            &running,
+            &waiting,
+        ]
+    );
+    let snap = current_snapshot(&mut client, &thread).await;
+    assert_eq!(
+        snap.events
+            .iter()
+            .find_map(|e| extension(&e.event, "tiechui.runtime.activity")),
+        Some(&waiting)
+    );
+    submit(&mut client, &thread, "more", "steer").await;
+    let events = client
+        .until(|kind| {
+            extension(kind, "tiechui.runtime.activity")
+                .is_some_and(|data| data["duration_ms"] == 10_000)
+        })
+        .await;
+    assert_eq!(
+        activity(&events),
+        [
+            &running,
+            &json!({"state":"waiting","reason":"sleep","duration_ms":10_000})
+        ]
+    );
+    assert_eq!(
+        known(&events)
+            .iter()
+            .filter(|i| matches!(i, KnownItem::UserMessage { .. }))
+            .count(),
+        1
+    );
+    client.ok("session/submit", interrupt(&thread, &turn)).await;
+    let events = client.until(is_completed).await;
+    assert_eq!(completed_status(&events), TurnStatus::Interrupted);
+    assert_eq!(activity(&events), [&json!({"state":"idle"})]);
+    let starts = turn_starts(&fixture);
+    assert_eq!(starts.len(), 1);
+    assert_eq!(starts[0]["effort"], "persistent");
+    assert_script_followed(&fixture);
 }
 
 #[tokio::test]
@@ -1324,19 +1833,503 @@ fn turn_starts(fixture: &Fixture) -> Vec<Value> {
         .collect()
 }
 
-fn codex_model(id: &str, levels: &[ThinkingLevel]) -> ModelInfo {
+fn codex_model(id: &str, efforts: &[&str], default: &str) -> ModelInfo {
     ModelInfo {
         provider: "codex".into(),
         id: id.into(),
         context_window: 0,
         reasoning: true,
-        thinking_levels: levels.to_vec(),
+        runtime_options: Some(Box::new(RuntimeModelOptions {
+            efforts: efforts
+                .iter()
+                .map(|value| RuntimeOption {
+                    description: Some((*value).to_owned()),
+                    ..RuntimeOption::new(value)
+                })
+                .collect(),
+            default_effort: Some(default.to_owned()),
+            ..RuntimeModelOptions::default()
+        })),
+        thinking_levels: Vec::new(),
     }
+}
+
+fn catalogued_model<'a>(steps: &'a mut [Value], id: &str) -> &'a mut Value {
+    steps
+        .iter_mut()
+        .filter_map(|step| step.pointer_mut("/emit/result/data")?.as_array_mut())
+        .flatten()
+        .find(|model| model["id"] == id)
+        .unwrap()
+}
+
+fn with_native_options(mut steps: Vec<Value>) -> Vec<Value> {
+    let model = catalogued_model(&mut steps, "gpt-fake");
+    model["supportedReasoningEfforts"] = json!([
+        {"reasoningEffort":"none", "description":"Direct reply"},
+        {"reasoningEffort":"max", "description":"Maximum reasoning"},
+        {"reasoningEffort":"ultra", "description":"Deep reasoning"},
+        {"reasoningEffort":"persistent", "description":"Keep working"}
+    ]);
+    model["defaultReasoningEffort"] = json!("persistent");
+    model["defaultServiceTier"] = json!("fast");
+    model["serviceTiers"] = json!([
+        {"id":"fast", "name":"Fast", "description":"Shorter wait"},
+        {"id":"ultra_fast", "name":"Ultra Fast", "description":"Shortest wait"}
+    ]);
+    steps
+}
+
+#[tokio::test]
+async fn model_catalogue_keeps_runtime_efforts_and_service_tiers_independent() {
+    let fixture = Fixture::new();
+    fixture.script(with_native_options(handshake(("untrusted", "read-only"))));
+    let mut client = fixture.client();
+    let opened = open(&mut client, &fixture, None).await;
+    let (models, _) = listed(&mut client, &opened).await;
+    assert_eq!(
+        json!(opened.runtime_options),
+        json!({"effort":"persistent", "service_tier":"fast"})
+    );
+    let models = serde_json::to_value(models).unwrap();
+    assert_eq!(
+        models[0]["runtime_options"],
+        json!({
+            "efforts": [
+                {"value":"none", "label":"none", "description":"Direct reply"},
+                {"value":"max", "label":"max", "description":"Maximum reasoning"},
+                {"value":"ultra", "label":"ultra", "description":"Deep reasoning"},
+                {"value":"persistent", "label":"persistent", "description":"Keep working"}
+            ],
+            "default_effort":"persistent",
+            "default_service_tier":"fast",
+            "service_tiers": [
+                {"value":"fast", "label":"Fast", "description":"Shorter wait"},
+                {"value":"ultra_fast", "label":"Ultra Fast", "description":"Shortest wait"}
+            ]
+        })
+    );
+    assert_eq!(models[1]["runtime_options"]["service_tiers"], json!([]));
+    assert_eq!(models[0]["thinking_levels"], json!([]));
+    assert_script_followed(&fixture);
+}
+
+async fn select_options(client: &mut Client, thread: &str, patch: Value) -> Value {
+    let receipt = client
+        .ok(
+            "session/submit",
+            json!({"thread_id": thread, "op": {"kind": "set_runtime_options", "options": patch}}),
+        )
+        .await;
+    loop {
+        let events = client
+            .until(|kind| {
+                matches!(
+                    kind,
+                    EventKind::SessionUpdated { .. } | EventKind::Error { .. }
+                )
+            })
+            .await;
+        let event = &events.last().unwrap().event;
+        if json!(event.submission_id) == receipt["submission_id"] {
+            let EventKind::SessionUpdated {
+                runtime_options, ..
+            } = &event.event
+            else {
+                panic!("option selection failed: {event:?}");
+            };
+            return json!(runtime_options);
+        }
+    }
+}
+
+async fn select_model(client: &mut Client, thread: &str, model: &str) -> String {
+    submit_op(
+        client,
+        thread,
+        json!({"kind": "set_model", "provider": "codex", "model": model}),
+    )
+    .await;
+    until_model(client, model).await
+}
+
+fn successful_turn(text: &str) -> impl Iterator<Item = Value> {
+    turn_start(text, text)
+        .into_iter()
+        .chain([turn_done(text, "completed")])
+}
+
+async fn complete_turn(client: &mut Client, thread: &str, text: &str) {
+    submit(client, thread, text, "follow_up").await;
+    let events = client.until(is_completed).await;
+    assert_eq!(completed_status(&events), TurnStatus::Completed);
+    assert!(runtime_e2e::errors(&events).is_empty());
+}
+
+#[tokio::test]
+async fn each_turn_sends_the_selected_effort_and_speed_across_reopen_and_model_switch() {
+    let fixture = Fixture::new();
+    let mut steps = with_native_options(handshake(("untrusted", "read-only")));
+    steps.extend(
+        ["one", "two", "three"]
+            .into_iter()
+            .flat_map(successful_turn),
+    );
+    fixture.script(steps);
+    let mut client = fixture.client();
+    let runtimes = client.ok("runtimes/list", json!({})).await;
+    assert_eq!(
+        runtime_entry(&runtimes, "codex")["capabilities"]["runtime_options"],
+        true
+    );
+    let opened = open(&mut client, &fixture, None).await;
+    let thread = &opened.thread_id.0;
+    for (text, effort, tier) in [
+        ("one", "ultra", "fast"),
+        ("two", "persistent", "ultra_fast"),
+        ("three", "max", "ultra_fast"),
+    ] {
+        if text == "two" {
+            assert_eq!(
+                select_options(&mut client, thread, json!({"service_tier": "ultra_fast"})).await,
+                json!({"effort": "ultra", "service_tier": "ultra_fast"})
+            );
+        }
+        assert_eq!(
+            select_options(&mut client, thread, json!({"effort": effort})).await,
+            json!({"effort": effort, "service_tier": tier})
+        );
+        complete_turn(&mut client, thread, text).await;
+    }
+    client
+        .ok("session/close", json!({"thread_id": thread}))
+        .await;
+
+    let mut steps = with_native_options(resumed());
+    *catalogued_model(&mut steps, "gpt-lite") =
+        model_entry("gpt-lite", false, &["low", "max"], "low");
+    steps.extend(successful_turn("again"));
+    steps.extend(successful_turn("restricted"));
+    fixture.script(steps);
+    let mut client = fixture.client();
+    let reopened = client
+        .ok("session/open", json!({"path": opened.path}))
+        .await;
+    assert_eq!(
+        reopened["runtime_options"],
+        json!({"effort": "max", "service_tier": "ultra_fast"})
+    );
+    complete_turn(&mut client, thread, "again").await;
+    assert_eq!(select_model(&mut client, thread, "gpt-lite").await, "max");
+    submit_op(&mut client, thread, effort_op("ultra")).await;
+    until_error(&mut client, "ultra").await;
+    submit_op(
+        &mut client,
+        thread,
+        json!({"kind": "set_runtime_options",
+        "options": {"effort": "low", "service_tier": "ultra_fast"}}),
+    )
+    .await;
+    until_error(&mut client, "ultra_fast").await;
+    let snap = client
+        .ok("session/snapshot", json!({"thread_id": thread}))
+        .await;
+    assert_eq!(snap["runtime_options"], json!({"effort": "max"}));
+    complete_turn(&mut client, thread, "restricted").await;
+    let sent = turn_starts(&fixture);
+    assert_eq!(sent.len(), 5);
+    for (frame, (effort, speed)) in sent.iter().zip([
+        ("ultra", Some("fast")),
+        ("persistent", Some("ultra_fast")),
+        ("max", Some("ultra_fast")),
+        ("max", Some("ultra_fast")),
+        ("max", None),
+    ]) {
+        assert_eq!(frame["effort"], effort);
+        assert_eq!(
+            frame.get("serviceTier"),
+            speed.map(|s| json!(s)).as_ref(),
+            "{frame}"
+        );
+    }
+    assert_script_followed(&fixture);
+}
+
+async fn assert_options_rejected(
+    client: &mut Client,
+    thread: &str,
+    reason: &str,
+    restored: &Value,
+) {
+    let receipt = client
+        .ok(
+            "session/submit",
+            json!({"thread_id": thread,
+                "op": {"kind": "user_input", "delivery": "follow_up",
+                    "content": [{"kind": "text", "text": "attempt"}]}
+            }),
+        )
+        .await;
+    until_turn_started(client).await;
+    let events = client.until(is_completed).await;
+    assert_eq!(completed_status(&events), TurnStatus::Failed);
+    let mut updates = Vec::new();
+    let mut errors = Vec::new();
+    for event in events {
+        match event.event.event {
+            EventKind::Error { message } => errors.push(message),
+            EventKind::SessionUpdated {
+                runtime_options, ..
+            } => updates.push(json!(runtime_options)),
+            _ => continue,
+        }
+        assert_eq!(json!(event.event.submission_id), receipt["submission_id"]);
+    }
+    assert_eq!(errors.len(), 1);
+    assert!(errors[0].contains(reason), "{errors:?}");
+    assert_eq!(updates.as_slice(), std::slice::from_ref(restored));
+    let snap = client
+        .ok("session/snapshot", json!({"thread_id": thread}))
+        .await;
+    assert_eq!(&snap["runtime_options"], restored);
+}
+
+fn saved_options(path: &str) -> Value {
+    entries(path, "custom")
+        .into_iter()
+        .rev()
+        .find(|entry| entry["custom_kind"] == "runtime.options")
+        .unwrap()["data"]["options"]
+        .clone()
+}
+
+#[tokio::test]
+async fn a_rejected_turn_start_restores_the_last_accepted_options_even_after_reopen() {
+    let fixture = Fixture::new();
+    let mut steps = with_native_options(handshake(("untrusted", "read-only")));
+    steps.extend(successful_turn("first"));
+    steps.extend(successful_turn("restricted"));
+    steps.push(expect(json!({"method": "turn/start", "params": {
+        "threadId": THREAD, "effort": "persistent", "serviceTier": "fast"
+    }})));
+    steps.push(emit(json!({"id": "$id", "error": {
+        "code": -32602, "message": "persistent effort is unavailable for this account"
+    }})));
+    fixture.script(steps);
+
+    let mut client = fixture.client();
+    let opened = open(&mut client, &fixture, None).await;
+    let thread = &opened.thread_id.0;
+    let accepted = json!({"effort": "ultra", "service_tier": "ultra_fast"});
+    select_options(&mut client, thread, accepted.clone()).await;
+    complete_turn(&mut client, thread, "first").await;
+    assert_eq!(select_model(&mut client, thread, "gpt-lite").await, "low");
+    complete_turn(&mut client, thread, "restricted").await;
+    assert_eq!(select_model(&mut client, thread, "gpt-fake").await, "ultra");
+    select_options(
+        &mut client,
+        thread,
+        json!({"effort": "persistent", "service_tier": "fast"}),
+    )
+    .await;
+    assert_options_rejected(
+        &mut client,
+        thread,
+        "persistent effort is unavailable",
+        &accepted,
+    )
+    .await;
+    client
+        .ok("session/close", json!({"thread_id": thread}))
+        .await;
+
+    let mut steps = with_native_options(resumed());
+    steps.extend(successful_turn("retry"));
+    fixture.script(steps);
+    let mut client = fixture.client();
+    let reopened = client
+        .ok("session/open", json!({"path": opened.path}))
+        .await;
+    assert_eq!(reopened["runtime_options"], accepted);
+    complete_turn(&mut client, thread, "retry").await;
+    let sent = turn_starts(&fixture);
+    assert_eq!(sent[3]["effort"], "ultra");
+    assert_eq!(sent[3]["serviceTier"], "ultra_fast");
+    assert_script_followed(&fixture);
+}
+
+#[tokio::test]
+async fn rejecting_a_reopen_override_preserves_the_preferences_confirmed_by_the_thread() {
+    let fixture = Fixture::new();
+    fixture.script(with_native_options(handshake(("untrusted", "read-only"))));
+    let mut client = fixture.client();
+    let opened = open(&mut client, &fixture, None).await;
+    let thread = &opened.thread_id.0;
+    let accepted = json!({"effort": "ultra", "service_tier": "ultra_fast"});
+    select_options(&mut client, thread, accepted.clone()).await;
+    client
+        .ok("session/close", json!({"thread_id": thread}))
+        .await;
+
+    let mut response = thread_response();
+    response["reasoningEffort"] = json!("ultra");
+    response["serviceTier"] = json!("ultra_fast");
+    let mut steps = with_native_options(resume_handshake(json!({"threadId": THREAD}), response));
+    steps.push(expect(
+        json!({"method": "turn/start", "params": {"effort": "max", "serviceTier": "ultra_fast"}}),
+    ));
+    steps.push(emit(
+        json!({"id": "$id", "error": {"code": -32600, "message": "effort max denied"}}),
+    ));
+    fixture.script(steps);
+    let mut client = fixture.client();
+    client
+        .ok(
+            "session/open",
+            json!({"path": opened.path, "runtime_options": {"effort": "max"}}),
+        )
+        .await;
+    assert_options_rejected(&mut client, thread, "effort max denied", &accepted).await;
+    assert_eq!(saved_options(&opened.path), accepted);
+    assert_script_followed(&fixture);
+}
+
+fn settings(thread: &str, effort: &str) -> Value {
+    notify(
+        "thread/settings/updated",
+        json!({
+            "threadId": thread, "threadSettings": {
+                "model": "gpt-fake", "effort": effort, "serviceTier": "fast"
+            }
+        }),
+    )
+}
+
+#[tokio::test]
+async fn thread_settings_reject_a_speed_without_reporting_a_successful_turn() {
+    let fixture = Fixture::new();
+    let mut steps = with_native_options(handshake(("untrusted", "read-only")));
+    let thread_response = steps
+        .iter_mut()
+        .find_map(|step| {
+            step.pointer_mut("/emit/result")
+                .filter(|r| r["thread"]["id"] == THREAD)
+        })
+        .unwrap();
+    thread_response["reasoningEffort"] = json!("max");
+    steps.extend(turn_start("attempt", TURN));
+    steps.push(settings(THREAD, "max"));
+    steps.push(turn_done(TURN, "completed"));
+    steps.extend(turn_start("retry", "turn-2"));
+    steps.push(settings("thr-child", "ultra"));
+    steps.push(settings(THREAD, "max"));
+    steps.push(turn_done("turn-2", "completed"));
+    fixture.script(steps);
+
+    let mut client = fixture.client();
+    let opened = open(&mut client, &fixture, None).await;
+    let thread = &opened.thread_id.0;
+    assert_eq!(
+        json!(opened.runtime_options),
+        json!({"effort": "max", "service_tier": "fast"})
+    );
+    assert_eq!(
+        select_options(&mut client, thread, json!({"service_tier": "ultra_fast"})).await,
+        json!({"effort": "max", "service_tier": "ultra_fast"})
+    );
+    assert_options_rejected(
+        &mut client,
+        thread,
+        "ultra_fast",
+        &json!(opened.runtime_options),
+    )
+    .await;
+    assert_eq!(
+        saved_options(&opened.path),
+        json!({}),
+        "the model default is not an explicit choice"
+    );
+    complete_turn(&mut client, thread, "retry").await;
+    let sent = turn_starts(&fixture);
+    assert_eq!(sent[0]["serviceTier"], "ultra_fast");
+    assert_eq!(sent[1]["effort"], "max");
+    assert_eq!(sent[1]["serviceTier"], "fast");
+    assert_script_followed(&fixture);
+}
+
+#[tokio::test]
+async fn a_late_settings_rejection_keeps_newer_choices_and_never_confirms_unsent_ones() {
+    let fixture = Fixture::new();
+    let mut steps = with_native_options(handshake(("untrusted", "read-only")));
+    steps.extend(successful_turn("restricted"));
+    steps.extend(turn_start("attempt", "turn-2"));
+    steps.extend(steered("turn-2", "continue"));
+    steps.push(settings(THREAD, "ultra"));
+    steps.push(turn_done("turn-2", "completed"));
+    steps.extend(successful_turn("retry"));
+    fixture.script(steps);
+
+    let mut client = fixture.client();
+    let opened = open(&mut client, &fixture, None).await;
+    let thread = &opened.thread_id.0;
+    select_options(
+        &mut client,
+        thread,
+        json!({"effort": "ultra", "service_tier": "ultra_fast"}),
+    )
+    .await;
+    select_model(&mut client, thread, "gpt-lite").await;
+    complete_turn(&mut client, thread, "restricted").await;
+    select_model(&mut client, thread, "gpt-fake").await;
+    submit(&mut client, thread, "attempt", "follow_up").await;
+    until_turn_started(&mut client).await;
+    select_options(&mut client, thread, json!({"effort": "max"})).await;
+    submit(&mut client, thread, "continue", "steer").await;
+    assert_eq!(
+        completed_status(&client.until(is_completed).await),
+        TurnStatus::Failed
+    );
+    complete_turn(&mut client, thread, "retry").await;
+    let sent = turn_starts(&fixture);
+    assert_eq!(sent[0].get("serviceTier"), None);
+    assert_eq!(sent[1]["effort"], "ultra");
+    assert_eq!(sent[1]["serviceTier"], "ultra_fast");
+    assert_eq!(sent[2]["effort"], "max");
+    assert_eq!(sent[2]["serviceTier"], "fast");
+    assert_script_followed(&fixture);
+}
+
+#[tokio::test]
+async fn a_removed_effort_on_reopen_yields_to_the_threads_current_listed_effort() {
+    let fixture = Fixture::new();
+    fixture.script(handshake(("untrusted", "read-only")));
+    let mut client = fixture.client();
+    let opened = open(&mut client, &fixture, None).await;
+    submit_op(&mut client, &opened.thread_id.0, effort_op("high")).await;
+    until_effort(&mut client, "high").await;
+    client
+        .ok("session/close", json!({"thread_id": opened.thread_id}))
+        .await;
+    let mut response = thread_response();
+    response["reasoningEffort"] = json!("low");
+    let mut steps = resume_handshake(json!({"threadId": THREAD}), response);
+    *catalogued_model(&mut steps, "gpt-fake") =
+        model_entry("gpt-fake", false, &["low", "medium"], "medium");
+    fixture.script(steps);
+    let mut client = fixture.client();
+    let reopened = snapshot(
+        client
+            .ok("session/open", json!({"path": opened.path}))
+            .await,
+    );
+    assert_eq!(session_state(&reopened.events).1, "low");
+    assert_eq!(json!(reopened.runtime_options), json!({"effort": "low"}));
+    assert_eq!(recorded_efforts(&opened.path), [json!("high")]);
+    assert_script_followed(&fixture);
 }
 
 #[tokio::test]
 async fn the_model_catalogue_and_the_enabled_skills_are_listed_once_the_thread_opens() {
-    use ThinkingLevel::{High, Low, Medium};
     let fixture = Fixture::new();
     fixture.script(handshake(("untrusted", "read-only")));
     let mut client = fixture.client();
@@ -1345,8 +2338,8 @@ async fn the_model_catalogue_and_the_enabled_skills_are_listed_once_the_thread_o
     assert_eq!(
         models,
         [
-            codex_model("gpt-fake", &[Low, Medium, High]),
-            codex_model("gpt-lite", &[Low, Medium])
+            codex_model("gpt-fake", &["low", "medium", "high", "ultra"], "medium"),
+            codex_model("gpt-lite", &["low", "medium"], "low")
         ]
     );
     let skill = |name: &str, description: &str| CommandInfo {
@@ -1361,7 +2354,10 @@ async fn the_model_catalogue_and_the_enabled_skills_are_listed_once_the_thread_o
     );
     assert_eq!(
         session_state(&opened.events),
-        (codex_model("gpt-fake", &[Low, Medium, High]), Medium),
+        (
+            codex_model("gpt-fake", &["low", "medium", "high", "ultra"], "medium"),
+            "medium"
+        ),
         "the thread runs on the listed model at its default effort"
     );
     let frames = fixture.received();
@@ -1396,19 +2392,17 @@ async fn model_and_effort_switches_go_out_with_the_next_turn_and_are_recorded() 
     let mut client = fixture.client();
     let opened = open(&mut client, &fixture, None).await;
     let thread = opened.thread_id.0.clone();
-    let thinking = |level: &str| json!({"kind": "set_thinking", "level": level});
     let model = |id: &str| json!({"kind": "set_model", "provider": "codex", "model": id});
 
-    submit_op(&mut client, &thread, thinking("off")).await;
+    submit_op(&mut client, &thread, effort_op("off")).await;
     let refused = until_error(&mut client, "off").await;
-    assert!(refused.contains("low, medium, high"), "{refused}");
-    submit_op(&mut client, &thread, thinking("xhigh")).await;
+    assert!(refused.contains("low, medium, high, ultra"), "{refused}");
+    submit_op(&mut client, &thread, effort_op("xhigh")).await;
     until_error(&mut client, "xhigh").await;
     submit_op(&mut client, &thread, model("gpt-none")).await;
     until_error(&mut client, "gpt-none").await;
-    submit_op(&mut client, &thread, thinking("high")).await;
-    until_thinking(&mut client, ThinkingLevel::High).await;
-    // gpt-lite has no `high`, so the effort clamps to the nearest level it has, `medium`.
+    submit_op(&mut client, &thread, effort_op("high")).await;
+    until_effort(&mut client, "high").await;
     submit_op(&mut client, &thread, model("gpt-lite")).await;
     until_model(&mut client, "gpt-lite").await;
 
@@ -1416,8 +2410,8 @@ async fn model_and_effort_switches_go_out_with_the_next_turn_and_are_recorded() 
     until_turn_started(&mut client).await;
     submit_op(&mut client, &thread, model("gpt-fake")).await;
     until_model(&mut client, "gpt-fake").await;
-    submit_op(&mut client, &thread, thinking("medium")).await;
-    until_thinking(&mut client, ThinkingLevel::Medium).await;
+    submit_op(&mut client, &thread, effort_op("medium")).await;
+    until_effort(&mut client, "medium").await;
     submit(&mut client, &thread, "and then", "steer").await;
     client.until(is_completed).await;
     submit(&mut client, &thread, "two", "follow_up").await;
@@ -1435,7 +2429,7 @@ async fn model_and_effort_switches_go_out_with_the_next_turn_and_are_recorded() 
     assert_eq!(
         sent,
         [
-            (json!("gpt-lite"), json!("medium")),
+            (json!("gpt-lite"), json!("low")),
             (json!("gpt-fake"), json!("medium"))
         ]
     );
@@ -1450,15 +2444,12 @@ async fn model_and_effort_switches_go_out_with_the_next_turn_and_are_recorded() 
             json!({"provider": "codex", "model": "gpt-fake"})
         ]
     );
-    let levels: Vec<_> = entries(&opened.path, "thinking_change")
-        .iter()
-        .map(|entry| entry["level"].clone())
-        .collect();
+    let levels = recorded_efforts(&opened.path);
     assert_eq!(levels, [json!("high"), json!("medium")]);
 }
 
 #[tokio::test]
-async fn an_effort_the_new_model_lacks_is_clamped_for_the_next_turn_and_comes_back_later() {
+async fn an_unavailable_effort_uses_the_new_models_default_and_comes_back_later() {
     let fixture = Fixture::new();
     let mut steps = handshake(("untrusted", "read-only"));
     for (text, turn) in [("one", TURN), ("two", "turn-2")] {
@@ -1471,26 +2462,18 @@ async fn an_effort_the_new_model_lacks_is_clamped_for_the_next_turn_and_comes_ba
     let thread = opened.thread_id.0.clone();
     let model = |id: &str| json!({"kind": "set_model", "provider": "codex", "model": id});
 
-    submit_op(
-        &mut client,
-        &thread,
-        json!({"kind": "set_thinking", "level": "high"}),
-    )
-    .await;
-    until_thinking(&mut client, ThinkingLevel::High).await;
+    submit_op(&mut client, &thread, effort_op("high")).await;
+    until_effort(&mut client, "high").await;
     submit_op(&mut client, &thread, model("gpt-lite")).await;
     assert_eq!(
         until_model(&mut client, "gpt-lite").await,
-        ThinkingLevel::Medium,
-        "gpt-lite takes low and medium; medium is the nearest to high"
+        "low",
+        "gpt-lite declares low as its default"
     );
     submit(&mut client, &thread, "one", "follow_up").await;
     client.until(is_completed).await;
     submit_op(&mut client, &thread, model("gpt-fake")).await;
-    assert_eq!(
-        until_model(&mut client, "gpt-fake").await,
-        ThinkingLevel::High
-    );
+    assert_eq!(until_model(&mut client, "gpt-fake").await, "high");
     submit(&mut client, &thread, "two", "follow_up").await;
     client.until(is_completed).await;
 
@@ -1506,15 +2489,12 @@ async fn an_effort_the_new_model_lacks_is_clamped_for_the_next_turn_and_comes_ba
     assert_eq!(
         sent,
         [
-            (json!("gpt-lite"), json!("medium")),
+            (json!("gpt-lite"), json!("low")),
             (json!("gpt-fake"), json!("high"))
         ]
     );
-    let levels: Vec<_> = entries(&opened.path, "thinking_change")
-        .iter()
-        .map(|entry| entry["level"].clone())
-        .collect();
-    assert_eq!(levels, [json!("high")], "the clamp is not recorded");
+    let levels = recorded_efforts(&opened.path);
+    assert_eq!(levels, [json!("high")], "the model default is not recorded");
 }
 
 #[tokio::test]
@@ -1650,13 +2630,8 @@ async fn reopening_restores_the_recorded_model_on_resume_and_the_effort_on_the_n
         )
         .await;
         until_model(&mut client, "gpt-lite").await;
-        submit_op(
-            &mut client,
-            &thread,
-            json!({"kind": "set_thinking", "level": "medium"}),
-        )
-        .await;
-        until_thinking(&mut client, ThinkingLevel::Medium).await;
+        submit_op(&mut client, &thread, effort_op("medium")).await;
+        until_effort(&mut client, "medium").await;
         client
             .ok("session/close", json!({"thread_id": thread}))
             .await;
@@ -1671,10 +2646,10 @@ async fn reopening_restores_the_recorded_model_on_resume_and_the_effort_on_the_n
 
     let mut client = fixture.client();
     let reopened = snapshot(client.ok("session/open", json!({"path": path})).await);
-    let (model, thinking) = session_state(&reopened.events);
+    let (model, effort) = session_state(&reopened.events);
     assert_eq!(
-        (model.id.as_str(), thinking),
-        ("gpt-lite", ThinkingLevel::Medium),
+        (model.id.as_str(), effort),
+        ("gpt-lite", "medium"),
         "gpt-lite defaults to low; medium is the recorded effort"
     );
     submit(&mut client, &reopened.thread_id.0, "again", "follow_up").await;
@@ -3775,6 +4750,8 @@ async fn expired_interrupt_and_hung_turn_start_isolate_codex_group_and_resume_cl
             expect(json!({"method": "initialized"})),
             expect(json!({"method": "thread/resume", "params": {"threadId": THREAD}})),
             answer(thread_response()),
+            expect(json!({"method":"thread/goal/get","params":{"threadId":THREAD}})),
+            answer(json!({"goal":null})),
         ]
     };
 

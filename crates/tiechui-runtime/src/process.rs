@@ -407,27 +407,43 @@ impl Outbox {
         output: serde_json::Value,
         is_error: bool,
     ) -> bool {
-        let call = ItemId(id.to_owned());
+        self.complete_root_call(id, name, arguments).await
+            && self.complete_root_result(id, output, is_error).await
+    }
+
+    pub async fn complete_root_call(
+        &mut self,
+        id: &str,
+        name: &str,
+        arguments: serde_json::Value,
+    ) -> bool {
         self.emit_after_flush(BackendEvent::ItemCompleted(BackendItem::root(
             KnownItem::ToolCall {
-                id: call.clone(),
+                id: ItemId(id.to_owned()),
                 name: name.to_owned(),
                 arguments,
             },
         )))
         .await
-            && self
-                .send_now(BackendEvent::ItemCompleted(BackendItem::root(
-                    KnownItem::ToolResult {
-                        id: ItemId(format!("{id}:result")),
-                        call_id: call,
-                        output,
-                        is_error,
-                        deferred: false,
-                        total_bytes: None,
-                    },
-                )))
-                .await
+    }
+
+    pub async fn complete_root_result(
+        &mut self,
+        id: &str,
+        output: serde_json::Value,
+        is_error: bool,
+    ) -> bool {
+        self.emit_after_flush(BackendEvent::ItemCompleted(BackendItem::root(
+            KnownItem::ToolResult {
+                id: ItemId(format!("{id}:result")),
+                call_id: ItemId(id.to_owned()),
+                output,
+                is_error,
+                deferred: false,
+                total_bytes: None,
+            },
+        )))
+        .await
     }
 }
 

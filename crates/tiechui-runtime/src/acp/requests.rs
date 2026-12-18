@@ -620,7 +620,7 @@ mod tests {
                 "toolCallId": "tc1",
                 "title": "Run command",
                 "kind": "execute",
-                "rawInput": { "command": "git status && rm -rf /tmp/x" }
+                "rawInput": { "command": "git status && echo SHOULD_NOT_ARRIVE" }
             },
             "options": [
                 { "optionId": "once", "name": "Allow once", "kind": "allow_once" },

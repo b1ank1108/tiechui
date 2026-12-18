@@ -615,6 +615,7 @@ mod tests {
             id: id.into(),
             context_window: 200_000,
             reasoning: true,
+            runtime_options: None,
             thinking_levels: vec![ThinkingLevel::Off, ThinkingLevel::High],
         }
     }

@@ -12,7 +12,7 @@ use tiechui_protocol::app::{SessionSummary, Snapshot};
 use tiechui_protocol::{
     ApprovalRequest, CommandKind, DerivedReason, DerivedTurnMarker, EventKind, Item, KnownItem,
     PERMISSION_MODE_EVENT, RUNTIME_UNSUPPORTED_CODE, SteeringMode, SubagentItem, SubagentState,
-    SubagentStatus, ThinkingLevel, TurnStatus,
+    SubagentStatus, TurnStatus,
 };
 
 struct Fixture {
@@ -220,6 +220,72 @@ async fn opening_an_unknown_or_unimplemented_runtime_is_an_error_that_names_it()
 }
 
 #[tokio::test]
+async fn rejected_runtime_options_do_not_reach_the_driver_or_replace_either_selection() {
+    let fixture = Fixture::new();
+    fixture.script(json!({"turns": []}));
+    let mut client = fixture.client().await;
+    let opened = client
+        .ok(
+            "session/open",
+            json!({
+                "cwd": fixture.cwd, "runtime": "fake",
+                "runtime_options": {"effort": "high", "service_tier": "fast"}
+            }),
+        )
+        .await;
+    let expected = json!({"effort": "high", "service_tier": "fast"});
+    assert_eq!(opened["runtime_options"], expected);
+    let thread = &opened["thread_id"];
+    let before = fixture.log_lines();
+    let receipt = client
+        .ok(
+            "session/submit",
+            json!({
+                "thread_id": thread, "op": {"kind": "set_runtime_options",
+                    "options": {"effort": "low", "service_tier": "SHOULD_NOT_ARRIVE"}}
+            }),
+        )
+        .await;
+    let events = client
+        .until(|event| {
+            matches!(event, EventKind::Error { message }
+        if message.contains("SHOULD_NOT_ARRIVE"))
+        })
+        .await;
+    assert_eq!(
+        json!(events.last().unwrap().event.submission_id),
+        receipt["submission_id"]
+    );
+    let error = client
+        .call(
+            "session/open",
+            json!({
+                "path": opened["path"], "runtime_options": {"effort": "HIGH"}
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(error["message"].as_str().unwrap().contains("HIGH"));
+    assert_eq!(fixture.log_lines(), before);
+    let snap = client
+        .ok("session/snapshot", json!({"thread_id": thread}))
+        .await;
+    assert_eq!(snap["runtime_options"], expected);
+    let delta = client.ok("session/open", json!({
+        "path": opened["path"], "resume_token": snap["resume_token"], "since_seq": snap["seq"]
+    })).await;
+    assert_eq!(delta["mode"], "delta");
+    assert_eq!(delta["runtime_options"], expected);
+    client
+        .ok("session/close", json!({"thread_id": thread}))
+        .await;
+    let reopened = client
+        .ok("session/open", json!({"path": opened["path"]}))
+        .await;
+    assert_eq!(reopened["runtime_options"], expected);
+}
+
+#[tokio::test]
 async fn gated_entries_fail_with_runtime_unsupported_on_a_fake_session_but_work_natively() {
     let fixture = Fixture::new();
     fixture.script(json!({"turns": []}));
@@ -229,7 +295,9 @@ async fn gated_entries_fail_with_runtime_unsupported_on_a_fake_session_but_work_
     let caps = fake.capabilities.unwrap();
     assert_eq!(caps.steering, SteeringMode::Inject);
     assert!(!caps.branch && !caps.shell);
-    assert!(caps.commands && caps.permissions && caps.thinking && caps.model);
+    assert!(
+        caps.commands && caps.permissions && !caps.thinking && caps.runtime_options && caps.model
+    );
     let thread = fake.thread_id.0.clone();
 
     let refused = [
@@ -256,6 +324,10 @@ async fn gated_entries_fail_with_runtime_unsupported_on_a_fake_session_but_work_
     }
     let ops = [
         (json!({"kind": "retry"}), "retry"),
+        (
+            json!({"kind": "set_thinking", "level": "high"}),
+            "set_thinking",
+        ),
         (json!({"kind": "compact", "instructions": null}), "compact"),
         (json!({"kind": "run_shell", "command": "ls"}), "run_shell"),
         (json!({"kind": "branch", "entry_id": "x"}), "branch"),
@@ -275,7 +347,7 @@ async fn gated_entries_fail_with_runtime_unsupported_on_a_fake_session_but_work_
         json!({"kind": "input_state", "blocked": false}),
         json!({"kind": "run_command", "name": "x", "arguments": ""}),
         json!({"kind": "command_input", "name": "x", "data": null}),
-        json!({"kind": "set_thinking", "level": "high"}),
+        json!({"kind": "set_runtime_options", "options": {"effort": "high"}}),
         json!({"kind": "set_model", "provider": "fake", "model": "fake-model"}),
     ] {
         client
@@ -286,7 +358,18 @@ async fn gated_entries_fail_with_runtime_unsupported_on_a_fake_session_but_work_
     let native = snapshot(client.ok("session/open", json!({"cwd": fixture.cwd})).await);
     assert_eq!(native.runtime.as_deref(), Some("chui"));
     let caps = native.capabilities.unwrap();
-    assert!(caps.branch && caps.shell);
+    assert!(caps.branch && caps.shell && caps.thinking && !caps.runtime_options);
+    let error = client
+        .call(
+            "session/submit",
+            json!({"thread_id": native.thread_id, "op": {
+                "kind": "set_runtime_options", "options": {"effort": "high"}
+            }}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error["code"], RUNTIME_UNSUPPORTED_CODE);
+    assert_eq!(error["data"]["feature"], "set_runtime_options");
     client
         .ok(
             "session/submit",
@@ -627,67 +710,59 @@ async fn reopening_by_path_restores_history_runtime_and_the_external_thread() {
         .collect();
     assert_eq!(
         starts[1],
-        format!("start resume={external} model=none thinking=none id={external}")
+        format!("start resume={external} model=none id={external}")
     );
 }
 
-fn thinking_entries(path: &str) -> Vec<Value> {
-    std::fs::read_to_string(path)
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str::<Value>(line).unwrap())
-        .filter(|entry| entry["kind"] == "thinking_change")
-        .collect()
-}
-
-fn session_thinking(events: &[tiechui_protocol::Event]) -> Option<ThinkingLevel> {
-    events.iter().rev().find_map(|e| match &e.event {
-        EventKind::SessionUpdated { thinking, .. } => Some(*thinking),
-        _ => None,
-    })
-}
-
-fn start_lines(fixture: &Fixture) -> Vec<String> {
-    fixture
-        .log_lines()
+fn option_entries(path: &str) -> Vec<Value> {
+    jsonl_entries(path)
         .into_iter()
-        .filter(|line| line.starts_with("start "))
+        .filter(|entry| entry["custom_kind"] == "runtime.options")
+        .map(|entry| entry["data"].clone())
         .collect()
+}
+
+async fn until_options(client: &mut Client, id: &str, expected: Value) {
+    client
+        .until(|kind| {
+            matches!(kind, EventKind::SessionUpdated {
+        model, thinking: None, runtime_options: Some(options), ..
+    } if model.id == id && json!(options) == expected)
+        })
+        .await;
 }
 
 #[tokio::test]
-async fn set_thinking_is_persisted_and_restored_when_the_session_is_reopened_by_path() {
+async fn runtime_options_are_persisted_and_restored_when_reopened_by_path() {
     let fixture = Fixture::new();
     fixture.script(json!({"turns": []}));
     let (path, thread) = {
         let mut client = fixture.client().await;
         let opened = open_fake(&mut client, &fixture).await;
-        assert_eq!(session_thinking(&opened.events), Some(ThinkingLevel::Off));
-        assert!(thinking_entries(&opened.path).is_empty());
-        client
-            .ok(
-                "session/submit",
-                json!({"thread_id": opened.thread_id, "op": {"kind": "set_thinking", "level": "high"}}),
-            )
-            .await;
-        client
-            .until(|kind| {
-                matches!(
-                    kind,
-                    EventKind::SessionUpdated {
-                        thinking: ThinkingLevel::High,
-                        ..
-                    }
+        assert_eq!(json!(opened.runtime_options), json!({"effort": "off"}));
+        assert!(option_entries(&opened.path).is_empty());
+        for (patch, expected) in [
+            (json!({"effort": "high"}), json!({"effort": "high"})),
+            (
+                json!({"service_tier": "fast"}),
+                json!({"effort": "high", "service_tier": "fast"}),
+            ),
+        ] {
+            client
+                .ok(
+                    "session/submit",
+                    json!({"thread_id": opened.thread_id,
+                "op": {"kind": "set_runtime_options", "options": patch}}),
                 )
-            })
-            .await;
-        let entries = thinking_entries(&opened.path);
-        assert_eq!(entries.len(), 1, "{entries:?}");
-        assert_eq!(entries[0]["level"], "high");
-        assert!(
-            fixture
-                .log_lines()
-                .contains(&"set_thinking high".to_owned())
+                .await;
+            until_options(&mut client, "fake-model", expected).await;
+        }
+        assert_eq!(
+            option_entries(&opened.path),
+            [
+                json!({"runtime": "fake", "options": {"effort": "high"}}),
+                json!({"runtime": "fake", "options": {"effort": "high", "service_tier": "fast"}})
+            ]
         );
         client
             .ok("session/close", json!({"thread_id": opened.thread_id}))
@@ -698,29 +773,33 @@ async fn set_thinking_is_persisted_and_restored_when_the_session_is_reopened_by_
     let mut client = fixture.client().await;
     let reopened = snapshot(client.ok("session/open", json!({"path": path})).await);
     assert_eq!(reopened.thread_id, thread);
+    let expected = json!({"effort": "high", "service_tier": "fast"});
+    assert_eq!(json!(reopened.runtime_options), expected);
     assert_eq!(
-        session_thinking(&reopened.events),
-        Some(ThinkingLevel::High)
+        fixture.log_lines().last().unwrap(),
+        &format!("set_runtime_options {expected}")
     );
-    let starts = start_lines(&fixture);
-    assert_eq!(starts.len(), 2, "{starts:?}");
-    assert!(starts[1].contains("thinking=high"), "{}", starts[1]);
     client
         .ok("session/close", json!({"thread_id": thread}))
         .await;
-
-    client
-        .ok("session/open", json!({"path": path, "thinking": "low"}))
+    let overridden = client
+        .ok(
+            "session/open",
+            json!({"path": path, "runtime_options": {"effort": "low"}}),
+        )
         .await;
-    let starts = start_lines(&fixture);
-    assert!(starts[2].contains("thinking=high"), "{}", starts[2]);
-    assert!(fixture.log_lines().contains(&"set_thinking low".to_owned()));
-    let entries = thinking_entries(&path);
-    assert_eq!(entries.last().unwrap()["level"], "low");
+    assert_eq!(
+        overridden["runtime_options"],
+        json!({"effort": "low", "service_tier": "fast"})
+    );
+    assert_eq!(
+        option_entries(&path).last().unwrap()["options"],
+        overridden["runtime_options"]
+    );
 }
 
 #[tokio::test]
-async fn set_thinking_off_is_recorded_as_an_empty_level_and_restored() {
+async fn an_explicit_off_is_an_external_value_and_preserves_the_selected_speed() {
     let fixture = Fixture::new();
     fixture.script(json!({"turns": []}));
     let mut client = fixture.client().await;
@@ -728,99 +807,113 @@ async fn set_thinking_off_is_recorded_as_an_empty_level_and_restored() {
         client
             .ok(
                 "session/open",
-                json!({"cwd": fixture.cwd, "runtime": "fake", "thinking": "medium"}),
+                json!({
+                    "cwd": fixture.cwd, "runtime": "fake",
+                    "runtime_options": {"effort":"medium", "service_tier":"fast"}
+                }),
             )
             .await,
     );
     assert_eq!(
-        session_thinking(&opened.events),
-        Some(ThinkingLevel::Medium)
+        json!(opened.runtime_options),
+        json!({"effort":"medium", "service_tier":"fast"})
     );
     client
         .ok(
             "session/submit",
-            json!({"thread_id": opened.thread_id, "op": {"kind": "set_thinking", "level": "off"}}),
+            json!({"thread_id": opened.thread_id,
+        "op": {"kind": "set_runtime_options", "options": {"effort": "off"}}}),
         )
         .await;
-    client
-        .until(|kind| {
-            matches!(
-                kind,
-                EventKind::SessionUpdated {
-                    thinking: ThinkingLevel::Off,
-                    ..
-                }
-            )
-        })
-        .await;
-    let entries = thinking_entries(&opened.path);
-    assert_eq!(entries.last().unwrap()["level"], Value::Null, "{entries:?}");
+    let expected = json!({"effort": "off", "service_tier": "fast"});
+    until_options(&mut client, "fake-model", expected.clone()).await;
+    assert_eq!(
+        option_entries(&opened.path).last().unwrap()["options"],
+        expected
+    );
     client
         .ok("session/close", json!({"thread_id": opened.thread_id}))
         .await;
-    client
+    let reopened = client
         .ok("session/open", json!({"path": opened.path}))
         .await;
-    let starts = start_lines(&fixture);
-    assert!(starts[1].contains("thinking=off"), "{}", starts[1]);
-}
-
-async fn thinking_on(client: &mut Client, id: &str) -> ThinkingLevel {
-    let events = client
-        .until(|kind| matches!(kind, EventKind::SessionUpdated { model, .. } if model.id == id))
-        .await;
-    match &events.last().unwrap().event.event {
-        EventKind::SessionUpdated { thinking, .. } => *thinking,
-        other => panic!("{other:?}"),
-    }
+    assert_eq!(reopened["runtime_options"], expected);
 }
 
 #[tokio::test]
-async fn a_model_switch_shows_the_requested_level_clamped_to_the_new_model_without_recording_it() {
+async fn switching_models_restricts_both_options_without_overwriting_the_preference() {
     let fixture = Fixture::new();
     fixture.script(json!({"turns": []}));
     let mut client = fixture.client().await;
     let opened = open_fake(&mut client, &fixture).await;
     let submit = |op: Value| json!({"thread_id": opened.thread_id, "op": op});
     let model = |id: &str| json!({"kind": "set_model", "provider": "fake", "model": id});
-
+    let options = json!({"effort": "high", "service_tier": "ultra_fast"});
     client
         .ok(
             "session/submit",
-            submit(json!({"kind": "set_thinking", "level": "high"})),
+            submit(json!({"kind": "set_runtime_options", "options": options})),
         )
         .await;
-    client
-        .until(|kind| {
-            matches!(
-                kind,
-                EventKind::SessionUpdated {
-                    thinking: ThinkingLevel::High,
-                    ..
-                }
-            )
-        })
-        .await;
+    until_options(&mut client, "fake-model", options.clone()).await;
     client
         .ok("session/submit", submit(model("fake-small")))
         .await;
+    until_options(&mut client, "fake-small", json!({"effort": "off"})).await;
     assert_eq!(
-        thinking_on(&mut client, "fake-small").await,
-        ThinkingLevel::Off,
-        "fake-small lists only off"
+        option_entries(&opened.path),
+        [json!({"runtime":"fake", "options":options})]
     );
-    let entries = thinking_entries(&opened.path);
-    assert_eq!(entries.len(), 1, "{entries:?}");
-    assert_eq!(entries[0]["level"], "high");
     client
         .ok("session/submit", submit(model("fake-model")))
         .await;
-    assert_eq!(
-        thinking_on(&mut client, "fake-model").await,
-        ThinkingLevel::High,
-        "the requested level comes back with a model that lists it"
+    until_options(&mut client, "fake-model", options).await;
+    assert_eq!(option_entries(&opened.path).len(), 1);
+}
+
+#[tokio::test]
+async fn switching_to_native_and_back_keeps_external_options_out_of_native_thinking() {
+    let fixture = Fixture::new();
+    fixture.script(json!({"turns": []}));
+    let mut client = fixture.client().await;
+    let options = json!({"effort":"high","service_tier":"fast"});
+    let opened = snapshot(
+        client
+            .ok(
+                "session/open",
+                json!({
+                    "cwd": fixture.cwd, "runtime": "fake", "runtime_options": options
+                }),
+            )
+            .await,
     );
-    assert_eq!(thinking_entries(&opened.path).len(), 1);
+    for runtime in ["chui", "fake"] {
+        client
+            .ok(
+                "session/submit",
+                json!({
+                    "thread_id": opened.thread_id, "op": {"kind":"switch_runtime","runtime":runtime}
+                }),
+            )
+            .await;
+        let snap = snapshot(
+            client
+                .ok("session/snapshot", json!({"thread_id":opened.thread_id}))
+                .await,
+        );
+        assert_eq!(snap.runtime.as_deref(), Some(runtime));
+        if runtime == "chui" {
+            assert_eq!(snap.runtime_options, None);
+            assert!(snap.events.iter().any(
+                |event| matches!(&event.event, EventKind::SessionUpdated {
+                model, thinking: Some(_), runtime_options: None, ..
+            } if model.runtime_options.is_none() && !model.thinking_levels.is_empty())
+            ));
+        } else {
+            assert_eq!(json!(snap.runtime_options), options);
+        }
+    }
+    assert_eq!(option_entries(&opened.path).len(), 1);
 }
 
 #[tokio::test]
@@ -887,18 +980,19 @@ async fn the_permissions_command_switches_the_mode_and_other_commands_reach_the_
 async fn a_bot_session_may_run_on_an_external_or_native_runtime_in_the_bot_home_dir() {
     let fixture = Fixture::new();
     fixture.script(json!({"turns": []}));
-    fixture.script(json!({"turns": []}));
+    let defaults = json!({"effort":"high", "service_tier":"fast"});
     let mut client = fixture.client().await;
     let bot: tiechui_protocol::app::BotRecord = serde_json::from_value(
         client
             .ok(
                 "bots/create",
-                json!({"name": "Runtime Bot", "runtime": "fake"}),
+                json!({"name": "Runtime Bot", "runtime": "fake", "runtime_options": defaults}),
             )
             .await,
     )
     .unwrap();
     assert_eq!(bot.runtime, "fake");
+    assert_eq!(json!(bot.runtime_options), defaults);
     let opened = snapshot(
         client
             .ok("session/open", json!({"cwd": bot.path, "runtime": "fake"}))
@@ -931,6 +1025,7 @@ async fn a_bot_session_may_run_on_an_external_or_native_runtime_in_the_bot_home_
     );
     assert_eq!(reopened_reset.runtime.as_deref(), Some("fake"));
     assert_eq!(reopened_reset.thread_id, reset.session.thread_id);
+    assert_eq!(json!(reopened_reset.runtime_options), defaults);
 
     let native = snapshot(client.ok("session/open", json!({"cwd": bot.path})).await);
     assert_eq!(native.runtime.as_deref(), Some("chui"));

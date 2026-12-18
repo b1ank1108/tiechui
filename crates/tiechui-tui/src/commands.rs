@@ -611,6 +611,7 @@ mod tests {
                 id: "alpha".into(),
                 context_window: 10_000,
                 reasoning: true,
+                runtime_options: None,
                 thinking_levels: vec![
                     ThinkingLevel::Off,
                     ThinkingLevel::Low,
@@ -623,6 +624,7 @@ mod tests {
                 id: "beta".into(),
                 context_window: 10_000,
                 reasoning: false,
+                runtime_options: None,
                 thinking_levels: vec![ThinkingLevel::Off],
             },
         ];
@@ -797,6 +799,7 @@ mod tests {
             id: "gpt-6.3-astra".into(),
             context_window: 200_000,
             reasoning: true,
+            runtime_options: None,
             thinking_levels: vec![ThinkingLevel::Off, ThinkingLevel::High],
         };
         let model_with_active = render_query("model", Some(&active))

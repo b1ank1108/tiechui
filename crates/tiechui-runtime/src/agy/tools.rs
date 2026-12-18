@@ -356,13 +356,9 @@ fn extract_subagent_result(state: &ToolState) -> Option<String> {
     if !parts.is_empty() {
         return Some(parts.join("\n"));
     }
-    state
-        .raw_output
-        .as_ref()
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
+    let output = state.raw_output_text();
+    let text = output.trim();
+    (!text.is_empty()).then(|| text.to_owned())
 }
 
 fn input_map(state: &ToolState) -> Map<String, Value> {

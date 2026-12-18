@@ -1809,7 +1809,7 @@ async fn thinking_is_clamped_per_model_and_the_requested_level_returns() {
             model, thinking, ..
         } = event.event
         {
-            levels.push((model.id, thinking, model.thinking_levels.len()));
+            levels.push((model.id, thinking.unwrap(), model.thinking_levels.len()));
         }
     }
     assert_eq!(
@@ -2154,6 +2154,7 @@ async fn model_and_thinking_changes_survive_reload_and_resume_without_changing_o
                 id: "b".into(),
                 context_window: 10000,
                 reasoning: true,
+                runtime_options: None,
                 thinking_levels: vec![
                     ThinkingLevel::Off,
                     ThinkingLevel::Minimal,
@@ -2164,7 +2165,8 @@ async fn model_and_thinking_changes_survive_reload_and_resume_without_changing_o
                     ThinkingLevel::Max,
                 ],
             },
-            thinking: ThinkingLevel::High,
+            thinking: Some(ThinkingLevel::High),
+            runtime_options: None,
             context: Some(usage),
             total: TokenUsage {
                 input: 9,
@@ -2778,7 +2780,7 @@ async fn interrupt_retains_immediate_shell_command_while_turn_winds_down() {
         matches!(
             event,
             EventKind::SessionUpdated {
-                thinking: ThinkingLevel::Low,
+                thinking: Some(ThinkingLevel::Low),
                 ..
             }
         )

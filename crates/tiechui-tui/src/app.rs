@@ -975,10 +975,11 @@ impl App {
                 thinking,
                 context,
                 total,
+                ..
             } => {
                 self.composer.reset_escape();
                 self.session.model = Some(model);
-                self.session.thinking = Some(thinking);
+                self.session.thinking = thinking;
                 self.session.compacted &= context.is_none();
                 self.session.context = context;
                 self.session.total = total;
@@ -3974,9 +3975,11 @@ mod command_gating_tests {
                     id: "m".into(),
                     context_window: 100_000,
                     reasoning: levels.len() > 1,
+                    runtime_options: None,
                     thinking_levels: levels,
                 },
-                thinking: ThinkingLevel::Off,
+                thinking: Some(ThinkingLevel::Off),
+                runtime_options: None,
                 context: None,
                 total: TokenUsage::default(),
             },

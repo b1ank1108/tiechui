@@ -57,7 +57,7 @@ pub struct ExternalChildRequest {
     pub task: String,
     pub system: String,
     pub model: Option<String>,
-    pub thinking: Option<ThinkingLevel>,
+    pub runtime_options: Option<RuntimeOptions>,
     pub store_path: Option<PathBuf>,
     pub steer: Option<tokio::sync::mpsc::UnboundedReceiver<String>>,
     pub resumed: bool,

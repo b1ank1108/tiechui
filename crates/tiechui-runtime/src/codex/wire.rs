@@ -1,4 +1,4 @@
-//! The parts of the `codex app-server` JSON-RPC protocol (schema of 0.171.0, recordings of
+//! The parts of the `codex app-server` JSON-RPC protocol (schema of 0.177.3, recordings of
 //! 0.156.1) the driver speaks. Only what it reads or sends is declared; everything else in a
 //! frame is ignored, so a newer Codex adding fields does not break it.
 
@@ -49,6 +49,8 @@ pub struct TurnStartParams<'a> {
     pub sandbox_policy: Value,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effort: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<&'a str>,
     pub summary: &'static str,
 }
 
@@ -75,11 +77,26 @@ pub struct ThreadResponse {
     pub model: String,
     #[serde(default)]
     pub reasoning_effort: Option<String>,
+    pub service_tier: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct ThreadId {
     pub id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadSettingsUpdated {
+    pub thread_id: String,
+    pub thread_settings: ThreadSettings,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadSettings {
+    pub effort: Option<String>,
+    pub service_tier: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -91,7 +108,7 @@ pub struct ModelPage {
     pub next_cursor: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Model {
     pub id: String,
@@ -103,12 +120,24 @@ pub struct Model {
     pub supported_reasoning_efforts: Vec<EffortOption>,
     #[serde(default)]
     pub default_reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub service_tiers: Vec<ServiceTier>,
+    pub default_service_tier: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EffortOption {
     pub reasoning_effort: String,
+    pub label: Option<String>,
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ServiceTier {
+    pub id: String,
+    pub name: Option<String>,
+    pub description: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -310,6 +339,15 @@ pub struct StatusNotification {
 pub struct Status {
     #[serde(rename = "type", default)]
     pub kind: String,
+    #[serde(rename = "activeFlags", default)]
+    pub active_flags: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SleepItem {
+    pub id: String,
+    pub duration_ms: u64,
 }
 
 #[derive(Debug, Deserialize)]

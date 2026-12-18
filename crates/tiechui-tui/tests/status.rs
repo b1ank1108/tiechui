@@ -30,6 +30,7 @@ fn model(id: &str, reasoning: bool) -> ModelInfo {
         id: id.into(),
         context_window: 200_000,
         reasoning,
+        runtime_options: None,
         thinking_levels: vec![ThinkingLevel::Off],
     }
 }
@@ -686,7 +687,8 @@ fn app(status_line: StatusLineConfig) -> App {
     }));
     app.event(event(EventKind::SessionUpdated {
         model: model("STEP_MODEL", true),
-        thinking: ThinkingLevel::High,
+        thinking: Some(ThinkingLevel::High),
+        runtime_options: None,
         context: Some(used(25)),
         total: usage(20, 20, 80, 0),
     }));
@@ -812,7 +814,8 @@ fn compaction_shows_in_the_run_state_and_the_context_until_the_next_usage() {
     }));
     app.event(event(EventKind::SessionUpdated {
         model: model("STEP_MODEL", true),
-        thinking: ThinkingLevel::High,
+        thinking: Some(ThinkingLevel::High),
+        runtime_options: None,
         context: None,
         total: usage(20, 20, 80, 0),
     }));

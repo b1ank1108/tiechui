@@ -301,7 +301,7 @@ async fn exec_worktree_start(
     if prompt.is_empty() {
         return Err("prompt must not be empty".into());
     }
-    let (runtime, model, thinking) = resolve_dispatch_defaults(server, caller_bot, &params)?;
+    let (runtime, config) = resolve_dispatch_defaults(server, caller_bot, &params)?;
     let home = server.home.clone();
     let bot_id = caller_bot.id.clone();
     let coord_id = ThreadId(caller_id.to_owned());
@@ -334,8 +334,7 @@ async fn exec_worktree_start(
         caller_id,
         &runtime,
         PathBuf::from(&worktree.path),
-        model,
-        thinking,
+        config,
         prompt,
     )
     .await
@@ -362,13 +361,12 @@ async fn launch_worker_session(
     caller_id: &str,
     runtime: &str,
     cwd: PathBuf,
-    model: Option<String>,
-    thinking: Option<tiechui_protocol::ThinkingLevel>,
+    config: super::SessionConfigParams,
     prompt: String,
 ) -> Result<ThreadId, String> {
     let ext_runtime = (runtime != DEFAULT_RUNTIME).then_some(runtime);
     let (worker_thread, _) = server
-        .open_new_headless(ext_runtime, cwd, model, thinking, None)
+        .start_new(ext_runtime, cwd, config, super::AttachHolder::Reload(None))
         .await
         .map_err(|e| e.message)?;
     if let Err(err) = super::bot_groups::link_worktree(server, caller_id, &worker_thread).await {
@@ -411,14 +409,7 @@ fn resolve_dispatch_defaults(
     server: &Server,
     caller_bot: &BotRecord,
     params: &BotWorktreeStartParams,
-) -> Result<
-    (
-        String,
-        Option<String>,
-        Option<tiechui_protocol::ThinkingLevel>,
-    ),
-    String,
-> {
+) -> Result<(String, super::SessionConfigParams), String> {
     let runtime = params
         .runtime
         .as_deref()
@@ -426,21 +417,39 @@ fn resolve_dispatch_defaults(
         .filter(|s| !s.is_empty())
         .unwrap_or(&caller_bot.runtime)
         .to_owned();
+    let defaults = (runtime == caller_bot.runtime).then_some(caller_bot);
     let model = params
         .model
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
-        .or_else(|| {
-            (runtime == caller_bot.runtime)
-                .then(|| caller_bot.model.clone())
-                .flatten()
-        });
-    let thinking = params.thinking.or(caller_bot.thinking);
-    super::bots::validate_runtime_and_model(server, &runtime, model.as_deref())
-        .map_err(|e| e.message)?;
-    Ok((runtime, model, thinking))
+        .or_else(|| defaults.and_then(|bot| bot.model.clone()));
+    let thinking = params
+        .thinking
+        .or_else(|| defaults.and_then(|bot| bot.thinking));
+    let options = defaults.and_then(|bot| bot.runtime_options.as_ref());
+    let runtime_options = match (options, params.runtime_options.as_ref()) {
+        (Some(options), Some(patch)) => Some(options.with_patch(patch)),
+        (options, patch) => patch.or(options).cloned(),
+    };
+    super::bots::validate_session_defaults(
+        server,
+        &runtime,
+        model.as_deref(),
+        thinking,
+        runtime_options.as_ref(),
+    )
+    .map_err(|e| e.message)?;
+    Ok((
+        runtime,
+        super::SessionConfigParams {
+            model,
+            thinking,
+            runtime_options,
+            mode: None,
+        },
+    ))
 }
 
 #[cfg(feature = "workspace")]

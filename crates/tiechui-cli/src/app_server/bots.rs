@@ -18,7 +18,9 @@ use tiechui_protocol::app::{
 };
 use tiechui_protocol::rpc;
 #[cfg(feature = "workspace")]
-use tiechui_protocol::{DEFAULT_RUNTIME, ThinkingLevel, ThreadId, Turn, TurnStatus};
+use tiechui_protocol::{
+    DEFAULT_RUNTIME, RuntimeOptions, ThinkingLevel, ThreadId, Turn, TurnStatus,
+};
 #[cfg(feature = "workspace")]
 use tiechui_session::{EntryKind, ModelRef, SessionStore, Summary};
 #[cfg(feature = "workspace")]
@@ -121,14 +123,18 @@ pub(super) fn resolve_chui_exe() -> PathBuf {
 }
 
 #[cfg(feature = "workspace")]
-pub(super) fn validate_runtime_and_model(
+pub(super) fn validate_session_defaults(
     server: &Server,
     runtime: &str,
     model: Option<&str>,
+    thinking: Option<ThinkingLevel>,
+    options: Option<&RuntimeOptions>,
 ) -> Result<(), rpc::Error> {
-    if runtime != DEFAULT_RUNTIME && server.runtimes.driver(runtime).is_none() {
-        return Err(invalid(format!("unknown runtime {runtime}")));
-    }
+    let caps = server
+        .runtimes
+        .capabilities(runtime)
+        .ok_or_else(|| invalid(format!("unknown runtime {runtime}")))?;
+    super::validate_option_capabilities(runtime, caps, thinking, options)?;
     if runtime == DEFAULT_RUNTIME
         && let Some(model) = model.map(str::trim).filter(|s| !s.is_empty())
     {
@@ -218,7 +224,13 @@ async fn create(server: &Arc<Server>, params: Value) -> Reply {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(DEFAULT_RUNTIME);
-    validate_runtime_and_model(server, effective_rt, params.model.as_deref())?;
+    validate_session_defaults(
+        server,
+        effective_rt,
+        params.model.as_deref(),
+        params.thinking,
+        params.runtime_options.as_ref(),
+    )?;
     let exe = resolve_chui_exe();
     let created = run_bot_op(server, move |bots| bots.create(&params, &exe)).await?;
     broadcast_bots_changed(server).await?;
@@ -250,7 +262,17 @@ fn validate_update_target(
         None if effective_rt == old_bot.runtime => old_bot.model.as_deref(),
         None => None,
     };
-    validate_runtime_and_model(server, effective_rt, next_model)
+    validate_session_defaults(
+        server,
+        effective_rt,
+        next_model,
+        params.defaults.thinking.flatten(),
+        params
+            .defaults
+            .runtime_options
+            .as_ref()
+            .and_then(Option::as_ref),
+    )
 }
 
 #[cfg(feature = "workspace")]
@@ -265,6 +287,7 @@ async fn update(server: &Arc<Server>, params: Value) -> Reply {
         || old_bot.runtime != updated.runtime
         || old_bot.model != updated.model
         || old_bot.thinking != updated.thinking
+        || old_bot.runtime_options != updated.runtime_options
         || old_bot.permission_mode != updated.permission_mode;
     if settings_changed {
         server
@@ -362,6 +385,7 @@ struct EffectiveSessionDefaults {
     runtime: String,
     model: Option<String>,
     thinking: Option<ThinkingLevel>,
+    runtime_options: Option<RuntimeOptions>,
     permission_mode: Option<String>,
 }
 
@@ -382,10 +406,14 @@ fn resolve_reset_defaults(
         None if runtime == bot.runtime => bot.model.clone(),
         None => None,
     };
-    let thinking = match &patch.thinking {
-        Some(opt) => *opt,
-        None => bot.thinking,
-    };
+    let defaults = (runtime == bot.runtime).then_some(bot);
+    let thinking = patch
+        .thinking
+        .unwrap_or_else(|| defaults.and_then(|bot| bot.thinking));
+    let runtime_options = patch
+        .runtime_options
+        .clone()
+        .unwrap_or_else(|| defaults.and_then(|bot| bot.runtime_options.clone()));
     let permission_mode = match &patch.permission_mode {
         Some(opt) => opt
             .as_deref()
@@ -399,11 +427,18 @@ fn resolve_reset_defaults(
     {
         return Err(invalid(format!("invalid permission_mode {mode}")));
     }
-    validate_runtime_and_model(server, &runtime, model.as_deref())?;
+    validate_session_defaults(
+        server,
+        &runtime,
+        model.as_deref(),
+        thinking,
+        runtime_options.as_ref(),
+    )?;
     Ok(EffectiveSessionDefaults {
         runtime,
         model,
         thinking,
+        runtime_options,
         permission_mode,
     })
 }
@@ -429,6 +464,7 @@ async fn reset_home(server: &Arc<Server>, params: Value) -> Reply {
             runtime: Some(defaults.runtime),
             model: Some(defaults.model),
             thinking: Some(defaults.thinking),
+            runtime_options: Some(defaults.runtime_options),
             permission_mode: Some(defaults.permission_mode),
         },
         chat_session_id: Some(Some(session.thread_id.clone())),
@@ -479,6 +515,7 @@ async fn create_main_chat_session(
     let runtime = defaults.runtime.clone();
     let model = defaults.model.clone();
     let thinking = defaults.thinking;
+    let runtime_options = defaults.runtime_options.clone();
     let mode = defaults.permission_mode.clone();
     blocking(move |cancel| {
         let mut store = if runtime == DEFAULT_RUNTIME {
@@ -492,6 +529,7 @@ async fn create_main_chat_session(
             &runtime,
             model.as_deref(),
             thinking,
+            runtime_options.as_ref(),
             mode.as_deref(),
             cancel,
         )?;
@@ -538,6 +576,7 @@ pub(super) fn create_bot_member_session(
         &bot.runtime,
         bot.model.as_deref(),
         bot.thinking,
+        bot.runtime_options.as_ref(),
         bot.permission_mode.as_deref(),
         cancel,
     )?;
@@ -556,6 +595,7 @@ fn seed_session_defaults(
     runtime: &str,
     model: Option<&str>,
     thinking: Option<ThinkingLevel>,
+    runtime_options: Option<&RuntimeOptions>,
     mode: Option<&str>,
     cancel: &CancellationToken,
 ) -> Result<(), String> {
@@ -565,12 +605,24 @@ fn seed_session_defaults(
             .append(EntryKind::ModelChange { model: model_ref }, cancel)
             .map_err(|e| e.to_string())?;
     }
-    if let Some(level) = thinking {
+    if runtime == DEFAULT_RUNTIME
+        && let Some(level) = thinking
+    {
         store
             .append(
                 EntryKind::ThinkingChange {
                     level: to_reasoning_level(level),
                 },
+                cancel,
+            )
+            .map_err(|e| e.to_string())?;
+    }
+    if runtime != DEFAULT_RUNTIME
+        && let Some(options) = runtime_options
+    {
+        store
+            .append(
+                tiechui_runtime::runtime_options_entry(runtime, options),
                 cancel,
             )
             .map_err(|e| e.to_string())?;
@@ -634,6 +686,7 @@ pub(super) async fn ensure_bot_main_chat(
         runtime: fresh.runtime.clone(),
         model: fresh.model.clone(),
         thinking: fresh.thinking,
+        runtime_options: fresh.runtime_options.clone(),
         permission_mode: fresh.permission_mode.clone(),
     };
     let created = create_main_chat_session(&server.home, &fresh.path, &defaults)
