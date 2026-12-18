@@ -796,6 +796,125 @@ fn tool_calls_with_id(events: &[SessionEvent], id: &str) -> usize {
 }
 
 #[tokio::test]
+async fn builtin_mcp_set_plan_persists_in_the_calling_session_before_replying() {
+    let fixture = Fixture::new();
+    let input = json!({"command":"echo SHOULD_NOT_ARRIVE"});
+    let mut script = handshake();
+    script.push(user_message("go"));
+    script.extend(tool_message("msg-1", "call-1", "Bash", &input));
+    script.push(can_use_tool("perm-1", "Bash", &input, "call-1"));
+    script.push(expect_permission_answer(
+        "perm-1",
+        json!({"behavior":"allow"}),
+    ));
+    script.extend(message_end("msg-1", usage_json(1, 1, 0, 0), "tool_use"));
+    script.push(tool_result("call-1", json!("done"), false));
+    script.extend(reply("msg-2", "done"));
+    fixture.script_for_launch(0, script);
+    fixture.script_for_launch(1, handshake());
+    let mut client = fixture.client();
+    let opened = open(&mut client, &fixture, Some("manual")).await;
+    let thread = &opened.thread_id.0;
+    submit(&mut client, thread, "go", "follow_up").await;
+    let (_, approval, _) = next_approval(&mut client).await;
+    let config: Value =
+        serde_json::from_str(arg_after(&fixture.launches()[0], "--mcp-config").unwrap()).unwrap();
+    let mcp = &config["mcpServers"]["tiechui"];
+    let http = reqwest::Client::new();
+    let set_plan = async |id, arguments: Value| {
+        let reply: Value = http
+            .post(mcp["url"].as_str().unwrap())
+            .header(
+                "Authorization",
+                mcp["headers"]["Authorization"].as_str().unwrap(),
+            )
+            .json(&json!({
+                "jsonrpc":"2.0","id":id,"method":"tools/call",
+                "params":{"name":"set_plan","arguments":arguments}
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        reply["result"].clone()
+    };
+    let first = set_plan(
+        1,
+        json!({
+            "note": "Cross-runtime plan",
+            "steps": [
+                {"title": "Inspect schema", "status": "completed"},
+                {"title": "Implement MCP", "status": "in_progress", "owner": "ag1"}
+            ]
+        }),
+    )
+    .await;
+    let result = set_plan(
+        2,
+        json!({
+            "note":"Checks",
+            "steps":[
+                {"title":"Build","status":"completed"},
+                {"title":"Test","status":"in_progress","active_form":"Running tests"},
+                {"title":"Test","status":"pending"},
+                {"title":"Publish","status":"skipped"},
+                {"title":"Deploy","status":"failed"}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(
+        result["content"][0]["text"],
+        "Plan updated: 1/5 steps completed."
+    );
+    let view = &result["structuredContent"];
+    assert_eq!(view["source"], "set_plan");
+    assert_eq!(view["explanation"], "Checks");
+    assert!(view.get("agent_id").is_none());
+    assert_eq!(view["steps"][1]["active_form"], "Running tests");
+    assert_eq!(view["steps"][1]["id"], "p2");
+    assert_eq!(view["steps"][2]["id"], "p3");
+    let saved: Vec<_> = entries(&opened.path, "custom")
+        .into_iter()
+        .filter(|entry| entry["custom_kind"] == tiechui_protocol::PLAN_EVENT)
+        .map(|entry| entry["data"].clone())
+        .collect();
+    assert_eq!(
+        saved,
+        [first["structuredContent"].clone(), view.clone()],
+        "session log at MCP acknowledgement"
+    );
+    assert_eq!(saved[0]["steps"].as_array().unwrap().len(), 2);
+    assert_eq!(saved[0]["steps"][1]["owner"], "ag1");
+    assert!(saved[0].get("agent_id").is_none());
+    answer(&mut client, thread, &approval, json!({"kind":"allow_once"})).await;
+    let events = client.until(is_completed).await;
+    assert!(events.iter().any(
+        |e| matches!(&e.event.event, EventKind::Extension { name, data }
+        if name == tiechui_protocol::PLAN_EVENT && data == view)
+    ));
+    assert!(client.finish().await.success());
+    let mut client = fixture.client();
+    let reopened = snapshot(
+        client
+            .ok("session/open", json!({"path": opened.path}))
+            .await,
+    );
+    assert!(
+        reopened
+            .events
+            .iter()
+            .any(|e| matches!(&e.event, EventKind::Extension { name, data }
+        if name == tiechui_protocol::PLAN_EVENT && data == view))
+    );
+    assert!(client.finish().await.success());
+    assert_script_followed(&fixture);
+}
+
+#[tokio::test]
 async fn a_permission_request_waits_on_its_tool_step_and_allowing_writes_the_input_back() {
     let fixture = Fixture::new();
     let input = json!({"command": "touch approved.txt", "description": "Create approved.txt"});

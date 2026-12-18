@@ -1,4 +1,4 @@
-use crate::TokenUsage;
+use crate::{Item, TokenUsage};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -12,6 +12,8 @@ pub enum PlanStepStatus {
     Pending,
     InProgress,
     Completed,
+    Skipped,
+    Failed,
 }
 
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
@@ -22,15 +24,56 @@ pub struct PlanStep {
     pub status: PlanStepStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "typescript", ts(optional))]
+    pub active_form: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
     pub owner: Option<String>,
 }
 
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanSource {
+    SetPlan,
+    Claude,
+    Codex,
+    Agy,
+}
+
+/// Full ordered replacement for (source, agent_id, plan_id). Empty steps retract that plan.
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SessionPlanView {
+    pub source: PlanSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub plan_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub explanation: Option<String>,
     pub steps: Vec<PlanStep>,
     #[serde(default)]
     pub updated_at: i64,
+}
+
+impl SessionPlanView {
+    pub fn same_scope(&self, other: &Self) -> bool {
+        self.source == other.source
+            && self.agent_id == other.agent_id
+            && self.plan_id == other.plan_id
+    }
+}
+
+pub fn plan_item(entry_id: String, data: serde_json::Value) -> Item {
+    Item::Custom {
+        kind: PLAN_EVENT.into(),
+        payload: [("id".into(), entry_id.into()), ("data".into(), data)]
+            .into_iter()
+            .collect(),
+    }
 }
 
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]

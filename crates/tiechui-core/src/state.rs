@@ -8,7 +8,8 @@ use serde_json::Value;
 use tiechui_protocol::app::LiveState;
 use tiechui_protocol::{
     ApprovalId, BTW_EVENT, BtwEvent, BtwView, Event, EventKind, Item, ItemId, KnownItem,
-    QueueError, RuntimeOptions, SessionEpoch, SubmissionId, TokenUsage, Turn, TurnId,
+    PLAN_EVENT, QueueError, RuntimeOptions, SessionEpoch, SessionPlanView, SubmissionId,
+    TokenUsage, Turn, TurnId,
 };
 use tokio::sync::{broadcast, oneshot};
 
@@ -21,6 +22,7 @@ pub struct SessionProjection {
     turn: Vec<Event>,
     turn_usage_newer: bool,
     latest: BTreeMap<String, Event>,
+    plans: Vec<SessionPlanView>,
     approvals: Vec<(ApprovalId, Event)>,
     error: Option<Event>,
     retry: bool,
@@ -32,6 +34,7 @@ impl SessionProjection {
         if self.epoch != epoch {
             self.epoch = epoch;
             self.epoch_events = 0;
+            self.plans.clear();
             self.latest.retain(|_, event| {
                 !matches!(
                     event.event,
@@ -157,7 +160,9 @@ impl SessionProjection {
 
     fn apply_turn_event(&mut self, event: &Event) -> bool {
         match &event.event {
-            EventKind::ThreadStarted { .. } => self.apply_thread_started(event),
+            EventKind::ThreadStarted { thread, .. } => {
+                self.apply_thread_started(event, &thread.turns)
+            }
             EventKind::TurnStarted { .. } => {
                 self.turn = vec![event.clone()];
                 self.turn_usage_newer = false;
@@ -208,7 +213,16 @@ impl SessionProjection {
         }
     }
 
-    fn apply_thread_started(&mut self, event: &Event) {
+    fn apply_thread_started(&mut self, event: &Event, turns: &[Turn]) {
+        self.plans.clear();
+        for item in turns.iter().flat_map(|turn| &turn.items) {
+            if let Item::Custom { kind, payload } = item
+                && kind == PLAN_EVENT
+                && let Some(data) = payload.get("data")
+            {
+                self.apply_plan(data);
+            }
+        }
         self.thread = Some(event.clone());
         self.usage.clear();
         self.turn.clear();
@@ -309,6 +323,10 @@ impl SessionProjection {
     }
 
     fn apply_extension(&mut self, name: &str, data: &Value, event: &Event) {
+        if name == PLAN_EVENT {
+            self.apply_plan(data);
+            return;
+        }
         if name != BTW_EVENT {
             self.keep(&format!("extension:{name}"), event);
             return;
@@ -327,9 +345,19 @@ impl SessionProjection {
         }
     }
 
+    fn apply_plan(&mut self, data: &Value) {
+        if let Ok(plan) = serde_json::from_value::<SessionPlanView>(data.clone()) {
+            self.plans.retain(|previous| !previous.same_scope(&plan));
+            if !plan.steps.is_empty() {
+                self.plans.push(plan);
+            }
+        }
+    }
+
     /// Events that rebuild the current state, in an order a client can apply.
     pub fn snapshot(&self) -> Vec<Event> {
-        self.thread
+        let mut events: Vec<_> = self
+            .thread
             .iter()
             .chain(&self.usage)
             .chain(self.latest.values())
@@ -337,7 +365,19 @@ impl SessionProjection {
             .chain(&self.error)
             .chain(self.approvals.iter().map(|(_, event)| event))
             .cloned()
-            .collect()
+            .collect();
+        if let Some(thread) = &self.thread {
+            events.extend(self.plans.iter().map(|plan| Event {
+                thread_id: thread.thread_id.clone(),
+                epoch: self.epoch,
+                submission_id: None,
+                event: EventKind::Extension {
+                    name: PLAN_EVENT.into(),
+                    data: serde_json::json!(plan),
+                },
+            }));
+        }
+        events
     }
 
     fn keep(&mut self, key: &str, event: &Event) {
@@ -551,6 +591,16 @@ impl EventBus {
         inner.projection.apply(&event);
         if let Some(sender) = &inner.sender {
             let _ = sender.send(event);
+        }
+    }
+
+    pub fn plan_changed(&self, plan: &SessionPlanView) -> bool {
+        let state = self.state.lock();
+        match state.projection.plans.iter().find(|p| p.same_scope(plan)) {
+            Some(previous) => {
+                previous.steps != plan.steps || previous.explanation != plan.explanation
+            }
+            None => !plan.steps.is_empty(),
         }
     }
 

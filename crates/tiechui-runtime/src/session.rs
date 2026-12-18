@@ -15,10 +15,10 @@ use tiechui_core::{EventBus, SessionHandle, SubmissionReceipt};
 use tiechui_model::ModelId;
 use tiechui_protocol::{
     ApprovalDecision, ApprovalId, ApprovalRequest, CommandInfo, DerivedReason, InputContent,
-    InputDelivery, Item, ItemId, MessageId, ModelInfo, Op, PERMISSION_MODE_EVENT, QueueError,
-    QueueTarget, QueuedInput, RuntimeCapabilities, RuntimeHandoff, RuntimeOptions, SessionEpoch,
-    SubagentItem, SubagentState, SubagentStatus, Submission, ThreadId, TokenUsage, TurnId,
-    TurnStatus,
+    InputDelivery, Item, ItemId, MessageId, ModelInfo, Op, PERMISSION_MODE_EVENT, PLAN_EVENT,
+    QueueError, QueueTarget, QueuedInput, RuntimeCapabilities, RuntimeHandoff, RuntimeOptions,
+    SessionEpoch, SessionPlanView, SubagentItem, SubagentState, SubagentStatus, Submission,
+    ThreadId, TokenUsage, TurnId, TurnStatus,
 };
 use tiechui_session::{EntryKind, ModelRef, SessionStore};
 #[cfg(test)]
@@ -102,28 +102,34 @@ impl std::fmt::Debug for EnvHook {
     }
 }
 
-type McpHookFn =
-    dyn Fn(&str, &std::path::Path) -> Result<Option<BuiltinMcpConfig>, String> + Send + Sync;
+pub struct McpPlanRequest {
+    pub plan: SessionPlanView,
+    pub reply: tokio::sync::oneshot::Sender<Result<(), String>>,
+}
+
+type McpHookFn = dyn Fn(
+        &str,
+        &std::path::Path,
+        mpsc::Sender<McpPlanRequest>,
+    ) -> Result<Option<BuiltinMcpConfig>, String>
+    + Send
+    + Sync;
 
 #[derive(Clone)]
 pub struct McpHook(Arc<McpHookFn>);
 
 impl McpHook {
     pub fn new(
-        f: impl Fn(&str, &std::path::Path) -> Result<Option<BuiltinMcpConfig>, String>
+        f: impl Fn(
+            &str,
+            &std::path::Path,
+            mpsc::Sender<McpPlanRequest>,
+        ) -> Result<Option<BuiltinMcpConfig>, String>
         + Send
         + Sync
         + 'static,
     ) -> Self {
         Self(Arc::new(f))
-    }
-
-    pub fn resolve(
-        &self,
-        id: &str,
-        cwd: &std::path::Path,
-    ) -> Result<Option<BuiltinMcpConfig>, String> {
-        (self.0)(id, cwd)
     }
 }
 
@@ -344,8 +350,9 @@ pub async fn open_session(
     let effective_mode = requested_mode.unwrap_or("rules").to_owned();
     let persist_initial_mode = explicit_mode.is_some() && explicit_mode != stored_mode;
     let env = resolve_start_env(config.env_hook.as_ref(), &id, &cwd)?;
+    let (plan_tx, mcp_plans) = mpsc::channel(1);
     let builtin_mcp = match config.mcp_hook.as_ref() {
-        Some(hook) => hook.resolve(&id, &cwd)?,
+        Some(hook) => (hook.0)(&id, &cwd, plan_tx)?,
         None => None,
     };
     let (mut started, backend_events) = match backend
@@ -432,6 +439,7 @@ pub async fn open_session(
         backend,
         startup_events: backend_events.len(),
         backend_events,
+        mcp_plans,
         store: Some(store),
         path: path.clone(),
         mode: effective_mode,
@@ -781,6 +789,15 @@ mod turn_state {
             self.emit(EventKind::Extension { name, data });
         }
 
+        pub(super) fn plan_update(
+            &self,
+            plan: &tiechui_protocol::SessionPlanView,
+        ) -> Option<serde_json::Value> {
+            self.events
+                .plan_changed(plan)
+                .then(|| serde_json::json!(plan))
+        }
+
         pub(super) fn emit_command_output(&self, name: String, text: String) {
             self.emit(EventKind::CommandOutput { name, text });
         }
@@ -885,6 +902,7 @@ enum DriveStep {
     Stop,
     Op(Option<Submission>),
     Backend(Option<BackendEvent>),
+    McpPlan(McpPlanRequest),
     StartSnapshotReady,
     EndSnapshotsIdle,
     Expired,
@@ -985,6 +1003,7 @@ struct Session {
     backend: Box<dyn Backend>,
     startup_events: usize,
     backend_events: mpsc::Receiver<BackendEvent>,
+    mcp_plans: mpsc::Receiver<McpPlanRequest>,
     store: Option<SessionStore>,
     path: PathBuf,
     mode: String,
@@ -1055,6 +1074,7 @@ impl Session {
                 () = shutdown.cancelled() => DriveStep::Stop,
                 submission = ops.recv() => DriveStep::Op(submission.map(|submission| *submission)),
                 () = wait_start_snapshot(&mut self.starting_turn) => DriveStep::StartSnapshotReady,
+                Some(request) = self.mcp_plans.recv(), if can_read_backend => DriveStep::McpPlan(request),
                 event = recv_backend_when(can_read_backend, &mut self.backend_events) => DriveStep::Backend(event),
                 () = wait_end_snapshots(waiting_end, &self.end_snapshots) => DriveStep::EndSnapshotsIdle,
                 () = sleep_until_opt(deadline) => DriveStep::Expired,
@@ -1082,6 +1102,11 @@ impl Session {
             DriveStep::Op(Some(submission)) => self.handle_op(submission).await,
             DriveStep::Backend(Some(event)) => self.handle_backend(event).await,
             DriveStep::Backend(None) => Err(format!("{} exited", self.runtime)),
+            DriveStep::McpPlan(request) => {
+                let result = self.record_plan(request.plan).await;
+                let _ = request.reply.send(result.clone());
+                result
+            }
             DriveStep::StartSnapshotReady => self.finish_starting_turn().await,
             DriveStep::EndSnapshotsIdle => self.drain_queue().await,
             DriveStep::Expired => self.interrupt_expired().await,
@@ -2330,6 +2355,32 @@ impl Session {
         }
         self.models = models.clone();
         self.turns.emit_models_updated(models);
+    }
+
+    async fn record_plan(&mut self, plan: SessionPlanView) -> Result<(), String> {
+        let Some(data) = self.turns.plan_update(&plan) else {
+            return Ok(());
+        };
+        let reason = if plan.agent_id.is_some() {
+            DerivedReason::Subagent
+        } else {
+            DerivedReason::Runtime
+        };
+        let standalone = !self.turns.is_open();
+        self.ensure_turn(reason).await?;
+        let id = self
+            .append(EntryKind::Custom {
+                kind: PLAN_EVENT.into(),
+                data: data.clone(),
+            })
+            .await?;
+        self.turns
+            .complete_item(tiechui_protocol::plan_item(id, data.clone()));
+        self.turns.emit_extension(PLAN_EVENT.into(), data);
+        if standalone {
+            self.close_derived(TurnStatus::Completed).await;
+        }
+        Ok(())
     }
 
     async fn item_started(&mut self, item: BackendItem) -> Result<(), String> {

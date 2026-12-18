@@ -2554,6 +2554,56 @@
         }
       ]
     },
+    "PlanSource": {
+      "type": "string",
+      "enum": [
+        "set_plan",
+        "claude",
+        "codex",
+        "agy"
+      ]
+    },
+    "PlanStep": {
+      "type": "object",
+      "required": [
+        "id",
+        "status",
+        "title"
+      ],
+      "properties": {
+        "active_form": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "owner": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "$ref": "#/definitions/PlanStepStatus"
+        },
+        "title": {
+          "type": "string"
+        }
+      }
+    },
+    "PlanStepStatus": {
+      "type": "string",
+      "enum": [
+        "pending",
+        "in_progress",
+        "completed",
+        "skipped",
+        "failed"
+      ]
+    },
     "ProgramCall": {
       "type": "object",
       "required": [
@@ -3342,6 +3392,48 @@
         }
       },
       "additionalProperties": false
+    },
+    "SessionPlanView": {
+      "description": "Full ordered replacement for (source, agent_id, plan_id). Empty steps retract that plan.",
+      "type": "object",
+      "required": [
+        "source",
+        "steps"
+      ],
+      "properties": {
+        "agent_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "explanation": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "plan_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source": {
+          "$ref": "#/definitions/PlanSource"
+        },
+        "steps": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/PlanStep"
+          }
+        },
+        "updated_at": {
+          "default": 0,
+          "type": "integer",
+          "format": "int64"
+        }
+      }
     },
     "Submission": {
       "type": "object",
