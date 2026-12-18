@@ -77,14 +77,23 @@ fn panel_lists_active_first_and_sends_actions_for_the_selection() {
     let rows: Vec<_> = screen.lines().collect();
     assert!(rows[0].starts_with("── Shells ") && rows[0].ends_with(" 2 running · 3 total ──"));
     assert!(
-        rows[1].starts_with("  › sh2  ● running")
-            && rows[2].contains("sh3")
-            && rows[3].contains("sh1")
+        rows[1].starts_with("  › ● run sh2")
+            && rows[2].starts_with("    ● run sh3")
+            && rows[3].starts_with("    ✗ run sh1"),
+        "{screen}"
     );
     assert!(
-        rows[1].ends_with("foreground") && rows[1].contains("01:42") && rows[1].contains("run sh2")
+        rows[1].ends_with("foreground  running  sh2 · 01:42"),
+        "{screen}"
     );
-    assert!(rows[3].contains("✗ exit 0") && !rows[3].contains("foreground"));
+    assert!(
+        rows[2].ends_with("running  sh3 · 01:42") && !rows[2].contains("foreground"),
+        "{screen}"
+    );
+    assert!(
+        rows[3].ends_with("exit 0  sh1 · 01:42") && !rows[3].contains("foreground"),
+        "{screen}"
+    );
     assert!(!screen.contains("second line"));
     assert_eq!(panel.follow(), Some(json!({"detail":"sh2"})));
     assert_eq!(panel.follow(), None, "asked once");
@@ -121,7 +130,12 @@ fn panel_lists_active_first_and_sends_actions_for_the_selection() {
     });
     panel.update(detail);
     let screen = text(&panel.render(60, 12, &theme));
-    for expected in ["  sh3 · background · /project", "  │ building", "  │ done"] {
+    for expected in [
+        "  ┌ output · background · /project",
+        "  │ building",
+        "  │ done",
+        "  └ log /tmp/log",
+    ] {
         assert!(screen.contains(expected), "{expected}\n{screen}");
     }
     assert!(matches!(key(&mut panel, KeyCode::Enter), Outcome::Open));
@@ -206,5 +220,77 @@ fn indicator_stays_while_ready_and_panel_controls_go_to_the_command() {
     assert!(
         matches!(&ops[..], [Op::CommandInput { data, .. }] if data == &json!({"close":true})),
         "closing stops the output: {ops:?}"
+    );
+}
+
+#[test]
+fn output_box_reserves_log_footer_and_rows_fit_narrow_widths() {
+    use ShellMode::*;
+    use ShellState::*;
+    let theme = Theme::fixture(ColorLevel::TrueColor, false);
+    let mut fg = task("sh10", Foreground, Running);
+    fg.command = "cargo test --workspace --all-features".into();
+    let mut done = task("sh1", Background, Completed);
+    done.command = "echo ok".into();
+    done.ended_at = Some(5_000);
+    let tasks = vec![done, fg];
+    let mut panel = Panel::new(view(tasks.clone(), true));
+
+    let loading = panel.render(80, 12, &theme);
+    let loading_text = text(&loading);
+    assert!(
+        loading_text.contains("  ┌ output · foreground · /project")
+            && loading_text.contains("  │ Loading…")
+            && !loading_text.contains("└ log"),
+        "{loading_text}"
+    );
+    assert!(
+        loading[1]
+            .spans
+            .iter()
+            .any(|s| s.content == "foreground" && s.style == theme.warning),
+        "{:?}",
+        loading[1]
+    );
+    assert_eq!(loading[1].width(), 80);
+    assert_eq!(loading[2].width(), 80);
+    assert!(
+        loading[2].to_string().ends_with("exit 0      sh1 · 5s"),
+        "{loading_text}"
+    );
+
+    assert_eq!(panel.follow(), Some(json!({"detail": "sh10"})));
+    let mut with_tail = view(tasks, true);
+    with_tail.detail = Some(ShellDetail {
+        id: "sh10".into(),
+        output: (1..=20)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        log_path: Some("/var/tmp/sh10.log".into()),
+    });
+    panel.update(with_tail);
+    let rendered = panel.render(80, 12, &theme);
+    let rendered_text = text(&rendered);
+    assert!(
+        rendered_text.contains("  ┌ output · foreground · /project")
+            && rendered_text.contains("  │ line 20")
+            && rendered_text.contains("  └ log /var/tmp/sh10.log")
+            && !rendered_text.contains("  │ line 1\n"),
+        "{rendered_text}"
+    );
+    assert_eq!(rendered.len(), 12);
+
+    let narrow = panel.render(40, 12, &theme);
+    for line in &narrow {
+        assert!(
+            tiechui_tui::wrap::line_width(line) <= 40,
+            "exceeded 40 cols: {line}"
+        );
+    }
+    let row1 = narrow[1].to_string();
+    assert!(
+        row1.starts_with("  › ● cargo") && row1.ends_with("sh10 · 01:42"),
+        "{row1}"
     );
 }

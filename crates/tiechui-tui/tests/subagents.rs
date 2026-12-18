@@ -1302,3 +1302,173 @@ fn settled_background_dispatch_updates_closed_cell_and_schedules_reflow() {
     );
     assert_eq!(plain(&resumed.main_frame().0), after);
 }
+
+#[test]
+fn panel_uses_title_rule_two_row_left_column_and_sectioned_detail_pane() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let theme = Theme::fixture(ColorLevel::TrueColor, false);
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let started_65s_ago = now_ms - 65_000;
+    let dispatch = AgentDispatch {
+        id: "d-panel".into(),
+        session_id: "main".into(),
+        mode: "parallel".into(),
+        background: false,
+        started_at: started_65s_ago,
+        tasks: vec![
+            AgentTask {
+                id: "ag1".into(),
+                name: None,
+                runtime: None,
+                background: false,
+                fork: false,
+                started_at: started_65s_ago,
+                agent: "default".into(),
+                task: "Inspect parser edge cases".into(),
+                state: AgentState::Running,
+                output: "Scanning tokens...".into(),
+                thinking: String::new(),
+                diagnostic: None,
+                output_path: None,
+                thinking_path: None,
+                usage: TokenUsage {
+                    input: 400,
+                    output: 80,
+                    ..Default::default()
+                },
+                turns: 2,
+                model: "fixture/alpha".into(),
+            },
+            AgentTask {
+                id: "ag2".into(),
+                name: None,
+                runtime: None,
+                background: true,
+                fork: false,
+                started_at: started_65s_ago,
+                agent: "reviewer".into(),
+                task: "Review diff cleanly".into(),
+                state: AgentState::Completed,
+                output: String::new(),
+                thinking: String::new(),
+                diagnostic: None,
+                output_path: None,
+                thinking_path: None,
+                usage: TokenUsage::default(),
+                turns: 1,
+                model: "fixture/beta".into(),
+            },
+            AgentTask {
+                id: "ag3".into(),
+                name: None,
+                runtime: None,
+                background: true,
+                fork: false,
+                started_at: 0,
+                agent: "helper".into(),
+                task: "Check third row scroll".into(),
+                state: AgentState::Failed,
+                output: String::new(),
+                thinking: String::new(),
+                diagnostic: Some("boom".into()),
+                output_path: None,
+                thinking_path: None,
+                usage: TokenUsage::default(),
+                turns: 0,
+                model: "fixture/gamma".into(),
+            },
+        ],
+    };
+
+    let mut panel = Panel::new(vec![dispatch]);
+    key(&mut panel, KeyCode::Down, KeyModifiers::NONE);
+    let rendered = panel.render(80, 14, &theme, &[], false);
+    assert_eq!(rendered.len(), 14);
+    let rows: Vec<String> = rendered.iter().map(ToString::to_string).collect();
+    let screen = rows.join("\n");
+
+    assert!(
+        rows[0].starts_with("── Subagents ") && rows[0].ends_with(" 3 agents · 1 running ──"),
+        "{screen}"
+    );
+    assert_eq!(rows[12], "─".repeat(80), "{screen}");
+
+    fn split_row(row: &str) -> (&str, &str) {
+        let (left, right) = row.split_once(" │").unwrap_or((row, ""));
+        (left, right.strip_prefix("  ").unwrap_or(right))
+    }
+    let left_col: Vec<&str> = rows[1..12].iter().map(|row| split_row(row).0).collect();
+    let left_text = left_col.join("\n");
+    assert!(!left_text.contains("fixture"), "{left_text}");
+    assert!(left_col[0].trim_end() == "  Main session", "{left_text}");
+    assert!(left_col[1].starts_with("› ● ag1 · default"), "{left_text}");
+    assert!(left_col[2].starts_with("    Inspect parser"), "{left_text}");
+    assert!(left_col[3].starts_with("  ✓ ag2 · reviewer"), "{left_text}");
+    assert!(left_col[4].starts_with("    Review diff"), "{left_text}");
+
+    let right_col: Vec<&str> = rows[1..12].iter().map(|row| split_row(row).1).collect();
+    let right_text = right_col.join("\n");
+    assert!(
+        right_col[0].starts_with("ag1 · default · foreground")
+            && right_col[0].contains("● running · 1m 0"),
+        "{right_text}"
+    );
+    assert!(
+        right_col[1].starts_with("│ Inspect parser edge cases"),
+        "{right_text}"
+    );
+    assert!(
+        right_col.iter().any(|r| r.trim() == "OUTPUT"),
+        "{right_text}"
+    );
+    assert!(
+        right_col.iter().any(|r| r.contains("Scanning tokens...")),
+        "{right_text}"
+    );
+    assert!(
+        right_col
+            .iter()
+            .any(|r| r.contains("2 turns · 400 in · 80 out · fixture/alpha")),
+        "{right_text}"
+    );
+
+    key(&mut panel, KeyCode::Down, KeyModifiers::NONE);
+    let ag2_rows: Vec<String> = panel
+        .render(80, 14, &theme, &[], false)
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    let ag2_right: Vec<&str> = ag2_rows[1..12].iter().map(|row| split_row(row).1).collect();
+    let ag2_text = ag2_right.join("\n");
+    assert!(
+        ag2_right[0].starts_with("ag2 · reviewer · background")
+            && ag2_right[0].ends_with("✓ completed"),
+        "{ag2_text}"
+    );
+    assert!(
+        ag2_right.iter().any(|r| r.trim() == "OUTPUT")
+            && ag2_right.iter().any(|r| r.trim() == "(no output)"),
+        "{ag2_text}"
+    );
+
+    key(&mut panel, KeyCode::Down, KeyModifiers::NONE);
+    let short = panel.render(80, 8, &theme, &[], false);
+    let short_left: Vec<String> = short[1..6]
+        .iter()
+        .map(|row| {
+            let line = row.to_string();
+            split_row(&line).0.to_owned()
+        })
+        .collect();
+    assert!(
+        short_left.iter().any(|r| r.starts_with("› ✗ ag3 · helper"))
+            && short_left
+                .iter()
+                .any(|r| r.starts_with("    Check third row")),
+        "{short_left:?}"
+    );
+}
