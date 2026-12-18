@@ -204,15 +204,20 @@ impl PendingSteerDispatch {
         let turn = match waited {
             TurnWait::Active(turn) => turn,
             TurnWait::Ended => {
-                send_steer_rejected(&self.events, self.steer_id, "no turn is running".into()).await;
+                send_steer_outcome(
+                    &self.events,
+                    self.steer_id,
+                    SteerOutcome::Rejected("no turn is running".into()),
+                )
+                .await;
                 return;
             }
             TurnWait::Closed => return,
             TurnWait::TimedOut => {
-                send_steer_rejected(
+                send_steer_outcome(
                     &self.events,
                     self.steer_id,
-                    CallError::Timeout.describe("codex", "turn/steer"),
+                    SteerOutcome::Rejected(CallError::Timeout.describe("codex", "turn/steer")),
                 )
                 .await;
                 return;
@@ -232,11 +237,10 @@ impl PendingSteerDispatch {
             )
             .await
         {
-            self.shared.take_pending_steer(self.rpc_id);
-            send_steer_rejected(
+            send_steer_outcome(
                 &self.events,
                 self.steer_id,
-                CallError::Closed(error).describe("codex", "turn/steer"),
+                SteerOutcome::Unconfirmed(CallError::Closed(error).describe("codex", "turn/steer")),
             )
             .await;
             return;
@@ -245,13 +249,14 @@ impl PendingSteerDispatch {
     }
 }
 
-async fn send_steer_rejected(events: &mpsc::WeakSender<BackendEvent>, id: u64, reason: String) {
+async fn send_steer_outcome(
+    events: &mpsc::WeakSender<BackendEvent>,
+    id: u64,
+    outcome: SteerOutcome,
+) {
     if let Some(events) = events.upgrade() {
         let _ = events
-            .send(BackendEvent::SteerResolved {
-                id,
-                outcome: SteerOutcome::Rejected(reason),
-            })
+            .send(BackendEvent::SteerResolved { id, outcome })
             .await;
     }
 }
@@ -293,11 +298,11 @@ async fn wait_steer_timeout(
     timeout: Duration,
 ) {
     tokio::time::sleep(timeout).await;
-    if let Some(steer_id) = shared.take_pending_steer(rpc_id) {
-        send_steer_rejected(
+    if let Some(steer_id) = shared.pending_steer(rpc_id) {
+        send_steer_outcome(
             &events,
             steer_id,
-            CallError::Timeout.describe("codex", "turn/steer"),
+            SteerOutcome::Unconfirmed(CallError::Timeout.describe("codex", "turn/steer")),
         )
         .await;
     }
@@ -725,7 +730,9 @@ impl Backend for CodexBackend {
         let generation = run.shared.begin_turn_start(rpc_id);
         if let Err(error) = run.rpc.write_request(rpc_id, "turn/start", params).await {
             run.shared.abort_turn_start(rpc_id, generation);
-            return Err(CallError::Closed(error).describe("codex", "turn/start"));
+            return Ok(TurnStart::Unconfirmed(
+                CallError::Closed(error).describe("codex", "turn/start"),
+            ));
         }
         run.spawn(watch_turn_start_timeout(
             run.shared.clone(),
@@ -758,10 +765,10 @@ impl Backend for CodexBackend {
                 )
                 .await
             {
-                run.shared.take_pending_steer(rpc_id);
-                return Ok(Steered::Rejected(
-                    CallError::Closed(error).describe("codex", "turn/steer"),
-                ));
+                return Ok(Steered::Unconfirmed {
+                    id: steer_id,
+                    reason: CallError::Closed(error).describe("codex", "turn/steer"),
+                });
             }
             let (shared, events) = (run.shared.clone(), run.events.clone());
             run.spawn(wait_steer_timeout(shared, events, rpc_id, timeout));
@@ -787,10 +794,10 @@ impl Backend for CodexBackend {
         Ok(Steered::Pending(steer_id))
     }
 
-    fn cancel_steer(&mut self, steer_id: u64) {
-        if let Some(run) = &self.run {
-            run.shared.cancel_steer(steer_id);
-        }
+    fn cancel_steer(&mut self, steer_id: u64) -> bool {
+        self.run
+            .as_ref()
+            .is_some_and(|run| run.shared.cancel_steer(steer_id))
     }
 
     async fn interrupt(&mut self) -> Result<(), String> {

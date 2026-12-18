@@ -426,7 +426,7 @@ context: TokenUsage | null,
 /**
  * Cumulative usage for the thread, including inactive branches.
  */
-total: TokenUsage, } | { "kind": "queue_updated", steering: Array<QueuedInput>, follow_up: Array<QueuedInput>, } | { "kind": "input_retracted", inputs: Array<QueuedInput>, } | { "kind": "models_updated", models: Array<ModelInfo>, } | { "kind": "resources_updated", resources: Array<Resource>, } | { "kind": "commands_updated", commands: Array<CommandInfo>, } | { "kind": "command_output", name: string, text: string, } | { "kind": "command_panel", name: string, panel: ContextSnapshot, view: ContextView, text: string, };
+total: TokenUsage, } | { "kind": "queue_updated", steering: Array<QueuedInput>, follow_up: Array<QueuedInput>, paused: boolean, } | { "kind": "input_retracted", inputs: Array<QueuedInput>, } | { "kind": "models_updated", models: Array<ModelInfo>, } | { "kind": "resources_updated", resources: Array<Resource>, } | { "kind": "commands_updated", commands: Array<CommandInfo>, } | { "kind": "command_output", name: string, text: string, } | { "kind": "command_panel", name: string, panel: ContextSnapshot, view: ContextView, text: string, };
 
 export type Failure = { jsonrpc: Version, id: Id, error: Error, };
 
@@ -655,7 +655,7 @@ export type KnownItem = { "kind": "compaction", id: ItemId, summary: string, tok
 /**
  * The summary omits earlier history that did not fit its request.
  */
-degraded?: boolean, } | { "kind": "user_message", id: ItemId, content: Array<InputContent>, client_id?: string, } | { "kind": "assistant_message", id: ItemId, text: string, } | { "kind": "thinking", id: ItemId, text: string, } | { "kind": "tool_call", id: ItemId, name: string, arguments: JsonValue, } | { "kind": "tool_result", id: ItemId, call_id: ItemId, output: JsonValue, is_error: boolean, 
+degraded?: boolean, } | { "kind": "user_message", id: ItemId, message_id?: MessageId, content: Array<InputContent>, client_id?: string, } | { "kind": "assistant_message", id: ItemId, text: string, } | { "kind": "thinking", id: ItemId, text: string, } | { "kind": "tool_call", id: ItemId, name: string, arguments: JsonValue, } | { "kind": "tool_result", id: ItemId, call_id: ItemId, output: JsonValue, is_error: boolean, 
 /**
  * When true, `output` is a bounded preview; fetch the full output via
  * `session/read_tool_output`.
@@ -696,6 +696,8 @@ export type McpStatus = { name: string, state: McpState, tools: Array<string>, e
  * `invalid_credentials`.
  */
 oauth: string | null, };
+
+export type MessageId = string;
 
 export type ModelEntry = { id: string, context_window: number, max_output: number, 
 /**
@@ -751,7 +753,7 @@ export type Op = { "kind": "compact", instructions: string | null, } | { "kind":
 /**
  * Client-generated id echoed into this input's user message and queue entry.
  */
-client_id?: string, } | { "kind": "interrupt", turn_id: TurnId, } | { "kind": "set_model", provider: string, model: string, } | { "kind": "set_thinking", level: ThinkingLevel, } | { "kind": "set_runtime_options", options: RuntimeOptions, } | { "kind": "branch", entry_id: string, } | { "kind": "reload" } | { "kind": "approval_response", approval_id: ApprovalId, turn_id?: TurnId | null, decision: ApprovalDecision, } | { "kind": "retract", submission_ids: Array<SubmissionId>, } | { "kind": "run_command", name: string, arguments: string, } | { "kind": "run_shell", command: string, } | { "kind": "switch_runtime", runtime: string, model?: string, };
+client_id?: string, } | { "kind": "interrupt", turn_id: TurnId, } | { "kind": "set_model", provider: string, model: string, } | { "kind": "set_thinking", level: ThinkingLevel, } | { "kind": "set_runtime_options", options: RuntimeOptions, } | { "kind": "branch", entry_id: string, } | { "kind": "reload" } | { "kind": "approval_response", approval_id: ApprovalId, turn_id?: TurnId | null, decision: ApprovalDecision, } | { "kind": "move_queued", operation_id: string, message_id: MessageId, anchor_id: MessageId, position: QueuePosition, } | { "kind": "edit_queued", message_id: MessageId, text: string, } | { "kind": "delete_queued", message_id: MessageId, } | { "kind": "send_queued_now", message_id: MessageId, } | { "kind": "send_all_queued", message_id: MessageId, } | { "kind": "steer_queued_head", turn_id: TurnId, message_id: MessageId, } | { "kind": "set_queue_paused", paused: boolean, } | { "kind": "retract", message_ids: Array<MessageId>, } | { "kind": "run_command", name: string, arguments: string, } | { "kind": "run_shell", command: string, } | { "kind": "switch_runtime", runtime: string, model?: string, };
 
 export type Params = Array<JsonValue> | { [key in string]: JsonValue };
 
@@ -919,7 +921,15 @@ fixed_options?: boolean, };
 
 export type QuestionOption = { label: string, description: string, };
 
-export type QueuedInput = { submission_id: SubmissionId, content: Array<InputContent>, client_id?: string, };
+export type QueueError = { "kind": "message_not_found" } | { "kind": "not_queue_head" } | { "kind": "anchor_not_found" } | { "kind": "same_message" } | { "kind": "different_queue" } | { "kind": "in_flight" } | { "kind": "invalid_operation_id" } | { "kind": "operation_conflict" } | { "kind": "empty_message" } | { "kind": "target_mismatch" } | { "kind": "cannot_steer" } | { "kind": "interrupt_required" };
+
+export type QueuePosition = "before" | "after";
+
+export type QueueTarget = { runtime: string, provider: string, model: string, runtime_options: RuntimeOptions, thinking?: ThinkingLevel, };
+
+export type QueuedInput = { message_id: MessageId, submission_id: SubmissionId, state: QueuedInputState, failure?: string, target: QueueTarget, content: Array<InputContent>, client_id?: string, };
+
+export type QueuedInputState = "queued" | "sending";
 
 export type ReadImageParams = { thread_id: ThreadId, item_id: ItemId, 
 /**
@@ -1574,5 +1584,6 @@ expected: string | null, };
 
 export type WriteResult = { hash: string, };
 
+export const QUEUE_ERROR_CODE = -32012;
 export const BOT_GROUP_MENTION_INVALID_CODE = -32051;
 export const BOT_GROUP_AUDIENCE_CHANGED_CODE = -32052;

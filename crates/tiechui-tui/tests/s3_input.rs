@@ -160,6 +160,16 @@ fn ops(app: &mut App) -> Vec<Op> {
 
 fn queued(id: &str, text: &str) -> QueuedInput {
     QueuedInput {
+        message_id: MessageId(format!("q-{id}")),
+        state: QueuedInputState::Queued,
+        failure: None,
+        target: QueueTarget {
+            runtime: DEFAULT_RUNTIME.into(),
+            provider: "fixture".into(),
+            model: "alpha".into(),
+            thinking: Some(ThinkingLevel::Off),
+            runtime_options: RuntimeOptions::default(),
+        },
         submission_id: SubmissionId(id.into()),
         content: vec![InputContent::Text { text: text.into() }],
         client_id: None,
@@ -334,6 +344,7 @@ fn steer_confirmation_swallows_one_interrupt_then_second_interrupts_normally() {
 
     app.event_at(
         event(EventKind::QueueUpdated {
+            paused: false,
             steering: vec![queued(&steer_id, "redirect")],
             follow_up: vec![queued("f1", "later")],
         }),
@@ -341,6 +352,7 @@ fn steer_confirmation_swallows_one_interrupt_then_second_interrupts_normally() {
     );
     app.event_at(
         event(EventKind::QueueUpdated {
+            paused: false,
             steering: vec![],
             follow_up: vec![queued("f1", "later")],
         }),
@@ -361,6 +373,7 @@ fn steer_confirmation_swallows_one_interrupt_then_second_interrupts_normally() {
             EventKind::ItemCompleted {
                 turn_id: TurnId("turn-1".into()),
                 item: Item::Known(KnownItem::UserMessage {
+                    message_id: None,
                     id: ItemId("u-steer".into()),
                     content: vec![InputContent::Text {
                         text: "redirect".into(),
@@ -390,6 +403,7 @@ fn steer_confirmation_swallows_one_interrupt_then_second_interrupts_normally() {
             EventKind::ItemCompleted {
                 turn_id: TurnId("turn-1".into()),
                 item: Item::Known(KnownItem::UserMessage {
+                    message_id: None,
                     id: ItemId("u-inject".into()),
                     content: vec![InputContent::Text {
                         text: "inject steer".into(),
@@ -556,6 +570,7 @@ fn steer_interrupt_guard_expires_and_does_not_arm_after_retract() {
     let t0 = Instant::now();
     app.event_at(
         event(EventKind::QueueUpdated {
+            paused: false,
             steering: vec![queued("s1", "steer")],
             follow_up: vec![],
         }),
@@ -563,6 +578,7 @@ fn steer_interrupt_guard_expires_and_does_not_arm_after_retract() {
     );
     app.event_at(
         event(EventKind::QueueUpdated {
+            paused: false,
             steering: vec![],
             follow_up: vec![],
         }),
@@ -579,6 +595,7 @@ fn steer_interrupt_guard_expires_and_does_not_arm_after_retract() {
     let t1 = Instant::now();
     app2.event_at(
         event(EventKind::QueueUpdated {
+            paused: false,
             steering: vec![queued("s2", "steer")],
             follow_up: vec![],
         }),
@@ -589,6 +606,7 @@ fn steer_interrupt_guard_expires_and_does_not_arm_after_retract() {
     let _ = ops(&mut app2);
     app2.event_at(
         event(EventKind::QueueUpdated {
+            paused: false,
             steering: vec![],
             follow_up: vec![],
         }),
@@ -611,6 +629,7 @@ fn demoted_steer_does_not_arm_interrupt_guard() {
 
     app.event_at(
         event(EventKind::QueueUpdated {
+            paused: false,
             steering: vec![queued(&steer_id, "demoted steer")],
             follow_up: vec![],
         }),
@@ -618,6 +637,7 @@ fn demoted_steer_does_not_arm_interrupt_guard() {
     );
     app.event_at(
         event(EventKind::QueueUpdated {
+            paused: false,
             steering: vec![],
             follow_up: vec![queued(&steer_id, "demoted steer")],
         }),
@@ -648,6 +668,7 @@ fn early_user_message_receipt_before_queue_clear_still_arms_steer_guard() {
 
     app.event_at(
         event(EventKind::QueueUpdated {
+            paused: false,
             steering: vec![queued(&steer_id, "early receipt")],
             follow_up: vec![],
         }),
@@ -659,6 +680,7 @@ fn early_user_message_receipt_before_queue_clear_still_arms_steer_guard() {
             EventKind::ItemStarted {
                 turn_id: TurnId("turn-1".into()),
                 item: Item::Known(KnownItem::UserMessage {
+                    message_id: None,
                     id: ItemId("u-early".into()),
                     content: vec![InputContent::Text {
                         text: "early receipt".into(),
@@ -671,6 +693,7 @@ fn early_user_message_receipt_before_queue_clear_still_arms_steer_guard() {
     );
     app.event_at(
         event(EventKind::QueueUpdated {
+            paused: false,
             steering: vec![],
             follow_up: vec![],
         }),

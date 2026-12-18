@@ -301,19 +301,17 @@ impl Shared {
             .is_some_and(|token| !token.is_cancelled())
     }
 
-    pub fn cancel_steer(&self, steer_id: u64) {
-        if let Some(token) = self
+    pub fn cancel_steer(&self, steer_id: u64) -> bool {
+        let Some(token) = self
             .waiting_steers
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&steer_id)
-        {
-            token.cancel();
-        }
-        self.pending_steers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|_, id| *id != steer_id);
+        else {
+            return false;
+        };
+        token.cancel();
+        true
     }
 
     pub fn insert_pending_steer(&self, rpc_id: i64, steer_id: u64) {
@@ -328,6 +326,14 @@ impl Shared {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&rpc_id)
+    }
+
+    pub fn pending_steer(&self, rpc_id: i64) -> Option<u64> {
+        self.pending_steers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&rpc_id)
+            .copied()
     }
 }
 
@@ -668,6 +674,7 @@ impl Translator {
         if self.shared.is_abandoned_turn(&id) || self.last_completed.as_ref() == Some(&id) {
             return true;
         }
+        let mut accepted = None;
         let started = self.shared.turn.send_if_modified(|state| {
             if state.active.as_ref() == Some(&id) {
                 return false;
@@ -678,6 +685,9 @@ impl Translator {
                 self.shared.record_abandoned_turn(id.clone());
                 return false;
             }
+            if state.awaiting_turn_started {
+                accepted = Some(state.generation);
+            }
             state.active = Some(id);
             state.awaiting_turn_started = false;
             state.started_gen = state.generation;
@@ -685,6 +695,14 @@ impl Translator {
         });
         if !started {
             return true;
+        }
+        if let Some(id) = accepted
+            && !self
+                .out
+                .emit_after_flush(BackendEvent::TurnStartAccepted { id })
+                .await
+        {
+            return false;
         }
         self.sleep = None;
         self.waiting = None;

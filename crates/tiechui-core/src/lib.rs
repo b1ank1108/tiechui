@@ -10,6 +10,7 @@ mod interception;
 mod loop_guard;
 mod media_retry;
 mod notification_history;
+pub mod queue;
 mod replay;
 mod retry;
 mod runtime;
@@ -35,6 +36,7 @@ use std::sync::Arc;
 
 use futures::StreamExt;
 use futures::stream::BoxStream;
+use queue::{InputBatch, InputQueue, QueueChange, queued_input};
 use tiechui_model::{
     Content, Message, ModelRequest, ReasoningLevel, Role, StopReason, StreamEvent, ToolCall,
     ToolResult, Usage,
@@ -95,6 +97,11 @@ pub struct SessionHandle {
     pub state: Arc<SessionState>,
     /// Dropping all submission senders or cancelling shutdown settles the active turn.
     pub task: JoinHandle<Result<(), String>>,
+}
+
+enum TurnRequest {
+    Input(InputBatch),
+    Retry(SubmissionId),
 }
 
 struct CachedBranchView {
@@ -187,8 +194,7 @@ pub struct SessionActor {
     stream_items: BTreeMap<u32, ItemId>,
     stream_order: Vec<u32>,
     tool_items: BTreeMap<String, ItemId>,
-    steering: VecDeque<Submission>,
-    follow_up: VecDeque<Submission>,
+    queue: InputQueue,
     /// Inputs queued by commands, numbering their submission ids.
     submitted: u64,
     navigation: Option<Submission>,
@@ -325,9 +331,8 @@ impl SessionActor {
             stream_items: BTreeMap::new(),
             stream_order: vec![],
             tool_items: BTreeMap::new(),
-            steering: VecDeque::new(),
-            follow_up: VecDeque::new(),
-            submitted: 0,
+            queue: InputQueue::default(),
+            submitted: sequence,
             navigation: None,
             cancel: CancellationToken::new(),
             turn_deadline: None,
@@ -428,7 +433,7 @@ impl SessionActor {
         self.events.emit(event);
     }
 
-    fn publish_thread(&self, replay: bool) {
+    fn publish_thread(&mut self, replay: bool) {
         *self
             .published_resources
             .lock()
@@ -464,6 +469,7 @@ impl SessionActor {
             self.emit(EventKind::ComposerRestored { content });
         }
         self.publish_session();
+        self.publish_queue();
         self.emit(EventKind::ModelsUpdated {
             models: self
                 .config
@@ -549,17 +555,25 @@ impl SessionActor {
         }
     }
 
-    fn publish_session(&self) {
-        self.bind_actors();
-        let model = self.model_info(&self.model);
-        let thinking = if model.thinking_levels.is_empty() {
+    fn active_thinking(&self) -> ThinkingLevel {
+        protocol_thinking(if self.levels(&self.model).is_empty() {
             self.requested
         } else {
             self.thinking
-        };
+        })
+    }
+
+    fn publish_session(&mut self) {
+        self.bind_actors();
+        if self
+            .queue
+            .release_reservations_except(Some(&self.queue_target()))
+        {
+            self.publish_queue();
+        }
         self.emit(EventKind::SessionUpdated {
-            model,
-            thinking: Some(protocol_thinking(thinking)),
+            model: self.model_info(&self.model),
+            thinking: Some(self.active_thinking()),
             runtime_options: None,
             context: self.context.map(tokens),
             total: tokens(self.total),
@@ -591,7 +605,9 @@ impl SessionActor {
                 seen_entry_ids.insert(entry_id);
                 continue;
             }
-            if notification_history::replay(&mut turns, &mut turn_usage, entry) {
+            if queue::replay_late_steer(entry, turns.iter_mut())
+                || notification_history::replay(&mut turns, &mut turn_usage, entry)
+            {
                 seen_entry_ids.insert(entry_id);
                 continue;
             }
@@ -729,41 +745,31 @@ impl SessionActor {
                 .and_then(|d| d.get("runtime.steer"))
                 .and_then(serde_json::Value::as_bool)
                 .unwrap_or(false);
-            let client_id = details
-                .and_then(|d| d.get("client_id"))
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned);
             let mut items = Vec::new();
-            for (index, content) in message.content.iter().cloned().enumerate() {
-                let id = ItemId(format!("{}-{index}", entry.id));
-                match (message.role, content) {
-                    (Role::User, Content::Text { text, .. }) => {
-                        items.push(KnownItem::UserMessage {
-                            id,
-                            content: vec![InputContent::Text { text }],
-                            client_id: client_id.clone(),
-                        })
+            if message.role == Role::User {
+                items.extend(queue::replay_users(
+                    queue::UserItemIds::Indexed(&entry.id),
+                    &message.content,
+                    details,
+                ));
+            } else {
+                for (index, content) in message.content.iter().cloned().enumerate() {
+                    let id = ItemId(format!("{}-{index}", entry.id));
+                    match (message.role, content) {
+                        (Role::Tool, Content::ToolResult(result)) => {
+                            let is_error = result.is_error;
+                            items.push(KnownItem::ToolResult {
+                                id,
+                                call_id: ItemId(result.call_id),
+                                output: serde_json::json!({ "content": result.content, "is_error": is_error, "details": details }),
+                                is_error,
+                                deferred: false,
+                                total_bytes: None,
+                            })
+                        }
+                        (Role::Assistant, content) => items.extend(content_item(content, id)),
+                        _ => {}
                     }
-                    (Role::User, Content::Image { mime_type, data }) => {
-                        items.push(KnownItem::UserMessage {
-                            id,
-                            content: vec![InputContent::Image { mime_type, data }],
-                            client_id: client_id.clone(),
-                        })
-                    }
-                    (Role::Tool, Content::ToolResult(result)) => {
-                        let is_error = result.is_error;
-                        items.push(KnownItem::ToolResult {
-                            id,
-                            call_id: ItemId(result.call_id),
-                            output: serde_json::json!({ "content": result.content, "is_error": is_error, "details": details }),
-                            is_error,
-                            deferred: false,
-                            total_bytes: None,
-                        })
-                    }
-                    (Role::Assistant, content) => items.extend(content_item(content, id)),
-                    _ => {}
                 }
             }
             if (message.role == Role::User
@@ -880,6 +886,7 @@ impl SessionActor {
             }
         }
         let cwd = PathBuf::from(&store.header().cwd);
+        self.queue = InputQueue::restore(store)?;
         self.thinking = clamp(thinking, &self.levels(&model));
         self.requested = thinking;
         self.model = model;
@@ -1007,8 +1014,22 @@ impl SessionActor {
         }
         let mut resources_tick = tokio::time::interval(std::time::Duration::from_secs(1));
         while !self.closing && !self.shutdown.is_cancelled() {
-            let submission = if let Some(pending) = self.next_pending() {
+            let submission = if let Some(pending) = self
+                .pending_compaction
+                .take()
+                .or_else(|| self.pending_shell.take())
+            {
                 Some(pending)
+            } else if let Some(input) = self
+                .queue
+                .take_native(&self.queue_target(), InputDelivery::FollowUp)
+            {
+                if let Some(entry) = self.queue.defer_steering_entry() {
+                    self.append(entry).await?;
+                }
+                self.publish_queue();
+                self.run_turn(TurnRequest::Input(input)).await?;
+                continue;
             } else {
                 // Prompts first: a withdrawal sent before an answer is applied before it.
                 tokio::select! {
@@ -1025,9 +1046,9 @@ impl SessionActor {
             let Some(submission) = submission else {
                 break;
             };
-            if !self.accept_submission(&submission) {
+            let Some(submission) = self.accept_submission(submission, false).await? else {
                 continue;
-            }
+            };
             match submission.op {
                 Op::Compact { ref instructions } => {
                     self.run_manual_compact(&submission.id, instructions.clone())
@@ -1039,22 +1060,22 @@ impl SessionActor {
                             message: message.into(),
                         });
                     } else if self.retry_available {
-                        self.run_turn(submission).await?;
-                        if let Some(navigation) = self.navigation.take() {
-                            self.control(navigation).await?;
-                        }
+                        self.run_turn(TurnRequest::Retry(submission.id)).await?;
                     } else {
                         self.emit(EventKind::Error {
                             message: "No failed request to retry.".into(),
                         });
                     }
                 }
-                Op::UserInput { .. } | Op::RunShell { .. } => {
-                    if matches!(submission.op, Op::RunShell { .. }) {
-                        self.shell(submission).await?;
-                    } else {
-                        self.run_turn(submission).await?;
-                    }
+                Op::UserInput {
+                    content, client_id, ..
+                } => {
+                    let input =
+                        queued_input(submission.id, content, client_id, self.queue_target());
+                    self.run_turn(TurnRequest::Input(input.into())).await?;
+                }
+                Op::RunShell { .. } => {
+                    self.shell(submission).await?;
                     if let Some(navigation) = self.navigation.take() {
                         self.control(navigation).await?;
                     }
@@ -1122,15 +1143,53 @@ impl SessionActor {
         submission.thread_id == self.thread && submission.epoch == self.epoch
     }
 
-    fn accept_submission(&self, submission: &Submission) -> bool {
-        if self.accepts(submission) {
-            self.events
-                .resolve_receipt(&submission.id, SubmissionReceipt::Accepted);
-            true
-        } else {
+    async fn accept_submission(
+        &mut self,
+        submission: Submission,
+        busy: bool,
+    ) -> Result<Option<Submission>, String> {
+        if !self.accepts(&submission) {
             self.events
                 .resolve_receipt(&submission.id, SubmissionReceipt::EpochMismatch);
-            false
+            return Ok(None);
+        }
+        let active_turn = self.turn.as_ref().map(|turn| &turn.id);
+        if let Some(change) = self.queue.apply(&submission.op, active_turn) {
+            if let Some(entry) = self.queue.change_entry(&submission.op, &change) {
+                self.append(entry).await?;
+            }
+            let previous = self.submission.replace(submission.id.clone());
+            let result = change.and_then(|change| self.apply_queue_change(change));
+            self.submission = previous;
+            self.events
+                .resolve_receipt(&submission.id, SubmissionReceipt::from(result));
+            return Ok(None);
+        }
+        match submission.op {
+            Op::UserInput {
+                content,
+                delivery,
+                client_id,
+            } if busy || !self.queue.can_start_directly(delivery) => {
+                if self.retry_wake.is_some() {
+                    self.cancel.cancel();
+                }
+                let input = queued_input(
+                    submission.id.clone(),
+                    content,
+                    client_id,
+                    self.queue_target(),
+                );
+                self.enqueue(input, delivery).await?;
+                self.events
+                    .resolve_receipt(&submission.id, SubmissionReceipt::QueueApplied);
+                Ok(None)
+            }
+            _ => {
+                self.events
+                    .resolve_receipt(&submission.id, SubmissionReceipt::Accepted);
+                Ok(Some(submission))
+            }
         }
     }
 
@@ -1219,7 +1278,6 @@ impl SessionActor {
                 self.new_epoch(false).await?;
             }
             Op::ClearDraft => self.save_draft(vec![]).await?,
-            Op::Retract { submission_ids } => self.retract(&submission_ids),
             Op::RunCommand { name, arguments } => self.command(name, arguments).await,
             Op::CommandInput { name, data } => self.command_input(name, data).await,
             Op::RunShell { .. } => self.emit(EventKind::Error {
@@ -1237,7 +1295,16 @@ impl SessionActor {
                 decision,
             } => self.answer_prompt(&approval_id, turn_id.as_ref(), decision),
             Op::Interrupt { turn_id } => self.interrupt_turn(&turn_id).await?,
-            Op::UserInput { .. } | Op::Compact { .. } => {}
+            Op::UserInput { .. }
+            | Op::Compact { .. }
+            | Op::MoveQueued { .. }
+            | Op::EditQueued { .. }
+            | Op::DeleteQueued { .. }
+            | Op::SendQueuedNow { .. }
+            | Op::SendAllQueued { .. }
+            | Op::SteerQueuedHead { .. }
+            | Op::SetQueuePaused { .. }
+            | Op::Retract { .. } => {}
         }
         self.submission = previous;
         Ok(())
@@ -1273,51 +1340,46 @@ impl SessionActor {
         Ok(())
     }
 
-    fn publish_queue(&self) {
-        let queued = |queue: &VecDeque<Submission>| {
-            queue
-                .iter()
-                .filter_map(|submission| match &submission.op {
-                    Op::UserInput {
-                        content, client_id, ..
-                    } => Some(QueuedInput {
-                        submission_id: submission.id.clone(),
-                        content: content.clone(),
-                        client_id: client_id.clone(),
-                    }),
-                    _ => None,
-                })
-                .collect()
-        };
-        self.emit(EventKind::QueueUpdated {
-            steering: queued(&self.steering),
-            follow_up: queued(&self.follow_up),
-        });
+    fn queue_target(&self) -> QueueTarget {
+        QueueTarget {
+            runtime: DEFAULT_RUNTIME.into(),
+            provider: self.model.provider.clone(),
+            model: model_display_id(&self.model).unwrap_or_default(),
+            runtime_options: RuntimeOptions::default(),
+            thinking: Some(self.active_thinking()),
+        }
     }
 
-    fn retract(&mut self, ids: &[SubmissionId]) {
-        let mut inputs = Vec::new();
-        for queue in [&mut self.steering, &mut self.follow_up] {
-            queue.retain(|submission| {
-                let Op::UserInput {
-                    content, client_id, ..
-                } = &submission.op
-                else {
-                    return true;
-                };
-                if !ids.contains(&submission.id) {
-                    return true;
-                }
-                inputs.push(QueuedInput {
-                    submission_id: submission.id.clone(),
-                    content: content.clone(),
-                    client_id: client_id.clone(),
-                });
-                false
-            });
-        }
-        self.emit(EventKind::InputRetracted { inputs });
+    fn publish_queue(&self) {
+        self.emit(self.queue.snapshot());
+    }
+
+    async fn enqueue(&mut self, input: QueuedInput, delivery: InputDelivery) -> Result<(), String> {
+        let entry = self.queue.push(input, delivery);
+        self.append(entry).await?;
         self.publish_queue();
+        Ok(())
+    }
+
+    fn apply_queue_change(&mut self, change: QueueChange) -> Result<(), QueueError> {
+        match change {
+            QueueChange::Unchanged => return Ok(()),
+            QueueChange::Updated => {}
+            QueueChange::Retracted(inputs) => self.emit(EventKind::InputRetracted { inputs }),
+            QueueChange::SendNow { message_id, count } => {
+                if self.queue.pending(&message_id)?.target != self.queue_target() {
+                    return Err(QueueError::TargetMismatch);
+                }
+                if let Some(turn) = &self.turn
+                    && (turn.model.is_none() || self.cancel.is_cancelled())
+                {
+                    return Err(QueueError::CannotSteer);
+                }
+                self.queue.reserve(&message_id, count);
+            }
+        }
+        self.publish_queue();
+        Ok(())
     }
 
     async fn new_epoch(&mut self, replay: bool) -> Result<(), String> {
@@ -1343,8 +1405,6 @@ impl SessionActor {
             .0
             .checked_add(1)
             .ok_or("session epoch exhausted")?;
-        self.steering.clear();
-        self.follow_up.clear();
         self.pending_shell = None;
         self.restore()?;
         self.ensure_settings().await?;
@@ -1358,40 +1418,16 @@ impl SessionActor {
         Ok(())
     }
 
-    fn next_pending(&mut self) -> Option<Submission> {
-        if let Some(compaction) = self.pending_compaction.take() {
-            return Some(compaction);
-        }
-        if let Some(shell) = self.pending_shell.take() {
-            return Some(shell);
-        }
-        let next = self
-            .steering
-            .pop_front()
-            .or_else(|| self.follow_up.pop_front())?;
-        while let Some(remaining) = self.steering.pop_back() {
-            self.follow_up.push_front(remaining);
-        }
-        self.publish_queue();
-        Some(next)
-    }
-
     fn accepts_interrupt_shell(&self) -> bool {
         self.turn.is_some()
             && self.cancel.is_cancelled()
             && self.pending_compaction.is_none()
             && self.pending_shell.is_none()
             && self.navigation.is_none()
-            && self.steering.is_empty()
-            && self.follow_up.is_empty()
+            && self.queue.is_empty()
     }
 
     async fn busy(&mut self, submission: Submission) -> Result<(), String> {
-        if !self.accepts(&submission) {
-            self.events
-                .resolve_receipt(&submission.id, SubmissionReceipt::EpochMismatch);
-            return Ok(());
-        }
         if self.navigation.is_some()
             && matches!(
                 submission.op,
@@ -1406,12 +1442,10 @@ impl SessionActor {
                 .resolve_receipt(&submission.id, SubmissionReceipt::EpochMismatch);
             return Ok(());
         }
-        self.events
-            .resolve_receipt(&submission.id, SubmissionReceipt::Accepted);
-        if matches!(submission.op, Op::UserInput { .. }) && self.retry_wake.is_some() {
-            self.cancel.cancel();
-        }
-        match &submission.op {
+        let Some(submission) = self.accept_submission(submission, true).await? else {
+            return Ok(());
+        };
+        match submission.op {
             Op::Compact { .. } => {
                 if self.compacting {
                     self.emit(EventKind::Error {
@@ -1423,24 +1457,10 @@ impl SessionActor {
                 }
             }
             Op::InterruptIdle if self.compacting => self.cancel.cancel(),
-            Op::UserInput {
-                delivery: InputDelivery::Steer,
-                ..
-            } => {
-                self.steering.push_back(submission);
-                self.publish_queue();
-            }
-            Op::UserInput {
-                delivery: InputDelivery::FollowUp,
-                ..
-            } => {
-                self.follow_up.push_back(submission);
-                self.publish_queue();
-            }
             Op::RunShell { .. } if self.accepts_interrupt_shell() => {
                 self.pending_shell = Some(submission);
             }
-            Op::Branch { entry_id } => {
+            Op::Branch { ref entry_id } => {
                 if let Err(error) = self.store()?.path_to_root(entry_id) {
                     self.emit(EventKind::Error {
                         message: error.to_string(),
@@ -1637,6 +1657,7 @@ impl SessionActor {
         if input.visible {
             self.item(KnownItem::UserMessage {
                 id: ItemId(id),
+                message_id: None,
                 content,
                 client_id: None,
             });
@@ -1644,101 +1665,80 @@ impl SessionActor {
         Ok(())
     }
 
-    async fn user(&mut self, submission: Submission, steered: bool) -> Result<bool, String> {
-        if let Op::UserInput {
-            content, client_id, ..
-        } = submission.op
-        {
-            let automatic = self.automatic_input.take();
-            let outcome = if automatic.is_some() {
-                LifecycleOutcome::default()
-            } else {
-                self.lifecycle(
-                    LifecycleEvent::UserInput {
-                        content: content.clone(),
-                    },
-                    self.cancel.clone(),
-                )
-                .await?
+    async fn user(&mut self, input: InputBatch, delivery: InputDelivery) -> Result<bool, String> {
+        let content = input.content();
+        let automatic = self.automatic_input.take();
+        let outcome = if automatic.is_some() {
+            LifecycleOutcome::default()
+        } else {
+            self.lifecycle(
+                LifecycleEvent::UserInput {
+                    content: content.to_vec(),
+                },
+                self.cancel.clone(),
+            )
+            .await?
+        };
+        if let Some(message) = outcome.stop.or(outcome.block) {
+            if let Some(entry) = self.queue.release(&input, Some(&message)) {
+                self.append(entry).await?;
+                self.publish_queue();
+            }
+            self.emit(EventKind::Error { message });
+            return Ok(false);
+        }
+        if !outcome.system_messages.is_empty() {
+            self.emit(EventKind::Extension {
+                name: "module.notice".into(),
+                data: serde_json::Value::String(outcome.system_messages.join("\n")),
+            });
+        }
+        self.turn_context.extend(outcome.context);
+        self.preserved_retry_selected_skills.clear();
+        if self.overrides.system.is_none() {
+            let prompt = TurnInput {
+                cwd: PathBuf::from(&self.store()?.header().cwd),
+                content: content.to_vec(),
             };
-            if let Some(message) = outcome.stop.or(outcome.block) {
-                self.emit(EventKind::Error { message });
+            self.last_turn_input = Some(prompt.clone());
+            if !self.rebuild_system_prompt(prompt).await? {
+                if let Some(entry) = self
+                    .queue
+                    .release(&input, Some("Input interrupted before delivery."))
+                {
+                    self.append(entry).await?;
+                    self.publish_queue();
+                }
                 return Ok(false);
             }
-            if !outcome.system_messages.is_empty() {
-                self.emit(EventKind::Extension {
-                    name: "module.notice".into(),
-                    data: serde_json::Value::String(outcome.system_messages.join("\n")),
-                });
-            }
-            self.turn_context.extend(outcome.context);
-            self.preserved_retry_selected_skills.clear();
-            if self.overrides.system.is_none() {
-                let input = TurnInput {
-                    cwd: PathBuf::from(&self.store()?.header().cwd),
-                    content: content.clone(),
-                };
-                self.last_turn_input = Some(input.clone());
-                if !self.rebuild_system_prompt(input).await? {
-                    return Ok(false);
-                }
-            }
-            if let Some(input) = automatic {
-                self.automatic_user(input, content).await?;
-                return Ok(true);
-            }
-            let message = Message {
-                role: Role::User,
-                content: content
-                    .iter()
-                    .filter_map(|part| match part {
-                        InputContent::Text { text } => Some(text_content(text.clone())),
-                        InputContent::Image { mime_type, data } => Some(Content::Image {
-                            mime_type: mime_type.clone(),
-                            data: data.clone(),
-                        }),
-                        InputContent::ImageRef { .. } => None,
-                    })
-                    .collect(),
-                opaque: None,
-            };
-            let mut details = serde_json::Map::new();
-            if steered {
-                details.insert("runtime.steer".into(), serde_json::Value::Bool(true));
-            }
-            if let Some(id) = &self.notification_turn {
-                details.insert("notification_turn".into(), id.clone().into());
-            }
-            if let Some(client_id) = &client_id {
-                details.insert("client_id".into(), client_id.clone().into());
-            }
-            let details = (!details.is_empty()).then_some(serde_json::Value::Object(details));
-            let id = self
-                .append(EntryKind::Message {
-                    reasoning: None,
-                    usage: None,
-                    stop_reason: None,
-                    details,
-                    message,
-                    model: None,
-                })
+        }
+        if let Some(continuation) = automatic {
+            self.automatic_user(continuation, content.into_owned())
                 .await?;
-            if !steered {
-                self.turn_anchor = Some(id.clone());
-            }
-            if self.saved_draft().is_some_and(|draft| !draft.is_empty()) {
-                self.save_draft(vec![]).await?;
-            }
-            self.item(KnownItem::UserMessage {
-                id: ItemId(id),
-                content,
-                client_id,
-            });
+            return Ok(true);
+        }
+        let anchor = self
+            .notification_turn
+            .as_deref()
+            .map(queue::UserAnchor::Notification);
+        let entry = queue::user_entry(&input, delivery, anchor);
+        let id = self.append(entry).await?;
+        if delivery == InputDelivery::FollowUp {
+            self.turn_anchor = Some(id.clone());
+        }
+        if self.saved_draft().is_some_and(|draft| !draft.is_empty()) {
+            self.save_draft(vec![]).await?;
+        }
+        for item in input.items(queue::UserItemIds::Entry(&id)) {
+            self.item(item);
+        }
+        if self.queue.accept(&input) {
+            self.publish_queue();
         }
         Ok(true)
     }
 
-    async fn run_turn_inner(&mut self, submission: Submission) -> Result<(), String> {
+    async fn run_turn_inner(&mut self, submission: TurnRequest) -> Result<(), String> {
         let settlement = match self.begin_turn(submission).await? {
             std::ops::ControlFlow::Break(settlement) => settlement,
             std::ops::ControlFlow::Continue(state) => self.run_turn_loop(state).await?,
@@ -1781,7 +1781,7 @@ impl SessionActor {
     fn retry_blocked(&self) -> Option<&'static str> {
         if self.prompts.head().is_some() {
             Some("Finish the current interaction before retrying.")
-        } else if !self.steering.is_empty() || !self.follow_up.is_empty() {
+        } else if !self.queue.is_empty() {
             Some("Finish queued messages before retrying.")
         } else {
             None
@@ -3621,6 +3621,9 @@ impl SessionActor {
 
     async fn complete(&mut self, status: TurnStatus) {
         if let Some(mut turn) = self.turn.take() {
+            if turn.model.is_some() && self.queue.release_reservations_except(None) {
+                self.publish_queue();
+            }
             self.settled = Some(status);
             turn.status = status;
             turn.ended_at = Some(tiechui_session::now_ms());

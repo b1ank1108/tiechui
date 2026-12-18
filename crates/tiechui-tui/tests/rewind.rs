@@ -140,6 +140,7 @@ fn ready_with_turn() -> App {
                 id: TurnId("seed".into()),
                 status: TurnStatus::Completed,
                 items: vec![Item::Known(KnownItem::UserMessage {
+                    message_id: None,
                     id: ItemId("seed-user".into()),
                     content: vec![InputContent::Text {
                         text: "hello".into(),

@@ -896,7 +896,8 @@ fn valid_pasted_tag(tag: &str) -> bool {
     }
 }
 
-fn parse_leading_pasted_envelope(input: &str) -> Option<(&str, &str)> {
+/// The first pasted attachment's contents and the text after its separator.
+pub fn parse_leading_pasted_envelope(input: &str) -> Option<(&str, &str)> {
     let after_lt = input.strip_prefix('<')?;
     let (tag, after_tag) = after_lt.split_once(" label=\"")?;
     if !valid_pasted_tag(tag) {

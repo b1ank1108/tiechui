@@ -409,8 +409,7 @@ impl SessionActor {
                 if session_id != self.thread.0
                     || leaf != store.current_leaf().unwrap_or(&store.header().id)
                     || self.turn.is_some()
-                    || !self.steering.is_empty()
-                    || !self.follow_up.is_empty()
+                    || !self.queue.is_empty()
                 {
                     return Err("The session changed during the command. Open it again.".into());
                 }
@@ -434,17 +433,13 @@ impl SessionActor {
             }
             SessionEffect::Submit { content } => {
                 self.submitted += 1;
-                self.follow_up.push_back(Submission {
-                    id: SubmissionId(format!("command-{}", self.submitted)),
-                    thread_id: self.thread.clone(),
-                    epoch: self.epoch,
-                    op: Op::UserInput {
-                        content,
-                        delivery: InputDelivery::FollowUp,
-                        client_id: None,
-                    },
-                });
-                self.publish_queue();
+                let input = queued_input(
+                    SubmissionId(format!("command-{}", self.submitted)),
+                    content,
+                    None,
+                    self.queue_target(),
+                );
+                self.enqueue(input, InputDelivery::FollowUp).await?;
             }
             SessionEffect::Quiesce => self.quiesce().await,
             SessionEffect::DetachImages => {
@@ -621,10 +616,7 @@ impl SessionActor {
             return command.run(arguments, self.shutdown.child_token()).await;
         }
         if !command.allows_busy(arguments)
-            && (self.turn.is_some()
-                || !self.steering.is_empty()
-                || !self.follow_up.is_empty()
-                || self.prompts.head().is_some())
+            && (self.turn.is_some() || !self.queue.is_empty() || self.prompts.head().is_some())
         {
             return Err(ToolError(
                 "Stop the current task and resolve queued messages before opening this command."

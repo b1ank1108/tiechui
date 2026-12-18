@@ -1001,6 +1001,7 @@ async fn verify_split_lag_btw_submission(live: &Arc<Live>, thread: &ThreadId, bu
         thread_id: thread.clone(),
         epoch: SessionEpoch(0),
         event: EventKind::QueueUpdated {
+            paused: false,
             steering: vec![],
             follow_up: vec![],
         },
@@ -1087,6 +1088,42 @@ async fn per_client_inbound_seq_prevents_out_of_order_input_state_from_sticking_
     server.remove_client(client_id);
     server.remove_client(peer_id);
     server.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn disconnecting_the_first_opener_does_not_abort_a_peers_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let work = dir.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    let store =
+        tiechui_session::SessionStore::create(&home, &work, &CancellationToken::new()).unwrap();
+    let params = json!({"path": store.path()});
+    let thread = ThreadId(store.header().id.clone());
+    drop(store);
+    std::fs::write(home.join("config.toml"), "model = \"fixture/m1\"\n").unwrap();
+    std::fs::write(
+        home.join("providers.toml"),
+        "[fixture]\nwire = \"openai-completions\"\nbase_url = \"http://127.0.0.1:9\"\napi_key = \"test-key\"\n\
+         models = [{ id = \"m1\", context_window = 128000, max_output = 4096 }]\n",
+    )
+    .unwrap();
+    let server = Server::new(home);
+    let (first, _out, _rx) = server.add_client();
+    let mut peer = TestClient::new(server.clone());
+    let (disconnected, opened, ()) = tokio::join!(
+        biased;
+        server.open_session_snapshot(first, super::parse(params.clone()).unwrap()),
+        peer.call_ok::<Snapshot>("session/open", params),
+        async { server.remove_client(first) },
+    );
+    assert!(disconnected.is_err());
+    assert_eq!(opened.thread_id, thread);
+    let _: Value = peer
+        .call_ok("session/close", json!({"thread_id":thread}))
+        .await;
+    assert!(server.live(&thread).is_err());
+    peer.close().await;
 }
 
 #[tokio::test]

@@ -15,8 +15,9 @@ use tiechui_model::{Content, Message, Role, StopReason};
 use tokio_util::sync::CancellationToken;
 
 pub use browse::{
-    Part, Summary, list_in, preview, read_header, strip_pasted_text_envelopes, summaries,
-    summaries_in, summaries_in_without_text, summaries_without_text,
+    Part, Summary, list_in, parse_leading_pasted_envelope, preview, read_header,
+    strip_pasted_text_envelopes, summaries, summaries_in, summaries_in_without_text,
+    summaries_without_text,
 };
 pub use entry::{
     Entry, EntryKind, FORMAT_VERSION, Header, ModelRef, PERMISSION_MODE_ENTRY,
@@ -26,8 +27,8 @@ pub use entry::{
 pub use meta::{Meta, meta, save_meta, set_initial_title, trash, update_meta};
 pub use relocate::{SessionRelocateReport, relocate_sessions, rewrite_session_file_path};
 pub use storage::{
-    SessionInfo, SessionList, encode_cwd_bytes, encode_cwd_dir_name, list, now_ms, resolve_cwd,
-    session_dir,
+    SessionInfo, SessionList, encode_cwd_bytes, encode_cwd_dir_name, list, new_id, now_ms,
+    resolve_cwd, session_dir,
 };
 
 #[derive(Debug)]
@@ -384,6 +385,16 @@ impl SessionStore {
 
     pub fn append(
         &mut self,
+        kind: EntryKind,
+        cancel: &CancellationToken,
+    ) -> Result<&Entry, SessionError> {
+        self.append_with_id(storage::new_id(), kind, cancel)
+    }
+
+    /// Commit an entry whose ID was allocated with `new_id` before its turn snapshot.
+    pub fn append_with_id(
+        &mut self,
+        id: String,
         mut kind: EntryKind,
         cancel: &CancellationToken,
     ) -> Result<&Entry, SessionError> {
@@ -396,7 +407,7 @@ impl SessionStore {
                 .find(|message| message.role == Role::System);
         }
         let entry = Entry {
-            id: storage::new_id(),
+            id,
             parent_id: self.leaf.clone(),
             timestamp: storage::now_ms(),
             kind,

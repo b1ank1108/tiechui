@@ -44,6 +44,7 @@ enum CodexAction {
     Emit(Value),
     SleepMs(u64),
     Hang(bool),
+    CloseStdin(bool),
     Exit(i32),
     SelfPid(String),
     Write(WriteFile),
@@ -160,6 +161,8 @@ fn serve(args: &[String]) {
             CodexStep::Action(CodexAction::SleepMs(ms)) => fake_runtime::sleep_ms(ms),
             CodexStep::Action(CodexAction::Hang(true)) => fake_runtime::hang(),
             CodexStep::Action(CodexAction::Hang(false)) => {}
+            CodexStep::Action(CodexAction::CloseStdin(true)) => fake_runtime::close_stdin(),
+            CodexStep::Action(CodexAction::CloseStdin(false)) => {}
             CodexStep::Action(CodexAction::Exit(code)) => std::process::exit(code),
             CodexStep::Action(CodexAction::SelfPid(file)) => fake_runtime::write_self_pid(&file),
             CodexStep::Action(CodexAction::Write(write)) => fake_runtime::write_file(&write),

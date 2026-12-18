@@ -112,10 +112,10 @@ impl SessionActor {
         }
     }
 
-    pub(super) async fn run_turn(&mut self, submission: Submission) -> Result<(), String> {
+    pub(super) async fn run_turn(&mut self, submission: TurnRequest) -> Result<(), String> {
         self.runtime(RuntimeEvent::Input {
             continuation: self.automatic_input.clone(),
-            retry: matches!(submission.op, Op::Retry),
+            retry: matches!(submission, TurnRequest::Retry(_)),
         })
         .await?;
         self.settled = None;
@@ -124,7 +124,11 @@ impl SessionActor {
         if let Some(status) = self.settled.take() {
             self.runtime(RuntimeEvent::Settled(status)).await?;
         }
-        result
+        result?;
+        if let Some(navigation) = self.navigation.take() {
+            self.control(navigation).await?;
+        }
+        Ok(())
     }
 
     pub(super) async fn continue_idle(&mut self) -> Result<(), String> {
@@ -134,8 +138,7 @@ impl SessionActor {
             || self.turn.is_some()
             || self.prompts.head().is_some()
             || !self.ops.is_empty()
-            || !self.steering.is_empty()
-            || !self.follow_up.is_empty()
+            || !self.queue.is_empty()
             || self.navigation.is_some()
             || self.shutdown.is_cancelled()
         {
@@ -169,20 +172,13 @@ impl SessionActor {
                     .map(|text| InputContent::Text { text })
                     .collect();
                 self.automatic_input = Some(next);
-                self.run_turn(Submission {
-                    id: SubmissionId(format!("internal-{}", self.sequence + 1)),
-                    thread_id: self.thread.clone(),
-                    epoch,
-                    op: Op::UserInput {
-                        content,
-                        delivery: InputDelivery::FollowUp,
-                        client_id: None,
-                    },
-                })
-                .await?;
-                if let Some(navigation) = self.navigation.take() {
-                    self.control(navigation).await?;
-                }
+                let input = queued_input(
+                    SubmissionId(format!("internal-{}", self.sequence + 1)),
+                    content,
+                    None,
+                    self.queue_target(),
+                );
+                self.run_turn(TurnRequest::Input(input.into())).await?;
                 break;
             }
         }

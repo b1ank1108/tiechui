@@ -156,6 +156,23 @@ impl Translator {
                 return true;
             }
         };
+        // The child can reply before the writer task reports its successful write.
+        if incoming.parent_tool_use_id.is_none()
+            && matches!(
+                incoming.kind.as_str(),
+                "stream_event" | "assistant" | "result"
+            )
+        {
+            let starting = self.shared.starting().take();
+            if let Some(id) = starting
+                && !self
+                    .out
+                    .emit_after_flush(BackendEvent::TurnStartAccepted { id })
+                    .await
+            {
+                return false;
+            }
+        }
         match incoming.kind.as_str() {
             "control_request" => self.control_request(incoming).await,
             "control_cancel_request" => self.cancel_request(incoming).await,
@@ -749,7 +766,7 @@ mod tests {
     fn translator(out: mpsc::Sender<BackendEvent>) -> (Translator, Arc<Shared>) {
         let (shared, _supervisor, _answered) = Shared::new("init".into());
         shared.try_finish_handshake(Handshake::Ready);
-        let (writer, _) = Writer::spawn(tokio::io::sink(), shared.clone());
+        let (writer, _) = Writer::spawn(tokio::io::sink(), shared.clone(), out.clone());
         let translator = Translator::new(
             shared.clone(),
             writer,

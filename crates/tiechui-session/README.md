@@ -25,6 +25,10 @@ excluded from model context. Usage entries are cumulative snapshots: `request_id
 when present, identifies the first usage entry whose accounting this snapshot
 replaces; legacy usage entries count independently.
 
+会话和待发输入共用 `new_id` 分配标识。用户消息的 `details.message_id` 关联
+投递前后的同一条输入。队列编辑和摘要提取用 `parse_leading_pasted_envelope`
+识别正文之前的文本附件。
+
 `open` acquires a nonblocking advisory file lock before loading and holds it until
 the store is dropped, including while idle. `open_read_only` takes an unmodified
 snapshot without acquiring a writer lock and can fork that committed history.

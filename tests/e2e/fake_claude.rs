@@ -141,26 +141,11 @@ fn serve(args: &[String]) {
             ClaudeStep::SelfPid(file) => fake_runtime::write_self_pid(&file),
             ClaudeStep::Write(write) => fake_runtime::write_file(&write),
             ClaudeStep::Grandchild(file) => fake_runtime::spawn_grandchild(&mut sleeper, &file),
-            ClaudeStep::CloseStdin(true) => close_stdin(),
+            ClaudeStep::CloseStdin(true) => fake_runtime::close_stdin(),
             ClaudeStep::CloseStdin(false) => {}
         }
     }
     fake_runtime::drain_inbound(inbound, &log_path);
-}
-
-/// Replaces stdin with `/dev/null`, which closes this end of the pipe while descriptor 0 stays
-/// valid.
-#[cfg(unix)]
-fn close_stdin() {
-    use std::os::fd::AsRawFd;
-    let null = std::fs::File::open("/dev/null").unwrap();
-    // SAFETY: both descriptors are open; dup2 only swaps what descriptor 0 refers to.
-    assert_eq!(unsafe { libc::dup2(null.as_raw_fd(), 0) }, 0);
-}
-
-#[cfg(not(unix))]
-fn close_stdin() {
-    unimplemented!("close_stdin is unix-only");
 }
 
 #[cfg(unix)]

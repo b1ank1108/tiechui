@@ -144,6 +144,7 @@ fn completed_turn_event(thread_id: &str, items: Vec<Item>) -> Event {
 
 fn user_item(id: &str, text: &str) -> Item {
     Item::Known(KnownItem::UserMessage {
+        message_id: None,
         id: ItemId(id.into()),
         content: vec![InputContent::Text { text: text.into() }],
         client_id: None,

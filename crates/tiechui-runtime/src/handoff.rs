@@ -590,7 +590,7 @@ pub fn handoff_entry(handoff: &RuntimeHandoff) -> EntryKind {
 mod tests {
     use serde_json::json;
     use tiechui_model::ModelId;
-    use tiechui_protocol::{InputContent, InputDelivery, KnownItem};
+    use tiechui_protocol::{InputDelivery, KnownItem};
     use tiechui_session::{ModelRef, runtime_switch_entry};
     use tokio_util::sync::CancellationToken;
 
@@ -618,11 +618,7 @@ mod tests {
     }
 
     fn user(text: &str) -> EntryKind {
-        history::user_entry(
-            &[InputContent::Text { text: text.into() }],
-            InputDelivery::FollowUp,
-            None,
-        )
+        history::sample_user(text, InputDelivery::FollowUp)
     }
 
     fn assistant(provider: &str, text: &str) -> EntryKind {

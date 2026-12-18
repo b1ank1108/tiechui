@@ -20,7 +20,7 @@ use super::requests::{
 use super::wire::{
     AcpUsageWire, AvailableCommandWire, PromptResponseWire, SessionNotificationWire,
 };
-use crate::backend::{BackendEvent, BackendItem, SubagentUpdate};
+use crate::backend::{BackendEvent, BackendItem, SteerOutcome, SubagentUpdate};
 use crate::process::{Outbox, StderrTail};
 use crate::rpc::{Incoming, Rpc, RpcError};
 use crate::tool_output;
@@ -29,12 +29,14 @@ use crate::tool_output;
 pub struct PromptFlight {
     pub rpc_id: i64,
     pub cancel_requested: bool,
+    accepted: bool,
 }
 
 #[derive(Default)]
 pub struct Shared {
     session: Mutex<Option<String>>,
     prompt: Mutex<Option<PromptFlight>>,
+    steers: Mutex<HashSet<i64>>,
     load_rpc_id: Mutex<Option<i64>>,
     saw_frame: AtomicBool,
     approvals: Mutex<HashMap<String, PendingApproval>>,
@@ -82,6 +84,7 @@ impl Shared {
         *self.prompt.lock().unwrap_or_else(|e| e.into_inner()) = Some(PromptFlight {
             rpc_id,
             cancel_requested: false,
+            accepted: false,
         });
     }
 
@@ -91,6 +94,24 @@ impl Shared {
             Some(flight) if flight.rpc_id == rpc_id => guard.take(),
             _ => None,
         }
+    }
+
+    pub fn begin_steer(&self, rpc_id: i64) -> bool {
+        let prompt = self.prompt.lock().unwrap_or_else(|e| e.into_inner());
+        if prompt.is_none_or(|flight| flight.cancel_requested) {
+            return false;
+        }
+        self.steers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(rpc_id)
+    }
+
+    pub fn take_steer(&self, rpc_id: i64) -> bool {
+        self.steers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&rpc_id)
     }
 
     pub fn mark_cancel(&self) -> bool {
@@ -402,6 +423,16 @@ impl AcpTranslator {
             if let Some(flight) = self.shared.clear_prompt_if(rpc_id) {
                 return self.on_prompt_finished(flight, result, error).await;
             }
+            if self.shared.take_steer(rpc_id) {
+                let outcome = self.steer_outcome(result, error);
+                return self
+                    .out
+                    .emit_after_flush(BackendEvent::SteerResolved {
+                        id: rpc_id as u64,
+                        outcome,
+                    })
+                    .await;
+            }
         }
         let outcome = match (result, error) {
             (_, Some(err)) => Err(err),
@@ -413,6 +444,24 @@ impl AcpTranslator {
         true
     }
 
+    fn steer_outcome(&self, result: Option<Value>, error: Option<RpcError>) -> SteerOutcome {
+        if let Some(err) = error {
+            return SteerOutcome::Rejected(self.dialect.format_error(
+                err.code,
+                &err.message,
+                err.data.as_ref(),
+            ));
+        }
+        let response = match serde_json::from_value::<PromptResponseWire>(result.into()) {
+            Ok(response) => response,
+            Err(error) => return SteerOutcome::Unconfirmed(error.to_string()),
+        };
+        match stop_reason_status(&response.stop_reason, false) {
+            (TurnStatus::Completed, _) => SteerOutcome::Accepted,
+            (_, reason) => SteerOutcome::Rejected(reason.unwrap_or(response.stop_reason)),
+        }
+    }
+
     async fn on_prompt_finished(
         &mut self,
         flight: PromptFlight,
@@ -422,7 +471,34 @@ impl AcpTranslator {
         self.idle_at = None;
         self.outside_turn_active = false;
         self.wakeup_failed = false;
+        let refused = error.is_some()
+            || result
+                .as_ref()
+                .is_some_and(|v| v["stopReason"] == "refusal");
         let (status, turn_err, usage) = self.classify_prompt_end(flight, result, error);
+        if !flight.accepted {
+            let id = flight.rpc_id as u64;
+            if refused
+                && status == TurnStatus::Failed
+                && let Some(error) = &turn_err
+            {
+                return self
+                    .out
+                    .emit_after_flush(BackendEvent::TurnStartFailed {
+                        id,
+                        error: error.clone(),
+                        rejected: true,
+                    })
+                    .await;
+            }
+            if !self
+                .out
+                .emit_after_flush(BackendEvent::TurnStartAccepted { id })
+                .await
+            {
+                return false;
+            }
+        }
         if !self.settle_prompt_items(status).await {
             return false;
         }
@@ -585,6 +661,20 @@ impl AcpTranslator {
         true
     }
 
+    async fn accept_prompt(&mut self) -> bool {
+        let id = {
+            let mut prompt = self.shared.prompt.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(flight) = prompt.as_mut().filter(|flight| !flight.accepted) else {
+                return true;
+            };
+            flight.accepted = true;
+            flight.rpc_id as u64
+        };
+        self.out
+            .emit_after_flush(BackendEvent::TurnStartAccepted { id })
+            .await
+    }
+
     async fn on_notification(&mut self, method: &str, params: Value) -> bool {
         if method != "session/update" {
             return true;
@@ -612,11 +702,17 @@ impl AcpTranslator {
     async fn dispatch_session_update(&mut self, kind: &str, update: &Value) -> bool {
         match kind {
             "agent_message_chunk" | "agent_thought_chunk" => {
-                self.on_text_chunk(kind == "agent_thought_chunk", update)
-                    .await
+                self.accept_prompt().await
+                    && self
+                        .on_text_chunk(kind == "agent_thought_chunk", update)
+                        .await
             }
-            "tool_call" | "tool_call_update" => self.on_tool_update(update).await,
-            "plan" | "plan_update" => self.on_plan_update(kind, update).await,
+            "tool_call" | "tool_call_update" => {
+                self.accept_prompt().await && self.on_tool_update(update).await
+            }
+            "plan" | "plan_update" => {
+                self.accept_prompt().await && self.on_plan_update(kind, update).await
+            }
             "available_commands_update" => self.on_commands_update(update).await,
             "usage_update" => self.on_usage_update(update).await,
             _ => true,
@@ -930,7 +1026,14 @@ impl AcpTranslator {
                 .await;
             return true;
         }
-        if let Some(custom) = self.dialect.intercept_request(method, &params) {
+        let custom = self.dialect.intercept_request(method, &params);
+        if (custom.is_some()
+            || matches!(method, "session/request_permission" | "elicitation/create"))
+            && !self.accept_prompt().await
+        {
+            return false;
+        }
+        if let Some(custom) = custom {
             return self
                 .open_approval(id, custom.request, Responder::Custom(custom.respond))
                 .await;

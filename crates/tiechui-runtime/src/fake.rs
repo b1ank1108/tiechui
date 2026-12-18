@@ -258,7 +258,12 @@ impl Backend for FakeBackend {
                 serde_json::to_string(&joined.join("\n\n")).unwrap_or_default()
             ));
         }
-        let steps = self.script["turns"][self.next_turn]["steps"]
+        let turn = &self.script["turns"][self.next_turn];
+        if let Some(id) = turn["pending_start"].as_u64() {
+            self.next_turn += 1;
+            return Ok(TurnStart::Pending(id));
+        }
+        let steps = turn["steps"]
             .as_array()
             .cloned()
             .ok_or_else(|| format!("the script has no turn {}", self.next_turn))?;
@@ -310,11 +315,13 @@ impl Backend for FakeBackend {
         })
     }
 
-    fn cancel_steer(&mut self, steer_id: u64) {
+    fn cancel_steer(&mut self, steer_id: u64) -> bool {
+        let Some(task) = self.pending_steers.remove(&steer_id) else {
+            return false;
+        };
         self.log(&format!("cancel_steer {steer_id}"));
-        if let Some(task) = self.pending_steers.remove(&steer_id) {
-            task.abort();
-        }
+        task.abort();
+        true
     }
 
     async fn interrupt(&mut self) -> Result<(), String> {

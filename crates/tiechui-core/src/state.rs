@@ -8,7 +8,7 @@ use serde_json::Value;
 use tiechui_protocol::app::LiveState;
 use tiechui_protocol::{
     ApprovalId, BTW_EVENT, BtwEvent, BtwView, Event, EventKind, Item, ItemId, KnownItem,
-    RuntimeOptions, SessionEpoch, SubmissionId, TokenUsage, Turn, TurnId,
+    QueueError, RuntimeOptions, SessionEpoch, SubmissionId, TokenUsage, Turn, TurnId,
 };
 use tokio::sync::{broadcast, oneshot};
 
@@ -32,8 +32,12 @@ impl SessionProjection {
         if self.epoch != epoch {
             self.epoch = epoch;
             self.epoch_events = 0;
-            self.latest
-                .retain(|_, event| !matches!(event.event, EventKind::Extension { .. }));
+            self.latest.retain(|_, event| {
+                !matches!(
+                    event.event,
+                    EventKind::Extension { .. } | EventKind::QueueUpdated { .. }
+                )
+            });
             self.side_busy_id = None;
         }
     }
@@ -70,7 +74,7 @@ impl SessionProjection {
     pub fn busy(&self) -> bool {
         let queued = matches!(
             self.latest.get("queue").map(|e| &e.event),
-            Some(EventKind::QueueUpdated { steering, follow_up })
+            Some(EventKind::QueueUpdated { steering, follow_up, .. })
                 if !steering.is_empty() || !follow_up.is_empty()
         );
         queued
@@ -161,7 +165,9 @@ impl SessionProjection {
             }
             EventKind::ItemStarted { .. } => self.turn.push(event.clone()),
             EventKind::ItemDelta { item_id, delta, .. } => self.delta(event, item_id, delta),
-            EventKind::ItemCompleted { item, .. } => self.apply_item_completed(event, item),
+            EventKind::ItemCompleted { turn_id, item } => {
+                self.apply_item_completed(event, turn_id, item)
+            }
             EventKind::TurnCompleted { turn } => self.apply_turn_completed(turn),
             EventKind::ApprovalRequested { approval_id, .. } => {
                 self.approvals.push((approval_id.clone(), event.clone()));
@@ -213,7 +219,20 @@ impl SessionProjection {
         self.latest.remove("extension:btw");
     }
 
-    fn apply_item_completed(&mut self, event: &Event, item: &Item) {
+    fn apply_item_completed(&mut self, event: &Event, turn_id: &TurnId, item: &Item) {
+        if matches!(item, Item::Known(KnownItem::UserMessage { .. }))
+            && self.active_turn_id() != Some(turn_id)
+            && let Some(EventKind::ThreadStarted { thread, .. }) =
+                self.thread.as_mut().map(|e| &mut e.event)
+            && let Some(turn) = thread
+                .turns
+                .iter_mut()
+                .rev()
+                .find(|turn| &turn.id == turn_id)
+        {
+            turn.items.push(item.clone());
+            return;
+        }
         let id = item.id();
         self.turn.retain(|e| match &e.event {
             EventKind::ItemStarted { item, .. } => item.id() != id,
@@ -390,9 +409,20 @@ pub fn is_btw_settled(kind: &EventKind) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SubmissionReceipt {
     Accepted,
+    QueueApplied,
+    QueueRejected(QueueError),
     EpochMismatch,
     Rejected(&'static str),
     Closed,
+}
+
+impl From<Result<(), QueueError>> for SubmissionReceipt {
+    fn from(result: Result<(), QueueError>) -> Self {
+        match result {
+            Ok(()) => Self::QueueApplied,
+            Err(error) => Self::QueueRejected(error),
+        }
+    }
 }
 
 pub struct SubmissionReceiptGuard {

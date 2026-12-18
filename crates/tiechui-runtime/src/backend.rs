@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use async_trait::async_trait;
 use tiechui_protocol::{
     ApprovalDecision, ApprovalRequest, CommandInfo, InputContent, ItemId, KnownItem, ModelInfo,
-    RuntimeOptions, SubagentState, TokenUsage, TurnStatus,
+    QueueError, RuntimeOptions, SteeringMode, SubagentState, TokenUsage, TurnStatus,
 };
 use tokio::sync::mpsc;
 
@@ -209,13 +209,14 @@ pub struct Started {
 }
 
 /// The immediate outcome of `Backend::start_turn`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TurnStart {
     /// The runtime accepted the turn synchronously.
     Started,
-    /// The runtime received the start request and will report an async failure, if any, via
-    /// `BackendEvent::TurnStartFailed { id, .. }`.
+    /// The driver will report whether this request opened a turn.
     Pending(u64),
+    /// The transport failed before acceptance could be established.
+    Unconfirmed(String),
 }
 
 /// The resolved outcome of an asynchronous `Backend::steer`.
@@ -223,8 +224,10 @@ pub enum TurnStart {
 pub enum SteerOutcome {
     /// The running turn took the input.
     Accepted,
-    /// The runtime could not take it into the running turn; the session queues it to run next.
+    /// The runtime explicitly declined the input.
     Rejected(String),
+    /// The request was dispatched but its receipt is still missing.
+    Unconfirmed(String),
 }
 
 /// The outcome of `Backend::steer`.
@@ -232,12 +235,13 @@ pub enum SteerOutcome {
 pub enum Steered {
     /// The running turn took the input.
     Accepted,
-    /// The runtime cannot take it now (no active turn, a turn the input must not join); the
-    /// session queues it to run after the turn.
+    /// The runtime cannot take this input into the current turn.
     Rejected(String),
     /// The runtime accepted the request for delivery and will report its outcome via
     /// `BackendEvent::SteerResolved`.
     Pending(u64),
+    /// A transport failure left the request's delivery in doubt.
+    Unconfirmed { id: u64, reason: String },
 }
 
 use crate::agents::ScopedItemId;
@@ -421,6 +425,10 @@ pub enum BackendEvent {
         id: u64,
         options: RuntimeOptions,
     },
+    /// The runtime opened the root turn requested by `TurnStart::Pending(id)`.
+    TurnStartAccepted {
+        id: u64,
+    },
     /// An asynchronously started root turn failed before the runtime opened it.
     TurnStartFailed {
         id: u64,
@@ -470,12 +478,20 @@ pub trait Backend: Send {
         self.start_turn(&combined).await
     }
 
+    /// Checks the current connection before offering input to an active turn.
+    fn check_steering(&self, mode: SteeringMode) -> Result<(), QueueError> {
+        match mode {
+            SteeringMode::Inject => Ok(()),
+            SteeringMode::Queue => Err(QueueError::CannotSteer),
+        }
+    }
+
     /// Adds input to the running turn.
     async fn steer(&mut self, input: &[InputContent]) -> Result<Steered, String>;
 
-    /// Cancels an asynchronous steer (`Steered::Pending(steer_id)`) before dispatch if still waiting.
-    fn cancel_steer(&mut self, steer_id: u64) {
-        let _ = steer_id;
+    /// Returns true only if the steer was cancelled before dispatch.
+    fn cancel_steer(&mut self, _steer_id: u64) -> bool {
+        false
     }
 
     /// Whether background sub-agents, autonomous turns or approvals remain active outside a root turn.

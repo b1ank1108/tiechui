@@ -27,9 +27,7 @@ pub(super) fn replay(turns: &mut Vec<Turn>, usage: &mut Vec<TurnUsage>, entry: &
             message,
             details: Some(details),
             ..
-        } if message.role == Role::User => {
-            append_steer(turns, details["notification_turn"].as_str(), entry, message)
-        }
+        } if message.role == Role::User => append_steer(turns, details, entry, message),
         _ => false,
     }
 }
@@ -43,7 +41,17 @@ fn replay_custom(
 ) -> bool {
     match kind {
         RETRY | TURN_RETRY => turns.push(new_turn(entry, TurnStatus::Interrupted, Vec::new())),
-        END | TURN_END => settle(turns, usage, data, entry.timestamp),
+        END | TURN_END => {
+            if let (Some(id), Some(start)) =
+                (data["turn"].as_str(), data["empty_started_at"].as_u64())
+            {
+                let mut turn = new_turn(entry, TurnStatus::Interrupted, Vec::new());
+                turn.id = TurnId(id.to_owned());
+                turn.started_at = start;
+                turns.push(turn);
+            }
+            settle(turns, usage, data, entry.timestamp);
+        }
         _ => return false,
     }
     true
@@ -165,18 +173,23 @@ pub(super) fn upsert_turn_usage(
 
 fn append_steer(
     turns: &mut [Turn],
-    anchor: Option<&str>,
+    details: &serde_json::Value,
     entry: &Entry,
     message: &Message,
 ) -> bool {
+    let anchor = details["notification_turn"].as_str();
     let Some(turn) = turns.last_mut().filter(|turn| anchor == Some(&turn.id.0)) else {
         return false;
     };
-    turn.items.push(Item::Known(KnownItem::UserMessage {
-        id: ItemId(entry.id.clone()),
-        content: input_content(&message.content),
-        client_id: None,
-    }));
+    turn.items.extend(
+        queue::replay_users(
+            queue::UserItemIds::Entry(&entry.id),
+            &message.content,
+            Some(details),
+        )
+        .into_iter()
+        .map(Item::Known),
+    );
     turn.ended_at = Some(entry.timestamp);
     true
 }

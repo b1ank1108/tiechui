@@ -53,6 +53,7 @@ pub struct ToolState {
 pub struct InitializeInfo {
     pub protocol_version: u64,
     pub agent_version: Option<String>,
+    pub concurrent_prompts: bool,
     pub load_session: bool,
     pub resume_session: bool,
 }

@@ -913,7 +913,7 @@ async fn managed_worktree_turns_capture_hidden_tree_snapshots_before_bash_mutati
                 id: "bash-1".into(),
                 name: "bash".into(),
                 arguments: json!({
-                    "command": "rm a.txt && printf 'x\\n' > b.txt && printf 'untracked-v2\\n' > pre_existing.txt"
+                    "command": "mv a.txt node_modules/pkg/ && printf 'x\\n' > b.txt && printf 'untracked-v2\\n' > pre_existing.txt"
                 }),
                 opaque: None,
             })]),

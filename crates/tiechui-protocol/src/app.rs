@@ -22,6 +22,7 @@ pub const APP_MIN_COMPATIBLE_VERSION: u32 = 1;
 
 /// The JSON-RPC error code of `ProtocolIncompatible`.
 pub const PROTOCOL_INCOMPATIBLE_CODE: i64 = -32011;
+pub const QUEUE_ERROR_CODE: i64 = -32012;
 /// JSON-RPC error code returned when bots are disabled on the execution host.
 pub const BOTS_DISABLED_CODE: i64 = -32048;
 pub const BOT_GROUP_MENTION_INVALID_CODE: i64 = -32051;

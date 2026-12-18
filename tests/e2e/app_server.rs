@@ -547,7 +547,7 @@ async fn client_id_is_echoed_on_user_messages_and_queue_and_survives_reopen() {
         .ok(
             "session/submit",
             json!({"thread_id": thread, "op": {"kind": "retract",
-                "submission_ids": [follow_up[0].submission_id]}}),
+                "message_ids": [follow_up[0].message_id]}}),
         )
         .await;
     let retracted = client
@@ -584,6 +584,537 @@ async fn client_id_is_echoed_on_user_messages_and_queue_and_survives_reopen() {
             .await,
     );
     assert_eq!(history_client_ids(&reopened), [Some("c-1".to_owned())]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_native_shortcut_steers_only_the_observed_head_of_the_active_turn() {
+    check_native_send(NativeSend::Shortcut).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn native_send_now_steers_the_selected_second_message_once_across_clients() {
+    check_native_send(NativeSend::Selected).await;
+}
+
+#[cfg(unix)]
+enum NativeSend {
+    Selected,
+    Shortcut,
+}
+
+#[cfg(unix)]
+async fn check_native_send(action: NativeSend) {
+    let fixture = Fixture::new().await;
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let socket = dir.path().join("shortcut.sock");
+    let mut daemon = fixture.spawn_daemon(&socket, None);
+    wait_for_socket(&socket).await;
+    let mut first = fixture.connect_client(&socket);
+    let mut second = fixture.connect_client(&socket);
+    let opened = snapshot(
+        first
+            .ok("session/open", json!({"cwd":fixture.cwd,"mode":"rules"}))
+            .await,
+    );
+    second.ok("session/open", json!({"path":opened.path})).await;
+    let submit = |op: Value| json!({"thread_id":opened.thread_id,"op":op});
+    let input = |text: &str| {
+        submit(json!({"kind":"user_input","delivery":"follow_up",
+        "content":[{"kind":"text","text":text}]}))
+    };
+    first
+        .ok("session/submit", input("Change hello.txt to after"))
+        .await;
+    let gate = first
+        .until(|e| matches!(e, EventKind::ApprovalRequested { .. }))
+        .await;
+    let EventKind::ApprovalRequested {
+        turn_id: Some(turn),
+        approval_id,
+        ..
+    } = &gate.last().unwrap().event.event
+    else {
+        unreachable!()
+    };
+    first
+        .ok(
+            "session/submit",
+            submit(json!({"kind":"set_queue_paused","paused":true})),
+        )
+        .await;
+    for text in ["A", "B"] {
+        first.ok("session/submit", input(text)).await;
+    }
+    let queued = second
+        .until(|e| {
+            matches!(e, EventKind::QueueUpdated { follow_up, paused:true, .. }
+                if follow_up.len() == 2)
+        })
+        .await;
+    let EventKind::QueueUpdated { follow_up, .. } = &queued.last().unwrap().event.event else {
+        unreachable!()
+    };
+    let [a, b] = follow_up.as_slice() else {
+        unreachable!()
+    };
+    let steer = |entry: &tiechui_protocol::QueuedInput| {
+        submit(json!({
+            "kind":"steer_queued_head","turn_id":turn,"message_id":entry.message_id
+        }))
+    };
+    let send = match action {
+        NativeSend::Selected => submit(json!({"kind":"send_queued_now","message_id":b.message_id})),
+        NativeSend::Shortcut => {
+            let shortcut = steer(a);
+            second
+                .ok(
+                    "session/submit",
+                    submit(json!({
+                        "kind":"move_queued","operation_id":"swap","message_id":b.message_id,
+                        "anchor_id":a.message_id,"position":"before"
+                    })),
+                )
+                .await;
+            let error = first.call("session/submit", shortcut).await.unwrap_err();
+            assert_eq!(error["code"], -32012);
+            assert_eq!(error["data"]["kind"], "not_queue_head");
+            steer(b)
+        }
+    };
+    first.ok("session/submit", send.clone()).await;
+    let duplicate = second.call("session/submit", send).await.unwrap_err();
+    assert_eq!(duplicate["data"]["kind"], "in_flight");
+    first
+        .ok(
+            "session/submit",
+            submit(json!({"kind":"approval_response","approval_id":approval_id,
+        "decision":{"kind":"allow_once"}})),
+        )
+        .await;
+    let done = second
+        .until(|e| matches!(e, EventKind::TurnCompleted { .. }))
+        .await;
+    let EventKind::TurnCompleted { turn: completed } = &done.last().unwrap().event.event else {
+        unreachable!()
+    };
+    assert_eq!(&completed.id, turn);
+    assert_eq!(completed.status, TurnStatus::Completed);
+    let users: Vec<_> = completed
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Known(KnownItem::UserMessage {
+                message_id,
+                content,
+                ..
+            }) => Some((message_id.as_ref(), content)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(users.len(), 2);
+    assert_eq!(users[1], (Some(&b.message_id), &b.content));
+    let late = first.call("session/submit", steer(a)).await.unwrap_err();
+    assert_eq!(late["data"]["kind"], "cannot_steer");
+    let view = snapshot(
+        first
+            .ok("session/snapshot", json!({"thread_id":opened.thread_id}))
+            .await,
+    );
+    assert!(view.events.iter().any(|event| matches!(&event.event,
+        EventKind::QueueUpdated { paused:true, follow_up, .. }
+        if follow_up.as_slice() == std::slice::from_ref(a))));
+    fixture.server.verify().unwrap();
+    daemon.kill().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_refused_native_batch_retries_by_id_and_reconciles_a_lost_reply_across_clients() {
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let fixture = Fixture::new().await;
+    let provider = MockServer::start().await;
+    let args = json!({"questions":[{"id":"gate","header":"Gate","question":"Continue?"}]});
+    let ask = json!({"choices":[{"index":0,"delta":{"tool_calls":[{
+        "index":0,"id":"call_gate","type":"function","function":{
+            "name":"request_user_input","arguments":args.to_string()
+        }}]},"finish_reason":"tool_calls"}]});
+    let done = json!({"choices":[{"index":0,"delta":{"content":"done"},"finish_reason":"stop"}]});
+    for (response, count) in [(ask, 1), (done, 2)] {
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                format!("data: {response}\n\ndata: [DONE]\n\n"),
+                "text/event-stream",
+            ))
+            .up_to_n_times(count)
+            .mount(&provider)
+            .await;
+    }
+    std::fs::write(
+        fixture.home.join("providers.toml"),
+        format!(
+            r#"[fixture]
+wire = "openai-completions"
+base_url = "{}"
+api_key_env = "TC_E2E_FAKE_KEY"
+models = [
+  {{ id = "model", context_window = 200000, max_output = 4096, images = true }},
+  {{ id = "other", context_window = 200000, max_output = 4096, images = true }}
+]
+"#,
+            provider.uri()
+        ),
+    )
+    .unwrap();
+    let hook = "perl -e 'alarm shift; exec @ARGV' 5 /bin/sh -c 'if test -f refuse; then echo refused >&2; exit 2; fi'";
+    std::fs::write(
+        fixture.home.join("hooks.json"),
+        json!({"hooks":{"UserPromptSubmit":[
+            {"hooks":[{"type":"command","command":hook}]}
+        ]}})
+        .to_string(),
+    )
+    .unwrap();
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let socket = dir.path().join("batch.sock");
+    let mut daemon = fixture.spawn_daemon(&socket, None);
+    wait_for_socket(&socket).await;
+    let mut client = fixture.connect_client(&socket);
+    let opened = snapshot(client.ok("session/open", json!({"cwd":fixture.cwd})).await);
+    let submit = |op: Value| json!({"thread_id":opened.thread_id, "op":op});
+    let pause = |paused| submit(json!({"kind":"set_queue_paused","paused":paused}));
+    let model = |id: &str| {
+        submit(json!({"kind":"set_model","provider":"fixture","model":format!("fixture/{id}")}))
+    };
+    let input = |text: &str| {
+        submit(json!({"kind":"user_input","delivery":"follow_up",
+        "content":[{"kind":"text","text":text}]}))
+    };
+    let completed = |e: &EventKind| matches!(e, EventKind::TurnCompleted { .. });
+    client.ok("session/submit", input("start")).await;
+    let gate = client
+        .until(|e| matches!(e, EventKind::ApprovalRequested { .. }))
+        .await;
+    let EventKind::ApprovalRequested { turn_id, .. } = &gate.last().unwrap().event.event else {
+        unreachable!()
+    };
+    client.ok("session/submit", pause(true)).await;
+    client.ok("session/submit", input("A")).await;
+    let pasted = "<pasted-text label=\"one\">\nfirst\n</pasted-text>";
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+    client.ok("session/submit", submit(json!({"kind":"user_input","delivery":"follow_up","client_id":"client-B",
+        "content":[{"kind":"text","text":format!("{pasted}\n\nB")},{"kind":"image","mime_type":"image/png","data":png}]}))).await;
+    client.ok("session/submit", model("other")).await;
+    client.ok("session/submit", input("C")).await;
+    let events = client.until(|e| matches!(e, EventKind::QueueUpdated { paused:true, follow_up, .. } if follow_up.len() == 3)).await;
+    let EventKind::QueueUpdated { follow_up, .. } = &events.last().unwrap().event.event else {
+        unreachable!()
+    };
+    let [a, b, c] = follow_up.as_slice() else {
+        unreachable!()
+    };
+    assert_eq!(a.target, b.target);
+    assert_eq!(c.target.model, "other");
+    client.ok("session/submit", model("model")).await;
+    client
+        .ok(
+            "session/submit",
+            submit(json!({"kind":"edit_queued","message_id":b.message_id,"text":"edited"})),
+        )
+        .await;
+    client
+        .ok(
+            "session/submit",
+            submit(json!({"kind":"interrupt","turn_id":turn_id})),
+        )
+        .await;
+    client.until(completed).await;
+    let mut expected = json!(follow_up);
+    expected[1]["content"][0]["text"] = json!(format!("{pasted}\n\nedited"));
+    let queue = |view: &Snapshot| {
+        view.events
+            .iter()
+            .find_map(|e| match &e.event {
+                EventKind::QueueUpdated {
+                    paused: true,
+                    follow_up,
+                    ..
+                } => Some(json!(follow_up)),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let mut sender = fixture.connect_client(&socket);
+    let reopen = json!({"path":opened.path});
+    assert_eq!(
+        queue(&snapshot(sender.ok("session/open", reopen.clone()).await)),
+        expected
+    );
+    std::fs::write(fixture.cwd.join("refuse"), "").unwrap();
+    let send = submit(json!({"kind":"send_all_queued","message_id":a.message_id}));
+    sender.ok("session/submit", send.clone()).await;
+    let refused = client.until(completed).await;
+    for event in &refused {
+        if let EventKind::QueueUpdated { follow_up, .. } = &event.event.event {
+            assert_eq!(
+                follow_up.iter().map(|q| &q.message_id).collect::<Vec<_>>(),
+                [&a.message_id, &b.message_id, &c.message_id],
+                "a batch awaiting input checks cannot disappear before it is accepted"
+            );
+        }
+    }
+    assert!(refused.iter().any(
+        |e| matches!(&e.event.event, EventKind::Error {message} if message.contains("refused"))
+    ));
+    expected[0]["failure"] = json!("refused");
+    expected[1]["failure"] = json!("refused");
+    assert_eq!(
+        queue(&snapshot(
+            client
+                .ok("session/snapshot", json!({"thread_id":opened.thread_id}))
+                .await
+        )),
+        expected,
+        "the rejected batch must be retryable with its original IDs"
+    );
+    std::fs::rename(fixture.cwd.join("refuse"), fixture.cwd.join("allowed")).unwrap();
+    sender.send("session/submit", send.clone()).await;
+    client.until(completed).await;
+    drop(sender);
+    let mut reconnected = fixture.connect_client(&socket);
+    let reconciled = snapshot(reconnected.ok("session/open", reopen).await);
+    assert_eq!(queue(&reconciled), json!([c]));
+    let EventKind::ThreadStarted { thread, .. } = &reconciled.events[0].event else {
+        unreachable!()
+    };
+    let users: Vec<_> = thread
+        .turns
+        .iter()
+        .flat_map(|t| &t.items)
+        .filter_map(|item| match item {
+            Item::Known(KnownItem::UserMessage {
+                message_id: Some(id),
+                ..
+            }) => Some(id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(&users[1..], [&a.message_id, &b.message_id]);
+    assert_eq!(
+        reconnected.call("session/submit", send).await.unwrap_err()["data"]["kind"],
+        "message_not_found"
+    );
+    client.ok("session/submit", model("other")).await;
+    client.ok("session/submit", pause(false)).await;
+    client.until(completed).await;
+    let requests = provider.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 3);
+    let batch: Value = serde_json::from_slice(&requests[1].body).unwrap();
+    assert_eq!(batch["model"], "model");
+    let parts = &batch["messages"].as_array().unwrap().last().unwrap()["content"];
+    assert_eq!(parts[0]["text"], "A");
+    assert_eq!(parts[1]["text"], format!("{pasted}\n\nedited"));
+    assert_eq!(parts[2]["type"], "image_url");
+    let separate: Value = serde_json::from_slice(&requests[2].body).unwrap();
+    assert_eq!(separate["model"], "other");
+    assert_eq!(
+        separate["messages"].as_array().unwrap().last().unwrap()["content"][0]["text"],
+        "C"
+    );
+    daemon.kill().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn queued_move_keeps_ids_when_the_head_leaves_and_a_second_client_reorders() {
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let fixture = Fixture::new().await;
+    let provider = MockServer::start().await;
+    let args = json!({"questions":[{"id":"gate","header":"Gate","question":"Continue?"}]});
+    let ask = json!({"choices":[{"index":0,"delta":{"tool_calls":[{
+        "index":0,"id":"call_gate","type":"function","function":{
+            "name":"request_user_input","arguments":args.to_string()
+        }}]},"finish_reason":"tool_calls"}]});
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            format!("data: {ask}\n\ndata: [DONE]\n\n"),
+            "text/event-stream",
+        ))
+        .expect(2)
+        .mount(&provider)
+        .await;
+    let providers = fixture.home.join("providers.toml");
+    let config = std::fs::read_to_string(&providers).unwrap();
+    std::fs::write(
+        providers,
+        config.replace(&fixture.server.uri(), &provider.uri()),
+    )
+    .unwrap();
+
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let socket = dir.path().join("queue.sock");
+    let mut daemon = fixture.spawn_daemon(&socket, None);
+    check_queue_race(&fixture, &socket, "chui").await;
+    daemon.kill().await.unwrap();
+}
+
+#[cfg(all(unix, feature = "fake-runtime"))]
+#[tokio::test]
+async fn external_queued_move_keeps_ids_when_the_head_leaves_and_a_second_client_reorders() {
+    let fixture = Fixture::new().await;
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let socket = dir.path().join("queue.sock");
+    let script = dir.path().join("runtime.json");
+    let log = dir.path().join("runtime.log");
+    let gate =
+        json!({"steps":[{"op":"approval","tool":"bash","values":["echo SHOULD_NOT_ARRIVE"]}]});
+    std::fs::write(&script, json!({"turns":[gate,gate]}).to_string()).unwrap();
+    let mut daemon = fixture
+        .daemon_command(&socket, None)
+        .env("CHUI_FAKE_RUNTIME_SCRIPT", script)
+        .env("CHUI_FAKE_RUNTIME_LOG", &log)
+        .spawn()
+        .unwrap();
+    check_queue_race(&fixture, &socket, "fake").await;
+    daemon.kill().await.unwrap();
+    let calls = std::fs::read_to_string(log).unwrap();
+    assert_eq!(
+        calls
+            .lines()
+            .filter(|line| line.starts_with("start_turn ") || line.starts_with("steer "))
+            .collect::<Vec<_>>(),
+        [r#"start_turn "start""#, r#"start_turn "A""#]
+    );
+}
+
+#[cfg(unix)]
+async fn check_queue_race(fixture: &Fixture, socket: &Path, runtime: &str) {
+    wait_for_socket(socket).await;
+    let mut first = fixture.connect_client(socket);
+    let mut second = fixture.connect_client(socket);
+    let opened = snapshot(
+        first
+            .ok("session/open", json!({"cwd":fixture.cwd,"runtime":runtime}))
+            .await,
+    );
+    let thread = opened.thread_id;
+    second.ok("session/open", json!({"path":opened.path})).await;
+    let submit = |op: Value| json!({"thread_id":thread,"op":op});
+    let input = |text: &str| {
+        submit(json!({"kind":"user_input","delivery":"follow_up",
+        "content":[{"kind":"text","text":text}]}))
+    };
+    first.ok("session/submit", input("start")).await;
+    let gate = |kind: &EventKind| matches!(kind, EventKind::ApprovalRequested { .. });
+    let start = first.until(gate).await;
+    let EventKind::ApprovalRequested {
+        turn_id,
+        approval_id,
+        ..
+    } = &start.last().unwrap().event.event
+    else {
+        unreachable!()
+    };
+    for text in ["A", "B", "C", "D"] {
+        first.ok("session/submit", input(text)).await;
+    }
+    let queued = second
+        .until(|e| {
+            matches!(e, EventKind::QueueUpdated { follow_up, .. }
+        if follow_up.len() == 4)
+        })
+        .await;
+    let entries = serde_json::to_value(&queued.last().unwrap().event.event).unwrap();
+    let [a, b, c, d] = [0, 1, 2, 3].map(|i| &entries["follow_up"][i]);
+    assert!(
+        c["message_id"].is_string(),
+        "queued C needs a stable message_id: {c}"
+    );
+    assert_eq!(c["target"]["runtime"], runtime);
+    let movement = |id: &str, message: &Value, position: &str, anchor: &Value| {
+        submit(
+            json!({"kind":"move_queued","operation_id":id,"message_id":message["message_id"],
+            "position":position,"anchor_id":anchor["message_id"]}),
+        )
+    };
+    let drag = movement("drag", c, "before", b);
+    let release = if runtime == "chui" {
+        json!({"kind":"interrupt","turn_id":turn_id})
+    } else {
+        json!({"kind":"approval_response","approval_id":approval_id,"decision":{"kind":"allow_once"}})
+    };
+    first.ok("session/submit", submit(release)).await;
+    let sent = first.until(gate).await;
+    assert!(
+        sent.iter()
+            .any(|ev| matches!(&ev.event.event, EventKind::ItemCompleted {
+        item: Item::Known(KnownItem::UserMessage { .. }), ..
+    } if json!(ev.event.event)["item"]["message_id"] == a["message_id"]))
+    );
+
+    first
+        .ok(
+            "session/submit",
+            submit(json!({"kind":"set_queue_paused","paused":true})),
+        )
+        .await;
+    second.ok("session/submit", drag.clone()).await;
+    let moved = first
+        .until(|e| {
+            matches!(e, EventKind::QueueUpdated { follow_up, .. }
+        if follow_up.len() == 3 && json!(follow_up[0]) == *c)
+        })
+        .await;
+    assert_eq!(
+        json!(moved.last().unwrap().event.event)["follow_up"],
+        json!([c, b, d])
+    );
+    first
+        .ok("session/submit", movement("key", c, "after", d))
+        .await;
+    second
+        .until(|e| {
+            matches!(e, EventKind::QueueUpdated { follow_up, .. }
+        if json!(follow_up) == json!([b,d,c]))
+        })
+        .await;
+    second.ok("session/submit", drag).await;
+    for (op, kind) in [
+        (movement("stale", a, "after", b), "message_not_found"),
+        (movement("lost", c, "before", a), "anchor_not_found"),
+        (movement("drag", d, "before", b), "operation_conflict"),
+    ] {
+        let err = first.call("session/submit", op).await.unwrap_err();
+        assert_eq!(err["code"], -32012);
+        assert_eq!(err["data"]["kind"], kind);
+    }
+    disconnect_bridge(second).await;
+    let mut reopened = fixture.connect_client(socket);
+    for view in [
+        first
+            .ok("session/snapshot", json!({"thread_id":thread}))
+            .await,
+        reopened
+            .ok("session/open", json!({"path":opened.path}))
+            .await,
+    ] {
+        let queue = view["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| &e["event"])
+            .find(|e| e["kind"] == "queue_updated")
+            .unwrap();
+        assert_eq!(queue["follow_up"], json!([b, d, c]));
+        assert_eq!(queue["paused"], true);
+    }
+    disconnect_bridge(first).await;
+    disconnect_bridge(reopened).await;
 }
 
 #[tokio::test]
@@ -1820,6 +2351,10 @@ impl Fixture {
     }
 
     fn spawn_daemon(&self, sock: &Path, idle_ms: Option<u64>) -> Child {
+        self.daemon_command(sock, idle_ms).spawn().unwrap()
+    }
+
+    fn daemon_command(&self, sock: &Path, idle_ms: Option<u64>) -> tokio::process::Command {
         let mut cmd = support::command();
         cmd.env("TIECHUI_HOME", &self.home)
             .env("HOME", self.root.path())
@@ -1834,7 +2369,7 @@ impl Fixture {
         if let Some(ms) = idle_ms {
             cmd.env("CHUI_DAEMON_IDLE_MS", ms.to_string());
         }
-        cmd.spawn().unwrap()
+        cmd
     }
 }
 
