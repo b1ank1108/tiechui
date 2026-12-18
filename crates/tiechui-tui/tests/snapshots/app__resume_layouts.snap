@@ -10,13 +10,13 @@ expression: "shots.join(\"\\n\\n\")"
     write release notes                   2h ago  │  2 turns · updated 5m ago · created 3d ago
     resume 界面还要美化一下，现在有点乱…  5h ago  │  ─────────────────────────────────────────────────────────────────
                                                   │
-                                                  │  1. fix the login form
-                                                  │  2. add regression tests for empty passwords
+                                                  │  PROMPTS
+                                                  │  │ 1. fix the login form
+                                                  │  │ 2. add regression tests for empty passwords
                                                   │
+                                                  │  LAST REPLY
                                                   │  • Done: the form now checks the email and tests pass.
-                                                  │
                                                   │  ctrl+t to view full conversation
-                                                  │
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
   enter resume · tab scope/sort · ←→ toggle · ctrl+t transcript · esc back                                       1 / 3
 
@@ -47,11 +47,11 @@ expression: "shots.join(\"\\n\\n\")"
     resume 界面还要美化一下，现在有点乱，标题很长的时候要按显示宽度截断         5h ago
 
   ── Preview ───────────────────────────────────────────── 2 turns · created 3d ago ──
-  1. fix the login form
-  2. add regression tests for empty passwords
-
+  PROMPTS
+  │ 1. fix the login form
+  │ 2. add regression tests for empty passwords
+  LAST REPLY
   • Done: the form now checks the email and tests pass.
-
   ctrl+t to view full conversation
 ────────────────────────────────────────────────────────────────────────────────────────
   enter resume · tab scope/sort · ←→ toggle · ctrl+t transcript · esc back       1 / 3

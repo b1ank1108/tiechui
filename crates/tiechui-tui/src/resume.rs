@@ -1452,29 +1452,80 @@ fn session_row(
     Line::from(spans)
 }
 
-fn digest_budget(prompts: usize, reply: usize, room: usize) -> (usize, usize, bool) {
+#[derive(Default)]
+struct DigestBudget {
+    prompt_header: bool,
+    prompts: usize,
+    gap: bool,
+    reply_header: bool,
+    reply: usize,
+}
+
+fn single_section_budget(count: usize, room: usize) -> (bool, usize) {
+    let header = count > 0 && room >= 2;
+    (header, count.min(room - usize::from(header)))
+}
+
+fn digest_budget(prompts: usize, reply: usize, room: usize) -> DigestBudget {
     if prompts == 0 {
-        return (0, reply.min(room), false);
+        let (reply_header, reply) = single_section_budget(reply, room);
+        return DigestBudget {
+            reply_header,
+            reply,
+            ..DigestBudget::default()
+        };
     }
     if reply == 0 {
-        return (prompts.min(room), 0, false);
+        let (prompt_header, prompts) = single_section_budget(prompts, room);
+        return DigestBudget {
+            prompt_header,
+            prompts,
+            ..DigestBudget::default()
+        };
     }
-    if prompts + 1 + reply <= room {
-        return (prompts, reply, true);
+    if room < 4 {
+        return DigestBudget {
+            prompts: usize::from(room > 0),
+            gap: room == 3,
+            reply: reply.min(usize::from(room >= 2)),
+            ..DigestBudget::default()
+        };
     }
-    if room <= 2 {
-        return (1, reply.min(room.saturating_sub(1)), false);
+    if prompts + reply + 2 <= room {
+        return DigestBudget {
+            prompt_header: true,
+            prompts,
+            gap: prompts + reply + 3 <= room,
+            reply_header: true,
+            reply,
+        };
     }
-    let avail = room - 1;
+    let gap = room >= 6;
+    let avail = room - 2 - usize::from(gap);
     let max_reply = avail.saturating_sub(prompts.min(2)).max(1);
     let reply_rows = reply.min(max_reply);
     let prompt_rows = prompts.min(avail.saturating_sub(reply_rows));
-    (prompt_rows, reply_rows, true)
+    DigestBudget {
+        prompt_header: true,
+        prompts: prompt_rows,
+        gap,
+        reply_header: true,
+        reply: reply_rows,
+    }
+}
+
+fn section_label(label: &'static str, width: usize, theme: &Theme) -> Line<'static> {
+    wrap::fit(
+        vec![Span::styled(label, theme.dim.add_modifier(Modifier::BOLD))],
+        width,
+        true,
+    )
 }
 
 fn prompt_line(index: usize, text: &str, width: usize, theme: &Theme) -> Line<'static> {
     wrap::fit(
         vec![
+            Span::styled("│ ", theme.separator),
             Span::styled(format!("{}. ", index + 1), theme.dim),
             Span::raw(text.to_owned()),
         ],
@@ -1506,10 +1557,13 @@ fn outline_lines(
     let skipped = prompts.len() - 1 - tail;
     let mut lines = vec![prompt_line(0, &prompts[0], width, theme)];
     lines.push(wrap::fit(
-        vec![Span::styled(
-            format!("… {skipped} more {}", plural(skipped, "prompt")),
-            theme.dim.add_modifier(Modifier::ITALIC),
-        )],
+        vec![
+            Span::styled("│ ", theme.separator),
+            Span::styled(
+                format!("… {skipped} more {}", plural(skipped, "prompt")),
+                theme.dim.add_modifier(Modifier::ITALIC),
+            ),
+        ],
         width,
         true,
     ));
@@ -1717,13 +1771,20 @@ fn compose_digest(
     theme: &Theme,
 ) -> Vec<Line<'static>> {
     let content_room = rows.saturating_sub(1).max(1);
-    let (prompt_rows, reply_rows, gap) = digest_budget(prompts.len(), reply.len(), content_room);
-    let mut lines = outline_lines(prompts, prompt_rows, width, theme);
-    if gap {
+    let budget = digest_budget(prompts.len(), reply.len(), content_room);
+    let mut lines = Vec::new();
+    if budget.prompt_header {
+        lines.push(section_label("PROMPTS", width, theme));
+    }
+    lines.extend(outline_lines(prompts, budget.prompts, width, theme));
+    if budget.gap {
         lines.push(Line::default());
     }
-    if reply_rows > 0 {
-        lines.extend(clip(reply.to_vec(), reply_rows, width));
+    if budget.reply_header {
+        lines.push(section_label("LAST REPLY", width, theme));
+    }
+    if budget.reply > 0 {
+        lines.extend(clip(reply.to_vec(), budget.reply, width));
     }
     if rows >= 2 || lines.is_empty() {
         append_transcript_hint(&mut lines, width, rows, theme);
@@ -2143,22 +2204,24 @@ Extra trailing paragraph that must be clipped out of the four-line summary.";
             "divider below meta: {right:#?}"
         );
         assert!(right[3].is_empty(), "blank line below divider: {right:#?}");
-        assert!(right[4].starts_with("1. first prompt"), "{right:#?}");
+        assert_eq!(right[4], "PROMPTS", "{right:#?}");
+        assert!(right[5].starts_with("│ 1. first prompt"), "{right:#?}");
         assert!(
-            right[4].ends_with('…'),
+            right[5].ends_with('…'),
             "long prompt truncates to 1 line: {right:#?}"
         );
         assert_eq!(
-            right[5], "2. second prompt asking for regression tests",
+            right[6], "│ 2. second prompt asking for regression tests",
             "{right:#?}"
         );
-        assert!(right[6].is_empty(), "gap before latest reply: {right:#?}");
+        assert!(right[7].is_empty(), "gap before latest reply: {right:#?}");
+        assert_eq!(right[8], "LAST REPLY", "{right:#?}");
 
         let hint_index = right
             .iter()
             .position(|row| row.contains("ctrl+t"))
             .unwrap_or_else(|| panic!("missing ctrl+t hint in {right:#?}"));
-        let reply_rows: Vec<&String> = right[7..hint_index]
+        let reply_rows: Vec<&String> = right[9..hint_index]
             .iter()
             .filter(|row| !row.is_empty())
             .collect();
@@ -2205,11 +2268,13 @@ Extra trailing paragraph that must be clipped out of the four-line summary.";
             })
             .collect();
         assert!(
-            right.iter().any(|row| row.starts_with("1. turn 1")),
+            right.iter().any(|row| row.starts_with("│ 1. turn 1")),
             "{right:#?}"
         );
         assert!(
-            right.iter().any(|row| row.contains("more prompt")),
+            right
+                .iter()
+                .any(|row| row.starts_with("│ … ") && row.contains("more prompt")),
             "{right:#?}"
         );
         assert!(
@@ -2324,7 +2389,11 @@ Extra trailing paragraph that must be clipped out of the four-line summary.";
                     .map(|(_, r)| r.trim().to_owned())
             })
             .collect();
-        assert!(right.iter().any(|row| row == "1. run tests"), "{right:#?}");
+        assert!(
+            right.iter().any(|row| row == "│ 1. run tests"),
+            "{right:#?}"
+        );
+        assert!(right.iter().any(|row| row == "LAST REPLY"), "{right:#?}");
         assert!(
             right.iter().any(|row| row == "◦ Ran 1 command"),
             "tool-only fallback summary: {right:#?}"
@@ -3062,5 +3131,51 @@ Extra trailing paragraph that must be clipped out of the four-line summary.";
         resume.paste("worktree");
         assert_eq!(resume.filtered.len(), 1);
         assert_eq!(resume.current().map(|s| s.id.as_str()), Some("w1"));
+    }
+
+    #[test]
+    fn detail_renders_four_sections_with_prompts_bar_and_last_reply() {
+        let theme = test_theme();
+        let mut resume = picker_with(
+            vec![summary("a1", "/work/app", "fix login", 5, 120)],
+            Some((
+                "a1",
+                vec![
+                    Part::User("fix login".into()),
+                    Part::Assistant("Checked validation.".into()),
+                    Part::User("add tests".into()),
+                    Part::Assistant("Added regression tests.".into()),
+                ],
+            )),
+        );
+        let lines = resume.render(114, 20, &theme);
+        let right: Vec<String> = lines
+            .iter()
+            .filter_map(|line| {
+                line_text(line)
+                    .split_once('│')
+                    .map(|(_, right)| right.trim().to_owned())
+            })
+            .collect();
+
+        assert_eq!(right[0], "fix login", "{right:#?}");
+        assert_eq!(
+            right[1], "2 turns · updated 5m ago · created 2h ago",
+            "{right:#?}"
+        );
+        assert_eq!(right[4], "PROMPTS", "{right:#?}");
+        assert_eq!(right[5], "│ 1. fix login", "{right:#?}");
+        assert_eq!(right[6], "│ 2. add tests", "{right:#?}");
+        assert!(right[7].is_empty(), "{right:#?}");
+        assert_eq!(right[8], "LAST REPLY", "{right:#?}");
+        assert_eq!(right[9], "• Added regression tests.", "{right:#?}");
+
+        let prompt_line = &lines[8];
+        let bar_span = prompt_line
+            .spans
+            .iter()
+            .find(|span| span.content.as_ref() == "│ ")
+            .unwrap_or_else(|| panic!("missing prompt bar span in {prompt_line:?}"));
+        assert_eq!(bar_span.style, theme.separator);
     }
 }
