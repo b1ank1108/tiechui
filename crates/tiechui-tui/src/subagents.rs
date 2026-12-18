@@ -4,7 +4,7 @@ use std::time::Duration;
 use crate::{
     activity,
     pager::Pager,
-    resume::hint_line,
+    sheet,
     status::compact_tokens,
     theme::Theme,
     tools::{Tool, View, plain},
@@ -138,39 +138,80 @@ fn count(n: usize, noun: &str) -> String {
     format!("{n} {noun}{}", if n == 1 { "" } else { "s" })
 }
 
-fn task_header_spans(task: &AgentTask, theme: &Theme) -> Vec<Span<'static>> {
-    let (icon, color) = state(task, theme);
-    let mut spans = vec![
-        Span::styled(format!("{icon} "), color),
-        Span::styled(
-            task_label(task),
-            Style::default().add_modifier(Modifier::BOLD),
-        ),
-    ];
-    let model = plain(&task.model);
-    if !model.is_empty() {
-        spans.push(Span::styled(format!(" · {model}"), theme.dim));
-    }
-    if task.background {
-        spans.push(Span::styled(" · background", theme.dim));
-    } else if !task.id.is_empty() {
-        spans.push(Span::styled(" · foreground", theme.dim));
-    }
-    spans.push(Span::styled(format!(" · {:?}", task.state), color));
-    spans
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
 }
 
-fn task_row_spans(task: &AgentTask, theme: &Theme) -> Vec<Span<'static>> {
-    let (icon, color) = state(task, theme);
-    let mut spans = vec![
-        Span::styled(format!("{icon} "), color),
-        Span::raw(task_label(task)),
-    ];
-    let model = plain(&task.model);
-    if !model.is_empty() {
-        spans.push(Span::styled(format!(" · {model}"), theme.dim));
+fn state_label(state: AgentState) -> &'static str {
+    match state {
+        AgentState::Waiting => "waiting",
+        AgentState::Running => "running",
+        AgentState::Completed => "completed",
+        AgentState::Failed => "failed",
+        AgentState::Cancelled => "cancelled",
+        AgentState::Skipped => "skipped",
     }
-    spans
+}
+
+fn task_elapsed(task: &AgentTask, now: i64) -> Option<String> {
+    (task.state.active() && task.started_at > 0).then(|| {
+        let millis = (now - task.started_at).max(0) as u64;
+        activity::elapsed(Duration::from_millis(millis))
+    })
+}
+
+fn section_heading(title: &'static str, theme: &Theme) -> Line<'static> {
+    Line::from(Span::styled(title, theme.dim.add_modifier(Modifier::BOLD)))
+}
+
+fn task_header_line(task: &AgentTask, width: usize, theme: &Theme, now: i64) -> Line<'static> {
+    let mut left = vec![Span::styled(
+        task_label(task),
+        Style::default().add_modifier(Modifier::BOLD),
+    )];
+    if task.background {
+        left.push(Span::styled(" · background", theme.dim));
+    } else if !task.id.is_empty() {
+        left.push(Span::styled(" · foreground", theme.dim));
+    }
+    let (icon, color) = state(task, theme);
+    let mut right = vec![Span::styled(
+        format!("{icon} {}", state_label(task.state)),
+        color,
+    )];
+    if let Some(elapsed) = task_elapsed(task, now) {
+        right.push(Span::styled(format!(" · {elapsed}"), theme.dim));
+    }
+    sheet::split(left, right, width)
+}
+
+fn task_quote_lines(
+    task: &AgentTask,
+    width: usize,
+    theme: &Theme,
+    expanded: bool,
+) -> Vec<Line<'static>> {
+    if task.task.is_empty() {
+        return Vec::new();
+    }
+    let bar = [Span::styled("│ ", theme.separator)];
+    let text = if expanded {
+        plain(&task.task)
+    } else {
+        preview(&task.task, width.saturating_sub(2))
+    };
+    text.split('\n')
+        .flat_map(|line| {
+            wrap::wrap(
+                &[Span::styled(line.to_owned(), theme.dim)],
+                width,
+                &bar,
+                &bar,
+            )
+        })
+        .collect()
 }
 
 fn expanded_meta_lines(
@@ -182,10 +223,7 @@ fn expanded_meta_lines(
     let mut lines = Vec::new();
     if thinking && !task.thinking.is_empty() {
         lines.push(Line::default());
-        lines.push(Line::from(Span::styled(
-            "Thinking",
-            theme.dim.add_modifier(Modifier::BOLD),
-        )));
+        lines.push(section_heading("THINKING", theme));
         lines.extend(text_lines(&plain(&task.thinking), theme.dim, width));
     }
     lines.push(Line::default());
@@ -205,7 +243,7 @@ fn expanded_meta_lines(
     lines
 }
 
-/// A task in full: who and what, the output, then thinking, files and usage.
+/// A task in full: header and task quote, OUTPUT section, then thinking, files and usage.
 pub fn task_lines(
     task: &AgentTask,
     width: usize,
@@ -213,12 +251,10 @@ pub fn task_lines(
     expanded: bool,
     thinking: bool,
 ) -> Vec<Line<'static>> {
-    let mut lines = wrap::wrap(
-        &task_header_spans(task, theme),
-        width,
-        &[],
-        &[Span::raw("  ")],
-    );
+    let mut lines = vec![task_header_line(task, width, theme, now_ms())];
+    lines.extend(task_quote_lines(task, width, theme, expanded));
+    lines.push(Line::default());
+    lines.push(section_heading("OUTPUT", theme));
     let format_body = |text: &str| {
         if expanded {
             plain(text)
@@ -226,9 +262,7 @@ pub fn task_lines(
             preview(text, width)
         }
     };
-    lines.extend(text_lines(&format_body(&task.task), theme.dim, width));
     if !task.output.is_empty() {
-        lines.push(Line::default());
         lines.extend(text_lines(
             &format_body(&task.output),
             Style::default(),
@@ -237,6 +271,9 @@ pub fn task_lines(
     }
     if let Some(error) = &task.diagnostic {
         lines.extend(text_lines(&plain(error), theme.error, width));
+    }
+    if task.output.is_empty() && task.diagnostic.is_none() {
+        lines.push(Line::from(Span::styled("(no output)", theme.dim)));
     }
     if expanded {
         lines.extend(expanded_meta_lines(task, width, theme, thinking));
@@ -576,7 +613,12 @@ impl Panel {
     ) -> Line<'static> {
         let chosen = index == selected;
         let accent = theme.accent.add_modifier(Modifier::BOLD);
-        let mut line = vec![Span::styled(if chosen { "› " } else { "  " }, accent)];
+        let lead = if chosen {
+            Span::styled("› ", accent)
+        } else {
+            Span::raw("  ")
+        };
+        let mut line = vec![lead];
         line.extend(spans.into_iter().map(|span| {
             if chosen && span.style == Style::default() {
                 Span::styled(span.content, accent)
@@ -587,11 +629,55 @@ impl Panel {
         wrap::fit(line, row_width, true)
     }
 
+    fn list_rows(
+        tasks: &[(String, usize, &AgentTask)],
+        selected: usize,
+        row_width: usize,
+        height: usize,
+        theme: &Theme,
+    ) -> Vec<Line<'static>> {
+        let mut rows = Vec::with_capacity(1 + tasks.len() * 2);
+        rows.push(Self::list_row(
+            0,
+            selected,
+            vec![Span::raw("Main session")],
+            row_width,
+            theme,
+        ));
+        for (offset, (_, _, task)) in tasks.iter().enumerate() {
+            let index = offset + 1;
+            let chosen = index == selected;
+            let (icon, color) = state(task, theme);
+            rows.push(Self::list_row(
+                index,
+                selected,
+                vec![
+                    Span::styled(format!("{icon} "), color),
+                    Span::raw(task_label(task)),
+                ],
+                row_width,
+                theme,
+            ));
+            let tone = if chosen { theme.secondary } else { theme.dim };
+            let summary = preview(&task.task, row_width.saturating_sub(4));
+            rows.push(wrap::fit(
+                vec![Span::raw("    "), Span::styled(summary, tone)],
+                row_width,
+                true,
+            ));
+        }
+        let sel_start = if selected == 0 { 0 } else { 2 * selected - 1 };
+        let sel_end = if selected == 0 { 1 } else { 2 * selected + 1 };
+        let start = sel_end.saturating_sub(height).min(sel_start);
+        rows.into_iter().skip(start).take(height).collect()
+    }
+
     fn split_columns(
         mut list: Vec<Line<'static>>,
         preview: &[Line<'static>],
         height: usize,
         list_width: usize,
+        body_width: usize,
         theme: &Theme,
     ) -> Vec<Line<'static>> {
         list.resize(height, Line::default());
@@ -601,28 +687,62 @@ impl Panel {
                 line.spans.push(Span::raw(
                     " ".repeat(list_width.saturating_sub(line.width())),
                 ));
-                line.spans.push(Span::styled(" │ ", theme.dim));
-                if let Some(right) = preview.get(index) {
-                    line.spans.extend(right.spans.clone());
+                line.spans.push(Span::styled(" │", theme.separator));
+                if let Some(right) = preview.get(index)
+                    && !right.spans.is_empty()
+                {
+                    line.spans.push(Span::raw("  "));
+                    if wrap::line_width(right) > body_width {
+                        line.spans
+                            .extend(wrap::fit(right.spans.clone(), body_width, true).spans);
+                    } else {
+                        line.spans.extend(right.spans.clone());
+                    }
                 }
                 line
             })
             .collect()
     }
 
-    fn header_lines(&self, width: usize, theme: &Theme, needs_input: bool) -> Vec<Line<'static>> {
-        let mut title = vec![Span::styled(
-            "Subagents",
-            Style::default().add_modifier(Modifier::BOLD),
-        )];
+    fn title_rule(
+        tasks: &[(String, usize, &AgentTask)],
+        width: usize,
+        theme: &Theme,
+    ) -> Line<'static> {
+        let running = tasks
+            .iter()
+            .filter(|(_, _, task)| task.state.active())
+            .count();
+        let full = format!("{} · {running} running", count(tasks.len(), "agent"));
+        let short = count(tasks.len(), "agent");
+        sheet::rule(
+            theme.accent,
+            &[sheet::title("Subagents")],
+            &[
+                vec![Span::styled(full, theme.dim)],
+                vec![Span::styled(short, theme.dim)],
+            ],
+            width,
+        )
+    }
+
+    fn banner_lines(&self, width: usize, theme: &Theme, needs_input: bool) -> Vec<Line<'static>> {
+        let mut lines = Vec::new();
         if needs_input {
-            title.push(Span::styled(" · Main needs input", theme.warning));
+            lines.push(wrap::fit(
+                vec![
+                    Span::raw("  "),
+                    Span::styled("Main needs input", theme.warning),
+                ],
+                width,
+                true,
+            ));
         }
-        let mut lines = vec![wrap::fit(title, width, true)];
         if self.searching || !self.search.is_empty() {
             let cursor = if self.searching { "▏" } else { "" };
             lines.push(wrap::fit(
                 vec![
+                    Span::raw("  "),
                     Span::styled("Search  ", theme.dim),
                     Span::raw(self.search.clone()),
                     Span::styled(cursor, theme.accent),
@@ -631,8 +751,35 @@ impl Panel {
                 true,
             ));
         }
-        lines.push(Line::default());
         lines
+    }
+
+    fn expanded_lines(
+        &mut self,
+        preview: &[Line<'static>],
+        height: usize,
+        width: usize,
+    ) -> (Vec<Line<'static>>, Option<String>) {
+        let shown = self.pager.viewport(preview, height);
+        let (_, last, count) = self.pager.position();
+        let position = (count > height).then(|| format!("{last} / {count}"));
+        let lines = shown
+            .into_iter()
+            .map(|line| {
+                if line.spans.is_empty() {
+                    return line;
+                }
+                let overflow = wrap::line_width(&line) + 2 > width;
+                let mut spans = vec![Span::raw("  ")];
+                spans.extend(line.spans);
+                if overflow {
+                    wrap::fit(spans, width, true)
+                } else {
+                    Line::from(spans)
+                }
+            })
+            .collect();
+        (lines, position)
     }
 
     pub fn render(
@@ -643,14 +790,27 @@ impl Panel {
         main: &[Line<'static>],
         needs_input: bool,
     ) -> Vec<Line<'static>> {
+        let width = width.max(1);
         let tasks = self.tasks();
         let selected = self.selected.min(tasks.len());
-        let mut lines = self.header_lines(width, theme, needs_input);
-        let footer = self.footer(width, theme);
-        let height = rows.saturating_sub(lines.len() + footer.len());
+        let title = Self::title_rule(&tasks, width, theme);
+        let pairs = self.hint_pairs();
+        if rows < 4 {
+            let hints = sheet::hints(theme, &pairs, None, width);
+            return [title, hints][2usize.saturating_sub(rows)..].to_vec();
+        }
+        let room = rows - 3;
+        let mut body = self.banner_lines(width, theme, needs_input);
+        let height = room.saturating_sub(body.len());
         let split = !self.expanded && width >= 70;
         const LIST: usize = 28;
-        let body_width = if split { width - LIST - 3 } else { width };
+        let body_width = if split {
+            width - LIST - 4
+        } else if self.expanded {
+            width.saturating_sub(2).max(1)
+        } else {
+            width
+        };
         let preview = if selected == 0 {
             std::borrow::Cow::Borrowed(main)
         } else {
@@ -662,47 +822,44 @@ impl Panel {
                 self.thinking,
             ))
         };
-        if self.expanded {
-            lines.extend(self.pager.viewport(&preview, height));
+        let position = if self.expanded {
+            let (lines, position) = self.expanded_lines(&preview, height, width);
+            body.extend(lines);
+            position
         } else {
-            let start = selected.saturating_sub(height.saturating_sub(1));
             let row_width = if split { LIST } else { width };
-            let list = std::iter::once(vec![Span::raw("Main session")])
-                .chain(tasks.iter().map(|(_, _, task)| task_row_spans(task, theme)))
-                .enumerate()
-                .skip(start)
-                .take(height)
-                .map(|(index, spans)| Self::list_row(index, selected, spans, row_width, theme))
-                .collect::<Vec<_>>();
+            let list = Self::list_rows(&tasks, selected, row_width, height, theme);
             if split {
-                lines.extend(Self::split_columns(list, &preview, height, LIST, theme));
+                body.extend(Self::split_columns(
+                    list, &preview, height, LIST, body_width, theme,
+                ));
             } else {
-                lines.extend(list);
+                body.extend(list);
             }
-        }
-        lines.resize(rows.saturating_sub(footer.len()), Line::default());
-        lines.extend(footer);
-        lines.truncate(rows);
-        lines
+            None
+        };
+        body.resize(room, Line::default());
+        let hints = sheet::hints(theme, &pairs, position.as_deref(), width);
+        sheet::frame(theme.accent, title, body, hints, width)
     }
 
-    fn action_hints(&self) -> Vec<String> {
+    fn action_hints(&self) -> Vec<(&'static str, &'static str)> {
         let Some((_, _, task)) = self.selected_task() else {
             return Vec::new();
         };
         let mut hints = Vec::new();
         if !task.background && task.state.active() {
-            hints.push("b background".into());
+            hints.push(("b", "background"));
         }
         if task.state.active() {
-            hints.push("x/ctrl+x stop".into());
+            hints.push(("x/ctrl+x", "stop"));
         }
         hints
     }
 
-    fn footer_segments(&self) -> Vec<String> {
+    fn hint_pairs(&self) -> Vec<(&'static str, &'static str)> {
         if self.searching {
-            return vec!["enter done".into(), "esc done".into()];
+            return vec![("enter", "done"), ("esc", "done")];
         }
         let thinking = if self.thinking {
             "hide thinking"
@@ -711,33 +868,20 @@ impl Panel {
         };
         let actions = self.action_hints();
         if self.expanded {
-            let mut parts = vec!["↑/↓ scroll".to_owned()];
-            parts.extend(actions);
-            parts.push(format!("ctrl+t {thinking}"));
-            parts.push("esc back".into());
-            return parts;
+            let mut pairs = vec![("↑/↓", "scroll")];
+            pairs.extend(actions);
+            pairs.extend([("ctrl+t", thinking), ("esc", "back")]);
+            return pairs;
         }
         let group = if self.grouped { "ungroup" } else { "group" };
-        let mut parts = vec!["↑/↓ select".into(), "enter open".into()];
-        parts.extend(actions);
-        parts.extend([
-            "ctrl+f search".into(),
-            format!("ctrl+s {group}"),
-            format!("ctrl+t {thinking}"),
-            "esc back".into(),
+        let mut pairs = vec![("↑/↓", "select"), ("enter", "open")];
+        pairs.extend(actions);
+        pairs.extend([
+            ("ctrl+f", "search"),
+            ("ctrl+s", group),
+            ("ctrl+t", thinking),
+            ("esc", "back"),
         ]);
-        parts
-    }
-
-    fn footer(&self, width: usize, theme: &Theme) -> Vec<Line<'static>> {
-        let mut parts = self.footer_segments();
-        while parts.len() > 2 && wrap::width(&parts.join(" · ")) > width {
-            parts.remove(parts.len() - 2);
-        }
-        if parts.len() > 1 && wrap::width(&parts.join(" · ")) > width {
-            parts.remove(0);
-        }
-        let hint = parts.join(" · ");
-        vec![Line::default(), hint_line(&hint, width, theme)]
+        pairs
     }
 }
